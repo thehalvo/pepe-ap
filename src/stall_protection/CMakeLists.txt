@@ -1,0 +1,15 @@
+# Create the Stall Protection library
+add_library(stall_protection STATIC
+    standard_sps.cpp
+)
+
+# Add include path for this component
+target_include_directories(stall_protection
+    PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/include
+)
+
+# Add subdirectories for subcomponents
+add_subdirectory(stall_detection)
+add_subdirectory(stick_shaker_pusher)

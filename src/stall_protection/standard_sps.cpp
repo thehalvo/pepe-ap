@@ -1,0 +1,307 @@
+#include "stall_protection.h"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+
+namespace ap {
+
+StandardSPS::StandardSPS()
+    : enabled_(true),
+      state_(StallProtectionState::NORMAL),
+      base_stall_aoa_(15.0),      // Default stall AoA (degrees)
+      warning_margin_(5.0),       // Default warning margin (degrees)
+      protection_margin_(3.0),    // Default protection margin (degrees)
+      aoa_margin_(0.0),           // Current AoA margin (will be calculated)
+      filtered_aoa_margin_(0.0) {
+    
+    // Initialize stick shaker
+    stick_shaker_.active = false;
+    stick_shaker_.intensity = 0.0;
+    stick_shaker_.start_time = std::chrono::steady_clock::now();
+    
+    // Initialize stick pusher
+    stick_pusher_.active = false;
+    stick_pusher_.force = 0.0;
+    stick_pusher_.start_time = std::chrono::steady_clock::now();
+}
+
+StatusCode StandardSPS::initialize() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Reset to initial state
+    state_ = StallProtectionState::NORMAL;
+    aoa_margin_ = 0.0;
+    filtered_aoa_margin_ = 0.0;
+    
+    // Reset stick shaker
+    stick_shaker_.active = false;
+    stick_shaker_.intensity = 0.0;
+    stick_shaker_.start_time = std::chrono::steady_clock::now();
+    
+    // Reset stick pusher
+    stick_pusher_.active = false;
+    stick_pusher_.force = 0.0;
+    stick_pusher_.start_time = std::chrono::steady_clock::now();
+    
+    return StatusCode::OK;
+}
+
+StatusCode StandardSPS::update(const AircraftState& state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!enabled_) {
+        state_ = StallProtectionState::NORMAL;
+        stick_shaker_.active = false;
+        stick_pusher_.active = false;
+        return StatusCode::OK;
+    }
+    
+    // Store the current state
+    current_state_ = state;
+    
+    // Calculate AoA margin to stall
+    aoa_margin_ = calculateAoAMargin(state);
+    
+    // Apply low-pass filter to AoA margin to prevent flapping
+    constexpr double alpha = 0.8; // Filter coefficient (higher = more filtering)
+    filtered_aoa_margin_ = alpha * filtered_aoa_margin_ + (1.0 - alpha) * aoa_margin_;
+    
+    // Update stall protection state based on AoA margin
+    StallProtectionState previous_state = state_;
+    
+    if (filtered_aoa_margin_ < 0.0) {
+        // AoA exceeds stall AoA
+        state_ = StallProtectionState::STALLED;
+    } else if (filtered_aoa_margin_ < protection_margin_) {
+        // AoA exceeds protection threshold
+        state_ = StallProtectionState::STALL_PROTECTION;
+    } else if (filtered_aoa_margin_ < warning_margin_) {
+        // AoA exceeds warning threshold
+        state_ = StallProtectionState::STALL_WARNING;
+    } else if (filtered_aoa_margin_ < warning_margin_ * 1.5) {
+        // Approaching warning threshold
+        state_ = StallProtectionState::APPROACHING_STALL;
+    } else {
+        // Normal operation
+        state_ = StallProtectionState::NORMAL;
+    }
+    
+    // Log state transitions
+    if (state_ != previous_state) {
+        switch (state_) {
+            case StallProtectionState::NORMAL:
+                std::cout << "Stall Protection: Normal operation" << std::endl;
+                break;
+                
+            case StallProtectionState::APPROACHING_STALL:
+                std::cout << "Stall Protection: Approaching stall conditions" << std::endl;
+                break;
+                
+            case StallProtectionState::STALL_WARNING:
+                std::cout << "Stall Protection: STALL WARNING" << std::endl;
+                break;
+                
+            case StallProtectionState::STALL_PROTECTION:
+                std::cout << "Stall Protection: STALL PROTECTION ACTIVE" << std::endl;
+                break;
+                
+            case StallProtectionState::STALLED:
+                std::cout << "Stall Protection: AIRCRAFT STALLED" << std::endl;
+                break;
+        }
+    }
+    
+    // Update stick shaker and pusher
+    updateStickShaker(state);
+    updateStickPusher(state);
+    
+    return StatusCode::OK;
+}
+
+ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!enabled_ || state_ == StallProtectionState::NORMAL) {
+        return commands; // No protection needed
+    }
+    
+    // Create a copy of the commands
+    ControlCommands protected_commands = commands;
+    
+    // Apply protections based on the current state
+    switch (state_) {
+        case StallProtectionState::APPROACHING_STALL:
+            // No control modifications yet, just monitoring
+            break;
+            
+        case StallProtectionState::STALL_WARNING:
+            // Start limiting the ability to increase AoA further
+            if (commands.elevator < 0.0) {
+                // Pilot is pulling up (increasing AoA)
+                // Scale back the pull-up command based on proximity to protection threshold
+                double scale_factor = filtered_aoa_margin_ / warning_margin_;
+                protected_commands.elevator *= std::max(0.2, scale_factor);
+            }
+            break;
+            
+        case StallProtectionState::STALL_PROTECTION:
+        case StallProtectionState::STALLED:
+            // Active stall protection or recovery
+            
+            // If stick pusher is active, override elevator command
+            if (stick_pusher_.active) {
+                // Add a nose-down command proportional to the pusher force
+                protected_commands.elevator = std::max(0.0, stick_pusher_.force);
+            } else {
+                // Severely limit pull-up commands
+                if (commands.elevator < 0.0) {
+                    // Scale back the pull-up command
+                    double scale_factor = std::max(0.0, filtered_aoa_margin_ / protection_margin_);
+                    protected_commands.elevator *= scale_factor;
+                }
+                
+                // Encourage nose-down input
+                if (commands.elevator >= 0.0) {
+                    // Enhance nose-down commands
+                    double enhance_factor = 1.0 + (1.0 - std::min(1.0, filtered_aoa_margin_ / protection_margin_));
+                    protected_commands.elevator *= enhance_factor;
+                    protected_commands.elevator = std::min(1.0, protected_commands.elevator);
+                }
+            }
+            
+            // Limit bank angle to help recovery
+            // Reduce aileron authority to prevent excessive roll
+            protected_commands.aileron *= 0.5;
+            
+            break;
+            
+        case StallProtectionState::NORMAL:
+            // No protection needed
+            break;
+    }
+    
+    return protected_commands;
+}
+
+void StandardSPS::setEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    enabled_ = enabled;
+    
+    if (!enabled_) {
+        // Reset stick shaker and pusher when disabled
+        stick_shaker_.active = false;
+        stick_pusher_.active = false;
+        state_ = StallProtectionState::NORMAL;
+    }
+}
+
+bool StandardSPS::isEnabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return enabled_;
+}
+
+StallProtectionState StandardSPS::getState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state_;
+}
+
+StickShakerStatus StandardSPS::getStickShakerStatus() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stick_shaker_;
+}
+
+StickPusherStatus StandardSPS::getStickPusherStatus() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stick_pusher_;
+}
+
+double StandardSPS::getAoAMargin() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return filtered_aoa_margin_;
+}
+
+void StandardSPS::setStallAoA(double aoa) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    base_stall_aoa_ = aoa;
+}
+
+void StandardSPS::setWarningMargin(double margin) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    warning_margin_ = margin;
+}
+
+void StandardSPS::setProtectionMargin(double margin) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    protection_margin_ = margin;
+}
+
+double StandardSPS::calculateStallAoA(const AircraftState& state) const {
+    // In a real implementation, the stall AoA would vary based on
+    // configuration (flaps, slats), Mach number, etc.
+    
+    // For this example, use a simple model based on airspeed
+    double stall_aoa = base_stall_aoa_;
+    
+    // Reduce stall AoA at higher speeds (simplified model)
+    if (state.airspeed > 200.0) {
+        stall_aoa -= (state.airspeed - 200.0) * 0.01;
+    }
+    
+    // Ensure stall AoA is within reasonable bounds
+    stall_aoa = std::max(10.0, std::min(20.0, stall_aoa));
+    
+    return stall_aoa;
+}
+
+double StandardSPS::calculateAoAMargin(const AircraftState& state) const {
+    double stall_aoa = calculateStallAoA(state);
+    return stall_aoa - state.angle_of_attack;
+}
+
+void StandardSPS::updateStickShaker(const AircraftState& state) {
+    // Update stick shaker status based on AoA margin
+    
+    // Stick shaker activates when AoA margin is less than warning margin
+    if (filtered_aoa_margin_ < warning_margin_) {
+        // Activate stick shaker if not already active
+        if (!stick_shaker_.active) {
+            stick_shaker_.active = true;
+            stick_shaker_.start_time = std::chrono::steady_clock::now();
+        }
+        
+        // Calculate intensity based on proximity to protection threshold
+        double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
+        stick_shaker_.intensity = 1.0 - normalized_margin;
+    } else {
+        // Deactivate stick shaker
+        stick_shaker_.active = false;
+        stick_shaker_.intensity = 0.0;
+    }
+}
+
+void StandardSPS::updateStickPusher(const AircraftState& state) {
+    // Update stick pusher status based on AoA margin
+    
+    // Stick pusher activates when AoA margin is less than protection margin
+    if (filtered_aoa_margin_ < protection_margin_) {
+        // Activate stick pusher if not already active
+        if (!stick_pusher_.active) {
+            stick_pusher_.active = true;
+            stick_pusher_.start_time = std::chrono::steady_clock::now();
+        }
+        
+        // Calculate force based on proximity to stall AoA
+        double normalized_margin = std::max(0.0, filtered_aoa_margin_ / protection_margin_);
+        stick_pusher_.force = 0.5 + 0.5 * (1.0 - normalized_margin);
+    } else {
+        // Deactivate stick pusher
+        stick_pusher_.active = false;
+        stick_pusher_.force = 0.0;
+    }
+}
+
+std::unique_ptr<StallProtectionSystem> createSPS() {
+    return std::make_unique<StandardSPS>();
+}
+
+} // namespace ap

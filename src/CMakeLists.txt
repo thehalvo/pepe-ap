@@ -1,0 +1,39 @@
+# Add subdirectories for each major component
+add_subdirectory(flight_control_computers)
+add_subdirectory(autopilot_flight_director_mode_manager)
+add_subdirectory(sensor_interfaces_data_fusion)
+add_subdirectory(flight_envelope_protection)
+add_subdirectory(stall_protection)
+
+# Create the main library
+add_library(autopilot_system STATIC
+    # Placeholder for main system integration files
+)
+
+# Link against all component libraries
+target_link_libraries(autopilot_system
+    PUBLIC
+    fcc
+    afdm
+    sensor_fusion
+    flight_envelope_protection
+    stall_protection
+)
+
+# Set include directories for users of this library
+target_include_directories(autopilot_system
+    PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/include
+)
+
+# Create the main executable
+add_executable(autopilot_app
+    main.cpp
+)
+
+# Link against the autopilot system library
+target_link_libraries(autopilot_app
+    PRIVATE
+    autopilot_system
+)

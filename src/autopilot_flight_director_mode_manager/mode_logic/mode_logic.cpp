@@ -1,0 +1,319 @@
+#include "autopilot_flight_director.h"
+#include <cmath>
+#include <iostream>
+
+namespace ap {
+
+ModeLogic::ModeLogic() {
+    // Constructor is empty, initialization done in initialize()
+}
+
+StatusCode ModeLogic::initialize() {
+    // Nothing to initialize for now
+    return StatusCode::OK;
+}
+
+ControlCommands ModeLogic::generateCommands(const AircraftState& state, AutopilotMode mode, double target_value) {
+    // Check if the state is valid for this mode
+    if (!isStateValidForMode(state, mode)) {
+        // If state is not valid, return neutral commands
+        std::cerr << "Warning: State not valid for mode " << static_cast<int>(mode) << std::endl;
+        return ControlCommands{};
+    }
+    
+    // Generate commands based on the active mode
+    switch (mode) {
+        case AutopilotMode::ALTITUDE_HOLD:
+            return generateAltitudeHoldCommands(state, target_value);
+            
+        case AutopilotMode::HEADING_HOLD:
+            return generateHeadingHoldCommands(state, target_value);
+            
+        case AutopilotMode::APPROACH:
+            return generateApproachCommands(state, target_value);
+            
+        case AutopilotMode::GO_AROUND:
+            return generateGoAroundCommands(state, target_value);
+            
+        case AutopilotMode::CLIMB:
+            return generateClimbCommands(state, target_value);
+            
+        case AutopilotMode::DESCENT:
+            return generateDescentCommands(state, target_value);
+            
+        case AutopilotMode::NONE:
+        default:
+            // No autopilot mode active, return neutral commands
+            return ControlCommands{};
+    }
+}
+
+bool ModeLogic::isStateValidForMode(const AircraftState& state, AutopilotMode mode) const {
+    // Check common validity conditions for all modes
+    if (state.airspeed < 60.0) {
+        // Airspeed too low for autopilot
+        return false;
+    }
+    
+    // Check mode-specific conditions
+    switch (mode) {
+        case AutopilotMode::ALTITUDE_HOLD:
+            // Valid if current altitude is within reasonable range
+            // and attitude is not extreme
+            return (state.altitude > 500.0 && 
+                    std::abs(state.attitude.pitch) < 20.0 && 
+                    std::abs(state.attitude.roll) < 30.0);
+            
+        case AutopilotMode::HEADING_HOLD:
+            // Valid if not in extreme attitude
+            return (std::abs(state.attitude.pitch) < 20.0 && 
+                    std::abs(state.attitude.roll) < 30.0);
+            
+        case AutopilotMode::APPROACH:
+            // Valid if in appropriate altitude range and attitude
+            return (state.altitude < 3000.0 && 
+                    state.altitude > 100.0 && 
+                    std::abs(state.attitude.pitch) < 15.0 && 
+                    std::abs(state.attitude.roll) < 25.0);
+            
+        case AutopilotMode::GO_AROUND:
+            // Valid in most conditions except extreme attitudes
+            return (std::abs(state.attitude.pitch) < 25.0 && 
+                    std::abs(state.attitude.roll) < 35.0);
+            
+        case AutopilotMode::CLIMB:
+            // Valid if not in extreme attitude and above minimum altitude
+            return (state.altitude > 400.0 && 
+                    std::abs(state.attitude.pitch) < 25.0 && 
+                    std::abs(state.attitude.roll) < 30.0);
+            
+        case AutopilotMode::DESCENT:
+            // Valid if not in extreme attitude and above minimum altitude
+            return (state.altitude > 500.0 && 
+                    std::abs(state.attitude.pitch) < 20.0 && 
+                    std::abs(state.attitude.roll) < 30.0);
+            
+        case AutopilotMode::NONE:
+        default:
+            // NONE mode is always valid
+            return true;
+    }
+}
+
+ControlCommands ModeLogic::generateAltitudeHoldCommands(const AircraftState& state, double target_altitude) {
+    ControlCommands commands;
+    
+    // For altitude hold, we'll set a target pitch based on altitude error
+    double altitude_error = target_altitude - state.altitude;
+    
+    // Simple proportional control for pitch
+    // Positive error means we're below target, so pitch up
+    double target_pitch = 0.03 * altitude_error;
+    
+    // Limit target pitch to reasonable range
+    target_pitch = std::max(-10.0, std::min(10.0, target_pitch));
+    
+    // Set elevator command to achieve target pitch
+    // This is a simplified calculation; a real implementation would be more complex
+    commands.elevator = 0.05 * (target_pitch - state.attitude.pitch);
+    
+    // Limit elevator command to valid range [-1.0, 1.0]
+    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    
+    // For altitude hold, we typically also want wings level
+    // Set aileron command to level the wings
+    commands.aileron = -0.1 * state.attitude.roll;
+    
+    // Limit aileron command to valid range [-1.0, 1.0]
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight
+    // This is a simplified calculation; a real implementation would use yaw rate and sideslip
+    commands.rudder = -0.1 * state.sideslip_angle;
+    
+    // Limit rudder command to valid range [-1.0, 1.0]
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // Autopilot doesn't control throttle directly in this implementation
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateHeadingHoldCommands(const AircraftState& state, double target_heading) {
+    ControlCommands commands;
+    
+    // Calculate heading error (handling wrap-around at 360 degrees)
+    double heading_error = target_heading - state.attitude.yaw;
+    
+    // Normalize to [-180, 180] range
+    if (heading_error > 180.0) {
+        heading_error -= 360.0;
+    } else if (heading_error < -180.0) {
+        heading_error += 360.0;
+    }
+    
+    // Calculate target bank angle based on heading error
+    // Positive heading error means we need to turn right (positive bank)
+    double target_bank = 0.5 * heading_error;
+    
+    // Limit bank angle to reasonable range
+    target_bank = std::max(-25.0, std::min(25.0, target_bank));
+    
+    // Set aileron command to achieve target bank
+    commands.aileron = 0.1 * (target_bank - state.attitude.roll);
+    
+    // Limit aileron command to valid range [-1.0, 1.0]
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight
+    commands.rudder = 0.1 * (0.0 - state.sideslip_angle);
+    
+    // Limit rudder command to valid range [-1.0, 1.0]
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // Heading hold doesn't control pitch directly
+    commands.elevator = 0.0;
+    
+    // Autopilot doesn't control throttle directly in this implementation
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateApproachCommands(const AircraftState& state, double target_value) {
+    ControlCommands commands;
+    
+    // For approach mode, we want to follow a glide slope (typically 3 degrees)
+    double target_pitch = -3.0; // 3 degrees nose down for approach
+    
+    // Set elevator command to achieve target pitch
+    commands.elevator = 0.1 * (target_pitch - state.attitude.pitch);
+    
+    // Limit elevator command to valid range [-1.0, 1.0]
+    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    
+    // For lateral control, we would typically follow a localizer signal
+    // In this simplified implementation, we'll just maintain wings level
+    commands.aileron = -0.1 * state.attitude.roll;
+    
+    // Limit aileron command to valid range [-1.0, 1.0]
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight
+    commands.rudder = -0.1 * state.sideslip_angle;
+    
+    // Limit rudder command to valid range [-1.0, 1.0]
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // Autopilot doesn't control throttle directly in this implementation
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateGoAroundCommands(const AircraftState& state, double target_value) {
+    ControlCommands commands;
+    
+    // For go-around, we want positive pitch to climb
+    double target_pitch = 10.0; // 10 degrees nose up for go-around
+    
+    // Set elevator command to achieve target pitch
+    commands.elevator = 0.2 * (target_pitch - state.attitude.pitch);
+    
+    // Limit elevator command to valid range [-1.0, 1.0]
+    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    
+    // For lateral control, we want wings level during go-around
+    commands.aileron = -0.2 * state.attitude.roll;
+    
+    // Limit aileron command to valid range [-1.0, 1.0]
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight
+    commands.rudder = -0.1 * state.sideslip_angle;
+    
+    // Limit rudder command to valid range [-1.0, 1.0]
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // Autopilot doesn't control throttle directly in this implementation
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateClimbCommands(const AircraftState& state, double target_vertical_speed) {
+    ControlCommands commands;
+    
+    // For climb mode, we want a positive pitch based on the target vertical speed
+    // Target vertical speed is in feet per minute
+    
+    // Convert desired vertical speed to a pitch angle
+    // This is a simplified calculation; a real implementation would be more complex
+    double target_pitch = 0.01 * target_vertical_speed;
+    
+    // Limit target pitch to reasonable range for climb
+    target_pitch = std::max(0.0, std::min(15.0, target_pitch));
+    
+    // Set elevator command to achieve target pitch
+    commands.elevator = 0.1 * (target_pitch - state.attitude.pitch);
+    
+    // Limit elevator command to valid range [-1.0, 1.0]
+    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    
+    // For lateral control, we want wings level unless heading hold is also active
+    commands.aileron = -0.1 * state.attitude.roll;
+    
+    // Limit aileron command to valid range [-1.0, 1.0]
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight
+    commands.rudder = -0.1 * state.sideslip_angle;
+    
+    // Limit rudder command to valid range [-1.0, 1.0]
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // Autopilot doesn't control throttle directly in this implementation
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateDescentCommands(const AircraftState& state, double target_vertical_speed) {
+    ControlCommands commands;
+    
+    // For descent mode, we want a negative pitch based on the target vertical speed
+    // Target vertical speed is in feet per minute (negative for descent)
+    
+    // Convert desired vertical speed to a pitch angle
+    // This is a simplified calculation; a real implementation would be more complex
+    double target_pitch = 0.01 * target_vertical_speed;
+    
+    // Limit target pitch to reasonable range for descent
+    target_pitch = std::max(-10.0, std::min(0.0, target_pitch));
+    
+    // Set elevator command to achieve target pitch
+    commands.elevator = 0.1 * (target_pitch - state.attitude.pitch);
+    
+    // Limit elevator command to valid range [-1.0, 1.0]
+    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    
+    // For lateral control, we want wings level unless heading hold is also active
+    commands.aileron = -0.1 * state.attitude.roll;
+    
+    // Limit aileron command to valid range [-1.0, 1.0]
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight
+    commands.rudder = -0.1 * state.sideslip_angle;
+    
+    // Limit rudder command to valid range [-1.0, 1.0]
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // Autopilot doesn't control throttle directly in this implementation
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+} // namespace ap

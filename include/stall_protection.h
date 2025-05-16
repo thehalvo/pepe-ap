@@ -1,0 +1,247 @@
+#ifndef STALL_PROTECTION_H
+#define STALL_PROTECTION_H
+
+#include "ap_types.h"
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace ap {
+
+/**
+ * @brief Stall warning and protection states
+ */
+enum class StallProtectionState {
+    NORMAL,               // Normal operation, no warnings
+    APPROACHING_STALL,    // Approaching stall conditions
+    STALL_WARNING,        // Stall warning active (stick shaker)
+    STALL_PROTECTION,     // Active stall protection (stick pusher)
+    STALLED               // Aircraft is stalled
+};
+
+/**
+ * @brief Stick Shaker status
+ */
+struct StickShakerStatus {
+    bool active;                                   // Whether the shaker is active
+    double intensity;                              // Intensity of the shaking (0.0 to 1.0)
+    std::chrono::steady_clock::time_point start_time; // Time the shaker was activated
+};
+
+/**
+ * @brief Stick Pusher status
+ */
+struct StickPusherStatus {
+    bool active;                                  // Whether the pusher is active
+    double force;                                 // Force of the push (0.0 to 1.0)
+    std::chrono::steady_clock::time_point start_time; // Time the pusher was activated
+};
+
+/**
+ * @brief Stall Protection System interface
+ * 
+ * Defines the interface for different stall protection implementations
+ * 
+ * DAL: A (catastrophic failure condition)
+ */
+class StallProtectionSystem {
+public:
+    virtual ~StallProtectionSystem() = default;
+    
+    /**
+     * @brief Initialize the stall protection system
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode initialize() = 0;
+    
+    /**
+     * @brief Update the stall protection system with current aircraft state
+     * @param state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode update(const AircraftState& state) = 0;
+    
+    /**
+     * @brief Apply stall protection to control commands
+     * @param commands Original control commands
+     * @return Protected control commands
+     */
+    virtual ControlCommands protectCommands(const ControlCommands& commands) = 0;
+    
+    /**
+     * @brief Enable or disable the stall protection system
+     * @param enabled true to enable, false to disable
+     */
+    virtual void setEnabled(bool enabled) = 0;
+    
+    /**
+     * @brief Check if the stall protection system is enabled
+     * @return true if enabled, false if disabled
+     */
+    virtual bool isEnabled() const = 0;
+    
+    /**
+     * @brief Get the current stall protection state
+     * @return Current stall protection state
+     */
+    virtual StallProtectionState getState() const = 0;
+    
+    /**
+     * @brief Get the stick shaker status
+     * @return Stick shaker status
+     */
+    virtual StickShakerStatus getStickShakerStatus() const = 0;
+    
+    /**
+     * @brief Get the stick pusher status
+     * @return Stick pusher status
+     */
+    virtual StickPusherStatus getStickPusherStatus() const = 0;
+    
+    /**
+     * @brief Get the current angle of attack margin to stall
+     * @return AoA margin in degrees (negative means stalled)
+     */
+    virtual double getAoAMargin() const = 0;
+};
+
+/**
+ * @brief Standard Stall Protection System implementation
+ * 
+ * DAL: A (catastrophic failure condition)
+ */
+class StandardSPS : public StallProtectionSystem {
+public:
+    StandardSPS();
+    ~StandardSPS() override = default;
+    
+    /**
+     * @brief Initialize the stall protection system
+     * @return Status code indicating success or failure
+     */
+    StatusCode initialize() override;
+    
+    /**
+     * @brief Update the stall protection system with current aircraft state
+     * @param state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    StatusCode update(const AircraftState& state) override;
+    
+    /**
+     * @brief Apply stall protection to control commands
+     * @param commands Original control commands
+     * @return Protected control commands
+     */
+    ControlCommands protectCommands(const ControlCommands& commands) override;
+    
+    /**
+     * @brief Enable or disable the stall protection system
+     * @param enabled true to enable, false to disable
+     */
+    void setEnabled(bool enabled) override;
+    
+    /**
+     * @brief Check if the stall protection system is enabled
+     * @return true if enabled, false if disabled
+     */
+    bool isEnabled() const override;
+    
+    /**
+     * @brief Get the current stall protection state
+     * @return Current stall protection state
+     */
+    StallProtectionState getState() const override;
+    
+    /**
+     * @brief Get the stick shaker status
+     * @return Stick shaker status
+     */
+    StickShakerStatus getStickShakerStatus() const override;
+    
+    /**
+     * @brief Get the stick pusher status
+     * @return Stick pusher status
+     */
+    StickPusherStatus getStickPusherStatus() const override;
+    
+    /**
+     * @brief Get the current angle of attack margin to stall
+     * @return AoA margin in degrees (negative means stalled)
+     */
+    double getAoAMargin() const override;
+    
+    /**
+     * @brief Set the stall angle of attack
+     * @param aoa Stall angle of attack in degrees
+     */
+    void setStallAoA(double aoa);
+    
+    /**
+     * @brief Set the warning margin
+     * @param margin Warning margin in degrees before stall
+     */
+    void setWarningMargin(double margin);
+    
+    /**
+     * @brief Set the protection margin
+     * @param margin Protection margin in degrees before stall
+     */
+    void setProtectionMargin(double margin);
+
+private:
+    /**
+     * @brief Calculate the stall AoA based on current flight conditions
+     * @param state Current aircraft state
+     * @return Stall AoA in degrees
+     */
+    double calculateStallAoA(const AircraftState& state) const;
+    
+    /**
+     * @brief Calculate the AoA margin to stall
+     * @param state Current aircraft state
+     * @return AoA margin in degrees (negative means stalled)
+     */
+    double calculateAoAMargin(const AircraftState& state) const;
+    
+    /**
+     * @brief Update the stick shaker status
+     * @param state Current aircraft state
+     */
+    void updateStickShaker(const AircraftState& state);
+    
+    /**
+     * @brief Update the stick pusher status
+     * @param state Current aircraft state
+     */
+    void updateStickPusher(const AircraftState& state);
+
+    bool enabled_;
+    StallProtectionState state_;
+    AircraftState current_state_;
+    
+    double base_stall_aoa_;       // Base stall AoA in degrees
+    double warning_margin_;       // Warning margin in degrees before stall
+    double protection_margin_;    // Protection margin in degrees before stall
+    double aoa_margin_;           // Current AoA margin to stall
+    
+    StickShakerStatus stick_shaker_;
+    StickPusherStatus stick_pusher_;
+    
+    // Filter for AoA margin to prevent flapping
+    double filtered_aoa_margin_;
+    
+    mutable std::mutex mutex_;
+};
+
+/**
+ * @brief Factory function to create SPS instance
+ * @return Unique pointer to SPS instance
+ */
+std::unique_ptr<StallProtectionSystem> createSPS();
+
+} // namespace ap
+
+#endif // STALL_PROTECTION_H
