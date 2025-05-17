@@ -1,0 +1,531 @@
+#include "stall_protection.h"
+#include "ap_types.h"
+#include <gtest/gtest.h>
+#include <memory>
+#include <chrono>
+
+namespace ap {
+namespace test {
+
+class StallProtectionTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create SPS
+        sps = createSPS();
+        ASSERT_TRUE(sps != nullptr);
+        
+        // Initialize
+        StatusCode status = sps->initialize();
+        ASSERT_EQ(status, StatusCode::OK);
+    }
+    
+    void TearDown() override {
+        sps.reset();
+    }
+    
+    // Helper to create normal aircraft state
+    static AircraftState createNormalAircraftState() {
+        AircraftState state;
+        state.airspeed = 250.0;        // Normal cruise speed
+        state.altitude = 10000.0;      // Normal cruise altitude
+        state.attitude.pitch = 2.5;    // Slight nose up
+        state.attitude.roll = 0.0;     // Wings level
+        state.attitude.yaw = 45.0;     // Heading northeast
+        state.angle_of_attack = 2.0;   // Normal AoA
+        state.pitch_rate = 0.0;
+        state.roll_rate = 0.0;
+        state.yaw_rate = 0.0;
+        state.nx = 0.0;
+        state.ny = 0.0;
+        state.nz = 1.0;                // 1g normal load
+        return state;
+    }
+    
+    // Helper to create aircraft state with high AoA
+    static AircraftState createHighAoAState(double aoa) {
+        AircraftState state = createNormalAircraftState();
+        state.angle_of_attack = aoa;
+        return state;
+    }
+    
+    // Helper to create neutral control commands
+    static ControlCommands createNeutralCommands() {
+        ControlCommands cmds;
+        cmds.elevator = 0.0;
+        cmds.aileron = 0.0;
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.5;
+        return cmds;
+    }
+    
+    // Helper to create control commands for climbing (which increases AoA)
+    static ControlCommands createClimbCommands() {
+        ControlCommands cmds;
+        cmds.elevator = -0.3;  // Nose up
+        cmds.aileron = 0.0;
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.8;
+        return cmds;
+    }
+    
+    // Helper to create control commands for descending (which decreases AoA)
+    static ControlCommands createDescentCommands() {
+        ControlCommands cmds;
+        cmds.elevator = 0.3;   // Nose down
+        cmds.aileron = 0.0;
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.3;
+        return cmds;
+    }
+
+    std::unique_ptr<StallProtectionSystem> sps;
+};
+
+// Test initialization
+TEST_F(StallProtectionTest, Initialization) {
+    // SPS should be enabled by default
+    EXPECT_TRUE(sps->isEnabled());
+    
+    // Initial state should be NORMAL
+    EXPECT_EQ(sps->getState(), StallProtectionState::NORMAL);
+    
+    // Stick shaker should be inactive
+    StickShakerStatus shaker = sps->getStickShakerStatus();
+    EXPECT_FALSE(shaker.active);
+    EXPECT_DOUBLE_EQ(shaker.intensity, 0.0);
+    
+    // Stick pusher should be inactive
+    StickPusherStatus pusher = sps->getStickPusherStatus();
+    EXPECT_FALSE(pusher.active);
+    EXPECT_DOUBLE_EQ(pusher.force, 0.0);
+}
+
+// Test normal operation
+TEST_F(StallProtectionTest, NormalOperation) {
+    // Create a normal aircraft state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update SPS with normal state
+    EXPECT_EQ(sps->update(state), StatusCode::OK);
+    
+    // State should be NORMAL
+    EXPECT_EQ(sps->getState(), StallProtectionState::NORMAL);
+    
+    // Both shaker and pusher should be inactive
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    
+    // AoA margin should be positive
+    EXPECT_GT(sps->getAoAMargin(), 0.0);
+    
+    // Control commands should pass through unmodified
+    ControlCommands original_cmds = createClimbCommands();
+    ControlCommands protected_cmds = sps->protectCommands(original_cmds);
+    
+    EXPECT_DOUBLE_EQ(protected_cmds.elevator, original_cmds.elevator);
+    EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
+    EXPECT_DOUBLE_EQ(protected_cmds.rudder, original_cmds.rudder);
+    EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
+}
+
+// Test approach to stall
+TEST_F(StallProtectionTest, ApproachToStall) {
+    // Get a standard SPS implementation
+    auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(std_sps, nullptr);
+    
+    // Set stall AoA to 15 degrees and warning margin to 5 degrees
+    std_sps->setStallAoA(15.0);
+    std_sps->setWarningMargin(5.0);
+    
+    // Create a state with AoA approaching stall warning threshold
+    // At AoA 11 degrees, we're in "approaching stall" range (> 7.5 degrees but < 10 degrees)
+    AircraftState state = createHighAoAState(11.0);
+    
+    // Update SPS
+    EXPECT_EQ(sps->update(state), StatusCode::OK);
+    
+    // State should be APPROACHING_STALL
+    EXPECT_EQ(sps->getState(), StallProtectionState::APPROACHING_STALL);
+    
+    // Shaker and pusher should still be inactive
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    
+    // AoA margin should be positive but getting smaller
+    EXPECT_GT(sps->getAoAMargin(), 0.0);
+    EXPECT_LT(sps->getAoAMargin(), 5.0);
+    
+    // Control commands should still pass through unmodified (no intervention yet)
+    ControlCommands original_cmds = createClimbCommands();
+    ControlCommands protected_cmds = sps->protectCommands(original_cmds);
+    
+    // In approaching stall, commands are still unmodified
+    EXPECT_DOUBLE_EQ(protected_cmds.elevator, original_cmds.elevator);
+    EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
+    EXPECT_DOUBLE_EQ(protected_cmds.rudder, original_cmds.rudder);
+    EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
+}
+
+// Test stall warning
+TEST_F(StallProtectionTest, StallWarning) {
+    // Get a standard SPS implementation
+    auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(std_sps, nullptr);
+    
+    // Set stall AoA to 15 degrees and warning margin to 5 degrees
+    std_sps->setStallAoA(15.0);
+    std_sps->setWarningMargin(5.0);
+    
+    // Create a state with AoA at stall warning threshold
+    // At AoA 11 degrees, we're within warning margin (15 - 5 = 10 degrees)
+    AircraftState state = createHighAoAState(11.0);
+    
+    // Update SPS multiple times to allow filtered AoA margin to update
+    for (int i = 0; i < 5; i++) {
+        EXPECT_EQ(sps->update(state), StatusCode::OK);
+    }
+    
+    // Increase AoA into warning range
+    state.angle_of_attack = 13.0;
+    EXPECT_EQ(sps->update(state), StatusCode::OK);
+    
+    // State should eventually change to STALL_WARNING
+    // In the implementation, it might take multiple updates due to filtering
+    for (int i = 0; i < 10 && sps->getState() != StallProtectionState::STALL_WARNING; ++i) {
+        EXPECT_EQ(sps->update(state), StatusCode::OK);
+    }
+    
+    // Check that we eventually reached STALL_WARNING state
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
+    
+    // Stick shaker should be active
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_GT(sps->getStickShakerStatus().intensity, 0.0);
+    
+    // Stick pusher should still be inactive
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    
+    // AoA margin should be positive but small
+    EXPECT_GT(sps->getAoAMargin(), 0.0);
+    EXPECT_LT(sps->getAoAMargin(), 5.0);
+    
+    // Control commands should be modified to limit further AoA increase
+    ControlCommands original_cmds = createClimbCommands();
+    ControlCommands protected_cmds = sps->protectCommands(original_cmds);
+    
+    // Elevator command should be modified (less negative/nose-up)
+    EXPECT_GT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Other controls should be unchanged
+    EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
+    EXPECT_DOUBLE_EQ(protected_cmds.rudder, original_cmds.rudder);
+    EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
+}
+
+// Test stall protection
+TEST_F(StallProtectionTest, StallProtection) {
+    // Get a standard SPS implementation
+    auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(std_sps, nullptr);
+    
+    // Set stall AoA to 15 degrees, warning margin to 5 degrees, and protection margin to 3 degrees
+    std_sps->setStallAoA(15.0);
+    std_sps->setWarningMargin(5.0);
+    std_sps->setProtectionMargin(3.0);
+    
+    // Create a state with AoA beyond the protection threshold
+    // At AoA 13 degrees, we're within protection margin (15 - 3 = 12 degrees)
+    AircraftState state = createHighAoAState(13.0);
+    
+    // Update SPS multiple times to allow filtered AoA margin to update
+    for (int i = 0; i < 10; i++) {
+        EXPECT_EQ(sps->update(state), StatusCode::OK);
+    }
+    
+    // State should be STALL_PROTECTION
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALL_PROTECTION);
+    
+    // Both stick shaker and pusher should be active
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_TRUE(sps->getStickPusherStatus().active);
+    EXPECT_GT(sps->getStickPusherStatus().force, 0.0);
+    
+    // AoA margin should be very small but still positive
+    EXPECT_GT(sps->getAoAMargin(), 0.0);
+    EXPECT_LT(sps->getAoAMargin(), 3.0);
+    
+    // Control commands should be strongly modified
+    ControlCommands original_cmds = createClimbCommands();
+    ControlCommands protected_cmds = sps->protectCommands(original_cmds);
+    
+    // Elevator command should be completely overridden with nose-down input
+    EXPECT_GT(protected_cmds.elevator, 0.0); // Force nose down (positive elevator)
+    
+    // Aileron should be reduced (to limit roll during recovery)
+    EXPECT_NEAR(protected_cmds.aileron, original_cmds.aileron * 0.5, 0.01);
+}
+
+// Test stalled condition
+TEST_F(StallProtectionTest, StalledCondition) {
+    // Create a state with AoA beyond the stall threshold
+    AircraftState state = createHighAoAState(17.0); // Well above the default stall AoA
+    
+    // Update SPS multiple times to allow filtered AoA margin to update
+    for (int i = 0; i < 10; i++) {
+        EXPECT_EQ(sps->update(state), StatusCode::OK);
+    }
+    
+    // State should be STALLED
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+    
+    // Both stick shaker and pusher should be active
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_TRUE(sps->getStickPusherStatus().active);
+    
+    // Stick pusher should be at max force
+    EXPECT_NEAR(sps->getStickPusherStatus().force, 1.0, 0.1);
+    
+    // AoA margin should be negative (stalled)
+    EXPECT_LT(sps->getAoAMargin(), 0.0);
+    
+    // Control commands should be maximally modified for stall recovery
+    ControlCommands original_cmds = createNeutralCommands();
+    ControlCommands protected_cmds = sps->protectCommands(original_cmds);
+    
+    // Elevator command should be strong nose down
+    EXPECT_GT(protected_cmds.elevator, 0.5); // Strong nose down
+    
+    // Aileron should be reduced (to limit roll during recovery)
+    EXPECT_NEAR(protected_cmds.aileron, original_cmds.aileron * 0.5, 0.01);
+}
+
+// Test recovery from stall
+TEST_F(StallProtectionTest, StallRecovery) {
+    // First put the aircraft into a stall
+    AircraftState stalled_state = createHighAoAState(17.0);
+    
+    // Update SPS multiple times to stabilize
+    for (int i = 0; i < 10; i++) {
+        EXPECT_EQ(sps->update(stalled_state), StatusCode::OK);
+    }
+    
+    // Verify we're in STALLED state
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+    
+    // Now simulate recovery by gradually decreasing AoA
+    for (double aoa = 16.0; aoa > 2.0; aoa -= 1.0) {
+        AircraftState recovering_state = createHighAoAState(aoa);
+        
+        // Update SPS multiple times for each AoA
+        for (int i = 0; i < 3; i++) {
+            EXPECT_EQ(sps->update(recovering_state), StatusCode::OK);
+        }
+        
+        // As AoA decreases, check that the system progresses through the states
+        if (aoa > 15.0) {
+            EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+        } else if (aoa > 12.0) {
+            // Once below stall AoA, we should move to protection state
+            EXPECT_EQ(sps->getState(), StallProtectionState::STALL_PROTECTION);
+            EXPECT_TRUE(sps->getStickPusherStatus().active);
+        } else if (aoa > 10.0) {
+            // Once below protection threshold, we should move to warning state
+            EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
+            EXPECT_FALSE(sps->getStickPusherStatus().active);
+            EXPECT_TRUE(sps->getStickShakerStatus().active);
+        } else if (aoa > 7.5) {
+            // Once below warning threshold, we should be in approaching state
+            EXPECT_EQ(sps->getState(), StallProtectionState::APPROACHING_STALL);
+            EXPECT_FALSE(sps->getStickPusherStatus().active);
+        }
+    }
+    
+    // Finally, update with a normal state
+    AircraftState normal_state = createNormalAircraftState();
+    
+    // Update multiple times to ensure filtered values have stabilized
+    for (int i = 0; i < 10; i++) {
+        EXPECT_EQ(sps->update(normal_state), StatusCode::OK);
+    }
+    
+    // Verify we're back to NORMAL state
+    EXPECT_EQ(sps->getState(), StallProtectionState::NORMAL);
+    
+    // Both stick shaker and pusher should be inactive
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    
+    // AoA margin should be large positive
+    EXPECT_GT(sps->getAoAMargin(), 5.0);
+}
+
+// Test disabling the SPS
+TEST_F(StallProtectionTest, DisablingSPS) {
+    // Create a state with high AoA that would normally trigger protection
+    AircraftState high_aoa_state = createHighAoAState(13.0);
+    
+    // Update SPS with this state to ensure we're in a protection state
+    for (int i = 0; i < 10; i++) {
+        EXPECT_EQ(sps->update(high_aoa_state), StatusCode::OK);
+    }
+    
+    // Verify we're in a protection state
+    EXPECT_NE(sps->getState(), StallProtectionState::NORMAL);
+    
+    // Now disable the SPS
+    sps->setEnabled(false);
+    EXPECT_FALSE(sps->isEnabled());
+    
+    // Update again with the same high AoA
+    EXPECT_EQ(sps->update(high_aoa_state), StatusCode::OK);
+    
+    // System should go to NORMAL state when disabled
+    EXPECT_EQ(sps->getState(), StallProtectionState::NORMAL);
+    
+    // Both stick shaker and pusher should be inactive
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    
+    // Commands should pass through unchanged
+    ControlCommands original_cmds = createClimbCommands();
+    ControlCommands protected_cmds = sps->protectCommands(original_cmds);
+    
+    EXPECT_DOUBLE_EQ(protected_cmds.elevator, original_cmds.elevator);
+    EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
+    EXPECT_DOUBLE_EQ(protected_cmds.rudder, original_cmds.rudder);
+    EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
+}
+
+// Test timing requirements for stall warning
+TEST_F(StallProtectionTest, TimingRequirements) {
+    // Per requirements, the stall warning system must provide at least 3 seconds warning
+    // before entering a fully stalled condition, under nominal flight conditions
+    
+    // Get a standard SPS implementation
+    auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(std_sps, nullptr);
+    
+    // Set up baseline conditions
+    std_sps->setStallAoA(15.0);
+    std_sps->setWarningMargin(5.0);
+    std_sps->setProtectionMargin(3.0);
+    
+    // Create a moderately high AoA state (just below warning threshold)
+    AircraftState state = createHighAoAState(9.8);
+    
+    // Update until we reach a stable state
+    for (int i = 0; i < 10; i++) {
+        EXPECT_EQ(sps->update(state), StatusCode::OK);
+    }
+    
+    // Verify we're not in warning state yet
+    EXPECT_EQ(sps->getState(), StallProtectionState::APPROACHING_STALL);
+    
+    // Now quickly increase AoA to a high value (just above warning threshold)
+    state.angle_of_attack = 10.2;
+    EXPECT_EQ(sps->update(state), StatusCode::OK);
+    
+    // Record time when we first cross into warning territory
+    auto warning_start_time = std::chrono::steady_clock::now();
+    
+    // Update until we reach stall warning state
+    for (int i = 0; i < 10 && sps->getState() != StallProtectionState::STALL_WARNING; i++) {
+        EXPECT_EQ(sps->update(state), StatusCode::OK);
+    }
+    
+    // Verify we've reached warning state
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
+    
+    // Gradually increase AoA until we reach stall
+    for (double aoa = 10.5; aoa <= 16.0; aoa += 0.5) {
+        state.angle_of_attack = aoa;
+        EXPECT_EQ(sps->update(state), StatusCode::OK);
+        
+        if (sps->getState() == StallProtectionState::STALLED) {
+            break;
+        }
+        
+        // Sleep a bit to simulate time passing in real flight
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    
+    // Record time when we enter stall
+    auto stall_time = std::chrono::steady_clock::now();
+    
+    // Calculate time between warning and stall
+    auto warning_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        stall_time - warning_start_time).count() / 1000.0;
+    
+    // Warning duration should be at least 3 seconds
+    EXPECT_GE(warning_duration, 3.0) 
+        << "Warning duration was only " << warning_duration 
+        << " seconds, which is less than the required 3 seconds";
+}
+
+// Test stick pusher activation timing
+TEST_F(StallProtectionTest, StickPusherTiming) {
+    // According to requirements (5.2), if the pilot does not correct the approach to stall,
+    // a stick pusher command shall activate within 1 second of sustained critical AoA exceedance
+    
+    // First, get system into a warning state
+    AircraftState warning_state = createHighAoAState(11.0);
+    
+    // Update multiple times to establish stable warning state
+    for (int i = 0; i < 10; i++) {
+        EXPECT_EQ(sps->update(warning_state), StatusCode::OK);
+    }
+    
+    // Verify we're in warning state with shaker active
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    
+    // Now rapidly increase AoA to a critical value
+    AircraftState critical_state = createHighAoAState(13.0);
+    
+    // Update and record start time
+    EXPECT_EQ(sps->update(critical_state), StatusCode::OK);
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Continue updating until stick pusher activates or timeout
+    bool pusher_activated = false;
+    auto timeout = std::chrono::seconds(2);
+    auto pusher_activation_time = start_time;
+    
+    while (std::chrono::steady_clock::now() - start_time < timeout) {
+        EXPECT_EQ(sps->update(critical_state), StatusCode::OK);
+        
+        if (sps->getStickPusherStatus().active) {
+            pusher_activated = true;
+            pusher_activation_time = std::chrono::steady_clock::now();
+            break;
+        }
+        
+        // Small delay
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    
+    // Stick pusher should have activated
+    EXPECT_TRUE(pusher_activated) << "Stick pusher did not activate within timeout period";
+    
+    if (pusher_activated) {
+        // Calculate activation time
+        auto activation_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            pusher_activation_time - start_time).count();
+        
+        // Should activate within 1 second
+        EXPECT_LE(activation_duration, 1000) 
+            << "Stick pusher activation took " << activation_duration 
+            << " ms, which exceeds the required 1 second (1000 ms)";
+    }
+}
+
+} // namespace test
+} // namespace ap
+
+// Main function to run the tests
+int main(int argc, char **argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

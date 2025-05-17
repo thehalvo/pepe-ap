@@ -1,0 +1,567 @@
+#include "flight_envelope_protection.h"
+#include "ap_types.h"
+#include <gtest/gtest.h>
+#include <memory>
+#include <chrono>
+
+namespace ap {
+namespace test {
+
+class FlightEnvelopeProtectionTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create FEP
+        fep = createFEP();
+        ASSERT_TRUE(fep != nullptr);
+        
+        // Initialize
+        StatusCode status = fep->initialize();
+        ASSERT_EQ(status, StatusCode::OK);
+    }
+    
+    void TearDown() override {
+        fep.reset();
+    }
+    
+    // Helper to create valid aircraft state
+    static AircraftState createNormalAircraftState() {
+        AircraftState state;
+        state.airspeed = 250.0;        // Normal cruise speed
+        state.altitude = 10000.0;      // Normal cruise altitude
+        state.attitude.pitch = 2.5;    // Slight nose up
+        state.attitude.roll = 0.0;     // Wings level
+        state.attitude.yaw = 45.0;     // Heading northeast
+        state.angle_of_attack = 2.0;   // Normal AoA
+        state.pitch_rate = 0.0;
+        state.roll_rate = 0.0;
+        state.yaw_rate = 0.0;
+        state.nx = 0.0;
+        state.ny = 0.0;
+        state.nz = 1.0;                // 1g normal load
+        return state;
+    }
+    
+    // Helper to create neutral control commands
+    static ControlCommands createNeutralCommands() {
+        ControlCommands cmds;
+        cmds.elevator = 0.0;
+        cmds.aileron = 0.0;
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.5;
+        return cmds;
+    }
+    
+    // Helper to create control commands for climbing
+    static ControlCommands createClimbCommands() {
+        ControlCommands cmds;
+        cmds.elevator = -0.3;  // Nose up
+        cmds.aileron = 0.0;
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.8;
+        return cmds;
+    }
+    
+    // Helper to create control commands for descending
+    static ControlCommands createDescentCommands() {
+        ControlCommands cmds;
+        cmds.elevator = 0.3;   // Nose down
+        cmds.aileron = 0.0;
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.3;
+        return cmds;
+    }
+    
+    // Helper to create control commands for banking
+    static ControlCommands createRightBankCommands(double aileron_value = 0.3) {
+        ControlCommands cmds;
+        cmds.elevator = 0.0;
+        cmds.aileron = aileron_value;  // Right bank
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.5;
+        return cmds;
+    }
+    
+    // Helper to create control commands for banking
+    static ControlCommands createLeftBankCommands(double aileron_value = -0.3) {
+        ControlCommands cmds;
+        cmds.elevator = 0.0;
+        cmds.aileron = aileron_value;  // Left bank
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.5;
+        return cmds;
+    }
+
+    std::unique_ptr<FlightEnvelopeProtection> fep;
+};
+
+// Test initialization
+TEST_F(FlightEnvelopeProtectionTest, Initialization) {
+    // FEP should be enabled by default
+    EXPECT_TRUE(fep->isEnabled());
+    
+    // No protection should be active
+    EXPECT_FALSE(fep->isProtectionActive());
+    
+    // All limits should be initialized
+    auto limits = fep->getLimits();
+    EXPECT_EQ(limits.size(), 9); // 9 limits as defined in the StandardFEP constructor
+    
+    // Check that all limits have proper values set
+    for (const auto& limit : limits) {
+        EXPECT_FALSE(limit.approaching);
+        EXPECT_FALSE(limit.exceeding);
+        EXPECT_FALSE(limit.name.empty());
+    }
+}
+
+// Test minimum speed protection
+TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedProtection) {
+    // Create a normal state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update with normal state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that no protection is active
+    EXPECT_FALSE(fep->isProtectionActive());
+    
+    // Create descent commands
+    ControlCommands original_cmds = createDescentCommands();
+    
+    // Set the speed below the minimum limit (StandardFEP sets MIN_SPEED.hard_limit = 80.0)
+    state.airspeed = 75.0;
+    
+    // Update with low airspeed state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that protection is active
+    EXPECT_TRUE(fep->isProtectionActive());
+    
+    // Apply protection
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified to prevent further descent
+    // For min speed, the FEP limits nose-down input (positive elevator)
+    EXPECT_LT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Other controls should remain unchanged
+    EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
+    EXPECT_DOUBLE_EQ(protected_cmds.rudder, original_cmds.rudder);
+    EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
+    
+    // Check that the airspeed limit is correctly flagged
+    auto limits = fep->getLimits();
+    auto min_speed_limit = std::find_if(limits.begin(), limits.end(),
+                                     [](const auto& limit) { return limit.type == LimitType::MIN_SPEED; });
+    
+    ASSERT_NE(min_speed_limit, limits.end());
+    EXPECT_TRUE(min_speed_limit->exceeding);
+    EXPECT_DOUBLE_EQ(min_speed_limit->current_value, state.airspeed);
+}
+
+// Test maximum speed protection
+TEST_F(FlightEnvelopeProtectionTest, MaximumSpeedProtection) {
+    // Create a normal state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update with normal state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create neutral commands
+    ControlCommands original_cmds = createNeutralCommands();
+    
+    // Set the speed above the maximum limit (StandardFEP sets MAX_SPEED.hard_limit = 270.0)
+    state.airspeed = 280.0;
+    
+    // Update with high airspeed state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that protection is active
+    EXPECT_TRUE(fep->isProtectionActive());
+    
+    // With neutral commands, nothing should change
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    EXPECT_DOUBLE_EQ(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Try with dive commands, which should be limited
+    original_cmds = createDescentCommands();
+    protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified to prevent further descent
+    // For overspeed, the FEP limits nose-down input (positive elevator)
+    EXPECT_LT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Check that the airspeed limit is correctly flagged
+    auto limits = fep->getLimits();
+    auto max_speed_limit = std::find_if(limits.begin(), limits.end(),
+                                     [](const auto& limit) { return limit.type == LimitType::MAX_SPEED; });
+    
+    ASSERT_NE(max_speed_limit, limits.end());
+    EXPECT_TRUE(max_speed_limit->exceeding);
+    EXPECT_DOUBLE_EQ(max_speed_limit->current_value, state.airspeed);
+}
+
+// Test maximum angle of attack protection
+TEST_F(FlightEnvelopeProtectionTest, MaximumAoAProtection) {
+    // Create a normal state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update with normal state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create climb commands
+    ControlCommands original_cmds = createClimbCommands();
+    
+    // Set the AoA above the maximum limit (StandardFEP sets MAX_AOA.hard_limit = 15.0)
+    state.angle_of_attack = 16.0;
+    
+    // Update with high AoA state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that protection is active
+    EXPECT_TRUE(fep->isProtectionActive());
+    
+    // Apply protection
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified to prevent further AoA increase
+    // For high AoA, the FEP limits nose-up input (negative elevator)
+    EXPECT_GT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Check that the AoA limit is correctly flagged
+    auto limits = fep->getLimits();
+    auto max_aoa_limit = std::find_if(limits.begin(), limits.end(),
+                                    [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
+    
+    ASSERT_NE(max_aoa_limit, limits.end());
+    EXPECT_TRUE(max_aoa_limit->exceeding);
+    EXPECT_DOUBLE_EQ(max_aoa_limit->current_value, state.angle_of_attack);
+}
+
+// Test minimum angle of attack protection
+TEST_F(FlightEnvelopeProtectionTest, MinimumAoAProtection) {
+    // Create a normal state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update with normal state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create descent commands
+    ControlCommands original_cmds = createDescentCommands();
+    
+    // Set the AoA below the minimum limit (StandardFEP sets MIN_AOA.hard_limit = -8.0)
+    state.angle_of_attack = -10.0;
+    
+    // Update with low AoA state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that protection is active
+    EXPECT_TRUE(fep->isProtectionActive());
+    
+    // Apply protection
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified to prevent further AoA decrease
+    // For low AoA, the FEP limits nose-down input (positive elevator)
+    EXPECT_LT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Check that the AoA limit is correctly flagged
+    auto limits = fep->getLimits();
+    auto min_aoa_limit = std::find_if(limits.begin(), limits.end(),
+                                    [](const auto& limit) { return limit.type == LimitType::MIN_AOA; });
+    
+    ASSERT_NE(min_aoa_limit, limits.end());
+    EXPECT_TRUE(min_aoa_limit->exceeding);
+    EXPECT_DOUBLE_EQ(min_aoa_limit->current_value, state.angle_of_attack);
+}
+
+// Test maximum bank angle protection
+TEST_F(FlightEnvelopeProtectionTest, MaximumBankAngleProtection) {
+    // Create a normal state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update with normal state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create right bank commands
+    ControlCommands original_cmds = createRightBankCommands();
+    
+    // Set the bank angle above the maximum limit (StandardFEP sets MAX_BANK_ANGLE.hard_limit = 45.0)
+    state.attitude.roll = 50.0;
+    
+    // Update with high bank angle state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that protection is active
+    EXPECT_TRUE(fep->isProtectionActive());
+    
+    // Apply protection
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Aileron command should be modified to prevent further bank increase
+    // Since we're banked right (positive roll) and trying to bank right more (positive aileron),
+    // the FEP should reduce or reverse the aileron input
+    EXPECT_LT(protected_cmds.aileron, original_cmds.aileron);
+    
+    // Test the other direction (left bank)
+    state.attitude.roll = -50.0;
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    original_cmds = createLeftBankCommands();
+    protected_cmds = fep->protectCommands(original_cmds);
+    
+    // For left bank (negative roll) and trying to bank left more (negative aileron),
+    // the FEP should increase the aileron input toward positive
+    EXPECT_GT(protected_cmds.aileron, original_cmds.aileron);
+    
+    // Check that the bank angle limit is correctly flagged
+    auto limits = fep->getLimits();
+    auto max_bank_limit = std::find_if(limits.begin(), limits.end(),
+                                     [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
+    
+    ASSERT_NE(max_bank_limit, limits.end());
+    EXPECT_TRUE(max_bank_limit->exceeding);
+    EXPECT_DOUBLE_EQ(max_bank_limit->current_value, std::abs(state.attitude.roll));
+}
+
+// Test maximum pitch up protection
+TEST_F(FlightEnvelopeProtectionTest, MaximumPitchUpProtection) {
+    // Create a normal state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update with normal state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create climb commands
+    ControlCommands original_cmds = createClimbCommands();
+    
+    // Set the pitch angle above the maximum limit (StandardFEP sets MAX_PITCH_UP.hard_limit = 30.0)
+    state.attitude.pitch = 35.0;
+    
+    // Update with high pitch angle state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that protection is active
+    EXPECT_TRUE(fep->isProtectionActive());
+    
+    // Apply protection
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified to prevent further pitch increase
+    // For high pitch, the FEP limits nose-up input (negative elevator)
+    EXPECT_GT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Check that the pitch up limit is correctly flagged
+    auto limits = fep->getLimits();
+    auto max_pitch_up_limit = std::find_if(limits.begin(), limits.end(),
+                                         [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_UP; });
+    
+    ASSERT_NE(max_pitch_up_limit, limits.end());
+    EXPECT_TRUE(max_pitch_up_limit->exceeding);
+    EXPECT_DOUBLE_EQ(max_pitch_up_limit->current_value, state.attitude.pitch);
+}
+
+// Test maximum pitch down protection
+TEST_F(FlightEnvelopeProtectionTest, MaximumPitchDownProtection) {
+    // Create a normal state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update with normal state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create descent commands
+    ControlCommands original_cmds = createDescentCommands();
+    
+    // Set the pitch angle below the maximum pitch down limit (StandardFEP sets MAX_PITCH_DOWN.hard_limit = -20.0)
+    state.attitude.pitch = -25.0;
+    
+    // Update with low pitch angle state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that protection is active
+    EXPECT_TRUE(fep->isProtectionActive());
+    
+    // Apply protection
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified to prevent further pitch decrease
+    // For low pitch, the FEP limits nose-down input (positive elevator)
+    EXPECT_LT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Check that the pitch down limit is correctly flagged
+    auto limits = fep->getLimits();
+    auto max_pitch_down_limit = std::find_if(limits.begin(), limits.end(),
+                                          [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_DOWN; });
+    
+    ASSERT_NE(max_pitch_down_limit, limits.end());
+    EXPECT_TRUE(max_pitch_down_limit->exceeding);
+    EXPECT_DOUBLE_EQ(max_pitch_down_limit->current_value, state.attitude.pitch);
+}
+
+// Test load factor protections
+TEST_F(FlightEnvelopeProtectionTest, LoadFactorProtections) {
+    // Create a normal state
+    AircraftState state = createNormalAircraftState();
+    
+    // Update with normal state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create climb commands (which would increase load factor)
+    ControlCommands original_cmds = createClimbCommands();
+    
+    // Set load factor above the maximum limit (StandardFEP sets MAX_LOAD_FACTOR.hard_limit = 3.0)
+    state.nz = 3.5;
+    
+    // Update with high load factor state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Check that protection is active
+    EXPECT_TRUE(fep->isProtectionActive());
+    
+    // Apply protection
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified to prevent further load factor increase
+    // For high load factor, the FEP limits nose-up input (negative elevator)
+    EXPECT_GT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Check minimum load factor protection
+    state.nz = -0.2; // Below MIN_LOAD_FACTOR.hard_limit = 0.0
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create descent commands (which would decrease load factor)
+    original_cmds = createDescentCommands();
+    
+    // Apply protection
+    protected_cmds = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified to prevent further load factor decrease
+    // For low load factor, the FEP limits nose-down input (positive elevator)
+    EXPECT_LT(protected_cmds.elevator, original_cmds.elevator);
+    
+    // Check that the load factor limits are correctly flagged
+    auto limits = fep->getLimits();
+    auto min_load_factor_limit = std::find_if(limits.begin(), limits.end(),
+                                             [](const auto& limit) { return limit.type == LimitType::MIN_LOAD_FACTOR; });
+    
+    ASSERT_NE(min_load_factor_limit, limits.end());
+    EXPECT_TRUE(min_load_factor_limit->exceeding);
+    EXPECT_DOUBLE_EQ(min_load_factor_limit->current_value, state.nz);
+}
+
+// Test disabling the FEP
+TEST_F(FlightEnvelopeProtectionTest, DisablingFEP) {
+    // Create a state that exceeds a limit
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 75.0; // Below min speed limit
+    
+    // Update with this state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create descent commands (which would further decrease airspeed)
+    ControlCommands original_cmds = createDescentCommands();
+    
+    // Apply protection with FEP enabled
+    ControlCommands protected_cmds_enabled = fep->protectCommands(original_cmds);
+    
+    // Elevator command should be modified
+    EXPECT_NE(protected_cmds_enabled.elevator, original_cmds.elevator);
+    
+    // Now disable the FEP
+    fep->setEnabled(false);
+    EXPECT_FALSE(fep->isEnabled());
+    
+    // Apply protection with FEP disabled
+    ControlCommands protected_cmds_disabled = fep->protectCommands(original_cmds);
+    
+    // Commands should be unchanged when FEP is disabled
+    EXPECT_DOUBLE_EQ(protected_cmds_disabled.elevator, original_cmds.elevator);
+    EXPECT_DOUBLE_EQ(protected_cmds_disabled.aileron, original_cmds.aileron);
+    EXPECT_DOUBLE_EQ(protected_cmds_disabled.rudder, original_cmds.rudder);
+    EXPECT_DOUBLE_EQ(protected_cmds_disabled.throttle, original_cmds.throttle);
+}
+
+// Test setting custom limits
+TEST_F(FlightEnvelopeProtectionTest, CustomLimits) {
+    // Get a standard FEP implementation
+    auto* std_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(std_fep, nullptr);
+    
+    // Set a custom limit for maximum bank angle
+    std_fep->setLimit(LimitType::MAX_BANK_ANGLE, 20.0, 25.0); // Reduce from default 30/45
+    
+    // Create a state with bank angle between the new limits
+    AircraftState state = createNormalAircraftState();
+    state.attitude.roll = 22.0; // Between new soft limit (20) and hard limit (25)
+    
+    // Update with this state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Get limits
+    auto limits = fep->getLimits();
+    auto max_bank_limit = std::find_if(limits.begin(), limits.end(),
+                                     [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
+    
+    ASSERT_NE(max_bank_limit, limits.end());
+    
+    // Verify the new limits are set
+    EXPECT_DOUBLE_EQ(max_bank_limit->soft_limit, 20.0);
+    EXPECT_DOUBLE_EQ(max_bank_limit->hard_limit, 25.0);
+    
+    // Verify the approaching flag is set (above soft limit)
+    EXPECT_TRUE(max_bank_limit->approaching);
+    
+    // Verify the exceeding flag is not set (below hard limit)
+    EXPECT_FALSE(max_bank_limit->exceeding);
+    
+    // Increase to above the hard limit
+    state.attitude.roll = 27.0; // Above new hard limit (25)
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Get limits again
+    limits = fep->getLimits();
+    max_bank_limit = std::find_if(limits.begin(), limits.end(),
+                                [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
+    
+    // Verify the exceeding flag is now set
+    EXPECT_TRUE(max_bank_limit->exceeding);
+}
+
+// Test timing requirements for FEP
+TEST_F(FlightEnvelopeProtectionTest, TimingRequirements) {
+    // The specification requires FEP to respond within 200ms of detecting exceedance
+    
+    // Create a state that exceeds a limit
+    AircraftState state = createNormalAircraftState();
+    state.angle_of_attack = 16.0; // Above max AoA limit
+    
+    // Measure time to update and protect
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Update with this state
+    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    
+    // Create commands that would make it worse
+    ControlCommands original_cmds = createClimbCommands();
+    
+    // Apply protection
+    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    
+    auto end_time = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+    
+    // The total time should be well under 200ms
+    EXPECT_LT(duration, 200) << "FEP response time was " << duration << " ms, exceeding the 200 ms requirement";
+    
+    // Verification of protection effect
+    EXPECT_NE(protected_cmds.elevator, original_cmds.elevator);
+}
+
+} // namespace test
+} // namespace ap
+
+// Main function to run the tests
+int main(int argc, char **argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

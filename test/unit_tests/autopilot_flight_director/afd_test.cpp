@@ -1,0 +1,302 @@
+#include "autopilot_flight_director.h"
+#include "ap_types.h"
+#include <gtest/gtest.h>
+#include <memory>
+#include <chrono>
+#include <thread>
+
+namespace ap {
+namespace test {
+
+class AutopilotFlightDirectorTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create flight director
+        flight_director = std::make_unique<AutopilotFlightDirector>();
+        ASSERT_TRUE(flight_director != nullptr);
+        
+        // Initialize the flight director
+        StatusCode status = flight_director->initialize();
+        ASSERT_EQ(status, StatusCode::OK);
+    }
+    
+    void TearDown() override {
+        // Clean up
+        flight_director.reset();
+    }
+    
+    // Helper to create valid aircraft state
+    static AircraftState createValidAircraftState() {
+        AircraftState state;
+        state.airspeed = 250.0;
+        state.altitude = 10000.0;
+        state.attitude.pitch = 2.5;
+        state.attitude.roll = 0.0;
+        state.attitude.yaw = 45.0;
+        state.angle_of_attack = 2.0;
+        return state;
+    }
+    
+    // Helper to create neutral pilot inputs
+    static ControlCommands createNeutralPilotInputs() {
+        ControlCommands cmds;
+        cmds.elevator = 0.0;
+        cmds.aileron = 0.0;
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.0;
+        return cmds;
+    }
+    
+    // Helper to create override pilot inputs
+    static ControlCommands createOverridePilotInputs() {
+        ControlCommands cmds;
+        cmds.elevator = 0.5;  // Above 0.3 threshold
+        cmds.aileron = 0.0;
+        cmds.rudder = 0.0;
+        cmds.throttle = 0.0;
+        return cmds;
+    }
+
+    std::unique_ptr<AutopilotFlightDirector> flight_director;
+};
+
+// Test initialization
+TEST_F(AutopilotFlightDirectorTest, Initialization) {
+    // Verify initial state
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(flight_director->isModeArmed(AutopilotMode::ALTITUDE_HOLD));
+    EXPECT_FALSE(flight_director->isModeArmed(AutopilotMode::HEADING_HOLD));
+    EXPECT_FALSE(flight_director->isModeArmed(AutopilotMode::APPROACH));
+    EXPECT_FALSE(flight_director->isModeArmed(AutopilotMode::GO_AROUND));
+    EXPECT_FALSE(flight_director->isModeArmed(AutopilotMode::CLIMB));
+    EXPECT_FALSE(flight_director->isModeArmed(AutopilotMode::DESCENT));
+    
+    // Initial annunciations should be empty
+    auto annunciations = flight_director->getModeAnnunciations();
+    EXPECT_TRUE(annunciations.empty());
+}
+
+// Test mode engagement
+TEST_F(AutopilotFlightDirectorTest, ModeEngagement) {
+    // Try to engage valid modes
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    
+    // Disengage and try another mode
+    EXPECT_EQ(flight_director->disengageAll(), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+}
+
+// Test mode arming
+TEST_F(AutopilotFlightDirectorTest, ModeArming) {
+    // Arm the altitude hold mode
+    EXPECT_EQ(flight_director->armMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_TRUE(flight_director->isModeArmed(AutopilotMode::ALTITUDE_HOLD));
+    
+    // Verify annunciation is updated correctly
+    auto annunciations = flight_director->getModeAnnunciations();
+    EXPECT_EQ(annunciations.size(), 1);
+    if (annunciations.size() > 0) {
+        EXPECT_EQ(annunciations[0].mode, AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_TRUE(annunciations[0].armed);
+        EXPECT_FALSE(annunciations[0].active);
+    }
+    
+    // Test that NONE mode cannot be armed
+    EXPECT_EQ(flight_director->armMode(AutopilotMode::NONE), StatusCode::ERROR_INVALID_PARAMETER);
+}
+
+// Test mode transitions
+TEST_F(AutopilotFlightDirectorTest, ModeTransitions) {
+    // Valid transitions
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    
+    // The flight director allows HEADING_HOLD while ALTITUDE_HOLD is active
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+    
+    // Try a valid transition to approach
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::APPROACH);
+    
+    // Try a valid transition to go-around
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
+    
+    // Reset for invalid transition tests
+    EXPECT_EQ(flight_director->disengageAll(), StatusCode::OK);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    
+    // Invalid transitions
+    // From APPROACH mode, cannot engage ALTITUDE_HOLD directly
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::APPROACH);
+}
+
+// Test automatic mode transitions based on aircraft state
+TEST_F(AutopilotFlightDirectorTest, AutomaticModeTransitions) {
+    // Set target altitude
+    EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10000.0), StatusCode::OK);
+    
+    // Engage climb mode
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::CLIMB);
+    
+    // Process inputs with aircraft below target altitude
+    AircraftState state = createValidAircraftState();
+    state.altitude = 9500.0;  // Below the target altitude
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    
+    // Mode should still be CLIMB since we haven't reached target
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::CLIMB);
+    
+    // Now simulate reaching target altitude
+    state.altitude = 10100.0;  // Above the target altitude
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    
+    // Mode should have automatically transitioned to ALTITUDE_HOLD
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    
+    // Test for DESCENT mode
+    EXPECT_EQ(flight_director->disengageAll(), StatusCode::OK);
+    EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 9000.0), StatusCode::OK);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::DESCENT), StatusCode::OK);
+    
+    // Process inputs with aircraft above target altitude
+    state.altitude = 9500.0;  // Above the target altitude
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    
+    // Mode should still be DESCENT
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::DESCENT);
+    
+    // Now simulate reaching target altitude
+    state.altitude = 8900.0;  // Below the target altitude
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    
+    // Mode should have automatically transitioned to ALTITUDE_HOLD
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
+// Test mode targets
+TEST_F(AutopilotFlightDirectorTest, ModeTargets) {
+    // Set and verify mode targets
+    EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 15000.0), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(flight_director->getModeTarget(AutopilotMode::ALTITUDE_HOLD), 15000.0);
+    
+    EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::HEADING_HOLD, 270.0), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(flight_director->getModeTarget(AutopilotMode::HEADING_HOLD), 270.0);
+    
+    // Cannot set target for NONE mode
+    EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::NONE, 0.0), StatusCode::ERROR_INVALID_PARAMETER);
+}
+
+// Test pilot override
+TEST_F(AutopilotFlightDirectorTest, PilotOverride) {
+    // Engage a mode
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    
+    // Simulate pilot override
+    AircraftState state = createValidAircraftState();
+    EXPECT_EQ(flight_director->processInputs(state, createOverridePilotInputs()), StatusCode::OK);
+    
+    // Mode should now be NONE
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    
+    // Re-engage mode and then stop override
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    
+    // Process with neutral inputs
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    
+    // Mode should still be ALTITUDE_HOLD
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
+// Test mode annunciations timing
+TEST_F(AutopilotFlightDirectorTest, ModeAnnunciationTiming) {
+    // Record the time before engagement
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Engage a mode
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    
+    // Get annunciations
+    auto annunciations = flight_director->getModeAnnunciations();
+    EXPECT_EQ(annunciations.size(), 1);
+    
+    if (annunciations.size() > 0) {
+        EXPECT_EQ(annunciations[0].mode, AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_TRUE(annunciations[0].active);
+        
+        // Activation time should be after the start time
+        EXPECT_GT(annunciations[0].activation_time, start_time);
+    }
+    
+    // Disengage and check deactivation time
+    EXPECT_EQ(flight_director->disengageAll(), StatusCode::OK);
+    
+    // Get annunciations again, should be empty now
+    annunciations = flight_director->getModeAnnunciations();
+    EXPECT_TRUE(annunciations.empty());
+}
+
+// Test disengaging all modes
+TEST_F(AutopilotFlightDirectorTest, DisengageAll) {
+    // First, arm and engage multiple modes
+    EXPECT_EQ(flight_director->armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    
+    // Verify modes are armed/active
+    EXPECT_TRUE(flight_director->isModeArmed(AutopilotMode::APPROACH));
+    EXPECT_TRUE(flight_director->isModeActive(AutopilotMode::ALTITUDE_HOLD));
+    
+    // Disengage all
+    EXPECT_EQ(flight_director->disengageAll(), StatusCode::OK);
+    
+    // Verify all modes are disengaged and disarmed
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(flight_director->isModeArmed(AutopilotMode::APPROACH));
+    EXPECT_FALSE(flight_director->isModeActive(AutopilotMode::ALTITUDE_HOLD));
+    
+    // All annunciations should be cleared
+    auto annunciations = flight_director->getModeAnnunciations();
+    EXPECT_TRUE(annunciations.empty());
+}
+
+// Test mode annunciation timing requirements
+TEST_F(AutopilotFlightDirectorTest, ModeAnnunciationTimingRequirements) {
+    // Specification requires mode annunciations to update within 0.5 seconds
+    
+    // Record time before engagement
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Engage a mode
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    
+    // Get annunciations
+    auto annunciations = flight_director->getModeAnnunciations();
+    EXPECT_FALSE(annunciations.empty());
+    
+    if (!annunciations.empty()) {
+        // Calculate the time it took for activation
+        auto activation_time = annunciations[0].activation_time;
+        auto time_diff = std::chrono::duration_cast<std::chrono::milliseconds>(
+            activation_time - start_time).count();
+        
+        // Time difference should be under 500ms (0.5 seconds)
+        EXPECT_LT(time_diff, 500) << "Mode activation time exceeds 0.5 second requirement";
+    }
+}
+
+} // namespace test
+} // namespace ap
+
+// Main function to run the tests
+int main(int argc, char **argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
