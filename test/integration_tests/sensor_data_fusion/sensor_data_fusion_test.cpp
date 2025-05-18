@@ -1,0 +1,570 @@
+#include "../test_fixtures.h"
+#include "sensor_interface.h"
+#include "data_fusion.h"
+#include "ap_types.h"
+#include <gtest/gtest.h>
+#include <memory>
+#include <thread>
+#include <chrono>
+
+namespace ap {
+namespace test {
+
+/**
+ * @brief Mock Air Data Sensor implementation for testing
+ */
+class MockAirDataSensor : public AirDataSensor {
+public:
+    MockAirDataSensor(const std::string& name, bool valid = true)
+        : name_(name), valid_(valid) {
+        // Initialize with default values
+        airspeed_ = 250.0;
+        altitude_ = 10000.0;
+        aoa_ = 2.0;
+        sideslip_ = 0.0;
+        last_update_ = std::chrono::steady_clock::now();
+    }
+    
+    StatusCode initialize() override {
+        initialized_ = true;
+        return StatusCode::OK;
+    }
+    
+    StatusCode read() override {
+        last_update_ = std::chrono::steady_clock::now();
+        return StatusCode::OK;
+    }
+    
+    bool isValid() const override {
+        return valid_ && initialized_;
+    }
+    
+    std::string getName() const override {
+        return name_;
+    }
+    
+    std::chrono::steady_clock::time_point getLastUpdateTime() const override {
+        return last_update_;
+    }
+    
+    Knots getAirspeed() const override {
+        return airspeed_;
+    }
+    
+    Feet getAltitude() const override {
+        return altitude_;
+    }
+    
+    Degrees getAngleOfAttack() const override {
+        return aoa_;
+    }
+    
+    Degrees getSideslipAngle() const override {
+        return sideslip_;
+    }
+    
+    // Methods to set test values
+    void setAirspeed(Knots value) {
+        airspeed_ = value;
+    }
+    
+    void setAltitude(Feet value) {
+        altitude_ = value;
+    }
+    
+    void setAngleOfAttack(Degrees value) {
+        aoa_ = value;
+    }
+    
+    void setSideslipAngle(Degrees value) {
+        sideslip_ = value;
+    }
+    
+    void setValid(bool valid) {
+        valid_ = valid;
+    }
+
+private:
+    std::string name_;
+    bool valid_;
+    bool initialized_ = false;
+    Knots airspeed_;
+    Feet altitude_;
+    Degrees aoa_;
+    Degrees sideslip_;
+    std::chrono::steady_clock::time_point last_update_;
+};
+
+/**
+ * @brief Mock Inertial Sensor implementation for testing
+ */
+class MockInertialSensor : public InertialSensor {
+public:
+    MockInertialSensor(const std::string& name, bool valid = true)
+        : name_(name), valid_(valid) {
+        // Initialize with default values
+        attitude_.pitch = 2.5;
+        attitude_.roll = 0.0;
+        attitude_.yaw = 45.0;
+        pitch_rate_ = 0.0;
+        roll_rate_ = 0.0;
+        yaw_rate_ = 0.0;
+        nx_ = 0.0;
+        ny_ = 0.0;
+        nz_ = 1.0;
+        last_update_ = std::chrono::steady_clock::now();
+    }
+    
+    StatusCode initialize() override {
+        initialized_ = true;
+        return StatusCode::OK;
+    }
+    
+    StatusCode read() override {
+        last_update_ = std::chrono::steady_clock::now();
+        return StatusCode::OK;
+    }
+    
+    bool isValid() const override {
+        return valid_ && initialized_;
+    }
+    
+    std::string getName() const override {
+        return name_;
+    }
+    
+    std::chrono::steady_clock::time_point getLastUpdateTime() const override {
+        return last_update_;
+    }
+    
+    Attitude getAttitude() const override {
+        return attitude_;
+    }
+    
+    void getAngularRates(DegreesPerSecond& pitch_rate, DegreesPerSecond& roll_rate, DegreesPerSecond& yaw_rate) const override {
+        pitch_rate = pitch_rate_;
+        roll_rate = roll_rate_;
+        yaw_rate = yaw_rate_;
+    }
+    
+    void getAccelerations(double& nx, double& ny, double& nz) const override {
+        nx = nx_;
+        ny = ny_;
+        nz = nz_;
+    }
+    
+    // Methods to set test values
+    void setAttitude(const Attitude& attitude) {
+        attitude_ = attitude;
+    }
+    
+    void setAngularRates(DegreesPerSecond pitch_rate, DegreesPerSecond roll_rate, DegreesPerSecond yaw_rate) {
+        pitch_rate_ = pitch_rate;
+        roll_rate_ = roll_rate;
+        yaw_rate_ = yaw_rate;
+    }
+    
+    void setAccelerations(double nx, double ny, double nz) {
+        nx_ = nx;
+        ny_ = ny;
+        nz_ = nz;
+    }
+    
+    void setValid(bool valid) {
+        valid_ = valid;
+    }
+
+private:
+    std::string name_;
+    bool valid_;
+    bool initialized_ = false;
+    Attitude attitude_;
+    DegreesPerSecond pitch_rate_;
+    DegreesPerSecond roll_rate_;
+    DegreesPerSecond yaw_rate_;
+    double nx_;
+    double ny_;
+    double nz_;
+    std::chrono::steady_clock::time_point last_update_;
+};
+
+class SensorDataFusionIntegrationTest : public SensorDataFusionFixture {
+protected:
+    void SetUp() override {
+        SensorDataFusionFixture::SetUp();
+        
+        // Create mock sensors
+        primary_air_data_ = std::make_unique<MockAirDataSensor>("Primary Air Data", true);
+        backup_air_data_ = std::make_unique<MockAirDataSensor>("Backup Air Data", true);
+        primary_inertial_ = std::make_unique<MockInertialSensor>("Primary Inertial", true);
+        backup_inertial_ = std::make_unique<MockInertialSensor>("Backup Inertial", true);
+        
+        // Initialize mock sensors
+        ASSERT_EQ(primary_air_data_->initialize(), StatusCode::OK);
+        ASSERT_EQ(backup_air_data_->initialize(), StatusCode::OK);
+        ASSERT_EQ(primary_inertial_->initialize(), StatusCode::OK);
+        ASSERT_EQ(backup_inertial_->initialize(), StatusCode::OK);
+        
+        // Create a Kalman filter for data fusion
+        kalman_filter_ = std::make_unique<KalmanFilter>();
+        ASSERT_EQ(kalman_filter_->initialize(), StatusCode::OK);
+        
+        // Create a complementary filter for data fusion
+        complementary_filter_ = std::make_unique<ComplementaryFilter>();
+        ASSERT_EQ(complementary_filter_->initialize(), StatusCode::OK);
+        
+        // Add sensors to the interface
+        ASSERT_EQ(sensor_interface->addAirDataSensor(std::move(primary_air_data_)), StatusCode::OK);
+        ASSERT_EQ(sensor_interface->addAirDataSensor(std::move(backup_air_data_)), StatusCode::OK);
+        ASSERT_EQ(sensor_interface->addInertialSensor(std::move(primary_inertial_)), StatusCode::OK);
+        ASSERT_EQ(sensor_interface->addInertialSensor(std::move(backup_inertial_)), StatusCode::OK);
+        
+        // Add filters to the data fusion manager
+        ASSERT_EQ(data_fusion->addFilter(std::move(kalman_filter_)), StatusCode::OK);
+        ASSERT_EQ(data_fusion->addFilter(std::move(complementary_filter_)), StatusCode::OK);
+        
+        // Update sensors
+        ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+        
+        // Get sensor data and update data fusion
+        sensor_data_ = sensor_interface->getSensorData();
+        ASSERT_EQ(data_fusion->update(sensor_data_), StatusCode::OK);
+    }
+    
+    void TearDown() override {
+        SensorDataFusionFixture::TearDown();
+    }
+    
+    // Utility function to add a stub air data sensor to the interface
+    void addStubAirDataSensor(bool valid) {
+        auto sensor = std::make_unique<MockAirDataSensor>("Stub Air Data", valid);
+        sensor->initialize();
+        sensor_interface->addAirDataSensor(std::move(sensor));
+    }
+    
+    // Utility function to add a stub inertial sensor to the interface
+    void addStubInertialSensor(bool valid) {
+        auto sensor = std::make_unique<MockInertialSensor>("Stub Inertial", valid);
+        sensor->initialize();
+        sensor_interface->addInertialSensor(std::move(sensor));
+    }
+
+    std::unique_ptr<MockAirDataSensor> primary_air_data_;
+    std::unique_ptr<MockAirDataSensor> backup_air_data_;
+    std::unique_ptr<MockInertialSensor> primary_inertial_;
+    std::unique_ptr<MockInertialSensor> backup_inertial_;
+    std::unique_ptr<KalmanFilter> kalman_filter_;
+    std::unique_ptr<ComplementaryFilter> complementary_filter_;
+    SensorData sensor_data_;
+};
+
+/**
+ * @brief Test sensor validation according to section 3.1
+ * 
+ * Verifies that the sensor interface correctly validates sensor data
+ * and handles redundant sensors.
+ */
+TEST_F(SensorDataFusionIntegrationTest, SensorDataValidation) {
+    // Test initial state - we should have valid sensors
+    ASSERT_EQ(sensor_interface->getValidAirDataSensorCount(), 2);
+    ASSERT_EQ(sensor_interface->getValidInertialSensorCount(), 2);
+    
+    // Get sensor data
+    SensorData data = sensor_interface->getSensorData();
+    
+    // All data should be valid
+    EXPECT_TRUE(data.airspeed_valid);
+    EXPECT_TRUE(data.altitude_valid);
+    EXPECT_TRUE(data.attitude_valid);
+    EXPECT_TRUE(data.aoa_valid);
+    EXPECT_TRUE(data.rates_valid);
+    
+    // Add invalid sensors
+    addStubAirDataSensor(false);
+    addStubInertialSensor(false);
+    
+    // Update the sensor interface
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    
+    // We should still have the same number of valid sensors
+    EXPECT_EQ(sensor_interface->getValidAirDataSensorCount(), 2);
+    EXPECT_EQ(sensor_interface->getValidInertialSensorCount(), 2);
+    
+    // Get sensor data again
+    data = sensor_interface->getSensorData();
+    
+    // All data should still be valid due to redundancy
+    EXPECT_TRUE(data.airspeed_valid);
+    EXPECT_TRUE(data.altitude_valid);
+    EXPECT_TRUE(data.attitude_valid);
+    EXPECT_TRUE(data.aoa_valid);
+    EXPECT_TRUE(data.rates_valid);
+    
+    // Run built-in tests
+    EXPECT_TRUE(sensor_interface->runBuiltInTests());
+}
+
+/**
+ * @brief Test data fusion process according to section 3.1
+ * 
+ * Verifies that the data fusion process correctly combines data
+ * from multiple sensors to provide a coherent aircraft state.
+ */
+TEST_F(SensorDataFusionIntegrationTest, DataFusionProcess) {
+    // Get the initial fused state
+    AircraftState initial_state = data_fusion->getFusedState();
+    
+    // Modify sensor data with slightly different values to test fusion
+    // We'll create a scenario where sensors have small disagreements
+    
+    // First, add new mock sensors with different values
+    auto disagreeing_air_data = std::make_unique<MockAirDataSensor>("Disagreeing Air Data", true);
+    disagreeing_air_data->initialize();
+    disagreeing_air_data->setAirspeed(255.0);  // 5 knots higher
+    disagreeing_air_data->setAltitude(10050.0);  // 50 feet higher
+    disagreeing_air_data->setAngleOfAttack(2.2);  // 0.2 degrees higher
+    
+    auto disagreeing_inertial = std::make_unique<MockInertialSensor>("Disagreeing Inertial", true);
+    disagreeing_inertial->initialize();
+    
+    Attitude slightly_different_attitude = {
+        .pitch = 2.7,  // 0.2 degrees higher
+        .roll = 0.3,   // 0.3 degrees roll instead of 0
+        .yaw = 44.5    // 0.5 degrees lower
+    };
+    
+    disagreeing_inertial->setAttitude(slightly_different_attitude);
+    
+    // Add these to the sensor interface
+    ASSERT_EQ(sensor_interface->addAirDataSensor(std::move(disagreeing_air_data)), StatusCode::OK);
+    ASSERT_EQ(sensor_interface->addInertialSensor(std::move(disagreeing_inertial)), StatusCode::OK);
+    
+    // Update the sensor interface
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    
+    // Get the updated sensor data
+    SensorData updated_data = sensor_interface->getSensorData();
+    
+    // Update the data fusion with the updated sensor data
+    ASSERT_EQ(data_fusion->update(updated_data), StatusCode::OK);
+    
+    // Get the fused state
+    AircraftState fused_state = data_fusion->getFusedState();
+    
+    // The fused state should be somewhere between the original and the disagreeing values
+    // We can't predict exactly where due to the fusion algorithm, but we can check that it's reasonable
+    
+    // Airspeed should be between 250 and 255
+    EXPECT_GE(fused_state.airspeed, 250.0);
+    EXPECT_LE(fused_state.airspeed, 255.0);
+    
+    // Altitude should be between 10000 and 10050
+    EXPECT_GE(fused_state.altitude, 10000.0);
+    EXPECT_LE(fused_state.altitude, 10050.0);
+    
+    // Pitch should be between 2.5 and 2.7
+    EXPECT_GE(fused_state.attitude.pitch, 2.5);
+    EXPECT_LE(fused_state.attitude.pitch, 2.7);
+    
+    // Roll should be between 0.0 and 0.3
+    EXPECT_GE(fused_state.attitude.roll, 0.0);
+    EXPECT_LE(fused_state.attitude.roll, 0.3);
+    
+    // Yaw should be between 44.5 and 45.0
+    EXPECT_GE(fused_state.attitude.yaw, 44.5);
+    EXPECT_LE(fused_state.attitude.yaw, 45.0);
+    
+    // AOA should be between 2.0 and 2.2
+    EXPECT_GE(fused_state.angle_of_attack, 2.0);
+    EXPECT_LE(fused_state.angle_of_attack, 2.2);
+}
+
+/**
+ * @brief Test sensor failure detection according to section 3.1
+ * 
+ * Verifies that the sensor interface correctly detects and flags
+ * failed sensors, and falls back to alternate data sources.
+ */
+TEST_F(SensorDataFusionIntegrationTest, SensorFailureDetection) {
+    // Get initial sensor data
+    SensorData initial_data = sensor_interface->getSensorData();
+    ASSERT_TRUE(initial_data.airspeed_valid);
+    ASSERT_TRUE(initial_data.altitude_valid);
+    ASSERT_TRUE(initial_data.attitude_valid);
+    
+    // Now add failing sensors to simulate failures
+    auto failing_air_data = std::make_unique<MockAirDataSensor>("Failing Air Data", false);
+    failing_air_data->initialize();
+    
+    auto failing_inertial = std::make_unique<MockInertialSensor>("Failing Inertial", false);
+    failing_inertial->initialize();
+    
+    // Add failing sensors
+    ASSERT_EQ(sensor_interface->addAirDataSensor(std::move(failing_air_data)), StatusCode::OK);
+    ASSERT_EQ(sensor_interface->addInertialSensor(std::move(failing_inertial)), StatusCode::OK);
+    
+    // Record start time
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Update the sensor interface
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    
+    // Record end time
+    auto end_time = std::chrono::steady_clock::now();
+    
+    // Get updated sensor data
+    SensorData updated_data = sensor_interface->getSensorData();
+    
+    // Calculate detection time
+    auto detection_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - start_time).count();
+    
+    // Requirement 3.1: Invalid or spurious sensor data shall be flagged within 200 ms
+    EXPECT_LT(detection_time, 200) 
+        << "Sensor failure detection took " << detection_time << "ms, exceeding 200ms requirement";
+    
+    // We should still have valid data due to redundancy
+    EXPECT_TRUE(updated_data.airspeed_valid);
+    EXPECT_TRUE(updated_data.altitude_valid);
+    EXPECT_TRUE(updated_data.attitude_valid);
+    
+    // Update data fusion with the updated sensor data
+    ASSERT_EQ(data_fusion->update(updated_data), StatusCode::OK);
+    
+    // The data fusion should still be valid
+    EXPECT_TRUE(data_fusion->isValid());
+    
+    // Now simulate failure of ALL air data sensors
+    addStubAirDataSensor(false);
+    addStubAirDataSensor(false);
+    
+    // Update again
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    
+    // Get updated sensor data
+    updated_data = sensor_interface->getSensorData();
+    
+    // With all air data sensors failed, we should see invalid air data
+    // but still valid attitude data
+    EXPECT_FALSE(updated_data.airspeed_valid);
+    EXPECT_FALSE(updated_data.altitude_valid);
+    EXPECT_FALSE(updated_data.aoa_valid);
+    EXPECT_TRUE(updated_data.attitude_valid); // Inertial sensors still working
+}
+
+/**
+ * @brief Test update rate requirements according to section 3.2
+ * 
+ * Verifies that the sensor data is processed at the required minimum
+ * rate of 40 Hz to support stable autopilot control loops.
+ */
+TEST_F(SensorDataFusionIntegrationTest, UpdateRateRequirements) {
+    // We'll perform multiple updates and measure the time
+    const int num_updates = 10;
+    
+    // Record start time
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Perform updates
+    for (int i = 0; i < num_updates; ++i) {
+        ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+        SensorData data = sensor_interface->getSensorData();
+        ASSERT_EQ(data_fusion->update(data), StatusCode::OK);
+    }
+    
+    // Record end time
+    auto end_time = std::chrono::steady_clock::now();
+    
+    // Calculate total time
+    auto total_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - start_time).count();
+    
+    // Calculate average update time
+    double avg_update_time = static_cast<double>(total_time) / num_updates;
+    
+    // Requirement 3.2: Sensor data inputs must be processed at a minimum of 40 Hz
+    // This means each update should take no more than 25 ms (1000 ms / 40 Hz)
+    EXPECT_LT(avg_update_time, 25.0) 
+        << "Average update time of " << avg_update_time << "ms exceeds 25ms requirement for 40Hz";
+}
+
+/**
+ * @brief Test accuracy tolerances according to section 3.2
+ * 
+ * Verifies that the data fusion system meets the specified accuracy
+ * tolerances for airspeed measurement.
+ */
+TEST_F(SensorDataFusionIntegrationTest, AccuracyTolerances) {
+    // Requirement 3.2 specifies ±3 knots error in airspeed measurement
+    // We'll test this by creating sensors with known disagreement
+    
+    // First, add sensors with airspeed values that disagree by more than the tolerance
+    auto high_airspeed_sensor = std::make_unique<MockAirDataSensor>("High Airspeed", true);
+    high_airspeed_sensor->initialize();
+    high_airspeed_sensor->setAirspeed(255.0);  // 5 knots higher than nominal 250
+    
+    auto low_airspeed_sensor = std::make_unique<MockAirDataSensor>("Low Airspeed", true);
+    low_airspeed_sensor->initialize();
+    low_airspeed_sensor->setAirspeed(245.0);  // 5 knots lower than nominal 250
+    
+    // Add these to the sensor interface
+    ASSERT_EQ(sensor_interface->addAirDataSensor(std::move(high_airspeed_sensor)), StatusCode::OK);
+    ASSERT_EQ(sensor_interface->addAirDataSensor(std::move(low_airspeed_sensor)), StatusCode::OK);
+    
+    // Update the sensor interface
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    
+    // Get the updated sensor data
+    SensorData updated_data = sensor_interface->getSensorData();
+    
+    // Update the data fusion
+    ASSERT_EQ(data_fusion->update(updated_data), StatusCode::OK);
+    
+    // Get the fused state
+    AircraftState fused_state = data_fusion->getFusedState();
+    
+    // The fused airspeed should be close to the average of all sensors
+    // We have 4 sensors: 2 at 250 knots, 1 at 255 knots, 1 at 245 knots
+    // So the average is 250 knots
+    
+    // Requirement 3.2: The system shall not exceed ±3 knots error in airspeed measurement
+    EXPECT_NEAR(fused_state.airspeed, 250.0, 3.0) 
+        << "Fused airspeed error exceeds ±3 knots requirement";
+}
+
+/**
+ * @brief Test sensor pipeline latency according to section 3.2
+ * 
+ * Verifies that the end-to-end sensor pipeline latency from raw
+ * sensor reading to fused state variable is within the required limit.
+ */
+TEST_F(SensorDataFusionIntegrationTest, SensorPipelineLatency) {
+    // Record start time
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Perform sensor update and fusion (end-to-end pipeline)
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    SensorData data = sensor_interface->getSensorData();
+    ASSERT_EQ(data_fusion->update(data), StatusCode::OK);
+    AircraftState fused_state = data_fusion->getFusedState();
+    
+    // Record end time
+    auto end_time = std::chrono::steady_clock::now();
+    
+    // Calculate total pipeline latency
+    auto pipeline_latency = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - start_time).count();
+    
+    // Requirement 3.2: End-to-end sensor pipeline latency must be < 50 ms
+    EXPECT_LT(pipeline_latency, 50) 
+        << "Sensor pipeline latency of " << pipeline_latency << "ms exceeds 50ms requirement";
+}
+
+} // namespace test
+} // namespace ap
+
+// Main function to run the tests
+int main(int argc, char **argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
