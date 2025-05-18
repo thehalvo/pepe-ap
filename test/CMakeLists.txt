@@ -17,11 +17,30 @@ if(NOT GTEST_FOUND)
     FetchContent_MakeAvailable(googletest)
 endif()
 
+# Find Eigen for aircraft dynamics model
+find_package(Eigen3 3.3 QUIET)
+
+# If not found, provide option to fetch it
+if(NOT Eigen3_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+        eigen
+        GIT_REPOSITORY https://gitlab.com/libeigen/eigen.git
+        GIT_TAG 3.4.0
+    )
+    # Don't build Eigen tests and examples
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(EIGEN_BUILD_DOC OFF CACHE BOOL "" FORCE)
+    # Fetch and make available
+    FetchContent_MakeAvailable(eigen)
+endif()
+
 # Include directories
 include_directories(
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/test  # Make mock hardware interfaces available to all tests
+    ${EIGEN3_INCLUDE_DIR}
 )
 
 # Add unit tests

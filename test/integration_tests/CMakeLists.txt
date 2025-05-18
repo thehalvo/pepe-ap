@@ -12,6 +12,12 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --coverage")
 endif()
 
+# Find Eigen package for flight dynamics test
+find_package(Eigen3 3.3 QUIET)
+if(NOT Eigen3_FOUND)
+    set(EIGEN3_INCLUDE_DIR ${PROJECT_BINARY_DIR}/_deps/eigen-src)
+endif()
+
 # Build mock hardware integration example
 add_executable(hardware_integration_example
     hardware_integration_example.cpp
@@ -21,6 +27,7 @@ target_include_directories(hardware_integration_example
     PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
 )
 
 target_link_libraries(hardware_integration_example
@@ -35,5 +42,33 @@ target_link_libraries(hardware_integration_example
     stall_protection
 )
 
-# Add test to ctest
+# Build flight dynamics certification test
+add_executable(flight_dynamics_certification_test
+    flight_dynamics_certification_test.cpp
+    ${CMAKE_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+    ${CMAKE_SOURCE_DIR}/test/mock_aircraft_simulation.cpp
+    ${CMAKE_SOURCE_DIR}/test/enhanced_sensor_models.cpp
+)
+
+target_include_directories(flight_dynamics_certification_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(flight_dynamics_certification_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+    data_fusion
+    flight_envelope_protection
+    stall_protection
+)
+
+# Add tests to ctest
 add_test(NAME HardwareIntegrationExample COMMAND hardware_integration_example)
+add_test(NAME FlightDynamicsCertificationTest COMMAND flight_dynamics_certification_test)
