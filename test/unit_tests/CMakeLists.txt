@@ -22,3 +22,29 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --coverage")
 endif()
+
+# Build mock hardware tests
+add_executable(mock_hardware_tests 
+    mock_hardware_tests.cpp
+)
+
+target_include_directories(mock_hardware_tests
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+)
+
+target_link_libraries(mock_hardware_tests
+    gtest
+    gtest_main
+    pthread
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+    data_fusion
+    flight_envelope_protection
+    stall_protection
+)
+
+# Add test to ctest
+add_test(NAME MockHardwareTests COMMAND mock_hardware_tests)
