@@ -4,6 +4,7 @@
 #include "data_fusion.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
+#include "aircraft_configuration.h"
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -20,6 +21,38 @@ using namespace ap;
 int main(int argc, char** argv) {
     std::cout << "Autopilot System - Starting up..." << std::endl;
     
+    // Load aircraft configuration
+    std::cout << "Loading aircraft configuration..." << std::endl;
+    AircraftType selected_type = AircraftType::GENERIC_NARROW_BODY;
+    
+    // Parse command line arguments for aircraft type
+    if (argc > 1) {
+        std::string arg = argv[1];
+        if (arg == "wide_body") {
+            selected_type = AircraftType::GENERIC_WIDE_BODY;
+            std::cout << "Selected aircraft type: Generic Wide Body" << std::endl;
+        } else if (arg == "regional") {
+            selected_type = AircraftType::GENERIC_REGIONAL;
+            std::cout << "Selected aircraft type: Generic Regional Jet" << std::endl;
+        } else if (arg == "business") {
+            selected_type = AircraftType::GENERIC_BUSINESS;
+            std::cout << "Selected aircraft type: Generic Business Jet" << std::endl;
+        } else if (arg == "commuter") {
+            selected_type = AircraftType::GENERIC_COMMUTER;
+            std::cout << "Selected aircraft type: Generic Commuter Aircraft" << std::endl;
+        } else {
+            std::cout << "Selected aircraft type: Generic Narrow Body (default)" << std::endl;
+        }
+    } else {
+        std::cout << "No aircraft type specified, using Generic Narrow Body (default)" << std::endl;
+    }
+    
+    auto& config_manager = AircraftConfigurationManager::getInstance();
+    config_manager.loadConfiguration(selected_type);
+    const auto& aircraft_config = config_manager.getConfiguration();
+    
+    std::cout << "Aircraft: " << aircraft_config.name << " (ID: " << aircraft_config.aircraft_id << ")" << std::endl;
+    
     // Create components
     std::cout << "Creating system components..." << std::endl;
     
@@ -30,16 +63,16 @@ int main(int argc, char** argv) {
     auto data_fusion = std::make_unique<DataFusionManager>();
     
     // Create flight envelope protection
-    auto fep = createFEP();
+    auto fep = createFEP(aircraft_config);
     
     // Create stall protection system
-    auto sps = createSPS();
+    auto sps = createSPS(aircraft_config);
     
     // Create autopilot flight director
-    auto afdm = std::make_unique<AutopilotFlightDirector>();
+    auto afdm = std::make_unique<AutopilotFlightDirector>(aircraft_config);
     
     // Create flight control computer
-    auto fcc = std::make_unique<FlightControlComputer>();
+    auto fcc = std::make_unique<FlightControlComputer>(aircraft_config);
     
     // Initialize components
     std::cout << "Initializing components..." << std::endl;
@@ -99,8 +132,8 @@ int main(int argc, char** argv) {
         sensor_data.aoa_valid = true;
         sensor_data.rates_valid = true;
         
-        // Set some sample values
-        sensor_data.state.airspeed = 150.0 + i;                  // Knots
+        // Set some sample values - adjusted based on aircraft type
+        sensor_data.state.airspeed = aircraft_config.envelope_limits.min_speed_knots.soft_limit * 1.5 + i;  // Knots
         sensor_data.state.altitude = 10000.0;                    // Feet
         sensor_data.state.attitude.pitch = 5.0;                  // Degrees
         sensor_data.state.attitude.roll = 0.0;                   // Degrees
@@ -113,6 +146,19 @@ int main(int argc, char** argv) {
         sensor_data.state.nx = 0.0;                              // g
         sensor_data.state.ny = 0.0;                              // g
         sensor_data.state.nz = 1.0;                              // g
+        
+        // Print aircraft type specific information
+        if (i == 0) {
+            std::cout << "\nAircraft Configuration Information:" << std::endl;
+            std::cout << "  Type: " << aircraft_config.name << std::endl;
+            std::cout << "  Cruise Speed: ~" << aircraft_config.envelope_limits.min_speed_knots.soft_limit * 1.5 << " knots" << std::endl;
+            std::cout << "  Min Speed: " << aircraft_config.envelope_limits.min_speed_knots.soft_limit << " knots (soft), " 
+                     << aircraft_config.envelope_limits.min_speed_knots.hard_limit << " knots (hard)" << std::endl;
+            std::cout << "  Max Speed: " << aircraft_config.envelope_limits.max_speed_knots.soft_limit << " knots (soft), " 
+                     << aircraft_config.envelope_limits.max_speed_knots.hard_limit << " knots (hard)" << std::endl;
+            std::cout << "  Stall AoA: " << aircraft_config.stall_params.base_stall_aoa_deg << " degrees" << std::endl;
+            std::cout << "  Max Bank Angle: " << aircraft_config.envelope_limits.max_bank_angle_deg.soft_limit << " degrees" << std::endl;
+        }
         
         // Update sensor interface
         sensor_interface->update();

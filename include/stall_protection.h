@@ -2,6 +2,7 @@
 #define STALL_PROTECTION_H
 
 #include "ap_types.h"
+#include "aircraft_configuration.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -114,7 +115,12 @@ public:
  */
 class StandardSPS : public StallProtectionSystem {
 public:
-    StandardSPS();
+    /**
+     * @brief Constructor
+     * @param config Aircraft configuration
+     */
+    explicit StandardSPS(const AircraftConfiguration& config);
+    
     ~StandardSPS() override = default;
     
     /**
@@ -233,14 +239,18 @@ private:
     // Filter for AoA margin to prevent flapping
     double filtered_aoa_margin_;
     
+    // Aircraft configuration
+    AircraftConfiguration aircraft_config_;
+    
     mutable std::mutex mutex_;
 };
 
 /**
  * @brief Factory function to create SPS instance
+ * @param config Aircraft configuration
  * @return Unique pointer to SPS instance
  */
-std::unique_ptr<StallProtectionSystem> createSPS();
+std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config);
 
 } // namespace ap
 

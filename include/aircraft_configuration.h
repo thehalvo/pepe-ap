@@ -1,0 +1,216 @@
+#ifndef AIRCRAFT_CONFIGURATION_H
+#define AIRCRAFT_CONFIGURATION_H
+
+#include "ap_types.h"
+#include <string>
+#include <memory>
+#include <map>
+#include <vector>
+
+namespace ap {
+
+/**
+ * @brief Aircraft type identifiers
+ * 
+ * Enum for supported aircraft types
+ */
+enum class AircraftType {
+    GENERIC_NARROW_BODY,  // Generic narrow body commercial aircraft
+    GENERIC_WIDE_BODY,    // Generic wide body commercial aircraft
+    GENERIC_REGIONAL,     // Generic regional jet
+    GENERIC_BUSINESS,     // Generic business jet
+    GENERIC_COMMUTER,     // Generic commuter turboprop
+    CUSTOM                // Custom aircraft configuration
+};
+
+/**
+ * @brief PID controller gains structure
+ * 
+ * Contains P, I, and D gains for control systems
+ */
+struct PIDGains {
+    double p_gain = 1.0;  // Proportional gain
+    double i_gain = 0.0;  // Integral gain
+    double d_gain = 0.0;  // Derivative gain
+};
+
+/**
+ * @brief Value range with soft and hard limits
+ * 
+ * Defines a range with warning (soft) and protection (hard) limits
+ */
+struct LimitRange {
+    double soft_limit = 0.0;  // Soft limit (warning)
+    double hard_limit = 0.0;  // Hard limit (protection)
+};
+
+/**
+ * @brief Flight envelope limits structure
+ * 
+ * Contains all flight envelope limits for an aircraft
+ */
+struct EnvelopeLimits {
+    LimitRange min_speed_knots = {1.2 * 100.0, 1.1 * 100.0};  // Minimum speed limits
+    LimitRange max_speed_knots = {340.0, 350.0};              // Maximum speed limits
+    LimitRange max_aoa_deg = {8.0, 10.0};                     // Maximum angle of attack
+    LimitRange min_aoa_deg = {-4.0, -5.0};                    // Minimum angle of attack
+    LimitRange max_bank_angle_deg = {30.0, 35.0};             // Maximum bank angle
+    LimitRange max_pitch_up_deg = {25.0, 30.0};               // Maximum pitch up angle
+    LimitRange max_pitch_down_deg = {15.0, 20.0};             // Maximum pitch down angle
+    LimitRange max_load_factor_g = {2.5, 3.0};                // Maximum load factor
+    LimitRange min_load_factor_g = {-0.5, -1.0};              // Minimum load factor
+};
+
+/**
+ * @brief Control law parameters structure
+ * 
+ * Contains control law parameters for pitch, roll, and yaw control
+ */
+struct ControlLawParameters {
+    PIDGains pitch_attitude;         // Pitch attitude control gains
+    PIDGains roll_attitude;          // Roll attitude control gains 
+    PIDGains yaw_damper;             // Yaw damper control gains
+    PIDGains altitude_hold;          // Altitude hold control gains
+    PIDGains heading_hold;           // Heading hold control gains
+    double max_pitch_rate_deg_s = 5.0; // Maximum pitch rate in degrees/second
+    double max_roll_rate_deg_s = 10.0; // Maximum roll rate in degrees/second
+    double max_yaw_rate_deg_s = 5.0;   // Maximum yaw rate in degrees/second
+};
+
+/**
+ * @brief Stall protection parameters structure
+ * 
+ * Contains parameters for stall protection
+ */
+struct StallProtectionParameters {
+    double base_stall_aoa_deg = 14.0;       // Base stall angle of attack in degrees
+    double warning_margin_deg = 3.0;        // Warning margin before stall in degrees
+    double protection_margin_deg = 2.0;     // Protection margin before stall in degrees
+    double max_stick_shaker_intensity = 1.0; // Maximum stick shaker intensity
+    double max_stick_pusher_force = 1.0;     // Maximum stick pusher force
+};
+
+/**
+ * @brief Autopilot mode parameters structure
+ * 
+ * Contains parameters for autopilot modes
+ */
+struct AutopilotModeParameters {
+    double default_climb_rate_fpm = 1500.0;   // Default climb rate in feet per minute
+    double default_descent_rate_fpm = 1000.0; // Default descent rate in feet per minute
+    double default_turn_rate_deg_s = 3.0;     // Default turn rate in degrees per second
+    double pilot_override_threshold = 0.3;    // Threshold for detecting pilot override
+    double mode_transition_time_s = 1.0;      // Time for mode transitions in seconds
+};
+
+/**
+ * @brief Performance metrics for certification requirements
+ * 
+ * Contains performance metrics for certification requirements
+ */
+struct PerformanceRequirements {
+    double altitude_hold_accuracy_ft = 50.0;    // Altitude hold accuracy in feet
+    double heading_hold_accuracy_deg = 2.0;     // Heading hold accuracy in degrees
+    Milliseconds max_cycle_time_ms = 20.0;      // Maximum FCC cycle time in milliseconds
+    Milliseconds max_latency_ms = 40.0;         // Maximum end-to-end latency
+    Milliseconds max_mode_annunciation_ms = 500.0; // Maximum mode annunciation time
+    Milliseconds mode_transition_time_ms = 1000.0; // Maximum mode transition time
+    Milliseconds max_protection_response_ms = 200.0; // Maximum protection response time
+};
+
+/**
+ * @brief Aircraft configuration structure
+ * 
+ * Contains all configuration parameters for an aircraft
+ */
+struct AircraftConfiguration {
+    std::string name;                         // Aircraft configuration name
+    AircraftType type = AircraftType::GENERIC_NARROW_BODY; // Aircraft type
+    std::string aircraft_id;                  // Aircraft ID (tail number)
+    
+    // Aircraft physical parameters
+    double mass_kg = 50000.0;                 // Aircraft mass in kg
+    double wing_area_m2 = 120.0;              // Wing area in m^2
+    double wing_span_m = 35.0;                // Wing span in m
+    double mean_aerodynamic_chord_m = 4.0;    // Mean aerodynamic chord in m
+    
+    // System parameters
+    EnvelopeLimits envelope_limits;           // Flight envelope limits
+    ControlLawParameters control_law_params;  // Control law parameters
+    StallProtectionParameters stall_params;   // Stall protection parameters
+    AutopilotModeParameters mode_params;      // Autopilot mode parameters
+    PerformanceRequirements performance_reqs; // Performance requirements
+    
+    // Constructor with aircraft type
+    explicit AircraftConfiguration(AircraftType aircraft_type = AircraftType::GENERIC_NARROW_BODY);
+};
+
+/**
+ * @brief Aircraft configuration manager
+ * 
+ * Manages aircraft configurations and provides access to them
+ */
+class AircraftConfigurationManager {
+public:
+    /**
+     * @brief Get the singleton instance
+     * @return Reference to the manager instance
+     */
+    static AircraftConfigurationManager& getInstance();
+    
+    /**
+     * @brief Load configuration for a specific aircraft type
+     * @param type Aircraft type
+     * @return true if successful, false otherwise
+     */
+    bool loadConfiguration(AircraftType type);
+    
+    /**
+     * @brief Load configuration from a file
+     * @param filename Configuration file name
+     * @return true if successful, false otherwise
+     */
+    bool loadConfigurationFromFile(const std::string& filename);
+    
+    /**
+     * @brief Get the current aircraft configuration
+     * @return Current aircraft configuration
+     */
+    const AircraftConfiguration& getConfiguration() const;
+    
+    /**
+     * @brief Set a custom aircraft configuration
+     * @param config Custom aircraft configuration
+     */
+    void setCustomConfiguration(const AircraftConfiguration& config);
+    
+    /**
+     * @brief Register a new aircraft configuration
+     * @param type Aircraft type
+     * @param config Aircraft configuration
+     */
+    void registerConfiguration(AircraftType type, const AircraftConfiguration& config);
+    
+private:
+    // Private constructor for singleton
+    AircraftConfigurationManager();
+    
+    // Delete copy and move constructors/assignments
+    AircraftConfigurationManager(const AircraftConfigurationManager&) = delete;
+    AircraftConfigurationManager& operator=(const AircraftConfigurationManager&) = delete;
+    AircraftConfigurationManager(AircraftConfigurationManager&&) = delete;
+    AircraftConfigurationManager& operator=(AircraftConfigurationManager&&) = delete;
+    
+    // Current active configuration
+    AircraftConfiguration current_config_;
+    
+    // Map of predefined configurations
+    std::map<AircraftType, AircraftConfiguration> configurations_;
+    
+    // Initialize default configurations
+    void initializeDefaultConfigurations();
+};
+
+} // namespace ap
+
+#endif // AIRCRAFT_CONFIGURATION_H

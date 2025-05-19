@@ -5,14 +5,15 @@
 
 namespace ap {
 
-StandardSPS::StandardSPS()
+StandardSPS::StandardSPS(const AircraftConfiguration& config)
     : enabled_(true),
       state_(StallProtectionState::NORMAL),
-      base_stall_aoa_(15.0),      // Default stall AoA (degrees)
-      warning_margin_(5.0),       // Default warning margin (degrees)
-      protection_margin_(3.0),    // Default protection margin (degrees)
+      base_stall_aoa_(config.stall_params.base_stall_aoa_deg),
+      warning_margin_(config.stall_params.warning_margin_deg),
+      protection_margin_(config.stall_params.protection_margin_deg),
       aoa_margin_(0.0),           // Current AoA margin (will be calculated)
-      filtered_aoa_margin_(0.0) {
+      filtered_aoa_margin_(0.0),
+      aircraft_config_(config) {
     
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -300,8 +301,8 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
     }
 }
 
-std::unique_ptr<StallProtectionSystem> createSPS() {
-    return std::make_unique<StandardSPS>();
+std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config) {
+    return std::make_unique<StandardSPS>(config);
 }
 
 } // namespace ap

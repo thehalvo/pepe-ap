@@ -1,4 +1,5 @@
 # Add subdirectories for each major component
+add_subdirectory(configuration)
 add_subdirectory(flight_control_computers)
 add_subdirectory(autopilot_flight_director_mode_manager)
 add_subdirectory(sensor_interfaces_data_fusion)
@@ -13,6 +14,7 @@ add_library(autopilot_system STATIC
 # Link against all component libraries
 target_link_libraries(autopilot_system
     PUBLIC
+    aircraft_configuration
     fcc
     afdm
     sensor_fusion

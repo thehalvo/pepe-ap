@@ -2,6 +2,7 @@
 #define AUTOPILOT_FLIGHT_DIRECTOR_H
 
 #include "ap_types.h"
+#include "aircraft_configuration.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -43,7 +44,12 @@ struct ModeAnnunciation {
  */
 class AutopilotFlightDirector {
 public:
-    AutopilotFlightDirector();
+    /**
+     * @brief Constructor
+     * @param config Aircraft configuration
+     */
+    explicit AutopilotFlightDirector(const AircraftConfiguration& config);
+    
     ~AutopilotFlightDirector();
     
     /**
@@ -178,6 +184,9 @@ private:
     // Pilot override state
     bool pilot_override_active_;
     
+    // Aircraft configuration
+    AircraftConfiguration aircraft_config_;
+    
     // Thread safety
     mutable std::mutex mutex_;
 };
@@ -191,7 +200,12 @@ private:
  */
 class ModeLogic {
 public:
-    ModeLogic();
+    /**
+     * @brief Constructor
+     * @param config Aircraft configuration
+     */
+    explicit ModeLogic(const AircraftConfiguration& config);
+    
     ~ModeLogic() = default;
     
     /**
@@ -225,6 +239,9 @@ private:
     ControlCommands generateGoAroundCommands(const AircraftState& state, double target_value);
     ControlCommands generateClimbCommands(const AircraftState& state, double target_vertical_speed);
     ControlCommands generateDescentCommands(const AircraftState& state, double target_vertical_speed);
+    
+    // Aircraft configuration
+    AircraftConfiguration aircraft_config_;
 };
 
 } // namespace ap

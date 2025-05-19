@@ -2,6 +2,7 @@
 #define FLIGHT_ENVELOPE_PROTECTION_H
 
 #include "ap_types.h"
+#include "aircraft_configuration.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -111,7 +112,12 @@ public:
  */
 class StandardFEP : public FlightEnvelopeProtection {
 public:
-    StandardFEP();
+    /**
+     * @brief Constructor
+     * @param config Aircraft configuration
+     */
+    explicit StandardFEP(const AircraftConfiguration& config);
+    
     ~StandardFEP() override = default;
     
     /**
@@ -212,14 +218,16 @@ private:
     bool enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
+    AircraftConfiguration aircraft_config_;
     mutable std::mutex mutex_;
 };
 
 /**
  * @brief Factory function to create FEP instance
+ * @param config Aircraft configuration
  * @return Unique pointer to FEP instance
  */
-std::unique_ptr<FlightEnvelopeProtection> createFEP();
+std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config);
 
 } // namespace ap
 

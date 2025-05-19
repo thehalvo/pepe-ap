@@ -5,19 +5,56 @@
 
 namespace ap {
 
-StandardFEP::StandardFEP()
-    : enabled_(true) {
+StandardFEP::StandardFEP(const AircraftConfiguration& config)
+    : enabled_(true), aircraft_config_(config) {
     
-    // Initialize limits with default values
-    limits_.push_back({LimitType::MIN_SPEED, 100.0, 80.0, 0.0, false, false, "Minimum Airspeed"});
-    limits_.push_back({LimitType::MAX_SPEED, 250.0, 270.0, 0.0, false, false, "Maximum Airspeed"});
-    limits_.push_back({LimitType::MAX_AOA, 12.0, 15.0, 0.0, false, false, "Maximum Angle of Attack"});
-    limits_.push_back({LimitType::MIN_AOA, -5.0, -8.0, 0.0, false, false, "Minimum Angle of Attack"});
-    limits_.push_back({LimitType::MAX_BANK_ANGLE, 30.0, 45.0, 0.0, false, false, "Maximum Bank Angle"});
-    limits_.push_back({LimitType::MAX_PITCH_UP, 20.0, 30.0, 0.0, false, false, "Maximum Pitch Up"});
-    limits_.push_back({LimitType::MAX_PITCH_DOWN, -15.0, -20.0, 0.0, false, false, "Maximum Pitch Down"});
-    limits_.push_back({LimitType::MAX_LOAD_FACTOR, 2.5, 3.0, 0.0, false, false, "Maximum Load Factor"});
-    limits_.push_back({LimitType::MIN_LOAD_FACTOR, 0.5, 0.0, 0.0, false, false, "Minimum Load Factor"});
+    // Initialize limits using the aircraft configuration
+    const auto& envelope = config.envelope_limits;
+    
+    limits_.push_back({LimitType::MIN_SPEED, 
+                      envelope.min_speed_knots.soft_limit,
+                      envelope.min_speed_knots.hard_limit,
+                      0.0, false, false, "Minimum Airspeed"});
+                      
+    limits_.push_back({LimitType::MAX_SPEED,
+                      envelope.max_speed_knots.soft_limit,
+                      envelope.max_speed_knots.hard_limit,
+                      0.0, false, false, "Maximum Airspeed"});
+                      
+    limits_.push_back({LimitType::MAX_AOA,
+                      envelope.max_aoa_deg.soft_limit,
+                      envelope.max_aoa_deg.hard_limit,
+                      0.0, false, false, "Maximum Angle of Attack"});
+                      
+    limits_.push_back({LimitType::MIN_AOA,
+                      envelope.min_aoa_deg.soft_limit,
+                      envelope.min_aoa_deg.hard_limit,
+                      0.0, false, false, "Minimum Angle of Attack"});
+                      
+    limits_.push_back({LimitType::MAX_BANK_ANGLE,
+                      envelope.max_bank_angle_deg.soft_limit,
+                      envelope.max_bank_angle_deg.hard_limit,
+                      0.0, false, false, "Maximum Bank Angle"});
+                      
+    limits_.push_back({LimitType::MAX_PITCH_UP,
+                      envelope.max_pitch_up_deg.soft_limit,
+                      envelope.max_pitch_up_deg.hard_limit,
+                      0.0, false, false, "Maximum Pitch Up"});
+                      
+    limits_.push_back({LimitType::MAX_PITCH_DOWN,
+                      envelope.max_pitch_down_deg.soft_limit,
+                      envelope.max_pitch_down_deg.hard_limit,
+                      0.0, false, false, "Maximum Pitch Down"});
+                      
+    limits_.push_back({LimitType::MAX_LOAD_FACTOR,
+                      envelope.max_load_factor_g.soft_limit,
+                      envelope.max_load_factor_g.hard_limit,
+                      0.0, false, false, "Maximum Load Factor"});
+                      
+    limits_.push_back({LimitType::MIN_LOAD_FACTOR,
+                      envelope.min_load_factor_g.soft_limit,
+                      envelope.min_load_factor_g.hard_limit,
+                      0.0, false, false, "Minimum Load Factor"});
 }
 
 StatusCode StandardFEP::initialize() {
@@ -415,8 +452,8 @@ void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const Ai
     }
 }
 
-std::unique_ptr<FlightEnvelopeProtection> createFEP() {
-    return std::make_unique<StandardFEP>();
+std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {
+    return std::make_unique<StandardFEP>(config);
 }
 
 } // namespace ap

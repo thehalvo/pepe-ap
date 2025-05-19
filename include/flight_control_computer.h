@@ -2,6 +2,7 @@
 #define FLIGHT_CONTROL_COMPUTER_H
 
 #include "ap_types.h"
+#include "aircraft_configuration.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -26,9 +27,12 @@ class FlightControlComputer {
 public:
     /**
      * @brief Constructor
+     * @param config Aircraft configuration
      * @param update_rate Control loop update rate in Hertz (nominally 50Hz)
      */
-    explicit FlightControlComputer(Hertz update_rate = 50.0);
+    explicit FlightControlComputer(
+        const AircraftConfiguration& config,
+        Hertz update_rate = 50.0);
     
     /**
      * @brief Destructor
@@ -128,6 +132,9 @@ private:
     // Current mode and state
     AutopilotMode current_mode_;
     AircraftState current_state_;
+    
+    // Aircraft configuration
+    AircraftConfiguration aircraft_config_;
     
     // Control commands and sensor data
     ControlCommands control_commands_;
