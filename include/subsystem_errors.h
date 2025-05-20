@@ -1,0 +1,440 @@
+#ifndef SUBSYSTEM_ERRORS_H
+#define SUBSYSTEM_ERRORS_H
+
+#include "error_management.h"
+
+namespace ap {
+
+/**
+ * @brief Sensor interface specific error codes
+ */
+namespace SensorErrors {
+    constexpr ErrorCode AIR_DATA_SENSOR_FAILURE = static_cast<ErrorCode>(1000);
+    constexpr ErrorCode INERTIAL_SENSOR_FAILURE = static_cast<ErrorCode>(1001);
+    constexpr ErrorCode SENSOR_INTERFACE_INIT_FAILED = static_cast<ErrorCode>(1002);
+    constexpr ErrorCode SENSOR_VALIDATION_FAILED = static_cast<ErrorCode>(1003);
+    constexpr ErrorCode SENSOR_DATA_RANGE_EXCEEDED = static_cast<ErrorCode>(1004);
+    constexpr ErrorCode SENSOR_TIMEOUT = static_cast<ErrorCode>(1005);
+    constexpr ErrorCode SENSOR_DATA_STALE = static_cast<ErrorCode>(1006);
+    constexpr ErrorCode SENSOR_CALIBRATION_ERROR = static_cast<ErrorCode>(1007);
+    constexpr ErrorCode AOA_SENSOR_DISAGREEMENT = static_cast<ErrorCode>(1008);
+    constexpr ErrorCode PITOT_STATIC_ERROR = static_cast<ErrorCode>(1009);
+    constexpr ErrorCode ALTITUDE_SENSOR_ERROR = static_cast<ErrorCode>(1010);
+    constexpr ErrorCode GPS_POSITIONING_ERROR = static_cast<ErrorCode>(1011);
+    constexpr ErrorCode SENSOR_COMMUNICATION_LOST = static_cast<ErrorCode>(1012);
+}
+
+/**
+ * @brief Data fusion specific error codes
+ */
+namespace DataFusionErrors {
+    constexpr ErrorCode FUSION_ALGORITHM_FAILURE = static_cast<ErrorCode>(2000);
+    constexpr ErrorCode ATTITUDE_ESTIMATION_DIVERGENCE = static_cast<ErrorCode>(2001);
+    constexpr ErrorCode POSITION_ESTIMATION_DIVERGENCE = static_cast<ErrorCode>(2002);
+    constexpr ErrorCode KALMAN_FILTER_INSTABILITY = static_cast<ErrorCode>(2003);
+    constexpr ErrorCode FUSION_INITIALIZATION_FAILED = static_cast<ErrorCode>(2004);
+    constexpr ErrorCode COMPLEMENTARY_FILTER_ERROR = static_cast<ErrorCode>(2005);
+    constexpr ErrorCode SENSOR_WEIGHTING_ERROR = static_cast<ErrorCode>(2006);
+    constexpr ErrorCode DATA_INCONSISTENCY_DETECTED = static_cast<ErrorCode>(2007);
+    constexpr ErrorCode FUSION_TIMING_CONSTRAINT_VIOLATED = static_cast<ErrorCode>(2008);
+    constexpr ErrorCode NOISE_VARIANCE_ESTIMATION_ERROR = static_cast<ErrorCode>(2009);
+}
+
+/**
+ * @brief Flight Control Computer specific error codes
+ */
+namespace FCCErrors {
+    constexpr ErrorCode CONTROL_LAW_EXECUTION_ERROR = static_cast<ErrorCode>(3000);
+    constexpr ErrorCode ACTUATOR_COMMAND_REJECTED = static_cast<ErrorCode>(3001);
+    constexpr ErrorCode FCC_INITIALIZATION_FAILED = static_cast<ErrorCode>(3002);
+    constexpr ErrorCode CONTROL_CYCLE_TIME_EXCEEDED = static_cast<ErrorCode>(3003);
+    constexpr ErrorCode CPU_UTILIZATION_LIMIT_EXCEEDED = static_cast<ErrorCode>(3004);
+    constexpr ErrorCode CONTROL_COMMAND_OUT_OF_RANGE = static_cast<ErrorCode>(3005);
+    constexpr ErrorCode CONTROL_SURFACE_FAULT = static_cast<ErrorCode>(3006);
+    constexpr ErrorCode CONTROL_LAW_INCONSISTENCY = static_cast<ErrorCode>(3007);
+    constexpr ErrorCode CONTROL_MODE_TRANSITION_FAILED = static_cast<ErrorCode>(3008);
+    constexpr ErrorCode CHANNEL_SYNCHRONIZATION_ERROR = static_cast<ErrorCode>(3009);
+    constexpr ErrorCode CONTROL_AUTHORITY_LIMIT_REACHED = static_cast<ErrorCode>(3010);
+    constexpr ErrorCode FLIGHT_PATH_TRACKING_ERROR = static_cast<ErrorCode>(3011);
+}
+
+/**
+ * @brief Autopilot and Flight Director specific error codes
+ */
+namespace AutopilotErrors {
+    constexpr ErrorCode MODE_ACTIVATION_FAILED = static_cast<ErrorCode>(4000);
+    constexpr ErrorCode INVALID_MODE_TRANSITION = static_cast<ErrorCode>(4001);
+    constexpr ErrorCode MODE_LOGIC_ERROR = static_cast<ErrorCode>(4002);
+    constexpr ErrorCode MODE_ENGAGEMENT_CRITERIA_NOT_MET = static_cast<ErrorCode>(4003);
+    constexpr ErrorCode FLIGHT_DIRECTOR_INITIALIZATION_FAILED = static_cast<ErrorCode>(4004);
+    constexpr ErrorCode AUTOPILOT_DISENGAGED_BY_PILOT = static_cast<ErrorCode>(4005);
+    constexpr ErrorCode MODE_ANNUNCIATION_FAILURE = static_cast<ErrorCode>(4006);
+    constexpr ErrorCode TARGET_ACQUISITION_FAILURE = static_cast<ErrorCode>(4007);
+    constexpr ErrorCode ALTITUDE_CAPTURE_MISSED = static_cast<ErrorCode>(4008);
+    constexpr ErrorCode APPROACH_MODE_SEQUENCING_ERROR = static_cast<ErrorCode>(4009);
+    constexpr ErrorCode GO_AROUND_ACTIVATION_FAILED = static_cast<ErrorCode>(4010);
+    constexpr ErrorCode MODE_REVERSION = static_cast<ErrorCode>(4011);
+}
+
+/**
+ * @brief Flight Envelope Protection specific error codes
+ */
+namespace FEPErrors {
+    constexpr ErrorCode ENVELOPE_LIMIT_EXCEEDED = static_cast<ErrorCode>(5000);
+    constexpr ErrorCode OVERSPEED_PROTECTION_ACTIVE = static_cast<ErrorCode>(5001);
+    constexpr ErrorCode UNDERSPEED_PROTECTION_ACTIVE = static_cast<ErrorCode>(5002);
+    constexpr ErrorCode BANK_ANGLE_PROTECTION_ACTIVE = static_cast<ErrorCode>(5003);
+    constexpr ErrorCode PITCH_PROTECTION_ACTIVE = static_cast<ErrorCode>(5004);
+    constexpr ErrorCode LOAD_FACTOR_PROTECTION_ACTIVE = static_cast<ErrorCode>(5005);
+    constexpr ErrorCode FEP_INITIALIZATION_FAILED = static_cast<ErrorCode>(5006);
+    constexpr ErrorCode FEP_OVERRIDE_LOGIC_ERROR = static_cast<ErrorCode>(5007);
+    constexpr ErrorCode LIMIT_DETECTION_ERROR = static_cast<ErrorCode>(5008);
+    constexpr ErrorCode FEP_CALCULATION_ERROR = static_cast<ErrorCode>(5009);
+    constexpr ErrorCode FEP_DISENGAGED_ABNORMALLY = static_cast<ErrorCode>(5010);
+}
+
+/**
+ * @brief Stall Protection System specific error codes
+ */
+namespace SPSErrors {
+    constexpr ErrorCode STALL_WARNING_ACTIVE = static_cast<ErrorCode>(6000);
+    constexpr ErrorCode STALL_PROTECTION_ACTIVE = static_cast<ErrorCode>(6001);
+    constexpr ErrorCode STICK_SHAKER_ACTIVATED = static_cast<ErrorCode>(6002);
+    constexpr ErrorCode STICK_PUSHER_ACTIVATED = static_cast<ErrorCode>(6003);
+    constexpr ErrorCode SPS_INITIALIZATION_FAILED = static_cast<ErrorCode>(6004);
+    constexpr ErrorCode AOA_CALCULATION_ERROR = static_cast<ErrorCode>(6005);
+    constexpr ErrorCode STALL_DETECTION_ERROR = static_cast<ErrorCode>(6006);
+    constexpr ErrorCode SPS_CONTROL_COMMAND_REJECTED = static_cast<ErrorCode>(6007);
+    constexpr ErrorCode SHAKER_HARDWARE_FAILURE = static_cast<ErrorCode>(6008);
+    constexpr ErrorCode PUSHER_HARDWARE_FAILURE = static_cast<ErrorCode>(6009);
+    constexpr ErrorCode SPS_STATE_TRANSITION_ERROR = static_cast<ErrorCode>(6010);
+}
+
+/**
+ * @brief Redundancy Management specific error codes
+ */
+namespace RedundancyErrors {
+    constexpr ErrorCode CHANNEL_FAILOVER_OCCURRED = static_cast<ErrorCode>(7000);
+    constexpr ErrorCode CHANNEL_DISAGREEMENT_DETECTED = static_cast<ErrorCode>(7001);
+    constexpr ErrorCode CHANNEL_FAILED = static_cast<ErrorCode>(7002);
+    constexpr ErrorCode CHANNEL_DEGRADED = static_cast<ErrorCode>(7003);
+    constexpr ErrorCode NO_ACTIVE_CHANNELS_REMAINING = static_cast<ErrorCode>(7004);
+    constexpr ErrorCode COMMAND_SELECTION_ERROR = static_cast<ErrorCode>(7005);
+    constexpr ErrorCode CROSS_CHANNEL_DATA_LINK_FAILURE = static_cast<ErrorCode>(7006);
+    constexpr ErrorCode REDUNDANCY_INITIALIZATION_FAILED = static_cast<ErrorCode>(7007);
+    constexpr ErrorCode VOTER_LOGIC_ERROR = static_cast<ErrorCode>(7008);
+    constexpr ErrorCode FALLBACK_MODE_ACTIVATED = static_cast<ErrorCode>(7009);
+}
+
+/**
+ * @brief Hardware Interface specific error codes
+ */
+namespace HardwareErrors {
+    constexpr ErrorCode ACTUATOR_FAILURE = static_cast<ErrorCode>(8000);
+    constexpr ErrorCode COMMUNICATION_BUS_ERROR = static_cast<ErrorCode>(8001);
+    constexpr ErrorCode POWER_SUPPLY_FAILURE = static_cast<ErrorCode>(8002);
+    constexpr ErrorCode HARDWARE_INITIALIZATION_FAILED = static_cast<ErrorCode>(8003);
+    constexpr ErrorCode HARDWARE_TIMEOUT = static_cast<ErrorCode>(8004);
+    constexpr ErrorCode MEMORY_ERROR = static_cast<ErrorCode>(8005);
+    constexpr ErrorCode IO_ERROR = static_cast<ErrorCode>(8006);
+    constexpr ErrorCode PROCESSOR_EXCEPTION = static_cast<ErrorCode>(8007);
+    constexpr ErrorCode HARDWARE_SELF_TEST_FAILED = static_cast<ErrorCode>(8008);
+    constexpr ErrorCode TEMPERATURE_OUT_OF_RANGE = static_cast<ErrorCode>(8009);
+    constexpr ErrorCode VOLTAGE_OUT_OF_RANGE = static_cast<ErrorCode>(8010);
+}
+
+/**
+ * @brief Configuration system specific error codes
+ */
+namespace ConfigErrors {
+    constexpr ErrorCode CONFIG_LOAD_FAILED = static_cast<ErrorCode>(9000);
+    constexpr ErrorCode PARAMETER_OUT_OF_RANGE = static_cast<ErrorCode>(9001);
+    constexpr ErrorCode AIRCRAFT_TYPE_NOT_SUPPORTED = static_cast<ErrorCode>(9002);
+    constexpr ErrorCode CONFIG_VALIDATION_FAILED = static_cast<ErrorCode>(9003);
+    constexpr ErrorCode INCONSISTENT_CONFIGURATION = static_cast<ErrorCode>(9004);
+    constexpr ErrorCode CONFIGURATION_STORAGE_ERROR = static_cast<ErrorCode>(9005);
+    constexpr ErrorCode CONFIG_VERSION_MISMATCH = static_cast<ErrorCode>(9006);
+    constexpr ErrorCode REQUIRED_CONFIG_MISSING = static_cast<ErrorCode>(9007);
+    constexpr ErrorCode CONFIG_CHECKSUM_ERROR = static_cast<ErrorCode>(9008);
+}
+
+/**
+ * @brief Subsystem error adapter functions
+ * 
+ * These functions help map subsystem-specific error codes to common error reporting
+ */
+
+/**
+ * @brief Report a sensor interface error
+ * 
+ * @param code Sensor-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportSensorError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::SENSOR_INTERFACE, ErrorCategory::SENSOR,
+        message, file, line, function
+    );
+}
+
+/**
+ * @brief Report a data fusion error
+ * 
+ * @param code Data fusion-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportDataFusionError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::DATA_FUSION, ErrorCategory::COMPUTATION,
+        message, file, line, function
+    );
+}
+
+/**
+ * @brief Report a flight control computer error
+ * 
+ * @param code FCC-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportFCCError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::FLIGHT_CONTROL, ErrorCategory::GENERAL,
+        message, file, line, function
+    );
+}
+
+/**
+ * @brief Report an autopilot/flight director error
+ * 
+ * @param code Autopilot-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportAutopilotError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::AUTOPILOT_DIRECTOR, ErrorCategory::STATE_MACHINE,
+        message, file, line, function
+    );
+}
+
+/**
+ * @brief Report a flight envelope protection error
+ * 
+ * @param code FEP-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportFEPError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::ENVELOPE_PROTECTION, ErrorCategory::GENERAL,
+        message, file, line, function
+    );
+}
+
+/**
+ * @brief Report a stall protection system error
+ * 
+ * @param code SPS-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportSPSError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::STALL_PROTECTION, ErrorCategory::GENERAL,
+        message, file, line, function
+    );
+}
+
+/**
+ * @brief Report a redundancy management error
+ * 
+ * @param code Redundancy-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportRedundancyError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::REDUNDANCY_MANAGEMENT, ErrorCategory::GENERAL,
+        message, file, line, function
+    );
+}
+
+/**
+ * @brief Report a hardware interface error
+ * 
+ * @param code Hardware-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportHardwareError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::HARDWARE_INTERFACE, ErrorCategory::HARDWARE,
+        message, file, line, function
+    );
+}
+
+/**
+ * @brief Report a configuration error
+ * 
+ * @param code Config-specific error code
+ * @param severity Error severity
+ * @param message Detailed error message
+ * @param file Source file (use __FILE__)
+ * @param line Line number (use __LINE__)
+ * @param function Function name (use __func__)
+ * @return ErrorInfo object representing the recorded error
+ */
+inline ErrorInfo reportConfigError(
+    ErrorCode code,
+    ErrorSeverity severity,
+    const std::string& message,
+    const std::string& file = "",
+    int line = 0,
+    const std::string& function = ""
+) {
+    return ErrorManager::getInstance().reportError(
+        code, severity, Subsystem::GENERAL, ErrorCategory::CONFIGURATION,
+        message, file, line, function
+    );
+}
+
+// Convenience macros for subsystem error reporting with appropriate severity levels
+#define AP_SENSOR_WARNING(code, message) \
+    ap::reportSensorError(code, ap::ErrorSeverity::WARNING, message, __FILE__, __LINE__, __func__)
+
+#define AP_SENSOR_ERROR(code, message) \
+    ap::reportSensorError(code, ap::ErrorSeverity::ERROR, message, __FILE__, __LINE__, __func__)
+
+#define AP_SENSOR_CRITICAL(code, message) \
+    ap::reportSensorError(code, ap::ErrorSeverity::CRITICAL, message, __FILE__, __LINE__, __func__)
+
+#define AP_FCC_WARNING(code, message) \
+    ap::reportFCCError(code, ap::ErrorSeverity::WARNING, message, __FILE__, __LINE__, __func__)
+
+#define AP_FCC_ERROR(code, message) \
+    ap::reportFCCError(code, ap::ErrorSeverity::ERROR, message, __FILE__, __LINE__, __func__)
+
+#define AP_FCC_CRITICAL(code, message) \
+    ap::reportFCCError(code, ap::ErrorSeverity::CRITICAL, message, __FILE__, __LINE__, __func__)
+
+#define AP_AUTOPILOT_WARNING(code, message) \
+    ap::reportAutopilotError(code, ap::ErrorSeverity::WARNING, message, __FILE__, __LINE__, __func__)
+
+#define AP_AUTOPILOT_ERROR(code, message) \
+    ap::reportAutopilotError(code, ap::ErrorSeverity::ERROR, message, __FILE__, __LINE__, __func__)
+
+#define AP_AUTOPILOT_CRITICAL(code, message) \
+    ap::reportAutopilotError(code, ap::ErrorSeverity::CRITICAL, message, __FILE__, __LINE__, __func__)
+
+#define AP_FEP_WARNING(code, message) \
+    ap::reportFEPError(code, ap::ErrorSeverity::WARNING, message, __FILE__, __LINE__, __func__)
+
+#define AP_FEP_ERROR(code, message) \
+    ap::reportFEPError(code, ap::ErrorSeverity::ERROR, message, __FILE__, __LINE__, __func__)
+
+#define AP_FEP_CRITICAL(code, message) \
+    ap::reportFEPError(code, ap::ErrorSeverity::CRITICAL, message, __FILE__, __LINE__, __func__)
+
+#define AP_SPS_WARNING(code, message) \
+    ap::reportSPSError(code, ap::ErrorSeverity::WARNING, message, __FILE__, __LINE__, __func__)
+
+#define AP_SPS_ERROR(code, message) \
+    ap::reportSPSError(code, ap::ErrorSeverity::ERROR, message, __FILE__, __LINE__, __func__)
+
+#define AP_SPS_CRITICAL(code, message) \
+    ap::reportSPSError(code, ap::ErrorSeverity::CRITICAL, message, __FILE__, __LINE__, __func__)
+
+} // namespace ap
+
+#endif // SUBSYSTEM_ERRORS_H
