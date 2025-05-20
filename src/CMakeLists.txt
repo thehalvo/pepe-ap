@@ -8,7 +8,9 @@ add_subdirectory(stall_protection)
 
 # Create the main library
 add_library(autopilot_system STATIC
-    # Placeholder for main system integration files
+    # Core system files
+    error_management.cpp
+    logger.cpp
 )
 
 # Link against all component libraries

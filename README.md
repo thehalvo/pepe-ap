@@ -78,6 +78,46 @@ Detailed documentation for each component is provided in the `docs` directory, i
 - Safety and certification documentation
 - Test plans and results
 
+### Generating Documentation
+
+The project uses Doxygen to generate comprehensive documentation that satisfies DO-178C certification requirements. To generate documentation:
+
+```bash
+# Install Doxygen if not already installed
+# On Ubuntu/Debian:
+# sudo apt-get install doxygen graphviz
+# On macOS:
+# brew install doxygen graphviz
+
+# Use the provided script to generate documentation
+./tools/generate_docs.sh
+```
+
+This will generate:
+- HTML documentation in `build/docs/html/`
+- Certification documentation in `build/docs/certification/`
+- Documentation coverage report in `build/docs/doc_coverage_report.html`
+
+The documentation includes:
+- Requirements traceability
+- Design assurance level (DAL) verification
+- Performance requirements
+- Safety requirements
+- Test coverage
+- Certification evidence
+
+### Documentation Standards
+
+The code documentation follows strict standards to ensure compliance with DO-178C:
+
+- Each component is documented with its assigned Design Assurance Level (DAL)
+- Each function has comprehensive documentation including parameters and return values
+- Requirements are explicitly linked to implementation
+- Test cases are documented and linked to requirements
+- Performance metrics are documented and verified
+
+The documentation coverage report will identify any gaps in documentation that need to be addressed for certification.
+
 ## License
 
 This project is proprietary and confidential. All rights reserved.

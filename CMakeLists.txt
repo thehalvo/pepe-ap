@@ -29,7 +29,64 @@ add_subdirectory(test)
 enable_testing()
 
 # Documentation options
-option(BUILD_DOCUMENTATION "Build documentation" OFF)
+option(BUILD_DOCUMENTATION "Build documentation" ON)
+
+# Add Doxygen target if building documentation
+if(BUILD_DOCUMENTATION)
+  find_package(Doxygen)
+  if(DOXYGEN_FOUND)
+    message(STATUS "Doxygen found, configuring documentation build")
+    
+    # Doxygen will generate documentation in the docs directory
+    set(DOXYGEN_CONFIG_FILE ${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile)
+    
+    # Define key variables for Doxygen configuration
+    set(DOXYGEN_PROJECT_NAME "Autopilot System")
+    set(DOXYGEN_PROJECT_NUMBER ${PROJECT_VERSION})
+    set(DOXYGEN_PROJECT_BRIEF "DO-178C Certifiable Autopilot System")
+    set(DOXYGEN_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/docs)
+    set(DOXYGEN_WARN_LOGFILE ${CMAKE_CURRENT_BINARY_DIR}/doxygen_warnings.log)
+    
+    # Create output directory if it doesn't exist
+    file(MAKE_DIRECTORY ${DOXYGEN_OUTPUT_DIRECTORY})
+    
+    # Primary docs target
+    add_custom_target(docs
+      COMMAND ${DOXYGEN_EXECUTABLE} ${DOXYGEN_CONFIG_FILE}
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      COMMENT "Generating API documentation with Doxygen"
+      VERBATIM)
+      
+    # Certification documentation target
+    add_custom_target(cert_docs
+      COMMAND ${DOXYGEN_EXECUTABLE} ${DOXYGEN_CONFIG_FILE}
+      COMMAND ${CMAKE_COMMAND} -E echo "Generating certification documentation and requirements traceability matrix"
+      COMMAND ${CMAKE_COMMAND} -E copy_directory ${DOXYGEN_OUTPUT_DIRECTORY}/html ${DOXYGEN_OUTPUT_DIRECTORY}/certification
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      DEPENDS docs
+      COMMENT "Generating certification documentation for DO-178C"
+      VERBATIM)
+      
+    # Install documentation to standard location
+    install(DIRECTORY ${DOXYGEN_OUTPUT_DIRECTORY}/html
+            DESTINATION share/doc/${PROJECT_NAME}
+            COMPONENT documentation
+            OPTIONAL)
+            
+    # Print documentation info after build
+    add_custom_command(TARGET docs POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E echo "Documentation generated at ${DOXYGEN_OUTPUT_DIRECTORY}/html/index.html"
+      VERBATIM)
+  else()
+    message(WARNING "Doxygen not found, documentation will not be built")
+    # Optional auto-install of Doxygen on some platforms
+    if(${CMAKE_SYSTEM_NAME} MATCHES "Linux")
+      message(STATUS "You can install Doxygen on Ubuntu/Debian with: sudo apt-get install doxygen graphviz")
+    elseif(${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
+      message(STATUS "You can install Doxygen on macOS with: brew install doxygen graphviz")
+    endif()
+  endif()
+endif()
 
 # Output directory setup
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
