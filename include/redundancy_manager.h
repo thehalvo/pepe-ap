@@ -2,11 +2,13 @@
 #define REDUNDANCY_MANAGER_H
 
 #include "ap_types.h"
+#include "control_laws.h"
 #include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
 #include <vector>
+#include <string>
 
 namespace ap {
 
@@ -23,10 +25,17 @@ enum class ChannelStatus {
 /**
  * @brief Represents a redundant channel in the FCC
  * 
+ * Implementation of a single processing channel within a redundant 
+ * Flight Control Computer architecture.
+ * 
  * DAL: A (catastrophic failure condition)
  */
 class FCCChannel {
 public:
+    /**
+     * @brief Constructor
+     * @param channel_id Unique identifier for this channel
+     */
     FCCChannel(int channel_id);
     ~FCCChannel() = default;
     
@@ -61,18 +70,76 @@ public:
      * @return Channel ID
      */
     int getChannelId() const;
+    
+    /**
+     * @brief Get the channel health percentage
+     * @return Health percentage (0-100)
+     */
+    double getHealth() const;
+    
+    /**
+     * @brief Get the last cycle execution time
+     * @return Last cycle time in milliseconds
+     */
+    Milliseconds getLastCycleTime() const;
 
 private:
+    /**
+     * @brief Validate sensor data for reasonableness
+     * @param sensor_data Sensor data to validate
+     * @return true if valid, false otherwise
+     */
+    bool validateSensorData(const SensorData& sensor_data);
+    
+    /**
+     * @brief Validate control commands for reasonableness
+     * @param commands Control commands to validate
+     * @return true if valid, false otherwise
+     */
+    bool validateCommands(const ControlCommands& commands);
+    
+    /**
+     * @brief Degrade the channel health
+     * @param amount Amount to degrade (percentage points)
+     */
+    void degradeHealth(double amount);
+    
+    /**
+     * @brief Improve the channel health
+     * @param amount Amount to improve (percentage points)
+     */
+    void improveHealth(double amount);
+    
+    /**
+     * @brief Convert channel status to string
+     * @param status Channel status to convert
+     * @return String representation
+     */
+    std::string channelStatusToString(ChannelStatus status) const;
+
+    // Channel identification
     int channel_id_;
     ChannelStatus status_;
+    
+    // Channel health and performance metrics
+    double health_percentage_ = 100.0;
+    Milliseconds last_cycle_time_ = 0.0;
+    
+    // Last valid commands (used as fallback)
     ControlCommands last_commands_;
-    std::mutex mutex_;
+    
+    // Channel processing components
+    std::unique_ptr<ControlLawManager> control_law_manager_;
+    
+    // Synchronization
+    mutable std::mutex mutex_;
 };
 
 /**
  * @brief Manager for redundant channels in the FCC
  * 
- * Implements cross-checking and failover logic as per section 1.3
+ * Implements cross-checking and failover logic as per section 1.3 of the specification.
+ * Provides robust redundancy management with triple-channel architecture and voting.
  * 
  * DAL: A (catastrophic failure condition)
  */
@@ -83,16 +150,16 @@ public:
     
     /**
      * @brief Initialize the redundancy manager
-     * @param num_channels Number of redundant channels to manage
+     * @param num_channels Number of redundant channels to manage (default 3 for triplex)
      * @return Status code indicating success or failure
      */
-    StatusCode initialize(int num_channels = 2);
+    StatusCode initialize(int num_channels = 3);
     
     /**
      * @brief Process sensor data on all channels and select the best output
      * @param sensor_data Input sensor data
      * @param mode Current autopilot mode
-     * @return Selected control commands
+     * @return Selected control commands based on voting algorithm
      */
     ControlCommands process(const SensorData& sensor_data, AutopilotMode mode);
     
@@ -119,27 +186,54 @@ private:
     /**
      * @brief Cross-check control commands from different channels
      * @param commands Vector of control commands from each channel
+     * @param active_channels Vector of active channel IDs
      * @return true if cross-check passes, false otherwise
      */
-    bool crossCheckCommands(const std::vector<ControlCommands>& commands);
+    bool crossCheckCommands(const std::vector<ControlCommands>& commands,
+                          const std::vector<int>& active_channels);
     
     /**
-     * @brief Select the best control commands from available channels
+     * @brief Perform voting on control commands from available channels
      * @param commands Vector of control commands from each channel
-     * @return Selected control commands
+     * @param active_channels Vector of active channel IDs
+     * @return Selected control commands based on voting algorithm
      */
-    ControlCommands selectBestCommands(const std::vector<ControlCommands>& commands);
+    ControlCommands voteOnCommands(const std::vector<ControlCommands>& commands,
+                                 const std::vector<int>& active_channels);
     
     /**
      * @brief Detects channel failures based on command comparison
      * @param commands Vector of control commands from each channel
+     * @param active_channels Vector of active channel IDs
      */
-    void detectChannelFailures(const std::vector<ControlCommands>& commands);
+    void detectChannelFailures(const std::vector<ControlCommands>& commands,
+                            const std::vector<int>& active_channels);
+    
+    /**
+     * @brief Update the normal operation status based on channel health
+     */
+    void updateNormalOperationStatus();
+    
+    /**
+     * @brief Convert channel status to string
+     * @param status Channel status to convert
+     * @return String representation
+     */
+    std::string channelStatusToString(ChannelStatus status) const;
 
+    // Managed redundant channels
     std::vector<std::unique_ptr<FCCChannel>> channels_;
-    mutable std::mutex mutex_;
+    int num_channels_;
+    
+    // System status
+    bool normal_operation_;
     int active_channel_id_;
+    
+    // Timing
     std::chrono::steady_clock::time_point last_switch_time_;
+    
+    // Synchronization
+    mutable std::mutex mutex_;
 };
 
 } // namespace ap

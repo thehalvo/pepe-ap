@@ -1,5 +1,8 @@
 # Flight Control Computer unit tests
-add_executable(fcc_test fcc_test.cpp)
+add_executable(fcc_test 
+    fcc_test.cpp
+    redundancy_test.cpp
+)
 target_link_libraries(fcc_test PRIVATE 
     GTest::gtest 
     GTest::gtest_main

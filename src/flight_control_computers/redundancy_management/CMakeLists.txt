@@ -1,5 +1,6 @@
 # Add source files to parent library
 target_sources(fcc
     PRIVATE
-    # Source files will be listed here
+    redundancy_manager.cpp
+    fcc_channel.cpp
 )

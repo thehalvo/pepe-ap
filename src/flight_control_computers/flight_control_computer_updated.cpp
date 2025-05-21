@@ -12,14 +12,15 @@
 namespace ap {
 
 // Constructor
-FlightControlComputer::FlightControlComputer(Hertz update_rate)
+FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config, Hertz update_rate)
     : update_rate_(update_rate),
       cycle_time_ms_(1000.0 / update_rate),
       current_mode_(AutopilotMode::NONE),
       healthy_(true),
       running_(false),
       cpu_utilization_(0.0),
-      last_cycle_time_(0.0) {
+      last_cycle_time_(0.0),
+      aircraft_config_(config) {
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                "Flight Control Computer created with update rate: " + 
@@ -59,9 +60,9 @@ StatusCode FlightControlComputer::initialize() {
         return StatusCode::ERROR_GENERAL;
     }
     
-    // Initialize redundancy manager
-    AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL, "Initializing redundancy manager");
-    status = redundancy_manager_->initialize();
+    // Initialize redundancy manager with triplex configuration
+    AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL, "Initializing triplex redundancy manager");
+    status = redundancy_manager_->initialize(3); // Initialize with 3 channels for triplex redundancy
     if (status != StatusCode::OK) {
         AP_FCC_ERROR(FCCErrors::FCC_INITIALIZATION_FAILED,
                     "Failed to initialize redundancy manager");
@@ -324,13 +325,26 @@ ControlCommands FlightControlComputer::generateControlCommands() {
         return ControlCommands{};
     }
     
-    // Log the control law execution
+    // Log the redundancy manager processing
     AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
-                "Executing control laws for mode: " + autopilotModeToString(current_mode_));
+                "Processing sensor data through redundant channels for mode: " + 
+                 autopilotModeToString(current_mode_));
     
     try {
-        // Execute control laws based on current state and mode
-        ControlCommands commands = control_law_->executeAll(current_state_, current_mode_);
+        // Create a new sensor data object with current state
+        SensorData sensor_data;
+        sensor_data.state = current_state_;
+        sensor_data.airspeed_valid = true;
+        sensor_data.altitude_valid = true;
+        sensor_data.attitude_valid = true;
+        sensor_data.rates_valid = true;
+        sensor_data.aoa_valid = true;
+        
+        // Process through redundancy manager to get voted commands
+        ControlCommands commands = redundancy_manager_->process(sensor_data, current_mode_);
+        
+        // Check if the fault detector has identified any issues with the commands
+        fault_detector_->detectFaults(sensor_data, commands);
         
         // Validate the commands are within safe ranges
         if (std::abs(commands.elevator) > 1.0 || 
@@ -356,7 +370,8 @@ ControlCommands FlightControlComputer::generateControlCommands() {
         return commands;
     } catch (const std::exception& e) {
         AP_FCC_CRITICAL(FCCErrors::CONTROL_LAW_EXECUTION_ERROR,
-                      "Exception during control law execution: " + std::string(e.what()));
+                      "Exception during redundant control command generation: " + 
+                      std::string(e.what()));
         
         // Return neutral controls on error
         return ControlCommands{};
@@ -401,21 +416,40 @@ void FlightControlComputer::performHealthCheck() {
     
     // Check redundancy manager status
     if (!redundancy_manager_->isNormal()) {
-        AP_FCC_WARNING(FCCErrors::CHANNEL_SYNCHRONIZATION_ERROR,
-                     "Redundancy manager in degraded state, active channels: " + 
-                     std::to_string(redundancy_manager_->getActiveChannelCount()));
+        int active_channels = redundancy_manager_->getActiveChannelCount();
         
-        // Don't mark as unhealthy yet, as we may still have functioning channels
-        if (redundancy_manager_->getActiveChannelCount() == 0) {
+        if (active_channels == 0) {
             AP_FCC_CRITICAL(FCCErrors::NO_ACTIVE_CHANNELS_REMAINING,
                           "No active redundant channels remaining");
             healthy_ = false;
             return;
         }
+        else if (active_channels == 1) {
+            AP_FCC_ERROR(FCCErrors::REDUNDANCY_REDUCED_TO_SINGLE_CHANNEL,
+                        "Critical redundancy degradation: only 1 active channel remaining");
+            healthy_ = false;
+            return;
+        }
+        else if (active_channels == 2) {
+            // For a triplex system, having 2 active channels is still acceptable
+            // but we should log a warning
+            AP_FCC_WARNING(FCCErrors::CHANNEL_SYNCHRONIZATION_ERROR,
+                         "Redundancy manager in degraded state: 2 active channels, 1 failed/degraded");
+            
+            // We're still healthy with 2 channels (degraded but acceptable)
+            healthy_ = true;
+        }
     }
-    
-    // All checks passed, FCC is healthy
-    healthy_ = true;
+    else {
+        // Redundancy manager is in normal state (all channels active)
+        AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
+                    "Redundancy status: NORMAL with " + 
+                    std::to_string(redundancy_manager_->getActiveChannelCount()) + 
+                    " active channels");
+        
+        // All checks passed, FCC is healthy
+        healthy_ = true;
+    }
 }
 
 // Helper function to convert autopilot mode to string
