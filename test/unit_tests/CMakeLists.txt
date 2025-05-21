@@ -15,6 +15,9 @@ add_subdirectory(flight_envelope_protection)
 # Stall Protection
 add_subdirectory(stall_protection)
 
+# Visualization
+add_subdirectory(visualization)
+
 # Set compiler flags for unit tests
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra")
 
@@ -44,6 +47,7 @@ target_link_libraries(mock_hardware_tests
     data_fusion
     flight_envelope_protection
     stall_protection
+    visualization
 )
 
 # Add test to ctest
