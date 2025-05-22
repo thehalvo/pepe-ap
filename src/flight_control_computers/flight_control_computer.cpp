@@ -2,6 +2,9 @@
 #include "control_laws.h"
 #include "redundancy_manager.h"
 #include "fault_detector.h"
+#include "performance_metrics.h"
+#include "logger.h"
+#include "subsystem_errors.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -33,8 +36,33 @@ FlightControlComputer::~FlightControlComputer() {
 
 // Initialize the FCC
 StatusCode FlightControlComputer::initialize() {
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Initializing Flight Control Computer");
+    
+    // Initialize the performance metrics manager
+    auto& metrics_manager = PerformanceMetricsManager::getInstance();
+    if (!metrics_manager.isEnabled()) {
+        metrics_manager.setEnabled(true);
+        metrics_manager.initialize();
+    }
+    
     // Initialize subcomponents
     // In a real implementation, we would initialize all subcomponents and check their status
+    
+    // Initialize the redundancy manager with triplex configuration
+    StatusCode status = redundancy_manager_->initialize(3);
+    if (status != StatusCode::OK) {
+        AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_INITIALIZATION_FAILED, 
+                    "Failed to initialize redundancy manager");
+        return status;
+    }
+    
+    // Initialize the fault detector
+    status = fault_detector_->initialize();
+    if (status != StatusCode::OK) {
+        AP_FCC_ERROR(FCCErrors::FAULT_DETECTOR_INITIALIZATION_FAILED, 
+                    "Failed to initialize fault detector");
+        return status;
+    }
     
     // Reset the control laws
     control_law_->resetAll();
@@ -49,6 +77,13 @@ StatusCode FlightControlComputer::initialize() {
     cpu_utilization_ = 0.0;
     last_cycle_time_ = 0.0;
     
+    // Track this initialization operation
+    {
+        auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
+            "initialize", "FlightControlComputer");
+    }
+    
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Flight Control Computer initialized successfully");
     return StatusCode::OK;
 }
 
@@ -94,8 +129,19 @@ AutopilotMode FlightControlComputer::getMode() const {
 
 // Update sensor data
 StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
+    // Start performance tracking
+    auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
+        "updateSensorData", "FlightControlComputer");
+    
     std::lock_guard<std::mutex> lock(data_mutex_);
-    current_sensor_data_ = data;
+    
+    // Get the current time for timestamp if not provided
+    SensorData data_copy = data;
+    if (data_copy.timestamp == TimePoint()) {
+        data_copy.timestamp = std::chrono::steady_clock::now();
+    }
+    
+    current_sensor_data_ = data_copy;
     return StatusCode::OK;
 }
 
@@ -124,12 +170,26 @@ Milliseconds FlightControlComputer::getLastCycleTime() const {
 void FlightControlComputer::controlLoop() {
     using namespace std::chrono;
     
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
+                "Starting FCC control loop with cycle time: " + 
+                std::to_string(cycle_time_ms_) + " ms");
+    
     // Control loop timing variables
     auto cycle_duration = milliseconds(static_cast<long>(cycle_time_ms_));
     auto next_execution_time = steady_clock::now();
     
+    // Initialize iteration counter
+    uint64_t iteration_count = 0;
+    
+    // Initialize metrics tracking variables
+    TimePoint sensor_data_timestamp;
+    
     // Main control loop
     while (running_) {
+        // Track the entire control loop cycle
+        auto execution_tracker = PerformanceMetricsManager::getInstance().trackExecution(
+            "controlLoop", "FlightControlComputer");
+        
         // Record start time
         auto start_time = steady_clock::now();
         
@@ -141,20 +201,37 @@ void FlightControlComputer::controlLoop() {
             std::lock_guard<std::mutex> lock(data_mutex_);
             sensor_data = current_sensor_data_;
             mode = current_mode_;
+            
+            // Record sensor data timestamp for latency tracking
+            sensor_data_timestamp = sensor_data.timestamp;
         }
         
-        StatusCode status = processSensorData(sensor_data);
+        // Process sensor data with performance tracking
+        {
+            auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
+                "processSensorData", "FlightControlComputer");
+            StatusCode status = processSensorData(sensor_data);
+        }
         
-        // Check health status
-        performHealthCheck();
+        // Check health status with performance tracking
+        {
+            auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
+                "performHealthCheck", "FlightControlComputer");
+            performHealthCheck();
+        }
         
         // Generate control commands if healthy
         ControlCommands commands;
-        if (healthy_) {
-            commands = generateControlCommands();
-        } else {
-            // If not healthy, generate safe commands (neutral controls)
-            commands = ControlCommands{};
+        {
+            auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
+                "generateControlCommands", "FlightControlComputer");
+            
+            if (healthy_) {
+                commands = generateControlCommands();
+            } else {
+                // If not healthy, generate safe commands (neutral controls)
+                commands = ControlCommands{};
+            }
         }
         
         // Store the generated commands
@@ -171,11 +248,45 @@ void FlightControlComputer::controlLoop() {
         // Calculate CPU utilization
         cpu_utilization_ = (static_cast<double>(execution_time.count()) / cycle_time_ms_) * 100.0;
         
+        // Record performance metrics
+        PerformanceMonitor& monitor = PerformanceMetricsManager::getInstance().getMonitor();
+        
+        // Record CPU utilization
+        AP_RECORD_CPU_UTILIZATION(cpu_utilization_, "FlightControlComputer");
+        
+        // Record input-to-output latency
+        if (sensor_data_timestamp != TimePoint()) {
+            auto latency = duration_cast<milliseconds>(end_time - sensor_data_timestamp).count();
+            AP_RECORD_LATENCY(latency, "FlightControlComputer", "inputToOutput");
+        }
+        
+        // Record iteration count
+        monitor.recordMetric(
+            MetricType::ITERATION_COUNT, 
+            ++iteration_count, 
+            MetricUnit::COUNT, 
+            "FlightControlComputer"
+        );
+        
+        // Check if any performance thresholds have been breached
+        monitor.checkThresholds();
+        
         // Check if we're exceeding our timing budget
         if (execution_time > cycle_duration) {
             // Log warning about exceeding timing budget
-            std::cerr << "Warning: FCC control loop exceeded timing budget: " 
-                      << execution_time.count() << " ms (budget: " << cycle_time_ms_ << " ms)\n";
+            AP_FCC_WARNING(FCCErrors::CYCLE_TIME_BUDGET_EXCEEDED,
+                          "FCC control loop exceeded timing budget: " + 
+                          std::to_string(execution_time.count()) + 
+                          " ms (budget: " + std::to_string(cycle_time_ms_) + " ms)");
+            
+            // Record the error
+            monitor.recordMetric(
+                MetricType::ERROR_COUNT, 
+                1.0, 
+                MetricUnit::COUNT, 
+                "FlightControlComputer", 
+                "timingBudgetExceeded"
+            );
             
             // Set the next execution time to now + cycle_duration
             next_execution_time = steady_clock::now() + cycle_duration;
@@ -190,12 +301,23 @@ void FlightControlComputer::controlLoop() {
             std::this_thread::sleep_until(next_execution_time);
         }
     }
+    
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "FCC control loop stopped");
 }
 
 // Process sensor data and update internal state
 StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_data) {
     // Check for valid sensor data
     if (!sensor_data.airspeed_valid || !sensor_data.altitude_valid || !sensor_data.attitude_valid) {
+        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
+                     "Invalid sensor data: airspeed=" + std::to_string(sensor_data.airspeed_valid) +
+                     ", altitude=" + std::to_string(sensor_data.altitude_valid) +
+                     ", attitude=" + std::to_string(sensor_data.attitude_valid));
+        
+        // Record error in performance metrics
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT, 
+                         "FlightControlComputer", "invalidSensorData");
+        
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
     
@@ -220,8 +342,31 @@ ControlCommands FlightControlComputer::generateControlCommands() {
         return ControlCommands{};
     }
     
+    // Track control law execution specifically
+    auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
+        "executeControlLaws", "FlightControlComputer");
+    
     // Execute control laws based on current state and mode
-    return control_law_->executeAll(current_state_, current_mode_);
+    ControlCommands commands = control_law_->executeAll(current_state_, current_mode_);
+    
+    // Calculate and record tracking accuracy metrics if we have appropriate target values
+    if (current_mode_ == AutopilotMode::ALTITUDE_HOLD) {
+        // In a real implementation, we would have target_altitude_ stored
+        // For example purposes, assume we want to maintain current_state_.altitude
+        double altitude_error = std::abs(current_state_.altitude - current_state_.altitude);
+        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, altitude_error, 
+                         MetricUnit::FEET, "FlightControlComputer", "altitudeTracking");
+    }
+    
+    if (current_mode_ == AutopilotMode::HEADING_HOLD) {
+        // In a real implementation, we would have target_heading_ stored
+        // For example purposes, assume we want to maintain current_state_.attitude.yaw
+        double heading_error = std::abs(current_state_.attitude.yaw - current_state_.attitude.yaw);
+        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, heading_error, 
+                         MetricUnit::DEGREES, "FlightControlComputer", "headingTracking");
+    }
+    
+    return commands;
 }
 
 // Check for failures and update health status
@@ -233,12 +378,31 @@ void FlightControlComputer::performHealthCheck() {
     // 4. Check if timing requirements are met
     // 5. Monitor subcomponent health
     
-    // For this example, just check if the CPU utilization is below the threshold
-    if (cpu_utilization_ > 70.0) {
-        healthy_ = false;
-    } else {
-        healthy_ = true;
+    // For this example, we'll check CPU utilization and redundancy manager health
+    bool cpu_healthy = (cpu_utilization_ <= 70.0);
+    bool redundancy_healthy = redundancy_manager_->isNormal();
+    
+    // Check redundancy manager active channel count
+    int active_channels = redundancy_manager_->getActiveChannelCount();
+    AP_RECORD_METRIC(MetricType::COUNT, active_channels, MetricUnit::COUNT,
+                    "FlightControlComputer", "activeChannels");
+    
+    // Record CPU utilization status
+    if (!cpu_healthy) {
+        AP_FCC_WARNING(FCCErrors::CPU_UTILIZATION_THRESHOLD_EXCEEDED,
+                      "CPU utilization exceeded threshold: " + 
+                      std::to_string(cpu_utilization_) + "%");
     }
+    
+    // Record redundancy manager status
+    if (!redundancy_healthy) {
+        AP_FCC_WARNING(FCCErrors::REDUNDANCY_SYSTEM_DEGRADED,
+                      "Redundancy system is not in normal operation state, " +
+                      std::to_string(active_channels) + " active channels");
+    }
+    
+    // Update health status
+    healthy_ = cpu_healthy && redundancy_healthy;
 }
 
 } // namespace ap

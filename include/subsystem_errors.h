@@ -56,6 +56,15 @@ namespace FCCErrors {
     constexpr ErrorCode CHANNEL_SYNCHRONIZATION_ERROR = static_cast<ErrorCode>(3009);
     constexpr ErrorCode CONTROL_AUTHORITY_LIMIT_REACHED = static_cast<ErrorCode>(3010);
     constexpr ErrorCode FLIGHT_PATH_TRACKING_ERROR = static_cast<ErrorCode>(3011);
+    constexpr ErrorCode CYCLE_TIME_BUDGET_EXCEEDED = static_cast<ErrorCode>(3012);
+    constexpr ErrorCode CPU_UTILIZATION_THRESHOLD_EXCEEDED = static_cast<ErrorCode>(3013);
+    constexpr ErrorCode REDUNDANCY_SYSTEM_DEGRADED = static_cast<ErrorCode>(3014);
+    constexpr ErrorCode INVALID_SENSOR_DATA = static_cast<ErrorCode>(3015);
+    constexpr ErrorCode PERFORMANCE_THRESHOLD_BREACHED = static_cast<ErrorCode>(3016);
+    constexpr ErrorCode TRACKING_ACCURACY_ERROR = static_cast<ErrorCode>(3017);
+    constexpr ErrorCode LATENCY_THRESHOLD_EXCEEDED = static_cast<ErrorCode>(3018);
+    constexpr ErrorCode REDUNDANCY_MANAGER_INITIALIZATION_FAILED = static_cast<ErrorCode>(3019);
+    constexpr ErrorCode FAULT_DETECTOR_INITIALIZATION_FAILED = static_cast<ErrorCode>(3020);
 }
 
 /**

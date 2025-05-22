@@ -100,6 +100,7 @@ struct SensorData {
     bool attitude_valid = false;
     bool aoa_valid = false;
     bool rates_valid = false;
+    TimePoint timestamp = std::chrono::steady_clock::now(); // Timestamp when data was acquired
 };
 
 /**
