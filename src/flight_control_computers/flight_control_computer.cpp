@@ -220,6 +220,13 @@ void FlightControlComputer::controlLoop() {
             performHealthCheck();
         }
         
+        // Perform comprehensive fault detection with cross-channel data
+        {
+            auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
+                "comprehensiveFaultDetection", "FlightControlComputer");
+            performComprehensiveFaultDetection(sensor_data, execution_time.count());
+        }
+        
         // Generate control commands if healthy
         ControlCommands commands;
         {
@@ -403,6 +410,86 @@ void FlightControlComputer::performHealthCheck() {
     
     // Update health status
     healthy_ = cpu_healthy && redundancy_healthy;
+}
+
+// Perform comprehensive fault detection with cross-channel analysis
+void FlightControlComputer::performComprehensiveFaultDetection(const SensorData& sensor_data, Milliseconds cycle_time_ms) {
+    // Collect sensor data from all channels via redundancy manager
+    std::vector<SensorData> sensor_data_list;
+    std::vector<ControlCommands> commands_list;
+    
+    // For single-channel operation, add the current sensor data
+    sensor_data_list.push_back(sensor_data);
+    
+    // If we have redundancy manager, get data from all channels
+    if (redundancy_manager_) {
+        // In a real implementation, we would get sensor data from all channels
+        // For now, we simulate by adding the same data multiple times
+        // This would be replaced with actual cross-channel data collection
+        for (int i = 0; i < redundancy_manager_->getActiveChannelCount(); ++i) {
+            sensor_data_list.push_back(sensor_data);
+        }
+    }
+    
+    // Get current control commands
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        commands_list.push_back(control_commands_);
+        
+        // Add redundant channel commands if available
+        if (redundancy_manager_) {
+            for (int i = 0; i < redundancy_manager_->getActiveChannelCount(); ++i) {
+                commands_list.push_back(control_commands_);
+            }
+        }
+    }
+    
+    // Perform comprehensive fault detection
+    bool faults_detected = fault_detector_->detectFaultsComprehensive(
+        sensor_data_list,
+        commands_list,
+        cycle_time_ms,
+        cpu_utilization_
+    );
+    
+    // Update health status based on fault detection results
+    if (faults_detected) {
+        auto highest_severity = fault_detector_->getHighestSeverity();
+        
+        // If we have critical faults, mark system as unhealthy
+        if (highest_severity == FaultSeverity::CRITICAL) {
+            healthy_ = false;
+            AP_FCC_CRITICAL(FCCErrors::FCC_CRITICAL_FAULT,
+                           "Critical fault detected - FCC marked as unhealthy");
+        }
+        // For major faults, log warnings but keep system operational
+        else if (highest_severity == FaultSeverity::MAJOR) {
+            AP_FCC_WARNING(FCCErrors::FCC_MAJOR_FAULT,
+                          "Major fault detected - system continues with degraded performance");
+        }
+        
+        // Update performance metrics with fault information
+        auto fault_stats = fault_detector_->getStatistics();
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, fault_stats.total_faults_detected, 
+                        MetricUnit::COUNT, "FlightControlComputer", "totalFaultsDetected");
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, fault_stats.critical_faults, 
+                        MetricUnit::COUNT, "FlightControlComputer", "criticalFaults");
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, fault_stats.major_faults, 
+                        MetricUnit::COUNT, "FlightControlComputer", "majorFaults");
+        
+        // Log fault detection timing performance
+        AP_RECORD_METRIC(MetricType::LATENCY, fault_stats.max_detection_time, 
+                        MetricUnit::MILLISECONDS, "FlightControlComputer", "maxFaultDetectionTime");
+        AP_RECORD_METRIC(MetricType::LATENCY, fault_stats.avg_detection_time, 
+                        MetricUnit::MILLISECONDS, "FlightControlComputer", "avgFaultDetectionTime");
+    }
+    
+    // Check if fault detection itself is meeting DO-178C timing requirements
+    if (fault_detector_->getStatistics().max_detection_time > 100.0) {
+        AP_FCC_WARNING(FCCErrors::FAULT_DETECTOR_TIMEOUT,
+                      "Fault detection exceeding 100ms requirement: " + 
+                      std::to_string(fault_detector_->getStatistics().max_detection_time) + " ms");
+    }
 }
 
 } // namespace ap

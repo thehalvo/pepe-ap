@@ -124,6 +124,13 @@ private:
      * @brief Check for failures and update health status
      */
     void performHealthCheck();
+    
+    /**
+     * @brief Perform comprehensive fault detection with cross-channel analysis
+     * @param sensor_data Current sensor data
+     * @param cycle_time_ms Current cycle execution time in milliseconds
+     */
+    void performComprehensiveFaultDetection(const SensorData& sensor_data, Milliseconds cycle_time_ms);
 
     // Control loop parameters
     Hertz update_rate_;
