@@ -2,10 +2,48 @@
 #define CONTROL_LAWS_H
 
 #include "ap_types.h"
+#include "aircraft_configuration.h"
 #include <array>
 #include <memory>
 
 namespace ap {
+
+// Forward declarations
+class FlightEnvelopeProtection;
+class StallProtectionSystem;
+
+/**
+ * @brief Flight phase for control law adaptation
+ */
+enum class FlightPhase {
+    TAKEOFF,        // Takeoff phase
+    CLIMB,          // Climb phase  
+    CRUISE,         // Cruise phase
+    DESCENT,        // Descent phase
+    APPROACH,       // Approach phase
+    LANDING,        // Landing phase
+    GO_AROUND       // Go-around phase
+};
+
+/**
+ * @brief Control law gains structure for different flight phases
+ */
+struct ControlGains {
+    double proportional = 1.0;
+    double integral = 0.1;
+    double derivative = 0.5;
+    double feed_forward = 0.0;
+};
+
+/**
+ * @brief Control law limits for safety
+ */
+struct ControlLimits {
+    double max_command = 1.0;      // Maximum control command
+    double min_command = -1.0;     // Minimum control command
+    double max_rate = 10.0;        // Maximum rate of change (units/sec)
+    double max_integral = 5.0;     // Anti-windup limit for integral term
+};
 
 /**
  * @brief Interface for a generic control law
@@ -20,9 +58,12 @@ public:
      * @brief Execute the control law
      * @param state Current aircraft state
      * @param mode Current autopilot mode
+     * @param phase Current flight phase
+     * @param dt Time delta since last execution
      * @return Control commands
      */
-    virtual ControlCommands execute(const AircraftState& state, AutopilotMode mode) = 0;
+    virtual ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
+                                   FlightPhase phase, double dt) = 0;
     
     /**
      * @brief Reset the control law's internal state
@@ -35,6 +76,18 @@ public:
      * @return true if valid, false otherwise
      */
     virtual bool isValid(const AircraftState& state) const = 0;
+    
+    /**
+     * @brief Set flight envelope protection system
+     * @param fep Flight envelope protection system
+     */
+    virtual void setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) = 0;
+    
+    /**
+     * @brief Set stall protection system
+     * @param sps Stall protection system
+     */
+    virtual void setSPS(std::shared_ptr<StallProtectionSystem> sps) = 0;
 };
 
 /**
@@ -46,16 +99,23 @@ public:
  */
 class PitchControlLaw : public ControlLaw {
 public:
-    PitchControlLaw();
+    /**
+     * @brief Constructor
+     * @param config Aircraft configuration
+     */
+    explicit PitchControlLaw(const AircraftConfiguration& config);
     ~PitchControlLaw() override = default;
     
     /**
      * @brief Execute the pitch control law
      * @param state Current aircraft state
      * @param mode Current autopilot mode
+     * @param phase Current flight phase
+     * @param dt Time delta since last execution
      * @return Control commands (only elevator is set)
      */
-    ControlCommands execute(const AircraftState& state, AutopilotMode mode) override;
+    ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
+                           FlightPhase phase, double dt) override;
     
     /**
      * @brief Reset the pitch control law's internal state
@@ -70,6 +130,18 @@ public:
     bool isValid(const AircraftState& state) const override;
     
     /**
+     * @brief Set flight envelope protection system
+     * @param fep Flight envelope protection system
+     */
+    void setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) override;
+    
+    /**
+     * @brief Set stall protection system
+     * @param sps Stall protection system
+     */
+    void setSPS(std::shared_ptr<StallProtectionSystem> sps) override;
+    
+    /**
      * @brief Set the target altitude for altitude hold mode
      * @param altitude Target altitude in feet
      */
@@ -80,23 +152,89 @@ public:
      * @param vertical_speed Target vertical speed in feet per minute
      */
     void setTargetVerticalSpeed(double vertical_speed);
+    
+    /**
+     * @brief Set target pitch attitude
+     * @param pitch Target pitch in degrees
+     */
+    void setTargetPitch(Degrees pitch);
+    
+    /**
+     * @brief Set glide slope for approach
+     * @param glide_slope Glide slope in degrees (negative for descent)
+     */
+    void setGlideSlope(Degrees glide_slope);
 
 private:
-    // Control gains
-    double proportional_gain_;
-    double integral_gain_;
-    double derivative_gain_;
+    /**
+     * @brief Get control gains for current flight phase
+     * @param phase Current flight phase
+     * @return Control gains
+     */
+    ControlGains getGainsForPhase(FlightPhase phase) const;
+    
+    /**
+     * @brief Apply rate limiting to control command
+     * @param command Desired command
+     * @param dt Time delta
+     * @return Rate-limited command
+     */
+    double applyRateLimiting(double command, double dt);
+    
+    /**
+     * @brief Calculate altitude hold pitch command
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     * @param dt Time delta
+     * @return Pitch command
+     */
+    double calculateAltitudeHoldCommand(const AircraftState& state, FlightPhase phase, double dt);
+    
+    /**
+     * @brief Calculate vertical speed hold pitch command
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     * @param dt Time delta
+     * @return Pitch command
+     */
+    double calculateVerticalSpeedCommand(const AircraftState& state, FlightPhase phase, double dt);
+    
+    /**
+     * @brief Calculate pitch attitude hold command
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     * @param dt Time delta
+     * @return Pitch command
+     */
+    double calculatePitchAttitudeCommand(const AircraftState& state, FlightPhase phase, double dt);
+
+    // Aircraft configuration
+    AircraftConfiguration aircraft_config_;
+    
+    // Safety systems
+    std::shared_ptr<FlightEnvelopeProtection> fep_;
+    std::shared_ptr<StallProtectionSystem> sps_;
+    
+    // Control gains for different flight phases
+    std::array<ControlGains, 7> phase_gains_;
+    ControlLimits limits_;
     
     // Target values
     Feet target_altitude_;
-    double target_vertical_speed_;
+    double target_vertical_speed_;    // feet per minute
+    Degrees target_pitch_;
+    Degrees glide_slope_;
     
-    // Previous error and integral terms for PID control
+    // Previous values for derivative and rate limiting
     double previous_error_;
     double error_integral_;
-    
-    // Last execution time for derivative calculations
+    double previous_command_;
+    Feet previous_altitude_;
     TimePoint last_execution_time_;
+    
+    // Filtered values for noise reduction
+    double filtered_altitude_error_;
+    double filtered_vertical_speed_;
 };
 
 /**
@@ -108,16 +246,23 @@ private:
  */
 class RollControlLaw : public ControlLaw {
 public:
-    RollControlLaw();
+    /**
+     * @brief Constructor
+     * @param config Aircraft configuration
+     */
+    explicit RollControlLaw(const AircraftConfiguration& config);
     ~RollControlLaw() override = default;
     
     /**
      * @brief Execute the roll control law
      * @param state Current aircraft state
      * @param mode Current autopilot mode
+     * @param phase Current flight phase
+     * @param dt Time delta since last execution
      * @return Control commands (only aileron is set)
      */
-    ControlCommands execute(const AircraftState& state, AutopilotMode mode) override;
+    ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
+                           FlightPhase phase, double dt) override;
     
     /**
      * @brief Reset the roll control law's internal state
@@ -132,6 +277,18 @@ public:
     bool isValid(const AircraftState& state) const override;
     
     /**
+     * @brief Set flight envelope protection system
+     * @param fep Flight envelope protection system
+     */
+    void setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) override;
+    
+    /**
+     * @brief Set stall protection system
+     * @param sps Stall protection system
+     */
+    void setSPS(std::shared_ptr<StallProtectionSystem> sps) override;
+    
+    /**
      * @brief Set the target heading for heading hold mode
      * @param heading Target heading in degrees
      */
@@ -142,23 +299,89 @@ public:
      * @param bank_angle Target bank angle in degrees
      */
     void setTargetBankAngle(Degrees bank_angle);
+    
+    /**
+     * @brief Set the target track for navigation
+     * @param track Target ground track in degrees
+     */
+    void setTargetTrack(Degrees track);
+    
+    /**
+     * @brief Set localizer deviation for approach
+     * @param deviation Localizer deviation in degrees
+     */
+    void setLocalizerDeviation(Degrees deviation);
 
 private:
-    // Control gains
-    double proportional_gain_;
-    double integral_gain_;
-    double derivative_gain_;
+    /**
+     * @brief Get control gains for current flight phase
+     * @param phase Current flight phase
+     * @return Control gains
+     */
+    ControlGains getGainsForPhase(FlightPhase phase) const;
+    
+    /**
+     * @brief Apply rate limiting to control command
+     * @param command Desired command
+     * @param dt Time delta
+     * @return Rate-limited command
+     */
+    double applyRateLimiting(double command, double dt);
+    
+    /**
+     * @brief Calculate heading hold bank command
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     * @param dt Time delta
+     * @return Bank command
+     */
+    double calculateHeadingHoldCommand(const AircraftState& state, FlightPhase phase, double dt);
+    
+    /**
+     * @brief Calculate bank attitude hold command
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     * @param dt Time delta
+     * @return Bank command
+     */
+    double calculateBankAttitudeCommand(const AircraftState& state, FlightPhase phase, double dt);
+    
+    /**
+     * @brief Calculate approach localizer command
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     * @param dt Time delta
+     * @return Bank command
+     */
+    double calculateLocalizerCommand(const AircraftState& state, FlightPhase phase, double dt);
+
+    // Aircraft configuration
+    AircraftConfiguration aircraft_config_;
+    
+    // Safety systems
+    std::shared_ptr<FlightEnvelopeProtection> fep_;
+    std::shared_ptr<StallProtectionSystem> sps_;
+    
+    // Control gains for different flight phases
+    std::array<ControlGains, 7> phase_gains_;
+    ControlLimits limits_;
     
     // Target values
     Degrees target_heading_;
     Degrees target_bank_angle_;
+    Degrees target_track_;
+    Degrees localizer_deviation_;
     
-    // Previous error and integral terms for PID control
+    // Previous values for derivative and rate limiting
     double previous_error_;
     double error_integral_;
-    
-    // Last execution time for derivative calculations
+    double previous_command_;
+    double previous_heading_;
     TimePoint last_execution_time_;
+    
+    // Filtered values for noise reduction
+    double filtered_heading_error_;
+    double filtered_bank_angle_;
 };
 
 /**
@@ -170,16 +393,23 @@ private:
  */
 class YawControlLaw : public ControlLaw {
 public:
-    YawControlLaw();
+    /**
+     * @brief Constructor
+     * @param config Aircraft configuration
+     */
+    explicit YawControlLaw(const AircraftConfiguration& config);
     ~YawControlLaw() override = default;
     
     /**
      * @brief Execute the yaw control law
      * @param state Current aircraft state
      * @param mode Current autopilot mode
+     * @param phase Current flight phase
+     * @param dt Time delta since last execution
      * @return Control commands (only rudder is set)
      */
-    ControlCommands execute(const AircraftState& state, AutopilotMode mode) override;
+    ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
+                           FlightPhase phase, double dt) override;
     
     /**
      * @brief Reset the yaw control law's internal state
@@ -194,26 +424,88 @@ public:
     bool isValid(const AircraftState& state) const override;
     
     /**
+     * @brief Set flight envelope protection system
+     * @param fep Flight envelope protection system
+     */
+    void setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) override;
+    
+    /**
+     * @brief Set stall protection system
+     * @param sps Stall protection system
+     */
+    void setSPS(std::shared_ptr<StallProtectionSystem> sps) override;
+    
+    /**
      * @brief Set the target sideslip angle
      * @param sideslip Target sideslip angle in degrees
      */
     void setTargetSideslip(Degrees sideslip);
+    
+    /**
+     * @brief Set turn coordination mode
+     * @param enabled true to enable turn coordination
+     */
+    void setTurnCoordination(bool enabled);
 
 private:
-    // Control gains
-    double proportional_gain_;
-    double integral_gain_;
-    double derivative_gain_;
+    /**
+     * @brief Get control gains for current flight phase
+     * @param phase Current flight phase
+     * @return Control gains
+     */
+    ControlGains getGainsForPhase(FlightPhase phase) const;
+    
+    /**
+     * @brief Apply rate limiting to control command
+     * @param command Desired command
+     * @param dt Time delta
+     * @return Rate-limited command
+     */
+    double applyRateLimiting(double command, double dt);
+    
+    /**
+     * @brief Calculate turn coordination command
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     * @param dt Time delta
+     * @return Rudder command for turn coordination
+     */
+    double calculateTurnCoordinationCommand(const AircraftState& state, FlightPhase phase, double dt);
+    
+    /**
+     * @brief Calculate sideslip control command
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     * @param dt Time delta
+     * @return Rudder command for sideslip control
+     */
+    double calculateSideslipCommand(const AircraftState& state, FlightPhase phase, double dt);
+
+    // Aircraft configuration
+    AircraftConfiguration aircraft_config_;
+    
+    // Safety systems
+    std::shared_ptr<FlightEnvelopeProtection> fep_;
+    std::shared_ptr<StallProtectionSystem> sps_;
+    
+    // Control gains for different flight phases
+    std::array<ControlGains, 7> phase_gains_;
+    ControlLimits limits_;
     
     // Target values
     Degrees target_sideslip_;
+    bool turn_coordination_enabled_;
     
-    // Previous error and integral terms for PID control
+    // Previous values for derivative and rate limiting
     double previous_error_;
     double error_integral_;
-    
-    // Last execution time for derivative calculations
+    double previous_command_;
+    double previous_roll_rate_;
     TimePoint last_execution_time_;
+    
+    // Filtered values for noise reduction
+    double filtered_sideslip_;
+    double filtered_roll_rate_;
 };
 
 /**
@@ -225,21 +517,60 @@ private:
  */
 class ControlLawManager {
 public:
-    ControlLawManager();
+    /**
+     * @brief Constructor
+     * @param config Aircraft configuration
+     */
+    explicit ControlLawManager(const AircraftConfiguration& config);
     ~ControlLawManager() = default;
     
     /**
      * @brief Execute all control laws
      * @param state Current aircraft state
      * @param mode Current autopilot mode
+     * @param phase Current flight phase
+     * @param dt Time delta since last execution
      * @return Combined control commands
      */
-    ControlCommands executeAll(const AircraftState& state, AutopilotMode mode);
+    ControlCommands executeAll(const AircraftState& state, AutopilotMode mode, 
+                              FlightPhase phase, double dt);
     
     /**
      * @brief Reset all control laws
      */
     void resetAll();
+    
+    /**
+     * @brief Set flight envelope protection for all control laws
+     * @param fep Flight envelope protection system
+     */
+    void setFEP(std::shared_ptr<FlightEnvelopeProtection> fep);
+    
+    /**
+     * @brief Set stall protection for all control laws
+     * @param sps Stall protection system
+     */
+    void setSPS(std::shared_ptr<StallProtectionSystem> sps);
+    
+    /**
+     * @brief Set current flight phase
+     * @param phase Current flight phase
+     */
+    void setFlightPhase(FlightPhase phase);
+    
+    /**
+     * @brief Get current flight phase
+     * @return Current flight phase
+     */
+    FlightPhase getFlightPhase() const;
+    
+    /**
+     * @brief Automatically determine flight phase from aircraft state
+     * @param state Current aircraft state
+     * @param mode Current autopilot mode
+     * @return Determined flight phase
+     */
+    FlightPhase determineFlightPhase(const AircraftState& state, AutopilotMode mode) const;
     
     /**
      * @brief Get the pitch control law
@@ -258,11 +589,49 @@ public:
      * @return Reference to the yaw control law
      */
     YawControlLaw& getYawControlLaw();
+    
+    /**
+     * @brief Validate control command outputs for safety
+     * @param commands Control commands to validate
+     * @param state Current aircraft state
+     * @return Validated and potentially limited commands
+     */
+    ControlCommands validateCommands(const ControlCommands& commands, const AircraftState& state);
 
 private:
+    /**
+     * @brief Apply cross-channel coordination
+     * @param commands Control commands to coordinate
+     * @param state Current aircraft state
+     * @param phase Current flight phase
+     */
+    void applyCrossChannelCoordination(ControlCommands& commands, const AircraftState& state, FlightPhase phase);
+    
+    /**
+     * @brief Check for control surface saturation
+     * @param commands Control commands to check
+     * @return true if any surface is saturated
+     */
+    bool checkSaturation(const ControlCommands& commands) const;
+
+    // Aircraft configuration
+    AircraftConfiguration aircraft_config_;
+    
+    // Control law instances
     std::unique_ptr<PitchControlLaw> pitch_control_law_;
     std::unique_ptr<RollControlLaw> roll_control_law_;
     std::unique_ptr<YawControlLaw> yaw_control_law_;
+    
+    // Safety systems
+    std::shared_ptr<FlightEnvelopeProtection> fep_;
+    std::shared_ptr<StallProtectionSystem> sps_;
+    
+    // Current flight phase
+    FlightPhase current_phase_;
+    
+    // Previous commands for rate limiting
+    ControlCommands previous_commands_;
+    TimePoint last_execution_time_;
 };
 
 } // namespace ap

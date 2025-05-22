@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "control_laws.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -11,9 +12,11 @@
 namespace ap {
 
 // Forward declarations
-class ControlLaw;
+class ControlLawManager;
 class RedundancyManager;
 class FaultDetector;
+class FlightEnvelopeProtection;
+class StallProtectionSystem;
 
 /**
  * @brief Flight Control Computer (FCC) class
@@ -27,12 +30,9 @@ class FlightControlComputer {
 public:
     /**
      * @brief Constructor
-     * @param config Aircraft configuration
      * @param update_rate Control loop update rate in Hertz (nominally 50Hz)
      */
-    explicit FlightControlComputer(
-        const AircraftConfiguration& config,
-        Hertz update_rate = 50.0);
+    explicit FlightControlComputer(Hertz update_rate = 50.0);
     
     /**
      * @brief Destructor
@@ -100,6 +100,44 @@ public:
      * @return Last cycle execution time in milliseconds
      */
     Milliseconds getLastCycleTime() const;
+    
+    /**
+     * @brief Set aircraft configuration
+     * @param config Aircraft configuration
+     */
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    
+    /**
+     * @brief Set target values for control laws
+     * @param altitude Target altitude in feet (for altitude hold)
+     * @param heading Target heading in degrees (for heading hold)
+     * @param vertical_speed Target vertical speed in ft/min (for climb/descent)
+     */
+    void setTargets(Feet altitude, Degrees heading, double vertical_speed = 0.0);
+    
+    /**
+     * @brief Set flight envelope protection system
+     * @param fep Flight envelope protection system
+     */
+    void setFEP(std::shared_ptr<FlightEnvelopeProtection> fep);
+    
+    /**
+     * @brief Set stall protection system
+     * @param sps Stall protection system
+     */
+    void setSPS(std::shared_ptr<StallProtectionSystem> sps);
+    
+    /**
+     * @brief Get current flight phase
+     * @return Current flight phase
+     */
+    FlightPhase getFlightPhase() const;
+    
+    /**
+     * @brief Set flight phase manually
+     * @param phase Flight phase to set
+     */
+    void setFlightPhase(FlightPhase phase);
 
 private:
     /**
@@ -158,9 +196,11 @@ private:
     mutable std::mutex data_mutex_;
     
     // Subcomponents
-    std::unique_ptr<ControlLaw> control_law_;
+    std::unique_ptr<ControlLawManager> control_law_;
     std::unique_ptr<RedundancyManager> redundancy_manager_;
     std::unique_ptr<FaultDetector> fault_detector_;
+    std::shared_ptr<FlightEnvelopeProtection> fep_;
+    std::shared_ptr<StallProtectionSystem> sps_;
     
     // Last execution timestamp
     TimePoint last_execution_time_;
