@@ -114,7 +114,9 @@ enum class StatusCode {
     ERROR_HARDWARE_FAILURE,
     ERROR_SENSOR_FAILURE,
     ERROR_NOT_INITIALIZED,
-    ERROR_NOT_SUPPORTED
+    ERROR_NOT_SUPPORTED,
+    ERROR_TIMING_VIOLATION,  // Timing constraint violation (DO-178C compliance)
+    ERROR_TOO_FREQUENT       // Request rate limiting violation
 };
 
 } // namespace ap

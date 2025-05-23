@@ -6,5 +6,14 @@ target_link_libraries(afd_test PRIVATE
     afd_lib
 )
 
-# Register the test
+# Autopilot Flight Director timing enforcement tests
+add_executable(timing_enforcement_test timing_enforcement_test.cpp)
+target_link_libraries(timing_enforcement_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    afd_lib
+)
+
+# Register the tests
 add_test(NAME afd_test COMMAND afd_test)
+add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)

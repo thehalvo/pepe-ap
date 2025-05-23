@@ -24,6 +24,26 @@ struct ModeTransition {
 };
 
 /**
+ * @brief Mode engagement request tracking for timing enforcement
+ */
+struct ModeEngagementRequest {
+    AutopilotMode requested_mode;
+    std::chrono::steady_clock::time_point request_time;
+    bool is_pending;
+    bool has_timed_out;
+};
+
+/**
+ * @brief Timing configuration constants for mode manager
+ */
+struct TimingConstraints {
+    static constexpr auto MODE_ENGAGEMENT_TIMEOUT = std::chrono::milliseconds(1000);    // 1 second max for mode engagement
+    static constexpr auto PILOT_OVERRIDE_TIMEOUT = std::chrono::milliseconds(100);      // 100ms max for pilot override recognition
+    static constexpr auto ANNUNCIATION_TIMEOUT = std::chrono::milliseconds(500);       // 0.5 seconds max for annunciation updates
+    static constexpr auto MODE_TRANSITION_DELAY = std::chrono::milliseconds(50);       // Minimum delay between mode transitions
+};
+
+/**
  * @brief Flight Director Mode annunciation status
  */
 struct ModeAnnunciation {
@@ -32,6 +52,8 @@ struct ModeAnnunciation {
     bool armed;
     std::chrono::steady_clock::time_point activation_time;
     std::chrono::steady_clock::time_point deactivation_time;
+    std::chrono::steady_clock::time_point annunciation_update_time;
+    bool annunciation_pending;
 };
 
 /**
@@ -73,11 +95,18 @@ public:
     AutopilotMode getActiveMode() const;
     
     /**
-     * @brief Attempt to engage a specific mode
+     * @brief Attempt to engage a specific mode with timing enforcement
      * @param mode Mode to engage
      * @return Status code indicating success or failure
      */
     StatusCode engageMode(AutopilotMode mode);
+    
+    /**
+     * @brief Request mode engagement - initiates timing-controlled process
+     * @param mode Mode to engage
+     * @return Status code indicating success or failure
+     */
+    StatusCode requestModeEngagement(AutopilotMode mode);
     
     /**
      * @brief Arm a specific mode for future engagement
@@ -133,6 +162,25 @@ public:
      * @return Target value (returns 0.0 if mode is not active)
      */
     double getModeTarget(AutopilotMode mode) const;
+    
+    /**
+     * @brief Process timing enforcement for mode engagement and annunciations
+     * @return Status code indicating success or failure
+     */
+    StatusCode processTimingEnforcement();
+    
+    /**
+     * @brief Check if pilot override timing requirements are met
+     * @param override_time Time when override was detected
+     * @return true if timing is within requirements, false otherwise
+     */
+    bool validatePilotOverrideTiming(const std::chrono::steady_clock::time_point& override_time) const;
+    
+    /**
+     * @brief Get timing performance metrics for certification
+     * @return Map of timing metrics for validation
+     */
+    std::map<std::string, double> getTimingMetrics() const;
 
 private:
     /**
@@ -164,6 +212,25 @@ private:
      * @param armed true if mode is armed, false otherwise
      */
     void updateModeAnnunciation(AutopilotMode mode, bool active, bool armed);
+    
+    /**
+     * @brief Process pending mode engagement requests with timing validation
+     * @return Status code indicating success or failure
+     */
+    StatusCode processPendingModeRequests();
+    
+    /**
+     * @brief Process pending annunciation updates with timing validation
+     * @return Status code indicating success or failure
+     */
+    StatusCode processPendingAnnunciations();
+    
+    /**
+     * @brief Validate mode engagement timing constraint
+     * @param request_time Time when mode was requested
+     * @return true if within timing constraint, false otherwise
+     */
+    bool isEngagementTimingValid(const std::chrono::steady_clock::time_point& request_time) const;
 
     // Current mode state
     AutopilotMode active_mode_;
@@ -181,8 +248,15 @@ private:
     // Timing
     std::chrono::steady_clock::time_point last_mode_change_time_;
     
+    // Mode engagement timing enforcement
+    ModeEngagementRequest pending_mode_request_;
+    std::chrono::steady_clock::time_point pilot_override_detection_time_;
+    
     // Pilot override state
     bool pilot_override_active_;
+    
+    // Timing metrics for certification
+    mutable std::map<std::string, double> timing_metrics_;
     
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;

@@ -4,8 +4,9 @@
 
 namespace ap {
 
-ModeLogic::ModeLogic() {
-    // Constructor is empty, initialization done in initialize()
+ModeLogic::ModeLogic(const AircraftConfiguration& config) 
+    : aircraft_config_(config) {
+    // Constructor initializes aircraft configuration
 }
 
 StatusCode ModeLogic::initialize() {
