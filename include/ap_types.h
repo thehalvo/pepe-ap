@@ -31,6 +31,22 @@ using TimePoint = std::chrono::steady_clock::time_point;
 using Duration = std::chrono::steady_clock::duration;
 
 /**
+ * @brief Flight phases following typical aircraft operation profile
+ */
+enum class FlightPhase {
+    TAXI,               // Ground operations - taxi
+    TAKEOFF_ROLL,       // Takeoff roll on runway
+    INITIAL_CLIMB,      // Initial climb after takeoff (0-1500 ft AGL)
+    CLIMB,              // Climb to cruise altitude
+    CRUISE,             // Cruise flight
+    DESCENT,            // Descent from cruise altitude
+    APPROACH,           // Approach phase for landing
+    LANDING,            // Landing phase
+    ROLLOUT,            // Landing rollout
+    EMERGENCY           // Emergency procedures active
+};
+
+/**
  * @brief Enum for different autopilot modes
  */
 enum class AutopilotMode {

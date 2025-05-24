@@ -1,0 +1,323 @@
+/**
+ * @file flight_phase_state_machine_test.cpp
+ * @brief Comprehensive unit tests for flight phase state machine
+ * 
+ * Tests the complete flight phase state machine implementation
+ * to ensure compliance with DO-178C DAL B requirements.
+ * 
+ * DAL: B (hazardous failure condition)
+ */
+
+#include <gtest/gtest.h>
+#include <chrono>
+#include <thread>
+#include "autopilot_flight_director.h"
+#include "aircraft_configuration.h"
+
+namespace ap {
+namespace test {
+
+class FlightPhaseStateMachineTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Initialize aircraft configuration
+        config_.aircraft_type = "Test Aircraft";
+        config_.max_altitude = 45000.0;
+        config_.max_airspeed = 350.0;
+        config_.stall_speed = 65.0;
+        
+        // Create autopilot flight director
+        afd_ = std::make_unique<AutopilotFlightDirector>(config_);
+        afd_->initialize();
+    }
+
+    void TearDown() override {
+        afd_.reset();
+    }
+
+    AircraftConfiguration config_;
+    std::unique_ptr<AutopilotFlightDirector> afd_;
+    
+    // Helper function to create aircraft state for different flight phases
+    AircraftState createStateForPhase(FlightPhase phase) {
+        AircraftState state;
+        
+        switch (phase) {
+            case FlightPhase::TAXI:
+                state.altitude = 5.0;
+                state.airspeed = 10.0;
+                break;
+            case FlightPhase::TAKEOFF_ROLL:
+                state.altitude = 5.0;
+                state.airspeed = 80.0;
+                break;
+            case FlightPhase::INITIAL_CLIMB:
+                state.altitude = 500.0;
+                state.airspeed = 120.0;
+                break;
+            case FlightPhase::CLIMB:
+                state.altitude = 5000.0;
+                state.airspeed = 180.0;
+                break;
+            case FlightPhase::CRUISE:
+                state.altitude = 35000.0;
+                state.airspeed = 280.0;
+                break;
+            case FlightPhase::DESCENT:
+                state.altitude = 15000.0;
+                state.airspeed = 220.0;
+                break;
+            case FlightPhase::APPROACH:
+                state.altitude = 1000.0;
+                state.airspeed = 140.0;
+                break;
+            case FlightPhase::LANDING:
+                state.altitude = 30.0;
+                state.airspeed = 100.0;
+                break;
+            case FlightPhase::ROLLOUT:
+                state.altitude = 5.0;
+                state.airspeed = 60.0;
+                break;
+            case FlightPhase::EMERGENCY:
+                state.altitude = 2000.0;
+                state.airspeed = 160.0;
+                break;
+        }
+        
+        return state;
+    }
+};
+
+/**
+ * @brief Test initial flight phase state
+ * Requirement: System shall initialize to TAXI phase
+ */
+TEST_F(FlightPhaseStateMachineTest, InitialFlightPhase) {
+    FlightPhase current_phase = afd_->getCurrentFlightPhase();
+    EXPECT_EQ(current_phase, FlightPhase::TAXI);
+    
+    FlightPhaseContext context = afd_->getFlightPhaseContext();
+    EXPECT_EQ(context.current_phase, FlightPhase::TAXI);
+    EXPECT_EQ(context.previous_phase, FlightPhase::TAXI);
+    EXPECT_FALSE(context.transition_in_progress);
+}
+
+/**
+ * @brief Test automatic flight phase transitions
+ * Requirement: System shall automatically transition between phases based on aircraft state
+ */
+TEST_F(FlightPhaseStateMachineTest, AutomaticFlightPhaseTransitions) {
+    // Test TAXI to TAKEOFF_ROLL (requires pilot action, so manual request)
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
+    
+    // Test TAKEOFF_ROLL to INITIAL_CLIMB (automatic based on altitude/airspeed)
+    AircraftState takeoff_state = createStateForPhase(FlightPhase::INITIAL_CLIMB);
+    takeoff_state.altitude = 100.0;  // Above 50 feet
+    takeoff_state.airspeed = 120.0;  // Above 60 knots
+    
+    ControlCommands pilot_input{};
+    EXPECT_EQ(afd_->processInputs(takeoff_state, pilot_input), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::INITIAL_CLIMB);
+    
+    // Test INITIAL_CLIMB to CLIMB (automatic at 1500+ feet)
+    AircraftState climb_state = createStateForPhase(FlightPhase::CLIMB);
+    climb_state.altitude = 2000.0;  // Above 1500 feet
+    
+    EXPECT_EQ(afd_->processInputs(climb_state, pilot_input), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::CLIMB);
+}
+
+/**
+ * @brief Test mode availability for different flight phases
+ * Requirement: Autopilot modes shall only be available in appropriate flight phases
+ */
+TEST_F(FlightPhaseStateMachineTest, ModeAvailabilityByPhase) {
+    // Test TAXI phase - no autopilot modes available
+    std::vector<AutopilotMode> taxi_modes = afd_->getValidModesForCurrentPhase();
+    EXPECT_TRUE(taxi_modes.empty());
+    
+    // Transition to CRUISE phase
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB), StatusCode::OK);
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CLIMB), StatusCode::OK);
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::OK);
+    
+    // Test CRUISE phase - altitude and heading hold available
+    std::vector<AutopilotMode> cruise_modes = afd_->getValidModesForCurrentPhase();
+    EXPECT_FALSE(cruise_modes.empty());
+    EXPECT_TRUE(std::find(cruise_modes.begin(), cruise_modes.end(), AutopilotMode::ALTITUDE_HOLD) != cruise_modes.end());
+    EXPECT_TRUE(std::find(cruise_modes.begin(), cruise_modes.end(), AutopilotMode::HEADING_HOLD) != cruise_modes.end());
+    
+    // Test APPROACH phase - approach and go-around modes available
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::DESCENT), StatusCode::OK);
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+    
+    std::vector<AutopilotMode> approach_modes = afd_->getValidModesForCurrentPhase();
+    EXPECT_TRUE(std::find(approach_modes.begin(), approach_modes.end(), AutopilotMode::APPROACH) != approach_modes.end());
+    EXPECT_TRUE(std::find(approach_modes.begin(), approach_modes.end(), AutopilotMode::GO_AROUND) != approach_modes.end());
+}
+
+/**
+ * @brief Test mode disengagement on invalid phase transition
+ * Requirement: Active modes shall be disengaged if not valid for new flight phase
+ */
+TEST_F(FlightPhaseStateMachineTest, ModeDisengagementOnPhaseChange) {
+    // Transition to cruise and engage altitude hold
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::OK);
+    EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    
+    // Transition to approach phase - altitude hold should be disengaged
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
+}
+
+/**
+ * @brief Test emergency transitions
+ * Requirement: Go-around transitions shall be available from any phase
+ */
+TEST_F(FlightPhaseStateMachineTest, EmergencyTransitions) {
+    // Test go-around from approach phase
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+    EXPECT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    
+    // Engage go-around mode (should trigger emergency phase transition)
+    EXPECT_EQ(afd_->engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::GO_AROUND);
+}
+
+/**
+ * @brief Test flight phase transition validation
+ * Requirement: Invalid flight phase transitions shall be rejected
+ */
+TEST_F(FlightPhaseStateMachineTest, FlightPhaseTransitionValidation) {
+    // Try invalid transition from TAXI directly to CRUISE
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAXI);
+    
+    // Try invalid transition from LANDING to CLIMB
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::LANDING), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAXI);
+}
+
+/**
+ * @brief Test flight phase context information
+ * Requirement: System shall provide flight phase context for analysis
+ */
+TEST_F(FlightPhaseStateMachineTest, FlightPhaseContext) {
+    FlightPhaseContext initial_context = afd_->getFlightPhaseContext();
+    EXPECT_EQ(initial_context.current_phase, FlightPhase::TAXI);
+    EXPECT_FALSE(initial_context.transition_in_progress);
+    
+    // Transition to takeoff roll
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    
+    FlightPhaseContext after_transition = afd_->getFlightPhaseContext();
+    EXPECT_EQ(after_transition.current_phase, FlightPhase::TAKEOFF_ROLL);
+    EXPECT_EQ(after_transition.previous_phase, FlightPhase::TAXI);
+    EXPECT_EQ(after_transition.transition_reason, "Pilot requested");
+}
+
+/**
+ * @brief Test mode engagement timing with flight phase state machine
+ * Requirement: Mode engagement shall complete within 1 second
+ */
+TEST_F(FlightPhaseStateMachineTest, ModeEngagementTiming) {
+    // Transition to cruise phase where modes are available
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::OK);
+    
+    auto start_time = std::chrono::steady_clock::now();
+    EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    auto end_time = std::chrono::steady_clock::now();
+    
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+    EXPECT_LT(duration.count(), 1000);  // Should be less than 1000ms
+    
+    // Check timing metrics
+    auto timing_metrics = afd_->getTimingMetrics();
+    EXPECT_TRUE(timing_metrics.find("mode_engagement_time_ms") != timing_metrics.end());
+    EXPECT_LT(timing_metrics["mode_engagement_time_ms"], 1000.0);
+}
+
+/**
+ * @brief Test pilot override with flight phase awareness
+ * Requirement: Pilot override shall be detected within 100ms
+ */
+TEST_F(FlightPhaseStateMachineTest, PilotOverrideWithPhaseAwareness) {
+    // Transition to approach phase and engage approach mode
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+    EXPECT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    
+    // Create pilot input that exceeds approach phase thresholds
+    ControlCommands pilot_input;
+    pilot_input.elevator = 0.2;  // Above approach threshold of 0.15
+    
+    AircraftState state = createStateForPhase(FlightPhase::APPROACH);
+    
+    auto start_time = std::chrono::steady_clock::now();
+    EXPECT_EQ(afd_->processInputs(state, pilot_input), StatusCode::OK);
+    auto end_time = std::chrono::steady_clock::now();
+    
+    // Autopilot should be disengaged due to pilot override
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
+    
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+    EXPECT_LT(duration.count(), 100);  // Should be less than 100ms
+}
+
+/**
+ * @brief Test complete flight profile state machine execution
+ * Requirement: System shall handle complete flight profile transitions
+ */
+TEST_F(FlightPhaseStateMachineTest, CompleteFlightProfile) {
+    // Simulate complete flight profile
+    std::vector<FlightPhase> flight_profile = {
+        FlightPhase::TAXI,
+        FlightPhase::TAKEOFF_ROLL,
+        FlightPhase::INITIAL_CLIMB,
+        FlightPhase::CLIMB,
+        FlightPhase::CRUISE,
+        FlightPhase::DESCENT,
+        FlightPhase::APPROACH,
+        FlightPhase::LANDING,
+        FlightPhase::ROLLOUT,
+        FlightPhase::TAXI
+    };
+    
+    // Start with taxi phase
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAXI);
+    
+    // Test each transition in the profile
+    for (size_t i = 1; i < flight_profile.size(); ++i) {
+        FlightPhase target_phase = flight_profile[i];
+        
+        // Some transitions require pilot action, others are automatic
+        if (target_phase == FlightPhase::TAKEOFF_ROLL ||
+            target_phase == FlightPhase::DESCENT ||
+            target_phase == FlightPhase::APPROACH) {
+            // Pilot-initiated transitions
+            EXPECT_EQ(afd_->requestFlightPhaseTransition(target_phase), StatusCode::OK);
+        } else {
+            // Simulate automatic transitions with appropriate aircraft state
+            AircraftState state = createStateForPhase(target_phase);
+            ControlCommands pilot_input{};
+            
+            // Process the state to trigger automatic transitions
+            EXPECT_EQ(afd_->processInputs(state, pilot_input), StatusCode::OK);
+        }
+        
+        // Verify we're in the expected phase (some transitions may be automatic)
+        FlightPhase current_phase = afd_->getCurrentFlightPhase();
+        
+        // For phases that transition automatically, we might skip to the next phase
+        if (target_phase == FlightPhase::LANDING || target_phase == FlightPhase::ROLLOUT) {
+            // These phases transition quickly, check we're not in the previous phase
+            EXPECT_NE(current_phase, flight_profile[i-1]);
+        }
+    }
+}
+
+} // namespace test
+} // namespace ap

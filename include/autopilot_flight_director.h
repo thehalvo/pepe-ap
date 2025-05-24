@@ -14,6 +14,21 @@
 namespace ap {
 
 /**
+ * @brief Flight phase transition struct defining valid transitions between phases
+ */
+struct FlightPhaseTransition {
+    FlightPhase from_phase;
+    FlightPhase to_phase;
+    bool is_valid;
+    bool requires_pilot_action;
+    std::string condition_description;
+    double min_altitude;        // Minimum altitude for transition (feet)
+    double max_altitude;        // Maximum altitude for transition (feet)
+    double min_airspeed;        // Minimum airspeed for transition (knots)
+    double max_airspeed;        // Maximum airspeed for transition (knots)
+};
+
+/**
  * @brief Mode transition struct defining a valid transition between modes
  */
 struct ModeTransition {
@@ -21,6 +36,7 @@ struct ModeTransition {
     AutopilotMode to_mode;
     bool is_valid;
     std::string condition_description;
+    FlightPhase valid_phase;    // Flight phase where this transition is valid
 };
 
 /**
@@ -57,10 +73,41 @@ struct ModeAnnunciation {
 };
 
 /**
- * @brief Autopilot Flight Director and Mode Manager
+ * @brief Flight phase state machine context
+ */
+struct FlightPhaseContext {
+    FlightPhase current_phase;
+    FlightPhase previous_phase;
+    std::chrono::steady_clock::time_point phase_entry_time;
+    std::chrono::steady_clock::time_point last_transition_time;
+    bool transition_in_progress;
+    std::string transition_reason;
+    double phase_duration_seconds;
+};
+
+/**
+ * @brief Autopilot Flight Director and Mode Manager with Flight Phase State Machine
  * 
- * Manages autopilot modes, transitions, and pilot interface
+ * Manages autopilot modes, flight phase transitions, and pilot interface
  * Meets requirements from section 2.1 to 2.4 of the specification.
+ * Implements complete state machine for flight phases per DO-178C DAL B requirements.
+ * 
+ * DO-178C DAL B Compliance Features:
+ * - Complete flight phase state machine with defined transitions
+ * - Mode engagement timing enforcement (≤ 1 second)
+ * - Pilot override detection and response (≤ 100ms) 
+ * - Mode annunciation timing (≤ 0.5 seconds)
+ * - Thread-safe operations with mutex protection
+ * - Comprehensive timing metrics for certification
+ * - Mode-phase validity matrix enforcement
+ * - Automatic mode disengagement on invalid phase transitions
+ * 
+ * Safety Features:
+ * - Partition isolation through class encapsulation
+ * - Input validation for all mode requests
+ * - Graceful degradation on timing violations
+ * - Emergency mode transitions (go-around) always available
+ * - No unauthorized interference between modes and phases
  * 
  * DAL: B (hazardous failure condition)
  */
@@ -182,6 +229,48 @@ public:
      */
     std::map<std::string, double> getTimingMetrics() const;
 
+    // Flight Phase State Machine Methods
+    
+    /**
+     * @brief Get the current flight phase
+     * @return Current flight phase
+     */
+    FlightPhase getCurrentFlightPhase() const;
+    
+    /**
+     * @brief Process flight phase state machine and automatic transitions
+     * @param state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    StatusCode processFlightPhaseStateMachine(const AircraftState& state);
+    
+    /**
+     * @brief Request flight phase transition (pilot initiated)
+     * @param target_phase Target flight phase
+     * @return Status code indicating success or failure
+     */
+    StatusCode requestFlightPhaseTransition(FlightPhase target_phase);
+    
+    /**
+     * @brief Get flight phase context for analysis and certification
+     * @return Flight phase context information
+     */
+    FlightPhaseContext getFlightPhaseContext() const;
+    
+    /**
+     * @brief Get valid autopilot modes for current flight phase
+     * @return Vector of valid modes for current phase
+     */
+    std::vector<AutopilotMode> getValidModesForCurrentPhase() const;
+    
+    /**
+     * @brief Check if flight phase transition is valid
+     * @param state Current aircraft state
+     * @param target_phase Target flight phase
+     * @return true if transition is valid, false otherwise
+     */
+    bool isFlightPhaseTransitionValid(const AircraftState& state, FlightPhase target_phase) const;
+
 private:
     /**
      * @brief Check if a mode transition is valid
@@ -232,6 +321,50 @@ private:
      */
     bool isEngagementTimingValid(const std::chrono::steady_clock::time_point& request_time) const;
 
+    // Flight Phase State Machine Private Methods
+    
+    /**
+     * @brief Initialize flight phase transitions matrix
+     */
+    void initializeFlightPhaseTransitions();
+    
+    /**
+     * @brief Perform flight phase transition
+     * @param target_phase Target flight phase
+     * @param reason Reason for transition
+     * @return Status code indicating success or failure
+     */
+    StatusCode performFlightPhaseTransition(FlightPhase target_phase, const std::string& reason);
+    
+    /**
+     * @brief Evaluate automatic flight phase transitions based on aircraft state
+     * @param state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    StatusCode evaluateAutomaticFlightPhaseTransitions(const AircraftState& state);
+    
+    /**
+     * @brief Check if aircraft state meets transition criteria
+     * @param state Current aircraft state
+     * @param transition Flight phase transition to validate
+     * @return true if criteria are met, false otherwise
+     */
+    bool meetsTransitionCriteria(const AircraftState& state, const FlightPhaseTransition& transition) const;
+    
+    /**
+     * @brief Update autopilot mode availability based on flight phase
+     * @param phase Current flight phase
+     */
+    void updateModeAvailabilityForPhase(FlightPhase phase);
+    
+    /**
+     * @brief Check if autopilot mode is valid for given flight phase
+     * @param mode Autopilot mode to check
+     * @param phase Flight phase to check against
+     * @return true if mode is valid for phase, false otherwise
+     */
+    bool isModeValidForPhase(AutopilotMode mode, FlightPhase phase) const;
+
     // Current mode state
     AutopilotMode active_mode_;
     std::map<AutopilotMode, bool> armed_modes_;
@@ -244,6 +377,11 @@ private:
     
     // Valid mode transitions
     std::vector<ModeTransition> valid_transitions_;
+    
+    // Flight Phase State Machine
+    FlightPhaseContext flight_phase_context_;
+    std::vector<FlightPhaseTransition> valid_flight_phase_transitions_;
+    std::map<FlightPhase, std::vector<AutopilotMode>> phase_mode_matrix_;
     
     // Timing
     std::chrono::steady_clock::time_point last_mode_change_time_;

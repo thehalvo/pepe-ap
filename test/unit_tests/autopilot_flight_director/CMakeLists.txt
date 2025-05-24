@@ -14,6 +14,15 @@ target_link_libraries(timing_enforcement_test PRIVATE
     afd_lib
 )
 
+# Flight Phase State Machine tests
+add_executable(flight_phase_state_machine_test flight_phase_state_machine_test.cpp)
+target_link_libraries(flight_phase_state_machine_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    afd_lib
+)
+
 # Register the tests
 add_test(NAME afd_test COMMAND afd_test)
 add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
+add_test(NAME flight_phase_state_machine_test COMMAND flight_phase_state_machine_test)

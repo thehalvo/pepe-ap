@@ -10,6 +10,15 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
       pilot_override_active_(false),
       aircraft_config_(config) {
     
+    // Initialize flight phase state machine
+    flight_phase_context_.current_phase = FlightPhase::TAXI;
+    flight_phase_context_.previous_phase = FlightPhase::TAXI;
+    flight_phase_context_.phase_entry_time = std::chrono::steady_clock::now();
+    flight_phase_context_.last_transition_time = std::chrono::steady_clock::now();
+    flight_phase_context_.transition_in_progress = false;
+    flight_phase_context_.transition_reason = "Initial state";
+    flight_phase_context_.phase_duration_seconds = 0.0;
+    
     // Initialize pending mode request
     pending_mode_request_.requested_mode = AutopilotMode::NONE;
     pending_mode_request_.is_pending = false;
@@ -52,60 +61,63 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     
     // Define valid mode transitions
     // From NONE to any mode
-    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::ALTITUDE_HOLD, true, "Direct engagement"});
-    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::HEADING_HOLD, true, "Direct engagement"});
-    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::APPROACH, true, "Direct engagement"});
-    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::GO_AROUND, true, "Direct engagement"});
-    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::CLIMB, true, "Direct engagement"});
-    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::DESCENT, true, "Direct engagement"});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::ALTITUDE_HOLD, true, "Direct engagement", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::HEADING_HOLD, true, "Direct engagement", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::APPROACH, true, "Direct engagement", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::GO_AROUND, true, "Direct engagement", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::CLIMB, true, "Direct engagement", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::DESCENT, true, "Direct engagement", FlightPhase::DESCENT});
     
     // From ALTITUDE_HOLD to other modes
-    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while maintaining altitude"});
-    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::APPROACH, true, "Transition to approach mode"});
-    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::CLIMB, true, "Transition to climb mode"});
-    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::DESCENT, true, "Transition to descent mode"});
-    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::GO_AROUND, true, "Emergency go-around"});
-    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NONE, true, "Disengage autopilot"});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while maintaining altitude", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::DESCENT, true, "Transition to descent mode", FlightPhase::DESCENT});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
     
     // From HEADING_HOLD to other modes
-    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, true, "Can add altitude hold while maintaining heading"});
-    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::APPROACH, true, "Transition to approach mode"});
-    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::CLIMB, true, "Transition to climb mode"});
-    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::DESCENT, true, "Transition to descent mode"});
-    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::GO_AROUND, true, "Emergency go-around"});
-    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::NONE, true, "Disengage autopilot"});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, true, "Can add altitude hold while maintaining heading", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::DESCENT, true, "Transition to descent mode", FlightPhase::DESCENT});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
     
     // From APPROACH to other modes
-    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::GO_AROUND, true, "Execute go-around procedure"});
-    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::NONE, true, "Disengage autopilot"});
-    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::ALTITUDE_HOLD, false, "Invalid during approach"});
-    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::HEADING_HOLD, false, "Invalid during approach"});
-    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::CLIMB, false, "Use go-around instead"});
-    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::DESCENT, false, "Already descending in approach"});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::GO_AROUND, true, "Execute go-around procedure", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::ALTITUDE_HOLD, false, "Invalid during approach", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::HEADING_HOLD, false, "Invalid during approach", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::CLIMB, false, "Use go-around instead", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::DESCENT, false, "Already descending in approach", FlightPhase::APPROACH});
     
     // From GO_AROUND to other modes
-    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::ALTITUDE_HOLD, true, "Transition to altitude hold after go-around"});
-    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::HEADING_HOLD, true, "Transition to heading hold after go-around"});
-    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::CLIMB, true, "Transition to climb after go-around"});
-    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::NONE, true, "Disengage autopilot"});
-    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::APPROACH, false, "Invalid after go-around"});
-    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::DESCENT, false, "Invalid after go-around"});
+    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::ALTITUDE_HOLD, true, "Transition to altitude hold after go-around", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::HEADING_HOLD, true, "Transition to heading hold after go-around", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::CLIMB, true, "Transition to climb after go-around", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::APPROACH, false, "Invalid after go-around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::GO_AROUND, AutopilotMode::DESCENT, false, "Invalid after go-around", FlightPhase::EMERGENCY});
     
     // From CLIMB to other modes
-    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::ALTITUDE_HOLD, true, "Transition to altitude hold after reaching target"});
-    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while climbing"});
-    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::APPROACH, true, "Transition to approach mode"});
-    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::GO_AROUND, true, "Emergency go-around"});
-    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::DESCENT, true, "Transition to descent mode"});
-    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::NONE, true, "Disengage autopilot"});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::ALTITUDE_HOLD, true, "Transition to altitude hold after reaching target", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while climbing", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::DESCENT, true, "Transition to descent mode", FlightPhase::DESCENT});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CLIMB});
     
     // From DESCENT to other modes
-    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::ALTITUDE_HOLD, true, "Transition to altitude hold after reaching target"});
-    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while descending"});
-    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::APPROACH, true, "Transition to approach mode"});
-    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::GO_AROUND, true, "Emergency go-around"});
-    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::CLIMB, true, "Transition to climb mode"});
-    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::NONE, true, "Disengage autopilot"});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::ALTITUDE_HOLD, true, "Transition to altitude hold after reaching target", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while descending", FlightPhase::DESCENT});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
+    
+    // Initialize flight phase transitions and mode matrix
+    initializeFlightPhaseTransitions();
 }
 
 AutopilotFlightDirector::~AutopilotFlightDirector() {
@@ -140,18 +152,50 @@ StatusCode AutopilotFlightDirector::initialize() {
 StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, const ControlCommands& pilot_input) {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    // Process timing enforcement first - this ensures compliance with DO-178C timing requirements
+    // Process flight phase state machine first - this determines valid modes for current flight phase
+    StatusCode phase_result = processFlightPhaseStateMachine(state);
+    if (phase_result != StatusCode::OK) {
+        return phase_result;
+    }
+    
+    // Process timing enforcement - this ensures compliance with DO-178C timing requirements
     processTimingEnforcement();
     
-    // Check for pilot override with timing validation
+    // Enhanced pilot override detection with timing validation (≤ 100ms requirement)
     bool override_detected = false;
     auto override_detection_time = std::chrono::steady_clock::now();
     
     // Check if control inputs exceed override thresholds
-    // These thresholds would be determined based on aircraft type and control feel
-    if (std::abs(pilot_input.elevator) > 0.3 || 
-        std::abs(pilot_input.aileron) > 0.3 || 
-        std::abs(pilot_input.rudder) > 0.3) {
+    // Enhanced thresholds based on flight phase and current autopilot mode
+    double elevator_threshold = 0.2;  // Base threshold
+    double aileron_threshold = 0.2;   // Base threshold  
+    double rudder_threshold = 0.3;    // Base threshold
+    
+    // Adjust thresholds based on flight phase for better sensitivity
+    switch (flight_phase_context_.current_phase) {
+        case FlightPhase::APPROACH:
+        case FlightPhase::LANDING:
+            // More sensitive during approach/landing
+            elevator_threshold = 0.15;
+            aileron_threshold = 0.15;
+            rudder_threshold = 0.2;
+            break;
+        case FlightPhase::CLIMB:
+        case FlightPhase::DESCENT:
+            // Standard sensitivity
+            elevator_threshold = 0.25;
+            aileron_threshold = 0.25;
+            rudder_threshold = 0.3;
+            break;
+        default:
+            // Use base thresholds
+            break;
+    }
+    
+    // Detect override based on control input magnitude
+    if (std::abs(pilot_input.elevator) > elevator_threshold || 
+        std::abs(pilot_input.aileron) > aileron_threshold || 
+        std::abs(pilot_input.rudder) > rudder_threshold) {
         override_detected = true;
     }
     
@@ -384,10 +428,18 @@ bool AutopilotFlightDirector::isTransitionValid(AutopilotMode from_mode, Autopil
         return true;
     }
     
+    // Check if the target mode is valid for current flight phase
+    if (!isModeValidForPhase(to_mode, flight_phase_context_.current_phase)) {
+        return false;
+    }
+    
     // Look up the transition in the valid transitions table
     for (const auto& transition : valid_transitions_) {
         if (transition.from_mode == from_mode && transition.to_mode == to_mode) {
-            return transition.is_valid;
+            // Check if transition is valid and appropriate for current flight phase
+            return transition.is_valid && 
+                   (transition.valid_phase == flight_phase_context_.current_phase || 
+                    transition.valid_phase == FlightPhase::EMERGENCY);  // Emergency transitions always allowed
         }
     }
     
@@ -607,6 +659,281 @@ std::map<std::string, double> AutopilotFlightDirector::getTimingMetrics() const 
     }
     
     return current_metrics;
+}
+
+// Flight Phase State Machine Implementation
+
+FlightPhase AutopilotFlightDirector::getCurrentFlightPhase() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return flight_phase_context_.current_phase;
+}
+
+StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const AircraftState& state) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    // Update phase duration
+    auto current_time = std::chrono::steady_clock::now();
+    auto duration = current_time - flight_phase_context_.phase_entry_time;
+    flight_phase_context_.phase_duration_seconds = std::chrono::duration<double>(duration).count();
+    
+    // Evaluate automatic flight phase transitions
+    StatusCode result = evaluateAutomaticFlightPhaseTransitions(state);
+    
+    // Update mode availability for current phase
+    updateModeAvailabilityForPhase(flight_phase_context_.current_phase);
+    
+    return result;
+}
+
+StatusCode AutopilotFlightDirector::requestFlightPhaseTransition(FlightPhase target_phase) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Check if transition is valid
+    if (!isFlightPhaseTransitionValid(AircraftState{}, target_phase)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    
+    return performFlightPhaseTransition(target_phase, "Pilot requested");
+}
+
+FlightPhaseContext AutopilotFlightDirector::getFlightPhaseContext() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return flight_phase_context_;
+}
+
+std::vector<AutopilotMode> AutopilotFlightDirector::getValidModesForCurrentPhase() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = phase_mode_matrix_.find(flight_phase_context_.current_phase);
+    if (it != phase_mode_matrix_.end()) {
+        return it->second;
+    }
+    
+    return {}; // Return empty vector if no modes found
+}
+
+bool AutopilotFlightDirector::isFlightPhaseTransitionValid(const AircraftState& state, FlightPhase target_phase) const {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    FlightPhase current_phase = flight_phase_context_.current_phase;
+    
+    // Find the transition in the valid transitions table
+    for (const auto& transition : valid_flight_phase_transitions_) {
+        if (transition.from_phase == current_phase && transition.to_phase == target_phase) {
+            if (transition.is_valid) {
+                // Check if aircraft state meets transition criteria
+                return meetsTransitionCriteria(state, transition);
+            }
+            return false;
+        }
+    }
+    
+    // If transition not found, assume it's invalid
+    return false;
+}
+
+void AutopilotFlightDirector::initializeFlightPhaseTransitions() {
+    // Define valid flight phase transitions with criteria
+    
+    // TAXI transitions
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::TAXI, FlightPhase::TAKEOFF_ROLL, true, true,
+        "Takeoff clearance received", 0.0, 50.0, 0.0, 40.0
+    });
+    
+    // TAKEOFF_ROLL transitions  
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB, true, false,
+        "Aircraft airborne (positive rate of climb)", 0.0, 200.0, 60.0, 150.0
+    });
+    
+    // INITIAL_CLIMB transitions
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::INITIAL_CLIMB, FlightPhase::CLIMB, true, false,
+        "Above 1500 feet AGL", 1500.0, 50000.0, 80.0, 300.0
+    });
+    
+    // CLIMB transitions
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::CLIMB, FlightPhase::CRUISE, true, false,
+        "Reached cruise altitude", 10000.0, 50000.0, 150.0, 500.0
+    });
+    
+    // CRUISE transitions
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::CRUISE, FlightPhase::DESCENT, true, true,
+        "Descent clearance received", 5000.0, 50000.0, 150.0, 500.0
+    });
+    
+    // DESCENT transitions
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::DESCENT, FlightPhase::APPROACH, true, true,
+        "Approach clearance received", 500.0, 5000.0, 80.0, 250.0
+    });
+    
+    // APPROACH transitions
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::APPROACH, FlightPhase::LANDING, true, false,
+        "Below 50 feet AGL on final approach", 0.0, 100.0, 60.0, 150.0
+    });
+    
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::APPROACH, FlightPhase::EMERGENCY, true, true,
+        "Go-around initiated", 0.0, 3000.0, 60.0, 200.0
+    });
+    
+    // LANDING transitions
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::LANDING, FlightPhase::ROLLOUT, true, false,
+        "Main gear touchdown", 0.0, 50.0, 30.0, 120.0
+    });
+    
+    // ROLLOUT transitions
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::ROLLOUT, FlightPhase::TAXI, true, false,
+        "Aircraft slowed to taxi speed", 0.0, 50.0, 0.0, 30.0
+    });
+    
+    // EMERGENCY transitions (go-around)
+    valid_flight_phase_transitions_.push_back({
+        FlightPhase::EMERGENCY, FlightPhase::CLIMB, true, false,
+        "Positive rate of climb established", 200.0, 50000.0, 80.0, 250.0
+    });
+    
+    // Initialize phase-mode matrix (which modes are valid for each phase)
+    phase_mode_matrix_[FlightPhase::TAXI] = {};  // No autopilot modes available during taxi
+    phase_mode_matrix_[FlightPhase::TAKEOFF_ROLL] = {};  // No autopilot modes during takeoff roll
+    phase_mode_matrix_[FlightPhase::INITIAL_CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD};
+    phase_mode_matrix_[FlightPhase::CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD};
+    phase_mode_matrix_[FlightPhase::CRUISE] = {AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD};
+    phase_mode_matrix_[FlightPhase::DESCENT] = {AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD};
+    phase_mode_matrix_[FlightPhase::APPROACH] = {AutopilotMode::APPROACH, AutopilotMode::GO_AROUND};
+    phase_mode_matrix_[FlightPhase::LANDING] = {AutopilotMode::GO_AROUND};
+    phase_mode_matrix_[FlightPhase::ROLLOUT] = {};  // No autopilot modes during rollout
+    phase_mode_matrix_[FlightPhase::EMERGENCY] = {AutopilotMode::GO_AROUND, AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD};
+}
+
+StatusCode AutopilotFlightDirector::performFlightPhaseTransition(FlightPhase target_phase, const std::string& reason) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    FlightPhase previous_phase = flight_phase_context_.current_phase;
+    auto current_time = std::chrono::steady_clock::now();
+    
+    // Update flight phase context
+    flight_phase_context_.previous_phase = previous_phase;
+    flight_phase_context_.current_phase = target_phase;
+    flight_phase_context_.phase_entry_time = current_time;
+    flight_phase_context_.last_transition_time = current_time;
+    flight_phase_context_.transition_in_progress = false;
+    flight_phase_context_.transition_reason = reason;
+    flight_phase_context_.phase_duration_seconds = 0.0;
+    
+    // Update mode availability for new phase
+    updateModeAvailabilityForPhase(target_phase);
+    
+    // Log phase transition for certification
+    std::cout << "Flight phase transition: " << static_cast<int>(previous_phase) 
+              << " -> " << static_cast<int>(target_phase) 
+              << " (" << reason << ")" << std::endl;
+    
+    return StatusCode::OK;
+}
+
+StatusCode AutopilotFlightDirector::evaluateAutomaticFlightPhaseTransitions(const AircraftState& state) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    FlightPhase current_phase = flight_phase_context_.current_phase;
+    
+    // Check for automatic transitions based on aircraft state
+    for (const auto& transition : valid_flight_phase_transitions_) {
+        if (transition.from_phase == current_phase && 
+            transition.is_valid && 
+            !transition.requires_pilot_action) {
+            
+            // Check if aircraft state meets transition criteria
+            if (meetsTransitionCriteria(state, transition)) {
+                return performFlightPhaseTransition(transition.to_phase, transition.condition_description);
+            }
+        }
+    }
+    
+    return StatusCode::OK;
+}
+
+bool AutopilotFlightDirector::meetsTransitionCriteria(const AircraftState& state, const FlightPhaseTransition& transition) const {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    // Check altitude criteria
+    if (state.altitude < transition.min_altitude || state.altitude > transition.max_altitude) {
+        return false;
+    }
+    
+    // Check airspeed criteria
+    if (state.airspeed < transition.min_airspeed || state.airspeed > transition.max_airspeed) {
+        return false;
+    }
+    
+    // Add specific transition logic based on phase
+    switch (transition.from_phase) {
+        case FlightPhase::TAKEOFF_ROLL:
+            // Transition to initial climb when positive rate of climb
+            return (state.altitude > 50.0 && state.airspeed > 60.0);
+            
+        case FlightPhase::INITIAL_CLIMB:
+            // Transition to climb when above 1500 feet AGL
+            return (state.altitude > 1500.0);
+            
+        case FlightPhase::APPROACH:
+            // Transition to landing when below 50 feet AGL
+            if (transition.to_phase == FlightPhase::LANDING) {
+                return (state.altitude < 50.0);
+            }
+            break;
+            
+        case FlightPhase::LANDING:
+            // Transition to rollout when on ground (low altitude and reduced speed)
+            return (state.altitude < 10.0 && state.airspeed < 80.0);
+            
+        default:
+            break;
+    }
+    
+    return true;  // Default to allowing transition if basic criteria are met
+}
+
+void AutopilotFlightDirector::updateModeAvailabilityForPhase(FlightPhase phase) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    // Check if current active mode is valid for the new phase
+    if (!isModeValidForPhase(active_mode_, phase)) {
+        // Current mode is not valid for this phase, disengage
+        AutopilotMode previous_mode = active_mode_;
+        active_mode_ = AutopilotMode::NONE;
+        
+        // Update mode annunciations
+        for (auto& pair : mode_annunciations_) {
+            if (pair.second.active) {
+                updateModeAnnunciation(pair.first, false, false);
+            }
+        }
+        
+        // Notify of mode change due to phase transition
+        notifyModeChange(previous_mode, AutopilotMode::NONE);
+        
+        std::cout << "Autopilot disengaged due to flight phase change" << std::endl;
+    }
+}
+
+bool AutopilotFlightDirector::isModeValidForPhase(AutopilotMode mode, FlightPhase phase) const {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    auto it = phase_mode_matrix_.find(phase);
+    if (it != phase_mode_matrix_.end()) {
+        const auto& valid_modes = it->second;
+        return std::find(valid_modes.begin(), valid_modes.end(), mode) != valid_modes.end();
+    }
+    
+    return false;  // If phase not found, no modes are valid
 }
 
 } // namespace ap
