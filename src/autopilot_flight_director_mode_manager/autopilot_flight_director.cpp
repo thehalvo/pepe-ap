@@ -13,6 +13,9 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     // Initialize advanced pilot override manager
     override_manager_ = std::make_unique<PilotOverrideManager>(config);
     
+    // Initialize mode annunciation manager
+    annunciation_manager_ = std::make_unique<ModeAnnunciationManager>();
+    
     // Initialize flight phase state machine
     flight_phase_context_.current_phase = FlightPhase::TAXI;
     flight_phase_context_.previous_phase = FlightPhase::TAXI;
@@ -159,6 +162,14 @@ StatusCode AutopilotFlightDirector::initialize() {
         });
     }
     
+    // Initialize mode annunciation manager
+    if (annunciation_manager_) {
+        StatusCode annunciation_result = annunciation_manager_->initialize();
+        if (annunciation_result != StatusCode::OK) {
+            return annunciation_result;
+        }
+    }
+    
     // Reset last mode change time
     last_mode_change_time_ = std::chrono::steady_clock::now();
     
@@ -176,6 +187,15 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     
     // Process timing enforcement - this ensures compliance with DO-178C timing requirements
     processTimingEnforcement();
+    
+    // Process annunciation timing with mode-specific requirements
+    if (annunciation_manager_) {
+        StatusCode annunciation_result = annunciation_manager_->processAnnunciationTiming();
+        if (annunciation_result != StatusCode::OK) {
+            // Log annunciation timing issues but don't fail the entire process
+            std::cerr << "WARNING: Annunciation timing issues detected" << std::endl;
+        }
+    }
     
     // Process advanced pilot override detection with graceful transitions
     StatusCode override_result = processAdvancedPilotOverride(pilot_input, state);
@@ -325,6 +345,12 @@ bool AutopilotFlightDirector::isModeArmed(AutopilotMode mode) const {
 std::vector<ModeAnnunciation> AutopilotFlightDirector::getModeAnnunciations() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
+    // Use the new annunciation manager if available for more accurate data
+    if (annunciation_manager_) {
+        return annunciation_manager_->getActiveAnnunciations();
+    }
+    
+    // Fallback to legacy system
     std::vector<ModeAnnunciation> result;
     for (const auto& pair : mode_annunciations_) {
         if (pair.second.active || pair.second.armed) {
@@ -333,6 +359,13 @@ std::vector<ModeAnnunciation> AutopilotFlightDirector::getModeAnnunciations() co
     }
     
     return result;
+}
+
+ModeAnnunciationManager& AutopilotFlightDirector::getAnnunciationManager() {
+    if (!annunciation_manager_) {
+        throw std::runtime_error("Annunciation manager not initialized");
+    }
+    return *annunciation_manager_;
 }
 
 StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {
@@ -473,6 +506,27 @@ void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, Autopilot
 void AutopilotFlightDirector::updateModeAnnunciation(AutopilotMode mode, bool active, bool armed) {
     // Note: No mutex lock here as this is called from methods that already have the lock
     
+    // Use the new annunciation manager if available
+    if (annunciation_manager_) {
+        // Determine priority based on mode and context
+        AnnunciationPriority priority = AnnunciationPriority::STATUS;
+        
+        // Set higher priority for critical modes
+        if (mode == AutopilotMode::GO_AROUND) {
+            priority = AnnunciationPriority::CRITICAL;
+        } else if (mode == AutopilotMode::APPROACH) {
+            priority = AnnunciationPriority::CAUTION;
+        }
+        
+        // Request annunciation through the manager
+        StatusCode result = annunciation_manager_->requestModeAnnunciation(mode, active, armed, priority);
+        if (result != StatusCode::OK) {
+            std::cerr << "WARNING: Failed to request mode annunciation for mode " 
+                      << static_cast<int>(mode) << std::endl;
+        }
+    }
+    
+    // Also update legacy annunciation system for backward compatibility
     auto it = mode_annunciations_.find(mode);
     if (it != mode_annunciations_.end()) {
         // Update active state
@@ -488,12 +542,12 @@ void AutopilotFlightDirector::updateModeAnnunciation(AutopilotMode mode, bool ac
         if (active && !was_active) {
             // Mode was just activated
             it->second.activation_time = current_time;
-            it->second.annunciation_update_time = current_time;
+            it->second.last_update_time = current_time;
             it->second.annunciation_pending = true;
         } else if (!active && was_active) {
             // Mode was just deactivated
             it->second.deactivation_time = current_time;
-            it->second.annunciation_update_time = current_time;
+            it->second.last_update_time = current_time;
             it->second.annunciation_pending = true;
         }
     }
@@ -621,6 +675,17 @@ std::map<std::string, double> AutopilotFlightDirector::getTimingMetrics() const 
         current_metrics["pending_request_age_ms"] = std::chrono::duration<double, std::milli>(request_age).count();
     } else {
         current_metrics["pending_request_age_ms"] = 0.0;
+    }
+    
+    // Add annunciation timing metrics if manager is available
+    if (annunciation_manager_) {
+        auto annunciation_metrics = annunciation_manager_->getTimingMetrics();
+        for (const auto& metric : annunciation_metrics) {
+            current_metrics["annunciation_" + metric.first] = metric.second;
+        }
+        
+        // Add timing violation status
+        current_metrics["annunciation_timing_violations"] = annunciation_manager_->hasTimingViolations() ? 1.0 : 0.0;
     }
     
     return current_metrics;

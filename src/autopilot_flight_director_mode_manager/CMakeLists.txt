@@ -1,6 +1,7 @@
 # Create the Autopilot Flight Director / Mode Manager library
 add_library(afdm STATIC
     autopilot_flight_director.cpp
+    mode_annunciation_manager.cpp
 )
 
 # Add include path for this component

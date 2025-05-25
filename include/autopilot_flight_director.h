@@ -61,16 +61,58 @@ struct TimingConstraints {
 };
 
 /**
- * @brief Flight Director Mode annunciation status
+ * @brief Annunciation type for different display types
+ */
+enum class AnnunciationType {
+    VISUAL_DISPLAY,      // Cockpit display annunciation
+    AURAL_ALERT,         // Audio alert/chime
+    STATUS_LIGHT,        // Status indicator light
+    TEXT_MESSAGE         // Text message on display
+};
+
+/**
+ * @brief Priority levels for annunciations following DO-178C guidelines
+ */
+enum class AnnunciationPriority {
+    CRITICAL,            // Critical safety alerts (immediate display required)
+    WARNING,             // Warning level (high priority)
+    CAUTION,             // Caution level (medium priority)
+    ADVISORY,            // Advisory/informational (low priority)
+    STATUS              // Status information (lowest priority)
+};
+
+/**
+ * @brief Mode-specific annunciation configuration
+ */
+struct ModeAnnunciationConfig {
+    AutopilotMode mode;
+    AnnunciationType type;
+    AnnunciationPriority priority;
+    std::chrono::milliseconds max_update_time;  // Mode-specific timing requirement
+    bool requires_pilot_acknowledgment;
+    std::string display_text;
+    std::string audio_message;
+};
+
+/**
+ * @brief Enhanced Flight Director Mode annunciation status with timing compliance
  */
 struct ModeAnnunciation {
     AutopilotMode mode;
     bool active;
     bool armed;
+    AnnunciationType type;
+    AnnunciationPriority priority;
     std::chrono::steady_clock::time_point activation_time;
     std::chrono::steady_clock::time_point deactivation_time;
-    std::chrono::steady_clock::time_point annunciation_update_time;
+    std::chrono::steady_clock::time_point annunciation_request_time;
+    std::chrono::steady_clock::time_point annunciation_display_time;
+    std::chrono::steady_clock::time_point last_update_time;
     bool annunciation_pending;
+    bool timing_compliant;              // True if within 0.5s requirement
+    double actual_display_time_ms;      // Actual time taken for display update
+    bool pilot_acknowledged;            // Pilot acknowledgment status
+    uint32_t update_sequence_number;    // Sequence number for tracking updates
 };
 
 /**
@@ -188,6 +230,12 @@ public:
      * @return Vector of mode annunciations
      */
     std::vector<ModeAnnunciation> getModeAnnunciations() const;
+    
+    /**
+     * @brief Get the mode annunciation manager for direct access
+     * @return Reference to the annunciation manager
+     */
+    ModeAnnunciationManager& getAnnunciationManager();
     
     /**
      * @brief Process pilot override of autopilot with advanced detection and graceful transitions
@@ -455,6 +503,9 @@ private:
     // Advanced pilot override manager
     std::unique_ptr<PilotOverrideManager> override_manager_;
     
+    // Mode annunciation manager
+    std::unique_ptr<ModeAnnunciationManager> annunciation_manager_;
+    
     // Timing metrics for certification
     mutable std::map<std::string, double> timing_metrics_;
     
@@ -516,6 +567,145 @@ private:
     
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
+};
+
+/**
+ * @brief Mode-specific annunciation timing manager
+ * 
+ * Manages mode annunciations with strict timing compliance per DO-178C requirements.
+ * Ensures all annunciations are displayed within 0.5 seconds as required.
+ * 
+ * DAL: B (hazardous failure condition) - annunciation failures could lead to pilot confusion
+ */
+class ModeAnnunciationManager {
+public:
+    /**
+     * @brief Constructor
+     */
+    ModeAnnunciationManager();
+    
+    ~ModeAnnunciationManager() = default;
+    
+    /**
+     * @brief Initialize the annunciation manager with mode-specific configurations
+     * @return Status code indicating success or failure
+     */
+    StatusCode initialize();
+    
+    /**
+     * @brief Process annunciation timing and update displays
+     * @return Status code indicating success or failure
+     */
+    StatusCode processAnnunciationTiming();
+    
+    /**
+     * @brief Request mode annunciation with priority and timing requirements
+     * @param mode Mode to annunciate
+     * @param active True if mode is active, false if deactivated
+     * @param armed True if mode is armed
+     * @param priority Annunciation priority level
+     * @return Status code indicating success or failure
+     */
+    StatusCode requestModeAnnunciation(AutopilotMode mode, bool active, bool armed, 
+                                     AnnunciationPriority priority = AnnunciationPriority::STATUS);
+    
+    /**
+     * @brief Get current annunciation status for a mode
+     * @param mode Mode to query
+     * @return Current annunciation status
+     */
+    ModeAnnunciation getModeAnnunciation(AutopilotMode mode) const;
+    
+    /**
+     * @brief Get all active annunciations
+     * @return Vector of active annunciations
+     */
+    std::vector<ModeAnnunciation> getActiveAnnunciations() const;
+    
+    /**
+     * @brief Acknowledge annunciation (for modes requiring pilot acknowledgment)
+     * @param mode Mode to acknowledge
+     * @param sequence_number Sequence number for acknowledgment validation
+     * @return Status code indicating success or failure
+     */
+    StatusCode acknowledgeModeAnnunciation(AutopilotMode mode, uint32_t sequence_number);
+    
+    /**
+     * @brief Get timing performance metrics for certification
+     * @return Map of timing metrics
+     */
+    std::map<std::string, double> getTimingMetrics() const;
+    
+    /**
+     * @brief Configure mode-specific annunciation parameters
+     * @param config Vector of mode-specific configurations
+     * @return Status code indicating success or failure
+     */
+    StatusCode configureModeAnnunciations(const std::vector<ModeAnnunciationConfig>& config);
+    
+    /**
+     * @brief Check if any annunciations have violated timing requirements
+     * @return True if timing violations detected, false otherwise
+     */
+    bool hasTimingViolations() const;
+    
+    /**
+     * @brief Get detailed timing violation report for certification analysis
+     * @return Vector of timing violation details
+     */
+    std::vector<std::string> getTimingViolationReport() const;
+
+private:
+    /**
+     * @brief Initialize default mode annunciation configurations
+     */
+    void initializeDefaultConfigurations();
+    
+    /**
+     * @brief Process pending annunciation updates with timing validation
+     * @return Status code indicating success or failure
+     */
+    StatusCode processPendingUpdates();
+    
+    /**
+     * @brief Update display for specific annunciation type
+     * @param annunciation Annunciation to display
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateDisplay(ModeAnnunciation& annunciation);
+    
+    /**
+     * @brief Validate annunciation timing against requirements
+     * @param annunciation Annunciation to validate
+     * @return True if timing is compliant, false otherwise
+     */
+    bool validateAnnunciationTiming(const ModeAnnunciation& annunciation) const;
+    
+    /**
+     * @brief Get priority-based timeout for annunciation type
+     * @param priority Annunciation priority
+     * @return Maximum allowed update time
+     */
+    std::chrono::milliseconds getPriorityTimeout(AnnunciationPriority priority) const;
+    
+    /**
+     * @brief Generate timing violation report entry
+     * @param annunciation Annunciation with timing violation
+     * @return Formatted violation report string
+     */
+    std::string generateViolationReport(const ModeAnnunciation& annunciation) const;
+
+    // Annunciation state
+    std::map<AutopilotMode, ModeAnnunciation> mode_annunciations_;
+    std::map<AutopilotMode, ModeAnnunciationConfig> mode_configs_;
+    
+    // Timing tracking
+    std::map<std::string, double> timing_metrics_;
+    std::vector<std::string> timing_violations_;
+    uint32_t sequence_counter_;
+    
+    // Thread safety
+    mutable std::mutex mutex_;
 };
 
 } // namespace ap

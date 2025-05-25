@@ -30,8 +30,17 @@ target_link_libraries(advanced_pilot_override_test PRIVATE
     afd_lib
 )
 
+# Mode Annunciation Timing tests
+add_executable(mode_annunciation_timing_test mode_annunciation_timing_test.cpp)
+target_link_libraries(mode_annunciation_timing_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    afd_lib
+)
+
 # Register the tests
 add_test(NAME afd_test COMMAND afd_test)
 add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
 add_test(NAME flight_phase_state_machine_test COMMAND flight_phase_state_machine_test)
 add_test(NAME advanced_pilot_override_test COMMAND advanced_pilot_override_test)
+add_test(NAME mode_annunciation_timing_test COMMAND mode_annunciation_timing_test)
