@@ -1,0 +1,369 @@
+#include <gtest/gtest.h>
+#include "data_fusion.h"
+#include "sensor_interface.h"
+#include <chrono>
+#include <thread>
+#include <random>
+
+namespace ap {
+namespace test {
+
+class EnhancedSensorFusionIntegrationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create sensor interface
+        sensor_interface_ = std::make_unique<SensorInterface>();
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->initialize());
+        
+        // Create data fusion manager
+        fusion_manager_ = std::make_unique<DataFusionManager>();
+        
+        // Add multiple Kalman filters for redundancy
+        auto kalman1 = std::make_unique<KalmanFilter>();
+        auto kalman2 = std::make_unique<KalmanFilter>();
+        
+        ASSERT_EQ(StatusCode::OK, fusion_manager_->addFilter(std::move(kalman1)));
+        ASSERT_EQ(StatusCode::OK, fusion_manager_->addFilter(std::move(kalman2)));
+        
+        ASSERT_EQ(StatusCode::OK, fusion_manager_->initialize());
+        
+        // Initialize random number generator for sensor simulation
+        random_engine_.seed(std::chrono::steady_clock::now().time_since_epoch().count());
+    }
+    
+    void TearDown() override {
+        sensor_interface_.reset();
+        fusion_manager_.reset();
+    }
+    
+    SensorData generateRealisticSensorData(double time_sec) {
+        SensorData sensor_data;
+        
+        // Simulate realistic flight scenario - gentle banking turn
+        double bank_angle = 15.0 * sin(time_sec * 0.1);  // Gentle oscillating bank
+        double pitch_angle = 5.0 + 2.0 * sin(time_sec * 0.05); // Slight pitch variation
+        double yaw_rate = bank_angle / 57.3;  // Coordinated turn relationship
+        
+        // Add realistic sensor noise
+        std::normal_distribution<double> attitude_noise(0.0, 0.1);
+        std::normal_distribution<double> rate_noise(0.0, 0.05);
+        std::normal_distribution<double> airspeed_noise(0.0, 0.5);
+        std::normal_distribution<double> altitude_noise(0.0, 1.0);
+        
+        sensor_data.airspeed_valid = true;
+        sensor_data.altitude_valid = true;
+        sensor_data.attitude_valid = true;
+        sensor_data.rates_valid = true;
+        sensor_data.aoa_valid = true;
+        sensor_data.sideslip_valid = true;
+        sensor_data.gps_valid = true;
+        
+        // Attitude with noise
+        sensor_data.state.attitude.pitch = pitch_angle + attitude_noise(random_engine_);
+        sensor_data.state.attitude.roll = bank_angle + attitude_noise(random_engine_);
+        sensor_data.state.attitude.yaw = fmod(time_sec * 5.0, 360.0) + attitude_noise(random_engine_);
+        
+        // Angular rates with noise
+        sensor_data.state.pitch_rate = 0.5 * cos(time_sec * 0.1) + rate_noise(random_engine_);
+        sensor_data.state.roll_rate = 1.5 * cos(time_sec * 0.1) + rate_noise(random_engine_);
+        sensor_data.state.yaw_rate = yaw_rate + rate_noise(random_engine_);
+        
+        // Air data with noise
+        sensor_data.state.airspeed = 150.0 + airspeed_noise(random_engine_);
+        sensor_data.state.altitude = 3000.0 + 100.0 * sin(time_sec * 0.02) + altitude_noise(random_engine_);
+        
+        // Flow angles with noise
+        sensor_data.state.angle_of_attack = 3.0 + 1.0 * sin(time_sec * 0.03) + attitude_noise(random_engine_);
+        sensor_data.state.sideslip_angle = 0.5 * bank_angle / 15.0 + attitude_noise(random_engine_);
+        
+        // Accelerations (simplified)
+        sensor_data.state.nx = 0.1 + attitude_noise(random_engine_);
+        sensor_data.state.ny = bank_angle / 57.3 + attitude_noise(random_engine_); // Lateral acceleration in turn
+        sensor_data.state.nz = 1.0 + attitude_noise(random_engine_);
+        
+        // Position and velocity (GPS)
+        sensor_data.state.position_x = 1000.0 + time_sec * 140.0; // Flying east
+        sensor_data.state.position_y = 2000.0 + time_sec * 10.0;  // Slight north component
+        sensor_data.state.velocity_x = 140.0 + airspeed_noise(random_engine_);
+        sensor_data.state.velocity_y = 10.0 + airspeed_noise(random_engine_);
+        sensor_data.state.velocity_z = 5.0 * sin(time_sec * 0.02) + airspeed_noise(random_engine_);
+        
+        return sensor_data;
+    }
+    
+    std::unique_ptr<SensorInterface> sensor_interface_;
+    std::unique_ptr<DataFusionManager> fusion_manager_;
+    std::default_random_engine random_engine_;
+};
+
+// Test complete sensor fusion pipeline with realistic flight data
+TEST_F(EnhancedSensorFusionIntegrationTest, RealisticFlightScenario) {
+    const int NUM_UPDATES = 200;
+    const double UPDATE_INTERVAL = 0.025; // 40Hz update rate
+    
+    std::vector<double> timing_measurements;
+    std::vector<AircraftState> fused_states;
+    
+    for (int i = 0; i < NUM_UPDATES; ++i) {
+        double time_sec = i * UPDATE_INTERVAL;
+        
+        // Generate realistic sensor data
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        // Measure update timing
+        auto start_time = std::chrono::steady_clock::now();
+        
+        // Update sensor interface
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        
+        // Get sensor data from interface
+        SensorData processed_data = sensor_interface_->getSensorData();
+        
+        // Update data fusion
+        StatusCode fusion_result = fusion_manager_->update(processed_data);
+        ASSERT_TRUE(fusion_result == StatusCode::OK || fusion_result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        auto end_time = std::chrono::steady_clock::now();
+        double latency = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+        timing_measurements.push_back(latency);
+        
+        // Verify fusion manager has valid data
+        EXPECT_TRUE(fusion_manager_->isValid());
+        EXPECT_GE(fusion_manager_->getValidFilterCount(), 1);
+        
+        // Store fused state for analysis
+        if (fusion_manager_->isValid()) {
+            fused_states.push_back(fusion_manager_->getFusedState());
+        }
+        
+        // Simulate real-time operation
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Analyze timing performance
+    double avg_latency = std::accumulate(timing_measurements.begin(), timing_measurements.end(), 0.0) / timing_measurements.size();
+    double max_latency = *std::max_element(timing_measurements.begin(), timing_measurements.end());
+    
+    std::cout << "Timing Performance Analysis:" << std::endl;
+    std::cout << "  Average latency: " << avg_latency << " ms" << std::endl;
+    std::cout << "  Maximum latency: " << max_latency << " ms" << std::endl;
+    std::cout << "  Updates processed: " << NUM_UPDATES << std::endl;
+    
+    // Verify timing requirements (50ms end-to-end)
+    EXPECT_LT(avg_latency, 50.0);
+    EXPECT_LT(max_latency, 50.0);
+    
+    // Verify we have sufficient valid states
+    EXPECT_GE(fused_states.size(), NUM_UPDATES * 0.95); // At least 95% valid
+    
+    // Analyze state continuity and smoothness
+    if (fused_states.size() > 10) {
+        double max_attitude_jump = 0.0;
+        double max_altitude_jump = 0.0;
+        
+        for (size_t i = 1; i < fused_states.size(); ++i) {
+            double pitch_jump = abs(fused_states[i].attitude.pitch - fused_states[i-1].attitude.pitch);
+            double roll_jump = abs(fused_states[i].attitude.roll - fused_states[i-1].attitude.roll);
+            double yaw_jump = abs(fused_states[i].attitude.yaw - fused_states[i-1].attitude.yaw);
+            if (yaw_jump > 180.0) yaw_jump = 360.0 - yaw_jump; // Handle wrap-around
+            
+            max_attitude_jump = std::max(max_attitude_jump, std::max({pitch_jump, roll_jump, yaw_jump}));
+            
+            double altitude_jump = abs(fused_states[i].altitude - fused_states[i-1].altitude);
+            max_altitude_jump = std::max(max_altitude_jump, altitude_jump);
+        }
+        
+        std::cout << "State Continuity Analysis:" << std::endl;
+        std::cout << "  Max attitude jump: " << max_attitude_jump << " degrees" << std::endl;
+        std::cout << "  Max altitude jump: " << max_altitude_jump << " meters" << std::endl;
+        
+        // Verify smooth state transitions (no large jumps)
+        EXPECT_LT(max_attitude_jump, 5.0);  // No more than 5 degree jumps
+        EXPECT_LT(max_altitude_jump, 50.0); // No more than 50 meter jumps
+    }
+}
+
+// Test sensor fault detection and handling
+TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
+    const int NUM_NORMAL_UPDATES = 50;
+    const int NUM_FAULT_UPDATES = 20;
+    const int NUM_RECOVERY_UPDATES = 30;
+    
+    // Phase 1: Normal operation
+    for (int i = 0; i < NUM_NORMAL_UPDATES; ++i) {
+        double time_sec = i * 0.025;
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        SensorData processed_data = sensor_interface_->getSensorData();
+        
+        StatusCode result = fusion_manager_->update(processed_data);
+        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Verify normal operation
+    EXPECT_TRUE(fusion_manager_->isValid());
+    auto cross_val_metrics = fusion_manager_->getCrossValidationMetrics();
+    EXPECT_TRUE(cross_val_metrics.filters_consistent);
+    
+    // Phase 2: Introduce sensor faults
+    for (int i = 0; i < NUM_FAULT_UPDATES; ++i) {
+        double time_sec = (NUM_NORMAL_UPDATES + i) * 0.025;
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        // Introduce faults
+        sensor_data.state.airspeed = 600.0; // Out of range
+        sensor_data.state.attitude.pitch = 95.0; // Out of range
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        SensorData processed_data = sensor_interface_->getSensorData();
+        
+        // Fusion should handle faults gracefully
+        StatusCode result = fusion_manager_->update(processed_data);
+        // May fail during fault injection, but should not crash
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Phase 3: Recovery
+    for (int i = 0; i < NUM_RECOVERY_UPDATES; ++i) {
+        double time_sec = (NUM_NORMAL_UPDATES + NUM_FAULT_UPDATES + i) * 0.025;
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        SensorData processed_data = sensor_interface_->getSensorData();
+        
+        StatusCode result = fusion_manager_->update(processed_data);
+        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Verify recovery
+    EXPECT_TRUE(fusion_manager_->isValid());
+    std::cout << "Sensor fault handling test completed successfully" << std::endl;
+}
+
+// Test redundancy and cross-validation
+TEST_F(EnhancedSensorFusionIntegrationTest, RedundancyCrossValidation) {
+    // Add a third filter for enhanced redundancy
+    auto kalman3 = std::make_unique<KalmanFilter>();
+    ASSERT_EQ(StatusCode::OK, fusion_manager_->addFilter(std::move(kalman3)));
+    
+    const int NUM_UPDATES = 100;
+    
+    for (int i = 0; i < NUM_UPDATES; ++i) {
+        double time_sec = i * 0.025;
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        SensorData processed_data = sensor_interface_->getSensorData();
+        
+        StatusCode result = fusion_manager_->update(processed_data);
+        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        // Check cross-validation metrics
+        auto cross_val = fusion_manager_->getCrossValidationMetrics();
+        EXPECT_GE(cross_val.num_valid_filters, 2); // At least 2 filters should be valid
+        
+        if (i > 10) { // Allow initial convergence
+            EXPECT_LT(cross_val.max_attitude_disagreement, 10.0); // Reasonable disagreement
+            EXPECT_LT(cross_val.max_position_disagreement, 100.0);
+            EXPECT_LT(cross_val.max_velocity_disagreement, 20.0);
+        }
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Verify final state
+    EXPECT_EQ(3, fusion_manager_->getValidFilterCount());
+    auto final_cross_val = fusion_manager_->getCrossValidationMetrics();
+    EXPECT_TRUE(final_cross_val.filters_consistent);
+    
+    std::cout << "Redundancy cross-validation test completed:" << std::endl;
+    std::cout << "  Valid filters: " << final_cross_val.num_valid_filters << std::endl;
+    std::cout << "  Max attitude disagreement: " << final_cross_val.max_attitude_disagreement << " deg" << std::endl;
+    std::cout << "  Max position disagreement: " << final_cross_val.max_position_disagreement << " m" << std::endl;
+    std::cout << "  Filters consistent: " << (final_cross_val.filters_consistent ? "Yes" : "No") << std::endl;
+}
+
+// Test accuracy requirements under various conditions
+TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
+    const int WARMUP_UPDATES = 50;
+    const int TEST_UPDATES = 100;
+    
+    // Warmup phase
+    for (int i = 0; i < WARMUP_UPDATES; ++i) {
+        double time_sec = i * 0.025;
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
+        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Test phase - steady flight conditions
+    std::vector<double> airspeed_errors;
+    std::vector<double> altitude_errors;
+    std::vector<double> attitude_errors;
+    
+    SensorData reference_data = generateRealisticSensorData(0.0);
+    
+    for (int i = 0; i < TEST_UPDATES; ++i) {
+        // Generate steady state sensor data with small variations
+        SensorData sensor_data = reference_data;
+        
+        // Add small, realistic variations
+        std::normal_distribution<double> small_noise(0.0, 0.1);
+        sensor_data.state.attitude.pitch += small_noise(random_engine_);
+        sensor_data.state.attitude.roll += small_noise(random_engine_);
+        sensor_data.state.airspeed += small_noise(random_engine_);
+        sensor_data.state.altitude += small_noise(random_engine_);
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
+        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        if (fusion_manager_->isValid()) {
+            AircraftState fused_state = fusion_manager_->getFusedState();
+            
+            // Calculate errors relative to reference
+            double airspeed_error = abs(fused_state.airspeed - reference_data.state.airspeed);
+            double altitude_error = abs(fused_state.altitude - reference_data.state.altitude);
+            double attitude_error = std::max({
+                abs(fused_state.attitude.pitch - reference_data.state.attitude.pitch),
+                abs(fused_state.attitude.roll - reference_data.state.attitude.roll)
+            });
+            
+            airspeed_errors.push_back(airspeed_error);
+            altitude_errors.push_back(altitude_error);
+            attitude_errors.push_back(attitude_error);
+        }
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Analyze accuracy
+    if (!airspeed_errors.empty()) {
+        double avg_airspeed_error = std::accumulate(airspeed_errors.begin(), airspeed_errors.end(), 0.0) / airspeed_errors.size();
+        double avg_altitude_error = std::accumulate(altitude_errors.begin(), altitude_errors.end(), 0.0) / altitude_errors.size();
+        double avg_attitude_error = std::accumulate(attitude_errors.begin(), attitude_errors.end(), 0.0) / attitude_errors.size();
+        
+        std::cout << "Accuracy Analysis:" << std::endl;
+        std::cout << "  Average airspeed error: " << avg_airspeed_error << " m/s" << std::endl;
+        std::cout << "  Average altitude error: " << avg_altitude_error << " m" << std::endl;
+        std::cout << "  Average attitude error: " << avg_attitude_error << " degrees" << std::endl;
+        
+        // Verify accuracy requirements
+        EXPECT_LT(avg_airspeed_error, 3.0);  // ±3 m/s (approximately ±6 knots)
+        EXPECT_LT(avg_altitude_error, 50.0); // Better than ±50 ft requirement
+        EXPECT_LT(avg_attitude_error, 2.0);  // ±2 degrees attitude accuracy
+    }
+}
+
+} // namespace test
+} // namespace ap

@@ -32,11 +32,17 @@ StatusCode DataFusionManager::initialize() {
 }
 
 StatusCode DataFusionManager::update(const SensorData& sensor_data) {
+    auto update_start = std::chrono::steady_clock::now();
+    
     // Update all filters
     std::vector<AircraftState> states;
+    std::vector<StatusCode> filter_results;
     
     for (auto& filter : filters_) {
-        if (filter->update(sensor_data) == StatusCode::OK && filter->isValid()) {
+        StatusCode result = filter->update(sensor_data);
+        filter_results.push_back(result);
+        
+        if (result == StatusCode::OK && filter->isValid()) {
             states.push_back(filter->getFilteredState());
         }
     }
@@ -49,10 +55,23 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states);
     
+    // Perform cross-validation between filters
+    performCrossValidation(states);
+    
     // Update the fused state
     {
         std::lock_guard<std::mutex> lock(mutex_);
         fused_state_ = combined_state;
+    }
+    
+    // Check timing compliance (50ms requirement)
+    auto update_end = std::chrono::steady_clock::now();
+    double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
+    
+    if (latency > 50.0) {
+        std::cerr << "WARNING: Data fusion update exceeded 50ms timing requirement: " 
+                  << latency << "ms" << std::endl;
+        return StatusCode::ERROR_TIMING_VIOLATION;
     }
     
     return StatusCode::OK;
@@ -155,6 +174,79 @@ AircraftState DataFusionManager::combineStates(const std::vector<AircraftState>&
     }
     
     return combined;
+}
+
+void DataFusionManager::performCrossValidation(const std::vector<AircraftState>& states) {
+    if (states.size() < 2) {
+        // Cannot perform cross-validation with less than 2 filters
+        cross_validation_metrics_.filters_consistent = true;
+        cross_validation_metrics_.num_valid_filters = static_cast<int>(states.size());
+        return;
+    }
+    
+    // Initialize metrics
+    cross_validation_metrics_.max_attitude_disagreement = 0.0;
+    cross_validation_metrics_.max_position_disagreement = 0.0;
+    cross_validation_metrics_.max_velocity_disagreement = 0.0;
+    cross_validation_metrics_.num_valid_filters = static_cast<int>(states.size());
+    
+    // Compare all pairs of filter outputs
+    for (size_t i = 0; i < states.size(); ++i) {
+        for (size_t j = i + 1; j < states.size(); ++j) {
+            const AircraftState& state1 = states[i];
+            const AircraftState& state2 = states[j];
+            
+            // Check attitude disagreement
+            double pitch_diff = abs(state1.attitude.pitch - state2.attitude.pitch);
+            double roll_diff = abs(state1.attitude.roll - state2.attitude.roll);
+            
+            // Handle yaw wrap-around
+            double yaw_diff = abs(state1.attitude.yaw - state2.attitude.yaw);
+            if (yaw_diff > 180.0) {
+                yaw_diff = 360.0 - yaw_diff;
+            }
+            
+            double max_attitude_diff = std::max({pitch_diff, roll_diff, yaw_diff});
+            cross_validation_metrics_.max_attitude_disagreement = 
+                std::max(cross_validation_metrics_.max_attitude_disagreement, max_attitude_diff);
+            
+            // Check position disagreement
+            double pos_diff = sqrt(pow(state1.position_x - state2.position_x, 2) +
+                                  pow(state1.position_y - state2.position_y, 2) +
+                                  pow(state1.altitude - state2.altitude, 2));
+            cross_validation_metrics_.max_position_disagreement = 
+                std::max(cross_validation_metrics_.max_position_disagreement, pos_diff);
+            
+            // Check velocity disagreement
+            double vel_diff = sqrt(pow(state1.velocity_x - state2.velocity_x, 2) +
+                                  pow(state1.velocity_y - state2.velocity_y, 2) +
+                                  pow(state1.velocity_z - state2.velocity_z, 2));
+            cross_validation_metrics_.max_velocity_disagreement = 
+                std::max(cross_validation_metrics_.max_velocity_disagreement, vel_diff);
+        }
+    }
+    
+    // Determine if filters are consistent based on thresholds
+    const double ATTITUDE_TOLERANCE = 5.0;   // 5 degrees
+    const double POSITION_TOLERANCE = 50.0;  // 50 meters
+    const double VELOCITY_TOLERANCE = 10.0;  // 10 m/s
+    
+    cross_validation_metrics_.filters_consistent = 
+        (cross_validation_metrics_.max_attitude_disagreement <= ATTITUDE_TOLERANCE) &&
+        (cross_validation_metrics_.max_position_disagreement <= POSITION_TOLERANCE) &&
+        (cross_validation_metrics_.max_velocity_disagreement <= VELOCITY_TOLERANCE);
+    
+    if (!cross_validation_metrics_.filters_consistent) {
+        std::cerr << "WARNING: Filter cross-validation failed - filters disagree beyond tolerance" << std::endl;
+        std::cerr << "  Max attitude disagreement: " << cross_validation_metrics_.max_attitude_disagreement << " deg" << std::endl;
+        std::cerr << "  Max position disagreement: " << cross_validation_metrics_.max_position_disagreement << " m" << std::endl;
+        std::cerr << "  Max velocity disagreement: " << cross_validation_metrics_.max_velocity_disagreement << " m/s" << std::endl;
+    }
+}
+
+DataFusionManager::CrossValidationMetrics DataFusionManager::getCrossValidationMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cross_validation_metrics_;
 }
 
 } // namespace ap

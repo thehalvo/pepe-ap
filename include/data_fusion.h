@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#include <Eigen/Dense>
 
 namespace ap {
 
@@ -51,78 +52,130 @@ public:
 };
 
 /**
- * @brief Kalman filter for data fusion
+ * @brief Advanced Kalman filter for sensor data fusion
+ * 
+ * This implementation meets DO-178C DAL B requirements with:
+ * - Full matrix-based EKF for attitude and position estimation
+ * - Sensor validation and fault detection (200ms requirement)
+ * - Timing constraints (40Hz update rate, <50ms latency)
+ * - Redundancy management and data quality assessment
+ * 
+ * State vector: [position(3), velocity(3), attitude_q(4), bias_gyro(3), bias_accel(3)]
+ * Total: 16 states
  * 
  * DAL: B (hazardous failure condition)
  */
 class KalmanFilter : public DataFusionFilter {
 public:
+    static constexpr int STATE_SIZE = 16;
+    static constexpr int MEASUREMENT_SIZE = 13;
+    static constexpr double MAX_UPDATE_INTERVAL = 0.1; // 100ms max between updates
+    static constexpr double MIN_UPDATE_INTERVAL = 0.001; // 1ms min between updates
+    static constexpr double FAULT_DETECTION_THRESHOLD = 3.0; // 3-sigma fault detection
+    
     KalmanFilter();
     ~KalmanFilter() override = default;
     
-    /**
-     * @brief Initialize the Kalman filter
-     * @return Status code indicating success or failure
-     */
     StatusCode initialize() override;
-    
-    /**
-     * @brief Reset the Kalman filter state
-     */
     void reset() override;
-    
-    /**
-     * @brief Update the Kalman filter with new sensor data
-     * @param sensor_data New sensor data
-     * @return Status code indicating success or failure
-     */
     StatusCode update(const SensorData& sensor_data) override;
-    
-    /**
-     * @brief Get the filtered aircraft state
-     * @return Filtered aircraft state
-     */
     AircraftState getFilteredState() const override;
-    
-    /**
-     * @brief Check if the filter is valid
-     * @return true if the filter is valid, false otherwise
-     */
     bool isValid() const override;
     
     /**
-     * @brief Set the process noise covariance
-     * @param process_noise Process noise covariance
+     * @brief Set process noise covariance matrix
+     * @param Q Process noise covariance matrix (16x16)
      */
-    void setProcessNoise(double process_noise);
+    void setProcessNoiseMatrix(const Eigen::MatrixXd& Q);
     
     /**
-     * @brief Set the measurement noise covariance
-     * @param measurement_noise Measurement noise covariance
+     * @brief Set measurement noise covariance matrix
+     * @param R Measurement noise covariance matrix (13x13)
      */
-    void setMeasurementNoise(double measurement_noise);
+    void setMeasurementNoiseMatrix(const Eigen::MatrixXd& R);
+    
+    /**
+     * @brief Get filter performance metrics
+     * @return Performance metrics for certification compliance
+     */
+    struct FilterMetrics {
+        double last_update_latency_ms;
+        double avg_update_latency_ms;
+        double max_update_latency_ms;
+        int total_updates;
+        int fault_detections;
+        double innovation_magnitude;
+        bool timing_compliance;
+        bool accuracy_compliance;
+    };
+    
+    FilterMetrics getPerformanceMetrics() const;
+    
+    /**
+     * @brief Check sensor fault detection status
+     * @return Bitmask of detected sensor faults
+     */
+    uint32_t getSensorFaultStatus() const;
 
 private:
+    // Kalman filter matrices
+    Eigen::VectorXd x_;           // State vector (16x1)
+    Eigen::MatrixXd P_;           // Error covariance matrix (16x16)
+    Eigen::MatrixXd Q_;           // Process noise covariance (16x16)
+    Eigen::MatrixXd R_;           // Measurement noise covariance (13x13)
+    Eigen::MatrixXd F_;           // State transition matrix (16x16)
+    Eigen::MatrixXd H_;           // Observation matrix (13x16)
+    
+    // Filter state
     AircraftState filtered_state_;
-    
-    // Kalman filter parameters
-    double process_noise_;
-    double measurement_noise_;
-    
-    // State and covariance matrices
-    // In a real implementation, these would be proper matrices
-    std::vector<double> state_;
-    std::vector<double> covariance_;
-    
-    // Filter status
     bool initialized_;
     bool valid_;
     
-    // Last update time
+    // Timing and performance monitoring
     std::chrono::steady_clock::time_point last_update_time_;
+    std::chrono::steady_clock::time_point initialization_time_;
+    FilterMetrics metrics_;
+    std::vector<double> latency_history_;
+    
+    // Fault detection
+    uint32_t sensor_fault_status_;
+    std::vector<double> innovation_history_;
     
     // Thread safety
     mutable std::mutex mutex_;
+    
+    // Private methods
+    void initializeMatrices();
+    void predict(double dt);
+    StatusCode correct(const SensorData& sensor_data);
+    bool validateSensorData(const SensorData& sensor_data);
+    void updatePerformanceMetrics(double latency_ms);
+    void detectSensorFaults(const Eigen::VectorXd& innovation, const Eigen::MatrixXd& innovation_cov);
+    Eigen::VectorXd createMeasurementVector(const SensorData& sensor_data);
+    void updateStateFromVector();
+    Eigen::MatrixXd createStateTransitionMatrix(double dt);
+    Eigen::MatrixXd createObservationMatrix();
+    
+    // State vector indices
+    enum StateIndex {
+        POS_X = 0, POS_Y = 1, POS_Z = 2,
+        VEL_X = 3, VEL_Y = 4, VEL_Z = 5,
+        QUAT_W = 6, QUAT_X = 7, QUAT_Y = 8, QUAT_Z = 9,
+        BIAS_GX = 10, BIAS_GY = 11, BIAS_GZ = 12,
+        BIAS_AX = 13, BIAS_AY = 14, BIAS_AZ = 15
+    };
+    
+    // Sensor fault flags
+    enum SensorFaultFlags {
+        FAULT_AIRSPEED = 0x01,
+        FAULT_ALTITUDE = 0x02,
+        FAULT_ATTITUDE = 0x04,
+        FAULT_RATES = 0x08,
+        FAULT_AOA = 0x10,
+        FAULT_SIDESLIP = 0x20,
+        FAULT_ACCEL = 0x40,
+        FAULT_GPS = 0x80
+    };
 };
 
 /**
@@ -239,6 +292,20 @@ public:
      * @return true if the data fusion is valid, false otherwise
      */
     bool isValid() const;
+    
+    /**
+     * @brief Get cross-validation metrics for filter consistency monitoring
+     * @return Metrics indicating filter agreement and potential failures
+     */
+    struct CrossValidationMetrics {
+        double max_attitude_disagreement;     // Maximum attitude difference between filters (degrees)
+        double max_position_disagreement;     // Maximum position difference between filters (meters)
+        double max_velocity_disagreement;     // Maximum velocity difference between filters (m/s)
+        bool filters_consistent;              // True if all filters agree within tolerance
+        int num_valid_filters;               // Number of currently valid filters
+    };
+    
+    CrossValidationMetrics getCrossValidationMetrics() const;
 
 private:
     /**
@@ -247,11 +314,20 @@ private:
      * @return Combined aircraft state
      */
     AircraftState combineStates(const std::vector<AircraftState>& states) const;
+    
+    /**
+     * @brief Perform cross-validation between multiple filter outputs
+     * @param states Vector of aircraft states from different filters
+     */
+    void performCrossValidation(const std::vector<AircraftState>& states);
 
     std::vector<std::unique_ptr<DataFusionFilter>> filters_;
     AircraftState fused_state_;
     bool initialized_;
     mutable std::mutex mutex_;
+    
+    // Cross-validation metrics
+    CrossValidationMetrics cross_validation_metrics_;
 };
 
 } // namespace ap

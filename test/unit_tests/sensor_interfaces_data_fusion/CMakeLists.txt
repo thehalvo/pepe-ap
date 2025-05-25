@@ -7,5 +7,16 @@ target_link_libraries(sensor_interface_test PRIVATE
     data_fusion_lib
 )
 
-# Register the test
+# Enhanced Kalman Filter unit tests
+add_executable(enhanced_kalman_filter_test enhanced_kalman_filter_test.cpp)
+target_link_libraries(enhanced_kalman_filter_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    GTest::gmock
+    data_fusion_lib
+    Eigen3::Eigen
+)
+
+# Register the tests
 add_test(NAME sensor_interface_test COMMAND sensor_interface_test)
+add_test(NAME enhanced_kalman_filter_test COMMAND enhanced_kalman_filter_test)

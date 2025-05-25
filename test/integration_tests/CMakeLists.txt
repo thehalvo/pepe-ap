@@ -69,6 +69,27 @@ target_link_libraries(flight_dynamics_certification_test
     stall_protection
 )
 
+# Enhanced Sensor Fusion integration test
+add_executable(enhanced_sensor_fusion_integration_test
+    enhanced_sensor_fusion_integration_test.cpp
+)
+
+target_include_directories(enhanced_sensor_fusion_integration_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(enhanced_sensor_fusion_integration_test
+    gtest
+    gtest_main
+    pthread
+    sensor_interface
+    data_fusion
+)
+
 # Add tests to ctest
 add_test(NAME HardwareIntegrationExample COMMAND hardware_integration_example)
 add_test(NAME FlightDynamicsCertificationTest COMMAND flight_dynamics_certification_test)
+add_test(NAME EnhancedSensorFusionIntegrationTest COMMAND enhanced_sensor_fusion_integration_test)
