@@ -10,6 +10,9 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
       pilot_override_active_(false),
       aircraft_config_(config) {
     
+    // Initialize advanced pilot override manager
+    override_manager_ = std::make_unique<PilotOverrideManager>(config);
+    
     // Initialize flight phase state machine
     flight_phase_context_.current_phase = FlightPhase::TAXI;
     flight_phase_context_.previous_phase = FlightPhase::TAXI;
@@ -143,6 +146,19 @@ StatusCode AutopilotFlightDirector::initialize() {
     
     pilot_override_active_ = false;
     
+    // Initialize advanced pilot override manager
+    if (override_manager_) {
+        StatusCode override_result = override_manager_->initialize();
+        if (override_result != StatusCode::OK) {
+            return override_result;
+        }
+        
+        // Set callback for override state changes
+        override_manager_->setOverrideStateCallback([this](const OverrideState& state) {
+            this->handleOverrideStateChange(state);
+        });
+    }
+    
     // Reset last mode change time
     last_mode_change_time_ = std::chrono::steady_clock::now();
     
@@ -161,61 +177,10 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // Process timing enforcement - this ensures compliance with DO-178C timing requirements
     processTimingEnforcement();
     
-    // Enhanced pilot override detection with timing validation (≤ 100ms requirement)
-    bool override_detected = false;
-    auto override_detection_time = std::chrono::steady_clock::now();
-    
-    // Check if control inputs exceed override thresholds
-    // Enhanced thresholds based on flight phase and current autopilot mode
-    double elevator_threshold = 0.2;  // Base threshold
-    double aileron_threshold = 0.2;   // Base threshold  
-    double rudder_threshold = 0.3;    // Base threshold
-    
-    // Adjust thresholds based on flight phase for better sensitivity
-    switch (flight_phase_context_.current_phase) {
-        case FlightPhase::APPROACH:
-        case FlightPhase::LANDING:
-            // More sensitive during approach/landing
-            elevator_threshold = 0.15;
-            aileron_threshold = 0.15;
-            rudder_threshold = 0.2;
-            break;
-        case FlightPhase::CLIMB:
-        case FlightPhase::DESCENT:
-            // Standard sensitivity
-            elevator_threshold = 0.25;
-            aileron_threshold = 0.25;
-            rudder_threshold = 0.3;
-            break;
-        default:
-            // Use base thresholds
-            break;
-    }
-    
-    // Detect override based on control input magnitude
-    if (std::abs(pilot_input.elevator) > elevator_threshold || 
-        std::abs(pilot_input.aileron) > aileron_threshold || 
-        std::abs(pilot_input.rudder) > rudder_threshold) {
-        override_detected = true;
-    }
-    
-    // Process any detected override with timing validation
-    if (override_detected && !pilot_override_active_) {
-        // Validate pilot override timing requirement (≤ 100ms)
-        if (validatePilotOverrideTiming(override_detection_time)) {
-            pilot_override_detection_time_ = override_detection_time;
-            processPilotOverride(true);
-            
-            // Record timing metric for certification
-            auto processing_time = std::chrono::steady_clock::now() - override_detection_time;
-            timing_metrics_["pilot_override_time_ms"] = std::chrono::duration<double, std::milli>(processing_time).count();
-        } else {
-            // Log timing violation for certification analysis
-            std::cerr << "ERROR: Pilot override timing violation detected" << std::endl;
-            return StatusCode::ERROR_TIMING_VIOLATION;
-        }
-    } else if (!override_detected && pilot_override_active_) {
-        processPilotOverride(false);
+    // Process advanced pilot override detection with graceful transitions
+    StatusCode override_result = processAdvancedPilotOverride(pilot_input, state);
+    if (override_result != StatusCode::OK) {
+        return override_result;
     }
     
     // Check for automatic mode transitions
@@ -934,6 +899,206 @@ bool AutopilotFlightDirector::isModeValidForPhase(AutopilotMode mode, FlightPhas
     }
     
     return false;  // If phase not found, no modes are valid
+}
+
+// Advanced Pilot Override Implementation
+
+StatusCode AutopilotFlightDirector::processAdvancedPilotOverride(const ControlCommands& pilot_input, 
+                                                                const AircraftState& aircraft_state) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    if (!override_manager_) {
+        // Fallback to basic override processing
+        return processPilotOverride(std::abs(pilot_input.elevator) > 0.2 ||
+                                   std::abs(pilot_input.aileron) > 0.2 ||
+                                   std::abs(pilot_input.rudder) > 0.3);
+    }
+    
+    // Process advanced override detection with graceful transitions
+    return override_manager_->processInputs(aircraft_state, pilot_input, 
+                                          flight_phase_context_.current_phase, 
+                                          active_mode_);
+}
+
+ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftState& state, 
+                                                                const ControlCommands& pilot_input) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // If override manager is not available, return pilot input when override is active
+    if (!override_manager_) {
+        return pilot_override_active_ ? pilot_input : ControlCommands{};
+    }
+    
+    // Generate autopilot commands based on current mode and target
+    ControlCommands autopilot_commands = generateAutopilotCommands(state);
+    
+    // Check if graceful transition is needed
+    if (override_manager_->isTransitionInProgress()) {
+        // Return blended commands during graceful transition
+        return override_manager_->processGracefulTransition(autopilot_commands, pilot_input);
+    } else if (override_manager_->isOverrideActive()) {
+        // Pure manual control
+        return pilot_input;
+    } else {
+        // Pure autopilot control
+        return autopilot_commands;
+    }
+}
+
+StatusCode AutopilotFlightDirector::configureOverrideHandling(
+    const OverrideDetectionConfig& detection_config,
+    const OverrideTransitionConfig& transition_config) {
+    
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!override_manager_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    
+    return override_manager_->configure(detection_config, transition_config);
+}
+
+bool AutopilotFlightDirector::isPilotOverrideActive() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (override_manager_) {
+        return override_manager_->isOverrideActive();
+    }
+    
+    return pilot_override_active_;
+}
+
+bool AutopilotFlightDirector::isGracefulTransitionInProgress() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (override_manager_) {
+        return override_manager_->isTransitionInProgress();
+    }
+    
+    return false;
+}
+
+std::map<std::string, double> AutopilotFlightDirector::getOverrideMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (override_manager_) {
+        return override_manager_->getPerformanceMetrics();
+    }
+    
+    return {};  // Return empty map if no override manager
+}
+
+ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const AircraftState& state) {
+        // Note: No mutex lock here as this is called from methods that already have the lock
+        
+        ControlCommands commands{};
+        
+        // Generate commands based on active mode
+        switch (active_mode_) {
+            case AutopilotMode::ALTITUDE_HOLD: {
+                double target_altitude = mode_targets_[AutopilotMode::ALTITUDE_HOLD];
+                double altitude_error = target_altitude - state.altitude;
+                
+                // Simple proportional control for demonstration
+                commands.elevator = std::clamp(altitude_error * 0.001, -0.5, 0.5);
+                break;
+            }
+            
+            case AutopilotMode::HEADING_HOLD: {
+                double target_heading = mode_targets_[AutopilotMode::HEADING_HOLD];
+                double heading_error = target_heading - state.heading;
+                
+                // Normalize heading error to [-180, 180]
+                while (heading_error > 180.0) heading_error -= 360.0;
+                while (heading_error < -180.0) heading_error += 360.0;
+                
+                // Simple proportional control for demonstration
+                commands.aileron = std::clamp(heading_error * 0.01, -0.5, 0.5);
+                break;
+            }
+            
+            case AutopilotMode::CLIMB: {
+                double target_vs = mode_targets_[AutopilotMode::CLIMB];
+                double vs_error = target_vs - state.vertical_speed;
+                
+                // Simple proportional control for demonstration
+                commands.elevator = std::clamp(vs_error * 0.0001, -0.3, 0.3);
+                commands.throttle = std::clamp(0.7 + vs_error * 0.00001, 0.0, 1.0);
+                break;
+            }
+            
+            case AutopilotMode::DESCENT: {
+                double target_vs = mode_targets_[AutopilotMode::DESCENT];
+                double vs_error = target_vs - state.vertical_speed;
+                
+                // Simple proportional control for demonstration
+                commands.elevator = std::clamp(vs_error * 0.0001, -0.3, 0.3);
+                commands.throttle = std::clamp(0.3 + vs_error * 0.00001, 0.0, 1.0);
+                break;
+            }
+            
+            case AutopilotMode::APPROACH: {
+                // Combined altitude and heading control for approach
+                double target_altitude = mode_targets_[AutopilotMode::APPROACH];
+                double altitude_error = target_altitude - state.altitude;
+                double target_heading = 0.0;  // Could be derived from approach path
+                double heading_error = target_heading - state.heading;
+                
+                // Normalize heading error
+                while (heading_error > 180.0) heading_error -= 360.0;
+                while (heading_error < -180.0) heading_error += 360.0;
+                
+                commands.elevator = std::clamp(altitude_error * 0.001, -0.3, 0.3);
+                commands.aileron = std::clamp(heading_error * 0.01, -0.3, 0.3);
+                commands.throttle = 0.4;  // Reduced power for approach
+                break;
+            }
+            
+            case AutopilotMode::GO_AROUND: {
+                // Aggressive climb and runway heading
+                commands.elevator = 0.2;    // Pitch up for climb
+                commands.throttle = 1.0;    // Full power
+                commands.aileron = 0.0;     // Wings level initially
+                break;
+            }
+            
+            case AutopilotMode::NONE:
+            default:
+                // No autopilot commands
+                break;
+        }
+        
+        return commands;
+}
+
+void AutopilotFlightDirector::handleOverrideStateChange(const OverrideState& state) {
+        // Note: This is called from override manager callback, so no additional mutex lock
+        
+        if (state.is_active && !pilot_override_active_) {
+            // Override just activated
+            pilot_override_active_ = true;
+            
+            // Update timing metrics
+            timing_metrics_["pilot_override_time_ms"] = state.detection_time_ms;
+            
+            // Log override activation
+            std::cout << "ADVANCED PILOT OVERRIDE ACTIVATED - Graceful transition initiated" << std::endl;
+            
+        } else if (!state.is_active && pilot_override_active_) {
+            // Override deactivated
+            pilot_override_active_ = false;
+            
+            // Update timing metrics
+            timing_metrics_["override_transition_time_ms"] = state.transition_time_ms;
+            
+            // Log override deactivation
+            std::cout << "PILOT OVERRIDE DEACTIVATED - Manual control active" << std::endl;
+        }
+        
+        // Update transition timing metrics
+        if (state.transition_in_progress) {
+            timing_metrics_["transition_progress"] = state.transition_progress;
+        }
 }
 
 } // namespace ap

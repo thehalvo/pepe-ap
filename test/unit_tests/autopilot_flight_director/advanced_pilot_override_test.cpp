@@ -1,0 +1,474 @@
+#include <gtest/gtest.h>
+#include <chrono>
+#include <thread>
+#include "autopilot_flight_director.h"
+#include "pilot_override_manager.h"
+
+namespace ap {
+namespace test {
+
+class AdvancedPilotOverrideTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Initialize aircraft configuration
+        config_.max_altitude = 50000.0;
+        config_.max_airspeed = 500.0;
+        config_.min_airspeed = 60.0;
+        config_.max_vertical_speed = 6000.0;
+        config_.max_turn_rate = 3.0;
+        
+        // Create autopilot flight director
+        autopilot_ = std::make_unique<AutopilotFlightDirector>(config_);
+        autopilot_->initialize();
+        
+        // Initialize test aircraft state
+        aircraft_state_.altitude = 10000.0;
+        aircraft_state_.airspeed = 250.0;
+        aircraft_state_.heading = 90.0;
+        aircraft_state_.pitch = 0.0;
+        aircraft_state_.roll = 0.0;
+        aircraft_state_.yaw = 0.0;
+        aircraft_state_.vertical_speed = 0.0;
+        
+        // Initialize neutral pilot inputs
+        pilot_input_.elevator = 0.0;
+        pilot_input_.aileron = 0.0;
+        pilot_input_.rudder = 0.0;
+        pilot_input_.throttle = 0.5;
+    }
+    
+    void TearDown() override {
+        autopilot_.reset();
+    }
+    
+    // Helper function to create override detection configuration
+    OverrideDetectionConfig createDetectionConfig() {
+        OverrideDetectionConfig config;
+        
+        // Set timing constraints
+        config.detection_timeout = std::chrono::milliseconds(100);
+        config.confirmation_time = std::chrono::milliseconds(50);
+        config.hysteresis_time = std::chrono::milliseconds(200);
+        
+        // Set force thresholds for cruise phase
+        config.elevator_force_thresholds[FlightPhase::CRUISE] = 0.2;
+        config.aileron_force_thresholds[FlightPhase::CRUISE] = 0.2;
+        config.rudder_force_thresholds[FlightPhase::CRUISE] = 0.3;
+        
+        // Set more sensitive thresholds for approach phase
+        config.elevator_force_thresholds[FlightPhase::APPROACH] = 0.15;
+        config.aileron_force_thresholds[FlightPhase::APPROACH] = 0.15;
+        config.rudder_force_thresholds[FlightPhase::APPROACH] = 0.2;
+        
+        // Rate thresholds
+        config.elevator_rate_threshold = 0.5;
+        config.aileron_rate_threshold = 0.5;
+        config.rudder_rate_threshold = 0.4;
+        
+        // Advanced features
+        config.enable_predictive_detection = true;
+        config.enable_tactile_feedback = true;
+        
+        return config;
+    }
+    
+    // Helper function to create transition configuration
+    OverrideTransitionConfig createTransitionConfig() {
+        OverrideTransitionConfig config;
+        
+        // Transition timing
+        config.fade_out_duration = std::chrono::milliseconds(500);
+        config.ramp_down_duration = std::chrono::milliseconds(300);
+        config.hysteresis_duration = std::chrono::milliseconds(2000);
+        
+        // Transition behavior
+        config.enable_smooth_handover = true;
+        config.preserve_trim_state = true;
+        config.enable_command_blending = true;
+        
+        // Recovery behavior
+        config.auto_resume_capability = false;
+        config.min_manual_time = std::chrono::milliseconds(5000);
+        
+        // Safety limits
+        config.max_attitude_deviation_deg = 5.0;
+        config.max_control_rate_change = 0.1;
+        
+        return config;
+    }
+
+protected:
+    AircraftConfiguration config_;
+    std::unique_ptr<AutopilotFlightDirector> autopilot_;
+    AircraftState aircraft_state_;
+    ControlCommands pilot_input_;
+};
+
+// Test basic override detection with force thresholds
+TEST_F(AdvancedPilotOverrideTest, BasicForceThresholdDetection) {
+    // Configure advanced override handling
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    // Engage altitude hold mode
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    EXPECT_EQ(StatusCode::OK, autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10500.0));
+    
+    // Verify autopilot is active
+    EXPECT_TRUE(autopilot_->isModeActive(AutopilotMode::ALTITUDE_HOLD));
+    EXPECT_FALSE(autopilot_->isPilotOverrideActive());
+    
+    // Apply control input above threshold to trigger override
+    pilot_input_.elevator = 0.25;  // Above 0.2 threshold
+    
+    // Process inputs
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    // Verify override is detected
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+    
+    // Check that graceful transition is initiated
+    EXPECT_TRUE(autopilot_->isGracefulTransitionInProgress());
+    
+    // Verify timing metrics
+    auto metrics = autopilot_->getOverrideMetrics();
+    EXPECT_GT(metrics["detection_time_ms"], 0.0);
+    EXPECT_LE(metrics["detection_time_ms"], 100.0);  // Within 100ms requirement
+}
+
+// Test flight phase adaptive thresholds
+TEST_F(AdvancedPilotOverrideTest, FlightPhaseAdaptiveThresholds) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    // Test during approach phase (more sensitive)
+    EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
+    
+    // Apply input that would be below cruise threshold but above approach threshold
+    pilot_input_.elevator = 0.18;  // Below 0.2 but above 0.15 (approach threshold)
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    // Override should be detected due to lower approach threshold
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+}
+
+// Test graceful transition with command blending
+TEST_F(AdvancedPilotOverrideTest, GracefulTransitionBlending) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    transition_config.fade_out_duration = std::chrono::milliseconds(100);  // Shorter for testing
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    // Engage altitude hold
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    EXPECT_EQ(StatusCode::OK, autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10500.0));
+    
+    // Trigger override
+    pilot_input_.elevator = 0.25;
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    // Verify transition is in progress
+    EXPECT_TRUE(autopilot_->isGracefulTransitionInProgress());
+    
+    // Get control commands during transition
+    ControlCommands commands = autopilot_->generateControlCommands(aircraft_state_, pilot_input_);
+    
+    // Commands should be a blend of autopilot and pilot inputs
+    // At the start of transition, should be mostly autopilot
+    EXPECT_GT(std::abs(commands.elevator), 0.0);  // Some control activity
+    EXPECT_LT(std::abs(commands.elevator), std::abs(pilot_input_.elevator));  // Less than pure pilot input
+    
+    // Wait for transition to progress
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    
+    // Process again to update transition state
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    // Transition should be complete
+    EXPECT_FALSE(autopilot_->isGracefulTransitionInProgress());
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+    
+    // Commands should now be pure pilot input
+    commands = autopilot_->generateControlCommands(aircraft_state_, pilot_input_);
+    EXPECT_NEAR(commands.elevator, pilot_input_.elevator, 0.01);
+}
+
+// Test multiple detection methods
+TEST_F(AdvancedPilotOverrideTest, MultipleDetectionMethods) {
+    auto detection_config = createDetectionConfig();
+    detection_config.require_multiple_axes = true;  // Enable multi-axis detection
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    
+    // Single axis input should not trigger override with multi-axis requirement
+    pilot_input_.elevator = 0.25;
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    EXPECT_FALSE(autopilot_->isPilotOverrideActive());
+    
+    // Multiple axis input should trigger override
+    pilot_input_.aileron = 0.15;  // Add aileron input
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+}
+
+// Test rate-based detection
+TEST_F(AdvancedPilotOverrideTest, RateBasedDetection) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::HEADING_HOLD));
+    
+    // Start with small input
+    pilot_input_.aileron = 0.1;
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    EXPECT_FALSE(autopilot_->isPilotOverrideActive());
+    
+    // Rapidly increase input to trigger rate detection
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    pilot_input_.aileron = 0.6;  // Rapid change should trigger rate threshold
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    // Should detect override based on rate of change
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+}
+
+// Test timing requirements compliance
+TEST_F(AdvancedPilotOverrideTest, TimingRequirementsCompliance) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    
+    // Measure timing of override detection
+    auto start_time = std::chrono::high_resolution_clock::now();
+    
+    pilot_input_.elevator = 0.3;
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    auto end_time = std::chrono::high_resolution_clock::now();
+    auto detection_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - start_time).count();
+    
+    // Verify override was detected
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+    
+    // Verify timing requirement (≤ 100ms)
+    EXPECT_LE(detection_time, 100);
+    
+    // Check performance metrics
+    auto metrics = autopilot_->getOverrideMetrics();
+    EXPECT_LE(metrics["detection_time_ms"], 100.0);
+    EXPECT_EQ(metrics["timing_violations"], 0.0);
+}
+
+// Test override recovery and re-engagement prevention
+TEST_F(AdvancedPilotOverrideTest, OverrideRecoveryAndReengagement) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    transition_config.min_manual_time = std::chrono::milliseconds(100);  // Shorter for testing
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    
+    // Trigger override
+    pilot_input_.elevator = 0.3;
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+    
+    // Clear pilot input
+    pilot_input_.elevator = 0.0;
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    // Wait for transition to complete
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    // Override should still be active (manual mode)
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+    
+    // Should not be able to re-engage immediately
+    EXPECT_FALSE(autopilot_->canReengageAutopilot());
+    
+    // Wait for minimum manual time
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    
+    // Now should be able to re-engage
+    EXPECT_TRUE(autopilot_->canReengageAutopilot());
+}
+
+// Test emergency override (immediate disconnect)
+TEST_F(AdvancedPilotOverrideTest, EmergencyOverride) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
+    
+    // Simulate emergency disconnect switch
+    // This should bypass graceful transition
+    pilot_input_.elevator = 0.5;  // Large input
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    
+    // Override should be active immediately without transition
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+    
+    // Check override history
+    auto metrics = autopilot_->getOverrideMetrics();
+    EXPECT_GT(metrics["override_count"], 0.0);
+}
+
+// Test performance metrics collection
+TEST_F(AdvancedPilotOverrideTest, PerformanceMetricsCollection) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::HEADING_HOLD));
+    
+    // Trigger multiple overrides to test metrics accumulation
+    for (int i = 0; i < 3; ++i) {
+        pilot_input_.aileron = 0.3;
+        EXPECT_EQ(StatusCode::OK, 
+                  autopilot_->processInputs(aircraft_state_, pilot_input_));
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        
+        pilot_input_.aileron = 0.0;
+        EXPECT_EQ(StatusCode::OK, 
+                  autopilot_->processInputs(aircraft_state_, pilot_input_));
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    
+    // Check accumulated metrics
+    auto metrics = autopilot_->getOverrideMetrics();
+    EXPECT_EQ(metrics["override_count"], 3.0);
+    EXPECT_GT(metrics["avg_detection_time_ms"], 0.0);
+    EXPECT_LE(metrics["avg_detection_time_ms"], 100.0);
+    EXPECT_EQ(metrics["timing_violations"], 0.0);
+}
+
+// Test integration with flight phase state machine
+TEST_F(AdvancedPilotOverrideTest, FlightPhaseIntegration) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    // Start in cruise phase
+    EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::CRUISE));
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    
+    // Use cruise threshold
+    pilot_input_.elevator = 0.19;  // Below cruise threshold (0.2)
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    EXPECT_FALSE(autopilot_->isPilotOverrideActive());
+    
+    // Transition to approach phase
+    EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
+    
+    // Same input should now trigger override due to lower approach threshold
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+}
+
+// Test thread safety and concurrent access
+TEST_F(AdvancedPilotOverrideTest, ThreadSafety) {
+    auto detection_config = createDetectionConfig();
+    auto transition_config = createTransitionConfig();
+    
+    EXPECT_EQ(StatusCode::OK, 
+              autopilot_->configureOverrideHandling(detection_config, transition_config));
+    
+    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    
+    std::atomic<bool> test_complete(false);
+    std::atomic<int> successful_operations(0);
+    
+    // Launch multiple threads performing operations
+    std::vector<std::thread> threads;
+    
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back([&, i]() {
+            ControlCommands local_input = pilot_input_;
+            AircraftState local_state = aircraft_state_;
+            
+            while (!test_complete.load()) {
+                local_input.elevator = (i % 2 == 0) ? 0.3 : 0.0;
+                
+                if (autopilot_->processInputs(local_state, local_input) == StatusCode::OK) {
+                    successful_operations.fetch_add(1);
+                }
+                
+                // Check state without causing issues
+                autopilot_->isPilotOverrideActive();
+                autopilot_->isGracefulTransitionInProgress();
+                autopilot_->getOverrideMetrics();
+                
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        });
+    }
+    
+    // Let threads run for a short time
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    test_complete.store(true);
+    
+    // Wait for all threads to complete
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    
+    // Verify operations completed successfully
+    EXPECT_GT(successful_operations.load(), 0);
+    
+    // Verify system is still in a consistent state
+    auto metrics = autopilot_->getOverrideMetrics();
+    EXPECT_GE(metrics["override_count"], 0.0);
+}
+
+} // namespace test
+} // namespace ap

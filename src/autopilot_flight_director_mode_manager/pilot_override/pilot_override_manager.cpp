@@ -1,0 +1,608 @@
+#include "pilot_override_manager.h"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+
+namespace ap {
+
+PilotOverrideManager::PilotOverrideManager(const AircraftConfiguration& config)
+    : aircraft_config_(config),
+      override_active_(false),
+      transition_in_progress_(false),
+      last_update_time_(std::chrono::steady_clock::now()) {
+    
+    // Initialize default detection configuration
+    detection_config_.detection_timeout = std::chrono::milliseconds(100);
+    detection_config_.confirmation_time = std::chrono::milliseconds(50);
+    detection_config_.hysteresis_time = std::chrono::milliseconds(200);
+    
+    // Default force thresholds by flight phase
+    detection_config_.elevator_force_thresholds[FlightPhase::CRUISE] = 0.2;
+    detection_config_.elevator_force_thresholds[FlightPhase::APPROACH] = 0.15;
+    detection_config_.elevator_force_thresholds[FlightPhase::LANDING] = 0.1;
+    detection_config_.elevator_force_thresholds[FlightPhase::CLIMB] = 0.25;
+    detection_config_.elevator_force_thresholds[FlightPhase::DESCENT] = 0.25;
+    
+    detection_config_.aileron_force_thresholds[FlightPhase::CRUISE] = 0.2;
+    detection_config_.aileron_force_thresholds[FlightPhase::APPROACH] = 0.15;
+    detection_config_.aileron_force_thresholds[FlightPhase::LANDING] = 0.1;
+    detection_config_.aileron_force_thresholds[FlightPhase::CLIMB] = 0.25;
+    detection_config_.aileron_force_thresholds[FlightPhase::DESCENT] = 0.25;
+    
+    detection_config_.rudder_force_thresholds[FlightPhase::CRUISE] = 0.3;
+    detection_config_.rudder_force_thresholds[FlightPhase::APPROACH] = 0.2;
+    detection_config_.rudder_force_thresholds[FlightPhase::LANDING] = 0.15;
+    detection_config_.rudder_force_thresholds[FlightPhase::CLIMB] = 0.3;
+    detection_config_.rudder_force_thresholds[FlightPhase::DESCENT] = 0.3;
+    
+    // Rate thresholds (per second)
+    detection_config_.elevator_rate_threshold = 0.5;
+    detection_config_.aileron_rate_threshold = 0.5;
+    detection_config_.rudder_rate_threshold = 0.4;
+    
+    // Multi-input detection
+    detection_config_.require_multiple_axes = false;
+    detection_config_.simultaneous_input_window_ms = 100.0;
+    
+    // Advanced features
+    detection_config_.enable_predictive_detection = true;
+    detection_config_.enable_tactile_feedback = true;
+    
+    // Initialize default transition configuration
+    transition_config_.fade_out_duration = std::chrono::milliseconds(500);
+    transition_config_.ramp_down_duration = std::chrono::milliseconds(300);
+    transition_config_.hysteresis_duration = std::chrono::milliseconds(2000);
+    
+    transition_config_.enable_smooth_handover = true;
+    transition_config_.preserve_trim_state = true;
+    transition_config_.enable_command_blending = true;
+    
+    transition_config_.auto_resume_capability = false;  // Require explicit re-engagement
+    transition_config_.min_manual_time = std::chrono::milliseconds(5000);
+    
+    transition_config_.max_attitude_deviation_deg = 5.0;
+    transition_config_.max_control_rate_change = 0.1;  // Per second
+    
+    // Initialize override state
+    current_state_.is_active = false;
+    current_state_.is_confirmed = false;
+    current_state_.detection_method = OverrideDetectionMethod::CONTROL_FORCE;
+    current_state_.transition_in_progress = false;
+    current_state_.transition_progress = 0.0;
+    current_state_.timing_requirements_met = true;
+    
+    // Initialize performance metrics
+    performance_metrics_["detection_time_ms"] = 0.0;
+    performance_metrics_["transition_time_ms"] = 0.0;
+    performance_metrics_["override_count"] = 0.0;
+    performance_metrics_["avg_detection_time_ms"] = 0.0;
+    performance_metrics_["avg_transition_time_ms"] = 0.0;
+    performance_metrics_["timing_violations"] = 0.0;
+    
+    // Reserve space for input history
+    input_history_.reserve(INPUT_HISTORY_SIZE);
+}
+
+PilotOverrideManager::~PilotOverrideManager() = default;
+
+StatusCode PilotOverrideManager::initialize() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Reset all state
+    override_active_.store(false);
+    transition_in_progress_.store(false);
+    
+    current_state_.is_active = false;
+    current_state_.is_confirmed = false;
+    current_state_.transition_in_progress = false;
+    current_state_.transition_progress = 0.0;
+    
+    // Clear history
+    input_history_.clear();
+    override_events_.clear();
+    
+    last_update_time_ = std::chrono::steady_clock::now();
+    
+    return StatusCode::OK;
+}
+
+StatusCode PilotOverrideManager::configure(const OverrideDetectionConfig& detection_config,
+                                          const OverrideTransitionConfig& transition_config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    detection_config_ = detection_config;
+    transition_config_ = transition_config;
+    
+    return StatusCode::OK;
+}
+
+StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
+                                              const ControlCommands& pilot_input,
+                                              FlightPhase current_phase,
+                                              AutopilotMode active_mode) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto processing_start = std::chrono::steady_clock::now();
+    detection_start_time_ = processing_start;
+    
+    // Update input history for rate detection
+    updateInputHistory(pilot_input);
+    
+    // Multiple detection methods for robust override detection
+    bool override_detected = false;
+    OverrideDetectionMethod detection_method = OverrideDetectionMethod::CONTROL_FORCE;
+    
+    // Method 1: Force/displacement threshold detection
+    if (detectForceOverride(pilot_input, current_phase)) {
+        override_detected = true;
+        detection_method = OverrideDetectionMethod::CONTROL_FORCE;
+        current_state_.force_threshold_exceeded = true;
+    }
+    
+    // Method 2: Rate of change detection
+    if (detectRateOverride(pilot_input)) {
+        override_detected = true;
+        detection_method = OverrideDetectionMethod::CONTROL_RATE;
+        current_state_.rate_threshold_exceeded = true;
+    }
+    
+    // Method 3: Multiple simultaneous input detection
+    if (detectMultipleInputOverride(pilot_input)) {
+        override_detected = true;
+        detection_method = OverrideDetectionMethod::MULTIPLE_INPUTS;
+        current_state_.multiple_axes_active = true;
+    }
+    
+    // Method 4: Predictive detection (if enabled)
+    if (detection_config_.enable_predictive_detection && 
+        detectPredictiveOverride(pilot_input, state)) {
+        override_detected = true;
+        detection_method = OverrideDetectionMethod::FLIGHT_PHASE_ADAPTIVE;
+    }
+    
+    // Process override state changes
+    bool was_override_active = current_state_.is_active;
+    
+    if (override_detected && !current_state_.is_active) {
+        // New override detected
+        if (validateDetectionTiming(processing_start)) {
+            StatusCode result = startGracefulTransition(detection_method);
+            if (result == StatusCode::OK) {
+                recordOverrideEvent(detection_method, state, pilot_input);
+                
+                // Update performance metrics
+                auto detection_time = std::chrono::steady_clock::now() - processing_start;
+                current_state_.detection_time_ms = 
+                    std::chrono::duration<double, std::milli>(detection_time).count();
+                current_state_.timing_requirements_met = 
+                    (detection_time <= detection_config_.detection_timeout);
+                
+                // Notify callback if set
+                if (state_change_callback_) {
+                    state_change_callback_(current_state_);
+                }
+            }
+        } else {
+            // Timing violation
+            performance_metrics_["timing_violations"]++;
+            std::cerr << "ERROR: Pilot override detection timing violation" << std::endl;
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+    } else if (!override_detected && current_state_.is_active && 
+               !current_state_.transition_in_progress) {
+        // Override condition cleared but not in transition - start recovery
+        auto time_since_start = std::chrono::steady_clock::now() - current_state_.start_time;
+        if (time_since_start >= detection_config_.hysteresis_time) {
+            clearOverride();
+        }
+    }
+    
+    // Update metrics
+    updatePerformanceMetrics();
+    last_update_time_ = std::chrono::steady_clock::now();
+    
+    return StatusCode::OK;
+}
+
+bool PilotOverrideManager::isOverrideActive() const {
+    return override_active_.load();
+}
+
+bool PilotOverrideManager::isTransitionInProgress() const {
+    return transition_in_progress_.load();
+}
+
+OverrideState PilotOverrideManager::getOverrideState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return current_state_;
+}
+
+double PilotOverrideManager::getTransitionProgress() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return current_state_.transition_progress;
+}
+
+ControlCommands PilotOverrideManager::processGracefulTransition(
+    const ControlCommands& autopilot_commands,
+    const ControlCommands& pilot_commands) {
+    
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!transition_config_.enable_command_blending || !current_state_.transition_in_progress) {
+        // No blending or not in transition - return appropriate commands
+        return current_state_.is_active ? pilot_commands : autopilot_commands;
+    }
+    
+    return updateTransitionProgress(autopilot_commands, pilot_commands);
+}
+
+StatusCode PilotOverrideManager::forceOverride(const std::string& reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Immediate override with minimal transition time
+    current_state_.is_active = true;
+    current_state_.is_confirmed = true;
+    current_state_.detection_method = OverrideDetectionMethod::DISCONNECT_SWITCH;
+    current_state_.start_time = std::chrono::steady_clock::now();
+    current_state_.transition_in_progress = false;
+    current_state_.transition_progress = 1.0;  // Immediately full manual
+    
+    override_active_.store(true);
+    transition_in_progress_.store(false);
+    
+    // Log forced override event
+    OverrideEvent event;
+    event.timestamp = current_state_.start_time;
+    event.method = OverrideDetectionMethod::DISCONNECT_SWITCH;
+    event.reason = "Forced override: " + reason;
+    event.detection_time_ms = 0.0;  // Immediate
+    event.transition_time_ms = 0.0;  // Immediate
+    
+    override_events_.push_back(event);
+    if (override_events_.size() > MAX_EVENT_HISTORY) {
+        override_events_.erase(override_events_.begin());
+    }
+    
+    std::cout << "FORCED AUTOPILOT OVERRIDE: " << reason << std::endl;
+    
+    return StatusCode::OK;
+}
+
+StatusCode PilotOverrideManager::clearOverride() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    current_state_.is_active = false;
+    current_state_.is_confirmed = false;
+    current_state_.transition_in_progress = false;
+    current_state_.transition_progress = 0.0;
+    current_state_.end_time = std::chrono::steady_clock::now();
+    
+    // Reset detection flags
+    current_state_.force_threshold_exceeded = false;
+    current_state_.rate_threshold_exceeded = false;
+    current_state_.disconnect_switch_pressed = false;
+    current_state_.multiple_axes_active = false;
+    
+    override_active_.store(false);
+    transition_in_progress_.store(false);
+    
+    return StatusCode::OK;
+}
+
+bool PilotOverrideManager::canReengageAutopilot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (current_state_.is_active || current_state_.transition_in_progress) {
+        return false;
+    }
+    
+    // Check minimum manual time requirement
+    if (current_state_.end_time.time_since_epoch().count() > 0) {
+        auto time_since_override = std::chrono::steady_clock::now() - current_state_.end_time;
+        return time_since_override >= transition_config_.min_manual_time;
+    }
+    
+    return true;  // Never had override
+}
+
+std::map<std::string, double> PilotOverrideManager::getPerformanceMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return performance_metrics_;
+}
+
+std::vector<OverrideEvent> PilotOverrideManager::getOverrideHistory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return override_events_;
+}
+
+void PilotOverrideManager::setOverrideStateCallback(
+    std::function<void(const OverrideState&)> callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state_change_callback_ = callback;
+}
+
+// Private method implementations
+
+bool PilotOverrideManager::detectForceOverride(const ControlCommands& pilot_input, 
+                                              FlightPhase flight_phase) {
+    // Get adaptive thresholds for current flight phase
+    double elevator_threshold = getAdaptiveThreshold(0.2, flight_phase, 
+                                                   detection_config_.elevator_force_thresholds);
+    double aileron_threshold = getAdaptiveThreshold(0.2, flight_phase,
+                                                  detection_config_.aileron_force_thresholds);
+    double rudder_threshold = getAdaptiveThreshold(0.3, flight_phase,
+                                                 detection_config_.rudder_force_thresholds);
+    
+    // Check if any control input exceeds threshold
+    return (std::abs(pilot_input.elevator) > elevator_threshold ||
+            std::abs(pilot_input.aileron) > aileron_threshold ||
+            std::abs(pilot_input.rudder) > rudder_threshold);
+}
+
+bool PilotOverrideManager::detectRateOverride(const ControlCommands& pilot_input) {
+    if (input_history_.size() < 2) {
+        return false;  // Not enough history for rate calculation
+    }
+    
+    // Calculate rates from input history
+    ControlCommands rates = calculateInputRates();
+    
+    // Check if rate of change exceeds thresholds
+    return (std::abs(rates.elevator) > detection_config_.elevator_rate_threshold ||
+            std::abs(rates.aileron) > detection_config_.aileron_rate_threshold ||
+            std::abs(rates.rudder) > detection_config_.rudder_rate_threshold);
+}
+
+bool PilotOverrideManager::detectMultipleInputOverride(const ControlCommands& pilot_input) {
+    if (!detection_config_.require_multiple_axes) {
+        return false;
+    }
+    
+    // Count number of axes with significant input
+    int active_axes = 0;
+    const double min_input_threshold = 0.05;  // Minimum to consider as active input
+    
+    if (std::abs(pilot_input.elevator) > min_input_threshold) active_axes++;
+    if (std::abs(pilot_input.aileron) > min_input_threshold) active_axes++;
+    if (std::abs(pilot_input.rudder) > min_input_threshold) active_axes++;
+    if (std::abs(pilot_input.throttle) > min_input_threshold) active_axes++;
+    
+    // Require input on multiple axes simultaneously
+    return active_axes >= 2;
+}
+
+bool PilotOverrideManager::detectPredictiveOverride(const ControlCommands& pilot_input,
+                                                   const AircraftState& state) {
+    // Advanced predictive detection using input patterns and aircraft response
+    // This is a simplified implementation - real systems would use more sophisticated algorithms
+    
+    if (input_history_.size() < 3) {
+        return false;
+    }
+    
+    // Analyze input trends
+    bool increasing_trend = true;
+    for (size_t i = 1; i < input_history_.size(); ++i) {
+        const auto& current = input_history_[i].second;
+        const auto& previous = input_history_[i-1].second;
+        
+        double total_current = std::abs(current.elevator) + std::abs(current.aileron) + 
+                              std::abs(current.rudder);
+        double total_previous = std::abs(previous.elevator) + std::abs(previous.aileron) + 
+                               std::abs(previous.rudder);
+        
+        if (total_current <= total_previous) {
+            increasing_trend = false;
+            break;
+        }
+    }
+    
+    // If we see consistent increasing input magnitude, predict override
+    return increasing_trend && 
+           (std::abs(pilot_input.elevator) > 0.1 ||
+            std::abs(pilot_input.aileron) > 0.1 ||
+            std::abs(pilot_input.rudder) > 0.1);
+}
+
+bool PilotOverrideManager::validateDetectionTiming(
+    const std::chrono::steady_clock::time_point& detection_start_time) const {
+    
+    auto processing_time = std::chrono::steady_clock::now() - detection_start_time;
+    return processing_time <= detection_config_.detection_timeout;
+}
+
+StatusCode PilotOverrideManager::startGracefulTransition(OverrideDetectionMethod detection_method) {
+    // Start graceful transition
+    current_state_.is_active = true;
+    current_state_.detection_method = detection_method;
+    current_state_.start_time = std::chrono::steady_clock::now();
+    current_state_.transition_start = current_state_.start_time;
+    current_state_.transition_in_progress = true;
+    current_state_.transition_progress = 0.0;
+    
+    override_active_.store(true);
+    transition_in_progress_.store(true);
+    
+    std::cout << "AUTOPILOT OVERRIDE DETECTED - Starting graceful transition" << std::endl;
+    
+    return StatusCode::OK;
+}
+
+ControlCommands PilotOverrideManager::updateTransitionProgress(
+    const ControlCommands& autopilot_commands,
+    const ControlCommands& pilot_commands) {
+    
+    // Calculate transition progress based on elapsed time
+    auto current_time = std::chrono::steady_clock::now();
+    auto transition_elapsed = current_time - current_state_.transition_start;
+    auto total_transition_time = transition_config_.fade_out_duration;
+    
+    double progress = static_cast<double>(transition_elapsed.count()) / 
+                     static_cast<double>(total_transition_time.count());
+    progress = std::clamp(progress, 0.0, 1.0);
+    
+    current_state_.transition_progress = progress;
+    
+    // Blend commands based on transition progress
+    ControlCommands blended_commands;
+    double ap_weight = 1.0 - progress;  // Decreasing autopilot influence
+    double pilot_weight = progress;     // Increasing pilot influence
+    
+    blended_commands.elevator = ap_weight * autopilot_commands.elevator + 
+                               pilot_weight * pilot_commands.elevator;
+    blended_commands.aileron = ap_weight * autopilot_commands.aileron + 
+                              pilot_weight * pilot_commands.aileron;
+    blended_commands.rudder = ap_weight * autopilot_commands.rudder + 
+                             pilot_weight * pilot_commands.rudder;
+    blended_commands.throttle = ap_weight * autopilot_commands.throttle + 
+                               pilot_weight * pilot_commands.throttle;
+    
+    // Complete transition when progress reaches 1.0
+    if (progress >= 1.0) {
+        completeTransition();
+    }
+    
+    return blended_commands;
+}
+
+StatusCode PilotOverrideManager::completeTransition() {
+    current_state_.transition_in_progress = false;
+    current_state_.transition_progress = 1.0;
+    current_state_.is_confirmed = true;
+    
+    // Calculate transition time for metrics
+    auto transition_time = std::chrono::steady_clock::now() - current_state_.transition_start;
+    current_state_.transition_time_ms = 
+        std::chrono::duration<double, std::milli>(transition_time).count();
+    
+    transition_in_progress_.store(false);
+    
+    std::cout << "AUTOPILOT OVERRIDE TRANSITION COMPLETE - Manual control active" << std::endl;
+    
+    return StatusCode::OK;
+}
+
+void PilotOverrideManager::updateInputHistory(const ControlCommands& pilot_input) {
+    auto current_time = std::chrono::steady_clock::now();
+    
+    // Add current input to history
+    input_history_.emplace_back(current_time, pilot_input);
+    
+    // Maintain history size limit
+    if (input_history_.size() > INPUT_HISTORY_SIZE) {
+        input_history_.erase(input_history_.begin());
+    }
+}
+
+ControlCommands PilotOverrideManager::calculateInputRates() const {
+    if (input_history_.size() < 2) {
+        return ControlCommands{};  // Return zero rates
+    }
+    
+    // Calculate rates using most recent two samples
+    const auto& latest = input_history_.back();
+    const auto& previous = input_history_[input_history_.size() - 2];
+    
+    auto time_diff = latest.first - previous.first;
+    double dt = std::chrono::duration<double>(time_diff).count();
+    
+    if (dt <= 0.0) {
+        return ControlCommands{};
+    }
+    
+    ControlCommands rates;
+    rates.elevator = (latest.second.elevator - previous.second.elevator) / dt;
+    rates.aileron = (latest.second.aileron - previous.second.aileron) / dt;
+    rates.rudder = (latest.second.rudder - previous.second.rudder) / dt;
+    rates.throttle = (latest.second.throttle - previous.second.throttle) / dt;
+    
+    return rates;
+}
+
+void PilotOverrideManager::recordOverrideEvent(OverrideDetectionMethod method,
+                                              const AircraftState& state,
+                                              const ControlCommands& inputs) {
+    OverrideEvent event;
+    event.timestamp = std::chrono::steady_clock::now();
+    event.method = method;
+    event.aircraft_state_at_detection = state;
+    event.pilot_inputs_at_detection = inputs;
+    event.detection_time_ms = current_state_.detection_time_ms;
+    event.transition_time_ms = 0.0;  // Will be updated when transition completes
+    
+    // Store method description
+    switch (method) {
+        case OverrideDetectionMethod::CONTROL_FORCE:
+            event.reason = "Force threshold exceeded";
+            break;
+        case OverrideDetectionMethod::CONTROL_RATE:
+            event.reason = "Rate threshold exceeded";
+            break;
+        case OverrideDetectionMethod::MULTIPLE_INPUTS:
+            event.reason = "Multiple simultaneous inputs";
+            break;
+        case OverrideDetectionMethod::FLIGHT_PHASE_ADAPTIVE:
+            event.reason = "Predictive detection";
+            break;
+        case OverrideDetectionMethod::DISCONNECT_SWITCH:
+            event.reason = "Disconnect switch activated";
+            break;
+        default:
+            event.reason = "Unknown method";
+            break;
+    }
+    
+    override_events_.push_back(event);
+    
+    // Maintain event history size limit
+    if (override_events_.size() > MAX_EVENT_HISTORY) {
+        override_events_.erase(override_events_.begin());
+    }
+}
+
+void PilotOverrideManager::updatePerformanceMetrics() {
+    // Update basic counters
+    performance_metrics_["override_count"]++;
+    
+    if (current_state_.detection_time_ms > 0.0) {
+        // Update detection time metrics
+        double total_detection_time = performance_metrics_["override_count"] * 
+                                     performance_metrics_["avg_detection_time_ms"];
+        total_detection_time += current_state_.detection_time_ms;
+        performance_metrics_["avg_detection_time_ms"] = 
+            total_detection_time / performance_metrics_["override_count"];
+        
+        performance_metrics_["detection_time_ms"] = current_state_.detection_time_ms;
+    }
+    
+    if (current_state_.transition_time_ms > 0.0) {
+        // Update transition time metrics
+        double total_transition_time = (performance_metrics_["override_count"] - 1) * 
+                                      performance_metrics_["avg_transition_time_ms"];
+        total_transition_time += current_state_.transition_time_ms;
+        performance_metrics_["avg_transition_time_ms"] = 
+            total_transition_time / performance_metrics_["override_count"];
+        
+        performance_metrics_["transition_time_ms"] = current_state_.transition_time_ms;
+    }
+    
+    // Track timing violations
+    if (!current_state_.timing_requirements_met) {
+        performance_metrics_["timing_violations"]++;
+    }
+}
+
+double PilotOverrideManager::getAdaptiveThreshold(
+    double base_threshold,
+    FlightPhase flight_phase,
+    const std::map<FlightPhase, double>& threshold_map) const {
+    
+    auto it = threshold_map.find(flight_phase);
+    if (it != threshold_map.end()) {
+        return it->second;
+    }
+    
+    return base_threshold;  // Return base threshold if phase not found
+}
+
+} // namespace ap

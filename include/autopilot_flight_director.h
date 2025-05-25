@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "pilot_override_manager.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -189,7 +190,16 @@ public:
     std::vector<ModeAnnunciation> getModeAnnunciations() const;
     
     /**
-     * @brief Process pilot override of autopilot
+     * @brief Process pilot override of autopilot with advanced detection and graceful transitions
+     * @param pilot_input Current pilot control inputs
+     * @param aircraft_state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    StatusCode processAdvancedPilotOverride(const ControlCommands& pilot_input, 
+                                           const AircraftState& aircraft_state);
+    
+    /**
+     * @brief Process pilot override of autopilot (legacy method - maintained for compatibility)
      * @param override_active true if pilot is overriding, false otherwise
      * @return Status code indicating success or failure
      */
@@ -228,6 +238,42 @@ public:
      * @return Map of timing metrics for validation
      */
     std::map<std::string, double> getTimingMetrics() const;
+    
+    /**
+     * @brief Generate autopilot control commands with graceful override handling
+     * @param state Current aircraft state
+     * @param pilot_input Current pilot inputs
+     * @return Control commands (blended if in transition, pure AP or manual otherwise)
+     */
+    ControlCommands generateControlCommands(const AircraftState& state, 
+                                          const ControlCommands& pilot_input);
+    
+    /**
+     * @brief Configure advanced pilot override detection and transition behavior
+     * @param detection_config Override detection configuration
+     * @param transition_config Graceful transition configuration
+     * @return Status code indicating success or failure
+     */
+    StatusCode configureOverrideHandling(const OverrideDetectionConfig& detection_config,
+                                        const OverrideTransitionConfig& transition_config);
+    
+    /**
+     * @brief Check if pilot override is currently active
+     * @return true if override is active, false otherwise
+     */
+    bool isPilotOverrideActive() const;
+    
+    /**
+     * @brief Check if graceful transition is in progress
+     * @return true if transition is in progress, false otherwise
+     */
+    bool isGracefulTransitionInProgress() const;
+    
+    /**
+     * @brief Get pilot override performance metrics
+     * @return Map of override-related performance metrics
+     */
+    std::map<std::string, double> getOverrideMetrics() const;
 
     // Flight Phase State Machine Methods
     
@@ -364,6 +410,19 @@ private:
      * @return true if mode is valid for phase, false otherwise
      */
     bool isModeValidForPhase(AutopilotMode mode, FlightPhase phase) const;
+    
+    /**
+     * @brief Generate autopilot control commands based on current mode and state
+     * @param state Current aircraft state
+     * @return Control commands for current autopilot mode
+     */
+    ControlCommands generateAutopilotCommands(const AircraftState& state);
+    
+    /**
+     * @brief Handle override state changes from the override manager
+     * @param state New override state
+     */
+    void handleOverrideStateChange(const OverrideState& state);
 
     // Current mode state
     AutopilotMode active_mode_;
@@ -392,6 +451,9 @@ private:
     
     // Pilot override state
     bool pilot_override_active_;
+    
+    // Advanced pilot override manager
+    std::unique_ptr<PilotOverrideManager> override_manager_;
     
     // Timing metrics for certification
     mutable std::map<std::string, double> timing_metrics_;
