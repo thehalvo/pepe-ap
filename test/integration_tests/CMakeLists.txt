@@ -89,7 +89,28 @@ target_link_libraries(enhanced_sensor_fusion_integration_test
     data_fusion
 )
 
+# Time Synchronization integration test
+add_executable(time_sync_integration_test
+    time_sync_integration_test.cpp
+)
+
+target_include_directories(time_sync_integration_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(time_sync_integration_test
+    gtest
+    gtest_main
+    pthread
+    sensor_interface
+    data_fusion
+)
+
 # Add tests to ctest
 add_test(NAME HardwareIntegrationExample COMMAND hardware_integration_example)
 add_test(NAME FlightDynamicsCertificationTest COMMAND flight_dynamics_certification_test)
 add_test(NAME EnhancedSensorFusionIntegrationTest COMMAND enhanced_sensor_fusion_integration_test)
+add_test(NAME TimeSyncIntegrationTest COMMAND time_sync_integration_test)

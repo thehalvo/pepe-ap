@@ -2,6 +2,7 @@
 #define DATA_FUSION_H
 
 #include "ap_types.h"
+#include "time_synchronization.h"
 #include <array>
 #include <chrono>
 #include <memory>
@@ -267,6 +268,13 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode update(const SensorData& sensor_data);
+    
+    /**
+     * @brief Update the data fusion with synchronized sensor data
+     * @param synchronized_data Time-synchronized sensor data from multiple sources
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data);
     
     /**
      * @brief Get the fused aircraft state

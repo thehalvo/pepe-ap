@@ -2,6 +2,7 @@
 #define SENSOR_INTERFACE_H
 
 #include "ap_types.h"
+#include "time_synchronization.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -169,6 +170,25 @@ public:
      * @return true if all tests pass, false otherwise
      */
     bool runBuiltInTests();
+    
+    /**
+     * @brief Get synchronized sensor data with time alignment
+     * @return Synchronized sensor data from all active sensors
+     */
+    SynchronizedSensorData getSynchronizedSensorData();
+    
+    /**
+     * @brief Enable time synchronization for asynchronous sensors
+     * @param enable true to enable time synchronization, false to disable
+     * @return Status code indicating success or failure
+     */
+    StatusCode enableTimeSynchronization(bool enable);
+    
+    /**
+     * @brief Get time synchronization performance metrics
+     * @return Performance metrics for certification compliance
+     */
+    TimeSynchronizationManager::SyncPerformanceMetrics getTimeSyncMetrics() const;
 
 private:
     /**
@@ -181,6 +201,11 @@ private:
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
     SensorData current_sensor_data_;
+    
+    // Time synchronization
+    std::unique_ptr<TimeSynchronizationManager> time_sync_manager_;
+    bool time_sync_enabled_;
+    
     mutable std::mutex mutex_;
 };
 

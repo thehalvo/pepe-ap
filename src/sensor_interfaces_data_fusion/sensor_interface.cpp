@@ -4,7 +4,9 @@
 
 namespace ap {
 
-SensorInterface::SensorInterface() {
+SensorInterface::SensorInterface() 
+    : time_sync_manager_(std::make_unique<TimeSynchronizationManager>())
+    , time_sync_enabled_(false) {
     // Initialize empty sensor data
     current_sensor_data_.airspeed_valid = false;
     current_sensor_data_.altitude_valid = false;
@@ -22,20 +24,34 @@ SensorInterface::~SensorInterface() {
 StatusCode SensorInterface::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
     
+    // Initialize time synchronization manager
+    if (time_sync_manager_->initialize() != StatusCode::OK) {
+        std::cerr << "Failed to initialize time synchronization manager" << std::endl;
+        return StatusCode::ERROR_GENERAL;
+    }
+    
     // Initialize all sensors
     bool all_initialized = true;
     
+    // Initialize air data sensors and register them for time sync
     for (auto& sensor : air_data_sensors_) {
         if (sensor->initialize() != StatusCode::OK) {
             all_initialized = false;
             std::cerr << "Failed to initialize air data sensor: " << sensor->getName() << std::endl;
+        } else {
+            // Register sensor for time synchronization (assume 40 Hz nominal rate)
+            time_sync_manager_->registerSensor(sensor->getName(), 40.0);
         }
     }
     
+    // Initialize inertial sensors and register them for time sync  
     for (auto& sensor : inertial_sensors_) {
         if (sensor->initialize() != StatusCode::OK) {
             all_initialized = false;
             std::cerr << "Failed to initialize inertial sensor: " << sensor->getName() << std::endl;
+        } else {
+            // Register sensor for time synchronization (assume 40 Hz nominal rate)
+            time_sync_manager_->registerSensor(sensor->getName(), 40.0);
         }
     }
     
@@ -43,13 +59,51 @@ StatusCode SensorInterface::initialize() {
 }
 
 StatusCode SensorInterface::update() {
-    // Read all sensors
+    auto update_start_time = std::chrono::steady_clock::now();
+    
+    // Read all sensors and add to time synchronization if enabled
     for (auto& sensor : air_data_sensors_) {
         sensor->read();
+        
+        if (time_sync_enabled_ && sensor->isValid()) {
+            // Create timestamped sensor data for time synchronization
+            TimestampedSensorData timestamped_data;
+            timestamped_data.data.state.airspeed = sensor->getAirspeed();
+            timestamped_data.data.state.altitude = sensor->getAltitude();
+            timestamped_data.data.state.angle_of_attack = sensor->getAngleOfAttack();
+            timestamped_data.data.state.sideslip_angle = sensor->getSideslipAngle();
+            timestamped_data.data.airspeed_valid = true;
+            timestamped_data.data.altitude_valid = true;
+            timestamped_data.data.aoa_valid = true;
+            timestamped_data.timestamp = sensor->getLastUpdateTime();
+            timestamped_data.sensor_id = sensor->getName();
+            timestamped_data.is_valid = true;
+            
+            time_sync_manager_->addSensorData(timestamped_data);
+        }
     }
     
     for (auto& sensor : inertial_sensors_) {
         sensor->read();
+        
+        if (time_sync_enabled_ && sensor->isValid()) {
+            // Create timestamped sensor data for time synchronization
+            TimestampedSensorData timestamped_data;
+            timestamped_data.data.state.attitude = sensor->getAttitude();
+            sensor->getAngularRates(timestamped_data.data.state.pitch_rate, 
+                                  timestamped_data.data.state.roll_rate, 
+                                  timestamped_data.data.state.yaw_rate);
+            sensor->getAccelerations(timestamped_data.data.state.nx, 
+                                   timestamped_data.data.state.ny, 
+                                   timestamped_data.data.state.nz);
+            timestamped_data.data.attitude_valid = true;
+            timestamped_data.data.rates_valid = true;
+            timestamped_data.timestamp = sensor->getLastUpdateTime();
+            timestamped_data.sensor_id = sensor->getName();
+            timestamped_data.is_valid = true;
+            
+            time_sync_manager_->addSensorData(timestamped_data);
+        }
     }
     
     // Create new sensor data
@@ -257,6 +311,41 @@ bool SensorInterface::validateSensorData(const SensorData& sensor_data) const {
     
     // All checks passed
     return true;
+}
+
+SynchronizedSensorData SensorInterface::getSynchronizedSensorData() {
+    if (!time_sync_enabled_ || !time_sync_manager_) {
+        // Return empty synchronized data if time sync is not enabled
+        return SynchronizedSensorData{};
+    }
+    
+    return time_sync_manager_->getSynchronizedData();
+}
+
+StatusCode SensorInterface::enableTimeSynchronization(bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (enable && !time_sync_manager_->isSynchronizationValid()) {
+        std::cerr << "WARNING: Time synchronization enabled but not valid" << std::endl;
+    }
+    
+    time_sync_enabled_ = enable;
+    
+    if (enable) {
+        std::cout << "Time synchronization enabled for sensor interface" << std::endl;
+    } else {
+        std::cout << "Time synchronization disabled for sensor interface" << std::endl;
+    }
+    
+    return StatusCode::OK;
+}
+
+TimeSynchronizationManager::SyncPerformanceMetrics SensorInterface::getTimeSyncMetrics() const {
+    if (!time_sync_manager_) {
+        return TimeSynchronizationManager::SyncPerformanceMetrics{};
+    }
+    
+    return time_sync_manager_->getPerformanceMetrics();
 }
 
 } // namespace ap

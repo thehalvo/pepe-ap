@@ -4,6 +4,7 @@ find_package(Eigen3 REQUIRED)
 # Create the Sensor Interfaces & Data Fusion library
 add_library(sensor_fusion STATIC
     sensor_interface.cpp
+    time_synchronization.cpp
 )
 
 # Add include path for this component

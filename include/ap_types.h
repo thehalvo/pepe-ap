@@ -142,7 +142,9 @@ enum class StatusCode {
     ERROR_TIMING_VIOLATION,       // Timing constraint violation (DO-178C compliance)
     ERROR_TOO_FREQUENT,           // Request rate limiting violation
     ERROR_INSUFFICIENT_REDUNDANCY, // Insufficient sensor redundancy for safe operation
-    ERROR_SELF_TEST_FAILURE       // Built-in self-test failure
+    ERROR_SELF_TEST_FAILURE,      // Built-in self-test failure
+    ERROR_ALREADY_EXISTS,         // Resource already exists
+    ERROR_NOT_FOUND               // Resource not found
 };
 
 } // namespace ap

@@ -77,6 +77,65 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     return StatusCode::OK;
 }
 
+StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data) {
+    auto update_start = std::chrono::steady_clock::now();
+    
+    if (!synchronized_data.sync_quality_acceptable) {
+        std::cerr << "WARNING: Received synchronized data with poor quality" << std::endl;
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    
+    // Update all filters with the synchronized sensor data
+    std::vector<AircraftState> states;
+    std::vector<StatusCode> filter_results;
+    
+    for (auto& filter : filters_) {
+        StatusCode result = filter->update(synchronized_data.fused_data);
+        filter_results.push_back(result);
+        
+        if (result == StatusCode::OK && filter->isValid()) {
+            states.push_back(filter->getFilteredState());
+        }
+    }
+    
+    // Check if we have any valid states
+    if (states.empty()) {
+        return StatusCode::ERROR_GENERAL;
+    }
+    
+    // Combine states from all valid filters
+    AircraftState combined_state = combineStates(states);
+    
+    // Perform cross-validation between filters
+    performCrossValidation(states);
+    
+    // Update the fused state
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fused_state_ = combined_state;
+    }
+    
+    // Check timing compliance with enhanced monitoring for synchronized data
+    auto update_end = std::chrono::steady_clock::now();
+    double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
+    
+    // Additional timing check for synchronization quality
+    double total_sync_latency = latency + synchronized_data.max_time_offset_ms;
+    
+    if (total_sync_latency > 50.0) {
+        std::cerr << "WARNING: Total data fusion latency (including sync) exceeded 50ms: " 
+                  << total_sync_latency << "ms (processing: " << latency 
+                  << "ms, sync offset: " << synchronized_data.max_time_offset_ms << "ms)" << std::endl;
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    
+    std::cout << "Data fusion updated with synchronized data from " 
+              << synchronized_data.contributing_sensors.size() << " sensors, "
+              << "max sync offset: " << synchronized_data.max_time_offset_ms << "ms" << std::endl;
+    
+    return StatusCode::OK;
+}
+
 AircraftState DataFusionManager::getFusedState() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return fused_state_;
