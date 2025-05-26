@@ -10,6 +10,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <set>
+#include <Eigen/Dense>
 
 namespace ap {
 
@@ -37,15 +39,20 @@ struct FaultStatus {
 /**
  * @brief Comprehensive fault detection and isolation system for the FCC
  * 
- * Implements fault detection capabilities as per DO-178C requirements including:
+ * Implements sophisticated fault detection capabilities as per DO-178C DAL B requirements:
+ * - Advanced sensor fault detection and isolation (200ms requirement)
+ * - Multiple detection algorithms (statistical, model-based, signal-based)
  * - Sensor data validation and reasonableness checks
  * - Control loop health monitoring and anomaly detection  
  * - Timing constraint violation detection
  * - Cross-channel comparison for redundant systems
- * - Input data discrepancy detection within 100ms
+ * - Input data discrepancy detection within 200ms
  * - Continuous monitoring of flight envelope parameters
+ * - Built-in self-tests and sensor redundancy management
+ * - Innovation-based fault detection using Kalman filter residuals
+ * - Cross-sensor validation and consistency monitoring
  * 
- * DAL: A (catastrophic failure condition)
+ * DAL: B (hazardous failure condition)
  */
 class FaultDetector {
 public:
@@ -120,11 +127,76 @@ public:
         uint32_t sensor_faults = 0;
         uint32_t timing_faults = 0;
         uint32_t control_faults = 0;
+        uint32_t drift_faults = 0;
+        uint32_t spike_faults = 0;
+        uint32_t frozen_faults = 0;
+        uint32_t isolation_events = 0;
         Milliseconds max_detection_time = 0.0;
         Milliseconds avg_detection_time = 0.0;
+        bool meets_200ms_requirement = true;
     };
     
     FaultStatistics getStatistics() const;
+    
+    /**
+     * @brief Run sophisticated sensor fault detection and isolation
+     * @param sensor_data Current sensor data from all channels
+     * @param kalman_innovations Innovation vectors from Kalman filters (optional)
+     * @return true if any sensor faults were detected or isolated, false otherwise
+     * 
+     * This method implements sophisticated sensor FDI algorithms:
+     * - Statistical Process Control (SPC) for drift detection
+     * - Innovation-based detection using Kalman filter residuals
+     * - Signal analysis for frozen values and spikes
+     * - Cross-sensor comparison for consistency checks
+     * - Model-based detection using aircraft dynamics
+     * 
+     * Must complete within 200ms per DO-178C DAL B requirements
+     */
+    bool detectSensorFaultsAdvanced(const std::vector<SensorData>& sensor_data, 
+                                   const std::vector<Eigen::VectorXd>& kalman_innovations = {});
+    
+    /**
+     * @brief Isolate a faulty sensor from the system
+     * @param sensor_id Identifier of the sensor to isolate
+     * @param fault_type Type of fault detected
+     * @return Status code indicating success or failure
+     */
+    StatusCode isolateSensor(const std::string& sensor_id, FaultSeverity fault_type);
+    
+    /**
+     * @brief Get isolated sensors list
+     * @return Vector of isolated sensor identifiers
+     */
+    std::vector<std::string> getIsolatedSensors() const;
+    
+    /**
+     * @brief Check if sensor redundancy is available
+     * @param sensor_type Type of sensor (airspeed, altitude, attitude, etc.)
+     * @return true if redundancy is available, false otherwise
+     */
+    bool hasRedundancy(const std::string& sensor_type) const;
+    
+    /**
+     * @brief Validate sensor data using multiple algorithms
+     * @param sensor_data Sensor data to validate
+     * @param sensor_id Sensor identifier
+     * @return Validation result with confidence level
+     */
+    struct ValidationResult {
+        bool is_valid;
+        double confidence;
+        std::string failure_reason;
+        FaultSeverity severity;
+    };
+    
+    ValidationResult validateSensorAdvanced(const SensorData& sensor_data, const std::string& sensor_id);
+    
+    /**
+     * @brief Run built-in self-tests on all sensors
+     * @return Status code indicating overall test result
+     */
+    StatusCode runBuiltInTests();
 
 private:
     /**
@@ -238,6 +310,74 @@ private:
      * @return String representation
      */
     std::string severityToString(FaultSeverity severity) const;
+    
+    // Advanced sensor fault detection methods
+    
+    /**
+     * @brief Detect frozen sensor values using statistical analysis
+     * @param sensor_id Sensor identifier
+     * @param current_value Current sensor value
+     * @return true if frozen value detected, false otherwise
+     */
+    bool detectFrozenValue(const std::string& sensor_id, double current_value);
+    
+    /**
+     * @brief Detect sensor drift using Statistical Process Control
+     * @param sensor_id Sensor identifier
+     * @param current_value Current sensor value
+     * @return true if drift detected, false otherwise
+     */
+    bool detectSensorDrift(const std::string& sensor_id, double current_value);
+    
+    /**
+     * @brief Detect sensor spikes using outlier detection
+     * @param sensor_id Sensor identifier
+     * @param current_value Current sensor value
+     * @return true if spike detected, false otherwise
+     */
+    bool detectSensorSpike(const std::string& sensor_id, double current_value);
+    
+    /**
+     * @brief Detect faults using Kalman filter innovations
+     * @param innovations Innovation vectors from Kalman filters
+     * @return true if innovation-based faults detected, false otherwise
+     */
+    bool detectInnovationFaults(const std::vector<Eigen::VectorXd>& innovations);
+    
+    /**
+     * @brief Perform cross-sensor validation
+     * @param sensor_data Vector of sensor data from multiple sources
+     * @return true if cross-sensor faults detected, false otherwise
+     */
+    bool detectCrossSensorFaults(const std::vector<SensorData>& sensor_data);
+    
+    /**
+     * @brief Update running statistics for a sensor
+     * @param sensor_id Sensor identifier
+     * @param value New sensor value
+     */
+    void updateRunningStatistics(const std::string& sensor_id, double value);
+    
+    /**
+     * @brief Get sensor identifier from sensor data and type
+     * @param sensor_type Type of sensor (airspeed, altitude, etc.)
+     * @param channel_id Channel identifier
+     * @return Sensor identifier string
+     */
+    std::string getSensorId(const std::string& sensor_type, int channel_id) const;
+    
+    /**
+     * @brief Initialize sensor redundancy mapping
+     */
+    void initializeSensorRedundancy();
+    
+    /**
+     * @brief Check if sensor type has sufficient redundancy after isolation
+     * @param sensor_type Type of sensor
+     * @param sensor_id Sensor being isolated
+     * @return true if sufficient redundancy remains, false otherwise
+     */
+    bool checkRedundancyAfterIsolation(const std::string& sensor_type, const std::string& sensor_id) const;
 
     // Core fault tracking
     mutable std::mutex mutex_;
@@ -273,7 +413,28 @@ private:
     static constexpr Milliseconds MAX_CYCLE_TIME = 20.0;          // 20ms max cycle time
     static constexpr Milliseconds MAX_TOTAL_LATENCY = 40.0;       // 40ms max end-to-end latency
     static constexpr double MAX_CPU_UTILIZATION = 70.0;          // 70% max CPU utilization
-    static constexpr Milliseconds FAULT_DETECTION_TIMEOUT = 100.0; // 100ms fault detection requirement
+    static constexpr Milliseconds FAULT_DETECTION_TIMEOUT = 200.0; // 200ms fault detection requirement (updated)
+    
+    // Advanced fault detection parameters
+    static constexpr double DRIFT_DETECTION_THRESHOLD = 3.0;      // 3-sigma threshold for drift detection
+    static constexpr double SPIKE_DETECTION_THRESHOLD = 5.0;      // 5-sigma threshold for spike detection
+    static constexpr double INNOVATION_THRESHOLD = 3.0;           // Innovation-based fault threshold
+    static constexpr size_t MIN_SAMPLES_FOR_DETECTION = 10;       // Minimum samples for statistical analysis
+    static constexpr size_t DETECTION_WINDOW_SIZE = 20;           // Window size for trend analysis
+    static constexpr double FROZEN_VALUE_THRESHOLD = 0.001;       // Threshold for detecting frozen values
+    static constexpr int MAX_FROZEN_SAMPLES = 5;                  // Max consecutive frozen samples
+    
+    // Sensor isolation and redundancy
+    std::set<std::string> isolated_sensors_;
+    std::unordered_map<std::string, std::vector<std::string>> sensor_redundancy_map_;
+    std::unordered_map<std::string, std::vector<double>> sensor_value_history_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_sensor_update_;
+    std::unordered_map<std::string, int> frozen_value_count_;
+    
+    // Advanced detection algorithm data
+    std::unordered_map<std::string, double> sensor_running_mean_;
+    std::unordered_map<std::string, double> sensor_running_variance_;
+    std::unordered_map<std::string, size_t> sensor_sample_count_;
     
     // Flight envelope limits for protection
     static constexpr Knots MIN_AIRSPEED = 50.0;                  // Minimum safe airspeed

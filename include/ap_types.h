@@ -80,7 +80,7 @@ struct Attitude {
 };
 
 /**
- * @brief Aircraft state including attitude, angular rates, and accelerations
+ * @brief Aircraft state including attitude, angular rates, accelerations, position, and velocity
  */
 struct AircraftState {
     Attitude attitude;                  // Current aircraft attitude
@@ -94,6 +94,14 @@ struct AircraftState {
     Feet altitude = 0.0;                // Barometric altitude in feet
     Degrees angle_of_attack = 0.0;      // Angle of attack in degrees
     Degrees sideslip_angle = 0.0;       // Sideslip angle in degrees
+    
+    // Enhanced state for advanced fault detection and Kalman filtering
+    double position_x = 0.0;            // Position in body x-axis (meters)
+    double position_y = 0.0;            // Position in body y-axis (meters)
+    double position_z = 0.0;            // Position in body z-axis (meters) 
+    double velocity_x = 0.0;            // Velocity in body x-axis (m/s)
+    double velocity_y = 0.0;            // Velocity in body y-axis (m/s)
+    double velocity_z = 0.0;            // Velocity in body z-axis (m/s)
 };
 
 /**
@@ -131,8 +139,10 @@ enum class StatusCode {
     ERROR_SENSOR_FAILURE,
     ERROR_NOT_INITIALIZED,
     ERROR_NOT_SUPPORTED,
-    ERROR_TIMING_VIOLATION,  // Timing constraint violation (DO-178C compliance)
-    ERROR_TOO_FREQUENT       // Request rate limiting violation
+    ERROR_TIMING_VIOLATION,       // Timing constraint violation (DO-178C compliance)
+    ERROR_TOO_FREQUENT,           // Request rate limiting violation
+    ERROR_INSUFFICIENT_REDUNDANCY, // Insufficient sensor redundancy for safe operation
+    ERROR_SELF_TEST_FAILURE       // Built-in self-test failure
 };
 
 } // namespace ap
