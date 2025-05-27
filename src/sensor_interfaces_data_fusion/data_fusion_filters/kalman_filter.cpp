@@ -17,7 +17,10 @@ KalmanFilter::KalmanFilter()
       valid_(false),
       last_update_time_(std::chrono::steady_clock::now()),
       initialization_time_(std::chrono::steady_clock::now()),
-      sensor_fault_status_(0) {
+      sensor_fault_status_(0),
+      dynamic_adjustment_enabled_(false),
+      base_Q_(STATE_SIZE, STATE_SIZE),
+      base_R_(MEASUREMENT_SIZE, MEASUREMENT_SIZE) {
     
     // Initialize performance metrics
     metrics_.last_update_latency_ms = 0.0;
@@ -29,9 +32,33 @@ KalmanFilter::KalmanFilter()
     metrics_.timing_compliance = true;
     metrics_.accuracy_compliance = true;
     
+    // Initialize dynamic adjustment configuration with default values
+    dynamic_config_.turbulence_threshold = 0.3;        // 0.3g
+    dynamic_config_.high_dynamics_threshold = 20.0;    // 20 deg/s
+    dynamic_config_.sensor_quality_threshold = 2.0;    // 2-sigma
+    dynamic_config_.noise_scale_factor_min = 0.5;      // 50% of nominal
+    dynamic_config_.noise_scale_factor_max = 5.0;      // 500% of nominal
+    dynamic_config_.adaptation_rate = 0.1;             // 10% adaptation rate
+    dynamic_config_.enable_flight_phase_adaptation = true;
+    dynamic_config_.enable_sensor_quality_adaptation = true;
+    dynamic_config_.enable_environmental_adaptation = true;
+    
+    // Initialize dynamic adjustment metrics
+    dynamic_metrics_.dynamic_adjustment_active = false;
+    dynamic_metrics_.current_flight_phase = FlightPhase::CRUISE;
+    dynamic_metrics_.current_environment = EnvironmentalCondition::CALM;
+    dynamic_metrics_.process_noise_scale_factor = 1.0;
+    dynamic_metrics_.measurement_noise_scale_factor = 1.0;
+    dynamic_metrics_.sensor_quality_factor = 1.0;
+    dynamic_metrics_.parameter_adjustments_count = 0;
+    dynamic_metrics_.last_adjustment_time = std::chrono::steady_clock::now();
+    
     // Reserve space for history tracking
     latency_history_.reserve(1000);
     innovation_history_.reserve(100);
+    acceleration_history_.reserve(50);
+    angular_rate_history_.reserve(50);
+    innovation_magnitude_history_.reserve(100);
     
     // Initialize matrices
     initializeMatrices();
@@ -106,6 +133,11 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
         metrics_.timing_compliance = false;
     } else if (dt < MIN_UPDATE_INTERVAL) {
         dt = MIN_UPDATE_INTERVAL;
+    }
+    
+    // Update dynamic parameters if enabled
+    if (dynamic_adjustment_enabled_) {
+        updateDynamicParameters(sensor_data);
     }
     
     // If filter is not valid yet, initialize state with first valid measurement
@@ -488,6 +520,10 @@ void KalmanFilter::initializeMatrices() {
     R_(8, 8) = 0.01;                                               // AoA measurement noise (rad²)
     R_(9, 9) = 0.01;                                               // Sideslip measurement noise (rad²)
     R_.block<3,3>(10, 10) = Eigen::Matrix3d::Identity() * 0.1;     // Acceleration measurement noise (m²/s⁴)
+    
+    // Store base matrices for dynamic adjustment
+    base_Q_ = Q_;
+    base_R_ = R_;
 }
 
 AircraftState KalmanFilter::getFilteredState() const {
@@ -522,6 +558,272 @@ KalmanFilter::FilterMetrics KalmanFilter::getPerformanceMetrics() const {
 uint32_t KalmanFilter::getSensorFaultStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return sensor_fault_status_;
+}
+
+void KalmanFilter::enableDynamicParameterAdjustment(bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    dynamic_adjustment_enabled_ = enable;
+    dynamic_metrics_.dynamic_adjustment_active = enable;
+    
+    if (!enable) {
+        // Reset to base matrices when disabled
+        Q_ = base_Q_;
+        R_ = base_R_;
+        dynamic_metrics_.process_noise_scale_factor = 1.0;
+        dynamic_metrics_.measurement_noise_scale_factor = 1.0;
+    }
+}
+
+void KalmanFilter::setDynamicAdjustmentConfig(const DynamicAdjustmentConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Validate and clamp configuration values for safety
+    dynamic_config_.turbulence_threshold = std::max(0.1, std::min(1.0, config.turbulence_threshold));
+    dynamic_config_.high_dynamics_threshold = std::max(5.0, std::min(50.0, config.high_dynamics_threshold));
+    dynamic_config_.sensor_quality_threshold = std::max(1.0, std::min(5.0, config.sensor_quality_threshold));
+    dynamic_config_.noise_scale_factor_min = std::max(0.1, std::min(1.0, config.noise_scale_factor_min));
+    dynamic_config_.noise_scale_factor_max = std::max(1.0, std::min(10.0, config.noise_scale_factor_max));
+    dynamic_config_.adaptation_rate = std::max(0.01, std::min(0.5, config.adaptation_rate));
+    dynamic_config_.enable_flight_phase_adaptation = config.enable_flight_phase_adaptation;
+    dynamic_config_.enable_sensor_quality_adaptation = config.enable_sensor_quality_adaptation;
+    dynamic_config_.enable_environmental_adaptation = config.enable_environmental_adaptation;
+}
+
+KalmanFilter::DynamicAdjustmentMetrics KalmanFilter::getDynamicAdjustmentMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return dynamic_metrics_;
+}
+
+void KalmanFilter::updateDynamicParameters(const SensorData& sensor_data) {
+    // Update acceleration and angular rate history
+    double total_accel = sqrt(sensor_data.state.nx * sensor_data.state.nx +
+                             sensor_data.state.ny * sensor_data.state.ny +
+                             sensor_data.state.nz * sensor_data.state.nz);
+    acceleration_history_.push_back(total_accel);
+    if (acceleration_history_.size() > 50) {
+        acceleration_history_.erase(acceleration_history_.begin());
+    }
+    
+    double total_angular_rate = sqrt(sensor_data.state.pitch_rate * sensor_data.state.pitch_rate +
+                                   sensor_data.state.roll_rate * sensor_data.state.roll_rate +
+                                   sensor_data.state.yaw_rate * sensor_data.state.yaw_rate);
+    angular_rate_history_.push_back(total_angular_rate);
+    if (angular_rate_history_.size() > 50) {
+        angular_rate_history_.erase(angular_rate_history_.begin());
+    }
+    
+    // Store innovation magnitude for quality assessment
+    innovation_magnitude_history_.push_back(metrics_.innovation_magnitude);
+    if (innovation_magnitude_history_.size() > 100) {
+        innovation_magnitude_history_.erase(innovation_magnitude_history_.begin());
+    }
+    
+    // Detect current flight phase and environmental conditions
+    if (dynamic_config_.enable_flight_phase_adaptation) {
+        dynamic_metrics_.current_flight_phase = detectFlightPhase(sensor_data);
+    }
+    
+    if (dynamic_config_.enable_environmental_adaptation) {
+        dynamic_metrics_.current_environment = detectEnvironmentalCondition(sensor_data);
+    }
+    
+    // Calculate scale factors
+    double process_scale = 1.0;
+    double measurement_scale = 1.0;
+    
+    // Flight phase based adjustment
+    if (dynamic_config_.enable_flight_phase_adaptation) {
+        switch (dynamic_metrics_.current_flight_phase) {
+            case FlightPhase::TAKEOFF_ROLL:
+            case FlightPhase::INITIAL_CLIMB:
+            case FlightPhase::LANDING:
+                process_scale *= 1.5;  // Increase process noise during dynamic phases
+                break;
+            case FlightPhase::APPROACH:
+                process_scale *= 1.2;
+                measurement_scale *= 0.8;  // Trust sensors more during approach
+                break;
+            case FlightPhase::EMERGENCY:
+                process_scale *= 2.0;  // High uncertainty during emergency
+                break;
+            default:
+                break;
+        }
+    }
+    
+    // Environmental condition based adjustment
+    if (dynamic_config_.enable_environmental_adaptation) {
+        double turbulence_level = calculateTurbulenceLevel(sensor_data);
+        switch (dynamic_metrics_.current_environment) {
+            case EnvironmentalCondition::MODERATE_TURBULENCE:
+                process_scale *= (1.0 + turbulence_level);
+                break;
+            case EnvironmentalCondition::SEVERE_TURBULENCE:
+                process_scale *= (1.5 + turbulence_level);
+                measurement_scale *= 1.2;  // Less trust in sensors during severe turbulence
+                break;
+            case EnvironmentalCondition::ICING:
+            case EnvironmentalCondition::PRECIPITATION:
+                measurement_scale *= 1.3;  // Degrade sensor trust in adverse weather
+                break;
+            default:
+                break;
+        }
+    }
+    
+    // Sensor quality based adjustment
+    if (dynamic_config_.enable_sensor_quality_adaptation) {
+        double quality_factor = calculateSensorQualityFactor();
+        dynamic_metrics_.sensor_quality_factor = quality_factor;
+        
+        if (quality_factor < 0.8) {
+            measurement_scale *= (1.0 + (1.0 - quality_factor));
+        }
+    }
+    
+    // Apply safety bounds
+    process_scale = std::max(dynamic_config_.noise_scale_factor_min,
+                           std::min(dynamic_config_.noise_scale_factor_max, process_scale));
+    measurement_scale = std::max(dynamic_config_.noise_scale_factor_min,
+                               std::min(dynamic_config_.noise_scale_factor_max, measurement_scale));
+    
+    // Apply adaptive rate limiting
+    double target_process_scale = process_scale;
+    double target_measurement_scale = measurement_scale;
+    
+    process_scale = dynamic_metrics_.process_noise_scale_factor +
+                   dynamic_config_.adaptation_rate * (target_process_scale - dynamic_metrics_.process_noise_scale_factor);
+    measurement_scale = dynamic_metrics_.measurement_noise_scale_factor +
+                       dynamic_config_.adaptation_rate * (target_measurement_scale - dynamic_metrics_.measurement_noise_scale_factor);
+    
+    // Apply parameter adjustments if significant change
+    const double MIN_SCALE_CHANGE = 0.05;
+    if (abs(process_scale - dynamic_metrics_.process_noise_scale_factor) > MIN_SCALE_CHANGE ||
+        abs(measurement_scale - dynamic_metrics_.measurement_noise_scale_factor) > MIN_SCALE_CHANGE) {
+        
+        applyParameterAdjustments(process_scale, measurement_scale);
+        
+        dynamic_metrics_.process_noise_scale_factor = process_scale;
+        dynamic_metrics_.measurement_noise_scale_factor = measurement_scale;
+        dynamic_metrics_.parameter_adjustments_count++;
+        dynamic_metrics_.last_adjustment_time = std::chrono::steady_clock::now();
+    }
+}
+
+FlightPhase KalmanFilter::detectFlightPhase(const SensorData& sensor_data) {
+    // Simple flight phase detection based on altitude, airspeed, and vertical speed
+    double altitude = sensor_data.state.altitude;
+    double airspeed = sensor_data.state.airspeed;
+    double vertical_speed = sensor_data.state.velocity_z;  // Assuming z is vertical
+    
+    // Ground operations
+    if (altitude < 100.0 && airspeed < 50.0) {
+        if (airspeed < 5.0) {
+            return FlightPhase::TAXI;
+        } else {
+            return FlightPhase::TAKEOFF_ROLL;
+        }
+    }
+    
+    // Low altitude phases
+    if (altitude < 1500.0) {
+        if (vertical_speed > 500.0) {  // ft/min
+            return FlightPhase::INITIAL_CLIMB;
+        } else if (vertical_speed < -500.0) {
+            return FlightPhase::APPROACH;
+        }
+    }
+    
+    // High altitude phases
+    if (altitude > 5000.0) {
+        if (abs(vertical_speed) < 200.0) {
+            return FlightPhase::CRUISE;
+        } else if (vertical_speed > 200.0) {
+            return FlightPhase::CLIMB;
+        } else {
+            return FlightPhase::DESCENT;
+        }
+    }
+    
+    return FlightPhase::CRUISE;  // Default
+}
+
+EnvironmentalCondition KalmanFilter::detectEnvironmentalCondition(const SensorData& sensor_data) {
+    // Calculate turbulence level based on acceleration variations
+    double turbulence_level = calculateTurbulenceLevel(sensor_data);
+    
+    // Classify environmental condition based on turbulence
+    if (turbulence_level > 0.8) {
+        return EnvironmentalCondition::SEVERE_TURBULENCE;
+    } else if (turbulence_level > 0.4) {
+        return EnvironmentalCondition::MODERATE_TURBULENCE;
+    } else if (turbulence_level > 0.2) {
+        return EnvironmentalCondition::LIGHT_TURBULENCE;
+    }
+    
+    // Check for high angular rates indicating dynamic conditions
+    double total_angular_rate = sqrt(sensor_data.state.pitch_rate * sensor_data.state.pitch_rate +
+                                   sensor_data.state.roll_rate * sensor_data.state.roll_rate +
+                                   sensor_data.state.yaw_rate * sensor_data.state.yaw_rate);
+    
+    if (total_angular_rate > dynamic_config_.high_dynamics_threshold) {
+        return EnvironmentalCondition::HIGH_WIND;
+    }
+    
+    return EnvironmentalCondition::CALM;
+}
+
+double KalmanFilter::calculateTurbulenceLevel(const SensorData& sensor_data) {
+    if (acceleration_history_.size() < 10) {
+        return 0.0;  // Not enough data
+    }
+    
+    // Calculate standard deviation of total acceleration
+    double mean_accel = std::accumulate(acceleration_history_.begin(), acceleration_history_.end(), 0.0) / acceleration_history_.size();
+    
+    double variance = 0.0;
+    for (double accel : acceleration_history_) {
+        variance += (accel - mean_accel) * (accel - mean_accel);
+    }
+    variance /= acceleration_history_.size();
+    
+    double std_dev = sqrt(variance);
+    
+    // Normalize turbulence level (0 = calm, 1 = severe)
+    return std::min(1.0, std_dev / dynamic_config_.turbulence_threshold);
+}
+
+double KalmanFilter::calculateSensorQualityFactor() {
+    if (innovation_magnitude_history_.size() < 10) {
+        return 1.0;  // Assume good quality with insufficient data
+    }
+    
+    // Calculate average innovation magnitude
+    double avg_innovation = std::accumulate(innovation_magnitude_history_.begin(), 
+                                          innovation_magnitude_history_.end(), 0.0) / innovation_magnitude_history_.size();
+    
+    // Quality inversely related to innovation magnitude
+    // Quality = 1.0 for low innovation, 0.0 for high innovation
+    double quality = std::max(0.0, 1.0 - (avg_innovation / dynamic_config_.sensor_quality_threshold));
+    
+    return quality;
+}
+
+void KalmanFilter::applyParameterAdjustments(double process_scale, double measurement_scale) {
+    // Apply scaling to process noise matrix
+    Q_ = base_Q_ * process_scale;
+    
+    // Apply scaling to measurement noise matrix
+    R_ = base_R_ * measurement_scale;
+    
+    // Ensure matrices remain positive definite
+    for (int i = 0; i < Q_.rows(); ++i) {
+        Q_(i, i) = std::max(Q_(i, i), 1e-12);
+    }
+    
+    for (int i = 0; i < R_.rows(); ++i) {
+        R_(i, i) = std::max(R_(i, i), 1e-12);
+    }
 }
 
 } // namespace ap

@@ -96,6 +96,47 @@ public:
     void setMeasurementNoiseMatrix(const Eigen::MatrixXd& R);
     
     /**
+     * @brief Enable or disable dynamic parameter adjustment
+     * @param enable True to enable dynamic adjustment, false to use static parameters
+     */
+    void enableDynamicParameterAdjustment(bool enable);
+    
+    /**
+     * @brief Set dynamic adjustment configuration parameters
+     * @param config Configuration for dynamic parameter adjustment
+     */
+    struct DynamicAdjustmentConfig {
+        double turbulence_threshold;          // G-force threshold to detect turbulence (default: 0.3g)
+        double high_dynamics_threshold;       // Angular rate threshold for high dynamics (default: 20 deg/s)
+        double sensor_quality_threshold;      // Innovation threshold for sensor quality assessment (default: 2.0)
+        double noise_scale_factor_min;        // Minimum noise scaling factor (default: 0.5)
+        double noise_scale_factor_max;        // Maximum noise scaling factor (default: 5.0)
+        double adaptation_rate;               // Rate of parameter adaptation (default: 0.1)
+        bool enable_flight_phase_adaptation;  // Enable flight phase specific tuning
+        bool enable_sensor_quality_adaptation; // Enable sensor quality based tuning
+        bool enable_environmental_adaptation; // Enable environmental condition based tuning
+    };
+    
+    void setDynamicAdjustmentConfig(const DynamicAdjustmentConfig& config);
+    
+    /**
+     * @brief Get current dynamic adjustment status and metrics
+     * @return Current adjustment status and applied scaling factors
+     */
+    struct DynamicAdjustmentMetrics {
+        bool dynamic_adjustment_active;
+        FlightPhase current_flight_phase;
+        EnvironmentalCondition current_environment;
+        double process_noise_scale_factor;
+        double measurement_noise_scale_factor;
+        double sensor_quality_factor;
+        int parameter_adjustments_count;
+        std::chrono::steady_clock::time_point last_adjustment_time;
+    };
+    
+    DynamicAdjustmentMetrics getDynamicAdjustmentMetrics() const;
+    
+    /**
      * @brief Get filter performance metrics
      * @return Performance metrics for certification compliance
      */
@@ -145,6 +186,16 @@ private:
     // Thread safety
     mutable std::mutex mutex_;
     
+    // Dynamic parameter adjustment
+    bool dynamic_adjustment_enabled_;
+    DynamicAdjustmentConfig dynamic_config_;
+    DynamicAdjustmentMetrics dynamic_metrics_;
+    Eigen::MatrixXd base_Q_;                // Base process noise matrix
+    Eigen::MatrixXd base_R_;                // Base measurement noise matrix
+    std::vector<double> acceleration_history_;
+    std::vector<double> angular_rate_history_;
+    std::vector<double> innovation_magnitude_history_;
+    
     // Private methods
     void initializeMatrices();
     void predict(double dt);
@@ -156,6 +207,14 @@ private:
     void updateStateFromVector();
     Eigen::MatrixXd createStateTransitionMatrix(double dt);
     Eigen::MatrixXd createObservationMatrix();
+    
+    // Dynamic parameter adjustment methods
+    void updateDynamicParameters(const SensorData& sensor_data);
+    FlightPhase detectFlightPhase(const SensorData& sensor_data);
+    EnvironmentalCondition detectEnvironmentalCondition(const SensorData& sensor_data);
+    double calculateTurbulenceLevel(const SensorData& sensor_data);
+    double calculateSensorQualityFactor();
+    void applyParameterAdjustments(double process_scale, double measurement_scale);
     
     // State vector indices
     enum StateIndex {

@@ -47,6 +47,21 @@ enum class FlightPhase {
 };
 
 /**
+ * @brief Environmental conditions affecting sensor performance and filter tuning
+ */
+enum class EnvironmentalCondition {
+    CALM,               // Calm conditions - minimal turbulence
+    LIGHT_TURBULENCE,   // Light turbulence - minor atmospheric disturbances
+    MODERATE_TURBULENCE,// Moderate turbulence - noticeable atmospheric disturbances
+    SEVERE_TURBULENCE,  // Severe turbulence - significant atmospheric disturbances
+    ICING,              // Icing conditions - may affect sensor performance
+    PRECIPITATION,      // Rain/snow conditions affecting sensors
+    HIGH_WIND,          // High wind conditions
+    THERMAL_ACTIVITY,   // Thermal updrafts/downdrafts
+    UNKNOWN             // Conditions not determined
+};
+
+/**
  * @brief Enum for different autopilot modes
  */
 enum class AutopilotMode {
@@ -124,6 +139,7 @@ struct SensorData {
     bool attitude_valid = false;
     bool aoa_valid = false;
     bool rates_valid = false;
+    bool gps_valid = false;
     TimePoint timestamp = std::chrono::steady_clock::now(); // Timestamp when data was acquired
 };
 

@@ -27,7 +27,18 @@ target_link_libraries(time_synchronization_test PRIVATE
     Eigen3::Eigen
 )
 
+# Dynamic Filter unit tests
+add_executable(dynamic_filter_test dynamic_filter_test.cpp)
+target_link_libraries(dynamic_filter_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    GTest::gmock
+    data_fusion_lib
+    Eigen3::Eigen
+)
+
 # Register the tests
 add_test(NAME sensor_interface_test COMMAND sensor_interface_test)
 add_test(NAME enhanced_kalman_filter_test COMMAND enhanced_kalman_filter_test)
 add_test(NAME time_synchronization_test COMMAND time_synchronization_test)
+add_test(NAME dynamic_filter_test COMMAND dynamic_filter_test)

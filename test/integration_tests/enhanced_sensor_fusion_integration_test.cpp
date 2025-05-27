@@ -22,6 +22,12 @@ protected:
         auto kalman1 = std::make_unique<KalmanFilter>();
         auto kalman2 = std::make_unique<KalmanFilter>();
         
+        // Enable dynamic parameter adjustment on one filter for testing
+        kalman1->enableDynamicParameterAdjustment(true);
+        
+        // Store reference to first filter for dynamic adjustment testing
+        dynamic_filter_ = kalman1.get();
+        
         ASSERT_EQ(StatusCode::OK, fusion_manager_->addFilter(std::move(kalman1)));
         ASSERT_EQ(StatusCode::OK, fusion_manager_->addFilter(std::move(kalman2)));
         
@@ -93,6 +99,7 @@ protected:
     
     std::unique_ptr<SensorInterface> sensor_interface_;
     std::unique_ptr<DataFusionManager> fusion_manager_;
+    KalmanFilter* dynamic_filter_;  // Reference to filter with dynamic adjustment enabled
     std::default_random_engine random_engine_;
 };
 
@@ -363,6 +370,146 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
         EXPECT_LT(avg_altitude_error, 50.0); // Better than ±50 ft requirement
         EXPECT_LT(avg_attitude_error, 2.0);  // ±2 degrees attitude accuracy
     }
+}
+
+/**
+ * @brief Integration test for dynamic parameter adjustment
+ * 
+ * Verification Requirements:
+ * - Dynamic adjustment operates correctly in realistic flight scenarios
+ * - Parameter changes improve filter performance during turbulent conditions
+ * - Integration with data fusion manager works seamlessly
+ * - Performance requirements maintained with dynamic adjustment enabled
+ */
+TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegration) {
+    const int NUM_UPDATES = 300;
+    const double UPDATE_INTERVAL = 0.025; // 40Hz update rate
+    
+    // Verify dynamic filter is configured
+    ASSERT_NE(dynamic_filter_, nullptr);
+    EXPECT_TRUE(dynamic_filter_->getDynamicAdjustmentMetrics().dynamic_adjustment_active);
+    
+    std::vector<double> timing_measurements;
+    std::vector<KalmanFilter::DynamicAdjustmentMetrics> adjustment_history;
+    
+    // Phase 1: Calm cruise conditions (first 100 updates)
+    std::cout << "Phase 1: Calm cruise conditions" << std::endl;
+    for (int i = 0; i < 100; ++i) {
+        double time_sec = i * UPDATE_INTERVAL;
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        // Minimal turbulence
+        sensor_data.state.nx += 0.05 * sin(i * 0.1);
+        sensor_data.state.ny += 0.03 * cos(i * 0.1);
+        sensor_data.state.nz = 1.0 + 0.02 * sin(i * 0.2);
+        
+        auto start_time = std::chrono::steady_clock::now();
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
+        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        auto end_time = std::chrono::steady_clock::now();
+        double latency = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+        timing_measurements.push_back(latency);
+        
+        // Record dynamic adjustment metrics
+        adjustment_history.push_back(dynamic_filter_->getDynamicAdjustmentMetrics());
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    auto calm_metrics = dynamic_filter_->getDynamicAdjustmentMetrics();
+    double calm_process_scale = calm_metrics.process_noise_scale_factor;
+    
+    // Phase 2: Moderate turbulence (next 100 updates)
+    std::cout << "Phase 2: Moderate turbulence" << std::endl;
+    for (int i = 100; i < 200; ++i) {
+        double time_sec = i * UPDATE_INTERVAL;
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        // Add moderate turbulence
+        sensor_data.state.nx += 0.3 * sin(i * 0.3) + 0.2 * cos(i * 0.4);
+        sensor_data.state.ny += 0.25 * cos(i * 0.5) + 0.15 * sin(i * 0.6);
+        sensor_data.state.nz = 1.0 + 0.3 * sin(i * 0.7);
+        
+        auto start_time = std::chrono::steady_clock::now();
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
+        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        auto end_time = std::chrono::steady_clock::now();
+        double latency = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+        timing_measurements.push_back(latency);
+        
+        adjustment_history.push_back(dynamic_filter_->getDynamicAdjustmentMetrics());
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    auto turbulent_metrics = dynamic_filter_->getDynamicAdjustmentMetrics();
+    
+    // Phase 3: Approach phase with changing conditions (final 100 updates)
+    std::cout << "Phase 3: Approach phase" << std::endl;
+    for (int i = 200; i < NUM_UPDATES; ++i) {
+        double time_sec = i * UPDATE_INTERVAL;
+        SensorData sensor_data = generateRealisticSensorData(time_sec);
+        
+        // Simulate approach - descending, slowing down
+        sensor_data.state.altitude = 5000.0 - (i - 200) * 10.0;  // Descending
+        sensor_data.state.airspeed = 200.0 - (i - 200) * 0.5;    // Slowing
+        sensor_data.state.velocity_z = -300.0;                   // Descent rate
+        
+        auto start_time = std::chrono::steady_clock::now();
+        
+        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
+        StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
+        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        
+        auto end_time = std::chrono::steady_clock::now();
+        double latency = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+        timing_measurements.push_back(latency);
+        
+        adjustment_history.push_back(dynamic_filter_->getDynamicAdjustmentMetrics());
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    auto approach_metrics = dynamic_filter_->getDynamicAdjustmentMetrics();
+    
+    // Analyze results
+    std::cout << "\nDynamic Adjustment Analysis:" << std::endl;
+    std::cout << "Calm conditions - Process scale: " << calm_process_scale << std::endl;
+    std::cout << "Turbulent conditions - Process scale: " << turbulent_metrics.process_noise_scale_factor << std::endl;
+    std::cout << "Approach phase - Measurement scale: " << approach_metrics.measurement_noise_scale_factor << std::endl;
+    std::cout << "Total parameter adjustments: " << approach_metrics.parameter_adjustments_count << std::endl;
+    
+    // Verify dynamic behavior
+    EXPECT_GT(turbulent_metrics.process_noise_scale_factor, calm_process_scale);  // Should increase in turbulence
+    EXPECT_GT(approach_metrics.parameter_adjustments_count, 0);  // Should have made adjustments
+    EXPECT_EQ(approach_metrics.current_flight_phase, FlightPhase::APPROACH);  // Should detect approach
+    
+    // Verify timing performance with dynamic adjustment
+    double max_latency = *std::max_element(timing_measurements.begin(), timing_measurements.end());
+    double avg_latency = std::accumulate(timing_measurements.begin(), timing_measurements.end(), 0.0) / timing_measurements.size();
+    
+    std::cout << "Timing Performance with Dynamic Adjustment:" << std::endl;
+    std::cout << "  Max latency: " << max_latency << " ms" << std::endl;
+    std::cout << "  Avg latency: " << avg_latency << " ms" << std::endl;
+    
+    EXPECT_LT(max_latency, 50.0);  // Must maintain timing requirements
+    EXPECT_LT(avg_latency, 30.0);  // Should be well under limit even with dynamic adjustment
+    
+    // Verify cross-validation metrics remain good
+    auto cross_val_metrics = fusion_manager_->getCrossValidationMetrics();
+    EXPECT_TRUE(cross_val_metrics.filters_consistent);
+    EXPECT_GE(cross_val_metrics.num_valid_filters, 2);
+    
+    // Verify filter performance metrics
+    auto perf_metrics = dynamic_filter_->getPerformanceMetrics();
+    EXPECT_TRUE(perf_metrics.timing_compliance);
+    EXPECT_EQ(perf_metrics.total_updates, NUM_UPDATES);
 }
 
 } // namespace test
