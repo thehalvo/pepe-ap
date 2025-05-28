@@ -1,6 +1,8 @@
 # Create the Flight Envelope Protection library
 add_library(flight_envelope_protection STATIC
     standard_fep.cpp
+    fep_safety_allocation.cpp
+    fep_performance_metrics.cpp
 )
 
 # Add include path for this component
