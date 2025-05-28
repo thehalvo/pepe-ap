@@ -5,11 +5,71 @@ add_library(flight_envelope_protection STATIC
     fep_performance_metrics.cpp
 )
 
-# Add include path for this component
+# Create the Enhanced FEP with Metrics library
+add_library(enhanced_fep_with_metrics STATIC
+    enhanced_fep_with_metrics.cpp
+)
+
+# Create the FEP-AFD Coordination library
+add_library(fep_afd_coordination STATIC
+    fep_afd_coordination.cpp
+    fep_afd_integration_example.cpp
+)
+
+# Link enhanced FEP with dependencies
+target_link_libraries(enhanced_fep_with_metrics
+    flight_envelope_protection
+    logger
+)
+
+# Link FEP-AFD coordination with dependencies
+target_link_libraries(fep_afd_coordination
+    flight_envelope_protection
+    enhanced_fep_with_metrics
+    logger
+)
+
+# Add include paths for all FEP components
 target_include_directories(flight_envelope_protection
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/include
+)
+
+target_include_directories(enhanced_fep_with_metrics
+    PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/include
+)
+
+target_include_directories(fep_afd_coordination
+    PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/include
+)
+
+# Set C++17 standard for all FEP libraries
+set_target_properties(flight_envelope_protection enhanced_fep_with_metrics fep_afd_coordination
+    PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+# Add compiler flags for timing compliance verification
+target_compile_definitions(flight_envelope_protection PRIVATE
+    FEP_TIMING_VERIFICATION_ENABLED
+    FEP_MAX_RESPONSE_TIME_MS=200
+)
+
+target_compile_definitions(enhanced_fep_with_metrics PRIVATE
+    FEP_TIMING_VERIFICATION_ENABLED
+    FEP_MAX_RESPONSE_TIME_MS=200
+)
+
+target_compile_definitions(fep_afd_coordination PRIVATE
+    FEP_TIMING_VERIFICATION_ENABLED
+    FEP_MAX_RESPONSE_TIME_MS=200
+    AFD_MAX_TRANSITION_TIME_MS=1000
 )
 
 # Add subdirectories for subcomponents

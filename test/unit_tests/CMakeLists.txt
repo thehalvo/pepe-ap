@@ -12,6 +12,9 @@ add_subdirectory(sensor_interfaces_data_fusion)
 # Flight Envelope Protection
 add_subdirectory(flight_envelope_protection)
 
+# FEP-AFD Integration Tests
+add_subdirectory(fep_afd_integration)
+
 # Stall Protection
 add_subdirectory(stall_protection)
 
@@ -42,10 +45,13 @@ target_link_libraries(mock_hardware_tests
     gtest_main
     pthread
     autopilot_flight_director
+    enhanced_afd_with_fep_integration
     flight_control_computer
     sensor_interface
     data_fusion
     flight_envelope_protection
+    enhanced_fep_with_metrics
+    fep_afd_coordination
     stall_protection
     visualization
 )

@@ -1,15 +1,59 @@
 # Create the Autopilot Flight Director / Mode Manager library
-add_library(afdm STATIC
+add_library(autopilot_flight_director STATIC
     autopilot_flight_director.cpp
     mode_annunciation_manager.cpp
 )
 
-# Add include path for this component
-target_include_directories(afdm
+# Create the Enhanced AFD with FEP Integration library
+add_library(enhanced_afd_with_fep_integration STATIC
+    enhanced_afd_with_fep_integration.cpp
+)
+
+# Link enhanced AFD with dependencies
+target_link_libraries(enhanced_afd_with_fep_integration
+    autopilot_flight_director
+    fep_afd_coordination
+    enhanced_fep_with_metrics
+    logger
+)
+
+# Add include paths for AFD components
+target_include_directories(autopilot_flight_director
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/include
 )
+
+target_include_directories(enhanced_afd_with_fep_integration
+    PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src/flight_envelope_protection
+)
+
+# Set C++17 standard for AFD libraries
+set_target_properties(autopilot_flight_director enhanced_afd_with_fep_integration
+    PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+# Add compiler flags for timing compliance verification
+target_compile_definitions(autopilot_flight_director PRIVATE
+    AFD_TIMING_VERIFICATION_ENABLED
+    AFD_MAX_MODE_TRANSITION_TIME_MS=1000
+    AFD_MAX_PILOT_OVERRIDE_TIME_MS=100
+    AFD_MAX_ANNUNCIATION_TIME_MS=500
+)
+
+target_compile_definitions(enhanced_afd_with_fep_integration PRIVATE
+    AFD_TIMING_VERIFICATION_ENABLED
+    AFD_MAX_MODE_TRANSITION_TIME_MS=1000
+    FEP_AFD_INTEGRATION_ENABLED
+)
+
+# Maintain backward compatibility alias
+add_library(afdm ALIAS autopilot_flight_director)
 
 # Add subdirectories for subcomponents
 add_subdirectory(mode_logic)
