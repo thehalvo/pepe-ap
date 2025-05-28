@@ -160,7 +160,17 @@ enum class StatusCode {
     ERROR_INSUFFICIENT_REDUNDANCY, // Insufficient sensor redundancy for safe operation
     ERROR_SELF_TEST_FAILURE,      // Built-in self-test failure
     ERROR_ALREADY_EXISTS,         // Resource already exists
-    ERROR_NOT_FOUND               // Resource not found
+    ERROR_NOT_FOUND,              // Resource not found
+    
+    // Additional status codes for Flight Envelope Protection
+    LIMIT_EXCEEDED,               // Flight envelope limit exceeded
+    WARNING,                      // Warning condition detected
+    
+    // Aliases for consistency with FEP implementation
+    SELF_TEST_FAILED = ERROR_SELF_TEST_FAILURE,
+    INVALID_PARAMETER = ERROR_INVALID_PARAMETER,
+    ALREADY_EXISTS = ERROR_ALREADY_EXISTS,
+    NOT_FOUND = ERROR_NOT_FOUND
 };
 
 } // namespace ap
