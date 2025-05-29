@@ -9,12 +9,19 @@ namespace ap {
 FEPAFDCoordinator::FEPAFDCoordinator(std::shared_ptr<FlightEnvelopeProtection> fep,
                                      std::shared_ptr<AutopilotFlightDirector> afd)
     : fep_(fep), afd_(afd), coordination_enabled_(true), intervention_active_(false),
-      next_event_id_(1), last_update_time_(std::chrono::steady_clock::now()) {
+      next_event_id_(1), last_update_time_(std::chrono::steady_clock::now()),
+      transition_in_progress_(false) {
     
     // Initialize current intervention as inactive
     current_intervention_ = {};
     current_intervention_.event_id = 0;
     current_intervention_.is_active = false;
+    
+    // Initialize current transition as inactive
+    current_transition_ = {};
+    current_transition_.transition_complete = true;
+    current_transition_.completion_percentage = 0.0;
+    current_transition_.requires_enhanced_protection = false;
     
     // Initialize default mode configurations
     auto default_configs = createDefaultModeConfigurations();
@@ -30,6 +37,10 @@ FEPAFDCoordinator::FEPAFDCoordinator(std::shared_ptr<FlightEnvelopeProtection> f
     coordination_metrics_["mode_degradations"] = 0.0;
     coordination_metrics_["emergency_activations"] = 0.0;
     coordination_metrics_["coordination_success_rate"] = 100.0;
+    coordination_metrics_["mode_transitions"] = 0.0;
+    coordination_metrics_["avg_transition_time_ms"] = 0.0;
+    coordination_metrics_["max_transition_time_ms"] = 0.0;
+    coordination_metrics_["transition_interventions"] = 0.0;
 }
 
 StatusCode FEPAFDCoordinator::initialize() {
@@ -74,7 +85,14 @@ StatusCode FEPAFDCoordinator::update(const AircraftState& state) {
     
     // Get current AFD mode and apply mode-specific limits
     AutopilotMode current_mode = afd_->getActiveMode();
-    applyModeSpecificLimits(current_mode);
+    
+    // Handle mode transitions if in progress
+    if (transition_in_progress_) {
+        handleModeTransition(state, current_transition_);
+    } else {
+        // Apply standard mode-specific limits if not in transition
+        applyModeSpecificLimits(current_mode);
+    }
     
     // Check if any active intervention needs to be ended
     if (intervention_active_) {
@@ -114,8 +132,16 @@ ControlCommands FEPAFDCoordinator::applyCoordinatedProtection(const ControlComma
     
     auto start_time = std::chrono::steady_clock::now();
     
-    // Apply base FEP protection first
-    ControlCommands protected_commands = fep_->protectCommands(commands);
+    ControlCommands protected_commands;
+    
+    // Apply appropriate protection based on whether we're in a mode transition
+    if (transition_in_progress_) {
+        // Apply transition-specific protection during mode changes
+        protected_commands = applyTransitionProtection(commands, AircraftState{}, current_transition_);
+    } else {
+        // Apply standard FEP protection
+        protected_commands = fep_->protectCommands(commands);
+    }
     
     // Check if FEP intervention occurred
     bool fep_intervened = (std::abs(commands.elevator - protected_commands.elevator) > 0.001) ||
@@ -129,6 +155,12 @@ ControlCommands FEPAFDCoordinator::applyCoordinatedProtection(const ControlComma
             intervention->original_commands = commands;
             intervention->protected_commands = protected_commands;
             startIntervention(*intervention);
+            
+            // If intervention occurred during mode transition, mark it
+            if (transition_in_progress_) {
+                coordination_metrics_["transition_interventions"]++;
+                intervention->description += " (during mode transition)";
+            }
             
             // Coordinate AFD response
             AFDCoordinationResponse response = coordinateAFDResponse(*intervention);
@@ -307,7 +339,49 @@ std::string FEPAFDCoordinator::generateCoordinationReport() const {
     report << "========== FEP-AFD COORDINATION REPORT ==========\n\n";
     
     report << "Coordination Status: " << (coordination_enabled_ ? "ENABLED" : "DISABLED") << "\n";
-    report << "Current Intervention Active: " << (intervention_active_ ? "YES" : "NO") << "\n\n";
+    report << "Current Intervention Active: " << (intervention_active_ ? "YES" : "NO") << "\n";
+    report << "Mode Transition In Progress: " << (transition_in_progress_ ? "YES" : "NO") << "\n\n";
+    
+    // Timing certification compliance summary
+    report << "DO-178C Certification Compliance:\n";
+    bool fep_timing_compliant = true;
+    bool afd_timing_compliant = true;
+    
+    // Check FEP intervention timing compliance
+    double total_interventions = coordination_metrics_.at("total_interventions");
+    double timing_violations = coordination_metrics_.at("timing_violations");
+    double violation_rate = (total_interventions > 0) ? 
+        (timing_violations / total_interventions) * 100.0 : 0.0;
+    
+    fep_timing_compliant = (violation_rate < 1.0); // Less than 1% violation rate
+    
+    report << "  FEP Response Timing (≤200ms): " << (fep_timing_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
+    report << "    Violation Rate: " << std::fixed << std::setprecision(2) << violation_rate << "% (Requirement: <1%)\n";
+    
+    // Check AFD mode transition timing compliance
+    double total_transitions = coordination_metrics_.at("mode_transitions");
+    double avg_transition_time = coordination_metrics_.at("avg_transition_time_ms");
+    double max_transition_time = coordination_metrics_.at("max_transition_time_ms");
+    
+    afd_timing_compliant = (avg_transition_time <= 1000.0 && max_transition_time <= 1500.0);
+    
+    report << "  AFD Mode Transition Timing (≤1000ms): " << (afd_timing_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
+    report << "    Average Transition Time: " << std::fixed << std::setprecision(2) << avg_transition_time << "ms\n";
+    report << "    Maximum Transition Time: " << std::fixed << std::setprecision(2) << max_transition_time << "ms\n";
+    
+    // Overall certification status
+    bool certification_compliant = fep_timing_compliant && afd_timing_compliant;
+    report << "  Overall DO-178C DAL A/B Compliance: " << (certification_compliant ? "MET" : "NOT MET") << "\n\n";
+    
+    // Current transition status if active
+    if (transition_in_progress_) {
+        report << "Current Mode Transition:\n";
+        report << "  From Mode: " << static_cast<int>(current_transition_.from_mode) << "\n";
+        report << "  To Mode: " << static_cast<int>(current_transition_.to_mode) << "\n";
+        report << "  Completion: " << std::fixed << std::setprecision(1) << current_transition_.completion_percentage << "%\n";
+        report << "  Reason: " << current_transition_.transition_reason << "\n";
+        report << "  Enhanced Protection: " << (current_transition_.requires_enhanced_protection ? "YES" : "NO") << "\n\n";
+    }
     
     // Metrics summary
     report << "Performance Metrics:\n";
@@ -343,7 +417,33 @@ std::string FEPAFDCoordinator::generateCoordinationReport() const {
         
         auto duration = event.end_time - event.start_time;
         auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
-        report << "Duration=" << duration_ms << "ms\n";
+        report << "Duration=" << duration_ms << "ms";
+        
+        // Mark timing violations for certification
+        if (duration_ms > 200) {
+            report << " (VIOLATION)";
+        }
+        report << "\n";
+    }
+    
+    // Mode transition history
+    report << "\nRecent Mode Transitions (" << transition_history_.size() << " total):\n";
+    size_t trans_recent_count = std::min(transition_history_.size(), size_t(10)); // Last 10 transitions
+    for (size_t i = transition_history_.size() - trans_recent_count; i < transition_history_.size(); ++i) {
+        const auto& trans = transition_history_[i];
+        report << "  Transition: " << static_cast<int>(trans.from_mode) << " -> "
+               << static_cast<int>(trans.to_mode) << ", ";
+        
+        auto duration = trans.transition_end_time - trans.transition_start_time;
+        auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+        report << "Duration=" << duration_ms << "ms";
+        
+        // Mark timing violations for certification
+        if (duration_ms > 1000) {
+            report << " (VIOLATION)";
+        }
+        
+        report << ", Enhanced=" << (trans.requires_enhanced_protection ? "YES" : "NO") << "\n";
     }
     
     report << "\n========== END COORDINATION REPORT ==========\n";
@@ -362,6 +462,100 @@ void FEPAFDCoordinator::setCoordinationEnabled(bool enabled) {
 bool FEPAFDCoordinator::isCoordinationEnabled() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return coordination_enabled_;
+}
+
+StatusCode FEPAFDCoordinator::notifyModeTransition(AutopilotMode from_mode, AutopilotMode to_mode, const std::string& reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (from_mode == to_mode) {
+        return StatusCode::OK; // No transition needed for same mode
+    }
+    
+    Logger::getInstance().log(LogLevel::INFO, 
+                              "Mode transition: " + std::to_string(static_cast<int>(from_mode)) + 
+                              " -> " + std::to_string(static_cast<int>(to_mode)) + 
+                              " (" + reason + ")");
+    
+    // Update transition state
+    current_transition_.from_mode = from_mode;
+    current_transition_.to_mode = to_mode;
+    current_transition_.transition_start_time = std::chrono::steady_clock::now();
+    current_transition_.transition_complete = false;
+    current_transition_.completion_percentage = 0.0;
+    current_transition_.transition_reason = reason;
+    
+    // Determine if this transition requires enhanced protection
+    // Critical transitions that need special handling:
+    // 1. Transitions to/from APPROACH mode (critical phase)
+    // 2. Transitions to/from GO_AROUND mode (emergency)
+    // 3. Transitions between significantly different modes (e.g., CLIMB to DESCENT)
+    current_transition_.requires_enhanced_protection = 
+        (from_mode == AutopilotMode::APPROACH || to_mode == AutopilotMode::APPROACH ||
+         from_mode == AutopilotMode::GO_AROUND || to_mode == AutopilotMode::GO_AROUND ||
+         (from_mode == AutopilotMode::CLIMB && to_mode == AutopilotMode::DESCENT) ||
+         (from_mode == AutopilotMode::DESCENT && to_mode == AutopilotMode::CLIMB));
+    
+    transition_in_progress_ = true;
+    coordination_metrics_["mode_transitions"]++;
+    
+    return StatusCode::OK;
+}
+
+bool FEPAFDCoordinator::isModeTransitionInProgress() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return transition_in_progress_;
+}
+
+ModeTransitionState FEPAFDCoordinator::getCurrentModeTransition() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return current_transition_;
+}
+
+StatusCode FEPAFDCoordinator::completeModeTransition() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!transition_in_progress_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    
+    // Mark transition as complete
+    current_transition_.transition_complete = true;
+    current_transition_.transition_end_time = std::chrono::steady_clock::now();
+    current_transition_.completion_percentage = 100.0;
+    
+    // Calculate transition duration
+    auto duration = current_transition_.transition_end_time - current_transition_.transition_start_time;
+    auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+    
+    // Update metrics
+    double current_max = coordination_metrics_["max_transition_time_ms"];
+    if (duration_ms > current_max) {
+        coordination_metrics_["max_transition_time_ms"] = duration_ms;
+    }
+    
+    // Update average transition time
+    double total_transitions = coordination_metrics_["mode_transitions"];
+    double current_avg = coordination_metrics_["avg_transition_time_ms"];
+    if (total_transitions > 0) {
+        coordination_metrics_["avg_transition_time_ms"] = 
+            ((current_avg * (total_transitions - 1)) + duration_ms) / total_transitions;
+    }
+    
+    // Store in history
+    transition_history_.push_back(current_transition_);
+    
+    // Reset transition state
+    transition_in_progress_ = false;
+    
+    // Apply the final mode's limits
+    applyModeSpecificLimits(current_transition_.to_mode);
+    
+    Logger::getInstance().log(LogLevel::INFO, 
+        "Mode transition completed: " + std::to_string(static_cast<int>(current_transition_.from_mode)) + 
+        " -> " + std::to_string(static_cast<int>(current_transition_.to_mode)) + 
+        " (duration: " + std::to_string(duration_ms) + "ms)");
+    
+    return StatusCode::OK;
 }
 
 // Private method implementations
@@ -620,6 +814,232 @@ bool FEPAFDCoordinator::validateInterventionTiming(const FEPInterventionEvent& i
 uint64_t FEPAFDCoordinator::generateEventId() {
     // Note: No mutex lock here as this is called from methods that already have the lock
     return next_event_id_++;
+}
+
+void FEPAFDCoordinator::handleModeTransition(const AircraftState& state, const ModeTransitionState& current_transition) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    // Update transition progress based on time elapsed
+    double completion_percentage = updateTransitionProgress(current_transition_);
+    
+    // Get envelope configurations for source and target modes
+    ModeSpecificFEPConfig from_config = getModeSpecificConfig(current_transition.from_mode);
+    ModeSpecificFEPConfig to_config = getModeSpecificConfig(current_transition.to_mode);
+    
+    // Calculate interpolated envelope limits for current transition progress
+    ModeSpecificFEPConfig transition_config = calculateTransitionEnvelopeLimits(
+        from_config, to_config, completion_percentage);
+    
+    // Apply interpolated limits to FEP
+    if (auto standard_fep = std::dynamic_pointer_cast<StandardFEP>(fep_)) {
+        standard_fep->setLimit(LimitType::MAX_BANK_ANGLE, 
+                            transition_config.max_bank_angle_degrees * (1.0 - transition_config.warning_margin_percent / 100.0),
+                            transition_config.max_bank_angle_degrees);
+        
+        standard_fep->setLimit(LimitType::MAX_PITCH_UP,
+                            transition_config.max_pitch_up_degrees * (1.0 - transition_config.warning_margin_percent / 100.0),
+                            transition_config.max_pitch_up_degrees);
+        
+        standard_fep->setLimit(LimitType::MAX_PITCH_DOWN,
+                            transition_config.max_pitch_down_degrees * (1.0 + transition_config.warning_margin_percent / 100.0),
+                            transition_config.max_pitch_down_degrees);
+        
+        standard_fep->setLimit(LimitType::MIN_SPEED,
+                            transition_config.min_airspeed_knots * (1.0 + transition_config.warning_margin_percent / 100.0),
+                            transition_config.min_airspeed_knots);
+        
+        standard_fep->setLimit(LimitType::MAX_SPEED,
+                            transition_config.max_airspeed_knots * (1.0 - transition_config.warning_margin_percent / 100.0),
+                            transition_config.max_airspeed_knots);
+        
+        standard_fep->setLimit(LimitType::MAX_AOA,
+                            transition_config.max_aoa_degrees * (1.0 - transition_config.warning_margin_percent / 100.0),
+                            transition_config.max_aoa_degrees);
+    }
+    
+    // If transition is taking too long (> 1 second), log a warning
+    auto current_time = std::chrono::steady_clock::now();
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        current_time - current_transition.transition_start_time).count();
+    
+    if (elapsed_ms > 1000 && !current_transition.transition_complete) {
+        Logger::getInstance().log(LogLevel::WARNING, 
+            "Mode transition taking longer than expected: " + std::to_string(elapsed_ms) + "ms");
+    }
+    
+    // If transition is complete based on time and no intervention is active, mark it as complete
+    if (completion_percentage >= 100.0 && !intervention_active_) {
+        completeModeTransition();
+    }
+}
+
+ModeSpecificFEPConfig FEPAFDCoordinator::calculateTransitionEnvelopeLimits(
+    const ModeSpecificFEPConfig& from_config,
+    const ModeSpecificFEPConfig& to_config,
+    double completion_percentage) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    // Create a new configuration for the interpolated limits
+    ModeSpecificFEPConfig transition_config;
+    
+    // Use the more restrictive values during transition for safety
+    // This implements a gradual adaptation that favors safety
+    
+    // If going from APPROACH to GO_AROUND or vice versa, we use the more conservative values
+    bool is_critical_transition = 
+        (from_config.mode == AutopilotMode::APPROACH && to_config.mode == AutopilotMode::GO_AROUND) ||
+        (from_config.mode == AutopilotMode::GO_AROUND && to_config.mode == AutopilotMode::APPROACH);
+        
+    if (is_critical_transition) {
+        // For critical transitions, use the most restrictive limits for all parameters
+        transition_config.max_bank_angle_degrees = std::min(from_config.max_bank_angle_degrees, to_config.max_bank_angle_degrees);
+        transition_config.max_pitch_up_degrees = std::min(from_config.max_pitch_up_degrees, to_config.max_pitch_up_degrees);
+        transition_config.max_pitch_down_degrees = std::max(from_config.max_pitch_down_degrees, to_config.max_pitch_down_degrees);
+        transition_config.min_airspeed_knots = std::max(from_config.min_airspeed_knots, to_config.min_airspeed_knots);
+        transition_config.max_airspeed_knots = std::min(from_config.max_airspeed_knots, to_config.max_airspeed_knots);
+        transition_config.max_aoa_degrees = std::min(from_config.max_aoa_degrees, to_config.max_aoa_degrees);
+        
+        // Use larger warning margins during critical transitions
+        transition_config.warning_margin_percent = std::max(from_config.warning_margin_percent, to_config.warning_margin_percent);
+        transition_config.limiting_margin_percent = std::max(from_config.limiting_margin_percent, to_config.limiting_margin_percent);
+    } else {
+        // For normal transitions, interpolate based on completion percentage
+        double from_weight = 1.0 - (completion_percentage / 100.0);
+        double to_weight = completion_percentage / 100.0;
+        
+        transition_config.max_bank_angle_degrees = 
+            (from_weight * from_config.max_bank_angle_degrees) + 
+            (to_weight * to_config.max_bank_angle_degrees);
+            
+        transition_config.max_pitch_up_degrees = 
+            (from_weight * from_config.max_pitch_up_degrees) + 
+            (to_weight * to_config.max_pitch_up_degrees);
+            
+        transition_config.max_pitch_down_degrees = 
+            (from_weight * from_config.max_pitch_down_degrees) + 
+            (to_weight * to_config.max_pitch_down_degrees);
+            
+        transition_config.min_airspeed_knots = 
+            (from_weight * from_config.min_airspeed_knots) + 
+            (to_weight * to_config.min_airspeed_knots);
+            
+        transition_config.max_airspeed_knots = 
+            (from_weight * from_config.max_airspeed_knots) + 
+            (to_weight * to_config.max_airspeed_knots);
+            
+        transition_config.max_aoa_degrees = 
+            (from_weight * from_config.max_aoa_degrees) + 
+            (to_weight * to_config.max_aoa_degrees);
+            
+        transition_config.warning_margin_percent = 
+            (from_weight * from_config.warning_margin_percent) + 
+            (to_weight * to_config.warning_margin_percent);
+            
+        transition_config.limiting_margin_percent = 
+            (from_weight * from_config.limiting_margin_percent) + 
+            (to_weight * to_config.limiting_margin_percent);
+    }
+    
+    // Add a small safety margin during transitions for additional protection
+    double transition_safety_margin = 0.9; // 10% more restrictive during transitions
+    
+    transition_config.max_bank_angle_degrees *= transition_safety_margin;
+    transition_config.max_pitch_up_degrees *= transition_safety_margin;
+    transition_config.max_pitch_down_degrees *= (2.0 - transition_safety_margin); // inverse for negative values
+    transition_config.min_airspeed_knots *= (2.0 - transition_safety_margin); // higher minimum
+    transition_config.max_airspeed_knots *= transition_safety_margin; // lower maximum
+    transition_config.max_aoa_degrees *= transition_safety_margin;
+    
+    // Always allow full override during transitions
+    transition_config.allow_full_override = true;
+    transition_config.gradual_intervention = false; // Immediate intervention during transitions
+    
+    // Fast response during transitions
+    transition_config.intervention_time_constant_ms = 200.0;
+    
+    return transition_config;
+}
+
+double FEPAFDCoordinator::updateTransitionProgress(ModeTransitionState& transition_state) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    if (transition_state.transition_complete) {
+        return 100.0; // Already complete
+    }
+    
+    // Calculate completion percentage based on time elapsed
+    auto current_time = std::chrono::steady_clock::now();
+    auto elapsed = current_time - transition_state.transition_start_time;
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    
+    // Assume transition takes 1 second (1000ms) to complete
+    // This aligns with the DO-178C timing requirement for mode transitions
+    constexpr double target_transition_time_ms = 1000.0;
+    
+    double completion = (elapsed_ms / target_transition_time_ms) * 100.0;
+    completion = std::min(completion, 100.0); // Cap at 100%
+    
+    // Update the transition state
+    transition_state.completion_percentage = completion;
+    
+    return completion;
+}
+
+ControlCommands FEPAFDCoordinator::applyTransitionProtection(
+    const ControlCommands& commands,
+    const AircraftState& state,
+    const ModeTransitionState& transition) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    // Start with standard FEP protection
+    ControlCommands protected_commands = fep_->protectCommands(commands);
+    
+    // For critical transitions, apply enhanced protection
+    if (transition.requires_enhanced_protection) {
+        // Get current progress for transition
+        double completion = transition.completion_percentage;
+        
+        // Enhance protection for early phases of critical transitions (first 50%)
+        if (completion < 50.0) {
+            // During early transition, make the protection more conservative
+            // Limit control authority to prevent abrupt control changes
+            
+            // For critical transitions like APPROACH to GO_AROUND, provide additional
+            // elevator protection (prevent excessive pitch)
+            if ((transition.from_mode == AutopilotMode::APPROACH && transition.to_mode == AutopilotMode::GO_AROUND) ||
+                (transition.from_mode == AutopilotMode::GO_AROUND && transition.to_mode == AutopilotMode::APPROACH)) {
+                    
+                // Limit elevator range during critical transition phase
+                double elevator_limit = 0.5; // 50% of normal range
+                if (std::abs(protected_commands.elevator) > elevator_limit) {
+                    protected_commands.elevator = (protected_commands.elevator > 0) ? 
+                        elevator_limit : -elevator_limit;
+                }
+                
+                // Limit aileron range to prevent excessive banking during critical transition
+                double aileron_limit = 0.3; // 30% of normal range
+                if (std::abs(protected_commands.aileron) > aileron_limit) {
+                    protected_commands.aileron = (protected_commands.aileron > 0) ? 
+                        aileron_limit : -aileron_limit;
+                }
+            }
+            
+            // For transitions between CLIMB and DESCENT, provide additional
+            // vertical rate protection
+            if ((transition.from_mode == AutopilotMode::CLIMB && transition.to_mode == AutopilotMode::DESCENT) ||
+                (transition.from_mode == AutopilotMode::DESCENT && transition.to_mode == AutopilotMode::CLIMB)) {
+                    
+                // Limit elevator rate during vertical mode transitions
+                double elevator_limit = 0.4; // 40% of normal range
+                if (std::abs(protected_commands.elevator) > elevator_limit) {
+                    protected_commands.elevator = (protected_commands.elevator > 0) ? 
+                        elevator_limit : -elevator_limit;
+                }
+            }
+        }
+    }
+    
+    return protected_commands;
 }
 
 // Factory functions

@@ -3,6 +3,7 @@
 # Create the test executable
 add_executable(fep_afd_integration_test
     fep_afd_integration_test.cpp
+    fep_afd_mode_transition_test.cpp
 )
 
 # Link against required libraries
@@ -62,6 +63,7 @@ endif()
 # Create integration test library for reuse
 add_library(fep_afd_integration_test_lib STATIC
     fep_afd_integration_test.cpp
+    fep_afd_mode_transition_test.cpp
 )
 
 target_link_libraries(fep_afd_integration_test_lib

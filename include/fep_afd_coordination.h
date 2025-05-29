@@ -99,10 +99,24 @@ struct AFDModeDegradation {
     AutopilotMode current_mode;               // Current mode being degraded
     AutopilotMode fallback_mode;              // Fallback mode to transition to
     AFDCoordinationResponse response_type;    // Type of coordination response
-    bool requires_pilot_confirmation;        // Whether pilot confirmation is needed
+    bool requires_pilot_confirmation;         // Whether pilot confirmation is needed
     std::chrono::milliseconds max_transition_time; // Maximum time for transition
     double new_mode_target;                   // New target value for fallback mode
     std::string degradation_reason;           // Reason for degradation
+};
+
+/**
+ * @brief Mode transition state for coordination during transitions
+ */
+struct ModeTransitionState {
+    AutopilotMode from_mode;                 // Source mode
+    AutopilotMode to_mode;                   // Target mode
+    std::chrono::steady_clock::time_point transition_start_time; // When transition started
+    std::chrono::steady_clock::time_point transition_end_time;   // When transition completed (if done)
+    bool transition_complete;                // Whether transition is complete
+    double completion_percentage;            // Transition completion percentage (0-100%)
+    std::string transition_reason;           // Reason for the transition
+    bool requires_enhanced_protection;       // Whether this transition needs enhanced protection
 };
 
 /**
@@ -127,6 +141,7 @@ using AFDCoordinationCallback = std::function<AFDCoordinationResponse(const FEPI
  * - Coordinated timing to meet DO-178C requirements (200ms FEP, <1s AFD transitions)
  * - Emergency coordination for go-around scenarios
  * - Performance metrics for certification compliance
+ * - Mode transition coordination to maintain envelope protection during unstable phases
  * 
  * DAL: A (catastrophic failure condition) - combines DAL A FEP with DAL B AFD
  */
@@ -239,6 +254,33 @@ public:
      * @return true if coordination is enabled, false otherwise
      */
     bool isCoordinationEnabled() const;
+    
+    /**
+     * @brief Notify coordinator of mode transition
+     * @param from_mode Source mode
+     * @param to_mode Target mode
+     * @param reason Reason for transition
+     * @return Status code indicating success or failure
+     */
+    StatusCode notifyModeTransition(AutopilotMode from_mode, AutopilotMode to_mode, const std::string& reason);
+    
+    /**
+     * @brief Check if mode transition is currently in progress
+     * @return true if transition is in progress, false otherwise
+     */
+    bool isModeTransitionInProgress() const;
+    
+    /**
+     * @brief Get current mode transition state
+     * @return Current transition state, or empty state if no transition active
+     */
+    ModeTransitionState getCurrentModeTransition() const;
+    
+    /**
+     * @brief Complete current mode transition
+     * @return Status code indicating success or failure
+     */
+    StatusCode completeModeTransition();
 
 private:
     /**
@@ -317,6 +359,44 @@ private:
      * @return Unique event ID
      */
     uint64_t generateEventId();
+    
+    /**
+     * @brief Handle mode transition coordination
+     * @param state Current aircraft state
+     * @param current_transition Current mode transition state
+     */
+    void handleModeTransition(const AircraftState& state, const ModeTransitionState& current_transition);
+    
+    /**
+     * @brief Calculate interpolated envelope limits during mode transitions
+     * @param from_config Source mode configuration
+     * @param to_config Target mode configuration
+     * @param completion_percentage Transition completion percentage (0-100%)
+     * @return Interpolated configuration
+     */
+    ModeSpecificFEPConfig calculateTransitionEnvelopeLimits(
+        const ModeSpecificFEPConfig& from_config,
+        const ModeSpecificFEPConfig& to_config,
+        double completion_percentage);
+    
+    /**
+     * @brief Update mode transition progress
+     * @param transition_state Transition state to update
+     * @return Updated transition completion percentage
+     */
+    double updateTransitionProgress(ModeTransitionState& transition_state);
+    
+    /**
+     * @brief Apply enhanced protection during critical mode transitions
+     * @param commands Original control commands
+     * @param state Current aircraft state
+     * @param transition Current transition state
+     * @return Protected commands
+     */
+    ControlCommands applyTransitionProtection(
+        const ControlCommands& commands,
+        const AircraftState& state,
+        const ModeTransitionState& transition);
 
     // Core components
     std::shared_ptr<FlightEnvelopeProtection> fep_;
@@ -339,6 +419,11 @@ private:
     // Timing and performance metrics
     std::map<std::string, double> coordination_metrics_;
     std::chrono::steady_clock::time_point last_update_time_;
+    
+    // Mode transition state
+    ModeTransitionState current_transition_;
+    bool transition_in_progress_;
+    std::vector<ModeTransitionState> transition_history_;
     
     // Thread safety
     mutable std::mutex mutex_;
