@@ -13,6 +13,7 @@ add_library(autopilot_system STATIC
     error_management.cpp
     logger.cpp
     performance_metrics.cpp
+    warning_system.cpp
 )
 
 # Link against all component libraries

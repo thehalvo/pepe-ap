@@ -5,6 +5,10 @@
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "aircraft_configuration.h"
+#include "warning_system.h"
+#include "visualization.h"
+#include "error_management.h"
+#include "logger.h"
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -21,8 +25,26 @@ using namespace ap;
 int main(int argc, char** argv) {
     std::cout << "Autopilot System - Starting up..." << std::endl;
     
+    // Initialize logger
+    Logger::getInstance().initialize(LogLevel::DEBUG, LogLevel::DEBUG);
+    
+    // Initialize error manager
+    ErrorManager::getInstance().initialize();
+    
+    // Register error callback for critical errors
+    ErrorManager::getInstance().registerErrorCallback(
+        [](const ErrorInfo& error) {
+            if (error.severity >= ErrorSeverity::CRITICAL) {
+                std::cerr << "CRITICAL ERROR: " << error.message << std::endl;
+            }
+        },
+        ErrorSeverity::CRITICAL
+    );
+    
     // Load aircraft configuration
     std::cout << "Loading aircraft configuration..." << std::endl;
+    AP_LOG_INFO(Subsystem::GENERAL, "Loading aircraft configuration");
+    
     AircraftType selected_type = AircraftType::GENERIC_NARROW_BODY;
     
     // Parse command line arguments for aircraft type
@@ -52,9 +74,20 @@ int main(int argc, char** argv) {
     const auto& aircraft_config = config_manager.getConfiguration();
     
     std::cout << "Aircraft: " << aircraft_config.name << " (ID: " << aircraft_config.aircraft_id << ")" << std::endl;
+    AP_LOG_INFO(Subsystem::GENERAL, "Aircraft: " + aircraft_config.name + " (ID: " + aircraft_config.aircraft_id + ")");
     
     // Create components
     std::cout << "Creating system components..." << std::endl;
+    AP_LOG_INFO(Subsystem::GENERAL, "Creating system components");
+    
+    // Create visualization manager
+    auto& viz_manager = VisualizationManager::getInstance();
+    
+    // Create warning system
+    auto warning_system = createWarningSystem();
+    
+    // Set visualization manager for the warning system
+    dynamic_cast<StandardWarningSystem*>(warning_system.get())->setVisualizationManager(&viz_manager);
     
     // Create sensor interface
     auto sensor_interface = std::make_unique<SensorInterface>();
@@ -65,8 +98,8 @@ int main(int argc, char** argv) {
     // Create flight envelope protection
     auto fep = createFEP(aircraft_config);
     
-    // Create stall protection system
-    auto sps = createSPS(aircraft_config);
+    // Create stall protection system with warning system
+    auto sps = createSPS(aircraft_config, warning_system.get());
     
     // Create autopilot flight director
     auto afdm = std::make_unique<AutopilotFlightDirector>(aircraft_config);
@@ -76,35 +109,74 @@ int main(int argc, char** argv) {
     
     // Initialize components
     std::cout << "Initializing components..." << std::endl;
+    AP_LOG_INFO(Subsystem::GENERAL, "Initializing components");
+    
+    // Initialize visualization manager
+    if (viz_manager.initialize() != StatusCode::OK) {
+        std::cerr << "Failed to initialize visualization manager" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize visualization manager");
+        return 1;
+    }
+    
+    // Initialize warning system
+    if (warning_system->initialize() != StatusCode::OK) {
+        std::cerr << "Failed to initialize warning system" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize warning system");
+        return 1;
+    }
+    
+    // Register for warnings
+    warning_system->registerWarningCallback(
+        [](const ActiveWarning& warning) {
+            std::cout << "WARNING: [" << warningPriorityToString(warning.config.priority) << "] " 
+                     << warning.config.message << std::endl;
+        }
+    );
     
     if (sensor_interface->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize sensor interface" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize sensor interface");
         return 1;
     }
     
     if (data_fusion->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize data fusion" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize data fusion");
         return 1;
     }
     
     if (fep->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize flight envelope protection" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize flight envelope protection");
         return 1;
     }
     
     if (sps->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize stall protection system" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize stall protection system");
         return 1;
     }
     
     if (afdm->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize autopilot flight director" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize autopilot flight director");
         return 1;
     }
     
     if (fcc->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize flight control computer" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize flight control computer");
         return 1;
+    }
+    
+    // Run self-tests
+    std::cout << "Running self-tests..." << std::endl;
+    AP_LOG_INFO(Subsystem::GENERAL, "Running self-tests");
+    
+    if (warning_system->selfTest() != StatusCode::OK) {
+        std::cerr << "Warning system self-test failed" << std::endl;
+        AP_LOG_WARNING(Subsystem::GENERAL, "Warning system self-test failed");
+        // Continue anyway, not critical
     }
     
     // Start the FCC
@@ -121,7 +193,7 @@ int main(int argc, char** argv) {
     // simulate a few updates and then exit.
     
     // Simulate main loop
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 20; ++i) {
         std::cout << "\nUpdate cycle " << (i + 1) << ":" << std::endl;
         
         // Simulate sensor update (in a real system, this would read from hardware)
@@ -133,12 +205,20 @@ int main(int argc, char** argv) {
         sensor_data.rates_valid = true;
         
         // Set some sample values - adjusted based on aircraft type
-        sensor_data.state.airspeed = aircraft_config.envelope_limits.min_speed_knots.soft_limit * 1.5 + i;  // Knots
+        sensor_data.state.airspeed = aircraft_config.envelope_limits.min_speed_knots.soft_limit * 1.5 - i;  // Knots (decreasing)
         sensor_data.state.altitude = 10000.0;                    // Feet
         sensor_data.state.attitude.pitch = 5.0;                  // Degrees
         sensor_data.state.attitude.roll = 0.0;                   // Degrees
         sensor_data.state.attitude.yaw = 90.0;                   // Degrees
-        sensor_data.state.angle_of_attack = 5.0 + i * 0.5;       // Degrees
+        
+        // Gradually increase angle of attack to trigger stall warnings
+        if (i < 15) {
+            sensor_data.state.angle_of_attack = 5.0 + i * 0.7;   // Increasing AoA - will eventually reach stall
+        } else {
+            // Start recovery after stall
+            sensor_data.state.angle_of_attack = 14.0 - (i - 15) * 2.0;  // Decreasing AoA - recovery
+        }
+        
         sensor_data.state.sideslip_angle = 0.0;                  // Degrees
         sensor_data.state.pitch_rate = 0.0;                      // Degrees/sec
         sensor_data.state.roll_rate = 0.0;                       // Degrees/sec
@@ -200,10 +280,17 @@ int main(int argc, char** argv) {
         // Apply stall protection
         commands = sps->protectCommands(commands);
         
+        // Update warning system
+        warning_system->update(0.1);  // 100ms update rate
+        
+        // Update visualization with current state
+        viz_manager.update(fused_state, commands, fcc.get(), fep.get(), sensor_interface.get());
+        
         // Display current status
         std::cout << "Airspeed: " << fused_state.airspeed << " knots" << std::endl;
         std::cout << "Altitude: " << fused_state.altitude << " feet" << std::endl;
         std::cout << "AoA: " << fused_state.angle_of_attack << " degrees" << std::endl;
+        std::cout << "AoA Margin: " << sps->getAoAMargin() << " degrees" << std::endl;
         
         std::cout << "Stall Protection State: ";
         switch (sps->getState()) {
@@ -224,6 +311,25 @@ int main(int argc, char** argv) {
                 break;
         }
         
+        // Display stick shaker/pusher status
+        StickShakerStatus shaker_status = sps->getStickShakerStatus();
+        StickPusherStatus pusher_status = sps->getStickPusherStatus();
+        
+        std::cout << "Stick Shaker: " << (shaker_status.active ? "ACTIVE" : "Inactive")
+                 << " (Intensity: " << shaker_status.intensity << ")" << std::endl;
+        std::cout << "Stick Pusher: " << (pusher_status.active ? "ACTIVE" : "Inactive")
+                 << " (Force: " << pusher_status.force << ")" << std::endl;
+        
+        // Display active warnings
+        std::vector<ActiveWarning> active_warnings = warning_system->getActiveWarnings();
+        if (!active_warnings.empty()) {
+            std::cout << "Active Warnings:" << std::endl;
+            for (const auto& warning : active_warnings) {
+                std::cout << "  - [" << warningPriorityToString(warning.config.priority) << "] "
+                         << warning.config.message << std::endl;
+            }
+        }
+        
         std::cout << "Control Commands:" << std::endl;
         std::cout << "  Elevator: " << commands.elevator << std::endl;
         std::cout << "  Aileron: " << commands.aileron << std::endl;
@@ -232,14 +338,29 @@ int main(int argc, char** argv) {
         
         // In a real system, commands would be sent to actuators
         
+        // Generate visualization output
+        if (i % 5 == 0) {  // Every 5 cycles
+            viz_manager.generateOutputs("./viz_output");
+        }
+        
         // Short delay to simulate update rate
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
     
     // Stop the FCC
     fcc->stop();
     
+    // Deactivate all warnings
+    std::vector<ActiveWarning> active_warnings = warning_system->getActiveWarnings();
+    for (const auto& warning : active_warnings) {
+        warning_system->deactivateWarning(warning.config.id);
+    }
+    
+    // Generate final visualization output
+    viz_manager.generateOutputs("./viz_output_final");
+    
     std::cout << "\nAutopilot System shutting down..." << std::endl;
+    AP_LOG_INFO(Subsystem::GENERAL, "Autopilot System shutting down");
     
     return 0;
 }

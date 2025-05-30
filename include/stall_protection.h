@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "warning_system.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -118,8 +119,10 @@ public:
     /**
      * @brief Constructor
      * @param config Aircraft configuration
+     * @param warning_system Optional pointer to warning system
      */
-    explicit StandardSPS(const AircraftConfiguration& config);
+    explicit StandardSPS(const AircraftConfiguration& config, 
+                         WarningSystem* warning_system = nullptr);
     
     ~StandardSPS() override = default;
     
@@ -223,6 +226,18 @@ private:
      * @param state Current aircraft state
      */
     void updateStickPusher(const AircraftState& state);
+    
+    /**
+     * @brief Update warnings based on current state
+     * @param previous_state Previous state for transition detection
+     */
+    void updateWarnings(StallProtectionState previous_state);
+    
+    /**
+     * @brief Initialize warning configurations
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeWarnings();
 
     bool enabled_;
     StallProtectionState state_;
@@ -242,15 +257,21 @@ private:
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
     
+    // Warning system
+    WarningSystem* warning_system_;
+    bool warnings_initialized_;
+    
     mutable std::mutex mutex_;
 };
 
 /**
  * @brief Factory function to create SPS instance
  * @param config Aircraft configuration
+ * @param warning_system Optional pointer to warning system
  * @return Unique pointer to SPS instance
  */
-std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config);
+std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
+                                               WarningSystem* warning_system = nullptr);
 
 } // namespace ap
 

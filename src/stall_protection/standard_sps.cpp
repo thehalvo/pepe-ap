@@ -5,7 +5,7 @@
 
 namespace ap {
 
-StandardSPS::StandardSPS(const AircraftConfiguration& config)
+StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* warning_system)
     : enabled_(true),
       state_(StallProtectionState::NORMAL),
       base_stall_aoa_(config.stall_params.base_stall_aoa_deg),
@@ -13,7 +13,9 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config)
       protection_margin_(config.stall_params.protection_margin_deg),
       aoa_margin_(0.0),           // Current AoA margin (will be calculated)
       filtered_aoa_margin_(0.0),
-      aircraft_config_(config) {
+      aircraft_config_(config),
+      warning_system_(warning_system),
+      warnings_initialized_(false) {
     
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -43,6 +45,15 @@ StatusCode StandardSPS::initialize() {
     stick_pusher_.active = false;
     stick_pusher_.force = 0.0;
     stick_pusher_.start_time = std::chrono::steady_clock::now();
+    
+    // Initialize warnings if warning system is available
+    if (warning_system_) {
+        StatusCode status = initializeWarnings();
+        if (status != StatusCode::OK) {
+            std::cout << "Failed to initialize stall protection warnings" << std::endl;
+            return status;
+        }
+    }
     
     return StatusCode::OK;
 }
@@ -109,6 +120,11 @@ StatusCode StandardSPS::update(const AircraftState& state) {
             case StallProtectionState::STALLED:
                 std::cout << "Stall Protection: AIRCRAFT STALLED" << std::endl;
                 break;
+        }
+        
+        // Update warnings based on state change
+        if (warning_system_ && warnings_initialized_) {
+            updateWarnings(previous_state);
         }
     }
     
@@ -348,8 +364,164 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
     }
 }
 
-std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config) {
-    return std::make_unique<StandardSPS>(config);
+StatusCode StandardSPS::initializeWarnings() {
+    if (!warning_system_) {
+        return StatusCode::OK;  // No warning system, nothing to do
+    }
+    
+    if (warnings_initialized_) {
+        return StatusCode::OK;  // Already initialized
+    }
+    
+    // Create warning configurations for each stall protection state
+    
+    // 1. Approaching stall warning (visual only, low priority)
+    WarningConfig approaching_config;
+    approaching_config.id = "STALL_APPROACHING";
+    approaching_config.message = "Approaching stall conditions";
+    approaching_config.priority = WarningPriority::LOW;
+    approaching_config.type = WarningType::VISUAL;
+    approaching_config.repeatable = false;
+    approaching_config.auto_reset = true;
+    approaching_config.duration = std::chrono::milliseconds(5000);  // 5 seconds
+    approaching_config.visual_intensity = 0.5;
+    approaching_config.visual_color = "amber";
+    approaching_config.source = Subsystem::STALL_PROTECTION;
+    
+    // 2. Stall warning (visual + aural, medium priority)
+    WarningConfig warning_config;
+    warning_config.id = "STALL_WARNING";
+    warning_config.message = "STALL WARNING";
+    warning_config.priority = WarningPriority::MEDIUM;
+    warning_config.type = WarningType::COMBINED;
+    warning_config.repeatable = true;
+    warning_config.auto_reset = false;
+    warning_config.repeat_interval = std::chrono::milliseconds(10000);  // 10 seconds
+    warning_config.visual_intensity = 0.8;
+    warning_config.visual_color = "amber";
+    warning_config.aural_intensity = 0.8;
+    warning_config.aural_frequency_hz = 500;  // 500 Hz tone
+    warning_config.source = Subsystem::STALL_PROTECTION;
+    
+    // 3. Stall protection (visual + aural, high priority)
+    WarningConfig protection_config;
+    protection_config.id = "STALL_PROTECTION";
+    protection_config.message = "STALL PROTECTION ACTIVE";
+    protection_config.priority = WarningPriority::HIGH;
+    protection_config.type = WarningType::COMBINED;
+    protection_config.repeatable = true;
+    protection_config.auto_reset = false;
+    protection_config.repeat_interval = std::chrono::milliseconds(5000);  // 5 seconds
+    protection_config.visual_intensity = 1.0;
+    protection_config.visual_color = "red";
+    protection_config.aural_intensity = 1.0;
+    protection_config.aural_frequency_hz = 800;  // 800 Hz tone
+    protection_config.source = Subsystem::STALL_PROTECTION;
+    
+    // 4. Stalled (visual + aural, emergency priority)
+    WarningConfig stalled_config;
+    stalled_config.id = "AIRCRAFT_STALLED";
+    stalled_config.message = "AIRCRAFT STALLED";
+    stalled_config.priority = WarningPriority::EMERGENCY;
+    stalled_config.type = WarningType::COMBINED;
+    stalled_config.repeatable = true;
+    stalled_config.auto_reset = false;
+    stalled_config.repeat_interval = std::chrono::milliseconds(3000);  // 3 seconds
+    stalled_config.visual_intensity = 1.0;
+    stalled_config.visual_color = "red";
+    stalled_config.aural_intensity = 1.0;
+    stalled_config.aural_frequency_hz = 1200;  // 1200 Hz tone (urgent)
+    stalled_config.source = Subsystem::STALL_PROTECTION;
+    
+    // Register the warnings with the warning system
+    StatusCode status;
+    
+    status = warning_system_->registerWarning(approaching_config);
+    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
+        return status;
+    }
+    
+    status = warning_system_->registerWarning(warning_config);
+    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
+        return status;
+    }
+    
+    status = warning_system_->registerWarning(protection_config);
+    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
+        return status;
+    }
+    
+    status = warning_system_->registerWarning(stalled_config);
+    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
+        return status;
+    }
+    
+    warnings_initialized_ = true;
+    return StatusCode::OK;
+}
+
+void StandardSPS::updateWarnings(StallProtectionState previous_state) {
+    if (!warning_system_ || !warnings_initialized_) {
+        return;  // No warning system or not initialized
+    }
+    
+    // Deactivate the previous state's warning
+    switch (previous_state) {
+        case StallProtectionState::APPROACHING_STALL:
+            warning_system_->deactivateWarning("STALL_APPROACHING");
+            break;
+            
+        case StallProtectionState::STALL_WARNING:
+            warning_system_->deactivateWarning("STALL_WARNING");
+            break;
+            
+        case StallProtectionState::STALL_PROTECTION:
+            warning_system_->deactivateWarning("STALL_PROTECTION");
+            break;
+            
+        case StallProtectionState::STALLED:
+            warning_system_->deactivateWarning("AIRCRAFT_STALLED");
+            break;
+            
+        case StallProtectionState::NORMAL:
+        default:
+            break;
+    }
+    
+    // Create context for the warning with relevant state data
+    std::unordered_map<std::string, std::string> context;
+    context["aoa_margin"] = std::to_string(aoa_margin_);
+    context["airspeed"] = std::to_string(current_state_.airspeed);
+    context["angle_of_attack"] = std::to_string(current_state_.angle_of_attack);
+    
+    // Activate the current state's warning
+    switch (state_) {
+        case StallProtectionState::APPROACHING_STALL:
+            warning_system_->activateWarning("STALL_APPROACHING", context);
+            break;
+            
+        case StallProtectionState::STALL_WARNING:
+            warning_system_->activateWarning("STALL_WARNING", context);
+            break;
+            
+        case StallProtectionState::STALL_PROTECTION:
+            warning_system_->activateWarning("STALL_PROTECTION", context);
+            break;
+            
+        case StallProtectionState::STALLED:
+            warning_system_->activateWarning("AIRCRAFT_STALLED", context);
+            break;
+            
+        case StallProtectionState::NORMAL:
+        default:
+            // No warnings in normal state
+            break;
+    }
+}
+
+std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
+                                               WarningSystem* warning_system) {
+    return std::make_unique<StandardSPS>(config, warning_system);
 }
 
 } // namespace ap
