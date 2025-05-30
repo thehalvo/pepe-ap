@@ -107,6 +107,36 @@ public:
      * @return AoA margin in degrees (negative means stalled)
      */
     virtual double getAoAMargin() const = 0;
+    
+    /**
+     * @brief Check if a stall is predicted to occur within the prediction window
+     * @return true if stall is predicted, false otherwise
+     */
+    virtual bool isPredictedStall() const = 0;
+    
+    /**
+     * @brief Get the predicted time to stall
+     * @return Time to stall in seconds, or max double if no stall predicted
+     */
+    virtual double getPredictedTimeToStall() const = 0;
+    
+    /**
+     * @brief Get the predicted angle of attack margin to stall
+     * @return Predicted AoA margin in degrees
+     */
+    virtual double getPredictedAoAMargin() const = 0;
+    
+    /**
+     * @brief Get the prediction confidence
+     * @return Prediction confidence (0.0-1.0)
+     */
+    virtual double getPredictionConfidence() const = 0;
+    
+    /**
+     * @brief Set the prediction window
+     * @param window_sec Prediction window in seconds
+     */
+    virtual void setPredictionWindow(double window_sec) = 0;
 };
 
 /**
@@ -183,6 +213,36 @@ public:
     double getAoAMargin() const override;
     
     /**
+     * @brief Check if a stall is predicted to occur within the prediction window
+     * @return true if stall is predicted, false otherwise
+     */
+    bool isPredictedStall() const override;
+    
+    /**
+     * @brief Get the predicted time to stall
+     * @return Time to stall in seconds, or max double if no stall predicted
+     */
+    double getPredictedTimeToStall() const override;
+    
+    /**
+     * @brief Get the predicted angle of attack margin to stall
+     * @return Predicted AoA margin in degrees
+     */
+    double getPredictedAoAMargin() const override;
+    
+    /**
+     * @brief Get the prediction confidence
+     * @return Prediction confidence (0.0-1.0)
+     */
+    double getPredictionConfidence() const override;
+    
+    /**
+     * @brief Set the prediction window
+     * @param window_sec Prediction window in seconds
+     */
+    void setPredictionWindow(double window_sec) override;
+    
+    /**
      * @brief Set the stall angle of attack
      * @param aoa Stall angle of attack in degrees
      */
@@ -214,6 +274,13 @@ private:
      * @return AoA margin in degrees (negative means stalled)
      */
     double calculateAoAMargin(const AircraftState& state) const;
+    
+    /**
+     * @brief Calculate the predicted AoA margin to stall
+     * @param state Current aircraft state
+     * @return Predicted AoA margin in degrees
+     */
+    double calculatePredictedAoAMargin(const AircraftState& state);
     
     /**
      * @brief Update the stick shaker status
@@ -254,12 +321,25 @@ private:
     // Filter for AoA margin to prevent flapping
     double filtered_aoa_margin_;
     
+    // Predictive stall detection
+    bool predicted_stall_;
+    double predicted_aoa_margin_;
+    double predicted_time_to_stall_sec_;
+    double prediction_confidence_;
+    double prediction_window_sec_;
+    
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
     
     // Warning system
     WarningSystem* warning_system_;
     bool warnings_initialized_;
+    
+    // Stall detector
+    std::unique_ptr<class PredictiveStallDetector> stall_detector_;
+    
+    // Data fusion for prediction
+    KalmanFilter* kalman_filter_;
     
     mutable std::mutex mutex_;
 };

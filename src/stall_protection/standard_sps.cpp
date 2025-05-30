@@ -13,9 +13,15 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       protection_margin_(config.stall_params.protection_margin_deg),
       aoa_margin_(0.0),           // Current AoA margin (will be calculated)
       filtered_aoa_margin_(0.0),
+      predicted_stall_(false),
+      predicted_aoa_margin_(0.0),
+      predicted_time_to_stall_sec_(std::numeric_limits<double>::max()),
+      prediction_confidence_(0.0),
+      prediction_window_sec_(3.0),  // 3-second prediction window by default
       aircraft_config_(config),
       warning_system_(warning_system),
-      warnings_initialized_(false) {
+      warnings_initialized_(false),
+      kalman_filter_(nullptr) {
     
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -26,6 +32,9 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     stick_pusher_.active = false;
     stick_pusher_.force = 0.0;
     stick_pusher_.start_time = std::chrono::steady_clock::now();
+    
+    // Initialize predictive stall detector
+    stall_detector_ = createPredictiveStallDetector();
 }
 
 StatusCode StandardSPS::initialize() {
@@ -35,6 +44,12 @@ StatusCode StandardSPS::initialize() {
     state_ = StallProtectionState::NORMAL;
     aoa_margin_ = 0.0;
     filtered_aoa_margin_ = 0.0;
+    
+    // Reset predictive stall detection state
+    predicted_stall_ = false;
+    predicted_aoa_margin_ = 0.0;
+    predicted_time_to_stall_sec_ = std::numeric_limits<double>::max();
+    prediction_confidence_ = 0.0;
     
     // Reset stick shaker
     stick_shaker_.active = false;
@@ -55,6 +70,14 @@ StatusCode StandardSPS::initialize() {
         }
     }
     
+    // Reinitialize stall detector if needed
+    if (!stall_detector_) {
+        stall_detector_ = createPredictiveStallDetector();
+    }
+    
+    // Set prediction window for stall detector
+    stall_detector_->setPredictionWindow(prediction_window_sec_);
+    
     return StatusCode::OK;
 }
 
@@ -65,6 +88,7 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         state_ = StallProtectionState::NORMAL;
         stick_shaker_.active = false;
         stick_pusher_.active = false;
+        predicted_stall_ = false;
         return StatusCode::OK;
     }
     
@@ -98,6 +122,27 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         state_ = StallProtectionState::NORMAL;
     }
     
+    // Update predictive stall detection
+    // Keep track of previous prediction state
+    bool previous_predicted_stall = predicted_stall_;
+    
+    // Update stall detector with current state and kalman filter (if available)
+    if (stall_detector_) {
+        stall_detector_->update(state, kalman_filter_);
+        
+        // Update predictive stall state from detector
+        predicted_stall_ = stall_detector_->isPredictedStallDetected();
+        if (predicted_stall_) {
+            predicted_time_to_stall_sec_ = stall_detector_->getTimeToStall();
+            prediction_confidence_ = stall_detector_->getPredictionConfidence();
+            predicted_aoa_margin_ = stall_detector_->getPredictedStallMarginPercent() / 100.0 * stall_detector_->getStallAoA();
+        } else {
+            predicted_time_to_stall_sec_ = std::numeric_limits<double>::max();
+            prediction_confidence_ = 0.0;
+            predicted_aoa_margin_ = filtered_aoa_margin_; // Use current margin when no prediction
+        }
+    }
+    
     // Log state transitions
     if (state_ != previous_state) {
         switch (state_) {
@@ -128,6 +173,35 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         }
     }
     
+    // Log predictive stall transitions
+    if (predicted_stall_ != previous_predicted_stall) {
+        if (predicted_stall_) {
+            std::cout << "Stall Protection: PREDICTIVE STALL WARNING - Projected stall in " 
+                      << predicted_time_to_stall_sec_ << " seconds (confidence: " 
+                      << prediction_confidence_ * 100.0 << "%)" << std::endl;
+            
+            // Add predictive stall warning
+            if (warning_system_ && warnings_initialized_) {
+                // Create context for the warning with relevant state data
+                std::unordered_map<std::string, std::string> context;
+                context["predicted_time_to_stall"] = std::to_string(predicted_time_to_stall_sec_);
+                context["prediction_confidence"] = std::to_string(prediction_confidence_);
+                context["aoa_margin"] = std::to_string(aoa_margin_);
+                context["airspeed"] = std::to_string(state.airspeed);
+                context["angle_of_attack"] = std::to_string(state.angle_of_attack);
+                
+                warning_system_->activateWarning("STALL_PREDICTED", context);
+            }
+        } else {
+            std::cout << "Stall Protection: PREDICTIVE STALL WARNING CLEARED" << std::endl;
+            
+            // Clear predictive stall warning
+            if (warning_system_ && warnings_initialized_) {
+                warning_system_->deactivateWarning("STALL_PREDICTED");
+            }
+        }
+    }
+    
     // Update stick shaker and pusher
     updateStickShaker(state);
     updateStickPusher(state);
@@ -138,17 +212,55 @@ StatusCode StandardSPS::update(const AircraftState& state) {
 ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    if (!enabled_ || state_ == StallProtectionState::NORMAL) {
+    if (!enabled_) {
         return commands; // No protection needed
     }
     
     // Create a copy of the commands
     ControlCommands protected_commands = commands;
     
-    // Apply protections based on the current state
+    // Check for predictive stall first - if a stall is predicted and confidence is high,
+    // apply subtle interventions even in NORMAL state
+    if (predicted_stall_ && state_ == StallProtectionState::NORMAL) {
+        // Apply predictive protection proportional to confidence and time-to-stall
+        double confidence_factor = prediction_confidence_;
+        double time_factor = std::max(0.0, 1.0 - (predicted_time_to_stall_sec_ / prediction_window_sec_));
+        double intervention_factor = confidence_factor * time_factor;
+        
+        // Only intervene if confidence and time factors produce a significant intervention factor
+        if (intervention_factor > 0.3) {
+            // Apply subtle elevator modification if pilot is pulling up
+            if (commands.elevator < 0.0) {
+                // Scale back the pull-up command based on prediction
+                double scale_factor = 1.0 - (intervention_factor * 0.3); // Max 30% reduction
+                protected_commands.elevator *= scale_factor;
+            }
+            
+            // Apply very subtle pitch down bias if prediction is strong
+            if (intervention_factor > 0.7) {
+                double pitch_down_bias = 0.05 * (intervention_factor - 0.7) / 0.3; // 0-5% nose down bias
+                protected_commands.elevator += pitch_down_bias;
+                protected_commands.elevator = std::min(1.0, protected_commands.elevator);
+            }
+        }
+    }
+    
+    // Apply protections based on the current state (reactive protection)
     switch (state_) {
         case StallProtectionState::APPROACHING_STALL:
-            // No control modifications yet, just monitoring
+            // For predictive implementation, apply subtle protection based on predicted values
+            if (predicted_stall_ && prediction_confidence_ > 0.7) {
+                // Apply more aggressive protection if we're approaching stall AND predict a stall
+                double time_factor = std::max(0.0, 1.0 - (predicted_time_to_stall_sec_ / prediction_window_sec_));
+                
+                // Limit elevator commands to prevent increasing AoA
+                if (commands.elevator < 0.0) {
+                    double scale_factor = (1.0 - (time_factor * 0.5)); // 0-50% reduction
+                    protected_commands.elevator *= scale_factor;
+                }
+            } else {
+                // Traditional approach - just monitoring
+            }
             break;
             
         case StallProtectionState::STALL_WARNING:
@@ -157,6 +269,12 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
                 // Pilot is pulling up (increasing AoA)
                 // Scale back the pull-up command based on proximity to protection threshold
                 double scale_factor = filtered_aoa_margin_ / warning_margin_;
+                
+                // If a stall is predicted, increase protection proportional to confidence
+                if (predicted_stall_) {
+                    scale_factor *= (1.0 - (prediction_confidence_ * 0.3)); // Up to 30% more restriction
+                }
+                
                 protected_commands.elevator *= std::max(0.2, scale_factor);
             }
             break;
@@ -193,7 +311,7 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             break;
             
         case StallProtectionState::NORMAL:
-            // No protection needed
+            // Normal protection handled by predictive case above
             break;
     }
     
@@ -237,6 +355,35 @@ double StandardSPS::getAoAMargin() const {
     return filtered_aoa_margin_;
 }
 
+bool StandardSPS::isPredictedStall() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return predicted_stall_;
+}
+
+double StandardSPS::getPredictedTimeToStall() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return predicted_time_to_stall_sec_;
+}
+
+double StandardSPS::getPredictedAoAMargin() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return predicted_aoa_margin_;
+}
+
+double StandardSPS::getPredictionConfidence() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return prediction_confidence_;
+}
+
+void StandardSPS::setPredictionWindow(double window_sec) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    prediction_window_sec_ = std::max(1.0, std::min(10.0, window_sec));
+    
+    if (stall_detector_) {
+        stall_detector_->setPredictionWindow(prediction_window_sec_);
+    }
+}
+
 void StandardSPS::setStallAoA(double aoa) {
     std::lock_guard<std::mutex> lock(mutex_);
     base_stall_aoa_ = aoa;
@@ -275,6 +422,31 @@ double StandardSPS::calculateAoAMargin(const AircraftState& state) const {
     return stall_aoa - state.angle_of_attack;
 }
 
+double StandardSPS::calculatePredictedAoAMargin(const AircraftState& state) {
+    // If stall detector is not available, return current margin
+    if (!stall_detector_) {
+        return calculateAoAMargin(state);
+    }
+    
+    // If no stall is predicted, return a high margin
+    if (!stall_detector_->isPredictedStallDetected()) {
+        return filtered_aoa_margin_;
+    }
+    
+    // Get the predicted AoA margin
+    double predicted_margin_percent = stall_detector_->getPredictedStallMarginPercent();
+    double stall_aoa = stall_detector_->getStallAoA();
+    
+    // Convert percentage margin to actual degrees
+    double predicted_margin = (predicted_margin_percent / 100.0) * stall_aoa;
+    
+    // Weight prediction by confidence (higher confidence = trust prediction more)
+    double confidence = stall_detector_->getPredictionConfidence();
+    double weighted_margin = filtered_aoa_margin_ * (1.0 - confidence) + predicted_margin * confidence;
+    
+    return weighted_margin;
+}
+
 void StandardSPS::updateStickShaker(const AircraftState& state) {
     // Access the stick shaker hardware interface
     static std::unique_ptr<StickShaker> stick_shaker = createStickShaker();
@@ -290,14 +462,32 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
         initialized = true;
     }
     
-    // Stick shaker activates when AoA margin is less than warning margin
+    // Check whether to activate stick shaker
+    bool activate_shaker = false;
+    double intensity = 0.0;
+    double estimated_stall_speed = 0.0;
+    
+    // Traditional activation: AoA margin less than warning margin
     if (filtered_aoa_margin_ < warning_margin_) {
-        // Calculate intensity based on proximity to protection threshold
+        activate_shaker = true;
         double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
-        double intensity = 1.0 - normalized_margin;
+        intensity = 1.0 - normalized_margin;
+    } 
+    // Predictive activation: predicted stall with high confidence and close time-to-stall
+    else if (predicted_stall_ && prediction_confidence_ > 0.8 && 
+            predicted_time_to_stall_sec_ < prediction_window_sec_ * 0.5) {
+        activate_shaker = true;
         
+        // Calculate intensity based on prediction confidence and time-to-stall
+        double time_factor = std::max(0.0, 1.0 - (predicted_time_to_stall_sec_ / prediction_window_sec_));
+        double confidence_factor = prediction_confidence_;
+        
+        // More subtle intensity for predicted stalls - max 70% of full intensity
+        intensity = 0.7 * time_factor * confidence_factor;
+    }
+    
+    if (activate_shaker) {
         // Calculate stall speed from airspeed and AoA margin
-        double estimated_stall_speed = 0.0;
         if (state.airspeed > 0.0) {
             // Simple estimation: current speed would be stall speed at critical AoA
             double critical_aoa = calculateStallAoA(state);
@@ -433,6 +623,22 @@ StatusCode StandardSPS::initializeWarnings() {
     stalled_config.aural_frequency_hz = 1200;  // 1200 Hz tone (urgent)
     stalled_config.source = Subsystem::STALL_PROTECTION;
     
+    // 5. Predicted stall warning (visual + subtle aural, medium-low priority)
+    WarningConfig predicted_config;
+    predicted_config.id = "STALL_PREDICTED";
+    predicted_config.message = "STALL PREDICTED";
+    predicted_config.priority = WarningPriority::LOW;  // Lower priority than actual warnings
+    predicted_config.type = WarningType::COMBINED;
+    predicted_config.repeatable = true;
+    predicted_config.auto_reset = true;
+    predicted_config.repeat_interval = std::chrono::milliseconds(15000);  // 15 seconds
+    predicted_config.duration = std::chrono::milliseconds(10000);  // 10 seconds
+    predicted_config.visual_intensity = 0.6;
+    predicted_config.visual_color = "blue";  // Different color to distinguish from actual warnings
+    predicted_config.aural_intensity = 0.4;  // Subtler aural warning
+    predicted_config.aural_frequency_hz = 400;  // Lower frequency tone
+    predicted_config.source = Subsystem::STALL_PROTECTION;
+    
     // Register the warnings with the warning system
     StatusCode status;
     
@@ -452,6 +658,11 @@ StatusCode StandardSPS::initializeWarnings() {
     }
     
     status = warning_system_->registerWarning(stalled_config);
+    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
+        return status;
+    }
+    
+    status = warning_system_->registerWarning(predicted_config);
     if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
         return status;
     }
