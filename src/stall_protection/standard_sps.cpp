@@ -260,23 +260,70 @@ double StandardSPS::calculateAoAMargin(const AircraftState& state) const {
 }
 
 void StandardSPS::updateStickShaker(const AircraftState& state) {
-    // Update stick shaker status based on AoA margin
+    // Access the stick shaker hardware interface
+    static std::unique_ptr<StickShaker> stick_shaker = createStickShaker();
+    static bool initialized = false;
+    
+    // Initialize on first use
+    if (!initialized) {
+        // Run self-test during initialization
+        StatusCode status = stick_shaker->runSelfTest();
+        if (status != StatusCode::OK) {
+            std::cout << "WARNING: Stick shaker self-test failed during initialization" << std::endl;
+        }
+        initialized = true;
+    }
     
     // Stick shaker activates when AoA margin is less than warning margin
     if (filtered_aoa_margin_ < warning_margin_) {
-        // Activate stick shaker if not already active
-        if (!stick_shaker_.active) {
-            stick_shaker_.active = true;
-            stick_shaker_.start_time = std::chrono::steady_clock::now();
-        }
-        
         // Calculate intensity based on proximity to protection threshold
         double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
-        stick_shaker_.intensity = 1.0 - normalized_margin;
+        double intensity = 1.0 - normalized_margin;
+        
+        // Calculate stall speed from airspeed and AoA margin
+        double estimated_stall_speed = 0.0;
+        if (state.airspeed > 0.0) {
+            // Simple estimation: current speed would be stall speed at critical AoA
+            double critical_aoa = calculateStallAoA(state);
+            double current_aoa = state.angle_of_attack;
+            double margin_fraction = (critical_aoa - current_aoa) / critical_aoa;
+            
+            // Estimate stall speed (very simplified model)
+            estimated_stall_speed = state.airspeed * std::sqrt(1.0 - margin_fraction);
+        }
+        
+        // Activate stick shaker with calculated intensity and airspeed information
+        // This also records certification-required margin data
+        StatusCode status = stick_shaker->activate(intensity, state.airspeed, estimated_stall_speed);
+        
+        if (status != StatusCode::OK) {
+            std::cout << "WARNING: Failed to activate stick shaker: " 
+                      << static_cast<int>(status) << std::endl;
+        }
+        
+        // Update internal status structure for API compatibility
+        stick_shaker_.active = stick_shaker->isActive();
+        stick_shaker_.intensity = stick_shaker->getIntensity();
+        if (!stick_shaker_.active && stick_shaker->isActive()) {
+            // Just activated
+            stick_shaker_.start_time = std::chrono::steady_clock::now();
+        }
     } else {
         // Deactivate stick shaker
+        stick_shaker->deactivate();
+        
+        // Update internal status structure
         stick_shaker_.active = false;
         stick_shaker_.intensity = 0.0;
+    }
+    
+    // Update the stick shaker (generates vibration)
+    stick_shaker->update();
+    
+    // Check health status and log if degraded
+    if (stick_shaker->getHealthStatus() != StickShaker::HealthStatus::HEALTHY) {
+        std::cout << "WARNING: Stick shaker health degraded: " 
+                  << static_cast<int>(stick_shaker->getHealthStatus()) << std::endl;
     }
 }
 
