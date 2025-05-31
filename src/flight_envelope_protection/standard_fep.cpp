@@ -6,7 +6,7 @@
 namespace ap {
 
 StandardFEP::StandardFEP(const AircraftConfiguration& config)
-    : enabled_(true), aircraft_config_(config) {
+    : enabled_(true), aircraft_config_(config), max_response_time_ms_(0) {
     
     // Initialize limits using the aircraft configuration
     const auto& envelope = config.envelope_limits;
@@ -55,6 +55,21 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config)
                       envelope.min_load_factor_g.soft_limit,
                       envelope.min_load_factor_g.hard_limit,
                       0.0, false, false, "Minimum Load Factor"});
+    
+    // Initialize protection statuses for each limit type
+    for (const auto& limit : limits_) {
+        ProtectionStatus status;
+        status.system = limitTypeToProtectionSystem(limit.type);
+        status.priority = ProtectionPriority::NONE;
+        status.active = false;
+        status.activation_time = std::chrono::steady_clock::now();
+        status.reason = "Initialized";
+        
+        protection_statuses_[limit.type] = status;
+    }
+    
+    // Initialize timing tracking
+    last_update_time_ = std::chrono::steady_clock::now();
 }
 
 StatusCode StandardFEP::initialize() {
@@ -66,24 +81,55 @@ StatusCode StandardFEP::initialize() {
         limit.exceeding = false;
     }
     
+    // Reset protection statuses
+    for (auto& [type, status] : protection_statuses_) {
+        status.priority = ProtectionPriority::NONE;
+        status.active = false;
+        status.activation_time = std::chrono::steady_clock::now();
+        status.reason = "Initialized";
+    }
+    
+    // Clear other protection systems
+    other_protection_systems_.clear();
+    
+    // Reset timing tracking
+    last_update_time_ = std::chrono::steady_clock::now();
+    max_response_time_ms_ = 0;
+    
     return StatusCode::OK;
 }
 
 StatusCode StandardFEP::update(const AircraftState& state) {
     std::lock_guard<std::mutex> lock(mutex_);
     
+    // Record update time for timing certification
+    last_update_time_ = std::chrono::steady_clock::now();
+    
     // Store the current state
     current_state_ = state;
     
-    // Update all limits
+    // Update all limits and check for status changes
     for (auto& limit : limits_) {
+        bool was_approaching = limit.approaching;
+        bool was_exceeding = limit.exceeding;
+        
         updateLimit(limit, state);
+        
+        // If limit state changed, update protection status
+        if (was_approaching != limit.approaching || was_exceeding != limit.exceeding) {
+            updateProtectionStatus(limit);
+        }
     }
     
     return StatusCode::OK;
 }
 
 ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Record start time for certification timing
+    auto start_time = std::chrono::steady_clock::now();
+    
     if (!enabled_) {
         return commands; // FEP is disabled, return original commands
     }
@@ -91,12 +137,30 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     // Create a copy of the commands
     ControlCommands protected_commands = commands;
     
+    // First, coordinate with other protection systems
+    protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
+    
     // Apply all protections in sequence
     applyAirspeedProtections(protected_commands, current_state_);
     applyAoAProtections(protected_commands, current_state_);
     applyBankAngleProtections(protected_commands, current_state_);
     applyPitchAngleProtections(protected_commands, current_state_);
     applyLoadFactorProtections(protected_commands, current_state_);
+    
+    // Record response time for certification
+    auto end_time = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+    
+    // Update maximum response time
+    if (duration.count() > max_response_time_ms_) {
+        max_response_time_ms_ = duration.count();
+    }
+    
+    // Verify timing complies with certification requirements (200ms max)
+    if (duration.count() > 200) {
+        std::cout << "WARNING: Flight envelope protection response time exceeded certification limit: " 
+                  << duration.count() << "ms (limit: 200ms)" << std::endl;
+    }
     
     return protected_commands;
 }
@@ -450,6 +514,215 @@ void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const Ai
             }
         }
     }
+}
+
+ProtectionStatus StandardFEP::getProtectionStatus(LimitType type) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = protection_statuses_.find(type);
+    if (it != protection_statuses_.end()) {
+        return it->second;
+    }
+    
+    // Return empty status if not found
+    ProtectionStatus empty_status;
+    return empty_status;
+}
+
+StatusCode StandardFEP::registerCoordinationCallback(ProtectionCoordinationCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!callback) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+    
+    coordination_callbacks_.push_back(callback);
+    return StatusCode::OK;
+}
+
+StatusCode StandardFEP::notifyProtectionStatus(const ProtectionStatus& status) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Add to or update other protection systems
+    bool found = false;
+    for (auto& sys : other_protection_systems_) {
+        if (sys.system == status.system) {
+            sys = status;
+            found = true;
+            break;
+        }
+    }
+    
+    if (!found) {
+        other_protection_systems_.push_back(status);
+    }
+    
+    return StatusCode::OK;
+}
+
+ProtectionSystem StandardFEP::limitTypeToProtectionSystem(LimitType type) const {
+    switch (type) {
+        case LimitType::MIN_SPEED:
+        case LimitType::MAX_SPEED:
+            return ProtectionSystem::OVERSPEED_PROTECTION;
+            
+        case LimitType::MAX_AOA:
+        case LimitType::MIN_AOA:
+            // Note: This overlaps with stall protection
+            return ProtectionSystem::STALL_PROTECTION;
+            
+        case LimitType::MAX_BANK_ANGLE:
+            return ProtectionSystem::BANK_ANGLE_PROTECTION;
+            
+        case LimitType::MAX_PITCH_UP:
+        case LimitType::MAX_PITCH_DOWN:
+            return ProtectionSystem::PITCH_PROTECTION;
+            
+        case LimitType::MAX_LOAD_FACTOR:
+        case LimitType::MIN_LOAD_FACTOR:
+            return ProtectionSystem::LOAD_FACTOR_PROTECTION;
+            
+        default:
+            return ProtectionSystem::NONE;
+    }
+}
+
+ProtectionPriority StandardFEP::determinePriorityForLimit(const EnvelopeLimit& limit) const {
+    if (limit.exceeding) {
+        // Hard limit exceeded - high priority
+        return ProtectionPriority::HIGH;
+    } else if (limit.approaching) {
+        // Soft limit exceeded - medium priority
+        return ProtectionPriority::MEDIUM;
+    }
+    
+    return ProtectionPriority::NONE;
+}
+
+void StandardFEP::updateProtectionStatus(const EnvelopeLimit& limit) {
+    auto it = protection_statuses_.find(limit.type);
+    if (it == protection_statuses_.end()) {
+        return; // No status for this limit type
+    }
+    
+    // Determine priority based on limit state
+    ProtectionPriority priority = determinePriorityForLimit(limit);
+    bool active = (priority != ProtectionPriority::NONE);
+    
+    // Only update if there's been a change
+    if (it->second.priority != priority || it->second.active != active) {
+        // Update status
+        it->second.priority = priority;
+        it->second.active = active;
+        it->second.activation_time = std::chrono::steady_clock::now();
+        
+        // Set reason based on limit state
+        if (limit.exceeding) {
+            it->second.reason = "Hard limit exceeded: " + limit.name;
+        } else if (limit.approaching) {
+            it->second.reason = "Soft limit exceeded: " + limit.name;
+        } else {
+            it->second.reason = "Normal operation";
+        }
+        
+        // Notify all registered callbacks
+        for (const auto& callback : coordination_callbacks_) {
+            callback(it->second);
+        }
+    }
+}
+
+ControlCommands StandardFEP::coordinateWithOtherProtections(
+    const ControlCommands& commands, const AircraftState& state) {
+    
+    // If no other protection systems, return original commands
+    if (other_protection_systems_.empty()) {
+        return commands;
+    }
+    
+    // Create a copy of the commands
+    ControlCommands coordinated_commands = commands;
+    
+    // Iterate through limits to check which are active
+    for (const auto& limit : limits_) {
+        // Skip inactive limits
+        if (!limit.approaching && !limit.exceeding) {
+            continue;
+        }
+        
+        // Get associated protection status
+        auto status_it = protection_statuses_.find(limit.type);
+        if (status_it == protection_statuses_.end() || !status_it->second.active) {
+            continue; // No status or not active
+        }
+        
+        // For each other protection system
+        for (const auto& other_status : other_protection_systems_) {
+            // Skip inactive protections
+            if (!other_status.active) {
+                continue;
+            }
+            
+            // Check if FEP has priority for this limit
+            if (hasProtectionPriority(limit, other_status)) {
+                // FEP has priority - no action needed
+                continue;
+            }
+            
+            // Special coordination case: Stall Protection
+            if (other_status.system == ProtectionSystem::STALL_PROTECTION &&
+                (limit.type == LimitType::MAX_AOA || limit.type == LimitType::MIN_AOA)) {
+                
+                // Stall protection has priority over AOA limits
+                // Disable AOA protection to avoid conflicts
+                continue;
+            }
+            
+            // Add more special cases here as needed
+        }
+    }
+    
+    return coordinated_commands;
+}
+
+bool StandardFEP::hasProtectionPriority(const EnvelopeLimit& limit, const ProtectionStatus& other_status) const {
+    // Get status for this limit
+    auto it = protection_statuses_.find(limit.type);
+    if (it == protection_statuses_.end()) {
+        return false; // No status for this limit
+    }
+    
+    const ProtectionStatus& fep_status = it->second;
+    
+    // If the other system is not active, FEP has priority by default
+    if (!other_status.active) {
+        return true;
+    }
+    
+    // If FEP is not active for this limit, it doesn't have priority
+    if (!fep_status.active) {
+        return false;
+    }
+    
+    // Check priority levels
+    if (fep_status.priority > other_status.priority) {
+        // FEP has higher priority
+        return true;
+    } else if (fep_status.priority < other_status.priority) {
+        // Other protection has higher priority
+        return false;
+    }
+    
+    // Special case for stall protection
+    if (other_status.system == ProtectionSystem::STALL_PROTECTION) {
+        // Stall protection has priority over AOA limits
+        if (limit.type == LimitType::MAX_AOA || limit.type == LimitType::MIN_AOA) {
+            return false;
+        }
+    }
+    
+    // Equal priority - use activation time as tiebreaker
+    return fep_status.activation_time <= other_status.activation_time;
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

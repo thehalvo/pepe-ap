@@ -33,6 +33,13 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     stick_pusher_.force = 0.0;
     stick_pusher_.start_time = std::chrono::steady_clock::now();
     
+    // Initialize protection status
+    protection_status_.system = ProtectionSystem::STALL_PROTECTION;
+    protection_status_.priority = ProtectionPriority::NONE;
+    protection_status_.active = false;
+    protection_status_.activation_time = std::chrono::steady_clock::now();
+    protection_status_.reason = "Initialized";
+    
     // Initialize predictive stall detector
     stall_detector_ = createPredictiveStallDetector();
 }
@@ -60,6 +67,15 @@ StatusCode StandardSPS::initialize() {
     stick_pusher_.active = false;
     stick_pusher_.force = 0.0;
     stick_pusher_.start_time = std::chrono::steady_clock::now();
+    
+    // Reset protection status
+    protection_status_.priority = ProtectionPriority::NONE;
+    protection_status_.active = false;
+    protection_status_.activation_time = std::chrono::steady_clock::now();
+    protection_status_.reason = "Initialized";
+    
+    // Clear other protection systems
+    other_protection_systems_.clear();
     
     // Initialize warnings if warning system is available
     if (warning_system_) {
@@ -171,6 +187,9 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         if (warning_system_ && warnings_initialized_) {
             updateWarnings(previous_state);
         }
+        
+        // Update protection status and notify registered callbacks
+        updateProtectionStatus();
     }
     
     // Log predictive stall transitions
@@ -212,12 +231,18 @@ StatusCode StandardSPS::update(const AircraftState& state) {
 ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
     std::lock_guard<std::mutex> lock(mutex_);
     
+    // Record start time for certification timing
+    auto start_time = std::chrono::steady_clock::now();
+    
     if (!enabled_) {
         return commands; // No protection needed
     }
     
     // Create a copy of the commands
     ControlCommands protected_commands = commands;
+    
+    // First, handle coordination with other protection systems
+    protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
     
     // Check for predictive stall first - if a stall is predicted and confidence is high,
     // apply subtle interventions even in NORMAL state
@@ -313,6 +338,16 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
         case StallProtectionState::NORMAL:
             // Normal protection handled by predictive case above
             break;
+    }
+    
+    // Record response time for certification
+    auto end_time = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+    
+    // Verify timing complies with certification requirements (200ms max)
+    if (duration.count() > 200) {
+        std::cout << "WARNING: Stall protection response time exceeded certification limit: " 
+                  << duration.count() << "ms (limit: 200ms)" << std::endl;
     }
     
     return protected_commands;
@@ -728,6 +763,223 @@ void StandardSPS::updateWarnings(StallProtectionState previous_state) {
             // No warnings in normal state
             break;
     }
+}
+
+ProtectionStatus StandardSPS::getProtectionStatus() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return protection_status_;
+}
+
+StatusCode StandardSPS::registerCoordinationCallback(ProtectionCoordinationCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!callback) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+    
+    coordination_callbacks_.push_back(callback);
+    return StatusCode::OK;
+}
+
+StatusCode StandardSPS::notifyProtectionStatus(const ProtectionStatus& status) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Add to or update other protection systems
+    bool found = false;
+    for (auto& sys : other_protection_systems_) {
+        if (sys.system == status.system) {
+            sys = status;
+            found = true;
+            break;
+        }
+    }
+    
+    if (!found) {
+        other_protection_systems_.push_back(status);
+    }
+    
+    return StatusCode::OK;
+}
+
+ProtectionPriority StandardSPS::determineCurrentPriority() const {
+    switch (state_) {
+        case StallProtectionState::NORMAL:
+            // If we're in normal state but have a high-confidence prediction
+            if (predicted_stall_ && prediction_confidence_ > 0.8 && 
+                predicted_time_to_stall_sec_ < 2.0) {
+                return ProtectionPriority::MEDIUM;
+            }
+            return ProtectionPriority::NONE;
+            
+        case StallProtectionState::APPROACHING_STALL:
+            return ProtectionPriority::LOW;
+            
+        case StallProtectionState::STALL_WARNING:
+            return ProtectionPriority::MEDIUM;
+            
+        case StallProtectionState::STALL_PROTECTION:
+            return ProtectionPriority::HIGH;
+            
+        case StallProtectionState::STALLED:
+            return ProtectionPriority::EMERGENCY;
+            
+        default:
+            return ProtectionPriority::NONE;
+    }
+}
+
+void StandardSPS::updateProtectionStatus() {
+    // Determine current priority based on state
+    ProtectionPriority priority = determineCurrentPriority();
+    bool active = (priority != ProtectionPriority::NONE);
+    
+    // Only update if there's been a change
+    if (protection_status_.priority != priority || protection_status_.active != active) {
+        // Update status
+        protection_status_.priority = priority;
+        protection_status_.active = active;
+        protection_status_.activation_time = std::chrono::steady_clock::now();
+        
+        // Set reason based on state
+        switch (state_) {
+            case StallProtectionState::NORMAL:
+                if (predicted_stall_) {
+                    protection_status_.reason = "Predicted stall";
+                } else {
+                    protection_status_.reason = "Normal operation";
+                }
+                break;
+                
+            case StallProtectionState::APPROACHING_STALL:
+                protection_status_.reason = "Approaching stall conditions";
+                break;
+                
+            case StallProtectionState::STALL_WARNING:
+                protection_status_.reason = "Stall warning active";
+                break;
+                
+            case StallProtectionState::STALL_PROTECTION:
+                protection_status_.reason = "Stall protection active";
+                break;
+                
+            case StallProtectionState::STALLED:
+                protection_status_.reason = "Aircraft stalled";
+                break;
+        }
+        
+        // Notify all registered callbacks
+        for (const auto& callback : coordination_callbacks_) {
+            callback(protection_status_);
+        }
+    }
+}
+
+ControlCommands StandardSPS::coordinateWithOtherProtections(
+    const ControlCommands& commands, const AircraftState& state) {
+    
+    // If no other protection systems or stall protection is not active, return original commands
+    if (other_protection_systems_.empty() || !protection_status_.active) {
+        return commands;
+    }
+    
+    // Create a copy of the commands
+    ControlCommands coordinated_commands = commands;
+    
+    // Iterate through other protection systems
+    for (const auto& other_status : other_protection_systems_) {
+        // Skip inactive protections
+        if (!other_status.active) {
+            continue;
+        }
+        
+        // Check if stall protection has priority
+        if (hasProtectionPriority(other_status)) {
+            // Stall protection has priority - no action needed
+            continue;
+        }
+        
+        // Handle special case: Overspeed Protection
+        if (other_status.system == ProtectionSystem::OVERSPEED_PROTECTION &&
+            other_status.priority == ProtectionPriority::HIGH) {
+            
+            // Overspeed protection conflicts with stall protection
+            // Both want to control elevator, but in opposite directions
+            // In this case, we need to find a compromise based on which is more critical
+            
+            // If stall protection is in a critical state, we still need to maintain some stall protection
+            if (state_ == StallProtectionState::STALLED || state_ == StallProtectionState::STALL_PROTECTION) {
+                // Compromise: limit the effectiveness of the overspeed protection
+                // Allow some nose-down pitch but not full
+                if (coordinated_commands.elevator > 0.5) {
+                    coordinated_commands.elevator = 0.5;
+                }
+            }
+            // Otherwise, let overspeed protection have full control
+        }
+        
+        // Handle special case: Load Factor Protection
+        if (other_status.system == ProtectionSystem::LOAD_FACTOR_PROTECTION &&
+            other_status.priority >= ProtectionPriority::HIGH) {
+            
+            // Load factor protection has high priority
+            // It may need to limit rapid pitch changes to prevent excessive G-forces
+            // This can potentially conflict with stall recovery (which needs pitch down)
+            
+            // Allow load factor protection to limit aggressive stall recovery
+            if (state_ == StallProtectionState::STALLED && coordinated_commands.elevator > 0.7) {
+                // Limit the maximum pitch down to prevent excessive negative load factor
+                coordinated_commands.elevator = 0.7;
+            }
+        }
+    }
+    
+    return coordinated_commands;
+}
+
+bool StandardSPS::hasProtectionPriority(const ProtectionStatus& other_status) const {
+    // If the other system is not active, stall protection has priority by default
+    if (!other_status.active) {
+        return true;
+    }
+    
+    // If stall protection is not active, it doesn't have priority
+    if (!protection_status_.active) {
+        return false;
+    }
+    
+    // Check priority levels
+    if (protection_status_.priority > other_status.priority) {
+        // Stall protection has higher priority
+        return true;
+    } else if (protection_status_.priority < other_status.priority) {
+        // Other protection has higher priority
+        return false;
+    }
+    
+    // Equal priority - determine based on specific protection system
+    if (protection_status_.priority == ProtectionPriority::EMERGENCY) {
+        // For emergency priority, stall protection always takes precedence
+        // except for overspeed protection (which is also critical)
+        if (other_status.system == ProtectionSystem::OVERSPEED_PROTECTION) {
+            // Compare activation times - older protection has priority
+            return protection_status_.activation_time <= other_status.activation_time;
+        }
+        return true;
+    }
+    
+    // For HIGH priority, stall protection takes precedence over bank angle and load factor
+    if (protection_status_.priority == ProtectionPriority::HIGH) {
+        if (other_status.system == ProtectionSystem::BANK_ANGLE_PROTECTION ||
+            other_status.system == ProtectionSystem::LOAD_FACTOR_PROTECTION) {
+            return true;
+        } else if (other_status.system == ProtectionSystem::OVERSPEED_PROTECTION) {
+            // Overspeed has priority over stall at HIGH level
+            return false;
+        }
+    }
+    
+    // For MEDIUM priority, use activation time as tiebreaker
+    return protection_status_.activation_time <= other_status.activation_time;
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,

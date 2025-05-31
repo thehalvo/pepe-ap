@@ -9,6 +9,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <functional>
 
 namespace ap {
 
@@ -21,6 +23,49 @@ enum class StallProtectionState {
     STALL_WARNING,        // Stall warning active (stick shaker)
     STALL_PROTECTION,     // Active stall protection (stick pusher)
     STALLED               // Aircraft is stalled
+};
+
+/**
+ * @brief Protection priority levels
+ * Used to determine which protection system has priority when multiple are active
+ */
+enum class ProtectionPriority {
+    NONE = 0,            // No protection active
+    LOW = 1,             // Low priority protection
+    MEDIUM = 2,          // Medium priority protection
+    HIGH = 3,            // High priority protection 
+    EMERGENCY = 4        // Emergency/critical protection (highest)
+};
+
+/**
+ * @brief Protection system identifier
+ */
+enum class ProtectionSystem {
+    NONE = 0,                 // No protection system
+    STALL_PROTECTION = 1,     // Stall Protection System
+    OVERSPEED_PROTECTION = 2, // Overspeed Protection
+    BANK_ANGLE_PROTECTION = 3, // Bank Angle Protection
+    PITCH_PROTECTION = 4,     // Pitch Protection
+    LOAD_FACTOR_PROTECTION = 5 // Load Factor Protection
+};
+
+/**
+ * @brief Protection status information used for coordination between protection systems
+ */
+struct ProtectionStatus {
+    ProtectionSystem system;           // Which protection system
+    ProtectionPriority priority;       // Current priority level
+    bool active;                       // Whether protection is active
+    std::chrono::steady_clock::time_point activation_time; // When protection was activated
+    std::string reason;                // Reason for protection activation
+    
+    // Constructor with default values
+    ProtectionStatus() 
+        : system(ProtectionSystem::NONE),
+          priority(ProtectionPriority::NONE),
+          active(false),
+          activation_time(std::chrono::steady_clock::now()),
+          reason("") {}
 };
 
 /**
@@ -40,6 +85,19 @@ struct StickPusherStatus {
     double force;                                 // Force of the push (0.0 to 1.0)
     std::chrono::steady_clock::time_point start_time; // Time the pusher was activated
 };
+
+/**
+ * @brief Stall Protection System interface
+ * 
+ * Defines the interface for different stall protection implementations
+ * 
+ * DAL: A (catastrophic failure condition)
+ */
+/**
+ * @brief Type definition for protection coordination callback
+ * Used to register callbacks for coordination between protection systems
+ */
+using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
 
 /**
  * @brief Stall Protection System interface
@@ -137,6 +195,27 @@ public:
      * @param window_sec Prediction window in seconds
      */
     virtual void setPredictionWindow(double window_sec) = 0;
+    
+    /**
+     * @brief Get the current protection status
+     * @return Protection status information
+     */
+    virtual ProtectionStatus getProtectionStatus() const = 0;
+    
+    /**
+     * @brief Register a callback for protection coordination
+     * @param callback Function to call when protection status changes
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode registerCoordinationCallback(ProtectionCoordinationCallback callback) = 0;
+    
+    /**
+     * @brief Notify of protection activation from another system
+     * This allows other protection systems to coordinate with stall protection
+     * @param status Status of the other protection system
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode notifyProtectionStatus(const ProtectionStatus& status) = 0;
 };
 
 /**
@@ -243,6 +322,27 @@ public:
     void setPredictionWindow(double window_sec) override;
     
     /**
+     * @brief Get the current protection status
+     * @return Protection status information
+     */
+    ProtectionStatus getProtectionStatus() const override;
+    
+    /**
+     * @brief Register a callback for protection coordination
+     * @param callback Function to call when protection status changes
+     * @return Status code indicating success or failure
+     */
+    StatusCode registerCoordinationCallback(ProtectionCoordinationCallback callback) override;
+    
+    /**
+     * @brief Notify of protection activation from another system
+     * This allows other protection systems to coordinate with stall protection
+     * @param status Status of the other protection system
+     * @return Status code indicating success or failure
+     */
+    StatusCode notifyProtectionStatus(const ProtectionStatus& status) override;
+    
+    /**
      * @brief Set the stall angle of attack
      * @param aoa Stall angle of attack in degrees
      */
@@ -340,6 +440,38 @@ private:
     
     // Data fusion for prediction
     KalmanFilter* kalman_filter_;
+    
+    // Protection coordination
+    ProtectionStatus protection_status_;
+    std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
+    std::vector<ProtectionStatus> other_protection_systems_;
+    
+    /**
+     * @brief Determine the current protection priority based on state
+     * @return Priority level for current state
+     */
+    ProtectionPriority determineCurrentPriority() const;
+    
+    /**
+     * @brief Update protection status and notify registered callbacks
+     */
+    void updateProtectionStatus();
+    
+    /**
+     * @brief Handle coordination with other protection systems
+     * @param commands Control commands to coordinate
+     * @param state Current aircraft state
+     * @return Coordinated control commands
+     */
+    ControlCommands coordinateWithOtherProtections(
+        const ControlCommands& commands, const AircraftState& state);
+    
+    /**
+     * @brief Determine if stall protection should take priority
+     * @param other_status Status of another protection system
+     * @return true if stall protection has priority, false otherwise
+     */
+    bool hasProtectionPriority(const ProtectionStatus& other_status) const;
     
     mutable std::mutex mutex_;
 };

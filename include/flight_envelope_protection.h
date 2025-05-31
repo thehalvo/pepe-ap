@@ -8,6 +8,14 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <functional>
+#include <unordered_map>
+
+// Forward declarations
+namespace ap {
+    struct ProtectionStatus;
+    using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
+}
 
 namespace ap {
 
@@ -103,6 +111,28 @@ public:
      * @return Vector of envelope limits
      */
     virtual std::vector<EnvelopeLimit> getLimits() const = 0;
+    
+    /**
+     * @brief Get the protection status for a specific limit type
+     * @param type Limit type to get status for
+     * @return Protection status information
+     */
+    virtual ProtectionStatus getProtectionStatus(LimitType type) const = 0;
+    
+    /**
+     * @brief Register a callback for protection coordination
+     * @param callback Function to call when protection status changes
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode registerCoordinationCallback(ProtectionCoordinationCallback callback) = 0;
+    
+    /**
+     * @brief Notify of protection activation from another system
+     * This allows other protection systems to coordinate with FEP
+     * @param status Status of the other protection system
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode notifyProtectionStatus(const ProtectionStatus& status) = 0;
 };
 
 /**
@@ -165,6 +195,28 @@ public:
     std::vector<EnvelopeLimit> getLimits() const override;
     
     /**
+     * @brief Get the protection status for a specific limit type
+     * @param type Limit type to get status for
+     * @return Protection status information
+     */
+    ProtectionStatus getProtectionStatus(LimitType type) const override;
+    
+    /**
+     * @brief Register a callback for protection coordination
+     * @param callback Function to call when protection status changes
+     * @return Status code indicating success or failure
+     */
+    StatusCode registerCoordinationCallback(ProtectionCoordinationCallback callback) override;
+    
+    /**
+     * @brief Notify of protection activation from another system
+     * This allows other protection systems to coordinate with FEP
+     * @param status Status of the other protection system
+     * @return Status code indicating success or failure
+     */
+    StatusCode notifyProtectionStatus(const ProtectionStatus& status) override;
+    
+    /**
      * @brief Set a specific envelope limit
      * @param type Limit type
      * @param soft_limit Soft limit value
@@ -215,10 +267,57 @@ private:
      */
     void applyLoadFactorProtections(ControlCommands& commands, const AircraftState& state);
 
+    /**
+     * @brief Convert limit type to protection system enum
+     * @param type Limit type
+     * @return Corresponding protection system
+     */
+    ProtectionSystem limitTypeToProtectionSystem(LimitType type) const;
+    
+    /**
+     * @brief Determine priority level for a limit based on its state
+     * @param limit Envelope limit
+     * @return Priority level
+     */
+    ProtectionPriority determinePriorityForLimit(const EnvelopeLimit& limit) const;
+    
+    /**
+     * @brief Update protection status for a limit and notify callbacks
+     * @param limit Envelope limit that changed state
+     */
+    void updateProtectionStatus(const EnvelopeLimit& limit);
+    
+    /**
+     * @brief Coordinate protection with other systems
+     * @param commands Control commands to protect
+     * @param state Current aircraft state
+     * @return Coordinated control commands
+     */
+    ControlCommands coordinateWithOtherProtections(
+        const ControlCommands& commands, const AircraftState& state);
+    
+    /**
+     * @brief Determine if FEP should have priority for a limit
+     * @param limit The limit being checked
+     * @param other_status Status of another protection system
+     * @return true if FEP has priority, false otherwise
+     */
+    bool hasProtectionPriority(const EnvelopeLimit& limit, const ProtectionStatus& other_status) const;
+    
     bool enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
     AircraftConfiguration aircraft_config_;
+    
+    // Protection coordination
+    std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
+    std::vector<ProtectionStatus> other_protection_systems_;
+    std::unordered_map<LimitType, ProtectionStatus> protection_statuses_;
+    
+    // Timing measurements for certification
+    std::chrono::steady_clock::time_point last_update_time_;
+    uint32_t max_response_time_ms_;
+    
     mutable std::mutex mutex_;
 };
 
