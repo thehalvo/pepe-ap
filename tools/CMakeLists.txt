@@ -14,6 +14,20 @@ target_link_libraries(generate_certification_report
 # Ensure C++17 for filesystem support
 target_compile_features(generate_certification_report PRIVATE cxx_std_17)
 
+# Add the performance report generator executable
+add_executable(generate_performance_report
+    generate_performance_report.cpp
+)
+
+# Link against the autopilot system library
+target_link_libraries(generate_performance_report
+    PRIVATE
+    autopilot_system
+)
+
+# Ensure C++17 for filesystem support
+target_compile_features(generate_performance_report PRIVATE cxx_std_17)
+
 # Add a custom target for generating certification documentation
 add_custom_target(certification_package
     COMMAND ${CMAKE_COMMAND} -E echo "Generating certification package..."

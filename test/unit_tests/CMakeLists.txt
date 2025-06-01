@@ -61,3 +61,24 @@ target_link_libraries(mock_hardware_tests
 
 # Add test to ctest
 add_test(NAME MockHardwareTests COMMAND mock_hardware_tests)
+
+# Build performance measurement tests
+add_executable(performance_measurement_tests 
+    performance_measurement_test.cpp
+)
+
+target_include_directories(performance_measurement_tests
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+)
+
+target_link_libraries(performance_measurement_tests
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+# Add test to ctest
+add_test(NAME PerformanceMeasurementTests COMMAND performance_measurement_tests)
