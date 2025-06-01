@@ -19,6 +19,8 @@ add_library(autopilot_system STATIC
     performance_measurement_tools.cpp
     autopilot_performance_metrics.cpp
     timing_analysis_tools.cpp
+    # Certification test framework
+    certification_test_framework.cpp
 )
 
 # Link against all component libraries

@@ -5,6 +5,11 @@ add_executable(certification_framework_test
     certification_framework_test.cpp
 )
 
+# Create the comprehensive certification test executable
+add_executable(comprehensive_certification_test
+    comprehensive_certification_test.cpp
+)
+
 # Link against the autopilot system library and GTest
 target_link_libraries(certification_framework_test
     PRIVATE
@@ -13,19 +18,33 @@ target_link_libraries(certification_framework_test
     pthread
 )
 
-# Add the test to CTest
+# Link comprehensive certification test
+target_link_libraries(comprehensive_certification_test
+    PRIVATE
+    autopilot_system
+    gtest
+    pthread
+)
+
+# Add the tests to CTest
 add_test(NAME CertificationFrameworkTest COMMAND certification_framework_test)
+add_test(NAME ComprehensiveCertificationTest COMMAND comprehensive_certification_test)
 
 # Set test properties
 set_tests_properties(CertificationFrameworkTest PROPERTIES
     LABELS "certification;unit"
 )
 
+set_tests_properties(ComprehensiveCertificationTest PROPERTIES
+    LABELS "certification;comprehensive"
+)
+
 # Add custom target for certification tests
 add_custom_target(certification_tests
-    DEPENDS certification_framework_test
+    DEPENDS certification_framework_test comprehensive_certification_test
     COMMAND certification_framework_test
-    COMMENT "Running certification framework tests"
+    COMMAND comprehensive_certification_test
+    COMMENT "Running all certification framework tests"
     VERBATIM
 )
 
