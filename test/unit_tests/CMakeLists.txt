@@ -21,6 +21,9 @@ add_subdirectory(stall_protection)
 # Visualization
 add_subdirectory(visualization)
 
+# Certification Framework
+add_subdirectory(certification)
+
 # Set compiler flags for unit tests
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra")
 

@@ -24,9 +24,13 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # Add subdirectories
 add_subdirectory(src)
 add_subdirectory(test)
+add_subdirectory(tools)
 
 # Testing
 enable_testing()
+
+# Certification
+option(BUILD_CERTIFICATION "Build certification infrastructure" ON)
 
 # Documentation options
 option(BUILD_DOCUMENTATION "Build documentation" ON)

@@ -1,0 +1,41 @@
+# Add certification tools
+
+# Add the certification report generator executable
+add_executable(generate_certification_report
+    generate_certification_report.cpp
+)
+
+# Link against the autopilot system library
+target_link_libraries(generate_certification_report
+    PRIVATE
+    autopilot_system
+)
+
+# Ensure C++17 for filesystem support
+target_compile_features(generate_certification_report PRIVATE cxx_std_17)
+
+# Add a custom target for generating certification documentation
+add_custom_target(certification_package
+    COMMAND ${CMAKE_COMMAND} -E echo "Generating certification package..."
+    COMMAND ${CMAKE_BINARY_DIR}/bin/generate_certification_report
+        --output-dir ${CMAKE_BINARY_DIR}/certification
+        --test-results-dir ${CMAKE_BINARY_DIR}/test/results
+        --coverage-dir ${CMAKE_BINARY_DIR}/test/coverage
+    DEPENDS generate_certification_report
+    COMMENT "Building DO-178C certification package"
+    VERBATIM
+)
+
+# Add dependencies to ensure tests and coverage data are generated
+add_dependencies(certification_package autopilot_app)
+
+# Add a certification verification target
+add_custom_target(verify_certification
+    COMMAND ${CMAKE_COMMAND} -E echo "Verifying certification requirements..."
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/verify_timing_requirements.py
+        --input-dir ${CMAKE_BINARY_DIR}/test/results
+        --output-file ${CMAKE_BINARY_DIR}/certification/timing_verification.html
+    DEPENDS certification_package
+    COMMENT "Verifying DO-178C certification requirements"
+    VERBATIM
+)
