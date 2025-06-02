@@ -387,6 +387,8 @@ private:
     CertificationTestResult executeSensorValidationTest(const TestConfiguration& config, TestExecutionContext& context);
     CertificationTestResult executeFEPInterventionTest(const TestConfiguration& config, TestExecutionContext& context);
     CertificationTestResult executeStallDetectionTest(const TestConfiguration& config, TestExecutionContext& context);
+    
+    std::string getCurrentDateTime() const;
 };
 
 // Template implementations

@@ -1100,11 +1100,11 @@ void CertificationTestFramework::runComponentTests(const std::string& component)
 void CertificationTestFramework::runDALTests(DesignAssuranceLevel dal) {
     std::string dal_str;
     switch (dal) {
-        case DesignAssuranceLevel::A: dal_str = "A"; break;
-        case DesignAssuranceLevel::B: dal_str = "B"; break;
-        case DesignAssuranceLevel::C: dal_str = "C"; break;
-        case DesignAssuranceLevel::D: dal_str = "D"; break;
-        case DesignAssuranceLevel::E: dal_str = "E"; break;
+        case DesignAssuranceLevel::DAL_A: dal_str = "A"; break;
+        case DesignAssuranceLevel::DAL_B: dal_str = "B"; break;
+        case DesignAssuranceLevel::DAL_C: dal_str = "C"; break;
+        case DesignAssuranceLevel::DAL_D: dal_str = "D"; break;
+        case DesignAssuranceLevel::DAL_E: dal_str = "E"; break;
     }
     
     Logger::info("Running certification tests for DAL " + dal_str);
@@ -1596,6 +1596,15 @@ CertificationTestResult CertificationTestFramework::executeStallDetectionTest(co
     }
     
     return result;
+}
+
+std::string CertificationTestFramework::getCurrentDateTime() const {
+    auto now = std::chrono::system_clock::now();
+    auto time_t = std::chrono::system_clock::to_time_t(now);
+    
+    std::stringstream ss;
+    ss << std::put_time(std::localtime(&time_t), "%Y-%m-%d %H:%M:%S");
+    return ss.str();
 }
 
 } // namespace test
