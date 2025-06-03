@@ -37,8 +37,18 @@ target_link_libraries(dynamic_filter_test PRIVATE
     Eigen3::Eigen
 )
 
+# Sensor Redundancy unit tests
+add_executable(sensor_redundancy_test sensor_redundancy_test.cpp)
+target_link_libraries(sensor_redundancy_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    sensor_fusion
+    certification_lib
+)
+
 # Register the tests
 add_test(NAME sensor_interface_test COMMAND sensor_interface_test)
 add_test(NAME enhanced_kalman_filter_test COMMAND enhanced_kalman_filter_test)
 add_test(NAME time_synchronization_test COMMAND time_synchronization_test)
 add_test(NAME dynamic_filter_test COMMAND dynamic_filter_test)
+add_test(NAME sensor_redundancy_test COMMAND sensor_redundancy_test)
