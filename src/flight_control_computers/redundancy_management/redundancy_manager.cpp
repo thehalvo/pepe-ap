@@ -468,4 +468,212 @@ std::string RedundancyManager::channelStatusToString(ChannelStatus status) const
     }
 }
 
+std::unordered_map<std::string, ChannelDisagreementStats> 
+RedundancyManager::getDisagreementStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return disagreement_stats_;
+}
+
+bool RedundancyManager::performEnhancedCrossChannelComparison(
+    const std::vector<CrossChannelData>& cross_channel_data,
+    const std::vector<int>& active_channels) {
+    
+    AP_REQUIREMENT_VERIFY("FCC-1.3.2", 
+        "Cross-check logic comparing critical parameters");
+    
+    // We need at least 2 channels to perform cross-channel comparison
+    if (cross_channel_data.size() < 2) {
+        return true;  // Only one channel, no comparison possible
+    }
+    
+    // Define tolerance thresholds for critical parameters
+    struct ComparisonThresholds {
+        double control_command = 0.05;     // 5% for control commands
+        double error_signal = 0.1;         // 10% for error signals  
+        double integrator = 0.15;          // 15% for integrator states
+        double computation_time = 5.0;     // 5ms for computation timing
+        double cpu_load = 10.0;            // 10% for CPU load
+    } thresholds;
+    
+    bool all_channels_agree = true;
+    
+    // Compare each channel pair
+    for (size_t i = 0; i < cross_channel_data.size(); i++) {
+        for (size_t j = i + 1; j < cross_channel_data.size(); j++) {
+            const auto& data_a = cross_channel_data[i];
+            const auto& data_b = cross_channel_data[j];
+            int channel_a = active_channels[i];
+            int channel_b = active_channels[j];
+            
+            double max_deviation = 0.0;
+            bool channels_disagree = false;
+            
+            // Compare control commands
+            double elevator_dev = std::abs(data_a.commands.elevator - data_b.commands.elevator);
+            double aileron_dev = std::abs(data_a.commands.aileron - data_b.commands.aileron);
+            double rudder_dev = std::abs(data_a.commands.rudder - data_b.commands.rudder);
+            double throttle_dev = std::abs(data_a.commands.throttle - data_b.commands.throttle);
+            
+            max_deviation = std::max({max_deviation, elevator_dev, aileron_dev, 
+                                    rudder_dev, throttle_dev});
+            
+            if (elevator_dev > thresholds.control_command ||
+                aileron_dev > thresholds.control_command ||
+                rudder_dev > thresholds.control_command ||
+                throttle_dev > thresholds.control_command) {
+                channels_disagree = true;
+                all_channels_agree = false;
+                
+                AP_FCC_WARNING(FCCErrors::CHANNEL_CROSS_CHECK_FAILED,
+                             "Control command disagreement between channels " +
+                             std::to_string(channel_a) + " and " + 
+                             std::to_string(channel_b));
+            }
+            
+            // Compare error signals
+            double pitch_err_dev = std::abs(data_a.pitch_error - data_b.pitch_error);
+            double roll_err_dev = std::abs(data_a.roll_error - data_b.roll_error);
+            double yaw_err_dev = std::abs(data_a.yaw_error - data_b.yaw_error);
+            double alt_err_dev = std::abs(data_a.altitude_error - data_b.altitude_error);
+            double speed_err_dev = std::abs(data_a.airspeed_error - data_b.airspeed_error);
+            
+            max_deviation = std::max({max_deviation, pitch_err_dev, roll_err_dev,
+                                    yaw_err_dev, alt_err_dev, speed_err_dev});
+            
+            if (pitch_err_dev > thresholds.error_signal ||
+                roll_err_dev > thresholds.error_signal ||
+                yaw_err_dev > thresholds.error_signal ||
+                alt_err_dev > thresholds.error_signal ||
+                speed_err_dev > thresholds.error_signal) {
+                channels_disagree = true;
+                all_channels_agree = false;
+                
+                AP_FCC_WARNING(FCCErrors::CHANNEL_CROSS_CHECK_FAILED,
+                             "Error signal disagreement between channels " +
+                             std::to_string(channel_a) + " and " + 
+                             std::to_string(channel_b));
+            }
+            
+            // Compare integrator states
+            double pitch_int_dev = std::abs(data_a.integrator_pitch - data_b.integrator_pitch);
+            double roll_int_dev = std::abs(data_a.integrator_roll - data_b.integrator_roll);
+            double alt_int_dev = std::abs(data_a.integrator_altitude - data_b.integrator_altitude);
+            
+            max_deviation = std::max({max_deviation, pitch_int_dev, roll_int_dev, alt_int_dev});
+            
+            if (pitch_int_dev > thresholds.integrator ||
+                roll_int_dev > thresholds.integrator ||
+                alt_int_dev > thresholds.integrator) {
+                channels_disagree = true;
+                all_channels_agree = false;
+                
+                AP_FCC_WARNING(FCCErrors::CHANNEL_CROSS_CHECK_FAILED,
+                             "Integrator state disagreement between channels " +
+                             std::to_string(channel_a) + " and " + 
+                             std::to_string(channel_b));
+            }
+            
+            // Compare computation timing
+            double time_dev = std::abs(data_a.computation_time - data_b.computation_time);
+            max_deviation = std::max(max_deviation, time_dev);
+            
+            if (time_dev > thresholds.computation_time) {
+                channels_disagree = true;
+                all_channels_agree = false;
+                
+                AP_FCC_WARNING(FCCErrors::CHANNEL_CROSS_CHECK_FAILED,
+                             "Computation timing disagreement between channels " +
+                             std::to_string(channel_a) + " and " + 
+                             std::to_string(channel_b));
+            }
+            
+            // Compare CPU load
+            double cpu_dev = std::abs(data_a.cpu_load - data_b.cpu_load);
+            max_deviation = std::max(max_deviation, cpu_dev);
+            
+            if (cpu_dev > thresholds.cpu_load) {
+                channels_disagree = true;
+                
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                              "CPU load difference between channels " +
+                              std::to_string(channel_a) + " and " + 
+                              std::to_string(channel_b) + ": " +
+                              std::to_string(cpu_dev) + "%");
+            }
+            
+            // Update disagreement statistics
+            updateDisagreementStats(channel_a, channel_b, max_deviation, channels_disagree);
+        }
+    }
+    
+    if (all_channels_agree) {
+        AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
+                    "Enhanced cross-channel comparison: All channels agree");
+    } else {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "Enhanced cross-channel comparison: Channel disagreements detected");
+    }
+    
+    return all_channels_agree;
+}
+
+void RedundancyManager::updateDisagreementStats(int channel_a, int channel_b,
+                                               double deviation, bool disagreement) {
+    // Create key for channel pair (always order smaller ID first)
+    std::string key = std::to_string(std::min(channel_a, channel_b)) + "_" +
+                     std::to_string(std::max(channel_a, channel_b));
+    
+    auto& stats = disagreement_stats_[key];
+    stats.total_comparisons++;
+    
+    if (disagreement) {
+        stats.disagreements++;
+        stats.last_disagreement = std::chrono::steady_clock::now();
+    }
+    
+    // Update deviation statistics
+    stats.max_deviation = std::max(stats.max_deviation, deviation);
+    
+    // Update rolling average deviation
+    stats.avg_deviation = ((stats.avg_deviation * (stats.total_comparisons - 1)) + deviation) /
+                         stats.total_comparisons;
+    
+    // Log excessive disagreement rates
+    if (stats.total_comparisons >= 100 && stats.getDisagreementRate() > 0.1) {  // >10% disagreement
+        AP_FCC_WARNING(FCCErrors::CHANNEL_CROSS_CHECK_FAILED,
+                      "High disagreement rate between channels " +
+                      std::to_string(channel_a) + " and " + std::to_string(channel_b) +
+                      ": " + std::to_string(stats.getDisagreementRate() * 100.0) + "%");
+    }
+}
+
+bool RedundancyManager::checkFaultDetectionTiming(
+    const std::chrono::steady_clock::time_point& detection_start) const {
+    
+    AP_REQUIREMENT_VERIFY("FCC-1.3.3", 
+        "Fault Detection & Isolation within 100ms");
+    
+    auto detection_end = std::chrono::steady_clock::now();
+    auto detection_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        detection_end - detection_start).count();
+    
+    // Requirement: fault detection must complete within 100ms
+    const Milliseconds max_detection_time = 100;
+    
+    bool timing_ok = detection_duration <= max_detection_time;
+    
+    if (!timing_ok) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Fault detection timing violation: " + 
+                    std::to_string(detection_duration) + "ms (max: " +
+                    std::to_string(max_detection_time) + "ms)");
+    } else {
+        AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
+                    "Fault detection completed in " + 
+                    std::to_string(detection_duration) + "ms");
+    }
+    
+    return timing_ok;
+}
+
 } // namespace ap

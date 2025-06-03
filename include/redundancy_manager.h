@@ -3,12 +3,14 @@
 
 #include "ap_types.h"
 #include "control_laws.h"
+#include "certification.h"
 #include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
 #include <vector>
 #include <string>
+#include <unordered_map>
 
 namespace ap {
 
@@ -20,6 +22,52 @@ enum class ChannelStatus {
     STANDBY,    // Channel is in standby mode
     FAILED,     // Channel has failed
     DEGRADED    // Channel is operational but degraded
+};
+
+/**
+ * @brief Cross-channel comparison data for fault detection
+ */
+struct CrossChannelData {
+    // Control command outputs
+    ControlCommands commands;
+    
+    // Intermediate computation results
+    double pitch_error;
+    double roll_error;
+    double yaw_error;
+    double altitude_error;
+    double airspeed_error;
+    
+    // Internal state variables
+    double integrator_pitch;
+    double integrator_roll;
+    double integrator_altitude;
+    
+    // Processing metrics
+    Milliseconds computation_time;
+    double cpu_load;
+    
+    // Timestamp for comparison timing
+    std::chrono::steady_clock::time_point timestamp;
+    
+    // Validity flags
+    bool valid = true;
+};
+
+/**
+ * @brief Cross-channel disagreement statistics
+ */
+struct ChannelDisagreementStats {
+    int total_comparisons = 0;
+    int disagreements = 0;
+    double max_deviation = 0.0;
+    double avg_deviation = 0.0;
+    std::chrono::steady_clock::time_point last_disagreement;
+    
+    double getDisagreementRate() const {
+        return total_comparisons > 0 ? 
+               static_cast<double>(disagreements) / total_comparisons : 0.0;
+    }
 };
 
 /**
@@ -82,6 +130,18 @@ public:
      * @return Last cycle time in milliseconds
      */
     Milliseconds getLastCycleTime() const;
+    
+    /**
+     * @brief Get cross-channel comparison data
+     * @return Cross-channel data for comparison
+     */
+    CrossChannelData getCrossChannelData() const;
+    
+    /**
+     * @brief Set cross-channel comparison data
+     * @param data Cross-channel data
+     */
+    void setCrossChannelData(const CrossChannelData& data);
 
 private:
     /**
@@ -127,6 +187,9 @@ private:
     
     // Last valid commands (used as fallback)
     ControlCommands last_commands_;
+    
+    // Cross-channel comparison data
+    CrossChannelData cross_channel_data_;
     
     // Channel processing components
     std::unique_ptr<ControlLawManager> control_law_manager_;
@@ -181,6 +244,12 @@ public:
      * @return Number of active channels
      */
     int getActiveChannelCount() const;
+    
+    /**
+     * @brief Get cross-channel disagreement statistics
+     * @return Map of channel pair disagreement statistics
+     */
+    std::unordered_map<std::string, ChannelDisagreementStats> getDisagreementStats() const;
 
 private:
     /**
@@ -191,6 +260,34 @@ private:
      */
     bool crossCheckCommands(const std::vector<ControlCommands>& commands,
                           const std::vector<int>& active_channels);
+    
+    /**
+     * @brief Enhanced cross-channel comparison with comprehensive parameter checking
+     * @param cross_channel_data Vector of cross-channel data from each channel
+     * @param active_channels Vector of active channel IDs
+     * @return true if all channels agree within tolerances, false otherwise
+     */
+    bool performEnhancedCrossChannelComparison(
+        const std::vector<CrossChannelData>& cross_channel_data,
+        const std::vector<int>& active_channels);
+    
+    /**
+     * @brief Update disagreement statistics between channel pairs
+     * @param channel_a First channel ID
+     * @param channel_b Second channel ID
+     * @param deviation Maximum deviation found
+     * @param disagreement Whether channels disagreed
+     */
+    void updateDisagreementStats(int channel_a, int channel_b, 
+                               double deviation, bool disagreement);
+    
+    /**
+     * @brief Check if fault detection timing meets 100ms requirement
+     * @param detection_start Start time of fault detection process
+     * @return true if within 100ms, false otherwise
+     */
+    bool checkFaultDetectionTiming(
+        const std::chrono::steady_clock::time_point& detection_start) const;
     
     /**
      * @brief Perform voting on control commands from available channels
@@ -229,6 +326,10 @@ private:
     bool normal_operation_;
     int active_channel_id_;
     
+    // Cross-channel comparison data and statistics
+    std::unordered_map<std::string, ChannelDisagreementStats> disagreement_stats_;
+    std::chrono::steady_clock::time_point last_cross_check_time_;
+    
     // Timing
     std::chrono::steady_clock::time_point last_switch_time_;
     
@@ -237,5 +338,11 @@ private:
 };
 
 } // namespace ap
+
+// Requirement traceability for DO-178C compliance
+AP_REQUIREMENT_TRACE("FCC-1.3.1", "Redundant Channel Architecture");
+AP_REQUIREMENT_TRACE("FCC-1.3.2", "Cross-check logic comparing critical parameters");
+AP_REQUIREMENT_TRACE("FCC-1.3.3", "Fault Detection & Isolation within 100ms");
+AP_REQUIREMENT_TRACE("FCC-1.3.4", "Automatic switch to healthy channels");
 
 #endif // REDUNDANCY_MANAGER_H

@@ -197,6 +197,87 @@ bool FCCChannel::validateCommands(const ControlCommands& commands) {
     return true;
 }
 
+CrossChannelData FCCChannel::getCrossChannelData() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cross_channel_data_;
+}
+
+void FCCChannel::setCrossChannelData(const CrossChannelData& data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cross_channel_data_ = data;
+}
+
+void FCCChannel::updateCrossChannelData(const SensorData& sensor_data, 
+                                       const ControlCommands& commands,
+                                       const std::chrono::steady_clock::time_point& start_time,
+                                       const std::chrono::steady_clock::time_point& end_time) {
+    
+    // Store control commands
+    cross_channel_data_.commands = commands;
+    
+    // Calculate and store error signals (simplified for demonstration)
+    // In real implementation, these would come from the control law manager
+    const auto& state = sensor_data.state;
+    
+    // Pitch error (simplified example - assumes level flight target)
+    cross_channel_data_.pitch_error = 0.0 - state.attitude.pitch;  // Target 0 degrees
+    
+    // Roll error (simplified example - assumes wings level target)
+    cross_channel_data_.roll_error = 0.0 - state.attitude.roll;    // Target 0 degrees
+    
+    // Yaw error (simplified example - assumes no yaw target)
+    cross_channel_data_.yaw_error = 0.0;
+    
+    // Altitude error (simplified example - assumes current altitude target)
+    static double target_altitude = state.altitude;  // Static for demo
+    cross_channel_data_.altitude_error = target_altitude - state.altitude;
+    
+    // Airspeed error (simplified example - assumes current airspeed target)
+    static double target_airspeed = state.airspeed;  // Static for demo
+    cross_channel_data_.airspeed_error = target_airspeed - state.airspeed;
+    
+    // Store integrator states (simplified - would normally come from control laws)
+    // For demonstration, use accumulated error over time
+    static double pitch_integrator_accum = 0.0;
+    static double roll_integrator_accum = 0.0;
+    static double altitude_integrator_accum = 0.0;
+    
+    // Simple integration (real implementation would be in control laws)
+    double dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - start_time).count() / 1000.0;  // Convert to seconds
+    
+    pitch_integrator_accum += cross_channel_data_.pitch_error * dt;
+    roll_integrator_accum += cross_channel_data_.roll_error * dt;
+    altitude_integrator_accum += cross_channel_data_.altitude_error * dt;
+    
+    // Apply integrator limits to prevent windup
+    const double integrator_limit = 10.0;
+    cross_channel_data_.integrator_pitch = std::max(-integrator_limit, 
+        std::min(integrator_limit, pitch_integrator_accum));
+    cross_channel_data_.integrator_roll = std::max(-integrator_limit,
+        std::min(integrator_limit, roll_integrator_accum));
+    cross_channel_data_.integrator_altitude = std::max(-integrator_limit,
+        std::min(integrator_limit, altitude_integrator_accum));
+    
+    // Store processing metrics
+    cross_channel_data_.computation_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - start_time).count();
+    
+    // Calculate CPU load (simplified - in real implementation would use system calls)
+    // For demonstration, base it on computation time vs target cycle time
+    const double target_cycle_time_ms = 20.0;  // 20ms target cycle
+    cross_channel_data_.cpu_load = (cross_channel_data_.computation_time / target_cycle_time_ms) * 100.0;
+    
+    // Update timestamp
+    cross_channel_data_.timestamp = end_time;
+    
+    AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
+                "Channel " + std::to_string(channel_id_) + 
+                " cross-channel data updated: comp_time=" + 
+                std::to_string(cross_channel_data_.computation_time) + "ms, cpu_load=" +
+                std::to_string(cross_channel_data_.cpu_load) + "%");
+}
+
 void FCCChannel::degradeHealth(double amount) {
     std::lock_guard<std::mutex> lock(mutex_);
     
