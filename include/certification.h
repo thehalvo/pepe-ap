@@ -85,6 +85,91 @@ struct SafetyRequirement {
 };
 
 /**
+ * @brief Requirements traceability link between implementation and requirement
+ */
+struct RequirementTrace {
+    std::string requirement_id;     ///< System requirement ID (e.g., "FCC-1.1", "AFD-2.1")
+    std::string source_file;        ///< Source file implementing the requirement
+    int source_line;                ///< Line number in source file
+    std::string function_name;      ///< Function implementing the requirement
+    std::string description;        ///< Description of how requirement is implemented
+    VerificationStatus status;      ///< Current verification status
+    std::string test_evidence;      ///< Test evidence for verification
+};
+
+/**
+ * @brief Requirements traceability manager for code-to-requirement mapping
+ */
+class RequirementsTraceabilityMatrix {
+public:
+    RequirementsTraceabilityMatrix();
+    ~RequirementsTraceabilityMatrix();
+    
+    /**
+     * @brief Add a requirement traceability link
+     */
+    void addTrace(const RequirementTrace& trace);
+    
+    /**
+     * @brief Add multiple traces from source scanning
+     */
+    void addTraces(const std::vector<RequirementTrace>& traces);
+    
+    /**
+     * @brief Find all traces for a requirement ID
+     */
+    std::vector<RequirementTrace> getTracesForRequirement(const std::string& requirement_id) const;
+    
+    /**
+     * @brief Find all traces in a source file
+     */
+    std::vector<RequirementTrace> getTracesInFile(const std::string& source_file) const;
+    
+    /**
+     * @brief Get all untraced requirements (requirements without implementation)
+     */
+    std::vector<std::string> getUntracedRequirements() const;
+    
+    /**
+     * @brief Get all orphaned code (implementation without requirements)
+     */
+    std::vector<std::string> getOrphanedImplementations() const;
+    
+    /**
+     * @brief Verify traceability coverage
+     */
+    bool verifyTraceabilityCoverage() const;
+    
+    /**
+     * @brief Generate full traceability matrix report
+     */
+    std::string generateTraceabilityReport() const;
+    
+    /**
+     * @brief Generate gap analysis report
+     */
+    std::string generateGapAnalysisReport() const;
+    
+    /**
+     * @brief Set expected requirements list
+     */
+    void setExpectedRequirements(const std::vector<std::string>& requirement_ids);
+    
+    /**
+     * @brief Update verification status for a trace
+     */
+    void updateVerificationStatus(const std::string& requirement_id,
+                                 const std::string& source_file,
+                                 int source_line,
+                                 VerificationStatus status,
+                                 const std::string& evidence);
+
+private:
+    std::vector<RequirementTrace> m_traces;
+    std::vector<std::string> m_expected_requirements;
+};
+
+/**
  * @brief Class for timing measurement and verification
  */
 class TimingVerifier {
@@ -277,6 +362,12 @@ public:
     CertificationVerifier& getVerifier();
     
     /**
+     * @brief Get the requirements traceability matrix
+     * @return Reference to the traceability matrix
+     */
+    RequirementsTraceabilityMatrix& getTraceabilityMatrix();
+    
+    /**
      * @brief Create a timing verifier
      * @param component Component name
      * @param operation Operation being timed
@@ -319,6 +410,7 @@ private:
     CertificationManager& operator=(const CertificationManager&) = delete;
     
     CertificationVerifier m_verifier;
+    RequirementsTraceabilityMatrix m_traceability_matrix;
     std::map<std::string, std::shared_ptr<CoverageMonitor>> m_coverage_monitors;
 };
 
@@ -338,6 +430,48 @@ private:
     timing_verifier->start(); \
     auto ap_timing_defer = [&]() { timing_verifier->end(); }; \
     std::shared_ptr<void> ap_timing_defer_guard(nullptr, [&](void*) { ap_timing_defer(); });
+
+/**
+ * @brief Macro for requirement traceability marking in source code
+ * 
+ * This macro marks code sections with requirement IDs for automated
+ * traceability matrix generation. It records the requirement implementation
+ * location for certification evidence.
+ * 
+ * @param req_id Requirement ID (e.g., "FCC-1.1", "AFD-2.1")
+ * @param description Brief description of how requirement is implemented
+ */
+#define AP_REQUIREMENT_TRACE(req_id, description) \
+    do { \
+        static bool traced = false; \
+        if (!traced) { \
+            ap::certification::RequirementTrace trace; \
+            trace.requirement_id = req_id; \
+            trace.source_file = __FILE__; \
+            trace.source_line = __LINE__; \
+            trace.function_name = __FUNCTION__; \
+            trace.description = description; \
+            trace.status = ap::certification::VerificationStatus::UNVERIFIED; \
+            ap::certification::CertificationManager::getInstance() \
+                .getTraceabilityMatrix().addTrace(trace); \
+            traced = true; \
+        } \
+    } while(0)
+
+/**
+ * @brief Macro for requirement verification with test evidence
+ * 
+ * This macro updates the verification status of a requirement with
+ * test evidence for certification compliance.
+ * 
+ * @param req_id Requirement ID
+ * @param status Verification status
+ * @param evidence Test evidence description
+ */
+#define AP_REQUIREMENT_VERIFY(req_id, status, evidence) \
+    ap::certification::CertificationManager::getInstance() \
+        .getTraceabilityMatrix().updateVerificationStatus( \
+            req_id, __FILE__, __LINE__, status, evidence)
 
 } // namespace certification
 } // namespace ap

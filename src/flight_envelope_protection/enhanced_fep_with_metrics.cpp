@@ -2,6 +2,7 @@
 #include "fep_performance_metrics.h"
 #include "fep_safety_allocation.h"
 #include "logger.h"
+#include "certification.h"
 #include <memory>
 
 namespace ap {
@@ -38,6 +39,9 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode initialize() override {
+        AP_REQUIREMENT_TRACE("FEP-1.1", "Initialize continuous monitoring of speed, AoA, bank, and pitch angles");
+        AP_REQUIREMENT_TRACE("FEP-3.1", "Initialize DAL A software for envelope protection with MC/DC coverage");
+        
         // Initialize base FEP
         StatusCode status = base_fep_->initialize();
         if (status != StatusCode::OK) {
@@ -88,6 +92,9 @@ public:
      * @return Protected control commands
      */
     ControlCommands protectCommands(const ControlCommands& commands) override {
+        AP_REQUIREMENT_TRACE("FEP-2.1", "Detect envelope exceedance and override within 200ms");
+        AP_REQUIREMENT_TRACE("FEP-1.2", "Override or limit autopilot control inputs for envelope protection");
+        
         auto start_time = std::chrono::steady_clock::now();
         
         // Apply protection through base FEP

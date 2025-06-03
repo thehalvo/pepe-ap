@@ -5,6 +5,7 @@
 #include "performance_metrics.h"
 #include "logger.h"
 #include "subsystem_errors.h"
+#include "certification.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -36,6 +37,9 @@ FlightControlComputer::~FlightControlComputer() {
 
 // Initialize the FCC
 StatusCode FlightControlComputer::initialize() {
+    AP_REQUIREMENT_TRACE("FCC-1.1", "Initialize real-time control algorithms for pitch/roll/yaw control");
+    AP_REQUIREMENT_TRACE("FCC-3.1", "Initialize dual-redundant FCC channels with cross-check logic");
+    
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Initializing Flight Control Computer");
     
     // Initialize the performance metrics manager
@@ -168,6 +172,9 @@ Milliseconds FlightControlComputer::getLastCycleTime() const {
 
 // Main control loop function
 void FlightControlComputer::controlLoop() {
+    AP_REQUIREMENT_TRACE("FCC-2.1", "Execute FCC iteration cycle within 20ms timing constraint");
+    AP_REQUIREMENT_TRACE("FCC-1.2", "Process validated sensor inputs at nominal 50Hz update rate");
+    
     using namespace std::chrono;
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
@@ -414,6 +421,9 @@ void FlightControlComputer::performHealthCheck() {
 
 // Perform comprehensive fault detection with cross-channel analysis
 void FlightControlComputer::performComprehensiveFaultDetection(const SensorData& sensor_data, Milliseconds cycle_time_ms) {
+    AP_REQUIREMENT_TRACE("FCC-3.2", "Detect input data discrepancies within 100ms and switch to fallback mode");
+    AP_REQUIREMENT_TRACE("FCC-3.3", "Ensure healthy channels continue operation without transient disruptions");
+    
     // Collect sensor data from all channels via redundancy manager
     std::vector<SensorData> sensor_data_list;
     std::vector<ControlCommands> commands_list;

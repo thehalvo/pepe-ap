@@ -621,6 +621,10 @@ CertificationVerifier& CertificationManager::getVerifier() {
     return m_verifier;
 }
 
+RequirementsTraceabilityMatrix& CertificationManager::getTraceabilityMatrix() {
+    return m_traceability_matrix;
+}
+
 std::shared_ptr<TimingVerifier> CertificationManager::createTimingVerifier(
     const std::string& component, const std::string& operation) {
     return std::make_shared<TimingVerifier>(component, operation);
@@ -639,50 +643,85 @@ std::shared_ptr<CoverageMonitor> CertificationManager::createCoverageMonitor(
 }
 
 void CertificationManager::initialize() {
+    // Set up detailed requirements from specification
+    std::vector<std::string> expected_requirements = {
+        // FCC Requirements (Section 1)
+        "FCC-1.1", "FCC-1.2", "FCC-1.3",  // Functional Requirements
+        "FCC-2.1", "FCC-2.2", "FCC-2.3", "FCC-2.4",  // Performance Requirements
+        "FCC-3.1", "FCC-3.2", "FCC-3.3", "FCC-3.4",  // Safety & Redundancy Requirements
+        "FCC-4.1", "FCC-4.2",  // Acceptance Criteria
+        
+        // AFD Requirements (Section 2)
+        "AFD-1.1", "AFD-1.2", "AFD-1.3",  // Functional Requirements
+        "AFD-2.1", "AFD-2.2", "AFD-2.3",  // Performance Requirements
+        "AFD-3.1", "AFD-3.2",  // Safety & Partitioning Requirements
+        "AFD-4.1", "AFD-4.2",  // Acceptance Criteria
+        
+        // Sensor Requirements (Section 3)
+        "SENSOR-1.1", "SENSOR-1.2",  // Functional Requirements
+        "SENSOR-2.1", "SENSOR-2.2", "SENSOR-2.3",  // Performance Requirements
+        "SENSOR-3.1", "SENSOR-3.2",  // Safety & Reliability Requirements
+        "SENSOR-4.1", "SENSOR-4.2", "SENSOR-4.3",  // Acceptance Criteria
+        
+        // FEP Requirements (Section 4)
+        "FEP-1.1", "FEP-1.2",  // Functional Requirements
+        "FEP-2.1", "FEP-2.2", "FEP-2.3",  // Performance Requirements
+        "FEP-3.1", "FEP-3.2",  // Safety & ARP4754A Requirements
+        "FEP-4.1", "FEP-4.2", "FEP-4.3",  // Acceptance Criteria
+        
+        // Stall Protection Requirements (Section 5)
+        "STALL-1.1", "STALL-1.2",  // Functional Requirements
+        "STALL-2.1", "STALL-2.2",  // Performance Requirements
+        "STALL-3.1", "STALL-3.2",  // Safety & DO-178C Requirements
+        "STALL-4.1", "STALL-4.2"   // Acceptance Criteria
+    };
+    
+    m_traceability_matrix.setExpectedRequirements(expected_requirements);
+    
     // FCC timing requirements
     TimingRequirement fcc_cycle_req = {
-        "FCC", "cycle", 20, DesignAssuranceLevel::A, "FCC-TIMING-001"
+        "FCC", "cycle", 20, DesignAssuranceLevel::A, "FCC-2.1"
     };
     TimingRequirement fcc_io_req = {
-        "FCC", "io_latency", 40, DesignAssuranceLevel::A, "FCC-TIMING-002"
+        "FCC", "io_latency", 40, DesignAssuranceLevel::A, "FCC-2.2"
     };
     TimingRequirement fcc_fault_req = {
-        "FCC", "fault_detection", 100, DesignAssuranceLevel::A, "FCC-TIMING-003"
+        "FCC", "fault_detection", 100, DesignAssuranceLevel::A, "FCC-3.2"
     };
     
     // AFD timing requirements
     TimingRequirement afd_mode_req = {
-        "AFD", "mode_transition", 1000, DesignAssuranceLevel::B, "AFD-TIMING-001"
+        "AFD", "mode_transition", 1000, DesignAssuranceLevel::B, "AFD-2.1"
     };
     TimingRequirement afd_override_req = {
-        "AFD", "pilot_override", 100, DesignAssuranceLevel::B, "AFD-TIMING-002"
+        "AFD", "pilot_override", 100, DesignAssuranceLevel::B, "AFD-1.3"
     };
     TimingRequirement afd_annunciation_req = {
-        "AFD", "mode_annunciation", 500, DesignAssuranceLevel::B, "AFD-TIMING-003"
+        "AFD", "mode_annunciation", 500, DesignAssuranceLevel::B, "AFD-2.3"
     };
     
     // Sensor timing requirements
     TimingRequirement sensor_update_req = {
-        "SENSOR", "update_rate", 25, DesignAssuranceLevel::B, "SENSOR-TIMING-001"
+        "SENSOR", "update_rate", 25, DesignAssuranceLevel::B, "SENSOR-2.1"
     };
     TimingRequirement sensor_validation_req = {
-        "SENSOR", "validation", 200, DesignAssuranceLevel::B, "SENSOR-TIMING-002"
+        "SENSOR", "validation", 200, DesignAssuranceLevel::B, "SENSOR-1.2"
     };
     TimingRequirement sensor_pipeline_req = {
-        "SENSOR", "pipeline_latency", 50, DesignAssuranceLevel::B, "SENSOR-TIMING-003"
+        "SENSOR", "pipeline_latency", 50, DesignAssuranceLevel::B, "SENSOR-2.3"
     };
     
     // FEP timing requirements
     TimingRequirement fep_intervention_req = {
-        "FEP", "intervention", 200, DesignAssuranceLevel::A, "FEP-TIMING-001"
+        "FEP", "intervention", 200, DesignAssuranceLevel::A, "FEP-2.1"
     };
     
     // Stall protection timing requirements
     TimingRequirement stall_warning_req = {
-        "STALL", "warning", 3000, DesignAssuranceLevel::A, "STALL-TIMING-001"
+        "STALL", "warning", 3000, DesignAssuranceLevel::A, "STALL-2.1"
     };
     TimingRequirement stall_pusher_req = {
-        "STALL", "pusher", 1000, DesignAssuranceLevel::A, "STALL-TIMING-002"
+        "STALL", "pusher", 1000, DesignAssuranceLevel::A, "STALL-2.2"
     };
     
     // Register timing requirements
@@ -701,27 +740,27 @@ void CertificationManager::initialize() {
     
     // FCC coverage requirements
     CoverageRequirement fcc_dal_a_req = {
-        "FCC", DesignAssuranceLevel::A, true, true, true, 100.0, "FCC-COVERAGE-001"
+        "FCC", DesignAssuranceLevel::A, true, true, true, 100.0, "FCC-3.4"
     };
     
     // AFD coverage requirements
     CoverageRequirement afd_dal_b_req = {
-        "AFD", DesignAssuranceLevel::B, false, true, true, 100.0, "AFD-COVERAGE-001"
+        "AFD", DesignAssuranceLevel::B, false, true, true, 100.0, "AFD-3.1"
     };
     
     // Sensor coverage requirements
     CoverageRequirement sensor_dal_b_req = {
-        "SENSOR", DesignAssuranceLevel::B, false, true, true, 100.0, "SENSOR-COVERAGE-001"
+        "SENSOR", DesignAssuranceLevel::B, false, true, true, 100.0, "SENSOR-3.1"
     };
     
     // FEP coverage requirements
     CoverageRequirement fep_dal_a_req = {
-        "FEP", DesignAssuranceLevel::A, true, true, true, 100.0, "FEP-COVERAGE-001"
+        "FEP", DesignAssuranceLevel::A, true, true, true, 100.0, "FEP-3.1"
     };
     
     // Stall protection coverage requirements
     CoverageRequirement stall_dal_a_req = {
-        "STALL", DesignAssuranceLevel::A, true, true, true, 100.0, "STALL-COVERAGE-001"
+        "STALL", DesignAssuranceLevel::A, true, true, true, 100.0, "STALL-3.1"
     };
     
     // Register coverage requirements
@@ -735,46 +774,46 @@ void CertificationManager::initialize() {
     SafetyRequirement fcc_control_loss_req = {
         "FCC", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::A,
         "Redundant channel architecture with cross-check logic",
-        "FCC-SAFETY-001"
+        "FCC-3.1"
     };
     
     SafetyRequirement fcc_fault_detection_req = {
         "FCC", HazardClassification::HAZARDOUS, DesignAssuranceLevel::A,
         "Fault detection and isolation within 100ms",
-        "FCC-SAFETY-002"
+        "FCC-3.2"
     };
     
     // AFD safety requirements
     SafetyRequirement afd_mode_confusion_req = {
         "AFD", HazardClassification::MAJOR, DesignAssuranceLevel::B,
         "Clear mode annunciation and transition logic",
-        "AFD-SAFETY-001"
+        "AFD-3.1"
     };
     
     SafetyRequirement afd_pilot_override_req = {
         "AFD", HazardClassification::HAZARDOUS, DesignAssuranceLevel::A,
         "Immediate pilot override recognition and mode disengagement",
-        "AFD-SAFETY-002"
+        "AFD-1.3"
     };
     
     // FEP safety requirements
     SafetyRequirement fep_envelope_exceedance_req = {
         "FEP", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::A,
         "Continuous monitoring and intervention for envelope exceedances",
-        "FEP-SAFETY-001"
+        "FEP-3.2"
     };
     
     // Stall protection safety requirements
     SafetyRequirement stall_detection_req = {
         "STALL", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::A,
         "Reliable stall detection with at least 5 knots margin",
-        "STALL-SAFETY-001"
+        "STALL-3.1"
     };
     
     SafetyRequirement stall_intervention_req = {
         "STALL", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::A,
         "Automatic intervention if pilot does not correct approach-to-stall",
-        "STALL-SAFETY-002"
+        "STALL-3.2"
     };
     
     // Register safety requirements
@@ -834,6 +873,265 @@ bool CertificationManager::generateCertificationReport(const std::string& output
     report_file.close();
     Logger::info("Certification report generated: " + output_file);
     return true;
+}
+
+// RequirementsTraceabilityMatrix implementation
+RequirementsTraceabilityMatrix::RequirementsTraceabilityMatrix() {
+}
+
+RequirementsTraceabilityMatrix::~RequirementsTraceabilityMatrix() {
+}
+
+void RequirementsTraceabilityMatrix::addTrace(const RequirementTrace& trace) {
+    // Check if trace already exists
+    auto it = std::find_if(m_traces.begin(), m_traces.end(),
+                          [&](const RequirementTrace& existing) {
+                              return existing.requirement_id == trace.requirement_id &&
+                                     existing.source_file == trace.source_file &&
+                                     existing.source_line == trace.source_line;
+                          });
+    
+    if (it != m_traces.end()) {
+        // Update existing trace
+        *it = trace;
+    } else {
+        // Add new trace
+        m_traces.push_back(trace);
+    }
+}
+
+void RequirementsTraceabilityMatrix::addTraces(const std::vector<RequirementTrace>& traces) {
+    for (const auto& trace : traces) {
+        addTrace(trace);
+    }
+}
+
+std::vector<RequirementTrace> RequirementsTraceabilityMatrix::getTracesForRequirement(const std::string& requirement_id) const {
+    std::vector<RequirementTrace> traces;
+    for (const auto& trace : m_traces) {
+        if (trace.requirement_id == requirement_id) {
+            traces.push_back(trace);
+        }
+    }
+    return traces;
+}
+
+std::vector<RequirementTrace> RequirementsTraceabilityMatrix::getTracesInFile(const std::string& source_file) const {
+    std::vector<RequirementTrace> traces;
+    for (const auto& trace : m_traces) {
+        if (trace.source_file == source_file) {
+            traces.push_back(trace);
+        }
+    }
+    return traces;
+}
+
+std::vector<std::string> RequirementsTraceabilityMatrix::getUntracedRequirements() const {
+    std::vector<std::string> untraced;
+    
+    for (const auto& req_id : m_expected_requirements) {
+        bool found = false;
+        for (const auto& trace : m_traces) {
+            if (trace.requirement_id == req_id) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            untraced.push_back(req_id);
+        }
+    }
+    
+    return untraced;
+}
+
+std::vector<std::string> RequirementsTraceabilityMatrix::getOrphanedImplementations() const {
+    std::vector<std::string> orphaned;
+    
+    for (const auto& trace : m_traces) {
+        if (std::find(m_expected_requirements.begin(), m_expected_requirements.end(), 
+                     trace.requirement_id) == m_expected_requirements.end()) {
+            orphaned.push_back(trace.requirement_id + " (" + trace.source_file + ":" + 
+                              std::to_string(trace.source_line) + ")");
+        }
+    }
+    
+    return orphaned;
+}
+
+bool RequirementsTraceabilityMatrix::verifyTraceabilityCoverage() const {
+    return getUntracedRequirements().empty();
+}
+
+std::string RequirementsTraceabilityMatrix::generateTraceabilityReport() const {
+    std::stringstream ss;
+    ss << "Requirements Traceability Matrix Report\n";
+    ss << "======================================\n\n";
+    ss << "Generated: " << getCurrentDateTime() << "\n\n";
+    
+    ss << std::setw(15) << "Requirement ID" << " | ";
+    ss << std::setw(30) << "Source File" << " | ";
+    ss << std::setw(6) << "Line" << " | ";
+    ss << std::setw(25) << "Function" << " | ";
+    ss << std::setw(15) << "Status" << " | ";
+    ss << std::setw(40) << "Description" << "\n";
+    ss << std::string(135, '-') << "\n";
+    
+    for (const auto& trace : m_traces) {
+        std::string status_str;
+        switch (trace.status) {
+            case VerificationStatus::UNVERIFIED: status_str = "UNVERIFIED"; break;
+            case VerificationStatus::VERIFIED: status_str = "VERIFIED"; break;
+            case VerificationStatus::PARTIAL: status_str = "PARTIAL"; break;
+            case VerificationStatus::NON_COMPLIANT: status_str = "NON_COMPLIANT"; break;
+            case VerificationStatus::DEFERRED: status_str = "DEFERRED"; break;
+            case VerificationStatus::NOT_APPLICABLE: status_str = "NOT_APPLICABLE"; break;
+        }
+        
+        // Extract filename from full path
+        std::string filename = trace.source_file;
+        size_t last_slash = filename.find_last_of("/\\");
+        if (last_slash != std::string::npos) {
+            filename = filename.substr(last_slash + 1);
+        }
+        
+        ss << std::setw(15) << trace.requirement_id << " | ";
+        ss << std::setw(30) << filename << " | ";
+        ss << std::setw(6) << trace.source_line << " | ";
+        ss << std::setw(25) << trace.function_name << " | ";
+        ss << std::setw(15) << status_str << " | ";
+        ss << std::setw(40) << trace.description << "\n";
+    }
+    
+    // Summary section
+    ss << "\n\nTraceability Summary\n";
+    ss << "===================\n";
+    ss << "Total Requirements Expected: " << m_expected_requirements.size() << "\n";
+    ss << "Requirements with Traces: " << m_traces.size() << "\n";
+    
+    auto untraced = getUntracedRequirements();
+    ss << "Untraced Requirements: " << untraced.size() << "\n";
+    if (!untraced.empty()) {
+        ss << "Missing traces for: ";
+        for (size_t i = 0; i < untraced.size(); ++i) {
+            if (i > 0) ss << ", ";
+            ss << untraced[i];
+        }
+        ss << "\n";
+    }
+    
+    auto orphaned = getOrphanedImplementations();
+    ss << "Orphaned Implementations: " << orphaned.size() << "\n";
+    if (!orphaned.empty()) {
+        ss << "Orphaned traces: ";
+        for (size_t i = 0; i < orphaned.size(); ++i) {
+            if (i > 0) ss << ", ";
+            ss << orphaned[i];
+        }
+        ss << "\n";
+    }
+    
+    ss << "\nTraceability Coverage: " << 
+        (m_expected_requirements.empty() ? 0.0 : 
+         ((m_expected_requirements.size() - untraced.size()) * 100.0 / m_expected_requirements.size())) 
+       << "%\n";
+    
+    return ss.str();
+}
+
+std::string RequirementsTraceabilityMatrix::generateGapAnalysisReport() const {
+    std::stringstream ss;
+    ss << "Requirements Traceability Gap Analysis\n";
+    ss << "=====================================\n\n";
+    ss << "Generated: " << getCurrentDateTime() << "\n\n";
+    
+    auto untraced = getUntracedRequirements();
+    auto orphaned = getOrphanedImplementations();
+    
+    if (untraced.empty() && orphaned.empty()) {
+        ss << "No traceability gaps found. All requirements are properly traced.\n";
+        return ss.str();
+    }
+    
+    if (!untraced.empty()) {
+        ss << "CRITICAL: Untraced Requirements\n";
+        ss << "===============================\n";
+        ss << "The following requirements have no implementation traces:\n\n";
+        for (const auto& req : untraced) {
+            ss << "  - " << req << "\n";
+        }
+        ss << "\nAction Required: Add AP_REQUIREMENT_TRACE() macros to implementation code.\n\n";
+    }
+    
+    if (!orphaned.empty()) {
+        ss << "WARNING: Orphaned Implementations\n";
+        ss << "=================================\n";
+        ss << "The following implementations reference unknown requirements:\n\n";
+        for (const auto& orphan : orphaned) {
+            ss << "  - " << orphan << "\n";
+        }
+        ss << "\nAction Required: Verify requirement IDs or update expected requirements list.\n\n";
+    }
+    
+    // Verification status analysis
+    int unverified_count = 0;
+    int verified_count = 0;
+    int non_compliant_count = 0;
+    
+    for (const auto& trace : m_traces) {
+        switch (trace.status) {
+            case VerificationStatus::VERIFIED: verified_count++; break;
+            case VerificationStatus::NON_COMPLIANT: non_compliant_count++; break;
+            case VerificationStatus::UNVERIFIED: 
+            case VerificationStatus::PARTIAL:
+            case VerificationStatus::DEFERRED:
+                unverified_count++; break;
+            default: break;
+        }
+    }
+    
+    ss << "Verification Status Summary\n";
+    ss << "===========================\n";
+    ss << "Verified: " << verified_count << "\n";
+    ss << "Unverified/Partial: " << unverified_count << "\n";
+    ss << "Non-Compliant: " << non_compliant_count << "\n";
+    
+    if (unverified_count > 0 || non_compliant_count > 0) {
+        ss << "\nAction Required: Complete verification for all requirement traces.\n";
+    }
+    
+    return ss.str();
+}
+
+void RequirementsTraceabilityMatrix::setExpectedRequirements(const std::vector<std::string>& requirement_ids) {
+    m_expected_requirements = requirement_ids;
+}
+
+void RequirementsTraceabilityMatrix::updateVerificationStatus(const std::string& requirement_id,
+                                                             const std::string& source_file,
+                                                             int source_line,
+                                                             VerificationStatus status,
+                                                             const std::string& evidence) {
+    for (auto& trace : m_traces) {
+        if (trace.requirement_id == requirement_id &&
+            trace.source_file == source_file &&
+            trace.source_line == source_line) {
+            trace.status = status;
+            trace.test_evidence = evidence;
+            return;
+        }
+    }
+    
+    // If trace doesn't exist, create it
+    RequirementTrace trace;
+    trace.requirement_id = requirement_id;
+    trace.source_file = source_file;
+    trace.source_line = source_line;
+    trace.function_name = ""; // Unknown at verification time
+    trace.description = "Verified via test";
+    trace.status = status;
+    trace.test_evidence = evidence;
+    addTrace(trace);
 }
 
 // Helper function to get current date and time
