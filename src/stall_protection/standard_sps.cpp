@@ -1,4 +1,5 @@
 #include "stall_protection.h"
+#include "timing_validation.h"
 #include "certification.h"
 #include <algorithm>
 #include <cmath>
@@ -102,7 +103,14 @@ StatusCode StandardSPS::initialize() {
 }
 
 StatusCode StandardSPS::update(const AircraftState& state) {
+    // Start comprehensive timing validation per DO-178C Section 5.2
+    VALIDATE_FCC_TIMING("StandardSPS", "update");
+    auto timingValidator = TimingValidation::getInstance().createValidator("StandardSPS", "update");
+    
     std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto update_start_time = std::chrono::steady_clock::now();
+    timingValidator.recordPhase("stall_protection_start");
     
     if (!enabled_) {
         state_ = StallProtectionState::NORMAL;
@@ -115,7 +123,8 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     // Store the current state
     current_state_ = state;
     
-    // Calculate AoA margin to stall
+    // Calculate AoA margin to stall with timing validation
+    auto detection_start = std::chrono::steady_clock::now();
     aoa_margin_ = calculateAoAMargin(state);
     
     // Apply low-pass filter to AoA margin to prevent flapping
@@ -141,6 +150,11 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         // Normal operation
         state_ = StallProtectionState::NORMAL;
     }
+    
+    auto detection_time = std::chrono::steady_clock::now() - detection_start;
+    double detectionTimeMs = std::chrono::duration<double, std::milli>(detection_time).count();
+    timingValidator.recordPhase("stall_detection_complete");
+    timingValidator.recordMetric("detection_time_ms", detectionTimeMs);
     
     // Update predictive stall detection
     // Keep track of previous prediction state
@@ -225,9 +239,44 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         }
     }
     
-    // Update stick shaker and pusher
+    // Update stick shaker and pusher with timing validation per Section 5.2
+    auto warning_start = std::chrono::steady_clock::now();
     updateStickShaker(state);
+    auto warning_time = std::chrono::steady_clock::now() - warning_start;
+    double warningTimeMs = std::chrono::duration<double, std::milli>(warning_time).count();
+    
+    auto pusher_start = std::chrono::steady_clock::now();
     updateStickPusher(state);
+    auto pusher_time = std::chrono::steady_clock::now() - pusher_start;
+    double pusherTimeMs = std::chrono::duration<double, std::milli>(pusher_time).count();
+    
+    timingValidator.recordPhase("stick_shaker_update_complete");
+    timingValidator.recordPhase("stick_pusher_update_complete");
+    timingValidator.recordMetric("warning_time_ms", warningTimeMs);
+    timingValidator.recordMetric("pusher_time_ms", pusherTimeMs);
+    
+    // Validate timing requirements per DO-178C Section 5.2
+    // Warning: 3-second warning margin before stall (this validates response time)
+    // Pusher: 1-second activation time for sustained critical AoA
+    VALIDATE_STALL_WARNING(warningTimeMs);
+    VALIDATE_STALL_PUSHER(pusherTimeMs);
+    
+    // Calculate total update time
+    auto total_time = std::chrono::steady_clock::now() - update_start_time;
+    double totalTimeMs = std::chrono::duration<double, std::milli>(total_time).count();
+    timingValidator.recordMetric("total_update_time_ms", totalTimeMs);
+    
+    // Warning: If stall warning timing > 100ms, system might not provide adequate warning
+    if (warningTimeMs > 100.0) {
+        std::cerr << "WARNING: Stall warning timing concern: " << warningTimeMs 
+                  << "ms may impact pilot response time" << std::endl;
+    }
+    
+    // Critical: If pusher activation > 1000ms, violates Section 5.2 requirement
+    if (pusherTimeMs > 1000.0) {
+        std::cerr << "CRITICAL: Stick pusher timing violation: " << pusherTimeMs 
+                  << "ms exceeds 1000ms requirement (Section 5.2)" << std::endl;
+    }
     
     return StatusCode::OK;
 }

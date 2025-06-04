@@ -1,4 +1,5 @@
 #include "sensor_interface.h"
+#include "timing_validation.h"
 #include <algorithm>
 #include <iostream>
 
@@ -59,11 +60,24 @@ StatusCode SensorInterface::initialize() {
 }
 
 StatusCode SensorInterface::update() {
-    auto update_start_time = std::chrono::steady_clock::now();
+    // Start comprehensive timing validation per DO-178C Section 3.2
+    VALIDATE_FCC_TIMING("SensorInterface", "update");
+    auto timingValidator = TimingValidation::getInstance().createValidator("SensorInterface", "update");
     
-    // Read all sensors and add to time synchronization if enabled
+    auto update_start_time = std::chrono::steady_clock::now();
+    timingValidator.recordPhase("sensor_processing_start");
+    
+    // Read all sensors with timing validation for 40Hz requirement (25ms period)
+    auto sensor_read_start = std::chrono::steady_clock::now();
+    
     for (auto& sensor : air_data_sensors_) {
+        auto single_sensor_start = std::chrono::steady_clock::now();
         sensor->read();
+        auto single_sensor_time = std::chrono::steady_clock::now() - single_sensor_start;
+        double sensorReadTimeMs = std::chrono::duration<double, std::milli>(single_sensor_time).count();
+        
+        // Validate individual sensor read time per Section 3.2 (should be << 25ms for 40Hz)
+        VALIDATE_SENSOR_PROCESSING(sensor->getName(), sensorReadTimeMs);
         
         if (time_sync_enabled_ && sensor->isValid()) {
             // Create timestamped sensor data for time synchronization
@@ -83,8 +97,16 @@ StatusCode SensorInterface::update() {
         }
     }
     
+    timingValidator.recordPhase("air_data_sensors_complete");
+    
     for (auto& sensor : inertial_sensors_) {
+        auto single_sensor_start = std::chrono::steady_clock::now();
         sensor->read();
+        auto single_sensor_time = std::chrono::steady_clock::now() - single_sensor_start;
+        double sensorReadTimeMs = std::chrono::duration<double, std::milli>(single_sensor_time).count();
+        
+        // Validate individual sensor read time per Section 3.2 (should be << 25ms for 40Hz)
+        VALIDATE_SENSOR_PROCESSING(sensor->getName(), sensorReadTimeMs);
         
         if (time_sync_enabled_ && sensor->isValid()) {
             // Create timestamped sensor data for time synchronization
@@ -166,7 +188,11 @@ StatusCode SensorInterface::update() {
         }
     }
     
-    // Calculate averages from valid sensors
+    timingValidator.recordPhase("inertial_sensors_complete");
+    
+    // Calculate averages from valid sensors with fusion timing validation
+    auto fusion_start = std::chrono::steady_clock::now();
+    
     if (valid_air_data_count > 0) {
         new_sensor_data.state.airspeed = total_airspeed / valid_air_data_count;
         new_sensor_data.state.altitude = total_altitude / valid_air_data_count;
@@ -195,14 +221,62 @@ StatusCode SensorInterface::update() {
         new_sensor_data.rates_valid = true;
     }
     
-    // Validate the sensor data
-    if (validateSensorData(new_sensor_data)) {
+    auto fusion_time = std::chrono::steady_clock::now() - fusion_start;
+    double fusionTimeMs = std::chrono::duration<double, std::milli>(fusion_time).count();
+    timingValidator.recordPhase("data_fusion_complete");
+    timingValidator.recordMetric("fusion_time_ms", fusionTimeMs);
+    
+    // Validate the sensor data with fault detection timing validation per Section 3.1 (≤ 200ms)
+    auto validation_start = std::chrono::steady_clock::now();
+    bool dataValid = validateSensorData(new_sensor_data);
+    auto validation_time = std::chrono::steady_clock::now() - validation_start;
+    double validationTimeMs = std::chrono::duration<double, std::milli>(validation_time).count();
+    
+    // Validate fault detection timing per DO-178C Section 3.1 (≤ 200ms)
+    VALIDATE_SENSOR_FAULT_DETECTION("SensorInterface", validationTimeMs);
+    
+    if (validationTimeMs > 200.0) {
+        std::cerr << "WARNING: Sensor fault detection timing violation: " << validationTimeMs 
+                  << "ms exceeds 200ms requirement (Section 3.1)" << std::endl;
+    }
+    
+    timingValidator.recordPhase("validation_complete");
+    timingValidator.recordMetric("validation_time_ms", validationTimeMs);
+    
+    // Calculate total pipeline latency per Section 3.2 (≤ 50ms)
+    auto total_latency = std::chrono::steady_clock::now() - update_start_time;
+    double totalLatencyMs = std::chrono::duration<double, std::milli>(total_latency).count();
+    
+    // Validate total pipeline latency per DO-178C Section 3.2 (≤ 50ms)
+    VALIDATE_SENSOR_LATENCY("SensorInterface", totalLatencyMs);
+    
+    if (totalLatencyMs > 50.0) {
+        std::cerr << "WARNING: Sensor pipeline latency violation: " << totalLatencyMs 
+                  << "ms exceeds 50ms requirement (Section 3.2)" << std::endl;
+    }
+    
+    timingValidator.recordMetric("total_latency_ms", totalLatencyMs);
+    
+    // Validate 40Hz processing requirement (period should be ≤ 25ms)
+    static auto last_update_time = std::chrono::steady_clock::now();
+    auto period = update_start_time - last_update_time;
+    double periodMs = std::chrono::duration<double, std::milli>(period).count();
+    last_update_time = update_start_time;
+    
+    if (periodMs > 25.0) {
+        std::cerr << "WARNING: Sensor processing rate violation: " << periodMs 
+                  << "ms period exceeds 25ms for 40Hz requirement (Section 3.2)" << std::endl;
+    }
+    
+    timingValidator.recordMetric("update_period_ms", periodMs);
+    
+    if (dataValid) {
         // Update the current sensor data
         std::lock_guard<std::mutex> lock(mutex_);
         current_sensor_data_ = new_sensor_data;
         return StatusCode::OK;
     } else {
-        // Invalid sensor data
+        // Invalid sensor data - fault detected
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
 }

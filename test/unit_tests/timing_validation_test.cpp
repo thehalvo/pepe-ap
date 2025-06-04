@@ -1,0 +1,444 @@
+#include <gtest/gtest.h>
+#include <chrono>
+#include <thread>
+#include "timing_validation.h"
+#include "timing_validation_system.cpp"
+
+using namespace ap;
+using namespace std::chrono_literals;
+
+/**
+ * @brief Comprehensive timing validation test suite for DO-178C compliance
+ * 
+ * This test suite validates that all timing requirements are properly enforced
+ * and that the timing validation framework functions correctly.
+ */
+class TimingValidationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Initialize the comprehensive timing validation system
+        TimingValidationSystem::initializeComprehensiveTimingValidation();
+        
+        // Get reference to the timing validator
+        validator_ = &TimingValidation::getInstance();
+    }
+    
+    void TearDown() override {
+        // Reset validation state for next test
+        validator_ = nullptr;
+    }
+    
+    TimingValidation* validator_;
+};
+
+/**
+ * @brief Test FCC timing validation per Section 1.2 & 1.3
+ */
+TEST_F(TimingValidationTest, FCCTimingValidation) {
+    // Test FCC cycle time requirement (≤ 20ms)
+    {
+        auto timingValidator = validator_->createValidator("FlightControlComputer", "controlLoop");
+        
+        // Simulate FCC cycle processing
+        std::this_thread::sleep_for(15ms); // Within requirement
+        
+        // Validator should report compliance
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test FCC cycle time violation (> 20ms)
+    {
+        auto timingValidator = validator_->createValidator("FlightControlComputer", "controlLoop");
+        
+        // Simulate slow FCC cycle processing
+        std::this_thread::sleep_for(25ms); // Violates requirement
+        
+        // Validator should report violation
+        EXPECT_FALSE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test FCC total loop delay requirement (≤ 40ms)
+    {
+        auto timingValidator = validator_->createValidator("FlightControlComputer", "sensorToActuatorLoop");
+        
+        // Simulate total loop processing
+        std::this_thread::sleep_for(35ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Verify specific timing validation functions
+    FCCTimingValidation::validateCycleTime(15.0); // Should pass
+    FCCTimingValidation::validateCycleTime(25.0); // Should log violation
+    
+    FCCTimingValidation::validateLoopDelay(35.0); // Should pass
+    FCCTimingValidation::validateLoopDelay(45.0); // Should log violation
+    
+    EXPECT_EQ(FCCTimingValidation::getViolationCount(), 2); // Two violations logged
+}
+
+/**
+ * @brief Test Flight Director timing validation per Section 2.1 & 2.2
+ */
+TEST_F(TimingValidationTest, AFDTimingValidation) {
+    // Test mode engagement timing requirement (≤ 1000ms)
+    {
+        auto timingValidator = validator_->createValidator("AutopilotFlightDirector", "engageMode");
+        
+        // Simulate mode engagement processing
+        std::this_thread::sleep_for(800ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test pilot override timing requirement (≤ 100ms)
+    {
+        auto timingValidator = validator_->createValidator("AutopilotFlightDirector", "processInputs");
+        
+        // Simulate pilot override processing
+        std::this_thread::sleep_for(50ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test annunciation timing requirement (≤ 500ms)
+    {
+        auto timingValidator = validator_->createValidator("ModeAnnunciationManager", "processAnnunciationTiming");
+        
+        // Simulate annunciation processing
+        std::this_thread::sleep_for(300ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test specific AFD timing validation functions
+    AFDTimingValidation::ModeTransitionTiming modeTransition;
+    modeTransition.fromMode = AutopilotMode::NONE;
+    modeTransition.toMode = AutopilotMode::ALTITUDE_HOLD;
+    modeTransition.transitionTimeMs = 800.0; // Within limit
+    modeTransition.annunciationTimeMs = 300.0; // Within limit
+    modeTransition.transitionCompliant = true;
+    modeTransition.annunciationCompliant = true;
+    modeTransition.timestamp = std::chrono::system_clock::now();
+    
+    AFDTimingValidation::validateModeTransition(modeTransition);
+    
+    AFDTimingValidation::PilotOverrideTiming pilotOverride;
+    pilotOverride.detectionTimeMs = 30.0;
+    pilotOverride.responseTimeMs = 60.0; // Within 100ms limit
+    pilotOverride.withinRequirement = true;
+    pilotOverride.timestamp = std::chrono::system_clock::now();
+    
+    AFDTimingValidation::validatePilotOverride(pilotOverride);
+    
+    EXPECT_TRUE(AFDTimingValidation::isTransitionTimingCompliant());
+    EXPECT_TRUE(AFDTimingValidation::isOverrideTimingCompliant());
+}
+
+/**
+ * @brief Test Sensor Interface timing validation per Section 3.1 & 3.2
+ */
+TEST_F(TimingValidationTest, SensorTimingValidation) {
+    // Test sensor processing timing requirement (40Hz = ≤ 25ms)
+    {
+        auto timingValidator = validator_->createValidator("SensorInterface", "update");
+        
+        // Simulate sensor processing
+        std::this_thread::sleep_for(20ms); // Within requirement for 40Hz
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test sensor pipeline latency requirement (≤ 50ms)
+    {
+        auto timingValidator = validator_->createValidator("SensorInterface", "sensorPipeline");
+        
+        // Simulate sensor pipeline processing
+        std::this_thread::sleep_for(40ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test sensor fault detection timing requirement (≤ 200ms)
+    {
+        auto timingValidator = validator_->createValidator("SensorInterface", "faultDetection");
+        
+        // Simulate fault detection processing
+        std::this_thread::sleep_for(150ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test specific sensor timing validation functions
+    SensorTimingValidation::validateProcessingTime("AirDataSensor", 15.0); // Should pass
+    SensorTimingValidation::validateLatency("InertialSensor", 35.0); // Should pass
+    SensorTimingValidation::validateFaultDetection("PitotStatic", 120.0); // Should pass
+    
+    // Test violations
+    SensorTimingValidation::validateProcessingTime("SlowSensor", 30.0); // Should violate 25ms limit
+    SensorTimingValidation::validateLatency("SlowPipeline", 60.0); // Should violate 50ms limit
+    SensorTimingValidation::validateFaultDetection("SlowFaultDetector", 250.0); // Should violate 200ms limit
+    
+    EXPECT_FALSE(SensorTimingValidation::isProcessingCompliant("SlowSensor"));
+    EXPECT_FALSE(SensorTimingValidation::isLatencyCompliant("SlowPipeline"));
+    EXPECT_FALSE(SensorTimingValidation::isFaultDetectionCompliant("SlowFaultDetector"));
+}
+
+/**
+ * @brief Test FEP timing validation per Section 4.1 & 4.2
+ */
+TEST_F(TimingValidationTest, FEPTimingValidation) {
+    // Test FEP intervention timing requirement (≤ 200ms)
+    {
+        auto timingValidator = validator_->createValidator("FlightEnvelopeProtection", "protectCommands");
+        
+        // Simulate FEP intervention processing
+        std::this_thread::sleep_for(150ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test FEP monitoring timing requirement (≤ 50ms)
+    {
+        auto timingValidator = validator_->createValidator("FlightEnvelopeProtection", "update");
+        
+        // Simulate FEP monitoring processing
+        std::this_thread::sleep_for(30ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test specific FEP timing validation functions
+    FEPTimingValidation::FEPInterventionTiming intervention;
+    intervention.envelopeParameter = "AoA";
+    intervention.detectionTimeMs = 50.0;
+    intervention.interventionTimeMs = 100.0;
+    intervention.totalResponseTimeMs = 150.0; // Within 200ms limit
+    intervention.interventionCompliant = true;
+    intervention.timestamp = std::chrono::system_clock::now();
+    
+    FEPTimingValidation::validateIntervention(intervention);
+    
+    EXPECT_TRUE(FEPTimingValidation::isInterventionTimingCompliant());
+    EXPECT_LE(FEPTimingValidation::getAverageInterventionTime(), 200.0);
+}
+
+/**
+ * @brief Test Stall Protection timing validation per Section 5.1 & 5.2
+ */
+TEST_F(TimingValidationTest, StallProtectionTimingValidation) {
+    // Test stall warning timing requirement (fast response)
+    {
+        auto timingValidator = validator_->createValidator("StallProtectionSystem", "updateStickShaker");
+        
+        // Simulate stall warning processing
+        std::this_thread::sleep_for(50ms); // Within reasonable time for warning
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test stick pusher activation timing requirement (≤ 1000ms)
+    {
+        auto timingValidator = validator_->createValidator("StallProtectionSystem", "updateStickPusher");
+        
+        // Simulate stick pusher processing
+        std::this_thread::sleep_for(800ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test stall detection timing requirement (≤ 50ms)
+    {
+        auto timingValidator = validator_->createValidator("StallProtectionSystem", "update");
+        
+        // Simulate stall detection processing
+        std::this_thread::sleep_for(30ms); // Within requirement
+        
+        EXPECT_TRUE(timingValidator.isWithinRequirement());
+    }
+    
+    // Test specific stall protection timing validation functions
+    StallProtectionTimingValidation::validateWarningTime(60.0); // Should pass
+    StallProtectionTimingValidation::validatePusherActivation(800.0); // Should pass
+    
+    // Test violations
+    StallProtectionTimingValidation::validateWarningTime(150.0); // Should violate 100ms limit
+    StallProtectionTimingValidation::validatePusherActivation(1200.0); // Should violate 1000ms limit
+    
+    EXPECT_FALSE(StallProtectionTimingValidation::isWarningTimingCompliant());
+    EXPECT_FALSE(StallProtectionTimingValidation::isPusherTimingCompliant());
+}
+
+/**
+ * @brief Test timing validation framework functionality
+ */
+TEST_F(TimingValidationTest, TimingValidationFramework) {
+    // Test requirement registration
+    TimingValidation::TimingRequirement testReq;
+    testReq.requirementId = "TEST-TIME-001";
+    testReq.componentName = "TestComponent";
+    testReq.functionName = "testFunction";
+    testReq.maxTimeMs = 100.0;
+    testReq.warningThresholdMs = 80.0;
+    testReq.dal = DevelopmentAssuranceLevel::A;
+    testReq.description = "Test timing requirement";
+    testReq.enabled = true;
+    
+    validator_->registerRequirement(testReq);
+    
+    // Test timing measurement
+    TimingValidation::TimingMeasurement measurement;
+    measurement.startTime = std::chrono::high_resolution_clock::now() - std::chrono::milliseconds(50);
+    measurement.endTime = std::chrono::high_resolution_clock::now();
+    measurement.executionTimeMs = 50.0;
+    measurement.componentName = "TestComponent";
+    measurement.functionName = "testFunction";
+    measurement.iterationCount = 1;
+    
+    validator_->recordTiming(measurement);
+    
+    // Test compliance validation
+    EXPECT_TRUE(validator_->validateTiming("TestComponent", "testFunction", 80.0)); // Within limit
+    EXPECT_FALSE(validator_->validateTiming("TestComponent", "testFunction", 120.0)); // Exceeds limit
+    
+    // Test statistics
+    auto componentStats = validator_->getComponentStats("TestComponent");
+    EXPECT_EQ(componentStats.componentName, "TestComponent");
+    EXPECT_GT(componentStats.totalMeasurements, 0);
+    
+    // Test system health
+    auto systemHealth = validator_->getSystemHealth();
+    EXPECT_GT(systemHealth.overallComplianceRate, 0.0);
+    EXPECT_LE(systemHealth.overallComplianceRate, 1.0);
+}
+
+/**
+ * @brief Test timing violation detection and reporting
+ */
+TEST_F(TimingValidationTest, TimingViolationDetection) {
+    bool violationDetected = false;
+    
+    // Set up violation callback
+    validator_->setViolationCallback([&violationDetected](const TimingValidation::TimingViolation& violation) {
+        violationDetected = true;
+        EXPECT_EQ(violation.componentName, "TestComponent");
+        EXPECT_EQ(violation.functionName, "slowFunction");
+        EXPECT_GT(violation.excessTimeMs, 0.0);
+    });
+    
+    // Register a tight timing requirement
+    TimingValidation::TimingRequirement tightReq;
+    tightReq.requirementId = "TEST-TIGHT-001";
+    tightReq.componentName = "TestComponent";
+    tightReq.functionName = "slowFunction";
+    tightReq.maxTimeMs = 10.0; // Very tight requirement
+    tightReq.warningThresholdMs = 8.0;
+    tightReq.dal = DevelopmentAssuranceLevel::A;
+    tightReq.description = "Tight timing requirement for testing";
+    tightReq.enabled = true;
+    
+    validator_->registerRequirement(tightReq);
+    
+    // Create a timing measurement that violates the requirement
+    {
+        auto timingValidator = validator_->createValidator("TestComponent", "slowFunction");
+        std::this_thread::sleep_for(15ms); // Exceeds 10ms limit
+    }
+    
+    // Verify violation was detected
+    EXPECT_TRUE(violationDetected);
+    
+    // Check violation records
+    auto violations = validator_->getViolations("TestComponent");
+    EXPECT_GT(violations.size(), 0);
+    
+    auto systemHealth = validator_->getSystemHealth();
+    EXPECT_GT(systemHealth.totalViolations, 0);
+}
+
+/**
+ * @brief Test comprehensive system timing compliance
+ */
+TEST_F(TimingValidationTest, SystemTimingCompliance) {
+    // Simulate system operation with various components
+    
+    // Simulate compliant FCC operation
+    for (int i = 0; i < 10; ++i) {
+        auto timingValidator = validator_->createValidator("FlightControlComputer", "controlLoop");
+        std::this_thread::sleep_for(10ms); // Well within 20ms limit
+    }
+    
+    // Simulate compliant AFD operation
+    for (int i = 0; i < 5; ++i) {
+        auto timingValidator = validator_->createValidator("AutopilotFlightDirector", "processInputs");
+        std::this_thread::sleep_for(30ms); // Well within 100ms limit
+    }
+    
+    // Simulate compliant sensor operation
+    for (int i = 0; i < 20; ++i) {
+        auto timingValidator = validator_->createValidator("SensorInterface", "update");
+        std::this_thread::sleep_for(15ms); // Well within 25ms limit for 40Hz
+    }
+    
+    // Check overall system compliance
+    auto systemHealth = validator_->getSystemHealth();
+    EXPECT_TRUE(systemHealth.systemHealthy);
+    EXPECT_GT(systemHealth.overallComplianceRate, 0.95); // Should be > 95%
+    EXPECT_EQ(systemHealth.criticalViolations, 0); // No critical violations
+    
+    // Verify system compliance check
+    EXPECT_TRUE(TimingValidationSystem::verifySystemTimingCompliance());
+}
+
+/**
+ * @brief Performance test for timing validation overhead
+ */
+TEST_F(TimingValidationTest, TimingValidationOverhead) {
+    const int iterations = 1000;
+    
+    // Measure overhead of timing validation
+    auto start = std::chrono::high_resolution_clock::now();
+    
+    for (int i = 0; i < iterations; ++i) {
+        auto timingValidator = validator_->createValidator("PerformanceTest", "testFunction");
+        // Minimal work
+        std::this_thread::sleep_for(1ms);
+    }
+    
+    auto end = std::chrono::high_resolution_clock::now();
+    auto totalTime = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+    auto avgOverhead = totalTime / iterations;
+    
+    // Timing validation overhead should be minimal (< 100 microseconds per measurement)
+    EXPECT_LT(avgOverhead, 100);
+    
+    std::cout << "Timing validation overhead: " << avgOverhead << " microseconds per measurement" << std::endl;
+}
+
+/**
+ * @brief Test report generation functionality
+ */
+TEST_F(TimingValidationTest, ReportGeneration) {
+    // Generate some timing data
+    for (int i = 0; i < 5; ++i) {
+        auto timingValidator = validator_->createValidator("ReportTest", "function1");
+        std::this_thread::sleep_for(10ms);
+    }
+    
+    // Generate reports
+    std::string reportFile = "/tmp/timing_validation_test_report.txt";
+    validator_->generateComplianceReport(reportFile);
+    
+    // Check that report file exists and has content
+    std::ifstream report(reportFile);
+    EXPECT_TRUE(report.is_open());
+    
+    std::string line;
+    std::getline(report, line);
+    EXPECT_FALSE(line.empty()); // Report should have content
+    
+    report.close();
+    
+    // Test system-wide report generation
+    TimingValidationSystem::generateTimingValidationReport("/tmp/system_timing_report.txt");
+}

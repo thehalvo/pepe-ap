@@ -1,6 +1,7 @@
 #include "flight_envelope_protection.h"
 #include "fep_performance_metrics.h"
 #include "fep_safety_allocation.h"
+#include "timing_validation.h"
 #include "logger.h"
 #include "certification.h"
 #include <memory>
@@ -95,10 +96,28 @@ public:
         AP_REQUIREMENT_TRACE("FEP-2.1", "Detect envelope exceedance and override within 200ms");
         AP_REQUIREMENT_TRACE("FEP-1.2", "Override or limit autopilot control inputs for envelope protection");
         
-        auto start_time = std::chrono::steady_clock::now();
+        // Start comprehensive timing validation per DO-178C Section 4.2 (≤ 200ms intervention)
+        VALIDATE_FCC_TIMING("EnhancedFEPWithMetrics", "protectCommands");
+        auto timingValidator = TimingValidation::getInstance().createValidator("EnhancedFEPWithMetrics", "protectCommands");
         
-        // Apply protection through base FEP
+        auto start_time = std::chrono::steady_clock::now();
+        timingValidator.recordPhase("envelope_protection_start");
+        
+        // Detect envelope exceedance with timing validation
+        auto detection_start = std::chrono::steady_clock::now();
+        bool envelopeExceeded = detectEnvelopeExceedance(current_state_);
+        auto detection_time = std::chrono::steady_clock::now() - detection_start;
+        double detectionTimeMs = std::chrono::duration<double, std::milli>(detection_time).count();
+        
+        timingValidator.recordPhase("envelope_detection_complete");
+        timingValidator.recordMetric("detection_time_ms", detectionTimeMs);
+        
         ControlCommands protected_commands = base_fep_->protectCommands(commands);
+        auto intervention_time = std::chrono::steady_clock::now() - intervention_start;
+        double interventionTimeMs = std::chrono::duration<double, std::milli>(intervention_time).count();
+        
+        timingValidator.recordPhase("envelope_protection_complete");
+        timingValidator.recordMetric("intervention_time_ms", interventionTimeMs);
         
         // Check if any protection was applied
         bool protection_applied = isProtectionApplied(commands, protected_commands);
@@ -117,13 +136,26 @@ public:
             recordAccuracyMetrics();
         }
         
-        // Check timing compliance (200ms requirement)
-        auto end_time = std::chrono::steady_clock::now();
-        auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+        // Calculate total response time (detection + intervention)
+        auto total_time = std::chrono::steady_clock::now() - start_time;
+        double totalResponseTimeMs = std::chrono::duration<double, std::milli>(total_time).count();
         
-        if (duration_ms > 200) {
+        timingValidator.recordMetric("total_response_time_ms", totalResponseTimeMs);
+        
+        // Validate FEP intervention timing per DO-178C Section 4.2 (≤ 200ms)
+        std::string envelopeParam = determineEnvelopeParameter(current_state_);
+        VALIDATE_FEP_INTERVENTION(envelopeParam, detectionTimeMs, interventionTimeMs);
+        
+        if (totalResponseTimeMs > 200.0) {
+            Logger::getInstance().log(LogLevel::ERROR,
+                "CRITICAL: FEP intervention timing violation: " + std::to_string(totalResponseTimeMs) + 
+                "ms exceeds 200ms requirement (Section 4.2)");
+        }
+        
+        if (detectionTimeMs > 50.0) {
             Logger::getInstance().log(LogLevel::WARNING,
-                "FEP protection timing violation: " + std::to_string(duration_ms) + "ms (req: 200ms)");
+                "FEP detection timing concern: " + std::to_string(detectionTimeMs) + 
+                "ms may be too slow for timely intervention");
         }
         
         return protected_commands;

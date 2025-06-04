@@ -83,6 +83,28 @@ target_link_libraries(performance_measurement_tests
 # Add test to ctest
 add_test(NAME PerformanceMeasurementTests COMMAND performance_measurement_tests)
 
+# Build timing validation tests
+add_executable(timing_validation_tests 
+    timing_validation_test.cpp
+)
+
+target_include_directories(timing_validation_tests
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(timing_validation_tests
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+# Add test to ctest
+add_test(NAME TimingValidationTests COMMAND timing_validation_tests)
+
 # Add comprehensive certification test
 add_executable(comprehensive_certification_test
     comprehensive_certification_test.cpp

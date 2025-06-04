@@ -1,4 +1,5 @@
 #include "autopilot_flight_director.h"
+#include "timing_validation.h"
 #include <chrono>
 #include <iostream>
 
@@ -177,28 +178,70 @@ StatusCode AutopilotFlightDirector::initialize() {
 }
 
 StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, const ControlCommands& pilot_input) {
+    // Start comprehensive timing validation for pilot override detection per DO-178C Section 2.1
+    VALIDATE_FCC_TIMING("AutopilotFlightDirector", "processInputs");
+    auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "processInputs");
+    
     std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Record processing start time for pilot override detection
+    auto processing_start_time = std::chrono::steady_clock::now();
+    timingValidator.recordPhase("input_processing_start");
     
     // Process flight phase state machine first - this determines valid modes for current flight phase
     StatusCode phase_result = processFlightPhaseStateMachine(state);
     if (phase_result != StatusCode::OK) {
         return phase_result;
     }
+    timingValidator.recordPhase("flight_phase_processing_complete");
     
     // Process timing enforcement - this ensures compliance with DO-178C timing requirements
     processTimingEnforcement();
+    timingValidator.recordPhase("timing_enforcement_complete");
     
     // Process annunciation timing with mode-specific requirements
     if (annunciation_manager_) {
+        auto annunciation_start = std::chrono::steady_clock::now();
         StatusCode annunciation_result = annunciation_manager_->processAnnunciationTiming();
+        auto annunciation_time = std::chrono::steady_clock::now() - annunciation_start;
+        double annunciationTimeMs = std::chrono::duration<double, std::milli>(annunciation_time).count();
+        
+        // Validate annunciation timing per Section 2.2 (≤ 500ms)
+        if (annunciationTimeMs > 500.0) {
+            std::cerr << "WARNING: Annunciation timing violation: " << annunciationTimeMs 
+                      << "ms exceeds 500ms requirement (Section 2.2)" << std::endl;
+        }
+        
         if (annunciation_result != StatusCode::OK) {
             // Log annunciation timing issues but don't fail the entire process
             std::cerr << "WARNING: Annunciation timing issues detected" << std::endl;
         }
+        
+        timingValidator.recordMetric("annunciation_time_ms", annunciationTimeMs);
+    }
+    timingValidator.recordPhase("annunciation_processing_complete");
+    
+    // Process advanced pilot override detection with timing validation per Section 2.1
+    auto override_start_time = std::chrono::steady_clock::now();
+    StatusCode override_result = processAdvancedPilotOverride(pilot_input, state);
+    auto override_time = std::chrono::steady_clock::now() - override_start_time;
+    double overrideTimeMs = std::chrono::duration<double, std::milli>(override_time).count();
+    
+    // Record pilot override timing metrics
+    timing_metrics_["pilot_override_time_ms"] = overrideTimeMs;
+    timingValidator.recordMetric("pilot_override_time_ms", overrideTimeMs);
+    
+    // Validate pilot override timing per DO-178C Section 2.1 (≤ 100ms)
+    VALIDATE_AFD_PILOT_OVERRIDE(overrideTimeMs, overrideTimeMs);
+    
+    if (overrideTimeMs > 100.0) {
+        std::cerr << "CRITICAL: Pilot override timing violation: " << overrideTimeMs 
+                  << "ms exceeds 100ms requirement (Section 2.1)" << std::endl;
+        // Continue processing - pilot override detection should not fail due to timing
     }
     
-    // Process advanced pilot override detection with graceful transitions
-    StatusCode override_result = processAdvancedPilotOverride(pilot_input, state);
+    timingValidator.recordPhase("pilot_override_processing_complete");
+    
     if (override_result != StatusCode::OK) {
         return override_result;
     }
@@ -260,27 +303,60 @@ StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
 }
 
 StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
+    // Start comprehensive timing validation per DO-178C Section 2.2
+    VALIDATE_FCC_TIMING("AutopilotFlightDirector", "engageMode");
+    auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "engageMode");
+    
     std::lock_guard<std::mutex> lock(mutex_);
     
-    // Direct engagement with immediate timing validation
+    // Record engagement start time for metrics
     auto engagement_start_time = std::chrono::steady_clock::now();
+    timingValidator.recordPhase("validation_start");
     
     // Check if the transition is valid
     if (!isTransitionValid(active_mode_, mode)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
+    timingValidator.recordPhase("transition_validation_complete");
     
-    // Perform the mode transition
+    // Perform the mode transition with timing tracking
     StatusCode result = performTransition(mode);
+    timingValidator.recordPhase("mode_transition_complete");
     
-    // Record timing metric for certification
+    // Calculate engagement timing
     auto engagement_time = std::chrono::steady_clock::now() - engagement_start_time;
-    timing_metrics_["mode_engagement_time_ms"] = std::chrono::duration<double, std::milli>(engagement_time).count();
+    double engagementTimeMs = std::chrono::duration<double, std::milli>(engagement_time).count();
+    timing_metrics_["mode_engagement_time_ms"] = engagementTimeMs;
     
-    // Verify engagement timing requirement (≤ 1 second)
-    if (engagement_time > TimingConstraints::MODE_ENGAGEMENT_TIMEOUT) {
-        std::cerr << "WARNING: Mode engagement timing exceeded 1 second requirement" << std::endl;
+    // Start annunciation timing validation
+    auto annunciation_start_time = std::chrono::steady_clock::now();
+    
+    // Update mode annunciation with timing validation
+    updateModeAnnunciation(mode, true, false);
+    
+    // Calculate annunciation timing
+    auto annunciation_time = std::chrono::steady_clock::now() - annunciation_start_time;
+    double annunciationTimeMs = std::chrono::duration<double, std::milli>(annunciation_time).count();
+    timing_metrics_["annunciation_time_ms"] = annunciationTimeMs;
+    
+    timingValidator.recordPhase("annunciation_complete");
+    timingValidator.recordMetric("engagement_time_ms", engagementTimeMs);
+    timingValidator.recordMetric("annunciation_time_ms", annunciationTimeMs);
+    
+    // Validate against DO-178C timing requirements using new validation framework
+    VALIDATE_AFD_MODE_TRANSITION(active_mode_, mode, engagementTimeMs, annunciationTimeMs);
+    
+    // Check timing compliance
+    if (engagementTimeMs > 1000.0) {
+        std::cerr << "CRITICAL: Mode engagement timing violation: " << engagementTimeMs 
+                  << "ms exceeds 1000ms requirement (Section 2.2)" << std::endl;
         return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    
+    if (annunciationTimeMs > 500.0) {
+        std::cerr << "WARNING: Annunciation timing violation: " << annunciationTimeMs 
+                  << "ms exceeds 500ms requirement (Section 2.2)" << std::endl;
+        // Continue - annunciation timing is not critical for mode engagement
     }
     
     return result;
