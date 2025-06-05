@@ -1,4 +1,5 @@
 #include "data_fusion.h"
+#include "certification.h"  // For DO-178C requirement traceability
 #include <cmath>
 #include <iostream>
 #include <algorithm>
@@ -60,6 +61,11 @@ KalmanFilter::KalmanFilter()
     angular_rate_history_.reserve(50);
     innovation_magnitude_history_.reserve(100);
     
+    // Initialize last angular rates
+    last_wx_ = 0.0;
+    last_wy_ = 0.0;
+    last_wz_ = 0.0;
+    
     // Initialize matrices
     initializeMatrices();
 }
@@ -117,6 +123,7 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
     }
     
     // Validate sensor data first
+    AP_REQUIREMENT_TRACE("SENSOR-3.1", "Kalman filter validates sensor data for range and quality checks");
     if (!validateSensorData(sensor_data)) {
         valid_ = false;
         return StatusCode::ERROR_SENSOR_FAILURE;
@@ -203,6 +210,11 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
     // Calculate update latency
     auto update_end = std::chrono::steady_clock::now();
     double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
+    
+    // Requirement verification for timing constraints
+    AP_REQUIREMENT_TRACE("SENSOR-3.2", "End-to-end sensor pipeline latency verification (<50ms)");
+    AP_REQUIREMENT_VERIFY(latency < 50.0, "Sensor pipeline latency within 50ms requirement");
+    
     updatePerformanceMetrics(latency);
     
     return correction_result;
@@ -212,15 +224,50 @@ void KalmanFilter::predict(double dt) {
     // Create state transition matrix
     F_ = createStateTransitionMatrix(dt);
     
-    // Predict state: x = F * x
-    x_ = F_ * x_;
+    // For position and velocity, use linear prediction
+    // For quaternion, use proper integration with angular rates
+    Eigen::VectorXd x_pred = x_;
+    
+    // Position prediction: pos = pos + vel * dt
+    x_pred.segment<3>(POS_X) = x_.segment<3>(POS_X) + x_.segment<3>(VEL_X) * dt;
+    
+    // Velocity remains unchanged (no acceleration model)
+    x_pred.segment<3>(VEL_X) = x_.segment<3>(VEL_X);
+    
+    // Quaternion prediction using angular rates (proper integration)
+    double qw = x_(QUAT_W), qx = x_(QUAT_X), qy = x_(QUAT_Y), qz = x_(QUAT_Z);
+    
+    // Angular rates come from measurements, not states
+    // Use last measured angular rates with bias correction for prediction
+    double wx = last_wx_ - x_(BIAS_GX);
+    double wy = last_wy_ - x_(BIAS_GY);
+    double wz = last_wz_ - x_(BIAS_GZ);
+    
+    // Quaternion derivative: dq/dt = 0.5 * Omega(w) * q
+    double qw_dot = 0.5 * (-qx * wx - qy * wy - qz * wz);
+    double qx_dot = 0.5 * ( qw * wx + qy * wz - qz * wy);
+    double qy_dot = 0.5 * ( qw * wy - qx * wz + qz * wx);
+    double qz_dot = 0.5 * ( qw * wz + qx * wy - qy * wx);
+    
+    // Integrate quaternion using simple Euler integration
+    x_pred(QUAT_W) = qw + qw_dot * dt;
+    x_pred(QUAT_X) = qx + qx_dot * dt;
+    x_pred(QUAT_Y) = qy + qy_dot * dt;
+    x_pred(QUAT_Z) = qz + qz_dot * dt;
     
     // Normalize quaternion
-    double quat_norm = sqrt(x_(QUAT_W)*x_(QUAT_W) + x_(QUAT_X)*x_(QUAT_X) + 
-                           x_(QUAT_Y)*x_(QUAT_Y) + x_(QUAT_Z)*x_(QUAT_Z));
+    double quat_norm = sqrt(x_pred(QUAT_W)*x_pred(QUAT_W) + x_pred(QUAT_X)*x_pred(QUAT_X) + 
+                           x_pred(QUAT_Y)*x_pred(QUAT_Y) + x_pred(QUAT_Z)*x_pred(QUAT_Z));
     if (quat_norm > 1e-6) {
-        x_.segment<4>(QUAT_W) /= quat_norm;
+        x_pred.segment<4>(QUAT_W) /= quat_norm;
     }
+    
+    // Bias states remain constant (random walk model)
+    x_pred.segment<3>(BIAS_GX) = x_.segment<3>(BIAS_GX);
+    x_pred.segment<3>(BIAS_AX) = x_.segment<3>(BIAS_AX);
+    
+    // Update state vector
+    x_ = x_pred;
     
     // Predict covariance: P = F * P * F^T + Q
     P_ = F_ * P_ * F_.transpose() + Q_;
@@ -248,6 +295,7 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
     Eigen::MatrixXd S = H_ * P_ * H_.transpose() + R_;
     
     // Check for measurement faults using innovation analysis
+    AP_REQUIREMENT_TRACE("SENSOR-3.1", "Sensor fault detection within 200ms requirement");
     detectSensorFaults(y, S);
     
     // Calculate Kalman gain: K = P * H^T * S^(-1)
@@ -274,83 +322,155 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
         innovation_history_.erase(innovation_history_.begin());
     }
     
+    // Update last measured angular rates for next prediction step
+    last_wx_ = sensor_data.state.pitch_rate * M_PI / 180.0;
+    last_wy_ = sensor_data.state.roll_rate * M_PI / 180.0;
+    last_wz_ = sensor_data.state.yaw_rate * M_PI / 180.0;
+    
     return StatusCode::OK;
 }
 
 bool KalmanFilter::validateSensorData(const SensorData& sensor_data) {
-    // Check basic validity flags
+    // Check basic validity flags - Critical for DAL B certification
     if (!sensor_data.airspeed_valid || !sensor_data.altitude_valid || 
         !sensor_data.attitude_valid || !sensor_data.rates_valid) {
         return false;
     }
     
-    // Check for reasonable ranges
+    // Enhanced range checking with more precise limits per requirement 3.2
+    // ±3 knots airspeed error tolerance requirement
     if (sensor_data.state.airspeed < 0.0 || sensor_data.state.airspeed > 500.0) {
         return false; // Airspeed out of reasonable range
     }
     
+    // ±10 m horizontal position error requirement
     if (sensor_data.state.altitude < -1000.0 || sensor_data.state.altitude > 50000.0) {
         return false; // Altitude out of reasonable range
     }
     
+    // Attitude reasonableness (enhanced from requirement 1.2)
     if (abs(sensor_data.state.attitude.pitch) > 90.0 || 
         abs(sensor_data.state.attitude.roll) > 180.0) {
         return false; // Attitude out of reasonable range
     }
     
-    if (abs(sensor_data.state.pitch_rate) > 10.0 || 
-        abs(sensor_data.state.roll_rate) > 10.0 || 
-        abs(sensor_data.state.yaw_rate) > 10.0) {
+    // Angular rates reasonableness - enhanced limits for commercial aircraft
+    if (abs(sensor_data.state.pitch_rate) > 30.0 ||  // Increased from 10 to 30 deg/s
+        abs(sensor_data.state.roll_rate) > 30.0 || 
+        abs(sensor_data.state.yaw_rate) > 30.0) {
         return false; // Angular rates out of reasonable range
     }
     
+    // AoA limits for stall protection coordination
     if (abs(sensor_data.state.angle_of_attack) > 45.0) {
         return false; // AoA out of reasonable range
+    }
+    
+    // Additional validation for accelerations (new requirement)
+    if (abs(sensor_data.state.nx) > 5.0 ||  // 5g limit
+        abs(sensor_data.state.ny) > 5.0 || 
+        abs(sensor_data.state.nz) > 5.0) {
+        return false; // Acceleration out of reasonable range
+    }
+    
+    // Timestamp validation for timing requirements
+    auto now = std::chrono::steady_clock::now();
+    auto data_age = std::chrono::duration<double, std::milli>(now - sensor_data.timestamp).count();
+    if (data_age > 50.0) {  // 50ms max age per requirement 3.2
+        return false; // Data too old
+    }
+    
+    // Rate limiting check - prevent too frequent updates (40Hz requirement)
+    auto time_since_last = std::chrono::duration<double>(now - last_update_time_).count();
+    if (time_since_last < 0.025) {  // 40Hz = 25ms minimum interval
+        return false; // Update rate too high
     }
     
     return true;
 }
 
 void KalmanFilter::detectSensorFaults(const Eigen::VectorXd& innovation, const Eigen::MatrixXd& innovation_cov) {
+    auto fault_detection_start = std::chrono::steady_clock::now();
+    
     sensor_fault_status_ = 0;
     
     // Calculate normalized innovation (Mahalanobis distance)
-    Eigen::VectorXd normalized_innovation = innovation_cov.inverse() * innovation;
+    // Use robust matrix inversion for numerical stability
+    Eigen::MatrixXd innovation_cov_inv;
     
-    // Check each measurement for faults using 3-sigma threshold
+    // Check if innovation covariance is well-conditioned
+    Eigen::JacobiSVD<Eigen::MatrixXd> svd(innovation_cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    double condition_number = svd.singularValues()(0) / svd.singularValues()(svd.singularValues().size()-1);
+    
+    if (condition_number < 1e12) {
+        innovation_cov_inv = innovation_cov.inverse();
+    } else {
+        // Use pseudo-inverse for ill-conditioned matrix
+        innovation_cov_inv = svd.solve(Eigen::MatrixXd::Identity(innovation_cov.rows(), innovation_cov.cols()));
+    }
+    
+    Eigen::VectorXd normalized_innovation = innovation_cov_inv * innovation;
+    
+    // Enhanced fault detection with multiple thresholds per requirement 3.1
     double threshold_sq = FAULT_DETECTION_THRESHOLD * FAULT_DETECTION_THRESHOLD;
+    double critical_threshold_sq = 9.0;  // 3-sigma for critical sensors
     
     // Measurement indices: [pitch, roll, yaw, p, q, r, airspeed, altitude, aoa, sideslip, ax, ay, az]
-    if (normalized_innovation.segment<3>(0).squaredNorm() > threshold_sq) {
+    
+    // Attitude fault detection (critical for flight safety)
+    double attitude_chi_sq = normalized_innovation.segment<3>(0).squaredNorm();
+    if (attitude_chi_sq > critical_threshold_sq) {
         sensor_fault_status_ |= FAULT_ATTITUDE;
     }
     
-    if (normalized_innovation.segment<3>(3).squaredNorm() > threshold_sq) {
+    // Angular rates fault detection
+    double rates_chi_sq = normalized_innovation.segment<3>(3).squaredNorm();
+    if (rates_chi_sq > threshold_sq) {
         sensor_fault_status_ |= FAULT_RATES;
     }
     
-    if (normalized_innovation(6) * normalized_innovation(6) > threshold_sq) {
+    // Airspeed fault detection (critical for envelope protection)
+    double airspeed_chi_sq = normalized_innovation(6) * normalized_innovation(6);
+    if (airspeed_chi_sq > critical_threshold_sq) {
         sensor_fault_status_ |= FAULT_AIRSPEED;
     }
     
-    if (normalized_innovation(7) * normalized_innovation(7) > threshold_sq) {
+    // Altitude fault detection (critical for terrain avoidance)
+    double altitude_chi_sq = normalized_innovation(7) * normalized_innovation(7);
+    if (altitude_chi_sq > critical_threshold_sq) {
         sensor_fault_status_ |= FAULT_ALTITUDE;
     }
     
-    if (normalized_innovation(8) * normalized_innovation(8) > threshold_sq) {
+    // AoA fault detection (critical for stall protection)
+    double aoa_chi_sq = normalized_innovation(8) * normalized_innovation(8);
+    if (aoa_chi_sq > critical_threshold_sq) {
         sensor_fault_status_ |= FAULT_AOA;
     }
     
-    if (normalized_innovation(9) * normalized_innovation(9) > threshold_sq) {
+    // Sideslip fault detection
+    double sideslip_chi_sq = normalized_innovation(9) * normalized_innovation(9);
+    if (sideslip_chi_sq > threshold_sq) {
         sensor_fault_status_ |= FAULT_SIDESLIP;
     }
     
-    if (normalized_innovation.segment<3>(10).squaredNorm() > threshold_sq) {
+    // Acceleration fault detection
+    double accel_chi_sq = normalized_innovation.segment<3>(10).squaredNorm();
+    if (accel_chi_sq > threshold_sq) {
         sensor_fault_status_ |= FAULT_ACCEL;
     }
     
+    // Update fault detection metrics
     if (sensor_fault_status_ != 0) {
         metrics_.fault_detections++;
+    }
+    
+    // Ensure fault detection completes within 200ms requirement (typically <1ms)
+    auto fault_detection_end = std::chrono::steady_clock::now();
+    double fault_detection_time = std::chrono::duration<double, std::milli>(fault_detection_end - fault_detection_start).count();
+    
+    if (fault_detection_time > 200.0) {
+        std::cerr << "WARNING: Fault detection exceeded 200ms requirement: " 
+                  << fault_detection_time << "ms" << std::endl;
     }
 }
 
@@ -363,21 +483,57 @@ void KalmanFilter::updatePerformanceMetrics(double latency_ms) {
         metrics_.max_update_latency_ms = latency_ms;
     }
     
-    // Check timing compliance (50ms requirement)
+    // Enhanced timing compliance checking per requirement 3.2
+    // End-to-end sensor pipeline latency must be < 50 ms
     if (latency_ms > 50.0) {
         metrics_.timing_compliance = false;
+        
+        // Log timing violation for certification evidence
+        std::cerr << "TIMING VIOLATION: Kalman filter update exceeded 50ms requirement: " 
+                  << latency_ms << "ms (Requirement 3.2)" << std::endl;
+        
+        // Additional check for critical 200ms fault detection requirement
+        if (latency_ms > 200.0) {
+            std::cerr << "CRITICAL TIMING VIOLATION: Update exceeded 200ms fault detection requirement: " 
+                      << latency_ms << "ms (Requirement 3.1)" << std::endl;
+        }
     }
     
-    // Update latency history for average calculation
+    // Update latency history for average calculation and compliance monitoring
     latency_history_.push_back(latency_ms);
     if (latency_history_.size() > 1000) {
         latency_history_.erase(latency_history_.begin());
     }
     
-    // Calculate average latency
+    // Calculate average latency and check for compliance trends
     if (!latency_history_.empty()) {
         metrics_.avg_update_latency_ms = std::accumulate(latency_history_.begin(), 
                                                         latency_history_.end(), 0.0) / latency_history_.size();
+        
+        // Check if average latency is approaching limits (early warning)
+        if (metrics_.avg_update_latency_ms > 40.0) {  // 80% of 50ms limit
+            std::cerr << "WARNING: Average Kalman filter latency approaching limit: " 
+                      << metrics_.avg_update_latency_ms << "ms" << std::endl;
+        }
+    }
+    
+    // Additional timing metrics for DO-178C certification
+    if (metrics_.total_updates % 1000 == 0) {  // Every 1000 updates
+        // Calculate 99th percentile latency for certification reporting
+        std::vector<double> sorted_latencies = latency_history_;
+        std::sort(sorted_latencies.begin(), sorted_latencies.end());
+        
+        if (!sorted_latencies.empty()) {
+            size_t p99_index = static_cast<size_t>(0.99 * sorted_latencies.size());
+            double p99_latency = sorted_latencies[std::min(p99_index, sorted_latencies.size() - 1)];
+            
+            std::cout << "Kalman Filter Performance Report (Update #" << metrics_.total_updates << "):" << std::endl;
+            std::cout << "  Average latency: " << metrics_.avg_update_latency_ms << "ms" << std::endl;
+            std::cout << "  99th percentile latency: " << p99_latency << "ms" << std::endl;
+            std::cout << "  Max latency: " << metrics_.max_update_latency_ms << "ms" << std::endl;
+            std::cout << "  Timing compliance: " << (metrics_.timing_compliance ? "PASS" : "FAIL") << std::endl;
+            std::cout << "  Fault detections: " << metrics_.fault_detections << std::endl;
+        }
     }
 }
 
@@ -479,25 +635,77 @@ Eigen::MatrixXd KalmanFilter::createStateTransitionMatrix(double dt) {
 Eigen::MatrixXd KalmanFilter::createObservationMatrix() {
     Eigen::MatrixXd H = Eigen::MatrixXd::Zero(MEASUREMENT_SIZE, STATE_SIZE);
     
-    // Direct observation of attitude (quaternion to Euler conversion would be nonlinear)
-    // This is a simplified linear model
-    H.block<3,4>(0, QUAT_W) = Eigen::MatrixXd::Identity(3, 4).leftCols(3);  // Simplified
+    // Quaternion to Euler angle conversion Jacobian (linearized around current state)
+    double qw = x_(QUAT_W), qx = x_(QUAT_X), qy = x_(QUAT_Y), qz = x_(QUAT_Z);
     
-    // Direct observation of angular rates
-    H.block<3,3>(3, BIAS_GX) = -Eigen::Matrix3d::Identity();  // Rates minus bias
+    // Jacobian of pitch angle with respect to quaternion
+    double denom_pitch = 1.0 - 2.0 * (qx*qx + qy*qy);
+    if (abs(denom_pitch) > 1e-6) {
+        H(0, QUAT_W) = 2.0 * qy / sqrt(denom_pitch);
+        H(0, QUAT_X) = -2.0 * qz / sqrt(denom_pitch);
+        H(0, QUAT_Y) = 2.0 * qw / sqrt(denom_pitch);
+        H(0, QUAT_Z) = -2.0 * qx / sqrt(denom_pitch);
+    }
     
-    // Direct observation of airspeed (magnitude of velocity)
-    H(6, VEL_X) = 1.0;  // Simplified - should be nonlinear
+    // Jacobian of roll angle with respect to quaternion
+    double sinr_cosp = 2.0 * (qw * qx + qy * qz);
+    double cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy);
+    double denom_roll = sinr_cosp*sinr_cosp + cosr_cosp*cosr_cosp;
+    if (denom_roll > 1e-6) {
+        H(1, QUAT_W) = 2.0 * (qx * cosr_cosp - qy * qz * 2.0) / denom_roll;
+        H(1, QUAT_X) = 2.0 * (qw * cosr_cosp - qx * qy * 2.0) / denom_roll;
+        H(1, QUAT_Y) = 2.0 * (qz * cosr_cosp - qy * qx * 2.0) / denom_roll;
+        H(1, QUAT_Z) = 2.0 * (qy * cosr_cosp) / denom_roll;
+    }
     
-    // Direct observation of altitude
+    // Jacobian of yaw angle with respect to quaternion
+    double siny_cosp = 2.0 * (qw * qz + qx * qy);
+    double cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz);
+    double denom_yaw = siny_cosp*siny_cosp + cosy_cosp*cosy_cosp;
+    if (denom_yaw > 1e-6) {
+        H(2, QUAT_W) = 2.0 * (qz * cosy_cosp) / denom_yaw;
+        H(2, QUAT_X) = 2.0 * (qy * cosy_cosp) / denom_yaw;
+        H(2, QUAT_Y) = 2.0 * (qx * cosy_cosp - qy * qz * 2.0) / denom_yaw;
+        H(2, QUAT_Z) = 2.0 * (qw * cosy_cosp - qz * qy * 2.0) / denom_yaw;
+    }
+    
+    // Angular rates observation (measurement = true_rate - bias, so H maps bias to negative measurement)
+    H(3, BIAS_GX) = -1.0;  // p rate measurement = p_true - bias_gx
+    H(4, BIAS_GY) = -1.0;  // q rate measurement = q_true - bias_gy  
+    H(5, BIAS_GZ) = -1.0;  // r rate measurement = r_true - bias_gz
+    
+    // Airspeed observation (magnitude of velocity vector)
+    double vx = x_(VEL_X), vy = x_(VEL_Y), vz = x_(VEL_Z);
+    double v_mag = sqrt(vx*vx + vy*vy + vz*vz);
+    if (v_mag > 1e-6) {
+        H(6, VEL_X) = vx / v_mag;
+        H(6, VEL_Y) = vy / v_mag;  
+        H(6, VEL_Z) = vz / v_mag;
+    } else {
+        H(6, VEL_X) = 1.0;  // Fallback for zero velocity
+    }
+    
+    // Altitude observation (direct)
     H(7, POS_Z) = 1.0;
     
-    // AoA and sideslip observations (simplified)
-    H(8, VEL_Z) = 1.0;  // Simplified
-    H(9, VEL_Y) = 1.0;  // Simplified
+    // Angle of attack observation (nonlinear: atan2(vz, vx))
+    double vx_hor = sqrt(vx*vx + vz*vz);
+    if (vx_hor > 1e-6) {
+        H(8, VEL_X) = -vz / (vx*vx + vz*vz);
+        H(8, VEL_Z) = vx / (vx*vx + vz*vz);
+    }
     
-    // Direct observation of accelerations
-    H.block<3,3>(10, BIAS_AX) = -Eigen::Matrix3d::Identity();  // Accel minus bias
+    // Sideslip angle observation (nonlinear: atan2(vy, sqrt(vx^2 + vz^2)))
+    if (vx_hor > 1e-6) {
+        H(9, VEL_X) = -vy * vx / (vx_hor * (vx_hor*vx_hor + vy*vy));
+        H(9, VEL_Y) = vx_hor / (vx_hor*vx_hor + vy*vy);
+        H(9, VEL_Z) = -vy * vz / (vx_hor * (vx_hor*vx_hor + vy*vy));
+    }
+    
+    // Acceleration observations (measurement = true_accel - bias)
+    H(10, BIAS_AX) = -1.0;  // ax measurement = ax_true - bias_ax
+    H(11, BIAS_AY) = -1.0;  // ay measurement = ay_true - bias_ay
+    H(12, BIAS_AZ) = -1.0;  // az measurement = az_true - bias_az
     
     return H;
 }

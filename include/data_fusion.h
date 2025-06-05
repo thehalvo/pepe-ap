@@ -196,6 +196,9 @@ private:
     std::vector<double> angular_rate_history_;
     std::vector<double> innovation_magnitude_history_;
     
+    // Last measured angular rates for prediction step
+    double last_wx_, last_wy_, last_wz_;
+    
     // Private methods
     void initializeMatrices();
     void predict(double dt);
