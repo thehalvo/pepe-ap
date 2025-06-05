@@ -24,6 +24,9 @@ add_subdirectory(visualization)
 # Certification Framework
 add_subdirectory(certification)
 
+# MC/DC Coverage Tests for DAL A Components
+add_subdirectory(mcdc_coverage)
+
 # Set compiler flags for unit tests
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra")
 

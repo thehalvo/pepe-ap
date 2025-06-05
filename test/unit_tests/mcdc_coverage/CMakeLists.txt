@@ -1,0 +1,97 @@
+# MC/DC Coverage Tests for DAL A Components
+# These tests are specifically designed to achieve 100% MC/DC coverage
+# as required by DO-178C for Design Assurance Level A software
+
+cmake_minimum_required(VERSION 3.14)
+
+# Include required headers
+include_directories(
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/test
+)
+
+# MC/DC test for Flight Envelope Protection
+add_executable(mcdc_fep_test
+    mcdc_fep_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_envelope_protection/enhanced_fep_with_metrics.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_envelope_protection/standard_fep.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_envelope_protection/limit_detection/limit_detector.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_envelope_protection/override_logic/override_controller.cpp
+    ${PROJECT_SOURCE_DIR}/test/mock_aircraft_simulation.cpp
+)
+
+target_link_libraries(mcdc_fep_test
+    gtest_main
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+
+# MC/DC test for Stall Protection System
+add_executable(mcdc_sps_test
+    mcdc_sps_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/standard_sps.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/stall_detection/stall_detector.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/stall_detection/predictive_stall_detector.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/stick_shaker_pusher/stick_shaker_pusher.cpp
+    ${PROJECT_SOURCE_DIR}/test/mock_aircraft_simulation.cpp
+)
+
+target_link_libraries(mcdc_sps_test
+    gtest_main
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+
+# MC/DC test for Flight Control Computers
+add_executable(mcdc_fcc_test
+    mcdc_fcc_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_control_computers/flight_control_computer.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_control_computers/flight_control_computer_enhanced.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_control_computers/redundancy_management/redundancy_manager.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_control_computers/fault_detection_and_isolation/fault_detector.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_control_computers/pitch_roll_yaw_control_laws/control_law_manager.cpp
+    ${PROJECT_SOURCE_DIR}/test/mock_aircraft_simulation.cpp
+)
+
+target_link_libraries(mcdc_fcc_test
+    gtest_main
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+
+# Register tests with CTest
+add_test(NAME MCDC_FEP_Test COMMAND mcdc_fep_test)
+add_test(NAME MCDC_SPS_Test COMMAND mcdc_sps_test)
+add_test(NAME MCDC_FCC_Test COMMAND mcdc_fcc_test)
+
+# Set test properties for MC/DC analysis
+set_tests_properties(MCDC_FEP_Test PROPERTIES
+    LABELS "MCDC;DAL_A;FEP"
+    TIMEOUT 300
+)
+
+set_tests_properties(MCDC_SPS_Test PROPERTIES
+    LABELS "MCDC;DAL_A;SPS"
+    TIMEOUT 300
+)
+
+set_tests_properties(MCDC_FCC_Test PROPERTIES
+    LABELS "MCDC;DAL_A;FCC"
+    TIMEOUT 300
+)
+
+# Custom target to run only MC/DC tests
+add_custom_target(run_mcdc_tests
+    COMMAND ${CMAKE_CTEST_COMMAND} --label-regex "MCDC"
+    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_fcc_test
+    COMMENT "Running MC/DC coverage tests for DAL A components"
+)
+
+# Custom target to run MC/DC tests and generate coverage
+add_custom_target(mcdc_test_and_coverage
+    COMMAND ${CMAKE_CTEST_COMMAND} --label-regex "MCDC"
+    COMMAND ${CMAKE_COMMAND} -E echo "Generating MC/DC coverage analysis..."
+    COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/mcdc_analysis_tool.py 
+            --build-dir ${CMAKE_BINARY_DIR} 
+            --output ${CMAKE_BINARY_DIR}/mcdc_coverage_report.json
+    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_fcc_test
+    COMMENT "Running MC/DC tests and generating coverage analysis"
+)
