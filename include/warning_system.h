@@ -45,6 +45,16 @@ enum class WarningState {
 };
 
 /**
+ * @brief Warning coordination type for DO-178C compliance
+ */
+enum class WarningCoordination {
+    INDEPENDENT,    // Warning operates independently
+    COORDINATED,    // Warning coordinates with other systems
+    MASTER,         // Warning takes precedence over others
+    SLAVE          // Warning defers to master warnings
+};
+
+/**
  * @brief Warning configuration
  */
 struct WarningConfig {
@@ -56,12 +66,30 @@ struct WarningConfig {
     bool auto_reset;               // Whether the warning automatically resets
     std::chrono::milliseconds duration{0}; // Duration of the warning (0 = persistent)
     std::chrono::milliseconds repeat_interval{0}; // Repeat interval (0 = no repeat)
+    std::chrono::milliseconds display_delay{0}; // Maximum display delay (DO-178C: ≤500ms)
+    std::chrono::milliseconds aural_delay{0};   // Maximum aural delay (DO-178C: ≤200ms for critical)
     double visual_intensity = 1.0; // Visual intensity (0.0 to 1.0)
     double aural_intensity = 1.0;  // Aural intensity (0.0 to 1.0)
     std::string visual_color;      // Visual color (e.g., "red", "amber", "green")
     int aural_frequency_hz = 0;    // Aural frequency in Hz (0 = voice/custom)
     std::string aural_file;        // Aural file path (if applicable)
     Subsystem source;              // Source subsystem
+    WarningCoordination coordination = WarningCoordination::INDEPENDENT; // Coordination behavior
+    std::vector<std::string> conflicts_with; // IDs of conflicting warnings
+    std::vector<std::string> coordinates_with; // IDs of coordinated warnings
+    bool dal_b_required = false;   // Whether this warning requires DAL B compliance
+};
+
+/**
+ * @brief Warning timing metrics for DO-178C compliance
+ */
+struct WarningTimingMetrics {
+    TimePoint requested_time;      // When warning was requested
+    TimePoint visual_display_time; // When visual was displayed
+    TimePoint aural_play_time;     // When aural was played
+    std::chrono::milliseconds visual_latency{0}; // Visual display latency
+    std::chrono::milliseconds aural_latency{0};  // Aural play latency
+    bool timing_compliant = true;  // Whether timing requirements are met
 };
 
 /**
@@ -73,6 +101,9 @@ struct ActiveWarning {
     TimePoint activation_time;     // Time the warning was activated
     TimePoint last_repeat_time;    // Time the warning was last repeated
     int repeat_count;              // Number of times the warning has repeated
+    WarningTimingMetrics timing;   // Timing metrics for DO-178C compliance
+    std::vector<std::string> coordinated_warnings; // Currently coordinated warnings
+    bool suppressed_by_master = false; // Whether suppressed by master warning
 };
 
 /**
@@ -169,6 +200,33 @@ public:
      * @return Status code indicating success or failure
      */
     virtual StatusCode selfTest() = 0;
+    
+    /**
+     * @brief Get timing compliance status for DO-178C
+     * @return true if all timing requirements are met, false otherwise
+     */
+    virtual bool isTimingCompliant() const = 0;
+    
+    /**
+     * @brief Get detailed timing metrics for all active warnings
+     * @return Vector of timing metrics
+     */
+    virtual std::vector<WarningTimingMetrics> getTimingMetrics() const = 0;
+    
+    /**
+     * @brief Force coordination update between warning systems
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode updateCoordination() = 0;
+    
+    /**
+     * @brief Register for coordination with another warning system
+     * @param system_id Identifier of the coordinating system
+     * @param callback Function to call for coordination events
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode registerCoordinationSystem(const std::string& system_id,
+                                                 std::function<void(const std::string&, bool)> callback) = 0;
 };
 
 /**
@@ -262,6 +320,33 @@ public:
     StatusCode selfTest() override;
     
     /**
+     * @brief Get timing compliance status for DO-178C
+     * @return true if all timing requirements are met, false otherwise
+     */
+    bool isTimingCompliant() const override;
+    
+    /**
+     * @brief Get detailed timing metrics for all active warnings
+     * @return Vector of timing metrics
+     */
+    std::vector<WarningTimingMetrics> getTimingMetrics() const override;
+    
+    /**
+     * @brief Force coordination update between warning systems
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateCoordination() override;
+    
+    /**
+     * @brief Register for coordination with another warning system
+     * @param system_id Identifier of the coordinating system
+     * @param callback Function to call for coordination events
+     * @return Status code indicating success or failure
+     */
+    StatusCode registerCoordinationSystem(const std::string& system_id,
+                                        std::function<void(const std::string&, bool)> callback) override;
+    
+    /**
      * @brief Set the visualization manager for visual warnings
      * @param viz_manager Pointer to the visualization manager
      */
@@ -302,12 +387,35 @@ private:
      */
     void notifyCallbacks(const ActiveWarning& warning);
     
+    /**
+     * @brief Check and enforce timing requirements for DO-178C compliance
+     * @param warning Active warning to check
+     * @return true if timing is compliant, false otherwise
+     */
+    bool checkTimingCompliance(ActiveWarning& warning);
+    
+    /**
+     * @brief Update coordination status for a warning
+     * @param warning_id Warning to update coordination for
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateWarningCoordination(const std::string& warning_id);
+    
+    /**
+     * @brief Check if a warning should be suppressed due to coordination
+     * @param warning_id Warning to check
+     * @return true if warning should be suppressed, false otherwise
+     */
+    bool shouldSuppressWarning(const std::string& warning_id) const;
+
     std::unordered_map<std::string, WarningConfig> warning_configs_;
     std::unordered_map<std::string, ActiveWarning> active_warnings_;
     std::unordered_map<int, std::pair<WarningCallback, WarningPriority>> callbacks_;
+    std::unordered_map<std::string, std::function<void(const std::string&, bool)>> coordination_systems_;
     int next_callback_id_;
     VisualizationManager* viz_manager_;
     bool initialized_;
+    bool timing_validation_enabled_;
     mutable std::mutex mutex_;
 };
 

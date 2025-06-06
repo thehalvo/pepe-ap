@@ -679,11 +679,16 @@ StatusCode StandardSPS::initializeWarnings() {
     warning_config.repeatable = true;
     warning_config.auto_reset = false;
     warning_config.repeat_interval = std::chrono::milliseconds(10000);  // 10 seconds
+    warning_config.display_delay = std::chrono::milliseconds(500);     // DO-178C: ≤500ms display
+    warning_config.aural_delay = std::chrono::milliseconds(200);       // DO-178C: ≤200ms aural
     warning_config.visual_intensity = 0.8;
     warning_config.visual_color = "amber";
     warning_config.aural_intensity = 0.8;
     warning_config.aural_frequency_hz = 500;  // 500 Hz tone
     warning_config.source = Subsystem::STALL_PROTECTION;
+    warning_config.coordination = WarningCoordination::COORDINATED;
+    warning_config.coordinates_with = {"FEP_ENVELOPE_PROTECTION"};
+    warning_config.dal_b_required = true;
     
     // 3. Stall protection (visual + aural, high priority)
     WarningConfig protection_config;
@@ -694,11 +699,16 @@ StatusCode StandardSPS::initializeWarnings() {
     protection_config.repeatable = true;
     protection_config.auto_reset = false;
     protection_config.repeat_interval = std::chrono::milliseconds(5000);  // 5 seconds
+    protection_config.display_delay = std::chrono::milliseconds(500);     // DO-178C: ≤500ms display
+    protection_config.aural_delay = std::chrono::milliseconds(200);       // DO-178C: ≤200ms aural
     protection_config.visual_intensity = 1.0;
     protection_config.visual_color = "red";
     protection_config.aural_intensity = 1.0;
     protection_config.aural_frequency_hz = 800;  // 800 Hz tone
     protection_config.source = Subsystem::STALL_PROTECTION;
+    protection_config.coordination = WarningCoordination::MASTER;         // Master warning
+    protection_config.coordinates_with = {"FEP_ENVELOPE_PROTECTION", "STALL_WARNING"};
+    protection_config.dal_b_required = true;
     
     // 4. Stalled (visual + aural, emergency priority)
     WarningConfig stalled_config;

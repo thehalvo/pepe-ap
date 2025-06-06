@@ -1,12 +1,13 @@
 #include "flight_envelope_protection.h"
+#include "warning_system.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 
 namespace ap {
 
-StandardFEP::StandardFEP(const AircraftConfiguration& config)
-    : enabled_(true), aircraft_config_(config), max_response_time_ms_(0) {
+StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system)
+    : enabled_(true), aircraft_config_(config), max_response_time_ms_(0), warning_system_(warning_system) {
     
     // Initialize limits using the aircraft configuration
     const auto& envelope = config.envelope_limits;
@@ -95,6 +96,15 @@ StatusCode StandardFEP::initialize() {
     // Reset timing tracking
     last_update_time_ = std::chrono::steady_clock::now();
     max_response_time_ms_ = 0;
+    
+    // Initialize FEP warnings if warning system is available
+    if (warning_system_) {
+        StatusCode status = initializeFEPWarnings();
+        if (status != StatusCode::OK) {
+            std::cout << "Failed to initialize FEP warnings" << std::endl;
+            return status;
+        }
+    }
     
     return StatusCode::OK;
 }
@@ -723,6 +733,98 @@ bool StandardFEP::hasProtectionPriority(const EnvelopeLimit& limit, const Protec
     
     // Equal priority - use activation time as tiebreaker
     return fep_status.activation_time <= other_status.activation_time;
+}
+
+StatusCode StandardFEP::initializeFEPWarnings() {
+    if (!warning_system_) {
+        return StatusCode::OK;  // No warning system, nothing to do
+    }
+    
+    // Register for coordination with stall protection system
+    StatusCode status = warning_system_->registerCoordinationSystem(
+        "FEP_SYSTEM",
+        [this](const std::string& warning_id, bool active) {
+            // Handle coordination events from stall protection
+            if (warning_id == "STALL_WARNING" || warning_id == "STALL_PROTECTION") {
+                // Coordinate envelope protection with stall protection
+                std::lock_guard<std::mutex> lock(mutex_);
+                // Logic to coordinate protections...
+            }
+        }
+    );
+    
+    if (status != StatusCode::OK) {
+        return status;
+    }
+    
+    // Create FEP warning configurations
+    
+    // 1. Envelope protection warning (coordinated with stall protection)
+    WarningConfig envelope_config;
+    envelope_config.id = "FEP_ENVELOPE_PROTECTION";
+    envelope_config.message = "ENVELOPE PROTECTION ACTIVE";
+    envelope_config.priority = WarningPriority::HIGH;
+    envelope_config.type = WarningType::COMBINED;
+    envelope_config.repeatable = true;
+    envelope_config.auto_reset = false;
+    envelope_config.repeat_interval = std::chrono::milliseconds(5000);  // 5 seconds
+    envelope_config.display_delay = std::chrono::milliseconds(500);     // DO-178C: ≤500ms display
+    envelope_config.aural_delay = std::chrono::milliseconds(200);       // DO-178C: ≤200ms aural
+    envelope_config.visual_intensity = 1.0;
+    envelope_config.visual_color = "red";
+    envelope_config.aural_intensity = 1.0;
+    envelope_config.aural_frequency_hz = 600;  // 600 Hz tone
+    envelope_config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+    envelope_config.coordination = WarningCoordination::COORDINATED;
+    envelope_config.coordinates_with = {"STALL_WARNING", "STALL_PROTECTION"};
+    envelope_config.dal_b_required = true;
+    
+    // 2. Overspeed warning
+    WarningConfig overspeed_config;
+    overspeed_config.id = "FEP_OVERSPEED";
+    overspeed_config.message = "OVERSPEED WARNING";
+    overspeed_config.priority = WarningPriority::HIGH;
+    overspeed_config.type = WarningType::COMBINED;
+    overspeed_config.repeatable = true;
+    overspeed_config.auto_reset = false;
+    overspeed_config.repeat_interval = std::chrono::milliseconds(3000);  // 3 seconds
+    overspeed_config.display_delay = std::chrono::milliseconds(500);
+    overspeed_config.aural_delay = std::chrono::milliseconds(200);
+    overspeed_config.visual_intensity = 1.0;
+    overspeed_config.visual_color = "red";
+    overspeed_config.aural_intensity = 1.0;
+    overspeed_config.aural_frequency_hz = 1000;  // 1000 Hz tone (urgent)
+    overspeed_config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+    overspeed_config.coordination = WarningCoordination::MASTER;  // Master for speed-related warnings
+    overspeed_config.dal_b_required = true;
+    
+    // 3. Envelope approaching warning
+    WarningConfig approaching_config;
+    approaching_config.id = "FEP_ENVELOPE_APPROACHING";
+    approaching_config.message = "Approaching envelope limits";
+    approaching_config.priority = WarningPriority::MEDIUM;
+    approaching_config.type = WarningType::VISUAL;
+    approaching_config.repeatable = false;
+    approaching_config.auto_reset = true;
+    approaching_config.duration = std::chrono::milliseconds(5000);  // 5 seconds
+    approaching_config.display_delay = std::chrono::milliseconds(500);
+    approaching_config.visual_intensity = 0.7;
+    approaching_config.visual_color = "amber";
+    approaching_config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+    approaching_config.coordination = WarningCoordination::INDEPENDENT;
+    approaching_config.dal_b_required = false;
+    
+    // Register all warning configurations
+    status = warning_system_->registerWarning(envelope_config);
+    if (status != StatusCode::OK) return status;
+    
+    status = warning_system_->registerWarning(overspeed_config);
+    if (status != StatusCode::OK) return status;
+    
+    status = warning_system_->registerWarning(approaching_config);
+    if (status != StatusCode::OK) return status;
+    
+    return StatusCode::OK;
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

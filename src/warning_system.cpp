@@ -58,7 +58,8 @@ std::string warningStateToString(WarningState state) {
 StandardWarningSystem::StandardWarningSystem() 
     : next_callback_id_(0), 
       viz_manager_(nullptr),
-      initialized_(false) {
+      initialized_(false),
+      timing_validation_enabled_(true) {
 }
 
 StatusCode StandardWarningSystem::initialize() {
@@ -238,6 +239,15 @@ StatusCode StandardWarningSystem::activateWarning(
     active_warning.activation_time = std::chrono::steady_clock::now();
     active_warning.last_repeat_time = active_warning.activation_time;
     active_warning.repeat_count = 0;
+    active_warning.suppressed_by_master = false;
+    
+    // Initialize timing metrics for DO-178C compliance
+    active_warning.timing.requested_time = active_warning.activation_time;
+    active_warning.timing.visual_display_time = TimePoint{};
+    active_warning.timing.aural_play_time = TimePoint{};
+    active_warning.timing.visual_latency = std::chrono::milliseconds(0);
+    active_warning.timing.aural_latency = std::chrono::milliseconds(0);
+    active_warning.timing.timing_compliant = true;
     
     // Add to active warnings
     active_warnings_[warning_id] = active_warning;
@@ -248,16 +258,30 @@ StatusCode StandardWarningSystem::activateWarning(
     // Log the warning activation
     AP_LOG_WARNING(config_it->second.source, "Warning activated: " + config_it->second.message);
     
-    // Play aural warning if needed
-    if (config_it->second.type == WarningType::AURAL || 
-        config_it->second.type == WarningType::COMBINED) {
-        playAuralWarning(active_warning);
-    }
-    
-    // Display visual warning if needed
-    if (config_it->second.type == WarningType::VISUAL || 
-        config_it->second.type == WarningType::COMBINED) {
-        displayVisualWarning(active_warning);
+    // Check coordination before activating
+    if (!shouldSuppressWarning(warning_id)) {
+        // Play aural warning if needed
+        if (config_it->second.type == WarningType::AURAL || 
+            config_it->second.type == WarningType::COMBINED) {
+            playAuralWarning(active_warning);
+        }
+        
+        // Display visual warning if needed
+        if (config_it->second.type == WarningType::VISUAL || 
+            config_it->second.type == WarningType::COMBINED) {
+            displayVisualWarning(active_warning);
+        }
+        
+        // Validate timing compliance for DO-178C
+        if (timing_validation_enabled_) {
+            checkTimingCompliance(active_warning);
+        }
+        
+        // Update coordination with other systems
+        updateWarningCoordination(warning_id);
+    } else {
+        active_warning.suppressed_by_master = true;
+        AP_LOG_INFO(config_it->second.source, "Warning suppressed by coordination: " + warning_id);
     }
     
     return StatusCode::OK;
@@ -482,10 +506,12 @@ void StandardWarningSystem::setVisualizationManager(VisualizationManager* viz_ma
 }
 
 StatusCode StandardWarningSystem::playAuralWarning(const ActiveWarning& warning) {
+    auto aural_start = std::chrono::steady_clock::now();
+    
     // In a real implementation, this would play the aural warning
     // through the aircraft's audio system
     
-    // For now, just log the aural warning
+    // Simulate aural warning playback with timing validation
     std::stringstream ss;
     ss << "AURAL WARNING: " << warning.config.message;
     if (warning.config.aural_frequency_hz > 0) {
@@ -495,6 +521,29 @@ StatusCode StandardWarningSystem::playAuralWarning(const ActiveWarning& warning)
         ss << " (File: " << warning.config.aural_file << ")";
     }
     
+    auto aural_end = std::chrono::steady_clock::now();
+    
+    // Update timing metrics for DO-178C compliance
+    auto* mutable_warning = const_cast<ActiveWarning*>(&warning);
+    mutable_warning->timing.aural_play_time = aural_end;
+    mutable_warning->timing.aural_latency = std::chrono::duration_cast<std::chrono::milliseconds>(
+        aural_end - warning.timing.requested_time);
+    
+    // Check aural timing requirement (≤200ms for critical warnings per DO-178C)
+    auto max_aural_delay = (warning.config.priority >= WarningPriority::HIGH) ? 
+                          std::chrono::milliseconds(200) : std::chrono::milliseconds(500);
+    
+    bool timing_ok = mutable_warning->timing.aural_latency <= max_aural_delay;
+    if (!timing_ok) {
+        mutable_warning->timing.timing_compliant = false;
+        AP_LOG_ERROR(warning.config.source, 
+                    "Aural warning exceeded timing requirement (" + 
+                    std::to_string(max_aural_delay.count()) + "ms): " + 
+                    std::to_string(mutable_warning->timing.aural_latency.count()) + "ms");
+    }
+    
+    ss << " (Latency: " << mutable_warning->timing.aural_latency.count() << "ms)";
+    
     std::cout << ss.str() << std::endl;
     AP_LOG_WARNING(warning.config.source, ss.str());
     
@@ -502,6 +551,8 @@ StatusCode StandardWarningSystem::playAuralWarning(const ActiveWarning& warning)
 }
 
 StatusCode StandardWarningSystem::displayVisualWarning(const ActiveWarning& warning) {
+    auto display_start = std::chrono::steady_clock::now();
+    
     // Check if visualization manager is available
     if (!viz_manager_) {
         AP_LOG_WARNING(Subsystem::GENERAL, 
@@ -521,11 +572,29 @@ StatusCode StandardWarningSystem::displayVisualWarning(const ActiveWarning& warn
     // Send the data point to the visualization manager
     viz_manager_->addDataPoint(data_point);
     
+    auto display_end = std::chrono::steady_clock::now();
+    
+    // Update timing metrics for DO-178C compliance
+    auto* mutable_warning = const_cast<ActiveWarning*>(&warning);
+    mutable_warning->timing.visual_display_time = display_end;
+    mutable_warning->timing.visual_latency = std::chrono::duration_cast<std::chrono::milliseconds>(
+        display_end - warning.timing.requested_time);
+    
+    // Check visual display timing requirement (≤500ms per DO-178C)
+    bool timing_ok = mutable_warning->timing.visual_latency <= std::chrono::milliseconds(500);
+    if (!timing_ok) {
+        mutable_warning->timing.timing_compliant = false;
+        AP_LOG_ERROR(warning.config.source, 
+                    "Visual warning display exceeded 500ms timing requirement: " + 
+                    std::to_string(mutable_warning->timing.visual_latency.count()) + "ms");
+    }
+    
     // Log the visual warning
     AP_LOG_WARNING(warning.config.source, 
                   "VISUAL WARNING: " + warning.config.message + 
                   " (Color: " + warning.config.visual_color + 
-                  ", Intensity: " + std::to_string(warning.config.visual_intensity) + ")");
+                  ", Intensity: " + std::to_string(warning.config.visual_intensity) + 
+                  ", Latency: " + std::to_string(mutable_warning->timing.visual_latency.count()) + "ms)");
     
     return StatusCode::OK;
 }
@@ -576,6 +645,170 @@ void StandardWarningSystem::notifyCallbacks(const ActiveWarning& warning) {
             callback(warning);
         }
     }
+}
+
+bool StandardWarningSystem::isTimingCompliant() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    for (const auto& pair : active_warnings_) {
+        if (!pair.second.timing.timing_compliant) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<WarningTimingMetrics> StandardWarningSystem::getTimingMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    std::vector<WarningTimingMetrics> metrics;
+    for (const auto& pair : active_warnings_) {
+        metrics.push_back(pair.second.timing);
+    }
+    return metrics;
+}
+
+StatusCode StandardWarningSystem::updateCoordination() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    for (const auto& pair : active_warnings_) {
+        updateWarningCoordination(pair.first);
+    }
+    return StatusCode::OK;
+}
+
+StatusCode StandardWarningSystem::registerCoordinationSystem(
+    const std::string& system_id,
+    std::function<void(const std::string&, bool)> callback) {
+    
+    std::lock_guard<std::mutex> lock(mutex_);
+    coordination_systems_[system_id] = callback;
+    
+    AP_LOG_INFO(Subsystem::GENERAL, "Registered coordination system: " + system_id);
+    return StatusCode::OK;
+}
+
+bool StandardWarningSystem::checkTimingCompliance(ActiveWarning& warning) {
+    if (!timing_validation_enabled_) {
+        return true;
+    }
+    
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - warning.timing.requested_time);
+    
+    // Check display delay requirement (500ms for visual, 200ms for critical aural)
+    bool visual_ok = true;
+    bool aural_ok = true;
+    
+    if (warning.config.type == WarningType::VISUAL || warning.config.type == WarningType::COMBINED) {
+        if (warning.config.display_delay.count() > 0) {
+            visual_ok = elapsed <= warning.config.display_delay;
+        } else {
+            visual_ok = elapsed <= std::chrono::milliseconds(500); // Default 500ms
+        }
+    }
+    
+    if (warning.config.type == WarningType::AURAL || warning.config.type == WarningType::COMBINED) {
+        auto max_aural_delay = (warning.config.priority >= WarningPriority::HIGH) ? 
+                              std::chrono::milliseconds(200) : std::chrono::milliseconds(500);
+        
+        if (warning.config.aural_delay.count() > 0) {
+            aural_ok = elapsed <= warning.config.aural_delay;
+        } else {
+            aural_ok = elapsed <= max_aural_delay;
+        }
+    }
+    
+    warning.timing.timing_compliant = visual_ok && aural_ok;
+    
+    if (!warning.timing.timing_compliant) {
+        AP_LOG_ERROR(warning.config.source, 
+                    "Warning timing compliance violation: " + warning.config.id + 
+                    " (Elapsed: " + std::to_string(elapsed.count()) + "ms)");
+    }
+    
+    return warning.timing.timing_compliant;
+}
+
+StatusCode StandardWarningSystem::updateWarningCoordination(const std::string& warning_id) {
+    auto warning_it = active_warnings_.find(warning_id);
+    if (warning_it == active_warnings_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+    
+    const WarningConfig& config = warning_it->second.config;
+    
+    // Notify coordination systems about this warning's state
+    for (const auto& coord_pair : coordination_systems_) {
+        try {
+            coord_pair.second(warning_id, warning_it->second.state == WarningState::ACTIVE);
+        } catch (const std::exception& e) {
+            AP_LOG_ERROR(Subsystem::GENERAL, 
+                        "Error in coordination callback for " + coord_pair.first + ": " + e.what());
+        }
+    }
+    
+    // Handle coordination logic based on warning type
+    if (config.coordination == WarningCoordination::MASTER) {
+        // Master warnings can suppress coordinated warnings
+        for (const auto& coord_id : config.coordinates_with) {
+            auto coord_it = active_warnings_.find(coord_id);
+            if (coord_it != active_warnings_.end()) {
+                coord_it->second.suppressed_by_master = (warning_it->second.state == WarningState::ACTIVE);
+                if (coord_it->second.suppressed_by_master) {
+                    // Temporarily silence the coordinated warning
+                    stopAuralWarning(coord_it->second);
+                    AP_LOG_INFO(config.source, 
+                               "Master warning " + warning_id + " suppressing " + coord_id);
+                }
+            }
+        }
+    }
+    
+    return StatusCode::OK;
+}
+
+bool StandardWarningSystem::shouldSuppressWarning(const std::string& warning_id) const {
+    auto warning_it = warning_configs_.find(warning_id);
+    if (warning_it == warning_configs_.end()) {
+        return false;
+    }
+    
+    const WarningConfig& config = warning_it->second;
+    
+    // Check if any master warnings that coordinate with this warning are active
+    for (const auto& active_pair : active_warnings_) {
+        const ActiveWarning& active_warning = active_pair.second;
+        
+        // Skip if not active
+        if (active_warning.state != WarningState::ACTIVE) {
+            continue;
+        }
+        
+        // Check if this is a master warning that coordinates with our warning
+        if (active_warning.config.coordination == WarningCoordination::MASTER) {
+            auto coord_it = std::find(active_warning.config.coordinates_with.begin(),
+                                    active_warning.config.coordinates_with.end(),
+                                    warning_id);
+            if (coord_it != active_warning.config.coordinates_with.end()) {
+                return true; // Suppress this warning
+            }
+        }
+        
+        // Check for conflicts
+        auto conflict_it = std::find(active_warning.config.conflicts_with.begin(),
+                                   active_warning.config.conflicts_with.end(),
+                                   warning_id);
+        if (conflict_it != active_warning.config.conflicts_with.end()) {
+            // Conflict resolution: higher priority wins, or first activated wins if same priority
+            if (active_warning.config.priority > config.priority) {
+                return true; // Suppress lower priority warning
+            }
+        }
+    }
+    
+    return false;
 }
 
 std::unique_ptr<WarningSystem> createWarningSystem() {

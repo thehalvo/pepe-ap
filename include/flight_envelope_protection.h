@@ -13,6 +13,7 @@
 
 // Forward declarations
 namespace ap {
+class WarningSystem;
     struct ProtectionStatus;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
 }
@@ -145,8 +146,10 @@ public:
     /**
      * @brief Constructor
      * @param config Aircraft configuration
+     * @param warning_system Optional pointer to warning system for coordinated alerts
      */
-    explicit StandardFEP(const AircraftConfiguration& config);
+    explicit StandardFEP(const AircraftConfiguration& config, 
+                        WarningSystem* warning_system = nullptr);
     
     ~StandardFEP() override = default;
     
@@ -304,10 +307,17 @@ private:
      */
     bool hasProtectionPriority(const EnvelopeLimit& limit, const ProtectionStatus& other_status) const;
     
+    /**
+     * @brief Initialize FEP warning system integration
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeFEPWarnings();
+    
     bool enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
     AircraftConfiguration aircraft_config_;
+    WarningSystem* warning_system_;  // Warning system for coordinated alerts
     
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
