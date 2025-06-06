@@ -1,0 +1,317 @@
+#ifndef HIL_TEST_FRAMEWORK_H
+#define HIL_TEST_FRAMEWORK_H
+
+#include <memory>
+#include <vector>
+#include <string>
+#include <functional>
+#include <chrono>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <fstream>
+#include <map>
+
+#include "ap_types.h"
+#include "mock_hardware_interfaces.h"
+#include "aircraft_dynamics_model.h"
+#include "autopilot_flight_director.h"
+#include "flight_control_computer.h"
+#include "flight_envelope_protection.h"
+#include "stall_protection.h"
+#include "sensor_interface.h"
+#include "data_fusion.h"
+
+namespace ap {
+namespace test {
+
+/**
+ * @brief HIL test configuration parameters
+ */
+struct HILTestConfig {
+    // Timing configuration
+    double update_frequency_hz = 50.0;         // Test update frequency
+    double max_test_duration_sec = 60.0;       // Maximum test duration
+    double real_time_factor = 1.0;             // Real-time factor (1.0 = real-time)
+    
+    // Data logging configuration
+    bool enable_logging = true;                 // Enable data logging
+    std::string log_directory = "hil_logs";    // Log directory
+    std::string test_name = "hil_test";        // Test name prefix
+    
+    // Performance monitoring
+    bool enable_timing_validation = true;      // Enable timing requirement validation
+    double max_loop_latency_ms = 50.0;        // Maximum allowable loop latency
+    double max_fcc_execution_time_ms = 20.0;  // Maximum FCC execution time
+    
+    // Fault injection configuration
+    bool enable_fault_injection = false;       // Enable automatic fault injection
+    double fault_injection_probability = 0.01; // Probability of fault per cycle
+    
+    // Certification test requirements
+    bool validate_do178c_requirements = true;  // Validate DO-178C timing requirements
+    bool validate_performance_requirements = true; // Validate performance requirements
+};
+
+/**
+ * @brief HIL test results and metrics
+ */
+struct HILTestResults {
+    // Test execution metrics
+    bool test_passed = false;
+    double actual_duration_sec = 0.0;
+    int total_cycles = 0;
+    int failed_cycles = 0;
+    
+    // Timing metrics
+    double max_loop_latency_ms = 0.0;
+    double avg_loop_latency_ms = 0.0;
+    double max_fcc_execution_time_ms = 0.0;
+    double avg_fcc_execution_time_ms = 0.0;
+    
+    // Performance metrics
+    double max_altitude_error_ft = 0.0;
+    double max_heading_error_deg = 0.0;
+    double max_speed_error_kts = 0.0;
+    
+    // Fault detection metrics
+    int sensor_faults_injected = 0;
+    int sensor_faults_detected = 0;
+    int actuator_faults_injected = 0;
+    int actuator_faults_detected = 0;
+    double fault_detection_time_ms = 0.0;
+    
+    // Safety metrics
+    bool envelope_protection_triggered = false;
+    bool stall_protection_triggered = false;
+    int safety_intervention_count = 0;
+    double safety_response_time_ms = 0.0;
+    
+    // Error log
+    std::vector<std::string> error_messages;
+    std::vector<std::string> warning_messages;
+};
+
+/**
+ * @brief HIL test scenario definition
+ */
+struct HILTestScenario {
+    std::string name;
+    std::string description;
+    std::function<void()> setup_function;
+    std::function<bool()> completion_criteria;
+    std::function<void(HILTestResults&)> validation_function;
+    HILTestConfig config;
+};
+
+/**
+ * @brief Data logger for HIL tests
+ */
+class HILDataLogger {
+public:
+    HILDataLogger(const std::string& log_directory, const std::string& test_name);
+    ~HILDataLogger();
+    
+    bool initialize();
+    void logData(
+        double timestamp_sec,
+        const AirData& air_data,
+        const InertialData& inertial_data,
+        const ControlCommands& control_commands,
+        const AutopilotCommands& autopilot_commands,
+        const FlightEnvelopeProtectionStatus& fep_status,
+        const StallProtectionStatus& sps_status);
+    
+    void logEvent(const std::string& event_type, const std::string& description);
+    void logTiming(const std::string& component, double execution_time_ms);
+    void logFault(const std::string& component, const std::string& fault_type);
+    void finalize();
+
+private:
+    std::string log_directory_;
+    std::string test_name_;
+    std::ofstream data_log_;
+    std::ofstream event_log_;
+    std::ofstream timing_log_;
+    std::ofstream fault_log_;
+    std::mutex log_mutex_;
+    bool initialized_;
+};
+
+/**
+ * @brief Hardware-in-the-Loop Test Framework
+ * 
+ * Provides comprehensive HIL testing capabilities for the autopilot system,
+ * including real-time simulation, fault injection, performance monitoring,
+ * and certification compliance validation.
+ */
+class HILTestFramework {
+public:
+    HILTestFramework();
+    ~HILTestFramework();
+    
+    // Initialize the HIL framework
+    bool initialize(const HILTestConfig& config);
+    
+    // Add system components
+    void addFlightControlComputer(std::shared_ptr<FlightControlComputer> fcc);
+    void addAutopilotFlightDirector(std::shared_ptr<AutopilotFlightDirector> afd);
+    void addFlightEnvelopeProtection(std::shared_ptr<FlightEnvelopeProtection> fep);
+    void addStallProtectionSystem(std::shared_ptr<StallProtectionSystem> sps);
+    void addDataFusionManager(std::shared_ptr<DataFusionManager> dfm);
+    
+    // Configure aircraft dynamics model
+    void setAircraftDynamicsModel(std::shared_ptr<AircraftDynamicsModel> aircraft_model);
+    
+    // Add sensors
+    void addAirDataSensors(const std::vector<std::shared_ptr<AirDataSensor>>& sensors);
+    void addInertialSensors(const std::vector<std::shared_ptr<InertialSensor>>& sensors);
+    
+    // Run predefined test scenarios
+    HILTestResults runScenario(const HILTestScenario& scenario);
+    
+    // Run custom test with configuration
+    HILTestResults runTest(
+        const HILTestConfig& config,
+        std::function<void()> test_setup,
+        std::function<bool()> completion_criteria,
+        std::function<void(HILTestResults&)> validation_function);
+    
+    // Built-in test scenarios
+    HILTestResults runFCCLatencyTest();
+    HILTestResults runSensorFaultDetectionTest();
+    HILTestResults runEnvelopeProtectionTest();
+    HILTestResults runStallProtectionTest();
+    HILTestResults runModeTransitionTest();
+    HILTestResults runCertificationTest();
+    
+    // Fault injection methods
+    void injectSensorFault(const std::string& sensor_type, const std::string& fault_type);
+    void injectActuatorFault(const std::string& actuator_type, const std::string& fault_type);
+    void injectSystemFault(const std::string& system_type, const std::string& fault_type);
+    void clearAllFaults();
+    
+    // Get current system state
+    AircraftState getCurrentAircraftState() const;
+    AirData getCurrentAirData() const;
+    InertialData getCurrentInertialData() const;
+    ControlCommands getCurrentControlCommands() const;
+    
+    // Performance monitoring
+    double getMeanLoopLatency() const;
+    double getMaxLoopLatency() const;
+    double getMeanFCCExecutionTime() const;
+    double getMaxFCCExecutionTime() const;
+    
+    // Shut down the framework
+    void shutdown();
+
+private:
+    // Configuration
+    HILTestConfig config_;
+    
+    // System components
+    std::shared_ptr<FlightControlComputer> fcc_;
+    std::shared_ptr<AutopilotFlightDirector> afd_;
+    std::shared_ptr<FlightEnvelopeProtection> fep_;
+    std::shared_ptr<StallProtectionSystem> sps_;
+    std::shared_ptr<DataFusionManager> data_fusion_manager_;
+    std::shared_ptr<AircraftDynamicsModel> aircraft_model_;
+    
+    // Sensors
+    std::vector<std::shared_ptr<AirDataSensor>> air_data_sensors_;
+    std::vector<std::shared_ptr<InertialSensor>> inertial_sensors_;
+    
+    // Data logging
+    std::unique_ptr<HILDataLogger> data_logger_;
+    
+    // Test execution state
+    std::atomic<bool> running_;
+    std::atomic<bool> test_active_;
+    std::thread execution_thread_;
+    std::mutex state_mutex_;
+    
+    // Current system state
+    AircraftState current_aircraft_state_;
+    AirData current_air_data_;
+    InertialData current_inertial_data_;
+    ControlCommands current_control_commands_;
+    AutopilotCommands current_autopilot_commands_;
+    FlightEnvelopeProtectionStatus current_fep_status_;
+    StallProtectionStatus current_sps_status_;
+    
+    // Timing measurements
+    std::vector<double> loop_latency_history_;
+    std::vector<double> fcc_execution_time_history_;
+    std::chrono::high_resolution_clock::time_point last_cycle_start_;
+    
+    // Fault injection state
+    std::map<std::string, std::string> active_faults_;
+    std::mt19937 fault_injection_rng_;
+    
+    // Internal methods
+    void executionLoop();
+    void executeSystemCycle();
+    void updateAircraftDynamics(double dt_seconds);
+    void updateSensorData();
+    void processAutopilotLogic();
+    void processFlightControlComputer();
+    void processFlightEnvelopeProtection();
+    void processStallProtection();
+    void validateTiming();
+    void validatePerformance();
+    void injectRandomFaults();
+    void logCycleData(double timestamp);
+    
+    // Timing measurement helpers
+    template<typename Func>
+    double measureExecutionTime(Func func);
+    
+    // Validation helpers
+    bool validateFCCTimingRequirements() const;
+    bool validateSensorTimingRequirements() const;
+    bool validateFEPTimingRequirements() const;
+    bool validateSPSTimingRequirements() const;
+    bool validatePerformanceRequirements() const;
+    
+    // Built-in scenario implementations
+    HILTestScenario createFCCLatencyScenario();
+    HILTestScenario createSensorFaultDetectionScenario();
+    HILTestScenario createEnvelopeProtectionScenario();
+    HILTestScenario createStallProtectionScenario();
+    HILTestScenario createModeTransitionScenario();
+    HILTestScenario createCertificationScenario();
+};
+
+/**
+ * @brief HIL test utilities
+ */
+class HILTestUtils {
+public:
+    // Create standard test configurations
+    static HILTestConfig createStandardTestConfig();
+    static HILTestConfig createPerformanceTestConfig();
+    static HILTestConfig createFaultInjectionTestConfig();
+    static HILTestConfig createCertificationTestConfig();
+    
+    // Create test scenarios with aircraft dynamics
+    static std::shared_ptr<AircraftDynamicsModel> createStandardAircraft();
+    static std::shared_ptr<AircraftDynamicsModel> createLightAircraft();
+    static std::shared_ptr<AircraftDynamicsModel> createHeavyAircraft();
+    
+    // Create environmental conditions
+    static AtmosphericConditions createStandardAtmosphere();
+    static AtmosphericConditions createTurbulentAtmosphere();
+    static AtmosphericConditions createHighAltitudeAtmosphere();
+    static AtmosphericConditions createWindyConditions();
+    
+    // Test data validation
+    static bool validateTestResults(const HILTestResults& results, const HILTestConfig& config);
+    static void generateTestReport(const HILTestResults& results, const std::string& output_file);
+    static void generateCertificationReport(const std::vector<HILTestResults>& results, const std::string& output_file);
+};
+
+} // namespace test
+} // namespace ap
+
+#endif // HIL_TEST_FRAMEWORK_H

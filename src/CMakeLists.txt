@@ -24,6 +24,11 @@ add_library(autopilot_system STATIC
     timing_validation_system.cpp
     # Certification test framework
     certification_test_framework.cpp
+    # HIL test framework
+    hil_test_framework.cpp
+    hil_test_scenarios.cpp
+    hil_sensor_simulation.cpp
+    hil_certification_reports.cpp
 )
 
 # Link against all component libraries

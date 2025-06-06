@@ -109,8 +109,36 @@ target_link_libraries(time_sync_integration_test
     data_fusion
 )
 
+# HIL Comprehensive Test
+add_executable(hil_comprehensive_test
+    hil_comprehensive_test.cpp
+    ${CMAKE_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+    ${CMAKE_SOURCE_DIR}/test/enhanced_sensor_models.cpp
+)
+
+target_include_directories(hil_comprehensive_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(hil_comprehensive_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+    data_fusion
+    flight_envelope_protection
+    stall_protection
+)
+
 # Add tests to ctest
 add_test(NAME HardwareIntegrationExample COMMAND hardware_integration_example)
 add_test(NAME FlightDynamicsCertificationTest COMMAND flight_dynamics_certification_test)
 add_test(NAME EnhancedSensorFusionIntegrationTest COMMAND enhanced_sensor_fusion_integration_test)
 add_test(NAME TimeSyncIntegrationTest COMMAND time_sync_integration_test)
+add_test(NAME HILComprehensiveTest COMMAND hil_comprehensive_test)
