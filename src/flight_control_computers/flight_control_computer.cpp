@@ -20,7 +20,13 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
       healthy_(true),
       running_(false),
       cpu_utilization_(0.0),
-      last_cycle_time_(0.0) {
+      last_cycle_time_(0.0),
+      target_altitude_(0.0),
+      target_heading_(0.0),
+      target_vertical_speed_(0.0),
+      current_altitude_error_(0.0),
+      current_heading_error_(0.0),
+      current_input_output_latency_(0.0) {
     // Create subcomponents
     control_law_ = std::make_unique<ControlLawManager>();
     redundancy_manager_ = std::make_unique<RedundancyManager>();
@@ -271,8 +277,13 @@ void FlightControlComputer::controlLoop() {
         // Record input-to-output latency
         if (sensor_data_timestamp != TimePoint()) {
             auto latency = duration_cast<milliseconds>(end_time - sensor_data_timestamp).count();
+            current_input_output_latency_ = static_cast<Milliseconds>(latency);
             AP_RECORD_LATENCY(latency, "FlightControlComputer", "inputToOutput");
         }
+        
+        // Validate performance requirements and check compliance
+        validatePerformanceRequirements();
+        checkComplianceThresholds();
         
         // Record iteration count
         monitor.recordMetric(
@@ -363,22 +374,8 @@ ControlCommands FlightControlComputer::generateControlCommands() {
     // Execute control laws based on current state and mode
     ControlCommands commands = control_law_->executeAll(current_state_, current_mode_);
     
-    // Calculate and record tracking accuracy metrics if we have appropriate target values
-    if (current_mode_ == AutopilotMode::ALTITUDE_HOLD) {
-        // In a real implementation, we would have target_altitude_ stored
-        // For example purposes, assume we want to maintain current_state_.altitude
-        double altitude_error = std::abs(current_state_.altitude - current_state_.altitude);
-        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, altitude_error, 
-                         MetricUnit::FEET, "FlightControlComputer", "altitudeTracking");
-    }
-    
-    if (current_mode_ == AutopilotMode::HEADING_HOLD) {
-        // In a real implementation, we would have target_heading_ stored
-        // For example purposes, assume we want to maintain current_state_.attitude.yaw
-        double heading_error = std::abs(current_state_.attitude.yaw - current_state_.attitude.yaw);
-        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, heading_error, 
-                         MetricUnit::DEGREES, "FlightControlComputer", "headingTracking");
-    }
+    // Calculate and record tracking accuracy metrics
+    recordAccuracyMetrics();
     
     return commands;
 }
@@ -499,6 +496,212 @@ void FlightControlComputer::performComprehensiveFaultDetection(const SensorData&
         AP_FCC_WARNING(FCCErrors::FAULT_DETECTOR_TIMEOUT,
                       "Fault detection exceeding 100ms requirement: " + 
                       std::to_string(fault_detector_->getStatistics().max_detection_time) + " ms");
+    }
+}
+
+// Set target values for control laws
+void FlightControlComputer::setTargets(Feet altitude, Degrees heading, double vertical_speed) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    target_altitude_ = altitude;
+    target_heading_ = heading;
+    target_vertical_speed_ = vertical_speed;
+    
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
+                "Target values set: altitude=" + std::to_string(altitude) + 
+                " ft, heading=" + std::to_string(heading) + 
+                " deg, vertical_speed=" + std::to_string(vertical_speed) + " ft/min");
+}
+
+// Get altitude tracking accuracy
+Feet FlightControlComputer::getAltitudeTrackingError() const {
+    return current_altitude_error_.load();
+}
+
+// Get heading tracking accuracy
+Degrees FlightControlComputer::getHeadingTrackingError() const {
+    return current_heading_error_.load();
+}
+
+// Get input-to-output latency
+Milliseconds FlightControlComputer::getInputToOutputLatency() const {
+    return current_input_output_latency_.load();
+}
+
+// Validate altitude hold accuracy meets ±50 ft requirement
+bool FlightControlComputer::validateAltitudeAccuracy() const {
+    AP_REQUIREMENT_TRACE("FCC-2.2.1", "Altitude hold accuracy: ±50 ft of target altitude");
+    
+    if (current_mode_ != AutopilotMode::ALTITUDE_HOLD) {
+        return true; // Not applicable if not in altitude hold mode
+    }
+    
+    Feet altitude_error = std::abs(getAltitudeTrackingError());
+    const Feet ALTITUDE_ACCURACY_REQUIREMENT = 50.0; // ±50 ft requirement
+    
+    bool within_spec = altitude_error <= ALTITUDE_ACCURACY_REQUIREMENT;
+    
+    if (!within_spec) {
+        AP_FCC_WARNING(FCCErrors::ALTITUDE_ACCURACY_VIOLATED,
+                      "Altitude tracking accuracy violated: " + 
+                      std::to_string(altitude_error) + " ft (requirement: ±" + 
+                      std::to_string(ALTITUDE_ACCURACY_REQUIREMENT) + " ft)");
+    }
+    
+    return within_spec;
+}
+
+// Validate heading hold accuracy meets ±2° requirement
+bool FlightControlComputer::validateHeadingAccuracy() const {
+    AP_REQUIREMENT_TRACE("FCC-2.2.2", "Heading hold accuracy: ±2° in nominal flight envelope");
+    
+    if (current_mode_ != AutopilotMode::HEADING_HOLD) {
+        return true; // Not applicable if not in heading hold mode
+    }
+    
+    Degrees heading_error = std::abs(getHeadingTrackingError());
+    const Degrees HEADING_ACCURACY_REQUIREMENT = 2.0; // ±2° requirement
+    
+    bool within_spec = heading_error <= HEADING_ACCURACY_REQUIREMENT;
+    
+    if (!within_spec) {
+        AP_FCC_WARNING(FCCErrors::HEADING_ACCURACY_VIOLATED,
+                      "Heading tracking accuracy violated: " + 
+                      std::to_string(heading_error) + "° (requirement: ±" + 
+                      std::to_string(HEADING_ACCURACY_REQUIREMENT) + "°)");
+    }
+    
+    return within_spec;
+}
+
+// Validate input-to-output latency meets 40ms requirement
+bool FlightControlComputer::validateLatencyRequirement() const {
+    AP_REQUIREMENT_TRACE("FCC-2.1.2", "Total loop delay from sensor input to actuator command shall not exceed 40ms");
+    
+    Milliseconds latency = getInputToOutputLatency();
+    const Milliseconds LATENCY_REQUIREMENT = 40.0; // 40ms requirement
+    
+    bool within_spec = latency <= LATENCY_REQUIREMENT;
+    
+    if (!within_spec) {
+        AP_FCC_WARNING(FCCErrors::INPUT_OUTPUT_LATENCY_EXCEEDED,
+                      "Input-to-output latency exceeded: " + 
+                      std::to_string(latency) + " ms (requirement: " + 
+                      std::to_string(LATENCY_REQUIREMENT) + " ms)");
+    }
+    
+    return within_spec;
+}
+
+// Validate CPU utilization meets 70% threshold requirement
+bool FlightControlComputer::validateCpuUtilization() const {
+    AP_REQUIREMENT_TRACE("FCC-2.3", "FCC CPU utilization shall not exceed 70% of available processing power");
+    
+    double cpu_util = getCpuUtilization();
+    const double CPU_UTILIZATION_THRESHOLD = 70.0; // 70% threshold requirement
+    
+    bool within_spec = cpu_util <= CPU_UTILIZATION_THRESHOLD;
+    
+    if (!within_spec) {
+        AP_FCC_CRITICAL(FCCErrors::CPU_UTILIZATION_THRESHOLD_EXCEEDED,
+                       "CPU utilization threshold exceeded: " + 
+                       std::to_string(cpu_util) + "% (threshold: " + 
+                       std::to_string(CPU_UTILIZATION_THRESHOLD) + "%)");
+        
+        // Mark system as unhealthy if CPU utilization is critically high
+        if (cpu_util > 85.0) {
+            const_cast<std::atomic<bool>&>(healthy_).store(false);
+        }
+    }
+    
+    return within_spec;
+}
+
+// Record tracking accuracy metrics
+void FlightControlComputer::recordAccuracyMetrics() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    
+    // Calculate altitude tracking error if in altitude hold mode
+    if (current_mode_ == AutopilotMode::ALTITUDE_HOLD) {
+        Feet altitude_error = std::abs(current_state_.altitude - target_altitude_);
+        current_altitude_error_.store(altitude_error);
+        
+        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, altitude_error, 
+                         MetricUnit::FEET, "FlightControlComputer", "altitudeTracking");
+        
+        // Record target vs actual for detailed analysis
+        AP_RECORD_METRIC(MetricType::TARGET_VALUE, target_altitude_, 
+                         MetricUnit::FEET, "FlightControlComputer", "targetAltitude");
+        AP_RECORD_METRIC(MetricType::ACTUAL_VALUE, current_state_.altitude, 
+                         MetricUnit::FEET, "FlightControlComputer", "actualAltitude");
+    }
+    
+    // Calculate heading tracking error if in heading hold mode
+    if (current_mode_ == AutopilotMode::HEADING_HOLD) {
+        // Handle heading wraparound (0°/360°)
+        Degrees heading_diff = current_state_.attitude.yaw - target_heading_;
+        
+        // Normalize to [-180, 180]
+        while (heading_diff > 180.0) heading_diff -= 360.0;
+        while (heading_diff < -180.0) heading_diff += 360.0;
+        
+        Degrees heading_error = std::abs(heading_diff);
+        current_heading_error_.store(heading_error);
+        
+        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, heading_error, 
+                         MetricUnit::DEGREES, "FlightControlComputer", "headingTracking");
+        
+        // Record target vs actual for detailed analysis
+        AP_RECORD_METRIC(MetricType::TARGET_VALUE, target_heading_, 
+                         MetricUnit::DEGREES, "FlightControlComputer", "targetHeading");
+        AP_RECORD_METRIC(MetricType::ACTUAL_VALUE, current_state_.attitude.yaw, 
+                         MetricUnit::DEGREES, "FlightControlComputer", "actualHeading");
+    }
+}
+
+// Validate performance requirements
+void FlightControlComputer::validatePerformanceRequirements() {
+    // Validate all performance requirements
+    bool altitude_ok = validateAltitudeAccuracy();
+    bool heading_ok = validateHeadingAccuracy();
+    bool latency_ok = validateLatencyRequirement();
+    bool cpu_ok = validateCpuUtilization();
+    
+    // Record compliance status
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, altitude_ok ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "altitudeAccuracyCompliance");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, heading_ok ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "headingAccuracyCompliance");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, latency_ok ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "latencyCompliance");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, cpu_ok ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "cpuUtilizationCompliance");
+}
+
+// Check compliance thresholds and take corrective action
+void FlightControlComputer::checkComplianceThresholds() {
+    // Check if any critical thresholds are exceeded and take action
+    if (!validateCpuUtilization()) {
+        // If CPU utilization is too high, we may need to reduce update rate
+        // or enter a degraded mode
+        AP_FCC_WARNING(FCCErrors::PERFORMANCE_DEGRADATION_REQUIRED,
+                      "Performance degradation may be required due to high CPU utilization");
+    }
+    
+    if (!validateLatencyRequirement()) {
+        // If latency is too high, we may have a systemic timing issue
+        AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
+                      "Timing requirement violation detected - system may need recalibration");
+    }
+    
+    // Check tracking accuracy for control law adjustments
+    if (current_mode_ == AutopilotMode::ALTITUDE_HOLD && !validateAltitudeAccuracy()) {
+        AP_FCC_WARNING(FCCErrors::CONTROL_LAW_DEGRADATION,
+                      "Altitude control law may need tuning - tracking accuracy degraded");
+    }
+    
+    if (current_mode_ == AutopilotMode::HEADING_HOLD && !validateHeadingAccuracy()) {
+        AP_FCC_WARNING(FCCErrors::CONTROL_LAW_DEGRADATION,
+                      "Heading control law may need tuning - tracking accuracy degraded");
     }
 }
 

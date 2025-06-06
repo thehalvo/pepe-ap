@@ -116,6 +116,48 @@ public:
     void setTargets(Feet altitude, Degrees heading, double vertical_speed = 0.0);
     
     /**
+     * @brief Get altitude tracking accuracy
+     * @return Altitude tracking error in feet
+     */
+    Feet getAltitudeTrackingError() const;
+    
+    /**
+     * @brief Get heading tracking accuracy
+     * @return Heading tracking error in degrees
+     */
+    Degrees getHeadingTrackingError() const;
+    
+    /**
+     * @brief Get input-to-output latency
+     * @return Latency in milliseconds
+     */
+    Milliseconds getInputToOutputLatency() const;
+    
+    /**
+     * @brief Validate altitude hold accuracy meets ±50 ft requirement
+     * @return true if altitude accuracy is within specification
+     */
+    bool validateAltitudeAccuracy() const;
+    
+    /**
+     * @brief Validate heading hold accuracy meets ±2° requirement
+     * @return true if heading accuracy is within specification
+     */
+    bool validateHeadingAccuracy() const;
+    
+    /**
+     * @brief Validate input-to-output latency meets 40ms requirement
+     * @return true if latency is within specification
+     */
+    bool validateLatencyRequirement() const;
+    
+    /**
+     * @brief Validate CPU utilization meets 70% threshold requirement
+     * @return true if CPU utilization is within specification
+     */
+    bool validateCpuUtilization() const;
+    
+    /**
      * @brief Set flight envelope protection system
      * @param fep Flight envelope protection system
      */
@@ -178,6 +220,16 @@ private:
     AutopilotMode current_mode_;
     AircraftState current_state_;
     
+    // Target values for control laws
+    Feet target_altitude_;
+    Degrees target_heading_;
+    double target_vertical_speed_;
+    
+    // Tracking accuracy metrics
+    std::atomic<Feet> current_altitude_error_;
+    std::atomic<Degrees> current_heading_error_;
+    std::atomic<Milliseconds> current_input_output_latency_;
+    
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
     
@@ -204,6 +256,11 @@ private:
     
     // Last execution timestamp
     TimePoint last_execution_time_;
+    
+    // Performance validation helpers
+    void validatePerformanceRequirements();
+    void recordAccuracyMetrics();
+    void checkComplianceThresholds();
 };
 
 } // namespace ap

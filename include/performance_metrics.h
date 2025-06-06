@@ -27,7 +27,11 @@ enum class MetricType {
     THROUGHPUT,                // Operations per second
     MEMORY_USAGE,              // Memory usage
     ITERATION_COUNT,           // Number of iterations or cycles executed
-    ERROR_COUNT                // Number of errors or exceptions
+    ERROR_COUNT,               // Number of errors or exceptions
+    TARGET_VALUE,              // Target value for control laws
+    ACTUAL_VALUE,              // Actual value measured
+    COMPLIANCE_STATUS,         // Compliance status (0 = non-compliant, 1 = compliant)
+    COUNT                      // Generic count metric
 };
 
 /**
@@ -43,7 +47,8 @@ enum class MetricUnit {
     HERTZ,                     // Frequency in Hz
     COUNT,                     // Count (unitless)
     FEET,                      // Distance in feet
-    DEGREES                    // Angle in degrees
+    DEGREES,                   // Angle in degrees
+    BOOLEAN                    // Boolean value (0 or 1)
 };
 
 /**

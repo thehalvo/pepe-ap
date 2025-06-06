@@ -65,6 +65,15 @@ namespace FCCErrors {
     constexpr ErrorCode LATENCY_THRESHOLD_EXCEEDED = static_cast<ErrorCode>(3018);
     constexpr ErrorCode REDUNDANCY_MANAGER_INITIALIZATION_FAILED = static_cast<ErrorCode>(3019);
     constexpr ErrorCode FAULT_DETECTOR_INITIALIZATION_FAILED = static_cast<ErrorCode>(3020);
+    constexpr ErrorCode FCC_CRITICAL_FAULT = static_cast<ErrorCode>(3021);
+    constexpr ErrorCode FCC_MAJOR_FAULT = static_cast<ErrorCode>(3022);
+    constexpr ErrorCode FAULT_DETECTOR_TIMEOUT = static_cast<ErrorCode>(3023);
+    constexpr ErrorCode ALTITUDE_ACCURACY_VIOLATED = static_cast<ErrorCode>(3024);
+    constexpr ErrorCode HEADING_ACCURACY_VIOLATED = static_cast<ErrorCode>(3025);
+    constexpr ErrorCode INPUT_OUTPUT_LATENCY_EXCEEDED = static_cast<ErrorCode>(3026);
+    constexpr ErrorCode PERFORMANCE_DEGRADATION_REQUIRED = static_cast<ErrorCode>(3027);
+    constexpr ErrorCode TIMING_REQUIREMENT_VIOLATION = static_cast<ErrorCode>(3028);
+    constexpr ErrorCode CONTROL_LAW_DEGRADATION = static_cast<ErrorCode>(3029);
 }
 
 /**

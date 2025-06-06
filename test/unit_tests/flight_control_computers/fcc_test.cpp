@@ -367,6 +367,248 @@ TEST_F(FlightControlComputerTest, FaultDetectionPerformance) {
     EXPECT_EQ(fcc->stop(), StatusCode::OK);
 }
 
+// Test altitude hold accuracy verification (±50 ft requirement)
+TEST_F(FlightControlComputerTest, AltitudeHoldAccuracyVerification) {
+    // Set altitude hold mode and target altitude
+    EXPECT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc->setTargets(10000.0, 0.0, 0.0); // Target 10,000 ft altitude
+    
+    // Start the FCC
+    EXPECT_EQ(fcc->start(), StatusCode::OK);
+    
+    // Test case 1: Within accuracy requirement (±50 ft)
+    SensorData data_within_spec = createValidSensorData();
+    data_within_spec.state.altitude = 10025.0; // 25 ft error - within spec
+    fcc->updateSensorData(data_within_spec);
+    
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // Should validate altitude accuracy as true
+    EXPECT_TRUE(fcc->validateAltitudeAccuracy());
+    EXPECT_LE(fcc->getAltitudeTrackingError(), 50.0);
+    
+    // Test case 2: Outside accuracy requirement (>±50 ft)
+    SensorData data_outside_spec = createValidSensorData();
+    data_outside_spec.state.altitude = 10075.0; // 75 ft error - outside spec
+    fcc->updateSensorData(data_outside_spec);
+    
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // Should validate altitude accuracy as false
+    EXPECT_FALSE(fcc->validateAltitudeAccuracy());
+    EXPECT_GT(fcc->getAltitudeTrackingError(), 50.0);
+    
+    // Test case 3: Exactly at boundary
+    SensorData data_at_boundary = createValidSensorData();
+    data_at_boundary.state.altitude = 10050.0; // Exactly 50 ft error
+    fcc->updateSensorData(data_at_boundary);
+    
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // Should validate altitude accuracy as true (at boundary)
+    EXPECT_TRUE(fcc->validateAltitudeAccuracy());
+    EXPECT_EQ(fcc->getAltitudeTrackingError(), 50.0);
+    
+    // Stop the FCC
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+// Test heading hold accuracy verification (±2° requirement)
+TEST_F(FlightControlComputerTest, HeadingHoldAccuracyVerification) {
+    // Set heading hold mode and target heading
+    EXPECT_EQ(fcc->setMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    fcc->setTargets(0.0, 90.0, 0.0); // Target 90° heading
+    
+    // Start the FCC
+    EXPECT_EQ(fcc->start(), StatusCode::OK);
+    
+    // Test case 1: Within accuracy requirement (±2°)
+    SensorData data_within_spec = createValidSensorData();
+    data_within_spec.state.attitude.yaw = 91.5; // 1.5° error - within spec
+    fcc->updateSensorData(data_within_spec);
+    
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // Should validate heading accuracy as true
+    EXPECT_TRUE(fcc->validateHeadingAccuracy());
+    EXPECT_LE(fcc->getHeadingTrackingError(), 2.0);
+    
+    // Test case 2: Outside accuracy requirement (>±2°)
+    SensorData data_outside_spec = createValidSensorData();
+    data_outside_spec.state.attitude.yaw = 93.5; // 3.5° error - outside spec
+    fcc->updateSensorData(data_outside_spec);
+    
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // Should validate heading accuracy as false
+    EXPECT_FALSE(fcc->validateHeadingAccuracy());
+    EXPECT_GT(fcc->getHeadingTrackingError(), 2.0);
+    
+    // Test case 3: Test heading wraparound (359° to 1°)
+    fcc->setTargets(0.0, 359.0, 0.0); // Target 359°
+    SensorData data_wraparound = createValidSensorData();
+    data_wraparound.state.attitude.yaw = 1.0; // 2° error across 0°/360° boundary
+    fcc->updateSensorData(data_wraparound);
+    
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // Should correctly handle wraparound and validate as true
+    EXPECT_TRUE(fcc->validateHeadingAccuracy());
+    EXPECT_LE(fcc->getHeadingTrackingError(), 2.0);
+    
+    // Stop the FCC
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+// Test input-to-output latency validation (40ms requirement)
+TEST_F(FlightControlComputerTest, InputOutputLatencyValidation) {
+    // Start the FCC
+    EXPECT_EQ(fcc->start(), StatusCode::OK);
+    
+    // Update sensor data with timestamp
+    SensorData data = createValidSensorData();
+    data.timestamp = std::chrono::steady_clock::now();
+    fcc->updateSensorData(data);
+    
+    // Wait for processing to complete
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // Check that latency is recorded
+    Milliseconds latency = fcc->getInputToOutputLatency();
+    EXPECT_GT(latency, 0.0); // Latency should be recorded
+    
+    // For normal operation with 100Hz update rate, latency should be well under 40ms
+    EXPECT_LT(latency, 40.0) << "Input-to-output latency exceeds 40ms requirement";
+    
+    // Validate latency requirement
+    EXPECT_TRUE(fcc->validateLatencyRequirement());
+    
+    // Stop the FCC
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+// Test CPU utilization monitoring with 70% threshold enforcement
+TEST_F(FlightControlComputerTest, CpuUtilizationThresholdEnforcement) {
+    // Start the FCC
+    EXPECT_EQ(fcc->start(), StatusCode::OK);
+    
+    // Update sensor data to generate some CPU load
+    SensorData data = createValidSensorData();
+    fcc->updateSensorData(data);
+    
+    // Wait for processing cycles
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    
+    // Check CPU utilization is being tracked
+    double cpu_util = fcc->getCpuUtilization();
+    EXPECT_GT(cpu_util, 0.0); // Should have some utilization
+    
+    // For normal test conditions, CPU utilization should be well under 70%
+    EXPECT_LT(cpu_util, 70.0) << "CPU utilization exceeds 70% threshold";
+    
+    // Validate CPU utilization requirement
+    EXPECT_TRUE(fcc->validateCpuUtilization());
+    
+    // The system should remain healthy with normal CPU utilization
+    EXPECT_TRUE(fcc->isHealthy());
+    
+    // Stop the FCC
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+// Test performance requirements validation in different modes
+TEST_F(FlightControlComputerTest, PerformanceValidationDifferentModes) {
+    // Start the FCC
+    EXPECT_EQ(fcc->start(), StatusCode::OK);
+    
+    // Test in NONE mode (no tracking requirements apply)
+    EXPECT_EQ(fcc->setMode(AutopilotMode::NONE), StatusCode::OK);
+    SensorData data = createValidSensorData();
+    fcc->updateSensorData(data);
+    
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // Altitude and heading validation should return true (not applicable)
+    EXPECT_TRUE(fcc->validateAltitudeAccuracy());
+    EXPECT_TRUE(fcc->validateHeadingAccuracy());
+    // Latency and CPU validation should still apply
+    EXPECT_TRUE(fcc->validateLatencyRequirement());
+    EXPECT_TRUE(fcc->validateCpuUtilization());
+    
+    // Test in APPROACH mode
+    EXPECT_EQ(fcc->setMode(AutopilotMode::APPROACH), StatusCode::OK);
+    fcc->setTargets(3000.0, 270.0, -500.0); // Approach altitude, heading, and descent rate
+    
+    SensorData approach_data = createValidSensorData();
+    approach_data.state.altitude = 3010.0; // 10 ft error - within spec
+    approach_data.state.attitude.yaw = 271.0; // 1° error - within spec
+    fcc->updateSensorData(approach_data);
+    
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // All requirements should be met in approach mode
+    EXPECT_TRUE(fcc->validateAltitudeAccuracy());
+    EXPECT_TRUE(fcc->validateHeadingAccuracy());
+    EXPECT_TRUE(fcc->validateLatencyRequirement());
+    EXPECT_TRUE(fcc->validateCpuUtilization());
+    
+    // Stop the FCC
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+// Test comprehensive performance monitoring
+TEST_F(FlightControlComputerTest, ComprehensivePerformanceMonitoring) {
+    // Start the FCC in altitude and heading hold mode
+    EXPECT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc->setTargets(15000.0, 180.0, 0.0);
+    EXPECT_EQ(fcc->start(), StatusCode::OK);
+    
+    // Run through a series of test scenarios
+    std::vector<std::pair<double, double>> test_scenarios = {
+        {15000.0, 180.0},  // Perfect tracking
+        {15025.0, 181.0},  // Small errors within spec
+        {15045.0, 179.5},  // Boundary case for altitude
+        {15010.0, 182.0},  // Both within spec
+        {15070.0, 183.5}   // Both outside spec
+    };
+    
+    for (const auto& scenario : test_scenarios) {
+        SensorData test_data = createValidSensorData();
+        test_data.state.altitude = scenario.first;
+        test_data.state.attitude.yaw = scenario.second;
+        test_data.timestamp = std::chrono::steady_clock::now();
+        
+        fcc->updateSensorData(test_data);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        
+        // Verify metrics are being recorded
+        EXPECT_GE(fcc->getAltitudeTrackingError(), 0.0);
+        EXPECT_GE(fcc->getHeadingTrackingError(), 0.0);
+        EXPECT_GT(fcc->getInputToOutputLatency(), 0.0);
+        EXPECT_GT(fcc->getCpuUtilization(), 0.0);
+        
+        // Check that validation functions work correctly
+        bool alt_valid = fcc->validateAltitudeAccuracy();
+        bool hdg_valid = fcc->validateHeadingAccuracy();
+        bool lat_valid = fcc->validateLatencyRequirement();
+        bool cpu_valid = fcc->validateCpuUtilization();
+        
+        // Validate accuracy based on expected results
+        if (std::abs(scenario.first - 15000.0) <= 50.0) {
+            EXPECT_TRUE(alt_valid) << "Altitude error: " << std::abs(scenario.first - 15000.0);
+        } else {
+            EXPECT_FALSE(alt_valid) << "Altitude error: " << std::abs(scenario.first - 15000.0);
+        }
+        
+        // Latency and CPU should always be valid in test conditions
+        EXPECT_TRUE(lat_valid);
+        EXPECT_TRUE(cpu_valid);
+    }
+    
+    // Stop the FCC
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
 } // namespace test
 } // namespace ap
 
