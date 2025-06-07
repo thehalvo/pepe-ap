@@ -142,6 +142,24 @@ public:
      * @param data Cross-channel data
      */
     void setCrossChannelData(const CrossChannelData& data);
+    
+    /**
+     * @brief Update cross-channel comparison data after processing
+     * @param sensor_data Input sensor data
+     * @param commands Generated control commands
+     * @param start_time Processing start time
+     * @param end_time Processing end time
+     */
+    void updateCrossChannelData(const SensorData& sensor_data, 
+                               const ControlCommands& commands,
+                               const std::chrono::steady_clock::time_point& start_time,
+                               const std::chrono::steady_clock::time_point& end_time);
+    
+    /**
+     * @brief Degrade the channel health (accessible to RedundancyManager)
+     * @param amount Amount to degrade (percentage points)
+     */
+    void degradeHealth(double amount);
 
 private:
     /**
@@ -157,12 +175,6 @@ private:
      * @return true if valid, false otherwise
      */
     bool validateCommands(const ControlCommands& commands);
-    
-    /**
-     * @brief Degrade the channel health
-     * @param amount Amount to degrade (percentage points)
-     */
-    void degradeHealth(double amount);
     
     /**
      * @brief Improve the channel health
@@ -317,6 +329,60 @@ private:
      * @return String representation
      */
     std::string channelStatusToString(ChannelStatus status) const;
+    
+    /**
+     * @brief Perform dual-redundant selection with health weighting
+     * @param commands Vector of control commands from each channel
+     * @param active_channels Vector of active channel IDs
+     * @return Selected control commands using health-weighted averaging
+     */
+    ControlCommands performDualRedundantSelection(
+        const std::vector<ControlCommands>& commands,
+        const std::vector<int>& active_channels);
+    
+    /**
+     * @brief Perform dual-redundant fault isolation and selection
+     * @param commands Vector of control commands from each channel
+     * @param active_channels Vector of active channel IDs
+     * @return Control commands from the healthier channel
+     */
+    ControlCommands performDualRedundantFaultIsolation(
+        const std::vector<ControlCommands>& commands,
+        const std::vector<int>& active_channels);
+    
+    /**
+     * @brief Select command from the healthiest channel (fallback method)
+     * @param commands Vector of control commands from each channel
+     * @param active_channels Vector of active channel IDs
+     * @return Control commands from the healthiest channel
+     */
+    ControlCommands selectHealthiestChannelCommand(
+        const std::vector<ControlCommands>& commands,
+        const std::vector<int>& active_channels);
+    
+    /**
+     * @brief Perform enhanced dual-redundant cross-check with precise thresholds
+     * @param commands Vector of control commands from each channel
+     * @param active_channels Vector of active channel IDs
+     * @return true if cross-check passes, false otherwise
+     */
+    bool performDualRedundantCrossCheck(
+        const std::vector<ControlCommands>& commands,
+        const std::vector<int>& active_channels);
+    
+    /**
+     * @brief Perform comprehensive fault detection with timing verification
+     * @param commands Vector of control commands from each channel
+     * @param cross_channel_data Vector of cross-channel data for comparison
+     * @param active_channels Vector of active channel IDs
+     * @param detection_start Start time of fault detection process
+     * @return true if fault detection completed within timing requirements
+     */
+    bool performFaultDetectionWithTiming(
+        const std::vector<ControlCommands>& commands,
+        const std::vector<CrossChannelData>& cross_channel_data,
+        const std::vector<int>& active_channels,
+        const std::chrono::steady_clock::time_point& detection_start);
 
     // Managed redundant channels
     std::vector<std::unique_ptr<FCCChannel>> channels_;

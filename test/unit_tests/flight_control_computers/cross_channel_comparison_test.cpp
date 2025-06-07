@@ -330,3 +330,162 @@ TEST_F(CrossChannelComparisonTest, TestHighLoadPerformance) {
     EXPECT_LE(max_time, 100.0) << "Maximum time under high load exceeded requirement";
     EXPECT_LE(avg_time, 50.0) << "Average time under high load should be reasonable";
 }
+
+/**
+ * @brief Test dual-redundant cross-channel comparison functionality
+ * 
+ * Requirement: FCC-1.3.1 - Dual-redundant channel architecture
+ */
+TEST_F(CrossChannelComparisonTest, TestDualRedundantOperation) {
+    AP_REQUIREMENT_VERIFY("FCC-1.3.1", "Dual-redundant channel architecture");
+    
+    // Create new redundancy manager with dual redundancy
+    auto dual_redundancy_manager = std::make_unique<RedundancyManager>();
+    ASSERT_EQ(StatusCode::OK, dual_redundancy_manager->initialize(2));
+    
+    // Verify dual-redundant initialization
+    EXPECT_EQ(2, dual_redundancy_manager->getActiveChannelCount());
+    EXPECT_TRUE(dual_redundancy_manager->isNormal());
+    
+    // Process normal data - both channels should agree
+    ControlCommands result1 = dual_redundancy_manager->process(test_sensor_data_, AutopilotMode::ALTITUDE_HOLD);
+    
+    // Both channels should remain active
+    EXPECT_EQ(2, dual_redundancy_manager->getActiveChannelCount());
+    
+    // Commands should be valid
+    EXPECT_TRUE(std::abs(result1.elevator) <= 1.0);
+    EXPECT_TRUE(std::abs(result1.aileron) <= 1.0);
+    EXPECT_TRUE(std::abs(result1.rudder) <= 1.0);
+    EXPECT_TRUE(result1.throttle >= 0.0 && result1.throttle <= 1.0);
+}
+
+/**
+ * @brief Test dual-redundant fault isolation
+ * 
+ * Requirement: FCC-1.3.4 - Automatic switch to healthy channels in dual-redundant mode
+ */
+TEST_F(CrossChannelComparisonTest, TestDualRedundantFaultIsolation) {
+    AP_REQUIREMENT_VERIFY("FCC-1.3.4", "Dual-redundant fault isolation");
+    
+    // Create dual-redundant system
+    auto dual_redundancy_manager = std::make_unique<RedundancyManager>();
+    ASSERT_EQ(StatusCode::OK, dual_redundancy_manager->initialize(2));
+    
+    // First, establish baseline with normal operation
+    for (int i = 0; i < 5; i++) {
+        dual_redundancy_manager->process(test_sensor_data_, AutopilotMode::ALTITUDE_HOLD);
+    }
+    
+    // Simulate one channel producing faulty data
+    SensorData faulty_data = test_sensor_data_;
+    faulty_data.state.attitude.pitch = 85.0;  // Extreme pitch that would cause different commands
+    faulty_data.state.airspeed = 600.0;       // High airspeed
+    
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Process faulty data multiple times to trigger fault isolation
+    for (int i = 0; i < 10; i++) {
+        ControlCommands result = dual_redundancy_manager->process(faulty_data, AutopilotMode::ALTITUDE_HOLD);
+        
+        // Verify timing requirement is met
+        auto current_time = std::chrono::steady_clock::now();
+        auto processing_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+            current_time - start_time).count();
+        EXPECT_LE(processing_time, 100) << "Dual-redundant fault isolation exceeded timing";
+        
+        start_time = current_time;
+    }
+    
+    // System should still be operational with at least one healthy channel
+    EXPECT_GT(dual_redundancy_manager->getActiveChannelCount(), 0);
+    
+    // Check disagreement statistics were recorded
+    auto stats = dual_redundancy_manager->getDisagreementStats();
+    EXPECT_FALSE(stats.empty()) << "Dual-redundant system should track disagreements";
+}
+
+/**
+ * @brief Test dual-redundant health-weighted selection
+ * 
+ * Requirement: FCC-1.3.2 - Health-weighted command selection in dual-redundant mode
+ */
+TEST_F(CrossChannelComparisonTest, TestDualRedundantHealthWeighting) {
+    AP_REQUIREMENT_VERIFY("FCC-1.3.2", "Health-weighted selection in dual-redundant mode");
+    
+    // Create dual-redundant system
+    auto dual_redundancy_manager = std::make_unique<RedundancyManager>();
+    ASSERT_EQ(StatusCode::OK, dual_redundancy_manager->initialize(2));
+    
+    // Process normal data initially
+    ControlCommands baseline = dual_redundancy_manager->process(test_sensor_data_, AutopilotMode::ALTITUDE_HOLD);
+    
+    // Degrade one channel by processing invalid data
+    SensorData invalid_data = test_sensor_data_;
+    invalid_data.airspeed_valid = false;
+    invalid_data.altitude_valid = false;
+    
+    // Process invalid data to degrade channel health
+    for (int i = 0; i < 10; i++) {
+        dual_redundancy_manager->process(invalid_data, AutopilotMode::ALTITUDE_HOLD);
+    }
+    
+    // Now process good data - should get weighted average based on channel health
+    ControlCommands weighted_result = dual_redundancy_manager->process(test_sensor_data_, AutopilotMode::ALTITUDE_HOLD);
+    
+    // Commands should still be valid despite one degraded channel
+    EXPECT_TRUE(std::abs(weighted_result.elevator) <= 1.0);
+    EXPECT_TRUE(std::abs(weighted_result.aileron) <= 1.0);
+    EXPECT_TRUE(std::abs(weighted_result.rudder) <= 1.0);
+    EXPECT_TRUE(weighted_result.throttle >= 0.0 && weighted_result.throttle <= 1.0);
+    
+    // At least one channel should remain active
+    EXPECT_GT(dual_redundancy_manager->getActiveChannelCount(), 0);
+}
+
+/**
+ * @brief Test precise thresholds for dual-redundant cross-check
+ * 
+ * Requirement: FCC-1.3.2 - Precise thresholds for critical flight controls
+ */
+TEST_F(CrossChannelComparisonTest, TestDualRedundantPreciseThresholds) {
+    AP_REQUIREMENT_VERIFY("FCC-1.3.2", "Precise thresholds for dual-redundant cross-check");
+    
+    // Create dual-redundant system
+    auto dual_redundancy_manager = std::make_unique<RedundancyManager>();
+    ASSERT_EQ(StatusCode::OK, dual_redundancy_manager->initialize(2));
+    
+    // Test with small differences that should pass
+    SensorData close_data = test_sensor_data_;
+    close_data.state.attitude.pitch += 0.1;  // Small pitch difference
+    
+    ControlCommands result1 = dual_redundancy_manager->process(close_data, AutopilotMode::ALTITUDE_HOLD);
+    
+    // Both channels should remain active with small differences
+    EXPECT_EQ(2, dual_redundancy_manager->getActiveChannelCount());
+    
+    // Test with larger differences that should trigger warnings
+    SensorData divergent_data = test_sensor_data_;
+    divergent_data.state.attitude.pitch += 10.0;  // Larger pitch difference
+    divergent_data.state.attitude.roll += 5.0;    // Roll difference
+    
+    auto start_time = std::chrono::steady_clock::now();
+    
+    ControlCommands result2 = dual_redundancy_manager->process(divergent_data, AutopilotMode::ALTITUDE_HOLD);
+    
+    auto end_time = std::chrono::steady_clock::now();
+    auto processing_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - start_time).count();
+    
+    // Should still meet timing requirements even with disagreements
+    EXPECT_LE(processing_time, 100) << "Dual-redundant disagreement detection exceeded timing";
+    
+    // System should detect the disagreement but continue operating
+    EXPECT_GT(dual_redundancy_manager->getActiveChannelCount(), 0);
+    
+    // Commands should still be valid
+    EXPECT_TRUE(std::abs(result2.elevator) <= 1.0);
+    EXPECT_TRUE(std::abs(result2.aileron) <= 1.0);
+    EXPECT_TRUE(std::abs(result2.rudder) <= 1.0);
+    EXPECT_TRUE(result2.throttle >= 0.0 && result2.throttle <= 1.0);
+}

@@ -90,6 +90,9 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
         last_cycle_time_ = std::chrono::duration_cast<std::chrono::milliseconds>(
             end_time - start_time).count();
         
+        // Update cross-channel data for comparison
+        updateCrossChannelData(sensor_data, commands, start_time, end_time);
+        
         // Improve health if processing was successful
         improveHealth(1.0);
         
