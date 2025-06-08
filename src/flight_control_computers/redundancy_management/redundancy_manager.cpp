@@ -13,7 +13,22 @@ RedundancyManager::RedundancyManager()
       num_channels_(0),
       normal_operation_(true) {
     
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Redundancy Manager created");
+    // Initialize failover state
+    failover_state_.active_channel_id = -1;
+    failover_state_.backup_channel_id = -1;
+    failover_state_.failover_in_progress = false;
+    failover_state_.failover_count = 0;
+    
+    // Initialize disruption metrics
+    disruption_metrics_.max_elevator_transient = 0.0;
+    disruption_metrics_.max_aileron_transient = 0.0;
+    disruption_metrics_.max_rudder_transient = 0.0;
+    disruption_metrics_.max_throttle_transient = 0.0;
+    disruption_metrics_.max_disruption_duration = 0.0;
+    disruption_metrics_.disruption_events_count = 0;
+    disruption_metrics_.avg_disruption_magnitude = 0.0;
+    
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Redundancy Manager created with failover capabilities");
 }
 
 StatusCode RedundancyManager::initialize(int num_channels) {
@@ -57,6 +72,8 @@ StatusCode RedundancyManager::initialize(int num_channels) {
     
     // Set initial active channel
     active_channel_id_ = 0;
+    failover_state_.active_channel_id = 0;
+    failover_state_.backup_channel_id = (num_channels > 1) ? 1 : -1;
     
     // Set to normal operation
     normal_operation_ = true;
@@ -113,8 +130,14 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data, Autopi
         return ControlCommands{};
     }
     
+    // Record fault detection start time for timing validation
+    auto fault_detection_start = std::chrono::steady_clock::now();
+    
     // Detect channel failures based on command comparison
     detectChannelFailures(channel_commands, active_channels);
+    
+    // Detect and handle channel failover scenarios with bumpless transfer
+    bool failover_occurred = detectAndHandleFailover(channel_commands, active_channels);
     
     // Verify fault detection timing requirement
     checkFaultDetectionTiming(fault_detection_start);
@@ -895,6 +918,335 @@ bool RedundancyManager::performFaultDetectionWithTiming(
         for (int channel_id : active_channels) {
             channels_[channel_id]->degradeHealth(5.0);
         }
+    }
+    
+    return timing_ok;
+}
+
+ChannelFailoverState RedundancyManager::getFailoverState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return failover_state_;
+}
+
+TransientDisruptionMetrics RedundancyManager::getTransientDisruptionMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return disruption_metrics_;
+}
+
+bool RedundancyManager::forceChannelFailover(int from_channel, int to_channel) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    AP_REQUIREMENT_VERIFY("FCC-1.3.4", "Force channel failover for testing");
+    
+    // Validate channel IDs
+    if (from_channel < 0 || from_channel >= num_channels_ ||
+        to_channel < 0 || to_channel >= num_channels_) {
+        AP_FCC_ERROR(FCCErrors::CHANNEL_ID_OUT_OF_RANGE,
+                    "Invalid channel IDs for forced failover: from=" + 
+                    std::to_string(from_channel) + ", to=" + std::to_string(to_channel));
+        return false;
+    }
+    
+    // Check that target channel is available
+    if (channels_[to_channel]->getStatus() != ChannelStatus::ACTIVE &&
+        channels_[to_channel]->getStatus() != ChannelStatus::DEGRADED) {
+        AP_FCC_ERROR(FCCErrors::CHANNEL_NOT_AVAILABLE_FOR_FAILOVER,
+                    "Target channel " + std::to_string(to_channel) + 
+                    " is not available for failover");
+        return false;
+    }
+    
+    auto failover_start = std::chrono::steady_clock::now();
+    
+    // Synchronize integrator states before failover
+    synchronizeChannelStates(from_channel, to_channel);
+    
+    // Perform the failover
+    int old_active = failover_state_.active_channel_id;
+    failover_state_.active_channel_id = to_channel;
+    failover_state_.backup_channel_id = from_channel;
+    failover_state_.last_failover_time = failover_start;
+    failover_state_.failover_in_progress = true;
+    failover_state_.failover_count++;
+    
+    active_channel_id_ = to_channel;
+    
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Forced channel failover: " + std::to_string(from_channel) + 
+                " -> " + std::to_string(to_channel));
+    
+    // Validate failover timing
+    bool timing_ok = validateFailoverTiming(failover_start);
+    failover_state_.failover_in_progress = false;
+    failover_state_.failover_duration_ms = 
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - failover_start).count();
+    
+    return timing_ok;
+}
+
+bool RedundancyManager::detectAndHandleFailover(
+    const std::vector<ControlCommands>& commands,
+    const std::vector<int>& active_channels) {
+    
+    AP_REQUIREMENT_VERIFY("FCC-1.3.3", "Automatic failover with transient disruption prevention");
+    
+    // Check if we need to perform a failover based on channel health
+    bool failover_needed = false;
+    int best_channel = -1;
+    double best_health = -1.0;
+    
+    // Find the healthiest channel
+    for (int channel_id : active_channels) {
+        double health = channels_[channel_id]->getHealth();
+        if (health > best_health) {
+            best_health = health;
+            best_channel = channel_id;
+        }
+    }
+    
+    // Check if current active channel is significantly less healthy than the best
+    if (failover_state_.active_channel_id != -1 && best_channel != -1) {
+        double current_health = channels_[failover_state_.active_channel_id]->getHealth();
+        
+        // Trigger failover if current channel health is 20% lower than best
+        if (best_health - current_health > 20.0 && 
+            best_channel != failover_state_.active_channel_id) {
+            failover_needed = true;
+        }
+        
+        // Always trigger failover if current channel is failed or severely degraded
+        auto current_status = channels_[failover_state_.active_channel_id]->getStatus();
+        if (current_status == ChannelStatus::FAILED || current_health < 10.0) {
+            failover_needed = true;
+        }
+    }
+    
+    if (failover_needed && best_channel != -1) {
+        return performChannelFailover(failover_state_.active_channel_id, best_channel, commands);
+    }
+    
+    return false;
+}
+
+bool RedundancyManager::performChannelFailover(int from_channel, int to_channel, 
+                                              const std::vector<ControlCommands>& commands) {
+    auto failover_start = std::chrono::steady_clock::now();
+    
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                  "Performing automatic channel failover: " + 
+                  std::to_string(from_channel) + " -> " + std::to_string(to_channel));
+    
+    // Find commands for both channels
+    ControlCommands from_commands, to_commands;
+    bool found_from = false, found_to = false;
+    
+    for (size_t i = 0; i < commands.size(); i++) {
+        if (i < channels_.size()) {
+            if (static_cast<int>(i) == from_channel) {
+                from_commands = commands[i];
+                found_from = true;
+            }
+            if (static_cast<int>(i) == to_channel) {
+                to_commands = commands[i];
+                found_to = true;
+            }
+        }
+    }
+    
+    if (!found_to) {
+        AP_FCC_ERROR(FCCErrors::CHANNEL_FAILOVER_FAILED,
+                    "Could not find commands for target channel " + std::to_string(to_channel));
+        return false;
+    }
+    
+    // Calculate command deviation at failover
+    if (found_from) {
+        failover_state_.command_deviation_at_failover = 
+            calculateCommandDeviation(from_commands, to_commands);
+    }
+    
+    // Synchronize channel states
+    synchronizeChannelStates(from_channel, to_channel);
+    
+    // Perform bumpless transfer if commands are too different
+    ControlCommands final_commands = to_commands;
+    if (found_from && failover_state_.command_deviation_at_failover > TRANSIENT_DISRUPTION_THRESHOLD) {
+        final_commands = performBumplessTransfer(from_commands, to_commands, failover_start);
+        
+        // Update transient disruption metrics
+        updateTransientDisruptionMetrics(from_commands, final_commands, 
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - failover_start).count());
+    }
+    
+    // Update failover state
+    failover_state_.active_channel_id = to_channel;
+    failover_state_.backup_channel_id = from_channel;
+    failover_state_.last_active_commands = found_from ? from_commands : ControlCommands{};
+    failover_state_.last_backup_commands = to_commands;
+    failover_state_.last_failover_time = failover_start;
+    failover_state_.failover_in_progress = true;
+    failover_state_.failover_count++;
+    
+    active_channel_id_ = to_channel;
+    
+    // Validate failover timing
+    bool timing_ok = validateFailoverTiming(failover_start);
+    failover_state_.failover_in_progress = false;
+    failover_state_.failover_duration_ms = 
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - failover_start).count();
+    
+    if (!timing_ok) {
+        AP_FCC_WARNING(FCCErrors::FAILOVER_TIMING_VIOLATION,
+                      "Channel failover exceeded timing requirement: " + 
+                      std::to_string(failover_state_.failover_duration_ms) + "ms");
+    }
+    
+    return timing_ok;
+}
+
+ControlCommands RedundancyManager::performBumplessTransfer(
+    const ControlCommands& current_commands,
+    const ControlCommands& new_commands,
+    const std::chrono::steady_clock::time_point& failover_start_time) {
+    
+    AP_REQUIREMENT_VERIFY("FCC-1.3.4", "Bumpless transfer during failover");
+    
+    // Calculate elapsed time since failover start
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - failover_start_time).count();
+    
+    // If we've exceeded the bumpless transfer time, just use new commands
+    if (elapsed_ms >= BUMPLESS_TRANSFER_TIME_MS) {
+        return new_commands;
+    }
+    
+    // Calculate interpolation factor (0.0 to 1.0)
+    double alpha = static_cast<double>(elapsed_ms) / BUMPLESS_TRANSFER_TIME_MS;
+    alpha = std::max(0.0, std::min(1.0, alpha)); // Clamp to [0, 1]
+    
+    // Apply smooth interpolation (cubic ease-in-out for smoother transition)
+    alpha = 3.0 * alpha * alpha - 2.0 * alpha * alpha * alpha;
+    
+    // Interpolate control commands
+    ControlCommands interpolated_commands;
+    interpolated_commands.elevator = current_commands.elevator + 
+        alpha * (new_commands.elevator - current_commands.elevator);
+    interpolated_commands.aileron = current_commands.aileron + 
+        alpha * (new_commands.aileron - current_commands.aileron);
+    interpolated_commands.rudder = current_commands.rudder + 
+        alpha * (new_commands.rudder - current_commands.rudder);
+    interpolated_commands.throttle = current_commands.throttle + 
+        alpha * (new_commands.throttle - current_commands.throttle);
+    
+    AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
+                "Bumpless transfer: alpha=" + std::to_string(alpha) + 
+                ", elapsed=" + std::to_string(elapsed_ms) + "ms");
+    
+    return interpolated_commands;
+}
+
+double RedundancyManager::calculateCommandDeviation(
+    const ControlCommands& cmd1,
+    const ControlCommands& cmd2) const {
+    
+    double elevator_dev = std::abs(cmd1.elevator - cmd2.elevator);
+    double aileron_dev = std::abs(cmd1.aileron - cmd2.aileron);
+    double rudder_dev = std::abs(cmd1.rudder - cmd2.rudder);
+    double throttle_dev = std::abs(cmd1.throttle - cmd2.throttle);
+    
+    return std::max({elevator_dev, aileron_dev, rudder_dev, throttle_dev});
+}
+
+void RedundancyManager::updateTransientDisruptionMetrics(
+    const ControlCommands& old_commands,
+    const ControlCommands& new_commands,
+    Milliseconds transition_duration) {
+    
+    // Calculate transient magnitudes
+    double elevator_transient = std::abs(new_commands.elevator - old_commands.elevator);
+    double aileron_transient = std::abs(new_commands.aileron - old_commands.aileron);
+    double rudder_transient = std::abs(new_commands.rudder - old_commands.rudder);
+    double throttle_transient = std::abs(new_commands.throttle - old_commands.throttle);
+    
+    // Update maximum transients
+    disruption_metrics_.max_elevator_transient = 
+        std::max(disruption_metrics_.max_elevator_transient, elevator_transient);
+    disruption_metrics_.max_aileron_transient = 
+        std::max(disruption_metrics_.max_aileron_transient, aileron_transient);
+    disruption_metrics_.max_rudder_transient = 
+        std::max(disruption_metrics_.max_rudder_transient, rudder_transient);
+    disruption_metrics_.max_throttle_transient = 
+        std::max(disruption_metrics_.max_throttle_transient, throttle_transient);
+    
+    // Update maximum disruption duration
+    disruption_metrics_.max_disruption_duration = 
+        std::max(disruption_metrics_.max_disruption_duration, transition_duration);
+    
+    // Count disruption events
+    double max_transient = std::max({elevator_transient, aileron_transient, 
+                                   rudder_transient, throttle_transient});
+    if (max_transient > TRANSIENT_DISRUPTION_THRESHOLD) {
+        disruption_metrics_.disruption_events_count++;
+        disruption_metrics_.last_disruption_time = std::chrono::steady_clock::now();
+        
+        // Update average disruption magnitude
+        double total_events = static_cast<double>(disruption_metrics_.disruption_events_count);
+        disruption_metrics_.avg_disruption_magnitude = 
+            ((disruption_metrics_.avg_disruption_magnitude * (total_events - 1.0)) + max_transient) / total_events;
+    }
+    
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Transient disruption metrics updated: max_transient=" + 
+                std::to_string(max_transient) + ", duration=" + 
+                std::to_string(transition_duration) + "ms");
+}
+
+void RedundancyManager::synchronizeChannelStates(int source_channel, int target_channel) {
+    if (source_channel < 0 || source_channel >= num_channels_ ||
+        target_channel < 0 || target_channel >= num_channels_) {
+        return;
+    }
+    
+    // Get cross-channel data from source channel
+    CrossChannelData source_data = channels_[source_channel]->getCrossChannelData();
+    
+    // Create synchronized data for target channel
+    CrossChannelData target_data = channels_[target_channel]->getCrossChannelData();
+    
+    // Synchronize integrator states to prevent integrator windup issues
+    target_data.integrator_pitch = source_data.integrator_pitch;
+    target_data.integrator_roll = source_data.integrator_roll;
+    target_data.integrator_altitude = source_data.integrator_altitude;
+    
+    // Set the synchronized data in the target channel
+    channels_[target_channel]->setCrossChannelData(target_data);
+    
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Channel states synchronized: " + std::to_string(source_channel) + 
+                " -> " + std::to_string(target_channel));
+}
+
+bool RedundancyManager::validateFailoverTiming(
+    const std::chrono::steady_clock::time_point& failover_start) const {
+    
+    auto failover_end = std::chrono::steady_clock::now();
+    auto failover_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        failover_end - failover_start).count();
+    
+    bool timing_ok = failover_duration <= MAX_FAILOVER_TIME_MS;
+    
+    if (!timing_ok) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Failover timing violation: " + std::to_string(failover_duration) + 
+                    "ms (max: " + std::to_string(MAX_FAILOVER_TIME_MS) + "ms)");
+    } else {
+        AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
+                    "Failover completed within timing requirement: " + 
+                    std::to_string(failover_duration) + "ms");
     }
     
     return timing_ok;

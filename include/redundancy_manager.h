@@ -55,6 +55,35 @@ struct CrossChannelData {
 };
 
 /**
+ * @brief Channel failover state tracking for bumpless transfer
+ */
+struct ChannelFailoverState {
+    int active_channel_id = -1;
+    int backup_channel_id = -1;
+    ControlCommands last_active_commands;
+    ControlCommands last_backup_commands;
+    std::chrono::steady_clock::time_point last_failover_time;
+    bool failover_in_progress = false;
+    Milliseconds failover_duration_ms = 0.0;
+    double command_deviation_at_failover = 0.0;
+    int failover_count = 0;
+};
+
+/**
+ * @brief Transient disruption metrics for monitoring failover quality
+ */
+struct TransientDisruptionMetrics {
+    double max_elevator_transient = 0.0;
+    double max_aileron_transient = 0.0;
+    double max_rudder_transient = 0.0;
+    double max_throttle_transient = 0.0;
+    Milliseconds max_disruption_duration = 0.0;
+    int disruption_events_count = 0;
+    std::chrono::steady_clock::time_point last_disruption_time;
+    double avg_disruption_magnitude = 0.0;
+};
+
+/**
  * @brief Cross-channel disagreement statistics
  */
 struct ChannelDisagreementStats {
@@ -262,6 +291,26 @@ public:
      * @return Map of channel pair disagreement statistics
      */
     std::unordered_map<std::string, ChannelDisagreementStats> getDisagreementStats() const;
+    
+    /**
+     * @brief Get current channel failover state
+     * @return Current failover state information
+     */
+    ChannelFailoverState getFailoverState() const;
+    
+    /**
+     * @brief Get transient disruption metrics
+     * @return Current transient disruption metrics
+     */
+    TransientDisruptionMetrics getTransientDisruptionMetrics() const;
+    
+    /**
+     * @brief Force a channel failover for testing purposes
+     * @param from_channel Source channel ID
+     * @param to_channel Target channel ID
+     * @return true if failover was successful, false otherwise
+     */
+    bool forceChannelFailover(int from_channel, int to_channel);
 
 private:
     /**
@@ -383,6 +432,74 @@ private:
         const std::vector<CrossChannelData>& cross_channel_data,
         const std::vector<int>& active_channels,
         const std::chrono::steady_clock::time_point& detection_start);
+    
+    /**
+     * @brief Perform bumpless transfer during channel failover
+     * @param current_commands Commands from current active channel
+     * @param new_commands Commands from new active channel
+     * @param failover_start_time Start time of failover process
+     * @return Smoothly transitioned control commands
+     */
+    ControlCommands performBumplessTransfer(
+        const ControlCommands& current_commands,
+        const ControlCommands& new_commands,
+        const std::chrono::steady_clock::time_point& failover_start_time);
+    
+    /**
+     * @brief Detect and handle channel failover scenarios
+     * @param commands Vector of control commands from each channel
+     * @param active_channels Vector of active channel IDs
+     * @return true if failover was performed, false otherwise
+     */
+    bool detectAndHandleFailover(
+        const std::vector<ControlCommands>& commands,
+        const std::vector<int>& active_channels);
+    
+    /**
+     * @brief Calculate command deviation between channels
+     * @param cmd1 First set of control commands
+     * @param cmd2 Second set of control commands
+     * @return Maximum deviation between the commands
+     */
+    double calculateCommandDeviation(
+        const ControlCommands& cmd1,
+        const ControlCommands& cmd2) const;
+    
+    /**
+     * @brief Update transient disruption metrics
+     * @param old_commands Previous control commands
+     * @param new_commands New control commands
+     * @param transition_duration Duration of transition
+     */
+    void updateTransientDisruptionMetrics(
+        const ControlCommands& old_commands,
+        const ControlCommands& new_commands,
+        Milliseconds transition_duration);
+    
+    /**
+     * @brief Synchronize channel integrator states during failover
+     * @param source_channel Source channel to copy from
+     * @param target_channel Target channel to copy to
+     */
+    void synchronizeChannelStates(int source_channel, int target_channel);
+    
+    /**
+     * @brief Validate failover timing meets <100ms requirement
+     * @param failover_start Start time of failover process
+     * @return true if failover completed within timing requirement
+     */
+    bool validateFailoverTiming(
+        const std::chrono::steady_clock::time_point& failover_start) const;
+    
+    /**
+     * @brief Perform channel failover with bumpless transfer
+     * @param from_channel Source channel ID
+     * @param to_channel Target channel ID
+     * @param commands Current control commands from all channels
+     * @return true if failover was successful, false otherwise
+     */
+    bool performChannelFailover(int from_channel, int to_channel, 
+                               const std::vector<ControlCommands>& commands);
 
     // Managed redundant channels
     std::vector<std::unique_ptr<FCCChannel>> channels_;
@@ -392,12 +509,21 @@ private:
     bool normal_operation_;
     int active_channel_id_;
     
+    // Channel failover state and metrics
+    ChannelFailoverState failover_state_;
+    TransientDisruptionMetrics disruption_metrics_;
+    
     // Cross-channel comparison data and statistics
     std::unordered_map<std::string, ChannelDisagreementStats> disagreement_stats_;
     std::chrono::steady_clock::time_point last_cross_check_time_;
     
     // Timing
     std::chrono::steady_clock::time_point last_switch_time_;
+    
+    // Failover control parameters
+    static constexpr double TRANSIENT_DISRUPTION_THRESHOLD = 0.05; // 5% max transient
+    static constexpr Milliseconds BUMPLESS_TRANSFER_TIME_MS = 50.0; // 50ms smooth transition
+    static constexpr Milliseconds MAX_FAILOVER_TIME_MS = 100.0;     // 100ms max failover time
     
     // Synchronization
     mutable std::mutex mutex_;

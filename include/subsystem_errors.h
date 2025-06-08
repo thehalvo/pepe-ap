@@ -74,6 +74,21 @@ namespace FCCErrors {
     constexpr ErrorCode PERFORMANCE_DEGRADATION_REQUIRED = static_cast<ErrorCode>(3027);
     constexpr ErrorCode TIMING_REQUIREMENT_VIOLATION = static_cast<ErrorCode>(3028);
     constexpr ErrorCode CONTROL_LAW_DEGRADATION = static_cast<ErrorCode>(3029);
+    constexpr ErrorCode REDUNDANCY_MANAGER_CONFIGURATION_ERROR = static_cast<ErrorCode>(3030);
+    constexpr ErrorCode CHANNEL_INITIALIZATION_FAILED = static_cast<ErrorCode>(3031);
+    constexpr ErrorCode REDUNDANCY_MANAGER_NOT_INITIALIZED = static_cast<ErrorCode>(3032);
+    constexpr ErrorCode NO_ACTIVE_CHANNELS_REMAINING = static_cast<ErrorCode>(3033);
+    constexpr ErrorCode CHANNEL_CROSS_CHECK_FAILED = static_cast<ErrorCode>(3034);
+    constexpr ErrorCode CHANNEL_PRODUCING_OUTLIER_VALUES = static_cast<ErrorCode>(3035);
+    constexpr ErrorCode REDUNDANCY_REDUCED_TO_SINGLE_CHANNEL = static_cast<ErrorCode>(3036);
+    constexpr ErrorCode FAULT_DETECTION_TIMING_VIOLATION = static_cast<ErrorCode>(3037);
+    constexpr ErrorCode CHANNEL_ID_OUT_OF_RANGE = static_cast<ErrorCode>(3038);
+    constexpr ErrorCode CHANNEL_NOT_AVAILABLE_FOR_FAILOVER = static_cast<ErrorCode>(3039);
+    constexpr ErrorCode CHANNEL_FAILOVER_FAILED = static_cast<ErrorCode>(3040);
+    constexpr ErrorCode FAILOVER_TIMING_VIOLATION = static_cast<ErrorCode>(3041);
+    constexpr ErrorCode CHANNEL_SENSOR_VALIDATION_FAILED = static_cast<ErrorCode>(3042);
+    constexpr ErrorCode CHANNEL_COMMAND_VALIDATION_FAILED = static_cast<ErrorCode>(3043);
+    constexpr ErrorCode CHANNEL_PROCESSING_FAILED = static_cast<ErrorCode>(3044);
 }
 
 /**
