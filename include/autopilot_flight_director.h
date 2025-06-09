@@ -51,6 +51,42 @@ struct ModeEngagementRequest {
 };
 
 /**
+ * @brief Control law handover validation tracking for smooth transitions
+ */
+struct ControlLawHandoverState {
+    bool handover_in_progress;
+    AutopilotMode from_mode;
+    AutopilotMode to_mode;
+    std::chrono::steady_clock::time_point handover_start_time;
+    Attitude baseline_attitude;         // Attitude at start of handover
+    Attitude current_attitude;          // Current attitude during handover
+    double max_pitch_deviation;        // Maximum pitch deviation during handover
+    double max_roll_deviation;          // Maximum roll deviation during handover
+    double max_yaw_deviation;           // Maximum yaw deviation during handover
+    bool validation_passed;             // True if handover met ±5° requirement
+    std::chrono::milliseconds handover_duration;
+};
+
+/**
+ * @brief Flight envelope constraint validation for mode commands
+ */
+struct EnvelopeConstraintValidation {
+    bool altitude_constraint_valid;
+    bool airspeed_constraint_valid;
+    bool bank_angle_constraint_valid;
+    bool pitch_angle_constraint_valid;
+    bool aoa_constraint_valid;
+    std::string constraint_violation_reason;
+    double min_allowed_altitude;
+    double max_allowed_altitude;
+    double min_allowed_airspeed;
+    double max_allowed_airspeed;
+    double max_allowed_bank_angle;
+    double max_allowed_pitch_angle;
+    double max_allowed_aoa;
+};
+
+/**
  * @brief Timing configuration constants for mode manager
  */
 struct TimingConstraints {
@@ -365,6 +401,58 @@ public:
      */
     bool isFlightPhaseTransitionValid(const AircraftState& state, FlightPhase target_phase) const;
 
+    /**
+     * @brief Validate smooth control law handover (no uncommanded attitude changes > ±5°)
+     * @param from_mode Source autopilot mode
+     * @param to_mode Target autopilot mode
+     * @param current_state Current aircraft state
+     * @return Status code indicating validation result
+     */
+    StatusCode validateControlLawHandover(AutopilotMode from_mode, AutopilotMode to_mode, const AircraftState& current_state);
+
+    /**
+     * @brief Start control law handover validation tracking
+     * @param from_mode Source autopilot mode
+     * @param to_mode Target autopilot mode
+     * @param baseline_attitude Aircraft attitude at handover start
+     * @return Status code indicating success or failure
+     */
+    StatusCode startHandoverValidation(AutopilotMode from_mode, AutopilotMode to_mode, const Attitude& baseline_attitude);
+
+    /**
+     * @brief Update handover validation with current aircraft state
+     * @param current_state Current aircraft state
+     * @return Status code indicating validation status
+     */
+    StatusCode updateHandoverValidation(const AircraftState& current_state);
+
+    /**
+     * @brief Complete handover validation and check compliance
+     * @return Status code indicating final validation result
+     */
+    StatusCode completeHandoverValidation();
+
+    /**
+     * @brief Get current handover validation state
+     * @return Control law handover state information
+     */
+    ControlLawHandoverState getHandoverState() const;
+
+    /**
+     * @brief Validate flight envelope constraints during mode commands
+     * @param mode Target autopilot mode
+     * @param current_state Current aircraft state
+     * @param target_value Target value for the mode (altitude, heading, etc.)
+     * @return Status code indicating constraint validation result
+     */
+    StatusCode validateEnvelopeConstraints(AutopilotMode mode, const AircraftState& current_state, double target_value);
+
+    /**
+     * @brief Get current envelope constraint validation status
+     * @return Envelope constraint validation information
+     */
+    EnvelopeConstraintValidation getEnvelopeConstraintStatus() const;
+
 private:
     /**
      * @brief Check if a mode transition is valid
@@ -508,6 +596,12 @@ private:
     
     // Timing metrics for certification
     mutable std::map<std::string, double> timing_metrics_;
+    
+    // Control law handover validation
+    ControlLawHandoverState handover_state_;
+    
+    // Flight envelope constraint validation
+    EnvelopeConstraintValidation envelope_constraint_status_;
     
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
@@ -694,6 +788,20 @@ private:
      * @return Formatted violation report string
      */
     std::string generateViolationReport(const ModeAnnunciation& annunciation) const;
+    
+    /**
+     * @brief Calculate compliance rate for specific annunciation type
+     * @param type Annunciation type to calculate compliance for
+     * @return Compliance rate as percentage (0.0-100.0)
+     */
+    double calculateTypeComplianceRate(AnnunciationType type) const;
+    
+    /**
+     * @brief Calculate compliance rate for specific annunciation priority
+     * @param priority Annunciation priority to calculate compliance for
+     * @return Compliance rate as percentage (0.0-100.0)
+     */
+    double calculatePriorityComplianceRate(AnnunciationPriority priority) const;
 
     // Annunciation state
     std::map<AutopilotMode, ModeAnnunciation> mode_annunciations_;

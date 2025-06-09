@@ -16,6 +16,16 @@ ModeAnnunciationManager::ModeAnnunciationManager()
     timing_metrics_["total_annunciations"] = 0.0;
     timing_metrics_["timing_violations_count"] = 0.0;
     timing_metrics_["critical_timing_violations"] = 0.0;
+    timing_metrics_["comprehensive_0_5s_compliance_percentage"] = 100.0;
+    timing_metrics_["visual_display_timing_violations"] = 0.0;
+    timing_metrics_["aural_alert_timing_violations"] = 0.0;
+    timing_metrics_["status_light_timing_violations"] = 0.0;
+    timing_metrics_["text_message_timing_violations"] = 0.0;
+    timing_metrics_["priority_timing_violations_critical"] = 0.0;
+    timing_metrics_["priority_timing_violations_warning"] = 0.0;
+    timing_metrics_["priority_timing_violations_caution"] = 0.0;
+    timing_metrics_["priority_timing_violations_advisory"] = 0.0;
+    timing_metrics_["priority_timing_violations_status"] = 0.0;
 }
 
 StatusCode ModeAnnunciationManager::initialize() {
@@ -175,6 +185,38 @@ std::map<std::string, double> ModeAnnunciationManager::getTimingMetrics() const 
         double violations = timing_metrics_.at("timing_violations_count");
         current_metrics["timing_compliance_percentage"] = ((total_annunciations - violations) / total_annunciations) * 100.0;
         
+        // Calculate comprehensive 0.5s compliance percentage (DO-178C Section 2.2)
+        // Count all annunciations that violated the comprehensive 0.5s requirement
+        double comprehensive_violations = 0.0;
+        for (const auto& pair : mode_annunciations_) {
+            if (!pair.second.timing_compliant && pair.second.actual_display_time_ms > 500.0) {
+                comprehensive_violations += 1.0;
+            }
+        }
+        current_metrics["comprehensive_0_5s_compliance_percentage"] = 
+            ((total_annunciations - comprehensive_violations) / total_annunciations) * 100.0;
+        
+        // Add detailed compliance metrics by type and priority
+        current_metrics["visual_display_compliance_rate"] = 
+            calculateTypeComplianceRate(AnnunciationType::VISUAL_DISPLAY);
+        current_metrics["aural_alert_compliance_rate"] = 
+            calculateTypeComplianceRate(AnnunciationType::AURAL_ALERT);
+        current_metrics["status_light_compliance_rate"] = 
+            calculateTypeComplianceRate(AnnunciationType::STATUS_LIGHT);
+        current_metrics["text_message_compliance_rate"] = 
+            calculateTypeComplianceRate(AnnunciationType::TEXT_MESSAGE);
+        
+        current_metrics["critical_priority_compliance_rate"] = 
+            calculatePriorityComplianceRate(AnnunciationPriority::CRITICAL);
+        current_metrics["warning_priority_compliance_rate"] = 
+            calculatePriorityComplianceRate(AnnunciationPriority::WARNING);
+        current_metrics["caution_priority_compliance_rate"] = 
+            calculatePriorityComplianceRate(AnnunciationPriority::CAUTION);
+        current_metrics["advisory_priority_compliance_rate"] = 
+            calculatePriorityComplianceRate(AnnunciationPriority::ADVISORY);
+        current_metrics["status_priority_compliance_rate"] = 
+            calculatePriorityComplianceRate(AnnunciationPriority::STATUS);
+        
         // Add current pending annunciations count
         size_t pending_count = 0;
         for (const auto& pair : mode_annunciations_) {
@@ -185,7 +227,19 @@ std::map<std::string, double> ModeAnnunciationManager::getTimingMetrics() const 
         current_metrics["pending_annunciations"] = static_cast<double>(pending_count);
     } else {
         current_metrics["timing_compliance_percentage"] = 100.0;
+        current_metrics["comprehensive_0_5s_compliance_percentage"] = 100.0;
         current_metrics["pending_annunciations"] = 0.0;
+        
+        // Set all compliance rates to 100% when no annunciations have been processed
+        current_metrics["visual_display_compliance_rate"] = 100.0;
+        current_metrics["aural_alert_compliance_rate"] = 100.0;
+        current_metrics["status_light_compliance_rate"] = 100.0;
+        current_metrics["text_message_compliance_rate"] = 100.0;
+        current_metrics["critical_priority_compliance_rate"] = 100.0;
+        current_metrics["warning_priority_compliance_rate"] = 100.0;
+        current_metrics["caution_priority_compliance_rate"] = 100.0;
+        current_metrics["advisory_priority_compliance_rate"] = 100.0;
+        current_metrics["status_priority_compliance_rate"] = 100.0;
     }
     
     return current_metrics;
@@ -349,9 +403,48 @@ StatusCode ModeAnnunciationManager::processPendingUpdates() {
                         annunciation.timing_compliant = false;
                         timing_metrics_["timing_violations_count"] += 1.0;
                         
-                        // Check if this is a critical timing violation
-                        if (annunciation.priority == AnnunciationPriority::CRITICAL) {
-                            timing_metrics_["critical_timing_violations"] += 1.0;
+                        // Track timing violations by annunciation type for comprehensive analysis
+                        switch (annunciation.type) {
+                            case AnnunciationType::VISUAL_DISPLAY:
+                                timing_metrics_["visual_display_timing_violations"] += 1.0;
+                                break;
+                            case AnnunciationType::AURAL_ALERT:
+                                timing_metrics_["aural_alert_timing_violations"] += 1.0;
+                                break;
+                            case AnnunciationType::STATUS_LIGHT:
+                                timing_metrics_["status_light_timing_violations"] += 1.0;
+                                break;
+                            case AnnunciationType::TEXT_MESSAGE:
+                                timing_metrics_["text_message_timing_violations"] += 1.0;
+                                break;
+                        }
+                        
+                        // Track timing violations by priority for comprehensive analysis
+                        switch (annunciation.priority) {
+                            case AnnunciationPriority::CRITICAL:
+                                timing_metrics_["priority_timing_violations_critical"] += 1.0;
+                                timing_metrics_["critical_timing_violations"] += 1.0;
+                                break;
+                            case AnnunciationPriority::WARNING:
+                                timing_metrics_["priority_timing_violations_warning"] += 1.0;
+                                break;
+                            case AnnunciationPriority::CAUTION:
+                                timing_metrics_["priority_timing_violations_caution"] += 1.0;
+                                break;
+                            case AnnunciationPriority::ADVISORY:
+                                timing_metrics_["priority_timing_violations_advisory"] += 1.0;
+                                break;
+                            case AnnunciationPriority::STATUS:
+                                timing_metrics_["priority_timing_violations_status"] += 1.0;
+                                break;
+                        }
+                        
+                        // Check comprehensive 0.5s compliance (DO-178C Section 2.2)
+                        const double COMPREHENSIVE_0_5S_LIMIT = 500.0;
+                        if (time_ms > COMPREHENSIVE_0_5S_LIMIT) {
+                            // This is a comprehensive 0.5s validation failure
+                            std::cerr << "COMPREHENSIVE 0.5S VALIDATION FAILURE: " 
+                                      << time_ms << "ms exceeds 500ms DO-178C requirement" << std::endl;
                         }
                         
                         // Generate violation report
@@ -470,6 +563,62 @@ std::string ModeAnnunciationManager::generateViolationReport(const ModeAnnunciat
         << ", Sequence: " << annunciation.update_sequence_number;
     
     return oss.str();
+}
+
+double ModeAnnunciationManager::calculateTypeComplianceRate(AnnunciationType type) const {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    size_t total_count = 0;
+    size_t compliant_count = 0;
+    
+    for (const auto& pair : mode_annunciations_) {
+        // Check if this annunciation has been processed and is of the specified type
+        if (pair.second.actual_display_time_ms > 0.0 && 
+            pair.second.type == type) {
+            total_count++;
+            
+            // Check if it meets the comprehensive 0.5s requirement
+            if (pair.second.timing_compliant && pair.second.actual_display_time_ms <= 500.0) {
+                compliant_count++;
+            }
+        }
+    }
+    
+    if (total_count == 0) {
+        return 100.0;  // Perfect compliance when no annunciations of this type
+    }
+    
+    return (static_cast<double>(compliant_count) / static_cast<double>(total_count)) * 100.0;
+}
+
+double ModeAnnunciationManager::calculatePriorityComplianceRate(AnnunciationPriority priority) const {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    size_t total_count = 0;
+    size_t compliant_count = 0;
+    
+    for (const auto& pair : mode_annunciations_) {
+        // Check if this annunciation has been processed and is of the specified priority
+        if (pair.second.actual_display_time_ms > 0.0 && 
+            pair.second.priority == priority) {
+            total_count++;
+            
+            // Check compliance against priority-specific timeout AND comprehensive 0.5s requirement
+            auto priority_timeout = getPriorityTimeout(priority);
+            bool meets_priority_timeout = pair.second.actual_display_time_ms <= static_cast<double>(priority_timeout.count());
+            bool meets_comprehensive_requirement = pair.second.actual_display_time_ms <= 500.0;
+            
+            if (pair.second.timing_compliant && meets_priority_timeout && meets_comprehensive_requirement) {
+                compliant_count++;
+            }
+        }
+    }
+    
+    if (total_count == 0) {
+        return 100.0;  // Perfect compliance when no annunciations of this priority
+    }
+    
+    return (static_cast<double>(compliant_count) / static_cast<double>(total_count)) * 100.0;
 }
 
 } // namespace ap

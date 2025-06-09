@@ -37,6 +37,33 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     timing_metrics_["annunciation_time_ms"] = 0.0;
     timing_metrics_["last_mode_transition_time_ms"] = 0.0;
     
+    // Initialize control law handover validation state
+    handover_state_.handover_in_progress = false;
+    handover_state_.from_mode = AutopilotMode::NONE;
+    handover_state_.to_mode = AutopilotMode::NONE;
+    handover_state_.baseline_attitude = Attitude{};
+    handover_state_.current_attitude = Attitude{};
+    handover_state_.max_pitch_deviation = 0.0;
+    handover_state_.max_roll_deviation = 0.0;
+    handover_state_.max_yaw_deviation = 0.0;
+    handover_state_.validation_passed = false;
+    handover_state_.handover_duration = std::chrono::milliseconds(0);
+    
+    // Initialize envelope constraint validation
+    envelope_constraint_status_.altitude_constraint_valid = true;
+    envelope_constraint_status_.airspeed_constraint_valid = true;
+    envelope_constraint_status_.bank_angle_constraint_valid = true;
+    envelope_constraint_status_.pitch_angle_constraint_valid = true;
+    envelope_constraint_status_.aoa_constraint_valid = true;
+    envelope_constraint_status_.constraint_violation_reason = "";
+    envelope_constraint_status_.min_allowed_altitude = 0.0;
+    envelope_constraint_status_.max_allowed_altitude = aircraft_config_.max_altitude;
+    envelope_constraint_status_.min_allowed_airspeed = 40.0;  // Minimum safe airspeed (knots)
+    envelope_constraint_status_.max_allowed_airspeed = aircraft_config_.max_speed;
+    envelope_constraint_status_.max_allowed_bank_angle = aircraft_config_.max_bank_angle;
+    envelope_constraint_status_.max_allowed_pitch_angle = aircraft_config_.max_pitch_angle;
+    envelope_constraint_status_.max_allowed_aoa = 20.0;  // Maximum safe angle of attack (degrees)
+    
     // Initialize armed modes
     armed_modes_[AutopilotMode::ALTITUDE_HOLD] = false;
     armed_modes_[AutopilotMode::HEADING_HOLD] = false;
@@ -246,6 +273,17 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         return override_result;
     }
     
+    // Update handover validation if in progress
+    if (handover_state_.handover_in_progress) {
+        StatusCode handover_update_result = updateHandoverValidation(state);
+        if (handover_update_result != StatusCode::OK) {
+            std::cerr << "WARNING: Handover validation failed during processing" << std::endl;
+            // Complete the handover validation to record results
+            completeHandoverValidation();
+        }
+    }
+    timingValidator.recordPhase("handover_validation_update_complete");
+    
     // Check for automatic mode transitions
     
     // For example, if in CLIMB mode and we've reached or exceeded the target altitude,
@@ -318,6 +356,19 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     timingValidator.recordPhase("transition_validation_complete");
+    
+    // Validate flight envelope constraints (using current state from handover state for now)
+    // In a real system, this would use the most recent aircraft state
+    AircraftState current_state = {};
+    current_state.attitude = handover_state_.current_attitude;
+    double target_value = mode_targets_[mode];
+    
+    StatusCode constraint_result = validateEnvelopeConstraints(mode, current_state, target_value);
+    if (constraint_result != StatusCode::OK) {
+        std::cerr << "Mode engagement blocked due to envelope constraint violation" << std::endl;
+        return constraint_result;
+    }
+    timingValidator.recordPhase("envelope_constraint_validation_complete");
     
     // Perform the mode transition with timing tracking
     StatusCode result = performTransition(mode);
@@ -526,6 +577,18 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
     
     // Store the previous mode for notification
     AutopilotMode previous_mode = active_mode_;
+    
+    // Start handover validation if transitioning between active modes
+    if (previous_mode != AutopilotMode::NONE && to_mode != AutopilotMode::NONE) {
+        // Get current aircraft state from latest sensor data (this would be passed in in a real system)
+        // For now, use the current attitude from handover state if available
+        Attitude current_attitude = handover_state_.current_attitude;
+        StatusCode handover_result = startHandoverValidation(previous_mode, to_mode, current_attitude);
+        
+        if (handover_result != StatusCode::OK) {
+            std::cerr << "WARNING: Failed to start handover validation: " << static_cast<int>(handover_result) << std::endl;
+        }
+    }
     
     // Update the active mode
     active_mode_ = to_mode;
@@ -1240,6 +1303,246 @@ void AutopilotFlightDirector::handleOverrideStateChange(const OverrideState& sta
         if (state.transition_in_progress) {
             timing_metrics_["transition_progress"] = state.transition_progress;
         }
+}
+
+// Control Law Handover Validation Implementation
+
+StatusCode AutopilotFlightDirector::validateControlLawHandover(AutopilotMode from_mode, AutopilotMode to_mode, const AircraftState& current_state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Update handover validation with current state
+    if (handover_state_.handover_in_progress) {
+        return updateHandoverValidation(current_state);
+    }
+    
+    // If no handover in progress, start validation
+    return startHandoverValidation(from_mode, to_mode, current_state.attitude);
+}
+
+StatusCode AutopilotFlightDirector::startHandoverValidation(AutopilotMode from_mode, AutopilotMode to_mode, const Attitude& baseline_attitude) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    // Initialize handover state
+    handover_state_.handover_in_progress = true;
+    handover_state_.from_mode = from_mode;
+    handover_state_.to_mode = to_mode;
+    handover_state_.handover_start_time = std::chrono::steady_clock::now();
+    handover_state_.baseline_attitude = baseline_attitude;
+    handover_state_.current_attitude = baseline_attitude;
+    handover_state_.max_pitch_deviation = 0.0;
+    handover_state_.max_roll_deviation = 0.0;
+    handover_state_.max_yaw_deviation = 0.0;
+    handover_state_.validation_passed = false;
+    handover_state_.handover_duration = std::chrono::milliseconds(0);
+    
+    // Log handover start for certification
+    std::cout << "HANDOVER VALIDATION STARTED: " << static_cast<int>(from_mode) 
+              << " -> " << static_cast<int>(to_mode) 
+              << " (Baseline: P=" << baseline_attitude.pitch 
+              << "° R=" << baseline_attitude.roll 
+              << "° Y=" << baseline_attitude.yaw << "°)" << std::endl;
+    
+    return StatusCode::OK;
+}
+
+StatusCode AutopilotFlightDirector::updateHandoverValidation(const AircraftState& current_state) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+    
+    if (!handover_state_.handover_in_progress) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    
+    // Update current attitude
+    handover_state_.current_attitude = current_state.attitude;
+    
+    // Calculate deviations from baseline attitude
+    double pitch_deviation = std::abs(current_state.attitude.pitch - handover_state_.baseline_attitude.pitch);
+    double roll_deviation = std::abs(current_state.attitude.roll - handover_state_.baseline_attitude.roll);
+    double yaw_deviation = std::abs(current_state.attitude.yaw - handover_state_.baseline_attitude.yaw);
+    
+    // Handle yaw wrap-around (normalize to 0-360 degrees)
+    if (yaw_deviation > 180.0) {
+        yaw_deviation = 360.0 - yaw_deviation;
+    }
+    
+    // Update maximum deviations
+    handover_state_.max_pitch_deviation = std::max(handover_state_.max_pitch_deviation, pitch_deviation);
+    handover_state_.max_roll_deviation = std::max(handover_state_.max_roll_deviation, roll_deviation);
+    handover_state_.max_yaw_deviation = std::max(handover_state_.max_yaw_deviation, yaw_deviation);
+    
+    // Check if any deviation exceeds ±5° requirement (DO-178C Section 2.2)
+    const double MAX_ALLOWED_DEVIATION = 5.0;
+    
+    if (pitch_deviation > MAX_ALLOWED_DEVIATION || 
+        roll_deviation > MAX_ALLOWED_DEVIATION || 
+        yaw_deviation > MAX_ALLOWED_DEVIATION) {
+        
+        handover_state_.validation_passed = false;
+        
+        // Log violation for certification
+        std::cerr << "HANDOVER VALIDATION FAILURE: Attitude deviation exceeded ±5° requirement - "
+                  << "P=" << pitch_deviation << "° R=" << roll_deviation << "° Y=" << yaw_deviation << "°" << std::endl;
+        
+        return StatusCode::ERROR_TIMING_VIOLATION;  // Using timing violation as closest error type
+    }
+    
+    return StatusCode::OK;
+}
+
+StatusCode AutopilotFlightDirector::completeHandoverValidation() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!handover_state_.handover_in_progress) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    
+    // Calculate handover duration
+    auto current_time = std::chrono::steady_clock::now();
+    handover_state_.handover_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        current_time - handover_state_.handover_start_time);
+    
+    // Check final validation status
+    const double MAX_ALLOWED_DEVIATION = 5.0;
+    bool validation_passed = (handover_state_.max_pitch_deviation <= MAX_ALLOWED_DEVIATION &&
+                             handover_state_.max_roll_deviation <= MAX_ALLOWED_DEVIATION &&
+                             handover_state_.max_yaw_deviation <= MAX_ALLOWED_DEVIATION);
+    
+    handover_state_.validation_passed = validation_passed;
+    handover_state_.handover_in_progress = false;
+    
+    // Update timing metrics
+    timing_metrics_["handover_duration_ms"] = static_cast<double>(handover_state_.handover_duration.count());
+    timing_metrics_["max_pitch_deviation_deg"] = handover_state_.max_pitch_deviation;
+    timing_metrics_["max_roll_deviation_deg"] = handover_state_.max_roll_deviation;
+    timing_metrics_["max_yaw_deviation_deg"] = handover_state_.max_yaw_deviation;
+    timing_metrics_["handover_validation_passed"] = validation_passed ? 1.0 : 0.0;
+    
+    // Log completion for certification
+    std::cout << "HANDOVER VALIDATION COMPLETED: " 
+              << (validation_passed ? "PASSED" : "FAILED")
+              << " - Duration=" << handover_state_.handover_duration.count() << "ms"
+              << " MaxDev: P=" << handover_state_.max_pitch_deviation
+              << "° R=" << handover_state_.max_roll_deviation
+              << "° Y=" << handover_state_.max_yaw_deviation << "°" << std::endl;
+    
+    return validation_passed ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
+}
+
+ControlLawHandoverState AutopilotFlightDirector::getHandoverState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return handover_state_;
+}
+
+// Flight Envelope Constraint Validation Implementation
+
+StatusCode AutopilotFlightDirector::validateEnvelopeConstraints(AutopilotMode mode, const AircraftState& current_state, double target_value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Reset constraint validation status
+    envelope_constraint_status_.altitude_constraint_valid = true;
+    envelope_constraint_status_.airspeed_constraint_valid = true;
+    envelope_constraint_status_.bank_angle_constraint_valid = true;
+    envelope_constraint_status_.pitch_angle_constraint_valid = true;
+    envelope_constraint_status_.aoa_constraint_valid = true;
+    envelope_constraint_status_.constraint_violation_reason = "";
+    
+    // Validate current aircraft state against envelope limits
+    
+    // Altitude constraints
+    if (current_state.altitude < envelope_constraint_status_.min_allowed_altitude ||
+        current_state.altitude > envelope_constraint_status_.max_allowed_altitude) {
+        envelope_constraint_status_.altitude_constraint_valid = false;
+        envelope_constraint_status_.constraint_violation_reason += "Altitude out of range; ";
+    }
+    
+    // Airspeed constraints
+    if (current_state.airspeed < envelope_constraint_status_.min_allowed_airspeed ||
+        current_state.airspeed > envelope_constraint_status_.max_allowed_airspeed) {
+        envelope_constraint_status_.airspeed_constraint_valid = false;
+        envelope_constraint_status_.constraint_violation_reason += "Airspeed out of range; ";
+    }
+    
+    // Bank angle constraints
+    if (std::abs(current_state.attitude.roll) > envelope_constraint_status_.max_allowed_bank_angle) {
+        envelope_constraint_status_.bank_angle_constraint_valid = false;
+        envelope_constraint_status_.constraint_violation_reason += "Bank angle excessive; ";
+    }
+    
+    // Pitch angle constraints
+    if (std::abs(current_state.attitude.pitch) > envelope_constraint_status_.max_allowed_pitch_angle) {
+        envelope_constraint_status_.pitch_angle_constraint_valid = false;
+        envelope_constraint_status_.constraint_violation_reason += "Pitch angle excessive; ";
+    }
+    
+    // Angle of attack constraints
+    if (std::abs(current_state.angle_of_attack) > envelope_constraint_status_.max_allowed_aoa) {
+        envelope_constraint_status_.aoa_constraint_valid = false;
+        envelope_constraint_status_.constraint_violation_reason += "Angle of attack excessive; ";
+    }
+    
+    // Mode-specific constraint validation
+    switch (mode) {
+        case AutopilotMode::ALTITUDE_HOLD:
+            // Validate target altitude is within operational limits
+            if (target_value < envelope_constraint_status_.min_allowed_altitude ||
+                target_value > envelope_constraint_status_.max_allowed_altitude) {
+                envelope_constraint_status_.altitude_constraint_valid = false;
+                envelope_constraint_status_.constraint_violation_reason += "Target altitude out of operational range; ";
+            }
+            break;
+            
+        case AutopilotMode::CLIMB:
+            // Validate climb rate is reasonable and altitude target is valid
+            if (target_value > 3000.0) {  // Maximum climb rate (fpm)
+                envelope_constraint_status_.constraint_violation_reason += "Climb rate excessive (>3000 fpm); ";
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
+            break;
+            
+        case AutopilotMode::DESCENT:
+            // Validate descent rate is reasonable
+            if (target_value < -2000.0) {  // Maximum descent rate (fpm)
+                envelope_constraint_status_.constraint_violation_reason += "Descent rate excessive (<-2000 fpm); ";
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
+            break;
+            
+        case AutopilotMode::APPROACH:
+            // Validate approach constraints (lower altitude, slower speed)
+            if (current_state.altitude < 200.0) {  // Minimum approach altitude
+                envelope_constraint_status_.altitude_constraint_valid = false;
+                envelope_constraint_status_.constraint_violation_reason += "Altitude too low for approach mode; ";
+            }
+            if (current_state.airspeed > 200.0) {  // Maximum approach speed
+                envelope_constraint_status_.airspeed_constraint_valid = false;
+                envelope_constraint_status_.constraint_violation_reason += "Airspeed too high for approach mode; ";
+            }
+            break;
+            
+        default:
+            // No additional constraints for other modes
+            break;
+    }
+    
+    // Check overall constraint validation status
+    bool all_constraints_valid = envelope_constraint_status_.altitude_constraint_valid &&
+                                envelope_constraint_status_.airspeed_constraint_valid &&
+                                envelope_constraint_status_.bank_angle_constraint_valid &&
+                                envelope_constraint_status_.pitch_angle_constraint_valid &&
+                                envelope_constraint_status_.aoa_constraint_valid;
+    
+    if (!all_constraints_valid) {
+        std::cerr << "ENVELOPE CONSTRAINT VIOLATION: " 
+                  << envelope_constraint_status_.constraint_violation_reason << std::endl;
+        return StatusCode::LIMIT_EXCEEDED;
+    }
+    
+    return StatusCode::OK;
+}
+
+EnvelopeConstraintValidation AutopilotFlightDirector::getEnvelopeConstraintStatus() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return envelope_constraint_status_;
 }
 
 } // namespace ap
