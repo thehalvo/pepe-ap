@@ -382,38 +382,103 @@ ControlCommands FlightControlComputer::generateControlCommands() {
 
 // Check for failures and update health status
 void FlightControlComputer::performHealthCheck() {
-    // In a real implementation, we would:
+    AP_REQUIREMENT_TRACE("FCC-3.4", "Monitor internal hardware status and run built-in tests");
+    
+    // Start comprehensive health check with performance tracking
+    auto health_check_tracker = PerformanceMetricsManager::getInstance().trackExecution(
+        "performHealthCheck", "FlightControlComputer");
+    
     // 1. Check sensor data validity
+    bool sensor_data_valid = validateCurrentSensorData();
+    
     // 2. Monitor internal hardware status
+    HardwareStatus hw_status = checkHardwareStatus();
+    
     // 3. Run built-in tests
+    BITResult bit_result = executeBuiltInTests();
+    
     // 4. Check if timing requirements are met
+    bool timing_compliant = validateTimingRequirements();
+    
     // 5. Monitor subcomponent health
+    bool subcomponent_health = checkSubcomponentHealth();
     
-    // For this example, we'll check CPU utilization and redundancy manager health
+    // Check CPU utilization (requirement: ≤ 70%)
     bool cpu_healthy = (cpu_utilization_ <= 70.0);
-    bool redundancy_healthy = redundancy_manager_->isNormal();
     
-    // Check redundancy manager active channel count
+    // Check redundancy manager health
+    bool redundancy_healthy = redundancy_manager_->isNormal();
     int active_channels = redundancy_manager_->getActiveChannelCount();
+    
+    // Record health metrics
     AP_RECORD_METRIC(MetricType::COUNT, active_channels, MetricUnit::COUNT,
                     "FlightControlComputer", "activeChannels");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, sensor_data_valid ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "sensorDataValid");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, (hw_status == HardwareStatus::NORMAL) ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "hardwareStatusNormal");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, (bit_result == BITResult::PASS) ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "builtInTestsPassed");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, timing_compliant ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "timingCompliant");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, subcomponent_health ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "subcomponentHealth");
     
-    // Record CPU utilization status
+    // Log health status issues
+    if (!sensor_data_valid) {
+        AP_FCC_WARNING(FCCErrors::INVALID_SENSOR_DATA,
+                      "Sensor data validation failed during health check");
+    }
+    
+    if (hw_status != HardwareStatus::NORMAL) {
+        AP_FCC_WARNING(FCCErrors::HARDWARE_FAILURE,
+                      "Hardware status check failed: " + hardwareStatusToString(hw_status));
+    }
+    
+    if (bit_result != BITResult::PASS) {
+        AP_FCC_WARNING(FCCErrors::BUILT_IN_TEST_FAILURE,
+                      "Built-in tests failed during health check");
+    }
+    
+    if (!timing_compliant) {
+        AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
+                      "Timing requirements not met during health check");
+    }
+    
+    if (!subcomponent_health) {
+        AP_FCC_WARNING(FCCErrors::SUBCOMPONENT_FAILURE,
+                      "Subcomponent health check failed");
+    }
+    
     if (!cpu_healthy) {
         AP_FCC_WARNING(FCCErrors::CPU_UTILIZATION_THRESHOLD_EXCEEDED,
                       "CPU utilization exceeded threshold: " + 
                       std::to_string(cpu_utilization_) + "%");
     }
     
-    // Record redundancy manager status
     if (!redundancy_healthy) {
         AP_FCC_WARNING(FCCErrors::REDUNDANCY_SYSTEM_DEGRADED,
                       "Redundancy system is not in normal operation state, " +
                       std::to_string(active_channels) + " active channels");
     }
     
-    // Update health status
-    healthy_ = cpu_healthy && redundancy_healthy;
+    // Overall health status determination
+    healthy_ = sensor_data_valid && 
+               (hw_status == HardwareStatus::NORMAL) && 
+               (bit_result == BITResult::PASS) && 
+               timing_compliant && 
+               subcomponent_health && 
+               cpu_healthy && 
+               redundancy_healthy;
+    
+    // Record overall health status
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, healthy_ ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "overallHealthy");
+    
+    if (!healthy_) {
+        AP_FCC_CRITICAL(FCCErrors::FCC_HEALTH_CHECK_FAILED,
+                       "FCC health check failed - system marked as unhealthy");
+    }
 }
 
 // Perform comprehensive fault detection with cross-channel analysis
@@ -702,6 +767,259 @@ void FlightControlComputer::checkComplianceThresholds() {
     if (current_mode_ == AutopilotMode::HEADING_HOLD && !validateHeadingAccuracy()) {
         AP_FCC_WARNING(FCCErrors::CONTROL_LAW_DEGRADATION,
                       "Heading control law may need tuning - tracking accuracy degraded");
+    }
+}
+
+// New hardware monitoring and BIT methods
+
+// Validate current sensor data
+bool FlightControlComputer::validateCurrentSensorData() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    
+    // Check if sensor data is within valid ranges and timing constraints
+    if (!current_sensor_data_.airspeed_valid || !current_sensor_data_.altitude_valid || 
+        !current_sensor_data_.attitude_valid || !current_sensor_data_.aoa_valid || 
+        !current_sensor_data_.rates_valid) {
+        return false;
+    }
+    
+    // Check sensor data age (should be recent for real-time operation)
+    auto now = std::chrono::steady_clock::now();
+    auto data_age = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - current_sensor_data_.timestamp).count();
+    
+    const double MAX_SENSOR_DATA_AGE_MS = 100.0; // 100ms max age
+    if (data_age > MAX_SENSOR_DATA_AGE_MS) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                       "Sensor data too old: " + std::to_string(data_age) + " ms");
+        return false;
+    }
+    
+    return true;
+}
+
+// Check hardware status
+HardwareStatus FlightControlComputer::checkHardwareStatus() {
+    // Check various hardware components
+    
+    // 1. Check memory usage
+    double memory_usage = getMemoryUsage();
+    const double MAX_MEMORY_USAGE = 85.0; // 85% threshold
+    if (memory_usage > MAX_MEMORY_USAGE) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                       "Memory usage high: " + std::to_string(memory_usage) + "%");
+        return HardwareStatus::DEGRADED;
+    }
+    
+    // 2. Check processor temperature (simulated)
+    double cpu_temp = getCpuTemperature();
+    const double MAX_CPU_TEMP = 85.0; // 85°C threshold
+    if (cpu_temp > MAX_CPU_TEMP) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                       "CPU temperature high: " + std::to_string(cpu_temp) + "°C");
+        return HardwareStatus::OVERHEATING;
+    }
+    
+    // 3. Check power supply status
+    PowerStatus power_status = getPowerStatus();
+    if (power_status != PowerStatus::NORMAL) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                       "Power supply status abnormal: " + powerStatusToString(power_status));
+        return HardwareStatus::POWER_ISSUE;
+    }
+    
+    // 4. Check communication interfaces
+    bool comm_healthy = checkCommunicationInterfaces();
+    if (!comm_healthy) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Communication interface issues detected");
+        return HardwareStatus::COMMUNICATION_FAULT;
+    }
+    
+    return HardwareStatus::NORMAL;
+}
+
+// Execute built-in tests
+BITResult FlightControlComputer::executeBuiltInTests() {
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Executing FCC built-in tests");
+    
+    auto bit_start = std::chrono::steady_clock::now();
+    bool all_tests_passed = true;
+    
+    // 1. Memory test
+    if (!executeMemoryTest()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Memory BIT failed");
+        all_tests_passed = false;
+    }
+    
+    // 2. Processor test
+    if (!executeProcessorTest()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Processor BIT failed");
+        all_tests_passed = false;
+    }
+    
+    // 3. I/O interface test
+    if (!executeIOTest()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "I/O interface BIT failed");
+        all_tests_passed = false;
+    }
+    
+    // 4. Control law integrity test
+    if (!executeControlLawIntegrityTest()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Control law integrity BIT failed");
+        all_tests_passed = false;
+    }
+    
+    // 5. Redundancy system test
+    if (!redundancy_manager_->runBuiltInTest()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Redundancy system BIT failed");
+        all_tests_passed = false;
+    }
+    
+    auto bit_duration = std::chrono::steady_clock::now() - bit_start;
+    double bit_time_ms = std::chrono::duration<double, std::milli>(bit_duration).count();
+    
+    AP_RECORD_METRIC(MetricType::TEST_DURATION, bit_time_ms, 
+                     MetricUnit::MILLISECONDS, "FlightControlComputer", "builtInTestDuration");
+    
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
+                "FCC BIT completed in " + std::to_string(bit_time_ms) + 
+                " ms. Result: " + (all_tests_passed ? "PASS" : "FAIL"));
+    
+    return all_tests_passed ? BITResult::PASS : BITResult::FAIL;
+}
+
+// Validate timing requirements
+bool FlightControlComputer::validateTimingRequirements() {
+    // Check if current cycle time meets requirements
+    bool cycle_time_ok = (last_cycle_time_ <= cycle_time_ms_);
+    
+    // Check if input-to-output latency meets requirements
+    bool latency_ok = validateLatencyRequirement();
+    
+    // Check if fault detection timing meets requirements
+    auto fault_stats = fault_detector_->getStatistics();
+    bool fault_detection_ok = (fault_stats.max_detection_time <= 100.0); // 100ms requirement
+    
+    return cycle_time_ok && latency_ok && fault_detection_ok;
+}
+
+// Check subcomponent health
+bool FlightControlComputer::checkSubcomponentHealth() {
+    bool all_healthy = true;
+    
+    // Check control law manager health
+    if (!control_law_->isHealthy()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Control law manager unhealthy");
+        all_healthy = false;
+    }
+    
+    // Check redundancy manager health
+    if (!redundancy_manager_->isHealthy()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Redundancy manager unhealthy");
+        all_healthy = false;
+    }
+    
+    // Check fault detector health
+    if (!fault_detector_->isHealthy()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Fault detector unhealthy");
+        all_healthy = false;
+    }
+    
+    return all_healthy;
+}
+
+// Helper methods for hardware monitoring
+
+double FlightControlComputer::getMemoryUsage() {
+    // In a real implementation, this would query actual memory usage
+    // For simulation, return a value based on CPU utilization
+    return cpu_utilization_ * 0.8; // Approximate correlation
+}
+
+double FlightControlComputer::getCpuTemperature() {
+    // In a real implementation, this would read from temperature sensors
+    // For simulation, return a value based on CPU utilization
+    return 50.0 + (cpu_utilization_ * 0.5); // Base temp + utilization factor
+}
+
+PowerStatus FlightControlComputer::getPowerStatus() {
+    // In a real implementation, this would check power supply voltages, currents
+    // For simulation, assume normal operation
+    return PowerStatus::NORMAL;
+}
+
+bool FlightControlComputer::checkCommunicationInterfaces() {
+    // In a real implementation, this would test all communication buses
+    // For simulation, assume healthy
+    return true;
+}
+
+bool FlightControlComputer::executeMemoryTest() {
+    // In a real implementation, this would perform memory pattern tests
+    // For simulation, check memory usage
+    double memory_usage = getMemoryUsage();
+    return memory_usage < 90.0; // Pass if under 90%
+}
+
+bool FlightControlComputer::executeProcessorTest() {
+    // In a real implementation, this would perform processor self-tests
+    // For simulation, check CPU utilization
+    return cpu_utilization_ < 80.0; // Pass if under 80%
+}
+
+bool FlightControlComputer::executeIOTest() {
+    // In a real implementation, this would test I/O interfaces
+    // For simulation, assume pass
+    return true;
+}
+
+bool FlightControlComputer::executeControlLawIntegrityTest() {
+    // In a real implementation, this would verify control law calculations
+    // For simulation, check if control laws are producing reasonable outputs
+    if (!control_law_) {
+        return false;
+    }
+    
+    // Test with known inputs to verify outputs are reasonable
+    AircraftState test_state = {};
+    test_state.airspeed = 150.0; // 150 knots
+    test_state.altitude = 10000.0; // 10,000 feet
+    test_state.attitude = {0.0, 0.0, 90.0}; // Level flight, heading 90°
+    
+    ControlCommands test_commands = control_law_->executeAll(test_state, AutopilotMode::ALTITUDE_HOLD);
+    
+    // Check if outputs are within reasonable ranges
+    const double MAX_CONTROL_DEFLECTION = 30.0; // degrees
+    
+    if (std::abs(test_commands.elevator_deflection) > MAX_CONTROL_DEFLECTION ||
+        std::abs(test_commands.aileron_deflection) > MAX_CONTROL_DEFLECTION ||
+        std::abs(test_commands.rudder_deflection) > MAX_CONTROL_DEFLECTION) {
+        return false;
+    }
+    
+    return true;
+}
+
+std::string FlightControlComputer::hardwareStatusToString(HardwareStatus status) {
+    switch (status) {
+        case HardwareStatus::NORMAL: return "NORMAL";
+        case HardwareStatus::DEGRADED: return "DEGRADED";
+        case HardwareStatus::OVERHEATING: return "OVERHEATING";
+        case HardwareStatus::POWER_ISSUE: return "POWER_ISSUE";
+        case HardwareStatus::COMMUNICATION_FAULT: return "COMMUNICATION_FAULT";
+        case HardwareStatus::CRITICAL_FAILURE: return "CRITICAL_FAILURE";
+        default: return "UNKNOWN";
+    }
+}
+
+std::string FlightControlComputer::powerStatusToString(PowerStatus status) {
+    switch (status) {
+        case PowerStatus::NORMAL: return "NORMAL";
+        case PowerStatus::LOW_VOLTAGE: return "LOW_VOLTAGE";
+        case PowerStatus::HIGH_VOLTAGE: return "HIGH_VOLTAGE";
+        case PowerStatus::UNSTABLE: return "UNSTABLE";
+        case PowerStatus::FAILURE: return "FAILURE";
+        default: return "UNKNOWN";
     }
 }
 

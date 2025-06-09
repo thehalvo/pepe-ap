@@ -18,6 +18,33 @@ class FaultDetector;
 class FlightEnvelopeProtection;
 class StallProtectionSystem;
 
+// Hardware status enumeration
+enum class HardwareStatus {
+    NORMAL,
+    DEGRADED,
+    OVERHEATING,
+    POWER_ISSUE,
+    COMMUNICATION_FAULT,
+    CRITICAL_FAILURE
+};
+
+// Power status enumeration
+enum class PowerStatus {
+    NORMAL,
+    LOW_VOLTAGE,
+    HIGH_VOLTAGE,
+    UNSTABLE,
+    FAILURE
+};
+
+// Built-in test result enumeration (from sensor BIT module)
+enum class BITResult {
+    PASS,
+    FAIL,
+    INCONCLUSIVE,
+    NOT_EXECUTED
+};
+
 /**
  * @brief Flight Control Computer (FCC) class
  * 
@@ -211,6 +238,54 @@ private:
      * @param cycle_time_ms Current cycle execution time in milliseconds
      */
     void performComprehensiveFaultDetection(const SensorData& sensor_data, Milliseconds cycle_time_ms);
+    
+    // Hardware monitoring and BIT methods
+    
+    /**
+     * @brief Validate current sensor data for validity and timing
+     * @return true if sensor data is valid
+     */
+    bool validateCurrentSensorData();
+    
+    /**
+     * @brief Check hardware status of FCC components
+     * @return Hardware status enumeration
+     */
+    HardwareStatus checkHardwareStatus();
+    
+    /**
+     * @brief Execute built-in tests for FCC components
+     * @return BIT result enumeration
+     */
+    BITResult executeBuiltInTests();
+    
+    /**
+     * @brief Validate timing requirements are met
+     * @return true if timing requirements are satisfied
+     */
+    bool validateTimingRequirements();
+    
+    /**
+     * @brief Check health of all subcomponents
+     * @return true if all subcomponents are healthy
+     */
+    bool checkSubcomponentHealth();
+    
+    // Hardware monitoring helper methods
+    double getMemoryUsage();
+    double getCpuTemperature();
+    PowerStatus getPowerStatus();
+    bool checkCommunicationInterfaces();
+    
+    // Individual BIT test methods
+    bool executeMemoryTest();
+    bool executeProcessorTest();
+    bool executeIOTest();
+    bool executeControlLawIntegrityTest();
+    
+    // Status string conversion helpers
+    std::string hardwareStatusToString(HardwareStatus status);
+    std::string powerStatusToString(PowerStatus status);
 
     // Control loop parameters
     Hertz update_rate_;
