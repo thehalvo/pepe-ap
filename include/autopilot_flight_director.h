@@ -32,6 +32,61 @@ enum class PartitionCriticality : uint8_t {
 };
 
 /**
+ * @brief Function isolation levels for unauthorized interference prevention
+ */
+enum class FunctionIsolationLevel : uint8_t {
+    FLIGHT_CRITICAL = 0,        // Flight-critical functions (mode transitions, control laws)
+    SAFETY_CRITICAL = 1,        // Safety-critical functions (envelope protection, stall protection)
+    MISSION_CRITICAL = 2,       // Mission-critical functions (navigation, guidance)
+    OPERATIONAL = 3,            // Operational functions (annunciation, monitoring)
+    ANCILLARY = 4              // Ancillary functions (diagnostics, maintenance)
+};
+
+/**
+ * @brief Authorization token for function access control
+ */
+struct FunctionAuthorizationToken {
+    uint32_t function_id;
+    FunctionIsolationLevel required_isolation_level;
+    PartitionPrivilege required_privilege;
+    std::chrono::steady_clock::time_point issued_time;
+    std::chrono::steady_clock::time_point expiration_time;
+    uint64_t sequence_number;
+    uint32_t issuer_partition_id;
+    bool is_valid;
+    std::string authorization_reason;
+    uint32_t integrity_checksum;
+};
+
+/**
+ * @brief Function call authorization request
+ */
+struct FunctionAuthorizationRequest {
+    uint32_t requesting_partition_id;
+    uint32_t target_function_id;
+    FunctionIsolationLevel target_isolation_level;
+    std::string justification;
+    std::chrono::steady_clock::time_point request_time;
+    uint32_t request_sequence;
+    bool emergency_override;        // For go-around and emergency functions
+};
+
+/**
+ * @brief Interference detection metrics and violation tracking
+ */
+struct InterferenceDetectionMetrics {
+    uint32_t unauthorized_access_attempts;
+    uint32_t privilege_escalation_attempts;
+    uint32_t timing_violations;
+    uint32_t resource_boundary_violations;
+    uint32_t mode_transition_interferences;
+    uint32_t memory_access_violations;
+    std::chrono::steady_clock::time_point last_violation_time;
+    std::vector<std::string> violation_log;
+    double violation_rate_per_hour;
+};
+
+/**
  * @brief Partition access privilege levels per DO-178C Section 3.3
  */
 enum class PartitionPrivilege : uint8_t {
@@ -405,6 +460,46 @@ public:
                                     PartitionPrivilege requested_privilege,
                                     const std::string& justification);
 
+    /**
+     * @brief Issue function authorization token for controlled access
+     * @param request Authorization request details
+     * @return Authorization token if granted, invalid token if denied
+     */
+    FunctionAuthorizationToken issueFunctionAuthorization(const FunctionAuthorizationRequest& request);
+
+    /**
+     * @brief Validate function authorization token before execution
+     * @param token Authorization token to validate
+     * @param current_context Current execution context
+     * @return True if token is valid and access is authorized, false otherwise
+     */
+    bool validateFunctionAuthorization(const FunctionAuthorizationToken& token,
+                                      const PartitionContext& current_context);
+
+    /**
+     * @brief Detect and prevent unauthorized interference between functions
+     * @param source_partition_id Source partition attempting access
+     * @param target_function_id Target function being accessed
+     * @param access_type Type of access being attempted
+     * @return True if access is authorized, false if interference detected
+     */
+    bool detectUnauthorizedInterference(uint32_t source_partition_id,
+                                       uint32_t target_function_id,
+                                       const std::string& access_type);
+
+    /**
+     * @brief Get current interference detection metrics
+     * @return Current interference detection metrics and violations
+     */
+    InterferenceDetectionMetrics getInterferenceMetrics() const;
+
+    /**
+     * @brief Reset interference detection counters (for testing/maintenance)
+     * @param authorization_token Valid authorization token for reset operation
+     * @return Status code indicating success or failure
+     */
+    StatusCode resetInterferenceMetrics(const FunctionAuthorizationToken& authorization_token);
+
 private:
     /**
      * @brief Initialize memory protection regions
@@ -468,6 +563,19 @@ private:
     
     // Violation tracking
     std::map<uint32_t, std::vector<std::string>> partition_violations_;
+    
+    // Unauthorized interference prevention
+    InterferenceDetectionMetrics interference_metrics_;
+    std::map<uint32_t, FunctionIsolationLevel> function_isolation_levels_;
+    std::map<uint64_t, FunctionAuthorizationToken> active_authorization_tokens_;
+    std::atomic<uint64_t> authorization_sequence_counter_;
+    
+    // Function access control
+    mutable std::mutex authorization_mutex_;
+    std::chrono::steady_clock::time_point last_interference_check_;
+    
+    // Emergency override tracking
+    std::map<uint32_t, std::chrono::steady_clock::time_point> emergency_override_timestamps_;
 };
 
 /**
@@ -762,6 +870,53 @@ public:
      */
     EnvelopeConstraintValidation getEnvelopeConstraintStatus() const;
 
+private:
+    // Private Methods for Unauthorized Interference Prevention
+    
+    /**
+     * @brief Initialize function isolation levels and authorization policies
+     */
+    void initializeInterferencePreventionPolicies();
+    
+    /**
+     * @brief Validate function call authorization against interference rules
+     * @param source_partition Source partition making the call
+     * @param target_function Target function identifier
+     * @param required_isolation Required isolation level
+     * @return True if call is authorized, false if interference detected
+     */
+    bool validateFunctionCallAuthorization(uint32_t source_partition,
+                                          const std::string& target_function,
+                                          FunctionIsolationLevel required_isolation);
+    
+    /**
+     * @brief Log unauthorized interference attempt for audit trail
+     * @param source_partition Source partition of the attempt
+     * @param target_function Target function that was accessed
+     * @param violation_type Type of interference violation
+     * @param details Additional violation details
+     */
+    void logInterferenceViolation(uint32_t source_partition,
+                                 const std::string& target_function,
+                                 const std::string& violation_type,
+                                 const std::string& details);
+    
+    /**
+     * @brief Calculate authorization token integrity checksum
+     * @param token Authorization token to calculate checksum for
+     * @return 32-bit integrity checksum
+     */
+    uint32_t calculateAuthorizationChecksum(const FunctionAuthorizationToken& token) const;
+    
+    /**
+     * @brief Verify authorization token integrity and validity
+     * @param token Authorization token to verify
+     * @return True if token is valid and not tampered with, false otherwise
+     */
+    bool verifyAuthorizationTokenIntegrity(const FunctionAuthorizationToken& token) const;
+
+public:
+
     // Partition Management Methods
 
     /**
@@ -771,11 +926,34 @@ public:
     StatusCode initializePartitions();
 
     /**
-     * @brief Execute mode engagement within flight-critical partition
+     * @brief Execute mode engagement within flight-critical partition with authorization
      * @param mode Mode to engage
+     * @param authorization_token Valid authorization token for mode engagement
      * @return Status code indicating success or failure
      */
-    StatusCode engageModeWithPartitioning(AutopilotMode mode);
+    StatusCode engageModeWithPartitioning(AutopilotMode mode, const FunctionAuthorizationToken& authorization_token);
+
+    /**
+     * @brief Request authorization for mode engagement
+     * @param mode Mode to engage
+     * @param requesting_partition Partition requesting the mode change
+     * @param justification Reason for mode engagement
+     * @return Authorization token if granted, invalid token if denied
+     */
+    FunctionAuthorizationToken requestModeEngagementAuthorization(AutopilotMode mode,
+                                                                  uint32_t requesting_partition,
+                                                                  const std::string& justification);
+
+    /**
+     * @brief Validate mode transition authorization against interference rules
+     * @param from_mode Current mode
+     * @param to_mode Target mode
+     * @param authorization_token Authorization token for the transition
+     * @return True if transition is authorized and safe, false otherwise
+     */
+    bool validateModeTransitionAuthorization(AutopilotMode from_mode,
+                                            AutopilotMode to_mode,
+                                            const FunctionAuthorizationToken& authorization_token);
 
     /**
      * @brief Process pilot override within appropriate partition context
@@ -805,6 +983,29 @@ public:
      * @return Map of certification evidence for DO-178C compliance
      */
     std::map<std::string, std::string> generatePartitioningCertificationEvidence() const;
+
+    /**
+     * @brief Enforce unauthorized interference prevention policies
+     * @param source_partition Source partition attempting access
+     * @param target_function Target function or mode
+     * @param operation_type Type of operation being attempted
+     * @return Status code indicating authorization result
+     */
+    StatusCode enforceInterferencePrevention(uint32_t source_partition,
+                                            const std::string& target_function,
+                                            const std::string& operation_type);
+
+    /**
+     * @brief Monitor and audit function call patterns for unauthorized interference
+     * @return Status code indicating monitoring status
+     */
+    StatusCode monitorFunctionCallPatterns();
+
+    /**
+     * @brief Generate interference prevention audit log
+     * @return Comprehensive audit log of authorization attempts and violations
+     */
+    std::vector<std::string> generateInterferenceAuditLog() const;
 
 private:
     /**
@@ -862,6 +1063,11 @@ private:
      * @brief Initialize flight phase transitions matrix
      */
     void initializeFlightPhaseTransitions();
+    
+    /**
+     * @brief Initialize mode isolation levels for interference prevention
+     */
+    void initializeModeIsolationLevels();
     
     /**
      * @brief Perform flight phase transition
@@ -961,6 +1167,17 @@ private:
     
     // Logical partitioning management
     std::unique_ptr<LogicalPartitionManager> partition_manager_;
+    
+    // Unauthorized interference prevention
+    mutable std::mutex interference_prevention_mutex_;
+    std::map<AutopilotMode, FunctionIsolationLevel> mode_isolation_levels_;
+    std::map<std::string, uint32_t> function_access_counters_;
+    std::vector<std::string> interference_audit_log_;
+    std::chrono::steady_clock::time_point last_pattern_analysis_time_;
+    
+    // Mode transition authorization tracking
+    std::map<AutopilotMode, std::vector<uint32_t>> authorized_mode_requesters_;
+    std::map<uint64_t, std::chrono::steady_clock::time_point> authorization_token_timestamps_;
     
     // Thread safety
     mutable std::mutex mutex_;

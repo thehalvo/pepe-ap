@@ -679,10 +679,4 @@ void LogicalPartitionManager::handleResourceViolation(uint32_t partition_id, con
     }
 }
 
-// Explicit template instantiation for common function types
-template StatusCode LogicalPartitionManager::executeInPartition<std::function<StatusCode()>>(
-    uint32_t partition_id, 
-    PartitionPrivilege required_privilege,
-    std::function<StatusCode()>&& function);
-
 } // namespace ap
