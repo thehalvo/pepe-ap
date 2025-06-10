@@ -11,8 +11,110 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <functional>
+#include <thread>
+#include <condition_variable>
+#include <queue>
+#include <algorithm>
 
 namespace ap {
+
+/**
+ * @brief DO-178C Partition Criticality Levels for logical partitioning
+ */
+enum class PartitionCriticality : uint8_t {
+    DAL_A = 0,      // Catastrophic failure condition - highest criticality
+    DAL_B = 1,      // Hazardous failure condition
+    DAL_C = 2,      // Major failure condition
+    DAL_D = 3,      // Minor failure condition
+    DAL_E = 4       // No safety effect - lowest criticality
+};
+
+/**
+ * @brief Partition access privilege levels per DO-178C Section 3.3
+ */
+enum class PartitionPrivilege : uint8_t {
+    CRITICAL_CONTROL = 0,     // Full access to flight-critical functions
+    SAFETY_MONITOR = 1,       // Read-only access to safety-critical data
+    SYSTEM_MONITOR = 2,       // Access to system status data only
+    USER_INTERFACE = 3,       // Display and annunciation access only
+    RESTRICTED = 4            // No access to safety-critical functions
+};
+
+/**
+ * @brief Memory protection regions for partition isolation
+ */
+struct MemoryRegion {
+    void* base_address;
+    size_t size;
+    PartitionPrivilege required_privilege;
+    bool read_only;
+    bool executable;
+    std::chrono::steady_clock::time_point last_access_time;
+    uint32_t access_count;
+};
+
+/**
+ * @brief Partition resource allocation and limits
+ */
+struct PartitionResourceLimits {
+    size_t max_memory_bytes;           // Maximum memory allocation
+    uint32_t max_cpu_time_us;          // Maximum CPU time per cycle (microseconds)
+    uint32_t max_io_operations;        // Maximum I/O operations per cycle
+    std::chrono::milliseconds max_execution_time; // Maximum execution time per function call
+    uint32_t max_queue_depth;          // Maximum inter-partition message queue depth
+};
+
+/**
+ * @brief Partition execution context for tracking and isolation
+ */
+struct PartitionContext {
+    uint32_t partition_id;
+    PartitionCriticality criticality;
+    PartitionPrivilege current_privilege;
+    PartitionResourceLimits resource_limits;
+    std::thread::id execution_thread_id;
+    std::chrono::steady_clock::time_point start_time;
+    std::chrono::steady_clock::time_point last_execution_time;
+    uint64_t total_execution_cycles;
+    uint64_t total_cpu_time_us;
+    bool is_healthy;
+    bool resource_violation;
+    std::string violation_reason;
+};
+
+/**
+ * @brief Inter-partition communication message with validation
+ */
+struct InterPartitionMessage {
+    uint32_t source_partition_id;
+    uint32_t dest_partition_id;
+    PartitionCriticality required_criticality;
+    uint32_t message_type;
+    std::vector<uint8_t> payload;
+    std::chrono::steady_clock::time_point timestamp;
+    uint32_t sequence_number;
+    bool integrity_verified;
+    uint32_t checksum;
+};
+
+/**
+ * @brief Partition health monitoring data
+ */
+struct PartitionHealthStatus {
+    uint32_t partition_id;
+    bool is_responsive;
+    bool memory_in_bounds;
+    bool cpu_time_compliant;
+    bool io_rate_compliant;
+    std::chrono::milliseconds last_response_time;
+    double cpu_utilization_percent;
+    size_t current_memory_usage;
+    uint32_t error_count;
+    std::chrono::steady_clock::time_point last_health_check;
+    std::vector<std::string> active_violations;
+};
 
 /**
  * @brief Flight phase transition struct defining valid transitions between phases
@@ -165,6 +267,210 @@ struct FlightPhaseContext {
 };
 
 /**
+ * @brief DO-178C Logical Partition Manager for Autopilot Flight Director
+ * 
+ * Implements formal logical partitioning mechanisms to ensure DO-178C compliance.
+ * Provides memory isolation, access control, and resource management between
+ * different criticality levels within the autopilot system.
+ * 
+ * Key Features:
+ * - Memory protection and access control per DO-178C Section 3.3
+ * - Resource allocation and monitoring for each partition
+ * - Inter-partition communication with integrity validation
+ * - Real-time health monitoring and fault isolation
+ * - Privilege escalation prevention
+ * - Certification evidence generation
+ * 
+ * DAL: A (catastrophic failure condition) - partitioning failures can affect flight safety
+ */
+class LogicalPartitionManager {
+public:
+    /**
+     * @brief Partition identifiers for different autopilot functions
+     */
+    enum PartitionId : uint32_t {
+        FLIGHT_CRITICAL_CONTROL = 1,    // Flight control and mode management (DAL A)
+        ENVELOPE_PROTECTION = 2,        // Flight envelope protection (DAL A)  
+        MODE_MANAGEMENT = 3,            // Autopilot mode logic (DAL B)
+        ANNUNCIATION = 4,              // Display and alerts (DAL C)
+        PERFORMANCE_MONITORING = 5,     // System monitoring (DAL D)
+        USER_INTERFACE = 6             // Non-critical UI (DAL E)
+    };
+
+    explicit LogicalPartitionManager();
+    ~LogicalPartitionManager();
+
+    /**
+     * @brief Initialize partition manager with DAL allocations
+     * @return Status code indicating success or failure
+     */
+    StatusCode initialize();
+
+    /**
+     * @brief Create a new logical partition with specified criticality
+     * @param partition_id Unique partition identifier
+     * @param criticality DAL criticality level
+     * @param resource_limits Resource allocation limits
+     * @return Status code indicating success or failure
+     */
+    StatusCode createPartition(uint32_t partition_id, 
+                              PartitionCriticality criticality,
+                              const PartitionResourceLimits& resource_limits);
+
+    /**
+     * @brief Execute function within specified partition context
+     * @param partition_id Target partition identifier
+     * @param required_privilege Minimum privilege level required
+     * @param function Function to execute
+     * @return Status code indicating success or failure
+     */
+    template<typename Func>
+    StatusCode executeInPartition(uint32_t partition_id, 
+                                 PartitionPrivilege required_privilege,
+                                 Func&& function);
+
+    /**
+     * @brief Validate access to memory region
+     * @param partition_id Requesting partition
+     * @param memory_address Target memory address
+     * @param access_size Size of access request
+     * @param write_access True if write access requested
+     * @return True if access is permitted, false otherwise
+     */
+    bool validateMemoryAccess(uint32_t partition_id, 
+                             void* memory_address, 
+                             size_t access_size, 
+                             bool write_access = false);
+
+    /**
+     * @brief Send inter-partition message with integrity validation
+     * @param message Message to send
+     * @return Status code indicating success or failure
+     */
+    StatusCode sendInterPartitionMessage(const InterPartitionMessage& message);
+
+    /**
+     * @brief Receive inter-partition message with validation
+     * @param partition_id Receiving partition identifier
+     * @param message Output message
+     * @param timeout_ms Maximum wait time in milliseconds
+     * @return Status code indicating success or failure
+     */
+    StatusCode receiveInterPartitionMessage(uint32_t partition_id,
+                                           InterPartitionMessage& message,
+                                           uint32_t timeout_ms = 100);
+
+    /**
+     * @brief Monitor partition health and resource usage
+     * @param partition_id Partition to monitor
+     * @return Current health status
+     */
+    PartitionHealthStatus monitorPartitionHealth(uint32_t partition_id);
+
+    /**
+     * @brief Enforce resource limits for partition
+     * @param partition_id Partition to check
+     * @return True if within limits, false if violation detected
+     */
+    bool enforceResourceLimits(uint32_t partition_id);
+
+    /**
+     * @brief Generate certification evidence for partitioning compliance
+     * @return Map of compliance metrics and evidence
+     */
+    std::map<std::string, std::string> generateCertificationEvidence();
+
+    /**
+     * @brief Isolate faulty partition to prevent interference
+     * @param partition_id Partition to isolate
+     * @param reason Reason for isolation
+     * @return Status code indicating success or failure
+     */
+    StatusCode isolateFaultyPartition(uint32_t partition_id, const std::string& reason);
+
+    /**
+     * @brief Get current partition context for calling thread
+     * @return Current partition context, null if not in partition
+     */
+    PartitionContext* getCurrentPartitionContext();
+
+    /**
+     * @brief Validate partition privilege escalation request
+     * @param partition_id Requesting partition
+     * @param requested_privilege Target privilege level
+     * @param justification Reason for escalation
+     * @return True if escalation is permitted, false otherwise
+     */
+    bool validatePrivilegeEscalation(uint32_t partition_id,
+                                    PartitionPrivilege requested_privilege,
+                                    const std::string& justification);
+
+private:
+    /**
+     * @brief Initialize memory protection regions
+     */
+    void initializeMemoryProtection();
+
+    /**
+     * @brief Create resource monitoring thread
+     */
+    void startResourceMonitoring();
+
+    /**
+     * @brief Calculate message integrity checksum
+     * @param message Message to calculate checksum for
+     * @return 32-bit checksum value
+     */
+    uint32_t calculateMessageChecksum(const InterPartitionMessage& message);
+
+    /**
+     * @brief Verify message integrity
+     * @param message Message to verify
+     * @return True if integrity is valid, false otherwise
+     */
+    bool verifyMessageIntegrity(const InterPartitionMessage& message);
+
+    /**
+     * @brief Resource monitoring thread function
+     */
+    void resourceMonitoringLoop();
+
+    /**
+     * @brief Handle partition resource violation
+     * @param partition_id Violating partition
+     * @param violation_type Type of violation
+     */
+    void handleResourceViolation(uint32_t partition_id, const std::string& violation_type);
+
+    // Partition management state
+    std::map<uint32_t, PartitionContext> partitions_;
+    std::map<uint32_t, std::vector<MemoryRegion>> memory_regions_;
+    std::map<uint32_t, std::queue<InterPartitionMessage>> message_queues_;
+    
+    // Thread-local storage for current partition context
+    thread_local static PartitionContext* current_partition_context_;
+    
+    // Resource monitoring
+    std::atomic<bool> monitoring_active_;
+    std::thread monitoring_thread_;
+    std::condition_variable monitoring_cv_;
+    
+    // Certification evidence
+    std::map<std::string, std::string> certification_evidence_;
+    
+    // Synchronization
+    mutable std::mutex partition_mutex_;
+    mutable std::mutex message_mutex_;
+    mutable std::mutex memory_mutex_;
+    
+    // Sequence counters
+    std::atomic<uint32_t> message_sequence_counter_;
+    
+    // Violation tracking
+    std::map<uint32_t, std::vector<std::string>> partition_violations_;
+};
+
+/**
  * @brief Autopilot Flight Director and Mode Manager with Flight Phase State Machine
  * 
  * Manages autopilot modes, flight phase transitions, and pilot interface
@@ -182,7 +488,10 @@ struct FlightPhaseContext {
  * - Automatic mode disengagement on invalid phase transitions
  * 
  * Safety Features:
- * - Partition isolation through class encapsulation
+ * - Formal logical partitioning per DO-178C Section 3.3
+ * - Memory isolation and access control
+ * - Resource limits enforcement
+ * - Inter-partition communication validation
  * - Input validation for all mode requests
  * - Graceful degradation on timing violations
  * - Emergency mode transitions (go-around) always available
@@ -453,6 +762,50 @@ public:
      */
     EnvelopeConstraintValidation getEnvelopeConstraintStatus() const;
 
+    // Partition Management Methods
+
+    /**
+     * @brief Initialize logical partitions for autopilot functions
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializePartitions();
+
+    /**
+     * @brief Execute mode engagement within flight-critical partition
+     * @param mode Mode to engage
+     * @return Status code indicating success or failure
+     */
+    StatusCode engageModeWithPartitioning(AutopilotMode mode);
+
+    /**
+     * @brief Process pilot override within appropriate partition context
+     * @param pilot_input Current pilot control inputs
+     * @param aircraft_state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    StatusCode processPilotOverridePartitioned(const ControlCommands& pilot_input, 
+                                              const AircraftState& aircraft_state);
+
+    /**
+     * @brief Monitor all partition health status
+     * @return Map of partition health status by partition ID
+     */
+    std::map<uint32_t, PartitionHealthStatus> getPartitionHealthStatus() const;
+
+    /**
+     * @brief Handle partition isolation due to fault
+     * @param partition_id Faulty partition identifier
+     * @param reason Reason for isolation
+     * @return Status code indicating success or failure
+     */
+    StatusCode handlePartitionFault(uint32_t partition_id, const std::string& reason);
+
+    /**
+     * @brief Generate comprehensive certification evidence
+     * @return Map of certification evidence for DO-178C compliance
+     */
+    std::map<std::string, std::string> generatePartitioningCertificationEvidence() const;
+
 private:
     /**
      * @brief Check if a mode transition is valid
@@ -605,6 +958,9 @@ private:
     
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
+    
+    // Logical partitioning management
+    std::unique_ptr<LogicalPartitionManager> partition_manager_;
     
     // Thread safety
     mutable std::mutex mutex_;
