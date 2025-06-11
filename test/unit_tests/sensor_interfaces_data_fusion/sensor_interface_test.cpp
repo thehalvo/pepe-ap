@@ -5,6 +5,9 @@
 #include <memory>
 #include <chrono>
 #include <string>
+#include <thread>
+#include <algorithm>
+#include <numeric>
 
 namespace ap {
 namespace test {
@@ -460,21 +463,137 @@ TEST_F(SensorInterfaceTest, SensorDataValidation) {
     EXPECT_EQ(sensor_interface->update(), StatusCode::ERROR_SENSOR_FAILURE);
 }
 
-// Test update speed requirement (40 Hz minimum)
-TEST_F(SensorInterfaceTest, UpdateSpeedRequirement) {
-    // According to requirements, sensor data must be processed at 40 Hz minimum
-    // This means each update should take less than 25 ms
+// Test formal 40Hz processing rate validation per DO-178C Section 3.2
+TEST_F(SensorInterfaceTest, Formal40HzRateValidation) {
+    // DO-178C Section 3.2 requires minimum 40Hz processing rate
+    // This means each update period should not exceed 25ms (1000ms / 40Hz = 25ms)
     
-    auto start_time = std::chrono::steady_clock::now();
+    const int num_updates = 50;
+    std::vector<double> update_periods;
+    auto previous_time = std::chrono::steady_clock::now();
     
-    // Perform the update
+    for (int i = 0; i < num_updates; ++i) {
+        // Simulate normal timing between updates
+        std::this_thread::sleep_for(std::chrono::milliseconds(20)); // 50Hz simulation
+        
+        auto start_time = std::chrono::steady_clock::now();
+        EXPECT_EQ(sensor_interface->update(), StatusCode::OK);
+        auto end_time = std::chrono::steady_clock::now();
+        
+        // Calculate processing time and period
+        auto processing_time = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+        auto period = std::chrono::duration<double, std::milli>(start_time - previous_time).count();
+        
+        if (i > 0) { // Skip first measurement
+            update_periods.push_back(period);
+            
+            // Each update should complete quickly to allow 40Hz rate
+            EXPECT_LT(processing_time, 10.0) << "Single update took " << processing_time 
+                                             << "ms, may prevent 40Hz rate achievement";
+        }
+        
+        previous_time = start_time;
+    }
+    
+    // Verify rate compliance metrics
+    auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_GE(metrics.current_update_rate_hz, 40.0) << "Failed to maintain minimum 40Hz rate";
+    EXPECT_TRUE(metrics.timing_compliance) << "Timing compliance check failed";
+    
+    // Generate and validate compliance report
+    auto report = sensor_interface->generateTimingComplianceReport();
+    EXPECT_TRUE(report.rate_compliant) << "Formal rate compliance validation failed";
+    EXPECT_GE(report.min_achieved_rate_hz, 40.0) << "Minimum achieved rate below requirement";
+    EXPECT_EQ(report.total_rate_violations, 0) << "Rate violations detected: " << report.total_rate_violations;
+}
+
+// Test end-to-end pipeline latency verification per DO-178C Section 3.2  
+TEST_F(SensorInterfaceTest, FormalPipelineLatencyVerification) {
+    // DO-178C Section 3.2 requires end-to-end pipeline latency < 50ms
+    
+    const int num_measurements = 100;
+    std::vector<double> latencies;
+    
+    for (int i = 0; i < num_measurements; ++i) {
+        auto start_time = std::chrono::steady_clock::now();
+        
+        // Perform complete sensor update cycle
+        EXPECT_EQ(sensor_interface->update(), StatusCode::OK);
+        
+        auto end_time = std::chrono::steady_clock::now();
+        auto latency = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+        latencies.push_back(latency);
+        
+        // Each individual measurement must meet requirement
+        EXPECT_LT(latency, 50.0) << "Pipeline latency violation: " << latency 
+                                 << "ms exceeds 50ms requirement (measurement " << i+1 << ")";
+    }
+    
+    // Statistical analysis for certification evidence
+    double max_latency = *std::max_element(latencies.begin(), latencies.end());
+    double sum = std::accumulate(latencies.begin(), latencies.end(), 0.0);
+    double avg_latency = sum / latencies.size();
+    
+    // Verify latency compliance metrics
+    auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_LT(metrics.max_pipeline_latency_ms, 50.0) << "Maximum recorded latency exceeds requirement";
+    EXPECT_LT(metrics.avg_pipeline_latency_ms, 40.0) << "Average latency should be well below limit";
+    EXPECT_TRUE(metrics.timing_compliance) << "Timing compliance check failed";
+    
+    // Generate and validate compliance report
+    auto report = sensor_interface->generateTimingComplianceReport();
+    EXPECT_TRUE(report.latency_compliant) << "Formal latency compliance validation failed";
+    EXPECT_LT(report.max_achieved_latency_ms, 50.0) << "Maximum achieved latency exceeds requirement";
+    EXPECT_EQ(report.total_latency_violations, 0) << "Latency violations detected: " << report.total_latency_violations;
+    
+    std::cout << "Pipeline Latency Statistics (n=" << num_measurements << "):" << std::endl;
+    std::cout << "  Max: " << max_latency << "ms, Avg: " << avg_latency << "ms" << std::endl;
+    std::cout << "  Compliance: " << (report.overall_compliant ? "PASS" : "FAIL") << std::endl;
+}
+
+// Test sensor accuracy validation per DO-178C Section 3.2
+TEST_F(SensorInterfaceTest, SensorAccuracyValidation) {
+    // DO-178C Section 3.2 requires ±3 knots airspeed and ±10m GPS accuracy
+    
+    // Set reference values
+    air_data_sensor1_ptr->setAirspeed(250.0);
+    air_data_sensor2_ptr->setAirspeed(252.0); // Within ±3 knots tolerance
+    
     EXPECT_EQ(sensor_interface->update(), StatusCode::OK);
     
-    auto end_time = std::chrono::steady_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+    auto data = sensor_interface->getSensorData();
     
-    // Update should complete in less than 25 ms
-    EXPECT_LT(duration, 25) << "Sensor update took " << duration << " ms, exceeding the 25 ms limit";
+    // Test accuracy validation with reference data
+    SensorData reference_data = data;
+    reference_data.state.airspeed = 250.5; // Reference value
+    
+    bool accuracy_ok = sensor_interface->validateSensorAccuracy(data, &reference_data);
+    EXPECT_TRUE(accuracy_ok) << "Sensor accuracy validation failed within tolerance";
+    
+    // Test with out-of-tolerance values
+    reference_data.state.airspeed = 255.0; // > 3 knots difference
+    accuracy_ok = sensor_interface->validateSensorAccuracy(data, &reference_data);
+    EXPECT_FALSE(accuracy_ok) << "Sensor accuracy validation should fail outside tolerance";
+}
+
+// Test DAL A redundancy compliance
+TEST_F(SensorInterfaceTest, DALARedundancyCompliance) {
+    // DAL A requires at least 2 independent sensors of each critical type
+    
+    // Initially should be compliant (2 air data + 2 inertial sensors)
+    EXPECT_TRUE(sensor_interface->checkDALARedundancyCompliance()) << "Initial redundancy check failed";
+    
+    // Fail one air data sensor
+    air_data_sensor1_ptr->setValid(false);
+    EXPECT_EQ(sensor_interface->update(), StatusCode::OK); // Should still work with 1 sensor
+    
+    // Still compliant with 1 valid air data sensor (but barely)
+    EXPECT_FALSE(sensor_interface->checkDALARedundancyCompliance()) << "Should fail redundancy with only 1 sensor";
+    
+    // Restore sensor
+    air_data_sensor1_ptr->setValid(true);
+    EXPECT_EQ(sensor_interface->update(), StatusCode::OK);
+    EXPECT_TRUE(sensor_interface->checkDALARedundancyCompliance()) << "Should pass redundancy with 2 sensors";
 }
 
 // Test data fusion manager initialization
@@ -543,26 +662,79 @@ TEST_F(DataFusionManagerTest, UpdateWithAllFailedFilters) {
     EXPECT_FALSE(data_fusion_manager->isValid());
 }
 
-// Test data fusion timing requirements
-TEST_F(DataFusionManagerTest, TimingRequirements) {
-    // According to requirements, end-to-end latency should be < 50 ms
+// Test formal data fusion pipeline latency verification per DO-178C Section 3.2
+TEST_F(DataFusionManagerTest, FormalPipelineLatencyVerification) {
+    // DO-178C Section 3.2 requires end-to-end pipeline latency < 50ms
     
-    auto start_time = std::chrono::steady_clock::now();
+    const int num_tests = 100;
+    std::vector<double> latencies;
     
-    // Create valid sensor data
+    for (int i = 0; i < num_tests; ++i) {
+        auto start_time = std::chrono::steady_clock::now();
+        
+        // Create valid sensor data
+        SensorData data = createValidSensorData();
+        
+        // Update data fusion with timing measurement
+        StatusCode result = data_fusion_manager->update(data);
+        
+        auto end_time = std::chrono::steady_clock::now();
+        auto latency = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+        latencies.push_back(latency);
+        
+        // Each update must meet timing requirement
+        if (result == StatusCode::ERROR_TIMING_VIOLATION) {
+            FAIL() << "Data fusion timing violation detected at iteration " << i+1;
+        }
+        
+        EXPECT_EQ(result, StatusCode::OK) << "Data fusion update failed at iteration " << i+1;
+        EXPECT_LT(latency, 50.0) << "Data fusion latency violation: " << latency 
+                                 << "ms exceeds 50ms requirement (iteration " << i+1 << ")";
+    }
+    
+    // Statistical analysis for certification evidence
+    double max_latency = *std::max_element(latencies.begin(), latencies.end());
+    double sum = std::accumulate(latencies.begin(), latencies.end(), 0.0);
+    double avg_latency = sum / latencies.size();
+    
+    std::cout << "Data Fusion Latency Statistics (n=" << num_tests << "):" << std::endl;
+    std::cout << "  Max: " << max_latency << "ms, Avg: " << avg_latency << "ms" << std::endl;
+    std::cout << "  Requirement: <50ms" << std::endl;
+    
+    // Verify all measurements met requirement
+    EXPECT_LT(max_latency, 50.0) << "Maximum data fusion latency exceeds requirement";
+    EXPECT_LT(avg_latency, 30.0) << "Average latency should be well below limit for safety margin";
+}
+
+// Test cross-validation metrics for data fusion
+TEST_F(DataFusionManagerTest, CrossValidationMetrics) {
+    // Create sensor data
     SensorData data = createValidSensorData();
+    
+    // Set slightly different values in filters to test cross-validation
+    AircraftState state1 = data.state;
+    AircraftState state2 = data.state;
+    state2.airspeed += 1.0; // Small difference within tolerance
+    state2.attitude.pitch += 0.5; // Small attitude difference
+    
+    filter1_ptr->setFilteredState(state1);
+    filter2_ptr->setFilteredState(state2);
     
     // Update data fusion
     EXPECT_EQ(data_fusion_manager->update(data), StatusCode::OK);
     
-    // Get fused state
-    AircraftState fused_state = data_fusion_manager->getFusedState();
+    // Get cross-validation metrics
+    auto metrics = data_fusion_manager->getCrossValidationMetrics();
     
-    auto end_time = std::chrono::steady_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+    EXPECT_EQ(metrics.num_valid_filters, 2);
+    EXPECT_TRUE(metrics.filters_consistent) << "Filters should be consistent with small differences";
+    EXPECT_LE(metrics.max_attitude_disagreement, 5.0) << "Attitude disagreement exceeds tolerance";
+    EXPECT_LE(metrics.max_velocity_disagreement, 10.0) << "Velocity disagreement exceeds tolerance";
     
-    // End-to-end processing should be under 50 ms
-    EXPECT_LT(duration, 50) << "Data fusion latency was " << duration << " ms, exceeding the 50 ms limit";
+    std::cout << "Cross-validation metrics:" << std::endl;
+    std::cout << "  Max attitude disagreement: " << metrics.max_attitude_disagreement << " deg" << std::endl;
+    std::cout << "  Max velocity disagreement: " << metrics.max_velocity_disagreement << " m/s" << std::endl;
+    std::cout << "  Filters consistent: " << (metrics.filters_consistent ? "YES" : "NO") << std::endl;
 }
 
 } // namespace test

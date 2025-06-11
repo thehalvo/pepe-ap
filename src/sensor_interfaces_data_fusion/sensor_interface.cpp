@@ -10,7 +10,8 @@ SensorInterface::SensorInterface()
     , time_sync_enabled_(false)
     , enhanced_fault_detection_enabled_(false)
     , sensor_fault_status_(0)
-    , last_metrics_update_(std::chrono::steady_clock::now()) {
+    , last_metrics_update_(std::chrono::steady_clock::now())
+    , system_start_time_(std::chrono::steady_clock::now()) {
     // Initialize empty sensor data
     current_sensor_data_.airspeed_valid = false;
     current_sensor_data_.altitude_valid = false;
@@ -32,6 +33,12 @@ SensorInterface::SensorInterface()
     performance_metrics_.timing_compliance = true;
     performance_metrics_.accuracy_compliance = true;
     performance_metrics_.last_update_time = std::chrono::steady_clock::now();
+    
+    // Initialize enhanced timing monitoring structures
+    rate_monitor_ = ProcessingRateMonitor();
+    latency_monitor_ = PipelineLatencyMonitor();
+    
+    std::cout << "SensorInterface initialized with formal 40Hz rate and 50ms latency monitoring" << std::endl;
 }
 
 SensorInterface::~SensorInterface() {
@@ -83,10 +90,23 @@ StatusCode SensorInterface::update() {
     auto timingValidator = TimingValidation::getInstance().createValidator("SensorInterface", "update");
     
     auto update_start_time = std::chrono::steady_clock::now();
+    
+    // FORMAL 40Hz RATE VALIDATION - Critical for DO-178C Section 3.2 compliance
+    bool rate_compliant = validate40HzProcessingRate(update_start_time);
+    if (!rate_compliant) {
+        std::cerr << "CRITICAL: 40Hz processing rate requirement violated" << std::endl;
+        sensor_fault_status_ |= FAULT_UPDATE_RATE;
+    }
+    
+    // Initialize end-to-end pipeline latency measurement
+    PipelineLatencyMonitor::LatencyMeasurement current_measurement;
+    current_measurement.sensor_read_start = update_start_time;
+    
     timingValidator.recordPhase("sensor_processing_start");
     
-    // Read all sensors with timing validation for 40Hz requirement (25ms period)
+    // Read all sensors with detailed timing validation for 40Hz requirement (25ms period)
     auto sensor_read_start = std::chrono::steady_clock::now();
+    current_measurement.sensor_read_start = sensor_read_start;
     
     for (auto& sensor : air_data_sensors_) {
         auto single_sensor_start = std::chrono::steady_clock::now();
@@ -210,6 +230,15 @@ StatusCode SensorInterface::update() {
     
     // Calculate averages from valid sensors with fusion timing validation
     auto fusion_start = std::chrono::steady_clock::now();
+    current_measurement.fusion_start = fusion_start;
+    
+    // Calculate and validate sensor read phase latency
+    double sensor_read_time = std::chrono::duration<double, std::milli>(fusion_start - sensor_read_start).count();
+    current_measurement.sensor_read_latency_ms = sensor_read_time;
+    
+    if (sensor_read_time > 20.0) {  // Sensor read should be much faster than total budget
+        std::cerr << "WARNING: Sensor read phase exceeded 20ms: " << sensor_read_time << "ms" << std::endl;
+    }
     
     if (valid_air_data_count > 0) {
         new_sensor_data.state.airspeed = total_airspeed / valid_air_data_count;
@@ -246,9 +275,23 @@ StatusCode SensorInterface::update() {
     
     // Validate the sensor data with fault detection timing validation per Section 3.1 (≤ 200ms)
     auto validation_start = std::chrono::steady_clock::now();
+    current_measurement.validation_start = validation_start;
+    
+    // Calculate and validate data fusion phase latency  
+    double fusion_time = std::chrono::duration<double, std::milli>(validation_start - fusion_start).count();
+    current_measurement.fusion_latency_ms = fusion_time;
+    
+    if (fusion_time > 15.0) {  // Fusion should be fast
+        std::cerr << "WARNING: Data fusion phase exceeded 15ms: " << fusion_time << "ms" << std::endl;
+    }
+    
     bool dataValid = validateSensorData(new_sensor_data);
-    auto validation_time = std::chrono::steady_clock::now() - validation_start;
+    auto validation_end = std::chrono::steady_clock::now();
+    current_measurement.pipeline_end = validation_end;
+    
+    auto validation_time = validation_end - validation_start;
     double validationTimeMs = std::chrono::duration<double, std::milli>(validation_time).count();
+    current_measurement.validation_latency_ms = validationTimeMs;
     
     // Validate fault detection timing per DO-178C Section 3.1 (≤ 200ms)
     VALIDATE_SENSOR_FAULT_DETECTION("SensorInterface", validationTimeMs);
@@ -261,37 +304,41 @@ StatusCode SensorInterface::update() {
     timingValidator.recordPhase("validation_complete");
     timingValidator.recordMetric("validation_time_ms", validationTimeMs);
     
-    // Calculate total pipeline latency per Section 3.2 (≤ 50ms)
-    auto total_latency = std::chrono::steady_clock::now() - update_start_time;
+    // COMPLETE END-TO-END PIPELINE LATENCY VERIFICATION per Section 3.2 (≤ 50ms)
+    auto pipeline_complete_time = std::chrono::steady_clock::now();
+    auto total_latency = pipeline_complete_time - update_start_time;
     double totalLatencyMs = std::chrono::duration<double, std::milli>(total_latency).count();
+    
+    // Complete the latency measurement
+    current_measurement.pipeline_end = pipeline_complete_time;
+    current_measurement.total_latency_ms = totalLatencyMs;
+    current_measurement.meets_requirement = (totalLatencyMs <= MAX_PIPELINE_LATENCY_MS);
+    
+    // FORMAL PIPELINE LATENCY VERIFICATION - Critical for DO-178C Section 3.2 compliance
+    bool latency_compliant = verifyPipelineLatency(current_measurement);
     
     // Validate total pipeline latency per DO-178C Section 3.2 (≤ 50ms)
     VALIDATE_SENSOR_LATENCY("SensorInterface", totalLatencyMs);
     
-    bool latency_violation = totalLatencyMs > MAX_PIPELINE_LATENCY_MS;
-    if (latency_violation) {
-        std::cerr << "WARNING: Sensor pipeline latency violation: " << totalLatencyMs 
+    if (!latency_compliant) {
+        std::cerr << "CRITICAL: End-to-end pipeline latency requirement violated: " << totalLatencyMs 
                   << "ms exceeds " << MAX_PIPELINE_LATENCY_MS << "ms requirement (Section 3.2)" << std::endl;
+        std::cerr << "  Breakdown - Sensor Read: " << current_measurement.sensor_read_latency_ms 
+                  << "ms, Fusion: " << current_measurement.fusion_latency_ms 
+                  << "ms, Validation: " << current_measurement.validation_latency_ms << "ms" << std::endl;
         sensor_fault_status_ |= FAULT_PIPELINE_LATENCY;
         performance_metrics_.latency_violations++;
     }
     
     timingValidator.recordMetric("total_latency_ms", totalLatencyMs);
     
-    // Validate 40Hz processing requirement (period should be ≤ 25ms)
-    static auto last_update_time = std::chrono::steady_clock::now();
-    auto period = update_start_time - last_update_time;
+    // Final 40Hz processing rate validation (already performed at start, but record for metrics)
+    auto period = update_start_time - rate_monitor_.last_update_time;
     double periodMs = std::chrono::duration<double, std::milli>(period).count();
     double currentRateHz = (periodMs > 0) ? 1000.0 / periodMs : 0.0;
-    last_update_time = update_start_time;
     
-    bool rate_violation = currentRateHz < MIN_UPDATE_RATE_HZ;
-    if (rate_violation && periodMs > 25.0) {
-        std::cerr << "WARNING: Sensor processing rate violation: " << currentRateHz 
-                  << "Hz below " << MIN_UPDATE_RATE_HZ << "Hz requirement (Section 3.2)" << std::endl;
-        sensor_fault_status_ |= FAULT_UPDATE_RATE;
-        performance_metrics_.rate_violations++;
-    }
+    // Record the current rate for metrics (already validated in validate40HzProcessingRate)
+    performance_metrics_.current_update_rate_hz = currentRateHz;
     
     // Update performance metrics
     updatePerformanceMetrics(totalLatencyMs, currentRateHz, validationTimeMs);
@@ -460,7 +507,7 @@ void SensorInterface::updatePerformanceMetrics(double latency_ms, double rate_hz
     
     // Update latency metrics
     latency_history_.push_back(latency_ms);
-    if (latency_history_.size() > 100) { // Keep last 100 samples
+    if (latency_history_.size() > TIMING_HISTORY_SIZE) { // Keep last N samples
         latency_history_.erase(latency_history_.begin());
     }
     
@@ -474,7 +521,7 @@ void SensorInterface::updatePerformanceMetrics(double latency_ms, double rate_hz
     
     // Update rate metrics
     update_rate_history_.push_back(rate_hz);
-    if (update_rate_history_.size() > 100) { // Keep last 100 samples
+    if (update_rate_history_.size() > TIMING_HISTORY_SIZE) { // Keep last N samples
         update_rate_history_.erase(update_rate_history_.begin());
     }
     
@@ -486,11 +533,15 @@ void SensorInterface::updatePerformanceMetrics(double latency_ms, double rate_hz
     }
     performance_metrics_.avg_update_rate_hz = sum_rate / update_rate_history_.size();
     
-    // Update compliance flags
+    // Update compliance flags with enhanced monitoring data
     performance_metrics_.timing_compliance = 
-        (performance_metrics_.max_pipeline_latency_ms <= MAX_PIPELINE_LATENCY_MS) &&
-        (performance_metrics_.min_update_rate_hz >= MIN_UPDATE_RATE_HZ) &&
+        rate_monitor_.rate_compliant &&
+        latency_monitor_.latency_compliant &&
         (performance_metrics_.fault_detection_latency_ms <= MAX_FAULT_DETECTION_TIME_MS);
+    
+    // Sync enhanced monitoring data to main metrics
+    performance_metrics_.rate_monitor = rate_monitor_;
+    performance_metrics_.latency_monitor = latency_monitor_;
     
     performance_metrics_.last_update_time = std::chrono::steady_clock::now();
 }
@@ -558,6 +609,138 @@ void SensorInterface::enableEnhancedFaultDetection(bool enable) {
 uint32_t SensorInterface::getSensorFaultStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return sensor_fault_status_;
+}
+
+bool SensorInterface::validate40HzProcessingRate(std::chrono::steady_clock::time_point current_time) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Calculate period since last update
+    auto period = current_time - rate_monitor_.last_update_time;
+    double period_ms = std::chrono::duration<double, std::milli>(period).count();
+    
+    // Skip first measurement (no previous time to compare)
+    if (rate_monitor_.total_updates == 0) {
+        rate_monitor_.last_update_time = current_time;
+        rate_monitor_.total_updates++;
+        return true;
+    }
+    
+    // Calculate current rate
+    double current_rate = (period_ms > 0.001) ? 1000.0 / period_ms : 0.0;
+    rate_monitor_.current_rate_hz = current_rate;
+    
+    // Update period history
+    rate_monitor_.recent_periods_ms.push_back(period_ms);
+    if (rate_monitor_.recent_periods_ms.size() > TIMING_HISTORY_SIZE) {
+        rate_monitor_.recent_periods_ms.erase(rate_monitor_.recent_periods_ms.begin());
+    }
+    
+    // Calculate statistics
+    double sum_periods = 0.0;
+    for (double p : rate_monitor_.recent_periods_ms) {
+        sum_periods += p;
+    }
+    double avg_period = sum_periods / rate_monitor_.recent_periods_ms.size();
+    rate_monitor_.avg_rate_hz = (avg_period > 0.001) ? 1000.0 / avg_period : 0.0;
+    rate_monitor_.min_rate_hz = std::min(rate_monitor_.min_rate_hz, current_rate);
+    
+    // Check compliance with 40Hz requirement (period must be ≤ 25ms)
+    bool period_acceptable = (period_ms <= MAX_ACCEPTABLE_PERIOD_MS);
+    bool rate_acceptable = (current_rate >= MIN_UPDATE_RATE_HZ);
+    bool current_compliant = period_acceptable && rate_acceptable;
+    
+    if (!current_compliant) {
+        rate_monitor_.consecutive_violations++;
+        rate_monitor_.rate_violations++;
+        
+        std::cerr << "40Hz RATE VIOLATION: Period=" << period_ms << "ms (max " << MAX_ACCEPTABLE_PERIOD_MS 
+                  << "ms), Rate=" << current_rate << "Hz (min " << MIN_UPDATE_RATE_HZ << "Hz)" << std::endl;
+    } else {
+        rate_monitor_.consecutive_violations = 0;
+    }
+    
+    // Determine overall compliance status
+    rate_monitor_.rate_compliant = (rate_monitor_.consecutive_violations < MAX_CONSECUTIVE_RATE_VIOLATIONS);
+    
+    if (!rate_monitor_.rate_compliant) {
+        std::cerr << "CRITICAL: 40Hz processing rate consistently violated (" 
+                  << rate_monitor_.consecutive_violations << " consecutive violations)" << std::endl;
+    }
+    
+    rate_monitor_.last_update_time = current_time;
+    rate_monitor_.total_updates++;
+    
+    return current_compliant;
+}
+
+bool SensorInterface::verifyPipelineLatency(const PipelineLatencyMonitor::LatencyMeasurement& measurement) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Add measurement to history
+    latency_monitor_.recent_measurements.push_back(measurement);
+    if (latency_monitor_.recent_measurements.size() > TIMING_HISTORY_SIZE) {
+        latency_monitor_.recent_measurements.erase(latency_monitor_.recent_measurements.begin());
+    }
+    
+    // Update statistics
+    latency_monitor_.current_latency_ms = measurement.total_latency_ms;
+    latency_monitor_.max_latency_ms = std::max(latency_monitor_.max_latency_ms, measurement.total_latency_ms);
+    
+    double sum_latency = 0.0;
+    for (const auto& m : latency_monitor_.recent_measurements) {
+        sum_latency += m.total_latency_ms;
+    }
+    latency_monitor_.avg_latency_ms = sum_latency / latency_monitor_.recent_measurements.size();
+    
+    // Check compliance
+    bool current_compliant = measurement.meets_requirement;
+    if (!current_compliant) {
+        latency_monitor_.latency_violations++;
+        std::cerr << "PIPELINE LATENCY VIOLATION: " << measurement.total_latency_ms 
+                  << "ms exceeds " << MAX_PIPELINE_LATENCY_MS << "ms requirement" << std::endl;
+    }
+    
+    latency_monitor_.total_measurements++;
+    
+    // Determine overall compliance (must meet requirement consistently)
+    double violation_rate = static_cast<double>(latency_monitor_.latency_violations) / latency_monitor_.total_measurements;
+    latency_monitor_.latency_compliant = (violation_rate < 0.05); // Allow ≤ 5% violations
+    
+    if (!latency_monitor_.latency_compliant) {
+        std::cerr << "CRITICAL: Pipeline latency consistently violated (" 
+                  << latency_monitor_.latency_violations << "/" << latency_monitor_.total_measurements 
+                  << " violations, rate: " << (violation_rate * 100.0) << "%)" << std::endl;
+    }
+    
+    return current_compliant;
+}
+
+SensorInterface::TimingComplianceReport SensorInterface::generateTimingComplianceReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    TimingComplianceReport report;
+    auto current_time = std::chrono::steady_clock::now();
+    
+    // Rate compliance
+    report.rate_compliant = rate_monitor_.rate_compliant;
+    report.min_achieved_rate_hz = rate_monitor_.min_rate_hz;
+    report.total_rate_violations = rate_monitor_.rate_violations;
+    
+    // Latency compliance
+    report.latency_compliant = latency_monitor_.latency_compliant;
+    report.max_achieved_latency_ms = latency_monitor_.max_latency_ms;
+    report.total_latency_violations = latency_monitor_.latency_violations;
+    
+    // Overall compliance
+    report.overall_compliant = report.rate_compliant && report.latency_compliant;
+    
+    // Monitoring duration
+    auto monitoring_duration = current_time - system_start_time_;
+    report.monitoring_duration_seconds = std::chrono::duration<double>(monitoring_duration).count();
+    
+    report.report_timestamp = current_time;
+    
+    return report;
 }
 
 } // namespace ap

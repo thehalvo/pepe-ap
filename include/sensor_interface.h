@@ -125,6 +125,11 @@ public:
     static constexpr double MIN_AIRSPEED_ACCURACY_KNOTS = 3.0;  // ±3 knots airspeed accuracy
     static constexpr double MIN_GPS_ACCURACY_METERS = 10.0;  // ±10m GPS accuracy
     
+    // Formal timing validation constants
+    static constexpr double MAX_ACCEPTABLE_PERIOD_MS = 25.0;  // Max period for 40Hz (1000/40 = 25ms)
+    static constexpr int MAX_CONSECUTIVE_RATE_VIOLATIONS = 3;  // Max consecutive violations before fault
+    static constexpr int TIMING_HISTORY_SIZE = 100;  // Number of measurements to keep for statistics
+    
     SensorInterface();
     ~SensorInterface();
     
@@ -198,6 +203,60 @@ public:
     TimeSynchronizationManager::SyncPerformanceMetrics getTimeSyncMetrics() const;
     
     /**
+     * @brief Real-time 40Hz processing rate monitoring for DO-178C Section 3.2
+     */
+    struct ProcessingRateMonitor {
+        std::chrono::steady_clock::time_point last_update_time;
+        std::vector<double> recent_periods_ms;
+        double current_rate_hz;
+        double min_rate_hz;
+        double avg_rate_hz;
+        int consecutive_violations;
+        bool rate_compliant;
+        std::chrono::steady_clock::time_point monitoring_start_time;
+        int total_updates;
+        int rate_violations;
+        
+        ProcessingRateMonitor() : current_rate_hz(0.0), min_rate_hz(std::numeric_limits<double>::max()),
+                                 avg_rate_hz(0.0), consecutive_violations(0), rate_compliant(true),
+                                 total_updates(0), rate_violations(0) {
+            last_update_time = std::chrono::steady_clock::now();
+            monitoring_start_time = last_update_time;
+            recent_periods_ms.reserve(100); // Reserve space for recent periods
+        }
+    };
+    
+    /**
+     * @brief End-to-end pipeline latency verification for DO-178C Section 3.2
+     */
+    struct PipelineLatencyMonitor {
+        struct LatencyMeasurement {
+            std::chrono::steady_clock::time_point sensor_read_start;
+            std::chrono::steady_clock::time_point fusion_start;
+            std::chrono::steady_clock::time_point validation_start;
+            std::chrono::steady_clock::time_point pipeline_end;
+            double total_latency_ms;
+            double sensor_read_latency_ms;
+            double fusion_latency_ms;
+            double validation_latency_ms;
+            bool meets_requirement;
+        };
+        
+        std::vector<LatencyMeasurement> recent_measurements;
+        double max_latency_ms;
+        double avg_latency_ms;
+        double current_latency_ms;
+        int latency_violations;
+        int total_measurements;
+        bool latency_compliant;
+        
+        PipelineLatencyMonitor() : max_latency_ms(0.0), avg_latency_ms(0.0), current_latency_ms(0.0),
+                                  latency_violations(0), total_measurements(0), latency_compliant(true) {
+            recent_measurements.reserve(100); // Reserve space for recent measurements
+        }
+    };
+
+    /**
      * @brief Sensor performance metrics for certification compliance
      */
     struct SensorPerformanceMetrics {
@@ -214,6 +273,10 @@ public:
         bool timing_compliance;
         bool accuracy_compliance;
         std::chrono::steady_clock::time_point last_update_time;
+        
+        // Enhanced metrics for formal validation
+        ProcessingRateMonitor rate_monitor;
+        PipelineLatencyMonitor latency_monitor;
     };
     
     /**
@@ -263,6 +326,38 @@ private:
      * @param fault_detection_latency_ms Fault detection latency in milliseconds
      */
     void updatePerformanceMetrics(double latency_ms, double rate_hz, double fault_detection_latency_ms);
+    
+    /**
+     * @brief Validate 40Hz minimum processing rate with real-time monitoring
+     * @param current_time Current timestamp for rate calculation
+     * @return true if rate requirement is met
+     */
+    bool validate40HzProcessingRate(std::chrono::steady_clock::time_point current_time);
+    
+    /**
+     * @brief Perform end-to-end pipeline latency verification
+     * @param measurement Complete latency measurement data
+     * @return true if latency requirement (<50ms) is met
+     */
+    bool verifyPipelineLatency(const PipelineLatencyMonitor::LatencyMeasurement& measurement);
+    
+    /**
+     * @brief Generate formal timing compliance report for certification
+     * @return Detailed timing compliance status
+     */
+    struct TimingComplianceReport {
+        bool rate_compliant;
+        bool latency_compliant;
+        bool overall_compliant;
+        double min_achieved_rate_hz;
+        double max_achieved_latency_ms;
+        int total_rate_violations;
+        int total_latency_violations;
+        double monitoring_duration_seconds;
+        std::chrono::steady_clock::time_point report_timestamp;
+    };
+    
+    TimingComplianceReport generateTimingComplianceReport() const;
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
@@ -277,6 +372,11 @@ private:
     std::vector<double> update_rate_history_;
     std::vector<double> latency_history_;
     std::chrono::steady_clock::time_point last_metrics_update_;
+    
+    // Enhanced timing validation for DO-178C compliance
+    ProcessingRateMonitor rate_monitor_;
+    PipelineLatencyMonitor latency_monitor_;
+    std::chrono::steady_clock::time_point system_start_time_;
     
     // Fault detection and redundancy
     bool enhanced_fault_detection_enabled_;
