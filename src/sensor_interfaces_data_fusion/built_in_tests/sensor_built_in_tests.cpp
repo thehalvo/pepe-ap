@@ -239,6 +239,46 @@ public:
                                  MetricUnit::MILLISECONDS, "SensorBIT", "maxTimeSkew");
             }
             
+            // Check enhanced performance metrics for certification compliance
+            auto perf_metrics = sensor_interface.getPerformanceMetrics();
+            
+            if (!perf_metrics.timing_compliance) {
+                test_result.result = BITResult::FAIL;
+                test_result.error_message = "Timing compliance requirements not met";
+                AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE, test_result.error_message);
+            }
+            
+            if (!perf_metrics.accuracy_compliance) {
+                test_result.result = BITResult::FAIL;
+                test_result.error_message = "Accuracy compliance requirements not met";
+                AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE, test_result.error_message);
+            }
+            
+            // Check DAL A redundancy if enabled
+            bool dal_a_compliance = sensor_interface.checkDALARedundancyCompliance();
+            if (!dal_a_compliance) {
+                AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE, "DAL A redundancy requirements not met");
+            }
+            
+            // Check for sensor faults
+            uint32_t fault_status = sensor_interface.getSensorFaultStatus();
+            if (fault_status != 0) {
+                test_result.error_message += " Sensor faults detected: 0x" + std::to_string(fault_status);
+                AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE, "Sensor fault status: 0x" + std::to_string(fault_status));
+            }
+            
+            // Record enhanced performance metrics
+            AP_RECORD_METRIC(MetricType::FREQUENCY, perf_metrics.current_update_rate_hz, 
+                             MetricUnit::HERTZ, "SensorBIT", "currentUpdateRate");
+            AP_RECORD_METRIC(MetricType::LATENCY, perf_metrics.max_pipeline_latency_ms, 
+                             MetricUnit::MILLISECONDS, "SensorBIT", "maxPipelineLatency");
+            AP_RECORD_METRIC(MetricType::COUNT, perf_metrics.fault_detections, 
+                             MetricUnit::COUNT, "SensorBIT", "faultDetections");
+            AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, perf_metrics.timing_compliance ? 1.0 : 0.0, 
+                             MetricUnit::BOOLEAN, "SensorBIT", "timingCompliance");
+            AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, perf_metrics.accuracy_compliance ? 1.0 : 0.0, 
+                             MetricUnit::BOOLEAN, "SensorBIT", "accuracyCompliance");
+            
         } catch (const std::exception& e) {
             test_result.result = BITResult::FAIL;
             test_result.error_message = "Exception during hardware status test: " + std::string(e.what());

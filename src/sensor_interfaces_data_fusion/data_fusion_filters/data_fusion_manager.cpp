@@ -64,6 +64,9 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
         fused_state_ = combined_state;
     }
     
+    // Validate accuracy requirements per Section 3.2
+    validateAccuracyRequirements(combined_state, states);
+    
     // Check timing compliance (50ms requirement)
     auto update_end = std::chrono::steady_clock::now();
     double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
@@ -306,6 +309,64 @@ void DataFusionManager::performCrossValidation(const std::vector<AircraftState>&
 DataFusionManager::CrossValidationMetrics DataFusionManager::getCrossValidationMetrics() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return cross_validation_metrics_;
+}
+
+void DataFusionManager::validateAccuracyRequirements(const AircraftState& fused_state, const std::vector<AircraftState>& individual_states) {
+    static constexpr double AIRSPEED_TOLERANCE_KNOTS = 3.0;  // ±3 knots per Section 3.2
+    static constexpr double GPS_POSITION_TOLERANCE_METERS = 10.0;  // ±10m per Section 3.2
+    static constexpr double ATTITUDE_TOLERANCE_DEGREES = 2.0;  // ±2° for attitude accuracy
+    
+    // If we have multiple states, check accuracy against individual filter outputs
+    if (individual_states.size() > 1) {
+        for (const auto& state : individual_states) {
+            // Check airspeed accuracy
+            double airspeed_error = std::abs(fused_state.airspeed - state.airspeed);
+            if (airspeed_error > AIRSPEED_TOLERANCE_KNOTS) {
+                std::cerr << "WARNING: Fused airspeed accuracy violation: " << airspeed_error 
+                          << " knots exceeds ±" << AIRSPEED_TOLERANCE_KNOTS << " knots tolerance" << std::endl;
+            }
+            
+            // Check GPS/position accuracy (convert altitude from feet to meters)
+            double altitude_error_m = std::abs(fused_state.altitude - state.altitude) * 0.3048;
+            if (altitude_error_m > GPS_POSITION_TOLERANCE_METERS) {
+                std::cerr << "WARNING: Fused GPS/altitude accuracy violation: " << altitude_error_m 
+                          << " meters exceeds ±" << GPS_POSITION_TOLERANCE_METERS << " meters tolerance" << std::endl;
+            }
+            
+            // Check horizontal position accuracy if available
+            if (fused_state.position_x != 0.0 || fused_state.position_y != 0.0) {
+                double horizontal_error = sqrt(pow(fused_state.position_x - state.position_x, 2) + 
+                                              pow(fused_state.position_y - state.position_y, 2));
+                if (horizontal_error > GPS_POSITION_TOLERANCE_METERS) {
+                    std::cerr << "WARNING: Fused horizontal position accuracy violation: " << horizontal_error 
+                              << " meters exceeds ±" << GPS_POSITION_TOLERANCE_METERS << " meters tolerance" << std::endl;
+                }
+            }
+            
+            // Check attitude accuracy
+            double pitch_error = std::abs(fused_state.attitude.pitch - state.attitude.pitch);
+            double roll_error = std::abs(fused_state.attitude.roll - state.attitude.roll);
+            
+            if (pitch_error > ATTITUDE_TOLERANCE_DEGREES || roll_error > ATTITUDE_TOLERANCE_DEGREES) {
+                std::cerr << "WARNING: Fused attitude accuracy violation - Pitch: " << pitch_error 
+                          << "°, Roll: " << roll_error << "° (tolerance: ±" << ATTITUDE_TOLERANCE_DEGREES << "°)" << std::endl;
+            }
+        }
+    }
+    
+    // Additional sanity checks for the fused state
+    if (fused_state.airspeed < 40.0 || fused_state.airspeed > 500.0) {
+        std::cerr << "WARNING: Fused airspeed outside normal range: " << fused_state.airspeed << " knots" << std::endl;
+    }
+    
+    if (fused_state.altitude < -1000.0 || fused_state.altitude > 50000.0) {
+        std::cerr << "WARNING: Fused altitude outside normal range: " << fused_state.altitude << " feet" << std::endl;
+    }
+    
+    if (std::abs(fused_state.attitude.pitch) > 60.0 || std::abs(fused_state.attitude.roll) > 90.0) {
+        std::cerr << "WARNING: Fused attitude outside normal range - Pitch: " << fused_state.attitude.pitch 
+                  << "°, Roll: " << fused_state.attitude.roll << "°" << std::endl;
+    }
 }
 
 } // namespace ap

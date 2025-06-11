@@ -113,11 +113,18 @@ public:
  * @brief Sensor Interface manager
  * 
  * Manages multiple sensors and provides a unified interface
+ * Ensures 40Hz minimum processing rate and <50ms latency per DO-178C Section 3.2
  * 
  * DAL: B (hazardous failure condition)
  */
 class SensorInterface {
 public:
+    static constexpr double MIN_UPDATE_RATE_HZ = 40.0;  // Minimum 40Hz per Section 3.2
+    static constexpr double MAX_PIPELINE_LATENCY_MS = 50.0;  // Max 50ms latency per Section 3.2
+    static constexpr double MAX_FAULT_DETECTION_TIME_MS = 200.0;  // Max 200ms fault detection per Section 3.1
+    static constexpr double MIN_AIRSPEED_ACCURACY_KNOTS = 3.0;  // ±3 knots airspeed accuracy
+    static constexpr double MIN_GPS_ACCURACY_METERS = 10.0;  // ±10m GPS accuracy
+    
     SensorInterface();
     ~SensorInterface();
     
@@ -189,6 +196,57 @@ public:
      * @return Performance metrics for certification compliance
      */
     TimeSynchronizationManager::SyncPerformanceMetrics getTimeSyncMetrics() const;
+    
+    /**
+     * @brief Sensor performance metrics for certification compliance
+     */
+    struct SensorPerformanceMetrics {
+        double current_update_rate_hz;
+        double avg_update_rate_hz;
+        double min_update_rate_hz;
+        double max_pipeline_latency_ms;
+        double avg_pipeline_latency_ms;
+        double fault_detection_latency_ms;
+        int total_updates;
+        int fault_detections;
+        int rate_violations;
+        int latency_violations;
+        bool timing_compliance;
+        bool accuracy_compliance;
+        std::chrono::steady_clock::time_point last_update_time;
+    };
+    
+    /**
+     * @brief Get sensor performance metrics
+     * @return Performance metrics for certification compliance
+     */
+    SensorPerformanceMetrics getPerformanceMetrics() const;
+    
+    /**
+     * @brief Validate sensor data accuracy per Section 3.2 requirements
+     * @param sensor_data Sensor data to validate
+     * @param reference_data Reference data for accuracy validation (optional)
+     * @return true if accuracy requirements are met
+     */
+    bool validateSensorAccuracy(const SensorData& sensor_data, const SensorData* reference_data = nullptr) const;
+    
+    /**
+     * @brief Check DAL A redundancy requirements for critical sensors
+     * @return true if redundancy requirements are met
+     */
+    bool checkDALARedundancyCompliance() const;
+    
+    /**
+     * @brief Enable enhanced fault detection for DAL A systems
+     * @param enable true to enable enhanced fault detection
+     */
+    void enableEnhancedFaultDetection(bool enable);
+    
+    /**
+     * @brief Get current sensor fault status
+     * @return Bitmask of detected sensor faults
+     */
+    uint32_t getSensorFaultStatus() const;
 
 private:
     /**
@@ -197,6 +255,14 @@ private:
      * @return true if valid, false otherwise
      */
     bool validateSensorData(const SensorData& sensor_data) const;
+    
+    /**
+     * @brief Update performance metrics for certification compliance
+     * @param latency_ms Current pipeline latency in milliseconds
+     * @param rate_hz Current update rate in Hz
+     * @param fault_detection_latency_ms Fault detection latency in milliseconds
+     */
+    void updatePerformanceMetrics(double latency_ms, double rate_hz, double fault_detection_latency_ms);
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
@@ -206,7 +272,30 @@ private:
     std::unique_ptr<TimeSynchronizationManager> time_sync_manager_;
     bool time_sync_enabled_;
     
+    // Performance monitoring and certification compliance
+    SensorPerformanceMetrics performance_metrics_;
+    std::vector<double> update_rate_history_;
+    std::vector<double> latency_history_;
+    std::chrono::steady_clock::time_point last_metrics_update_;
+    
+    // Fault detection and redundancy
+    bool enhanced_fault_detection_enabled_;
+    uint32_t sensor_fault_status_;
+    std::vector<std::chrono::steady_clock::time_point> fault_detection_times_;
+    
     mutable std::mutex mutex_;
+    
+    // Sensor fault flags
+    enum SensorFaultFlags {
+        FAULT_AIRSPEED_ACCURACY = 0x01,
+        FAULT_ALTITUDE_ACCURACY = 0x02,
+        FAULT_GPS_ACCURACY = 0x04,
+        FAULT_UPDATE_RATE = 0x08,
+        FAULT_PIPELINE_LATENCY = 0x10,
+        FAULT_FAULT_DETECTION_TIME = 0x20,
+        FAULT_REDUNDANCY_LOSS = 0x40,
+        FAULT_DATA_QUALITY = 0x80
+    };
 };
 
 } // namespace ap

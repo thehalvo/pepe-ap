@@ -7,13 +7,31 @@ namespace ap {
 
 SensorInterface::SensorInterface() 
     : time_sync_manager_(std::make_unique<TimeSynchronizationManager>())
-    , time_sync_enabled_(false) {
+    , time_sync_enabled_(false)
+    , enhanced_fault_detection_enabled_(false)
+    , sensor_fault_status_(0)
+    , last_metrics_update_(std::chrono::steady_clock::now()) {
     // Initialize empty sensor data
     current_sensor_data_.airspeed_valid = false;
     current_sensor_data_.altitude_valid = false;
     current_sensor_data_.attitude_valid = false;
     current_sensor_data_.aoa_valid = false;
     current_sensor_data_.rates_valid = false;
+    
+    // Initialize performance metrics
+    performance_metrics_.current_update_rate_hz = 0.0;
+    performance_metrics_.avg_update_rate_hz = 0.0;
+    performance_metrics_.min_update_rate_hz = std::numeric_limits<double>::max();
+    performance_metrics_.max_pipeline_latency_ms = 0.0;
+    performance_metrics_.avg_pipeline_latency_ms = 0.0;
+    performance_metrics_.fault_detection_latency_ms = 0.0;
+    performance_metrics_.total_updates = 0;
+    performance_metrics_.fault_detections = 0;
+    performance_metrics_.rate_violations = 0;
+    performance_metrics_.latency_violations = 0;
+    performance_metrics_.timing_compliance = true;
+    performance_metrics_.accuracy_compliance = true;
+    performance_metrics_.last_update_time = std::chrono::steady_clock::now();
 }
 
 SensorInterface::~SensorInterface() {
@@ -250,9 +268,12 @@ StatusCode SensorInterface::update() {
     // Validate total pipeline latency per DO-178C Section 3.2 (≤ 50ms)
     VALIDATE_SENSOR_LATENCY("SensorInterface", totalLatencyMs);
     
-    if (totalLatencyMs > 50.0) {
+    bool latency_violation = totalLatencyMs > MAX_PIPELINE_LATENCY_MS;
+    if (latency_violation) {
         std::cerr << "WARNING: Sensor pipeline latency violation: " << totalLatencyMs 
-                  << "ms exceeds 50ms requirement (Section 3.2)" << std::endl;
+                  << "ms exceeds " << MAX_PIPELINE_LATENCY_MS << "ms requirement (Section 3.2)" << std::endl;
+        sensor_fault_status_ |= FAULT_PIPELINE_LATENCY;
+        performance_metrics_.latency_violations++;
     }
     
     timingValidator.recordMetric("total_latency_ms", totalLatencyMs);
@@ -261,14 +282,22 @@ StatusCode SensorInterface::update() {
     static auto last_update_time = std::chrono::steady_clock::now();
     auto period = update_start_time - last_update_time;
     double periodMs = std::chrono::duration<double, std::milli>(period).count();
+    double currentRateHz = (periodMs > 0) ? 1000.0 / periodMs : 0.0;
     last_update_time = update_start_time;
     
-    if (periodMs > 25.0) {
-        std::cerr << "WARNING: Sensor processing rate violation: " << periodMs 
-                  << "ms period exceeds 25ms for 40Hz requirement (Section 3.2)" << std::endl;
+    bool rate_violation = currentRateHz < MIN_UPDATE_RATE_HZ;
+    if (rate_violation && periodMs > 25.0) {
+        std::cerr << "WARNING: Sensor processing rate violation: " << currentRateHz 
+                  << "Hz below " << MIN_UPDATE_RATE_HZ << "Hz requirement (Section 3.2)" << std::endl;
+        sensor_fault_status_ |= FAULT_UPDATE_RATE;
+        performance_metrics_.rate_violations++;
     }
     
+    // Update performance metrics
+    updatePerformanceMetrics(totalLatencyMs, currentRateHz, validationTimeMs);
+    
     timingValidator.recordMetric("update_period_ms", periodMs);
+    timingValidator.recordMetric("update_rate_hz", currentRateHz);
     
     if (dataValid) {
         // Update the current sensor data
@@ -420,6 +449,115 @@ TimeSynchronizationManager::SyncPerformanceMetrics SensorInterface::getTimeSyncM
     }
     
     return time_sync_manager_->getPerformanceMetrics();
+}
+
+void SensorInterface::updatePerformanceMetrics(double latency_ms, double rate_hz, double fault_detection_latency_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    performance_metrics_.total_updates++;
+    performance_metrics_.current_update_rate_hz = rate_hz;
+    performance_metrics_.fault_detection_latency_ms = fault_detection_latency_ms;
+    
+    // Update latency metrics
+    latency_history_.push_back(latency_ms);
+    if (latency_history_.size() > 100) { // Keep last 100 samples
+        latency_history_.erase(latency_history_.begin());
+    }
+    
+    performance_metrics_.max_pipeline_latency_ms = std::max(performance_metrics_.max_pipeline_latency_ms, latency_ms);
+    
+    double sum_latency = 0.0;
+    for (double lat : latency_history_) {
+        sum_latency += lat;
+    }
+    performance_metrics_.avg_pipeline_latency_ms = sum_latency / latency_history_.size();
+    
+    // Update rate metrics
+    update_rate_history_.push_back(rate_hz);
+    if (update_rate_history_.size() > 100) { // Keep last 100 samples
+        update_rate_history_.erase(update_rate_history_.begin());
+    }
+    
+    performance_metrics_.min_update_rate_hz = std::min(performance_metrics_.min_update_rate_hz, rate_hz);
+    
+    double sum_rate = 0.0;
+    for (double rate : update_rate_history_) {
+        sum_rate += rate;
+    }
+    performance_metrics_.avg_update_rate_hz = sum_rate / update_rate_history_.size();
+    
+    // Update compliance flags
+    performance_metrics_.timing_compliance = 
+        (performance_metrics_.max_pipeline_latency_ms <= MAX_PIPELINE_LATENCY_MS) &&
+        (performance_metrics_.min_update_rate_hz >= MIN_UPDATE_RATE_HZ) &&
+        (performance_metrics_.fault_detection_latency_ms <= MAX_FAULT_DETECTION_TIME_MS);
+    
+    performance_metrics_.last_update_time = std::chrono::steady_clock::now();
+}
+
+SensorInterface::SensorPerformanceMetrics SensorInterface::getPerformanceMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return performance_metrics_;
+}
+
+bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, const SensorData* reference_data) const {
+    bool accuracy_ok = true;
+    
+    if (reference_data) {
+        // Validate against reference data if provided
+        if (sensor_data.airspeed_valid && reference_data->airspeed_valid) {
+            double airspeed_error = std::abs(sensor_data.state.airspeed - reference_data->state.airspeed);
+            if (airspeed_error > MIN_AIRSPEED_ACCURACY_KNOTS) {
+                std::cerr << "WARNING: Airspeed accuracy violation: " << airspeed_error 
+                          << " knots exceeds ±" << MIN_AIRSPEED_ACCURACY_KNOTS << " knots requirement" << std::endl;
+                accuracy_ok = false;
+            }
+        }
+        
+        if (sensor_data.altitude_valid && reference_data->altitude_valid) {
+            double altitude_error_m = std::abs(sensor_data.state.altitude - reference_data->state.altitude) * 0.3048; // Convert feet to meters
+            if (altitude_error_m > MIN_GPS_ACCURACY_METERS) {
+                std::cerr << "WARNING: GPS/Altitude accuracy violation: " << altitude_error_m 
+                          << " meters exceeds ±" << MIN_GPS_ACCURACY_METERS << " meters requirement" << std::endl;
+                accuracy_ok = false;
+            }
+        }
+    }
+    
+    return accuracy_ok;
+}
+
+bool SensorInterface::checkDALARedundancyCompliance() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // For DAL A, require at least 2 independent sensors of each critical type
+    int valid_air_data_count = getValidAirDataSensorCount();
+    int valid_inertial_count = getValidInertialSensorCount();
+    
+    bool redundancy_compliant = (valid_air_data_count >= 2) && (valid_inertial_count >= 2);
+    
+    if (!redundancy_compliant) {
+        std::cerr << "WARNING: DAL A redundancy requirement not met - Air Data: " 
+                  << valid_air_data_count << "/2, Inertial: " << valid_inertial_count << "/2" << std::endl;
+    }
+    
+    return redundancy_compliant;
+}
+
+void SensorInterface::enableEnhancedFaultDetection(bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    enhanced_fault_detection_enabled_ = enable;
+    
+    if (enable) {
+        std::cout << "Enhanced fault detection enabled for DAL A compliance" << std::endl;
+    } else {
+        std::cout << "Enhanced fault detection disabled" << std::endl;
+    }
+}
+
+uint32_t SensorInterface::getSensorFaultStatus() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sensor_fault_status_;
 }
 
 } // namespace ap

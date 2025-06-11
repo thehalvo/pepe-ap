@@ -390,6 +390,13 @@ private:
      * @param states Vector of aircraft states from different filters
      */
     void performCrossValidation(const std::vector<AircraftState>& states);
+    
+    /**
+     * @brief Validate accuracy requirements per DO-178C Section 3.2
+     * @param fused_state The combined fused state
+     * @param individual_states Individual filter states for comparison
+     */
+    void validateAccuracyRequirements(const AircraftState& fused_state, const std::vector<AircraftState>& individual_states);
 
     std::vector<std::unique_ptr<DataFusionFilter>> filters_;
     AircraftState fused_state_;
