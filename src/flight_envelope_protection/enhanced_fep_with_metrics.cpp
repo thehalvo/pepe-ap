@@ -125,6 +125,8 @@ public:
     ControlCommands protectCommands(const ControlCommands& commands) override {
         AP_REQUIREMENT_TRACE("FEP-2.1", "Detect envelope exceedance and override within 200ms");
         AP_REQUIREMENT_TRACE("FEP-1.2", "Override or limit autopilot control inputs for envelope protection");
+        AP_REQUIREMENT_TRACE("FEP-2.2", "Limit pitch-up commands to maintain AoA below threshold with ±0.5° accuracy");
+        AP_REQUIREMENT_TRACE("FEP-2.3", "Initiate nose-up pitch or limiting action when speed approaches 5 knots below VMO");
         
         // Start comprehensive timing validation per DO-178C Section 4.2 (≤ 200ms intervention)
         VALIDATE_FCC_TIMING("EnhancedFEPWithMetrics", "protectCommands");
@@ -144,6 +146,14 @@ public:
         
         auto intervention_start = std::chrono::steady_clock::now();
         ControlCommands protected_commands = base_fep_->protectCommands(commands);
+        
+        // Apply VMO-5 knots overspeed prevention logic
+        double vmo = aircraft_config_.max_operating_speed; // VMO from aircraft configuration
+        protected_commands = applyVMOOverspeedPrevention(protected_commands, current_state_.airspeed, vmo);
+        
+        // Validate AoA accuracy for any AoA-related protections
+        validateAoALimitProtection(protected_commands);
+        
         auto intervention_time = std::chrono::steady_clock::now() - intervention_start;
         double interventionTimeMs = std::chrono::duration<double, std::milli>(intervention_time).count();
         
@@ -163,7 +173,7 @@ public:
             // Record the control protection
             performance_monitor_->recordControlProtection(commands, protected_commands);
             
-            // Record accuracy metrics
+            // Record accuracy metrics with formal validation
             recordAccuracyMetrics();
         }
         
@@ -750,7 +760,94 @@ private:
     }
     
     /**
-     * @brief Record accuracy metrics for current engagement
+     * @brief Validate AoA accuracy according to DO-178C Section 4.2 (±0.5° requirement)
+     * @param measured_aoa Measured angle of attack in degrees
+     * @param reference_aoa Reference angle of attack in degrees
+     * @return true if within accuracy tolerance, false otherwise
+     */
+    bool validateAoAAccuracy(double measured_aoa, double reference_aoa) const {
+        AP_REQUIREMENT_TRACE("FEP-2.2", "Limit pitch-up commands to maintain AoA below threshold with ±0.5° accuracy");
+        
+        const double AOA_ACCURACY_TOLERANCE = 0.5; // ±0.5° per Section 4.2
+        double aoa_error = std::abs(measured_aoa - reference_aoa);
+        
+        bool accuracy_met = aoa_error <= AOA_ACCURACY_TOLERANCE;
+        
+        if (!accuracy_met) {
+            Logger::getInstance().log(LogLevel::ERROR,
+                "CRITICAL: AoA accuracy violation: " + std::to_string(aoa_error) + 
+                "° exceeds ±0.5° requirement (Section 4.2). Measured: " + 
+                std::to_string(measured_aoa) + "°, Reference: " + std::to_string(reference_aoa) + "°");
+        }
+        
+        return accuracy_met;
+    }
+    
+    /**
+     * @brief Check VMO-5 knots overspeed prevention per DO-178C Section 4.2
+     * @param current_airspeed Current airspeed in knots
+     * @param vmo Maximum operating speed in knots
+     * @return true if overspeed prevention should activate, false otherwise
+     */
+    bool checkVMOOverspeedPrevention(double current_airspeed, double vmo) const {
+        AP_REQUIREMENT_TRACE("FEP-2.3", "Initiate nose-up pitch or limiting action when speed approaches 5 knots below VMO");
+        
+        const double VMO_PREVENTION_MARGIN = 5.0; // 5 knots below VMO per Section 4.2
+        double speed_threshold = vmo - VMO_PREVENTION_MARGIN;
+        
+        bool prevention_needed = current_airspeed >= speed_threshold;
+        
+        if (prevention_needed) {
+            Logger::getInstance().log(LogLevel::WARNING,
+                "VMO overspeed prevention activated: Current speed " + std::to_string(current_airspeed) + 
+                " knots >= threshold " + std::to_string(speed_threshold) + " knots (VMO-5)");
+        }
+        
+        return prevention_needed;
+    }
+    
+    /**
+     * @brief Apply VMO overspeed prevention control commands
+     * @param commands Original control commands
+     * @param current_airspeed Current airspeed in knots
+     * @param vmo Maximum operating speed in knots
+     * @return Modified control commands with overspeed prevention
+     */
+    ControlCommands applyVMOOverspeedPrevention(const ControlCommands& commands, 
+                                               double current_airspeed, double vmo) {
+        ControlCommands protected_commands = commands;
+        
+        if (!checkVMOOverspeedPrevention(current_airspeed, vmo)) {
+            return protected_commands; // No prevention needed
+        }
+        
+        // Calculate how much we're exceeding the threshold
+        const double VMO_PREVENTION_MARGIN = 5.0;
+        double speed_threshold = vmo - VMO_PREVENTION_MARGIN;
+        double speed_excess = current_airspeed - speed_threshold;
+        
+        // Apply graduated nose-up command based on speed excess
+        double nose_up_authority = std::min(speed_excess / VMO_PREVENTION_MARGIN, 1.0); // 0 to 1 scaling
+        double max_nose_up_command = -0.3; // Maximum nose-up elevator command (negative is up)
+        
+        // Apply nose-up pitch command to reduce airspeed
+        double prevention_elevator = max_nose_up_command * nose_up_authority;
+        
+        // Take the more restrictive of original command or prevention command
+        if (prevention_elevator < protected_commands.elevator) {
+            protected_commands.elevator = prevention_elevator;
+            
+            Logger::getInstance().log(LogLevel::INFO,
+                "VMO overspeed prevention applied: Elevator command limited to " + 
+                std::to_string(prevention_elevator) + " (speed excess: " + 
+                std::to_string(speed_excess) + " knots)");
+        }
+        
+        return protected_commands;
+    }
+    
+    /**
+     * @brief Record accuracy metrics for current engagement with formal validation
      */
     void recordAccuracyMetrics() {
         if (!performance_monitor_->isMonitoringActive()) {
@@ -759,24 +856,80 @@ private:
         
         AccuracyTrackingMetrics accuracy_metrics = {};
         
-        // Calculate accuracy errors based on current state vs. target
-        // These would be calculated based on actual vs. commanded values
-        accuracy_metrics.aoa_accuracy_error_degrees = 0.2;  // Example: within ±0.5° requirement
-        accuracy_metrics.airspeed_accuracy_error_knots = 1.5; // Example: within ±3 knots requirement
-        accuracy_metrics.bank_angle_accuracy_error_degrees = 1.0; // Example: within ±2° requirement
-        accuracy_metrics.pitch_angle_accuracy_error_degrees = 0.8; // Example: within ±2° requirement
-        accuracy_metrics.load_factor_accuracy_error_g = 0.03; // Example: within ±0.1g requirement
+        // Get reference values from aircraft configuration or flight management system
+        // For demonstration, we'll use current limits as reference points
+        auto limits = base_fep_->getLimits();
+        double reference_aoa = 0.0;
+        double reference_airspeed = 0.0;
         
-        // Record maximum errors observed
+        // Find AoA and airspeed limits for reference
+        for (const auto& limit : limits) {
+            if (limit.type == LimitType::MAX_AOA) {
+                reference_aoa = limit.hard_limit - 1.0; // 1° below hard limit as reference
+            } else if (limit.type == LimitType::MAX_SPEED) {
+                reference_airspeed = limit.hard_limit - 10.0; // 10 knots below VMO as reference
+            }
+        }
+        
+        // Validate AoA accuracy with formal ±0.5° requirement
+        bool aoa_accuracy_valid = validateAoAAccuracy(current_state_.angle_of_attack, reference_aoa);
+        accuracy_metrics.aoa_accuracy_error_degrees = std::abs(current_state_.angle_of_attack - reference_aoa);
+        
+        // Calculate other accuracy errors
+        accuracy_metrics.airspeed_accuracy_error_knots = std::abs(current_state_.airspeed - reference_airspeed);
+        accuracy_metrics.bank_angle_accuracy_error_degrees = std::abs(current_state_.bank_angle);
+        accuracy_metrics.pitch_angle_accuracy_error_degrees = std::abs(current_state_.pitch_angle);
+        accuracy_metrics.load_factor_accuracy_error_g = std::abs(current_state_.load_factor - 1.0);
+        
+        // Record maximum errors observed (would be tracked over time in real implementation)
         accuracy_metrics.max_aoa_error = accuracy_metrics.aoa_accuracy_error_degrees;
         accuracy_metrics.max_airspeed_error = accuracy_metrics.airspeed_accuracy_error_knots;
         accuracy_metrics.max_bank_error = accuracy_metrics.bank_angle_accuracy_error_degrees;
         accuracy_metrics.max_pitch_error = accuracy_metrics.pitch_angle_accuracy_error_degrees;
         accuracy_metrics.max_load_factor_error = accuracy_metrics.load_factor_accuracy_error_g;
         
+        // Check if AoA accuracy requirement is violated
+        if (!aoa_accuracy_valid) {
+            Logger::getInstance().log(LogLevel::ERROR,
+                "AoA accuracy requirement violation detected during engagement");
+        }
+        
         uint64_t event_id = performance_monitor_->getCurrentEventId();
         if (event_id != 0) {
             metrics_collector_->recordAccuracyMetrics(event_id, accuracy_metrics);
+        }
+    }
+    
+    /**
+     * @brief Validate AoA limit protection with ±0.5° accuracy requirement
+     * @param protected_commands Control commands after protection is applied
+     */
+    void validateAoALimitProtection(const ControlCommands& protected_commands) {
+        auto limits = base_fep_->getLimits();
+        
+        for (const auto& limit : limits) {
+            if ((limit.type == LimitType::MAX_AOA || limit.type == LimitType::MIN_AOA) && 
+                (limit.approaching || limit.exceeding)) {
+                
+                // Calculate expected AoA after protection command is applied
+                // This is a simplified calculation - in practice would use flight dynamics model
+                double expected_aoa_change = -protected_commands.elevator * 5.0; // Approx 5°/unit elevator
+                double expected_aoa = current_state_.angle_of_attack + expected_aoa_change;
+                
+                // Validate that protected AoA will be within ±0.5° of the target
+                double target_aoa = (limit.type == LimitType::MAX_AOA) ? 
+                    limit.hard_limit - 1.0 : limit.hard_limit + 1.0; // 1° margin from limit
+                
+                bool accuracy_valid = validateAoAAccuracy(expected_aoa, target_aoa);
+                
+                if (!accuracy_valid) {
+                    Logger::getInstance().log(LogLevel::WARNING,
+                        "AoA protection accuracy concern: Expected AoA " + std::to_string(expected_aoa) + 
+                        "° may not meet ±0.5° accuracy requirement (target: " + std::to_string(target_aoa) + "°)");
+                }
+                
+                break; // Only validate the first AoA limit found
+            }
         }
     }
     
