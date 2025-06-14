@@ -187,10 +187,17 @@ public:
         std::string envelopeParam = determineEnvelopeParameter(current_state_);
         VALIDATE_FEP_INTERVENTION(envelopeParam, detectionTimeMs, interventionTimeMs);
         
+        // Formal certification validation for 200ms timing requirement
+        validateCertificationTiming(detectionTimeMs, interventionTimeMs, totalResponseTimeMs, envelopeParam);
+        
         if (totalResponseTimeMs > 200.0) {
             Logger::getInstance().log(LogLevel::ERROR,
                 "CRITICAL: FEP intervention timing violation: " + std::to_string(totalResponseTimeMs) + 
                 "ms exceeds 200ms requirement (Section 4.2)");
+            
+            // Record formal certification violation
+            recordCertificationViolation("FEP-1.2", "200ms intervention timing", 
+                                        totalResponseTimeMs, 200.0, envelopeParam);
         }
         
         if (detectionTimeMs > 50.0) {
@@ -198,6 +205,9 @@ public:
                 "FEP detection timing concern: " + std::to_string(detectionTimeMs) + 
                 "ms may be too slow for timely intervention");
         }
+        
+        // Update certification timing statistics
+        updateCertificationTimingStatistics(detectionTimeMs, interventionTimeMs, totalResponseTimeMs);
         
         return protected_commands;
     }
@@ -261,7 +271,8 @@ public:
      */
     bool meetsPerformanceRequirements() const {
         return metrics_collector_->meetsPerformanceRequirements() &&
-               performance_monitor_->checkComplianceStatus();
+               performance_monitor_->checkComplianceStatus() &&
+               isCertificationCompliant();
     }
     
     /**
@@ -281,6 +292,10 @@ public:
         report << metrics_collector_->generateCertificationReport();
         report << "\n";
         
+        // Formal certification timing report
+        report << generateCertificationTimingReport();
+        report << "\n";
+        
         // Safety allocation report
         if (auto safety_fep = std::dynamic_pointer_cast<SafetyAllocatedFEP>(base_fep_)) {
             report << safety_fep->getSafetyManager().generateComplianceReport();
@@ -289,6 +304,53 @@ public:
         report << "\n========== END COMPREHENSIVE REPORT ==========\n";
         
         return report.str();
+    }
+    
+    /**
+     * @brief Export certification data for regulatory submission
+     * @param filename Output filename for certification data
+     * @return Status code indicating success or failure
+     */
+    StatusCode exportCertificationData(const std::string& filename) const {
+        std::lock_guard<std::mutex> lock(certification_mutex_);
+        
+        try {
+            std::ofstream cert_file(filename);
+            if (!cert_file.is_open()) {
+                Logger::getInstance().log(LogLevel::ERROR, 
+                    "Failed to open certification export file: " + filename);
+                return StatusCode::FILE_ERROR;
+            }
+            
+            // Write comprehensive certification report
+            cert_file << generateCertificationTimingReport();
+            
+            // Write detailed timing data in CSV format
+            cert_file << "\n\nDETAILED TIMING DATA (CSV Format):\n";
+            cert_file << "Timestamp,Requirement,Parameter,Detection_ms,Intervention_ms,Total_ms,Required_ms,Compliant\n";
+            
+            for (const auto& record : certification_timing_log_) {
+                cert_file << record.timestamp.time_since_epoch().count() << ",";
+                cert_file << record.requirement_id << ",";
+                cert_file << record.envelope_parameter << ",";
+                cert_file << record.detection_time_ms << ",";
+                cert_file << record.intervention_time_ms << ",";
+                cert_file << record.total_time_ms << ",";
+                cert_file << record.required_max_time_ms << ",";
+                cert_file << (record.compliant ? "TRUE" : "FALSE") << "\n";
+            }
+            
+            cert_file.close();
+            
+            Logger::getInstance().log(LogLevel::INFO, 
+                "Certification data exported to: " + filename);
+            return StatusCode::OK;
+            
+        } catch (const std::exception& e) {
+            Logger::getInstance().log(LogLevel::ERROR, 
+                "Exception during certification export: " + std::string(e.what()));
+            return StatusCode::INTERNAL_ERROR;
+        }
     }
     
     /**
@@ -901,6 +963,230 @@ private:
     }
     
     /**
+     * @brief Validate formal certification timing requirements
+     * @param detection_time_ms Detection time in milliseconds
+     * @param intervention_time_ms Intervention time in milliseconds 
+     * @param total_time_ms Total response time in milliseconds
+     * @param envelope_param Envelope parameter being protected
+     */
+    void validateCertificationTiming(double detection_time_ms, double intervention_time_ms, 
+                                   double total_time_ms, const std::string& envelope_param) {
+        AP_REQUIREMENT_TRACE("FEP-1.2", "Formal certification validation of 200ms intervention timing");
+        
+        // Create formal timing record for certification
+        CertificationTimingRecord timing_record = {
+            std::chrono::system_clock::now(),
+            "FEP-1.2",
+            envelope_param,
+            detection_time_ms,
+            intervention_time_ms,
+            total_time_ms,
+            200.0,  // Required maximum time
+            total_time_ms <= 200.0,
+            DevelopmentAssuranceLevel::DAL_A,
+            "Flight Envelope Protection intervention timing validation"
+        };
+        
+        // Record in formal certification log
+        certification_timing_log_.push_back(timing_record);
+        
+        // Update compliance statistics
+        total_timing_validations_++;
+        if (timing_record.compliant) {
+            compliant_timing_validations_++;
+        } else {
+            non_compliant_timing_validations_++;
+        }
+        
+        // Calculate current compliance rate
+        double compliance_rate = static_cast<double>(compliant_timing_validations_) / total_timing_validations_;
+        
+        // DAL A requires 100% compliance - any violation is critical
+        if (!timing_record.compliant) {
+            Logger::getInstance().log(LogLevel::ERROR,
+                "CERTIFICATION FAILURE: FEP-1.2 timing requirement violated. " +
+                "DAL A systems require 100% compliance. Current rate: " + 
+                std::to_string(compliance_rate * 100.0) + "%");
+        }
+        
+        // Log compliance status for certification evidence
+        Logger::getInstance().log(LogLevel::INFO,
+            "FEP Timing Validation: " + envelope_param + 
+            " Detection: " + std::to_string(detection_time_ms) + "ms, " +
+            "Intervention: " + std::to_string(intervention_time_ms) + "ms, " +
+            "Total: " + std::to_string(total_time_ms) + "ms, " +
+            "Compliant: " + (timing_record.compliant ? "YES" : "NO") +
+            " (Rate: " + std::to_string(compliance_rate * 100.0) + "%)");
+    }
+    
+    /**
+     * @brief Record formal certification violation
+     * @param requirement_id Requirement identifier
+     * @param requirement_desc Requirement description
+     * @param measured_value Measured value
+     * @param required_value Required value
+     * @param context Additional context
+     */
+    void recordCertificationViolation(const std::string& requirement_id,
+                                     const std::string& requirement_desc,
+                                     double measured_value, double required_value,
+                                     const std::string& context) {
+        CertificationViolation violation = {
+            std::chrono::system_clock::now(),
+            requirement_id,
+            requirement_desc,
+            measured_value,
+            required_value,
+            measured_value - required_value,
+            context,
+            DevelopmentAssuranceLevel::DAL_A,
+            true  // All DAL A violations are critical
+        };
+        
+        certification_violations_.push_back(violation);
+        
+        Logger::getInstance().log(LogLevel::ERROR,
+            "CERTIFICATION VIOLATION RECORDED: " + requirement_id + 
+            " - " + requirement_desc + 
+            " (Measured: " + std::to_string(measured_value) + 
+            ", Required: " + std::to_string(required_value) + 
+            ", Context: " + context + ")");
+    }
+    
+    /**
+     * @brief Update certification timing statistics
+     * @param detection_time_ms Detection time in milliseconds
+     * @param intervention_time_ms Intervention time in milliseconds
+     * @param total_time_ms Total response time in milliseconds
+     */
+    void updateCertificationTimingStatistics(double detection_time_ms, 
+                                            double intervention_time_ms,
+                                            double total_time_ms) {
+        // Update running statistics for certification reporting
+        timing_stats_.total_measurements++;
+        
+        // Update detection time statistics
+        if (detection_time_ms < timing_stats_.min_detection_time || timing_stats_.total_measurements == 1) {
+            timing_stats_.min_detection_time = detection_time_ms;
+        }
+        if (detection_time_ms > timing_stats_.max_detection_time) {
+            timing_stats_.max_detection_time = detection_time_ms;
+        }
+        
+        // Update intervention time statistics
+        if (intervention_time_ms < timing_stats_.min_intervention_time || timing_stats_.total_measurements == 1) {
+            timing_stats_.min_intervention_time = intervention_time_ms;
+        }
+        if (intervention_time_ms > timing_stats_.max_intervention_time) {
+            timing_stats_.max_intervention_time = intervention_time_ms;
+        }
+        
+        // Update total time statistics
+        if (total_time_ms < timing_stats_.min_total_time || timing_stats_.total_measurements == 1) {
+            timing_stats_.min_total_time = total_time_ms;
+        }
+        if (total_time_ms > timing_stats_.max_total_time) {
+            timing_stats_.max_total_time = total_time_ms;
+        }
+        
+        // Update running averages
+        timing_stats_.avg_detection_time = 
+            (timing_stats_.avg_detection_time * (timing_stats_.total_measurements - 1) + detection_time_ms) / 
+            timing_stats_.total_measurements;
+        
+        timing_stats_.avg_intervention_time = 
+            (timing_stats_.avg_intervention_time * (timing_stats_.total_measurements - 1) + intervention_time_ms) / 
+            timing_stats_.total_measurements;
+        
+        timing_stats_.avg_total_time = 
+            (timing_stats_.avg_total_time * (timing_stats_.total_measurements - 1) + total_time_ms) / 
+            timing_stats_.total_measurements;
+        
+        // Update timing compliance rate
+        timing_stats_.compliance_rate = 
+            static_cast<double>(compliant_timing_validations_) / total_timing_validations_;
+        
+        timing_stats_.last_update = std::chrono::system_clock::now();
+    }
+    
+    /**
+     * @brief Generate formal certification timing report
+     * @return String containing comprehensive timing certification report
+     */
+    std::string generateCertificationTimingReport() const {
+        std::ostringstream report;
+        
+        report << "========== FEP CERTIFICATION TIMING REPORT ==========\n\n";
+        report << "Report Generated: " << std::chrono::system_clock::now().time_since_epoch().count() << "\n";
+        report << "Development Assurance Level: DAL A\n";
+        report << "Requirement: FEP-1.2 (200ms intervention timing)\n\n";
+        
+        // Overall compliance summary
+        report << "COMPLIANCE SUMMARY:\n";
+        report << "Total Timing Validations: " << total_timing_validations_ << "\n";
+        report << "Compliant Validations: " << compliant_timing_validations_ << "\n";
+        report << "Non-Compliant Validations: " << non_compliant_timing_validations_ << "\n";
+        report << "Compliance Rate: " << (timing_stats_.compliance_rate * 100.0) << "%\n";
+        report << "DAL A Requirement Met: " << (timing_stats_.compliance_rate == 1.0 ? "YES" : "NO") << "\n\n";
+        
+        // Timing statistics
+        report << "TIMING STATISTICS:\n";
+        report << "Detection Time - Min: " << timing_stats_.min_detection_time << "ms, ";
+        report << "Max: " << timing_stats_.max_detection_time << "ms, ";
+        report << "Avg: " << timing_stats_.avg_detection_time << "ms\n";
+        
+        report << "Intervention Time - Min: " << timing_stats_.min_intervention_time << "ms, ";
+        report << "Max: " << timing_stats_.max_intervention_time << "ms, ";
+        report << "Avg: " << timing_stats_.avg_intervention_time << "ms\n";
+        
+        report << "Total Response Time - Min: " << timing_stats_.min_total_time << "ms, ";
+        report << "Max: " << timing_stats_.max_total_time << "ms, ";
+        report << "Avg: " << timing_stats_.avg_total_time << "ms\n\n";
+        
+        // Violations (if any)
+        if (!certification_violations_.empty()) {
+            report << "CERTIFICATION VIOLATIONS (" << certification_violations_.size() << " total):\n";
+            for (size_t i = 0; i < certification_violations_.size(); ++i) {
+                const auto& violation = certification_violations_[i];
+                report << "  " << (i + 1) << ". " << violation.requirement_id 
+                       << " - " << violation.description << "\n";
+                report << "     Measured: " << violation.measured_value 
+                       << ", Required: " << violation.required_value 
+                       << ", Excess: " << violation.excess_value << "\n";
+                report << "     Context: " << violation.context << "\n";
+                report << "     Timestamp: " << violation.timestamp.time_since_epoch().count() << "\n\n";
+            }
+        } else {
+            report << "NO CERTIFICATION VIOLATIONS RECORDED\n\n";
+        }
+        
+        // Individual timing records (last 10)
+        report << "RECENT TIMING VALIDATIONS (last 10):\n";
+        size_t start_idx = certification_timing_log_.size() > 10 ? 
+                          certification_timing_log_.size() - 10 : 0;
+        
+        for (size_t i = start_idx; i < certification_timing_log_.size(); ++i) {
+            const auto& record = certification_timing_log_[i];
+            report << "  " << (i + 1) << ". " << record.envelope_parameter 
+                   << " - Total: " << record.total_time_ms << "ms ";
+            report << "(Detection: " << record.detection_time_ms << "ms, ";
+            report << "Intervention: " << record.intervention_time_ms << "ms) ";
+            report << "[" << (record.compliant ? "PASS" : "FAIL") << "]\n";
+        }
+        
+        report << "\n========== END CERTIFICATION TIMING REPORT ==========\n";
+        return report.str();
+    }
+    
+    /**
+     * @brief Get current certification compliance status
+     * @return true if all timing requirements are met, false otherwise
+     */
+    bool isCertificationCompliant() const {
+        return timing_stats_.compliance_rate == 1.0 && certification_violations_.empty();
+    }
+    
+    /**
      * @brief Validate AoA limit protection with ±0.5° accuracy requirement
      * @param protected_commands Control commands after protection is applied
      */
@@ -942,6 +1228,59 @@ private:
     std::unique_ptr<WarningSystem> owned_warning_system_;  // Owned warning system if none provided
     std::unordered_map<LimitType, std::string> limit_warning_ids_;  // Map limit types to warning IDs
     std::unordered_map<LimitType, bool> warning_active_state_;  // Track active warning states
+    
+    // Certification timing validation structures
+    struct CertificationTimingRecord {
+        std::chrono::system_clock::time_point timestamp;
+        std::string requirement_id;
+        std::string envelope_parameter;
+        double detection_time_ms;
+        double intervention_time_ms;
+        double total_time_ms;
+        double required_max_time_ms;
+        bool compliant;
+        DevelopmentAssuranceLevel dal;
+        std::string description;
+    };
+    
+    struct CertificationViolation {
+        std::chrono::system_clock::time_point timestamp;
+        std::string requirement_id;
+        std::string description;
+        double measured_value;
+        double required_value;
+        double excess_value;
+        std::string context;
+        DevelopmentAssuranceLevel dal;
+        bool critical;
+    };
+    
+    struct CertificationTimingStatistics {
+        size_t total_measurements = 0;
+        double min_detection_time = 0.0;
+        double max_detection_time = 0.0;
+        double avg_detection_time = 0.0;
+        double min_intervention_time = 0.0;
+        double max_intervention_time = 0.0;
+        double avg_intervention_time = 0.0;
+        double min_total_time = 0.0;
+        double max_total_time = 0.0;
+        double avg_total_time = 0.0;
+        double compliance_rate = 1.0;
+        std::chrono::system_clock::time_point last_update;
+    };
+    
+    // Certification validation data
+    std::vector<CertificationTimingRecord> certification_timing_log_;
+    std::vector<CertificationViolation> certification_violations_;
+    CertificationTimingStatistics timing_stats_;
+    
+    // Certification compliance counters
+    std::atomic<size_t> total_timing_validations_{0};
+    std::atomic<size_t> compliant_timing_validations_{0};
+    std::atomic<size_t> non_compliant_timing_validations_{0};
+    
+    mutable std::mutex certification_mutex_;  // Protect certification data
 };
 
 /**
