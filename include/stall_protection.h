@@ -392,7 +392,7 @@ private:
      * @brief Update the stick pusher status
      * @param state Current aircraft state
      */
-    void updateStickPusher(const AircraftState& state);
+    void updateStickPusher(const AircraftState& state);\n    \n    /**\n     * @brief Validate stick shaker activation margin requirement (5-knot minimum)\n     * @param airspeed Current airspeed in knots\n     * @param stall_speed Estimated stall speed in knots\n     * @return true if margin meets requirement, false otherwise\n     */\n    bool validateStickShakerMargin(double airspeed, double stall_speed) const;\n    \n    /**\n     * @brief Validate 3-second warning duration requirement before stall\n     * @param state Current aircraft state\n     * @return true if warning duration meets requirement, false otherwise\n     */\n    bool validateWarningDuration(const AircraftState& state) const;\n    \n    /**\n     * @brief Validate stick pusher timing requirement (1-second activation)\n     * @param state Current aircraft state\n     * @return true if timing meets requirement, false otherwise\n     */\n    bool validateStickPusherTiming(const AircraftState& state) const;
     
     /**
      * @brief Update warnings based on current state
@@ -473,7 +473,7 @@ private:
      */
     bool hasProtectionPriority(const ProtectionStatus& other_status) const;
     
-    mutable std::mutex mutex_;
+    // Warning duration tracking for 3-second requirement validation\n    mutable std::chrono::steady_clock::time_point warning_start_time_;\n    mutable bool warning_duration_tracked_;\n    \n    // Critical AoA exceedance tracking for 1-second stick pusher requirement\n    mutable std::chrono::steady_clock::time_point critical_aoa_start_time_;\n    mutable bool critical_aoa_tracked_;\n    \n    mutable std::mutex mutex_;
 };
 
 /**

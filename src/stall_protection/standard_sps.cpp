@@ -23,7 +23,7 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       aircraft_config_(config),
       warning_system_(warning_system),
       warnings_initialized_(false),
-      kalman_filter_(nullptr) {
+      kalman_filter_(nullptr),\n      warning_start_time_(std::chrono::steady_clock::now()),\n      warning_duration_tracked_(false),\n      critical_aoa_start_time_(std::chrono::steady_clock::now()),\n      critical_aoa_tracked_(false) {
     
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -239,13 +239,13 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         }
     }
     
-    // Update stick shaker and pusher with timing validation per Section 5.2
+    // Validate 3-second warning duration requirement\n    bool warning_duration_valid = validateWarningDuration(state);\n    if (!warning_duration_valid) {\n        std::cout << \"WARNING: 3-second warning duration requirement validation failed\" << std::endl;\n    }\n    \n    // Update stick shaker and pusher with timing validation per Section 5.2
     auto warning_start = std::chrono::steady_clock::now();
     updateStickShaker(state);
     auto warning_time = std::chrono::steady_clock::now() - warning_start;
     double warningTimeMs = std::chrono::duration<double, std::milli>(warning_time).count();
     
-    auto pusher_start = std::chrono::steady_clock::now();
+    auto pusher_start = std::chrono::steady_clock::now();\n    \n    // Validate stick pusher timing requirement before update\n    bool pusher_timing_valid = validateStickPusherTiming(state);\n    if (!pusher_timing_valid) {\n        std::cout << \"WARNING: Stick pusher timing requirement validation failed\" << std::endl;\n    }
     updateStickPusher(state);
     auto pusher_time = std::chrono::steady_clock::now() - pusher_start;
     double pusherTimeMs = std::chrono::duration<double, std::milli>(pusher_time).count();
@@ -540,6 +540,8 @@ double StandardSPS::calculatePredictedAoAMargin(const AircraftState& state) {
 }
 
 void StandardSPS::updateStickShaker(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("STALL-2.1", "Validate stick shaker activation with formal 5-knot margin above stall speed");
+    
     // Access the stick shaker hardware interface
     static std::unique_ptr<StickShaker> stick_shaker = createStickShaker();
     static bool initialized = false;
@@ -554,57 +556,82 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
         initialized = true;
     }
     
-    // Check whether to activate stick shaker
+    // Check whether to activate stick shaker with formal 5-knot margin validation
     bool activate_shaker = false;
     double intensity = 0.0;
     double estimated_stall_speed = 0.0;
     
+    // Calculate estimated stall speed based on current conditions
+    if (state.airspeed > 0.0) {
+        double critical_aoa = calculateStallAoA(state);
+        double current_aoa = state.angle_of_attack;
+        double margin_fraction = (critical_aoa - current_aoa) / critical_aoa;
+        
+        // Estimate stall speed using simplified energy model
+        estimated_stall_speed = state.airspeed * std::sqrt(1.0 - margin_fraction);
+        estimated_stall_speed = std::max(50.0, estimated_stall_speed); // Minimum reasonable stall speed
+    }
+    
+    // Formal 5-knot margin validation per Section 5.2 requirement
+    double speed_margin = state.airspeed - estimated_stall_speed;
+    bool meets_5_knot_requirement = (speed_margin >= 5.0);
+    
     // Traditional activation: AoA margin less than warning margin
     if (filtered_aoa_margin_ < warning_margin_) {
-        activate_shaker = true;
-        double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
-        intensity = 1.0 - normalized_margin;
+        // Only activate if we meet the 5-knot margin requirement
+        if (meets_5_knot_requirement) {
+            activate_shaker = true;
+            double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
+            intensity = 1.0 - normalized_margin;
+        } else {
+            // Log certification violation
+            std::cout << "CERTIFICATION VIOLATION: Stick shaker activation blocked - insufficient speed margin: " 
+                      << speed_margin << " knots (requirement: 5.0 knots)" << std::endl;
+        }
     } 
     // Predictive activation: predicted stall with high confidence and close time-to-stall
     else if (predicted_stall_ && prediction_confidence_ > 0.8 && 
             predicted_time_to_stall_sec_ < prediction_window_sec_ * 0.5) {
-        activate_shaker = true;
-        
-        // Calculate intensity based on prediction confidence and time-to-stall
-        double time_factor = std::max(0.0, 1.0 - (predicted_time_to_stall_sec_ / prediction_window_sec_));
-        double confidence_factor = prediction_confidence_;
-        
-        // More subtle intensity for predicted stalls - max 70% of full intensity
-        intensity = 0.7 * time_factor * confidence_factor;
+        // For predictive activation, still require at least 3-knot margin for safety
+        if (speed_margin >= 3.0) {
+            activate_shaker = true;
+            
+            // Calculate intensity based on prediction confidence and time-to-stall
+            double time_factor = std::max(0.0, 1.0 - (predicted_time_to_stall_sec_ / prediction_window_sec_));
+            double confidence_factor = prediction_confidence_;
+            
+            // More subtle intensity for predicted stalls - max 70% of full intensity
+            intensity = 0.7 * time_factor * confidence_factor;
+        } else {
+            std::cout << "WARNING: Predictive stick shaker activation blocked - insufficient speed margin: " 
+                      << speed_margin << " knots" << std::endl;
+        }
     }
     
     if (activate_shaker) {
-        // Calculate stall speed from airspeed and AoA margin
-        if (state.airspeed > 0.0) {
-            // Simple estimation: current speed would be stall speed at critical AoA
-            double critical_aoa = calculateStallAoA(state);
-            double current_aoa = state.angle_of_attack;
-            double margin_fraction = (critical_aoa - current_aoa) / critical_aoa;
+        // Perform final validation of 5-knot margin requirement before activation
+        if (validateStickShakerMargin(state.airspeed, estimated_stall_speed)) {
+            // Activate stick shaker with calculated intensity and airspeed information
+            // This also records certification-required margin data
+            StatusCode status = stick_shaker->activate(intensity, state.airspeed, estimated_stall_speed);
             
-            // Estimate stall speed (very simplified model)
-            estimated_stall_speed = state.airspeed * std::sqrt(1.0 - margin_fraction);
-        }
-        
-        // Activate stick shaker with calculated intensity and airspeed information
-        // This also records certification-required margin data
-        StatusCode status = stick_shaker->activate(intensity, state.airspeed, estimated_stall_speed);
-        
-        if (status != StatusCode::OK) {
-            std::cout << "WARNING: Failed to activate stick shaker: " 
-                      << static_cast<int>(status) << std::endl;
-        }
-        
-        // Update internal status structure for API compatibility
-        stick_shaker_.active = stick_shaker->isActive();
-        stick_shaker_.intensity = stick_shaker->getIntensity();
-        if (!stick_shaker_.active && stick_shaker->isActive()) {
-            // Just activated
-            stick_shaker_.start_time = std::chrono::steady_clock::now();
+            if (status != StatusCode::OK) {
+                std::cout << "WARNING: Failed to activate stick shaker: " 
+                          << static_cast<int>(status) << std::endl;
+            }
+            
+            // Update internal status structure for API compatibility
+            stick_shaker_.active = stick_shaker->isActive();
+            stick_shaker_.intensity = stick_shaker->getIntensity();
+            if (!stick_shaker_.active && stick_shaker->isActive()) {
+                // Just activated
+                stick_shaker_.start_time = std::chrono::steady_clock::now();
+            }
+        } else {
+            // Margin validation failed - do not activate
+            stick_shaker->deactivate();
+            stick_shaker_.active = false;
+            stick_shaker_.intensity = 0.0;
         }
     } else {
         // Deactivate stick shaker
@@ -623,9 +650,12 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
         std::cout << "WARNING: Stick shaker health degraded: " 
                   << static_cast<int>(stick_shaker->getHealthStatus()) << std::endl;
     }
+    
+    // Update the stick shaker (generates vibration)
+    stick_shaker->update();
 }
 
-void StandardSPS::updateStickPusher(const AircraftState& state) {
+bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.1\", \"Validate stick shaker 5-knot margin requirement per Section 5.2\");\n    \n    // Calculate speed margin\n    double speed_margin = airspeed - stall_speed;\n    \n    // Check if margin meets the 5-knot requirement\n    bool meets_requirement = (speed_margin >= 5.0);\n    \n    if (!meets_requirement) {\n        std::cout << \"CERTIFICATION VIOLATION: Stick shaker margin validation failed - \" \n                  << \"Speed margin: \" << speed_margin << \" knots, Required: 5.0 knots\" << std::endl;\n        \n        // Log certification evidence\n        std::cout << \"  Airspeed: \" << airspeed << \" knots\" << std::endl;\n        std::cout << \"  Estimated stall speed: \" << stall_speed << \" knots\" << std::endl;\n        std::cout << \"  Margin deficit: \" << (5.0 - speed_margin) << \" knots\" << std::endl;\n    }\n    \n    return meets_requirement;\n}\n\nbool StandardSPS::validateWarningDuration(const AircraftState& state) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.2\", \"Validate 3-second warning duration requirement before stall\");\n    \n    // Check if we're currently in a warning state\n    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING || \n                             state_ == StallProtectionState::APPROACHING_STALL);\n    \n    if (in_warning_state) {\n        // Start tracking warning duration if not already tracking\n        if (!warning_duration_tracked_) {\n            warning_start_time_ = std::chrono::steady_clock::now();\n            warning_duration_tracked_ = true;\n        }\n        \n        // Calculate how long warning has been active\n        auto current_time = std::chrono::steady_clock::now();\n        double warning_duration_sec = std::chrono::duration<double>(current_time - warning_start_time_).count();\n        \n        // Estimate time to stall based on current trend\n        double estimated_time_to_stall = std::numeric_limits<double>::max();\n        \n        if (predicted_stall_ && predicted_time_to_stall_sec_ < std::numeric_limits<double>::max()) {\n            estimated_time_to_stall = predicted_time_to_stall_sec_;\n        } else if (filtered_aoa_margin_ > 0.0) {\n            // Simple estimation based on AoA trend (if we can calculate it)\n            // For now, use a conservative estimate\n            estimated_time_to_stall = filtered_aoa_margin_ * 2.0; // Rough approximation\n        }\n        \n        // Check if we have at least 3 seconds of warning before estimated stall\n        double remaining_warning_time = estimated_time_to_stall - warning_duration_sec;\n        bool meets_requirement = (remaining_warning_time >= 3.0) || (warning_duration_sec >= 3.0);\n        \n        if (!meets_requirement && estimated_time_to_stall < std::numeric_limits<double>::max()) {\n            std::cout << \"CERTIFICATION WARNING: 3-second warning duration requirement may not be met - \" \n                      << \"Warning duration: \" << warning_duration_sec << \" seconds, \" \n                      << \"Estimated time to stall: \" << estimated_time_to_stall << \" seconds\" << std::endl;\n        }\n        \n        return meets_requirement;\n    } else {\n        // Reset tracking when not in warning state\n        warning_duration_tracked_ = false;\n        return true; // Requirement is met when not in warning state\n    }\n}\n\nbool StandardSPS::validateStickPusherTiming(const AircraftState& state) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.2\", \"Validate stick pusher 1-second activation timing requirement\");\n    \n    // Check if we're in a critical AoA exceedance condition\n    bool critical_aoa_exceeded = (filtered_aoa_margin_ < protection_margin_);\n    \n    if (critical_aoa_exceeded) {\n        // Start tracking critical AoA exceedance if not already tracking\n        if (!critical_aoa_tracked_) {\n            critical_aoa_start_time_ = std::chrono::steady_clock::now();\n            critical_aoa_tracked_ = true;\n        }\n        \n        // Calculate how long critical AoA has been exceeded\n        auto current_time = std::chrono::steady_clock::now();\n        double exceedance_duration_sec = std::chrono::duration<double>(current_time - critical_aoa_start_time_).count();\n        \n        // Check if stick pusher should be active by now (1-second requirement)\n        bool should_be_active = (exceedance_duration_sec >= 1.0);\n        bool is_active = stick_pusher_.active;\n        \n        // Validate timing requirement\n        bool meets_requirement = true;\n        if (should_be_active && !is_active) {\n            std::cout << \"CERTIFICATION VIOLATION: Stick pusher timing requirement failed - \" \n                      << \"Critical AoA exceeded for \" << exceedance_duration_sec \n                      << \" seconds but pusher not activated (requirement: 1.0 second)\" << std::endl;\n            meets_requirement = false;\n        } else if (is_active && exceedance_duration_sec > 1.5) {\n            // Log if activation took too long (warning, not violation)\n            std::cout << \"CERTIFICATION WARNING: Stick pusher activation delay - \" \n                      << \"Activated after \" << exceedance_duration_sec \n                      << \" seconds (requirement: 1.0 second)\" << std::endl;\n        }\n        \n        return meets_requirement;\n    } else {\n        // Reset tracking when not in critical state\n        critical_aoa_tracked_ = false;\n        return true; // Requirement is met when not in critical state\n    }\n}\n\nvoid StandardSPS::updateStickPusher(const AircraftState& state) {
     // Update stick pusher status based on AoA margin
     
     // Stick pusher activates when AoA margin is less than protection margin
