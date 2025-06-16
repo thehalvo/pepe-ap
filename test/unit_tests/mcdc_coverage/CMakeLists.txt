@@ -41,6 +41,26 @@ target_link_libraries(mcdc_sps_test
     ${CMAKE_THREAD_LIBS_INIT}
 )
 
+# Comprehensive MC/DC test for Stall Protection System (DAL A)
+add_executable(mcdc_sps_comprehensive_test
+    mcdc_sps_comprehensive_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/standard_sps.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/stall_detection/stall_detector.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/stall_detection/predictive_stall_detector.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/stick_shaker_pusher/stick_shaker_pusher.cpp
+    ${PROJECT_SOURCE_DIR}/src/configuration/aircraft_configuration.cpp
+    ${PROJECT_SOURCE_DIR}/src/warning_system.cpp
+    ${PROJECT_SOURCE_DIR}/src/certification.cpp
+    ${PROJECT_SOURCE_DIR}/src/timing_validation.cpp
+    ${PROJECT_SOURCE_DIR}/src/logger.cpp
+    ${PROJECT_SOURCE_DIR}/test/mock_aircraft_simulation.cpp
+)
+
+target_link_libraries(mcdc_sps_comprehensive_test
+    gtest_main
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+
 # MC/DC test for Flight Control Computers
 add_executable(mcdc_fcc_test
     mcdc_fcc_test.cpp
@@ -60,6 +80,7 @@ target_link_libraries(mcdc_fcc_test
 # Register tests with CTest
 add_test(NAME MCDC_FEP_Test COMMAND mcdc_fep_test)
 add_test(NAME MCDC_SPS_Test COMMAND mcdc_sps_test)
+add_test(NAME MCDC_SPS_Comprehensive_Test COMMAND mcdc_sps_comprehensive_test)
 add_test(NAME MCDC_FCC_Test COMMAND mcdc_fcc_test)
 
 # Set test properties for MC/DC analysis
@@ -73,6 +94,11 @@ set_tests_properties(MCDC_SPS_Test PROPERTIES
     TIMEOUT 300
 )
 
+set_tests_properties(MCDC_SPS_Comprehensive_Test PROPERTIES
+    LABELS "MCDC;DAL_A;SPS;COMPREHENSIVE"
+    TIMEOUT 600
+)
+
 set_tests_properties(MCDC_FCC_Test PROPERTIES
     LABELS "MCDC;DAL_A;FCC"
     TIMEOUT 300
@@ -81,7 +107,7 @@ set_tests_properties(MCDC_FCC_Test PROPERTIES
 # Custom target to run only MC/DC tests
 add_custom_target(run_mcdc_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --label-regex "MCDC"
-    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_fcc_test
+    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test
     COMMENT "Running MC/DC coverage tests for DAL A components"
 )
 
@@ -92,6 +118,6 @@ add_custom_target(mcdc_test_and_coverage
     COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/mcdc_analysis_tool.py 
             --build-dir ${CMAKE_BINARY_DIR} 
             --output ${CMAKE_BINARY_DIR}/mcdc_coverage_report.json
-    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_fcc_test
+    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test
     COMMENT "Running MC/DC tests and generating coverage analysis"
 )

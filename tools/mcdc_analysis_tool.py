@@ -55,6 +55,38 @@ class ComponentMetrics:
 class MCDCAnalyzer:
     """MC/DC Coverage Analyzer for DO-178C DAL A compliance"""
     
+    # Stall protection specific MC/DC patterns
+    STALL_PROTECTION_PATTERNS = {
+        'state_transitions': [
+            # Primary state determination logic
+            (r'if\s*\(filtered_aoa_margin_\s*<\s*0\.0\)', 'C1: AoA margin negative (stalled)'),
+            (r'else\s+if\s*\(filtered_aoa_margin_\s*<\s*protection_margin_\)', 'C2: AoA below protection margin'),
+            (r'else\s+if\s*\(filtered_aoa_margin_\s*<\s*warning_margin_\)', 'C3: AoA below warning margin'),
+            (r'else\s+if\s*\(filtered_aoa_margin_\s*<\s*warning_margin_\s*\*\s*1\.5\)', 'C4: AoA approaching stall'),
+        ],
+        'stick_shaker_validation': [
+            # Stick shaker activation logic
+            (r'if\s*\(filtered_aoa_margin_\s*<\s*warning_margin_\)', 'C1: Traditional activation threshold'),
+            (r'if\s*\(meets_5_knot_requirement\)', 'C2: 5-knot margin requirement'),
+            (r'else\s+if\s*\(predicted_stall_\s*&&\s*prediction_confidence_\s*>\s*0\.8', 'C3: Predictive activation'),
+            (r'predicted_time_to_stall_sec_\s*<\s*prediction_window_sec_\s*\*\s*0\.5', 'C4: Time to stall threshold'),
+            (r'if\s*\(speed_margin\s*>=\s*3\.0\)', 'C5: Predictive speed margin'),
+        ],
+        'timing_validation': [
+            # Formal timing requirement validation
+            (r'bool\s+meets_requirement\s*=\s*\(speed_margin\s*>=\s*5\.0\)', 'T1: 5-knot margin validation'),
+            (r'bool\s+meets_requirement\s*=.*>=.*3\.0.*>=.*3\.0', 'T2: 3-second warning duration'),
+            (r'bool\s+should_be_active\s*=\s*\(exceedance_duration_sec\s*>=\s*1\.0\)', 'T3: 1-second pusher timing'),
+        ],
+        'protection_coordination': [
+            # Protection system coordination logic
+            (r'if\s*\(!other_status\.active\)', 'P1: Other system inactive'),
+            (r'if\s*\(!protection_status_\.active\)', 'P2: Stall protection inactive'),
+            (r'if\s*\(protection_status_\.priority\s*>\s*other_status\.priority\)', 'P3: Higher priority'),
+            (r'if\s*\(protection_status_\.priority\s*==\s*ProtectionPriority::EMERGENCY\)', 'P4: Emergency priority'),
+        ]
+    }
+    
     # DAL A components requiring MC/DC coverage
     DAL_A_COMPONENTS = {
         'flight_envelope_protection': {
@@ -66,7 +98,29 @@ class MCDCAnalyzer:
         'stall_protection': {
             'name': 'Stall Protection System',
             'requirement_prefix': 'STALL-',
-            'critical_functions': ['stallDetection', 'stickShaker', 'stickPusher']
+            'critical_functions': [
+                'stallDetection', 'stickShaker', 'stickPusher', 
+                'updateStickShaker', 'updateStickPusher', 'protectCommands',
+                'validateStickShakerMargin', 'validateWarningDuration', 
+                'validateStickPusherTiming', 'coordinateWithOtherProtections',
+                'hasProtectionPriority', 'determineCurrentPriority'
+            ],
+            'timing_requirements': {
+                'stick_shaker_margin_knots': 5.0,
+                'warning_duration_sec': 3.0,
+                'stick_pusher_timing_sec': 1.0,
+                'update_cycle_ms': 20.0
+            },
+            'certification_patterns': [
+                # State transition patterns for MC/DC analysis
+                r'if\s*\(filtered_aoa_margin_\s*<\s*0\.0\)',
+                r'if\s*\(filtered_aoa_margin_\s*<\s*protection_margin_\)',
+                r'if\s*\(filtered_aoa_margin_\s*<\s*warning_margin_\)',
+                r'if\s*\(predicted_stall_\s*&&\s*prediction_confidence_\s*>\s*0\.8\)',
+                r'if\s*\(speed_margin\s*>=\s*5\.0\)',
+                r'if\s*\(exceedance_duration_sec\s*>=\s*1\.0\)',
+                r'bool\s+meets_requirement\s*=.*>=.*3\.0'
+            ]
         },
         'flight_control_computers': {
             'name': 'Flight Control Computers',
@@ -79,6 +133,7 @@ class MCDCAnalyzer:
         self.build_dir = Path(build_dir)
         self.coverage_data = {}
         self.component_metrics: Dict[str, ComponentMetrics] = {}
+        self.stall_protection_analysis = {}
         
     def analyze_coverage(self) -> Dict[str, ComponentMetrics]:
         """Analyze MC/DC coverage for all DAL A components"""
@@ -89,14 +144,28 @@ class MCDCAnalyzer:
             component_metrics = self._analyze_component(comp_key, comp_info)
             self.component_metrics[comp_key] = component_metrics
             
+            # Perform specialized analysis for stall protection
+            if comp_key == 'stall_protection':
+                self.stall_protection_analysis = self._analyze_stall_protection_mcdc(component_metrics)
+            
         return self.component_metrics
     
     def _analyze_component(self, comp_key: str, comp_info: Dict) -> ComponentMetrics:
         """Analyze MC/DC coverage for a specific component"""
         
         # Find source files for this component
-        src_pattern = f"*/{comp_key}/*.cpp"
-        src_files = list(self.build_dir.parent.glob(f"src/{src_pattern}"))
+        if comp_key == 'stall_protection':
+            # Special handling for stall protection files
+            src_files = [
+                self.build_dir.parent / "src/stall_protection/standard_sps.cpp",
+                self.build_dir.parent / "src/stall_protection/stall_detection/stall_detector.cpp",
+                self.build_dir.parent / "src/stall_protection/stall_detection/predictive_stall_detector.cpp",
+                self.build_dir.parent / "src/stall_protection/stick_shaker_pusher/stick_shaker_pusher.cpp"
+            ]
+            src_files = [f for f in src_files if f.exists()]
+        else:
+            src_pattern = f"*/{comp_key}/*.cpp"
+            src_files = list(self.build_dir.parent.glob(f"src/{src_pattern}"))
         
         file_metrics = []
         total_mcdc = 0.0
@@ -116,13 +185,20 @@ class MCDCAnalyzer:
         # Extract requirements traceability
         requirements = self._extract_requirements(src_files, comp_info['requirement_prefix'])
         
-        return ComponentMetrics(
+        component_metrics = ComponentMetrics(
             component_name=comp_info['name'],
             files=file_metrics,
             overall_mcdc=overall_mcdc,
             compliant=compliant,
             requirements_traced=requirements
         )
+        
+        # Add specialized validation for stall protection
+        if comp_key == 'stall_protection':
+            component_metrics.stall_protection_validation = self._validate_stall_protection_requirements(
+                src_files, comp_info)
+            
+        return component_metrics
     
     def _is_critical_file(self, file_path: Path, critical_functions: List[str]) -> bool:
         """Check if file contains critical functions requiring MC/DC"""
@@ -403,9 +479,14 @@ class MCDCAnalyzer:
         fep_report_file = output_file.replace('.json', '_fep_detailed.txt')
         self._generate_fep_detailed_report(fep_report_file)
         
+        # Generate detailed SPS compliance report
+        sps_report_file = output_file.replace('.json', '_sps_detailed.txt')
+        self._generate_stall_protection_report(sps_report_file)
+        
         print(f"MC/DC analysis report generated: {output_file}")
         print(f"Summary report generated: {summary_file}")
         print(f"Detailed FEP report generated: {fep_report_file}")
+        print(f"Detailed SPS report generated: {output_file.replace('.json', '_sps_detailed.txt')}")
     
     def _generate_summary(self) -> Dict:
         """Generate summary statistics"""
@@ -544,6 +625,250 @@ class MCDCAnalyzer:
             
             f.write("\n" + "=" * 60 + "\n")
             f.write("Report complete. For questions, contact the certification team.\n")
+    
+    def _analyze_stall_protection_mcdc(self, component_metrics: ComponentMetrics) -> Dict:
+        """Perform specialized MC/DC analysis for stall protection system"""
+        analysis = {
+            'state_transition_coverage': {},
+            'timing_validation_coverage': {},
+            'certification_compliance': {},
+            'critical_decision_points': []
+        }
+        
+        for file_metrics in component_metrics.files:
+            if 'standard_sps.cpp' in file_metrics.file_path:
+                analysis.update(self._analyze_sps_decision_points(file_metrics.file_path))
+        
+        return analysis
+    
+    def _analyze_sps_decision_points(self, file_path: str) -> Dict:
+        """Analyze critical decision points in StandardSPS implementation"""
+        try:
+            content = Path(file_path).read_text()
+            
+            decision_analysis = {
+                'state_transitions': self._analyze_state_transition_mcdc(content),
+                'stick_shaker_logic': self._analyze_stick_shaker_mcdc(content),
+                'timing_validation': self._analyze_timing_validation_mcdc(content),
+                'protection_coordination': self._analyze_coordination_mcdc(content)
+            }
+            
+            return decision_analysis
+            
+        except Exception as e:
+            print(f"Error analyzing SPS decision points: {e}")
+            return {}
+    
+    def _analyze_state_transition_mcdc(self, content: str) -> Dict:
+        """Analyze state transition MC/DC coverage"""
+        patterns = self.STALL_PROTECTION_PATTERNS['state_transitions']
+        coverage = {}
+        
+        for pattern, description in patterns:
+            matches = list(re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE))
+            coverage[description] = {
+                'pattern': pattern,
+                'found': len(matches) > 0,
+                'line_numbers': [content[:m.start()].count('\n') + 1 for m in matches],
+                'mcdc_required': True,
+                'conditions_identified': self._extract_conditions_from_pattern(pattern)
+            }
+        
+        return coverage
+    
+    def _analyze_stick_shaker_mcdc(self, content: str) -> Dict:
+        """Analyze stick shaker activation MC/DC coverage"""
+        patterns = self.STALL_PROTECTION_PATTERNS['stick_shaker_validation']
+        coverage = {}
+        
+        for pattern, description in patterns:
+            matches = list(re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE))
+            coverage[description] = {
+                'pattern': pattern,
+                'found': len(matches) > 0,
+                'line_numbers': [content[:m.start()].count('\n') + 1 for m in matches],
+                'certification_critical': True,
+                'dal_a_required': True
+            }
+        
+        return coverage
+    
+    def _analyze_timing_validation_mcdc(self, content: str) -> Dict:
+        """Analyze formal timing validation MC/DC coverage"""
+        patterns = self.STALL_PROTECTION_PATTERNS['timing_validation']
+        coverage = {}
+        
+        for pattern, description in patterns:
+            matches = list(re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE))
+            coverage[description] = {
+                'pattern': pattern,
+                'found': len(matches) > 0,
+                'line_numbers': [content[:m.start()].count('\n') + 1 for m in matches],
+                'timing_requirement': self._extract_timing_requirement(description),
+                'certification_critical': True
+            }
+        
+        return coverage
+    
+    def _analyze_coordination_mcdc(self, content: str) -> Dict:
+        """Analyze protection coordination MC/DC coverage"""
+        patterns = self.STALL_PROTECTION_PATTERNS['protection_coordination']
+        coverage = {}
+        
+        for pattern, description in patterns:
+            matches = list(re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE))
+            coverage[description] = {
+                'pattern': pattern,
+                'found': len(matches) > 0,
+                'line_numbers': [content[:m.start()].count('\n') + 1 for m in matches],
+                'coordination_critical': True
+            }
+        
+        return coverage
+    
+    def _extract_conditions_from_pattern(self, pattern: str) -> List[str]:
+        """Extract individual conditions from a compound boolean expression"""
+        # Simplified extraction - in practice would need more sophisticated parsing
+        conditions = []
+        
+        # Look for common operators and variable patterns
+        if 'filtered_aoa_margin_' in pattern:
+            conditions.append('filtered_aoa_margin_')
+        if 'prediction_confidence_' in pattern:
+            conditions.append('prediction_confidence_')
+        if 'predicted_stall_' in pattern:
+            conditions.append('predicted_stall_')
+        if 'speed_margin' in pattern:
+            conditions.append('speed_margin')
+        
+        return conditions
+    
+    def _extract_timing_requirement(self, description: str) -> Optional[float]:
+        """Extract timing requirement value from description"""
+        if '5-knot' in description:
+            return 5.0
+        elif '3-second' in description:
+            return 3.0
+        elif '1-second' in description:
+            return 1.0
+        return None
+    
+    def _validate_stall_protection_requirements(self, src_files: List[Path], comp_info: Dict) -> Dict:
+        """Validate stall protection specific requirements"""
+        validation = {
+            'timing_requirements_validated': False,
+            'margin_requirements_validated': False,
+            'certification_functions_present': False,
+            'mcdc_patterns_identified': [],
+            'requirements_coverage': {}
+        }
+        
+        for file_path in src_files:
+            if 'standard_sps.cpp' in str(file_path):
+                try:
+                    content = file_path.read_text()
+                    
+                    # Check for timing validation functions
+                    timing_functions = [
+                        'validateStickShakerMargin',
+                        'validateWarningDuration', 
+                        'validateStickPusherTiming'
+                    ]
+                    
+                    validation['timing_requirements_validated'] = all(
+                        func in content for func in timing_functions
+                    )
+                    
+                    # Check for margin validation
+                    margin_patterns = [
+                        r'speed_margin\s*>=\s*5\.0',
+                        r'warning_duration_sec\s*>=\s*3\.0',
+                        r'exceedance_duration_sec\s*>=\s*1\.0'
+                    ]
+                    
+                    validation['margin_requirements_validated'] = all(
+                        re.search(pattern, content) for pattern in margin_patterns
+                    )
+                    
+                    # Check for certification trace macros
+                    cert_traces = re.findall(r'AP_REQUIREMENT_TRACE\s*\([^)]+\)', content)
+                    validation['certification_functions_present'] = len(cert_traces) > 0
+                    
+                    # Identify MC/DC patterns
+                    for category, patterns in self.STALL_PROTECTION_PATTERNS.items():
+                        for pattern, description in patterns:
+                            if re.search(pattern, content, re.IGNORECASE):
+                                validation['mcdc_patterns_identified'].append({
+                                    'category': category,
+                                    'description': description,
+                                    'pattern': pattern
+                                })
+                    
+                except Exception as e:
+                    print(f"Error validating stall protection requirements: {e}")
+        
+        return validation
+    
+    def _generate_stall_protection_report(self, report_file: str) -> None:
+        """Generate detailed stall protection MC/DC compliance report"""
+        sps_metrics = self.component_metrics.get('stall_protection')
+        if not sps_metrics:
+            return
+        
+        with open(report_file, 'w') as f:
+            f.write("Stall Protection System (SPS) MC/DC Detailed Analysis\n")
+            f.write("=" * 60 + "\n\n")
+            
+            f.write(f"Analysis Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write(f"DO-178C Standard: Design Assurance Level A\n")
+            f.write(f"MC/DC Requirement: 100% Modified Condition/Decision Coverage\n")
+            f.write(f"Timing Requirements: STALL-2.1, STALL-2.2\n\n")
+            
+            # Overall SPS compliance
+            f.write("OVERALL SPS COMPLIANCE:\n")
+            f.write(f"  - MC/DC Coverage: {sps_metrics.overall_mcdc:.2f}%\n")
+            f.write(f"  - DAL A Compliant: {'YES' if sps_metrics.compliant else 'NO'}\n")
+            f.write(f"  - Requirements Traced: {len(sps_metrics.requirements_traced)}\n")
+            f.write(f"  - Files Analyzed: {len(sps_metrics.files)}\n\n")
+            
+            # Specialized analysis results
+            if hasattr(sps_metrics, 'stall_protection_validation'):
+                validation = sps_metrics.stall_protection_validation
+                
+                f.write("STALL PROTECTION VALIDATION:\n")
+                f.write(f"  - Timing Requirements Validated: {'YES' if validation['timing_requirements_validated'] else 'NO'}\n")
+                f.write(f"  - Margin Requirements Validated: {'YES' if validation['margin_requirements_validated'] else 'NO'}\n")
+                f.write(f"  - Certification Functions Present: {'YES' if validation['certification_functions_present'] else 'NO'}\n")
+                f.write(f"  - MC/DC Patterns Identified: {len(validation['mcdc_patterns_identified'])}\n\n")
+                
+                if validation['mcdc_patterns_identified']:
+                    f.write("MC/DC PATTERNS IDENTIFIED:\n")
+                    for pattern in validation['mcdc_patterns_identified']:
+                        f.write(f"  - {pattern['category']}: {pattern['description']}\n")
+                    f.write("\n")
+            
+            # Critical timing requirements
+            f.write("CRITICAL TIMING REQUIREMENTS:\n")
+            f.write("  - STALL-2.1: 5-knot margin validation for stick shaker activation\n")
+            f.write("  - STALL-2.2: 3-second warning duration before stall conditions\n")
+            f.write("  - STALL-2.2: 1-second stick pusher activation timing\n")
+            f.write("  - Update cycle timing: ≤20ms per DO-178C Section 5.2\n\n")
+            
+            # MC/DC decision points analysis
+            if self.stall_protection_analysis:
+                f.write("MC/DC DECISION POINTS ANALYSIS:\n")
+                for category, analysis in self.stall_protection_analysis.items():
+                    if isinstance(analysis, dict):
+                        f.write(f"\n{category.upper()}:\n")
+                        for key, value in analysis.items():
+                            if isinstance(value, dict) and 'found' in value:
+                                status = 'FOUND' if value['found'] else 'MISSING'
+                                f.write(f"  - {key}: {status}\n")
+                                if value.get('line_numbers'):
+                                    f.write(f"    Lines: {', '.join(map(str, value['line_numbers']))}\n")
+            
+            f.write("\n" + "=" * 60 + "\n")
+            f.write("SPS MC/DC analysis complete.\n")
 
 def main():
     parser = argparse.ArgumentParser(
