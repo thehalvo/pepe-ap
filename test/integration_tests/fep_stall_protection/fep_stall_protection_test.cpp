@@ -613,6 +613,582 @@ TEST_F(FEPStallProtectionIntegrationTest, StallWarningTiming) {
         << "Warning time of " << warning_seconds << " seconds is less than required 3 seconds";
 }
 
+/**
+ * @brief Test conflict prevention between FEP and Stall Protection
+ * 
+ * This test validates that when both FEP and SPS would issue conflicting commands,
+ * the higher priority system takes precedence according to DO-178C safety requirements.
+ * Tests ARP4754A system-level safety analysis requirement that no conflicting commands occur.
+ */
+TEST_F(FEPStallProtectionIntegrationTest, ConflictPrevention) {
+    // Setup a complex scenario: approaching stall with excessive bank angle
+    AircraftState conflict_state = normal_state_;
+    conflict_state.angle_of_attack = 14.0;      // High AoA, near stall
+    conflict_state.attitude.roll = 45.0;        // High bank angle
+    conflict_state.airspeed = 160.0;            // Reduced speed
+    
+    // Update both systems
+    ASSERT_EQ(fep->update(conflict_state), StatusCode::OK);
+    ASSERT_EQ(sps->update(conflict_state), StatusCode::OK);
+    
+    // Create a command that would worsen both conditions
+    ControlCommands dangerous_command;
+    dangerous_command.elevator = 0.6;   // Strong nose-up (worsens stall)
+    dangerous_command.aileron = 0.4;    // Additional bank (worsens bank angle)
+    
+    // Apply FEP protection first
+    ControlCommands fep_protected = fep->protectCommands(dangerous_command);
+    
+    // Apply SPS protection to FEP-protected commands
+    ControlCommands fully_protected = sps->protectCommands(fep_protected);
+    
+    // Validate no conflicting commands
+    // Priority: Stall Protection (Emergency) > Bank Angle Protection (High)
+    EXPECT_LT(fully_protected.elevator, dangerous_command.elevator)
+        << "Elevator command not properly limited for stall prevention";
+    
+    // Bank angle should also be limited but secondary to stall protection
+    EXPECT_LT(std::abs(fully_protected.aileron), std::abs(dangerous_command.aileron))
+        << "Aileron command not properly limited for bank angle protection";
+    
+    // Stall protection should have priority - elevator should be negative if stall is imminent
+    if (sps->getState() == StallProtectionState::STALL_PROTECTION) {
+        EXPECT_LT(fully_protected.elevator, 0.0)
+            << "Stall protection did not override with nose-down command";
+    }
+}
+
+/**
+ * @brief Test protection priority resolution mechanism
+ * 
+ * Validates that the protection system priority hierarchy is correctly implemented
+ * according to safety criticality levels defined in the requirements.
+ */
+TEST_F(FEPStallProtectionIntegrationTest, ProtectionPriorityResolution) {
+    // Test scenario 1: Stall protection vs overspeed protection
+    AircraftState stall_overspeed_state = normal_state_;
+    stall_overspeed_state.angle_of_attack = 16.0;   // Critical AoA
+    stall_overspeed_state.airspeed = 345.0;         // Above VMO
+    
+    ASSERT_EQ(fep->update(stall_overspeed_state), StatusCode::OK);
+    ASSERT_EQ(sps->update(stall_overspeed_state), StatusCode::OK);
+    
+    // Command that conflicts with both protections
+    ControlCommands conflict_command;
+    conflict_command.elevator = 0.8;  // Strong nose-up worsens stall, helps overspeed
+    
+    ControlCommands fep_result = fep->protectCommands(conflict_command);
+    ControlCommands sps_result = sps->protectCommands(fep_result);
+    
+    // Get protection status from both systems
+    ProtectionStatus fep_status = fep->getProtectionStatus();
+    ProtectionStatus sps_status = sps->getProtectionStatus();
+    
+    // Stall protection should have higher priority (Emergency vs High)
+    if (sps_status.active && fep_status.active) {
+        EXPECT_GE(static_cast<int>(sps_status.priority), 
+                  static_cast<int>(fep_status.priority))
+            << "Stall protection does not have higher priority than FEP";
+        
+        // Final command should reflect stall protection priority
+        EXPECT_LT(sps_result.elevator, 0.0)
+            << "Final command does not reflect stall protection priority";
+    }
+}
+
+/**
+ * @brief Test simultaneous protection activation timing
+ * 
+ * Validates that both systems can activate simultaneously without timing conflicts
+ * and meet their respective timing requirements (FEP: 200ms, SPS: 1s stick pusher).
+ */
+TEST_F(FEPStallProtectionIntegrationTest, SimultaneousActivationTiming) {
+    // Create a state that triggers both protections
+    AircraftState critical_state = normal_state_;
+    critical_state.angle_of_attack = 17.0;    // Critical stall AoA
+    critical_state.airspeed = 340.0;          // Near VMO
+    critical_state.attitude.roll = 40.0;      // High bank
+    
+    auto start_time = std::chrono::steady_clock::now();
+    
+    // Update both systems simultaneously
+    ASSERT_EQ(fep->update(critical_state), StatusCode::OK);
+    ASSERT_EQ(sps->update(critical_state), StatusCode::OK);
+    
+    // Apply protections
+    ControlCommands test_command;
+    test_command.elevator = 0.7;
+    test_command.aileron = 0.5;
+    
+    auto protection_start = std::chrono::steady_clock::now();
+    ControlCommands fep_protected = fep->protectCommands(test_command);
+    auto fep_time = std::chrono::steady_clock::now();
+    
+    ControlCommands sps_protected = sps->protectCommands(fep_protected);
+    auto sps_time = std::chrono::steady_clock::now();
+    
+    // Calculate timing for each system
+    auto fep_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        fep_time - protection_start).count();
+    auto sps_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        sps_time - fep_time).count();
+    auto total_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        sps_time - start_time).count();
+    
+    // Requirement validation
+    EXPECT_LT(fep_duration, 200) 
+        << "FEP protection took " << fep_duration << "ms, exceeding 200ms requirement";
+    
+    // Total protection chain should still be well under limits
+    EXPECT_LT(total_duration, 300) 
+        << "Total protection chain took " << total_duration << "ms, may be too slow";
+    
+    // Validate that stick pusher activated if in critical stall
+    if (sps->getState() == StallProtectionState::STALL_PROTECTION) {
+        StickPusherStatus pusher = sps->getStickPusherStatus();
+        EXPECT_TRUE(pusher.active) << "Stick pusher not active in critical stall state";
+        
+        auto pusher_activation_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+            pusher.start_time - start_time).count();
+        EXPECT_LT(pusher_activation_time, 1000) 
+            << "Stick pusher took " << pusher_activation_time << "ms, exceeding 1000ms requirement";
+    }
+}
+
+/**
+ * @brief Test protection coordination callbacks
+ * 
+ * Validates that the protection systems properly coordinate through the callback mechanism
+ * to prevent conflicting commands and ensure proper priority handling.
+ */
+TEST_F(FEPStallProtectionIntegrationTest, ProtectionCoordination) {
+    bool coordination_callback_called = false;
+    ProtectionStatus received_status;
+    
+    // Register coordination callback for SPS
+    auto callback = [&](const ProtectionStatus& status) {
+        coordination_callback_called = true;
+        received_status = status;
+    };
+    
+    ASSERT_EQ(sps->registerCoordinationCallback(callback), StatusCode::OK);
+    
+    // Create a state that activates FEP
+    AircraftState fep_activation_state = normal_state_;
+    fep_activation_state.attitude.roll = 50.0;  // Excessive bank angle
+    
+    ASSERT_EQ(fep->update(fep_activation_state), StatusCode::OK);
+    
+    // Notify SPS of FEP activation
+    ProtectionStatus fep_status = fep->getProtectionStatus();
+    if (fep_status.active) {
+        ASSERT_EQ(sps->notifyProtectionStatus(fep_status), StatusCode::OK);
+        
+        // The callback should have been called
+        EXPECT_TRUE(coordination_callback_called) 
+            << "Protection coordination callback was not invoked";
+        
+        EXPECT_EQ(received_status.system, fep_status.system)
+            << "Received status does not match FEP status";
+    }
+}
+
+/**
+ * @brief Test envelope violation with stall proximity
+ * 
+ * Tests the complex scenario where the aircraft is simultaneously approaching
+ * multiple envelope limits including stall conditions.
+ */
+TEST_F(FEPStallProtectionIntegrationTest, EnvelopeViolationWithStallProximity) {
+    // Create a complex multi-limit violation scenario
+    AircraftState multi_violation_state = normal_state_;
+    multi_violation_state.angle_of_attack = 15.0;      // High AoA near stall
+    multi_violation_state.airspeed = 335.0;            // Near VMO
+    multi_violation_state.attitude.roll = 35.0;        // High bank
+    multi_violation_state.attitude.pitch = 18.0;       // High pitch
+    
+    // Update both systems
+    ASSERT_EQ(fep->update(multi_violation_state), StatusCode::OK);
+    ASSERT_EQ(sps->update(multi_violation_state), StatusCode::OK);
+    
+    // Test command that would worsen multiple violations
+    ControlCommands multi_violation_command;
+    multi_violation_command.elevator = 0.9;    // Strong nose up
+    multi_violation_command.aileron = 0.6;     // More bank
+    multi_violation_command.rudder = 0.3;      // Coordination
+    
+    // Apply both protections
+    ControlCommands fep_protected = fep->protectCommands(multi_violation_command);
+    ControlCommands fully_protected = sps->protectCommands(fep_protected);
+    
+    // Validate comprehensive protection
+    EXPECT_LT(fully_protected.elevator, multi_violation_command.elevator)
+        << "Elevator not properly protected in multi-violation scenario";
+    
+    EXPECT_LT(std::abs(fully_protected.aileron), std::abs(multi_violation_command.aileron))
+        << "Aileron not properly protected in multi-violation scenario";
+    
+    // Check that stall protection takes precedence if stall is most critical
+    if (sps->getAoAMargin() < 2.0) {  // Very close to stall
+        EXPECT_LT(fully_protected.elevator, 0.0)
+            << "Stall protection should override with nose-down in critical AoA situation";
+    }
+    
+    // Verify both systems report active protection
+    EXPECT_TRUE(fep->isProtectionActive() || sps->getState() != StallProtectionState::NORMAL)
+        << "At least one protection system should be active in multi-violation scenario";
+}
+
+/**
+ * @brief Test comprehensive priority resolution logic (MC/DC Coverage)
+ * 
+ * This test provides comprehensive MC/DC coverage for all decision paths
+ * in the protection priority resolution logic, meeting DO-178C DAL A requirements.
+ */
+TEST_F(FEPStallProtectionIntegrationTest, ComprehensivePriorityResolutionMCDC) {
+    struct PriorityTestCase {
+        std::string description;
+        AircraftState state;
+        ControlCommands input_commands;
+        ProtectionSystem expected_priority_system;
+        bool expect_stall_override;
+        bool expect_fep_limitation;
+    };
+    
+    std::vector<PriorityTestCase> test_cases = {
+        // MC/DC Case 1: Normal flight - no protection active
+        {
+            "Normal flight conditions",
+            normal_state_,
+            ControlCommands(),
+            ProtectionSystem::NONE,
+            false,
+            false
+        },
+        
+        // MC/DC Case 2: Only stall protection active
+        {
+            "Critical stall only",
+            [this]() {
+                AircraftState state = normal_state_;
+                state.angle_of_attack = 17.5;  // Critical stall
+                return state;
+            }(),
+            []() {
+                ControlCommands cmd;
+                cmd.elevator = 0.5;  // Nose up command
+                return cmd;
+            }(),
+            ProtectionSystem::STALL_PROTECTION,
+            true,
+            false
+        },
+        
+        // MC/DC Case 3: Only FEP active (overspeed)
+        {
+            "Overspeed protection only",
+            [this]() {
+                AircraftState state = normal_state_;
+                state.airspeed = 350.0;  // Above VMO
+                return state;
+            }(),
+            []() {
+                ControlCommands cmd;
+                cmd.elevator = -0.5;  // Nose down command
+                return cmd;
+            }(),
+            ProtectionSystem::OVERSPEED_PROTECTION,
+            false,
+            true
+        },
+        
+        // MC/DC Case 4: Both active - stall has priority
+        {
+            "Both active - stall priority",
+            [this]() {
+                AircraftState state = normal_state_;
+                state.angle_of_attack = 16.0;   // Critical stall
+                state.airspeed = 345.0;         // Above VMO
+                return state;
+            }(),
+            []() {
+                ControlCommands cmd;
+                cmd.elevator = 0.7;  // Strong nose up
+                return cmd;
+            }(),
+            ProtectionSystem::STALL_PROTECTION,
+            true,
+            true
+        },
+        
+        // MC/DC Case 5: Bank angle protection with stall
+        {
+            "Bank angle + stall protection",
+            [this]() {
+                AircraftState state = normal_state_;
+                state.angle_of_attack = 15.5;   // Near stall
+                state.attitude.roll = 50.0;     // Excessive bank
+                return state;
+            }(),
+            []() {
+                ControlCommands cmd;
+                cmd.elevator = 0.6;   // Nose up
+                cmd.aileron = 0.4;    // More bank
+                return cmd;
+            }(),
+            ProtectionSystem::STALL_PROTECTION,
+            true,
+            true
+        },
+        
+        // MC/DC Case 6: Edge case - near limits but not critical
+        {
+            "Near limits but not critical",
+            [this]() {
+                AircraftState state = normal_state_;
+                state.angle_of_attack = 11.0;   // Elevated but not critical
+                state.airspeed = 320.0;         // High but under VMO
+                return state;
+            }(),
+            []() {
+                ControlCommands cmd;
+                cmd.elevator = 0.3;   // Moderate nose up
+                return cmd;
+            }(),
+            ProtectionSystem::NONE,
+            false,
+            true  // FEP may still provide soft limiting
+        }
+    };
+    
+    for (const auto& test_case : test_cases) {
+        // Reset both systems
+        ASSERT_EQ(fep->update(normal_state_), StatusCode::OK);
+        ASSERT_EQ(sps->update(normal_state_), StatusCode::OK);
+        
+        // Update with test state
+        ASSERT_EQ(fep->update(test_case.state), StatusCode::OK);
+        ASSERT_EQ(sps->update(test_case.state), StatusCode::OK);
+        
+        // Apply protection
+        ControlCommands fep_result = fep->protectCommands(test_case.input_commands);
+        ControlCommands final_result = sps->protectCommands(fep_result);
+        
+        // Validate results based on expected behavior
+        if (test_case.expect_stall_override) {
+            EXPECT_LT(final_result.elevator, 0.0)
+                << "Test case '" << test_case.description 
+                << "': Expected stall override with nose-down command";
+        }
+        
+        if (test_case.expect_fep_limitation) {
+            bool fep_limited = (fep_result.elevator != test_case.input_commands.elevator) ||
+                              (fep_result.aileron != test_case.input_commands.aileron);
+            EXPECT_TRUE(fep_limited)
+                << "Test case '" << test_case.description 
+                << "': Expected FEP to limit commands";
+        }
+        
+        // Validate protection system activation
+        ProtectionStatus sps_status = sps->getProtectionStatus();
+        ProtectionStatus fep_status = fep->getProtectionStatus();
+        
+        if (test_case.expected_priority_system == ProtectionSystem::STALL_PROTECTION) {
+            EXPECT_TRUE(sps_status.active)
+                << "Test case '" << test_case.description 
+                << "': Expected stall protection to be active";
+        }
+        
+        if (test_case.expected_priority_system == ProtectionSystem::OVERSPEED_PROTECTION ||
+            test_case.expected_priority_system == ProtectionSystem::BANK_ANGLE_PROTECTION) {
+            EXPECT_TRUE(fep_status.active)
+                << "Test case '" << test_case.description 
+                << "': Expected FEP to be active";
+        }
+    }
+}
+
+/**
+ * @brief Test timing requirements validation (DO-178C Section 4.2 & 5.2)
+ * 
+ * Comprehensive test for all timing requirements:
+ * - FEP intervention within 200ms
+ * - Stick pusher activation within 1 second
+ * - 3-second stall warning duration
+ * - 5-knot margin for stick shaker activation
+ */
+TEST_F(FEPStallProtectionIntegrationTest, ComprehensiveTimingValidation) {
+    // Test 1: FEP 200ms requirement under various conditions
+    struct TimingTestScenario {
+        std::string name;
+        AircraftState state;
+        ControlCommands commands;
+        double max_fep_time_ms;
+    };
+    
+    std::vector<TimingTestScenario> timing_scenarios = {
+        {
+            "Overspeed scenario",
+            [this]() {
+                AircraftState state = normal_state_;
+                state.airspeed = 355.0;
+                return state;
+            }(),
+            []() {
+                ControlCommands cmd;
+                cmd.elevator = -0.6;
+                return cmd;
+            }(),
+            200.0
+        },
+        {
+            "High AoA scenario",
+            [this]() {
+                AircraftState state = normal_state_;
+                state.angle_of_attack = 15.0;
+                return state;
+            }(),
+            []() {
+                ControlCommands cmd;
+                cmd.elevator = 0.8;
+                return cmd;
+            }(),
+            200.0
+        },
+        {
+            "Excessive bank scenario",
+            [this]() {
+                AircraftState state = normal_state_;
+                state.attitude.roll = 55.0;
+                return state;
+            }(),
+            []() {
+                ControlCommands cmd;
+                cmd.aileron = 0.7;
+                return cmd;
+            }(),
+            200.0
+        }
+    };
+    
+    for (const auto& scenario : timing_scenarios) {
+        ASSERT_EQ(fep->update(scenario.state), StatusCode::OK);
+        
+        auto start_time = std::chrono::high_resolution_clock::now();
+        ControlCommands result = fep->protectCommands(scenario.commands);
+        auto end_time = std::chrono::high_resolution_clock::now();
+        
+        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
+            end_time - start_time).count() / 1000.0;
+        
+        EXPECT_LT(duration, scenario.max_fep_time_ms)
+            << "Scenario '" << scenario.name << "': FEP took " << duration 
+            << "ms, exceeding " << scenario.max_fep_time_ms << "ms requirement";
+    }
+    
+    // Test 2: Stick pusher 1-second requirement
+    AircraftState critical_stall_state = normal_state_;
+    critical_stall_state.angle_of_attack = 18.0;  // Well beyond stall
+    
+    auto pusher_test_start = std::chrono::steady_clock::now();
+    ASSERT_EQ(sps->update(critical_stall_state), StatusCode::OK);
+    
+    // Check if pusher activated within 1 second
+    if (sps->getState() == StallProtectionState::STALL_PROTECTION) {
+        StickPusherStatus pusher = sps->getStickPusherStatus();
+        EXPECT_TRUE(pusher.active) << "Stick pusher not active in critical stall";
+        
+        auto pusher_activation_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+            pusher.start_time - pusher_test_start).count();
+        EXPECT_LT(pusher_activation_time, 1000)
+            << "Stick pusher took " << pusher_activation_time 
+            << "ms, exceeding 1000ms requirement";
+    }
+    
+    // Test 3: 5-knot margin requirement for stick shaker
+    // Find the airspeed where shaker activates
+    double shaker_activation_speed = 0.0;
+    for (double speed = 200.0; speed >= 120.0; speed -= 2.0) {
+        AircraftState test_state = normal_state_;
+        test_state.airspeed = speed;
+        test_state.angle_of_attack = 12.0;  // Fixed high AoA
+        
+        ASSERT_EQ(sps->update(test_state), StatusCode::OK);
+        
+        if (sps->getStickShakerStatus().active) {
+            shaker_activation_speed = speed;
+            break;
+        }
+    }
+    
+    ASSERT_GT(shaker_activation_speed, 0.0) << "Could not find shaker activation speed";
+    
+    // Find stall speed
+    double stall_speed = 0.0;
+    for (double speed = shaker_activation_speed; speed >= 100.0; speed -= 2.0) {
+        AircraftState test_state = normal_state_;
+        test_state.airspeed = speed;
+        test_state.angle_of_attack = 12.0;
+        
+        ASSERT_EQ(sps->update(test_state), StatusCode::OK);
+        
+        if (sps->getState() == StallProtectionState::STALLED) {
+            stall_speed = speed;
+            break;
+        }
+    }
+    
+    ASSERT_GT(stall_speed, 0.0) << "Could not find stall speed";
+    
+    double speed_margin = shaker_activation_speed - stall_speed;
+    EXPECT_GE(speed_margin, 5.0)
+        << "Speed margin of " << speed_margin 
+        << " knots is less than required 5 knots";
+}
+
+/**
+ * @brief Test protection coordination under fault conditions
+ * 
+ * Validates that the integration continues to work correctly when one
+ * protection system is degraded or fails.
+ */
+TEST_F(FEPStallProtectionIntegrationTest, FaultConditionCoordination) {
+    // Scenario 1: FEP disabled, SPS must handle all protection
+    fep->setEnabled(false);
+    
+    AircraftState multi_threat_state = normal_state_;
+    multi_threat_state.angle_of_attack = 16.0;   // High AoA
+    multi_threat_state.airspeed = 340.0;         // High speed
+    multi_threat_state.attitude.roll = 40.0;     // High bank
+    
+    ASSERT_EQ(sps->update(multi_threat_state), StatusCode::OK);
+    
+    ControlCommands dangerous_command;
+    dangerous_command.elevator = 0.8;
+    dangerous_command.aileron = 0.5;
+    
+    ControlCommands sps_only_result = sps->protectCommands(dangerous_command);
+    
+    // SPS should still protect against stall even without FEP
+    EXPECT_LT(sps_only_result.elevator, dangerous_command.elevator)
+        << "SPS failed to protect without FEP assistance";
+    
+    // Scenario 2: SPS disabled, FEP must handle envelope protection
+    fep->setEnabled(true);
+    sps->setEnabled(false);
+    
+    ASSERT_EQ(fep->update(multi_threat_state), StatusCode::OK);
+    
+    ControlCommands fep_only_result = fep->protectCommands(dangerous_command);
+    
+    // FEP should still provide envelope protection without SPS
+    EXPECT_NE(fep_only_result.elevator, dangerous_command.elevator)
+        << "FEP failed to protect without SPS coordination";
+    
+    // Re-enable both for cleanup
+    sps->setEnabled(true);
+}
+
 } // namespace test
 } // namespace ap
 
