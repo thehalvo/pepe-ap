@@ -1,5 +1,19 @@
 # Add certification tools
 
+# Add the ARP4754A compliance report generator executable
+add_executable(generate_arp4754a_compliance_report
+    generate_arp4754a_compliance_report.cpp
+)
+
+# Link against the autopilot system library
+target_link_libraries(generate_arp4754a_compliance_report
+    PRIVATE
+    autopilot_system
+)
+
+# Ensure C++17 for filesystem support
+target_compile_features(generate_arp4754a_compliance_report PRIVATE cxx_std_17)
+
 # Add the certification report generator executable
 add_executable(generate_certification_report
     generate_certification_report.cpp
@@ -27,6 +41,19 @@ target_link_libraries(generate_performance_report
 
 # Ensure C++17 for filesystem support
 target_compile_features(generate_performance_report PRIVATE cxx_std_17)
+
+# Add a custom target for generating ARP4754A compliance package
+add_custom_target(arp4754a_compliance_package
+    COMMAND ${CMAKE_COMMAND} -E echo "Generating ARP4754A compliance package..."
+    COMMAND ${CMAKE_BINARY_DIR}/bin/generate_arp4754a_compliance_report
+        --output-dir ${CMAKE_BINARY_DIR}/arp4754a_compliance
+        --system-name "Autopilot System"
+        --generate-all
+        --dal-level A
+    DEPENDS generate_arp4754a_compliance_report
+    COMMENT "Building ARP4754A system compliance package"
+    VERBATIM
+)
 
 # Add a custom target for generating certification documentation
 add_custom_target(certification_package

@@ -15,6 +15,7 @@ add_library(autopilot_system STATIC
     performance_metrics.cpp
     warning_system.cpp
     certification.cpp
+    system_safety_assessment.cpp
     # Performance measurement tools
     performance_measurement_tools.cpp
     autopilot_performance_metrics.cpp

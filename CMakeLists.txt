@@ -29,8 +29,9 @@ add_subdirectory(tools)
 # Testing
 enable_testing()
 
-# Certification
+# Certification and ARP4754A compliance
 option(BUILD_CERTIFICATION "Build certification infrastructure" ON)
+option(BUILD_ARP4754A_TOOLS "Build ARP4754A compliance tools" ON)
 
 # Documentation options
 option(BUILD_DOCUMENTATION "Build documentation" ON)
