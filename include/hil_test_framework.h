@@ -42,7 +42,20 @@ struct HILTestConfig {
     // Performance monitoring
     bool enable_timing_validation = true;      // Enable timing requirement validation
     double max_loop_latency_ms = 50.0;        // Maximum allowable loop latency
-    double max_fcc_execution_time_ms = 20.0;  // Maximum FCC execution time
+    double max_fcc_execution_time_ms = 20.0;  // Maximum FCC execution time (DO-178C DAL A/B)
+    
+    // Additional timing requirements per specifications
+    double max_sensor_pipeline_latency_ms = 50.0;  // Sensor → fused state latency
+    double max_fep_response_time_ms = 200.0;       // FEP envelope detection → intervention
+    double max_sps_shaker_response_ms = 100.0;     // Stall detection → shaker activation
+    double max_sps_pusher_response_ms = 1000.0;    // Critical AoA → pusher activation
+    double max_mode_transition_time_ms = 1000.0;   // Mode change request → completion
+    double max_pilot_override_response_ms = 100.0; // Pilot input → autopilot disengagement
+    double max_fault_detection_time_ms = 200.0;    // Fault occurrence → detection/alert
+    
+    // CPU utilization monitoring
+    bool enable_cpu_monitoring = true;         // Enable CPU utilization tracking
+    double max_cpu_utilization_percent = 70.0; // Maximum CPU utilization (70% requirement)
     
     // Fault injection configuration
     bool enable_fault_injection = false;       // Enable automatic fault injection
@@ -68,6 +81,28 @@ struct HILTestResults {
     double avg_loop_latency_ms = 0.0;
     double max_fcc_execution_time_ms = 0.0;
     double avg_fcc_execution_time_ms = 0.0;
+    
+    // Extended timing metrics per requirements
+    double max_sensor_pipeline_latency_ms = 0.0;
+    double avg_sensor_pipeline_latency_ms = 0.0;
+    double max_fep_response_time_ms = 0.0;
+    double avg_fep_response_time_ms = 0.0;
+    double max_sps_response_time_ms = 0.0;
+    double avg_sps_response_time_ms = 0.0;
+    double max_mode_transition_time_ms = 0.0;
+    double avg_mode_transition_time_ms = 0.0;
+    
+    // CPU utilization metrics
+    double max_cpu_utilization_percent = 0.0;
+    double avg_cpu_utilization_percent = 0.0;
+    
+    // Detailed timing violation counts
+    int fcc_timing_violations = 0;
+    int sensor_timing_violations = 0;
+    int fep_timing_violations = 0;
+    int sps_timing_violations = 0;
+    int mode_transition_violations = 0;
+    int cpu_utilization_violations = 0;
     
     // Performance metrics
     double max_altitude_error_ft = 0.0;
@@ -125,6 +160,9 @@ public:
     void logEvent(const std::string& event_type, const std::string& description);
     void logTiming(const std::string& component, double execution_time_ms);
     void logFault(const std::string& component, const std::string& fault_type);
+    void logCPUUtilization(double cpu_percent);
+    void logTimingViolation(const std::string& component, const std::string& requirement, 
+                           double actual_time_ms, double limit_ms);
     void finalize();
 
 private:
@@ -243,7 +281,21 @@ private:
     // Timing measurements
     std::vector<double> loop_latency_history_;
     std::vector<double> fcc_execution_time_history_;
+    std::vector<double> sensor_pipeline_latency_history_;
+    std::vector<double> fep_response_time_history_;
+    std::vector<double> sps_response_time_history_;
+    std::vector<double> mode_transition_time_history_;
+    std::vector<double> cpu_utilization_history_;
     std::chrono::high_resolution_clock::time_point last_cycle_start_;
+    std::chrono::high_resolution_clock::time_point sensor_update_start_;
+    std::chrono::high_resolution_clock::time_point fep_detection_start_;
+    std::chrono::high_resolution_clock::time_point sps_detection_start_;
+    std::chrono::high_resolution_clock::time_point mode_transition_start_;
+    
+    // Timing validation state
+    bool fep_envelope_detected_ = false;
+    bool sps_condition_detected_ = false;
+    bool mode_transition_requested_ = false;
     
     // Fault injection state
     std::map<std::string, std::string> active_faults_;
@@ -261,6 +313,7 @@ private:
     void validateTiming();
     void validatePerformance();
     void injectRandomFaults();
+    void monitorCPUUtilization();
     void logCycleData(double timestamp);
     
     // Timing measurement helpers
