@@ -23,6 +23,8 @@ add_library(autopilot_system STATIC
     # Timing validation system
     timing_validation.cpp
     timing_validation_system.cpp
+    # Real-time fault constraint validation
+    real_time_fault_constraint_validation.cpp
     # Certification test framework
     certification_test_framework.cpp
     # HIL test framework

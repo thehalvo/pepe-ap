@@ -108,6 +108,29 @@ target_link_libraries(timing_validation_tests
 # Add test to ctest
 add_test(NAME TimingValidationTests COMMAND timing_validation_tests)
 
+# Build real-time fault constraint validation tests
+add_executable(real_time_fault_constraint_tests 
+    real_time_fault_constraint_test.cpp
+)
+
+target_include_directories(real_time_fault_constraint_tests
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(real_time_fault_constraint_tests
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+)
+
+# Add test to ctest
+add_test(NAME RealTimeFaultConstraintTests COMMAND real_time_fault_constraint_tests)
+
 # Add comprehensive certification test
 add_executable(comprehensive_certification_test
     comprehensive_certification_test.cpp
