@@ -20,6 +20,8 @@ add_library(autopilot_system STATIC
     performance_measurement_tools.cpp
     autopilot_performance_metrics.cpp
     timing_analysis_tools.cpp
+    # Performance bounds verification system
+    performance_bounds_verification.cpp
     # Timing validation system
     timing_validation.cpp
     timing_validation_system.cpp

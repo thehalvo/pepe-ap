@@ -42,6 +42,20 @@ target_link_libraries(generate_performance_report
 # Ensure C++17 for filesystem support
 target_compile_features(generate_performance_report PRIVATE cxx_std_17)
 
+# Add the performance bounds report generator executable
+add_executable(generate_performance_bounds_report
+    generate_performance_bounds_report.cpp
+)
+
+# Link against the autopilot system library
+target_link_libraries(generate_performance_bounds_report
+    PRIVATE
+    autopilot_system
+)
+
+# Ensure C++17 for filesystem support
+target_compile_features(generate_performance_bounds_report PRIVATE cxx_std_17)
+
 # Add a custom target for generating ARP4754A compliance package
 add_custom_target(arp4754a_compliance_package
     COMMAND ${CMAKE_COMMAND} -E echo "Generating ARP4754A compliance package..."
@@ -69,6 +83,18 @@ add_custom_target(certification_package
 
 # Add dependencies to ensure tests and coverage data are generated
 add_dependencies(certification_package autopilot_app)
+
+# Add a custom target for generating performance bounds reports
+add_custom_target(performance_bounds_reports
+    COMMAND ${CMAKE_COMMAND} -E echo "Generating performance bounds compliance reports..."
+    COMMAND ${CMAKE_BINARY_DIR}/bin/generate_performance_bounds_report
+        --output-dir ${CMAKE_BINARY_DIR}/performance_bounds
+        --project-name "Autopilot System Performance Bounds"
+        --version "1.0.0"
+    DEPENDS generate_performance_bounds_report
+    COMMENT "Building performance bounds verification reports"
+    VERBATIM
+)
 
 # Add a certification verification target
 add_custom_target(verify_certification
