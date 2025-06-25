@@ -90,6 +90,12 @@ class IssueRecord:
     impact_assessment: str = ""
     verification_evidence: str = ""
     dal_impact: str = "NONE"
+    component: str = ""
+    requirement_id: str = ""
+    assigned_to: str = ""
+    root_cause_analysis: str = ""
+    affects_certification_artifacts: bool = False
+    requires_regression_testing: bool = False
 
 @dataclass
 class CertificationDeliverable:
