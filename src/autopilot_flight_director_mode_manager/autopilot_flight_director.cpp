@@ -397,9 +397,59 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
     }
     timingValidator.recordPhase("envelope_constraint_validation_complete");
     
+    // Enhanced ±5° attitude change limit validation during mode transition per DO-178C Section 2.2
+    // Get current aircraft attitude for baseline validation
+    Attitude pre_transition_attitude = handover_state_.current_attitude;
+    
     // Perform the mode transition with timing tracking
     StatusCode result = performTransition(mode);
     timingValidator.recordPhase("mode_transition_complete");
+    
+    // Immediate post-transition attitude validation (within 100ms of transition)
+    auto post_transition_check_start = std::chrono::steady_clock::now();
+    if (handover_state_.handover_in_progress) {
+        // Calculate immediate attitude deviations
+        double pitch_deviation = std::abs(handover_state_.current_attitude.pitch - pre_transition_attitude.pitch);
+        double roll_deviation = std::abs(handover_state_.current_attitude.roll - pre_transition_attitude.roll);
+        double yaw_deviation = std::abs(handover_state_.current_attitude.yaw - pre_transition_attitude.yaw);
+        
+        // Handle yaw wrap-around
+        if (yaw_deviation > 180.0) {
+            yaw_deviation = 360.0 - yaw_deviation;
+        }
+        
+        // Check immediate transition compliance with ±5° requirement
+        const double IMMEDIATE_ATTITUDE_LIMIT = 5.0;
+        if (pitch_deviation > IMMEDIATE_ATTITUDE_LIMIT || 
+            roll_deviation > IMMEDIATE_ATTITUDE_LIMIT || 
+            yaw_deviation > IMMEDIATE_ATTITUDE_LIMIT) {
+            
+            std::cerr << "CRITICAL: Immediate attitude change limit exceeded during mode transition:" << std::endl;
+            std::cerr << "  - Pitch deviation: " << pitch_deviation << "° (limit: ±" << IMMEDIATE_ATTITUDE_LIMIT << "°)" << std::endl;
+            std::cerr << "  - Roll deviation: " << roll_deviation << "° (limit: ±" << IMMEDIATE_ATTITUDE_LIMIT << "°)" << std::endl;
+            std::cerr << "  - Yaw deviation: " << yaw_deviation << "° (limit: ±" << IMMEDIATE_ATTITUDE_LIMIT << "°)" << std::endl;
+            
+            // Record attitude violation metrics
+            timing_metrics_["immediate_pitch_deviation_deg"] = pitch_deviation;
+            timing_metrics_["immediate_roll_deviation_deg"] = roll_deviation;
+            timing_metrics_["immediate_yaw_deviation_deg"] = yaw_deviation;
+            timing_metrics_["attitude_violations_count"] = timing_metrics_.count("attitude_violations_count") ? timing_metrics_["attitude_violations_count"] + 1 : 1;
+            
+            // This is a critical safety violation - consider returning error
+            if (pitch_deviation > 10.0 || roll_deviation > 10.0) {
+                std::cerr << "SEVERE: Attitude deviation >10° detected - potential control law handover failure" << std::endl;
+                return StatusCode::ERROR_TIMING_VIOLATION;
+            }
+        }
+        
+        // Record successful attitude compliance
+        timing_metrics_["max_safe_pitch_deviation_deg"] = std::max(timing_metrics_.count("max_safe_pitch_deviation_deg") ? timing_metrics_["max_safe_pitch_deviation_deg"] : 0.0, pitch_deviation);
+        timing_metrics_["max_safe_roll_deviation_deg"] = std::max(timing_metrics_.count("max_safe_roll_deviation_deg") ? timing_metrics_["max_safe_roll_deviation_deg"] : 0.0, roll_deviation);
+        timing_metrics_["max_safe_yaw_deviation_deg"] = std::max(timing_metrics_.count("max_safe_yaw_deviation_deg") ? timing_metrics_["max_safe_yaw_deviation_deg"] : 0.0, yaw_deviation);
+    }
+    
+    auto post_transition_check_time = std::chrono::steady_clock::now() - post_transition_check_start;
+    timing_metrics_["post_transition_validation_time_ms"] = std::chrono::duration<double, std::milli>(post_transition_check_time).count();
     
     // Calculate engagement timing
     auto engagement_time = std::chrono::steady_clock::now() - engagement_start_time;
@@ -424,17 +474,57 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
     // Validate against DO-178C timing requirements using new validation framework
     VALIDATE_AFD_MODE_TRANSITION(active_mode_, mode, engagementTimeMs, annunciationTimeMs);
     
-    // Check timing compliance
+    // Enhanced 1-second mode transition timing constraint enforcement per DO-178C Section 2.2
     if (engagementTimeMs > 1000.0) {
         std::cerr << "CRITICAL: Mode engagement timing violation: " << engagementTimeMs 
                   << "ms exceeds 1000ms requirement (Section 2.2)" << std::endl;
+        
+        // Log detailed timing breakdown for certification analysis
+        std::cerr << "Mode Transition Timing Breakdown:" << std::endl;
+        std::cerr << "  - Total engagement time: " << engagementTimeMs << "ms" << std::endl;
+        std::cerr << "  - Validation phase: " << timingValidator.getPhaseTime("validation_start", "transition_validation_complete") << "ms" << std::endl;
+        std::cerr << "  - Envelope validation: " << timingValidator.getPhaseTime("transition_validation_complete", "envelope_constraint_validation_complete") << "ms" << std::endl;
+        std::cerr << "  - Mode transition: " << timingValidator.getPhaseTime("envelope_constraint_validation_complete", "mode_transition_complete") << "ms" << std::endl;
+        std::cerr << "  - Annunciation: " << timingValidator.getPhaseTime("mode_transition_complete", "annunciation_complete") << "ms" << std::endl;
+        
+        // Record timing violation for certification audit
+        timing_metrics_["last_timing_violation_ms"] = engagementTimeMs;
+        timing_metrics_["timing_violations_count"] = timing_metrics_.count("timing_violations_count") ? timing_metrics_["timing_violations_count"] + 1 : 1;
+        
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
     
+    // Record successful timing compliance
+    timing_metrics_["successful_transitions_count"] = timing_metrics_.count("successful_transitions_count") ? timing_metrics_["successful_transitions_count"] + 1 : 1;
+    
+    // Enhanced 0.5-second annunciation update requirement timing enforcement per DO-178C Section 2.2  
     if (annunciationTimeMs > 500.0) {
         std::cerr << "WARNING: Annunciation timing violation: " << annunciationTimeMs 
                   << "ms exceeds 500ms requirement (Section 2.2)" << std::endl;
-        // Continue - annunciation timing is not critical for mode engagement
+        
+        // Detailed annunciation timing analysis for certification
+        std::cerr << "Annunciation Timing Analysis:" << std::endl;
+        std::cerr << "  - Mode: " << static_cast<int>(mode) << std::endl;
+        std::cerr << "  - Actual annunciation time: " << annunciationTimeMs << "ms" << std::endl;
+        std::cerr << "  - Required time: ≤500ms" << std::endl;
+        std::cerr << "  - Violation margin: " << (annunciationTimeMs - 500.0) << "ms" << std::endl;
+        
+        // Record annunciation timing violation metrics
+        timing_metrics_["annunciation_violations_count"] = timing_metrics_.count("annunciation_violations_count") ? timing_metrics_["annunciation_violations_count"] + 1 : 1;
+        timing_metrics_["worst_annunciation_time_ms"] = std::max(timing_metrics_.count("worst_annunciation_time_ms") ? timing_metrics_["worst_annunciation_time_ms"] : 0.0, annunciationTimeMs);
+        timing_metrics_["last_annunciation_violation_ms"] = annunciationTimeMs;
+        
+        // For critical modes, annunciation timing violations are more serious
+        if (mode == AutopilotMode::GO_AROUND || mode == AutopilotMode::APPROACH) {
+            std::cerr << "CRITICAL: Annunciation timing violation for safety-critical mode " << static_cast<int>(mode) << std::endl;
+            timing_metrics_["critical_annunciation_violations_count"] = timing_metrics_.count("critical_annunciation_violations_count") ? timing_metrics_["critical_annunciation_violations_count"] + 1 : 1;
+        }
+        
+        // Continue - annunciation timing is not critical for mode engagement but is noted
+    } else {
+        // Record successful annunciation timing compliance
+        timing_metrics_["compliant_annunciations_count"] = timing_metrics_.count("compliant_annunciations_count") ? timing_metrics_["compliant_annunciations_count"] + 1 : 1;
+        timing_metrics_["best_annunciation_time_ms"] = std::min(timing_metrics_.count("best_annunciation_time_ms") ? timing_metrics_["best_annunciation_time_ms"] : 1000.0, annunciationTimeMs);
     }
     
     return result;
