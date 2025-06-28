@@ -71,7 +71,12 @@ enum class AutopilotMode {
     APPROACH,           // Approach mode for landing
     GO_AROUND,          // Go around mode
     CLIMB,              // Climb to target altitude
-    DESCENT             // Descend to target altitude
+    DESCENT,            // Descend to target altitude
+    LNAV,               // Lateral Navigation - FMS flight plan following
+    VNAV,               // Vertical Navigation - FMS vertical profile following
+    LNAV_VNAV,          // Combined lateral and vertical FMS navigation
+    APPROACH_LNAV,      // Approach mode with FMS lateral navigation
+    APPROACH_VNAV       // Approach mode with FMS vertical navigation
 };
 
 /**

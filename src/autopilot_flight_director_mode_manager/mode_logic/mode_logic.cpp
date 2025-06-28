@@ -42,6 +42,21 @@ ControlCommands ModeLogic::generateCommands(const AircraftState& state, Autopilo
         case AutopilotMode::DESCENT:
             return generateDescentCommands(state, target_value);
             
+        case AutopilotMode::LNAV:
+            return generateLNAVCommands(state, target_value);
+            
+        case AutopilotMode::VNAV:
+            return generateVNAVCommands(state, target_value);
+            
+        case AutopilotMode::LNAV_VNAV:
+            return generateLNAVVNAVCommands(state, target_value);
+            
+        case AutopilotMode::APPROACH_LNAV:
+            return generateApproachLNAVCommands(state, target_value);
+            
+        case AutopilotMode::APPROACH_VNAV:
+            return generateApproachVNAVCommands(state, target_value);
+            
         case AutopilotMode::NONE:
         default:
             // No autopilot mode active, return neutral commands
@@ -92,6 +107,21 @@ bool ModeLogic::isStateValidForMode(const AircraftState& state, AutopilotMode mo
             // Valid if not in extreme attitude and above minimum altitude
             return (state.altitude > 500.0 && 
                     std::abs(state.attitude.pitch) < 20.0 && 
+                    std::abs(state.attitude.roll) < 30.0);
+            
+        case AutopilotMode::LNAV:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_LNAV:
+            // LNAV modes require stable attitude and sufficient altitude
+            return (state.altitude > 200.0 && 
+                    std::abs(state.attitude.pitch) < 20.0 && 
+                    std::abs(state.attitude.roll) < 30.0);
+            
+        case AutopilotMode::VNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            // VNAV modes require stable attitude and sufficient altitude
+            return (state.altitude > 200.0 && 
+                    std::abs(state.attitude.pitch) < 25.0 && 
                     std::abs(state.attitude.roll) < 30.0);
             
         case AutopilotMode::NONE:
@@ -312,6 +342,197 @@ ControlCommands ModeLogic::generateDescentCommands(const AircraftState& state, d
     commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
     
     // Autopilot doesn't control throttle directly in this implementation
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateLNAVCommands(const AircraftState& state, double target_heading) {
+    ControlCommands commands;
+    
+    // LNAV mode provides lateral navigation guidance from FMS
+    // The target_heading parameter comes from FMS lateral guidance
+    
+    // Calculate heading error (handling wrap-around at 360 degrees)
+    double heading_error = target_heading - state.attitude.yaw;
+    
+    // Normalize to [-180, 180] range
+    while (heading_error > 180.0) heading_error -= 360.0;
+    while (heading_error < -180.0) heading_error += 360.0;
+    
+    // Calculate target bank angle based on heading error
+    // More aggressive turning for LNAV to follow flight plan precisely
+    double target_bank = 0.8 * heading_error;
+    
+    // Limit bank angle to reasonable range for LNAV
+    target_bank = std::max(-30.0, std::min(30.0, target_bank));
+    
+    // Set aileron command to achieve target bank
+    commands.aileron = 0.15 * (target_bank - state.attitude.roll);
+    
+    // Limit aileron command to valid range [-1.0, 1.0]
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight during turns
+    commands.rudder = 0.1 * (0.0 - state.sideslip_angle);
+    
+    // Limit rudder command to valid range [-1.0, 1.0]
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // LNAV doesn't control pitch - that's handled by altitude hold or VNAV
+    commands.elevator = 0.0;
+    
+    // LNAV doesn't control throttle
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateVNAVCommands(const AircraftState& state, double target_altitude) {
+    ControlCommands commands;
+    
+    // VNAV mode provides vertical navigation guidance from FMS
+    // Similar to altitude hold but with FMS-computed target altitude
+    
+    double altitude_error = target_altitude - state.altitude;
+    
+    // More precise control for VNAV to follow vertical flight plan
+    double target_pitch = 0.04 * altitude_error;
+    
+    // Limit target pitch to reasonable range for VNAV
+    target_pitch = std::max(-8.0, std::min(8.0, target_pitch));
+    
+    // Set elevator command to achieve target pitch
+    commands.elevator = 0.08 * (target_pitch - state.attitude.pitch);
+    
+    // Limit elevator command to valid range [-1.0, 1.0]
+    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    
+    // VNAV maintains wings level unless LNAV is also active
+    commands.aileron = -0.1 * state.attitude.roll;
+    
+    // Limit aileron command to valid range [-1.0, 1.0]
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight
+    commands.rudder = -0.1 * state.sideslip_angle;
+    
+    // Limit rudder command to valid range [-1.0, 1.0]
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // VNAV doesn't control throttle directly
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateLNAVVNAVCommands(const AircraftState& state, double target_value) {
+    ControlCommands commands;
+    
+    // Combined LNAV/VNAV mode - this would typically receive both lateral and vertical targets
+    // For this implementation, we'll use a combined approach
+    // In practice, the FMS would provide separate lateral and vertical guidance
+    
+    // This is a simplified implementation that combines heading and altitude targets
+    // Real implementation would have separate FMS interface providing both targets
+    
+    // Use heading component for lateral guidance (assuming target_value encodes both)
+    // In real implementation, this would come from FMSInterface lateral guidance
+    double target_heading = std::fmod(target_value, 360.0); // Extract heading component
+    
+    // Calculate heading error for lateral control
+    double heading_error = target_heading - state.attitude.yaw;
+    while (heading_error > 180.0) heading_error -= 360.0;
+    while (heading_error < -180.0) heading_error += 360.0;
+    
+    // Calculate target bank angle
+    double target_bank = 0.8 * heading_error;
+    target_bank = std::max(-30.0, std::min(30.0, target_bank));
+    
+    // Set aileron command for lateral guidance
+    commands.aileron = 0.15 * (target_bank - state.attitude.roll);
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // For vertical guidance, use altitude component
+    // In real implementation, this would come from FMSInterface vertical guidance
+    double target_altitude = 10000.0; // Default cruise altitude - would come from FMS
+    double altitude_error = target_altitude - state.altitude;
+    double target_pitch = 0.04 * altitude_error;
+    target_pitch = std::max(-8.0, std::min(8.0, target_pitch));
+    
+    // Set elevator command for vertical guidance
+    commands.elevator = 0.08 * (target_pitch - state.attitude.pitch);
+    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    
+    // Set rudder to maintain coordinated flight
+    commands.rudder = 0.1 * (0.0 - state.sideslip_angle);
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // LNAV/VNAV doesn't control throttle directly
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateApproachLNAVCommands(const AircraftState& state, double target_heading) {
+    ControlCommands commands;
+    
+    // Approach LNAV mode - lateral guidance for approach phase
+    // More precise than normal LNAV due to approach requirements
+    
+    // Calculate heading error
+    double heading_error = target_heading - state.attitude.yaw;
+    while (heading_error > 180.0) heading_error -= 360.0;
+    while (heading_error < -180.0) heading_error += 360.0;
+    
+    // More conservative bank angles for approach
+    double target_bank = 0.6 * heading_error;
+    target_bank = std::max(-20.0, std::min(20.0, target_bank));
+    
+    // More aggressive control response for approach precision
+    commands.aileron = 0.2 * (target_bank - state.attitude.roll);
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // Set rudder to maintain coordinated flight
+    commands.rudder = 0.15 * (0.0 - state.sideslip_angle);
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // Approach LNAV doesn't control pitch
+    commands.elevator = 0.0;
+    
+    // Approach LNAV doesn't control throttle
+    commands.throttle = 0.0;
+    
+    return commands;
+}
+
+ControlCommands ModeLogic::generateApproachVNAVCommands(const AircraftState& state, double target_altitude) {
+    ControlCommands commands;
+    
+    // Approach VNAV mode - vertical guidance for approach phase
+    // Follows glideslope or FMS vertical path for approach
+    
+    double altitude_error = target_altitude - state.altitude;
+    
+    // More aggressive control for approach precision
+    double target_pitch = 0.06 * altitude_error;
+    
+    // More restrictive pitch limits for approach
+    target_pitch = std::max(-6.0, std::min(3.0, target_pitch));
+    
+    // More aggressive pitch control for approach
+    commands.elevator = 0.12 * (target_pitch - state.attitude.pitch);
+    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    
+    // Approach VNAV maintains wings level unless approach LNAV is active
+    commands.aileron = -0.15 * state.attitude.roll;
+    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+    
+    // More aggressive rudder control for approach
+    commands.rudder = -0.15 * state.sideslip_angle;
+    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
+    
+    // Approach VNAV doesn't control throttle directly
     commands.throttle = 0.0;
     
     return commands;

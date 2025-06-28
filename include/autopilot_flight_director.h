@@ -1232,6 +1232,13 @@ private:
     ControlCommands generateClimbCommands(const AircraftState& state, double target_vertical_speed);
     ControlCommands generateDescentCommands(const AircraftState& state, double target_vertical_speed);
     
+    // FMS navigation mode logic functions
+    ControlCommands generateLNAVCommands(const AircraftState& state, double target_heading);
+    ControlCommands generateVNAVCommands(const AircraftState& state, double target_altitude);
+    ControlCommands generateLNAVVNAVCommands(const AircraftState& state, double target_value);
+    ControlCommands generateApproachLNAVCommands(const AircraftState& state, double target_heading);
+    ControlCommands generateApproachVNAVCommands(const AircraftState& state, double target_altitude);
+    
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
 };
