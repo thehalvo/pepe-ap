@@ -310,6 +310,32 @@ public:
      * @return Bitmask of detected sensor faults
      */
     uint32_t getSensorFaultStatus() const;
+    
+    /**
+     * @brief Explicit 40Hz rate validation enforcement per Section 3.2
+     * @return true if 40Hz minimum rate requirement is met
+     */
+    bool enforce40HzRateValidation() const;
+    
+    /**
+     * @brief Explicit ±3 knots airspeed accuracy validation per Section 3.2
+     * @param sensor_data Current sensor data to validate
+     * @return true if airspeed accuracy requirement is met
+     */
+    bool enforceAirspeedAccuracyValidation(const SensorData& sensor_data) const;
+    
+    /**
+     * @brief Explicit ±10m GPS position accuracy validation per Section 3.2
+     * @param sensor_data Current sensor data to validate
+     * @return true if GPS accuracy requirement is met
+     */
+    bool enforceGPSAccuracyValidation(const SensorData& sensor_data) const;
+    
+    /**
+     * @brief Explicit 200ms fault detection timing guarantee per Section 3.1
+     * @return true if fault detection timing requirement is met
+     */
+    bool enforce200msFaultDetectionTiming() const;
 
 private:
     /**

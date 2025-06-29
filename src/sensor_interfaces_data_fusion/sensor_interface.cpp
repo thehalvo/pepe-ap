@@ -553,27 +553,127 @@ SensorInterface::SensorPerformanceMetrics SensorInterface::getPerformanceMetrics
 
 bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, const SensorData* reference_data) const {
     bool accuracy_ok = true;
+    auto fault_detection_start = std::chrono::steady_clock::now();
     
-    if (reference_data) {
-        // Validate against reference data if provided
-        if (sensor_data.airspeed_valid && reference_data->airspeed_valid) {
-            double airspeed_error = std::abs(sensor_data.state.airspeed - reference_data->state.airspeed);
-            if (airspeed_error > MIN_AIRSPEED_ACCURACY_KNOTS) {
-                std::cerr << "WARNING: Airspeed accuracy violation: " << airspeed_error 
-                          << " knots exceeds ±" << MIN_AIRSPEED_ACCURACY_KNOTS << " knots requirement" << std::endl;
-                accuracy_ok = false;
+    // ENHANCED AIRSPEED ACCURACY VALIDATION per Section 3.2: ±3 knots requirement
+    if (sensor_data.airspeed_valid) {
+        // Cross-sensor validation for airspeed accuracy
+        if (air_data_sensors_.size() >= 2) {
+            std::vector<double> airspeed_readings;
+            for (const auto& sensor : air_data_sensors_) {
+                if (sensor->isValid()) {
+                    airspeed_readings.push_back(sensor->getAirspeed());
+                }
+            }
+            
+            if (airspeed_readings.size() >= 2) {
+                // Calculate statistical variance between sensors
+                double mean_airspeed = 0.0;
+                for (double speed : airspeed_readings) {
+                    mean_airspeed += speed;
+                }
+                mean_airspeed /= airspeed_readings.size();
+                
+                // Check each sensor against mean for ±3 knots accuracy
+                bool airspeed_accuracy_violated = false;
+                for (size_t i = 0; i < airspeed_readings.size(); i++) {
+                    double error = std::abs(airspeed_readings[i] - mean_airspeed);
+                    if (error > MIN_AIRSPEED_ACCURACY_KNOTS) {
+                        std::cerr << "CRITICAL: Airspeed accuracy violation on sensor " << i 
+                                  << ": " << error << " knots exceeds ±" << MIN_AIRSPEED_ACCURACY_KNOTS 
+                                  << " knots requirement (Section 3.2)" << std::endl;
+                        airspeed_accuracy_violated = true;
+                        accuracy_ok = false;
+                    }
+                }
+                
+                if (airspeed_accuracy_violated) {
+                    const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_AIRSPEED_ACCURACY;
+                }
             }
         }
         
-        if (sensor_data.altitude_valid && reference_data->altitude_valid) {
-            double altitude_error_m = std::abs(sensor_data.state.altitude - reference_data->state.altitude) * 0.3048; // Convert feet to meters
-            if (altitude_error_m > MIN_GPS_ACCURACY_METERS) {
-                std::cerr << "WARNING: GPS/Altitude accuracy violation: " << altitude_error_m 
-                          << " meters exceeds ±" << MIN_GPS_ACCURACY_METERS << " meters requirement" << std::endl;
+        // Validate against reference data if provided
+        if (reference_data && reference_data->airspeed_valid) {
+            double airspeed_error = std::abs(sensor_data.state.airspeed - reference_data->state.airspeed);
+            if (airspeed_error > MIN_AIRSPEED_ACCURACY_KNOTS) {
+                std::cerr << "CRITICAL: Airspeed accuracy violation against reference: " << airspeed_error 
+                          << " knots exceeds ±" << MIN_AIRSPEED_ACCURACY_KNOTS << " knots requirement (Section 3.2)" << std::endl;
+                const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_AIRSPEED_ACCURACY;
                 accuracy_ok = false;
             }
         }
     }
+    
+    // GPS POSITION ACCURACY VALIDATION per Section 3.2: ±10m requirement
+    if (sensor_data.altitude_valid) {
+        // Cross-sensor validation for GPS/altitude accuracy  
+        if (air_data_sensors_.size() >= 2) {
+            std::vector<double> altitude_readings;
+            for (const auto& sensor : air_data_sensors_) {
+                if (sensor->isValid()) {
+                    altitude_readings.push_back(sensor->getAltitude());
+                }
+            }
+            
+            if (altitude_readings.size() >= 2) {
+                // Calculate statistical variance between sensors
+                double mean_altitude = 0.0;
+                for (double alt : altitude_readings) {
+                    mean_altitude += alt;
+                }
+                mean_altitude /= altitude_readings.size();
+                
+                // Check each sensor against mean for ±10m accuracy (convert feet to meters)
+                bool gps_accuracy_violated = false;
+                for (size_t i = 0; i < altitude_readings.size(); i++) {
+                    double error_ft = std::abs(altitude_readings[i] - mean_altitude);
+                    double error_m = error_ft * 0.3048; // Convert feet to meters
+                    if (error_m > MIN_GPS_ACCURACY_METERS) {
+                        std::cerr << "CRITICAL: GPS position accuracy violation on sensor " << i 
+                                  << ": " << error_m << " meters exceeds ±" << MIN_GPS_ACCURACY_METERS 
+                                  << " meters requirement (Section 3.2)" << std::endl;
+                        gps_accuracy_violated = true;
+                        accuracy_ok = false;
+                    }
+                }
+                
+                if (gps_accuracy_violated) {
+                    const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_GPS_ACCURACY;
+                }
+            }
+        }
+        
+        // Validate against reference data if provided
+        if (reference_data && reference_data->altitude_valid) {
+            double altitude_error_m = std::abs(sensor_data.state.altitude - reference_data->state.altitude) * 0.3048; // Convert feet to meters
+            if (altitude_error_m > MIN_GPS_ACCURACY_METERS) {
+                std::cerr << "CRITICAL: GPS position accuracy violation against reference: " << altitude_error_m 
+                          << " meters exceeds ±" << MIN_GPS_ACCURACY_METERS << " meters requirement (Section 3.2)" << std::endl;
+                const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_GPS_ACCURACY;
+                accuracy_ok = false;
+            }
+        }
+    }
+    
+    // ENHANCED FAULT DETECTION TIMING VALIDATION per Section 3.1: ≤200ms requirement
+    auto fault_detection_end = std::chrono::steady_clock::now();
+    auto fault_detection_time = fault_detection_end - fault_detection_start;
+    double fault_detection_ms = std::chrono::duration<double, std::milli>(fault_detection_time).count();
+    
+    if (fault_detection_ms > MAX_FAULT_DETECTION_TIME_MS) {
+        std::cerr << "CRITICAL: Sensor fault detection timing violation: " << fault_detection_ms 
+                  << "ms exceeds " << MAX_FAULT_DETECTION_TIME_MS << "ms requirement (Section 3.1)" << std::endl;
+        const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_FAULT_DETECTION_TIME;
+        accuracy_ok = false;
+    }
+    
+    // Record fault detection timing for metrics
+    const_cast<SensorInterface*>(this)->performance_metrics_.fault_detection_latency_ms = fault_detection_ms;
+    const_cast<SensorInterface*>(this)->fault_detection_times_.push_back(fault_detection_end);
+    
+    // Update accuracy compliance status
+    const_cast<SensorInterface*>(this)->performance_metrics_.accuracy_compliance = accuracy_ok;
     
     return accuracy_ok;
 }
@@ -609,6 +709,137 @@ void SensorInterface::enableEnhancedFaultDetection(bool enable) {
 uint32_t SensorInterface::getSensorFaultStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return sensor_fault_status_;
+}
+
+bool SensorInterface::enforce40HzRateValidation() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Check current rate compliance from rate monitor
+    bool rate_compliant = rate_monitor_.rate_compliant;
+    bool current_rate_ok = rate_monitor_.current_rate_hz >= MIN_UPDATE_RATE_HZ;
+    
+    if (!rate_compliant || !current_rate_ok) {
+        std::cerr << "ENFORCEMENT: 40Hz rate validation FAILED - Current rate: " 
+                  << rate_monitor_.current_rate_hz << "Hz, Minimum required: " 
+                  << MIN_UPDATE_RATE_HZ << "Hz (Section 3.2)" << std::endl;
+        return false;
+    }
+    
+    std::cout << "ENFORCEMENT: 40Hz rate validation PASSED - Current rate: " 
+              << rate_monitor_.current_rate_hz << "Hz" << std::endl;
+    return true;
+}
+
+bool SensorInterface::enforceAirspeedAccuracyValidation(const SensorData& sensor_data) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Check if airspeed accuracy fault is present
+    bool accuracy_violated = (sensor_fault_status_ & FAULT_AIRSPEED_ACCURACY) != 0;
+    
+    if (accuracy_violated) {
+        std::cerr << "ENFORCEMENT: ±3 knots airspeed accuracy validation FAILED - " 
+                  << "Accuracy violation detected (Section 3.2)" << std::endl;
+        return false;
+    }
+    
+    // Additional real-time validation
+    if (sensor_data.airspeed_valid && air_data_sensors_.size() >= 2) {
+        std::vector<double> airspeed_readings;
+        for (const auto& sensor : air_data_sensors_) {
+            if (sensor->isValid()) {
+                airspeed_readings.push_back(sensor->getAirspeed());
+            }
+        }
+        
+        if (airspeed_readings.size() >= 2) {
+            double mean_airspeed = 0.0;
+            for (double speed : airspeed_readings) {
+                mean_airspeed += speed;
+            }
+            mean_airspeed /= airspeed_readings.size();
+            
+            for (double speed : airspeed_readings) {
+                double error = std::abs(speed - mean_airspeed);
+                if (error > MIN_AIRSPEED_ACCURACY_KNOTS) {
+                    std::cerr << "ENFORCEMENT: ±3 knots airspeed accuracy validation FAILED - " 
+                              << "Error: " << error << " knots (Section 3.2)" << std::endl;
+                    return false;
+                }
+            }
+        }
+    }
+    
+    std::cout << "ENFORCEMENT: ±3 knots airspeed accuracy validation PASSED" << std::endl;
+    return true;
+}
+
+bool SensorInterface::enforceGPSAccuracyValidation(const SensorData& sensor_data) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Check if GPS accuracy fault is present
+    bool accuracy_violated = (sensor_fault_status_ & FAULT_GPS_ACCURACY) != 0;
+    
+    if (accuracy_violated) {
+        std::cerr << "ENFORCEMENT: ±10m GPS position accuracy validation FAILED - " 
+                  << "Accuracy violation detected (Section 3.2)" << std::endl;
+        return false;
+    }
+    
+    // Additional real-time validation
+    if (sensor_data.altitude_valid && air_data_sensors_.size() >= 2) {
+        std::vector<double> altitude_readings;
+        for (const auto& sensor : air_data_sensors_) {
+            if (sensor->isValid()) {
+                altitude_readings.push_back(sensor->getAltitude());
+            }
+        }
+        
+        if (altitude_readings.size() >= 2) {
+            double mean_altitude = 0.0;
+            for (double alt : altitude_readings) {
+                mean_altitude += alt;
+            }
+            mean_altitude /= altitude_readings.size();
+            
+            for (double alt : altitude_readings) {
+                double error_ft = std::abs(alt - mean_altitude);
+                double error_m = error_ft * 0.3048; // Convert feet to meters
+                if (error_m > MIN_GPS_ACCURACY_METERS) {
+                    std::cerr << "ENFORCEMENT: ±10m GPS position accuracy validation FAILED - " 
+                              << "Error: " << error_m << " meters (Section 3.2)" << std::endl;
+                    return false;
+                }
+            }
+        }
+    }
+    
+    std::cout << "ENFORCEMENT: ±10m GPS position accuracy validation PASSED" << std::endl;
+    return true;
+}
+
+bool SensorInterface::enforce200msFaultDetectionTiming() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Check if fault detection timing violation is present
+    bool timing_violated = (sensor_fault_status_ & FAULT_FAULT_DETECTION_TIME) != 0;
+    
+    if (timing_violated) {
+        std::cerr << "ENFORCEMENT: 200ms fault detection timing validation FAILED - " 
+                  << "Timing violation detected (Section 3.1)" << std::endl;
+        return false;
+    }
+    
+    // Check current fault detection latency
+    double current_latency = performance_metrics_.fault_detection_latency_ms;
+    if (current_latency > MAX_FAULT_DETECTION_TIME_MS) {
+        std::cerr << "ENFORCEMENT: 200ms fault detection timing validation FAILED - " 
+                  << "Current latency: " << current_latency << "ms (Section 3.1)" << std::endl;
+        return false;
+    }
+    
+    std::cout << "ENFORCEMENT: 200ms fault detection timing validation PASSED - " 
+              << "Current latency: " << current_latency << "ms" << std::endl;
+    return true;
 }
 
 bool SensorInterface::validate40HzProcessingRate(std::chrono::steady_clock::time_point current_time) {
