@@ -110,6 +110,176 @@ public:
 };
 
 /**
+ * @brief Interface for weather radar sensor
+ * 
+ * Provides weather detection, precipitation intensity, and turbulence information
+ * for flight path planning and hazard avoidance per DO-178C requirements.
+ * 
+ * DAL: B (hazardous failure condition - weather avoidance is safety critical)
+ */
+class WeatherRadarSensor : public Sensor {
+public:
+    /**
+     * @brief Get current weather data from radar sweep
+     * @return Vector of detected weather cells
+     */
+    virtual std::vector<WeatherCell> getWeatherCells() const = 0;
+    
+    /**
+     * @brief Get radar operating mode
+     * @return Current radar mode (Weather, Turbulence, Map, etc.)
+     */
+    virtual std::string getRadarMode() const = 0;
+    
+    /**
+     * @brief Get radar range setting
+     * @return Current radar range in nautical miles
+     */
+    virtual double getRadarRange() const = 0;
+    
+    /**
+     * @brief Get radar tilt angle
+     * @return Current radar tilt angle in degrees
+     */
+    virtual Degrees getRadarTilt() const = 0;
+    
+    /**
+     * @brief Check if weather hazard is detected on current flight path
+     * @param flight_path_azimuth Current flight path azimuth in degrees
+     * @param lookahead_distance Lookahead distance in nautical miles
+     * @return true if weather hazard detected on flight path
+     */
+    virtual bool isWeatherHazardOnPath(double flight_path_azimuth, double lookahead_distance) const = 0;
+    
+    /**
+     * @brief Get maximum weather intensity in specified sector
+     * @param azimuth_center Center azimuth of sector in degrees
+     * @param azimuth_width Width of sector in degrees
+     * @param max_range Maximum range to check in nautical miles
+     * @return Maximum intensity level (0-7) in sector
+     */
+    virtual int getMaxIntensityInSector(double azimuth_center, double azimuth_width, double max_range) const = 0;
+};
+
+/**
+ * @brief Interface for radio altimeter sensor
+ * 
+ * Provides precise altitude above ground level (AGL) measurements
+ * for approach and landing operations per DO-178C requirements.
+ * 
+ * DAL: A (catastrophic failure condition - critical for landing safety)
+ */
+class RadioAltimeterSensor : public Sensor {
+public:
+    /**
+     * @brief Get radio altitude (height above ground)
+     * @return Radio altitude in feet AGL
+     */
+    virtual Feet getRadioAltitude() const = 0;
+    
+    /**
+     * @brief Get radio altitude rate of change
+     * @return Rate of altitude change in feet per minute
+     */
+    virtual double getRadioAltitudeRate() const = 0;
+    
+    /**
+     * @brief Check if radio altimeter is in valid operating range
+     * @return true if within valid measurement range (typically 0-2500 ft AGL)
+     */
+    virtual bool isInValidRange() const = 0;
+    
+    /**
+     * @brief Get radio altimeter measurement confidence
+     * @return Confidence level (0.0-1.0, 1.0 = highest confidence)
+     */
+    virtual double getMeasurementConfidence() const = 0;
+    
+    /**
+     * @brief Check for decision height alert
+     * @param decision_height Decision height setting in feet AGL
+     * @return true if at or below decision height
+     */
+    virtual bool isAtDecisionHeight(Feet decision_height) const = 0;
+    
+    /**
+     * @brief Get ground proximity warning status
+     * @return true if ground proximity warning conditions are met
+     */
+    virtual bool getGroundProximityWarning() const = 0;
+};
+
+/**
+ * @brief Interface for windshear detection sensor
+ * 
+ * Provides windshear detection and alerting for takeoff and approach
+ * phases per DO-178C requirements.
+ * 
+ * DAL: A (catastrophic failure condition - windshear can cause loss of control)
+ */
+class WindshearDetectionSensor : public Sensor {
+public:
+    enum WindshearSeverity {
+        NO_WINDSHEAR = 0,
+        CAUTION = 1,      // Caution level windshear detected
+        WARNING = 2,      // Warning level windshear detected
+        CRITICAL = 3      // Critical windshear - immediate action required
+    };
+    
+    struct WindshearData {
+        WindshearSeverity severity;
+        double intensity_knots;        // Windshear intensity in knots
+        double gradient_per_100ft;     // Wind gradient per 100 feet
+        Degrees wind_direction_deg;    // Wind direction where shear detected
+        double distance_nm;            // Distance to windshear in nautical miles
+        double altitude_agl_ft;        // Altitude AGL where shear detected
+        bool microburst_detected;      // Microburst indication
+        bool wind_gusts_detected;      // Wind gust indication
+    };
+    
+    /**
+     * @brief Get current windshear detection data
+     * @return Windshear data structure with current conditions
+     */
+    virtual WindshearData getWindshearData() const = 0;
+    
+    /**
+     * @brief Check if windshear warning is active
+     * @return true if windshear warning conditions are met
+     */
+    virtual bool isWindshearWarningActive() const = 0;
+    
+    /**
+     * @brief Check if windshear caution is active
+     * @return true if windshear caution conditions are met
+     */
+    virtual bool isWindshearCautionActive() const = 0;
+    
+    /**
+     * @brief Get windshear escape guidance
+     * @param current_airspeed Current airspeed in knots
+     * @param current_altitude Current altitude in feet
+     * @return Recommended escape maneuver guidance
+     */
+    virtual std::string getWindshearEscapeGuidance(Knots current_airspeed, Feet current_altitude) const = 0;
+    
+    /**
+     * @brief Check if in windshear-prone flight phase
+     * @param flight_phase Current flight phase
+     * @param altitude_agl Current altitude AGL in feet
+     * @return true if in windshear-susceptible flight phase
+     */
+    virtual bool isInWindshearPronePhase(const std::string& flight_phase, Feet altitude_agl) const = 0;
+    
+    /**
+     * @brief Get predictive windshear information
+     * @param lookahead_distance Lookahead distance in nautical miles
+     * @return Predicted windshear conditions ahead
+     */
+    virtual WindshearData getPredictiveWindshearData(double lookahead_distance) const = 0;
+};
+
+/**
  * @brief Sensor Interface manager
  * 
  * Manages multiple sensors and provides a unified interface
@@ -166,6 +336,27 @@ public:
     StatusCode addInertialSensor(std::unique_ptr<InertialSensor> sensor);
     
     /**
+     * @brief Add a new weather radar sensor
+     * @param sensor Pointer to the sensor to add
+     * @return Status code indicating success or failure
+     */
+    StatusCode addWeatherRadarSensor(std::unique_ptr<WeatherRadarSensor> sensor);
+    
+    /**
+     * @brief Add a new radio altimeter sensor
+     * @param sensor Pointer to the sensor to add
+     * @return Status code indicating success or failure
+     */
+    StatusCode addRadioAltimeterSensor(std::unique_ptr<RadioAltimeterSensor> sensor);
+    
+    /**
+     * @brief Add a new windshear detection sensor
+     * @param sensor Pointer to the sensor to add
+     * @return Status code indicating success or failure
+     */
+    StatusCode addWindshearDetectionSensor(std::unique_ptr<WindshearDetectionSensor> sensor);
+    
+    /**
      * @brief Get the number of valid air data sensors
      * @return Number of valid air data sensors
      */
@@ -176,6 +367,24 @@ public:
      * @return Number of valid inertial sensors
      */
     int getValidInertialSensorCount() const;
+    
+    /**
+     * @brief Get the number of valid weather radar sensors
+     * @return Number of valid weather radar sensors
+     */
+    int getValidWeatherRadarSensorCount() const;
+    
+    /**
+     * @brief Get the number of valid radio altimeter sensors
+     * @return Number of valid radio altimeter sensors
+     */
+    int getValidRadioAltimeterSensorCount() const;
+    
+    /**
+     * @brief Get the number of valid windshear detection sensors
+     * @return Number of valid windshear detection sensors
+     */
+    int getValidWindshearDetectionSensorCount() const;
     
     /**
      * @brief Run built-in tests on all sensors
@@ -387,6 +596,9 @@ private:
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
+    std::vector<std::unique_ptr<WeatherRadarSensor>> weather_radar_sensors_;
+    std::vector<std::unique_ptr<RadioAltimeterSensor>> radio_altimeter_sensors_;
+    std::vector<std::unique_ptr<WindshearDetectionSensor>> windshear_detection_sensors_;
     SensorData current_sensor_data_;
     
     // Time synchronization

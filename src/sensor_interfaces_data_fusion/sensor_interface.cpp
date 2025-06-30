@@ -18,6 +18,9 @@ SensorInterface::SensorInterface()
     current_sensor_data_.attitude_valid = false;
     current_sensor_data_.aoa_valid = false;
     current_sensor_data_.rates_valid = false;
+    current_sensor_data_.weather_radar_valid = false;
+    current_sensor_data_.radio_altimeter_valid = false;
+    current_sensor_data_.windshear_detection_valid = false;
     
     // Initialize performance metrics
     performance_metrics_.current_update_rate_hz = 0.0;
@@ -45,6 +48,9 @@ SensorInterface::~SensorInterface() {
     // Clean up resources
     air_data_sensors_.clear();
     inertial_sensors_.clear();
+    weather_radar_sensors_.clear();
+    radio_altimeter_sensors_.clear();
+    windshear_detection_sensors_.clear();
 }
 
 StatusCode SensorInterface::initialize() {
@@ -78,6 +84,39 @@ StatusCode SensorInterface::initialize() {
         } else {
             // Register sensor for time synchronization (assume 40 Hz nominal rate)
             time_sync_manager_->registerSensor(sensor->getName(), 40.0);
+        }
+    }
+    
+    // Initialize weather radar sensors and register them for time sync
+    for (auto& sensor : weather_radar_sensors_) {
+        if (sensor->initialize() != StatusCode::OK) {
+            all_initialized = false;
+            std::cerr << "Failed to initialize weather radar sensor: " << sensor->getName() << std::endl;
+        } else {
+            // Register sensor for time synchronization (weather radar typically 1-5 Hz)
+            time_sync_manager_->registerSensor(sensor->getName(), 2.0);
+        }
+    }
+    
+    // Initialize radio altimeter sensors and register them for time sync
+    for (auto& sensor : radio_altimeter_sensors_) {
+        if (sensor->initialize() != StatusCode::OK) {
+            all_initialized = false;
+            std::cerr << "Failed to initialize radio altimeter sensor: " << sensor->getName() << std::endl;
+        } else {
+            // Register sensor for time synchronization (radio altimeter typically 40 Hz)
+            time_sync_manager_->registerSensor(sensor->getName(), 40.0);
+        }
+    }
+    
+    // Initialize windshear detection sensors and register them for time sync
+    for (auto& sensor : windshear_detection_sensors_) {
+        if (sensor->initialize() != StatusCode::OK) {
+            all_initialized = false;
+            std::cerr << "Failed to initialize windshear detection sensor: " << sensor->getName() << std::endl;
+        } else {
+            // Register sensor for time synchronization (windshear detection typically 10 Hz)
+            time_sync_manager_->registerSensor(sensor->getName(), 10.0);
         }
     }
     
@@ -166,6 +205,96 @@ StatusCode SensorInterface::update() {
         }
     }
     
+    timingValidator.recordPhase("inertial_sensors_complete");
+    
+    // Read weather radar sensors with timing validation
+    for (auto& sensor : weather_radar_sensors_) {
+        auto single_sensor_start = std::chrono::steady_clock::now();
+        sensor->read();
+        auto single_sensor_time = std::chrono::steady_clock::now() - single_sensor_start;
+        double sensorReadTimeMs = std::chrono::duration<double, std::milli>(single_sensor_time).count();
+        
+        // Validate individual sensor read time (weather radar can be slower, but should be < 100ms)
+        VALIDATE_SENSOR_PROCESSING(sensor->getName(), sensorReadTimeMs);
+        
+        if (time_sync_enabled_ && sensor->isValid()) {
+            // Create timestamped sensor data for time synchronization
+            TimestampedSensorData timestamped_data;
+            // Weather radar data is stored in structured format in sensor data
+            timestamped_data.data.weather_radar_valid = true;
+            timestamped_data.timestamp = sensor->getLastUpdateTime();
+            timestamped_data.sensor_id = sensor->getName();
+            timestamped_data.is_valid = true;
+            
+            time_sync_manager_->addSensorData(timestamped_data);
+        }
+    }
+    
+    timingValidator.recordPhase("weather_radar_sensors_complete");
+    
+    // Read radio altimeter sensors with timing validation (critical for landing - DAL A)
+    for (auto& sensor : radio_altimeter_sensors_) {
+        auto single_sensor_start = std::chrono::steady_clock::now();
+        sensor->read();
+        auto single_sensor_time = std::chrono::steady_clock::now() - single_sensor_start;
+        double sensorReadTimeMs = std::chrono::duration<double, std::milli>(single_sensor_time).count();
+        
+        // Validate individual sensor read time per Section 3.2 (critical sensor - strict timing)
+        VALIDATE_SENSOR_PROCESSING(sensor->getName(), sensorReadTimeMs);
+        
+        if (time_sync_enabled_ && sensor->isValid()) {
+            // Create timestamped sensor data for time synchronization
+            TimestampedSensorData timestamped_data;
+            timestamped_data.data.radio_altimeter.radio_altitude = sensor->getRadioAltitude();
+            timestamped_data.data.radio_altimeter.radio_altitude_rate = sensor->getRadioAltitudeRate();
+            timestamped_data.data.radio_altimeter.in_valid_range = sensor->isInValidRange();
+            timestamped_data.data.radio_altimeter.measurement_confidence = sensor->getMeasurementConfidence();
+            timestamped_data.data.radio_altimeter_valid = true;
+            timestamped_data.timestamp = sensor->getLastUpdateTime();
+            timestamped_data.sensor_id = sensor->getName();
+            timestamped_data.is_valid = true;
+            
+            time_sync_manager_->addSensorData(timestamped_data);
+        }
+    }
+    
+    timingValidator.recordPhase("radio_altimeter_sensors_complete");
+    
+    // Read windshear detection sensors with timing validation (critical for safety - DAL A)
+    for (auto& sensor : windshear_detection_sensors_) {
+        auto single_sensor_start = std::chrono::steady_clock::now();
+        sensor->read();
+        auto single_sensor_time = std::chrono::steady_clock::now() - single_sensor_start;
+        double sensorReadTimeMs = std::chrono::duration<double, std::milli>(single_sensor_time).count();
+        
+        // Validate individual sensor read time per Section 3.2 (critical sensor - strict timing)
+        VALIDATE_SENSOR_PROCESSING(sensor->getName(), sensorReadTimeMs);
+        
+        if (time_sync_enabled_ && sensor->isValid()) {
+            // Create timestamped sensor data for time synchronization
+            TimestampedSensorData timestamped_data;
+            auto windshear_data = sensor->getWindshearData();
+            timestamped_data.data.windshear_detection.severity = static_cast<int>(windshear_data.severity);
+            timestamped_data.data.windshear_detection.intensity_knots = windshear_data.intensity_knots;
+            timestamped_data.data.windshear_detection.gradient_per_100ft = windshear_data.gradient_per_100ft;
+            timestamped_data.data.windshear_detection.wind_direction = windshear_data.wind_direction_deg;
+            timestamped_data.data.windshear_detection.distance_nm = windshear_data.distance_nm;
+            timestamped_data.data.windshear_detection.altitude_agl_ft = windshear_data.altitude_agl_ft;
+            timestamped_data.data.windshear_detection.microburst_detected = windshear_data.microburst_detected;
+            timestamped_data.data.windshear_detection.wind_gusts_detected = windshear_data.wind_gusts_detected;
+            timestamped_data.data.windshear_detection.warning_active = sensor->isWindshearWarningActive();
+            timestamped_data.data.windshear_detection.caution_active = sensor->isWindshearCautionActive();
+            timestamped_data.data.windshear_detection_valid = true;
+            timestamped_data.timestamp = sensor->getLastUpdateTime();
+            timestamped_data.sensor_id = sensor->getName();
+            timestamped_data.is_valid = true;
+            
+            time_sync_manager_->addSensorData(timestamped_data);
+        }
+    }
+    
+    timingValidator.recordPhase("windshear_detection_sensors_complete");
+    
     // Create new sensor data
     SensorData new_sensor_data;
     
@@ -175,6 +304,9 @@ StatusCode SensorInterface::update() {
     new_sensor_data.attitude_valid = false;
     new_sensor_data.aoa_valid = false;
     new_sensor_data.rates_valid = false;
+    new_sensor_data.weather_radar_valid = false;
+    new_sensor_data.radio_altimeter_valid = false;
+    new_sensor_data.windshear_detection_valid = false;
     
     // Process air data sensors
     int valid_air_data_count = 0;
@@ -226,6 +358,122 @@ StatusCode SensorInterface::update() {
         }
     }
     
+    // Process weather radar sensors  
+    int valid_weather_radar_count = 0;
+    WeatherRadarData fused_weather_radar;
+    std::vector<WeatherRadarSensor::WeatherCell> all_weather_cells;
+    double total_radar_range = 0.0;
+    double total_radar_tilt = 0.0;
+    int max_intensity_overall = 0;
+    bool weather_hazard_detected = false;
+    
+    for (const auto& sensor : weather_radar_sensors_) {
+        if (sensor->isValid()) {
+            valid_weather_radar_count++;
+            
+            // Accumulate weather cells from all radars
+            auto weather_cells = sensor->getWeatherCells();
+            all_weather_cells.insert(all_weather_cells.end(), weather_cells.begin(), weather_cells.end());
+            
+            total_radar_range += sensor->getRadarRange();
+            total_radar_tilt += sensor->getRadarTilt();
+            
+            // Track maximum intensity and hazards
+            for (const auto& cell : weather_cells) {
+                if (cell.intensity_level > max_intensity_overall) {
+                    max_intensity_overall = cell.intensity_level;
+                }
+                if (cell.intensity_level >= 4) {  // Level 4+ considered hazardous
+                    weather_hazard_detected = true;
+                }
+            }
+        }
+    }
+    
+    // Process radio altimeter sensors (critical for landing - use most conservative approach)
+    int valid_radio_altimeter_count = 0;
+    RadioAltimeterData fused_radio_altimeter;
+    double total_radio_altitude = 0.0;
+    double total_radio_altitude_rate = 0.0;
+    double min_measurement_confidence = 1.0;
+    bool any_ground_proximity_warning = false;
+    bool any_at_decision_height = false;
+    bool all_in_valid_range = true;
+    
+    for (const auto& sensor : radio_altimeter_sensors_) {
+        if (sensor->isValid()) {
+            valid_radio_altimeter_count++;
+            
+            total_radio_altitude += sensor->getRadioAltitude();
+            total_radio_altitude_rate += sensor->getRadioAltitudeRate();
+            
+            // For safety-critical functions, use most conservative values
+            if (sensor->getMeasurementConfidence() < min_measurement_confidence) {
+                min_measurement_confidence = sensor->getMeasurementConfidence();
+            }
+            
+            if (sensor->getGroundProximityWarning()) {
+                any_ground_proximity_warning = true;
+            }
+            
+            if (!sensor->isInValidRange()) {
+                all_in_valid_range = false;
+            }
+        }
+    }
+    
+    // Process windshear detection sensors (critical for safety - use most conservative approach)
+    int valid_windshear_detection_count = 0;
+    WindshearDetectionData fused_windshear_detection;
+    WindshearDetectionSensor::WindshearSeverity max_severity = WindshearDetectionSensor::WindshearSeverity::NO_WINDSHEAR;
+    double max_intensity_knots = 0.0;
+    double max_gradient_per_100ft = 0.0;
+    bool any_warning_active = false;
+    bool any_caution_active = false;
+    bool any_microburst_detected = false;
+    bool any_wind_gusts_detected = false;
+    
+    for (const auto& sensor : windshear_detection_sensors_) {
+        if (sensor->isValid()) {
+            valid_windshear_detection_count++;
+            
+            auto windshear_data = sensor->getWindshearData();
+            
+            // For safety-critical warnings, use most conservative (highest severity) values
+            if (windshear_data.severity > max_severity) {
+                max_severity = windshear_data.severity;
+                fused_windshear_detection.wind_direction = windshear_data.wind_direction_deg;
+                fused_windshear_detection.distance_nm = windshear_data.distance_nm;
+                fused_windshear_detection.altitude_agl_ft = windshear_data.altitude_agl_ft;
+            }
+            
+            if (windshear_data.intensity_knots > max_intensity_knots) {
+                max_intensity_knots = windshear_data.intensity_knots;
+            }
+            
+            if (windshear_data.gradient_per_100ft > max_gradient_per_100ft) {
+                max_gradient_per_100ft = windshear_data.gradient_per_100ft;
+            }
+            
+            // Any sensor detecting these conditions triggers the alert
+            if (sensor->isWindshearWarningActive()) {
+                any_warning_active = true;
+            }
+            
+            if (sensor->isWindshearCautionActive()) {
+                any_caution_active = true;
+            }
+            
+            if (windshear_data.microburst_detected) {
+                any_microburst_detected = true;
+            }
+            
+            if (windshear_data.wind_gusts_detected) {
+                any_wind_gusts_detected = true;
+            }
+        }
+    }
+    
     timingValidator.recordPhase("inertial_sensors_complete");
     
     // Calculate averages from valid sensors with fusion timing validation
@@ -266,6 +514,59 @@ StatusCode SensorInterface::update() {
         
         new_sensor_data.attitude_valid = true;
         new_sensor_data.rates_valid = true;
+    }
+    
+    // Process weather radar sensor data (fusion combines all radar data)
+    if (valid_weather_radar_count > 0) {
+        fused_weather_radar.weather_cells = all_weather_cells;
+        fused_weather_radar.radar_range_nm = total_radar_range / valid_weather_radar_count;
+        fused_weather_radar.radar_tilt = total_radar_tilt / valid_weather_radar_count;
+        fused_weather_radar.weather_hazard_on_path = weather_hazard_detected;
+        fused_weather_radar.max_intensity_ahead = max_intensity_overall;
+        
+        new_sensor_data.weather_radar = fused_weather_radar;
+        new_sensor_data.weather_radar_valid = true;
+    }
+    
+    // Process radio altimeter sensor data (use averaged values with conservative safety flags)
+    if (valid_radio_altimeter_count > 0) {
+        fused_radio_altimeter.radio_altitude = total_radio_altitude / valid_radio_altimeter_count;
+        fused_radio_altimeter.radio_altitude_rate = total_radio_altitude_rate / valid_radio_altimeter_count;
+        fused_radio_altimeter.measurement_confidence = min_measurement_confidence;
+        fused_radio_altimeter.ground_proximity_warning = any_ground_proximity_warning;
+        fused_radio_altimeter.at_decision_height = any_at_decision_height;
+        fused_radio_altimeter.in_valid_range = all_in_valid_range;
+        
+        new_sensor_data.radio_altimeter = fused_radio_altimeter;
+        new_sensor_data.radio_altimeter_valid = true;
+    }
+    
+    // Process windshear detection sensor data (use most conservative/severe values for safety)
+    if (valid_windshear_detection_count > 0) {
+        fused_windshear_detection.severity = static_cast<int>(max_severity);
+        fused_windshear_detection.intensity_knots = max_intensity_knots;
+        fused_windshear_detection.gradient_per_100ft = max_gradient_per_100ft;
+        fused_windshear_detection.microburst_detected = any_microburst_detected;
+        fused_windshear_detection.wind_gusts_detected = any_wind_gusts_detected;
+        fused_windshear_detection.warning_active = any_warning_active;
+        fused_windshear_detection.caution_active = any_caution_active;
+        
+        // Generate escape guidance if warning is active
+        if (any_warning_active && valid_windshear_detection_count > 0) {
+            // Use first valid sensor for escape guidance (they should be consistent)
+            for (const auto& sensor : windshear_detection_sensors_) {
+                if (sensor->isValid() && sensor->isWindshearWarningActive()) {
+                    fused_windshear_detection.escape_guidance = sensor->getWindshearEscapeGuidance(
+                        new_sensor_data.state.airspeed, 
+                        new_sensor_data.state.altitude
+                    );
+                    break;
+                }
+            }
+        }
+        
+        new_sensor_data.windshear_detection = fused_windshear_detection;
+        new_sensor_data.windshear_detection_valid = true;
     }
     
     auto fusion_time = std::chrono::steady_clock::now() - fusion_start;
@@ -382,6 +683,36 @@ StatusCode SensorInterface::addInertialSensor(std::unique_ptr<InertialSensor> se
     return StatusCode::OK;
 }
 
+StatusCode SensorInterface::addWeatherRadarSensor(std::unique_ptr<WeatherRadarSensor> sensor) {
+    if (!sensor) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    
+    std::lock_guard<std::mutex> lock(mutex_);
+    weather_radar_sensors_.push_back(std::move(sensor));
+    return StatusCode::OK;
+}
+
+StatusCode SensorInterface::addRadioAltimeterSensor(std::unique_ptr<RadioAltimeterSensor> sensor) {
+    if (!sensor) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    
+    std::lock_guard<std::mutex> lock(mutex_);
+    radio_altimeter_sensors_.push_back(std::move(sensor));
+    return StatusCode::OK;
+}
+
+StatusCode SensorInterface::addWindshearDetectionSensor(std::unique_ptr<WindshearDetectionSensor> sensor) {
+    if (!sensor) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    
+    std::lock_guard<std::mutex> lock(mutex_);
+    windshear_detection_sensors_.push_back(std::move(sensor));
+    return StatusCode::OK;
+}
+
 int SensorInterface::getValidAirDataSensorCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -393,6 +724,27 @@ int SensorInterface::getValidInertialSensorCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
     return std::count_if(inertial_sensors_.begin(), inertial_sensors_.end(),
+                        [](const auto& sensor) { return sensor->isValid(); });
+}
+
+int SensorInterface::getValidWeatherRadarSensorCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    return std::count_if(weather_radar_sensors_.begin(), weather_radar_sensors_.end(),
+                        [](const auto& sensor) { return sensor->isValid(); });
+}
+
+int SensorInterface::getValidRadioAltimeterSensorCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    return std::count_if(radio_altimeter_sensors_.begin(), radio_altimeter_sensors_.end(),
+                        [](const auto& sensor) { return sensor->isValid(); });
+}
+
+int SensorInterface::getValidWindshearDetectionSensorCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    return std::count_if(windshear_detection_sensors_.begin(), windshear_detection_sensors_.end(),
                         [](const auto& sensor) { return sensor->isValid(); });
 }
 

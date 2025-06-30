@@ -134,6 +134,63 @@ struct ControlCommands {
     double throttle = 0.0;   // Throttle command (0.0 to 1.0)
 };
 
+// Forward declarations
+class WeatherRadarSensor;
+
+/**
+ * @brief Weather cell structure for weather radar data
+ */
+struct WeatherCell {
+    double range_nm;           // Range to weather cell in nautical miles
+    double azimuth_deg;        // Azimuth angle in degrees (0 = nose)
+    double elevation_deg;      // Elevation angle in degrees
+    int intensity_level;       // Weather intensity (0-7, 0=clear, 7=extreme)
+    bool turbulence_detected;  // Turbulence indication
+    double cell_top_altitude_ft;  // Top of weather cell altitude in feet
+    double cell_base_altitude_ft; // Base of weather cell altitude in feet
+};
+
+/**
+ * @brief Weather radar data structure
+ */
+struct WeatherRadarData {
+    std::vector<WeatherCell> weather_cells;
+    std::string radar_mode = "WEATHER";
+    double radar_range_nm = 160.0;    // Radar range in nautical miles
+    Degrees radar_tilt = 0.0;         // Radar tilt angle in degrees
+    bool weather_hazard_on_path = false;
+    int max_intensity_ahead = 0;      // Max weather intensity ahead (0-7)
+};
+
+/**
+ * @brief Radio altimeter data structure
+ */
+struct RadioAltimeterData {
+    Feet radio_altitude = 0.0;           // Radio altitude in feet AGL
+    double radio_altitude_rate = 0.0;    // Rate of change in feet per minute
+    bool in_valid_range = false;         // Within valid measurement range
+    double measurement_confidence = 0.0; // Confidence level (0.0-1.0)
+    bool at_decision_height = false;     // At or below decision height
+    bool ground_proximity_warning = false; // Ground proximity warning active
+};
+
+/**
+ * @brief Windshear detection data structure
+ */
+struct WindshearDetectionData {
+    int severity = 0;                    // Windshear severity (0-3)
+    double intensity_knots = 0.0;        // Windshear intensity in knots
+    double gradient_per_100ft = 0.0;     // Wind gradient per 100 feet
+    Degrees wind_direction = 0.0;        // Wind direction where shear detected
+    double distance_nm = 0.0;            // Distance to windshear in nautical miles
+    double altitude_agl_ft = 0.0;        // Altitude AGL where shear detected
+    bool microburst_detected = false;    // Microburst indication
+    bool wind_gusts_detected = false;    // Wind gust indication
+    bool warning_active = false;         // Windshear warning active
+    bool caution_active = false;         // Windshear caution active
+    std::string escape_guidance = "";    // Escape maneuver guidance
+};
+
 /**
  * @brief Sensor data structure including flags for validity
  */
@@ -145,6 +202,17 @@ struct SensorData {
     bool aoa_valid = false;
     bool rates_valid = false;
     bool gps_valid = false;
+    
+    // New sensor data for weather radar, radio altimeter, and windshear detection
+    WeatherRadarData weather_radar;
+    bool weather_radar_valid = false;
+    
+    RadioAltimeterData radio_altimeter;
+    bool radio_altimeter_valid = false;
+    
+    WindshearDetectionData windshear_detection;
+    bool windshear_detection_valid = false;
+    
     TimePoint timestamp = std::chrono::steady_clock::now(); // Timestamp when data was acquired
 };
 
