@@ -59,6 +59,11 @@ struct EnvelopeLimits {
     LimitRange max_pitch_down_deg = {15.0, 20.0};             // Maximum pitch down angle
     LimitRange max_load_factor_g = {2.5, 3.0};                // Maximum load factor
     LimitRange min_load_factor_g = {-0.5, -1.0};              // Minimum load factor
+    
+    // DO-178C Section 4.2 specific parameters
+    double vmo_overspeed_margin_knots = 5.0;                  // VMO-5 knots prevention margin
+    double aoa_control_accuracy_deg = 0.5;                    // ±0.5° AoA control accuracy requirement
+    double max_operating_speed = 350.0;                       // VMO (Maximum Operating Speed)
 };
 
 /**

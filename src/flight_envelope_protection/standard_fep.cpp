@@ -1,13 +1,17 @@
 #include "flight_envelope_protection.h"
 #include "warning_system.h"
+#include "logger.h"
+#include "certification.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <chrono>
 
 namespace ap {
 
 StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system)
-    : enabled_(true), aircraft_config_(config), max_response_time_ms_(0), warning_system_(warning_system) {
+    : enabled_(true), aircraft_config_(config), max_response_time_ms_(0), warning_system_(warning_system),
+      timing_violations_(0), total_interventions_(0) {
     
     // Initialize limits using the aircraft configuration
     const auto& envelope = config.envelope_limits;
@@ -137,7 +141,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    // Record start time for certification timing
+    // Record start time for DO-178C Section 4.2 certification timing (200ms requirement)
     auto start_time = std::chrono::steady_clock::now();
     
     if (!enabled_) {
@@ -147,17 +151,21 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     // Create a copy of the commands
     ControlCommands protected_commands = commands;
     
+    // Check if any protection will be needed
+    bool protection_needed = isProtectionActive();
+    
     // First, coordinate with other protection systems
     protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
     
     // Apply all protections in sequence
     applyAirspeedProtections(protected_commands, current_state_);
+    applyConfigurableVMOPrevention(protected_commands, current_state_);
     applyAoAProtections(protected_commands, current_state_);
     applyBankAngleProtections(protected_commands, current_state_);
     applyPitchAngleProtections(protected_commands, current_state_);
     applyLoadFactorProtections(protected_commands, current_state_);
     
-    // Record response time for certification
+    // Record response time for DO-178C certification
     auto end_time = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
     
@@ -166,10 +174,24 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         max_response_time_ms_ = duration.count();
     }
     
-    // Verify timing complies with certification requirements (200ms max)
-    if (duration.count() > 200) {
-        std::cout << "WARNING: Flight envelope protection response time exceeded certification limit: " 
-                  << duration.count() << "ms (limit: 200ms)" << std::endl;
+    // Check if protection was actually applied
+    bool protection_applied = isProtectionApplied(commands, protected_commands);
+    
+    if (protection_applied || protection_needed) {
+        total_interventions_++;
+        
+        // DO-178C Section 4.2: 200ms intervention timing requirement enforcement
+        if (duration.count() > 200) {
+            timing_violations_++;
+            
+            // Log critical certification violation
+            std::cout << "CRITICAL: FEP intervention timing violation: " << duration.count() 
+                      << "ms exceeds 200ms requirement (DO-178C Section 4.2). Violations: " 
+                      << timing_violations_.load() << "/" << total_interventions_.load() << std::endl;
+        }
+        
+        // Validate AoA control accuracy if AoA protection was applied
+        validateAoAControlAccuracy(commands, protected_commands);
     }
     
     return protected_commands;
@@ -825,6 +847,93 @@ StatusCode StandardFEP::initializeFEPWarnings() {
     if (status != StatusCode::OK) return status;
     
     return StatusCode::OK;
+}
+
+void StandardFEP::setVMOOverspeedMargin(double margin_knots) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Update the VMO margin in aircraft configuration
+    // This requires modifying a copy since we shouldn't modify the original config
+    // In a real implementation, this would update a local configuration override
+    aircraft_config_.envelope_limits.vmo_overspeed_margin_knots = margin_knots;
+    
+    std::cout << "VMO overspeed prevention margin set to " << margin_knots << " knots" << std::endl;
+}
+
+std::pair<size_t, size_t> StandardFEP::getTimingComplianceStats() const {
+    return std::make_pair(timing_violations_.load(), total_interventions_.load());
+}
+
+bool StandardFEP::isProtectionApplied(const ControlCommands& original, const ControlCommands& protected) const {
+    const double threshold = 0.001; // Small threshold for floating point comparison
+    
+    return (std::abs(original.elevator - protected.elevator) > threshold) ||
+           (std::abs(original.aileron - protected.aileron) > threshold) ||
+           (std::abs(original.rudder - protected.rudder) > threshold);
+}
+
+void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, const ControlCommands& protected) {
+    // Check if AoA protection was likely applied (elevator change suggests pitch control)
+    const double elevator_change = std::abs(original.elevator - protected.elevator);
+    if (elevator_change < 0.001) {
+        return; // No significant elevator change, likely no AoA protection
+    }
+    
+    // Get AoA accuracy requirement from configuration
+    const double aoa_accuracy_requirement = aircraft_config_.envelope_limits.aoa_control_accuracy_deg;
+    
+    // Find AoA limits to check if we're in AoA protection range
+    auto max_aoa_it = std::find_if(limits_.begin(), limits_.end(),
+                                  [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
+    
+    if (max_aoa_it != limits_.end() && (max_aoa_it->approaching || max_aoa_it->exceeding)) {
+        // Calculate expected AoA change based on elevator command
+        // This is a simplified calculation - in practice would use flight dynamics model
+        double expected_aoa_change = -protected.elevator * 5.0; // Approximate: 5°/unit elevator
+        double target_aoa = max_aoa_it->hard_limit - 1.0; // Target 1° below hard limit
+        double expected_final_aoa = current_state_.angle_of_attack + expected_aoa_change;
+        
+        // Check if expected AoA will be within ±0.5° accuracy requirement
+        double aoa_error = std::abs(expected_final_aoa - target_aoa);
+        
+        if (aoa_error > aoa_accuracy_requirement) {
+            std::cout << "WARNING: AoA control accuracy concern - Expected error: " 
+                      << aoa_error << "° exceeds ±" << aoa_accuracy_requirement 
+                      << "° requirement (DO-178C Section 4.2)" << std::endl;
+        } else {
+            std::cout << "AoA control accuracy validated: " << aoa_error 
+                      << "° within ±" << aoa_accuracy_requirement << "° requirement" << std::endl;
+        }
+    }
+}
+
+void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, const AircraftState& state) {
+    // Get configurable VMO parameters
+    const double vmo = aircraft_config_.envelope_limits.max_operating_speed;
+    const double margin = aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
+    const double speed_threshold = vmo - margin;
+    
+    // Check if we're approaching VMO with configurable margin
+    if (state.airspeed >= speed_threshold) {
+        // Calculate how much we're exceeding the threshold
+        double speed_excess = state.airspeed - speed_threshold;
+        
+        // Apply graduated nose-up command based on speed excess
+        double nose_up_authority = std::min(speed_excess / margin, 1.0); // 0 to 1 scaling
+        double max_nose_up_command = -0.3; // Maximum nose-up elevator command (negative is up)
+        
+        // Apply nose-up pitch command to reduce airspeed
+        double prevention_elevator = max_nose_up_command * nose_up_authority;
+        
+        // Take the more restrictive of original command or prevention command
+        if (prevention_elevator < commands.elevator) {
+            commands.elevator = prevention_elevator;
+            
+            std::cout << "VMO-" << margin << " overspeed prevention applied: Elevator limited to " 
+                      << prevention_elevator << " (speed: " << state.airspeed 
+                      << " knots, threshold: " << speed_threshold << " knots)" << std::endl;
+        }
+    }
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

@@ -226,8 +226,42 @@ public:
      * @param hard_limit Hard limit value
      */
     void setLimit(LimitType type, double soft_limit, double hard_limit);
+    
+    /**
+     * @brief Set VMO overspeed prevention margin (DO-178C Section 4.2)
+     * @param margin_knots Margin in knots below VMO to trigger prevention
+     */
+    void setVMOOverspeedMargin(double margin_knots);
+    
+    /**
+     * @brief Get timing compliance statistics
+     * @return Pair of (violations, total_interventions)
+     */
+    std::pair<size_t, size_t> getTimingComplianceStats() const;
 
 private:
+    /**
+     * @brief Check if protection was applied to control commands
+     * @param original Original commands
+     * @param protected Protected commands
+     * @return true if protection was applied, false otherwise
+     */
+    bool isProtectionApplied(const ControlCommands& original, const ControlCommands& protected) const;
+    
+    /**
+     * @brief Validate AoA control accuracy according to DO-178C Section 4.2 (±0.5° requirement)
+     * @param original Original commands
+     * @param protected Protected commands
+     */
+    void validateAoAControlAccuracy(const ControlCommands& original, const ControlCommands& protected);
+    
+    /**
+     * @brief Apply configurable VMO overspeed prevention
+     * @param commands Control commands to protect
+     * @param state Current aircraft state
+     */
+    void applyConfigurableVMOPrevention(ControlCommands& commands, const AircraftState& state);
+    
     /**
      * @brief Update a specific limit with the current aircraft state
      * @param limit Limit to update
@@ -327,6 +361,10 @@ private:
     // Timing measurements for certification
     std::chrono::steady_clock::time_point last_update_time_;
     uint32_t max_response_time_ms_;
+    
+    // DO-178C Section 4.2 compliance tracking
+    std::atomic<size_t> timing_violations_;
+    std::atomic<size_t> total_interventions_;
     
     mutable std::mutex mutex_;
 };
