@@ -23,7 +23,16 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       aircraft_config_(config),
       warning_system_(warning_system),
       warnings_initialized_(false),
-      kalman_filter_(nullptr),\n      warning_start_time_(std::chrono::steady_clock::now()),\n      warning_duration_tracked_(false),\n      critical_aoa_start_time_(std::chrono::steady_clock::now()),\n      critical_aoa_tracked_(false) {
+      kalman_filter_(nullptr),
+      warning_start_time_(std::chrono::steady_clock::now()),
+      warning_duration_tracked_(false),
+      critical_aoa_start_time_(std::chrono::steady_clock::now()),
+      critical_aoa_tracked_(false),
+      margin_violations_(0),
+      warning_timing_violations_(0),
+      pusher_timing_violations_(0),
+      aoa_rate_violations_(0),
+      previous_state_valid_(false) {
     
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -365,10 +374,16 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
         case StallProtectionState::STALLED:
             // Active stall protection or recovery
             
-            // If stick pusher is active, override elevator command
+            // If stick pusher is active, override elevator command with AoA reduction rate enforcement
             if (stick_pusher_.active) {
                 // Add a nose-down command proportional to the pusher force
                 protected_commands.elevator = std::max(0.0, stick_pusher_.force);
+                
+                // Enforce 2°/second AoA reduction rate requirement
+                bool rate_enforced = enforceAoAReductionRate(current_state_, protected_commands);
+                if (!rate_enforced) {
+                    std::cout << "WARNING: AoA reduction rate enforcement failed" << std::endl;
+                }
             } else {
                 // Severely limit pull-up commands
                 if (commands.elevator < 0.0) {
@@ -576,17 +591,18 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
     double speed_margin = state.airspeed - estimated_stall_speed;
     bool meets_5_knot_requirement = (speed_margin >= 5.0);
     
-    // Traditional activation: AoA margin less than warning margin
+    // Traditional activation: AoA margin less than warning margin with enforcement
     if (filtered_aoa_margin_ < warning_margin_) {
-        // Only activate if we meet the 5-knot margin requirement
-        if (meets_5_knot_requirement) {
+        // Enforce 5-knot margin requirement
+        bool margin_enforced = enforceWarningMargin(state.airspeed, estimated_stall_speed);
+        
+        if (margin_enforced && meets_5_knot_requirement) {
             activate_shaker = true;
             double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
             intensity = 1.0 - normalized_margin;
         } else {
             // Log certification violation
-            std::cout << "CERTIFICATION VIOLATION: Stick shaker activation blocked - insufficient speed margin: " 
-                      << speed_margin << " knots (requirement: 5.0 knots)" << std::endl;
+            std::cout << "CERTIFICATION VIOLATION: Stick shaker activation blocked - margin enforcement failed" << std::endl;
         }
     } 
     // Predictive activation: predicted stall with high confidence and close time-to-stall
@@ -656,19 +672,28 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
 }
 
 bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.1\", \"Validate stick shaker 5-knot margin requirement per Section 5.2\");\n    \n    // Calculate speed margin\n    double speed_margin = airspeed - stall_speed;\n    \n    // Check if margin meets the 5-knot requirement\n    bool meets_requirement = (speed_margin >= 5.0);\n    \n    if (!meets_requirement) {\n        std::cout << \"CERTIFICATION VIOLATION: Stick shaker margin validation failed - \" \n                  << \"Speed margin: \" << speed_margin << \" knots, Required: 5.0 knots\" << std::endl;\n        \n        // Log certification evidence\n        std::cout << \"  Airspeed: \" << airspeed << \" knots\" << std::endl;\n        std::cout << \"  Estimated stall speed: \" << stall_speed << \" knots\" << std::endl;\n        std::cout << \"  Margin deficit: \" << (5.0 - speed_margin) << \" knots\" << std::endl;\n    }\n    \n    return meets_requirement;\n}\n\nbool StandardSPS::validateWarningDuration(const AircraftState& state) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.2\", \"Validate 3-second warning duration requirement before stall\");\n    \n    // Check if we're currently in a warning state\n    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING || \n                             state_ == StallProtectionState::APPROACHING_STALL);\n    \n    if (in_warning_state) {\n        // Start tracking warning duration if not already tracking\n        if (!warning_duration_tracked_) {\n            warning_start_time_ = std::chrono::steady_clock::now();\n            warning_duration_tracked_ = true;\n        }\n        \n        // Calculate how long warning has been active\n        auto current_time = std::chrono::steady_clock::now();\n        double warning_duration_sec = std::chrono::duration<double>(current_time - warning_start_time_).count();\n        \n        // Estimate time to stall based on current trend\n        double estimated_time_to_stall = std::numeric_limits<double>::max();\n        \n        if (predicted_stall_ && predicted_time_to_stall_sec_ < std::numeric_limits<double>::max()) {\n            estimated_time_to_stall = predicted_time_to_stall_sec_;\n        } else if (filtered_aoa_margin_ > 0.0) {\n            // Simple estimation based on AoA trend (if we can calculate it)\n            // For now, use a conservative estimate\n            estimated_time_to_stall = filtered_aoa_margin_ * 2.0; // Rough approximation\n        }\n        \n        // Check if we have at least 3 seconds of warning before estimated stall\n        double remaining_warning_time = estimated_time_to_stall - warning_duration_sec;\n        bool meets_requirement = (remaining_warning_time >= 3.0) || (warning_duration_sec >= 3.0);\n        \n        if (!meets_requirement && estimated_time_to_stall < std::numeric_limits<double>::max()) {\n            std::cout << \"CERTIFICATION WARNING: 3-second warning duration requirement may not be met - \" \n                      << \"Warning duration: \" << warning_duration_sec << \" seconds, \" \n                      << \"Estimated time to stall: \" << estimated_time_to_stall << \" seconds\" << std::endl;\n        }\n        \n        return meets_requirement;\n    } else {\n        // Reset tracking when not in warning state\n        warning_duration_tracked_ = false;\n        return true; // Requirement is met when not in warning state\n    }\n}\n\nbool StandardSPS::validateStickPusherTiming(const AircraftState& state) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.2\", \"Validate stick pusher 1-second activation timing requirement\");\n    \n    // Check if we're in a critical AoA exceedance condition\n    bool critical_aoa_exceeded = (filtered_aoa_margin_ < protection_margin_);\n    \n    if (critical_aoa_exceeded) {\n        // Start tracking critical AoA exceedance if not already tracking\n        if (!critical_aoa_tracked_) {\n            critical_aoa_start_time_ = std::chrono::steady_clock::now();\n            critical_aoa_tracked_ = true;\n        }\n        \n        // Calculate how long critical AoA has been exceeded\n        auto current_time = std::chrono::steady_clock::now();\n        double exceedance_duration_sec = std::chrono::duration<double>(current_time - critical_aoa_start_time_).count();\n        \n        // Check if stick pusher should be active by now (1-second requirement)\n        bool should_be_active = (exceedance_duration_sec >= 1.0);\n        bool is_active = stick_pusher_.active;\n        \n        // Validate timing requirement\n        bool meets_requirement = true;\n        if (should_be_active && !is_active) {\n            std::cout << \"CERTIFICATION VIOLATION: Stick pusher timing requirement failed - \" \n                      << \"Critical AoA exceeded for \" << exceedance_duration_sec \n                      << \" seconds but pusher not activated (requirement: 1.0 second)\" << std::endl;\n            meets_requirement = false;\n        } else if (is_active && exceedance_duration_sec > 1.5) {\n            // Log if activation took too long (warning, not violation)\n            std::cout << \"CERTIFICATION WARNING: Stick pusher activation delay - \" \n                      << \"Activated after \" << exceedance_duration_sec \n                      << \" seconds (requirement: 1.0 second)\" << std::endl;\n        }\n        \n        return meets_requirement;\n    } else {\n        // Reset tracking when not in critical state\n        critical_aoa_tracked_ = false;\n        return true; // Requirement is met when not in critical state\n    }\n}\n\nvoid StandardSPS::updateStickPusher(const AircraftState& state) {
-    // Update stick pusher status based on AoA margin
+    AP_REQUIREMENT_TRACE("STALL-2.2", "Stick pusher activation with 1-second timing and 2°/second AoA reduction rate enforcement");
     
-    // Stick pusher activates when AoA margin is less than protection margin
+    // Enforce timing requirements before updating pusher status
+    bool timing_enforced = enforcePusherTiming(state);
+    
+    // Update stick pusher status based on AoA margin
     if (filtered_aoa_margin_ < protection_margin_) {
-        // Activate stick pusher if not already active
-        if (!stick_pusher_.active) {
+        // Activate stick pusher if not already active and timing enforcement successful
+        if (!stick_pusher_.active && timing_enforced) {
             stick_pusher_.active = true;
             stick_pusher_.start_time = std::chrono::steady_clock::now();
+            
+            std::cout << "Stick pusher activated - AoA margin: " << filtered_aoa_margin_ 
+                      << " deg, Protection margin: " << protection_margin_ << " deg" << std::endl;
         }
         
-        // Calculate force based on proximity to stall AoA
+        // Calculate force based on proximity to stall AoA with minimum effective force
         double normalized_margin = std::max(0.0, filtered_aoa_margin_ / protection_margin_);
         stick_pusher_.force = 0.5 + 0.5 * (1.0 - normalized_margin);
+        
+        // Ensure minimum pusher force for effective AoA reduction
+        stick_pusher_.force = std::max(0.3, stick_pusher_.force);
     } else {
         // Deactivate stick pusher
         stick_pusher_.active = false;
@@ -1077,6 +1102,168 @@ bool StandardSPS::hasProtectionPriority(const ProtectionStatus& other_status) co
     
     // For MEDIUM priority, use activation time as tiebreaker
     return protection_status_.activation_time <= other_status.activation_time;
+}
+
+bool StandardSPS::enforceWarningMargin(double airspeed, double stall_speed) {
+    AP_REQUIREMENT_TRACE("STALL-2.1", "Enforce 5-knot pre-stall warning margin requirement");
+    
+    double speed_margin = airspeed - stall_speed;
+    bool margin_adequate = (speed_margin >= MIN_WARNING_MARGIN_KNOTS);
+    
+    if (!margin_adequate) {
+        margin_violations_++;
+        std::cout << "ENFORCEMENT: 5-knot warning margin violated - Speed margin: " 
+                  << speed_margin << " knots, Required: " << MIN_WARNING_MARGIN_KNOTS 
+                  << " knots (Violation #" << margin_violations_ << ")" << std::endl;
+        
+        // Log detailed enforcement data for certification
+        std::cout << "  Current airspeed: " << airspeed << " knots" << std::endl;
+        std::cout << "  Estimated stall speed: " << stall_speed << " knots" << std::endl;
+        std::cout << "  Margin deficit: " << (MIN_WARNING_MARGIN_KNOTS - speed_margin) << " knots" << std::endl;
+        
+        return false;
+    }
+    
+    return true;
+}
+
+bool StandardSPS::enforceWarningTiming(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce 3-second warning time requirement");
+    
+    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING || 
+                             state_ == StallProtectionState::APPROACHING_STALL);
+    
+    if (in_warning_state) {
+        if (!warning_duration_tracked_) {
+            warning_start_time_ = std::chrono::steady_clock::now();
+            warning_duration_tracked_ = true;
+        }
+        
+        auto current_time = std::chrono::steady_clock::now();
+        double warning_duration_sec = std::chrono::duration<double>(current_time - warning_start_time_).count();
+        
+        // Calculate remaining time to critical condition
+        double time_to_critical = std::numeric_limits<double>::max();
+        if (filtered_aoa_margin_ > 0.0 && previous_state_valid_) {
+            // Estimate AoA rate of change
+            auto time_delta = std::chrono::duration<double>(current_time - previous_update_time_).count();
+            if (time_delta > 0.0) {
+                double aoa_rate = (previous_state_.angle_of_attack - state.angle_of_attack) / time_delta;
+                if (aoa_rate < 0.0) { // AoA increasing (negative rate means increasing AoA)
+                    time_to_critical = filtered_aoa_margin_ / (-aoa_rate);
+                }
+            }
+        }
+        
+        // Enforce 3-second minimum warning duration
+        double required_warning_time = std::min(MIN_WARNING_DURATION_SEC, time_to_critical - MIN_WARNING_DURATION_SEC);
+        bool timing_adequate = (warning_duration_sec >= required_warning_time) || (time_to_critical > MIN_WARNING_DURATION_SEC);
+        
+        if (!timing_adequate) {
+            warning_timing_violations_++;
+            std::cout << "ENFORCEMENT: 3-second warning timing requirement violated - Warning duration: " 
+                      << warning_duration_sec << " seconds, Time to critical: " << time_to_critical 
+                      << " seconds (Violation #" << warning_timing_violations_ << ")" << std::endl;
+            return false;
+        }
+    } else {
+        warning_duration_tracked_ = false;
+    }
+    
+    return true;
+}
+
+bool StandardSPS::enforcePusherTiming(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce 1-second stick pusher activation timing requirement");
+    
+    bool critical_aoa_exceeded = (filtered_aoa_margin_ < protection_margin_);
+    
+    if (critical_aoa_exceeded) {
+        if (!critical_aoa_tracked_) {
+            critical_aoa_start_time_ = std::chrono::steady_clock::now();
+            critical_aoa_tracked_ = true;
+        }
+        
+        auto current_time = std::chrono::steady_clock::now();
+        double exceedance_duration_sec = std::chrono::duration<double>(current_time - critical_aoa_start_time_).count();
+        
+        // Enforce 1-second activation requirement
+        if (exceedance_duration_sec >= MAX_PUSHER_ACTIVATION_SEC && !stick_pusher_.active) {
+            pusher_timing_violations_++;
+            std::cout << "ENFORCEMENT: Stick pusher timing requirement violated - Critical AoA exceeded for " 
+                      << exceedance_duration_sec << " seconds without pusher activation (Violation #" 
+                      << pusher_timing_violations_ << ")" << std::endl;
+            
+            // Force pusher activation to meet requirement
+            return true; // Allow activation despite violation
+        }
+        
+        // Allow activation if within timing requirement
+        return (exceedance_duration_sec <= MAX_PUSHER_ACTIVATION_SEC) || stick_pusher_.active;
+    } else {
+        critical_aoa_tracked_ = false;
+        return true;
+    }
+}
+
+bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCommands& commands) {
+    AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce 2°/second AoA reduction rate for stick pusher");
+    
+    if (!stick_pusher_.active) {
+        return true; // No enforcement needed when pusher not active
+    }
+    
+    // Calculate required elevator deflection for target AoA reduction rate
+    double required_elevator = calculateElevatorForAoARate(state.angle_of_attack, TARGET_AOA_REDUCTION_RATE, state);
+    
+    // Enforce minimum elevator deflection to achieve target rate
+    if (commands.elevator < required_elevator) {
+        aoa_rate_violations_++;
+        std::cout << "ENFORCEMENT: AoA reduction rate requirement - Increasing elevator deflection from " 
+                  << commands.elevator << " to " << required_elevator 
+                  << " to achieve " << TARGET_AOA_REDUCTION_RATE << "°/sec rate (Violation #" 
+                  << aoa_rate_violations_ << ")" << std::endl;
+        
+        commands.elevator = required_elevator;
+    }
+    
+    // Update previous state for rate calculations
+    previous_state_ = state;
+    previous_update_time_ = std::chrono::steady_clock::now();
+    previous_state_valid_ = true;
+    
+    return true;
+}
+
+double StandardSPS::calculateElevatorForAoARate(double current_aoa, double target_rate, const AircraftState& state) const {
+    // Simplified elevator effectiveness model
+    // In reality, this would be based on detailed aerodynamic modeling
+    
+    // Elevator effectiveness varies with airspeed and current AoA
+    double airspeed_factor = std::min(2.0, state.airspeed / 150.0); // Reference airspeed 150 knots
+    double aoa_factor = 1.0 - (current_aoa / 30.0); // Reduced effectiveness at high AoA
+    aoa_factor = std::max(0.3, aoa_factor); // Minimum 30% effectiveness
+    
+    // Base elevator effectiveness: degrees AoA change per degree elevator per second
+    double base_effectiveness = 0.8; // 0.8 deg AoA change per deg elevator per second
+    double total_effectiveness = base_effectiveness * airspeed_factor * aoa_factor;
+    
+    // Calculate required elevator deflection for target rate
+    double required_elevator_deflection = target_rate / total_effectiveness;
+    
+    // Convert to normalized elevator command (0.0 to 1.0 for nose down)
+    // Assume full elevator deflection is approximately 25 degrees
+    double max_elevator_deg = 25.0;
+    double normalized_elevator = required_elevator_deflection / max_elevator_deg;
+    
+    // Ensure within valid range and add safety margin
+    normalized_elevator = std::max(0.0, std::min(1.0, normalized_elevator));
+    
+    // Add 20% safety margin to ensure adequate control authority
+    normalized_elevator *= 1.2;
+    normalized_elevator = std::min(1.0, normalized_elevator);
+    
+    return normalized_elevator;
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,

@@ -392,7 +392,68 @@ private:
      * @brief Update the stick pusher status
      * @param state Current aircraft state
      */
-    void updateStickPusher(const AircraftState& state);\n    \n    /**\n     * @brief Validate stick shaker activation margin requirement (5-knot minimum)\n     * @param airspeed Current airspeed in knots\n     * @param stall_speed Estimated stall speed in knots\n     * @return true if margin meets requirement, false otherwise\n     */\n    bool validateStickShakerMargin(double airspeed, double stall_speed) const;\n    \n    /**\n     * @brief Validate 3-second warning duration requirement before stall\n     * @param state Current aircraft state\n     * @return true if warning duration meets requirement, false otherwise\n     */\n    bool validateWarningDuration(const AircraftState& state) const;\n    \n    /**\n     * @brief Validate stick pusher timing requirement (1-second activation)\n     * @param state Current aircraft state\n     * @return true if timing meets requirement, false otherwise\n     */\n    bool validateStickPusherTiming(const AircraftState& state) const;
+    void updateStickPusher(const AircraftState& state);
+    
+    /**
+     * @brief Validate stick shaker activation margin requirement (5-knot minimum)
+     * @param airspeed Current airspeed in knots
+     * @param stall_speed Estimated stall speed in knots
+     * @return true if margin meets requirement, false otherwise
+     */
+    bool validateStickShakerMargin(double airspeed, double stall_speed) const;
+    
+    /**
+     * @brief Validate 3-second warning duration requirement before stall
+     * @param state Current aircraft state
+     * @return true if warning duration meets requirement, false otherwise
+     */
+    bool validateWarningDuration(const AircraftState& state) const;
+    
+    /**
+     * @brief Validate stick pusher timing requirement (1-second activation)
+     * @param state Current aircraft state
+     * @return true if timing meets requirement, false otherwise
+     */
+    bool validateStickPusherTiming(const AircraftState& state) const;
+    
+    /**
+     * @brief Enforce 5-knot pre-stall warning margin
+     * @param airspeed Current airspeed in knots
+     * @param stall_speed Estimated stall speed in knots
+     * @return true if margin enforcement successful
+     */
+    bool enforceWarningMargin(double airspeed, double stall_speed);
+    
+    /**
+     * @brief Enforce 3-second warning time requirement
+     * @param state Current aircraft state
+     * @return true if warning timing enforcement successful
+     */
+    bool enforceWarningTiming(const AircraftState& state);
+    
+    /**
+     * @brief Enforce 1-second stick pusher activation timing
+     * @param state Current aircraft state
+     * @return true if pusher timing enforcement successful
+     */
+    bool enforcePusherTiming(const AircraftState& state);
+    
+    /**
+     * @brief Enforce 2°/second AoA reduction rate for stick pusher
+     * @param state Current aircraft state
+     * @param commands Control commands to modify
+     * @return true if AoA reduction rate enforcement successful
+     */
+    bool enforceAoAReductionRate(const AircraftState& state, ControlCommands& commands);
+    
+    /**
+     * @brief Calculate required elevator deflection for target AoA reduction rate
+     * @param current_aoa Current angle of attack in degrees
+     * @param target_rate Target AoA reduction rate in degrees/second
+     * @param state Current aircraft state
+     * @return Required elevator deflection (-1.0 to 1.0)
+     */
+    double calculateElevatorForAoARate(double current_aoa, double target_rate, const AircraftState& state) const;
     
     /**
      * @brief Update warnings based on current state
@@ -473,7 +534,32 @@ private:
      */
     bool hasProtectionPriority(const ProtectionStatus& other_status) const;
     
-    // Warning duration tracking for 3-second requirement validation\n    mutable std::chrono::steady_clock::time_point warning_start_time_;\n    mutable bool warning_duration_tracked_;\n    \n    // Critical AoA exceedance tracking for 1-second stick pusher requirement\n    mutable std::chrono::steady_clock::time_point critical_aoa_start_time_;\n    mutable bool critical_aoa_tracked_;\n    \n    mutable std::mutex mutex_;
+    // Warning duration tracking for 3-second requirement validation
+    mutable std::chrono::steady_clock::time_point warning_start_time_;
+    mutable bool warning_duration_tracked_;
+    
+    // Critical AoA exceedance tracking for 1-second stick pusher requirement
+    mutable std::chrono::steady_clock::time_point critical_aoa_start_time_;
+    mutable bool critical_aoa_tracked_;
+    
+    // Timing enforcement parameters
+    static constexpr double MIN_WARNING_MARGIN_KNOTS = 5.0;  // 5-knot margin requirement
+    static constexpr double MIN_WARNING_DURATION_SEC = 3.0;   // 3-second warning requirement
+    static constexpr double MAX_PUSHER_ACTIVATION_SEC = 1.0;  // 1-second pusher activation
+    static constexpr double TARGET_AOA_REDUCTION_RATE = 2.0;  // 2°/second AoA reduction
+    
+    // Enforcement violation tracking
+    mutable size_t margin_violations_;
+    mutable size_t warning_timing_violations_;
+    mutable size_t pusher_timing_violations_;
+    mutable size_t aoa_rate_violations_;
+    
+    // Previous state for rate calculations
+    AircraftState previous_state_;
+    std::chrono::steady_clock::time_point previous_update_time_;
+    bool previous_state_valid_;
+    
+    mutable std::mutex mutex_;
 };
 
 /**
