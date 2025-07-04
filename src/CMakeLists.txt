@@ -5,6 +5,8 @@ add_subdirectory(autopilot_flight_director_mode_manager)
 add_subdirectory(sensor_interfaces_data_fusion)
 add_subdirectory(flight_envelope_protection)
 add_subdirectory(stall_protection)
+add_subdirectory(fms)
+add_subdirectory(navigation_database)
 add_subdirectory(visualization)
 
 # Create the main library
@@ -45,6 +47,8 @@ target_link_libraries(autopilot_system
     sensor_fusion
     flight_envelope_protection
     stall_protection
+    fms_interface
+    navigation_database
     visualization
 )
 
