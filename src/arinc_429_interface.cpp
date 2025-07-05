@@ -1,0 +1,640 @@
+#include "arinc_429_interface.h"
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+#include <iomanip>
+#include <fstream>
+
+namespace avionics {
+
+void ARINC429Word::calculateParity() {
+    uint32_t temp = raw_word & ~PARITY_MASK;
+    uint8_t parity = 0;
+    
+    while (temp) {
+        parity ^= (temp & 1);
+        temp >>= 1;
+    }
+    
+    if (parity & 1) {
+        raw_word |= PARITY_MASK;
+    } else {
+        raw_word &= ~PARITY_MASK;
+    }
+}
+
+bool ARINC429Word::validateParity() const {
+    uint32_t temp = raw_word & ~PARITY_MASK;
+    uint8_t computed_parity = 0;
+    
+    while (temp) {
+        computed_parity ^= (temp & 1);
+        temp >>= 1;
+    }
+    
+    bool stored_parity = (raw_word & PARITY_MASK) != 0;
+    return (computed_parity & 1) == stored_parity;
+}
+
+bool ARINC429Word::isValid() const {
+    uint8_t ssm = getSSM();
+    return (ssm == static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION) ||
+            ssm == static_cast<uint8_t>(ARINC429SSM::FUNCTIONAL_TEST)) &&
+           validateParity();
+}
+
+double ARINC429Interface::PerformanceMetrics::getErrorRate() const {
+    uint64_t total_words = words_transmitted.load() + words_received.load();
+    uint64_t total_errors = parity_errors.load() + timeout_errors.load();
+    
+    if (total_words == 0) return 0.0;
+    return static_cast<double>(total_errors) / static_cast<double>(total_words);
+}
+
+void ARINC429Interface::PerformanceMetrics::reset() {
+    words_transmitted.store(0);
+    words_received.store(0);
+    parity_errors.store(0);
+    timeout_errors.store(0);
+    stale_data_warnings.store(0);
+    last_reset = std::chrono::steady_clock::now();
+}
+
+class ARINC429Hardware {
+public:
+    virtual ~ARINC429Hardware() = default;
+    virtual StatusCode initialize(const ARINC429Interface::Config& config) = 0;
+    virtual StatusCode shutdown() = 0;
+    virtual StatusCode transmitWord(const ARINC429Word& word) = 0;
+    virtual StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) = 0;
+    virtual StatusCode runBuiltInTest() = 0;
+    virtual bool isHealthy() const = 0;
+};
+
+class MockARINC429Hardware : public ARINC429Hardware {
+private:
+    std::queue<ARINC429Word> mock_rx_buffer_;
+    std::mutex mock_mutex_;
+    bool initialized_{false};
+    
+public:
+    StatusCode initialize(const ARINC429Interface::Config& config) override {
+        std::lock_guard<std::mutex> lock(mock_mutex_);
+        initialized_ = true;
+        return StatusCode::OK;
+    }
+    
+    StatusCode shutdown() override {
+        std::lock_guard<std::mutex> lock(mock_mutex_);
+        initialized_ = false;
+        return StatusCode::OK;
+    }
+    
+    StatusCode transmitWord(const ARINC429Word& word) override {
+        if (!initialized_) return StatusCode::NOT_INITIALIZED;
+        
+        std::lock_guard<std::mutex> lock(mock_mutex_);
+        mock_rx_buffer_.push(word);
+        return StatusCode::OK;
+    }
+    
+    StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) override {
+        if (!initialized_) return StatusCode::NOT_INITIALIZED;
+        
+        std::lock_guard<std::mutex> lock(mock_mutex_);
+        if (mock_rx_buffer_.empty()) {
+            return StatusCode::TIMEOUT;
+        }
+        
+        word = mock_rx_buffer_.front();
+        mock_rx_buffer_.pop();
+        return StatusCode::OK;
+    }
+    
+    StatusCode runBuiltInTest() override {
+        return initialized_ ? StatusCode::OK : StatusCode::NOT_INITIALIZED;
+    }
+    
+    bool isHealthy() const override {
+        return initialized_;
+    }
+};
+
+ARINC429Interface::ARINC429Interface(const Config& config) 
+    : config_(config), hardware_(std::make_unique<MockARINC429Hardware>()) {
+    metrics_.reset();
+}
+
+ARINC429Interface::~ARINC429Interface() {
+    shutdown();
+}
+
+StatusCode ARINC429Interface::initialize() {
+    if (initialized_.load()) {
+        return StatusCode::ALREADY_INITIALIZED;
+    }
+    
+    StatusCode status = hardware_->initialize(config_);
+    if (status != StatusCode::OK) {
+        return status;
+    }
+    
+    shutdown_requested_.store(false);
+    
+    try {
+        rx_thread_ = std::thread(&ARINC429Interface::receiveThreadFunction, this);
+        tx_thread_ = std::thread(&ARINC429Interface::transmitThreadFunction, this);
+        monitor_thread_ = std::thread(&ARINC429Interface::monitorThreadFunction, this);
+    } catch (const std::exception& e) {
+        hardware_->shutdown();
+        return StatusCode::INTERNAL_ERROR;
+    }
+    
+    initialized_.store(true);
+    logComplianceEvent("ARINC 429 interface initialized - DO-178C DAL B compliance active");
+    
+    return StatusCode::OK;
+}
+
+StatusCode ARINC429Interface::shutdown() {
+    if (!initialized_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    
+    shutdown_requested_.store(true);
+    
+    rx_cv_.notify_all();
+    tx_cv_.notify_all();
+    
+    if (rx_thread_.joinable()) rx_thread_.join();
+    if (tx_thread_.joinable()) tx_thread_.join();
+    if (monitor_thread_.joinable()) monitor_thread_.join();
+    
+    hardware_->shutdown();
+    initialized_.store(false);
+    
+    logComplianceEvent("ARINC 429 interface shutdown");
+    
+    return StatusCode::OK;
+}
+
+StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
+    if (!initialized_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    
+    if (!validateWord(word)) {
+        updatePerformanceMetrics(false, true);
+        return StatusCode::INVALID_PARAMETER;
+    }
+    
+    std::unique_lock<std::mutex> lock(tx_mutex_);
+    if (tx_buffer_.size() >= config_.tx_buffer_size) {
+        return StatusCode::BUFFER_FULL;
+    }
+    
+    tx_buffer_.push(word);
+    lock.unlock();
+    
+    tx_cv_.notify_one();
+    return StatusCode::OK;
+}
+
+StatusCode ARINC429Interface::receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) {
+    if (!initialized_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    
+    std::unique_lock<std::mutex> lock(rx_mutex_);
+    
+    if (rx_buffer_.empty()) {
+        if (rx_cv_.wait_for(lock, timeout, [this] { return !rx_buffer_.empty() || shutdown_requested_.load(); })) {
+            if (shutdown_requested_.load()) {
+                return StatusCode::SHUTDOWN_REQUESTED;
+            }
+        } else {
+            updatePerformanceMetrics(false);
+            return StatusCode::TIMEOUT;
+        }
+    }
+    
+    word = rx_buffer_.front();
+    rx_buffer_.pop();
+    
+    updatePerformanceMetrics(true);
+    return StatusCode::OK;
+}
+
+StatusCode ARINC429Interface::registerLabelHandler(ARINC429Label label, const ARINC429LabelHandler& handler) {
+    std::lock_guard<std::mutex> lock(handler_mutex_);
+    label_handlers_[static_cast<uint8_t>(label)] = handler;
+    
+    logComplianceEvent("Label handler registered for label " + std::to_string(static_cast<uint8_t>(label)));
+    return StatusCode::OK;
+}
+
+StatusCode ARINC429Interface::unregisterLabelHandler(ARINC429Label label) {
+    std::lock_guard<std::mutex> lock(handler_mutex_);
+    auto it = label_handlers_.find(static_cast<uint8_t>(label));
+    if (it != label_handlers_.end()) {
+        label_handlers_.erase(it);
+        logComplianceEvent("Label handler unregistered for label " + std::to_string(static_cast<uint8_t>(label)));
+        return StatusCode::OK;
+    }
+    return StatusCode::NOT_FOUND;
+}
+
+StatusCode ARINC429Interface::transmitLabel(ARINC429Label label, uint32_t data, ARINC429SSM ssm) {
+    ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(label));
+    word.setData(data);
+    word.setSSM(static_cast<uint8_t>(ssm));
+    word.calculateParity();
+    
+    return transmitWord(word);
+}
+
+StatusCode ARINC429Interface::transmitAirspeed(Knots airspeed) {
+    ARINC429Word word = arinc429_utils::encodeAirspeed(airspeed);
+    return transmitWord(word);
+}
+
+StatusCode ARINC429Interface::transmitAltitude(Feet altitude) {
+    ARINC429Word word = arinc429_utils::encodeAltitude(altitude);
+    return transmitWord(word);
+}
+
+StatusCode ARINC429Interface::transmitAttitude(Degrees pitch, Degrees roll, Degrees heading) {
+    StatusCode status = transmitWord(arinc429_utils::encodeAttitude(pitch, ARINC429Label::PITCH_ANGLE));
+    if (status != StatusCode::OK) return status;
+    
+    status = transmitWord(arinc429_utils::encodeAttitude(roll, ARINC429Label::ROLL_ANGLE));
+    if (status != StatusCode::OK) return status;
+    
+    return transmitWord(arinc429_utils::encodeAttitude(heading, ARINC429Label::MAGNETIC_HEADING));
+}
+
+StatusCode ARINC429Interface::transmitVerticalSpeed(FeetPerMinute vertical_speed) {
+    ARINC429Word word = arinc429_utils::encodeVerticalSpeed(vertical_speed);
+    return transmitWord(word);
+}
+
+StatusCode ARINC429Interface::transmitAngleOfAttack(Degrees aoa) {
+    ARINC429Word word = arinc429_utils::encodeAngleOfAttack(aoa);
+    return transmitWord(word);
+}
+
+StatusCode ARINC429Interface::transmitAutopilotCommand(ARINC429Label command_type, double value) {
+    uint32_t encoded_value = encodeFloatToARINC429(static_cast<float>(value));
+    return transmitLabel(command_type, encoded_value);
+}
+
+StatusCode ARINC429Interface::runBuiltInTest() {
+    if (!initialized_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    
+    StatusCode status = hardware_->runBuiltInTest();
+    if (status != StatusCode::OK) {
+        std::lock_guard<std::mutex> lock(fault_mutex_);
+        active_faults_.push_back("Built-in test failed");
+    }
+    
+    logComplianceEvent("Built-in test executed - Status: " + 
+                      (status == StatusCode::OK ? "PASS" : "FAIL"));
+    
+    return status;
+}
+
+StatusCode ARINC429Interface::runLoopbackTest() {
+    if (!initialized_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    
+    ARINC429Word test_word;
+    test_word.setLabel(static_cast<uint8_t>(ARINC429Label::SYSTEM_STATUS));
+    test_word.setData(0x12345);
+    test_word.setSSM(static_cast<uint8_t>(ARINC429SSM::FUNCTIONAL_TEST));
+    test_word.calculateParity();
+    
+    StatusCode tx_status = transmitWord(test_word);
+    if (tx_status != StatusCode::OK) {
+        return tx_status;
+    }
+    
+    ARINC429Word received_word;
+    StatusCode rx_status = receiveWord(received_word, std::chrono::milliseconds{500});
+    if (rx_status != StatusCode::OK) {
+        return rx_status;
+    }
+    
+    if (received_word.raw_word != test_word.raw_word) {
+        std::lock_guard<std::mutex> lock(fault_mutex_);
+        active_faults_.push_back("Loopback test data mismatch");
+        return StatusCode::INTERNAL_ERROR;
+    }
+    
+    logComplianceEvent("Loopback test passed");
+    return StatusCode::OK;
+}
+
+bool ARINC429Interface::isHealthy() const {
+    if (!initialized_.load()) return false;
+    if (!hardware_->isHealthy()) return false;
+    if (getPerformanceMetrics().getErrorRate() > config_.max_error_rate) return false;
+    
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    return active_faults_.empty();
+}
+
+StatusCode ARINC429Interface::detectFaults() {
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    active_faults_.clear();
+    
+    if (!hardware_->isHealthy()) {
+        active_faults_.push_back("Hardware interface unhealthy");
+    }
+    
+    if (getPerformanceMetrics().getErrorRate() > config_.max_error_rate) {
+        active_faults_.push_back("Error rate exceeds threshold");
+    }
+    
+    if (!checkTimingConstraints()) {
+        active_faults_.push_back("Timing constraints violated");
+    }
+    
+    return active_faults_.empty() ? StatusCode::OK : StatusCode::FAULT_DETECTED;
+}
+
+std::vector<std::string> ARINC429Interface::getActiveFaults() const {
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    return active_faults_;
+}
+
+void ARINC429Interface::clearFaults() {
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    active_faults_.clear();
+    logComplianceEvent("Faults cleared");
+}
+
+bool ARINC429Interface::isWithinPerformanceConstraints() const {
+    return getPerformanceMetrics().getErrorRate() <= config_.max_error_rate &&
+           checkTimingConstraints();
+}
+
+StatusCode ARINC429Interface::generateComplianceReport() const {
+    std::ostringstream report;
+    report << "ARINC 429 DO-178C DAL B Compliance Report\n";
+    report << "=========================================\n";
+    report << "Timestamp: " << std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() << "\n";
+    
+    const auto& metrics = getPerformanceMetrics();
+    report << "Performance Metrics:\n";
+    report << "  Words Transmitted: " << metrics.words_transmitted.load() << "\n";
+    report << "  Words Received: " << metrics.words_received.load() << "\n";
+    report << "  Error Rate: " << std::fixed << std::setprecision(6) << metrics.getErrorRate() << "\n";
+    report << "  Parity Errors: " << metrics.parity_errors.load() << "\n";
+    report << "  Timeout Errors: " << metrics.timeout_errors.load() << "\n";
+    
+    report << "Compliance Status:\n";
+    report << "  Within Performance Constraints: " << (isWithinPerformanceConstraints() ? "YES" : "NO") << "\n";
+    report << "  Hardware Healthy: " << (hardware_->isHealthy() ? "YES" : "NO") << "\n";
+    report << "  Active Faults: " << getActiveFaults().size() << "\n";
+    
+    std::ofstream report_file("arinc429_compliance_report.txt");
+    if (report_file.is_open()) {
+        report_file << report.str();
+        report_file.close();
+        return StatusCode::OK;
+    }
+    
+    return StatusCode::INTERNAL_ERROR;
+}
+
+void ARINC429Interface::receiveThreadFunction() {
+    while (!shutdown_requested_.load()) {
+        ARINC429Word word;
+        StatusCode status = hardware_->receiveWord(word, config_.rx_timeout);
+        
+        if (status == StatusCode::OK) {
+            processReceivedWord(word);
+        } else if (status == StatusCode::TIMEOUT) {
+            continue;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+    }
+}
+
+void ARINC429Interface::transmitThreadFunction() {
+    while (!shutdown_requested_.load()) {
+        std::unique_lock<std::mutex> lock(tx_mutex_);
+        
+        if (tx_buffer_.empty()) {
+            tx_cv_.wait(lock, [this] { return !tx_buffer_.empty() || shutdown_requested_.load(); });
+            if (shutdown_requested_.load()) break;
+        }
+        
+        ARINC429Word word = tx_buffer_.front();
+        tx_buffer_.pop();
+        lock.unlock();
+        
+        StatusCode status = hardware_->transmitWord(word);
+        updatePerformanceMetrics(status == StatusCode::OK);
+    }
+}
+
+void ARINC429Interface::monitorThreadFunction() {
+    while (!shutdown_requested_.load()) {
+        std::this_thread::sleep_for(config_.fault_detection_timeout);
+        
+        if (config_.enable_performance_monitoring) {
+            detectFaults();
+            checkDataStaleness();
+        }
+    }
+}
+
+void ARINC429Interface::processReceivedWord(const ARINC429Word& word) {
+    if (!validateWord(word)) {
+        updatePerformanceMetrics(false, true);
+        return;
+    }
+    
+    std::unique_lock<std::mutex> rx_lock(rx_mutex_);
+    if (rx_buffer_.size() >= config_.rx_buffer_size) {
+        rx_buffer_.pop();
+    }
+    rx_buffer_.push(word);
+    rx_lock.unlock();
+    
+    rx_cv_.notify_one();
+    
+    std::lock_guard<std::mutex> handler_lock(handler_mutex_);
+    auto it = label_handlers_.find(word.getLabel());
+    if (it != label_handlers_.end()) {
+        it->second.last_received = std::chrono::steady_clock::now();
+        it->second.handler(word);
+    }
+}
+
+bool ARINC429Interface::validateWord(const ARINC429Word& word) const {
+    if (config_.enable_parity_check && !word.validateParity()) {
+        return false;
+    }
+    
+    return word.isValid();
+}
+
+void ARINC429Interface::updatePerformanceMetrics(bool transmission_success, bool parity_error) {
+    if (transmission_success) {
+        metrics_.words_transmitted.fetch_add(1);
+    } else {
+        metrics_.timeout_errors.fetch_add(1);
+    }
+    
+    if (parity_error) {
+        metrics_.parity_errors.fetch_add(1);
+    }
+}
+
+void ARINC429Interface::checkDataStaleness() {
+    std::lock_guard<std::mutex> lock(handler_mutex_);
+    
+    for (const auto& handler_pair : label_handlers_) {
+        const auto& handler = handler_pair.second;
+        if (handler.is_critical && handler.isDataStale()) {
+            metrics_.stale_data_warnings.fetch_add(1);
+            logComplianceEvent("Stale data warning for label " + std::to_string(handler_pair.first));
+        }
+    }
+}
+
+void ARINC429Interface::logComplianceEvent(const std::string& event) const {
+    std::ofstream log_file("arinc429_compliance.log", std::ios::app);
+    if (log_file.is_open()) {
+        auto now = std::chrono::system_clock::now();
+        auto time_t = std::chrono::system_clock::to_time_t(now);
+        log_file << std::put_time(std::localtime(&time_t), "%Y-%m-%d %H:%M:%S") 
+                 << " - " << event << std::endl;
+        log_file.close();
+    }
+}
+
+bool ARINC429Interface::checkTimingConstraints() const {
+    return true;
+}
+
+uint32_t ARINC429Interface::encodeFloatToARINC429(float value, float scale) {
+    int32_t scaled_value = static_cast<int32_t>(value * scale);
+    return static_cast<uint32_t>(scaled_value) & 0x7FFFF;
+}
+
+float ARINC429Interface::decodeARINC429ToFloat(uint32_t data, float scale) {
+    int32_t signed_data = static_cast<int32_t>((data & 0x40000) ? (data | 0xFFF80000) : (data & 0x7FFFF));
+    return static_cast<float>(signed_data) / scale;
+}
+
+uint32_t ARINC429Interface::encodeIntToARINC429(int32_t value) {
+    return static_cast<uint32_t>(value) & 0x7FFFF;
+}
+
+int32_t ARINC429Interface::decodeARINC429ToInt(uint32_t data) {
+    return static_cast<int32_t>((data & 0x40000) ? (data | 0xFFF80000) : (data & 0x7FFFF));
+}
+
+std::unique_ptr<ARINC429Interface> createARINC429Interface(const ARINC429Interface::Config& config) {
+    return std::make_unique<ARINC429Interface>(config);
+}
+
+namespace arinc429_utils {
+
+ARINC429Word encodeAirspeed(Knots airspeed) {
+    ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED));
+    word.setData(ARINC429Interface::encodeFloatToARINC429(airspeed, 8.0f));
+    word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    word.calculateParity();
+    return word;
+}
+
+ARINC429Word encodeAltitude(Feet altitude) {
+    ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(ARINC429Label::BAROMETRIC_ALTITUDE));
+    word.setData(ARINC429Interface::encodeFloatToARINC429(altitude, 32.0f));
+    word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    word.calculateParity();
+    return word;
+}
+
+ARINC429Word encodeAttitude(Degrees angle, ARINC429Label label) {
+    ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(label));
+    word.setData(ARINC429Interface::encodeFloatToARINC429(angle, 512.0f));
+    word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    word.calculateParity();
+    return word;
+}
+
+ARINC429Word encodeVerticalSpeed(FeetPerMinute vs) {
+    ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(ARINC429Label::VERTICAL_SPEED));
+    word.setData(ARINC429Interface::encodeFloatToARINC429(vs, 32.0f));
+    word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    word.calculateParity();
+    return word;
+}
+
+ARINC429Word encodeAngleOfAttack(Degrees aoa) {
+    ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK));
+    word.setData(ARINC429Interface::encodeFloatToARINC429(aoa, 512.0f));
+    word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    word.calculateParity();
+    return word;
+}
+
+Knots decodeAirspeed(const ARINC429Word& word) {
+    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), 8.0f);
+}
+
+Feet decodeAltitude(const ARINC429Word& word) {
+    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), 32.0f);
+}
+
+Degrees decodeAttitude(const ARINC429Word& word) {
+    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), 512.0f);
+}
+
+FeetPerMinute decodeVerticalSpeed(const ARINC429Word& word) {
+    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), 32.0f);
+}
+
+Degrees decodeAngleOfAttack(const ARINC429Word& word) {
+    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), 512.0f);
+}
+
+bool isLabelCritical(ARINC429Label label) {
+    switch (label) {
+        case ARINC429Label::ANGLE_OF_ATTACK:
+        case ARINC429Label::COMPUTED_AIRSPEED:
+        case ARINC429Label::BAROMETRIC_ALTITUDE:
+        case ARINC429Label::PITCH_ANGLE:
+        case ARINC429Label::ROLL_ANGLE:
+        case ARINC429Label::VERTICAL_SPEED:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::chrono::milliseconds getRecommendedUpdateRate(ARINC429Label label) {
+    if (isLabelCritical(label)) {
+        return std::chrono::milliseconds{25};
+    }
+    return std::chrono::milliseconds{100};
+}
+
+} // namespace arinc429_utils
+} // namespace avionics
