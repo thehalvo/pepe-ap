@@ -76,7 +76,10 @@ enum class AutopilotMode {
     VNAV,               // Vertical Navigation - FMS vertical profile following
     LNAV_VNAV,          // Combined lateral and vertical FMS navigation
     APPROACH_LNAV,      // Approach mode with FMS lateral navigation
-    APPROACH_VNAV       // Approach mode with FMS vertical navigation
+    APPROACH_VNAV,      // Approach mode with FMS vertical navigation
+    AUTOLAND,           // Autoland mode for CAT III operations
+    LANDING,            // Landing mode during flare and touchdown
+    ROLLOUT             // Rollout mode after touchdown
 };
 
 /**
@@ -97,6 +100,30 @@ struct Attitude {
     Degrees pitch = 0.0;    // Pitch angle in degrees
     Degrees roll = 0.0;     // Roll angle in degrees
     Degrees yaw = 0.0;      // Yaw angle in degrees
+};
+
+/**
+ * @brief Geographic position representation
+ */
+struct GeoPosition {
+    double latitude = 0.0;              // Latitude in degrees
+    double longitude = 0.0;             // Longitude in degrees
+    Feet altitude = 0.0;                // Altitude in feet MSL
+};
+
+/**
+ * @brief Weather data structure for autoland operations
+ */
+struct WeatherData {
+    Knots wind_speed = 0.0;             // Wind speed in knots
+    Degrees wind_direction = 0.0;       // Wind direction in degrees
+    Knots crosswind_component = 0.0;    // Crosswind component in knots
+    Knots tailwind_component = 0.0;     // Tailwind component in knots
+    double visibility = 10000.0;        // Visibility in meters
+    double runway_contamination = 0.0;  // Runway contamination (0.0-1.0)
+    bool precipitation = false;         // Precipitation present
+    bool icing_conditions = false;      // Icing conditions present
+    TimePoint timestamp = std::chrono::steady_clock::now();
 };
 
 /**
@@ -122,6 +149,17 @@ struct AircraftState {
     double velocity_x = 0.0;            // Velocity in body x-axis (m/s)
     double velocity_y = 0.0;            // Velocity in body y-axis (m/s)
     double velocity_z = 0.0;            // Velocity in body z-axis (m/s)
+    
+    // Additional fields for autoland system
+    Feet radar_altitude = 0.0;          // Radar altitude in feet AGL
+    double vertical_speed = 0.0;        // Vertical speed in feet per minute
+    Knots ground_speed = 0.0;           // Ground speed in knots
+    Degrees track = 0.0;                // Ground track in degrees
+    Knots airspeed_reference = 0.0;     // Reference airspeed (Vref) in knots
+    bool on_ground = false;             // Aircraft on ground
+    bool gear_down = false;             // Landing gear down and locked
+    bool flaps_configured = false;      // Flaps in landing configuration
+    GeoPosition position;               // Geographic position
 };
 
 /**
@@ -132,6 +170,10 @@ struct ControlCommands {
     double aileron = 0.0;    // Aileron command (-1.0 to 1.0)
     double rudder = 0.0;     // Rudder command (-1.0 to 1.0)
     double throttle = 0.0;   // Throttle command (0.0 to 1.0)
+    double pitch = 0.0;      // Pitch angle command in degrees
+    double roll = 0.0;       // Roll angle command in degrees
+    double yaw = 0.0;        // Yaw angle command in degrees
+    bool valid = false;      // Commands are valid
 };
 
 // Forward declarations
@@ -220,7 +262,8 @@ struct SensorData {
  * @brief Status code for function returns
  */
 enum class StatusCode {
-    OK,
+    SUCCESS,                      // Operation completed successfully
+    OK = SUCCESS,                 // Alias for SUCCESS
     ERROR_GENERAL,
     ERROR_TIMEOUT,
     ERROR_INVALID_PARAMETER,
@@ -238,6 +281,14 @@ enum class StatusCode {
     // Additional status codes for Flight Envelope Protection
     LIMIT_EXCEEDED,               // Flight envelope limit exceeded
     WARNING,                      // Warning condition detected
+    
+    // Additional status codes for Autoland System
+    FAILURE,                      // General failure
+    INVALID_DATA,                 // Invalid data received
+    INVALID_MODE,                 // Invalid mode requested
+    SIGNAL_WEAK,                  // Signal strength too weak
+    NOT_INITIALIZED,              // System not initialized
+    SYSTEM_FAULT,                 // System fault detected
     
     // Aliases for consistency with FEP implementation
     SELF_TEST_FAILED = ERROR_SELF_TEST_FAILURE,
