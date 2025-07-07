@@ -291,7 +291,16 @@ double YawControlLaw::calculateSideslipCommand(const AircraftState& state,
     double yaw_rate_damping = -0.1 * state.yaw_rate;
     
     // Feed-forward term for crosswind compensation (if available)
-    double ff_term = 0.0; // Would be based on estimated crosswind
+    double ff_term = 0.0;
+    
+    // TODO: Integrate with WindCompensationSystem for enhanced crosswind compensation
+    // This placeholder will be replaced by the WindCompensatedControlLawManager
+    // which provides full wind estimation and compensation capabilities including:
+    // - Real-time wind vector estimation
+    // - Crosswind feed-forward compensation
+    // - Turbulence attenuation
+    // - Windshear protection
+    // - Phase-specific compensation gains
     
     previous_error_ = sideslip_error;
     
