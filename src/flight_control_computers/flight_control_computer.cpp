@@ -6,9 +6,13 @@
 #include "logger.h"
 #include "subsystem_errors.h"
 #include "certification.h"
+#include "jitter_analysis.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
+#include <algorithm>
+#include <numeric>
+#include <cmath>
 
 namespace ap {
 
@@ -26,7 +30,9 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
       target_vertical_speed_(0.0),
       current_altitude_error_(0.0),
       current_heading_error_(0.0),
-      current_input_output_latency_(0.0) {
+      current_input_output_latency_(0.0),
+      control_loop_name_("FCC_MainLoop"),
+      max_observed_jitter_ns_(0.0) {
     // Create subcomponents
     control_law_ = std::make_unique<ControlLawManager>();
     redundancy_manager_ = std::make_unique<RedundancyManager>();
@@ -45,6 +51,7 @@ FlightControlComputer::~FlightControlComputer() {
 StatusCode FlightControlComputer::initialize() {
     AP_REQUIREMENT_TRACE("FCC-1.1", "Initialize real-time control algorithms for pitch/roll/yaw control");
     AP_REQUIREMENT_TRACE("FCC-3.1", "Initialize dual-redundant FCC channels with cross-check logic");
+    AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Initializing Flight Control Computer");
     
@@ -53,6 +60,35 @@ StatusCode FlightControlComputer::initialize() {
     if (!metrics_manager.isEnabled()) {
         metrics_manager.setEnabled(true);
         metrics_manager.initialize();
+    }
+    
+    // Initialize jitter analysis
+    auto& jitter_analyzer = JitterAnalysis::getInstance();
+    
+    // Calculate nominal period in nanoseconds
+    double nominal_period_ns = cycle_time_ms_ * 1000000.0;
+    
+    // Configure jitter analysis
+    JitterAnalysisConfig jitter_config;
+    jitter_config.nominal_period_ns = nominal_period_ns;
+    jitter_config.threshold_ns = nominal_period_ns * 0.03; // 3% threshold for warnings
+    jitter_config.critical_threshold_ns = nominal_period_ns * 0.05; // 5% critical threshold
+    jitter_config.buffer_size = 1000; // Store last 1000 measurements
+    jitter_config.enable_frequency_analysis = true;
+    jitter_config.enable_source_detection = true;
+    jitter_config.enable_impact_assessment = true;
+    jitter_config.max_acceptable_jitter_ratio = 0.05; // 5% max acceptable jitter
+    
+    if (!jitter_analyzer.initialize(jitter_config)) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Failed to initialize jitter analysis");
+    }
+    
+    // Register control loop for jitter analysis
+    if (!jitter_analyzer.registerControlLoop(control_loop_name_, 
+                                            nominal_period_ns,
+                                            jitter_config.threshold_ns,
+                                            DevelopmentAssuranceLevel::DAL_A)) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Failed to register control loop for jitter analysis");
     }
     
     // Initialize subcomponents
@@ -180,6 +216,7 @@ Milliseconds FlightControlComputer::getLastCycleTime() const {
 void FlightControlComputer::controlLoop() {
     AP_REQUIREMENT_TRACE("FCC-2.1", "Execute FCC iteration cycle within 20ms timing constraint");
     AP_REQUIREMENT_TRACE("FCC-1.2", "Process validated sensor inputs at nominal 50Hz update rate");
+    AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
     
     using namespace std::chrono;
     
@@ -190,6 +227,9 @@ void FlightControlComputer::controlLoop() {
     // Control loop timing variables
     auto cycle_duration = milliseconds(static_cast<long>(cycle_time_ms_));
     auto next_execution_time = steady_clock::now();
+    
+    // Initialize scheduled execution time for jitter tracking
+    scheduled_execution_time_ = next_execution_time;
     
     // Initialize iteration counter
     uint64_t iteration_count = 0;
@@ -203,8 +243,13 @@ void FlightControlComputer::controlLoop() {
         auto execution_tracker = PerformanceMetricsManager::getInstance().trackExecution(
             "controlLoop", "FlightControlComputer");
         
-        // Record start time
+        // Record start time and track jitter
         auto start_time = steady_clock::now();
+        actual_execution_time_ = start_time;
+        
+        // Record jitter metrics and track using RAII pattern
+        TRACK_JITTER(control_loop_name_);
+        recordJitterMetrics(scheduled_execution_time_, actual_execution_time_);
         
         // Process sensor data
         SensorData sensor_data;
@@ -237,7 +282,7 @@ void FlightControlComputer::controlLoop() {
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "comprehensiveFaultDetection", "FlightControlComputer");
-            performComprehensiveFaultDetection(sensor_data, execution_time.count());
+            performComprehensiveFaultDetection(sensor_data, static_cast<Milliseconds>(execution_time.count()));
         }
         
         // Generate control commands if healthy
@@ -322,6 +367,9 @@ void FlightControlComputer::controlLoop() {
             // Update next execution time
             next_execution_time += cycle_duration;
             
+            // Update scheduled execution time for next cycle
+            scheduled_execution_time_ = next_execution_time;
+            
             // Sleep until next execution time
             std::this_thread::sleep_until(next_execution_time);
         }
@@ -399,6 +447,9 @@ void FlightControlComputer::performHealthCheck() {
     
     // 4. Check if timing requirements are met
     bool timing_compliant = validateTimingRequirements();
+    
+    // 5. Check if jitter requirements are met
+    bool jitter_compliant = validateJitterRequirements();
     
     // 5. Monitor subcomponent health
     bool subcomponent_health = checkSubcomponentHealth();
@@ -730,6 +781,7 @@ void FlightControlComputer::validatePerformanceRequirements() {
     bool heading_ok = validateHeadingAccuracy();
     bool latency_ok = validateLatencyRequirement();
     bool cpu_ok = validateCpuUtilization();
+    bool jitter_ok = validateJitterRequirements();
     
     // Record compliance status
     AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, altitude_ok ? 1.0 : 0.0, 
@@ -740,6 +792,8 @@ void FlightControlComputer::validatePerformanceRequirements() {
                      MetricUnit::BOOLEAN, "FlightControlComputer", "latencyCompliance");
     AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, cpu_ok ? 1.0 : 0.0, 
                      MetricUnit::BOOLEAN, "FlightControlComputer", "cpuUtilizationCompliance");
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, jitter_ok ? 1.0 : 0.0, 
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "jitterCompliance");
 }
 
 // Check compliance thresholds and take corrective action
@@ -756,6 +810,39 @@ void FlightControlComputer::checkComplianceThresholds() {
         // If latency is too high, we may have a systemic timing issue
         AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
                       "Timing requirement violation detected - system may need recalibration");
+    }
+    
+    if (!validateJitterRequirements()) {
+        // If jitter is too high, we need to identify and address the sources
+        JitterSource source = JitterAnalysis::getInstance().detectJitterSource(control_loop_name_);
+        std::string source_str;
+        
+        switch (source) {
+            case JitterSource::SCHEDULER:
+                source_str = "scheduler issues";
+                break;
+            case JitterSource::INTERRUPT:
+                source_str = "interrupt handling";
+                break;
+            case JitterSource::DMA:
+                source_str = "DMA operations";
+                break;
+            case JitterSource::CACHE:
+                source_str = "cache effects";
+                break;
+            case JitterSource::CPU_CONTENTION:
+                source_str = "CPU contention";
+                break;
+            case JitterSource::IO_WAIT:
+                source_str = "I/O wait times";
+                break;
+            default:
+                source_str = "unknown sources";
+                break;
+        }
+        
+        AP_FCC_WARNING(FCCErrors::JITTER_THRESHOLD_EXCEEDED,
+                     "Control loop jitter threshold exceeded, likely due to " + source_str);
     }
     
     // Check tracking accuracy for control law adjustments
@@ -1021,6 +1108,101 @@ std::string FlightControlComputer::powerStatusToString(PowerStatus status) {
         case PowerStatus::FAILURE: return "FAILURE";
         default: return "UNKNOWN";
     }
+}
+
+// Get jitter statistics for the control loop
+JitterStats FlightControlComputer::getJitterStats(JitterType jitter_type) const {
+    AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
+    
+    return JitterAnalysis::getInstance().getJitterStats(control_loop_name_, jitter_type);
+}
+
+// Validate jitter is within acceptable limits
+bool FlightControlComputer::validateJitterRequirements() const {
+    AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
+    
+    // Get jitter statistics
+    JitterStats stats = getJitterStats(JitterType::ABSOLUTE);
+    
+    // Calculate the 5% threshold in nanoseconds
+    double cycle_time_ns = cycle_time_ms_ * 1000000.0;
+    double jitter_threshold_ns = cycle_time_ns * 0.05; // 5% of cycle time
+    
+    // Check if max jitter is within limits
+    bool within_limits = stats.max_jitter_ns < jitter_threshold_ns;
+    
+    if (!within_limits) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "Jitter requirement violated: " + std::to_string(stats.max_jitter_ns) +
+                      " ns (limit: " + std::to_string(jitter_threshold_ns) + " ns)");
+    }
+    
+    return within_limits;
+}
+
+// Generate jitter report for the control loop
+bool FlightControlComputer::generateJitterReport(const std::string& filename) const {
+    AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
+    
+    // Use the JitterAnalysis tool to generate a report
+    bool success = JitterAnalysis::getInstance().exportJitterData(control_loop_name_, filename);
+    
+    if (success) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Generated jitter report: " + filename);
+    } else {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to generate jitter report: " + filename);
+    }
+    
+    return success;
+}
+
+// Record jitter metrics for the control loop
+void FlightControlComputer::recordJitterMetrics(const TimePoint& scheduled_time, 
+                                               const TimePoint& actual_time) {
+    using namespace std::chrono;
+    
+    // Record cycle start in jitter analyzer
+    double jitter_ns = JitterAnalysis::getInstance().recordCycleStart(
+        control_loop_name_, actual_time);
+    
+    // Update max observed jitter if necessary
+    double abs_jitter_ns = std::abs(jitter_ns);
+    double current_max = max_observed_jitter_ns_.load();
+    if (abs_jitter_ns > current_max) {
+        max_observed_jitter_ns_.store(abs_jitter_ns);
+    }
+    
+    // Record jitter as a performance metric
+    AP_RECORD_METRIC(MetricType::JITTER, jitter_ns,
+                     MetricUnit::NANOSECONDS, "FlightControlComputer", "controlLoopJitter");
+    
+    // Perform jitter impact assessment periodically (every 100 cycles)
+    static int assessment_counter = 0;
+    if (++assessment_counter >= 100) {
+        assessment_counter = 0;
+        
+        // Get impact assessment
+        JitterImpactAssessment impact = 
+            JitterAnalysis::getInstance().assessJitterImpact(control_loop_name_);
+        
+        // Record impact metrics
+        AP_RECORD_METRIC(MetricType::STABILITY_MARGIN, impact.stability_margin_reduction,
+                         MetricUnit::PERCENTAGE, "FlightControlComputer", "jitterStabilityImpact");
+        
+        // Log if impact is significant
+        if (impact.stability_margin_reduction > 5.0) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                          "Jitter is reducing stability margins by " + 
+                          std::to_string(impact.stability_margin_reduction) + "%");
+        }
+    }
+    
+    // After executing the control loop cycle, record the execution duration
+    auto end_time = steady_clock::now();
+    double duration_ns = duration_cast<nanoseconds>(end_time - actual_time).count();
+    JitterAnalysis::getInstance().recordExecutionDuration(control_loop_name_, duration_ns);
 }
 
 } // namespace ap

@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "control_laws.h"
+#include "jitter_analysis.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -185,6 +186,26 @@ public:
     bool validateCpuUtilization() const;
     
     /**
+     * @brief Get jitter statistics for the control loop
+     * @param jitter_type Type of jitter to analyze
+     * @return Jitter statistics
+     */
+    JitterStats getJitterStats(JitterType jitter_type = JitterType::ABSOLUTE) const;
+    
+    /**
+     * @brief Validate jitter is within acceptable limits
+     * @return true if jitter is within specification
+     */
+    bool validateJitterRequirements() const;
+    
+    /**
+     * @brief Generate jitter report for the control loop
+     * @param filename Output file name
+     * @return true if report was generated successfully
+     */
+    bool generateJitterReport(const std::string& filename) const;
+    
+    /**
      * @brief Set flight envelope protection system
      * @param fep Flight envelope protection system
      */
@@ -332,10 +353,17 @@ private:
     // Last execution timestamp
     TimePoint last_execution_time_;
     
+    // Jitter analysis parameters
+    std::string control_loop_name_;
+    std::atomic<double> max_observed_jitter_ns_;
+    TimePoint scheduled_execution_time_;
+    TimePoint actual_execution_time_;
+    
     // Performance validation helpers
     void validatePerformanceRequirements();
     void recordAccuracyMetrics();
     void checkComplianceThresholds();
+    void recordJitterMetrics(const TimePoint& scheduled_time, const TimePoint& actual_time);
 };
 
 } // namespace ap
