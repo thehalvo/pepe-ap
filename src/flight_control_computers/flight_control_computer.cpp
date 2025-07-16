@@ -7,6 +7,8 @@
 #include "subsystem_errors.h"
 #include "certification.h"
 #include "jitter_analysis.h"
+#include "bit_scheduler.h"
+#include "timing_validation.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -15,6 +17,12 @@
 #include <cmath>
 
 namespace ap {
+
+// Tracking accuracy validation constants
+static constexpr Feet ALTITUDE_ACCURACY_REQUIREMENT = 50.0;  // ±50 ft
+static constexpr Degrees HEADING_ACCURACY_REQUIREMENT = 2.0;  // ±2°
+static constexpr Milliseconds LOOP_DELAY_REQUIREMENT = 40.0;  // 40ms max
+static constexpr double CPU_UTILIZATION_THRESHOLD = 70.0;    // 70% max
 
 // Constructor
 FlightControlComputer::FlightControlComputer(Hertz update_rate)
@@ -91,6 +99,11 @@ StatusCode FlightControlComputer::initialize() {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Failed to register control loop for jitter analysis");
     }
     
+    // Initialize timing validation requirements
+    TimingValidation::initializeFCCRequirements(TimingValidation::getInstance());
+    FCCTimingValidation::initialize();
+    FCCTimingValidation::enableContinuousMonitoring(true);
+    
     // Initialize subcomponents
     // In a real implementation, we would initialize all subcomponents and check their status
     
@@ -109,6 +122,12 @@ StatusCode FlightControlComputer::initialize() {
                     "Failed to initialize fault detector");
         return status;
     }
+    
+    // Initialize BIT scheduler
+    auto& bit_scheduler = BITScheduler::getInstance();
+    bit_scheduler.initialize();
+    bit_scheduler.registerFlightControlComputer(
+        std::shared_ptr<FlightControlComputer>(this, [](FlightControlComputer*){}));
     
     // Reset the control laws
     control_law_->resetAll();
@@ -197,9 +216,47 @@ ControlCommands FlightControlComputer::getControlCommands() const {
     return control_commands_;
 }
 
-// Get the FCC health status
+// Get the FCC health status with integrated BIT results
 bool FlightControlComputer::isHealthy() const {
-    return healthy_;
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    
+    // Check base health status
+    if (!healthy_) {
+        return false;
+    }
+    
+    // Check BIT status
+    auto& bit_scheduler = BITScheduler::getInstance();
+    if (!bit_scheduler.getBITStatus()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "FCC health check failed: BIT status is not healthy");
+        return false;
+    }
+    
+    // Check timing requirements
+    if (!validateLatencyRequirement()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "FCC health check failed: Loop delay exceeds 40ms requirement");
+        return false;
+    }
+    
+    // Check CPU utilization
+    if (!validateCpuUtilization()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "FCC health check failed: CPU utilization exceeds 70% threshold");
+        return false;
+    }
+    
+    // Check tracking accuracy requirements when in active control mode
+    if (current_mode_ != AutopilotMode::NONE) {
+        if (!validateAltitudeAccuracy()) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                         "FCC health check warning: Altitude tracking error exceeds ±50ft requirement");
+        }
+        if (!validateHeadingAccuracy()) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                         "FCC health check warning: Heading tracking error exceeds ±2° requirement");
+        }
+    }
+    
+    return true;
 }
 
 // Get the current CPU utilization
@@ -243,6 +300,12 @@ void FlightControlComputer::controlLoop() {
         auto execution_tracker = PerformanceMetricsManager::getInstance().trackExecution(
             "controlLoop", "FlightControlComputer");
         
+        // Create timing validator for this cycle
+        VALIDATE_FCC_TIMING("FlightControlComputer", "controlLoop");
+        
+        // Record timing breakdown
+        FCCTimingValidation::FCCTimingBreakdown timing_breakdown{};
+        
         // Record start time and track jitter
         auto start_time = steady_clock::now();
         actual_execution_time_ = start_time;
@@ -255,6 +318,7 @@ void FlightControlComputer::controlLoop() {
         SensorData sensor_data;
         AutopilotMode mode;
         
+        auto sensor_start = steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             sensor_data = current_sensor_data_;
@@ -263,15 +327,23 @@ void FlightControlComputer::controlLoop() {
             // Record sensor data timestamp for latency tracking
             sensor_data_timestamp = sensor_data.timestamp;
         }
+        auto sensor_end = steady_clock::now();
+        timing_breakdown.sensorReadTime = 
+            duration_cast<duration<double, std::milli>>(sensor_end - sensor_start).count();
         
         // Process sensor data with performance tracking
+        auto validation_start = steady_clock::now();
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "processSensorData", "FlightControlComputer");
             StatusCode status = processSensorData(sensor_data);
         }
+        auto validation_end = steady_clock::now();
+        timing_breakdown.dataValidationTime = 
+            duration_cast<duration<double, std::milli>>(validation_end - validation_start).count();
         
         // Check health status with performance tracking
+        auto health_start = steady_clock::now();
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "performHealthCheck", "FlightControlComputer");
@@ -282,36 +354,68 @@ void FlightControlComputer::controlLoop() {
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "comprehensiveFaultDetection", "FlightControlComputer");
-            performComprehensiveFaultDetection(sensor_data, static_cast<Milliseconds>(execution_time.count()));
+            performComprehensiveFaultDetection(sensor_data, last_cycle_time_);
         }
+        auto health_end = steady_clock::now();
+        timing_breakdown.healthMonitoringTime = 
+            duration_cast<duration<double, std::milli>>(health_end - health_start).count();
         
-        // Generate control commands if healthy
+        // Generate control commands if healthy via redundancy manager
         ControlCommands commands;
+        auto control_start = steady_clock::now();
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "generateControlCommands", "FlightControlComputer");
             
             if (healthy_) {
-                commands = generateControlCommands();
+                // Use redundancy manager for triple-modular redundancy with voting
+                commands = redundancy_manager_->process(sensor_data, mode);
             } else {
                 // If not healthy, generate safe commands (neutral controls)
                 commands = ControlCommands{};
             }
         }
+        auto control_end = steady_clock::now();
+        timing_breakdown.controlLawComputationTime = 
+            duration_cast<duration<double, std::milli>>(control_end - control_start).count();
+        timing_breakdown.crossChannelCheckTime = 0.0; // Included in control law computation
         
-        // Store the generated commands
+        // Store the generated commands and simulate actuator command time
+        auto actuator_start = steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             control_commands_ = commands;
         }
+        auto actuator_end = steady_clock::now();
+        timing_breakdown.actuatorCommandTime = 
+            duration_cast<duration<double, std::milli>>(actuator_end - actuator_start).count();
         
         // Calculate execution time
         auto end_time = steady_clock::now();
         auto execution_time = duration_cast<milliseconds>(end_time - start_time);
         last_cycle_time_ = static_cast<double>(execution_time.count());
+        timing_breakdown.totalCycleTime = last_cycle_time_;
         
         // Calculate CPU utilization
         cpu_utilization_ = (static_cast<double>(execution_time.count()) / cycle_time_ms_) * 100.0;
+        
+        // Calculate end-to-end loop delay (sensor timestamp to actuator command)
+        if (sensor_data_timestamp != TimePoint()) {
+            auto total_delay = duration_cast<milliseconds>(actuator_end - sensor_data_timestamp).count();
+            current_input_output_latency_ = static_cast<Milliseconds>(total_delay);
+            timing_breakdown.totalLoopDelay = total_delay;
+        }
+        
+        // Validate timing requirements
+        timing_breakdown.cycleTimeCompliant = (timing_breakdown.totalCycleTime <= 20.0);
+        timing_breakdown.loopDelayCompliant = (timing_breakdown.totalLoopDelay <= 40.0);
+        
+        // Record timing breakdown
+        FCCTimingValidation::recordTimingBreakdown(timing_breakdown);
+        
+        // Validate individual timing components
+        VALIDATE_FCC_CYCLE_TIME(timing_breakdown.totalCycleTime);
+        VALIDATE_FCC_LOOP_DELAY(timing_breakdown.totalLoopDelay);
         
         // Record performance metrics
         PerformanceMonitor& monitor = PerformanceMetricsManager::getInstance().getMonitor();
@@ -321,10 +425,11 @@ void FlightControlComputer::controlLoop() {
         
         // Record input-to-output latency
         if (sensor_data_timestamp != TimePoint()) {
-            auto latency = duration_cast<milliseconds>(end_time - sensor_data_timestamp).count();
-            current_input_output_latency_ = static_cast<Milliseconds>(latency);
-            AP_RECORD_LATENCY(latency, "FlightControlComputer", "inputToOutput");
+            AP_RECORD_LATENCY(current_input_output_latency_, "FlightControlComputer", "inputToOutput");
         }
+        
+        // Record tracking accuracy metrics
+        recordAccuracyMetrics();
         
         // Validate performance requirements and check compliance
         validatePerformanceRequirements();
@@ -408,24 +513,9 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
 
 // Generate control commands based on current mode and state
 ControlCommands FlightControlComputer::generateControlCommands() {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    
-    // If no autopilot mode is active, return neutral controls
-    if (current_mode_ == AutopilotMode::NONE) {
-        return ControlCommands{};
-    }
-    
-    // Track control law execution specifically
-    auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
-        "executeControlLaws", "FlightControlComputer");
-    
-    // Execute control laws based on current state and mode
-    ControlCommands commands = control_law_->executeAll(current_state_, current_mode_);
-    
-    // Calculate and record tracking accuracy metrics
-    recordAccuracyMetrics();
-    
-    return commands;
+    // This is now handled by the redundancy manager
+    // which processes commands on all channels and performs voting
+    return control_commands_;
 }
 
 // Check for failures and update health status
@@ -645,91 +735,84 @@ Milliseconds FlightControlComputer::getInputToOutputLatency() const {
 
 // Validate altitude hold accuracy meets ±50 ft requirement
 bool FlightControlComputer::validateAltitudeAccuracy() const {
-    AP_REQUIREMENT_TRACE("FCC-2.2.1", "Altitude hold accuracy: ±50 ft of target altitude");
+    AP_REQUIREMENT_TRACE("FCC-1.2.2", "Validate altitude hold accuracy ±50 ft");
     
-    if (current_mode_ != AutopilotMode::ALTITUDE_HOLD) {
-        return true; // Not applicable if not in altitude hold mode
+    Feet error = std::abs(current_altitude_error_.load());
+    bool valid = error <= ALTITUDE_ACCURACY_REQUIREMENT;
+    
+    if (!valid) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                      "Altitude tracking error %.1f ft exceeds ±%.0f ft requirement", 
+                      error, ALTITUDE_ACCURACY_REQUIREMENT);
+        
+        // Record timing violation
+        TimingValidation::TimingViolation violation;
+        violation.timestamp = std::chrono::system_clock::now();
+        violation.requirementId = "FCC-1.2.2";
+        violation.componentName = "FlightControlComputer";
+        violation.functionName = "AltitudeHold";
+        violation.measuredTimeMs = error; // Using error magnitude as the metric
+        violation.requiredTimeMs = ALTITUDE_ACCURACY_REQUIREMENT;
+        violation.excessTimeMs = error - ALTITUDE_ACCURACY_REQUIREMENT;
+        violation.dal = DevelopmentAssuranceLevel::DAL_A;
+        violation.description = "Altitude tracking accuracy violation";
+        violation.critical = false; // Not a timing violation, but an accuracy violation
+        
+        // Note: In a real implementation, we would report this to the timing validation system
     }
     
-    Feet altitude_error = std::abs(getAltitudeTrackingError());
-    const Feet ALTITUDE_ACCURACY_REQUIREMENT = 50.0; // ±50 ft requirement
-    
-    bool within_spec = altitude_error <= ALTITUDE_ACCURACY_REQUIREMENT;
-    
-    if (!within_spec) {
-        AP_FCC_WARNING(FCCErrors::ALTITUDE_ACCURACY_VIOLATED,
-                      "Altitude tracking accuracy violated: " + 
-                      std::to_string(altitude_error) + " ft (requirement: ±" + 
-                      std::to_string(ALTITUDE_ACCURACY_REQUIREMENT) + " ft)");
-    }
-    
-    return within_spec;
+    return valid;
 }
 
 // Validate heading hold accuracy meets ±2° requirement
 bool FlightControlComputer::validateHeadingAccuracy() const {
-    AP_REQUIREMENT_TRACE("FCC-2.2.2", "Heading hold accuracy: ±2° in nominal flight envelope");
+    AP_REQUIREMENT_TRACE("FCC-1.2.2", "Validate heading hold accuracy ±2°");
     
-    if (current_mode_ != AutopilotMode::HEADING_HOLD) {
-        return true; // Not applicable if not in heading hold mode
+    Degrees error = std::abs(current_heading_error_.load());
+    bool valid = error <= HEADING_ACCURACY_REQUIREMENT;
+    
+    if (!valid) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                      "Heading tracking error %.1f° exceeds ±%.0f° requirement", 
+                      error, HEADING_ACCURACY_REQUIREMENT);
     }
     
-    Degrees heading_error = std::abs(getHeadingTrackingError());
-    const Degrees HEADING_ACCURACY_REQUIREMENT = 2.0; // ±2° requirement
-    
-    bool within_spec = heading_error <= HEADING_ACCURACY_REQUIREMENT;
-    
-    if (!within_spec) {
-        AP_FCC_WARNING(FCCErrors::HEADING_ACCURACY_VIOLATED,
-                      "Heading tracking accuracy violated: " + 
-                      std::to_string(heading_error) + "° (requirement: ±" + 
-                      std::to_string(HEADING_ACCURACY_REQUIREMENT) + "°)");
-    }
-    
-    return within_spec;
+    return valid;
 }
 
 // Validate input-to-output latency meets 40ms requirement
 bool FlightControlComputer::validateLatencyRequirement() const {
-    AP_REQUIREMENT_TRACE("FCC-2.1.2", "Total loop delay from sensor input to actuator command shall not exceed 40ms");
+    AP_REQUIREMENT_TRACE("FCC-1.2.1", "Validate total loop delay ≤ 40ms");
     
-    Milliseconds latency = getInputToOutputLatency();
-    const Milliseconds LATENCY_REQUIREMENT = 40.0; // 40ms requirement
+    Milliseconds latency = current_input_output_latency_.load();
+    bool valid = latency <= LOOP_DELAY_REQUIREMENT;
     
-    bool within_spec = latency <= LATENCY_REQUIREMENT;
-    
-    if (!within_spec) {
-        AP_FCC_WARNING(FCCErrors::INPUT_OUTPUT_LATENCY_EXCEEDED,
-                      "Input-to-output latency exceeded: " + 
-                      std::to_string(latency) + " ms (requirement: " + 
-                      std::to_string(LATENCY_REQUIREMENT) + " ms)");
+    if (!valid) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                      "Loop delay %.1f ms exceeds %.0f ms requirement", 
+                      latency, LOOP_DELAY_REQUIREMENT);
+        
+        // Validate with FCCTimingValidation
+        FCCTimingValidation::validateLoopDelay(latency);
     }
     
-    return within_spec;
+    return valid;
 }
 
 // Validate CPU utilization meets 70% threshold requirement
 bool FlightControlComputer::validateCpuUtilization() const {
-    AP_REQUIREMENT_TRACE("FCC-2.3", "FCC CPU utilization shall not exceed 70% of available processing power");
+    AP_REQUIREMENT_TRACE("FCC-1.2.3", "Validate CPU utilization ≤ 70%");
     
-    double cpu_util = getCpuUtilization();
-    const double CPU_UTILIZATION_THRESHOLD = 70.0; // 70% threshold requirement
+    double utilization = cpu_utilization_.load();
+    bool valid = utilization <= CPU_UTILIZATION_THRESHOLD;
     
-    bool within_spec = cpu_util <= CPU_UTILIZATION_THRESHOLD;
-    
-    if (!within_spec) {
-        AP_FCC_CRITICAL(FCCErrors::CPU_UTILIZATION_THRESHOLD_EXCEEDED,
-                       "CPU utilization threshold exceeded: " + 
-                       std::to_string(cpu_util) + "% (threshold: " + 
-                       std::to_string(CPU_UTILIZATION_THRESHOLD) + "%)");
-        
-        // Mark system as unhealthy if CPU utilization is critically high
-        if (cpu_util > 85.0) {
-            const_cast<std::atomic<bool>&>(healthy_).store(false);
-        }
+    if (!valid) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+                      "CPU utilization %.1f%% exceeds %.0f%% threshold", 
+                      utilization, CPU_UTILIZATION_THRESHOLD);
     }
     
-    return within_spec;
+    return valid;
 }
 
 // Record tracking accuracy metrics
@@ -737,11 +820,12 @@ void FlightControlComputer::recordAccuracyMetrics() {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     // Calculate altitude tracking error if in altitude hold mode
-    if (current_mode_ == AutopilotMode::ALTITUDE_HOLD) {
-        Feet altitude_error = std::abs(current_state_.altitude - target_altitude_);
+    if (current_mode_ == AutopilotMode::ALTITUDE_HOLD || 
+        current_mode_ == AutopilotMode::APPROACH) {
+        Feet altitude_error = current_state_.altitude - target_altitude_;
         current_altitude_error_.store(altitude_error);
         
-        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, altitude_error, 
+        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, std::abs(altitude_error), 
                          MetricUnit::FEET, "FlightControlComputer", "altitudeTracking");
         
         // Record target vs actual for detailed analysis
@@ -752,24 +836,24 @@ void FlightControlComputer::recordAccuracyMetrics() {
     }
     
     // Calculate heading tracking error if in heading hold mode
-    if (current_mode_ == AutopilotMode::HEADING_HOLD) {
+    if (current_mode_ == AutopilotMode::HEADING_HOLD || 
+        current_mode_ == AutopilotMode::APPROACH) {
         // Handle heading wraparound (0°/360°)
-        Degrees heading_diff = current_state_.attitude.yaw - target_heading_;
+        Degrees heading_diff = current_state_.heading - target_heading_;
         
         // Normalize to [-180, 180]
         while (heading_diff > 180.0) heading_diff -= 360.0;
         while (heading_diff < -180.0) heading_diff += 360.0;
         
-        Degrees heading_error = std::abs(heading_diff);
-        current_heading_error_.store(heading_error);
+        current_heading_error_.store(heading_diff);
         
-        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, heading_error, 
+        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, std::abs(heading_diff), 
                          MetricUnit::DEGREES, "FlightControlComputer", "headingTracking");
         
         // Record target vs actual for detailed analysis
         AP_RECORD_METRIC(MetricType::TARGET_VALUE, target_heading_, 
                          MetricUnit::DEGREES, "FlightControlComputer", "targetHeading");
-        AP_RECORD_METRIC(MetricType::ACTUAL_VALUE, current_state_.attitude.yaw, 
+        AP_RECORD_METRIC(MetricType::ACTUAL_VALUE, current_state_.heading, 
                          MetricUnit::DEGREES, "FlightControlComputer", "actualHeading");
     }
 }
@@ -925,10 +1009,18 @@ HardwareStatus FlightControlComputer::checkHardwareStatus() {
     return HardwareStatus::NORMAL;
 }
 
-// Execute built-in tests
+// Execute built-in tests for FCC components with BIT scheduler integration
 BITResult FlightControlComputer::executeBuiltInTests() {
+    AP_REQUIREMENT_TRACE("FCC-1.3.5", "Execute and integrate hardware BIT results");
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Executing FCC built-in tests");
     
+    // Get BIT scheduler instance
+    auto& bit_scheduler = BITScheduler::getInstance();
+    
+    // Execute periodic BIT tests via scheduler
+    BITResult scheduler_result = bit_scheduler.executePeriodicTests();
+    
+    // Also run local BIT tests
     auto bit_start = std::chrono::steady_clock::now();
     bool all_tests_passed = true;
     
@@ -967,6 +1059,12 @@ BITResult FlightControlComputer::executeBuiltInTests() {
     
     AP_RECORD_METRIC(MetricType::TEST_DURATION, bit_time_ms, 
                      MetricUnit::MILLISECONDS, "FlightControlComputer", "builtInTestDuration");
+    
+    // Combine results from scheduler and local tests
+    if (scheduler_result != BITResult::PASS) {
+        all_tests_passed = false;
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "BIT scheduler tests failed");
+    }
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                 "FCC BIT completed in " + std::to_string(bit_time_ms) + 

@@ -311,6 +311,18 @@ public:
      * @return true if failover was successful, false otherwise
      */
     bool forceChannelFailover(int from_channel, int to_channel);
+    
+    /**
+     * @brief Run built-in test for the redundancy manager
+     * @return true if all tests pass, false otherwise
+     */
+    bool runBuiltInTest();
+    
+    /**
+     * @brief Check if the redundancy manager is healthy
+     * @return true if healthy (sufficient active channels), false otherwise
+     */
+    bool isHealthy() const;
 
 private:
     /**

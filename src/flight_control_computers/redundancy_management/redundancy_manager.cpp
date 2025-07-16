@@ -254,6 +254,8 @@ ControlCommands RedundancyManager::voteOnCommands(
     const std::vector<ControlCommands>& commands,
     const std::vector<int>& active_channels) {
     
+    AP_REQUIREMENT_TRACE("FCC-1.3.2", "Implement formal channel voting mechanism");
+    
     // If only one channel is available, use its commands
     if (commands.size() == 1) {
         AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
@@ -262,44 +264,86 @@ ControlCommands RedundancyManager::voteOnCommands(
         return commands[0];
     }
     
-    // Triple Redundant System: Use middle-value selection
+    // Triple Redundant System: Use formal median voting
     if (commands.size() >= 3) {
         AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
-                    "Using middle-value selection for commands from " + 
+                    "Using formal median voting for commands from " + 
                     std::to_string(commands.size()) + " channels");
         
         ControlCommands selected;
         
-        // Sort values for each control and select the middle one (median)
-        std::vector<double> elevator_values;
-        std::vector<double> aileron_values;
-        std::vector<double> rudder_values;
-        std::vector<double> throttle_values;
+        // Create sorted vectors for each control surface
+        std::vector<std::pair<double, int>> elevator_values;
+        std::vector<std::pair<double, int>> aileron_values;
+        std::vector<std::pair<double, int>> rudder_values;
+        std::vector<std::pair<double, int>> throttle_values;
         
-        for (const auto& cmd : commands) {
-            elevator_values.push_back(cmd.elevator);
-            aileron_values.push_back(cmd.aileron);
-            rudder_values.push_back(cmd.rudder);
-            throttle_values.push_back(cmd.throttle);
+        // Store values with channel indices for traceability
+        for (size_t i = 0; i < commands.size(); i++) {
+            elevator_values.push_back({commands[i].elevator, active_channels[i]});
+            aileron_values.push_back({commands[i].aileron, active_channels[i]});
+            rudder_values.push_back({commands[i].rudder, active_channels[i]});
+            throttle_values.push_back({commands[i].throttle, active_channels[i]});
         }
         
+        // Sort by value
         std::sort(elevator_values.begin(), elevator_values.end());
         std::sort(aileron_values.begin(), aileron_values.end());
         std::sort(rudder_values.begin(), rudder_values.end());
         std::sort(throttle_values.begin(), throttle_values.end());
         
-        // Select the median value
-        size_t middle_index = elevator_values.size() / 2;
-        selected.elevator = elevator_values[middle_index];
-        selected.aileron = aileron_values[middle_index];
-        selected.rudder = rudder_values[middle_index];
-        selected.throttle = throttle_values[middle_index];
+        // Select the median value (middle value for odd number, average of two middle for even)
+        size_t size = commands.size();
+        if (size % 2 == 1) {
+            // Odd number of channels - take the middle value
+            size_t middle_index = size / 2;
+            selected.elevator = elevator_values[middle_index].first;
+            selected.aileron = aileron_values[middle_index].first;
+            selected.rudder = rudder_values[middle_index].first;
+            selected.throttle = throttle_values[middle_index].first;
+            
+            AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
+                        "Selected median values from channels - Elevator: " + 
+                        std::to_string(elevator_values[middle_index].second) +
+                        ", Aileron: " + std::to_string(aileron_values[middle_index].second) +
+                        ", Rudder: " + std::to_string(rudder_values[middle_index].second) +
+                        ", Throttle: " + std::to_string(throttle_values[middle_index].second));
+        } else {
+            // Even number of channels - average the two middle values
+            size_t mid1 = size / 2 - 1;
+            size_t mid2 = size / 2;
+            selected.elevator = (elevator_values[mid1].first + elevator_values[mid2].first) / 2.0;
+            selected.aileron = (aileron_values[mid1].first + aileron_values[mid2].first) / 2.0;
+            selected.rudder = (rudder_values[mid1].first + rudder_values[mid2].first) / 2.0;
+            selected.throttle = (throttle_values[mid1].first + throttle_values[mid2].first) / 2.0;
+        }
+        
+        // Detect outliers (values that deviate significantly from median)
+        const double OUTLIER_THRESHOLD = 5.0; // degrees for control surfaces, % for throttle
+        
+        for (size_t i = 0; i < commands.size(); i++) {
+            double elevator_dev = std::abs(commands[i].elevator - selected.elevator);
+            double aileron_dev = std::abs(commands[i].aileron - selected.aileron);
+            double rudder_dev = std::abs(commands[i].rudder - selected.rudder);
+            double throttle_dev = std::abs(commands[i].throttle - selected.throttle);
+            
+            if (elevator_dev > OUTLIER_THRESHOLD || aileron_dev > OUTLIER_THRESHOLD ||
+                rudder_dev > OUTLIER_THRESHOLD || throttle_dev > OUTLIER_THRESHOLD) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                             "Channel " + std::to_string(active_channels[i]) + 
+                             " producing outlier values - Deviations: Elevator=" +
+                             std::to_string(elevator_dev) + "°, Aileron=" +
+                             std::to_string(aileron_dev) + "°, Rudder=" +
+                             std::to_string(rudder_dev) + "°, Throttle=" +
+                             std::to_string(throttle_dev) + "%");
+            }
+        }
         
         return selected;
     }
     
     // Dual Redundant System: Enhanced cross-channel comparison and selection
-    bool cross_check_passed = crossCheckCommands(commands, active_channels);
+    bool cross_check_passed = performDualRedundantCrossCheck(commands, active_channels);
     
     if (cross_check_passed) {
         // Commands match, use dual-redundant averaging with health weighting
