@@ -1,5 +1,7 @@
 #include "autopilot_flight_director.h"
 #include "timing_validation.h"
+#include "mode_transition_handler.h"
+#include "aural_alert_system.h"
 #include <chrono>
 #include <iostream>
 
@@ -19,6 +21,15 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     
     // Initialize mode annunciation manager
     annunciation_manager_ = std::make_unique<ModeAnnunciationManager>();
+    
+    // Initialize mode transition handler
+    mode_transition_handler_ = std::make_unique<ModeTransitionHandler>();
+    mode_transition_handler_->initialize();
+    
+    // Initialize aural alert system
+    aural_alert_system_ = createAuralAlertSystem();
+    std::shared_ptr<WarningSystem> warning_system; // Will be set during system initialization
+    aural_alert_system_->initialize(warning_system);
     
     // Initialize flight phase state machine
     flight_phase_context_.current_phase = FlightPhase::TAXI;
@@ -695,6 +706,25 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
     // Store the previous mode for notification
     AutopilotMode previous_mode = active_mode_;
     
+    // Start mode transition handler if available
+    if (mode_transition_handler_ && previous_mode != AutopilotMode::NONE && to_mode != AutopilotMode::NONE) {
+        // Get current aircraft state from latest sensor data (this would be passed in in a real system)
+        // For now, use the current attitude from handover state if available
+        Attitude current_attitude = handover_state_.current_attitude;
+        
+        // Start transition with explicit limits validation
+        StatusCode transition_result = mode_transition_handler_->startTransition(
+            previous_mode, to_mode, current_attitude);
+        
+        if (transition_result != StatusCode::OK) {
+            std::cerr << "WARNING: Failed to start mode transition: " << static_cast<int>(transition_result) << std::endl;
+            // For critical modes like GO_AROUND, continue anyway
+            if (to_mode != AutopilotMode::GO_AROUND) {
+                return transition_result;
+            }
+        }
+    }
+    
     // Start handover validation if transitioning between active modes
     if (previous_mode != AutopilotMode::NONE && to_mode != AutopilotMode::NONE) {
         // Get current aircraft state from latest sensor data (this would be passed in in a real system)
@@ -718,6 +748,15 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
     // Update mode annunciations
     updateModeAnnunciation(previous_mode, false, armed_modes_[previous_mode]);
     updateModeAnnunciation(to_mode, true, false);
+    
+    // Trigger aural alert for mode change
+    if (aural_alert_system_) {
+        StatusCode alert_result = aural_alert_system_->triggerModeAlert(to_mode);
+        if (alert_result != StatusCode::OK) {
+            std::cerr << "WARNING: Failed to trigger aural alert for mode " 
+                      << static_cast<int>(to_mode) << std::endl;
+        }
+    }
     
     // Update last mode change time
     last_mode_change_time_ = std::chrono::steady_clock::now();
@@ -1252,6 +1291,51 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
     
     // Generate autopilot commands based on current mode and target
     ControlCommands autopilot_commands = generateAutopilotCommands(state);
+    
+    // Check if mode transition is in progress
+    if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
+        // Get blending state
+        auto blending_state = mode_transition_handler_->getBlendingState();
+        
+        if (blending_state.blending_active) {
+            // Generate commands for the target mode as well
+            // Store current mode temporarily
+            AutopilotMode temp_mode = active_mode_;
+            AutopilotMode from_mode = mode_transition_handler_->getTransitionState().from_mode;
+            AutopilotMode to_mode = mode_transition_handler_->getTransitionState().to_mode;
+            
+            // Generate from_mode commands
+            active_mode_ = from_mode;
+            ControlCommands from_commands = generateAutopilotCommands(state);
+            
+            // Generate to_mode commands
+            active_mode_ = to_mode;
+            ControlCommands to_commands = generateAutopilotCommands(state);
+            
+            // Restore actual active mode
+            active_mode_ = temp_mode;
+            
+            // Update blending
+            mode_transition_handler_->updateBlending(from_commands, to_commands);
+            
+            // Get blended commands
+            autopilot_commands = mode_transition_handler_->getBlendingState().blended_commands;
+            
+            // Update transition with current attitude
+            Attitude current_attitude;
+            current_attitude.pitch = state.attitude.pitch;
+            current_attitude.roll = state.attitude.roll;
+            current_attitude.yaw = state.attitude.yaw;
+            mode_transition_handler_->updateTransition(current_attitude, 0.02); // 20ms update rate
+            
+            // Validate transition
+            auto validation = mode_transition_handler_->validateTransition(current_attitude);
+            if (!validation.valid) {
+                std::cerr << "WARNING: Mode transition validation failed: " 
+                         << validation.validation_message << std::endl;
+            }
+        }
+    }
     
     // Check if graceful transition is needed
     if (override_manager_->isTransitionInProgress()) {

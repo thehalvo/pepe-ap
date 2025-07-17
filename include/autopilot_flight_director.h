@@ -20,6 +20,10 @@
 
 namespace ap {
 
+// Forward declarations
+class ModeTransitionHandler;
+class AuralAlertSystem;
+
 /**
  * @brief DO-178C Partition Criticality Levels for logical partitioning
  */
@@ -1152,6 +1156,12 @@ private:
     
     // Mode annunciation manager
     std::unique_ptr<ModeAnnunciationManager> annunciation_manager_;
+    
+    // Mode transition handler
+    std::unique_ptr<ModeTransitionHandler> mode_transition_handler_;
+    
+    // Aural alert system
+    std::unique_ptr<AuralAlertSystem> aural_alert_system_;
     
     // Timing metrics for certification
     mutable std::map<std::string, double> timing_metrics_;
