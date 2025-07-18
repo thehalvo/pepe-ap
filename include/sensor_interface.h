@@ -3,6 +3,10 @@
 
 #include "ap_types.h"
 #include "time_synchronization.h"
+#include "sensor_accuracy_validation.h"
+#include "sensor_reasonableness_bounds.h"
+#include "sensor_power_on_self_test.h"
+#include "sensor_hardware_fault_detection.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -545,6 +549,30 @@ public:
      * @return true if fault detection timing requirement is met
      */
     bool enforce200msFaultDetectionTiming() const;
+    
+    /**
+     * @brief Execute power-on self-test sequence
+     * @return POST results
+     */
+    SensorPowerOnSelfTest::POSTResult executePowerOnSelfTest();
+    
+    /**
+     * @brief Get sensor accuracy validation instance
+     * @return Reference to accuracy validation
+     */
+    SensorAccuracyValidation& getAccuracyValidator() { return *accuracy_validator_; }
+    
+    /**
+     * @brief Get sensor reasonableness bounds instance
+     * @return Reference to reasonableness bounds
+     */
+    SensorReasonablenessBounds& getReasonablenessBounds() { return *reasonableness_bounds_; }
+    
+    /**
+     * @brief Get hardware fault detection instance
+     * @return Reference to hardware fault detection
+     */
+    SensorHardwareFaultDetection& getHardwareFaultDetector() { return *hardware_fault_detector_; }
 
 private:
     /**
@@ -620,6 +648,16 @@ private:
     bool enhanced_fault_detection_enabled_;
     uint32_t sensor_fault_status_;
     std::vector<std::chrono::steady_clock::time_point> fault_detection_times_;
+    
+    // New sensor validation components
+    std::unique_ptr<SensorAccuracyValidation> accuracy_validator_;
+    std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
+    std::unique_ptr<SensorPowerOnSelfTest> power_on_self_test_;
+    std::unique_ptr<SensorHardwareFaultDetection> hardware_fault_detector_;
+    
+    // Previous sensor data for rate calculations
+    SensorData previous_sensor_data_;
+    std::chrono::steady_clock::time_point previous_data_time_;
     
     mutable std::mutex mutex_;
     

@@ -11,7 +11,12 @@ SensorInterface::SensorInterface()
     , enhanced_fault_detection_enabled_(false)
     , sensor_fault_status_(0)
     , last_metrics_update_(std::chrono::steady_clock::now())
-    , system_start_time_(std::chrono::steady_clock::now()) {
+    , system_start_time_(std::chrono::steady_clock::now())
+    , accuracy_validator_(std::make_unique<SensorAccuracyValidation>())
+    , reasonableness_bounds_(std::make_unique<SensorReasonablenessBounds>())
+    , power_on_self_test_(std::make_unique<SensorPowerOnSelfTest>())
+    , hardware_fault_detector_(std::make_unique<SensorHardwareFaultDetection>())
+    , previous_data_time_(std::chrono::steady_clock::now()) {
     // Initialize empty sensor data
     current_sensor_data_.airspeed_valid = false;
     current_sensor_data_.altitude_valid = false;
@@ -118,6 +123,20 @@ StatusCode SensorInterface::initialize() {
             // Register sensor for time synchronization (windshear detection typically 10 Hz)
             time_sync_manager_->registerSensor(sensor->getName(), 10.0);
         }
+    }
+    
+    // Execute power-on self-test if all sensors initialized successfully
+    if (all_initialized) {
+        std::cout << "Running Power-On Self-Test sequence..." << std::endl;
+        auto post_result = executePowerOnSelfTest();
+        
+        if (!post_result.overall_pass) {
+            std::cerr << "Power-On Self-Test failed: " << post_result.tests_failed 
+                      << " tests failed out of " << post_result.tests_run << std::endl;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+        
+        std::cout << "Power-On Self-Test completed successfully" << std::endl;
     }
     
     return all_initialized ? StatusCode::OK : StatusCode::ERROR_HARDWARE_FAILURE;
@@ -648,10 +667,63 @@ StatusCode SensorInterface::update() {
     timingValidator.recordMetric("update_rate_hz", currentRateHz);
     
     if (dataValid) {
-        // Update the current sensor data
-        std::lock_guard<std::mutex> lock(mutex_);
-        current_sensor_data_ = new_sensor_data;
-        return StatusCode::OK;
+        // Perform additional validation with new components
+        
+        // 1. Explicit accuracy validation
+        auto accuracy_status = accuracy_validator_->validateAllAccuracy(new_sensor_data, &previous_sensor_data_);
+        if (!accuracy_status.overall_accurate) {
+            std::cerr << "Sensor accuracy validation failed" << std::endl;
+            dataValid = false;
+        }
+        
+        // 2. Reasonableness bounds checking
+        auto current_time = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(current_time - previous_data_time_).count();
+        if (dt > 0.0) {
+            auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(new_sensor_data);
+            auto reasonableness_results = reasonableness_bounds_->checkAllSensorData(
+                new_sensor_data, previous_sensor_data_, dt, flight_phase);
+            
+            for (const auto& [param, result] : reasonableness_results) {
+                if (!result.overall_reasonable) {
+                    std::cerr << "Sensor reasonableness check failed for " << param 
+                              << ": " << result.failure_reason << std::endl;
+                    dataValid = false;
+                }
+            }
+        }
+        
+        // 3. Hardware fault detection
+        for (const auto& sensor : air_data_sensors_) {
+            auto hw_status = hardware_fault_detector_->detectHardwareFaults(sensor->getName());
+            if (hw_status.fault_detected && hw_status.severity >= SensorHardwareFaultDetection::FaultSeverity::MAJOR) {
+                std::cerr << "Hardware fault detected in " << sensor->getName() 
+                          << ": " << hw_status.fault_description << std::endl;
+                dataValid = false;
+            }
+        }
+        
+        for (const auto& sensor : inertial_sensors_) {
+            auto hw_status = hardware_fault_detector_->detectHardwareFaults(sensor->getName());
+            if (hw_status.fault_detected && hw_status.severity >= SensorHardwareFaultDetection::FaultSeverity::MAJOR) {
+                std::cerr << "Hardware fault detected in " << sensor->getName() 
+                          << ": " << hw_status.fault_description << std::endl;
+                dataValid = false;
+            }
+        }
+        
+        // Update the current sensor data if all validations pass
+        if (dataValid) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            previous_sensor_data_ = current_sensor_data_;
+            previous_data_time_ = current_time;
+            current_sensor_data_ = new_sensor_data;
+            return StatusCode::OK;
+        } else {
+            // Update fault status
+            sensor_fault_status_ |= FAULT_DATA_QUALITY;
+            return StatusCode::ERROR_SENSOR_FAILURE;
+        }
     } else {
         // Invalid sensor data - fault detected
         return StatusCode::ERROR_SENSOR_FAILURE;
@@ -1324,6 +1396,33 @@ SensorInterface::TimingComplianceReport SensorInterface::generateTimingComplianc
     report.report_timestamp = current_time;
     
     return report;
+}
+
+SensorPowerOnSelfTest::POSTResult SensorInterface::executePowerOnSelfTest() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    std::cout << "Executing Power-On Self-Test for all sensors..." << std::endl;
+    
+    // Configure POST parameters
+    SensorPowerOnSelfTest::POSTConfiguration post_config;
+    post_config.max_total_time_ms = 5000.0;  // 5 seconds max
+    post_config.enable_cross_check_test = (getValidAirDataSensorCount() > 1);
+    power_on_self_test_->setConfiguration(post_config);
+    
+    // Execute POST
+    auto post_result = power_on_self_test_->executePOST(*this);
+    
+    // Check if all critical sensors passed
+    if (!power_on_self_test_->allCriticalSensorsPassed()) {
+        std::cerr << "CRITICAL: Power-On Self-Test failed for critical sensors" << std::endl;
+        sensor_fault_status_ |= FAULT_DATA_QUALITY;
+    }
+    
+    // Generate and log POST report
+    std::string post_report = power_on_self_test_->generatePOSTReport();
+    std::cout << post_report << std::endl;
+    
+    return post_result;
 }
 
 } // namespace ap
