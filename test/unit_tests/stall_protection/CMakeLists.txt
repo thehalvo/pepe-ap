@@ -19,3 +19,14 @@ target_link_libraries(stick_shaker_pusher_test PRIVATE
 
 # Register the test
 add_test(NAME stick_shaker_pusher_test COMMAND stick_shaker_pusher_test)
+
+# Enhanced SPS tests
+add_executable(test_enhanced_sps test_enhanced_sps.cpp)
+target_link_libraries(test_enhanced_sps PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    sps_lib
+)
+
+# Register the test
+add_test(NAME test_enhanced_sps COMMAND test_enhanced_sps)

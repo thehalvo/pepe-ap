@@ -548,6 +548,11 @@ private:
     static constexpr double MAX_PUSHER_ACTIVATION_SEC = 1.0;  // 1-second pusher activation
     static constexpr double TARGET_AOA_REDUCTION_RATE = 2.0;  // 2°/second AoA reduction
     
+    // Nuisance prevention parameters
+    static constexpr double NUISANCE_FILTER_TIME_CONSTANT = 2.0;  // seconds
+    static constexpr double NUISANCE_AOA_RATE_THRESHOLD = 5.0;    // deg/sec
+    static constexpr double NUISANCE_TURBULENCE_THRESHOLD = 0.3;  // g-force variation
+    
     // Enforcement violation tracking
     mutable size_t margin_violations_;
     mutable size_t warning_timing_violations_;
@@ -559,7 +564,66 @@ private:
     std::chrono::steady_clock::time_point previous_update_time_;
     bool previous_state_valid_;
     
+    // Enhanced warning duration tracking
+    struct WarningDurationTracker {
+        std::chrono::steady_clock::time_point start_time;
+        double accumulated_duration_sec;
+        bool active;
+        StallProtectionState warning_level;
+    } warning_duration_tracker_;
+    
+    // Nuisance prevention state
+    struct NuisancePreventionState {
+        double filtered_aoa_rate;          // deg/sec
+        double filtered_pitch_rate;        // deg/sec
+        double turbulence_level;           // g-force variation
+        double activation_confidence;      // 0.0 to 1.0
+        std::chrono::steady_clock::time_point last_activation_time;
+        size_t rapid_activation_count;
+        bool in_turbulence;
+    } nuisance_prevention_;
+    
+    // Pitch rate integration state
+    double pitch_rate_contribution_;       // Contribution to AoA prediction
+    double integrated_pitch_effect_;       // Integrated effect on AoA margin
+    
     mutable std::mutex mutex_;
+    
+private:
+    /**
+     * @brief Enhanced 3-second warning duration enforcement
+     * @param state Current aircraft state
+     * @return true if warning duration requirement is being enforced
+     */
+    bool enforceEnhancedWarningDuration(const AircraftState& state);
+    
+    /**
+     * @brief Check for nuisance activation conditions
+     * @param state Current aircraft state
+     * @return true if conditions indicate potential nuisance activation
+     */
+    bool detectNuisanceConditions(const AircraftState& state);
+    
+    /**
+     * @brief Update nuisance prevention filters
+     * @param state Current aircraft state
+     */
+    void updateNuisancePrevention(const AircraftState& state);
+    
+    /**
+     * @brief Calculate pitch rate contribution to AoA trend
+     * @param state Current aircraft state
+     * @return Predicted AoA change rate due to pitch motion
+     */
+    double calculatePitchRateContribution(const AircraftState& state) const;
+    
+    /**
+     * @brief Integrate pitch rate into stall margin calculation
+     * @param state Current aircraft state
+     * @param base_margin Current AoA margin without pitch rate effect
+     * @return Adjusted AoA margin accounting for pitch rate
+     */
+    double integratePitchRateEffect(const AircraftState& state, double base_margin);
 };
 
 /**

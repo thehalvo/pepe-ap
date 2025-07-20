@@ -32,7 +32,9 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       warning_timing_violations_(0),
       pusher_timing_violations_(0),
       aoa_rate_violations_(0),
-      previous_state_valid_(false) {
+      previous_state_valid_(false),
+      pitch_rate_contribution_(0.0),
+      integrated_pitch_effect_(0.0) {
     
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -53,6 +55,21 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     
     // Initialize predictive stall detector
     stall_detector_ = createPredictiveStallDetector();
+    
+    // Initialize warning duration tracker
+    warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
+    warning_duration_tracker_.accumulated_duration_sec = 0.0;
+    warning_duration_tracker_.active = false;
+    warning_duration_tracker_.warning_level = StallProtectionState::NORMAL;
+    
+    // Initialize nuisance prevention state
+    nuisance_prevention_.filtered_aoa_rate = 0.0;
+    nuisance_prevention_.filtered_pitch_rate = 0.0;
+    nuisance_prevention_.turbulence_level = 0.0;
+    nuisance_prevention_.activation_confidence = 1.0;
+    nuisance_prevention_.last_activation_time = std::chrono::steady_clock::now();
+    nuisance_prevention_.rapid_activation_count = 0;
+    nuisance_prevention_.in_turbulence = false;
 }
 
 StatusCode StandardSPS::initialize() {
@@ -132,16 +149,26 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     // Store the current state
     current_state_ = state;
     
+    // Update nuisance prevention filters first
+    updateNuisancePrevention(state);
+    
     // Calculate AoA margin to stall with timing validation
     auto detection_start = std::chrono::steady_clock::now();
     aoa_margin_ = calculateAoAMargin(state);
     
+    // Integrate pitch rate effect into AoA margin calculation
+    double pitch_adjusted_margin = integratePitchRateEffect(state, aoa_margin_);
+    
     // Apply low-pass filter to AoA margin to prevent flapping
     constexpr double alpha = 0.8; // Filter coefficient (higher = more filtering)
-    filtered_aoa_margin_ = alpha * filtered_aoa_margin_ + (1.0 - alpha) * aoa_margin_;
+    filtered_aoa_margin_ = alpha * filtered_aoa_margin_ + (1.0 - alpha) * pitch_adjusted_margin;
     
     // Update stall protection state based on AoA margin
     StallProtectionState previous_state = state_;
+    
+    // Check for nuisance conditions before state determination
+    bool nuisance_detected = detectNuisanceConditions(state);
+    double confidence_factor = nuisance_prevention_.activation_confidence;
     
     if (filtered_aoa_margin_ < 0.0) {
         // AoA exceeds stall AoA
@@ -150,11 +177,22 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         // AoA exceeds protection threshold
         state_ = StallProtectionState::STALL_PROTECTION;
     } else if (filtered_aoa_margin_ < warning_margin_) {
-        // AoA exceeds warning threshold
-        state_ = StallProtectionState::STALL_WARNING;
+        // AoA exceeds warning threshold - apply nuisance prevention
+        if (!nuisance_detected || confidence_factor > 0.7) {
+            state_ = StallProtectionState::STALL_WARNING;
+        } else {
+            // Suppress warning due to nuisance conditions
+            state_ = StallProtectionState::APPROACHING_STALL;
+            std::cout << "Nuisance prevention: Suppressing stall warning (confidence: " 
+                      << confidence_factor << ")" << std::endl;
+        }
     } else if (filtered_aoa_margin_ < warning_margin_ * 1.5) {
-        // Approaching warning threshold
-        state_ = StallProtectionState::APPROACHING_STALL;
+        // Approaching warning threshold - apply lighter nuisance prevention
+        if (!nuisance_detected || confidence_factor > 0.5) {
+            state_ = StallProtectionState::APPROACHING_STALL;
+        } else {
+            state_ = StallProtectionState::NORMAL;
+        }
     } else {
         // Normal operation
         state_ = StallProtectionState::NORMAL;
@@ -248,7 +286,13 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         }
     }
     
-    // Validate 3-second warning duration requirement\n    bool warning_duration_valid = validateWarningDuration(state);\n    if (!warning_duration_valid) {\n        std::cout << \"WARNING: 3-second warning duration requirement validation failed\" << std::endl;\n    }\n    \n    // Update stick shaker and pusher with timing validation per Section 5.2
+    // Enforce enhanced 3-second warning duration requirement
+    bool warning_duration_enforced = enforceEnhancedWarningDuration(state);
+    if (!warning_duration_enforced) {
+        std::cout << "WARNING: Enhanced 3-second warning duration enforcement active" << std::endl;
+    }
+    
+    // Update stick shaker and pusher with timing validation per Section 5.2
     auto warning_start = std::chrono::steady_clock::now();
     updateStickShaker(state);
     auto warning_time = std::chrono::steady_clock::now() - warning_start;
@@ -1264,6 +1308,287 @@ double StandardSPS::calculateElevatorForAoARate(double current_aoa, double targe
     normalized_elevator = std::min(1.0, normalized_elevator);
     
     return normalized_elevator;
+}
+
+bool StandardSPS::enforceEnhancedWarningDuration(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce enhanced 3-second warning duration with predictive capability");
+    
+    // Determine if we're in a warning state
+    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING || 
+                             state_ == StallProtectionState::APPROACHING_STALL);
+    
+    if (in_warning_state) {
+        // Update warning duration tracker
+        if (!warning_duration_tracker_.active || 
+            warning_duration_tracker_.warning_level != state_) {
+            // Start new warning period or level changed
+            warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
+            warning_duration_tracker_.accumulated_duration_sec = 0.0;
+            warning_duration_tracker_.active = true;
+            warning_duration_tracker_.warning_level = state_;
+        } else {
+            // Update accumulated duration
+            auto current_time = std::chrono::steady_clock::now();
+            double delta_time = std::chrono::duration<double>(
+                current_time - warning_duration_tracker_.start_time).count();
+            warning_duration_tracker_.accumulated_duration_sec = delta_time;
+        }
+        
+        // Calculate time to critical condition using multiple sources
+        double time_to_critical = std::numeric_limits<double>::max();
+        
+        // Source 1: Predictive stall detector
+        if (predicted_stall_ && predicted_time_to_stall_sec_ < std::numeric_limits<double>::max()) {
+            time_to_critical = std::min(time_to_critical, predicted_time_to_stall_sec_);
+        }
+        
+        // Source 2: AoA rate-based prediction
+        if (previous_state_valid_) {
+            auto time_delta = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - previous_update_time_).count();
+            if (time_delta > 0.01) {  // Minimum time delta to avoid division issues
+                double aoa_rate = (state.angle_of_attack - previous_state_.angle_of_attack) / time_delta;
+                
+                // Include pitch rate contribution
+                double pitch_contribution = calculatePitchRateContribution(state);
+                double total_aoa_rate = aoa_rate + pitch_contribution;
+                
+                if (total_aoa_rate > 0.1) {  // AoA increasing
+                    double margin_to_critical = filtered_aoa_margin_ - protection_margin_;
+                    if (margin_to_critical > 0.0) {
+                        double rate_based_time = margin_to_critical / total_aoa_rate;
+                        time_to_critical = std::min(time_to_critical, rate_based_time);
+                    }
+                }
+            }
+        }
+        
+        // Check if we have sufficient warning time
+        double total_warning_time = warning_duration_tracker_.accumulated_duration_sec + time_to_critical;
+        bool sufficient_warning = (total_warning_time >= MIN_WARNING_DURATION_SEC);
+        
+        if (!sufficient_warning) {
+            warning_timing_violations_++;
+            std::cout << "ENFORCEMENT: Enhanced 3-second warning - Accumulated: " 
+                      << warning_duration_tracker_.accumulated_duration_sec 
+                      << "s, Time to critical: " << time_to_critical 
+                      << "s, Total: " << total_warning_time << "s (Violation #" 
+                      << warning_timing_violations_ << ")" << std::endl;
+            
+            // Enforcement action: Extend warning threshold dynamically
+            if (time_to_critical < 1.5) {
+                // Less than 1.5 seconds to critical - increase warning sensitivity
+                warning_margin_ = std::min(warning_margin_ * 1.1, warning_margin_ + 2.0);
+                std::cout << "  Enforcement: Increased warning margin to " << warning_margin_ 
+                          << " degrees to ensure 3-second warning" << std::endl;
+            }
+            
+            return false;
+        }
+        
+        return true;
+    } else {
+        // Not in warning state - reset tracker
+        if (warning_duration_tracker_.active) {
+            std::cout << "Warning duration ended - Total duration: " 
+                      << warning_duration_tracker_.accumulated_duration_sec << " seconds" << std::endl;
+        }
+        warning_duration_tracker_.active = false;
+        warning_duration_tracker_.accumulated_duration_sec = 0.0;
+        return true;
+    }
+}
+
+bool StandardSPS::detectNuisanceConditions(const AircraftState& state) {
+    // Check multiple indicators of potential nuisance activation
+    bool nuisance_indicators = false;
+    
+    // 1. Rapid AoA oscillations
+    if (std::abs(nuisance_prevention_.filtered_aoa_rate) > NUISANCE_AOA_RATE_THRESHOLD) {
+        nuisance_indicators = true;
+        std::cout << "Nuisance indicator: Rapid AoA rate = " 
+                  << nuisance_prevention_.filtered_aoa_rate << " deg/s" << std::endl;
+    }
+    
+    // 2. High turbulence level
+    if (nuisance_prevention_.turbulence_level > NUISANCE_TURBULENCE_THRESHOLD) {
+        nuisance_indicators = true;
+        nuisance_prevention_.in_turbulence = true;
+        std::cout << "Nuisance indicator: Turbulence level = " 
+                  << nuisance_prevention_.turbulence_level << " g" << std::endl;
+    } else {
+        nuisance_prevention_.in_turbulence = false;
+    }
+    
+    // 3. Rapid activation/deactivation cycles
+    auto current_time = std::chrono::steady_clock::now();
+    double time_since_last = std::chrono::duration<double>(
+        current_time - nuisance_prevention_.last_activation_time).count();
+    
+    if (time_since_last < 5.0) {  // Less than 5 seconds since last activation
+        nuisance_prevention_.rapid_activation_count++;
+        if (nuisance_prevention_.rapid_activation_count > 3) {
+            nuisance_indicators = true;
+            std::cout << "Nuisance indicator: Rapid cycling detected (" 
+                      << nuisance_prevention_.rapid_activation_count << " activations)" << std::endl;
+        }
+    } else {
+        // Reset rapid activation count after 5 seconds of stability
+        nuisance_prevention_.rapid_activation_count = 0;
+    }
+    
+    // 4. Check pitch rate vs AoA rate consistency
+    if (previous_state_valid_) {
+        double expected_aoa_change = calculatePitchRateContribution(state);
+        double actual_aoa_rate = nuisance_prevention_.filtered_aoa_rate;
+        double inconsistency = std::abs(expected_aoa_change - actual_aoa_rate);
+        
+        if (inconsistency > 3.0) {  // deg/s mismatch
+            nuisance_indicators = true;
+            std::cout << "Nuisance indicator: Pitch/AoA inconsistency = " 
+                      << inconsistency << " deg/s" << std::endl;
+        }
+    }
+    
+    // Update activation confidence based on indicators
+    if (nuisance_indicators) {
+        // Reduce confidence when nuisance conditions detected
+        nuisance_prevention_.activation_confidence *= 0.9;
+        nuisance_prevention_.activation_confidence = std::max(0.3, 
+            nuisance_prevention_.activation_confidence);
+    } else {
+        // Increase confidence when conditions are stable
+        nuisance_prevention_.activation_confidence *= 1.05;
+        nuisance_prevention_.activation_confidence = std::min(1.0, 
+            nuisance_prevention_.activation_confidence);
+    }
+    
+    // Record activation time if transitioning to warning state
+    if (state_ >= StallProtectionState::STALL_WARNING) {
+        // Track activation for rapid cycling detection
+        if (!warning_duration_tracker_.active) {
+            nuisance_prevention_.last_activation_time = current_time;
+        }
+    }
+    
+    return nuisance_indicators;
+}
+
+void StandardSPS::updateNuisancePrevention(const AircraftState& state) {
+    if (!previous_state_valid_) {
+        // Initialize with current values
+        nuisance_prevention_.filtered_aoa_rate = 0.0;
+        nuisance_prevention_.filtered_pitch_rate = 0.0;
+        nuisance_prevention_.turbulence_level = 0.0;
+        previous_state_ = state;
+        previous_update_time_ = std::chrono::steady_clock::now();
+        previous_state_valid_ = true;
+        return;
+    }
+    
+    // Calculate time delta
+    auto current_time = std::chrono::steady_clock::now();
+    double dt = std::chrono::duration<double>(current_time - previous_update_time_).count();
+    
+    if (dt < 0.001) return;  // Skip if time delta too small
+    
+    // Calculate rates
+    double aoa_rate = (state.angle_of_attack - previous_state_.angle_of_attack) / dt;
+    double pitch_rate_change = (state.pitch_rate - previous_state_.pitch_rate) / dt;
+    
+    // Calculate turbulence indicator from vertical acceleration
+    double vertical_accel_change = std::abs(state.vertical_acceleration - previous_state_.vertical_acceleration);
+    
+    // Apply exponential filters with time constant
+    double filter_alpha = 1.0 - std::exp(-dt / NUISANCE_FILTER_TIME_CONSTANT);
+    
+    nuisance_prevention_.filtered_aoa_rate = 
+        filter_alpha * aoa_rate + (1.0 - filter_alpha) * nuisance_prevention_.filtered_aoa_rate;
+    
+    nuisance_prevention_.filtered_pitch_rate = 
+        filter_alpha * state.pitch_rate + (1.0 - filter_alpha) * nuisance_prevention_.filtered_pitch_rate;
+    
+    nuisance_prevention_.turbulence_level = 
+        filter_alpha * vertical_accel_change + (1.0 - filter_alpha) * nuisance_prevention_.turbulence_level;
+    
+    // Update previous state
+    previous_state_ = state;
+    previous_update_time_ = current_time;
+}
+
+double StandardSPS::calculatePitchRateContribution(const AircraftState& state) const {
+    // Calculate the contribution of pitch rate to AoA change
+    // This accounts for the fact that pitching motion changes AoA
+    
+    if (state.airspeed < 50.0) {
+        // At very low airspeeds, pitch rate contribution is minimal
+        return 0.0;
+    }
+    
+    // Basic relationship: AoA_rate ≈ pitch_rate - (vertical_speed_change / airspeed)
+    // For immediate pitch rate effect, we use a simplified model
+    double pitch_effect = state.pitch_rate;  // deg/s
+    
+    // Adjust for airspeed (higher airspeed = less AoA change for same pitch rate)
+    double airspeed_factor = 150.0 / std::max(50.0, state.airspeed);  // Reference: 150 knots
+    
+    // Account for flight path angle changes
+    // Simplified: assume small angles
+    double flight_path_contribution = 0.0;
+    if (std::abs(state.vertical_speed) > 1.0) {
+        // Convert vertical speed to flight path angle rate
+        double fps_to_knots = 0.592484;  // feet/sec to knots
+        double vs_knots = state.vertical_speed * fps_to_knots;
+        flight_path_contribution = -vs_knots / state.airspeed * 57.3;  // Convert to deg/s
+    }
+    
+    // Total contribution
+    double total_contribution = (pitch_effect + flight_path_contribution) * airspeed_factor;
+    
+    // Limit to reasonable values
+    return std::max(-10.0, std::min(10.0, total_contribution));
+}
+
+double StandardSPS::integratePitchRateEffect(const AircraftState& state, double base_margin) {
+    // Calculate pitch rate contribution to AoA trend
+    pitch_rate_contribution_ = calculatePitchRateContribution(state);
+    
+    // Integrate the effect over a short prediction window (1 second)
+    double prediction_window = 1.0;  // seconds
+    double predicted_aoa_change = pitch_rate_contribution_ * prediction_window;
+    
+    // Apply a decay factor to the integrated effect
+    double decay_factor = 0.95;
+    integrated_pitch_effect_ = decay_factor * integrated_pitch_effect_ + 
+                               (1.0 - decay_factor) * predicted_aoa_change;
+    
+    // Adjust the margin based on pitch rate trend
+    double adjusted_margin = base_margin;
+    
+    // If pitch rate indicates increasing AoA (nose up), reduce margin
+    if (pitch_rate_contribution_ > 0.0) {
+        // Scale the effect based on the magnitude
+        double scale_factor = std::min(1.0, pitch_rate_contribution_ / 5.0);
+        adjusted_margin -= integrated_pitch_effect_ * scale_factor;
+        
+        // Log significant adjustments
+        if (std::abs(integrated_pitch_effect_ * scale_factor) > 1.0) {
+            std::cout << "Pitch rate adjustment: Base margin = " << base_margin 
+                      << ", Pitch contribution = " << pitch_rate_contribution_ 
+                      << " deg/s, Adjusted margin = " << adjusted_margin << " deg" << std::endl;
+        }
+    } else if (pitch_rate_contribution_ < -1.0) {
+        // Nose down motion - slightly increase margin (recovery tendency)
+        double recovery_factor = std::min(0.5, -pitch_rate_contribution_ / 10.0);
+        adjusted_margin += std::abs(integrated_pitch_effect_) * recovery_factor;
+    }
+    
+    // Ensure margin doesn't go negative due to pitch effects alone
+    if (base_margin > 0.0 && adjusted_margin < 0.0) {
+        adjusted_margin = base_margin * 0.1;  // Maintain small positive margin
+    }
+    
+    return adjusted_margin;
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
