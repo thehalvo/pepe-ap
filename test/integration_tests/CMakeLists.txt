@@ -136,9 +136,29 @@ target_link_libraries(hil_comprehensive_test
     stall_protection
 )
 
+# Integration Interfaces Test
+add_executable(integration_interfaces_test
+    ${CMAKE_SOURCE_DIR}/test/test_integration_interfaces.cpp
+)
+
+target_include_directories(integration_interfaces_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(integration_interfaces_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
 # Add tests to ctest
 add_test(NAME HardwareIntegrationExample COMMAND hardware_integration_example)
 add_test(NAME FlightDynamicsCertificationTest COMMAND flight_dynamics_certification_test)
 add_test(NAME EnhancedSensorFusionIntegrationTest COMMAND enhanced_sensor_fusion_integration_test)
 add_test(NAME TimeSyncIntegrationTest COMMAND time_sync_integration_test)
 add_test(NAME HILComprehensiveTest COMMAND hil_comprehensive_test)
+add_test(NAME IntegrationInterfacesTest COMMAND integration_interfaces_test)

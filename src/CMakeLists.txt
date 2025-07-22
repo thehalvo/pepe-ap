@@ -36,6 +36,11 @@ add_library(autopilot_system STATIC
     hil_test_scenarios.cpp
     hil_sensor_simulation.cpp
     hil_certification_reports.cpp
+    # External integration interfaces
+    external_warning_interface.cpp
+    flight_data_recorder_interface.cpp
+    maintenance_computer_interface.cpp
+    ground_support_equipment_interface.cpp
 )
 
 # Link against all component libraries
