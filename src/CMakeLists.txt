@@ -41,6 +41,11 @@ add_library(autopilot_system STATIC
     flight_data_recorder_interface.cpp
     maintenance_computer_interface.cpp
     ground_support_equipment_interface.cpp
+    # Performance and real-time analysis
+    network_delay_analysis.cpp
+    memory_fragmentation_analysis.cpp
+    thermal_timing_analysis.cpp
+    cache_wcet_analysis.cpp
 )
 
 # Link against all component libraries
