@@ -61,6 +61,16 @@ target_link_libraries(fcc_performance_validation_test PRIVATE
     fcc_lib
 )
 
+# FCC safety and redundancy tests
+add_executable(fcc_safety_redundancy_test 
+    fcc_safety_redundancy_test.cpp
+)
+target_link_libraries(fcc_safety_redundancy_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    fcc_lib
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -68,3 +78,4 @@ add_test(NAME cross_channel_comparison_test COMMAND cross_channel_comparison_tes
 add_test(NAME fcc_enhanced_test COMMAND fcc_enhanced_test)
 add_test(NAME enhanced_control_laws_test COMMAND enhanced_control_laws_test)
 add_test(NAME fcc_performance_validation_test COMMAND fcc_performance_validation_test)
+add_test(NAME fcc_safety_redundancy_test COMMAND fcc_safety_redundancy_test)

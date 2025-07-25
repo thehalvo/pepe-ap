@@ -4,6 +4,8 @@
 #include "ap_types.h"
 #include "control_laws.h"
 #include "certification.h"
+#include "fault_detection_timing_monitor.h"
+#include "channel_failover_transient_analyzer.h"
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -323,6 +325,18 @@ public:
      * @return true if healthy (sufficient active channels), false otherwise
      */
     bool isHealthy() const;
+    
+    /**
+     * @brief Get fault detection timing monitor
+     * @return Reference to timing monitor
+     */
+    const FaultDetectionTimingMonitor& getTimingMonitor() const { return timing_monitor_; }
+    
+    /**
+     * @brief Get channel failover transient analyzer
+     * @return Reference to transient analyzer
+     */
+    const ChannelFailoverTransientAnalyzer& getTransientAnalyzer() const { return transient_analyzer_; }
 
 private:
     /**
@@ -536,6 +550,10 @@ private:
     static constexpr double TRANSIENT_DISRUPTION_THRESHOLD = 0.05; // 5% max transient
     static constexpr Milliseconds BUMPLESS_TRANSFER_TIME_MS = 50.0; // 50ms smooth transition
     static constexpr Milliseconds MAX_FAILOVER_TIME_MS = 100.0;     // 100ms max failover time
+    
+    // Enhanced monitoring components
+    FaultDetectionTimingMonitor timing_monitor_;
+    ChannelFailoverTransientAnalyzer transient_analyzer_;
     
     // Synchronization
     mutable std::mutex mutex_;

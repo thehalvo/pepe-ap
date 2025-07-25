@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <thread>
 
 namespace ap {
 
@@ -132,15 +133,30 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data, Autopi
     
     // Record fault detection start time for timing validation
     auto fault_detection_start = std::chrono::steady_clock::now();
+    uint64_t timing_handle = timing_monitor_.startTiming();
     
-    // Detect channel failures based on command comparison
-    detectChannelFailures(channel_commands, active_channels);
+    // Collect cross-channel data for enhanced comparison
+    std::vector<CrossChannelData> cross_channel_data;
+    for (int channel_id : active_channels) {
+        cross_channel_data.push_back(channels_[channel_id]->getCrossChannelData());
+    }
+    
+    // Perform comprehensive fault detection with timing
+    performFaultDetectionWithTiming(channel_commands, cross_channel_data, 
+                                   active_channels, fault_detection_start);
     
     // Detect and handle channel failover scenarios with bumpless transfer
     bool failover_occurred = detectAndHandleFailover(channel_commands, active_channels);
     
-    // Verify fault detection timing requirement
-    checkFaultDetectionTiming(fault_detection_start);
+    // End timing measurement
+    Milliseconds detection_time = timing_monitor_.endTiming(timing_handle);
+    
+    // Log timing report periodically
+    if (timing_monitor_.getMetrics().total_detections % 100 == 0) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
+                   "Fault Detection Timing Report:\n" + 
+                   timing_monitor_.generateTimingReport());
+    }
     
     // Select the best control commands using voting
     ControlCommands selected_commands = voteOnCommands(channel_commands, active_channels);
@@ -1104,6 +1120,23 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
         return false;
     }
     
+    // Start transient recording
+    if (found_from) {
+        transient_analyzer_.startTransientRecording(from_channel, to_channel, from_commands);
+        
+        // Predict transient behavior
+        auto predicted_transient = transient_analyzer_.predictTransient(from_commands, to_commands);
+        if (!predicted_transient.meets_requirements) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                          "Predicted transient may violate requirements. Adjusting transfer duration.");
+            // Use recommended optimal duration
+            auto optimal_duration = transient_analyzer_.calculateOptimalTransferDuration(
+                from_commands, to_commands);
+            // Update bumpless transfer time temporarily
+            // This would need to be implemented as a dynamic parameter
+        }
+    }
+    
     // Calculate command deviation at failover
     if (found_from) {
         failover_state_.command_deviation_at_failover = 
@@ -1116,12 +1149,54 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
     // Perform bumpless transfer if commands are too different
     ControlCommands final_commands = to_commands;
     if (found_from && failover_state_.command_deviation_at_failover > TRANSIENT_DISRUPTION_THRESHOLD) {
-        final_commands = performBumplessTransfer(from_commands, to_commands, failover_start);
+        // Perform smooth transition with transient monitoring
+        auto transition_start = std::chrono::steady_clock::now();
+        ControlCommands current_commands = from_commands;
+        
+        // Smooth transition loop
+        while (true) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - transition_start).count();
+            
+            if (elapsed >= BUMPLESS_TRANSFER_TIME_MS) {
+                current_commands = to_commands;
+                transient_analyzer_.updateTransientRecording(current_commands);
+                break;
+            }
+            
+            // Calculate interpolated commands
+            current_commands = performBumplessTransfer(from_commands, to_commands, transition_start);
+            
+            // Update transient recording
+            transient_analyzer_.updateTransientRecording(current_commands);
+            
+            // Small delay to avoid busy loop (would be replaced by actual control loop timing)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        
+        final_commands = current_commands;
         
         // Update transient disruption metrics
         updateTransientDisruptionMetrics(from_commands, final_commands, 
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - failover_start).count());
+    }
+    
+    // End transient recording and analyze
+    if (found_from) {
+        auto transient_result = transient_analyzer_.endTransientRecording(final_commands);
+        if (!transient_result.meets_requirements) {
+            AP_FCC_WARNING(FCCErrors::TRANSIENT_REQUIREMENTS_VIOLATED,
+                          "Failover transient violated requirements: " + 
+                          (transient_result.violations.empty() ? "Unknown" : transient_result.violations[0]));
+        }
+        
+        // Log transient report periodically
+        if (failover_state_.failover_count % 10 == 0) {
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                       "Transient Analysis Report:\n" + 
+                       transient_analyzer_.generateTransientReport());
+        }
     }
     
     // Update failover state

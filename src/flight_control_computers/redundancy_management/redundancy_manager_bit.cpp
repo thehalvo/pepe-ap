@@ -2,6 +2,7 @@
 #include "logger.h"
 #include "subsystem_errors.h"
 #include <algorithm>
+#include <thread>
 
 namespace ap {
 
@@ -90,6 +91,55 @@ bool RedundancyManager::runBuiltInTest() {
         if (disagreement_stats_.empty()) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, 
                         "Disagreement statistics tracking failed");
+            all_tests_passed = false;
+        }
+    }
+    
+    // Test 7: Test fault detection timing monitor
+    {
+        auto handle = timing_monitor_.startTiming();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        auto detection_time = timing_monitor_.endTiming(handle);
+        
+        if (detection_time < 40.0 || detection_time > 60.0) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, 
+                        "Timing monitor test failed - unexpected timing measurement: " + 
+                        std::to_string(detection_time) + "ms");
+            all_tests_passed = false;
+        }
+        
+        // Verify timing requirement check
+        if (!timing_monitor_.isTimingRequirementMet()) {
+            // 50ms should be within requirement
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, 
+                        "Timing monitor incorrectly reported requirement violation");
+            all_tests_passed = false;
+        }
+    }
+    
+    // Test 8: Test transient analyzer prediction
+    {
+        ControlCommands from_cmd = {10.0, 15.0, 5.0, 50.0};
+        ControlCommands to_cmd = {15.0, 10.0, 8.0, 55.0};
+        
+        auto predicted = transient_analyzer_.predictTransient(from_cmd, to_cmd);
+        
+        // Verify prediction generates reasonable values
+        if (predicted.peak_elevator_rate_deg_per_sec < 0.0 ||
+            predicted.peak_aileron_rate_deg_per_sec < 0.0 ||
+            predicted.peak_rudder_rate_deg_per_sec < 0.0 ||
+            predicted.peak_throttle_rate_percent_per_sec < 0.0) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, 
+                        "Transient analyzer prediction test failed - negative rates");
+            all_tests_passed = false;
+        }
+        
+        // Test optimal duration calculation
+        auto optimal_duration = transient_analyzer_.calculateOptimalTransferDuration(from_cmd, to_cmd);
+        if (optimal_duration < 10.0 || optimal_duration > 200.0) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, 
+                        "Transient analyzer optimal duration test failed - unreasonable duration: " +
+                        std::to_string(optimal_duration) + "ms");
             all_tests_passed = false;
         }
     }
