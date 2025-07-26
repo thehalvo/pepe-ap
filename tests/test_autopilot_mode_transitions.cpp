@@ -383,5 +383,195 @@ TEST_F(AutopilotModeTransitionTest, ConcurrentSystemsIntegrationTest) {
     EXPECT_EQ(autopilot_->getCurrentFlightPhase(), FlightPhase::APPROACH);
 }
 
+// Performance Validation Tests for Control Law Handover
+
+TEST_F(AutopilotModeTransitionTest, ControlLawHandoverPerformanceTest) {
+    auto state = createTestState();
+    ControlCommands pilot_input{};
+    
+    // Test 1: Smooth control law handover with no uncommanded attitude changes > ±5°
+    autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 5000.0);
+    autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD);
+    
+    // Let mode stabilize
+    for (int i = 0; i < 10; ++i) {
+        autopilot_->processState(state, pilot_input);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Record baseline attitude
+    Attitude baseline_attitude = state.attitude;
+    
+    // Transition to HEADING_HOLD mode
+    autopilot_->setModeTarget(AutopilotMode::HEADING_HOLD, 180.0);
+    autopilot_->engageMode(AutopilotMode::HEADING_HOLD);
+    
+    // Monitor attitude changes during transition
+    double max_pitch_deviation = 0.0;
+    double max_roll_deviation = 0.0;
+    double max_yaw_deviation = 0.0;
+    
+    for (int i = 0; i < 100; ++i) { // 2 seconds of transition
+        auto commands = autopilot_->processState(state, pilot_input);
+        
+        // Calculate attitude deviations
+        double pitch_dev = std::abs(state.attitude.pitch - baseline_attitude.pitch);
+        double roll_dev = std::abs(state.attitude.roll - baseline_attitude.roll);
+        double yaw_dev = std::abs(state.attitude.yaw - baseline_attitude.yaw);
+        
+        max_pitch_deviation = std::max(max_pitch_deviation, pitch_dev);
+        max_roll_deviation = std::max(max_roll_deviation, roll_dev);
+        max_yaw_deviation = std::max(max_yaw_deviation, yaw_dev);
+        
+        // Update state based on commands
+        state.attitude.pitch += commands.pitch_rate_command * 0.02;
+        state.attitude.roll += commands.roll_rate_command * 0.02;
+        state.heading += (commands.roll_rate_command * 0.5) * 0.02; // Simple heading model
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Verify smooth handover (no uncommanded attitude changes > ±5°)
+    EXPECT_LE(max_pitch_deviation, 5.0) << "Pitch deviation exceeded ±5° during handover";
+    EXPECT_LE(max_roll_deviation, 5.0) << "Roll deviation exceeded ±5° during handover";
+    EXPECT_LE(max_yaw_deviation, 5.0) << "Yaw deviation exceeded ±5° during handover";
+    
+    // Get handover metrics
+    auto handover_state = autopilot_->getHandoverState();
+    EXPECT_TRUE(handover_state.validation_passed) << "Handover validation should pass";
+}
+
+TEST_F(AutopilotModeTransitionTest, ModeCommandIntegrityTest) {
+    auto state = createTestState();
+    ControlCommands pilot_input{};
+    
+    // Test mode command integrity checks for safe flight envelope parameters
+    autopilot_->setModeTarget(AutopilotMode::CLIMB, 2000.0); // 2000 fpm climb
+    autopilot_->engageMode(AutopilotMode::CLIMB);
+    
+    // Process multiple command cycles
+    for (int i = 0; i < 50; ++i) {
+        auto commands = autopilot_->processState(state, pilot_input);
+        
+        // Verify bank angle constraint enforcement
+        EXPECT_LE(std::abs(commands.bank_angle_command), 30.0) 
+            << "Bank angle command exceeds aircraft limit";
+        
+        // Verify pitch angle constraint enforcement
+        EXPECT_LE(std::abs(commands.pitch_angle_command), 20.0) 
+            << "Pitch angle command exceeds aircraft limit";
+        
+        // Verify rate limits
+        EXPECT_LE(std::abs(commands.pitch_rate_command), 3.0) 
+            << "Pitch rate exceeds DO-178C requirement";
+        EXPECT_LE(std::abs(commands.roll_rate_command), 5.0) 
+            << "Roll rate exceeds DO-178C requirement";
+        
+        // Update state
+        state.attitude.pitch += commands.pitch_rate_command * 0.02;
+        state.attitude.roll += commands.roll_rate_command * 0.02;
+        state.vertical_speed += (commands.pitch_rate_command * 100.0) * 0.02;
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Get command integrity metrics
+    auto metrics = autopilot_->getModeCommandIntegrityMetrics();
+    EXPECT_GT(metrics["bank_angle_margin_deg"], 0.0) << "Should maintain bank angle margin";
+    EXPECT_GT(metrics["pitch_angle_margin_deg"], 0.0) << "Should maintain pitch angle margin";
+    EXPECT_EQ(metrics["validation_pass_rate"], 1.0) << "All commands should pass validation";
+}
+
+TEST_F(AutopilotModeTransitionTest, ApproachModeConstraintEnforcementTest) {
+    auto state = createTestState();
+    state.altitude = 1500.0; // Approach altitude
+    state.airspeed = 180.0;  // Higher than typical approach speed
+    ControlCommands pilot_input{};
+    
+    // Engage approach mode
+    autopilot_->setModeTarget(AutopilotMode::APPROACH, 500.0); // Target altitude
+    autopilot_->setCurrentFlightPhase(FlightPhase::APPROACH);
+    autopilot_->engageMode(AutopilotMode::APPROACH);
+    
+    // Process commands and verify approach-specific constraints
+    for (int i = 0; i < 50; ++i) {
+        auto commands = autopilot_->processState(state, pilot_input);
+        
+        // Verify approach-specific bank angle limit (25°)
+        EXPECT_LE(std::abs(commands.bank_angle_command), 25.0) 
+            << "Bank angle exceeds approach mode limit";
+        
+        // Verify approach-specific pitch angle limit (10°)
+        EXPECT_LE(std::abs(commands.pitch_angle_command), 10.0) 
+            << "Pitch angle exceeds approach mode limit";
+        
+        // Verify reduced rate limits for approach
+        EXPECT_LE(std::abs(commands.pitch_rate_command), 3.0 * 0.7) 
+            << "Pitch rate exceeds approach mode limit";
+        EXPECT_LE(std::abs(commands.roll_rate_command), 5.0 * 0.7) 
+            << "Roll rate exceeds approach mode limit";
+        
+        // Verify speed management
+        EXPECT_LE(std::abs(commands.speed_change_command), 2.0) 
+            << "Speed change rate excessive for approach";
+        
+        // Update state
+        state.attitude.pitch += commands.pitch_rate_command * 0.02;
+        state.attitude.roll += commands.roll_rate_command * 0.02;
+        state.airspeed += commands.speed_change_command * 0.02;
+        state.altitude -= 10.0 * 0.02; // Descending
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+TEST_F(AutopilotModeTransitionTest, GoAroundModePerformanceTest) {
+    auto state = createTestState();
+    state.altitude = 200.0; // Low altitude
+    state.airspeed = 130.0; // Approach speed
+    ControlCommands pilot_input{};
+    
+    // Engage go-around mode
+    autopilot_->setCurrentFlightPhase(FlightPhase::APPROACH);
+    autopilot_->engageMode(AutopilotMode::GO_AROUND);
+    
+    // Verify immediate positive pitch command
+    auto commands = autopilot_->processState(state, pilot_input);
+    
+    EXPECT_GE(commands.pitch_angle_command, 5.0) 
+        << "Go-around requires minimum 5° pitch angle";
+    EXPECT_EQ(commands.throttle, 1.0) 
+        << "Go-around requires full throttle";
+    EXPECT_NEAR(commands.bank_angle_command, 0.0, 1.0) 
+        << "Go-around should command wings level";
+    
+    // Verify command integrity during go-around
+    for (int i = 0; i < 30; ++i) {
+        commands = autopilot_->processState(state, pilot_input);
+        
+        // Ensure positive pitch is maintained
+        EXPECT_GT(commands.pitch_angle_command, 0.0) 
+            << "Go-around must maintain positive pitch";
+        
+        // Verify rate limits are respected even in emergency mode
+        EXPECT_LE(std::abs(commands.pitch_rate_command), 3.0) 
+            << "Pitch rate exceeds limit even in go-around";
+        EXPECT_LE(std::abs(commands.roll_rate_command), 5.0) 
+            << "Roll rate exceeds limit even in go-around";
+        
+        // Update state
+        state.attitude.pitch += commands.pitch_rate_command * 0.02;
+        state.attitude.roll += commands.roll_rate_command * 0.02;
+        state.airspeed += commands.speed_change_command * 0.02;
+        state.altitude += 20.0 * 0.02; // Climbing
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    
+    // Verify climb performance
+    EXPECT_GT(state.attitude.pitch, 5.0) << "Should achieve positive climb attitude";
+    EXPECT_GT(state.airspeed, 130.0) << "Should accelerate during go-around";
+}
+
 } // namespace test
 } // namespace ap

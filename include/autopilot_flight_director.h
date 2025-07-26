@@ -248,6 +248,45 @@ struct EnvelopeConstraintValidation {
 };
 
 /**
+ * @brief Mode command integrity validation structure
+ * 
+ * Tracks validation of mode commands against safe flight envelope parameters
+ * to ensure compliance with DO-178C Section 2.2 performance requirements
+ */
+struct ModeCommandIntegrityValidation {
+    bool command_integrity_valid;
+    bool bank_angle_command_valid;
+    bool pitch_angle_command_valid;
+    bool speed_command_valid;
+    bool rate_limits_valid;
+    std::string integrity_violation_reason;
+    
+    // Commanded values
+    double commanded_bank_angle;
+    double commanded_pitch_angle;
+    double commanded_speed_change;
+    double commanded_pitch_rate;
+    double commanded_roll_rate;
+    
+    // Predicted values after command execution
+    double predicted_bank_angle;
+    double predicted_pitch_angle;
+    double predicted_airspeed;
+    double predicted_aoa;
+    
+    // Safety margins
+    double bank_angle_margin;
+    double pitch_angle_margin;
+    double speed_margin;
+    double aoa_margin;
+    
+    // Timing metrics
+    std::chrono::steady_clock::time_point validation_timestamp;
+    std::chrono::milliseconds validation_duration;
+    uint32_t validation_sequence_number;
+};
+
+/**
  * @brief Timing configuration constants for mode manager
  */
 struct TimingConstraints {
@@ -874,6 +913,26 @@ public:
      */
     EnvelopeConstraintValidation getEnvelopeConstraintStatus() const;
 
+    /**
+     * @brief Validate mode command integrity for safe flight envelope parameters
+     * @param mode Autopilot mode being commanded
+     * @param command Control command to validate
+     * @param current_state Current aircraft state
+     * @return Status code indicating command integrity validation result
+     * 
+     * Ensures that autopilot commands remain within safe flight envelope parameters
+     * including bank angle, pitch angle, and speed constraints per DO-178C Section 2.2
+     */
+    StatusCode validateModeCommandIntegrity(AutopilotMode mode, 
+                                          const ControlCommands& command,
+                                          const AircraftState& current_state);
+
+    /**
+     * @brief Get mode command integrity validation metrics
+     * @return Map of command integrity metrics for certification
+     */
+    std::map<std::string, double> getModeCommandIntegrityMetrics() const;
+
 private:
     // Private Methods for Unauthorized Interference Prevention
     
@@ -1171,6 +1230,10 @@ private:
     
     // Flight envelope constraint validation
     EnvelopeConstraintValidation envelope_constraint_status_;
+    
+    // Mode command integrity validation
+    ModeCommandIntegrityValidation command_integrity_status_;
+    mutable std::map<std::string, double> command_integrity_metrics_;
     
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;

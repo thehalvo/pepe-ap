@@ -1292,6 +1292,27 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
     // Generate autopilot commands based on current mode and target
     ControlCommands autopilot_commands = generateAutopilotCommands(state);
     
+    // Validate mode command integrity for safe flight envelope parameters
+    if (autopilot_commands.valid && active_mode_ != AutopilotMode::NONE) {
+        StatusCode integrity_status = validateModeCommandIntegrity(active_mode_, autopilot_commands, state);
+        
+        if (integrity_status != StatusCode::OK) {
+            // Command integrity validation failed - limit commands to safe values
+            // Apply safety limits to prevent envelope exceedance
+            autopilot_commands.pitch_rate_command = std::clamp(autopilot_commands.pitch_rate_command, -3.0, 3.0);
+            autopilot_commands.roll_rate_command = std::clamp(autopilot_commands.roll_rate_command, -5.0, 5.0);
+            autopilot_commands.speed_change_command = std::clamp(autopilot_commands.speed_change_command, -5.0, 5.0);
+            
+            // Re-calculate surface deflections with limited rates
+            autopilot_commands.elevator = std::clamp(autopilot_commands.pitch_rate_command * 0.1, -0.5, 0.5);
+            autopilot_commands.aileron = std::clamp(autopilot_commands.roll_rate_command * 0.2, -0.5, 0.5);
+            
+            // Log the safety intervention
+            std::cout << "SAFETY: Mode command integrity limits applied for " 
+                      << static_cast<int>(active_mode_) << std::endl;
+        }
+    }
+    
     // Check if mode transition is in progress
     if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
         // Get blending state
@@ -1398,14 +1419,36 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
         
         ControlCommands commands{};
         
+        // Constants for control gains and rate limits (per DO-178C requirements)
+        const double MAX_PITCH_RATE = 3.0;       // deg/s
+        const double MAX_ROLL_RATE = 5.0;        // deg/s
+        const double MAX_SPEED_CHANGE = 5.0;     // kts/s
+        
+        // Get current envelope constraints
+        const double max_bank_angle = envelope_constraint_status_.max_allowed_bank_angle;
+        const double max_pitch_angle = envelope_constraint_status_.max_allowed_pitch_angle;
+        
         // Generate commands based on active mode
         switch (active_mode_) {
             case AutopilotMode::ALTITUDE_HOLD: {
                 double target_altitude = mode_targets_[AutopilotMode::ALTITUDE_HOLD];
                 double altitude_error = target_altitude - state.altitude;
                 
-                // Simple proportional control for demonstration
-                commands.elevator = std::clamp(altitude_error * 0.001, -0.5, 0.5);
+                // Calculate desired pitch angle with limits
+                double desired_pitch = std::clamp(altitude_error * 0.02, -15.0, 15.0);
+                commands.pitch_angle_command = desired_pitch;
+                
+                // Calculate pitch rate command with rate limiting
+                double pitch_error = desired_pitch - state.attitude.pitch;
+                commands.pitch_rate_command = std::clamp(pitch_error * 2.0, -MAX_PITCH_RATE, MAX_PITCH_RATE);
+                
+                // Convert to elevator command
+                commands.elevator = std::clamp(commands.pitch_rate_command * 0.1, -0.5, 0.5);
+                commands.pitch = desired_pitch;
+                
+                // Maintain current speed
+                commands.speed_change_command = 0.0;
+                commands.valid = true;
                 break;
             }
             
@@ -1417,8 +1460,21 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
                 while (heading_error > 180.0) heading_error -= 360.0;
                 while (heading_error < -180.0) heading_error += 360.0;
                 
-                // Simple proportional control for demonstration
-                commands.aileron = std::clamp(heading_error * 0.01, -0.5, 0.5);
+                // Calculate desired bank angle with limits
+                double desired_bank = std::clamp(heading_error * 0.5, -max_bank_angle, max_bank_angle);
+                commands.bank_angle_command = desired_bank;
+                
+                // Calculate roll rate command with rate limiting
+                double bank_error = desired_bank - state.attitude.roll;
+                commands.roll_rate_command = std::clamp(bank_error * 1.5, -MAX_ROLL_RATE, MAX_ROLL_RATE);
+                
+                // Convert to aileron command
+                commands.aileron = std::clamp(commands.roll_rate_command * 0.2, -0.5, 0.5);
+                commands.roll = desired_bank;
+                
+                // Maintain altitude (simple pitch compensation)
+                commands.pitch_angle_command = std::clamp(std::abs(desired_bank) * 0.05, 0.0, 5.0);
+                commands.valid = true;
                 break;
             }
             
@@ -1426,9 +1482,25 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
                 double target_vs = mode_targets_[AutopilotMode::CLIMB];
                 double vs_error = target_vs - state.vertical_speed;
                 
-                // Simple proportional control for demonstration
-                commands.elevator = std::clamp(vs_error * 0.0001, -0.3, 0.3);
-                commands.throttle = std::clamp(0.7 + vs_error * 0.00001, 0.0, 1.0);
+                // Calculate desired pitch angle for climb
+                double desired_pitch = std::clamp(10.0 + vs_error * 0.01, 5.0, max_pitch_angle);
+                commands.pitch_angle_command = desired_pitch;
+                
+                // Calculate pitch rate command
+                double pitch_error = desired_pitch - state.attitude.pitch;
+                commands.pitch_rate_command = std::clamp(pitch_error * 1.5, -MAX_PITCH_RATE, MAX_PITCH_RATE);
+                
+                // Convert to elevator command
+                commands.elevator = std::clamp(commands.pitch_rate_command * 0.1, -0.3, 0.3);
+                commands.pitch = desired_pitch;
+                
+                // Throttle management for climb
+                commands.throttle = std::clamp(0.8 + vs_error * 0.0001, 0.6, 1.0);
+                
+                // Speed management during climb
+                double speed_error = (state.airspeed - 180.0); // Target climb speed
+                commands.speed_change_command = std::clamp(-speed_error * 0.1, -MAX_SPEED_CHANGE, MAX_SPEED_CHANGE);
+                commands.valid = true;
                 break;
             }
             
@@ -1436,9 +1508,25 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
                 double target_vs = mode_targets_[AutopilotMode::DESCENT];
                 double vs_error = target_vs - state.vertical_speed;
                 
-                // Simple proportional control for demonstration
-                commands.elevator = std::clamp(vs_error * 0.0001, -0.3, 0.3);
-                commands.throttle = std::clamp(0.3 + vs_error * 0.00001, 0.0, 1.0);
+                // Calculate desired pitch angle for descent
+                double desired_pitch = std::clamp(-5.0 + vs_error * 0.01, -max_pitch_angle, -2.0);
+                commands.pitch_angle_command = desired_pitch;
+                
+                // Calculate pitch rate command
+                double pitch_error = desired_pitch - state.attitude.pitch;
+                commands.pitch_rate_command = std::clamp(pitch_error * 1.5, -MAX_PITCH_RATE, MAX_PITCH_RATE);
+                
+                // Convert to elevator command
+                commands.elevator = std::clamp(commands.pitch_rate_command * 0.1, -0.3, 0.3);
+                commands.pitch = desired_pitch;
+                
+                // Throttle management for descent
+                commands.throttle = std::clamp(0.3 + vs_error * 0.0001, 0.0, 0.5);
+                
+                // Speed management during descent
+                double speed_error = (state.airspeed - 200.0); // Target descent speed
+                commands.speed_change_command = std::clamp(-speed_error * 0.1, -MAX_SPEED_CHANGE, MAX_SPEED_CHANGE);
+                commands.valid = true;
                 break;
             }
             
@@ -1453,23 +1541,63 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
                 while (heading_error > 180.0) heading_error -= 360.0;
                 while (heading_error < -180.0) heading_error += 360.0;
                 
-                commands.elevator = std::clamp(altitude_error * 0.001, -0.3, 0.3);
-                commands.aileron = std::clamp(heading_error * 0.01, -0.3, 0.3);
-                commands.throttle = 0.4;  // Reduced power for approach
+                // More restrictive limits for approach
+                const double approach_max_bank = 25.0;
+                const double approach_max_pitch = 10.0;
+                
+                // Bank angle for heading control
+                double desired_bank = std::clamp(heading_error * 0.3, -approach_max_bank, approach_max_bank);
+                commands.bank_angle_command = desired_bank;
+                commands.roll_rate_command = std::clamp((desired_bank - state.attitude.roll) * 1.0, 
+                                                       -MAX_ROLL_RATE * 0.7, MAX_ROLL_RATE * 0.7);
+                
+                // Pitch angle for glideslope
+                double desired_pitch = std::clamp(altitude_error * 0.015 - 3.0, -approach_max_pitch, approach_max_pitch);
+                commands.pitch_angle_command = desired_pitch;
+                commands.pitch_rate_command = std::clamp((desired_pitch - state.attitude.pitch) * 1.0,
+                                                        -MAX_PITCH_RATE * 0.7, MAX_PITCH_RATE * 0.7);
+                
+                // Convert to surface commands
+                commands.elevator = std::clamp(commands.pitch_rate_command * 0.15, -0.3, 0.3);
+                commands.aileron = std::clamp(commands.roll_rate_command * 0.2, -0.3, 0.3);
+                commands.pitch = desired_pitch;
+                commands.roll = desired_bank;
+                
+                // Speed management for approach
+                commands.throttle = 0.4;
+                double approach_speed_error = (state.airspeed - 140.0); // Target approach speed
+                commands.speed_change_command = std::clamp(-approach_speed_error * 0.05, -2.0, 2.0);
+                commands.valid = true;
                 break;
             }
             
             case AutopilotMode::GO_AROUND: {
-                // Aggressive climb and runway heading
-                commands.elevator = 0.2;    // Pitch up for climb
+                // Aggressive climb with positive pitch
+                commands.pitch_angle_command = 15.0;  // Positive pitch for climb
+                commands.bank_angle_command = 0.0;    // Wings level
+                
+                // Maximum safe rates for go-around
+                double pitch_error = commands.pitch_angle_command - state.attitude.pitch;
+                commands.pitch_rate_command = std::clamp(pitch_error * 2.0, -MAX_PITCH_RATE, MAX_PITCH_RATE);
+                commands.roll_rate_command = std::clamp(-state.attitude.roll * 2.0, -MAX_ROLL_RATE, MAX_ROLL_RATE);
+                
+                // Surface commands
+                commands.elevator = 0.3;    // Pitch up for climb
+                commands.aileron = commands.roll_rate_command * 0.2;
                 commands.throttle = 1.0;    // Full power
-                commands.aileron = 0.0;     // Wings level initially
+                commands.pitch = commands.pitch_angle_command;
+                commands.roll = commands.bank_angle_command;
+                
+                // Accelerate for climb
+                commands.speed_change_command = 3.0;
+                commands.valid = true;
                 break;
             }
             
             case AutopilotMode::NONE:
             default:
                 // No autopilot commands
+                commands.valid = false;
                 break;
         }
         
@@ -1744,6 +1872,173 @@ StatusCode AutopilotFlightDirector::validateEnvelopeConstraints(AutopilotMode mo
 EnvelopeConstraintValidation AutopilotFlightDirector::getEnvelopeConstraintStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return envelope_constraint_status_;
+}
+
+// Mode Command Integrity Validation Implementation
+
+StatusCode AutopilotFlightDirector::validateModeCommandIntegrity(AutopilotMode mode, 
+                                                                const ControlCommands& command,
+                                                                const AircraftState& current_state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto validation_start = std::chrono::steady_clock::now();
+    static uint32_t sequence_number = 0;
+    
+    // Initialize validation status
+    command_integrity_status_.command_integrity_valid = true;
+    command_integrity_status_.bank_angle_command_valid = true;
+    command_integrity_status_.pitch_angle_command_valid = true;
+    command_integrity_status_.speed_command_valid = true;
+    command_integrity_status_.rate_limits_valid = true;
+    command_integrity_status_.integrity_violation_reason = "";
+    command_integrity_status_.validation_timestamp = validation_start;
+    command_integrity_status_.validation_sequence_number = ++sequence_number;
+    
+    // Store commanded values
+    command_integrity_status_.commanded_bank_angle = command.bank_angle_command;
+    command_integrity_status_.commanded_pitch_angle = command.pitch_angle_command;
+    command_integrity_status_.commanded_speed_change = command.speed_change_command;
+    command_integrity_status_.commanded_pitch_rate = command.pitch_rate_command;
+    command_integrity_status_.commanded_roll_rate = command.roll_rate_command;
+    
+    // Calculate predicted state after command execution
+    // Simple first-order prediction - in real system would use more sophisticated model
+    const double dt = 0.1; // Assume 100ms prediction horizon
+    
+    command_integrity_status_.predicted_pitch_angle = current_state.attitude.pitch + 
+                                                     (command.pitch_rate_command * dt);
+    command_integrity_status_.predicted_bank_angle = current_state.attitude.roll + 
+                                                    (command.roll_rate_command * dt);
+    command_integrity_status_.predicted_airspeed = current_state.airspeed + 
+                                                  (command.speed_change_command * dt);
+    
+    // Estimate angle of attack change based on pitch rate and speed
+    // Simplified model - real system would use aerodynamic model
+    double aoa_rate = command.pitch_rate_command - (command.speed_change_command * 0.1);
+    command_integrity_status_.predicted_aoa = current_state.angle_of_attack + (aoa_rate * dt);
+    
+    // Validate bank angle constraints
+    const double max_bank_angle = envelope_constraint_status_.max_allowed_bank_angle;
+    if (std::abs(command_integrity_status_.predicted_bank_angle) > max_bank_angle) {
+        command_integrity_status_.bank_angle_command_valid = false;
+        command_integrity_status_.integrity_violation_reason += 
+            "Predicted bank angle exceeds limit (" + 
+            std::to_string(command_integrity_status_.predicted_bank_angle) + 
+            "° > " + std::to_string(max_bank_angle) + "°); ";
+    }
+    
+    // Validate pitch angle constraints
+    const double max_pitch_angle = envelope_constraint_status_.max_allowed_pitch_angle;
+    if (std::abs(command_integrity_status_.predicted_pitch_angle) > max_pitch_angle) {
+        command_integrity_status_.pitch_angle_command_valid = false;
+        command_integrity_status_.integrity_violation_reason += 
+            "Predicted pitch angle exceeds limit (" + 
+            std::to_string(command_integrity_status_.predicted_pitch_angle) + 
+            "° > " + std::to_string(max_pitch_angle) + "°); ";
+    }
+    
+    // Validate speed constraints
+    if (command_integrity_status_.predicted_airspeed < envelope_constraint_status_.min_allowed_airspeed ||
+        command_integrity_status_.predicted_airspeed > envelope_constraint_status_.max_allowed_airspeed) {
+        command_integrity_status_.speed_command_valid = false;
+        command_integrity_status_.integrity_violation_reason += 
+            "Predicted airspeed outside limits (" + 
+            std::to_string(command_integrity_status_.predicted_airspeed) + 
+            " kts not in [" + std::to_string(envelope_constraint_status_.min_allowed_airspeed) + 
+            ", " + std::to_string(envelope_constraint_status_.max_allowed_airspeed) + "]); ";
+    }
+    
+    // Validate rate limits
+    const double MAX_PITCH_RATE = 3.0; // degrees per second (from requirements)
+    const double MAX_ROLL_RATE = 5.0;  // degrees per second (from requirements)
+    
+    if (std::abs(command.pitch_rate_command) > MAX_PITCH_RATE) {
+        command_integrity_status_.rate_limits_valid = false;
+        command_integrity_status_.integrity_violation_reason += 
+            "Pitch rate exceeds limit (" + std::to_string(command.pitch_rate_command) + 
+            "°/s > " + std::to_string(MAX_PITCH_RATE) + "°/s); ";
+    }
+    
+    if (std::abs(command.roll_rate_command) > MAX_ROLL_RATE) {
+        command_integrity_status_.rate_limits_valid = false;
+        command_integrity_status_.integrity_violation_reason += 
+            "Roll rate exceeds limit (" + std::to_string(command.roll_rate_command) + 
+            "°/s > " + std::to_string(MAX_ROLL_RATE) + "°/s); ";
+    }
+    
+    // Mode-specific command validation
+    switch (mode) {
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::AUTOLAND:
+            // More restrictive limits during approach/landing
+            if (std::abs(command_integrity_status_.predicted_bank_angle) > 25.0) {
+                command_integrity_status_.bank_angle_command_valid = false;
+                command_integrity_status_.integrity_violation_reason += 
+                    "Bank angle excessive for approach/autoland mode (> 25°); ";
+            }
+            break;
+            
+        case AutopilotMode::GO_AROUND:
+            // Ensure positive pitch for go-around
+            if (command.pitch_angle_command < 5.0) {
+                command_integrity_status_.pitch_angle_command_valid = false;
+                command_integrity_status_.integrity_violation_reason += 
+                    "Insufficient pitch angle for go-around (< 5°); ";
+            }
+            break;
+            
+        default:
+            // Standard limits apply
+            break;
+    }
+    
+    // Calculate safety margins
+    command_integrity_status_.bank_angle_margin = max_bank_angle - 
+                                                 std::abs(command_integrity_status_.predicted_bank_angle);
+    command_integrity_status_.pitch_angle_margin = max_pitch_angle - 
+                                                  std::abs(command_integrity_status_.predicted_pitch_angle);
+    command_integrity_status_.speed_margin = std::min(
+        command_integrity_status_.predicted_airspeed - envelope_constraint_status_.min_allowed_airspeed,
+        envelope_constraint_status_.max_allowed_airspeed - command_integrity_status_.predicted_airspeed
+    );
+    command_integrity_status_.aoa_margin = envelope_constraint_status_.max_allowed_aoa - 
+                                          std::abs(command_integrity_status_.predicted_aoa);
+    
+    // Determine overall validity
+    command_integrity_status_.command_integrity_valid = 
+        command_integrity_status_.bank_angle_command_valid &&
+        command_integrity_status_.pitch_angle_command_valid &&
+        command_integrity_status_.speed_command_valid &&
+        command_integrity_status_.rate_limits_valid;
+    
+    // Calculate validation duration
+    auto validation_end = std::chrono::steady_clock::now();
+    command_integrity_status_.validation_duration = 
+        std::chrono::duration_cast<std::chrono::milliseconds>(validation_end - validation_start);
+    
+    // Update metrics for certification
+    command_integrity_metrics_["last_validation_duration_ms"] = 
+        static_cast<double>(command_integrity_status_.validation_duration.count());
+    command_integrity_metrics_["bank_angle_margin_deg"] = command_integrity_status_.bank_angle_margin;
+    command_integrity_metrics_["pitch_angle_margin_deg"] = command_integrity_status_.pitch_angle_margin;
+    command_integrity_metrics_["speed_margin_kts"] = command_integrity_status_.speed_margin;
+    command_integrity_metrics_["aoa_margin_deg"] = command_integrity_status_.aoa_margin;
+    command_integrity_metrics_["validation_pass_rate"] = 
+        command_integrity_status_.command_integrity_valid ? 1.0 : 0.0;
+    
+    // Log any violations for certification evidence
+    if (!command_integrity_status_.command_integrity_valid) {
+        std::cerr << "MODE COMMAND INTEGRITY VIOLATION [Mode=" << static_cast<int>(mode) 
+                  << "]: " << command_integrity_status_.integrity_violation_reason << std::endl;
+        return StatusCode::LIMIT_EXCEEDED;
+    }
+    
+    return StatusCode::OK;
+}
+
+std::map<std::string, double> AutopilotFlightDirector::getModeCommandIntegrityMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return command_integrity_metrics_;
 }
 
 // Partition Management Implementation

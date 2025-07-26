@@ -173,6 +173,17 @@ struct ControlCommands {
     double pitch = 0.0;      // Pitch angle command in degrees
     double roll = 0.0;       // Roll angle command in degrees
     double yaw = 0.0;        // Yaw angle command in degrees
+    
+    // Rate commands for constraint enforcement
+    double pitch_rate_command = 0.0;     // Pitch rate command in deg/s
+    double roll_rate_command = 0.0;      // Roll rate command in deg/s
+    double yaw_rate_command = 0.0;       // Yaw rate command in deg/s
+    double speed_change_command = 0.0;   // Speed change command in kts/s
+    
+    // Angle commands for integrity validation
+    double pitch_angle_command = 0.0;    // Commanded pitch angle in degrees
+    double bank_angle_command = 0.0;     // Commanded bank angle in degrees
+    
     bool valid = false;      // Commands are valid
 };
 
