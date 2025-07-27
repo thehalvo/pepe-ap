@@ -7,6 +7,9 @@
 #include "sensor_reasonableness_bounds.h"
 #include "sensor_power_on_self_test.h"
 #include "sensor_hardware_fault_detection.h"
+#include "sensor_fallback_manager.h"
+#include "sensor_validation_manager.h"
+#include "sensor_periodic_bit.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -573,6 +576,47 @@ public:
      * @return Reference to hardware fault detection
      */
     SensorHardwareFaultDetection& getHardwareFaultDetector() { return *hardware_fault_detector_; }
+    
+    /**
+     * @brief Get fallback manager instance
+     * @return Reference to fallback manager
+     */
+    SensorFallbackManager& getFallbackManager() { return *fallback_manager_; }
+    
+    /**
+     * @brief Get validation manager instance
+     * @return Reference to validation manager
+     */
+    SensorValidationManager& getValidationManager() { return *validation_manager_; }
+    
+    /**
+     * @brief Get periodic BIT instance
+     * @return Reference to periodic BIT
+     */
+    SensorPeriodicBIT& getPeriodicBIT() { return *periodic_bit_; }
+    
+    /**
+     * @brief Enable fallback data source management
+     * @param enable true to enable fallback
+     */
+    void enableFallbackManagement(bool enable);
+    
+    /**
+     * @brief Enable 200ms sensor validation
+     * @param enable true to enable validation
+     */
+    void enable200msValidation(bool enable);
+    
+    /**
+     * @brief Start periodic built-in tests
+     * @return Status code
+     */
+    StatusCode startPeriodicBIT();
+    
+    /**
+     * @brief Stop periodic built-in tests
+     */
+    void stopPeriodicBIT();
 
 private:
     /**
@@ -654,6 +698,9 @@ private:
     std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
     std::unique_ptr<SensorPowerOnSelfTest> power_on_self_test_;
     std::unique_ptr<SensorHardwareFaultDetection> hardware_fault_detector_;
+    std::unique_ptr<SensorFallbackManager> fallback_manager_;
+    std::unique_ptr<SensorValidationManager> validation_manager_;
+    std::unique_ptr<SensorPeriodicBIT> periodic_bit_;
     
     // Previous sensor data for rate calculations
     SensorData previous_sensor_data_;

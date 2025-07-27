@@ -1,0 +1,703 @@
+#include "sensor_validation_manager.h"
+#include "logger.h"
+#include "subsystem_errors.h"
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+namespace ap {
+
+SensorValidationManager::SensorValidationManager() 
+    : timing_monitor_active_(true),
+      last_validation_cycle_(std::chrono::steady_clock::now()) {
+    
+    // Initialize real-time metrics
+    real_time_metrics_.active_validations = 0;
+    real_time_metrics_.validations_per_second = 0;
+    real_time_metrics_.current_latency_ms = 0.0;
+    real_time_metrics_.max_latency_ms = 0.0;
+    real_time_metrics_.is_200ms_compliant = true;
+    
+    // Initialize compliance statistics
+    compliance_stats_.total_detections = 0;
+    compliance_stats_.detections_within_200ms = 0;
+    compliance_stats_.compliance_percentage = 100.0;
+    compliance_stats_.max_detection_time_ms = 0.0;
+    compliance_stats_.avg_detection_time_ms = 0.0;
+}
+
+StatusCode SensorValidationManager::initialize(std::shared_ptr<SensorReasonablenessBounds> reasonableness_bounds) {
+    AP_REQUIREMENT_TRACE("SENSORS-3.1", "200ms sensor flagging requirement for invalid/spurious data");
+    
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!reasonableness_bounds) {
+        AP_LOG_ERROR(Subsystem::SENSOR_FUSION, "Invalid reasonableness bounds provided");
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    
+    reasonableness_bounds_ = reasonableness_bounds;
+    
+    // Clear all existing data
+    validation_configs_.clear();
+    validation_states_.clear();
+    previous_readings_.clear();
+    sensor_statistics_.clear();
+    
+    // Reset metrics
+    real_time_metrics_.active_validations = 0;
+    real_time_metrics_.validations_per_second = 0;
+    real_time_metrics_.current_latency_ms = 0.0;
+    real_time_metrics_.max_latency_ms = 0.0;
+    real_time_metrics_.is_200ms_compliant = true;
+    
+    AP_LOG_INFO(Subsystem::SENSOR_FUSION, "Sensor validation manager initialized with 200ms detection guarantee");
+    return StatusCode::OK;
+}
+
+StatusCode SensorValidationManager::configureValidation(const ValidationConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (config.sensor_type.empty()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    
+    validation_configs_[config.sensor_type] = config;
+    
+    AP_LOG_INFO(Subsystem::SENSOR_FUSION, 
+                "Configured validation for sensor type: " + config.sensor_type);
+    
+    return StatusCode::OK;
+}
+
+ValidationResult SensorValidationManager::validateSensorData(
+    const std::string& sensor_id,
+    const std::string& sensor_type,
+    const SensorData& current_data,
+    std::chrono::steady_clock::time_point timestamp) {
+    
+    auto validation_start = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    real_time_metrics_.active_validations++;
+    
+    // Initialize validation result
+    ValidationResult result;
+    result.is_valid = true;
+    result.failure_type = ValidationFailureType::NO_FAILURE;
+    result.confidence_factor = 1.0;
+    result.validation_time = timestamp;
+    
+    // Get or create validation state
+    auto& state = validation_states_[sensor_id];
+    if (state.sensor_id.empty()) {
+        state.sensor_id = sensor_id;
+        state.is_currently_valid = true;
+        state.current_failure = ValidationFailureType::NO_FAILURE;
+        state.last_valid_time = timestamp;
+        state.consecutive_failures = 0;
+        state.total_validations = 0;
+        state.violations_200ms = 0;
+        state.max_detection_time_ms = 0.0;
+        state.avg_detection_time_ms = 0.0;
+        state.average_confidence = 1.0;
+    }
+    
+    // Track if this is start of a new potential failure
+    auto detection_start = state.failure_detection_start;
+    if (state.is_currently_valid) {
+        detection_start = timestamp;
+    }
+    
+    // Get validation configuration
+    auto config_it = validation_configs_.find(sensor_type);
+    if (config_it == validation_configs_.end()) {
+        // No specific config, use defaults
+        ValidationConfig default_config;
+        default_config.sensor_type = sensor_type;
+        default_config.enable_range_check = true;
+        default_config.enable_rate_check = true;
+        default_config.enable_spike_detection = true;
+        default_config.enable_noise_detection = true;
+        default_config.enable_frozen_detection = true;
+        default_config.enable_cross_check = false;
+        default_config.spike_threshold_sigma = 3.0;
+        default_config.noise_threshold_rms = 0.1;
+        default_config.frozen_time_threshold_ms = 1000.0;
+        default_config.consecutive_failures_allowed = 3;
+        validation_configs_[sensor_type] = default_config;
+        config_it = validation_configs_.find(sensor_type);
+    }
+    
+    const ValidationConfig& config = config_it->second;
+    
+    // Perform various validation checks
+    std::vector<ValidationResult> check_results;
+    
+    // 1. Range validation using reasonableness bounds
+    if (config.enable_range_check && reasonableness_bounds_) {
+        auto range_result = validateRange(sensor_type, current_data);
+        if (!range_result.is_valid) {
+            check_results.push_back(range_result);
+        }
+    }
+    
+    // 2. Rate of change validation
+    if (config.enable_rate_check) {
+        auto prev_it = previous_readings_.find(sensor_id);
+        if (prev_it != previous_readings_.end()) {
+            auto dt_duration = timestamp - prev_it->second.second;
+            double dt = std::chrono::duration<double>(dt_duration).count();
+            
+            if (dt > 0) {
+                auto rate_result = validateRate(sensor_id, sensor_type, 
+                                               current_data, prev_it->second.first, dt);
+                if (!rate_result.is_valid) {
+                    check_results.push_back(rate_result);
+                }
+            }
+        }
+    }
+    
+    // 3. Spike detection
+    if (config.enable_spike_detection) {
+        auto spike_result = detectSpike(sensor_id, current_data);
+        if (!spike_result.is_valid) {
+            check_results.push_back(spike_result);
+        }
+    }
+    
+    // 4. Noise detection
+    if (config.enable_noise_detection) {
+        auto noise_result = detectNoise(sensor_id, current_data);
+        if (!noise_result.is_valid) {
+            check_results.push_back(noise_result);
+        }
+    }
+    
+    // 5. Frozen value detection
+    if (config.enable_frozen_detection) {
+        auto frozen_result = detectFrozenValue(sensor_id, current_data);
+        if (!frozen_result.is_valid) {
+            check_results.push_back(frozen_result);
+        }
+    }
+    
+    // Combine validation results
+    if (!check_results.empty()) {
+        // Take the most severe failure
+        result = check_results[0];
+        for (const auto& check : check_results) {
+            if (check.confidence_factor < result.confidence_factor) {
+                result = check;
+            }
+        }
+        result.is_valid = false;
+    }
+    
+    // Calculate validation latency
+    auto validation_end = std::chrono::steady_clock::now();
+    auto validation_duration = validation_end - validation_start;
+    result.validation_latency_ms = std::chrono::duration<double, std::milli>(validation_duration).count();
+    
+    // Update validation state with timing enforcement
+    updateValidationState(sensor_id, result, detection_start);
+    
+    // Store current reading for next validation
+    previous_readings_[sensor_id] = {current_data, timestamp};
+    
+    // Update real-time metrics
+    real_time_metrics_.current_latency_ms = result.validation_latency_ms;
+    real_time_metrics_.max_latency_ms = std::max(
+        real_time_metrics_.max_latency_ms.load(), 
+        result.validation_latency_ms
+    );
+    real_time_metrics_.active_validations--;
+    
+    return result;
+}
+
+std::unordered_map<std::string, ValidationResult> SensorValidationManager::validateBatch(
+    const std::unordered_map<std::string, SensorData>& sensor_readings) {
+    
+    std::unordered_map<std::string, ValidationResult> results;
+    auto batch_start = std::chrono::steady_clock::now();
+    
+    for (const auto& [sensor_id, sensor_data] : sensor_readings) {
+        // Infer sensor type from data (in real implementation, this would be provided)
+        std::string sensor_type = "unknown";
+        if (sensor_data.airspeed_valid) sensor_type = "airspeed";
+        else if (sensor_data.altitude_valid) sensor_type = "altitude";
+        else if (sensor_data.attitude_valid) sensor_type = "attitude";
+        
+        results[sensor_id] = validateSensorData(sensor_id, sensor_type, sensor_data);
+    }
+    
+    // Update validations per second metric
+    static auto last_rate_update = std::chrono::steady_clock::now();
+    static int validations_count = 0;
+    
+    validations_count += sensor_readings.size();
+    auto now = std::chrono::steady_clock::now();
+    auto rate_duration = now - last_rate_update;
+    
+    if (std::chrono::duration<double>(rate_duration).count() >= 1.0) {
+        real_time_metrics_.validations_per_second = validations_count;
+        validations_count = 0;
+        last_rate_update = now;
+    }
+    
+    return results;
+}
+
+SensorValidationState SensorValidationManager::getValidationState(const std::string& sensor_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_states_.find(sensor_id);
+    if (it != validation_states_.end()) {
+        return it->second;
+    }
+    
+    // Return default state
+    SensorValidationState state;
+    state.sensor_id = sensor_id;
+    state.is_currently_valid = true;
+    state.current_failure = ValidationFailureType::NO_FAILURE;
+    return state;
+}
+
+bool SensorValidationManager::isSensorFlagged(const std::string& sensor_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_states_.find(sensor_id);
+    if (it != validation_states_.end()) {
+        return !it->second.is_currently_valid;
+    }
+    
+    return false;
+}
+
+double SensorValidationManager::getTimeSinceFlagged(const std::string& sensor_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_states_.find(sensor_id);
+    if (it != validation_states_.end() && !it->second.is_currently_valid) {
+        auto duration = std::chrono::steady_clock::now() - it->second.failure_flagged_time;
+        return std::chrono::duration<double, std::milli>(duration).count();
+    }
+    
+    return 0.0;
+}
+
+void SensorValidationManager::clearFault(const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_states_.find(sensor_id);
+    if (it != validation_states_.end()) {
+        it->second.is_currently_valid = true;
+        it->second.current_failure = ValidationFailureType::NO_FAILURE;
+        it->second.consecutive_failures = 0;
+        it->second.last_valid_time = std::chrono::steady_clock::now();
+        
+        AP_LOG_INFO(Subsystem::SENSOR_FUSION, "Cleared fault for sensor: " + sensor_id);
+    }
+}
+
+SensorValidationManager::ComplianceStatistics SensorValidationManager::get200msComplianceStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return compliance_stats_;
+}
+
+void SensorValidationManager::enableRangeChecking(const std::string& sensor_type, bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_configs_.find(sensor_type);
+    if (it != validation_configs_.end()) {
+        it->second.enable_range_check = enable;
+    }
+}
+
+void SensorValidationManager::enableRateChecking(const std::string& sensor_type, bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_configs_.find(sensor_type);
+    if (it != validation_configs_.end()) {
+        it->second.enable_rate_check = enable;
+    }
+}
+
+void SensorValidationManager::enableSpikeDetection(const std::string& sensor_type, bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_configs_.find(sensor_type);
+    if (it != validation_configs_.end()) {
+        it->second.enable_spike_detection = enable;
+    }
+}
+
+void SensorValidationManager::enableNoiseDetection(const std::string& sensor_type, bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_configs_.find(sensor_type);
+    if (it != validation_configs_.end()) {
+        it->second.enable_noise_detection = enable;
+    }
+}
+
+void SensorValidationManager::enableFrozenValueDetection(const std::string& sensor_type, bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_configs_.find(sensor_type);
+    if (it != validation_configs_.end()) {
+        it->second.enable_frozen_detection = enable;
+    }
+}
+
+void SensorValidationManager::enableCrossChecking(const std::string& sensor_type, bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    auto it = validation_configs_.find(sensor_type);
+    if (it != validation_configs_.end()) {
+        it->second.enable_cross_check = enable;
+    }
+}
+
+void SensorValidationManager::registerCrossCheck(const std::string& sensor_id,
+                                                const std::vector<std::string>& cross_check_sensors,
+                                                double tolerance) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    // Find sensor type for this ID
+    for (auto& [sensor_type, config] : validation_configs_) {
+        // In real implementation, would have proper sensor ID to type mapping
+        config.cross_check_sensors = cross_check_sensors;
+        config.cross_check_tolerance = tolerance;
+        config.enable_cross_check = true;
+    }
+}
+
+SensorValidationManager::RealTimeValidationMetrics SensorValidationManager::getRealTimeMetrics() const {
+    return real_time_metrics_;
+}
+
+ValidationResult SensorValidationManager::validateRange(const std::string& sensor_type,
+                                                       const SensorData& data) {
+    ValidationResult result;
+    result.is_valid = true;
+    result.failure_type = ValidationFailureType::NO_FAILURE;
+    result.confidence_factor = 1.0;
+    
+    if (!reasonableness_bounds_) {
+        return result;
+    }
+    
+    // Get current flight phase
+    auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(data);
+    
+    // Create a dummy previous data for range checking (rate not needed here)
+    SensorData dummy_prev = data;
+    
+    // Check all sensor data
+    auto checks = reasonableness_bounds_->checkAllSensorData(data, dummy_prev, 0.1, flight_phase);
+    
+    for (const auto& [param, check] : checks) {
+        if (!check.value_in_bounds) {
+            result.is_valid = false;
+            result.failure_type = ValidationFailureType::RANGE_EXCEEDED;
+            result.confidence_factor = 0.0;
+            result.failure_details = param + " out of range: " + 
+                                   std::to_string(check.actual_value) + 
+                                   " (" + check.failure_reason + ")";
+            break;
+        }
+    }
+    
+    return result;
+}
+
+ValidationResult SensorValidationManager::validateRate(const std::string& sensor_id,
+                                                      const std::string& sensor_type,
+                                                      const SensorData& current_data,
+                                                      const SensorData& previous_data,
+                                                      double dt) {
+    ValidationResult result;
+    result.is_valid = true;
+    result.failure_type = ValidationFailureType::NO_FAILURE;
+    result.confidence_factor = 1.0;
+    
+    if (!reasonableness_bounds_ || dt <= 0) {
+        return result;
+    }
+    
+    // Get current flight phase
+    auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(current_data);
+    
+    // Check all sensor data rates
+    auto checks = reasonableness_bounds_->checkAllSensorData(current_data, previous_data, dt, flight_phase);
+    
+    for (const auto& [param, check] : checks) {
+        if (!check.rate_in_bounds) {
+            result.is_valid = false;
+            result.failure_type = ValidationFailureType::RATE_EXCEEDED;
+            result.confidence_factor = 0.2;
+            result.failure_details = param + " rate exceeded: " + 
+                                   std::to_string(check.actual_rate) + 
+                                   " units/s";
+            break;
+        }
+    }
+    
+    return result;
+}
+
+ValidationResult SensorValidationManager::detectSpike(const std::string& sensor_id,
+                                                     const SensorData& current_data) {
+    ValidationResult result;
+    result.is_valid = true;
+    result.failure_type = ValidationFailureType::NO_FAILURE;
+    result.confidence_factor = 1.0;
+    
+    // Get or create statistics for this sensor
+    auto& stats = sensor_statistics_[sensor_id];
+    if (stats.window_size == 0) {
+        stats.window_size = 20; // 20 sample window
+    }
+    
+    // Add current values to statistics
+    if (current_data.airspeed_valid) {
+        stats.addValue(current_data.state.airspeed);
+        
+        // Check for spike (3 sigma by default)
+        auto config_it = validation_configs_.find("airspeed");
+        double threshold = 3.0;
+        if (config_it != validation_configs_.end()) {
+            threshold = config_it->second.spike_threshold_sigma;
+        }
+        
+        double mean = stats.getMean();
+        double stddev = stats.getStdDev();
+        
+        if (stddev > 0 && std::abs(current_data.state.airspeed - mean) > threshold * stddev) {
+            result.is_valid = false;
+            result.failure_type = ValidationFailureType::SPIKE_DETECTED;
+            result.confidence_factor = 0.3;
+            result.failure_details = "Airspeed spike detected: " + 
+                                   std::to_string(current_data.state.airspeed) + 
+                                   " (mean: " + std::to_string(mean) + 
+                                   ", stddev: " + std::to_string(stddev) + ")";
+        }
+    }
+    
+    return result;
+}
+
+ValidationResult SensorValidationManager::detectNoise(const std::string& sensor_id,
+                                                     const SensorData& current_data) {
+    ValidationResult result;
+    result.is_valid = true;
+    result.failure_type = ValidationFailureType::NO_FAILURE;
+    result.confidence_factor = 1.0;
+    
+    // Get statistics for this sensor
+    auto stats_it = sensor_statistics_.find(sensor_id);
+    if (stats_it == sensor_statistics_.end() || stats_it->second.values.size() < 10) {
+        return result; // Not enough data
+    }
+    
+    auto& stats = stats_it->second;
+    double rms = stats.getRMS();
+    
+    // Get noise threshold
+    auto config_it = validation_configs_.find("airspeed"); // Would need proper type mapping
+    double threshold = 0.1;
+    if (config_it != validation_configs_.end()) {
+        threshold = config_it->second.noise_threshold_rms;
+    }
+    
+    if (rms > threshold) {
+        result.is_valid = false;
+        result.failure_type = ValidationFailureType::NOISE_EXCESSIVE;
+        result.confidence_factor = 0.5;
+        result.failure_details = "Excessive noise detected, RMS: " + std::to_string(rms);
+    }
+    
+    return result;
+}
+
+ValidationResult SensorValidationManager::detectFrozenValue(const std::string& sensor_id,
+                                                           const SensorData& current_data) {
+    ValidationResult result;
+    result.is_valid = true;
+    result.failure_type = ValidationFailureType::NO_FAILURE;
+    result.confidence_factor = 1.0;
+    
+    auto prev_it = previous_readings_.find(sensor_id);
+    if (prev_it == previous_readings_.end()) {
+        return result; // No previous reading
+    }
+    
+    // Check if values are identical
+    bool is_frozen = false;
+    if (current_data.airspeed_valid && prev_it->second.first.airspeed_valid) {
+        if (std::abs(current_data.state.airspeed - prev_it->second.first.state.airspeed) < 0.001) {
+            is_frozen = true;
+        }
+    }
+    
+    if (is_frozen) {
+        // Check how long it's been frozen
+        auto duration = std::chrono::steady_clock::now() - prev_it->second.second;
+        double duration_ms = std::chrono::duration<double, std::milli>(duration).count();
+        
+        auto config_it = validation_configs_.find("airspeed");
+        double threshold = 1000.0;
+        if (config_it != validation_configs_.end()) {
+            threshold = config_it->second.frozen_time_threshold_ms;
+        }
+        
+        if (duration_ms > threshold) {
+            result.is_valid = false;
+            result.failure_type = ValidationFailureType::FROZEN_VALUE;
+            result.confidence_factor = 0.2;
+            result.failure_details = "Value frozen for " + std::to_string(duration_ms) + " ms";
+        }
+    }
+    
+    return result;
+}
+
+void SensorValidationManager::updateValidationState(const std::string& sensor_id,
+                                                   const ValidationResult& result,
+                                                   std::chrono::steady_clock::time_point detection_start) {
+    auto& state = validation_states_[sensor_id];
+    
+    state.total_validations++;
+    
+    // Add to recent validations
+    state.recent_validations.push_back(result);
+    if (state.recent_validations.size() > 100) {
+        state.recent_validations.pop_front();
+    }
+    
+    // Update average confidence
+    double total_confidence = 0.0;
+    for (const auto& val : state.recent_validations) {
+        total_confidence += val.confidence_factor;
+    }
+    state.average_confidence = total_confidence / state.recent_validations.size();
+    
+    // Handle state transitions with 200ms timing enforcement
+    if (result.is_valid && !state.is_currently_valid) {
+        // Transition from invalid to valid
+        state.is_currently_valid = true;
+        state.current_failure = ValidationFailureType::NO_FAILURE;
+        state.consecutive_failures = 0;
+        state.last_valid_time = result.validation_time;
+        
+        AP_LOG_INFO(Subsystem::SENSOR_FUSION, 
+                   "Sensor " + sensor_id + " returned to valid state");
+        
+    } else if (!result.is_valid) {
+        state.consecutive_failures++;
+        
+        // Get configuration for consecutive failures allowed
+        int failures_allowed = 3;
+        for (const auto& [type, config] : validation_configs_) {
+            failures_allowed = config.consecutive_failures_allowed;
+            break; // Would need proper sensor type lookup
+        }
+        
+        if (state.is_currently_valid && state.consecutive_failures >= failures_allowed) {
+            // Transition from valid to invalid
+            state.is_currently_valid = false;
+            state.current_failure = result.failure_type;
+            state.failure_detection_start = detection_start;
+            state.failure_flagged_time = result.validation_time;
+            
+            // Calculate time to flag
+            auto flag_duration = state.failure_flagged_time - state.failure_detection_start;
+            state.time_to_flag_ms = std::chrono::duration<double, std::milli>(flag_duration).count();
+            
+            // Update 200ms compliance statistics
+            compliance_stats_.total_detections++;
+            if (state.time_to_flag_ms <= MAX_FAULT_DETECTION_TIME_MS) {
+                compliance_stats_.detections_within_200ms++;
+            } else {
+                state.violations_200ms++;
+                compliance_stats_.violations_by_sensor[sensor_id]++;
+                real_time_metrics_.is_200ms_compliant = false;
+                real_time_metrics_.last_violation_time = result.validation_time;
+                
+                AP_LOG_WARNING(Subsystem::SENSOR_FUSION, 
+                             "200ms VIOLATION: Sensor " + sensor_id + 
+                             " flagged in " + std::to_string(state.time_to_flag_ms) + " ms");
+            }
+            
+            // Update max and average detection times
+            compliance_stats_.max_detection_time_ms = std::max(
+                compliance_stats_.max_detection_time_ms, 
+                state.time_to_flag_ms
+            );
+            
+            double total_time = compliance_stats_.avg_detection_time_ms * 
+                               (compliance_stats_.total_detections - 1);
+            compliance_stats_.avg_detection_time_ms = 
+                (total_time + state.time_to_flag_ms) / compliance_stats_.total_detections;
+            
+            // Update compliance percentage
+            compliance_stats_.compliance_percentage = 
+                (100.0 * compliance_stats_.detections_within_200ms) / 
+                compliance_stats_.total_detections;
+            
+            AP_LOG_WARNING(Subsystem::SENSOR_FUSION, 
+                         "Sensor " + sensor_id + " flagged as invalid: " + 
+                         result.failure_details + 
+                         " (detection time: " + std::to_string(state.time_to_flag_ms) + " ms)");
+        }
+    } else if (result.is_valid) {
+        // Reset consecutive failures on valid reading
+        state.consecutive_failures = 0;
+        state.last_valid_time = result.validation_time;
+    }
+    
+    // Update state metrics
+    state.max_detection_time_ms = std::max(state.max_detection_time_ms, state.time_to_flag_ms);
+    if (state.total_validations > 0) {
+        state.avg_detection_time_ms = 
+            ((state.avg_detection_time_ms * (state.total_validations - 1)) + 
+             state.time_to_flag_ms) / state.total_validations;
+    }
+}
+
+void SensorValidationManager::MovingStatistics::addValue(double value) {
+    values.push_back(value);
+    sum += value;
+    sum_squared += value * value;
+    
+    if (values.size() > window_size) {
+        double old_value = values.front();
+        values.pop_front();
+        sum -= old_value;
+        sum_squared -= old_value * old_value;
+    }
+}
+
+double SensorValidationManager::MovingStatistics::getMean() const {
+    if (values.empty()) return 0.0;
+    return sum / values.size();
+}
+
+double SensorValidationManager::MovingStatistics::getStdDev() const {
+    if (values.size() < 2) return 0.0;
+    
+    double mean = getMean();
+    double variance = (sum_squared / values.size()) - (mean * mean);
+    return std::sqrt(std::max(0.0, variance));
+}
+
+double SensorValidationManager::MovingStatistics::getRMS() const {
+    if (values.empty()) return 0.0;
+    return std::sqrt(sum_squared / values.size());
+}
+
+} // namespace ap

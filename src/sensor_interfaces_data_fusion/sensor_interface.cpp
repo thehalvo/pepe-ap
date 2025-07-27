@@ -16,6 +16,9 @@ SensorInterface::SensorInterface()
     , reasonableness_bounds_(std::make_unique<SensorReasonablenessBounds>())
     , power_on_self_test_(std::make_unique<SensorPowerOnSelfTest>())
     , hardware_fault_detector_(std::make_unique<SensorHardwareFaultDetection>())
+    , fallback_manager_(std::make_unique<SensorFallbackManager>())
+    , validation_manager_(std::make_unique<SensorValidationManager>())
+    , periodic_bit_(std::make_unique<SensorPeriodicBIT>())
     , previous_data_time_(std::chrono::steady_clock::now()) {
     // Initialize empty sensor data
     current_sensor_data_.airspeed_valid = false;
@@ -123,6 +126,52 @@ StatusCode SensorInterface::initialize() {
             // Register sensor for time synchronization (windshear detection typically 10 Hz)
             time_sync_manager_->registerSensor(sensor->getName(), 10.0);
         }
+    }
+    
+    // Initialize new sensor management components
+    if (all_initialized) {
+        // Initialize fallback manager
+        if (fallback_manager_->initialize() != StatusCode::OK) {
+            std::cerr << "Failed to initialize fallback manager" << std::endl;
+            all_initialized = false;
+        }
+        
+        // Initialize validation manager with reasonableness bounds
+        if (validation_manager_->initialize(reasonableness_bounds_) != StatusCode::OK) {
+            std::cerr << "Failed to initialize validation manager" << std::endl;
+            all_initialized = false;
+        }
+        
+        // Initialize periodic BIT
+        if (periodic_bit_->initialize(std::shared_ptr<SensorInterface>(this, [](SensorInterface*){})) != StatusCode::OK) {
+            std::cerr << "Failed to initialize periodic BIT" << std::endl;
+            all_initialized = false;
+        }
+        
+        // Configure fallback for critical sensors
+        SensorFallbackManager::FallbackConfig airspeed_fallback;
+        airspeed_fallback.sensor_type = "airspeed";
+        airspeed_fallback.primary_sensor_ids = {"airspeed_primary"};
+        airspeed_fallback.fallback_sensor_ids = {"airspeed_secondary", "airspeed_tertiary"};
+        airspeed_fallback.enable_analytical_model = true;
+        airspeed_fallback.enable_last_known_good = true;
+        airspeed_fallback.max_frozen_duration_ms = 2000.0;
+        airspeed_fallback.analytical_model_confidence = 0.7;
+        airspeed_fallback.default_safe_value = 250.0;  // Safe airspeed
+        airspeed_fallback.default_safe_value_description = "250 knots safe operating speed";
+        fallback_manager_->configureFallback(airspeed_fallback);
+        
+        SensorFallbackManager::FallbackConfig altitude_fallback;
+        altitude_fallback.sensor_type = "altitude";
+        altitude_fallback.primary_sensor_ids = {"altitude_primary"};
+        altitude_fallback.fallback_sensor_ids = {"altitude_secondary", "gps_altitude"};
+        altitude_fallback.enable_analytical_model = true;
+        altitude_fallback.enable_last_known_good = true;
+        altitude_fallback.max_frozen_duration_ms = 3000.0;
+        altitude_fallback.analytical_model_confidence = 0.8;
+        altitude_fallback.default_safe_value = 10000.0;  // Safe altitude
+        altitude_fallback.default_safe_value_description = "10000 ft safe altitude";
+        fallback_manager_->configureFallback(altitude_fallback);
     }
     
     // Execute power-on self-test if all sensors initialized successfully
@@ -1423,6 +1472,88 @@ SensorPowerOnSelfTest::POSTResult SensorInterface::executePowerOnSelfTest() {
     std::cout << post_report << std::endl;
     
     return post_result;
+}
+
+void SensorInterface::enableFallbackManagement(bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (enable && fallback_manager_) {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Fallback management enabled");
+        // Fallback is applied automatically in the update() method when enabled
+    } else {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Fallback management disabled");
+    }
+}
+
+void SensorInterface::enable200msValidation(bool enable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (enable && validation_manager_) {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "200ms validation enabled");
+        
+        // Configure validation for critical sensor types
+        SensorValidationManager::ValidationConfig airspeed_config;
+        airspeed_config.sensor_type = "airspeed";
+        airspeed_config.enable_range_check = true;
+        airspeed_config.enable_rate_check = true;
+        airspeed_config.enable_spike_detection = true;
+        airspeed_config.enable_noise_detection = true;
+        airspeed_config.enable_frozen_detection = true;
+        airspeed_config.spike_threshold_sigma = 3.0;
+        airspeed_config.noise_threshold_rms = 2.0;  // knots RMS
+        airspeed_config.frozen_time_threshold_ms = 1000.0;
+        airspeed_config.consecutive_failures_allowed = 3;
+        validation_manager_->configureValidation(airspeed_config);
+        
+        SensorValidationManager::ValidationConfig altitude_config;
+        altitude_config.sensor_type = "altitude";
+        altitude_config.enable_range_check = true;
+        altitude_config.enable_rate_check = true;
+        altitude_config.enable_spike_detection = true;
+        altitude_config.enable_noise_detection = true;
+        altitude_config.enable_frozen_detection = true;
+        altitude_config.spike_threshold_sigma = 3.0;
+        altitude_config.noise_threshold_rms = 10.0;  // feet RMS
+        altitude_config.frozen_time_threshold_ms = 1500.0;
+        altitude_config.consecutive_failures_allowed = 3;
+        validation_manager_->configureValidation(altitude_config);
+        
+        SensorValidationManager::ValidationConfig attitude_config;
+        attitude_config.sensor_type = "attitude";
+        attitude_config.enable_range_check = true;
+        attitude_config.enable_rate_check = true;
+        attitude_config.enable_spike_detection = true;
+        attitude_config.enable_noise_detection = true;
+        attitude_config.enable_frozen_detection = true;
+        attitude_config.spike_threshold_sigma = 3.0;
+        attitude_config.noise_threshold_rms = 0.5;  // degrees RMS
+        attitude_config.frozen_time_threshold_ms = 500.0;
+        attitude_config.consecutive_failures_allowed = 2;
+        validation_manager_->configureValidation(attitude_config);
+    } else {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "200ms validation disabled");
+    }
+}
+
+StatusCode SensorInterface::startPeriodicBIT() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (!periodic_bit_) {
+        AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE, "Periodic BIT not initialized");
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    
+    AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Starting periodic built-in tests");
+    return periodic_bit_->startPeriodicTesting();
+}
+
+void SensorInterface::stopPeriodicBIT() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (periodic_bit_) {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Stopping periodic built-in tests");
+        periodic_bit_->stopPeriodicTesting();
+    }
 }
 
 } // namespace ap

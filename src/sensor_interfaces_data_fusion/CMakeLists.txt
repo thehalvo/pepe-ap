@@ -6,6 +6,13 @@ add_library(sensor_fusion STATIC
     sensor_interface.cpp
     sensor_redundancy.cpp
     time_synchronization.cpp
+    sensor_reasonableness_bounds.cpp
+    sensor_accuracy_validation.cpp
+    sensor_power_on_self_test.cpp
+    sensor_hardware_fault_detection.cpp
+    sensor_fallback_manager.cpp
+    sensor_validation_manager.cpp
+    sensor_periodic_bit.cpp
 )
 
 # Add include path for this component
