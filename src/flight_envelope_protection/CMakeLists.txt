@@ -3,6 +3,9 @@ add_library(flight_envelope_protection STATIC
     standard_fep.cpp
     fep_safety_allocation.cpp
     fep_performance_metrics.cpp
+    enhanced_fep_validation.cpp
+    fep_timing_validator.cpp
+    load_factor_monitor.cpp
 )
 
 # Create the Enhanced FEP with Metrics library

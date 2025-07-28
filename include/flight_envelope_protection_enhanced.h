@@ -10,6 +10,16 @@ std::unique_ptr<FlightEnvelopeProtection> createEnhancedFEPWithValidation(
     const AircraftConfiguration& config, 
     WarningSystem* warning_system = nullptr);
 
+// Factory function for FEP with comprehensive performance validation
+std::unique_ptr<FlightEnvelopeProtection> createFEPWithPerformanceValidation(
+    const AircraftConfiguration& config,
+    WarningSystem* warning_system = nullptr);
+
+// Factory function for FEP with complete monitoring (timing + VMO + load factor)
+std::unique_ptr<FlightEnvelopeProtection> createFEPWithCompleteMonitoring(
+    const AircraftConfiguration& config,
+    WarningSystem* warning_system = nullptr);
+
 // Enhanced stick shaker system with comprehensive integration
 class EnhancedStickShakerSystem {
 public:

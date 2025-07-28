@@ -155,6 +155,27 @@ target_link_libraries(integration_interfaces_test
     autopilot_system
 )
 
+# FEP Performance Requirements Integration Test
+add_executable(fep_performance_requirements_test
+    fep_performance_requirements_test.cpp
+)
+
+target_include_directories(fep_performance_requirements_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(fep_performance_requirements_test
+    gtest
+    gtest_main
+    pthread
+    flight_envelope_protection
+    configuration
+    warning_system
+)
+
 # Add tests to ctest
 add_test(NAME HardwareIntegrationExample COMMAND hardware_integration_example)
 add_test(NAME FlightDynamicsCertificationTest COMMAND flight_dynamics_certification_test)
@@ -162,3 +183,4 @@ add_test(NAME EnhancedSensorFusionIntegrationTest COMMAND enhanced_sensor_fusion
 add_test(NAME TimeSyncIntegrationTest COMMAND time_sync_integration_test)
 add_test(NAME HILComprehensiveTest COMMAND hil_comprehensive_test)
 add_test(NAME IntegrationInterfacesTest COMMAND integration_interfaces_test)
+add_test(NAME FEPPerformanceRequirementsTest COMMAND fep_performance_requirements_test)
