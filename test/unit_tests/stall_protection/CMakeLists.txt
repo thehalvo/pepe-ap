@@ -30,3 +30,25 @@ target_link_libraries(test_enhanced_sps PRIVATE
 
 # Register the test
 add_test(NAME test_enhanced_sps COMMAND test_enhanced_sps)
+
+# Pitch Rate Monitoring unit tests
+add_executable(pitch_rate_monitoring_test pitch_rate_monitoring_test.cpp)
+target_link_libraries(pitch_rate_monitoring_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    sps_lib
+)
+
+# Register the test
+add_test(NAME pitch_rate_monitoring_test COMMAND pitch_rate_monitoring_test)
+
+# AoA Reduction Rate unit tests
+add_executable(aoa_reduction_rate_test aoa_reduction_rate_test.cpp)
+target_link_libraries(aoa_reduction_rate_test PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    sps_lib
+)
+
+# Register the test
+add_test(NAME aoa_reduction_rate_test COMMAND aoa_reduction_rate_test)

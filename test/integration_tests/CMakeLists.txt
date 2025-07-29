@@ -176,6 +176,27 @@ target_link_libraries(fep_performance_requirements_test
     warning_system
 )
 
+# Stall Protection Performance Requirements Integration Test
+add_executable(stall_protection_performance_test
+    stall_protection_performance_test.cpp
+)
+
+target_include_directories(stall_protection_performance_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(stall_protection_performance_test
+    gtest
+    gtest_main
+    pthread
+    stall_protection
+    flight_envelope_protection
+    configuration
+)
+
 # Add tests to ctest
 add_test(NAME HardwareIntegrationExample COMMAND hardware_integration_example)
 add_test(NAME FlightDynamicsCertificationTest COMMAND flight_dynamics_certification_test)
@@ -184,3 +205,4 @@ add_test(NAME TimeSyncIntegrationTest COMMAND time_sync_integration_test)
 add_test(NAME HILComprehensiveTest COMMAND hil_comprehensive_test)
 add_test(NAME IntegrationInterfacesTest COMMAND integration_interfaces_test)
 add_test(NAME FEPPerformanceRequirementsTest COMMAND fep_performance_requirements_test)
+add_test(NAME StallProtectionPerformanceTest COMMAND stall_protection_performance_test)
