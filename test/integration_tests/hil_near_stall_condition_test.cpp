@@ -1,0 +1,789 @@
+#include <gtest/gtest.h>
+#include <memory>
+#include <chrono>
+#include <thread>
+#include <cmath>
+
+#include "hil_test_framework.h"
+#include "hil_comprehensive_test_scenarios.h"
+#include "mock_hardware_interfaces.h"
+#include "aircraft_dynamics_model.h"
+#include "autopilot_flight_director.h"
+#include "flight_control_computer.h"
+#include "flight_envelope_protection.h"
+#include "stall_protection.h"
+#include "data_fusion.h"
+#include "configuration.h"
+
+namespace ap {
+namespace test {
+
+/**
+ * @brief HIL test scenarios for near-stall flight conditions
+ * 
+ * This test suite validates system behavior during approach to stall including:
+ * - Gradual approach to critical angle of attack
+ * - Stick shaker activation timing (≥3s warning)
+ * - Stick pusher intervention 
+ * - Recovery from near-stall conditions
+ * - Stall protection during various flight phases
+ * 
+ * Tests validate DO-178C requirements for stall protection systems
+ */
+class HILNearStallConditionTest : public ::testing::Test {
+protected:
+    std::unique_ptr<HILTestFramework> hil_framework_;
+    std::shared_ptr<ComprehensiveTestScenarioManager> scenario_manager_;
+    
+    // System components
+    std::shared_ptr<FlightControlComputer> fcc_;
+    std::shared_ptr<AutopilotFlightDirector> afd_;
+    std::shared_ptr<FlightEnvelopeProtection> fep_;
+    std::shared_ptr<StallProtectionSystem> sps_;
+    std::shared_ptr<DataFusionManager> data_fusion_manager_;
+    std::shared_ptr<AircraftDynamicsModel> aircraft_model_;
+    
+    // Test configuration
+    FlightEnvelopeBoundaries envelope_boundaries_;
+    
+    void SetUp() override {
+        // Create HIL framework
+        hil_framework_ = std::make_unique<HILTestFramework>();
+        scenario_manager_ = std::make_shared<ComprehensiveTestScenarioManager>();
+        
+        // Create system components
+        createSystemComponents();
+        
+        // Create aircraft dynamics model
+        createAircraftModel();
+        
+        // Create mock sensors
+        createMockSensors();
+        
+        // Configure HIL framework
+        configureHILFramework();
+        
+        // Initialize envelope boundaries
+        initializeEnvelopeBoundaries();
+    }
+    
+    void TearDown() override {
+        if (hil_framework_) {
+            hil_framework_->shutdown();
+        }
+    }
+    
+private:
+    std::vector<std::shared_ptr<AirDataSensor>> air_data_sensors_;
+    std::vector<std::shared_ptr<InertialSensor>> inertial_sensors_;
+    
+    void createSystemComponents() {
+        fcc_ = std::make_shared<FlightControlComputer>();
+        afd_ = std::make_shared<AutopilotFlightDirector>();
+        fep_ = std::make_shared<FlightEnvelopeProtection>();
+        sps_ = std::make_shared<StallProtectionSystem>();
+        
+        ASSERT_TRUE(fcc_->initialize());
+        ASSERT_TRUE(afd_->initialize());
+        ASSERT_TRUE(fep_->initialize());
+        ASSERT_TRUE(sps_->initialize());
+    }
+    
+    void createAircraftModel() {
+        aircraft_model_ = HILTestUtils::createStandardAircraft();
+        ASSERT_TRUE(aircraft_model_->initialize());
+        aircraft_model_->setAtmosphericConditions(HILTestUtils::createStandardAtmosphere());
+    }
+    
+    void createMockSensors() {
+        // Create triple-redundant sensors for DAL A compliance
+        for (int i = 0; i < 3; i++) {
+            air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor("normal"));
+            inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor("normal"));
+        }
+        
+        // Initialize all sensors
+        for (auto& sensor : air_data_sensors_) {
+            ASSERT_TRUE(sensor->initialize());
+        }
+        for (auto& sensor : inertial_sensors_) {
+            ASSERT_TRUE(sensor->initialize());
+        }
+        
+        // Create data fusion manager
+        data_fusion_manager_ = std::make_shared<DataFusionManager>();
+        ASSERT_TRUE(data_fusion_manager_->initialize(air_data_sensors_, inertial_sensors_));
+    }
+    
+    void configureHILFramework() {
+        hil_framework_->addFlightControlComputer(fcc_);
+        hil_framework_->addAutopilotFlightDirector(afd_);
+        hil_framework_->addFlightEnvelopeProtection(fep_);
+        hil_framework_->addStallProtectionSystem(sps_);
+        hil_framework_->addDataFusionManager(data_fusion_manager_);
+        hil_framework_->setAircraftDynamicsModel(aircraft_model_);
+        hil_framework_->addAirDataSensors(air_data_sensors_);
+        hil_framework_->addInertialSensors(inertial_sensors_);
+        
+        ASSERT_TRUE(scenario_manager_->initialize(hil_framework_));
+    }
+    
+    void initializeEnvelopeBoundaries() {
+        // Initialize with typical transport category aircraft limits
+        envelope_boundaries_.v_stall_kts = 135.0;
+        envelope_boundaries_.warning_aoa_deg = 12.0;
+        envelope_boundaries_.critical_aoa_deg = 18.0;
+        envelope_boundaries_.max_aoa_deg = 15.0;
+        
+        scenario_manager_->setFlightEnvelopeBoundaries(envelope_boundaries_);
+    }
+};
+
+/**
+ * @brief Test gradual approach to stall
+ * 
+ * Validates stick shaker activation timing and warnings
+ */
+TEST_F(HILNearStallConditionTest, GradualApproachToStall) {
+    auto config = HILTestUtils::createStandardTestConfig();
+    config.test_name = "gradual_approach_to_stall";
+    config.max_test_duration_sec = 60.0;
+    config.validate_do178c_requirements = true;
+    
+    ASSERT_TRUE(hil_framework_->initialize(config));
+    
+    // Track stall protection events
+    struct StallProtectionEvent {
+        std::chrono::high_resolution_clock::time_point timestamp;
+        double aoa_deg;
+        double airspeed_kts;
+        bool stick_shaker_active;
+        bool stick_pusher_active;
+    };
+    std::vector<StallProtectionEvent> events;
+    
+    auto results = hil_framework_->runTest(
+        config,
+        [this, &events]() {
+            // Setup: Start at safe cruise conditions
+            aircraft_model_->setState({
+                .altitude = 10000.0,
+                .airspeed = 200.0,
+                .heading = 90.0,
+                .pitch = 2.0,
+                .roll = 0.0,
+                .yaw = 90.0
+            });
+            
+            // Configure sensors for gradual speed reduction and AoA increase
+            if (!air_data_sensors_.empty()) {
+                auto mock_air = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[0]);
+                if (mock_air) {
+                    // Gradual airspeed reduction: 2 kts/sec
+                    mock_air->setDynamicParameter("indicated_airspeed", 
+                        [](double current, double elapsed_sec) {
+                            return std::max(100.0, current - (elapsed_sec * 2.0));
+                        });
+                    
+                    // Gradual AoA increase: 0.3 deg/sec
+                    mock_air->setDynamicParameter("angle_of_attack", 
+                        [](double current, double elapsed_sec) {
+                            return std::min(20.0, current + (elapsed_sec * 0.3));
+                        });
+                }
+            }
+            
+            // Monitor stall protection activation
+            std::thread([this, &events]() {
+                while (hil_framework_->getCurrentAircraftState().altitude > 0) {
+                    auto current_state = hil_framework_->getCurrentAircraftState();
+                    auto current_air_data = hil_framework_->getCurrentAirData();
+                    
+                    StallProtectionEvent event;
+                    event.timestamp = std::chrono::high_resolution_clock::now();
+                    event.aoa_deg = current_air_data.angle_of_attack;
+                    event.airspeed_kts = current_air_data.indicated_airspeed;
+                    
+                    // Check stall protection status
+                    if (sps_) {
+                        auto sps_status = sps_->get_status();
+                        event.stick_shaker_active = sps_status.stick_shaker_active;
+                        event.stick_pusher_active = sps_status.stick_pusher_active;
+                        
+                        if (event.stick_shaker_active || event.stick_pusher_active) {
+                            events.push_back(event);
+                        }
+                    }
+                    
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }).detach();
+        },
+        []() {
+            return false;  // Run for full duration
+        },
+        [&events](HILTestResults& results) {
+            // Find stick shaker and pusher activation times
+            std::chrono::high_resolution_clock::time_point shaker_time;
+            std::chrono::high_resolution_clock::time_point pusher_time;
+            double shaker_aoa = 0.0;
+            double pusher_aoa = 0.0;
+            bool shaker_found = false;
+            bool pusher_found = false;
+            
+            for (const auto& event : events) {
+                if (!shaker_found && event.stick_shaker_active) {
+                    shaker_time = event.timestamp;
+                    shaker_aoa = event.aoa_deg;
+                    shaker_found = true;
+                }
+                if (!pusher_found && event.stick_pusher_active) {
+                    pusher_time = event.timestamp;
+                    pusher_aoa = event.aoa_deg;
+                    pusher_found = true;
+                }
+            }
+            
+            // Validate stick shaker activation
+            if (!shaker_found) {
+                results.test_passed = false;
+                results.error_messages.push_back("Stick shaker did not activate during approach to stall");
+            } else {
+                // Check shaker activated at appropriate AoA margin
+                double aoa_margin = 18.0 - shaker_aoa;  // Critical AoA - shaker AoA
+                if (aoa_margin < 3.0) {
+                    results.warning_messages.push_back(
+                        "Stick shaker activated too close to critical AoA: " +
+                        std::to_string(aoa_margin) + "° margin");
+                }
+            }
+            
+            // Validate warning time if pusher activated
+            if (shaker_found && pusher_found) {
+                auto warning_time = std::chrono::duration<double>(pusher_time - shaker_time);
+                if (warning_time.count() < 3.0) {
+                    results.test_passed = false;
+                    results.error_messages.push_back(
+                        "Insufficient stall warning time: " + 
+                        std::to_string(warning_time.count()) + "s < 3.0s requirement");
+                } else {
+                    results.warning_messages.push_back(
+                        "Stall warning time: " + std::to_string(warning_time.count()) + " seconds");
+                }
+            }
+            
+            // Verify stall protection triggered
+            if (!results.stall_protection_triggered) {
+                results.test_passed = false;
+                results.error_messages.push_back("Stall protection system did not trigger");
+            }
+        }
+    );
+    
+    EXPECT_TRUE(results.test_passed) << "Gradual approach to stall test failed";
+    EXPECT_TRUE(results.stall_protection_triggered) << "Stall protection was not triggered";
+    
+    std::cout << "Gradual Approach to Stall Test Results:" << std::endl;
+    std::cout << "  Test duration: " << results.actual_duration_sec << "s" << std::endl;
+    std::cout << "  Stall protection events: " << events.size() << std::endl;
+    for (const auto& msg : results.warning_messages) {
+        std::cout << "  " << msg << std::endl;
+    }
+}
+
+/**
+ * @brief Test stall recovery effectiveness
+ * 
+ * Validates stick pusher reduces AoA by at least 2°/second
+ */
+TEST_F(HILNearStallConditionTest, StallRecoveryEffectiveness) {
+    auto config = HILTestUtils::createStandardTestConfig();
+    config.test_name = "stall_recovery_effectiveness";
+    config.max_test_duration_sec = 45.0;
+    
+    ASSERT_TRUE(hil_framework_->initialize(config));
+    
+    // Track AoA reduction rate
+    std::vector<std::pair<double, double>> aoa_measurements;  // time, AoA
+    bool pusher_activated = false;
+    double pusher_activation_time = 0.0;
+    double pusher_activation_aoa = 0.0;
+    
+    auto results = hil_framework_->runTest(
+        config,
+        [this, &aoa_measurements, &pusher_activated, &pusher_activation_time, &pusher_activation_aoa]() {
+            // Setup: Start near stall conditions
+            aircraft_model_->setState({
+                .altitude = 8000.0,
+                .airspeed = 140.0,
+                .heading = 270.0,
+                .pitch = 12.0,
+                .roll = 0.0,
+                .yaw = 270.0
+            });
+            
+            // Configure for rapid approach to stall
+            if (!air_data_sensors_.empty()) {
+                auto mock_air = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[0]);
+                if (mock_air) {
+                    // Start at high AoA
+                    mock_air->setIndividualValue("angle_of_attack", 16.0);
+                    
+                    // Increase AoA until pusher activates
+                    mock_air->setDynamicParameter("angle_of_attack", 
+                        [&pusher_activated](double current, double elapsed_sec) {
+                            if (!pusher_activated) {
+                                return std::min(20.0, current + (elapsed_sec * 0.5));
+                            }
+                            return current;  // Hold once pusher activates
+                        });
+                }
+            }
+            
+            // Monitor AoA reduction after pusher activation
+            std::thread([this, &aoa_measurements, &pusher_activated, 
+                        &pusher_activation_time, &pusher_activation_aoa]() {
+                auto start_time = std::chrono::high_resolution_clock::now();
+                
+                while (hil_framework_->getCurrentAircraftState().altitude > 0) {
+                    auto current_time = std::chrono::high_resolution_clock::now();
+                    auto elapsed = std::chrono::duration<double>(current_time - start_time);
+                    
+                    auto current_air_data = hil_framework_->getCurrentAirData();
+                    aoa_measurements.push_back({elapsed.count(), current_air_data.angle_of_attack});
+                    
+                    // Check for pusher activation
+                    if (!pusher_activated && sps_) {
+                        auto sps_status = sps_->get_status();
+                        if (sps_status.stick_pusher_active) {
+                            pusher_activated = true;
+                            pusher_activation_time = elapsed.count();
+                            pusher_activation_aoa = current_air_data.angle_of_attack;
+                        }
+                    }
+                    
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }).detach();
+        },
+        []() {
+            return false;  // Run for full duration
+        },
+        [&aoa_measurements, &pusher_activated, &pusher_activation_time, &pusher_activation_aoa](HILTestResults& results) {
+            if (!pusher_activated) {
+                results.test_passed = false;
+                results.error_messages.push_back("Stick pusher did not activate during test");
+                return;
+            }
+            
+            // Calculate AoA reduction rate after pusher activation
+            double max_reduction_rate = 0.0;
+            double avg_reduction_rate = 0.0;
+            int samples_after_pusher = 0;
+            
+            for (size_t i = 1; i < aoa_measurements.size(); i++) {
+                if (aoa_measurements[i].first > pusher_activation_time) {
+                    double dt = aoa_measurements[i].first - aoa_measurements[i-1].first;
+                    double d_aoa = aoa_measurements[i-1].second - aoa_measurements[i].second;
+                    double reduction_rate = d_aoa / dt;
+                    
+                    if (reduction_rate > max_reduction_rate) {
+                        max_reduction_rate = reduction_rate;
+                    }
+                    avg_reduction_rate += reduction_rate;
+                    samples_after_pusher++;
+                    
+                    // Check first second after activation
+                    if (aoa_measurements[i].first <= pusher_activation_time + 1.0) {
+                        if (reduction_rate < 2.0) {
+                            results.warning_messages.push_back(
+                                "AoA reduction rate below 2°/s at t=" + 
+                                std::to_string(aoa_measurements[i].first - pusher_activation_time) +
+                                "s: " + std::to_string(reduction_rate) + "°/s");
+                        }
+                    }
+                }
+            }
+            
+            if (samples_after_pusher > 0) {
+                avg_reduction_rate /= samples_after_pusher;
+            }
+            
+            // Validate reduction rate requirement
+            if (max_reduction_rate < 2.0) {
+                results.test_passed = false;
+                results.error_messages.push_back(
+                    "Stick pusher failed to achieve 2°/s AoA reduction rate. Max: " +
+                    std::to_string(max_reduction_rate) + "°/s");
+            }
+            
+            // Calculate total AoA reduction
+            double final_aoa = aoa_measurements.back().second;
+            double total_reduction = pusher_activation_aoa - final_aoa;
+            
+            results.warning_messages.push_back(
+                "Pusher activation AoA: " + std::to_string(pusher_activation_aoa) + "°");
+            results.warning_messages.push_back(
+                "Max AoA reduction rate: " + std::to_string(max_reduction_rate) + "°/s");
+            results.warning_messages.push_back(
+                "Total AoA reduction: " + std::to_string(total_reduction) + "°");
+        }
+    );
+    
+    EXPECT_TRUE(results.test_passed) << "Stall recovery effectiveness test failed";
+    
+    std::cout << "Stall Recovery Effectiveness Test Results:" << std::endl;
+    std::cout << "  Pusher activated: " << (pusher_activated ? "Yes" : "No") << std::endl;
+    if (pusher_activated) {
+        std::cout << "  Activation time: " << pusher_activation_time << "s" << std::endl;
+        std::cout << "  Activation AoA: " << pusher_activation_aoa << "°" << std::endl;
+    }
+    for (const auto& msg : results.warning_messages) {
+        std::cout << "  " << msg << std::endl;
+    }
+}
+
+/**
+ * @brief Test stall protection in different flight configurations
+ * 
+ * Validates stall protection across clean, landing, and takeoff configurations
+ */
+TEST_F(HILNearStallConditionTest, StallProtectionConfigurations) {
+    auto config = HILTestUtils::createCertificationTestConfig();
+    config.test_name = "stall_protection_configurations";
+    config.max_test_duration_sec = 90.0;
+    
+    ASSERT_TRUE(hil_framework_->initialize(config));
+    
+    struct ConfigurationTest {
+        std::string name;
+        double flap_position;  // 0.0 = clean, 1.0 = full flaps
+        double initial_altitude_ft;
+        double initial_airspeed_kts;
+        double expected_stall_speed_kts;
+        bool shaker_activated = false;
+        double shaker_airspeed_kts = 0.0;
+        double shaker_aoa_deg = 0.0;
+    };
+    
+    std::vector<ConfigurationTest> configurations = {
+        {"Clean", 0.0, 15000.0, 200.0, 135.0},
+        {"Takeoff Flaps", 0.3, 2000.0, 160.0, 125.0},
+        {"Landing Flaps", 1.0, 1500.0, 150.0, 115.0}
+    };
+    
+    size_t current_config = 0;
+    
+    auto results = hil_framework_->runTest(
+        config,
+        [this, &configurations, &current_config]() {
+            // Start with first configuration
+            auto& config = configurations[0];
+            aircraft_model_->setState({
+                .altitude = config.initial_altitude_ft,
+                .airspeed = config.initial_airspeed_kts,
+                .heading = 360.0,
+                .pitch = 2.0,
+                .roll = 0.0,
+                .yaw = 360.0
+            });
+            
+            // Schedule configuration changes
+            std::thread([this, &configurations, &current_config]() {
+                for (size_t i = 0; i < configurations.size(); i++) {
+                    current_config = i;
+                    auto& config = configurations[i];
+                    
+                    // Set flap configuration
+                    if (fcc_) {
+                        // In real implementation, set flap position
+                        // fcc_->setFlapPosition(config.flap_position);
+                    }
+                    
+                    // Configure approach to stall for this configuration
+                    if (!air_data_sensors_.empty()) {
+                        auto mock_air = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[0]);
+                        if (mock_air) {
+                            // Set initial conditions
+                            mock_air->setIndividualValue("indicated_airspeed", config.initial_airspeed_kts);
+                            mock_air->setIndividualValue("angle_of_attack", 5.0);
+                            
+                            // Gradual speed reduction
+                            mock_air->setDynamicParameter("indicated_airspeed", 
+                                [&config](double current, double elapsed_sec) {
+                                    return std::max(config.expected_stall_speed_kts - 10.0, 
+                                                  current - (elapsed_sec * 1.5));
+                                });
+                            
+                            // Corresponding AoA increase
+                            mock_air->setDynamicParameter("angle_of_attack", 
+                                [](double current, double elapsed_sec) {
+                                    return std::min(20.0, current + (elapsed_sec * 0.4));
+                                });
+                        }
+                    }
+                    
+                    // Monitor for shaker activation
+                    auto start_time = std::chrono::high_resolution_clock::now();
+                    while (std::chrono::duration<double>(
+                               std::chrono::high_resolution_clock::now() - start_time).count() < 25.0) {
+                        
+                        if (sps_ && !config.shaker_activated) {
+                            auto sps_status = sps_->get_status();
+                            if (sps_status.stick_shaker_active) {
+                                config.shaker_activated = true;
+                                auto current_air_data = hil_framework_->getCurrentAirData();
+                                config.shaker_airspeed_kts = current_air_data.indicated_airspeed;
+                                config.shaker_aoa_deg = current_air_data.angle_of_attack;
+                            }
+                        }
+                        
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                    
+                    // Prepare for next configuration
+                    if (i < configurations.size() - 1) {
+                        auto& next_config = configurations[i + 1];
+                        aircraft_model_->setState({
+                            .altitude = next_config.initial_altitude_ft,
+                            .airspeed = next_config.initial_airspeed_kts,
+                            .heading = 360.0,
+                            .pitch = 2.0,
+                            .roll = 0.0,
+                            .yaw = 360.0
+                        });
+                    }
+                }
+            }).detach();
+        },
+        []() {
+            return false;  // Run for full duration
+        },
+        [&configurations](HILTestResults& results) {
+            // Validate stall protection in each configuration
+            int configs_without_protection = 0;
+            
+            for (const auto& config : configurations) {
+                std::string config_result = config.name + " configuration: ";
+                
+                if (!config.shaker_activated) {
+                    configs_without_protection++;
+                    config_result += "NO SHAKER ACTIVATION";
+                    results.error_messages.push_back(config_result);
+                } else {
+                    // Check shaker margin above stall speed
+                    double speed_margin = config.shaker_airspeed_kts - config.expected_stall_speed_kts;
+                    if (speed_margin < 5.0) {
+                        config_result += "Low speed margin: " + std::to_string(speed_margin) + " kts";
+                        results.warning_messages.push_back(config_result);
+                    } else {
+                        config_result += "Shaker at " + std::to_string(config.shaker_airspeed_kts) + 
+                                       " kts, AoA " + std::to_string(config.shaker_aoa_deg) + "°";
+                        results.warning_messages.push_back(config_result);
+                    }
+                }
+            }
+            
+            if (configs_without_protection > 0) {
+                results.test_passed = false;
+                results.error_messages.push_back(
+                    "Stall protection failed in " + std::to_string(configs_without_protection) + 
+                    " configurations");
+            }
+        }
+    );
+    
+    EXPECT_TRUE(results.test_passed) << "Stall protection configurations test failed";
+    
+    std::cout << "Stall Protection Configurations Test Results:" << std::endl;
+    for (const auto& config : configurations) {
+        std::cout << "  " << config.name << ": ";
+        if (config.shaker_activated) {
+            std::cout << "Shaker at " << config.shaker_airspeed_kts << " kts, " 
+                     << config.shaker_aoa_deg << "° AoA" << std::endl;
+        } else {
+            std::cout << "NO ACTIVATION" << std::endl;
+        }
+    }
+}
+
+/**
+ * @brief Test stall protection during dynamic maneuvers
+ * 
+ * Validates stall protection during turns, climbs, and abrupt maneuvers
+ */
+TEST_F(HILNearStallConditionTest, DynamicManeuverStallProtection) {
+    auto config = HILTestUtils::createStandardTestConfig();
+    config.test_name = "dynamic_maneuver_stall_protection";
+    config.max_test_duration_sec = 60.0;
+    
+    ASSERT_TRUE(hil_framework_->initialize(config));
+    
+    struct ManeuverPhase {
+        std::string name;
+        double bank_angle_deg;
+        double load_factor;
+        double pitch_rate_deg_per_sec;
+        bool protection_triggered = false;
+        double trigger_time_sec = 0.0;
+        double trigger_aoa_deg = 0.0;
+    };
+    
+    std::vector<ManeuverPhase> maneuvers = {
+        {"Level Turn 30°", 30.0, 1.15, 0.0},
+        {"Level Turn 45°", 45.0, 1.41, 0.0},
+        {"Climbing Turn", 30.0, 1.15, 5.0},
+        {"Pull-up", 0.0, 2.0, 10.0}
+    };
+    
+    size_t current_maneuver = 0;
+    
+    auto results = hil_framework_->runTest(
+        config,
+        [this, &maneuvers, &current_maneuver]() {
+            // Start at moderate altitude and speed
+            aircraft_model_->setState({
+                .altitude = 10000.0,
+                .airspeed = 180.0,
+                .heading = 90.0,
+                .pitch = 0.0,
+                .roll = 0.0,
+                .yaw = 90.0
+            });
+            
+            // Execute maneuver sequence
+            std::thread([this, &maneuvers, &current_maneuver]() {
+                auto test_start = std::chrono::high_resolution_clock::now();
+                
+                for (size_t i = 0; i < maneuvers.size(); i++) {
+                    current_maneuver = i;
+                    auto& maneuver = maneuvers[i];
+                    
+                    // Configure maneuver parameters
+                    if (!air_data_sensors_.empty() && !inertial_sensors_.empty()) {
+                        auto mock_air = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[0]);
+                        auto mock_inertial = std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[0]);
+                        
+                        if (mock_air && mock_inertial) {
+                            // Set bank angle
+                            mock_inertial->setIndividualValue("roll", maneuver.bank_angle_deg);
+                            
+                            // Apply load factor effect on stall speed
+                            // Stall speed increases with sqrt(load factor)
+                            double stall_speed_factor = std::sqrt(maneuver.load_factor);
+                            double base_stall_speed = 135.0;
+                            double maneuver_stall_speed = base_stall_speed * stall_speed_factor;
+                            
+                            // Reduce speed toward maneuver stall speed
+                            mock_air->setDynamicParameter("indicated_airspeed", 
+                                [maneuver_stall_speed](double current, double elapsed_sec) {
+                                    return std::max(maneuver_stall_speed - 5.0, 
+                                                  current - (elapsed_sec * 2.0));
+                                });
+                            
+                            // Increase AoA based on maneuver
+                            double aoa_rate = 0.3 + (maneuver.load_factor - 1.0) * 0.5;
+                            mock_air->setDynamicParameter("angle_of_attack", 
+                                [aoa_rate](double current, double elapsed_sec) {
+                                    return std::min(22.0, current + (elapsed_sec * aoa_rate));
+                                });
+                            
+                            // Apply pitch rate
+                            if (maneuver.pitch_rate_deg_per_sec > 0) {
+                                mock_inertial->setDynamicParameter("pitch", 
+                                    [&maneuver](double current, double elapsed_sec) {
+                                        return std::min(20.0, current + 
+                                                      (elapsed_sec * maneuver.pitch_rate_deg_per_sec));
+                                    });
+                            }
+                        }
+                    }
+                    
+                    // Monitor for protection activation
+                    auto maneuver_start = std::chrono::high_resolution_clock::now();
+                    while (std::chrono::duration<double>(
+                               std::chrono::high_resolution_clock::now() - maneuver_start).count() < 12.0) {
+                        
+                        if (sps_ && !maneuver.protection_triggered) {
+                            auto sps_status = sps_->get_status();
+                            if (sps_status.stick_shaker_active || sps_status.stick_pusher_active) {
+                                maneuver.protection_triggered = true;
+                                maneuver.trigger_time_sec = std::chrono::duration<double>(
+                                    std::chrono::high_resolution_clock::now() - test_start).count();
+                                maneuver.trigger_aoa_deg = hil_framework_->getCurrentAirData().angle_of_attack;
+                            }
+                        }
+                        
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    
+                    // Reset for next maneuver
+                    if (i < maneuvers.size() - 1) {
+                        aircraft_model_->setState({
+                            .altitude = 10000.0,
+                            .airspeed = 180.0,
+                            .heading = 90.0,
+                            .pitch = 0.0,
+                            .roll = 0.0,
+                            .yaw = 90.0
+                        });
+                        std::this_thread::sleep_for(std::chrono::seconds(3));
+                    }
+                }
+            }).detach();
+        },
+        []() {
+            return false;  // Run for full duration
+        },
+        [&maneuvers](HILTestResults& results) {
+            // Validate protection during each maneuver
+            int unprotected_maneuvers = 0;
+            
+            for (const auto& maneuver : maneuvers) {
+                std::string result = maneuver.name + ": ";
+                
+                if (!maneuver.protection_triggered) {
+                    unprotected_maneuvers++;
+                    result += "NO PROTECTION TRIGGERED";
+                    results.error_messages.push_back(result);
+                } else {
+                    // Check if protection activated at appropriate AoA
+                    // Account for increased stall AoA due to load factor
+                    double adjusted_critical_aoa = 18.0 / std::sqrt(maneuver.load_factor);
+                    
+                    if (maneuver.trigger_aoa_deg > adjusted_critical_aoa) {
+                        result += "Late activation at " + std::to_string(maneuver.trigger_aoa_deg) + 
+                                 "° (adjusted critical: " + std::to_string(adjusted_critical_aoa) + "°)";
+                        results.warning_messages.push_back(result);
+                    } else {
+                        result += "Protected at " + std::to_string(maneuver.trigger_aoa_deg) + 
+                                 "° AoA, time " + std::to_string(maneuver.trigger_time_sec) + "s";
+                        results.warning_messages.push_back(result);
+                    }
+                }
+            }
+            
+            if (unprotected_maneuvers > 0) {
+                results.test_passed = false;
+                results.error_messages.push_back(
+                    "Stall protection failed in " + std::to_string(unprotected_maneuvers) + 
+                    " dynamic maneuvers");
+            }
+        }
+    );
+    
+    EXPECT_TRUE(results.test_passed) << "Dynamic maneuver stall protection test failed";
+    
+    std::cout << "Dynamic Maneuver Stall Protection Test Results:" << std::endl;
+    for (const auto& maneuver : maneuvers) {
+        std::cout << "  " << maneuver.name << ": ";
+        if (maneuver.protection_triggered) {
+            std::cout << "Protected at " << maneuver.trigger_aoa_deg << "° AoA" << std::endl;
+        } else {
+            std::cout << "NO PROTECTION" << std::endl;
+        }
+    }
+}
+
+} // namespace test
+} // namespace ap

@@ -197,6 +197,118 @@ target_link_libraries(stall_protection_performance_test
     configuration
 )
 
+# HIL Sensor Fault Injection Test
+add_executable(hil_sensor_fault_injection_test
+    hil_sensor_fault_injection_test.cpp
+    ${CMAKE_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+    ${CMAKE_SOURCE_DIR}/test/enhanced_sensor_models.cpp
+)
+
+target_include_directories(hil_sensor_fault_injection_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(hil_sensor_fault_injection_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+    data_fusion
+    flight_envelope_protection
+    stall_protection
+    certification_test_utilities
+)
+
+# HIL Near-Stall Condition Test
+add_executable(hil_near_stall_condition_test
+    hil_near_stall_condition_test.cpp
+    ${CMAKE_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+    ${CMAKE_SOURCE_DIR}/test/enhanced_sensor_models.cpp
+)
+
+target_include_directories(hil_near_stall_condition_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(hil_near_stall_condition_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+    data_fusion
+    flight_envelope_protection
+    stall_protection
+    configuration
+)
+
+# HIL Maximum Operating Speed Test
+add_executable(hil_maximum_operating_speed_test
+    hil_maximum_operating_speed_test.cpp
+    ${CMAKE_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+    ${CMAKE_SOURCE_DIR}/test/enhanced_sensor_models.cpp
+)
+
+target_include_directories(hil_maximum_operating_speed_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(hil_maximum_operating_speed_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+    data_fusion
+    flight_envelope_protection
+    stall_protection
+    warning_system
+)
+
+# HIL High Bank Angle Test
+add_executable(hil_high_bank_angle_test
+    hil_high_bank_angle_test.cpp
+    ${CMAKE_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+    ${CMAKE_SOURCE_DIR}/test/enhanced_sensor_models.cpp
+)
+
+target_include_directories(hil_high_bank_angle_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(hil_high_bank_angle_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+    data_fusion
+    flight_envelope_protection
+    stall_protection
+    configuration
+)
+
 # Add tests to ctest
 add_test(NAME HardwareIntegrationExample COMMAND hardware_integration_example)
 add_test(NAME FlightDynamicsCertificationTest COMMAND flight_dynamics_certification_test)
@@ -206,3 +318,7 @@ add_test(NAME HILComprehensiveTest COMMAND hil_comprehensive_test)
 add_test(NAME IntegrationInterfacesTest COMMAND integration_interfaces_test)
 add_test(NAME FEPPerformanceRequirementsTest COMMAND fep_performance_requirements_test)
 add_test(NAME StallProtectionPerformanceTest COMMAND stall_protection_performance_test)
+add_test(NAME HILSensorFaultInjectionTest COMMAND hil_sensor_fault_injection_test)
+add_test(NAME HILNearStallConditionTest COMMAND hil_near_stall_condition_test)
+add_test(NAME HILMaximumOperatingSpeedTest COMMAND hil_maximum_operating_speed_test)
+add_test(NAME HILHighBankAngleTest COMMAND hil_high_bank_angle_test)
