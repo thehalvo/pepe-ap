@@ -1,0 +1,37 @@
+# Hardware Abstraction Layer (HAL) library
+add_library(hal STATIC
+    hal_base.cpp
+    board_support_package.cpp
+    sensor_hal_interface.cpp
+    arinc_hal_interface.cpp
+    # Platform implementations
+    platform/simulation_hal.cpp
+    # Future platform implementations will go here:
+    # platform/cortex_m7_hal.cpp
+    # platform/powerpc_hal.cpp
+)
+
+# Add include path for HAL
+target_include_directories(hal
+    PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/include/hal
+)
+
+# Link required libraries
+target_link_libraries(hal
+    PUBLIC
+    # Any HAL dependencies would go here
+    PRIVATE
+    pthread  # For threading support in simulation
+)
+
+# Set HAL-specific compile options
+target_compile_options(hal
+    PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-fno-rtti>  # Disable RTTI for embedded targets
+    $<$<CXX_COMPILER_ID:Clang>:-fno-rtti>
+)
+
+# Add subdirectories for platform-specific implementations
+# add_subdirectory(platform)

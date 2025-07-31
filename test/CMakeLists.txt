@@ -55,6 +55,9 @@ add_subdirectory(system_tests)
 # Add performance tests
 add_subdirectory(performance_tests)
 
+# Add HAL tests
+add_subdirectory(hal)
+
 # Coverage configuration
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
