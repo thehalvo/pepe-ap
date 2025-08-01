@@ -1,0 +1,494 @@
+#include "cockpit_display_coordinator.h"
+#include <chrono>
+#include <algorithm>
+
+namespace pilot_interfaces {
+
+CockpitDisplayCoordinator::CockpitDisplayCoordinator() 
+    : mcp_(std::make_unique<ModeControlPanel>()),
+      pfd_(std::make_unique<PrimaryFlightDisplay>()),
+      nd_(std::make_unique<NavigationDisplay>()) {
+    
+    // Initialize compliance metrics
+    compliance_metrics_ = {};
+    compliance_metrics_.mcp_timing_compliant = true;
+    compliance_metrics_.pfd_timing_compliant = true;
+    compliance_metrics_.nd_timing_compliant = true;
+    compliance_metrics_.aural_timing_compliant = true;
+}
+
+void CockpitDisplayCoordinator::initialize(
+    AutopilotFlightDirector* afd,
+    SensorInterface* sensors,
+    FlightEnvelopeProtection* fep,
+    FMSInterface* fms,
+    NavigationDatabase* nav_db,
+    TCASInterface* tcas,
+    WeatherRadarInterface* weather_radar,
+    WarningSystem* warning_system) {
+    
+    afd_ = afd;
+    warning_system_ = warning_system;
+    
+    // Initialize MCP
+    if (afd) {
+        auto annunciator = afd->getModeAnnunciationManager();
+        mcp_->initialize(afd, annunciator);
+        
+        // Register MCP state change callback
+        mcp_->registerStateChangeCallback(
+            [this](const MCPState& state) { onMCPStateChange(state); }
+        );
+    }
+    
+    // Initialize PFD
+    pfd_->initialize(afd, sensors, fep, warning_system);
+    
+    // Initialize ND
+    nd_->initialize(fms, nav_db, tcas, weather_radar);
+    
+    // Get aural system reference
+    if (afd) {
+        aural_system_ = afd->getAuralAlertSystem();
+    }
+    
+    // Create external warning interface if needed
+    if (!external_warnings_) {
+        external_warnings_ = new ExternalWarningInterface();
+        external_warnings_->initialize();
+    }
+}
+
+void CockpitDisplayCoordinator::update(double dt) {
+    uint32_t start_time = getCurrentTimeMs();
+    
+    // Update all display components
+    mcp_->update(dt);
+    pfd_->update(dt);
+    nd_->update(dt);
+    
+    // Coordinate displays
+    coordinateModeChanges();
+    coordinateWarnings();
+    coordinateAuralAlerts();
+    
+    // Update alert display
+    updateAlertDisplay();
+    pruneExpiredAlerts();
+    
+    // Process system warnings
+    processWarningSystemAlerts();
+    processFEPAlerts();
+    processTCASAlerts();
+    
+    // Sync displays
+    syncMCPWithAutopilot();
+    syncDisplaysWithMCP();
+    
+    // Update compliance metrics
+    updateComplianceMetrics();
+    compliance_metrics_.last_update_duration_ms = getCurrentTimeMs() - start_time;
+}
+
+void CockpitDisplayCoordinator::addAlert(const std::string& message, 
+                                        DisplayPriority priority,
+                                        bool requires_ack, 
+                                        uint32_t duration_ms) {
+    std::lock_guard<std::mutex> lock(alerts_mutex_);
+    
+    // Limit number of alerts
+    if (active_alerts_.size() >= MAX_ALERTS) {
+        // Remove oldest non-critical alert
+        auto it = std::find_if(active_alerts_.begin(), active_alerts_.end(),
+            [](const DisplayAlert& alert) {
+                return alert.priority != DisplayPriority::CRITICAL;
+            });
+        if (it != active_alerts_.end()) {
+            active_alerts_.erase(it);
+        }
+    }
+    
+    DisplayAlert alert;
+    alert.message = message;
+    alert.priority = priority;
+    alert.requires_acknowledgment = requires_ack;
+    alert.timestamp_ms = getCurrentTimeMs();
+    alert.display_duration_ms = duration_ms > 0 ? duration_ms : DEFAULT_ALERT_DURATION_MS;
+    alert.acknowledged = false;
+    
+    active_alerts_.push_back(alert);
+    
+    // Sort by priority
+    std::sort(active_alerts_.begin(), active_alerts_.end(),
+        [](const DisplayAlert& a, const DisplayAlert& b) {
+            return static_cast<int>(a.priority) < static_cast<int>(b.priority);
+        });
+    
+    // Notify callbacks
+    for (const auto& callback : alert_callbacks_) {
+        callback(alert);
+    }
+}
+
+void CockpitDisplayCoordinator::acknowledgeAlert(size_t alert_index) {
+    std::lock_guard<std::mutex> lock(alerts_mutex_);
+    
+    if (alert_index < active_alerts_.size()) {
+        active_alerts_[alert_index].acknowledged = true;
+    }
+}
+
+void CockpitDisplayCoordinator::clearAlert(size_t alert_index) {
+    std::lock_guard<std::mutex> lock(alerts_mutex_);
+    
+    if (alert_index < active_alerts_.size()) {
+        active_alerts_.erase(active_alerts_.begin() + alert_index);
+    }
+}
+
+std::vector<DisplayAlert> CockpitDisplayCoordinator::getActiveAlerts() const {
+    std::lock_guard<std::mutex> lock(alerts_mutex_);
+    return active_alerts_;
+}
+
+void CockpitDisplayCoordinator::queueAuralAlert(const std::string& callout, 
+                                               float volume, bool interrupt) {
+    std::lock_guard<std::mutex> lock(aural_mutex_);
+    
+    AuralCommand command;
+    command.callout = callout;
+    command.volume = std::min(1.0f, std::max(0.0f, volume));
+    command.interrupt_current = interrupt;
+    command.timestamp_ms = getCurrentTimeMs();
+    
+    // Check if we should interrupt current playback
+    if (interrupt && aural_playing_) {
+        float new_priority = getAuralPriority(callout);
+        float current_priority = aural_queue_.empty() ? 0.0f : 
+            getAuralPriority(aural_queue_.front().callout);
+        
+        if (shouldInterruptForPriority(new_priority, current_priority)) {
+            aural_playing_ = false;
+            aural_end_time_ms_ = 0;
+        }
+    }
+    
+    aural_queue_.push_back(command);
+}
+
+void CockpitDisplayCoordinator::processAuralQueue() {
+    std::lock_guard<std::mutex> lock(aural_mutex_);
+    
+    uint32_t current_time = getCurrentTimeMs();
+    
+    // Check if current aural is finished
+    if (aural_playing_ && current_time >= aural_end_time_ms_) {
+        aural_playing_ = false;
+    }
+    
+    // Process next in queue if not playing
+    if (!aural_playing_ && !aural_queue_.empty()) {
+        // Sort by priority
+        std::sort(aural_queue_.begin(), aural_queue_.end(),
+            [this](const AuralCommand& a, const AuralCommand& b) {
+                return getAuralPriority(a.callout) > getAuralPriority(b.callout);
+            });
+        
+        AuralCommand next = aural_queue_.front();
+        aural_queue_.erase(aural_queue_.begin());
+        
+        // Play the aural
+        if (aural_system_) {
+            aural_system_->playAlert(next.callout);
+            aural_playing_ = true;
+            
+            // Estimate duration (simplified - real system would know actual duration)
+            uint32_t estimated_duration = 2000; // 2 seconds default
+            aural_end_time_ms_ = current_time + estimated_duration + AURAL_MIN_SPACING_MS;
+        }
+    }
+}
+
+void CockpitDisplayCoordinator::syncMCPWithAutopilot() {
+    if (!afd_ || !mcp_) return;
+    
+    const AutopilotState& ap_state = afd_->getCurrentState();
+    const MCPState& mcp_state = mcp_->getState();
+    
+    // Sync selected values if they differ significantly
+    if (std::abs(static_cast<int>(mcp_state.selected_heading) - 
+                static_cast<int>(ap_state.selected_heading)) > 1) {
+        mcp_->setSelectedHeading(ap_state.selected_heading);
+    }
+    
+    if (mcp_state.selected_altitude != ap_state.selected_altitude) {
+        mcp_->setSelectedAltitude(ap_state.selected_altitude);
+    }
+    
+    if (mcp_state.selected_vertical_speed != ap_state.selected_vertical_speed) {
+        mcp_->setSelectedVerticalSpeed(ap_state.selected_vertical_speed);
+    }
+}
+
+void CockpitDisplayCoordinator::syncDisplaysWithMCP() {
+    if (!mcp_ || !pfd_ || !nd_) return;
+    
+    const MCPState& mcp_state = mcp_->getState();
+    
+    // Update PFD with MCP bug values
+    PFDConfiguration pfd_config = pfd_->getConfiguration();
+    pfd_config.speed_in_mach = mcp_state.speed_is_mach;
+    pfd_->setConfiguration(pfd_config);
+    
+    // Update ND mode based on MCP selections
+    if (mcp_state.lateral_mode == AutopilotMode::APPROACH) {
+        nd_->setMode(NDMode::APP);
+    } else if (mcp_state.lateral_mode == AutopilotMode::NAVIGATION) {
+        nd_->setMode(NDMode::NAV);
+    }
+}
+
+void CockpitDisplayCoordinator::setDisplayBrightness(uint8_t brightness) {
+    display_state_.brightness = brightness;
+    pfd_->setBrightness(brightness);
+    nd_->setBrightness(brightness);
+}
+
+void CockpitDisplayCoordinator::setDisplayUnits(bool metric) {
+    display_state_.metric_units = metric;
+    
+    PFDConfiguration pfd_config = pfd_->getConfiguration();
+    pfd_config.altitude_in_meters = metric;
+    pfd_config.baro_in_hpa = metric;
+    pfd_->setConfiguration(pfd_config);
+}
+
+void CockpitDisplayCoordinator::activateDisplayTest(bool active) {
+    display_state_.test_mode = active;
+    pfd_->activateTestPattern(active);
+    nd_->activateTestPattern(active);
+}
+
+void CockpitDisplayCoordinator::activateLampTest(bool active) {
+    display_state_.lamp_test = active;
+    // In real implementation, this would light all annunciators
+}
+
+CockpitDisplayCoordinator::ComplianceMetrics 
+CockpitDisplayCoordinator::getComplianceMetrics() const {
+    return compliance_metrics_;
+}
+
+void CockpitDisplayCoordinator::registerAlertCallback(AlertCallback callback) {
+    alert_callbacks_.push_back(callback);
+}
+
+void CockpitDisplayCoordinator::coordinateModeChanges() {
+    if (!afd_ || !mcp_) return;
+    
+    const MCPState& mcp_state = mcp_->getState();
+    const AutopilotState& ap_state = afd_->getCurrentState();
+    
+    // Check for mode changes
+    static AutopilotMode last_mode = AutopilotMode::NONE;
+    if (ap_state.current_mode != last_mode) {
+        // Queue mode change aural
+        std::string mode_callout = getModeName(ap_state.current_mode);
+        if (!mode_callout.empty()) {
+            queueAuralAlert(mode_callout, 0.8f, false);
+        }
+        last_mode = ap_state.current_mode;
+    }
+}
+
+void CockpitDisplayCoordinator::coordinateWarnings() {
+    if (!pfd_) return;
+    
+    const PFDData& pfd_data = pfd_->getDisplayData();
+    
+    // Check for warning conditions
+    if (pfd_data.warnings.stall_warning) {
+        addAlert("STALL", DisplayPriority::CRITICAL, false, 0);
+        queueAuralAlert("STALL STALL", 1.0f, true);
+    }
+    
+    if (pfd_data.warnings.overspeed_warning) {
+        addAlert("OVERSPEED", DisplayPriority::WARNING, false, 0);
+        queueAuralAlert("OVERSPEED", 1.0f, true);
+    }
+    
+    if (pfd_data.warnings.bank_angle_warning) {
+        addAlert("BANK ANGLE", DisplayPriority::WARNING, false, 5000);
+        queueAuralAlert("BANK ANGLE", 0.9f, false);
+    }
+}
+
+void CockpitDisplayCoordinator::coordinateAuralAlerts() {
+    processAuralQueue();
+}
+
+void CockpitDisplayCoordinator::updateAlertDisplay() {
+    // This would update the actual display hardware
+    // For now, just ensure alerts are sorted by priority
+    std::lock_guard<std::mutex> lock(alerts_mutex_);
+    
+    std::sort(active_alerts_.begin(), active_alerts_.end(),
+        [](const DisplayAlert& a, const DisplayAlert& b) {
+            if (a.priority != b.priority) {
+                return static_cast<int>(a.priority) < static_cast<int>(b.priority);
+            }
+            return a.timestamp_ms < b.timestamp_ms;
+        });
+}
+
+void CockpitDisplayCoordinator::pruneExpiredAlerts() {
+    std::lock_guard<std::mutex> lock(alerts_mutex_);
+    
+    uint32_t current_time = getCurrentTimeMs();
+    
+    active_alerts_.erase(
+        std::remove_if(active_alerts_.begin(), active_alerts_.end(),
+            [current_time](const DisplayAlert& alert) {
+                return !alert.requires_acknowledgment && 
+                       (current_time - alert.timestamp_ms) > alert.display_duration_ms;
+            }),
+        active_alerts_.end()
+    );
+}
+
+void CockpitDisplayCoordinator::onMCPStateChange(const MCPState& state) {
+    // Handle MCP state changes
+    if (state.mode_change_requested) {
+        // Mode change will be handled by the autopilot
+        // We just need to update displays accordingly
+        syncDisplaysWithMCP();
+    }
+}
+
+void CockpitDisplayCoordinator::processWarningSystemAlerts() {
+    if (!warning_system_) return;
+    
+    // Get active warnings
+    auto warnings = warning_system_->getActiveWarnings();
+    
+    for (const auto& warning : warnings) {
+        DisplayPriority priority = DisplayPriority::ADVISORY;
+        
+        switch (warning.priority) {
+            case WarningPriority::EMERGENCY:
+                priority = DisplayPriority::CRITICAL;
+                break;
+            case WarningPriority::HIGH:
+                priority = DisplayPriority::WARNING;
+                break;
+            case WarningPriority::MEDIUM:
+                priority = DisplayPriority::CAUTION;
+                break;
+            case WarningPriority::LOW:
+                priority = DisplayPriority::ADVISORY;
+                break;
+        }
+        
+        addAlert(warning.message, priority, warning.requires_acknowledgment);
+        
+        if (warning.aural_alert && !warning.aural_message.empty()) {
+            queueAuralAlert(warning.aural_message, 1.0f, 
+                           priority == DisplayPriority::CRITICAL);
+        }
+    }
+}
+
+void CockpitDisplayCoordinator::processFEPAlerts() {
+    if (!pfd_) return;
+    
+    const PFDData& pfd_data = pfd_->getDisplayData();
+    
+    if (pfd_data.warnings.envelope_protection_active) {
+        addAlert("ENVELOPE PROT", DisplayPriority::CAUTION, false, 5000);
+    }
+}
+
+void CockpitDisplayCoordinator::processTCASAlerts() {
+    if (!nd_) return;
+    
+    const NDDisplayData& nd_data = nd_->getDisplayData();
+    
+    for (const auto& target : nd_data.traffic_targets) {
+        if (target.alert_level == TCASAlertLevel::RESOLUTION_ADVISORY) {
+            std::string message = "TCAS RA";
+            addAlert(message, DisplayPriority::CRITICAL, true);
+            queueAuralAlert("TRAFFIC TRAFFIC", 1.0f, true);
+            break; // Only one RA alert needed
+        } else if (target.alert_level == TCASAlertLevel::TRAFFIC_ADVISORY) {
+            if (!target.is_threat) continue;
+            addAlert("TCAS TA", DisplayPriority::WARNING, false, 10000);
+            break; // Only one TA alert needed
+        }
+    }
+}
+
+float CockpitDisplayCoordinator::getAuralPriority(const std::string& callout) const {
+    // Map callouts to priorities
+    if (callout.find("TRAFFIC") != std::string::npos ||
+        callout.find("TCAS") != std::string::npos) {
+        return AuralPriority::TCAS_RA;
+    } else if (callout.find("TERRAIN") != std::string::npos ||
+               callout.find("PULL UP") != std::string::npos) {
+        return AuralPriority::TERRAIN;
+    } else if (callout.find("WINDSHEAR") != std::string::npos) {
+        return AuralPriority::WINDSHEAR;
+    } else if (callout.find("STALL") != std::string::npos) {
+        return AuralPriority::STALL;
+    } else if (callout.find("OVERSPEED") != std::string::npos) {
+        return AuralPriority::OVERSPEED;
+    } else if (callout.find("AUTOPILOT") != std::string::npos ||
+               callout.find("DISCONNECT") != std::string::npos) {
+        return AuralPriority::AUTOPILOT;
+    } else if (callout.find("ALTITUDE") != std::string::npos) {
+        return AuralPriority::ALTITUDE;
+    } else {
+        return AuralPriority::MODE_CHANGE;
+    }
+}
+
+bool CockpitDisplayCoordinator::shouldInterruptForPriority(
+    float new_priority, float current_priority) const {
+    // Interrupt if new priority is significantly higher
+    return new_priority > current_priority + 0.1f;
+}
+
+std::string CockpitDisplayCoordinator::getModeName(AutopilotMode mode) const {
+    switch (mode) {
+        case AutopilotMode::ALTITUDE_HOLD: return "ALTITUDE HOLD";
+        case AutopilotMode::HEADING_HOLD: return "HEADING HOLD";
+        case AutopilotMode::APPROACH: return "APPROACH";
+        case AutopilotMode::GO_AROUND: return "GO AROUND";
+        case AutopilotMode::VERTICAL_SPEED: return "VERTICAL SPEED";
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE: return "FLIGHT LEVEL CHANGE";
+        default: return "";
+    }
+}
+
+uint32_t CockpitDisplayCoordinator::getCurrentTimeMs() const {
+    using namespace std::chrono;
+    return static_cast<uint32_t>(
+        duration_cast<milliseconds>(
+            steady_clock::now().time_since_epoch()
+        ).count()
+    );
+}
+
+void CockpitDisplayCoordinator::updateComplianceMetrics() {
+    compliance_metrics_.mcp_timing_compliant = mcp_->isUpdateTimeCompliant();
+    compliance_metrics_.pfd_timing_compliant = pfd_->isUpdateRateCompliant();
+    compliance_metrics_.nd_timing_compliant = nd_->isUpdateRateCompliant();
+    
+    // Check coordination time
+    if (compliance_metrics_.last_update_duration_ms > MAX_COORDINATION_TIME_MS) {
+        compliance_metrics_.max_coordination_time_ms = 
+            std::max(compliance_metrics_.max_coordination_time_ms,
+                    compliance_metrics_.last_update_duration_ms);
+    }
+}
+
+} // namespace pilot_interfaces

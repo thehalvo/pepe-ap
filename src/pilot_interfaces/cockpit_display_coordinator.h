@@ -1,0 +1,186 @@
+#ifndef COCKPIT_DISPLAY_COORDINATOR_H
+#define COCKPIT_DISPLAY_COORDINATOR_H
+
+#include "mode_control_panel.h"
+#include "primary_flight_display.h"
+#include "navigation_display.h"
+#include "../autopilot_flight_director_mode_manager/aural_alert_system.h"
+#include "../warning_system.h"
+#include "../external_warning_interface.h"
+#include <memory>
+#include <vector>
+#include <mutex>
+#include <functional>
+
+namespace pilot_interfaces {
+
+enum class DisplayPriority {
+    CRITICAL = 0,   // Highest priority - safety critical
+    WARNING = 1,    // High priority warnings
+    CAUTION = 2,    // Cautions
+    ADVISORY = 3,   // Advisory information
+    STATUS = 4      // Normal status information
+};
+
+struct DisplayAlert {
+    std::string message;
+    DisplayPriority priority;
+    bool requires_acknowledgment;
+    uint32_t timestamp_ms;
+    uint32_t display_duration_ms;
+    bool acknowledged;
+};
+
+struct AuralCommand {
+    std::string callout;
+    float volume;  // 0.0-1.0
+    bool interrupt_current;
+    uint32_t timestamp_ms;
+};
+
+class CockpitDisplayCoordinator {
+public:
+    CockpitDisplayCoordinator();
+    ~CockpitDisplayCoordinator() = default;
+    
+    // Initialize all display components
+    void initialize(AutopilotFlightDirector* afd,
+                   SensorInterface* sensors,
+                   FlightEnvelopeProtection* fep,
+                   FMSInterface* fms,
+                   NavigationDatabase* nav_db,
+                   TCASInterface* tcas,
+                   WeatherRadarInterface* weather_radar,
+                   WarningSystem* warning_system);
+    
+    // Get display components
+    ModeControlPanel* getMCP() { return mcp_.get(); }
+    PrimaryFlightDisplay* getPFD() { return pfd_.get(); }
+    NavigationDisplay* getND() { return nd_.get(); }
+    
+    // Update all displays
+    void update(double dt);
+    
+    // Alert management
+    void addAlert(const std::string& message, DisplayPriority priority,
+                 bool requires_ack = false, uint32_t duration_ms = 0);
+    void acknowledgeAlert(size_t alert_index);
+    void clearAlert(size_t alert_index);
+    std::vector<DisplayAlert> getActiveAlerts() const;
+    
+    // Aural alert coordination
+    void queueAuralAlert(const std::string& callout, float volume = 1.0f,
+                        bool interrupt = false);
+    void processAuralQueue();
+    
+    // Display synchronization
+    void syncMCPWithAutopilot();
+    void syncDisplaysWithMCP();
+    
+    // Display configuration
+    void setDisplayBrightness(uint8_t brightness);
+    void setDisplayUnits(bool metric);
+    
+    // Test modes
+    void activateDisplayTest(bool active);
+    void activateLampTest(bool active);
+    
+    // DO-178C compliance monitoring
+    struct ComplianceMetrics {
+        bool mcp_timing_compliant;
+        bool pfd_timing_compliant;
+        bool nd_timing_compliant;
+        bool aural_timing_compliant;
+        uint32_t max_coordination_time_ms;
+        uint32_t last_update_duration_ms;
+    };
+    ComplianceMetrics getComplianceMetrics() const;
+    
+    // Callback registration
+    using AlertCallback = std::function<void(const DisplayAlert&)>;
+    void registerAlertCallback(AlertCallback callback);
+    
+private:
+    // Display components
+    std::unique_ptr<ModeControlPanel> mcp_;
+    std::unique_ptr<PrimaryFlightDisplay> pfd_;
+    std::unique_ptr<NavigationDisplay> nd_;
+    
+    // System references
+    AutopilotFlightDirector* afd_{nullptr};
+    AuralAlertSystem* aural_system_{nullptr};
+    WarningSystem* warning_system_{nullptr};
+    ExternalWarningInterface* external_warnings_{nullptr};
+    
+    // Alert management
+    std::vector<DisplayAlert> active_alerts_;
+    mutable std::mutex alerts_mutex_;
+    std::vector<AlertCallback> alert_callbacks_;
+    
+    // Aural queue
+    std::vector<AuralCommand> aural_queue_;
+    mutable std::mutex aural_mutex_;
+    bool aural_playing_{false};
+    uint32_t aural_end_time_ms_{0};
+    
+    // Display state
+    struct DisplayState {
+        uint8_t brightness{100};
+        bool metric_units{false};
+        bool test_mode{false};
+        bool lamp_test{false};
+    } display_state_;
+    
+    // Timing compliance
+    ComplianceMetrics compliance_metrics_;
+    uint32_t last_update_start_ms_{0};
+    
+    // Internal coordination methods
+    void coordinateModeChanges();
+    void coordinateWarnings();
+    void coordinateAuralAlerts();
+    void updateAlertDisplay();
+    void pruneExpiredAlerts();
+    
+    // MCP callbacks
+    void onMCPStateChange(const MCPState& state);
+    
+    // Warning system integration
+    void processWarningSystemAlerts();
+    void processFEPAlerts();
+    void processTCASAlerts();
+    
+    // Aural priority management
+    struct AuralPriority {
+        static constexpr float TCAS_RA = 1.0f;
+        static constexpr float TERRAIN = 0.95f;
+        static constexpr float WINDSHEAR = 0.9f;
+        static constexpr float STALL = 0.85f;
+        static constexpr float OVERSPEED = 0.8f;
+        static constexpr float AUTOPILOT = 0.5f;
+        static constexpr float ALTITUDE = 0.4f;
+        static constexpr float MODE_CHANGE = 0.3f;
+    };
+    
+    float getAuralPriority(const std::string& callout) const;
+    bool shouldInterruptForPriority(float new_priority, float current_priority) const;
+    
+    // Display formatting
+    void formatSpeedBug(const PFDData& pfd_data);
+    void formatAltitudeBug(const PFDData& pfd_data);
+    void formatModeLine(const PFDData& pfd_data);
+    
+    // Utility functions
+    uint32_t getCurrentTimeMs() const;
+    void updateComplianceMetrics();
+    
+    // Constants
+    static constexpr uint32_t MAX_ALERTS = 10;
+    static constexpr uint32_t DEFAULT_ALERT_DURATION_MS = 10000;
+    static constexpr uint32_t AURAL_MIN_SPACING_MS = 500;
+    static constexpr uint32_t MAX_COORDINATION_TIME_MS = 50; // DO-178C requirement
+};
+
+} // namespace pilot_interfaces
+
+#endif // COCKPIT_DISPLAY_COORDINATOR_H

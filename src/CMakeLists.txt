@@ -9,6 +9,7 @@ add_subdirectory(fms)
 add_subdirectory(navigation_database)
 add_subdirectory(visualization)
 add_subdirectory(hal)
+add_subdirectory(pilot_interfaces)
 
 # Create the main library
 add_library(autopilot_system STATIC
@@ -62,6 +63,7 @@ target_link_libraries(autopilot_system
     navigation_database
     visualization
     hal
+    pilot_interfaces
 )
 
 # Set include directories for users of this library
