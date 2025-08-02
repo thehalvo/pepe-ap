@@ -48,6 +48,12 @@ add_library(autopilot_system STATIC
     memory_fragmentation_analysis.cpp
     thermal_timing_analysis.cpp
     cache_wcet_analysis.cpp
+    # Issue and anomaly tracking
+    issue_anomaly_tracker.cpp
+    certification_integration.cpp
+    # Hazard analysis and catastrophic defect tracking
+    hazard_analysis_mapper.cpp
+    catastrophic_defect_tracker.cpp
 )
 
 # Link against all component libraries

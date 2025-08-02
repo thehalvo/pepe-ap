@@ -165,3 +165,24 @@ set_tests_properties(ComprehensiveCertificationTest PROPERTIES
     TIMEOUT 300  # 5 minutes for comprehensive testing
     LABELS "certification;critical;do178c"
 )
+
+# Add hazard analysis mapper tests
+add_executable(test_hazard_analysis_mapper ${PROJECT_SOURCE_DIR}/test/test_hazard_analysis_mapper.cpp)
+target_link_libraries(test_hazard_analysis_mapper autopilot_system gtest_main pthread)
+add_test(NAME test_hazard_analysis_mapper COMMAND test_hazard_analysis_mapper)
+
+# Add catastrophic defect tracker tests
+add_executable(test_catastrophic_defect_tracker ${PROJECT_SOURCE_DIR}/test/test_catastrophic_defect_tracker.cpp)
+target_link_libraries(test_catastrophic_defect_tracker autopilot_system gtest_main pthread)
+add_test(NAME test_catastrophic_defect_tracker COMMAND test_catastrophic_defect_tracker)
+
+# Set test properties for SSA integration tests
+set_tests_properties(test_hazard_analysis_mapper PROPERTIES
+    TIMEOUT 60
+    LABELS "ssa;arp4754a;safety"
+)
+
+set_tests_properties(test_catastrophic_defect_tracker PROPERTIES
+    TIMEOUT 60
+    LABELS "defect-tracking;catastrophic;do178c"
+)
