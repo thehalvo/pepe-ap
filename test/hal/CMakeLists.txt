@@ -1,6 +1,7 @@
 # HAL test files
 set(HAL_TEST_SOURCES
     test_hal_integration.cpp
+    test_communication_protocols.cpp
 )
 
 # Create HAL test executable

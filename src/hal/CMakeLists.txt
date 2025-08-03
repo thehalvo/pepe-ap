@@ -4,6 +4,9 @@ add_library(hal STATIC
     board_support_package.cpp
     sensor_hal_interface.cpp
     arinc_hal_interface.cpp
+    milstd1553_hal_interface.cpp
+    afdx_hal_interface.cpp
+    can_hal_interface.cpp
     # Platform implementations
     platform/simulation_hal.cpp
     # Future platform implementations will go here:

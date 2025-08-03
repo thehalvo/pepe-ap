@@ -23,7 +23,10 @@ public:
         ANALOG,
         DISCRETE_IO,
         SPI,
-        I2C
+        I2C,
+        AFDX,           // Added for AFDX/ARINC 664 Part 7
+        CANOPEN,        // Added for CANopen protocol
+        ETHERNET_AFDX   // Added for AFDX Ethernet variant
     };
     
     enum class SignalIntegrity {
