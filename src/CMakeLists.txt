@@ -10,6 +10,7 @@ add_subdirectory(navigation_database)
 add_subdirectory(visualization)
 add_subdirectory(hal)
 add_subdirectory(pilot_interfaces)
+add_subdirectory(safety_monitors)
 
 # Create the main library
 add_library(autopilot_system STATIC
@@ -70,6 +71,7 @@ target_link_libraries(autopilot_system
     visualization
     hal
     pilot_interfaces
+    safety_monitors
 )
 
 # Set include directories for users of this library
