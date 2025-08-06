@@ -26,7 +26,11 @@ public:
         I2C,
         AFDX,           // Added for AFDX/ARINC 664 Part 7
         CANOPEN,        // Added for CANopen protocol
-        ETHERNET_AFDX   // Added for AFDX Ethernet variant
+        ETHERNET_AFDX,  // Added for AFDX Ethernet variant
+        USB_3_0,        // Added for QAR high-speed download
+        WIFI_80211AC,   // Added for QAR wireless offload
+        CELLULAR_LTE,   // Added for QAR cellular offload
+        ETHERNET_1000BASE_T // Added for QAR gigabit ethernet
     };
     
     enum class SignalIntegrity {

@@ -1,0 +1,151 @@
+# Tests directory CMakeLists.txt
+
+# Enable Google Test and GMock
+enable_testing()
+
+# Test executable for data recording system
+add_executable(test_data_recording_system
+    test_data_recording_system.cpp
+)
+
+target_link_libraries(test_data_recording_system
+    PRIVATE
+    autopilot_system
+    autopilot_drivers
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME DataRecordingSystemTests COMMAND test_data_recording_system)
+
+# Test executable for autopilot mode transitions
+add_executable(test_autopilot_mode_transitions
+    test_autopilot_mode_transitions.cpp
+)
+
+target_link_libraries(test_autopilot_mode_transitions
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+)
+
+add_test(NAME AutopilotModeTransitionTests COMMAND test_autopilot_mode_transitions)
+
+# Test executable for FMS integration
+add_executable(test_fms_integration
+    fms_integration_test.cpp
+)
+
+target_link_libraries(test_fms_integration
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+)
+
+add_test(NAME FMSIntegrationTests COMMAND test_fms_integration)
+
+# Test executable for mode transition handler
+add_executable(test_mode_transition_handler
+    test_mode_transition_handler.cpp
+)
+
+target_link_libraries(test_mode_transition_handler
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+)
+
+add_test(NAME ModeTransitionHandlerTests COMMAND test_mode_transition_handler)
+
+# Test executable for autoland system
+add_executable(test_autoland_system
+    test_autoland_system.cpp
+)
+
+target_link_libraries(test_autoland_system
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+)
+
+add_test(NAME AutolandSystemTests COMMAND test_autoland_system)
+
+# Test executable for aural alert system
+add_executable(test_aural_alert_system
+    test_aural_alert_system.cpp
+)
+
+target_link_libraries(test_aural_alert_system
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+)
+
+add_test(NAME AuralAlertSystemTests COMMAND test_aural_alert_system)
+
+# Test executable for ARINC bus interfaces
+add_executable(test_arinc_bus_interfaces
+    test_arinc_bus_interfaces.cpp
+)
+
+target_link_libraries(test_arinc_bus_interfaces
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+)
+
+add_test(NAME ARINCBusInterfaceTests COMMAND test_arinc_bus_interfaces)
+
+# Test executable for jitter analysis
+add_executable(test_jitter_analysis
+    test_jitter_analysis.cpp
+)
+
+target_link_libraries(test_jitter_analysis
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+)
+
+add_test(NAME JitterAnalysisTests COMMAND test_jitter_analysis)
+
+# Test executable for wind compensation
+add_executable(test_wind_compensation
+    wind_compensation_tests.cpp
+)
+
+target_link_libraries(test_wind_compensation
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+)
+
+add_test(NAME WindCompensationTests COMMAND test_wind_compensation)
+
+# Add HAL tests subdirectory
+add_subdirectory(hal)
+
+# Set properties for all test executables
+set_tests_properties(
+    DataRecordingSystemTests
+    AutopilotModeTransitionTests
+    FMSIntegrationTests
+    ModeTransitionHandlerTests
+    AutolandSystemTests
+    AuralAlertSystemTests
+    ARINCBusInterfaceTests
+    JitterAnalysisTests
+    WindCompensationTests
+    PROPERTIES
+    TIMEOUT 30
+    LABELS "unit"
+)

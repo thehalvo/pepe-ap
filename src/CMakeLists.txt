@@ -12,6 +12,7 @@ add_subdirectory(hal)
 add_subdirectory(pilot_interfaces)
 add_subdirectory(safety_monitors)
 add_subdirectory(simulation)
+add_subdirectory(drivers)
 
 # Create the main library
 add_library(autopilot_system STATIC
@@ -45,6 +46,10 @@ add_library(autopilot_system STATIC
     flight_data_recorder_interface.cpp
     maintenance_computer_interface.cpp
     ground_support_equipment_interface.cpp
+    # Data recording enhancement
+    quick_access_recorder_interface.cpp
+    maintenance_data_download_manager.cpp
+    wireless_data_offload_manager.cpp
     # Performance and real-time analysis
     network_delay_analysis.cpp
     memory_fragmentation_analysis.cpp
@@ -74,6 +79,7 @@ target_link_libraries(autopilot_system
     pilot_interfaces
     safety_monitors
     simulation
+    autopilot_drivers
 )
 
 # Set include directories for users of this library
