@@ -13,6 +13,7 @@ add_subdirectory(pilot_interfaces)
 add_subdirectory(safety_monitors)
 add_subdirectory(simulation)
 add_subdirectory(drivers)
+add_subdirectory(advanced_fault_handling)
 
 # Create the main library
 add_library(autopilot_system STATIC
@@ -80,6 +81,7 @@ target_link_libraries(autopilot_system
     safety_monitors
     simulation
     autopilot_drivers
+    advanced_fault_handling
 )
 
 # Set include directories for users of this library
