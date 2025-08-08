@@ -9,6 +9,7 @@ set(TEST_SOURCES
     test_byzantine_fault_tolerant_voter.cpp
     test_adaptive_reconfiguration_manager.cpp
     test_degraded_mode_operation.cpp
+    test_arinc653_partitioning.cpp
 )
 
 # Create test executable for each test file
