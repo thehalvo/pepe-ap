@@ -1,0 +1,373 @@
+#ifndef MULTI_FCC_HARDWARE_ARCHITECTURE_H
+#define MULTI_FCC_HARDWARE_ARCHITECTURE_H
+
+#include "ap_types.h"
+#include "flight_control_computer.h"
+#include "cross_channel_data_link.h"
+#include "channel_synchronization.h"
+#include "certification.h"
+#include <memory>
+#include <vector>
+#include <atomic>
+#include <thread>
+
+namespace ap {
+
+// Forward declarations
+class FCCHardwareInstance;
+class PhysicalChannelSeparation;
+class TimingCertificationEvidence;
+
+/**
+ * @brief Hardware configuration for physical FCC instances
+ */
+struct FCCHardwareConfig {
+    int instance_id;
+    std::string processor_type;
+    std::string power_supply_id;
+    std::string physical_location;
+    double max_power_watts;
+    double operating_temperature_c;
+    bool independent_power_supply;
+    bool independent_cooling;
+    std::string network_interface_id;
+    std::string io_board_id;
+};
+
+/**
+ * @brief Physical hardware instance of Flight Control Computer
+ * 
+ * Represents an actual, physically separated FCC hardware unit with
+ * independent processor, power supply, and I/O interfaces.
+ * 
+ * DAL: A (catastrophic failure condition)
+ */
+class FCCHardwareInstance {
+public:
+    /**
+     * @brief Constructor
+     * @param config Hardware configuration for this instance
+     * @param update_rate Control loop update rate in Hertz
+     */
+    FCCHardwareInstance(const FCCHardwareConfig& config, Hertz update_rate = 50.0);
+    
+    ~FCCHardwareInstance();
+    
+    /**
+     * @brief Initialize the hardware instance
+     * @return Status code indicating success or failure
+     */
+    StatusCode initialize();
+    
+    /**
+     * @brief Start the FCC hardware instance
+     * @return Status code indicating success or failure
+     */
+    StatusCode start();
+    
+    /**
+     * @brief Stop the FCC hardware instance
+     * @return Status code indicating success or failure
+     */
+    StatusCode stop();
+    
+    /**
+     * @brief Get the hardware instance ID
+     * @return Hardware instance ID
+     */
+    int getInstanceId() const { return config_.instance_id; }
+    
+    /**
+     * @brief Get the embedded FCC software instance
+     * @return Pointer to the FCC software
+     */
+    std::shared_ptr<FlightControlComputer> getFCC() { return fcc_; }
+    
+    /**
+     * @brief Check if hardware is healthy
+     * @return true if hardware is operating normally
+     */
+    bool isHardwareHealthy() const;
+    
+    /**
+     * @brief Get hardware status
+     * @return Current hardware status
+     */
+    HardwareStatus getHardwareStatus() const;
+    
+    /**
+     * @brief Get power supply status
+     * @return Current power supply status
+     */
+    PowerStatus getPowerStatus() const;
+    
+    /**
+     * @brief Get processor utilization
+     * @return CPU utilization percentage (0-100)
+     */
+    double getProcessorUtilization() const;
+    
+    /**
+     * @brief Get hardware temperature
+     * @return Temperature in Celsius
+     */
+    double getTemperature() const;
+    
+    /**
+     * @brief Execute hardware built-in test
+     * @return BIT result
+     */
+    BITResult executeHardwareBIT();
+    
+    /**
+     * @brief Send data to other FCC instances via cross-channel link
+     * @param data Cross-channel data to send
+     * @return Status code
+     */
+    StatusCode sendCrossChannelData(const CrossChannelData& data);
+    
+    /**
+     * @brief Receive data from other FCC instances
+     * @param source_instance Source instance ID
+     * @param data Received cross-channel data
+     * @return Status code
+     */
+    StatusCode receiveCrossChannelData(int source_instance, CrossChannelData& data);
+    
+    /**
+     * @brief Synchronize with other FCC instances
+     * @param sync_data Synchronization data
+     * @return Status code
+     */
+    StatusCode synchronize(const ChannelSyncData& sync_data);
+    
+    /**
+     * @brief Get hardware configuration
+     * @return Hardware configuration
+     */
+    const FCCHardwareConfig& getConfig() const { return config_; }
+
+private:
+    /**
+     * @brief Monitor hardware health
+     */
+    void monitorHardwareHealth();
+    
+    /**
+     * @brief Check power supply health
+     * @return Power status
+     */
+    PowerStatus checkPowerSupply();
+    
+    /**
+     * @brief Check processor health
+     * @return true if processor is healthy
+     */
+    bool checkProcessor();
+    
+    /**
+     * @brief Check I/O interfaces
+     * @return true if I/O interfaces are healthy
+     */
+    bool checkIOInterfaces();
+    
+    /**
+     * @brief Monitor thermal conditions
+     */
+    void monitorThermalConditions();
+
+    // Hardware configuration
+    FCCHardwareConfig config_;
+    
+    // Embedded FCC software instance
+    std::shared_ptr<FlightControlComputer> fcc_;
+    
+    // Hardware status
+    std::atomic<HardwareStatus> hardware_status_;
+    std::atomic<PowerStatus> power_status_;
+    std::atomic<double> processor_utilization_;
+    std::atomic<double> temperature_c_;
+    std::atomic<bool> hardware_healthy_;
+    
+    // Hardware monitoring thread
+    std::unique_ptr<std::thread> monitor_thread_;
+    std::atomic<bool> monitoring_;
+    
+    // Cross-channel communication
+    std::shared_ptr<CrossChannelDataLink> cross_channel_link_;
+    
+    // Synchronization
+    mutable std::mutex mutex_;
+};
+
+/**
+ * @brief Multi-FCC Hardware Architecture
+ * 
+ * Implements multiple physically separated FCC hardware instances
+ * with independent processors, power supplies, and cross-channel
+ * communication links as per DO-178C DAL A requirements.
+ * 
+ * DAL: A (catastrophic failure condition)
+ */
+class MultiFCCHardwareArchitecture {
+public:
+    /**
+     * @brief Constructor
+     * @param num_instances Number of FCC hardware instances (typically 3 for triplex)
+     */
+    explicit MultiFCCHardwareArchitecture(int num_instances = 3);
+    
+    ~MultiFCCHardwareArchitecture();
+    
+    /**
+     * @brief Initialize all FCC hardware instances
+     * @param configs Hardware configurations for each instance
+     * @return Status code
+     */
+    StatusCode initialize(const std::vector<FCCHardwareConfig>& configs);
+    
+    /**
+     * @brief Start all FCC hardware instances
+     * @return Status code
+     */
+    StatusCode startAll();
+    
+    /**
+     * @brief Stop all FCC hardware instances
+     * @return Status code
+     */
+    StatusCode stopAll();
+    
+    /**
+     * @brief Process sensor data across all FCC instances
+     * @param sensor_data Input sensor data
+     * @param mode Autopilot mode
+     * @return Voted control commands
+     */
+    ControlCommands process(const SensorData& sensor_data, AutopilotMode mode);
+    
+    /**
+     * @brief Get a specific FCC hardware instance
+     * @param instance_id Instance ID
+     * @return Pointer to FCC hardware instance
+     */
+    std::shared_ptr<FCCHardwareInstance> getInstance(int instance_id);
+    
+    /**
+     * @brief Get all healthy FCC instances
+     * @return Vector of healthy FCC instances
+     */
+    std::vector<std::shared_ptr<FCCHardwareInstance>> getHealthyInstances();
+    
+    /**
+     * @brief Get the number of healthy instances
+     * @return Number of healthy FCC instances
+     */
+    int getHealthyInstanceCount() const;
+    
+    /**
+     * @brief Check if the system meets minimum redundancy requirements
+     * @return true if at least 2 FCC instances are healthy
+     */
+    bool meetsRedundancyRequirements() const;
+    
+    /**
+     * @brief Perform cross-channel data exchange
+     * @return Status code
+     */
+    StatusCode performCrossChannelDataExchange();
+    
+    /**
+     * @brief Synchronize all FCC instances
+     * @return Status code
+     */
+    StatusCode synchronizeAllInstances();
+    
+    /**
+     * @brief Get physical channel separation manager
+     * @return Pointer to channel separation manager
+     */
+    std::shared_ptr<PhysicalChannelSeparation> getChannelSeparation() { 
+        return channel_separation_; 
+    }
+    
+    /**
+     * @brief Get channel synchronization manager
+     * @return Pointer to synchronization manager
+     */
+    std::shared_ptr<ChannelSynchronization> getChannelSync() { 
+        return channel_sync_; 
+    }
+    
+    /**
+     * @brief Generate timing certification evidence
+     * @return Pointer to certification evidence
+     */
+    std::shared_ptr<TimingCertificationEvidence> generateCertificationEvidence();
+    
+    /**
+     * @brief Run comprehensive system test
+     * @return true if all tests pass
+     */
+    bool runSystemTest();
+
+private:
+    /**
+     * @brief Perform voting on control commands from all instances
+     * @param commands Commands from each instance
+     * @return Voted control commands
+     */
+    ControlCommands performVoting(const std::vector<ControlCommands>& commands);
+    
+    /**
+     * @brief Detect and isolate faulty instances
+     * @param commands Commands from each instance
+     */
+    void detectAndIsolateFaults(const std::vector<ControlCommands>& commands);
+    
+    /**
+     * @brief Check for Byzantine failures
+     * @param commands Commands from each instance
+     * @return true if Byzantine failure detected
+     */
+    bool detectByzantineFailure(const std::vector<ControlCommands>& commands);
+    
+    /**
+     * @brief Validate hardware diversity requirements
+     * @return true if hardware diversity is adequate
+     */
+    bool validateHardwareDiversity();
+
+    // FCC hardware instances
+    std::vector<std::shared_ptr<FCCHardwareInstance>> fcc_instances_;
+    int num_instances_;
+    
+    // Physical separation and synchronization
+    std::shared_ptr<PhysicalChannelSeparation> channel_separation_;
+    std::shared_ptr<ChannelSynchronization> channel_sync_;
+    
+    // Certification evidence generation
+    std::shared_ptr<TimingCertificationEvidence> cert_evidence_;
+    
+    // System status
+    std::atomic<bool> system_healthy_;
+    std::atomic<int> healthy_instance_count_;
+    
+    // Voting and fault detection
+    std::unique_ptr<class ByzantineFaultTolerantVoter> voter_;
+    
+    // Synchronization
+    mutable std::mutex mutex_;
+};
+
+} // namespace ap
+
+// Requirement traceability for DO-178C compliance
+AP_REQUIREMENT_TRACE("FCC-1.3.5", "Multi-FCC Hardware Architecture");
+AP_REQUIREMENT_TRACE("FCC-1.3.6", "Physical Channel Separation");
+AP_REQUIREMENT_TRACE("FCC-1.3.7", "Independent Power Supplies and Processors");
+AP_REQUIREMENT_TRACE("FCC-1.3.8", "Cross-Channel Data Links");
+AP_REQUIREMENT_TRACE("FCC-1.3.9", "Channel Synchronization");
+AP_REQUIREMENT_TRACE("FCC-1.3.10", "Timing Certification Evidence");
+
+#endif // MULTI_FCC_HARDWARE_ARCHITECTURE_H
