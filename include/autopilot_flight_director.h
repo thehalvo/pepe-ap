@@ -4,6 +4,9 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "pilot_override_manager.h"
+#include "mode_reversion_manager.h"
+#include "certification_test_mode_manager.h"
+#include "fms_autopilot_integration.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -17,6 +20,7 @@
 #include <condition_variable>
 #include <queue>
 #include <algorithm>
+#include <optional>
 
 namespace ap {
 
@@ -933,6 +937,91 @@ public:
      */
     std::map<std::string, double> getModeCommandIntegrityMetrics() const;
 
+    // FMS Integration Methods
+    
+    /**
+     * @brief Initialize FMS integration with navigation database
+     * @param fms_interface FMS interface instance
+     * @param nav_database Navigation database instance
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeFMSIntegration(std::shared_ptr<FMSInterface> fms_interface,
+                                       std::shared_ptr<NavigationDatabase> nav_database);
+    
+    /**
+     * @brief Update FMS guidance for LNAV/VNAV modes
+     * @param state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateFMSGuidance(const AircraftState& state);
+    
+    /**
+     * @brief Get FMS integration status
+     * @return FMS data validity status
+     */
+    FMSDataValidity getFMSStatus() const;
+    
+    /**
+     * @brief Get navigation performance metrics
+     * @return Current navigation performance data
+     */
+    NavigationPerformanceMetrics getNavigationPerformance() const;
+    
+    // Mode Reversion Methods
+    
+    /**
+     * @brief Check for automatic mode reversion based on failures
+     * @param state Current aircraft state
+     * @param active_failures Map of current system failures
+     * @return Status code indicating if reversion occurred
+     */
+    StatusCode checkModeReversion(const AircraftState& state,
+                                 const std::map<SystemFailureType, FailureSeverity>& active_failures);
+    
+    /**
+     * @brief Get mode reversion history for certification
+     * @param max_events Maximum number of events to retrieve
+     * @return Vector of reversion events
+     */
+    std::vector<ReversionEvent> getModeReversionHistory(size_t max_events = 100) const;
+    
+    // Certification Test Methods
+    
+    /**
+     * @brief Start certification test mode
+     * @param test_type Type of certification test to run
+     * @param initial_state Initial aircraft state for test
+     * @return Status code indicating success or failure
+     */
+    StatusCode startCertificationTest(CertificationTestType test_type,
+                                     const AircraftState& initial_state);
+    
+    /**
+     * @brief Execute certification test step
+     * @param state Current aircraft state
+     * @return Status code indicating test progress
+     */
+    StatusCode executeCertificationTestStep(const AircraftState& state);
+    
+    /**
+     * @brief Check if certification test mode is active
+     * @return True if test mode is active
+     */
+    bool isCertificationTestActive() const;
+    
+    /**
+     * @brief Generate certification test report
+     * @param output_path Path to write report
+     * @return Status code indicating success or failure
+     */
+    StatusCode generateCertificationReport(const std::string& output_path);
+    
+    /**
+     * @brief Get certification test results
+     * @return Map of test results by test type
+     */
+    std::map<CertificationTestType, CertificationTestResult> getCertificationTestResults() const;
+
 private:
     // Private Methods for Unauthorized Interference Prevention
     
@@ -1237,6 +1326,15 @@ private:
     
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
+    
+    // FMS Integration
+    std::shared_ptr<FMSAutopilotIntegration> fms_integration_;
+    
+    // Mode Reversion Manager
+    std::unique_ptr<ModeReversionManager> mode_reversion_manager_;
+    
+    // Certification Test Manager
+    std::unique_ptr<CertificationTestModeManager> certification_test_manager_;
     
     // Logical partitioning management
     std::unique_ptr<LogicalPartitionManager> partition_manager_;

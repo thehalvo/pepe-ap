@@ -2,11 +2,21 @@
 add_library(autopilot_flight_director STATIC
     autopilot_flight_director.cpp
     mode_annunciation_manager.cpp
+    mode_reversion_manager.cpp
+    certification_test_mode_manager.cpp
+    fms_autopilot_integration.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
 add_library(enhanced_afd_with_fep_integration STATIC
     enhanced_afd_with_fep_integration.cpp
+)
+
+# Link autopilot flight director with dependencies
+target_link_libraries(autopilot_flight_director
+    fms_interface
+    navigation_database
+    logger
 )
 
 # Link enhanced AFD with dependencies
