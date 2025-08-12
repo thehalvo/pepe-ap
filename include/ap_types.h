@@ -160,6 +160,23 @@ struct AircraftState {
     bool gear_down = false;             // Landing gear down and locked
     bool flaps_configured = false;      // Flaps in landing configuration
     GeoPosition position;               // Geographic position
+    
+    // Configuration-dependent parameters for dynamic envelope protection
+    double flap_position_deg = 0.0;     // Flap position in degrees (0=clean, max depends on aircraft)
+    double slat_position_deg = 0.0;     // Slat position in degrees (0=retracted)
+    double weight_kg = 0.0;             // Current aircraft weight in kg
+    double center_of_gravity_pct = 25.0; // Center of gravity as % of mean aerodynamic chord (MAC)
+    double mach_number = 0.0;           // Current Mach number for MMO calculations
+    bool gear_extended = false;         // Landing gear extended (different from gear_down which indicates locked)
+    double thrust_setting_pct = 0.0;    // Engine thrust setting as percentage (0-100%)
+    
+    // Computed reference speeds for current configuration
+    Knots vref_landing = 0.0;           // Landing reference speed (1.3 * Vs)
+    Knots vstall_current = 0.0;         // Current stall speed based on weight/config
+    Knots vfe_current = 0.0;            // Maximum flap extended speed for current flap setting
+    Knots vle = 0.0;                    // Maximum landing gear extended speed
+    Knots vlo_extend = 0.0;             // Maximum landing gear operating speed (extension)
+    Knots vlo_retract = 0.0;            // Maximum landing gear operating speed (retraction)
 };
 
 /**

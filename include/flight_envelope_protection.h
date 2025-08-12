@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "flight_envelope_calculator.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -352,6 +353,7 @@ private:
     std::vector<EnvelopeLimit> limits_;
     AircraftConfiguration aircraft_config_;
     WarningSystem* warning_system_;  // Warning system for coordinated alerts
+    std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
     
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;

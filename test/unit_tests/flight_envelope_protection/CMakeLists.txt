@@ -31,8 +31,26 @@ target_link_libraries(fep_warning_integration_test PRIVATE
     warning_system_lib
 )
 
+# Flight Envelope Calculator unit tests
+add_executable(test_flight_envelope_calculator test_flight_envelope_calculator.cpp)
+target_link_libraries(test_flight_envelope_calculator PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    flight_envelope_protection
+)
+
+# FEP Dynamic Timing Compliance tests (DO-178C)
+add_executable(test_fep_dynamic_timing test_fep_dynamic_timing.cpp)
+target_link_libraries(test_fep_dynamic_timing PRIVATE 
+    GTest::gtest 
+    GTest::gtest_main
+    flight_envelope_protection
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
 add_test(NAME fep_performance_metrics_test COMMAND fep_performance_metrics_test)
 add_test(NAME fep_warning_integration_test COMMAND fep_warning_integration_test)
+add_test(NAME test_flight_envelope_calculator COMMAND test_flight_envelope_calculator)
+add_test(NAME test_fep_dynamic_timing COMMAND test_fep_dynamic_timing)

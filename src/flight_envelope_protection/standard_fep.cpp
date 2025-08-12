@@ -1,4 +1,5 @@
 #include "flight_envelope_protection.h"
+#include "flight_envelope_calculator.h"
 #include "warning_system.h"
 #include "logger.h"
 #include "certification.h"
@@ -11,7 +12,8 @@ namespace ap {
 
 StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system)
     : enabled_(true), aircraft_config_(config), max_response_time_ms_(0), warning_system_(warning_system),
-      timing_violations_(0), total_interventions_(0) {
+      timing_violations_(0), total_interventions_(0),
+      envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)) {
     
     // Initialize limits using the aircraft configuration
     const auto& envelope = config.envelope_limits;
@@ -101,6 +103,13 @@ StatusCode StandardFEP::initialize() {
     last_update_time_ = std::chrono::steady_clock::now();
     max_response_time_ms_ = 0;
     
+    // Initialize envelope calculator
+    StatusCode calc_status = envelope_calculator_->initialize();
+    if (calc_status != StatusCode::SUCCESS) {
+        std::cout << "Failed to initialize envelope calculator" << std::endl;
+        return calc_status;
+    }
+    
     // Initialize FEP warnings if warning system is available
     if (warning_system_) {
         StatusCode status = initializeFEPWarnings();
@@ -122,8 +131,50 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     // Store the current state
     current_state_ = state;
     
-    // Update all limits and check for status changes
+    // Calculate dynamic envelope limits based on current state
+    DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(state);
+    
+    // Update limit values with dynamic calculations
     for (auto& limit : limits_) {
+        switch (limit.type) {
+            case LimitType::MIN_SPEED:
+                limit.soft_limit = dynamic_limits.min_speed - 10.0;  // 10 knot warning margin
+                limit.hard_limit = dynamic_limits.min_speed;
+                break;
+            case LimitType::MAX_SPEED:
+                limit.soft_limit = dynamic_limits.max_speed - aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
+                limit.hard_limit = dynamic_limits.max_speed;
+                break;
+            case LimitType::MAX_AOA:
+                limit.soft_limit = dynamic_limits.stick_shaker_aoa;
+                limit.hard_limit = dynamic_limits.max_aoa;
+                break;
+            case LimitType::MIN_AOA:
+                limit.soft_limit = dynamic_limits.min_aoa + 1.0;
+                limit.hard_limit = dynamic_limits.min_aoa;
+                break;
+            case LimitType::MAX_BANK_ANGLE:
+                limit.soft_limit = dynamic_limits.max_bank_angle - 5.0;
+                limit.hard_limit = dynamic_limits.max_bank_angle;
+                break;
+            case LimitType::MAX_PITCH_UP:
+                limit.soft_limit = dynamic_limits.max_pitch_up - 5.0;
+                limit.hard_limit = dynamic_limits.max_pitch_up;
+                break;
+            case LimitType::MAX_PITCH_DOWN:
+                limit.soft_limit = dynamic_limits.max_pitch_down - 5.0;
+                limit.hard_limit = dynamic_limits.max_pitch_down;
+                break;
+            case LimitType::MAX_LOAD_FACTOR:
+                limit.soft_limit = dynamic_limits.max_load_factor - 0.2;
+                limit.hard_limit = dynamic_limits.max_load_factor;
+                break;
+            case LimitType::MIN_LOAD_FACTOR:
+                limit.soft_limit = dynamic_limits.min_load_factor + 0.2;
+                limit.hard_limit = dynamic_limits.min_load_factor;
+                break;
+        }
+        
         bool was_approaching = limit.approaching;
         bool was_exceeding = limit.exceeding;
         
