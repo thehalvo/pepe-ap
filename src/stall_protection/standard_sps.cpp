@@ -1,6 +1,7 @@
 #include "stall_protection.h"
 #include "timing_validation.h"
 #include "certification.h"
+#include "flight_envelope_calculator.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -34,7 +35,19 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       aoa_rate_violations_(0),
       previous_state_valid_(false),
       pitch_rate_contribution_(0.0),
-      integrated_pitch_effect_(0.0) {
+      integrated_pitch_effect_(0.0),
+      envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
+      is_t_tail_aircraft_(false),
+      deep_stall_pitch_threshold_(30.0),  // 30 degrees pitch up for deep stall
+      deep_stall_recovery_pitch_rate_(-5.0),  // -5 deg/sec pitch down for recovery
+      deep_stall_detected_(false),
+      ice_contamination_factor_(0.0),
+      ice_stall_speed_increase_(0.0),
+      ice_stall_aoa_reduction_(0.0),
+      thrust_asymmetry_factor_(0.0),
+      rudder_effectiveness_factor_(1.0),
+      approach_phase_active_(false),
+      approach_phase_margin_factor_(1.3) {  // 30% additional margin in approach
     
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -125,6 +138,15 @@ StatusCode StandardSPS::initialize() {
     // Set prediction window for stall detector
     stall_detector_->setPredictionWindow(prediction_window_sec_);
     
+    // Initialize flight envelope calculator
+    if (envelope_calculator_) {
+        StatusCode env_status = envelope_calculator_->initialize();
+        if (env_status != StatusCode::SUCCESS && env_status != StatusCode::OK) {
+            std::cout << "Failed to initialize flight envelope calculator" << std::endl;
+            return env_status;
+        }
+    }
+    
     return StatusCode::OK;
 }
 
@@ -151,6 +173,18 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     
     // Update nuisance prevention filters first
     updateNuisancePrevention(state);
+    
+    // Update approach phase status
+    updateApproachPhaseStatus(state);
+    
+    // Check for deep stall condition if T-tail aircraft
+    if (is_t_tail_aircraft_) {
+        deep_stall_detected_ = detectDeepStall(state);
+        if (deep_stall_detected_) {
+            std::cout << "CRITICAL: Deep stall detected - Pitch: " << state.attitude.pitch 
+                      << " deg, AoA: " << state.angle_of_attack << " deg" << std::endl;
+        }
+    }
     
     // Calculate AoA margin to stall with timing validation
     auto detection_start = std::chrono::steady_clock::now();
@@ -354,6 +388,31 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
     // First, handle coordination with other protection systems
     protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
     
+    // Handle asymmetric thrust conditions if present
+    if (thrust_asymmetry_factor_ > 0.0) {
+        protected_commands = handleAsymmetricThrust(protected_commands, current_state_);
+    }
+    
+    // Priority handling for deep stall if detected
+    if (deep_stall_detected_ && is_t_tail_aircraft_) {
+        // Deep stall requires aggressive nose-down input
+        protected_commands.elevator = std::max(0.8, protected_commands.elevator);
+        
+        // Ensure adequate pitch rate for recovery
+        if (current_state_.pitch_rate > deep_stall_recovery_pitch_rate_) {
+            // Not enough nose-down rate, increase elevator
+            protected_commands.elevator = 1.0;  // Full nose down
+        }
+        
+        // Reduce power to help nose drop
+        protected_commands.throttle = std::min(0.3, protected_commands.throttle);
+        
+        std::cout << "DEEP STALL RECOVERY: Full nose down elevator commanded" << std::endl;
+        
+        // Deep stall recovery takes absolute priority
+        return protected_commands;
+    }
+    
     // Check for predictive stall first - if a stall is predicted and confidence is high,
     // apply subtle interventions even in NORMAL state
     if (predicted_stall_ && state_ == StallProtectionState::NORMAL) {
@@ -551,10 +610,35 @@ void StandardSPS::setProtectionMargin(double margin) {
 }
 
 double StandardSPS::calculateStallAoA(const AircraftState& state) const {
-    // In a real implementation, the stall AoA would vary based on
-    // configuration (flaps, slats), Mach number, etc.
+    // Use flight envelope calculator for configuration-based calculations
+    if (envelope_calculator_) {
+        DynamicEnvelopeLimits limits = envelope_calculator_->calculateLimits(state);
+        
+        // Get configuration-adjusted stall AoA
+        double stall_aoa = limits.max_aoa;
+        
+        // Apply ice contamination adjustments if present
+        if (ice_contamination_factor_ > 0.0) {
+            auto ice_adjustments = applyIceContaminationAdjustments(stall_aoa, limits.vstall_current);
+            stall_aoa = ice_adjustments.first;  // Adjusted stall AoA
+        }
+        
+        // Apply approach phase margin if active
+        if (approach_phase_active_) {
+            // Reduce stall AoA margin for more conservative protection
+            stall_aoa *= 0.95;  // 5% reduction in approach
+        }
+        
+        // Account for thrust asymmetry (engine out reduces stall AoA)
+        if (thrust_asymmetry_factor_ > 0.0) {
+            // Engine failure reduces effective stall AoA due to yaw effects
+            stall_aoa -= thrust_asymmetry_factor_ * 2.0;  // Up to 2 degrees reduction
+        }
+        
+        return stall_aoa;
+    }
     
-    // For this example, use a simple model based on airspeed
+    // Fallback to simple model if envelope calculator not available
     double stall_aoa = base_stall_aoa_;
     
     // Reduce stall AoA at higher speeds (simplified model)
@@ -1589,6 +1673,151 @@ double StandardSPS::integratePitchRateEffect(const AircraftState& state, double 
     }
     
     return adjusted_margin;
+}
+
+bool StandardSPS::detectDeepStall(const AircraftState& state) const {
+    // Deep stall detection for T-tail aircraft
+    // Criteria:
+    // 1. High pitch attitude (> threshold)
+    // 2. High angle of attack
+    // 3. Low or negative pitch rate (unable to recover)
+    // 4. Low airspeed
+    // 5. Elevator effectiveness reduced (stabilizer in wing wake)
+    
+    bool high_pitch = state.attitude.pitch > deep_stall_pitch_threshold_;
+    bool high_aoa = state.angle_of_attack > (base_stall_aoa_ - 5.0);  // Within 5 deg of stall
+    bool insufficient_pitch_rate = state.pitch_rate > -2.0;  // Not pitching down enough
+    bool low_airspeed = state.airspeed < 150.0;  // Below normal operating speed
+    
+    // Check if we're already in a stalled state
+    bool already_stalled = (state_ == StallProtectionState::STALLED || 
+                           state_ == StallProtectionState::STALL_PROTECTION);
+    
+    // Deep stall condition met if all criteria satisfied
+    bool deep_stall = high_pitch && high_aoa && insufficient_pitch_rate && 
+                     low_airspeed && already_stalled;
+    
+    if (deep_stall) {
+        std::cout << "Deep stall criteria: Pitch=" << state.attitude.pitch 
+                  << " AoA=" << state.angle_of_attack 
+                  << " PitchRate=" << state.pitch_rate 
+                  << " Airspeed=" << state.airspeed << std::endl;
+    }
+    
+    return deep_stall;
+}
+
+std::pair<double, double> StandardSPS::applyIceContaminationAdjustments(
+    double base_stall_aoa, double base_stall_speed) const {
+    
+    // Ice contamination effects:
+    // - Reduces stall AoA by up to 5-8 degrees
+    // - Increases stall speed by up to 15-25%
+    // - Reduces maximum lift coefficient
+    
+    double adjusted_stall_aoa = base_stall_aoa;
+    double adjusted_stall_speed = base_stall_speed;
+    
+    if (ice_contamination_factor_ > 0.0) {
+        // Linear interpolation based on contamination factor
+        // Factor: 0.0 = clean, 0.5 = moderate ice, 1.0 = severe ice
+        
+        // AoA reduction: up to 8 degrees for severe icing
+        double aoa_reduction = ice_contamination_factor_ * 8.0;
+        adjusted_stall_aoa = base_stall_aoa - aoa_reduction;
+        
+        // Speed increase: up to 25% for severe icing
+        double speed_increase_factor = 1.0 + (ice_contamination_factor_ * 0.25);
+        adjusted_stall_speed = base_stall_speed * speed_increase_factor;
+        
+        // Store for later use
+        const_cast<StandardSPS*>(this)->ice_stall_aoa_reduction_ = aoa_reduction;
+        const_cast<StandardSPS*>(this)->ice_stall_speed_increase_ = (speed_increase_factor - 1.0) * 100.0;
+    }
+    
+    return std::make_pair(adjusted_stall_aoa, adjusted_stall_speed);
+}
+
+ControlCommands StandardSPS::handleAsymmetricThrust(
+    const ControlCommands& commands, const AircraftState& state) const {
+    
+    ControlCommands adjusted_commands = commands;
+    
+    if (thrust_asymmetry_factor_ > 0.0) {
+        // Engine failure effects at high AoA:
+        // - Reduced rudder effectiveness
+        // - Increased minimum control speed (Vmca)
+        // - Potential for spin entry
+        
+        // Calculate rudder effectiveness based on AoA
+        double aoa_factor = std::min(1.0, state.angle_of_attack / base_stall_aoa_);
+        double rudder_effectiveness = 1.0 - (aoa_factor * 0.5 * thrust_asymmetry_factor_);
+        rudder_effectiveness = std::max(0.3, rudder_effectiveness);
+        
+        // Scale rudder commands
+        adjusted_commands.rudder *= rudder_effectiveness;
+        
+        // If approaching stall with asymmetric thrust, be more aggressive with protection
+        if (state_ >= StallProtectionState::STALL_WARNING) {
+            // Increase minimum speed to maintain control
+            // This is effectively increasing the stall margin
+            const_cast<StandardSPS*>(this)->warning_margin_ = 
+                warning_margin_ + (thrust_asymmetry_factor_ * 3.0);  // Up to 3 deg additional margin
+            
+            // Limit bank angle to prevent spin
+            adjusted_commands.aileron *= (1.0 - thrust_asymmetry_factor_ * 0.5);
+        }
+        
+        // Store rudder effectiveness for monitoring
+        const_cast<StandardSPS*>(this)->rudder_effectiveness_factor_ = rudder_effectiveness;
+    }
+    
+    return adjusted_commands;
+}
+
+void StandardSPS::updateApproachPhaseStatus(const AircraftState& state) {
+    // Determine if aircraft is in approach phase based on:
+    // - Altitude (below 2500 ft AGL)
+    // - Flap position (approach or landing configuration)
+    // - Airspeed (below 250 knots)
+    // - Descent rate
+    
+    bool low_altitude = state.altitude < 2500.0;  // Below 2500 ft (simplified, should be AGL)
+    bool flaps_extended = state.flap_position_deg > 5.0;  // Flaps beyond UP position
+    bool approach_speed = state.airspeed < 250.0;
+    bool descending = state.vertical_speed < -100.0;  // Descending more than 100 fpm
+    
+    // In approach if most criteria met
+    approach_phase_active_ = (low_altitude && flaps_extended) || 
+                            (flaps_extended && approach_speed && descending);
+    
+    if (approach_phase_active_) {
+        // Apply approach-specific adjustments
+        // More conservative stall protection during approach
+        approach_phase_margin_factor_ = 1.3;  // 30% additional margin
+    } else {
+        approach_phase_margin_factor_ = 1.0;  // Normal margins
+    }
+}
+
+void StandardSPS::setIceContaminationFactor(double factor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ice_contamination_factor_ = std::max(0.0, std::min(1.0, factor));
+    
+    if (ice_contamination_factor_ > 0.0) {
+        std::cout << "Ice contamination set to " << (ice_contamination_factor_ * 100.0) 
+                  << "% - Stall protection adjusted" << std::endl;
+    }
+}
+
+void StandardSPS::setThrustAsymmetryFactor(double factor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    thrust_asymmetry_factor_ = std::max(0.0, std::min(1.0, factor));
+    
+    if (thrust_asymmetry_factor_ > 0.0) {
+        std::cout << "Thrust asymmetry set to " << (thrust_asymmetry_factor_ * 100.0) 
+                  << "% - Enhanced stall protection active" << std::endl;
+    }
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,

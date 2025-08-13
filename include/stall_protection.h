@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "warning_system.h"
+#include "flight_envelope_calculator.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -359,6 +360,24 @@ public:
      * @param margin Protection margin in degrees before stall
      */
     void setProtectionMargin(double margin);
+    
+    /**
+     * @brief Enable/disable T-tail deep stall prevention
+     * @param enabled true to enable T-tail mode
+     */
+    void setTTailMode(bool enabled) { is_t_tail_aircraft_ = enabled; }
+    
+    /**
+     * @brief Set ice contamination level
+     * @param factor Ice contamination factor (0.0 = clean, 1.0 = severe icing)
+     */
+    void setIceContaminationFactor(double factor);
+    
+    /**
+     * @brief Set engine thrust asymmetry
+     * @param factor Asymmetry factor (0.0 = symmetric, 1.0 = one engine out)
+     */
+    void setThrustAsymmetryFactor(double factor);
 
 private:
     /**
@@ -502,6 +521,9 @@ private:
     // Data fusion for prediction
     KalmanFilter* kalman_filter_;
     
+    // Flight envelope calculator for configuration-based calculations
+    std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;
+    
     // Protection coordination
     ProtectionStatus protection_status_;
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
@@ -587,6 +609,25 @@ private:
     double pitch_rate_contribution_;       // Contribution to AoA prediction
     double integrated_pitch_effect_;       // Integrated effect on AoA margin
     
+    // Deep stall prevention for T-tail aircraft
+    bool is_t_tail_aircraft_;              // Whether aircraft has T-tail configuration
+    double deep_stall_pitch_threshold_;    // Pitch angle threshold for deep stall
+    double deep_stall_recovery_pitch_rate_; // Required pitch rate for recovery
+    bool deep_stall_detected_;             // Current deep stall status
+    
+    // Ice contamination adjustment factors
+    double ice_contamination_factor_;      // Factor for ice effect on stall (0.0 = no ice, 1.0 = severe)
+    double ice_stall_speed_increase_;      // Stall speed increase due to ice (percentage)
+    double ice_stall_aoa_reduction_;       // Stall AoA reduction due to ice (degrees)
+    
+    // Multi-engine asymmetry handling
+    double thrust_asymmetry_factor_;       // Factor for engine-out conditions
+    double rudder_effectiveness_factor_;   // Reduced rudder effectiveness at high AoA
+    
+    // Approach phase optimization
+    bool approach_phase_active_;           // Whether in approach phase
+    double approach_phase_margin_factor_;  // Additional margin for approach
+    
     mutable std::mutex mutex_;
     
 private:
@@ -596,6 +637,35 @@ private:
      * @return true if warning duration requirement is being enforced
      */
     bool enforceEnhancedWarningDuration(const AircraftState& state);
+    
+    /**
+     * @brief Detect deep stall condition for T-tail aircraft
+     * @param state Current aircraft state
+     * @return true if deep stall detected
+     */
+    bool detectDeepStall(const AircraftState& state) const;
+    
+    /**
+     * @brief Calculate ice contamination adjustments
+     * @param base_stall_aoa Base stall angle of attack
+     * @param base_stall_speed Base stall speed
+     * @return Pair of adjusted stall AoA and stall speed
+     */
+    std::pair<double, double> applyIceContaminationAdjustments(double base_stall_aoa, double base_stall_speed) const;
+    
+    /**
+     * @brief Handle multi-engine asymmetric thrust conditions
+     * @param commands Control commands to adjust
+     * @param state Current aircraft state
+     * @return Adjusted control commands
+     */
+    ControlCommands handleAsymmetricThrust(const ControlCommands& commands, const AircraftState& state) const;
+    
+    /**
+     * @brief Apply approach phase optimizations
+     * @param state Current aircraft state
+     */
+    void updateApproachPhaseStatus(const AircraftState& state);
     
     /**
      * @brief Check for nuisance activation conditions
