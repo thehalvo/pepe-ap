@@ -17,7 +17,11 @@ enum class HALResult {
     ERROR_BUSY = -5,
     ERROR_NOT_SUPPORTED = -6,
     ERROR_COMMUNICATION = -7,
-    ERROR_POWER_FAULT = -8
+    ERROR_POWER_FAULT = -8,
+    ERROR_ALREADY_INITIALIZED = -9,
+    ERROR_SELF_TEST_FAILED = -10,
+    ERROR_OVERTEMPERATURE = -11,
+    ERROR_INVALID_MODE = -12
 };
 
 enum class HALState {
@@ -45,7 +49,22 @@ enum class BoardType {
     FCC_MAIN_BOARD_REV_B,
     SENSOR_INTERFACE_BOARD,
     ACTUATOR_CONTROL_BOARD,
-    COMMUNICATION_BOARD
+    COMMUNICATION_BOARD,
+    AVIONICS_FCC,         // Collins Flight Control Computer
+    AVIONICS_IMA,         // Integrated Modular Avionics
+    CUSTOM_BOARD          // Custom avionics platform
+};
+
+enum class BusType {
+    ARINC429,
+    ARINC664,
+    MIL_STD_1553,
+    CAN_AEROSPACE,
+    DISCRETE_IO,
+    ANALOG,
+    SPI,
+    I2C,
+    ETHERNET
 };
 
 enum class InterruptPriority {
