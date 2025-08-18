@@ -1,0 +1,71 @@
+# Certification-Grade Regression Test Configuration
+# For DO-178C DAL A Compliance
+
+# Build configuration
+build_directory: "../build"
+source_directory: "../src"
+test_directory: "."
+
+# Test selection
+test_suites:
+  - unit
+  - integration
+  - system
+  - certification
+
+# Include specific test patterns
+test_patterns:
+  - "fep"            # Flight Envelope Protection tests
+  - "stall"          # Stall Protection tests
+  - "fcc"            # Flight Control Computer tests
+  - "safety"         # Safety-critical tests
+  - "timing"         # Timing validation tests
+  - "mcdc"           # MC/DC coverage tests
+
+# Exclude patterns (if any)
+exclude_patterns:
+  - "experimental"
+  - "deprecated"
+  - "manual"
+
+# Execution configuration
+parallel_jobs: 4
+timeout_seconds: 300      # 5 minutes per test
+retry_failed: 1           # Retry failed tests once
+stop_on_failure: false    # Continue running all tests
+
+# Coverage configuration
+enable_coverage: true
+coverage_threshold: 100.0  # DAL A requires 100%
+mcdc_analysis: true        # Required for DAL A
+
+# Certification configuration
+dal_level: "A"
+generate_evidence: true
+trace_requirements: true
+
+# Environment configuration
+environment_variables:
+  BUILD_TYPE: "Release"
+  COVERAGE_ENABLED: "1"
+  CERTIFICATION_MODE: "1"
+  
+# Setup commands (run before tests)
+setup_commands:
+  - "echo 'Starting certification regression tests'"
+  - "mkdir -p test_outputs"
+  - "mkdir -p coverage_data"
+
+# Teardown commands (run after tests)
+teardown_commands:
+  - "echo 'Regression tests complete'"
+  - "cp coverage.info coverage_data/"
+
+# Notification configuration
+email_notifications: false
+email_recipients:
+  - "certification-team@autopilot.com"
+  - "qa-team@autopilot.com"
+
+# Slack webhook (optional)
+# slack_webhook: "https://hooks.slack.com/services/YOUR/WEBHOOK/URL"
