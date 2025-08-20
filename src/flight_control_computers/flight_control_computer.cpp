@@ -9,6 +9,7 @@
 #include "jitter_analysis.h"
 #include "bit_scheduler.h"
 #include "timing_validation.h"
+#include "fcc_certification_manager.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -45,6 +46,9 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
     control_law_ = std::make_unique<ControlLawManager>();
     redundancy_manager_ = std::make_unique<RedundancyManager>();
     fault_detector_ = std::make_unique<FaultDetector>();
+    
+    // Create certification manager
+    certification_manager_ = std::make_shared<FCCCertificationManager>();
 }
 
 // Destructor
@@ -128,6 +132,17 @@ StatusCode FlightControlComputer::initialize() {
     bit_scheduler.initialize();
     bit_scheduler.registerFlightControlComputer(
         std::shared_ptr<FlightControlComputer>(this, [](FlightControlComputer*){}));
+    
+    // Initialize certification manager
+    status = certification_manager_->initialize();
+    if (status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Failed to initialize certification manager");
+        return status;
+    }
+    
+    // Enable continuous validation for certification
+    certification_manager_->setContinuousValidation(true);
     
     // Reset the control laws
     control_law_->resetAll();
@@ -310,6 +325,12 @@ void FlightControlComputer::controlLoop() {
         auto start_time = steady_clock::now();
         actual_execution_time_ = start_time;
         
+        // Start loop delay measurement for certification
+        uint64_t cycle_id = iteration_count + 1;
+        if (certification_manager_) {
+            certification_manager_->getLoopDelayValidator()->startMeasurement(cycle_id);
+        }
+        
         // Record jitter metrics and track using RAII pattern
         TRACK_JITTER(control_loop_name_);
         recordJitterMetrics(scheduled_execution_time_, actual_execution_time_);
@@ -328,6 +349,12 @@ void FlightControlComputer::controlLoop() {
             sensor_data_timestamp = sensor_data.timestamp;
         }
         auto sensor_end = steady_clock::now();
+        
+        // Record loop delay timestamp for sensor input
+        if (certification_manager_) {
+            certification_manager_->getLoopDelayValidator()->recordTimestamp(
+                cycle_id, DelayMeasurementPoint::SENSOR_INPUT_RECEIVED, sensor_start);
+        }
         timing_breakdown.sensorReadTime = 
             duration_cast<duration<double, std::milli>>(sensor_end - sensor_start).count();
         
@@ -387,6 +414,16 @@ void FlightControlComputer::controlLoop() {
             control_commands_ = commands;
         }
         auto actuator_end = steady_clock::now();
+        
+        // Complete loop delay measurement for certification
+        if (certification_manager_) {
+            certification_manager_->getLoopDelayValidator()->recordTimestamp(
+                cycle_id, DelayMeasurementPoint::ACTUATOR_COMMAND_SENT, actuator_end);
+            
+            certification_manager_->getLoopDelayValidator()->completeMeasurement(
+                cycle_id, current_state_.flight_phase, mode, 
+                (fep_ != nullptr && fep_->isEnabled()));
+        }
         timing_breakdown.actuatorCommandTime = 
             duration_cast<duration<double, std::milli>>(actuator_end - actuator_start).count();
         
@@ -430,6 +467,25 @@ void FlightControlComputer::controlLoop() {
         
         // Record tracking accuracy metrics
         recordAccuracyMetrics();
+        
+        // Record certification metrics
+        if (certification_manager_) {
+            // Record tracking accuracy sample
+            certification_manager_->getTrackingAccuracyValidator()->recordSample(
+                target_altitude_, current_state_.altitude,
+                target_heading_, current_state_.heading,
+                current_state_.flight_phase,
+                0.0,  // Turbulence level (would come from sensor data in real implementation)
+                sensor_data.wind_conditions
+            );
+            
+            // Record CPU utilization sample
+            certification_manager_->getCpuUtilizationMonitor()->recordSample(
+                current_state_.flight_phase, mode,
+                (fep_ != nullptr && fep_->isEnabled()),
+                last_cycle_time_
+            );
+        }
         
         // Validate performance requirements and check compliance
         validatePerformanceRequirements();

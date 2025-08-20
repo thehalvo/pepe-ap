@@ -364,6 +364,18 @@ private:
     void recordAccuracyMetrics();
     void checkComplianceThresholds();
     void recordJitterMetrics(const TimePoint& scheduled_time, const TimePoint& actual_time);
+    
+    // Certification manager
+    std::shared_ptr<class FCCCertificationManager> certification_manager_;
+    
+public:
+    /**
+     * @brief Get certification manager
+     * @return Shared pointer to certification manager
+     */
+    std::shared_ptr<class FCCCertificationManager> getCertificationManager() const {
+        return certification_manager_;
+    }
 };
 
 } // namespace ap
