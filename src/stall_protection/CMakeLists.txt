@@ -1,6 +1,8 @@
 # Create the Stall Protection library
 add_library(stall_protection STATIC
     standard_sps.cpp
+    enhanced_stall_protection.cpp
+    stall_protection_metrics.cpp
 )
 
 # Add include path for this component
