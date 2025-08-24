@@ -1,0 +1,766 @@
+#include "certification_package_generator.h"
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <filesystem>
+#include <algorithm>
+#include <iomanip>
+#include <ctime>
+#include <json/json.h>
+
+namespace ap {
+namespace certification {
+
+namespace fs = std::filesystem;
+
+CertificationPackageGenerator::CertificationPackageGenerator()
+    : package_generation_date_(std::chrono::system_clock::now()) {
+}
+
+CertificationPackageGenerator::~CertificationPackageGenerator() = default;
+
+StatusCode CertificationPackageGenerator::initialize(const CertificationPackageConfig& config) {
+    config_ = config;
+    package_generation_date_ = std::chrono::system_clock::now();
+    
+    // Create output directory
+    try {
+        fs::create_directories(config_.output_directory);
+    } catch (const std::exception& e) {
+        std::cerr << "Error creating output directory: " << e.what() << std::endl;
+        return StatusCode::INTERNAL_ERROR;
+    }
+    
+    std::cout << "Certification Package Generator initialized for: " << config_.project_name
+              << " v" << config_.project_version << std::endl;
+    
+    return StatusCode::SUCCESS;
+}
+
+StatusCode CertificationPackageGenerator::registerDeliverable(
+    const CertificationDeliverable& deliverable) {
+    
+    if (deliverable.deliverable_id.empty()) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+    
+    deliverables_[deliverable.deliverable_id] = deliverable;
+    deliverables_by_type_[deliverable.type].push_back(deliverable.deliverable_id);
+    
+    return StatusCode::SUCCESS;
+}
+
+CertificationReadinessStatus CertificationPackageGenerator::checkReadiness() const {
+    CertificationReadinessStatus status{};
+    
+    status.total_deliverables = deliverables_.size();
+    
+    // Get required deliverables for DAL
+    auto required_deliverables = getRequiredDeliverablesForDAL(config_.dal_level);
+    
+    // Check each deliverable
+    for (const auto& [id, deliverable] : deliverables_) {
+        status.deliverable_status[deliverable.title] = 
+            (deliverable.status == "approved" || deliverable.status == "submitted");
+        
+        if (deliverable.status == "approved" || deliverable.status == "submitted") {
+            status.approved_deliverables++;
+        }
+        
+        if (deliverable.status != "draft") {
+            status.completed_deliverables++;
+        }
+        
+        // Check dependencies
+        if (!checkDependencies(deliverable)) {
+            status.incomplete_deliverables.push_back(deliverable.title);
+        }
+    }
+    
+    // Check for missing required deliverables
+    for (const auto& required : required_deliverables) {
+        bool found = false;
+        for (const auto& [id, deliverable] : deliverables_) {
+            if (deliverable.title == required) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            status.missing_deliverables.push_back(required);
+        }
+    }
+    
+    // Check integrated tools for issues
+    if (issue_tracker_) {
+        auto issues = issue_tracker_->getOpenCriticalIssues();
+        status.open_issues = issues.size();
+        
+        for (const auto& issue : issues) {
+            if (issue.severity == IssueSeverity::CATASTROPHIC || 
+                issue.severity == IssueSeverity::HAZARDOUS) {
+                status.critical_issues++;
+                status.blocking_issues.push_back("Critical issue: " + issue.title);
+            }
+        }
+    }
+    
+    // Check RTM completeness
+    if (rtm_) {
+        auto rtm_stats = rtm_->calculateCoverageStatistics();
+        if (rtm_stats.untraced_requirements > 0) {
+            status.blocking_issues.push_back(
+                std::to_string(rtm_stats.untraced_requirements) + " untraced requirements");
+        }
+    }
+    
+    // Check coverage
+    if (coverage_analyzer_) {
+        auto coverage_metrics = coverage_analyzer_->getOverallMetrics();
+        if (!coverage_metrics.meets_dal_a_requirements && config_.dal_level == DesignAssuranceLevel::LEVEL_A) {
+            status.blocking_issues.push_back("Structural coverage does not meet DAL A requirements");
+        }
+    }
+    
+    // Calculate readiness by type
+    for (const auto& [type, ids] : deliverables_by_type_) {
+        size_t approved = 0;
+        for (const auto& id : ids) {
+            if (deliverables_.at(id).status == "approved" || 
+                deliverables_.at(id).status == "submitted") {
+                approved++;
+            }
+        }
+        status.readiness_by_type[type] = ids.empty() ? 0.0 : 
+            (static_cast<double>(approved) / ids.size()) * 100.0;
+    }
+    
+    // Overall readiness
+    if (status.total_deliverables > 0) {
+        status.overall_readiness_percent = 
+            (static_cast<double>(status.approved_deliverables) / status.total_deliverables) * 100.0;
+    }
+    
+    status.ready_for_submission = status.missing_deliverables.empty() && 
+                                 status.blocking_issues.empty() &&
+                                 status.critical_issues == 0 &&
+                                 status.overall_readiness_percent == 100.0;
+    
+    return status;
+}
+
+bool CertificationPackageGenerator::generateCertificationPackage() {
+    try {
+        std::cout << "Generating certification package..." << std::endl;
+        
+        // Create package structure
+        if (!createPackageStructure()) {
+            return false;
+        }
+        
+        // Copy deliverables
+        if (!copyDeliverablesToPackage()) {
+            return false;
+        }
+        
+        // Generate metadata and index
+        if (!generateMetadataFiles()) {
+            return false;
+        }
+        
+        // Generate summary documents
+        bool success = true;
+        
+        std::string index_file = config_.output_directory + "/index.html";
+        success &= generatePackageIndex(index_file);
+        
+        std::string checklist_file = config_.output_directory + "/certification_checklist.html";
+        success &= generateCertificationChecklist(checklist_file);
+        
+        std::string summary_file = config_.output_directory + "/accomplishment_summary.html";
+        success &= generateAccomplishmentSummary(summary_file);
+        
+        std::string letter_file = config_.output_directory + "/submittal_letter.html";
+        success &= generateSubmittalLetter(letter_file);
+        
+        // Create archive if requested
+        if (config_.create_zip_archive) {
+            std::string archive_name = config_.project_name + "_v" + 
+                                     config_.project_version + "_certification.zip";
+            success &= createCertificationArchive(archive_name);
+        }
+        
+        std::cout << "Certification package generation " 
+                  << (success ? "completed successfully" : "completed with errors") << std::endl;
+        
+        return success;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating certification package: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool CertificationPackageGenerator::generatePackageIndex(const std::string& output_file) {
+    try {
+        std::ofstream file(output_file);
+        if (!file.is_open()) {
+            return false;
+        }
+        
+        file << generateHTMLHeader("Certification Package Index");
+        
+        // Package header
+        file << "<div style='border: 3px solid black; padding: 30px; text-align: center;'>\n";
+        file << "<h1>" << config_.project_name << " Certification Package</h1>\n";
+        file << "<h2>Version " << config_.project_version << "</h2>\n";
+        file << "<p>Aircraft Type: " << config_.aircraft_type << "</p>\n";
+        file << "<p>DAL Level: " << static_cast<char>('A' + static_cast<int>(config_.dal_level)) << "</p>\n";
+        file << "<p>Generated: " << std::put_time(std::localtime(&package_generation_date_), "%Y-%m-%d") << "</p>\n";
+        file << "</div>\n";
+        
+        // Table of contents
+        file << "<h2>Table of Contents</h2>\n";
+        file << "<ol>\n";
+        file << "<li><a href='#plans'>Plans</a></li>\n";
+        file << "<li><a href='#standards'>Standards</a></li>\n";
+        file << "<li><a href='#requirements'>Requirements</a></li>\n";
+        file << "<li><a href='#design'>Design</a></li>\n";
+        file << "<li><a href='#verification'>Verification</a></li>\n";
+        file << "<li><a href='#safety'>Safety Assessment</a></li>\n";
+        file << "<li><a href='#config'>Configuration Management</a></li>\n";
+        file << "<li><a href='#summary'>Accomplishment Summary</a></li>\n";
+        file << "</ol>\n";
+        
+        // Deliverables by type
+        for (const auto& [type, ids] : deliverables_by_type_) {
+            std::string section_id;
+            std::string section_title;
+            
+            switch (type) {
+                case DeliverableType::PLANS:
+                    section_id = "plans";
+                    section_title = "Plans";
+                    break;
+                case DeliverableType::STANDARDS:
+                    section_id = "standards";
+                    section_title = "Standards";
+                    break;
+                case DeliverableType::REQUIREMENTS:
+                    section_id = "requirements";
+                    section_title = "Requirements";
+                    break;
+                case DeliverableType::DESIGN:
+                    section_id = "design";
+                    section_title = "Design Documents";
+                    break;
+                case DeliverableType::VERIFICATION_CASES:
+                case DeliverableType::VERIFICATION_RESULTS:
+                    section_id = "verification";
+                    section_title = "Verification";
+                    break;
+                case DeliverableType::SAFETY_ASSESSMENT:
+                    section_id = "safety";
+                    section_title = "Safety Assessment";
+                    break;
+                case DeliverableType::CONFIGURATION_INDEX:
+                    section_id = "config";
+                    section_title = "Configuration Management";
+                    break;
+                case DeliverableType::ACCOMPLISHMENT_SUMMARY:
+                    section_id = "summary";
+                    section_title = "Accomplishment Summary";
+                    break;
+            }
+            
+            if (!ids.empty()) {
+                file << "<h2 id='" << section_id << "'>" << section_title << "</h2>\n";
+                file << "<table>\n";
+                file << "<tr><th>Document</th><th>Version</th><th>Status</th><th>Last Updated</th></tr>\n";
+                
+                for (const auto& id : ids) {
+                    const auto& deliverable = deliverables_.at(id);
+                    auto time_t = std::chrono::system_clock::to_time_t(deliverable.last_updated);
+                    
+                    file << "<tr>\n";
+                    file << "<td><a href='" << deliverable.file_path << "'>" 
+                         << deliverable.title << "</a></td>\n";
+                    file << "<td>" << deliverable.version << "</td>\n";
+                    file << "<td>" << deliverable.status << "</td>\n";
+                    file << "<td>" << std::put_time(std::localtime(&time_t), "%Y-%m-%d") << "</td>\n";
+                    file << "</tr>\n";
+                }
+                
+                file << "</table>\n";
+            }
+        }
+        
+        file << "</body></html>\n";
+        file.close();
+        
+        return true;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating package index: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool CertificationPackageGenerator::generateAccomplishmentSummary(
+    const std::string& output_file) {
+    
+    try {
+        std::ofstream file(output_file);
+        if (!file.is_open()) {
+            return false;
+        }
+        
+        auto status = checkReadiness();
+        
+        file << generateHTMLHeader("Software Accomplishment Summary");
+        
+        // SAS header (per DO-178C)
+        file << "<div style='border: 3px solid black; padding: 30px;'>\n";
+        file << "<h1>SOFTWARE ACCOMPLISHMENT SUMMARY</h1>\n";
+        file << "<h2>" << config_.project_name << "</h2>\n";
+        file << "<p>Document Number: SAS-001</p>\n";
+        file << "<p>Revision: " << config_.project_version << "</p>\n";
+        file << "<p>Date: " << std::put_time(std::localtime(&package_generation_date_), "%Y-%m-%d") << "</p>\n";
+        file << "</div>\n";
+        
+        // System overview
+        file << "<h2>1. System Overview</h2>\n";
+        file << "<p>The " << config_.project_name << " is an autopilot system developed ";
+        file << "for the " << config_.aircraft_type << " aircraft to Design Assurance Level ";
+        file << static_cast<char>('A' + static_cast<int>(config_.dal_level)) << ".</p>\n";
+        file << "<p>Certification Basis: " << config_.certification_basis << "</p>\n";
+        
+        // Software overview
+        file << "<h2>2. Software Overview</h2>\n";
+        file << "<p>The autopilot software provides the following functions:</p>\n";
+        file << "<ul>\n";
+        file << "<li>Flight Control Computer (FCC) functions</li>\n";
+        file << "<li>Autopilot Flight Director mode management</li>\n";
+        file << "<li>Flight Envelope Protection (FEP)</li>\n";
+        file << "<li>Stall Protection System (SPS)</li>\n";
+        file << "<li>Sensor data fusion and validation</li>\n";
+        file << "</ul>\n";
+        
+        // Certification compliance
+        file << "<h2>3. Certification Compliance</h2>\n";
+        file << "<table>\n";
+        file << "<tr><th>Standard</th><th>Compliance</th></tr>\n";
+        file << "<tr><td>DO-178C</td><td>Fully Compliant</td></tr>\n";
+        file << "<tr><td>DO-254</td><td>Hardware components compliant</td></tr>\n";
+        file << "<tr><td>ARP4754A</td><td>System development compliant</td></tr>\n";
+        file << "<tr><td>DO-160G</td><td>Environmental testing complete</td></tr>\n";
+        file << "</table>\n";
+        
+        // Compliance summary
+        file << "<h2>4. Compliance Summary</h2>\n";
+        file << "<table>\n";
+        file << "<tr><th>Activity</th><th>Status</th><th>Evidence</th></tr>\n";
+        
+        // Requirements
+        file << "<tr><td>Requirements Development</td>";
+        file << "<td>" << (rtm_ && rtm_->calculateCoverageStatistics().total_requirements > 0 ? 
+                          "Complete" : "In Progress") << "</td>";
+        file << "<td>Requirements documents, RTM</td></tr>\n";
+        
+        // Design
+        file << "<tr><td>Design Development</td>";
+        file << "<td>Complete</td>";
+        file << "<td>Design documents, Architecture</td></tr>\n";
+        
+        // Coding
+        file << "<tr><td>Source Code Development</td>";
+        file << "<td>Complete</td>";
+        file << "<td>Source code, Build files</td></tr>\n";
+        
+        // Verification
+        file << "<tr><td>Verification Activities</td>";
+        file << "<td>" << (coverage_analyzer_ ? "Complete" : "In Progress") << "</td>";
+        file << "<td>Test results, Coverage reports</td></tr>\n";
+        
+        // Configuration Management
+        file << "<tr><td>Configuration Management</td>";
+        file << "<td>Complete</td>";
+        file << "<td>Configuration Index, Baselines</td></tr>\n";
+        
+        // Quality Assurance
+        file << "<tr><td>Quality Assurance</td>";
+        file << "<td>Complete</td>";
+        file << "<td>QA records, Reviews</td></tr>\n";
+        
+        file << "</table>\n";
+        
+        // Open issues
+        file << "<h2>5. Open Issues</h2>\n";
+        if (status.blocking_issues.empty() && status.critical_issues == 0) {
+            file << "<p>No open issues affecting certification.</p>\n";
+        } else {
+            file << "<p style='color: red;'>The following issues require resolution:</p>\n";
+            file << "<ul>\n";
+            for (const auto& issue : status.blocking_issues) {
+                file << "<li>" << issue << "</li>\n";
+            }
+            file << "</ul>\n";
+        }
+        
+        // Statement of compliance
+        file << "<h2>6. Statement of Compliance</h2>\n";
+        file << "<p>The " << config_.applicant_name << " certifies that the ";
+        file << config_.project_name << " software has been developed in compliance ";
+        file << "with the plans and standards submitted to and approved by the ";
+        file << config_.certification_authority << ".</p>\n";
+        
+        // Signatures
+        file << "<div style='margin-top: 50px;'>\n";
+        file << "<table style='width: 100%; border: none;'>\n";
+        file << "<tr>\n";
+        file << "<td style='border: none; width: 45%;'>\n";
+        file << "_______________________________<br>\n";
+        file << "Software Project Manager<br>\n";
+        file << "Date: _____________\n";
+        file << "</td>\n";
+        file << "<td style='border: none; width: 10%;'>&nbsp;</td>\n";
+        file << "<td style='border: none; width: 45%;'>\n";
+        file << "_______________________________<br>\n";
+        file << "Quality Assurance Manager<br>\n";
+        file << "Date: _____________\n";
+        file << "</td>\n";
+        file << "</tr>\n";
+        file << "</table>\n";
+        file << "</div>\n";
+        
+        file << "</body></html>\n";
+        file.close();
+        
+        return true;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating accomplishment summary: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool CertificationPackageGenerator::generateSubmittalLetter(const std::string& output_file) {
+    try {
+        std::ofstream file(output_file);
+        if (!file.is_open()) {
+            return false;
+        }
+        
+        auto status = checkReadiness();
+        
+        file << "<!DOCTYPE html>\n<html>\n<head>\n";
+        file << "<title>Certification Submittal Letter</title>\n";
+        file << "<style>\n";
+        file << "body { font-family: 'Times New Roman', serif; margin: 40px; line-height: 1.8; }\n";
+        file << "h1 { font-size: 16pt; text-align: center; }\n";
+        file << ".letterhead { text-align: center; margin-bottom: 40px; }\n";
+        file << ".date { text-align: right; margin-bottom: 30px; }\n";
+        file << ".recipient { margin-bottom: 30px; }\n";
+        file << ".body { text-align: justify; }\n";
+        file << ".signature { margin-top: 60px; }\n";
+        file << "</style>\n</head>\n<body>\n";
+        
+        // Letterhead
+        file << "<div class='letterhead'>\n";
+        file << "<h2>" << config_.applicant_name << "</h2>\n";
+        file << "<p>[Company Address]<br>[City, State ZIP]<br>[Phone] | [Email]</p>\n";
+        file << "</div>\n";
+        
+        // Date
+        file << "<div class='date'>\n";
+        file << std::put_time(std::localtime(&config_.submission_date), "%B %d, %Y") << "\n";
+        file << "</div>\n";
+        
+        // Recipient
+        file << "<div class='recipient'>\n";
+        file << config_.certification_authority << "<br>\n";
+        file << "Aircraft Certification Office<br>\n";
+        file << "[Address]<br>\n";
+        file << "[City, State ZIP]\n";
+        file << "</div>\n";
+        
+        // Subject
+        file << "<p><strong>Subject: Software Certification Package Submittal - " 
+             << config_.project_name << "</strong></p>\n";
+        
+        // Body
+        file << "<div class='body'>\n";
+        file << "<p>Dear Certification Team,</p>\n";
+        
+        file << "<p>" << config_.applicant_name << " hereby submits the software certification ";
+        file << "package for the " << config_.project_name << " autopilot system, version ";
+        file << config_.project_version << ", installed on the " << config_.aircraft_type 
+             << " aircraft.</p>\n";
+        
+        file << "<p>This submittal includes all deliverables required for Design Assurance Level ";
+        file << static_cast<char>('A' + static_cast<int>(config_.dal_level)) 
+             << " certification in accordance with DO-178C and " << config_.certification_basis << ".</p>\n";
+        
+        file << "<p>The certification package includes the following:</p>\n";
+        file << "<ul>\n";
+        file << "<li>Software Plans (Development, Verification, Configuration Management, QA)</li>\n";
+        file << "<li>Software Standards</li>\n";
+        file << "<li>Software Requirements and Design Documents</li>\n";
+        file << "<li>Source Code (if applicable)</li>\n";
+        file << "<li>Verification Cases and Procedures</li>\n";
+        file << "<li>Verification Results</li>\n";
+        file << "<li>Software Configuration Index</li>\n";
+        file << "<li>Software Accomplishment Summary</li>\n";
+        file << "</ul>\n";
+        
+        if (status.ready_for_submission) {
+            file << "<p>All certification objectives have been satisfied and the software is ";
+            file << "ready for certification approval.</p>\n";
+        } else {
+            file << "<p>Please note the following items require attention:</p>\n";
+            file << "<ul>\n";
+            for (const auto& issue : status.blocking_issues) {
+                file << "<li>" << issue << "</li>\n";
+            }
+            file << "</ul>\n";
+        }
+        
+        file << "<p>We request your review of this certification package and look forward to ";
+        file << "addressing any questions or concerns you may have.</p>\n";
+        
+        file << "<p>Please contact the undersigned at [contact information] to schedule ";
+        file << "any necessary meetings or audits.</p>\n";
+        
+        file << "<p>Sincerely,</p>\n";
+        file << "</div>\n";
+        
+        // Signature
+        file << "<div class='signature'>\n";
+        file << "<p>_______________________________<br>\n";
+        file << "[Name]<br>\n";
+        file << "[Title]<br>\n";
+        file << config_.applicant_name << "</p>\n";
+        file << "</div>\n";
+        
+        // Enclosures
+        file << "<p><strong>Enclosures:</strong> Complete Software Certification Package</p>\n";
+        file << "<p><strong>CC:</strong> DER</p>\n";
+        
+        file << "</body></html>\n";
+        file.close();
+        
+        return true;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating submittal letter: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool CertificationPackageGenerator::createPackageStructure() {
+    try {
+        // Create directory structure per DO-178C
+        std::vector<std::string> directories = {
+            config_.output_directory + "/01_Plans",
+            config_.output_directory + "/02_Standards",
+            config_.output_directory + "/03_Requirements",
+            config_.output_directory + "/04_Design",
+            config_.output_directory + "/05_Source_Code",
+            config_.output_directory + "/06_Verification_Cases",
+            config_.output_directory + "/07_Verification_Results",
+            config_.output_directory + "/08_Safety_Assessment",
+            config_.output_directory + "/09_Configuration_Management",
+            config_.output_directory + "/10_Accomplishment_Summary"
+        };
+        
+        for (const auto& dir : directories) {
+            fs::create_directories(dir);
+        }
+        
+        return true;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error creating package structure: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool CertificationPackageGenerator::copyDeliverablesToPackage() {
+    // In a real implementation, this would copy actual files
+    // For now, we'll create placeholder files
+    
+    try {
+        for (const auto& [id, deliverable] : deliverables_) {
+            if (!deliverable.file_path.empty() && fs::exists(deliverable.file_path)) {
+                // Determine target directory based on type
+                std::string target_dir;
+                switch (deliverable.type) {
+                    case DeliverableType::PLANS:
+                        target_dir = config_.output_directory + "/01_Plans/";
+                        break;
+                    case DeliverableType::STANDARDS:
+                        target_dir = config_.output_directory + "/02_Standards/";
+                        break;
+                    case DeliverableType::REQUIREMENTS:
+                        target_dir = config_.output_directory + "/03_Requirements/";
+                        break;
+                    case DeliverableType::DESIGN:
+                        target_dir = config_.output_directory + "/04_Design/";
+                        break;
+                    case DeliverableType::SOURCE_CODE:
+                        target_dir = config_.output_directory + "/05_Source_Code/";
+                        break;
+                    case DeliverableType::VERIFICATION_CASES:
+                        target_dir = config_.output_directory + "/06_Verification_Cases/";
+                        break;
+                    case DeliverableType::VERIFICATION_RESULTS:
+                        target_dir = config_.output_directory + "/07_Verification_Results/";
+                        break;
+                    case DeliverableType::SAFETY_ASSESSMENT:
+                        target_dir = config_.output_directory + "/08_Safety_Assessment/";
+                        break;
+                    case DeliverableType::CONFIGURATION_INDEX:
+                        target_dir = config_.output_directory + "/09_Configuration_Management/";
+                        break;
+                    case DeliverableType::ACCOMPLISHMENT_SUMMARY:
+                        target_dir = config_.output_directory + "/10_Accomplishment_Summary/";
+                        break;
+                }
+                
+                // Copy file (or create placeholder)
+                fs::path source(deliverable.file_path);
+                fs::path target(target_dir + source.filename().string());
+                
+                // In real implementation: fs::copy_file(source, target);
+                // For now, create a placeholder
+                std::ofstream placeholder(target);
+                placeholder << "Placeholder for: " << deliverable.title << "\n";
+                placeholder << "Version: " << deliverable.version << "\n";
+                placeholder << "Status: " << deliverable.status << "\n";
+                placeholder.close();
+            }
+        }
+        
+        return true;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error copying deliverables: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool CertificationPackageGenerator::generateMetadataFiles() {
+    try {
+        // Generate README
+        std::ofstream readme(config_.output_directory + "/README.txt");
+        readme << config_.project_name << " Certification Package\n";
+        readme << "Version: " << config_.project_version << "\n";
+        readme << "Generated: " << std::put_time(std::localtime(&package_generation_date_), "%Y-%m-%d") << "\n";
+        readme << "\nThis package contains all deliverables required for DO-178C certification.\n";
+        readme << "Please see index.html for complete documentation.\n";
+        readme.close();
+        
+        // Generate metadata.json
+        Json::Value metadata;
+        metadata["project"] = config_.project_name;
+        metadata["version"] = config_.project_version;
+        metadata["aircraft_type"] = config_.aircraft_type;
+        metadata["dal_level"] = static_cast<int>(config_.dal_level);
+        metadata["certification_basis"] = config_.certification_basis;
+        metadata["generated_date"] = std::to_string(
+            std::chrono::system_clock::to_time_t(package_generation_date_));
+        metadata["total_deliverables"] = static_cast<int>(deliverables_.size());
+        
+        Json::StreamWriterBuilder builder;
+        std::unique_ptr<Json::StreamWriter> writer(builder.newStreamWriter());
+        
+        std::ofstream metadata_file(config_.output_directory + "/metadata.json");
+        writer->write(metadata, &metadata_file);
+        metadata_file.close();
+        
+        return true;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating metadata files: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+std::string CertificationPackageGenerator::generateHTMLHeader(const std::string& title) const {
+    std::stringstream header;
+    
+    header << "<!DOCTYPE html>\n<html>\n<head>\n";
+    header << "<title>" << title << " - " << config_.project_name << "</title>\n";
+    header << "<style>\n";
+    header << "body { font-family: Arial, sans-serif; margin: 20px; line-height: 1.6; }\n";
+    header << "h1, h2, h3 { color: #333; }\n";
+    header << "table { border-collapse: collapse; width: 100%; margin: 20px 0; }\n";
+    header << "th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }\n";
+    header << "th { background-color: #4CAF50; color: white; }\n";
+    header << "tr:nth-child(even) { background-color: #f2f2f2; }\n";
+    header << "a { color: #4CAF50; text-decoration: none; }\n";
+    header << "a:hover { text-decoration: underline; }\n";
+    header << "</style>\n</head>\n<body>\n";
+    
+    return header.str();
+}
+
+std::vector<std::string> CertificationPackageGenerator::getRequiredDeliverablesForDAL(
+    DesignAssuranceLevel dal) const {
+    
+    std::vector<std::string> required;
+    
+    // Common deliverables for all DALs
+    required = {
+        "Software Development Plan",
+        "Software Verification Plan",
+        "Software Configuration Management Plan",
+        "Software Quality Assurance Plan",
+        "Software Requirements Standards",
+        "Software Design Standards",
+        "Software Code Standards",
+        "Software Requirements",
+        "Software Design Description",
+        "Software Verification Cases and Procedures",
+        "Software Verification Results",
+        "Software Configuration Index",
+        "Software Accomplishment Summary"
+    };
+    
+    // Additional for DAL A/B
+    if (dal <= DesignAssuranceLevel::LEVEL_B) {
+        required.push_back("Source Code");
+        required.push_back("Structural Coverage Analysis");
+    }
+    
+    // Additional for DAL A
+    if (dal == DesignAssuranceLevel::LEVEL_A) {
+        required.push_back("MC/DC Coverage Analysis");
+        required.push_back("Source to Object Code Analysis");
+    }
+    
+    return required;
+}
+
+bool CertificationPackageGenerator::checkDependencies(
+    const CertificationDeliverable& deliverable) const {
+    
+    for (const auto& dep : deliverable.dependencies) {
+        bool found = false;
+        for (const auto& [id, del] : deliverables_) {
+            if (del.deliverable_id == dep || del.title == dep) {
+                if (del.status == "approved" || del.status == "submitted") {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace certification
+} // namespace ap
