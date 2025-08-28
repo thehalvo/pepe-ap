@@ -15,6 +15,9 @@
 // Forward declarations
 namespace ap {
 class WarningSystem;
+class StickShaker;
+class ExternalWarningInterface;
+class PilotOverrideManager;
     struct ProtectionStatus;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
 }
@@ -348,6 +351,41 @@ private:
      */
     StatusCode initializeFEPWarnings();
     
+    /**
+     * @brief Activate or deactivate stick shaker based on envelope state
+     * @param state Current aircraft state
+     * @param limit Envelope limit being protected
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateStickShaker(const AircraftState& state, const EnvelopeLimit& limit);
+    
+    /**
+     * @brief Update visual warning systems (caution lights, displays)
+     * @param limits Vector of current envelope limits
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateVisualWarnings(const std::vector<EnvelopeLimit>& limits);
+    
+    /**
+     * @brief Process pilot override inputs and coordinate with FEP
+     * @param commands Original control commands
+     * @param pilot_inputs Direct pilot control inputs
+     * @return Blended control commands considering override state
+     */
+    ControlCommands processPilotOverrideCoordination(const ControlCommands& commands,
+                                                    const ControlCommands& pilot_inputs);
+    
+    /**
+     * @brief Handle smooth transition when pilot overrides FEP
+     * @param fep_commands FEP protected commands
+     * @param pilot_commands Direct pilot commands
+     * @param blend_factor Transition blend factor (0.0=FEP, 1.0=pilot)
+     * @return Smoothly blended control commands
+     */
+    ControlCommands blendCommandsForTransition(const ControlCommands& fep_commands,
+                                              const ControlCommands& pilot_commands,
+                                              double blend_factor);
+    
     bool enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
@@ -367,6 +405,20 @@ private:
     // DO-178C Section 4.2 compliance tracking
     std::atomic<size_t> timing_violations_;
     std::atomic<size_t> total_interventions_;
+    
+    // Physical warning systems integration
+    std::unique_ptr<StickShaker> stick_shaker_;  // Stick shaker hardware control
+    std::unique_ptr<ExternalWarningInterface> external_warning_;  // Master caution/warning lights
+    std::unique_ptr<PilotOverrideManager> pilot_override_manager_;  // Pilot override coordination
+    
+    // Warning state tracking
+    bool stick_shaker_active_;
+    bool visual_warnings_active_;
+    std::chrono::steady_clock::time_point last_warning_update_;
+    
+    // Pilot override state
+    bool pilot_override_active_;
+    double pilot_override_blend_factor_;  // 0.0 = full FEP, 1.0 = full pilot
     
     mutable std::mutex mutex_;
 };

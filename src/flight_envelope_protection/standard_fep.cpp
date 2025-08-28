@@ -1,6 +1,9 @@
 #include "flight_envelope_protection.h"
 #include "flight_envelope_calculator.h"
 #include "warning_system.h"
+#include "stall_protection.h"
+#include "external_warning_interface.h"
+#include "pilot_override_manager.h"
 #include "logger.h"
 #include "certification.h"
 #include <algorithm>
@@ -13,7 +16,9 @@ namespace ap {
 StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system)
     : enabled_(true), aircraft_config_(config), max_response_time_ms_(0), warning_system_(warning_system),
       timing_violations_(0), total_interventions_(0),
-      envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)) {
+      envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
+      stick_shaker_active_(false), visual_warnings_active_(false),
+      pilot_override_active_(false), pilot_override_blend_factor_(0.0) {
     
     // Initialize limits using the aircraft configuration
     const auto& envelope = config.envelope_limits;
@@ -118,6 +123,92 @@ StatusCode StandardFEP::initialize() {
             return status;
         }
     }
+    
+    // Initialize stick shaker hardware
+    stick_shaker_ = createStickShaker();
+    if (stick_shaker_) {
+        // Configure stick shaker per requirements (5 knot margin)
+        stick_shaker_->setThresholdMargin(5.0);
+        
+        // Run self-test
+        StatusCode shaker_status = stick_shaker_->runSelfTest();
+        if (shaker_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+                          "Stick shaker self-test failed, continuing with degraded mode");
+        }
+    }
+    
+    // Initialize external warning interface for master caution/warning lights
+    external_warning_ = createExternalWarningInterface();
+    if (external_warning_) {
+        ExternalWarningConfig ext_config;
+        ext_config.max_propagation_delay = std::chrono::milliseconds(100);
+        ext_config.max_acknowledgment_time = std::chrono::milliseconds(5000);
+        ext_config.enable_redundant_transmission = true;
+        ext_config.enable_performance_monitoring = true;
+        
+        StatusCode ext_status = external_warning_->initialize(ext_config);
+        if (ext_status != StatusCode::SUCCESS) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "External warning interface initialization failed");
+        } else {
+            // Register FEP-specific warnings
+            external_warning_->registerWarning("FEP_STALL_WARNING", 
+                                             MasterCautionPriority::WARNING,
+                                             "STALL WARNING - FEP ACTIVE");
+            external_warning_->registerWarning("FEP_OVERSPEED_WARNING", 
+                                             MasterCautionPriority::WARNING,
+                                             "OVERSPEED WARNING - FEP ACTIVE");
+            external_warning_->registerWarning("FEP_ENVELOPE_CAUTION", 
+                                             MasterCautionPriority::CAUTION,
+                                             "ENVELOPE PROTECTION ACTIVE");
+        }
+    }
+    
+    // Initialize pilot override manager
+    pilot_override_manager_ = std::make_unique<PilotOverrideManager>(aircraft_config_);
+    if (pilot_override_manager_) {
+        StatusCode override_status = pilot_override_manager_->initialize();
+        if (override_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "Pilot override manager initialization failed");
+        } else {
+            // Configure override detection
+            OverrideDetectionConfig det_config;
+            det_config.elevator_force_thresholds[FlightPhase::CRUISE] = 20.0;  // 20 lbs force
+            det_config.aileron_force_thresholds[FlightPhase::CRUISE] = 15.0;   // 15 lbs force
+            det_config.detection_timeout = std::chrono::milliseconds(100);     // 100ms detection per DO-178C
+            det_config.confirmation_time = std::chrono::milliseconds(50);      // 50ms confirmation
+            det_config.enable_tactile_feedback = true;
+            
+            // Configure graceful transition
+            OverrideTransitionConfig trans_config;
+            trans_config.fade_out_duration = std::chrono::milliseconds(1000);  // 1s transition
+            trans_config.enable_smooth_handover = true;
+            trans_config.preserve_trim_state = true;
+            trans_config.enable_command_blending = true;
+            trans_config.max_attitude_deviation_deg = 5.0;  // 5 degree max during transition
+            
+            pilot_override_manager_->configure(det_config, trans_config);
+            
+            // Set callback for override state changes
+            pilot_override_manager_->setOverrideStateCallback(
+                [this](const OverrideState& state) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    pilot_override_active_ = state.is_active;
+                    pilot_override_blend_factor_ = state.transition_progress;
+                    
+                    if (state.is_active) {
+                        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                                   "Pilot override detected - transitioning control");
+                    }
+                }
+            );
+        }
+    }
+    
+    // Initialize timing tracking
+    last_warning_update_ = std::chrono::steady_clock::now();
     
     return StatusCode::OK;
 }
@@ -243,6 +334,26 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         
         // Validate AoA control accuracy if AoA protection was applied
         validateAoAControlAccuracy(commands, protected_commands);
+    }
+    
+    // Update visual warning systems (caution lights and displays)
+    auto now = std::chrono::steady_clock::now();
+    auto warning_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - last_warning_update_);
+    
+    // Update warnings at 10Hz (100ms) rate to avoid excessive bus traffic
+    if (warning_elapsed.count() >= 100) {
+        StatusCode warning_status = updateVisualWarnings(limits_);
+        if (warning_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "Failed to update visual warnings");
+        }
+        last_warning_update_ = now;
+    }
+    
+    // Process pilot override coordination if enabled
+    if (pilot_override_manager_ && pilot_override_manager_->isOverrideActive()) {
+        protected_commands = processPilotOverrideCoordination(protected_commands, commands);
     }
     
     return protected_commands;
@@ -406,6 +517,15 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
     
     auto min_aoa_it = std::find_if(limits_.begin(), limits_.end(),
                                   [](const auto& limit) { return limit.type == LimitType::MIN_AOA; });
+    
+    // Update stick shaker activation based on AoA state
+    if (max_aoa_it != limits_.end()) {
+        StatusCode shaker_status = updateStickShaker(state, *max_aoa_it);
+        if (shaker_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "Failed to update stick shaker status");
+        }
+    }
     
     // Apply maximum AoA protection
     if (max_aoa_it != limits_.end() && max_aoa_it->exceeding) {
@@ -985,6 +1105,224 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
                       << " knots, threshold: " << speed_threshold << " knots)" << std::endl;
         }
     }
+}
+
+StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const EnvelopeLimit& limit) {
+    if (!stick_shaker_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    
+    // Determine if stick shaker should be active based on AoA limit state
+    bool should_activate = false;
+    double intensity = 0.0;
+    
+    if (limit.type == LimitType::MAX_AOA) {
+        if (limit.approaching || limit.exceeding) {
+            should_activate = true;
+            
+            // Calculate intensity based on proximity to limit
+            if (limit.exceeding) {
+                // Full intensity when exceeding hard limit
+                intensity = 1.0;
+            } else {
+                // Scale intensity between soft and hard limit
+                double range = limit.hard_limit - limit.soft_limit;
+                if (range > 0.0) {
+                    double excess = state.angle_of_attack - limit.soft_limit;
+                    intensity = std::min(1.0, std::max(0.5, excess / range));
+                } else {
+                    intensity = 0.8;
+                }
+            }
+        }
+    }
+    
+    // Activate or deactivate stick shaker based on state
+    if (should_activate && !stick_shaker_active_) {
+        StatusCode status = stick_shaker_->activate(intensity, 
+                                                   state.indicated_airspeed,
+                                                   state.stall_speed);
+        if (status != StatusCode::OK) {
+            return status;
+        }
+        stick_shaker_active_ = true;
+        
+        // Log activation per certification requirements
+        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                      "Stick shaker activated - AoA: " + std::to_string(state.angle_of_attack) +
+                      "°, Speed: " + std::to_string(state.indicated_airspeed) + " kts");
+        
+        // Activate master warning light
+        if (external_warning_) {
+            external_warning_->activateWarning("FEP_STALL_WARNING");
+        }
+        
+    } else if (!should_activate && stick_shaker_active_) {
+        stick_shaker_->deactivate();
+        stick_shaker_active_ = false;
+        
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "Stick shaker deactivated");
+        
+        // Deactivate master warning light
+        if (external_warning_) {
+            external_warning_->deactivateWarning("FEP_STALL_WARNING");
+        }
+        
+    } else if (should_activate && stick_shaker_active_) {
+        // Update intensity if already active
+        if (stick_shaker_->getIntensity() != intensity) {
+            StatusCode status = stick_shaker_->activate(intensity,
+                                                       state.indicated_airspeed,
+                                                       state.stall_speed);
+            if (status != StatusCode::OK) {
+                return status;
+            }
+        }
+    }
+    
+    // Update stick shaker physical output
+    if (stick_shaker_active_) {
+        stick_shaker_->update();
+    }
+    
+    return StatusCode::OK;
+}
+
+StatusCode StandardFEP::updateVisualWarnings(const std::vector<EnvelopeLimit>& limits) {
+    if (!warning_system_ && !external_warning_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    
+    // Track overall warning state
+    bool any_warning_active = false;
+    bool any_caution_active = false;
+    
+    // Process each limit for visual warnings
+    for (const auto& limit : limits) {
+        bool warning_needed = false;
+        WarningPriority priority = WarningPriority::LOW;
+        std::string warning_id;
+        std::string message;
+        
+        // Determine warning need and priority based on limit state
+        if (limit.exceeding) {
+            warning_needed = true;
+            priority = WarningPriority::HIGH;
+            warning_id = "FEP_" + limit.name + "_EXCEEDED";
+            message = limit.name + " LIMIT EXCEEDED";
+            any_warning_active = true;
+        } else if (limit.approaching) {
+            warning_needed = true;
+            priority = WarningPriority::MEDIUM;
+            warning_id = "FEP_" + limit.name + "_APPROACHING";
+            message = limit.name + " LIMIT APPROACHING";
+            any_caution_active = true;
+        }
+        
+        // Activate or deactivate warnings as needed
+        if (warning_system_) {
+            if (warning_needed) {
+                // Create warning configuration if not already registered
+                WarningConfig config;
+                config.id = warning_id;
+                config.message = message;
+                config.priority = priority;
+                config.type = WarningType::COMBINED;  // Visual + aural
+                config.repeatable = true;
+                config.auto_reset = true;
+                config.duration = std::chrono::milliseconds(0);  // Persistent until cleared
+                config.visual_intensity = (priority == WarningPriority::HIGH) ? 1.0 : 0.7;
+                config.visual_color = (priority == WarningPriority::HIGH) ? "red" : "amber";
+                config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+                
+                // Register and activate warning
+                warning_system_->registerWarning(config);
+                warning_system_->activateWarning(warning_id);
+            } else {
+                // Deactivate warning if it was active
+                if (warning_system_->isWarningActive(warning_id)) {
+                    warning_system_->deactivateWarning(warning_id);
+                }
+            }
+        }
+    }
+    
+    // Update external warning interface (master caution/warning lights)
+    if (external_warning_) {
+        if (any_warning_active && !visual_warnings_active_) {
+            external_warning_->activateWarning("FEP_ENVELOPE_CAUTION");
+            visual_warnings_active_ = true;
+        } else if (!any_warning_active && !any_caution_active && visual_warnings_active_) {
+            external_warning_->deactivateWarning("FEP_ENVELOPE_CAUTION");
+            visual_warnings_active_ = false;
+        }
+    }
+    
+    return StatusCode::OK;
+}
+
+ControlCommands StandardFEP::processPilotOverrideCoordination(const ControlCommands& commands,
+                                                             const ControlCommands& pilot_inputs) {
+    if (!pilot_override_manager_) {
+        return commands;
+    }
+    
+    // Update pilot override manager with current state
+    FlightPhase current_phase = FlightPhase::CRUISE;  // TODO: Get from actual flight phase detector
+    pilot_override_manager_->processInputs(current_state_, pilot_inputs, 
+                                          current_phase, AutopilotMode::FBW_NORMAL);
+    
+    // Get current override state
+    OverrideState override_state = pilot_override_manager_->getOverrideState();
+    
+    if (override_state.is_active || override_state.transition_in_progress) {
+        // Process graceful transition between FEP and pilot control
+        ControlCommands blended_commands = pilot_override_manager_->processGracefulTransition(
+            commands, pilot_inputs);
+        
+        // Log override coordination
+        if (override_state.transition_progress > 0.9) {
+            AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                       "Pilot override complete - FEP releasing control");
+        }
+        
+        return blended_commands;
+    }
+    
+    // No override active, return FEP protected commands
+    return commands;
+}
+
+ControlCommands StandardFEP::blendCommandsForTransition(const ControlCommands& fep_commands,
+                                                       const ControlCommands& pilot_commands,
+                                                       double blend_factor) {
+    ControlCommands blended;
+    
+    // Ensure blend factor is in valid range
+    blend_factor = std::max(0.0, std::min(1.0, blend_factor));
+    
+    // Blend each control axis
+    blended.aileron = fep_commands.aileron * (1.0 - blend_factor) + 
+                     pilot_commands.aileron * blend_factor;
+    blended.elevator = fep_commands.elevator * (1.0 - blend_factor) + 
+                      pilot_commands.elevator * blend_factor;
+    blended.rudder = fep_commands.rudder * (1.0 - blend_factor) + 
+                    pilot_commands.rudder * blend_factor;
+    blended.throttle = fep_commands.throttle * (1.0 - blend_factor) + 
+                      pilot_commands.throttle * blend_factor;
+    blended.flaps = fep_commands.flaps * (1.0 - blend_factor) + 
+                   pilot_commands.flaps * blend_factor;
+    blended.spoilers = fep_commands.spoilers * (1.0 - blend_factor) + 
+                      pilot_commands.spoilers * blend_factor;
+    blended.trim_elevator = fep_commands.trim_elevator * (1.0 - blend_factor) + 
+                           pilot_commands.trim_elevator * blend_factor;
+    blended.trim_aileron = fep_commands.trim_aileron * (1.0 - blend_factor) + 
+                          pilot_commands.trim_aileron * blend_factor;
+    blended.trim_rudder = fep_commands.trim_rudder * (1.0 - blend_factor) + 
+                         pilot_commands.trim_rudder * blend_factor;
+    
+    return blended;
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {
