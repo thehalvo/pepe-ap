@@ -2,9 +2,12 @@
 #include "timing_validation.h"
 #include "certification.h"
 #include "flight_envelope_calculator.h"
+#include "actuator_interface.h"
+#include "data_fusion.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 
 namespace ap {
 
@@ -47,7 +50,8 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       thrust_asymmetry_factor_(0.0),
       rudder_effectiveness_factor_(1.0),
       approach_phase_active_(false),
-      approach_phase_margin_factor_(1.3) {  // 30% additional margin in approach
+      approach_phase_margin_factor_(1.3),  // 30% additional margin in approach
+      hardware_interfaces_initialized_(false) {
     
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -83,6 +87,40 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     nuisance_prevention_.last_activation_time = std::chrono::steady_clock::now();
     nuisance_prevention_.rapid_activation_count = 0;
     nuisance_prevention_.in_turbulence = false;
+    
+    // Initialize configuration-specific stall data
+    // These values would typically come from aircraft flight manual data
+    configuration_data_ = {
+        // Clean configuration
+        {0.0, false, 14.0, 1.0, 3.0, 2.0, 1.0},
+        
+        // Flaps 1, gear up
+        {1.0, false, 13.5, 0.95, 3.0, 2.0, 1.05},
+        
+        // Flaps 5, gear up
+        {5.0, false, 13.0, 0.90, 3.0, 2.0, 1.1},
+        
+        // Flaps 15, gear up
+        {15.0, false, 12.0, 0.85, 3.5, 2.5, 1.2},
+        
+        // Flaps 15, gear down
+        {15.0, true, 12.0, 0.87, 3.5, 2.5, 1.25},
+        
+        // Flaps 20, gear down
+        {20.0, true, 11.5, 0.82, 3.5, 2.5, 1.3},
+        
+        // Flaps 25, gear down
+        {25.0, true, 11.0, 0.80, 4.0, 3.0, 1.4},
+        
+        // Flaps 30 (landing), gear down
+        {30.0, true, 10.5, 0.78, 4.0, 3.0, 1.5},
+        
+        // Flaps 40 (full), gear down
+        {40.0, true, 10.0, 0.75, 4.0, 3.0, 1.6}
+    };
+    
+    // Set initial configuration to clean
+    current_config_data_ = configuration_data_[0];
 }
 
 StatusCode StandardSPS::initialize() {
@@ -147,6 +185,13 @@ StatusCode StandardSPS::initialize() {
         }
     }
     
+    // Initialize hardware interfaces
+    StatusCode hw_status = initializeHardwareInterfaces();
+    if (hw_status != StatusCode::OK) {
+        std::cout << "Warning: Hardware interfaces initialization failed, using software simulation" << std::endl;
+        // Continue with software simulation mode
+    }
+    
     return StatusCode::OK;
 }
 
@@ -170,6 +215,9 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     
     // Store the current state
     current_state_ = state;
+    
+    // Update configuration-specific stall characteristics
+    updateConfigurationData(state);
     
     // Update nuisance prevention filters first
     updateNuisancePrevention(state);
@@ -764,6 +812,22 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
                           << static_cast<int>(status) << std::endl;
             }
             
+            // Use hardware interface if available
+            if (stick_shaker_hw_ && hardware_interfaces_initialized_) {
+                // Apply configuration-specific vibration pattern
+                double frequency = 5.0;  // Base frequency
+                double amplitude = intensity;
+                
+                // Adjust pattern based on configuration
+                if (current_config_data_.flap_position > 20.0) {
+                    // Landing configuration - more pronounced shaking
+                    frequency = 7.0;
+                    amplitude = std::min(1.0, intensity * 1.2);
+                }
+                
+                stick_shaker_hw_->activateShaker(amplitude, 100); // 100ms ramp
+            }
+            
             // Update internal status structure for API compatibility
             stick_shaker_.active = stick_shaker->isActive();
             stick_shaker_.intensity = stick_shaker->getIntensity();
@@ -776,10 +840,20 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
             stick_shaker->deactivate();
             stick_shaker_.active = false;
             stick_shaker_.intensity = 0.0;
+            
+            // Deactivate hardware shaker if available
+            if (stick_shaker_hw_ && hardware_interfaces_initialized_) {
+                stick_shaker_hw_->deactivateShaker(200); // 200ms ramp down
+            }
         }
     } else {
         // Deactivate stick shaker
         stick_shaker->deactivate();
+        
+        // Deactivate hardware shaker if available
+        if (stick_shaker_hw_ && hardware_interfaces_initialized_) {
+            stick_shaker_hw_->deactivateShaker(200); // 200ms ramp down
+        }
         
         // Update internal status structure
         stick_shaker_.active = false;
@@ -822,10 +896,46 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
         
         // Ensure minimum pusher force for effective AoA reduction
         stick_pusher_.force = std::max(0.3, stick_pusher_.force);
+        
+        // Use hardware interface if available
+        if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
+            // Apply force modulation based on configuration
+            double modulation_amplitude = 0.0;
+            double modulation_frequency = 0.0;
+            
+            // Add buffet simulation near stall
+            if (filtered_aoa_margin_ < protection_margin_ * 0.5) {
+                modulation_amplitude = 0.1 + 0.1 * (1.0 - normalized_margin);
+                modulation_frequency = 8.0 + 4.0 * (1.0 - normalized_margin); // 8-12 Hz
+            }
+            
+            // Activate hardware pusher
+            stick_pusher_hw_->activatePusher(
+                stick_pusher_.force * 0.3,  // Initial force (30% of target)
+                1.5,                         // Ramp rate (0 to full in ~0.67 seconds)
+                stick_pusher_.force          // Maximum force
+            );
+            
+            // Apply modulation if needed
+            if (modulation_amplitude > 0.0) {
+                stick_pusher_hw_->applyForceModulation(modulation_amplitude, modulation_frequency);
+            }
+            
+            // Check for pilot override
+            if (stick_pusher_hw_->isPilotOverriding(0.7)) {
+                std::cout << "Pilot override detected on stick pusher" << std::endl;
+                // Could implement override logic here if needed
+            }
+        }
     } else {
         // Deactivate stick pusher
         stick_pusher_.active = false;
         stick_pusher_.force = 0.0;
+        
+        // Deactivate hardware pusher if available
+        if (stick_pusher_hw_ && hardware_interfaces_initialized_ && stick_pusher_.active) {
+            stick_pusher_hw_->deactivatePusher(2.0); // Release rate
+        }
     }
 }
 
@@ -1818,6 +1928,168 @@ void StandardSPS::setThrustAsymmetryFactor(double factor) {
         std::cout << "Thrust asymmetry set to " << (thrust_asymmetry_factor_ * 100.0) 
                   << "% - Enhanced stall protection active" << std::endl;
     }
+}
+
+StatusCode StandardSPS::initializeHardwareInterfaces() {
+    AP_REQUIREMENT_TRACE("STALL-5.1", "Initialize physical stick pusher interface for hardware control");
+    
+    // Create stick pusher hardware interface
+    ActuatorConfig pusher_config;
+    pusher_config.actuator_id = "STICK_PUSHER_1";
+    pusher_config.type = ActuatorType::STICK_PUSHER;
+    pusher_config.bus_type = BusType::ARINC429;
+    pusher_config.channel_number = 1;
+    pusher_config.min_position = 0.0;
+    pusher_config.max_position = 1.0;
+    pusher_config.max_rate = 2.0;  // 0 to full force in 0.5 seconds
+    pusher_config.max_force = 1.0;
+    pusher_config.update_rate_hz = 100.0;
+    pusher_config.feedback_rate_hz = 100.0;
+    
+    stick_pusher_hw_ = ActuatorInterfaceFactory::createStickPusher(pusher_config);
+    if (stick_pusher_hw_) {
+        StatusCode status = stick_pusher_hw_->initialize(pusher_config);
+        if (status != StatusCode::OK) {
+            std::cout << "Failed to initialize stick pusher hardware" << std::endl;
+            stick_pusher_hw_.reset();
+        } else {
+            // Configure force gradient
+            ForceGradient gradient;
+            gradient.centering_force = 0.2;
+            gradient.damping_coefficient = 0.15;
+            gradient.breakout_force = 0.1;
+            gradient.stall_warning_force_increase = 1.5;  // 50% increase during stall warning
+            gradient.stall_buffet_amplitude = 0.2;
+            gradient.stall_buffet_frequency_hz = 8.0;
+            
+            stick_pusher_hw_->setForceGradient(gradient);
+            
+            // Register status callback
+            stick_pusher_hw_->registerStatusCallback(
+                [this](const ActuatorStatus& status) {
+                    // Update internal status based on hardware feedback
+                    if (status.health != ActuatorHealth::HEALTHY) {
+                        std::cout << "Stick pusher health degraded: " << static_cast<int>(status.health) << std::endl;
+                    }
+                }
+            );
+        }
+    }
+    
+    // Create stick shaker hardware interface
+    ActuatorConfig shaker_config;
+    shaker_config.actuator_id = "STICK_SHAKER_1";
+    shaker_config.type = ActuatorType::STICK_SHAKER;
+    shaker_config.bus_type = BusType::DISCRETE_IO;
+    shaker_config.channel_number = 1;
+    shaker_config.update_rate_hz = 100.0;
+    
+    stick_shaker_hw_ = ActuatorInterfaceFactory::createStickShaker(shaker_config);
+    if (stick_shaker_hw_) {
+        StatusCode status = stick_shaker_hw_->initialize(shaker_config);
+        if (status != StatusCode::OK) {
+            std::cout << "Failed to initialize stick shaker hardware" << std::endl;
+            stick_shaker_hw_.reset();
+        } else {
+            // Configure vibration pattern
+            stick_shaker_hw_->setVibrationPattern(5.0, 0.8, 2); // 5Hz, 80% amplitude, mixed pattern
+        }
+    }
+    
+    hardware_interfaces_initialized_ = (stick_pusher_hw_ != nullptr || stick_shaker_hw_ != nullptr);
+    
+    return hardware_interfaces_initialized_ ? StatusCode::OK : StatusCode::ERROR_HARDWARE_FAILURE;
+}
+
+void StandardSPS::updateConfigurationData(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("STALL-5.1", "Update stall characteristics for different flap/gear configurations");
+    
+    // Get configuration data based on current flap position and gear state
+    current_config_data_ = getConfigurationStallData(state.flap_position_deg, state.gear_extended);
+    
+    // Update base stall parameters with configuration-specific values
+    base_stall_aoa_ = current_config_data_.stall_aoa_deg;
+    warning_margin_ = current_config_data_.warning_margin_deg;
+    protection_margin_ = current_config_data_.protection_margin_deg;
+    
+    // Update hardware force gradient if available
+    if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
+        ForceGradient gradient = stick_pusher_hw_->getForceGradient();
+        
+        // Apply configuration-specific force gradient multiplier
+        gradient.centering_force *= current_config_data_.force_gradient_mult;
+        gradient.stall_warning_force_increase *= current_config_data_.force_gradient_mult;
+        
+        // Increase buffet for high-drag configurations
+        if (state.flap_position_deg > 25.0) {
+            gradient.stall_buffet_amplitude *= 1.2;
+            gradient.stall_buffet_frequency_hz = 10.0; // Higher frequency for landing config
+        }
+        
+        stick_pusher_hw_->setForceGradient(gradient);
+    }
+}
+
+StandardSPS::ConfigurationStallData StandardSPS::getConfigurationStallData(
+    double flap_position, bool gear_extended) const {
+    
+    // Find the best matching configuration
+    ConfigurationStallData best_match = configuration_data_[0]; // Default to clean
+    double min_difference = std::numeric_limits<double>::max();
+    
+    for (const auto& config : configuration_data_) {
+        // Calculate difference score
+        double flap_diff = std::abs(config.flap_position - flap_position);
+        double gear_diff = (config.gear_extended == gear_extended) ? 0.0 : 10.0; // Penalty for gear mismatch
+        double total_diff = flap_diff + gear_diff;
+        
+        if (total_diff < min_difference) {
+            min_difference = total_diff;
+            best_match = config;
+        }
+    }
+    
+    // Interpolate if we're between configurations
+    if (min_difference > 0.5 && flap_position > 0.0) {
+        // Find configurations to interpolate between
+        ConfigurationStallData lower_config = best_match;
+        ConfigurationStallData upper_config = best_match;
+        
+        for (const auto& config : configuration_data_) {
+            if (config.gear_extended == gear_extended) {
+                if (config.flap_position <= flap_position && config.flap_position > lower_config.flap_position) {
+                    lower_config = config;
+                }
+                if (config.flap_position >= flap_position && config.flap_position < upper_config.flap_position) {
+                    upper_config = config;
+                }
+            }
+        }
+        
+        // Interpolate if we found valid bounds
+        if (lower_config.flap_position != upper_config.flap_position) {
+            double ratio = (flap_position - lower_config.flap_position) / 
+                          (upper_config.flap_position - lower_config.flap_position);
+            
+            ConfigurationStallData interpolated;
+            interpolated.flap_position = flap_position;
+            interpolated.gear_extended = gear_extended;
+            interpolated.stall_aoa_deg = lower_config.stall_aoa_deg + 
+                                         ratio * (upper_config.stall_aoa_deg - lower_config.stall_aoa_deg);
+            interpolated.stall_speed_factor = lower_config.stall_speed_factor + 
+                                            ratio * (upper_config.stall_speed_factor - lower_config.stall_speed_factor);
+            interpolated.warning_margin_deg = lower_config.warning_margin_deg + 
+                                            ratio * (upper_config.warning_margin_deg - lower_config.warning_margin_deg);
+            interpolated.protection_margin_deg = lower_config.protection_margin_deg + 
+                                               ratio * (upper_config.protection_margin_deg - lower_config.protection_margin_deg);
+            interpolated.force_gradient_mult = lower_config.force_gradient_mult + 
+                                             ratio * (upper_config.force_gradient_mult - lower_config.force_gradient_mult);
+            
+            return interpolated;
+        }
+    }
+    
+    return best_match;
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,

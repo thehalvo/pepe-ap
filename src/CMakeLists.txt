@@ -42,6 +42,7 @@ add_library(autopilot_system STATIC
     hil_test_scenarios.cpp
     hil_sensor_simulation.cpp
     hil_certification_reports.cpp
+    hil_hardware_interfaces.cpp
     # External integration interfaces
     external_warning_interface.cpp
     flight_data_recorder_interface.cpp
@@ -62,6 +63,8 @@ add_library(autopilot_system STATIC
     # Hazard analysis and catastrophic defect tracking
     hazard_analysis_mapper.cpp
     catastrophic_defect_tracker.cpp
+    # Actuator interfaces
+    actuator_interface.cpp
 )
 
 # Link against all component libraries

@@ -694,6 +694,45 @@ private:
      * @return Adjusted AoA margin accounting for pitch rate
      */
     double integratePitchRateEffect(const AircraftState& state, double base_margin);
+    
+    // Hardware interface members
+    std::unique_ptr<class StickPusherInterface> stick_pusher_hw_;
+    std::unique_ptr<class StickShakerInterface> stick_shaker_hw_;
+    bool hardware_interfaces_initialized_;
+    
+    // Configuration-specific stall characteristics
+    struct ConfigurationStallData {
+        double flap_position;        // Flap position in degrees
+        double gear_extended;        // Whether gear is extended
+        double stall_aoa_deg;        // Stall AoA for this configuration
+        double stall_speed_factor;   // Stall speed multiplier
+        double warning_margin_deg;   // Warning margin for this config
+        double protection_margin_deg;// Protection margin for this config
+        double force_gradient_mult;  // Force gradient multiplier
+    };
+    
+    std::vector<ConfigurationStallData> configuration_data_;
+    ConfigurationStallData current_config_data_;
+    
+    /**
+     * @brief Initialize hardware interfaces
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeHardwareInterfaces();
+    
+    /**
+     * @brief Update configuration-specific stall characteristics
+     * @param state Current aircraft state
+     */
+    void updateConfigurationData(const AircraftState& state);
+    
+    /**
+     * @brief Get stall data for current configuration
+     * @param flap_position Flap position in degrees
+     * @param gear_extended Whether gear is extended
+     * @return Configuration-specific stall data
+     */
+    ConfigurationStallData getConfigurationStallData(double flap_position, bool gear_extended) const;
 };
 
 /**
@@ -704,6 +743,24 @@ private:
  */
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
                                                WarningSystem* warning_system = nullptr);
+
+/**
+ * @brief Factory function to create predictive stall detector
+ * @return Unique pointer to predictive stall detector
+ */
+std::unique_ptr<class PredictiveStallDetector> createPredictiveStallDetector();
+
+/**
+ * @brief Factory function to create stick shaker
+ * @return Unique pointer to stick shaker
+ */
+std::unique_ptr<class StickShaker> createStickShaker();
+
+/**
+ * @brief Factory function to create stick pusher
+ * @return Unique pointer to stick pusher
+ */
+std::unique_ptr<class StickPusher> createStickPusher();
 
 } // namespace ap
 

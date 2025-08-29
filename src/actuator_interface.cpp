@@ -1,0 +1,463 @@
+#include "actuator_interface.h"
+#include "hil_hardware_interfaces.h"
+#include <iostream>
+#include <cmath>
+#include <algorithm>
+
+namespace ap {
+
+/**
+ * @brief Mock implementation of stick pusher interface for development
+ * Real implementation would interface with actual hardware through BSP
+ */
+class MockStickPusherInterface : public StickPusherInterface {
+public:
+    MockStickPusherInterface() 
+        : enabled_(false),
+          pilot_force_(0.0),
+          current_force_(0.0),
+          target_force_(0.0),
+          force_ramp_rate_(0.0),
+          modulation_amplitude_(0.0),
+          modulation_frequency_(0.0),
+          last_update_time_(std::chrono::steady_clock::now()) {
+    }
+    
+    StatusCode initialize(const ActuatorConfig& config) override {
+        AP_REQUIREMENT_TRACE("STALL-5.1", "Initialize stick pusher hardware interface");
+        
+        config_ = config;
+        
+        // Initialize force gradient with default values
+        force_gradient_.centering_force = 0.2;
+        force_gradient_.damping_coefficient = 0.1;
+        force_gradient_.breakout_force = 0.05;
+        
+        // Perform initial self-test
+        StatusCode test_result = performSelfTest();
+        if (test_result != StatusCode::OK) {
+            std::cout << "Stick pusher self-test failed during initialization" << std::endl;
+            return test_result;
+        }
+        
+        std::cout << "Stick pusher interface initialized successfully" << std::endl;
+        return StatusCode::OK;
+    }
+    
+    StatusCode sendCommand(const ActuatorCommand& command) override {
+        if (!enabled_) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+        
+        std::lock_guard<std::mutex> lock(mutex_);
+        
+        // Store command for processing
+        last_command_ = command;
+        
+        if (command.engage) {
+            target_force_ = command.force;
+            force_ramp_rate_ = command.rate;
+        } else {
+            target_force_ = 0.0;
+            force_ramp_rate_ = 1.0; // Fast release
+        }
+        
+        return StatusCode::OK;
+    }
+    
+    StatusCode getStatus(ActuatorStatus& status) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        
+        // Update internal state
+        updateForceOutput();
+        
+        status = current_status_;
+        status.actual_position = current_force_;
+        status.actual_force = current_force_;
+        status.actual_rate = force_ramp_rate_;
+        status.health = ActuatorHealth::HEALTHY;
+        status.timestamp = std::chrono::steady_clock::now();
+        
+        return StatusCode::OK;
+    }
+    
+    StatusCode performSelfTest() override {
+        std::cout << "Performing stick pusher self-test..." << std::endl;
+        
+        // Simulate hardware self-test
+        // In real implementation, this would:
+        // 1. Check power supply
+        // 2. Test actuator motor
+        // 3. Verify force sensors
+        // 4. Check position encoders
+        // 5. Test communication bus
+        
+        current_status_.health = ActuatorHealth::HEALTHY;
+        current_status_.fault_code = 0;
+        
+        std::cout << "Stick pusher self-test PASSED" << std::endl;
+        return StatusCode::OK;
+    }
+    
+    StatusCode setEnabled(bool enable) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        
+        if (enable && !enabled_) {
+            // Perform startup checks
+            if (current_status_.health != ActuatorHealth::HEALTHY) {
+                return StatusCode::ERROR_HARDWARE_FAILURE;
+            }
+        }
+        
+        enabled_ = enable;
+        
+        if (!enable) {
+            // Safely disable - release any forces
+            current_force_ = 0.0;
+            target_force_ = 0.0;
+        }
+        
+        return StatusCode::OK;
+    }
+    
+    bool isEnabled() const override {
+        return enabled_;
+    }
+    
+    const ActuatorConfig& getConfig() const override {
+        return config_;
+    }
+    
+    void registerStatusCallback(std::function<void(const ActuatorStatus&)> callback) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_callbacks_.push_back(callback);
+    }
+    
+    std::map<std::string, double> getTimingMetrics() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        
+        return {
+            {"command_latency_ms", 0.5},
+            {"feedback_latency_ms", 0.3},
+            {"force_accuracy_percent", 98.5},
+            {"update_rate_hz", 100.0}
+        };
+    }
+    
+    // StickPusherInterface specific methods
+    StatusCode setForceGradient(const ForceGradient& gradient) override {
+        AP_REQUIREMENT_TRACE("STALL-5.1", "Configure stick force gradient for approach to stall feedback");
+        
+        std::lock_guard<std::mutex> lock(mutex_);
+        force_gradient_ = gradient;
+        
+        std::cout << "Stick pusher force gradient updated:" << std::endl;
+        std::cout << "  - Centering force: " << gradient.centering_force << std::endl;
+        std::cout << "  - Damping: " << gradient.damping_coefficient << std::endl;
+        std::cout << "  - Stall warning force increase: " << gradient.stall_warning_force_increase << std::endl;
+        
+        return StatusCode::OK;
+    }
+    
+    const ForceGradient& getForceGradient() const override {
+        return force_gradient_;
+    }
+    
+    StatusCode activatePusher(double initial_force, double ramp_rate, double max_force) override {
+        AP_REQUIREMENT_TRACE("STALL-2.2", "Activate stick pusher within 1 second of critical AoA");
+        
+        if (!enabled_) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+        
+        std::lock_guard<std::mutex> lock(mutex_);
+        
+        // Validate parameters
+        initial_force = std::max(0.0, std::min(1.0, initial_force));
+        max_force = std::max(initial_force, std::min(1.0, max_force));
+        ramp_rate = std::max(0.1, ramp_rate);
+        
+        // Set activation parameters
+        current_force_ = initial_force;
+        target_force_ = max_force;
+        force_ramp_rate_ = ramp_rate;
+        
+        std::cout << "Stick pusher activated: initial=" << initial_force 
+                  << ", target=" << max_force << ", rate=" << ramp_rate << std::endl;
+        
+        return StatusCode::OK;
+    }
+    
+    StatusCode deactivatePusher(double release_rate) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        
+        target_force_ = 0.0;
+        force_ramp_rate_ = std::max(0.1, release_rate);
+        
+        std::cout << "Stick pusher deactivating with release rate: " << release_rate << std::endl;
+        
+        return StatusCode::OK;
+    }
+    
+    StatusCode applyForceModulation(double amplitude, double frequency_hz) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        
+        modulation_amplitude_ = std::max(0.0, std::min(1.0, amplitude));
+        modulation_frequency_ = std::max(0.0, std::min(20.0, frequency_hz));
+        
+        return StatusCode::OK;
+    }
+    
+    double getPilotForce() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pilot_force_;
+    }
+    
+    bool isPilotOverriding(double threshold) const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::abs(pilot_force_) > threshold;
+    }
+    
+private:
+    void updateForceOutput() {
+        auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now - last_update_time_).count();
+        last_update_time_ = now;
+        
+        if (dt <= 0.0) return;
+        
+        // Ramp force towards target
+        if (current_force_ < target_force_) {
+            current_force_ += force_ramp_rate_ * dt;
+            current_force_ = std::min(current_force_, target_force_);
+        } else if (current_force_ > target_force_) {
+            current_force_ -= force_ramp_rate_ * dt;
+            current_force_ = std::max(current_force_, target_force_);
+        }
+        
+        // Apply modulation if active
+        if (modulation_amplitude_ > 0.0 && modulation_frequency_ > 0.0) {
+            double phase = fmod(modulation_frequency_ * dt * 2.0 * M_PI, 2.0 * M_PI);
+            double modulation = modulation_amplitude_ * sin(phase);
+            current_force_ += modulation;
+        }
+        
+        // Ensure force stays within limits
+        current_force_ = std::max(0.0, std::min(1.0, current_force_));
+        
+        // Update status
+        current_status_.actual_force = current_force_;
+        current_status_.timestamp = now;
+        
+        // Notify callbacks
+        for (const auto& callback : status_callbacks_) {
+            callback(current_status_);
+        }
+        
+        // Simulate pilot force feedback (in real system, this would come from force sensors)
+        // Pilot force opposes pusher force
+        pilot_force_ = -current_force_ * 0.7; // Pilot can overcome 70% of pusher force
+    }
+    
+    bool enabled_;
+    ActuatorConfig config_;
+    ForceGradient force_gradient_;
+    ActuatorCommand last_command_;
+    ActuatorStatus current_status_;
+    
+    double pilot_force_;
+    double current_force_;
+    double target_force_;
+    double force_ramp_rate_;
+    double modulation_amplitude_;
+    double modulation_frequency_;
+    
+    std::chrono::steady_clock::time_point last_update_time_;
+    std::vector<std::function<void(const ActuatorStatus&)>> status_callbacks_;
+    
+    mutable std::mutex mutex_;
+};
+
+/**
+ * @brief Mock implementation of stick shaker interface
+ */
+class MockStickShakerInterface : public StickShakerInterface {
+public:
+    MockStickShakerInterface()
+        : enabled_(false),
+          active_(false),
+          current_intensity_(0.0),
+          target_intensity_(0.0),
+          vibration_frequency_(5.0),
+          vibration_amplitude_(0.0),
+          pattern_type_(0) {
+    }
+    
+    StatusCode initialize(const ActuatorConfig& config) override {
+        config_ = config;
+        
+        // Perform self-test
+        StatusCode test_result = performSelfTest();
+        if (test_result != StatusCode::OK) {
+            return test_result;
+        }
+        
+        std::cout << "Stick shaker interface initialized successfully" << std::endl;
+        return StatusCode::OK;
+    }
+    
+    StatusCode sendCommand(const ActuatorCommand& command) override {
+        if (!enabled_) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+        
+        if (command.engage) {
+            return activateShaker(command.force, 100);
+        } else {
+            return deactivateShaker(100);
+        }
+    }
+    
+    StatusCode getStatus(ActuatorStatus& status) override {
+        status = current_status_;
+        status.actual_position = current_intensity_;
+        status.actual_force = vibration_amplitude_;
+        status.health = ActuatorHealth::HEALTHY;
+        status.timestamp = std::chrono::steady_clock::now();
+        
+        return StatusCode::OK;
+    }
+    
+    StatusCode performSelfTest() override {
+        std::cout << "Performing stick shaker self-test..." << std::endl;
+        
+        current_status_.health = ActuatorHealth::HEALTHY;
+        current_status_.fault_code = 0;
+        
+        std::cout << "Stick shaker self-test PASSED" << std::endl;
+        return StatusCode::OK;
+    }
+    
+    StatusCode setEnabled(bool enable) override {
+        enabled_ = enable;
+        
+        if (!enable) {
+            active_ = false;
+            current_intensity_ = 0.0;
+            vibration_amplitude_ = 0.0;
+        }
+        
+        return StatusCode::OK;
+    }
+    
+    bool isEnabled() const override {
+        return enabled_;
+    }
+    
+    const ActuatorConfig& getConfig() const override {
+        return config_;
+    }
+    
+    void registerStatusCallback(std::function<void(const ActuatorStatus&)> callback) override {
+        status_callbacks_.push_back(callback);
+    }
+    
+    std::map<std::string, double> getTimingMetrics() const override {
+        return {
+            {"activation_latency_ms", 0.5},
+            {"feedback_accuracy_percent", 99.0},
+            {"vibration_frequency_accuracy_hz", 0.1}
+        };
+    }
+    
+    // StickShakerInterface specific methods
+    StatusCode setVibrationPattern(double frequency_hz, double amplitude, int pattern_type) override {
+        vibration_frequency_ = std::max(1.0, std::min(20.0, frequency_hz));
+        vibration_amplitude_ = std::max(0.0, std::min(1.0, amplitude));
+        pattern_type_ = pattern_type;
+        
+        return StatusCode::OK;
+    }
+    
+    StatusCode activateShaker(double intensity, uint32_t ramp_time_ms) override {
+        AP_REQUIREMENT_TRACE("STALL-2.1", "Activate stick shaker at least 5 knots above stall");
+        
+        if (!enabled_) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+        
+        active_ = true;
+        target_intensity_ = std::max(0.0, std::min(1.0, intensity));
+        ramp_duration_ms_ = ramp_time_ms;
+        activation_time_ = std::chrono::steady_clock::now();
+        
+        std::cout << "Stick shaker activated with intensity: " << intensity << std::endl;
+        
+        return StatusCode::OK;
+    }
+    
+    StatusCode deactivateShaker(uint32_t ramp_time_ms) override {
+        active_ = false;
+        target_intensity_ = 0.0;
+        ramp_duration_ms_ = ramp_time_ms;
+        
+        std::cout << "Stick shaker deactivated" << std::endl;
+        
+        return StatusCode::OK;
+    }
+    
+    double getVibrationFeedback() const override {
+        return current_intensity_ * vibration_amplitude_;
+    }
+    
+private:
+    bool enabled_;
+    bool active_;
+    ActuatorConfig config_;
+    ActuatorStatus current_status_;
+    
+    double current_intensity_;
+    double target_intensity_;
+    double vibration_frequency_;
+    double vibration_amplitude_;
+    int pattern_type_;
+    uint32_t ramp_duration_ms_;
+    
+    std::chrono::steady_clock::time_point activation_time_;
+    std::vector<std::function<void(const ActuatorStatus&)>> status_callbacks_;
+};
+
+// Factory implementations
+std::unique_ptr<ActuatorInterface> ActuatorInterfaceFactory::createActuator(
+    const ActuatorConfig& config) {
+    
+    switch (config.type) {
+        case ActuatorType::STICK_PUSHER:
+            return createStickPusher(config);
+            
+        case ActuatorType::STICK_SHAKER:
+            return createStickShaker(config);
+            
+        default:
+            // For other actuator types, return nullptr or implement as needed
+            return nullptr;
+    }
+}
+
+std::unique_ptr<StickPusherInterface> ActuatorInterfaceFactory::createStickPusher(
+    const ActuatorConfig& config) {
+    
+    // In production, this would create different implementations based on
+    // hardware platform, bus type, etc.
+    return std::make_unique<MockStickPusherInterface>();
+}
+
+std::unique_ptr<StickShakerInterface> ActuatorInterfaceFactory::createStickShaker(
+    const ActuatorConfig& config) {
+    
+    // In production, this would create different implementations based on
+    // hardware platform, bus type, etc.
+    return std::make_unique<MockStickShakerInterface>();
+}
+
+} // namespace ap
