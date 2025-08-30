@@ -65,7 +65,15 @@ add_library(autopilot_system STATIC
     catastrophic_defect_tracker.cpp
     # Actuator interfaces
     actuator_interface.cpp
+    # Complete certification artifacts system
+    certification_artifacts_complete.cpp
 )
+
+# Find required external libraries for certification artifacts
+find_package(OpenSSL REQUIRED)
+find_package(LibXml2 REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(JSONCPP jsoncpp)
 
 # Link against all component libraries
 target_link_libraries(autopilot_system
@@ -85,6 +93,11 @@ target_link_libraries(autopilot_system
     simulation
     autopilot_drivers
     advanced_fault_handling
+    # External libraries for certification artifacts
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    ${LIBXML2_LIBRARIES}
+    ${JSONCPP_LIBRARIES}
 )
 
 # Set include directories for users of this library
@@ -92,6 +105,8 @@ target_include_directories(autopilot_system
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/include
+    ${LIBXML2_INCLUDE_DIR}
+    ${JSONCPP_INCLUDE_DIRS}
 )
 
 # Create the main executable
