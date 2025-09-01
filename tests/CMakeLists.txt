@@ -47,6 +47,36 @@ target_link_libraries(test_fms_integration
 
 add_test(NAME FMSIntegrationTests COMMAND test_fms_integration)
 
+# Test executable for emergency descent system
+add_executable(test_emergency_descent_system
+    test_emergency_descent_system.cpp
+)
+
+target_link_libraries(test_emergency_descent_system
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME EmergencyDescentSystemTests COMMAND test_emergency_descent_system)
+
+# Test executable for CAT III autoland enhancements
+add_executable(test_autoland_cat3_enhancements
+    test_autoland_cat3_enhancements.cpp
+)
+
+target_link_libraries(test_autoland_cat3_enhancements
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME AutolandCAT3Tests COMMAND test_autoland_cat3_enhancements)
+
 # Test executable for mode transition handler
 add_executable(test_mode_transition_handler
     test_mode_transition_handler.cpp

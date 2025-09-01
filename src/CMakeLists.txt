@@ -67,6 +67,9 @@ add_library(autopilot_system STATIC
     actuator_interface.cpp
     # Complete certification artifacts system
     certification_artifacts_complete.cpp
+    # Autoland and emergency descent systems
+    autoland_system.cpp
+    emergency_descent_system.cpp
 )
 
 # Find required external libraries for certification artifacts

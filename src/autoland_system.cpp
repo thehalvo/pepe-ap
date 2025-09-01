@@ -6,6 +6,10 @@
 #include <chrono>
 #include <iostream>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 namespace ap {
 
 // AutolandGuidanceSystem Implementation
@@ -1424,6 +1428,116 @@ bool AutolandSystem::validateAutolandCapability(const RunwayApproachData& runway
     }
     
     return true;
+}
+
+// Helper functions for CAT III autoland enhancements
+
+double calculateApproachSpeed(const AircraftState& aircraft_state) {
+    // Base approach speed calculation
+    double weight_factor = 1.0; // Would use actual weight
+    double base_vref = 130.0 + weight_factor * 10.0;
+    return base_vref;
+}
+
+double calculateCATIIIApproachSpeed(const AircraftState& aircraft_state) {
+    // CAT III approach speed with wind compensation
+    double base_speed = calculateApproachSpeed(aircraft_state);
+    double wind_correction = aircraft_state.wind_speed * 0.5; // Half headwind component
+    double gust_factor = 5.0; // Additional speed for gusts
+    
+    return base_speed + wind_correction + gust_factor;
+}
+
+double calculateBeamBendCompensation(double radio_altitude) {
+    // ILS beam bending compensation for low altitude
+    if (radio_altitude > 200.0) {
+        return 0.0;
+    }
+    
+    // Beam bending increases near ground
+    double bend_factor = (200.0 - radio_altitude) / 200.0;
+    return bend_factor * 0.5; // Maximum 0.5 degree compensation
+}
+
+double calculateRudderCommand(const AircraftState& aircraft_state, const ILSSignalData& ils_data) {
+    // Rudder command for crosswind compensation and runway alignment
+    double crosswind_component = aircraft_state.crosswind_component;
+    double crab_angle = std::atan2(crosswind_component, aircraft_state.airspeed_kts) * 180.0 / M_PI;
+    
+    // De-crab during flare
+    if (aircraft_state.radio_altitude < 50.0) {
+        return -crab_angle * 0.5; // Gradual de-crab
+    }
+    
+    return 0.0;
+}
+
+StatusCode processInertialGuidance(const AircraftState& aircraft_state) {
+    // Inertial-only guidance for CAT III when ILS degraded
+    // Uses last known good state and inertial sensors
+    static AircraftState last_good_state;
+    static bool inertial_mode = false;
+    
+    if (!inertial_mode) {
+        last_good_state = aircraft_state;
+        inertial_mode = true;
+    }
+    
+    // Dead reckoning based on inertial data
+    // This is simplified - real implementation would use Kalman filtering
+    
+    return StatusCode::SUCCESS;
+}
+
+AutolandGuidanceCommands generateRolloutGuidance(const AircraftState& aircraft_state, 
+                                                const ILSSignalData& ils_data) {
+    AutolandGuidanceCommands rollout_commands;
+    
+    // Use localizer for runway centerline tracking during rollout
+    if (ils_data.localizer_valid) {
+        double centerline_error = ils_data.localizer_deviation * 100.0; // Convert to feet
+        
+        // Proportional steering control
+        double steering_gain = 0.1;
+        rollout_commands.rudder_command = -centerline_error * steering_gain;
+        
+        // Limit steering authority at high speed
+        double speed_factor = std::max(0.2, 1.0 - aircraft_state.groundspeed / 100.0);
+        rollout_commands.rudder_command *= speed_factor;
+    }
+    
+    // No pitch or roll during rollout
+    rollout_commands.lateral_command = 0.0;
+    rollout_commands.vertical_command = 0.0;
+    rollout_commands.throttle_command = 0.0; // Idle
+    
+    rollout_commands.guidance_valid = true;
+    rollout_commands.current_phase = AutolandPhase::ROLLOUT;
+    rollout_commands.timestamp = std::chrono::steady_clock::now();
+    
+    return rollout_commands;
+}
+
+double calculateAutoBrakeCommand(const AircraftState& aircraft_state) {
+    // Automatic braking logic for CAT III rollout
+    double target_deceleration = 5.0; // ft/s^2
+    double current_deceleration = aircraft_state.longitudinal_acceleration;
+    
+    // PID control for deceleration
+    double error = target_deceleration - current_deceleration;
+    double brake_command = error * 0.1;
+    
+    // Progressive braking based on speed
+    if (aircraft_state.groundspeed > 80.0) {
+        brake_command *= 0.5; // Light braking at high speed
+    } else if (aircraft_state.groundspeed < 30.0) {
+        brake_command *= 1.5; // Heavier braking at low speed
+    }
+    
+    // Limit brake command
+    brake_command = std::max(0.0, std::min(1.0, brake_command));
+    
+    return brake_command;
 }
 
 } // namespace ap

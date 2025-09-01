@@ -112,6 +112,20 @@ public:
     ControlCommands getControlCommands() const;
     
     /**
+     * @brief Set control commands (for autopilot integration)
+     * @param commands Control commands to apply
+     * @return Status code indicating success or failure
+     */
+    StatusCode setControlCommands(const ControlCommands& commands);
+    
+    /**
+     * @brief Set automatic brake command
+     * @param brake_command Brake command (0.0 to 1.0)
+     * @return Status code indicating success or failure
+     */
+    StatusCode setAutoBrake(double brake_command);
+    
+    /**
      * @brief Get the FCC health status
      * @return true if FCC is healthy, false otherwise
      */

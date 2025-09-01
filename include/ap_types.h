@@ -79,7 +79,8 @@ enum class AutopilotMode {
     APPROACH_VNAV,      // Approach mode with FMS vertical navigation
     AUTOLAND,           // Autoland mode for CAT III operations
     LANDING,            // Landing mode during flare and touchdown
-    ROLLOUT             // Rollout mode after touchdown
+    ROLLOUT,            // Rollout mode after touchdown
+    EMERGENCY_DESCENT   // Automatic emergency descent mode
 };
 
 /**

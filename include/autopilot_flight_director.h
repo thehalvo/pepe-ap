@@ -712,6 +712,12 @@ public:
     StatusCode disengageAll();
     
     /**
+     * @brief Disengage autopilot (alias for disengageAll)
+     * @return Status code indicating success or failure
+     */
+    StatusCode disengageAutopilot() { return disengageAll(); }
+    
+    /**
      * @brief Check if a specific mode is active
      * @param mode Mode to check
      * @return true if the mode is active, false otherwise
@@ -1021,6 +1027,12 @@ public:
      * @return Map of test results by test type
      */
     std::map<CertificationTestType, CertificationTestResult> getCertificationTestResults() const;
+    
+    /**
+     * @brief Check if system is healthy
+     * @return True if system is healthy and operational
+     */
+    bool isSystemHealthy() const;
 
 private:
     // Private Methods for Unauthorized Interference Prevention
