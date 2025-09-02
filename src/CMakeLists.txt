@@ -48,6 +48,9 @@ add_library(autopilot_system STATIC
     flight_data_recorder_interface.cpp
     maintenance_computer_interface.cpp
     ground_support_equipment_interface.cpp
+    # Windshear escape guidance system
+    windshear_escape_guidance.cpp
+    windshear_escape_integration.cpp
     # Data recording enhancement
     quick_access_recorder_interface.cpp
     maintenance_data_download_manager.cpp

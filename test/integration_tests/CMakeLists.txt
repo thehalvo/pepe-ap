@@ -322,3 +322,32 @@ add_test(NAME HILSensorFaultInjectionTest COMMAND hil_sensor_fault_injection_tes
 add_test(NAME HILNearStallConditionTest COMMAND hil_near_stall_condition_test)
 add_test(NAME HILMaximumOperatingSpeedTest COMMAND hil_maximum_operating_speed_test)
 add_test(NAME HILHighBankAngleTest COMMAND hil_high_bank_angle_test)
+
+# Windshear Escape Guidance Test
+add_executable(windshear_escape_guidance_test
+    ${CMAKE_SOURCE_DIR}/test/test_windshear_escape_guidance.cpp
+)
+
+target_include_directories(windshear_escape_guidance_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(windshear_escape_guidance_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+    data_fusion
+    flight_envelope_protection
+    stall_protection
+    weather_radar_interface
+    aural_alert_system
+)
+
+add_test(NAME WindshearEscapeGuidanceTest COMMAND windshear_escape_guidance_test)

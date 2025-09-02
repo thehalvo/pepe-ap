@@ -80,7 +80,8 @@ enum class AutopilotMode {
     AUTOLAND,           // Autoland mode for CAT III operations
     LANDING,            // Landing mode during flare and touchdown
     ROLLOUT,            // Rollout mode after touchdown
-    EMERGENCY_DESCENT   // Automatic emergency descent mode
+    EMERGENCY_DESCENT,  // Automatic emergency descent mode
+    WINDSHEAR_ESCAPE    // Windshear escape guidance mode
 };
 
 /**

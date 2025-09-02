@@ -85,6 +85,7 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     armed_modes_[AutopilotMode::GO_AROUND] = false;
     armed_modes_[AutopilotMode::CLIMB] = false;
     armed_modes_[AutopilotMode::DESCENT] = false;
+    armed_modes_[AutopilotMode::WINDSHEAR_ESCAPE] = false;
     
     // Initialize mode targets with defaults
     mode_targets_[AutopilotMode::ALTITUDE_HOLD] = 0.0;  // Default altitude (feet)
@@ -93,6 +94,7 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     mode_targets_[AutopilotMode::GO_AROUND] = 0.0;      // Default go-around target
     mode_targets_[AutopilotMode::CLIMB] = 1000.0;       // Default climb rate (feet per minute)
     mode_targets_[AutopilotMode::DESCENT] = -500.0;     // Default descent rate (feet per minute)
+    mode_targets_[AutopilotMode::WINDSHEAR_ESCAPE] = 20.0; // Target pitch angle for windshear escape (degrees)
     
     // Initialize mode annunciations
     for (auto& pair : armed_modes_) {
@@ -115,6 +117,7 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::GO_AROUND, true, "Direct engagement", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::CLIMB, true, "Direct engagement", FlightPhase::CLIMB});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::DESCENT, true, "Direct engagement", FlightPhase::DESCENT});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::WINDSHEAR_ESCAPE, true, "Direct engagement", FlightPhase::EMERGENCY});
     
     // From ALTITUDE_HOLD to other modes
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while maintaining altitude", FlightPhase::CRUISE});
@@ -122,6 +125,7 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::DESCENT, true, "Transition to descent mode", FlightPhase::DESCENT});
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::WINDSHEAR_ESCAPE, true, "Emergency windshear escape", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
     
     // From HEADING_HOLD to other modes
@@ -130,10 +134,12 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::DESCENT, true, "Transition to descent mode", FlightPhase::DESCENT});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::WINDSHEAR_ESCAPE, true, "Emergency windshear escape", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
     
     // From APPROACH to other modes
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::GO_AROUND, true, "Execute go-around procedure", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::WINDSHEAR_ESCAPE, true, "Emergency windshear escape during approach", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::ALTITUDE_HOLD, false, "Invalid during approach", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::HEADING_HOLD, false, "Invalid during approach", FlightPhase::APPROACH});
@@ -161,8 +167,15 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while descending", FlightPhase::DESCENT});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::WINDSHEAR_ESCAPE, true, "Emergency windshear escape", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
+    
+    // From WINDSHEAR_ESCAPE to other modes
+    valid_transitions_.push_back({AutopilotMode::WINDSHEAR_ESCAPE, AutopilotMode::ALTITUDE_HOLD, true, "Resume altitude hold after windshear escape", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::WINDSHEAR_ESCAPE, AutopilotMode::CLIMB, true, "Continue climb after windshear escape", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::WINDSHEAR_ESCAPE, AutopilotMode::GO_AROUND, true, "Transition to go-around after windshear", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::WINDSHEAR_ESCAPE, AutopilotMode::NONE, true, "Manual control after windshear escape", FlightPhase::EMERGENCY});
     
     // Initialize flight phase transitions and mode matrix
     initializeFlightPhaseTransitions();
