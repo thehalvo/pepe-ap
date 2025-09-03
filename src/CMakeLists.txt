@@ -73,6 +73,9 @@ add_library(autopilot_system STATIC
     # Autoland and emergency descent systems
     autoland_system.cpp
     emergency_descent_system.cpp
+    # RNP/RNAV approach systems
+    rnp_rnav_approach_system.cpp
+    rnp_rnav_autopilot_integration.cpp
 )
 
 # Find required external libraries for certification artifacts

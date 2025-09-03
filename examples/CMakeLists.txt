@@ -19,3 +19,17 @@ set_target_properties(enhanced_stall_protection_demo
     PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
 )
+
+# RNP/RNAV Approach Example
+add_executable(rnp_rnav_approach_example
+    rnp_rnav_approach_example.cpp
+)
+
+target_link_libraries(rnp_rnav_approach_example
+    autopilot_system
+)
+
+set_target_properties(rnp_rnav_approach_example
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
+)

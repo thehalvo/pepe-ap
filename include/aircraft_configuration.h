@@ -146,6 +146,14 @@ struct AircraftConfiguration {
     AutopilotModeParameters mode_params;      // Autopilot mode parameters
     PerformanceRequirements performance_reqs; // Performance requirements
     
+    // Navigation equipment capabilities
+    bool has_fms = true;                      // Flight Management System
+    bool has_gps = true;                      // GPS navigation
+    bool has_vnav = true;                     // Vertical navigation capability
+    bool has_sbas = false;                    // SBAS (WAAS/EGNOS) capability
+    bool has_rnp_capability = true;           // RNP monitoring capability
+    bool has_rf_leg_capability = false;       // Radius-to-Fix leg capability
+    
     // Constructor with aircraft type
     explicit AircraftConfiguration(AircraftType aircraft_type = AircraftType::GENERIC_NARROW_BODY);
 };

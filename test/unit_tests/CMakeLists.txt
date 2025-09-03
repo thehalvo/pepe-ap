@@ -186,3 +186,31 @@ set_tests_properties(test_catastrophic_defect_tracker PROPERTIES
     TIMEOUT 60
     LABELS "defect-tracking;catastrophic;do178c"
 )
+
+# Add RNP/RNAV approach system tests
+add_executable(rnp_rnav_approach_system_test 
+    rnp_rnav_approach_system_test.cpp
+)
+
+target_include_directories(rnp_rnav_approach_system_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(rnp_rnav_approach_system_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+# Add test to ctest
+add_test(NAME RNPRNAVApproachSystemTest COMMAND rnp_rnav_approach_system_test)
+
+# Set test properties for RNP/RNAV tests
+set_tests_properties(RNPRNAVApproachSystemTest PROPERTIES
+    TIMEOUT 120
+    LABELS "rnp;rnav;approach;navigation;do178c"
+)
