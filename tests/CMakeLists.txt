@@ -161,6 +161,21 @@ target_link_libraries(test_wind_compensation
 
 add_test(NAME WindCompensationTests COMMAND test_wind_compensation)
 
+# Test executable for VNAV path following
+add_executable(test_vnav_path_following
+    test_vnav_path_following.cpp
+)
+
+target_link_libraries(test_vnav_path_following
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME VNAVPathFollowingTests COMMAND test_vnav_path_following)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -175,6 +190,7 @@ set_tests_properties(
     ARINCBusInterfaceTests
     JitterAnalysisTests
     WindCompensationTests
+    VNAVPathFollowingTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"

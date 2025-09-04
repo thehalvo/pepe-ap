@@ -76,6 +76,9 @@ add_library(autopilot_system STATIC
     # RNP/RNAV approach systems
     rnp_rnav_approach_system.cpp
     rnp_rnav_autopilot_integration.cpp
+    # VNAV path following system
+    vnav_path_following.cpp
+    vnav_autopilot_integration.cpp
 )
 
 # Find required external libraries for certification artifacts

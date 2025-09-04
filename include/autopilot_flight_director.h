@@ -27,6 +27,8 @@ namespace ap {
 // Forward declarations
 class ModeTransitionHandler;
 class AuralAlertSystem;
+class VNAVPathFollowing;
+class VNAVAutopilotIntegration;
 
 /**
  * @brief DO-178C Partition Criticality Levels for logical partitioning
@@ -1033,6 +1035,34 @@ public:
      * @return True if system is healthy and operational
      */
     bool isSystemHealthy() const;
+    
+    // VNAV Integration Methods
+    
+    /**
+     * @brief Initialize VNAV system
+     * @param fcc Flight control computer
+     * @return Status code
+     */
+    StatusCode initializeVNAV(std::shared_ptr<FlightControlComputer> fcc);
+    
+    /**
+     * @brief Get VNAV path following system
+     * @return Shared pointer to VNAV system
+     */
+    std::shared_ptr<VNAVPathFollowing> getVNAVSystem() const { return vnav_path_following_; }
+    
+    /**
+     * @brief Get VNAV integration
+     * @return Shared pointer to VNAV integration
+     */
+    std::shared_ptr<VNAVAutopilotIntegration> getVNAVIntegration() const { return vnav_integration_; }
+    
+    /**
+     * @brief Update VNAV guidance
+     * @param state Current aircraft state
+     * @return Status code
+     */
+    StatusCode updateVNAVGuidance(const AircraftState& state);
 
 private:
     // Private Methods for Unauthorized Interference Prevention
@@ -1350,6 +1380,10 @@ private:
     
     // Logical partitioning management
     std::unique_ptr<LogicalPartitionManager> partition_manager_;
+    
+    // VNAV Integration
+    std::shared_ptr<VNAVPathFollowing> vnav_path_following_;
+    std::shared_ptr<VNAVAutopilotIntegration> vnav_integration_;
     
     // Unauthorized interference prevention
     mutable std::mutex interference_prevention_mutex_;
