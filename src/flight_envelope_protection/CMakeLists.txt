@@ -12,6 +12,7 @@ add_library(flight_envelope_protection STATIC
     fep_overspeed_pitch_calculator.cpp
     fep_hazard_mapper.cpp
     fep_enhanced_integration.cpp
+    fep_speed_intervention_coordinator.cpp
 )
 
 # Create the Enhanced FEP with Metrics library

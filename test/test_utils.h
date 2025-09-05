@@ -1,13 +1,17 @@
 #pragma once
 
 #include "aircraft_configuration.h"
+#include "ap_types.h"
 #include <memory>
 
 namespace ap {
 namespace test {
 
+class TestUtils {
+public:
+
 // Create a standard test aircraft configuration
-inline AircraftConfiguration createTestAircraftConfiguration() {
+static inline AircraftConfiguration createTestAircraftConfiguration() {
     AircraftConfiguration config;
     
     // Basic aircraft parameters
@@ -67,6 +71,60 @@ inline AircraftConfiguration createTestAircraftConfiguration() {
     
     return config;
 }
+
+// Create a standard test aircraft state
+static inline AircraftState createTestAircraftState() {
+    AircraftState state;
+    
+    // Basic flight state
+    state.attitude.pitch = 2.5;
+    state.attitude.roll = 0.0;
+    state.attitude.yaw = 45.0;
+    
+    state.pitch_rate = 0.0;
+    state.roll_rate = 0.0;
+    state.yaw_rate = 0.0;
+    
+    state.nx = 0.0;
+    state.ny = 0.0;
+    state.nz = 1.0;
+    
+    state.airspeed = 250.0;
+    state.altitude = 10000.0;
+    state.angle_of_attack = 2.0;
+    state.sideslip_angle = 0.0;
+    
+    state.position.latitude = 47.6062;
+    state.position.longitude = -122.3321;
+    state.position.altitude = 10000.0;
+    
+    state.radar_altitude = 10000.0;
+    state.vertical_speed = 0.0;
+    state.ground_speed = 245.0;
+    state.track = 45.0;
+    
+    state.on_ground = false;
+    state.gear_down = false;
+    state.flaps_configured = false;
+    state.flap_position_deg = 0.0;
+    state.weight_kg = 65000.0;
+    state.mach_number = 0.38;
+    
+    // Reference speeds
+    state.vref_landing = 135.0;
+    state.vstall_current = 120.0;
+    state.vfe_current = 250.0;
+    state.vle = 280.0;
+    state.vlo_extend = 270.0;
+    state.vlo_retract = 235.0;
+    
+    // Add vmo for speed protection tests
+    state.vmo = 340.0;
+    
+    return state;
+}
+
+}; // class TestUtils
 
 // Certification test macros
 #define AP_TEST_REQUIREMENT_TRACE(req_id, description) \

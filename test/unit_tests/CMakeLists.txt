@@ -35,6 +35,20 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --coverage")
 endif()
 
+# Build speed intervention system tests
+add_executable(test_speed_intervention_system
+    test_speed_intervention_system.cpp
+)
+
+target_link_libraries(test_speed_intervention_system
+    gtest
+    gtest_main
+    autopilot_system
+    flight_envelope_protection
+)
+
+add_test(NAME SpeedInterventionSystemTest COMMAND test_speed_intervention_system)
+
 # Build mock hardware tests
 add_executable(mock_hardware_tests 
     mock_hardware_tests.cpp

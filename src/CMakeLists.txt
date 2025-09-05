@@ -79,6 +79,9 @@ add_library(autopilot_system STATIC
     # VNAV path following system
     vnav_path_following.cpp
     vnav_autopilot_integration.cpp
+    # Speed intervention system
+    speed_intervention_system.cpp
+    speed_intervention_autopilot_integration.cpp
 )
 
 # Find required external libraries for certification artifacts
