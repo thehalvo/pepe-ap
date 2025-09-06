@@ -82,6 +82,9 @@ add_library(autopilot_system STATIC
     # Speed intervention system
     speed_intervention_system.cpp
     speed_intervention_autopilot_integration.cpp
+    # Coupled go-around system
+    coupled_go_around_system.cpp
+    coupled_go_around_autopilot_integration.cpp
 )
 
 # Find required external libraries for certification artifacts

@@ -228,3 +228,32 @@ set_tests_properties(RNPRNAVApproachSystemTest PROPERTIES
     TIMEOUT 120
     LABELS "rnp;rnav;approach;navigation;do178c"
 )
+
+# Add coupled go-around system tests
+add_executable(test_coupled_go_around_system 
+    ${PROJECT_SOURCE_DIR}/test/test_coupled_go_around_system.cpp
+)
+
+target_include_directories(test_coupled_go_around_system
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_coupled_go_around_system
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+)
+
+# Add test to ctest
+add_test(NAME CoupledGoAroundSystemTest COMMAND test_coupled_go_around_system)
+
+# Set test properties for coupled go-around tests
+set_tests_properties(CoupledGoAroundSystemTest PROPERTIES
+    TIMEOUT 180
+    LABELS "go-around;coupled;thrust;toga;do178c;critical"
+)
