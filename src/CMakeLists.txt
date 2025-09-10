@@ -74,6 +74,8 @@ add_library(autopilot_system STATIC
     actuator_interface.cpp
     # Complete certification artifacts system
     certification_artifacts_complete.cpp
+    # Formal verification evidence generation
+    formal_verification_evidence_generator.cpp
     # Autoland and emergency descent systems
     autoland_system.cpp
     emergency_descent_system.cpp
@@ -96,6 +98,12 @@ find_package(OpenSSL REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSONCPP jsoncpp)
+
+# Find libharu for PDF generation (optional)
+find_package(PkgConfig)
+if(PkgConfig_FOUND)
+    pkg_check_modules(LIBHARU libharu)
+endif()
 
 # Link against all component libraries
 target_link_libraries(autopilot_system
@@ -120,6 +128,7 @@ target_link_libraries(autopilot_system
     OpenSSL::Crypto
     ${LIBXML2_LIBRARIES}
     ${JSONCPP_LIBRARIES}
+    $<$<BOOL:${LIBHARU_FOUND}>:${LIBHARU_LIBRARIES}>
 )
 
 # Set include directories for users of this library
@@ -129,6 +138,7 @@ target_include_directories(autopilot_system
     ${PROJECT_SOURCE_DIR}/include
     ${LIBXML2_INCLUDE_DIR}
     ${JSONCPP_INCLUDE_DIRS}
+    $<$<BOOL:${LIBHARU_FOUND}>:${LIBHARU_INCLUDE_DIRS}>
 )
 
 # Create the main executable

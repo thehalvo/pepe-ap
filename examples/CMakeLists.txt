@@ -33,3 +33,17 @@ set_target_properties(rnp_rnav_approach_example
     PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
 )
+
+# Formal Verification Evidence Example
+add_executable(formal_verification_evidence_example
+    formal_verification_evidence_example.cpp
+)
+
+target_link_libraries(formal_verification_evidence_example
+    autopilot_system
+)
+
+set_target_properties(formal_verification_evidence_example
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
+)
