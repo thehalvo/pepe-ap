@@ -93,18 +93,30 @@ The Autopilot Flight Control System consists of five primary subsystems:
 
 #### 3.1.2 Flight Envelope Protection Failures
 
-| Failure Condition | ID | Description | Category | Probability Target | DAL |
-|-------------------|----|--------------|-----------|--------------------|-----|
-| FEP Complete Loss | FE-001 | All envelope protection functions lost | CATASTROPHIC | < 1 × 10⁻⁹ /FH | A |
-| FEP False Activation | FE-002 | Nuisance envelope protection activation | MAJOR | < 1 × 10⁻⁵ /FH | A |
-| FEP Delayed Response | FE-003 | Protection activation exceeds 200ms | HAZARDOUS | < 1 × 10⁻⁷ /FH | A |
-| FEP Incorrect Limits | FE-004 | Wrong envelope limits applied | CATASTROPHIC | < 1 × 10⁻⁹ /FH | A |
+| Failure Condition | ID | Description | Category | Probability Target | DAL | Code Implementation |
+|-------------------|----|--------------|-----------|--------------------|-----|---------------------|
+| FEP Complete Loss | FE-001 | All envelope protection functions lost | CATASTROPHIC | < 1 × 10⁻⁹ /FH | A | `override_controller.cpp:123` |
+| FEP False Activation | FE-002 | Nuisance envelope protection activation | MAJOR | < 1 × 10⁻⁵ /FH | A | `standard_fep.cpp:789` |
+| FEP Delayed Response | FE-003 | Protection activation exceeds 200ms | HAZARDOUS | < 1 × 10⁻⁷ /FH | A | `fep_timing_validator.cpp:156` |
+| FEP Incorrect Limits | FE-004 | Wrong envelope limits applied | CATASTROPHIC | < 1 × 10⁻⁹ /FH | A | `standard_fep.cpp:234` |
+| VMO Exceedance | FE-005 | Aircraft exceeds maximum operating speed | CATASTROPHIC | < 1 × 10⁻⁹ /FH | A | `fep_overspeed_pitch_calculator.cpp:45` |
+| Insufficient VMO Margin | FE-006 | Less than 5kt margin to VMO | HAZARDOUS | < 1 × 10⁻⁷ /FH | A | `fep_vmo_margin_verifier.cpp:78` |
+| Excessive Bank Angle | FE-007 | Bank angle exceeds safe limits | HAZARDOUS | < 1 × 10⁻⁷ /FH | A | `standard_fep.cpp:456` |
+| Bank Protection Failure | FE-008 | Bank angle protection fails to activate | CATASTROPHIC | < 1 × 10⁻⁹ /FH | A | `standard_fep.cpp:467` |
+| AoA Limit Exceedance | FE-009 | Angle of attack exceeds critical value | CATASTROPHIC | < 1 × 10⁻⁹ /FH | A | `standard_fep.cpp:234` |
+| AoA Control Inaccuracy | FE-010 | AoA control accuracy exceeds ±0.5° | HAZARDOUS | < 1 × 10⁻⁷ /FH | A | `fep_aoa_accuracy_validator.cpp:92` |
+| Protection Conflict | FE-011 | FEP and SPS provide conflicting commands | CATASTROPHIC | < 1 × 10⁻⁹ /FH | A | `fep_stall_protection_coordinator.cpp:234` |
+| Override Authority Loss | FE-012 | Pilot unable to override FEP | HAZARDOUS | < 1 × 10⁻⁷ /FH | A | `force_based_override_detector.cpp:156` |
 
 **Mitigations:**
-- Independent envelope monitoring system
-- Redundant AoA and airspeed sensors
-- Conservative protection margins (e.g., VMO-5 knots)
-- Continuous limit validation against aircraft configuration
+- Independent envelope monitoring system with `fep_hazard_mapper.cpp` tracking all hazards
+- Redundant AoA and airspeed sensors with voting logic in `sensor_redundancy_voter.cpp`
+- Conservative protection margins (VMO-5 knots) implemented in `fep_vmo_margin_verifier.cpp`
+- Continuous limit validation against aircraft configuration in `aircraft_configuration.cpp`
+- Graduated overspeed protection response in `fep_overspeed_pitch_calculator.cpp`
+- Bank angle protection coordination in `standard_fep.cpp:coordinateProtections()`
+- Override authority matrix with force-based detection in `override_controller.cpp`
+- Real-time timing validation in `fep_timing_validator.cpp`
 
 #### 3.1.3 Stall Protection System Failures
 

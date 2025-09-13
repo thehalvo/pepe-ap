@@ -18,6 +18,8 @@ class WarningSystem;
 class StickShaker;
 class ExternalWarningInterface;
 class PilotOverrideManager;
+class FEPBankAngleCoordinator;
+struct ProtectionStates;
     struct ProtectionStatus;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
 }
@@ -243,6 +245,19 @@ public:
      */
     std::pair<size_t, size_t> getTimingComplianceStats() const;
 
+protected:
+    /**
+     * @brief Apply coordinated bank angle protections
+     * @param commands Control commands to modify
+     * @param state Current aircraft state
+     */
+    void applyCoordinatedBankProtection(ControlCommands& commands, const AircraftState& state);
+    
+    /**
+     * @brief Get current protection states for coordination
+     */
+    ProtectionStates getCurrentProtectionStates() const;
+
 private:
     /**
      * @brief Check if protection was applied to control commands
@@ -392,6 +407,7 @@ private:
     AircraftConfiguration aircraft_config_;
     WarningSystem* warning_system_;  // Warning system for coordinated alerts
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
+    std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator
     
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;

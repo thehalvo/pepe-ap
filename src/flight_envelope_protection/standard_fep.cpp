@@ -1,5 +1,6 @@
 #include "flight_envelope_protection.h"
 #include "flight_envelope_calculator.h"
+#include "fep_bank_angle_coordinator.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -17,6 +18,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
     : enabled_(true), aircraft_config_(config), max_response_time_ms_(0), warning_system_(warning_system),
       timing_violations_(0), total_interventions_(0),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
+      bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
       stick_shaker_active_(false), visual_warnings_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0) {
     
@@ -91,6 +93,16 @@ StatusCode StandardFEP::initialize() {
     for (auto& limit : limits_) {
         limit.approaching = false;
         limit.exceeding = false;
+    }
+    
+    // Initialize bank angle coordinator
+    if (bank_angle_coordinator_) {
+        StatusCode coord_status = bank_angle_coordinator_->initialize();
+        if (coord_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Failed to initialize bank angle coordinator");
+            return coord_status;
+        }
     }
     
     // Reset protection statuses
@@ -303,7 +315,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     applyAirspeedProtections(protected_commands, current_state_);
     applyConfigurableVMOPrevention(protected_commands, current_state_);
     applyAoAProtections(protected_commands, current_state_);
-    applyBankAngleProtections(protected_commands, current_state_);
+    applyCoordinatedBankProtection(protected_commands, current_state_);  // Use coordinated bank protection
     applyPitchAngleProtections(protected_commands, current_state_);
     applyLoadFactorProtections(protected_commands, current_state_);
     
@@ -1323,6 +1335,111 @@ ControlCommands StandardFEP::blendCommandsForTransition(const ControlCommands& f
                          pilot_commands.trim_rudder * blend_factor;
     
     return blended;
+}
+
+void StandardFEP::applyCoordinatedBankProtection(ControlCommands& commands, const AircraftState& state) {
+    if (!bank_angle_coordinator_) {
+        // Fall back to basic bank protection if coordinator not available
+        applyBankAngleProtections(commands, state);
+        return;
+    }
+    
+    // Get current protection states
+    ProtectionStates protection_states = getCurrentProtectionStates();
+    
+    // Find current bank angle limit
+    auto bank_limit_it = std::find_if(limits_.begin(), limits_.end(),
+                                     [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
+    
+    double requested_bank_limit = bank_limit_it != limits_.end() ? 
+                                 bank_limit_it->hard_limit : 
+                                 aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit;
+    
+    // Coordinate bank protection with other active protections
+    auto coordination_result = bank_angle_coordinator_->coordinateBankProtection(
+        state, protection_states, requested_bank_limit);
+    
+    // Apply coordinated bank limit
+    if (coordination_result.coordination_applied) {
+        double current_bank = std::abs(state.attitude.roll);
+        
+        if (current_bank > coordination_result.coordinated_bank_limit) {
+            // Calculate bank ratio for protection intensity
+            double bank_ratio = (current_bank - coordination_result.coordinated_bank_limit) / 
+                               coordination_result.coordinated_bank_limit;
+            
+            // Direction of bank (positive or negative)
+            int bank_direction = (state.attitude.roll > 0.0) ? 1 : -1;
+            
+            // Calculate protective command with coordination
+            double protection = bank_ratio * 0.5 * -bank_direction;
+            
+            // Apply additional adjustment for conflicts
+            if (!coordination_result.conflicts_detected.empty()) {
+                protection *= 1.5;  // Stronger protection when conflicts exist
+            }
+            
+            // Check pilot input direction
+            if ((bank_direction > 0 && commands.aileron > 0.0) || 
+                (bank_direction < 0 && commands.aileron < 0.0)) {
+                // Pilot trying to increase bank - apply coordinated limiting
+                double factor = std::max(0.0, 1.0 - bank_ratio * 3.0);
+                commands.aileron *= factor;
+            }
+            
+            // Add protective command
+            commands.aileron += protection;
+            
+            // Limit to valid range
+            commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+            
+            // Log coordination activity
+            if (coordination_result.active_protections.size() > 1) {
+                AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                           "Bank angle coordinated with " << coordination_result.active_protections.size() 
+                           << " active protections, limit: " << coordination_result.coordinated_bank_limit << "°");
+            }
+        }
+    }
+}
+
+ProtectionStates StandardFEP::getCurrentProtectionStates() const {
+    ProtectionStates states;
+    
+    // Check stall protection state
+    auto aoa_limit = std::find_if(limits_.begin(), limits_.end(),
+                                 [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
+    if (aoa_limit != limits_.end()) {
+        states.stall_protection_active = aoa_limit->exceeding || aoa_limit->approaching;
+        states.stall_margin = aoa_limit->hard_limit - current_state_.angle_of_attack;
+    }
+    
+    // Check overspeed protection state
+    auto speed_limit = std::find_if(limits_.begin(), limits_.end(),
+                                   [](const auto& limit) { return limit.type == LimitType::MAX_SPEED; });
+    if (speed_limit != limits_.end()) {
+        states.overspeed_protection_active = speed_limit->exceeding || speed_limit->approaching;
+        states.overspeed_margin = speed_limit->hard_limit - current_state_.airspeed;
+    }
+    
+    // Check load factor protection state
+    auto g_limit = std::find_if(limits_.begin(), limits_.end(),
+                               [](const auto& limit) { return limit.type == LimitType::MAX_LOAD_FACTOR; });
+    if (g_limit != limits_.end()) {
+        states.load_factor_protection_active = g_limit->exceeding || g_limit->approaching;
+        states.g_margin = g_limit->hard_limit - std::abs(current_state_.nz);
+    }
+    
+    // Check pitch protection state
+    auto pitch_up_limit = std::find_if(limits_.begin(), limits_.end(),
+                                      [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_UP; });
+    auto pitch_down_limit = std::find_if(limits_.begin(), limits_.end(),
+                                        [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_DOWN; });
+    states.pitch_protection_active = 
+        (pitch_up_limit != limits_.end() && (pitch_up_limit->exceeding || pitch_up_limit->approaching)) ||
+        (pitch_down_limit != limits_.end() && (pitch_down_limit->exceeding || pitch_down_limit->approaching));
+    
+    return states;
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {
