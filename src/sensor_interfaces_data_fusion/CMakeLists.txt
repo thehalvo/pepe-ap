@@ -13,6 +13,10 @@ add_library(sensor_fusion STATIC
     sensor_fallback_manager.cpp
     sensor_validation_manager.cpp
     sensor_periodic_bit.cpp
+    sensor_bit_framework.cpp
+    sensor_voting_algorithms.cpp
+    analytical_redundancy_models.cpp
+    sensor_pipeline_latency.cpp
 )
 
 # Add include path for this component
