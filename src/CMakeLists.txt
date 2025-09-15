@@ -91,6 +91,24 @@ add_library(autopilot_system STATIC
     # Coupled go-around system
     coupled_go_around_system.cpp
     coupled_go_around_autopilot_integration.cpp
+    # Enhanced certification automation components
+    external_defect_tracking_integration.cpp
+    formal_rtm_report_generator.cpp
+    formal_coverage_report_generator.cpp
+    arp4754a_ssa_template_generator.cpp
+    unified_certification_automation_pipeline.cpp
+    # Requirements traceability matrix (if not already included)
+    requirements_traceability_matrix.cpp
+    # Structural coverage analyzer (if not already included)
+    structural_coverage_analyzer.cpp
+    # SSA artifact generator complete (if not already included)
+    ssa_artifact_generator_complete.cpp
+    # SSA documentation generator
+    ssa_documentation_generator.cpp
+    # Certification package generator
+    certification_package_generator.cpp
+    # Certification dashboard
+    certification_dashboard.cpp
 )
 
 # Find required external libraries for certification artifacts
@@ -103,7 +121,15 @@ pkg_check_modules(JSONCPP jsoncpp)
 find_package(PkgConfig)
 if(PkgConfig_FOUND)
     pkg_check_modules(LIBHARU libharu)
+    pkg_check_modules(XLSXWRITER xlsxwriter)
 endif()
+
+# Find CURL for external defect tracking integration
+find_package(CURL REQUIRED)
+
+# Find libzip for package generation
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBZIP REQUIRED libzip)
 
 # Link against all component libraries
 target_link_libraries(autopilot_system
@@ -129,6 +155,9 @@ target_link_libraries(autopilot_system
     ${LIBXML2_LIBRARIES}
     ${JSONCPP_LIBRARIES}
     $<$<BOOL:${LIBHARU_FOUND}>:${LIBHARU_LIBRARIES}>
+    $<$<BOOL:${XLSXWRITER_FOUND}>:${XLSXWRITER_LIBRARIES}>
+    CURL::libcurl
+    ${LIBZIP_LIBRARIES}
 )
 
 # Set include directories for users of this library
@@ -139,6 +168,9 @@ target_include_directories(autopilot_system
     ${LIBXML2_INCLUDE_DIR}
     ${JSONCPP_INCLUDE_DIRS}
     $<$<BOOL:${LIBHARU_FOUND}>:${LIBHARU_INCLUDE_DIRS}>
+    $<$<BOOL:${XLSXWRITER_FOUND}>:${XLSXWRITER_INCLUDE_DIRS}>
+    ${CURL_INCLUDE_DIRS}
+    ${LIBZIP_INCLUDE_DIRS}
 )
 
 # Create the main executable
