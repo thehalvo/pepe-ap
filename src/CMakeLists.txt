@@ -109,6 +109,9 @@ add_library(autopilot_system STATIC
     certification_package_generator.cpp
     # Certification dashboard
     certification_dashboard.cpp
+    # Real-time performance monitoring dashboard
+    performance_dashboard.cpp
+    dashboard_http_server.cpp
 )
 
 # Find required external libraries for certification artifacts
@@ -130,6 +133,27 @@ find_package(CURL REQUIRED)
 # Find libzip for package generation
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBZIP REQUIRED libzip)
+
+# Find WebSocketPP for performance dashboard
+find_package(websocketpp QUIET)
+if(NOT websocketpp_FOUND)
+    # Use FetchContent as fallback
+    include(FetchContent)
+    FetchContent_Declare(
+        websocketpp
+        GIT_REPOSITORY https://github.com/zaphoyd/websocketpp.git
+        GIT_TAG 0.8.2
+    )
+    FetchContent_MakeAvailable(websocketpp)
+endif()
+
+# Find Boost for WebSocketPP
+find_package(Boost REQUIRED COMPONENTS system thread)
+
+# Find JsonCpp if not already found
+if(NOT JSONCPP_FOUND)
+    find_package(jsoncpp REQUIRED)
+endif()
 
 # Link against all component libraries
 target_link_libraries(autopilot_system
@@ -158,6 +182,10 @@ target_link_libraries(autopilot_system
     $<$<BOOL:${XLSXWRITER_FOUND}>:${XLSXWRITER_LIBRARIES}>
     CURL::libcurl
     ${LIBZIP_LIBRARIES}
+    # WebSocket and dashboard dependencies
+    Boost::system
+    Boost::thread
+    ${JSONCPP_LIBRARIES}
 )
 
 # Set include directories for users of this library
@@ -171,6 +199,9 @@ target_include_directories(autopilot_system
     $<$<BOOL:${XLSXWRITER_FOUND}>:${XLSXWRITER_INCLUDE_DIRS}>
     ${CURL_INCLUDE_DIRS}
     ${LIBZIP_INCLUDE_DIRS}
+    # WebSocket includes
+    ${Boost_INCLUDE_DIRS}
+    ${websocketpp_INCLUDE_DIR}
 )
 
 # Create the main executable

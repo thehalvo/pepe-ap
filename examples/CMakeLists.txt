@@ -47,3 +47,17 @@ set_target_properties(formal_verification_evidence_example
     PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
 )
+
+# Performance Dashboard Demo
+add_executable(performance_dashboard_demo
+    performance_dashboard_demo.cpp
+)
+
+target_link_libraries(performance_dashboard_demo
+    autopilot_system
+)
+
+set_target_properties(performance_dashboard_demo
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
+)
