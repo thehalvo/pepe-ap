@@ -112,6 +112,8 @@ add_library(autopilot_system STATIC
     # Real-time performance monitoring dashboard
     performance_dashboard.cpp
     dashboard_http_server.cpp
+    # Timing requirements verification system
+    timing_requirements_verification.cpp
 )
 
 # Find required external libraries for certification artifacts

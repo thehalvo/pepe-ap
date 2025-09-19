@@ -61,3 +61,17 @@ set_target_properties(performance_dashboard_demo
     PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
 )
+
+# Timing Requirements Verification Demo
+add_executable(timing_requirements_demo
+    timing_requirements_demo.cpp
+)
+
+target_link_libraries(timing_requirements_demo
+    autopilot_system
+)
+
+set_target_properties(timing_requirements_demo
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
+)
