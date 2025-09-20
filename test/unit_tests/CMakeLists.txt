@@ -257,3 +257,66 @@ set_tests_properties(CoupledGoAroundSystemTest PROPERTIES
     TIMEOUT 180
     LABELS "go-around;coupled;thrust;toga;do178c;critical"
 )
+
+# Add FMS waypoint sequencing tests
+add_executable(fms_waypoint_sequencing_test
+    fms_waypoint_sequencing_test.cpp
+)
+
+target_include_directories(fms_waypoint_sequencing_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(fms_waypoint_sequencing_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_flight_director
+    fms_interface
+    timing_requirements_verification
+)
+
+# Add test to ctest
+add_test(NAME FMSWaypointSequencingTest COMMAND fms_waypoint_sequencing_test)
+
+# Set test properties for FMS waypoint sequencing tests
+set_tests_properties(FMSWaypointSequencingTest PROPERTIES
+    TIMEOUT 120
+    LABELS "fms;waypoint;sequencing;navigation;do178c"
+)
+
+# Add TCAS resolution advisory integration tests
+add_executable(tcas_resolution_advisory_integration_test
+    tcas_resolution_advisory_integration_test.cpp
+)
+
+target_include_directories(tcas_resolution_advisory_integration_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(tcas_resolution_advisory_integration_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_flight_director
+    tcas_interface
+    flight_control_computer
+    timing_requirements_verification
+)
+
+# Add test to ctest
+add_test(NAME TCASResolutionAdvisoryIntegrationTest COMMAND tcas_resolution_advisory_integration_test)
+
+# Set test properties for TCAS RA integration tests
+set_tests_properties(TCASResolutionAdvisoryIntegrationTest PROPERTIES
+    TIMEOUT 180
+    LABELS "tcas;ra;resolution-advisory;collision-avoidance;do178c;critical"
+)

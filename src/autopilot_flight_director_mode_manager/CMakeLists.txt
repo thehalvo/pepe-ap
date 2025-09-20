@@ -5,6 +5,8 @@ add_library(autopilot_flight_director STATIC
     mode_reversion_manager.cpp
     certification_test_mode_manager.cpp
     fms_autopilot_integration.cpp
+    fms_waypoint_sequencing.cpp
+    tcas_resolution_advisory_integration.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
@@ -16,6 +18,9 @@ add_library(enhanced_afd_with_fep_integration STATIC
 target_link_libraries(autopilot_flight_director
     fms_interface
     navigation_database
+    tcas_interface
+    timing_requirements_verification
+    certification_evidence_database
     logger
 )
 
