@@ -1,6 +1,7 @@
 # Create the Flight Control Computer (FCC) library
 add_library(fcc STATIC
     flight_control_computer.cpp
+    mode_specific_control_laws.cpp
 )
 
 # Add include path for this component

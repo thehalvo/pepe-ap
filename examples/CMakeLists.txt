@@ -75,3 +75,18 @@ set_target_properties(timing_requirements_demo
     PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
 )
+
+# Advanced Autopilot Modes Example
+add_executable(advanced_autopilot_modes_example
+    advanced_autopilot_modes_example.cpp
+)
+
+target_link_libraries(advanced_autopilot_modes_example
+    autopilot_system
+    fcc
+)
+
+set_target_properties(advanced_autopilot_modes_example
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
+)
