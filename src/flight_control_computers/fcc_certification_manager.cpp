@@ -13,6 +13,7 @@ FCCCertificationManager::FCCCertificationManager() {
     cpu_utilization_monitor_ = std::make_shared<FCCCpuUtilizationMonitor>();
     fault_detection_tracker_ = std::make_shared<FCCFaultDetectionTimingTracker>();
     mcdc_reporter_ = std::make_shared<FCCMCDCCoverageReporter>();
+    performance_monitor_ = std::make_shared<FCCPerformanceRequirementsMonitor>();
 }
 
 StatusCode FCCCertificationManager::initialize() {
@@ -60,7 +61,22 @@ StatusCode FCCCertificationManager::initialize() {
             "Failed to initialize MC/DC coverage reporter");
         return StatusCode::ERROR_GENERAL;
     }
-    
+
+    // Initialize performance requirements monitor
+    if (performance_monitor_->initialize(tracking_accuracy_validator_,
+                                         cpu_utilization_monitor_) != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+            "Failed to initialize performance requirements monitor");
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    // Start continuous performance monitoring
+    if (performance_monitor_->startContinuousMonitoring() != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+            "Failed to start continuous performance monitoring");
+        return StatusCode::ERROR_GENERAL;
+    }
+
     initialized_ = true;
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -120,7 +136,14 @@ bool FCCCertificationManager::generateCertificationReports(const std::string& ou
             "Failed to generate MC/DC coverage report");
         all_success = false;
     }
-    
+
+    // Generate performance requirements evidence
+    if (!performance_monitor_->generateCertificationEvidence(output_dir)) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+            "Failed to generate performance requirements evidence");
+        all_success = false;
+    }
+
     // Generate overall summary report
     std::string summary_report = output_dir + "/FCC_Certification_Summary.txt";
     std::ofstream summary(summary_report);
@@ -164,7 +187,13 @@ std::map<std::string, bool> FCCCertificationManager::getOverallComplianceStatus(
     
     // Get MC/DC coverage compliance
     overall_status["DO-178C-MCDC"] = mcdc_reporter_->validateMCDCRequirements(100.0);
-    
+
+    // Get performance requirements compliance
+    auto perf_status = performance_monitor_->getStatus();
+    overall_status["FCC-1.2-ALT-CONTINUOUS"] = perf_status.altitude_accuracy_compliant;
+    overall_status["FCC-1.2-HDG-CONTINUOUS"] = perf_status.heading_accuracy_compliant;
+    overall_status["FCC-1.2-CPU-HEADROOM"] = perf_status.cpu_headroom_compliant;
+
     return overall_status;
 }
 
@@ -173,6 +202,7 @@ void FCCCertificationManager::setContinuousValidation(bool enabled) {
     loop_delay_validator_->setContinuousValidation(enabled);
     cpu_utilization_monitor_->setContinuousMonitoring(enabled);
     fault_detection_tracker_->setContinuousValidation(enabled);
+    // Performance monitor manages its own continuous monitoring
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "Continuous validation " + std::string(enabled ? "enabled" : "disabled") +
@@ -233,7 +263,24 @@ std::string FCCCertificationManager::getCertificationReadinessSummary() const {
     summary << "Max Utilization: " << cpu_stats.max_utilization << "%\n";
     summary << "Compliance Rate: " << cpu_stats.compliance_rate * 100 << "%\n";
     summary << "Status: " << (compliance["FCC-1.3-CPU"] ? "PASS" : "FAIL") << "\n\n";
-    
+
+    // Performance requirements summary
+    summary << "PERFORMANCE REQUIREMENTS MONITORING (FCC-1.2)\n";
+    summary << "============================================\n";
+    auto perf_status = performance_monitor_->getStatus();
+    summary << "Continuous Monitoring: ACTIVE\n";
+    summary << "Altitude Hold Accuracy: " <<
+        (perf_status.altitude_accuracy_compliant ? "COMPLIANT" : "NON-COMPLIANT") <<
+        " (current: " << std::setprecision(2) << perf_status.altitude_accuracy_current << "ft)\n";
+    summary << "Heading Hold Accuracy: " <<
+        (perf_status.heading_accuracy_compliant ? "COMPLIANT" : "NON-COMPLIANT") <<
+        " (current: " << perf_status.heading_accuracy_current << "°)\n";
+    summary << "CPU Headroom: " << perf_status.cpu_headroom_percent << "% " <<
+        (perf_status.cpu_headroom_compliant ? "(SUFFICIENT)" : "(INSUFFICIENT)") << "\n";
+    summary << "Active Alerts: " << perf_status.active_alerts << "\n";
+    summary << "Overall Status: " <<
+        (perf_status.all_requirements_met ? "PASS" : "FAIL") << "\n\n";
+
     // Fault detection summary
     summary << "FAULT DETECTION TIMING (FCC-3.2)\n";
     summary << "================================\n";
