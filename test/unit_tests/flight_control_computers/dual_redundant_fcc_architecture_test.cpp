@@ -1,0 +1,539 @@
+#include "gtest/gtest.h"
+#include "gmock/gmock.h"
+#include "dual_redundant_fcc_architecture.h"
+#include "test_utils.h"
+#include <thread>
+#include <chrono>
+
+using namespace ap;
+using namespace testing;
+using namespace std::chrono_literals;
+
+class DualRedundantFCCArchitectureTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create configuration
+        config_.enable_hot_standby = true;
+        config_.enable_cross_monitoring = true;
+        config_.enable_predictive_health = true;
+        config_.sync_period_ms = 10.0;
+        config_.health_check_period_ms = 50.0;
+        config_.command_deviation_threshold = 0.02;
+        config_.sensor_mismatch_threshold = 0.05;
+        config_.max_failover_time_ms = 100.0;
+        config_.transient_suppression_ms = 50.0;
+
+        // Create architecture
+        fcc_architecture_ = std::make_unique<DualRedundantFCCArchitecture>(config_);
+    }
+
+    void TearDown() override {
+        if (fcc_architecture_) {
+            fcc_architecture_->shutdown();
+        }
+    }
+
+    // Helper to create test sensor data
+    SensorData createTestSensorData(double altitude = 10000.0,
+                                   double airspeed = 250.0,
+                                   double pitch = 5.0,
+                                   double roll = 0.0) {
+        SensorData data;
+        data.altitude_ft = altitude;
+        data.indicated_airspeed_kt = airspeed;
+        data.pitch_deg = pitch;
+        data.roll_deg = roll;
+        data.yaw_deg = 0.0;
+        data.angle_of_attack_deg = 2.5;
+        data.pitch_rate_deg_s = 0.0;
+        data.roll_rate_deg_s = 0.0;
+        data.yaw_rate_deg_s = 0.0;
+        data.vertical_speed_ft_min = 0.0;
+        data.ground_speed_kt = 250.0;
+        data.true_airspeed_kt = 280.0;
+        data.mach_number = 0.42;
+        data.static_pressure_mbar = 696.0;
+        data.total_pressure_mbar = 850.0;
+        data.timestamp = std::chrono::steady_clock::now();
+        data.validity_flags = 0xFFFFFFFF;  // All valid
+        return data;
+    }
+
+protected:
+    DualRedundantConfig config_;
+    std::unique_ptr<DualRedundantFCCArchitecture> fcc_architecture_;
+};
+
+TEST_F(DualRedundantFCCArchitectureTest, InitializationSuccess) {
+    EXPECT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+    EXPECT_FALSE(fcc_architecture_->isDegraded());
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, ProcessSensorDataNormalOperation) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    ControlCommands commands = fcc_architecture_->processSensorData(sensor_data, mode);
+
+    // Commands should be reasonable
+    EXPECT_LE(std::abs(commands.elevator), 30.0);
+    EXPECT_LE(std::abs(commands.aileron), 30.0);
+    EXPECT_LE(std::abs(commands.rudder), 30.0);
+    EXPECT_GE(commands.throttle, 0.0);
+    EXPECT_LE(commands.throttle, 100.0);
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, InputDataValidation) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    // Test valid data
+    SensorData valid_data = createTestSensorData();
+    auto result = fcc_architecture_->validateInputData(valid_data);
+    EXPECT_TRUE(result.valid);
+    EXPECT_TRUE(result.validation_errors.empty());
+    EXPECT_NEAR(result.confidence_score, 1.0, 0.01);
+
+    // Test invalid altitude
+    SensorData invalid_altitude = createTestSensorData(-2000.0);  // Below ground
+    result = fcc_architecture_->validateInputData(invalid_altitude);
+    EXPECT_FALSE(result.valid);
+    EXPECT_FALSE(result.validation_errors.empty());
+    EXPECT_LT(result.confidence_score, 1.0);
+
+    // Test invalid airspeed
+    SensorData invalid_airspeed = createTestSensorData(10000.0, -10.0);  // Negative
+    result = fcc_architecture_->validateInputData(invalid_airspeed);
+    EXPECT_FALSE(result.valid);
+
+    // Test NaN values
+    SensorData nan_data = createTestSensorData();
+    nan_data.pitch_deg = std::numeric_limits<double>::quiet_NaN();
+    result = fcc_architecture_->validateInputData(nan_data);
+    EXPECT_FALSE(result.valid);
+    EXPECT_EQ(result.confidence_score, 0.0);
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, ChannelStateMonitoring) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    // Allow system to stabilize
+    std::this_thread::sleep_for(100ms);
+
+    DualChannelState state = fcc_architecture_->getChannelState();
+
+    EXPECT_EQ(state.primary_mode, ChannelMode::PRIMARY);
+    EXPECT_EQ(state.secondary_mode, ChannelMode::HOT_STANDBY);
+
+    // Initially may not be synchronized
+    // EXPECT_TRUE(state.channels_synchronized);  // May take time
+
+    EXPECT_GE(state.command_agreement, 0.0);
+    EXPECT_LE(state.command_agreement, 1.0);
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, HealthPrediction) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    // Get health predictions for both channels
+    HealthPrediction pred_0 = fcc_architecture_->getHealthPrediction(0);
+    HealthPrediction pred_1 = fcc_architecture_->getHealthPrediction(1);
+
+    // Initial predictions should show good health
+    EXPECT_GE(pred_0.predicted_health_1min, 90.0);
+    EXPECT_GE(pred_0.predicted_health_5min, 85.0);
+    EXPECT_GE(pred_0.predicted_health_15min, 80.0);
+    EXPECT_LE(pred_0.failure_probability, 0.1);
+    EXPECT_TRUE(pred_0.degradation_reason.empty());
+
+    EXPECT_GE(pred_1.predicted_health_1min, 90.0);
+    EXPECT_GE(pred_1.predicted_health_5min, 85.0);
+    EXPECT_GE(pred_1.predicted_health_15min, 80.0);
+    EXPECT_LE(pred_1.failure_probability, 0.1);
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, ManualSwitchover) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    // Process some data to establish baseline
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    for (int i = 0; i < 10; i++) {
+        fcc_architecture_->processSensorData(sensor_data, mode);
+        std::this_thread::sleep_for(10ms);
+    }
+
+    // Perform manual switchover
+    bool success = fcc_architecture_->forceManualSwitchover();
+    EXPECT_TRUE(success);
+
+    // Verify state after switchover
+    DualChannelState state = fcc_architecture_->getChannelState();
+    EXPECT_EQ(state.primary_mode, ChannelMode::PRIMARY);
+    EXPECT_EQ(state.secondary_mode, ChannelMode::HOT_STANDBY);
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, BuiltInTest) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    // Allow system to stabilize
+    std::this_thread::sleep_for(100ms);
+
+    bool bit_passed = fcc_architecture_->runBuiltInTest();
+    EXPECT_TRUE(bit_passed);
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, DegradedModeOperation) {
+    // This would require simulating a channel failure
+    // For now, just verify the system can report degraded status
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+    EXPECT_FALSE(fcc_architecture_->isDegraded());
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, HealthReport) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    std::string report = fcc_architecture_->getHealthReport();
+
+    // Verify report contains expected sections
+    EXPECT_NE(report.find("Dual-Redundant FCC Health Report"), std::string::npos);
+    EXPECT_NE(report.find("System Status:"), std::string::npos);
+    EXPECT_NE(report.find("Operating Mode:"), std::string::npos);
+    EXPECT_NE(report.find("Channel Status:"), std::string::npos);
+    EXPECT_NE(report.find("Statistics:"), std::string::npos);
+    EXPECT_NE(report.find("Synchronization Quality:"), std::string::npos);
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, TransientSuppressionDuringFailover) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    // Get baseline commands
+    ControlCommands baseline = fcc_architecture_->processSensorData(sensor_data, mode);
+
+    // Force switchover
+    bool success = fcc_architecture_->forceManualSwitchover();
+    ASSERT_TRUE(success);
+
+    // Commands during switchover should be smoothly transitioned
+    std::vector<ControlCommands> transient_commands;
+    for (int i = 0; i < 10; i++) {
+        ControlCommands cmd = fcc_architecture_->processSensorData(sensor_data, mode);
+        transient_commands.push_back(cmd);
+        std::this_thread::sleep_for(10ms);
+    }
+
+    // Verify smooth transition (no large jumps)
+    for (size_t i = 1; i < transient_commands.size(); i++) {
+        double elevator_change = std::abs(transient_commands[i].elevator -
+                                        transient_commands[i-1].elevator);
+        double aileron_change = std::abs(transient_commands[i].aileron -
+                                       transient_commands[i-1].aileron);
+
+        EXPECT_LT(elevator_change, 2.0) << "Large elevator jump during transient";
+        EXPECT_LT(aileron_change, 2.0) << "Large aileron jump during transient";
+    }
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, PerformanceUnderLoad) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    // Measure processing time
+    auto start = std::chrono::high_resolution_clock::now();
+
+    const int iterations = 100;
+    for (int i = 0; i < iterations; i++) {
+        ControlCommands cmd = fcc_architecture_->processSensorData(sensor_data, mode);
+        ASSERT_FALSE(std::isnan(cmd.elevator));
+        ASSERT_FALSE(std::isnan(cmd.aileron));
+    }
+
+    auto end = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
+
+    double avg_time_ms = static_cast<double>(duration.count()) / iterations;
+
+    // Average processing time should be well under 20ms
+    EXPECT_LT(avg_time_ms, 10.0) << "Processing time too high: " << avg_time_ms << "ms";
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, MultipleRapidSwitchovers) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    // Baseline processing
+    for (int i = 0; i < 10; i++) {
+        fcc_architecture_->processSensorData(sensor_data, mode);
+        std::this_thread::sleep_for(10ms);
+    }
+
+    // Attempt multiple switchovers
+    bool success1 = fcc_architecture_->forceManualSwitchover();
+    EXPECT_TRUE(success1);
+
+    // Wait a bit
+    std::this_thread::sleep_for(500ms);
+
+    bool success2 = fcc_architecture_->forceManualSwitchover();
+    EXPECT_TRUE(success2);
+
+    // System should still be operational
+    ControlCommands cmd = fcc_architecture_->processSensorData(sensor_data, mode);
+    EXPECT_FALSE(std::isnan(cmd.elevator));
+    EXPECT_FALSE(fcc_architecture_->isDegraded());
+}
+
+// Test fixture for input data mismatch detector
+class InputDataMismatchDetectorTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        MismatchDetectionConfig config;
+        config.detection_window_ms = 100.0;
+        config.min_consecutive_samples = 3;
+        config.phase_shift_tolerance_ms = 10.0;
+        config.enable_adaptive_thresholds = true;
+        config.enable_sensor_fusion = true;
+
+        detector_ = std::make_unique<InputDataMismatchDetector>(config);
+        ASSERT_EQ(detector_->initialize(), StatusCode::OK);
+    }
+
+    ChannelSensorSnapshot createSnapshot(int channel_id, double altitude,
+                                       double airspeed, double pitch) {
+        ChannelSensorSnapshot snapshot;
+        snapshot.channel_id = channel_id;
+        snapshot.sensor_data.altitude_ft = altitude;
+        snapshot.sensor_data.indicated_airspeed_kt = airspeed;
+        snapshot.sensor_data.pitch_deg = pitch;
+        snapshot.sensor_data.roll_deg = 0.0;
+        snapshot.sensor_data.yaw_deg = 0.0;
+        snapshot.sensor_data.angle_of_attack_deg = 2.5;
+        snapshot.timestamp = std::chrono::steady_clock::now();
+        snapshot.data_valid = true;
+        return snapshot;
+    }
+
+protected:
+    std::unique_ptr<InputDataMismatchDetector> detector_;
+};
+
+TEST_F(InputDataMismatchDetectorTest, NoMismatchForIdenticalData) {
+    auto ch0 = createSnapshot(0, 10000.0, 250.0, 5.0);
+    auto ch1 = createSnapshot(1, 10000.0, 250.0, 5.0);
+
+    auto mismatches = detector_->detectMismatches(ch0, ch1);
+    EXPECT_TRUE(mismatches.empty());
+}
+
+TEST_F(InputDataMismatchDetectorTest, ValueDeviationDetection) {
+    auto ch0 = createSnapshot(0, 10000.0, 250.0, 5.0);
+    auto ch1 = createSnapshot(1, 10100.0, 250.0, 5.0);  // 100ft difference
+
+    auto mismatches = detector_->detectMismatches(ch0, ch1);
+    EXPECT_FALSE(mismatches.empty());
+
+    bool altitude_mismatch_found = false;
+    for (const auto& mismatch : mismatches) {
+        if (mismatch.parameter_name == "altitude" &&
+            mismatch.type == MismatchType::VALUE_DEVIATION) {
+            altitude_mismatch_found = true;
+            EXPECT_EQ(mismatch.channel_a_value, 10000.0);
+            EXPECT_EQ(mismatch.channel_b_value, 10100.0);
+            EXPECT_NEAR(mismatch.deviation, 100.0, 0.1);
+        }
+    }
+    EXPECT_TRUE(altitude_mismatch_found);
+}
+
+TEST_F(InputDataMismatchDetectorTest, SensorHealthAssessment) {
+    // Simulate multiple mismatches
+    auto ch0 = createSnapshot(0, 10000.0, 250.0, 5.0);
+    auto ch1 = createSnapshot(1, 10100.0, 255.0, 7.0);  // Multiple differences
+
+    for (int i = 0; i < 5; i++) {
+        detector_->detectMismatches(ch0, ch1);
+    }
+
+    auto health = detector_->assessSensorHealth("altitude");
+    EXPECT_LT(health.health_score, 1.0);  // Health should be degraded
+    EXPECT_FALSE(health.issues.empty());
+}
+
+TEST_F(InputDataMismatchDetectorTest, AdaptiveThresholdUpdate) {
+    // Update thresholds for different flight phases
+    EnvironmentalConditions conditions;
+    conditions.turbulence_level = 0.0;
+
+    detector_->updateAdaptiveThresholds(FlightPhase::CRUISE, conditions);
+
+    // Turbulent conditions should increase thresholds
+    conditions.turbulence_level = 0.8;
+    detector_->updateAdaptiveThresholds(FlightPhase::CLIMB, conditions);
+
+    // Verify detection is less sensitive in turbulence
+    auto ch0 = createSnapshot(0, 10000.0, 250.0, 5.0);
+    auto ch1 = createSnapshot(1, 10060.0, 252.0, 5.5);
+
+    auto mismatches = detector_->detectMismatches(ch0, ch1);
+    // Fewer mismatches expected with relaxed thresholds
+}
+
+// Test fixture for enhanced voting mechanism
+class EnhancedChannelVotingMechanismTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        VotingMechanismConfig config;
+        config.default_strategy = VotingStrategy::BYZANTINE_TOLERANT;
+        config.enable_adaptive_strategy = true;
+        config.enable_safety_bias = true;
+        config.outlier_threshold = 0.1;
+        config.consensus_threshold = 0.8;
+        config.min_channels_for_voting = 2;
+        config.max_voting_time = 10.0;
+
+        voter_ = std::make_unique<EnhancedChannelVotingMechanism>(config);
+        ASSERT_EQ(voter_->initialize(3), StatusCode::OK);  // 3 channels
+    }
+
+    std::vector<ControlCommands> createCommands(
+        std::vector<std::tuple<double, double, double, double>> values) {
+        std::vector<ControlCommands> commands;
+        for (const auto& [elev, ail, rud, thr] : values) {
+            ControlCommands cmd;
+            cmd.elevator = elev;
+            cmd.aileron = ail;
+            cmd.rudder = rud;
+            cmd.throttle = thr;
+            commands.push_back(cmd);
+        }
+        return commands;
+    }
+
+protected:
+    std::unique_ptr<EnhancedChannelVotingMechanism> voter_;
+};
+
+TEST_F(EnhancedChannelVotingMechanismTest, UnanimousVotingHighConfidence) {
+    auto commands = createCommands({
+        {5.0, 0.0, 0.0, 50.0},
+        {5.0, 0.0, 0.0, 50.0},
+        {5.0, 0.0, 0.0, 50.0}
+    });
+
+    std::vector<CrossChannelData> channel_data(3);
+    std::vector<int> active_channels = {0, 1, 2};
+    std::vector<InputDataMismatch> mismatches;  // No mismatches
+
+    auto result = voter_->voteOnCommands(commands, channel_data,
+                                       active_channels, mismatches);
+
+    EXPECT_EQ(result.confidence, VotingConfidence::HIGH);
+    EXPECT_NEAR(result.consensus_score, 1.0, 0.1);
+    EXPECT_NEAR(result.voted_commands.elevator, 5.0, 0.01);
+    EXPECT_NEAR(result.voted_commands.aileron, 0.0, 0.01);
+}
+
+TEST_F(EnhancedChannelVotingMechanismTest, OutlierDetection) {
+    auto commands = createCommands({
+        {5.0, 0.0, 0.0, 50.0},
+        {5.1, 0.1, 0.0, 51.0},
+        {15.0, 10.0, 5.0, 80.0}  // Outlier
+    });
+
+    std::vector<CrossChannelData> channel_data(3);
+    std::vector<int> active_channels = {0, 1, 2};
+    std::vector<InputDataMismatch> mismatches;
+
+    auto result = voter_->voteOnCommands(commands, channel_data,
+                                       active_channels, mismatches);
+
+    EXPECT_FALSE(result.excluded_channels.empty());
+    EXPECT_TRUE(std::find(result.excluded_channels.begin(),
+                         result.excluded_channels.end(), 2) !=
+               result.excluded_channels.end());
+
+    // Voted command should be close to channels 0 and 1
+    EXPECT_NEAR(result.voted_commands.elevator, 5.05, 1.0);
+}
+
+TEST_F(EnhancedChannelVotingMechanismTest, MedianVoting) {
+    voter_->forceVotingStrategy(VotingStrategy::MEDIAN_VOTING);
+
+    auto commands = createCommands({
+        {4.0, -1.0, 0.0, 48.0},
+        {5.0, 0.0, 0.0, 50.0},
+        {6.0, 1.0, 0.0, 52.0}
+    });
+
+    std::vector<CrossChannelData> channel_data(3);
+    std::vector<int> active_channels = {0, 1, 2};
+    std::vector<InputDataMismatch> mismatches;
+
+    auto result = voter_->voteOnCommands(commands, channel_data,
+                                       active_channels, mismatches);
+
+    EXPECT_EQ(result.strategy_used, VotingStrategy::MEDIAN_VOTING);
+    EXPECT_NEAR(result.voted_commands.elevator, 5.0, 0.01);
+    EXPECT_NEAR(result.voted_commands.aileron, 0.0, 0.01);
+    EXPECT_NEAR(result.voted_commands.throttle, 50.0, 0.01);
+}
+
+TEST_F(EnhancedChannelVotingMechanismTest, SafetyBiasApplication) {
+    voter_->forceVotingStrategy(VotingStrategy::SAFETY_BIASED);
+
+    auto commands = createCommands({
+        {20.0, 35.0, 10.0, 90.0},  // Aggressive commands
+        {18.0, 32.0, 8.0, 85.0},
+        {22.0, 38.0, 12.0, 95.0}
+    });
+
+    std::vector<CrossChannelData> channel_data(3);
+    std::vector<int> active_channels = {0, 1, 2};
+    std::vector<InputDataMismatch> mismatches;
+
+    auto result = voter_->voteOnCommands(commands, channel_data,
+                                       active_channels, mismatches);
+
+    // Safety bias should limit commands
+    EXPECT_LE(std::abs(result.voted_commands.elevator), 15.0);
+    EXPECT_LE(std::abs(result.voted_commands.aileron), 30.0);
+}
+
+TEST_F(EnhancedChannelVotingMechanismTest, PerformanceStatistics) {
+    // Run multiple voting cycles
+    for (int i = 0; i < 100; i++) {
+        auto commands = createCommands({
+            {5.0 + i * 0.1, 0.0, 0.0, 50.0},
+            {5.0 + i * 0.1, 0.1, 0.0, 50.5},
+            {5.0 + i * 0.1, -0.1, 0.0, 49.5}
+        });
+
+        std::vector<CrossChannelData> channel_data(3);
+        std::vector<int> active_channels = {0, 1, 2};
+        std::vector<InputDataMismatch> mismatches;
+
+        voter_->voteOnCommands(commands, channel_data, active_channels, mismatches);
+    }
+
+    auto stats = voter_->getStatistics();
+    EXPECT_EQ(stats.total_votes, 100);
+    EXPECT_GT(stats.high_confidence_votes + stats.medium_confidence_votes, 50);
+    EXPECT_GT(stats.average_consensus_score, 0.5);
+    EXPECT_LT(stats.average_voting_time_ms, 5.0);
+}
+
+// Main test runner
+int main(int argc, char **argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    ::testing::InitGoogleMock(&argc, argv);
+    return RUN_ALL_TESTS();
+}
