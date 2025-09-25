@@ -2,6 +2,10 @@
 add_library(fcc STATIC
     flight_control_computer.cpp
     mode_specific_control_laws.cpp
+    fcc_hil_test_framework_integration.cpp
+    fcc_worst_case_load_tester.cpp
+    fcc_structural_coverage_tools_integration.cpp
+    fcc_channel_failover_test_scenarios.cpp
 )
 
 # Add include path for this component
