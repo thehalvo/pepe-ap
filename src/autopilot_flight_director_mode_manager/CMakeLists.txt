@@ -7,6 +7,9 @@ add_library(autopilot_flight_director STATIC
     fms_autopilot_integration.cpp
     fms_waypoint_sequencing.cpp
     tcas_resolution_advisory_integration.cpp
+    discrete_mode_command_generator.cpp
+    enhanced_fms_integration.cpp
+    mode_transition_validator.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
