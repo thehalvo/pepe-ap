@@ -27,6 +27,8 @@ namespace ap {
 // Forward declarations
 class ModeTransitionHandler;
 class AuralAlertSystem;
+class AuralAlertTimingValidator;
+class WarningSystem;
 class VNAVPathFollowing;
 class VNAVAutopilotIntegration;
 
@@ -1223,7 +1225,7 @@ private:
      * @param new_mode New mode
      */
     void notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode);
-    
+
     /**
      * @brief Update mode annunciations
      * @param mode Mode to update
@@ -1231,6 +1233,104 @@ private:
      * @param armed true if mode is armed, false otherwise
      */
     void updateModeAnnunciation(AutopilotMode mode, bool active, bool armed);
+
+    // Aural Alert System Methods
+    /**
+     * @brief Initialize aural alert system with DO-178C timing validation
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeAuralAlertSystem();
+
+    /**
+     * @brief Configure default mode alerts for all autopilot modes
+     */
+    void configureDefaultModeAlerts();
+
+    /**
+     * @brief Configure flight envelope protection alerts
+     */
+    void configureFEPAlerts();
+
+    /**
+     * @brief Configure stall protection alerts
+     */
+    void configureStallProtectionAlerts();
+
+    /**
+     * @brief Handle aural alert events for timing validation
+     * @param alert_id Alert identifier
+     * @param event Event type (triggered, playing, stopped)
+     */
+    void handleAuralAlertEvent(const std::string& alert_id, const std::string& event);
+
+    /**
+     * @brief Trigger custom autopilot alert with timing validation
+     * @param message Alert message
+     * @param priority Alert priority
+     * @return Status code indicating success or failure
+     */
+    StatusCode triggerCustomAutopilotAlert(const std::string& message, AuralAlertPriority priority);
+
+    /**
+     * @brief Process aural alerts updates
+     * @param dt Time step in seconds
+     * @return Status code indicating success or failure
+     */
+    StatusCode processAuralAlerts(double dt);
+
+    /**
+     * @brief Trigger waypoint capture alert
+     * @param waypoint_id Waypoint identifier
+     */
+    void triggerWaypointAlert(const std::string& waypoint_id);
+
+    /**
+     * @brief Trigger altitude alert
+     * @param current_altitude Current altitude
+     * @param target_altitude Target altitude
+     * @param approaching True if approaching target
+     */
+    void triggerAltitudeAlert(double current_altitude, double target_altitude, bool approaching);
+
+    /**
+     * @brief Trigger speed alert
+     * @param current_speed Current speed
+     * @param limit_speed Speed limit
+     * @param overspeed True if overspeed condition
+     */
+    void triggerSpeedAlert(double current_speed, double limit_speed, bool overspeed);
+
+    /**
+     * @brief Trigger bank angle alert
+     * @param bank_angle Current bank angle
+     */
+    void triggerBankAngleAlert(double bank_angle);
+
+    /**
+     * @brief Get aural alert timing metrics
+     * @return Map of aural alert metrics
+     */
+    std::map<std::string, double> getAuralAlertMetrics() const;
+
+    /**
+     * @brief Generate mode alert ID for tracking
+     * @param mode Autopilot mode
+     * @return Unique alert identifier
+     */
+    std::string generateModeAlertId(AutopilotMode mode);
+
+    /**
+     * @brief Get alert priority for autopilot mode
+     * @param mode Autopilot mode
+     * @return Alert priority
+     */
+    AuralAlertPriority getAlertPriorityForMode(AutopilotMode mode);
+
+    /**
+     * @brief Validate aural alert timing for DO-178C compliance
+     * @return Status code indicating compliance status
+     */
+    StatusCode validateAuralAlertTiming();
     
     /**
      * @brief Process pending mode engagement requests with timing validation
@@ -1350,8 +1450,10 @@ private:
     // Mode transition handler
     std::unique_ptr<ModeTransitionHandler> mode_transition_handler_;
     
-    // Aural alert system
+    // Warning and alert systems
+    std::shared_ptr<WarningSystem> warning_system_;
     std::unique_ptr<AuralAlertSystem> aural_alert_system_;
+    std::unique_ptr<AuralAlertTimingValidator> aural_timing_validator_;
     
     // Timing metrics for certification
     mutable std::map<std::string, double> timing_metrics_;
