@@ -38,9 +38,36 @@ target_link_libraries(mode_annunciation_timing_test PRIVATE
     afd_lib
 )
 
+# Unauthorized Interference Prevention tests
+add_executable(unauthorized_interference_prevention_test unauthorized_interference_prevention_test.cpp)
+target_link_libraries(unauthorized_interference_prevention_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+
+# Logical Partitioning tests
+add_executable(logical_partitioning_test logical_partitioning_test.cpp)
+target_link_libraries(logical_partitioning_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+
+# Formal Interference Prevention tests
+add_executable(formal_interference_prevention_test formal_interference_prevention_test.cpp)
+target_link_libraries(formal_interference_prevention_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+
 # Register the tests
 add_test(NAME afd_test COMMAND afd_test)
 add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
 add_test(NAME flight_phase_state_machine_test COMMAND flight_phase_state_machine_test)
 add_test(NAME advanced_pilot_override_test COMMAND advanced_pilot_override_test)
 add_test(NAME mode_annunciation_timing_test COMMAND mode_annunciation_timing_test)
+add_test(NAME unauthorized_interference_prevention_test COMMAND unauthorized_interference_prevention_test)
+add_test(NAME logical_partitioning_test COMMAND logical_partitioning_test)
+add_test(NAME formal_interference_prevention_test COMMAND formal_interference_prevention_test)

@@ -10,6 +10,9 @@ add_library(autopilot_flight_director STATIC
     discrete_mode_command_generator.cpp
     enhanced_fms_integration.cpp
     mode_transition_validator.cpp
+    partition_verification_manager.cpp
+    logical_partition_manager.cpp
+    formal_interference_prevention_framework.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
