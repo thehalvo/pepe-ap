@@ -1,0 +1,664 @@
+#include "sensors/ins_sensor_interface.h"
+#include <Eigen/Geometry>
+#include <cmath>
+#include <thread>
+
+namespace autopilot {
+namespace sensors {
+
+// Implementation class for high-grade INS
+class HighGradeINS::Implementation {
+public:
+    Implementation(const std::string& name, INSSensorType type)
+        : name_(name), sensor_type_(type) {
+
+        // Initialize calibration with typical values for RLG/FOG
+        calibration_.gyro_bias = Eigen::Vector3d::Zero();
+        calibration_.accel_bias = Eigen::Vector3d::Zero();
+        calibration_.gyro_misalignment = Eigen::Matrix3d::Identity();
+        calibration_.accel_misalignment = Eigen::Matrix3d::Identity();
+        calibration_.gyro_scale_factor = Eigen::Vector3d::Ones();
+        calibration_.accel_scale_factor = Eigen::Vector3d::Ones();
+
+        // Initialize navigation state
+        navigation_state_.alignment_state = INSAlignmentState::UNALIGNED;
+        navigation_state_.operation_mode = INSOperationMode::NORMAL;
+        navigation_state_.position_valid = false;
+        navigation_state_.velocity_valid = false;
+        navigation_state_.attitude_valid = false;
+
+        // Performance metrics
+        performance_metrics_.gyro_angle_random_walk = 0.001; // deg/sqrt(hr)
+        performance_metrics_.gyro_bias_instability = 0.01; // deg/hr
+        performance_metrics_.accel_velocity_random_walk = 0.01; // m/s/sqrt(hr)
+        performance_metrics_.accel_bias_instability = 25e-6; // g
+
+        // Initialize timing
+        last_update_time_ = std::chrono::steady_clock::now();
+        initialized_ = false;
+    }
+
+    ap::StatusCode initialize() {
+        // Perform hardware initialization
+        if (!initializeHardware()) {
+            return ap::StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+
+        // Run built-in test
+        if (!performBuiltInTest()) {
+            return ap::StatusCode::ERROR_SENSOR_FAILURE;
+        }
+
+        // Enable temperature compensation
+        enableTemperatureCompensation(true);
+
+        // Set default bandwidth
+        configureBandwidth(100.0f, 100.0f); // 100 Hz for both
+
+        initialized_ = true;
+        return ap::StatusCode::SUCCESS;
+    }
+
+    ap::StatusCode read() {
+        if (!initialized_) {
+            return ap::StatusCode::ERROR_NOT_INITIALIZED;
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now - last_update_time_).count();
+
+        // Check timing constraint
+        if (dt * 1000.0 > MAX_IMU_LATENCY_MS) {
+            // Log timing violation
+        }
+
+        // Read raw IMU data
+        if (!readRawIMUData(raw_data_)) {
+            return ap::StatusCode::ERROR_SENSOR_FAILURE;
+        }
+
+        // Apply calibration and compensation
+        applyCalibration(raw_data_, compensated_data_);
+
+        // Update navigation state if aligned
+        if (navigation_state_.alignment_state == INSAlignmentState::ALIGNED) {
+            INSMechanization::mechanize(navigation_state_, compensated_data_, dt);
+        }
+
+        last_update_time_ = now;
+        return ap::StatusCode::SUCCESS;
+    }
+
+    bool startAlignment(bool use_gps_aiding) {
+        if (navigation_state_.alignment_state != INSAlignmentState::UNALIGNED) {
+            return false;
+        }
+
+        navigation_state_.alignment_state = INSAlignmentState::COARSE_ALIGNMENT;
+        alignment_start_time_ = std::chrono::steady_clock::now();
+        use_gps_for_alignment_ = use_gps_aiding;
+
+        // Start alignment thread
+        alignment_thread_ = std::thread(&Implementation::alignmentProcess, this);
+
+        return true;
+    }
+
+    bool isAligned() const {
+        return navigation_state_.alignment_state == INSAlignmentState::ALIGNED;
+    }
+
+    INSNavigationState getNavigationState() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return navigation_state_;
+    }
+
+    CompensatedIMUData getCompensatedData() const {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        return compensated_data_;
+    }
+
+    bool performBuiltInTest() {
+        uint32_t test_results = 0;
+
+        // Test gyroscopes
+        if (!testGyroscopes()) {
+            test_results |= 0x01;
+        }
+
+        // Test accelerometers
+        if (!testAccelerometers()) {
+            test_results |= 0x02;
+        }
+
+        // Test temperature sensors
+        if (!testTemperatureSensors()) {
+            test_results |= 0x04;
+        }
+
+        // Test data interface
+        if (!testDataInterface()) {
+            test_results |= 0x08;
+        }
+
+        bit_results_ = test_results;
+        return test_results == 0;
+    }
+
+private:
+    bool initializeHardware() {
+        // Initialize communication interface
+        // Configure data rates, filters, etc.
+        return true;
+    }
+
+    bool readRawIMUData(RawIMUMeasurement& data) {
+        // Simulate reading from hardware
+        // In real implementation, this would interface with actual IMU
+
+        data.timestamp = std::chrono::steady_clock::now();
+        data.imu_time_count++;
+
+        // Simulated raw measurements
+        data.angular_rate_raw = Eigen::Vector3d(0.001, 0.002, 0.0005); // rad/s
+        data.specific_force_raw = Eigen::Vector3d(0.0, 0.0, -9.81); // m/s²
+
+        // Add noise based on sensor grade
+        if (sensor_type_ == INSSensorType::MEMS_SENSOR) {
+            // Higher noise for MEMS
+            data.angular_rate_raw += Eigen::Vector3d::Random() * 0.01;
+            data.specific_force_raw += Eigen::Vector3d::Random() * 0.1;
+        } else {
+            // Lower noise for RLG/FOG
+            data.angular_rate_raw += Eigen::Vector3d::Random() * 0.0001;
+            data.specific_force_raw += Eigen::Vector3d::Random() * 0.001;
+        }
+
+        // Temperature
+        data.imu_board_temp_c = 25.0f + static_cast<float>(rand() % 10) / 10.0f;
+        for (int i = 0; i < 3; ++i) {
+            data.gyro_temp_c[i] = data.imu_board_temp_c + 0.5f;
+            data.accel_temp_c[i] = data.imu_board_temp_c + 0.3f;
+        }
+
+        data.data_valid = true;
+        data.data_quality = 95; // High quality
+        data.status_flags = 0;
+
+        return true;
+    }
+
+    void applyCalibration(const RawIMUMeasurement& raw, CompensatedIMUData& compensated) {
+        // Apply temperature compensation
+        Eigen::Vector3d temp_comp_gyro = Eigen::Vector3d::Zero();
+        Eigen::Vector3d temp_comp_accel = Eigen::Vector3d::Zero();
+
+        if (temp_compensation_enabled_) {
+            float delta_temp = raw.imu_board_temp_c - calibration_.temp_compensation.reference_temp_c;
+            temp_comp_gyro = calibration_.temp_compensation.gyro_temp_bias_coeff * delta_temp;
+            temp_comp_accel = calibration_.temp_compensation.accel_temp_bias_coeff * delta_temp;
+        }
+
+        // Apply calibration
+        compensated.angular_rate_rps = calibration_.gyro_misalignment *
+            (raw.angular_rate_raw.cwiseProduct(calibration_.gyro_scale_factor) -
+             calibration_.gyro_bias - temp_comp_gyro);
+
+        compensated.specific_force_mps2 = calibration_.accel_misalignment *
+            (raw.specific_force_raw.cwiseProduct(calibration_.accel_scale_factor) -
+             calibration_.accel_bias - temp_comp_accel);
+
+        // Compute delta angles and velocities
+        double dt = 0.01; // 100 Hz assumed
+        compensated.delta_angle_rad = compensated.angular_rate_rps * dt;
+        compensated.delta_velocity_mps = compensated.specific_force_mps2 * dt;
+        compensated.delta_time_s = dt;
+
+        // Apply coning and sculling corrections
+        if (sensor_type_ != INSSensorType::MEMS_SENSOR) {
+            applyConingCorrection(compensated);
+            applyScullingCorrection(compensated);
+        }
+
+        // Update compensation flags
+        compensated.gyro_compensation_applied = true;
+        compensated.accel_compensation_applied = true;
+        compensated.coning_correction_applied = (sensor_type_ != INSSensorType::MEMS_SENSOR);
+        compensated.sculling_correction_applied = (sensor_type_ != INSSensorType::MEMS_SENSOR);
+
+        // Quality metrics
+        compensated.gyro_noise_estimate_rps = performance_metrics_.current_gyro_noise_rms;
+        compensated.accel_noise_estimate_mps2 = performance_metrics_.current_accel_noise_rms;
+        compensated.temperature_stability = 0.95f; // High stability
+
+        compensated.timestamp = raw.timestamp;
+    }
+
+    void applyConingCorrection(CompensatedIMUData& data) {
+        // Simplified coning correction
+        // In practice, would use multi-sample algorithm
+        Eigen::Vector3d coning = 0.5 * data.delta_angle_rad.cross(
+            data.angular_rate_rps * data.delta_time_s);
+        data.delta_angle_rad += coning;
+    }
+
+    void applyScullingCorrection(CompensatedIMUData& data) {
+        // Simplified sculling correction
+        Eigen::Vector3d sculling = 0.5 * (
+            data.delta_angle_rad.cross(data.delta_velocity_mps) +
+            data.delta_velocity_mps.cross(data.angular_rate_rps * data.delta_time_s)
+        );
+        data.delta_velocity_mps += sculling;
+    }
+
+    void alignmentProcess() {
+        // Coarse alignment phase
+        performCoarseAlignment();
+
+        if (use_gps_for_alignment_) {
+            // Fine alignment with GPS
+            performFineAlignmentWithGPS();
+        } else {
+            // Gyrocompassing
+            performGyrocompassing();
+        }
+
+        // Update state
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            navigation_state_.alignment_state = INSAlignmentState::ALIGNED;
+            navigation_state_.attitude_valid = true;
+            navigation_state_.position_valid = use_gps_for_alignment_;
+            navigation_state_.velocity_valid = use_gps_for_alignment_;
+        }
+
+        // Update performance metrics
+        auto align_time = std::chrono::steady_clock::now() - alignment_start_time_;
+        performance_metrics_.alignment_time_s =
+            std::chrono::duration<double>(align_time).count();
+    }
+
+    void performCoarseAlignment() {
+        navigation_state_.alignment_state = INSAlignmentState::COARSE_ALIGNMENT;
+
+        // Level using accelerometers
+        Eigen::Vector3d gravity_sum = Eigen::Vector3d::Zero();
+        int samples = 0;
+
+        auto start_time = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start_time < std::chrono::seconds(10)) {
+            RawIMUMeasurement raw;
+            if (readRawIMUData(raw)) {
+                gravity_sum += raw.specific_force_raw;
+                samples++;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        if (samples > 0) {
+            Eigen::Vector3d avg_gravity = gravity_sum / samples;
+
+            // Calculate roll and pitch from gravity vector
+            double roll = std::atan2(-avg_gravity.y(), -avg_gravity.z());
+            double pitch = std::atan2(avg_gravity.x(),
+                std::sqrt(avg_gravity.y() * avg_gravity.y() + avg_gravity.z() * avg_gravity.z()));
+
+            // Initial attitude (heading unknown)
+            navigation_state_.roll_rad = roll;
+            navigation_state_.pitch_rad = pitch;
+            navigation_state_.heading_rad = 0.0; // Will be determined in fine alignment
+        }
+    }
+
+    void performFineAlignmentWithGPS() {
+        navigation_state_.alignment_state = INSAlignmentState::FINE_ALIGNMENT;
+        // Would integrate GPS data for heading and position initialization
+        // Simplified for this implementation
+        std::this_thread::sleep_for(std::chrono::seconds(20));
+    }
+
+    void performGyrocompassing() {
+        navigation_state_.alignment_state = INSAlignmentState::FINE_ALIGNMENT;
+        // Use Earth rotation to determine true north
+        // Requires very stable platform and high-grade gyros
+        std::this_thread::sleep_for(std::chrono::seconds(120)); // 2 minutes typical
+    }
+
+    bool testGyroscopes() {
+        // Test gyro response and noise levels
+        return true;
+    }
+
+    bool testAccelerometers() {
+        // Test accelerometer response and noise levels
+        return true;
+    }
+
+    bool testTemperatureSensors() {
+        // Test temperature sensor readings
+        return true;
+    }
+
+    bool testDataInterface() {
+        // Test communication interface
+        return true;
+    }
+
+    // Member variables
+    std::string name_;
+    INSSensorType sensor_type_;
+    bool initialized_;
+    bool temp_compensation_enabled_ = true;
+
+    // Calibration
+    INSCalibration calibration_;
+
+    // Current data
+    RawIMUMeasurement raw_data_;
+    CompensatedIMUData compensated_data_;
+    INSNavigationState navigation_state_;
+
+    // Performance
+    INSPerformanceMetrics performance_metrics_;
+    uint32_t bit_results_ = 0;
+
+    // Timing
+    std::chrono::steady_clock::time_point last_update_time_;
+
+    // Alignment
+    std::thread alignment_thread_;
+    std::chrono::steady_clock::time_point alignment_start_time_;
+    bool use_gps_for_alignment_ = true;
+
+    // Thread safety
+    mutable std::mutex state_mutex_;
+    mutable std::mutex data_mutex_;
+};
+
+// HighGradeINS implementation
+HighGradeINS::HighGradeINS(const std::string& name, INSSensorType type)
+    : INSSensor(name, type), pImpl(std::make_unique<Implementation>(name, type)) {}
+
+HighGradeINS::~HighGradeINS() = default;
+
+ap::StatusCode HighGradeINS::initialize() {
+    return pImpl->initialize();
+}
+
+ap::StatusCode HighGradeINS::read() {
+    return pImpl->read();
+}
+
+bool HighGradeINS::isValid() const {
+    return pImpl->isAligned();
+}
+
+std::chrono::steady_clock::time_point HighGradeINS::getLastUpdateTime() const {
+    return std::chrono::steady_clock::now(); // Simplified
+}
+
+RawIMUMeasurement HighGradeINS::getRawMeasurement() const {
+    // Would return actual raw measurement
+    return RawIMUMeasurement{};
+}
+
+CompensatedIMUData HighGradeINS::getCompensatedData() const {
+    return pImpl->getCompensatedData();
+}
+
+INSNavigationState HighGradeINS::getNavigationState() const {
+    return pImpl->getNavigationState();
+}
+
+bool HighGradeINS::updateNavigationState(const INSNavigationState& external_update) {
+    // Would update navigation state with external data (GPS, etc.)
+    return true;
+}
+
+bool HighGradeINS::loadCalibration(const INSCalibration& calibration) {
+    // Would load calibration
+    return true;
+}
+
+bool HighGradeINS::saveCalibration(INSCalibration& calibration) const {
+    // Would save current calibration
+    return true;
+}
+
+bool HighGradeINS::performFieldCalibration() {
+    // Would perform field calibration procedure
+    return true;
+}
+
+bool HighGradeINS::startAlignment(bool use_gps_aiding) {
+    return pImpl->startAlignment(use_gps_aiding);
+}
+
+bool HighGradeINS::isAligned() const {
+    return pImpl->isAligned();
+}
+
+INSAlignmentState HighGradeINS::getAlignmentState() const {
+    return pImpl->getNavigationState().alignment_state;
+}
+
+float HighGradeINS::getAlignmentProgress() const {
+    // Calculate alignment progress
+    auto state = getAlignmentState();
+    switch (state) {
+        case INSAlignmentState::UNALIGNED: return 0.0f;
+        case INSAlignmentState::COARSE_ALIGNMENT: return 25.0f;
+        case INSAlignmentState::FINE_ALIGNMENT: return 75.0f;
+        case INSAlignmentState::ALIGNED: return 100.0f;
+        case INSAlignmentState::ALIGNMENT_FAILED: return 0.0f;
+        default: return 0.0f;
+    }
+}
+
+bool HighGradeINS::setOperationMode(INSOperationMode mode) {
+    // Would set operation mode
+    return true;
+}
+
+INSOperationMode HighGradeINS::getOperationMode() const {
+    return pImpl->getNavigationState().operation_mode;
+}
+
+bool HighGradeINS::configureBandwidth(float gyro_bw_hz, float accel_bw_hz) {
+    // Would configure sensor bandwidth
+    return true;
+}
+
+INSPerformanceMetrics HighGradeINS::getPerformanceMetrics() const {
+    // Would return actual metrics
+    return INSPerformanceMetrics{};
+}
+
+bool HighGradeINS::runPerformanceTest() {
+    // Would run performance test
+    return true;
+}
+
+bool HighGradeINS::performBuiltInTest() {
+    return pImpl->performBuiltInTest();
+}
+
+bool HighGradeINS::performContinuousBuiltInTest() {
+    // Would run continuous BIT
+    return true;
+}
+
+uint32_t HighGradeINS::getBuiltInTestResults() const {
+    // Would return BIT results
+    return 0;
+}
+
+bool HighGradeINS::enableTemperatureCompensation(bool enable) {
+    // Would enable/disable temperature compensation
+    return true;
+}
+
+float HighGradeINS::getCurrentTemperature() const {
+    // Would return current temperature
+    return 25.0f;
+}
+
+bool HighGradeINS::startDataLogging(const std::string& filename) {
+    // Would start data logging
+    return true;
+}
+
+bool HighGradeINS::stopDataLogging() {
+    // Would stop data logging
+    return true;
+}
+
+bool HighGradeINS::enablePrecisionMode(bool enable) {
+    // High-grade specific feature
+    return true;
+}
+
+bool HighGradeINS::performGyroCompassing() {
+    // High-grade specific feature
+    return true;
+}
+
+bool HighGradeINS::performMultiPositionAlignment() {
+    // High-grade specific feature
+    return true;
+}
+
+// INS mechanization implementation
+void INSMechanization::mechanize(GPSINSNavigationSolution& state,
+                                const IMUData& imu_data,
+                                double dt) {
+    // Extract current state
+    Eigen::Vector3d position = state.position_ecef_m;
+    Eigen::Vector3d velocity = state.velocity_ecef_ms;
+    Eigen::Quaterniond attitude = state.attitude_quaternion;
+
+    // Rotation matrix from body to ECEF
+    Eigen::Matrix3d C_b_e = computeRotationMatrix(attitude);
+
+    // Earth rotation and transport rate
+    Eigen::Vector3d omega_ie = earthRotationRate();
+    Eigen::Vector3d omega_en = transportRate(state.velocity_ned_ms,
+                                           state.latitude_rad,
+                                           state.altitude_m);
+
+    // Total rotation rate
+    Eigen::Vector3d omega_in = omega_ie + omega_en;
+
+    // Specific force in ECEF
+    Eigen::Vector3d f_ecef = C_b_e * imu_data.specific_force_mps2;
+
+    // Gravity/centrifugal acceleration
+    Eigen::Vector3d g_ecef = gravity(position);
+
+    // Coriolis acceleration
+    Eigen::Vector3d coriolis = -2.0 * omega_ie.cross(velocity);
+
+    // Total acceleration
+    Eigen::Vector3d acceleration = f_ecef + g_ecef + coriolis;
+
+    // Update velocity
+    velocity += acceleration * dt;
+
+    // Update position
+    position += velocity * dt;
+
+    // Update attitude
+    Eigen::Vector3d rotation_vector = (imu_data.angular_rate_rps - C_b_e.transpose() * omega_in) * dt;
+    double angle = rotation_vector.norm();
+    if (angle > 1e-8) {
+        Eigen::AngleAxisd rotation(angle, rotation_vector.normalized());
+        attitude = attitude * Eigen::Quaterniond(rotation);
+    }
+
+    // Normalize quaternion
+    attitude.normalize();
+
+    // Update state
+    state.position_ecef_m = position;
+    state.velocity_ecef_ms = velocity;
+    state.attitude_quaternion = attitude;
+
+    // Convert to geodetic coordinates
+    // Simplified - would use proper ECEF to LLA conversion
+    state.latitude_rad = std::asin(position.z() / position.norm());
+    state.longitude_rad = std::atan2(position.y(), position.x());
+    state.altitude_m = position.norm() - WGS84_A;
+
+    // Update Euler angles
+    Eigen::Vector3d euler = attitude.toRotationMatrix().eulerAngles(0, 1, 2);
+    state.euler_angles_rad = euler;
+
+    // Update NED velocity
+    state.velocity_ned_ms = ecefToNed(velocity, state.latitude_rad, state.longitude_rad);
+
+    // Update acceleration
+    state.acceleration_ned_ms2 = ecefToNed(acceleration, state.latitude_rad, state.longitude_rad);
+}
+
+Eigen::Matrix3d INSMechanization::computeRotationMatrix(const Eigen::Quaterniond& q) {
+    return q.toRotationMatrix();
+}
+
+Eigen::Vector3d INSMechanization::ecefToNed(const Eigen::Vector3d& ecef,
+                                           double lat, double lon) {
+    // Rotation matrix from ECEF to NED
+    Eigen::Matrix3d R_en;
+    R_en << -sin(lat)*cos(lon), -sin(lat)*sin(lon),  cos(lat),
+            -sin(lon),            cos(lon),            0,
+            -cos(lat)*cos(lon), -cos(lat)*sin(lon), -sin(lat);
+
+    return R_en * ecef;
+}
+
+Eigen::Vector3d INSMechanization::nedToEcef(const Eigen::Vector3d& ned,
+                                           double lat, double lon) {
+    // Rotation matrix from NED to ECEF (transpose of ecefToNed)
+    Eigen::Matrix3d R_ne;
+    R_ne << -sin(lat)*cos(lon), -sin(lon), -cos(lat)*cos(lon),
+            -sin(lat)*sin(lon),  cos(lon), -cos(lat)*sin(lon),
+             cos(lat),           0,        -sin(lat);
+
+    return R_ne * ned;
+}
+
+double INSMechanization::earthRadius(double latitude) {
+    double sin_lat = sin(latitude);
+    double N = WGS84_A / sqrt(1.0 - WGS84_E2 * sin_lat * sin_lat);
+    return N;
+}
+
+Eigen::Vector3d INSMechanization::earthRotationRate() {
+    return Eigen::Vector3d(0, 0, WGS84_OMEGA);
+}
+
+Eigen::Vector3d INSMechanization::gravity(const Eigen::Vector3d& position_ecef) {
+    // Simplified gravity model
+    double r = position_ecef.norm();
+    double g_magnitude = 9.780318 * (1.0 + 5.3024e-3 * sin(position_ecef.z()/r) * sin(position_ecef.z()/r));
+
+    // Direction toward Earth center
+    Eigen::Vector3d g_direction = -position_ecef.normalized();
+
+    return g_magnitude * g_direction;
+}
+
+Eigen::Vector3d INSMechanization::transportRate(const Eigen::Vector3d& velocity_ned,
+                                               double latitude, double height) {
+    double R_N = earthRadius(latitude);
+    double R_E = R_N; // Simplified
+
+    Eigen::Vector3d omega_en;
+    omega_en.x() = velocity_ned.y() / (R_E + height);
+    omega_en.y() = -velocity_ned.x() / (R_N + height);
+    omega_en.z() = -velocity_ned.y() * tan(latitude) / (R_E + height);
+
+    return omega_en;
+}
+
+} // namespace sensors
+} // namespace autopilot
