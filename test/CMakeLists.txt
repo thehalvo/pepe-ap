@@ -55,6 +55,9 @@ add_subdirectory(system_tests)
 # Add performance tests
 add_subdirectory(performance_tests)
 
+# Add acceptance tests
+add_subdirectory(acceptance_tests)
+
 # Add HAL tests
 add_subdirectory(hal)
 
