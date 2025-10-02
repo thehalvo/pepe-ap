@@ -182,6 +182,41 @@ typedef struct {
 #define BIT_FAIL_SENSOR     0x04
 ```
 
+#### 3.3.3 Comprehensive Power-On Self-Test (POST)
+Beyond basic BIT, a comprehensive POST sequence is implemented for DAL A compliance:
+
+```c
+// Comprehensive POST categories
+typedef enum {
+    POST_HW_INTEGRITY        = 0x10,  // Deep hardware validation
+    POST_SIGNAL_PATH         = 0x20,  // End-to-end signal verification
+    POST_TIMING_CHAR         = 0x30,  // Timing characterization
+    POST_POWER_SEQ           = 0x40,  // Power sequencing validation
+    POST_PROTOCOL_COMP       = 0x50,  // Protocol compliance
+    POST_CALIBRATION         = 0x60,  // Calibration verification
+    POST_REDUNDANCY          = 0x70,  // Redundancy verification
+    POST_ENV_BASELINE        = 0x80   // Environmental baseline
+} POST_Category_t;
+
+// POST timing requirements
+#define POST_MAX_DURATION_MS     30000    // 30 seconds maximum
+#define POST_CRITICAL_TIMEOUT_MS  5000    // 5 seconds for critical tests
+#define POST_MIN_COVERAGE        0.95     // 95% test coverage required
+
+// Hardware test patterns
+#define HW_TEST_PATTERN_1    0xAAAAAAAA  // Alternating bits
+#define HW_TEST_PATTERN_2    0x55555555  // Inverse pattern
+#define HW_TEST_PATTERN_3    0xFF00FF00  // Byte patterns
+#define HW_TEST_PATTERN_4    0x00FF00FF  // Inverse bytes
+
+// Signal integrity thresholds
+#define MIN_SIGNAL_INTEGRITY     0.90    // 90% minimum
+#define MAX_TIMING_JITTER_US     50      // 50μs maximum jitter
+#define MAX_LATENCY_MS           50      // 50ms max end-to-end
+```
+
+Implementation reference: `sensor_comprehensive_power_on_self_test.cpp`
+
 ## 4. Hardware Design Assurance
 
 ### 4.1 Design Process
