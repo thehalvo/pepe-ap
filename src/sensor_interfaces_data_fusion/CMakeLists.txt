@@ -17,6 +17,9 @@ add_library(sensor_fusion STATIC
     sensor_voting_algorithms.cpp
     analytical_redundancy_models.cpp
     sensor_pipeline_latency.cpp
+    sensor_fault_injection_framework.cpp
+    reference_instrumentation_comparison_framework.cpp
+    formal_error_handling_path_coverage_verification.cpp
 )
 
 # Add include path for this component
