@@ -1,6 +1,7 @@
 #include "flight_envelope_protection.h"
 #include "flight_envelope_calculator.h"
 #include "fep_bank_angle_coordinator.h"
+#include "fep_intervention_logic.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -19,6 +20,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       timing_violations_(0), total_interventions_(0),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
+      intervention_logic_(std::make_unique<FEPInterventionLogic>(config)),
       stick_shaker_active_(false), visual_warnings_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0) {
     
@@ -125,6 +127,14 @@ StatusCode StandardFEP::initialize() {
     if (calc_status != StatusCode::SUCCESS) {
         std::cout << "Failed to initialize envelope calculator" << std::endl;
         return calc_status;
+    }
+
+    // Initialize intervention logic
+    StatusCode intervention_status = intervention_logic_->initialize();
+    if (intervention_status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                    "Failed to initialize FEP intervention logic");
+        return intervention_status;
     }
     
     // Initialize FEP warnings if warning system is available
@@ -288,7 +298,16 @@ StatusCode StandardFEP::update(const AircraftState& state) {
             updateProtectionStatus(limit);
         }
     }
-    
+
+    // Update intervention strategies
+    if (intervention_logic_) {
+        StatusCode strategy_status = intervention_logic_->updateStrategies(state, limits_);
+        if (strategy_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "Failed to update intervention strategies");
+        }
+    }
+
     return StatusCode::OK;
 }
 
@@ -302,22 +321,36 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         return commands; // FEP is disabled, return original commands
     }
     
-    // Create a copy of the commands
+    // Use enhanced intervention logic if available
     ControlCommands protected_commands = commands;
-    
-    // Check if any protection will be needed
-    bool protection_needed = isProtectionActive();
-    
-    // First, coordinate with other protection systems
-    protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
-    
-    // Apply all protections in sequence
-    applyAirspeedProtections(protected_commands, current_state_);
-    applyConfigurableVMOPrevention(protected_commands, current_state_);
-    applyAoAProtections(protected_commands, current_state_);
-    applyCoordinatedBankProtection(protected_commands, current_state_);  // Use coordinated bank protection
-    applyPitchAngleProtections(protected_commands, current_state_);
-    applyLoadFactorProtections(protected_commands, current_state_);
+    InterventionCommand intervention_result;
+
+    if (intervention_logic_) {
+        // Apply enhanced intervention logic
+        intervention_result = intervention_logic_->applyIntervention(commands, current_state_, limits_);
+        protected_commands = intervention_result.modified;
+
+        // Check timing compliance
+        if (!intervention_logic_->meetsTimingRequirement()) {
+            auto stats = intervention_logic_->getInterventionStats();
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "FEP intervention timing violations: " << stats.first << "/" << stats.second);
+        }
+    } else {
+        // Fallback to basic protection (legacy code path)
+        bool protection_needed = isProtectionActive();
+
+        // First, coordinate with other protection systems
+        protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
+
+        // Apply all protections in sequence
+        applyAirspeedProtections(protected_commands, current_state_);
+        applyConfigurableVMOPrevention(protected_commands, current_state_);
+        applyAoAProtections(protected_commands, current_state_);
+        applyCoordinatedBankProtection(protected_commands, current_state_);
+        applyPitchAngleProtections(protected_commands, current_state_);
+        applyLoadFactorProtections(protected_commands, current_state_);
+    }
     
     // Record response time for DO-178C certification
     auto end_time = std::chrono::steady_clock::now();
@@ -330,22 +363,35 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     
     // Check if protection was actually applied
     bool protection_applied = isProtectionApplied(commands, protected_commands);
-    
-    if (protection_applied || protection_needed) {
-        total_interventions_++;
-        
-        // DO-178C Section 4.2: 200ms intervention timing requirement enforcement
-        if (duration.count() > 200) {
-            timing_violations_++;
-            
-            // Log critical certification violation
-            std::cout << "CRITICAL: FEP intervention timing violation: " << duration.count() 
-                      << "ms exceeds 200ms requirement (DO-178C Section 4.2). Violations: " 
-                      << timing_violations_.load() << "/" << total_interventions_.load() << std::endl;
+
+    if (intervention_logic_) {
+        // Enhanced timing tracking is handled by intervention logic
+        if (protection_applied) {
+            // Additional validation for AoA accuracy if needed
+            if (std::find(intervention_result.limits_enforced.begin(),
+                         intervention_result.limits_enforced.end(),
+                         LimitType::MAX_AOA) != intervention_result.limits_enforced.end()) {
+                validateAoAControlAccuracy(commands, protected_commands);
+            }
         }
-        
-        // Validate AoA control accuracy if AoA protection was applied
-        validateAoAControlAccuracy(commands, protected_commands);
+    } else {
+        // Legacy timing tracking
+        if (protection_applied || isProtectionActive()) {
+            total_interventions_++;
+
+            // DO-178C Section 4.2: 200ms intervention timing requirement enforcement
+            if (duration.count() > 200) {
+                timing_violations_++;
+
+                // Log critical certification violation
+                std::cout << "CRITICAL: FEP intervention timing violation: " << duration.count()
+                          << "ms exceeds 200ms requirement (DO-178C Section 4.2). Violations: "
+                          << timing_violations_.load() << "/" << total_interventions_.load() << std::endl;
+            }
+
+            // Validate AoA control accuracy if AoA protection was applied
+            validateAoAControlAccuracy(commands, protected_commands);
+        }
     }
     
     // Update visual warning systems (caution lights and displays)
@@ -1044,6 +1090,9 @@ void StandardFEP::setVMOOverspeedMargin(double margin_knots) {
 }
 
 std::pair<size_t, size_t> StandardFEP::getTimingComplianceStats() const {
+    if (intervention_logic_) {
+        return intervention_logic_->getInterventionStats();
+    }
     return std::make_pair(timing_violations_.load(), total_interventions_.load());
 }
 

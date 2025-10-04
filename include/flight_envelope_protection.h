@@ -19,6 +19,7 @@ class StickShaker;
 class ExternalWarningInterface;
 class PilotOverrideManager;
 class FEPBankAngleCoordinator;
+class FEPInterventionLogic;
 struct ProtectionStates;
     struct ProtectionStatus;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
@@ -400,7 +401,7 @@ private:
     ControlCommands blendCommandsForTransition(const ControlCommands& fep_commands,
                                               const ControlCommands& pilot_commands,
                                               double blend_factor);
-    
+
     bool enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
@@ -408,6 +409,7 @@ private:
     WarningSystem* warning_system_;  // Warning system for coordinated alerts
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
     std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator
+    std::unique_ptr<FEPInterventionLogic> intervention_logic_;  // Enhanced intervention logic manager
     
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
