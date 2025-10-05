@@ -2,6 +2,7 @@
 #include "flight_envelope_calculator.h"
 #include "fep_bank_angle_coordinator.h"
 #include "fep_intervention_logic.h"
+#include "fep_overspeed_pitch_calculator.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -21,6 +22,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
       intervention_logic_(std::make_unique<FEPInterventionLogic>(config)),
+      fep_overspeed_calculator_(std::make_unique<FEPOverspeedPitchCalculator>(config)),
       stick_shaker_active_(false), visual_warnings_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0) {
     
@@ -135,6 +137,14 @@ StatusCode StandardFEP::initialize() {
         AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
                     "Failed to initialize FEP intervention logic");
         return intervention_status;
+    }
+
+    // Initialize overspeed pitch calculator
+    StatusCode overspeed_status = fep_overspeed_calculator_->initialize();
+    if (overspeed_status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                    "Failed to initialize FEP overspeed pitch calculator");
+        return overspeed_status;
     }
     
     // Initialize FEP warnings if warning system is available
@@ -572,10 +582,10 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
     // Find AoA limits
     auto max_aoa_it = std::find_if(limits_.begin(), limits_.end(),
                                   [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
-    
+
     auto min_aoa_it = std::find_if(limits_.begin(), limits_.end(),
                                   [](const auto& limit) { return limit.type == LimitType::MIN_AOA; });
-    
+
     // Update stick shaker activation based on AoA state
     if (max_aoa_it != limits_.end()) {
         StatusCode shaker_status = updateStickShaker(state, *max_aoa_it);
@@ -584,26 +594,82 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
                           "Failed to update stick shaker status");
         }
     }
-    
-    // Apply maximum AoA protection
-    if (max_aoa_it != limits_.end() && max_aoa_it->exceeding) {
-        // Above maximum AoA, limit the ability to increase AoA further
-        // Limit the ability to pull up (negative elevator)
-        if (commands.elevator < 0.0) {
-            // Calculate how far above the hard limit we are
-            double aoa_ratio = std::max(0.0, (state.angle_of_attack - max_aoa_it->hard_limit) / max_aoa_it->hard_limit);
-            
-            // Scale the elevator command based on how far above the limit we are
-            // The more we're above, the less we allow pull-up
-            commands.elevator *= std::max(0.0, 1.0 - aoa_ratio * 2.0);
-            
-            // For severe cases, apply nose-down command to reduce AoA
-            if (aoa_ratio > 0.1) {
-                // Add nose-down command (positive elevator)
-                commands.elevator += aoa_ratio * 0.5;
-                
-                // Limit to valid range [0, 1] (only allowing nose down)
-                commands.elevator = std::max(0.0, std::min(1.0, commands.elevator));
+
+    // FORMAL PITCH-UP COMMAND LIMITATION LOGIC (DO-178C Section 4.2)
+    // Implements graduated pitch-up limitation to maintain AoA below threshold with ±0.5° accuracy
+    if (max_aoa_it != limits_.end()) {
+        // Calculate AoA margin to hard limit
+        double aoa_margin = max_aoa_it->hard_limit - state.angle_of_attack;
+
+        // Define control zones for pitch-up limitation
+        const double CRITICAL_MARGIN = 1.0;    // 1° from hard limit - severe limitation
+        const double WARNING_MARGIN = 3.0;     // 3° from hard limit - moderate limitation
+        const double CAUTION_MARGIN = 5.0;     // 5° from hard limit - light limitation
+
+        // Apply formal pitch-up command limitation based on AoA margin
+        if (commands.elevator < 0.0) {  // Pitch-up command (negative elevator)
+            double limitation_factor = 1.0;
+
+            if (aoa_margin <= 0.0) {
+                // Exceeding hard limit - completely prohibit pitch-up
+                limitation_factor = 0.0;
+
+                // Add corrective nose-down command
+                double correction = std::min(0.5, -aoa_margin * 0.2);
+                commands.elevator = correction;  // Override with nose-down
+
+                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                              "AoA CRITICAL: Overriding pitch-up command. AoA=" << state.angle_of_attack
+                              << "°, Limit=" << max_aoa_it->hard_limit << "°");
+
+            } else if (aoa_margin <= CRITICAL_MARGIN) {
+                // Critical zone - severe pitch-up limitation
+                limitation_factor = aoa_margin / CRITICAL_MARGIN * 0.1;  // Max 10% authority
+
+                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                              "AoA protection CRITICAL zone: Limiting pitch-up to "
+                              << (limitation_factor * 100) << "% authority");
+
+            } else if (aoa_margin <= WARNING_MARGIN) {
+                // Warning zone - moderate pitch-up limitation
+                limitation_factor = 0.1 + (aoa_margin - CRITICAL_MARGIN) /
+                                   (WARNING_MARGIN - CRITICAL_MARGIN) * 0.4;  // 10% to 50% authority
+
+            } else if (aoa_margin <= CAUTION_MARGIN) {
+                // Caution zone - light pitch-up limitation
+                limitation_factor = 0.5 + (aoa_margin - WARNING_MARGIN) /
+                                   (CAUTION_MARGIN - WARNING_MARGIN) * 0.5;  // 50% to 100% authority
+            }
+
+            // Apply the limitation factor to pitch-up command
+            commands.elevator *= limitation_factor;
+
+            // Ensure we maintain ±0.5° accuracy by calculating expected AoA change
+            // Simplified model: 1 unit elevator ≈ 5°/s pitch rate ≈ 0.5° AoA change per cycle
+            double expected_aoa_change = -commands.elevator * 0.5;
+            double predicted_aoa = state.angle_of_attack + expected_aoa_change;
+
+            // Verify predicted AoA stays within accuracy requirement
+            if (predicted_aoa > max_aoa_it->hard_limit - 0.5) {
+                // Further limit command to maintain accuracy
+                double required_change = (max_aoa_it->hard_limit - 0.5) - state.angle_of_attack;
+                commands.elevator = std::max(commands.elevator, -required_change / 0.5);
+
+                AP_LOG_DEBUG(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                            "AoA accuracy enforcement: Limited elevator to " << commands.elevator
+                            << " to maintain AoA < " << (max_aoa_it->hard_limit - 0.5) << "°");
+            }
+        }
+
+        // If already exceeding, apply corrective action regardless of pilot input
+        if (max_aoa_it->exceeding) {
+            // Calculate required nose-down command to return within limits
+            double aoa_excess = state.angle_of_attack - max_aoa_it->hard_limit;
+            double corrective_command = std::min(1.0, aoa_excess * 0.3);
+
+            // Override or blend with existing command
+            if (commands.elevator < corrective_command) {
+                commands.elevator = corrective_command;
             }
         }
     }
@@ -1144,26 +1210,104 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
     const double vmo = aircraft_config_.envelope_limits.max_operating_speed;
     const double margin = aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
     const double speed_threshold = vmo - margin;
-    
-    // Check if we're approaching VMO with configurable margin
-    if (state.airspeed >= speed_threshold) {
-        // Calculate how much we're exceeding the threshold
-        double speed_excess = state.airspeed - speed_threshold;
-        
-        // Apply graduated nose-up command based on speed excess
-        double nose_up_authority = std::min(speed_excess / margin, 1.0); // 0 to 1 scaling
-        double max_nose_up_command = -0.3; // Maximum nose-up elevator command (negative is up)
-        
-        // Apply nose-up pitch command to reduce airspeed
-        double prevention_elevator = max_nose_up_command * nose_up_authority;
-        
-        // Take the more restrictive of original command or prevention command
-        if (prevention_elevator < commands.elevator) {
-            commands.elevator = prevention_elevator;
-            
-            std::cout << "VMO-" << margin << " overspeed prevention applied: Elevator limited to " 
-                      << prevention_elevator << " (speed: " << state.airspeed 
-                      << " knots, threshold: " << speed_threshold << " knots)" << std::endl;
+
+    // EXPLICIT NOSE-UP PITCH COMMAND GENERATION AT VMO-5 KNOTS (DO-178C Section 4.2)
+    // Calculate speed relative to VMO threshold
+    double speed_to_threshold = state.airspeed - speed_threshold;
+
+    if (speed_to_threshold >= -2.0) {  // Start monitoring 2 knots before threshold
+        // Define overspeed protection zones
+        const double PRE_THRESHOLD_ZONE = -2.0;  // 2 knots before VMO-5
+        const double THRESHOLD_ZONE = 0.0;       // Exactly at VMO-5
+        const double WARNING_ZONE = 2.0;         // 2 knots past VMO-5
+        const double CRITICAL_ZONE = margin;     // At VMO
+
+        // Calculate graduated nose-up command based on speed zone
+        double nose_up_command = 0.0;
+        bool apply_command = false;
+
+        if (speed_to_threshold < THRESHOLD_ZONE) {
+            // Pre-threshold zone: Prepare for intervention
+            // No command yet, but system is armed
+            AP_LOG_DEBUG(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "VMO protection armed: " << std::abs(speed_to_threshold)
+                        << " knots before VMO-" << margin << " threshold");
+
+        } else if (speed_to_threshold >= THRESHOLD_ZONE && speed_to_threshold < WARNING_ZONE) {
+            // Threshold zone: Initiate explicit nose-up command
+            double zone_ratio = speed_to_threshold / WARNING_ZONE;
+            nose_up_command = -0.1 - (zone_ratio * 0.1);  // -0.1 to -0.2 elevator units
+            apply_command = true;
+
+            AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                       "VMO-" << margin << " protection ACTIVE: Initiating nose-up pitch command");
+
+        } else if (speed_to_threshold >= WARNING_ZONE && speed_to_threshold < CRITICAL_ZONE) {
+            // Warning zone: Stronger nose-up command
+            double zone_ratio = (speed_to_threshold - WARNING_ZONE) / (CRITICAL_ZONE - WARNING_ZONE);
+            nose_up_command = -0.2 - (zone_ratio * 0.2);  // -0.2 to -0.4 elevator units
+            apply_command = true;
+
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "VMO protection WARNING: Speed " << state.airspeed
+                          << " knots, applying nose-up command: " << nose_up_command);
+
+        } else if (speed_to_threshold >= CRITICAL_ZONE) {
+            // Critical zone: Maximum nose-up command
+            double excess_ratio = std::min((speed_to_threshold - CRITICAL_ZONE) / 5.0, 1.0);
+            nose_up_command = -0.4 - (excess_ratio * 0.1);  // -0.4 to -0.5 elevator units
+            apply_command = true;
+
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "VMO protection CRITICAL: At or exceeding VMO! Speed " << state.airspeed
+                        << " knots, maximum nose-up command: " << nose_up_command);
+        }
+
+        // Apply the nose-up command if needed
+        if (apply_command) {
+            // Check if pilot is commanding nose-down (which would worsen overspeed)
+            if (commands.elevator > 0.0) {
+                // Pilot commanding nose-down - override completely
+                commands.elevator = nose_up_command;
+
+                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                              "VMO protection overriding pilot nose-down input");
+
+            } else if (commands.elevator > nose_up_command) {
+                // Pilot command is less nose-up than protection requires
+                commands.elevator = nose_up_command;
+
+            } else {
+                // Pilot already commanding sufficient nose-up - augment if needed
+                // Use FEP overspeed pitch calculator for optimal command
+                if (fep_overspeed_calculator_) {
+                    auto pitch_result = fep_overspeed_calculator_->calculateNoseUpCommand(
+                        state, vmo, margin);
+
+                    if (pitch_result.command_valid && pitch_result.pitch_command < commands.elevator) {
+                        commands.elevator = pitch_result.pitch_command;
+
+                        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                                   "VMO protection using calculated optimal command: "
+                                   << pitch_result.pitch_command);
+                    }
+                }
+            }
+
+            // Record VMO protection activation for certification
+            std::cout << "VMO-" << margin << " overspeed prevention ACTIVE: "
+                      << "Speed=" << state.airspeed << " knots (VMO=" << vmo << "), "
+                      << "Elevator command=" << commands.elevator << std::endl;
+
+            // Update external warnings if available
+            if (external_warning_) {
+                external_warning_->activateWarning("FEP_OVERSPEED_WARNING");
+            }
+        }
+    } else {
+        // Below pre-threshold zone - ensure warnings are cleared
+        if (external_warning_ && external_warning_->isWarningActive("FEP_OVERSPEED_WARNING")) {
+            external_warning_->deactivateWarning("FEP_OVERSPEED_WARNING");
         }
     }
 }

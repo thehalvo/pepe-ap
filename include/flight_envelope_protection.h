@@ -20,6 +20,7 @@ class ExternalWarningInterface;
 class PilotOverrideManager;
 class FEPBankAngleCoordinator;
 class FEPInterventionLogic;
+class FEPOverspeedPitchCalculator;
 struct ProtectionStates;
     struct ProtectionStatus;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
@@ -410,6 +411,7 @@ private:
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
     std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator
     std::unique_ptr<FEPInterventionLogic> intervention_logic_;  // Enhanced intervention logic manager
+    std::unique_ptr<FEPOverspeedPitchCalculator> fep_overspeed_calculator_;  // Overspeed pitch command calculator
     
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
