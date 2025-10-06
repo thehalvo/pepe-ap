@@ -17,6 +17,11 @@ class FEPVMOMarginVerifier;
 class FEPOverspeedPitchCalculator;
 class FEPHazardMapper;
 class HazardAnalysisMapper;
+class FEP_ARP4754A_Mapping;
+
+namespace safety {
+    class SystemSafetyAssessment;
+}  // namespace safety
 
 /**
  * @brief Enhanced protection result with certification metrics
@@ -40,6 +45,10 @@ struct EnhancedProtectionResult {
     
     // Hazard mitigation
     std::vector<std::pair<std::string, bool>> hazards_mitigated;
+
+    // ARP4754A compliance
+    bool arp4754a_compliant = false;
+    std::vector<std::string> arp4754a_hazards_tracked;
 };
 
 /**
@@ -56,11 +65,13 @@ public:
      * @brief Constructor
      * @param fep Flight envelope protection system
      * @param hazard_mapper System hazard analysis mapper
+     * @param ssa System safety assessment
      * @param config Aircraft configuration
      */
     FEPEnhancedIntegration(
         std::shared_ptr<FlightEnvelopeProtection> fep,
         std::shared_ptr<HazardAnalysisMapper> hazard_mapper,
+        std::shared_ptr<safety::SystemSafetyAssessment> ssa,
         const AircraftConfiguration& config);
     
     /**
@@ -129,6 +140,7 @@ private:
     
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<HazardAnalysisMapper> hazard_mapper_;
+    std::shared_ptr<safety::SystemSafetyAssessment> ssa_;
     AircraftConfiguration aircraft_config_;
     
     // Enhanced components
@@ -136,7 +148,8 @@ private:
     std::unique_ptr<FEPVMOMarginVerifier> vmo_verifier_;
     std::unique_ptr<FEPOverspeedPitchCalculator> pitch_calculator_;
     std::unique_ptr<FEPHazardMapper> fep_hazard_mapper_;
-    
+    std::unique_ptr<FEP_ARP4754A_Mapping> arp4754a_mapper_;
+
     bool integration_active_;
 };
 

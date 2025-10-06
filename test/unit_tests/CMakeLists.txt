@@ -49,6 +49,22 @@ target_link_libraries(test_speed_intervention_system
 
 add_test(NAME SpeedInterventionSystemTest COMMAND test_speed_intervention_system)
 
+# Build FEP ARP4754A mapping tests
+add_executable(test_fep_arp4754a_mapping
+    test_fep_arp4754a_mapping.cpp
+)
+
+target_link_libraries(test_fep_arp4754a_mapping
+    gtest
+    gtest_main
+    flight_envelope_protection
+    hazard_analysis
+    system_safety_assessment
+    certification
+)
+
+add_test(NAME FEP_ARP4754A_MappingTest COMMAND test_fep_arp4754a_mapping)
+
 # Build mock hardware tests
 add_executable(mock_hardware_tests 
     mock_hardware_tests.cpp
