@@ -52,3 +52,17 @@ target_link_libraries(aoa_reduction_rate_test PRIVATE
 
 # Register the test
 add_test(NAME aoa_reduction_rate_test COMMAND aoa_reduction_rate_test)
+
+# SPS Reversionary Behavior unit tests
+add_executable(sps_reversionary_behavior_test sps_reversionary_behavior_test.cpp)
+target_link_libraries(sps_reversionary_behavior_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stall_protection
+    autopilot_flight_director_lib
+    flight_control_computers_lib
+    mock_hardware_lib
+)
+
+# Register the test
+add_test(NAME sps_reversionary_behavior_test COMMAND sps_reversionary_behavior_test)

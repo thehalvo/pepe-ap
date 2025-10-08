@@ -3,6 +3,9 @@ add_library(stall_protection STATIC
     standard_sps.cpp
     enhanced_stall_protection.cpp
     stall_protection_metrics.cpp
+    sps_reversionary_coordinator.cpp
+    enhanced_sps_notification.cpp
+    sps_timing_validator.cpp
 )
 
 # Add include path for this component
