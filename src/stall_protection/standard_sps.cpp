@@ -4,6 +4,7 @@
 #include "flight_envelope_calculator.h"
 #include "actuator_interface.h"
 #include "data_fusion.h"
+#include "stick_pusher_force_calibration.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -72,7 +73,10 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     
     // Initialize predictive stall detector
     stall_detector_ = createPredictiveStallDetector();
-    
+
+    // Initialize force calibration system
+    force_calibration_ = createForceCalibration(config);
+
     // Initialize warning duration tracker
     warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
     warning_duration_tracker_.accumulated_duration_sec = 0.0;
@@ -191,7 +195,16 @@ StatusCode StandardSPS::initialize() {
         std::cout << "Warning: Hardware interfaces initialization failed, using software simulation" << std::endl;
         // Continue with software simulation mode
     }
-    
+
+    // Initialize force calibration system
+    if (force_calibration_) {
+        StatusCode cal_status = force_calibration_->initialize();
+        if (cal_status != StatusCode::OK) {
+            std::cout << "Warning: Force calibration initialization failed, using default values" << std::endl;
+            // Continue with default force values
+        }
+    }
+
     return StatusCode::OK;
 }
 
@@ -890,35 +903,95 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
                       << " deg, Protection margin: " << protection_margin_ << " deg" << std::endl;
         }
         
-        // Calculate force based on proximity to stall AoA with minimum effective force
-        double normalized_margin = std::max(0.0, filtered_aoa_margin_ / protection_margin_);
-        stick_pusher_.force = 0.5 + 0.5 * (1.0 - normalized_margin);
-        
-        // Ensure minimum pusher force for effective AoA reduction
-        stick_pusher_.force = std::max(0.3, stick_pusher_.force);
-        
-        // Use hardware interface if available
-        if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
-            // Apply force modulation based on configuration
-            double modulation_amplitude = 0.0;
-            double modulation_frequency = 0.0;
-            
-            // Add buffet simulation near stall
-            if (filtered_aoa_margin_ < protection_margin_ * 0.5) {
-                modulation_amplitude = 0.1 + 0.1 * (1.0 - normalized_margin);
-                modulation_frequency = 8.0 + 4.0 * (1.0 - normalized_margin); // 8-12 Hz
+        // Use calibrated force system if available
+        if (force_calibration_) {
+            // Prepare flight condition parameters
+            FlightConditionParameters conditions;
+            conditions.altitude_ft = state.altitude;
+            conditions.temperature_c = state.temperature_c;
+            conditions.weight_lbs = state.weight_lbs;
+            conditions.cg_position_mac = state.cg_mac;
+            conditions.bank_angle_deg = state.bank_angle;
+            conditions.load_factor_g = state.load_factor_g;
+            conditions.engine_failure = (state.num_engines_operating < aircraft_config_.num_engines);
+            conditions.crosswind_component_kt = state.wind_crosswind_kt;
+            conditions.ice_accretion_factor = ice_contamination_factor_;
+
+            // Determine flight phase
+            ForceSchedulePhase phase = ForceSchedulePhase::CRUISE;
+            if (state.altitude < 1000.0 && state.weight_lbs > aircraft_config_.mtow_lbs * 0.9) {
+                phase = ForceSchedulePhase::TAKEOFF;
+            } else if (state.gear_extended && state.flap_position_deg > 20.0) {
+                phase = state.altitude < 500.0 ? ForceSchedulePhase::LANDING : ForceSchedulePhase::APPROACH;
+            } else if (approach_phase_active_) {
+                phase = ForceSchedulePhase::APPROACH;
             }
-            
-            // Activate hardware pusher
-            stick_pusher_hw_->activatePusher(
-                stick_pusher_.force * 0.3,  // Initial force (30% of target)
-                1.5,                         // Ramp rate (0 to full in ~0.67 seconds)
-                stick_pusher_.force          // Maximum force
+
+            // Calculate calibrated force
+            ForceCalibrationPoint calibration = force_calibration_->calculateCalibratedForce(
+                filtered_aoa_margin_,
+                conditions,
+                state.flap_position_deg,
+                state.gear_extended,
+                phase
             );
-            
-            // Apply modulation if needed
-            if (modulation_amplitude > 0.0) {
-                stick_pusher_hw_->applyForceModulation(modulation_amplitude, modulation_frequency);
+
+            // Apply calibrated values
+            stick_pusher_.force = calibration.base_force;
+
+            // Use hardware interface if available
+            if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
+                // Activate hardware pusher with calibrated parameters
+                stick_pusher_hw_->activatePusher(
+                    calibration.base_force * calibration.initial_force_ratio,
+                    1.0 / calibration.ramp_time_sec,  // Convert to rate
+                    calibration.base_force
+                );
+
+                // Apply calibrated modulation for buffet
+                if (calibration.modulation_amplitude > 0.0) {
+                    stick_pusher_hw_->applyForceModulation(
+                        calibration.modulation_amplitude,
+                        calibration.modulation_frequency
+                    );
+                }
+            }
+
+            std::cout << "Stick pusher using calibrated force: " << stick_pusher_.force
+                      << " (Phase: " << static_cast<int>(phase)
+                      << ", Alt: " << state.altitude
+                      << "ft, Weight: " << state.weight_lbs << "lbs)" << std::endl;
+        } else {
+            // Fallback to simple force calculation
+            double normalized_margin = std::max(0.0, filtered_aoa_margin_ / protection_margin_);
+            stick_pusher_.force = 0.5 + 0.5 * (1.0 - normalized_margin);
+
+            // Ensure minimum pusher force for effective AoA reduction
+            stick_pusher_.force = std::max(0.3, stick_pusher_.force);
+
+            // Use hardware interface if available
+            if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
+                // Apply force modulation based on configuration
+                double modulation_amplitude = 0.0;
+                double modulation_frequency = 0.0;
+
+                // Add buffet simulation near stall
+                if (filtered_aoa_margin_ < protection_margin_ * 0.5) {
+                    modulation_amplitude = 0.1 + 0.1 * (1.0 - normalized_margin);
+                    modulation_frequency = 8.0 + 4.0 * (1.0 - normalized_margin); // 8-12 Hz
+                }
+
+                // Activate hardware pusher
+                stick_pusher_hw_->activatePusher(
+                    stick_pusher_.force * 0.3,  // Initial force (30% of target)
+                    1.5,                         // Ramp rate (0 to full in ~0.67 seconds)
+                    stick_pusher_.force          // Maximum force
+                );
+
+                // Apply modulation if needed
+                if (modulation_amplitude > 0.0) {
+                    stick_pusher_hw_->applyForceModulation(modulation_amplitude, modulation_frequency);
+                }
             }
             
             // Check for pilot override

@@ -6,6 +6,7 @@ add_library(stall_protection STATIC
     sps_reversionary_coordinator.cpp
     enhanced_sps_notification.cpp
     sps_timing_validator.cpp
+    stick_pusher_force_calibration.cpp
 )
 
 # Add include path for this component

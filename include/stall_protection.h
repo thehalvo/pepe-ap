@@ -699,6 +699,9 @@ private:
     std::unique_ptr<class StickPusherInterface> stick_pusher_hw_;
     std::unique_ptr<class StickShakerInterface> stick_shaker_hw_;
     bool hardware_interfaces_initialized_;
+
+    // Force calibration system
+    std::unique_ptr<class StickPusherForceCalibration> force_calibration_;
     
     // Configuration-specific stall characteristics
     struct ConfigurationStallData {

@@ -66,3 +66,15 @@ target_link_libraries(sps_reversionary_behavior_test PRIVATE
 
 # Register the test
 add_test(NAME sps_reversionary_behavior_test COMMAND sps_reversionary_behavior_test)
+
+# Stick Pusher Force Calibration unit tests
+add_executable(stick_pusher_force_calibration_test stick_pusher_force_calibration_test.cpp)
+target_link_libraries(stick_pusher_force_calibration_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stall_protection
+    flight_control_computers_lib
+)
+
+# Register the test
+add_test(NAME stick_pusher_force_calibration_test COMMAND stick_pusher_force_calibration_test)
