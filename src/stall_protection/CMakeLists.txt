@@ -7,6 +7,8 @@ add_library(stall_protection STATIC
     enhanced_sps_notification.cpp
     sps_timing_validator.cpp
     stick_pusher_force_calibration.cpp
+    sps_mcdc_coverage_reporter.cpp
+    sps_fep_coordination_verifier.cpp
 )
 
 # Add include path for this component

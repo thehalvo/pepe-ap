@@ -351,3 +351,26 @@ target_link_libraries(windshear_escape_guidance_test
 )
 
 add_test(NAME WindshearEscapeGuidanceTest COMMAND windshear_escape_guidance_test)
+
+# SPS-FEP Coordination Verification Test
+add_executable(test_sps_fep_coordination_verification
+    test_sps_fep_coordination_verification.cpp
+    ${CMAKE_SOURCE_DIR}/src/stall_protection/sps_fep_coordination_verifier.cpp
+)
+
+target_include_directories(test_sps_fep_coordination_verification
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+)
+
+target_link_libraries(test_sps_fep_coordination_verification
+    gtest
+    gtest_main
+    pthread
+    stall_protection
+    flight_envelope_protection
+    certification
+)
+
+add_test(NAME SPSFEPCoordinationVerificationTest COMMAND test_sps_fep_coordination_verification)

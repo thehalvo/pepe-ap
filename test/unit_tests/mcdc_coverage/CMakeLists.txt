@@ -61,6 +61,22 @@ target_link_libraries(mcdc_sps_comprehensive_test
     ${CMAKE_THREAD_LIBS_INIT}
 )
 
+# MC/DC test for SPS MC/DC Coverage Reporter
+add_executable(test_sps_mcdc_coverage_reporter
+    test_sps_mcdc_coverage_reporter.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/sps_mcdc_coverage_reporter.cpp
+    ${PROJECT_SOURCE_DIR}/src/stall_protection/standard_sps.cpp
+    ${PROJECT_SOURCE_DIR}/src/certification/mcdc_coverage_tool_adapter.cpp
+    ${PROJECT_SOURCE_DIR}/src/certification.cpp
+    ${PROJECT_SOURCE_DIR}/test/test_utils.cpp
+)
+
+target_link_libraries(test_sps_mcdc_coverage_reporter
+    gtest_main
+    stall_protection
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+
 # MC/DC test for Flight Control Computers
 add_executable(mcdc_fcc_test
     mcdc_fcc_test.cpp
