@@ -90,3 +90,18 @@ set_target_properties(advanced_autopilot_modes_example
     PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
 )
+
+# Certification System Demo
+add_executable(certification_system_demo
+    certification_system_demo.cpp
+)
+
+target_link_libraries(certification_system_demo
+    autopilot_system
+    certification
+)
+
+set_target_properties(certification_system_demo
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
+)
