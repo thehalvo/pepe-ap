@@ -218,6 +218,13 @@ public:
      * @return true if report was generated successfully
      */
     bool generateJitterReport(const std::string& filename) const;
+
+    /**
+     * @brief Generate sensor timing compliance report
+     * @param filename Output file name
+     * @return true if report was generated successfully
+     */
+    bool generateSensorTimingReport(const std::string& filename) const;
     
     /**
      * @brief Set flight envelope protection system

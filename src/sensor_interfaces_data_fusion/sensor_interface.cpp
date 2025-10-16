@@ -1,5 +1,6 @@
 #include "sensor_interface.h"
 #include "timing_validation.h"
+#include "sensor_timing_validation.h"
 #include <algorithm>
 #include <iostream>
 
@@ -63,7 +64,28 @@ SensorInterface::~SensorInterface() {
 
 StatusCode SensorInterface::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
+    // Initialize enhanced sensor timing validation system
+    auto& sensor_timing_validator = SensorTimingValidation::getInstance();
+    if (sensor_timing_validator.initialize() != StatusCode::OK) {
+        std::cerr << "Failed to initialize sensor timing validation" << std::endl;
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    // Enable real-time monitoring for timing validation
+    sensor_timing_validator.enableRealTimeMonitoring(true);
+
+    // Set timing violation callback for critical events
+    sensor_timing_validator.setViolationCallback(
+        [](const SensorTimingValidation::TimingViolationEvent& event) {
+            AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACES,
+                           "Critical sensor timing violation: %s sensor %s - %s %.2f ms (required %.2f ms)",
+                           event.sensor_id.c_str(), event.violation_type.c_str(),
+                           event.critical ? "CRITICAL" : "WARNING",
+                           event.measured_value, event.required_value);
+        }
+    );
+
     // Initialize time synchronization manager
     if (time_sync_manager_->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize time synchronization manager" << std::endl;
@@ -81,10 +103,13 @@ StatusCode SensorInterface::initialize() {
         } else {
             // Register sensor for time synchronization (assume 40 Hz nominal rate)
             time_sync_manager_->registerSensor(sensor->getName(), 40.0);
+
+            // Register sensor for explicit timing validation (50 Hz nominal for FCCs)
+            sensor_timing_validator.registerSensor(sensor->getName(), "airdata");
         }
     }
     
-    // Initialize inertial sensors and register them for time sync  
+    // Initialize inertial sensors and register them for time sync
     for (auto& sensor : inertial_sensors_) {
         if (sensor->initialize() != StatusCode::OK) {
             all_initialized = false;
@@ -92,6 +117,9 @@ StatusCode SensorInterface::initialize() {
         } else {
             // Register sensor for time synchronization (assume 40 Hz nominal rate)
             time_sync_manager_->registerSensor(sensor->getName(), 40.0);
+
+            // Register sensor for explicit timing validation (50 Hz nominal for FCCs)
+            sensor_timing_validator.registerSensor(sensor->getName(), "inertial");
         }
     }
     
@@ -195,7 +223,10 @@ StatusCode SensorInterface::update() {
     // Start comprehensive timing validation per DO-178C Section 3.2
     VALIDATE_FCC_TIMING("SensorInterface", "update");
     auto timingValidator = TimingValidation::getInstance().createValidator("SensorInterface", "update");
-    
+
+    // Get sensor timing validation instance for explicit 50Hz monitoring
+    auto& sensor_timing_validator = SensorTimingValidation::getInstance();
+
     auto update_start_time = std::chrono::steady_clock::now();
     
     // FORMAL 40Hz RATE VALIDATION - Critical for DO-178C Section 3.2 compliance
@@ -216,14 +247,31 @@ StatusCode SensorInterface::update() {
     current_measurement.sensor_read_start = sensor_read_start;
     
     for (auto& sensor : air_data_sensors_) {
+        // Create real-time monitor for this sensor
+        auto sensor_monitor = sensor_timing_validator.createMonitor(sensor->getName());
+
+        // Record sensor read start
+        sensor_monitor->recordReadStart();
         auto single_sensor_start = std::chrono::steady_clock::now();
+
+        // Read the sensor
         sensor->read();
+
+        // Record validation start (minimal processing between read and validation)
+        sensor_monitor->recordValidationStart();
+
         auto single_sensor_time = std::chrono::steady_clock::now() - single_sensor_start;
         double sensorReadTimeMs = std::chrono::duration<double, std::milli>(single_sensor_time).count();
-        
+
         // Validate individual sensor read time per Section 3.2 (should be << 25ms for 40Hz)
         VALIDATE_SENSOR_PROCESSING(sensor->getName(), sensorReadTimeMs);
-        
+
+        // Enforce 50Hz nominal update rate for this sensor
+        sensor_timing_validator.enforceNominalUpdateRate(sensor->getName());
+
+        // Record processing end for this sensor
+        sensor_monitor->recordProcessingEnd();
+
         if (time_sync_enabled_ && sensor->isValid()) {
             // Create timestamped sensor data for time synchronization
             TimestampedSensorData timestamped_data;
@@ -245,14 +293,31 @@ StatusCode SensorInterface::update() {
     timingValidator.recordPhase("air_data_sensors_complete");
     
     for (auto& sensor : inertial_sensors_) {
+        // Create real-time monitor for this sensor
+        auto sensor_monitor = sensor_timing_validator.createMonitor(sensor->getName());
+
+        // Record sensor read start
+        sensor_monitor->recordReadStart();
         auto single_sensor_start = std::chrono::steady_clock::now();
+
+        // Read the sensor
         sensor->read();
+
+        // Record validation start
+        sensor_monitor->recordValidationStart();
+
         auto single_sensor_time = std::chrono::steady_clock::now() - single_sensor_start;
         double sensorReadTimeMs = std::chrono::duration<double, std::milli>(single_sensor_time).count();
-        
+
         // Validate individual sensor read time per Section 3.2 (should be << 25ms for 40Hz)
         VALIDATE_SENSOR_PROCESSING(sensor->getName(), sensorReadTimeMs);
-        
+
+        // Enforce 50Hz nominal update rate for this sensor
+        sensor_timing_validator.enforceNominalUpdateRate(sensor->getName());
+
+        // Record processing end for this sensor
+        sensor_monitor->recordProcessingEnd();
+
         if (time_sync_enabled_ && sensor->isValid()) {
             // Create timestamped sensor data for time synchronization
             TimestampedSensorData timestamped_data;
@@ -645,16 +710,51 @@ StatusCode SensorInterface::update() {
     // Validate the sensor data with fault detection timing validation per Section 3.1 (≤ 200ms)
     auto validation_start = std::chrono::steady_clock::now();
     current_measurement.validation_start = validation_start;
-    
-    // Calculate and validate data fusion phase latency  
+
+    // Calculate and validate data fusion phase latency
     double fusion_time = std::chrono::duration<double, std::milli>(validation_start - fusion_start).count();
     current_measurement.fusion_latency_ms = fusion_time;
-    
+
     if (fusion_time > 15.0) {  // Fusion should be fast
         std::cerr << "WARNING: Data fusion phase exceeded 15ms: " << fusion_time << "ms" << std::endl;
     }
-    
-    bool dataValid = validateSensorData(new_sensor_data);
+
+    // CHECK SENSOR TIMING COMPLIANCE before data validation
+    bool timing_compliant = true;
+    for (const auto& sensor : air_data_sensors_) {
+        if (!sensor_timing_validator.isSensorCompliant(sensor->getName())) {
+            std::cerr << "CRITICAL: Sensor " << sensor->getName() << " timing requirements not met" << std::endl;
+            timing_compliant = false;
+
+            // Get timing margins to understand the violation
+            auto margins = sensor_timing_validator.getTimingMargins(sensor->getName());
+            for (const auto& [requirement, margin] : margins) {
+                if (margin < 0) {
+                    std::cerr << "  - " << requirement << " margin: " << margin << "%" << std::endl;
+                }
+            }
+        }
+    }
+
+    for (const auto& sensor : inertial_sensors_) {
+        if (!sensor_timing_validator.isSensorCompliant(sensor->getName())) {
+            std::cerr << "CRITICAL: Sensor " << sensor->getName() << " timing requirements not met" << std::endl;
+            timing_compliant = false;
+        }
+    }
+
+    // Check overall system timing compliance
+    if (!sensor_timing_validator.isSystemCompliant()) {
+        std::cerr << "CRITICAL: Overall sensor timing system not compliant" << std::endl;
+        sensor_fault_status_ |= FAULT_UPDATE_RATE | FAULT_PIPELINE_LATENCY;
+    }
+
+    // Validate fault detection timing
+    if (!sensor_timing_validator.validateFaultDetectionTiming(0.0)) {  // Will be updated below
+        sensor_fault_status_ |= FAULT_FAULT_DETECTION_TIME;
+    }
+
+    bool dataValid = validateSensorData(new_sensor_data) && timing_compliant;
     auto validation_end = std::chrono::steady_clock::now();
     current_measurement.pipeline_end = validation_end;
     
@@ -1549,11 +1649,118 @@ StatusCode SensorInterface::startPeriodicBIT() {
 
 void SensorInterface::stopPeriodicBIT() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     if (periodic_bit_) {
         AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Stopping periodic built-in tests");
         periodic_bit_->stopPeriodicTesting();
     }
+}
+
+bool SensorInterface::generateSensorTimingComplianceReport(const std::string& filename) const {
+    auto& sensor_timing_validator = SensorTimingValidation::getInstance();
+
+    // Generate comprehensive compliance report
+    bool report_generated = sensor_timing_validator.generateComplianceReport(filename);
+
+    if (report_generated) {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+                   "Generated sensor timing compliance report: %s", filename.c_str());
+
+        // Also export detailed timing data for analysis
+        std::string data_filename = filename + ".csv";
+        sensor_timing_validator.exportTimingData(data_filename);
+
+        // Get system health for summary
+        auto health = sensor_timing_validator.getSystemHealth();
+
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+                   "Sensor Timing Compliance Summary:");
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+                   " - Overall Compliant: %s", health.overall_compliant ? "YES" : "NO");
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+                   " - System Min Rate: %.1f Hz (required: %.1f Hz)",
+                   health.system_min_rate_hz, SensorTimingValidation::MIN_SENSOR_UPDATE_RATE_HZ);
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+                   " - System Max Latency: %.1f ms (limit: %.1f ms)",
+                   health.system_max_latency_ms, SensorTimingValidation::MAX_PIPELINE_LATENCY_MS);
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+                   " - Total Violations: Rate=%d, Latency=%d, Loop=%d",
+                   health.total_rate_violations, health.total_latency_violations,
+                   health.total_loop_delay_violations);
+
+        // Check certification status
+        if (health.overall_compliant) {
+            AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+                       "DO-178C DAL A Timing Requirements: PASS");
+        } else {
+            AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACES,
+                           "DO-178C DAL A Timing Requirements: FAIL - Not compliant for certification");
+        }
+    } else {
+        AP_LOG_ERROR(Subsystem::SENSOR_INTERFACES,
+                    "Failed to generate sensor timing compliance report");
+    }
+
+    return report_generated;
+}
+
+std::unordered_map<std::string, SensorTimingValidation::SensorTimingStatistics>
+SensorInterface::getSensorTimingStats() const {
+    auto& sensor_timing_validator = SensorTimingValidation::getInstance();
+    std::unordered_map<std::string, SensorTimingValidation::SensorTimingStatistics> stats;
+
+    // Get statistics for all registered sensors
+    for (const auto& sensor : air_data_sensors_) {
+        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
+    }
+
+    for (const auto& sensor : inertial_sensors_) {
+        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
+    }
+
+    for (const auto& sensor : weather_radar_sensors_) {
+        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
+    }
+
+    for (const auto& sensor : radio_altimeter_sensors_) {
+        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
+    }
+
+    for (const auto& sensor : windshear_detection_sensors_) {
+        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
+    }
+
+    return stats;
+}
+
+bool SensorInterface::isSensorTimingCompliant() const {
+    auto& sensor_timing_validator = SensorTimingValidation::getInstance();
+
+    // Check overall system compliance
+    bool system_compliant = sensor_timing_validator.isSystemCompliant();
+
+    if (!system_compliant) {
+        AP_LOG_WARNING(Subsystem::SENSOR_INTERFACES,
+                      "Sensor timing not compliant with DO-178C requirements");
+
+        // Get recent violations for diagnostics
+        auto violations = sensor_timing_validator.getRecentViolations("", 10);
+        for (const auto& violation : violations) {
+            AP_LOG_WARNING(Subsystem::SENSOR_INTERFACES,
+                          "Recent violation: %s sensor %s - %s: %.2f ms (required: %.2f ms)",
+                          violation.sensor_id.c_str(), violation.violation_type.c_str(),
+                          violation.critical ? "CRITICAL" : "WARNING",
+                          violation.measured_value, violation.required_value);
+        }
+    }
+
+    // Also check our internal timing compliance
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool internal_compliant = performance_metrics_.timing_compliance &&
+                             rate_monitor_.rate_compliant &&
+                             latency_monitor_.latency_compliant;
+
+    return system_compliant && internal_compliant;
 }
 
 } // namespace ap

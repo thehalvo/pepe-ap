@@ -10,11 +10,13 @@
 #include "sensor_fallback_manager.h"
 #include "sensor_validation_manager.h"
 #include "sensor_periodic_bit.h"
+#include "sensor_timing_validation.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 namespace ap {
 
@@ -617,6 +619,25 @@ public:
      * @brief Stop periodic built-in tests
      */
     void stopPeriodicBIT();
+
+    /**
+     * @brief Generate sensor timing compliance report
+     * @param filename Output report filename
+     * @return true if report generated successfully
+     */
+    bool generateSensorTimingComplianceReport(const std::string& filename) const;
+
+    /**
+     * @brief Get current sensor timing statistics
+     * @return Map of sensor ID to timing statistics
+     */
+    std::unordered_map<std::string, SensorTimingValidation::SensorTimingStatistics> getSensorTimingStats() const;
+
+    /**
+     * @brief Check if sensor timing is compliant for DO-178C certification
+     * @return true if all timing requirements are met
+     */
+    bool isSensorTimingCompliant() const;
 
 private:
     /**

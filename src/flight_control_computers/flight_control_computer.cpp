@@ -10,6 +10,7 @@
 #include "bit_scheduler.h"
 #include "timing_validation.h"
 #include "fcc_certification_manager.h"
+#include "sensor_timing_validation.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -541,29 +542,79 @@ void FlightControlComputer::controlLoop() {
 
 // Process sensor data and update internal state
 StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_data) {
+    AP_REQUIREMENT_TRACE("FCC-1.2", "Process validated sensor inputs at nominal 50Hz update rate");
+
     // Check for valid sensor data
     if (!sensor_data.airspeed_valid || !sensor_data.altitude_valid || !sensor_data.attitude_valid) {
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
                      "Invalid sensor data: airspeed=" + std::to_string(sensor_data.airspeed_valid) +
                      ", altitude=" + std::to_string(sensor_data.altitude_valid) +
                      ", attitude=" + std::to_string(sensor_data.attitude_valid));
-        
+
         // Record error in performance metrics
-        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT, 
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
                          "FlightControlComputer", "invalidSensorData");
-        
+
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
-    
+
+    // VALIDATE SENSOR TIMING COMPLIANCE - Critical for 50Hz requirement
+    auto& sensor_timing_validator = SensorTimingValidation::getInstance();
+
+    // Check if sensor timing system is compliant
+    if (!sensor_timing_validator.isSystemCompliant()) {
+        AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
+                      "Sensor timing validation failed - system not meeting 50Hz requirement");
+
+        // Get system health for detailed diagnostics
+        auto timing_health = sensor_timing_validator.getSystemHealth();
+
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "Sensor timing issues - Min rate: %.1f Hz (required: %.1f Hz), "
+                      "Max latency: %.1f ms (limit: %.1f ms)",
+                      timing_health.system_min_rate_hz,
+                      SensorTimingValidation::NOMINAL_SENSOR_UPDATE_RATE_HZ,
+                      timing_health.system_max_latency_ms,
+                      SensorTimingValidation::MAX_PIPELINE_LATENCY_MS);
+
+        // Record timing compliance metrics
+        AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 0.0,
+                        MetricUnit::BOOLEAN, "FlightControlComputer", "sensorTimingCompliant");
+
+        // Check critical timing violations
+        if (timing_health.critical_timing_events > 0) {
+            AP_FCC_ERROR(FCCErrors::CRITICAL_TIMING_VIOLATION,
+                        "Critical sensor timing violations detected: " +
+                        std::to_string(timing_health.critical_timing_events) + " events");
+
+            // For critical violations, we may need to enter degraded mode
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+    } else {
+        // Timing is compliant - record success
+        AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 1.0,
+                        MetricUnit::BOOLEAN, "FlightControlComputer", "sensorTimingCompliant");
+    }
+
+    // Validate specific sensor timing (FCC requires all critical sensors at 50Hz)
+    bool airspeed_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("airspeed_primary");
+    bool altitude_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("altitude_primary");
+    bool attitude_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("attitude_primary");
+
+    if (!airspeed_timing_ok || !altitude_timing_ok || !attitude_timing_ok) {
+        AP_FCC_WARNING(FCCErrors::SENSOR_UPDATE_RATE_VIOLATION,
+                      "One or more critical sensors not meeting 50Hz update rate");
+    }
+
     // In a real implementation, we would validate sensor data,
     // cross-check multiple sensor sources, apply filters, etc.
-    
+
     // Simply update the current state
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         current_state_ = sensor_data.state;
     }
-    
+
     return StatusCode::OK;
 }
 
@@ -1313,50 +1364,122 @@ bool FlightControlComputer::generateJitterReport(const std::string& filename) co
 }
 
 // Record jitter metrics for the control loop
-void FlightControlComputer::recordJitterMetrics(const TimePoint& scheduled_time, 
+void FlightControlComputer::recordJitterMetrics(const TimePoint& scheduled_time,
                                                const TimePoint& actual_time) {
     using namespace std::chrono;
-    
+
     // Record cycle start in jitter analyzer
     double jitter_ns = JitterAnalysis::getInstance().recordCycleStart(
         control_loop_name_, actual_time);
-    
+
     // Update max observed jitter if necessary
     double abs_jitter_ns = std::abs(jitter_ns);
     double current_max = max_observed_jitter_ns_.load();
     if (abs_jitter_ns > current_max) {
         max_observed_jitter_ns_.store(abs_jitter_ns);
     }
-    
+
     // Record jitter as a performance metric
     AP_RECORD_METRIC(MetricType::JITTER, jitter_ns,
                      MetricUnit::NANOSECONDS, "FlightControlComputer", "controlLoopJitter");
-    
+
     // Perform jitter impact assessment periodically (every 100 cycles)
     static int assessment_counter = 0;
     if (++assessment_counter >= 100) {
         assessment_counter = 0;
-        
+
         // Get impact assessment
-        JitterImpactAssessment impact = 
+        JitterImpactAssessment impact =
             JitterAnalysis::getInstance().assessJitterImpact(control_loop_name_);
-        
+
         // Record impact metrics
         AP_RECORD_METRIC(MetricType::STABILITY_MARGIN, impact.stability_margin_reduction,
                          MetricUnit::PERCENTAGE, "FlightControlComputer", "jitterStabilityImpact");
-        
+
         // Log if impact is significant
         if (impact.stability_margin_reduction > 5.0) {
             AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "Jitter is reducing stability margins by " + 
+                          "Jitter is reducing stability margins by " +
                           std::to_string(impact.stability_margin_reduction) + "%");
         }
     }
-    
+
     // After executing the control loop cycle, record the execution duration
     auto end_time = steady_clock::now();
     double duration_ns = duration_cast<nanoseconds>(end_time - actual_time).count();
     JitterAnalysis::getInstance().recordExecutionDuration(control_loop_name_, duration_ns);
+}
+
+// Generate sensor timing compliance report for certification
+bool FlightControlComputer::generateSensorTimingReport(const std::string& filename) const {
+    AP_REQUIREMENT_TRACE("FCC-1.2", "Document sensor processing at nominal 50Hz update rate");
+
+    auto& sensor_timing_validator = SensorTimingValidation::getInstance();
+
+    // Generate comprehensive sensor timing compliance report
+    bool report_generated = sensor_timing_validator.generateComplianceReport(filename);
+
+    if (report_generated) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Generated FCC sensor timing compliance report: %s", filename.c_str());
+
+        // Also export detailed timing data for analysis
+        std::string data_filename = filename + ".csv";
+        sensor_timing_validator.exportTimingData(data_filename);
+
+        // Get system health for summary
+        auto health = sensor_timing_validator.getSystemHealth();
+
+        // Log certification-critical information
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "=== FCC SENSOR TIMING COMPLIANCE SUMMARY ===");
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "System Compliant: %s", health.overall_compliant ? "YES" : "NO");
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Minimum Update Rate: %.1f Hz (Requirement: %.1f Hz)",
+                    health.system_min_rate_hz, SensorTimingValidation::NOMINAL_SENSOR_UPDATE_RATE_HZ);
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Maximum Pipeline Latency: %.1f ms (Limit: %.1f ms)",
+                    health.system_max_latency_ms, SensorTimingValidation::MAX_PIPELINE_LATENCY_MS);
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Maximum Loop Delay: %.1f ms (Limit: %.1f ms)",
+                    health.system_max_loop_delay_ms, SensorTimingValidation::MAX_LOOP_DELAY_MS);
+
+        // Check specific FCC timing requirements
+        bool fcc_timing_compliant = health.overall_compliant &&
+                                   health.system_min_rate_hz >= 50.0 &&  // FCC requires 50Hz
+                                   health.system_max_loop_delay_ms <= 40.0;  // FCC requires ≤40ms
+
+        if (fcc_timing_compliant) {
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                        "FCC TIMING REQUIREMENTS: PASS - Ready for DO-178C DAL A certification");
+        } else {
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "FCC TIMING REQUIREMENTS: FAIL - Not compliant for DO-178C DAL A certification");
+        }
+
+        // Log specific sensor compliance for critical FCC sensors
+        for (const auto& [sensor_id, compliant] : health.sensor_compliance) {
+            if (sensor_id.find("airspeed") != std::string::npos ||
+                sensor_id.find("altitude") != std::string::npos ||
+                sensor_id.find("attitude") != std::string::npos) {
+                AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                            "Critical sensor %s: %s",
+                            sensor_id.c_str(), compliant ? "COMPLIANT" : "NON-COMPLIANT");
+            }
+        }
+
+        // Record compliance metrics for certification tracking
+        AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS,
+                        fcc_timing_compliant ? 1.0 : 0.0,
+                        MetricUnit::BOOLEAN, "FlightControlComputer", "sensorTimingCertificationReady");
+
+    } else {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to generate FCC sensor timing compliance report");
+    }
+
+    return report_generated;
 }
 
 } // namespace ap
