@@ -79,9 +79,42 @@ StatusCode RedundancyManager::initialize(int num_channels) {
     // Set to normal operation
     normal_operation_ = true;
     
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
-               "Redundancy Manager initialized successfully with " + 
-               std::to_string(num_channels) + " channels");
+    // Initialize enhanced monitoring components
+    StatusCode validator_status = transient_validator_.initialize();
+    if (validator_status != StatusCode::OK) {
+        AP_FCC_ERROR(FCCErrors::MONITORING_INITIALIZATION_FAILED,
+                    "Failed to initialize transient disruption validator");
+        return validator_status;
+    }
+
+    StatusCode collector_status = metrics_collector_.initialize();
+    if (collector_status != StatusCode::OK) {
+        AP_FCC_ERROR(FCCErrors::MONITORING_INITIALIZATION_FAILED,
+                    "Failed to initialize metrics collector");
+        return collector_status;
+    }
+
+    StatusCode reporter_status = certification_reporter_.initialize();
+    if (reporter_status != StatusCode::OK) {
+        AP_FCC_ERROR(FCCErrors::MONITORING_INITIALIZATION_FAILED,
+                    "Failed to initialize certification reporter");
+        return reporter_status;
+    }
+
+    // Set up violation callback for real-time alerting
+    transient_validator_.setViolationCallback(
+        [this](const ConstraintViolation& violation) {
+            if (violation.critical) {
+                AP_FCC_WARNING(FCCErrors::TRANSIENT_REQUIREMENTS_VIOLATED,
+                             "Critical transient violation: " + violation.parameter_name +
+                             " = " + std::to_string(violation.actual_value) +
+                             " (limit: " + std::to_string(violation.limit_value) + ")");
+            }
+        });
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+               "Redundancy Manager initialized successfully with " +
+               std::to_string(num_channels) + " channels and enhanced transient monitoring");
     return StatusCode::OK;
 }
 
@@ -1120,10 +1153,12 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
         return false;
     }
     
-    // Start transient recording
+    // Start transient recording and validation
     if (found_from) {
         transient_analyzer_.startTransientRecording(from_channel, to_channel, from_commands);
-        
+        transient_validator_.startValidation(from_channel, to_channel, from_commands);
+        metrics_collector_.startCollection(from_channel, to_channel, from_commands);
+
         // Predict transient behavior
         auto predicted_transient = transient_analyzer_.predictTransient(from_commands, to_commands);
         if (!predicted_transient.meets_requirements) {
@@ -1166,10 +1201,20 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
             
             // Calculate interpolated commands
             current_commands = performBumplessTransfer(from_commands, to_commands, transition_start);
-            
-            // Update transient recording
+
+            // Update all monitoring components
             transient_analyzer_.updateTransientRecording(current_commands);
-            
+
+            // Perform real-time validation
+            auto validation_results = transient_validator_.validateTransient(current_commands, elapsed);
+            if (!transient_validator_.isTransientCompliant()) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                             "Transient violating constraints during failover");
+            }
+
+            // Collect metrics sample
+            metrics_collector_.collectSample(current_commands);
+
             // Small delay to avoid busy loop (would be replaced by actual control loop timing)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -1184,18 +1229,51 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
     
     // End transient recording and analyze
     if (found_from) {
+        // End all monitoring and get results
         auto transient_result = transient_analyzer_.endTransientRecording(final_commands);
-        if (!transient_result.meets_requirements) {
+        auto validation_report = transient_validator_.endValidation(final_commands);
+        auto event_metrics = metrics_collector_.endCollection(final_commands);
+
+        // Add results to certification reporter
+        certification_reporter_.addAnalysisResults(transient_result);
+        certification_reporter_.addValidationReport(validation_report);
+        certification_reporter_.addMetricsData(event_metrics);
+
+        // Check compliance
+        if (!transient_result.meets_requirements || !validation_report.overall_pass) {
             AP_FCC_WARNING(FCCErrors::TRANSIENT_REQUIREMENTS_VIOLATED,
-                          "Failover transient violated requirements: " + 
-                          (transient_result.violations.empty() ? "Unknown" : transient_result.violations[0]));
+                          "Failover transient violated requirements - " +
+                          "Analyzer: " + (transient_result.violations.empty() ? "OK" : transient_result.violations[0]) +
+                          ", Validator: " + validation_report.certification_status);
+
+            // Log specific violations
+            for (const auto& violation : validation_report.violations) {
+                if (violation.critical) {
+                    AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                               "Critical violation: " + violation.parameter_name +
+                               " = " + std::to_string(violation.actual_value) +
+                               " (limit: " + std::to_string(violation.limit_value) + ")");
+                }
+            }
         }
-        
-        // Log transient report periodically
-        if (failover_state_.failover_count % 10 == 0) {
+
+        // Log comprehensive report periodically or on violations
+        if (failover_state_.failover_count % 10 == 0 || !validation_report.overall_pass) {
             AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                       "Transient Analysis Report:\n" + 
+                       "Transient Analysis Report:\n" +
                        transient_analyzer_.generateTransientReport());
+
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                       "Validation Compliance: " +
+                       std::to_string(transient_validator_.getCompliancePercentage(60)) +
+                       "% (last hour)");
+
+            // Log key metrics
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                       "Failover Metrics - Settling time: " +
+                       std::to_string(event_metrics.statistics.settling_time_ms) + "ms, " +
+                       "Peak rate: " + std::to_string(event_metrics.statistics.max_elevator_rate) + " deg/s, " +
+                       "Quality score: " + std::to_string(event_metrics.quality_score) + "/100");
         }
     }
     
@@ -1369,6 +1447,47 @@ bool RedundancyManager::validateFailoverTiming(
     }
     
     return timing_ok;
+}
+
+bool RedundancyManager::generateTransientCertificationReport(const std::string& output_path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Generating transient disruption certification report at: " + output_path);
+
+    // Check if we have enough data
+    if (!certification_reporter_.isCertificationReady()) {
+        auto critical_issues = certification_reporter_.getCriticalIssues();
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "System not ready for certification. Critical issues: " +
+                    (critical_issues.empty() ? "Insufficient data" : critical_issues[0]));
+
+        // Still generate report to show current status
+    }
+
+    // Generate comprehensive report
+    bool success = certification_reporter_.generateReport(output_path);
+
+    if (success) {
+        // Get compliance summary
+        auto summary = certification_reporter_.getComplianceSummary();
+
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                   "Certification report generated successfully - " +
+                   "Compliance: " + std::to_string(summary.compliance_percentage) + "%, " +
+                   "Requirements passed: " + std::to_string(summary.requirements_passed) + "/" +
+                   std::to_string(summary.total_requirements) + ", " +
+                   "Certification ready: " + (summary.certification_ready ? "YES" : "NO"));
+
+        // Log executive summary
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                   "Executive Summary:\n" + certification_reporter_.generateExecutiveSummary());
+    } else {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Failed to generate certification report at: " + output_path);
+    }
+
+    return success;
 }
 
 } // namespace ap

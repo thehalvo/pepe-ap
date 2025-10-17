@@ -6,6 +6,9 @@
 #include "certification.h"
 #include "fault_detection_timing_monitor.h"
 #include "channel_failover_transient_analyzer.h"
+#include "transient_disruption_validator.h"
+#include "failover_transient_metrics_collector.h"
+#include "transient_disruption_certification_reporter.h"
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -338,6 +341,31 @@ public:
      */
     const ChannelFailoverTransientAnalyzer& getTransientAnalyzer() const { return transient_analyzer_; }
 
+    /**
+     * @brief Get transient disruption validator
+     * @return Reference to transient validator
+     */
+    const TransientDisruptionValidator& getTransientValidator() const { return transient_validator_; }
+
+    /**
+     * @brief Get failover transient metrics collector
+     * @return Reference to metrics collector
+     */
+    const FailoverTransientMetricsCollector& getMetricsCollector() const { return metrics_collector_; }
+
+    /**
+     * @brief Get transient disruption certification reporter
+     * @return Reference to certification reporter
+     */
+    const TransientDisruptionCertificationReporter& getCertificationReporter() const { return certification_reporter_; }
+
+    /**
+     * @brief Generate transient disruption certification report
+     * @param output_path Path to save the report
+     * @return true if report generated successfully
+     */
+    bool generateTransientCertificationReport(const std::string& output_path);
+
 private:
     /**
      * @brief Cross-check control commands from different channels
@@ -554,7 +582,10 @@ private:
     // Enhanced monitoring components
     FaultDetectionTimingMonitor timing_monitor_;
     ChannelFailoverTransientAnalyzer transient_analyzer_;
-    
+    TransientDisruptionValidator transient_validator_;
+    FailoverTransientMetricsCollector metrics_collector_;
+    TransientDisruptionCertificationReporter certification_reporter_;
+
     // Synchronization
     mutable std::mutex mutex_;
 };
