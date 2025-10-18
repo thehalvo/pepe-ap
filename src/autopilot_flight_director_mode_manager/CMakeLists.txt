@@ -1,10 +1,12 @@
 # Create the Autopilot Flight Director / Mode Manager library
 add_library(autopilot_flight_director STATIC
     autopilot_flight_director.cpp
+    autopilot_flight_director_fms_integration.cpp
     mode_annunciation_manager.cpp
     mode_reversion_manager.cpp
     certification_test_mode_manager.cpp
     fms_autopilot_integration.cpp
+    fms_interface_impl.cpp
     fms_waypoint_sequencing.cpp
     tcas_resolution_advisory_integration.cpp
     discrete_mode_command_generator.cpp
@@ -13,6 +15,8 @@ add_library(autopilot_flight_director STATIC
     partition_verification_manager.cpp
     logical_partition_manager.cpp
     formal_interference_prevention_framework.cpp
+    vnav_energy_management.cpp
+    fms_procedure_transitions.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
