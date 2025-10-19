@@ -17,6 +17,8 @@ add_library(autopilot_flight_director STATIC
     formal_interference_prevention_framework.cpp
     vnav_energy_management.cpp
     fms_procedure_transitions.cpp
+    smooth_control_law_handover_validator.cpp
+    handover_validation_integration.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library

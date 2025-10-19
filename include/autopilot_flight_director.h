@@ -31,6 +31,10 @@ class AuralAlertTimingValidator;
 class WarningSystem;
 class VNAVPathFollowing;
 class VNAVAutopilotIntegration;
+class SmoothControlLawHandoverValidator;
+struct AttitudeDeviationData;
+struct HandoverValidationMetrics;
+struct HandoverValidationConfig;
 
 /**
  * @brief DO-178C Partition Criticality Levels for logical partitioning
@@ -1066,6 +1070,44 @@ public:
      */
     StatusCode updateVNAVGuidance(const AircraftState& state);
 
+    // Enhanced Handover Validation Methods
+
+    /**
+     * @brief Initialize the smooth control law handover validator
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeHandoverValidator();
+
+    /**
+     * @brief Register callbacks for handover validation events
+     */
+    void registerHandoverCallbacks();
+
+    /**
+     * @brief Get handover validation telemetry data
+     * @return Vector of attitude deviation samples during handover
+     */
+    std::vector<AttitudeDeviationData> getHandoverTelemetry() const;
+
+    /**
+     * @brief Get comprehensive handover validation metrics
+     * @return Validation metrics for certification
+     */
+    HandoverValidationMetrics getHandoverValidationMetrics() const;
+
+    /**
+     * @brief Configure handover validation parameters
+     * @param config Validation configuration
+     * @return Status code
+     */
+    StatusCode configureHandoverValidation(const HandoverValidationConfig& config);
+
+    /**
+     * @brief Generate handover validation certification report
+     * @return Formatted certification report
+     */
+    std::string generateHandoverCertificationReport() const;
+
 private:
     // Private Methods for Unauthorized Interference Prevention
     
@@ -1486,18 +1528,30 @@ private:
     // VNAV Integration
     std::shared_ptr<VNAVPathFollowing> vnav_path_following_;
     std::shared_ptr<VNAVAutopilotIntegration> vnav_integration_;
-    
+
+    // Smooth Control Law Handover Validation
+    std::unique_ptr<SmoothControlLawHandoverValidator> handover_validator_;
+
+    // Handover validation configuration
+    struct {
+        bool enable_automatic_correction = false;
+        bool generate_certification_reports = true;
+    } config_;
+
+    // Certification evidence tracking
+    mutable std::map<std::string, std::string> certification_evidence_;
+
     // Unauthorized interference prevention
     mutable std::mutex interference_prevention_mutex_;
     std::map<AutopilotMode, FunctionIsolationLevel> mode_isolation_levels_;
     std::map<std::string, uint32_t> function_access_counters_;
     std::vector<std::string> interference_audit_log_;
     std::chrono::steady_clock::time_point last_pattern_analysis_time_;
-    
+
     // Mode transition authorization tracking
     std::map<AutopilotMode, std::vector<uint32_t>> authorized_mode_requesters_;
     std::map<uint64_t, std::chrono::steady_clock::time_point> authorization_token_timestamps_;
-    
+
     // Thread safety
     mutable std::mutex mutex_;
 };

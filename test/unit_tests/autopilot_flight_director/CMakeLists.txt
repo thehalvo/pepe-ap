@@ -62,6 +62,14 @@ target_link_libraries(formal_interference_prevention_test PRIVATE
     autopilot_flight_director
 )
 
+# Smooth Control Law Handover Validator tests
+add_executable(smooth_control_law_handover_validator_test ../test_smooth_control_law_handover_validator.cpp)
+target_link_libraries(smooth_control_law_handover_validator_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+
 # Register the tests
 add_test(NAME afd_test COMMAND afd_test)
 add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
@@ -71,3 +79,4 @@ add_test(NAME mode_annunciation_timing_test COMMAND mode_annunciation_timing_tes
 add_test(NAME unauthorized_interference_prevention_test COMMAND unauthorized_interference_prevention_test)
 add_test(NAME logical_partitioning_test COMMAND logical_partitioning_test)
 add_test(NAME formal_interference_prevention_test COMMAND formal_interference_prevention_test)
+add_test(NAME smooth_control_law_handover_validator_test COMMAND smooth_control_law_handover_validator_test)

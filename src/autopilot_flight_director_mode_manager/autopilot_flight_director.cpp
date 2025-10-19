@@ -2,6 +2,7 @@
 #include "timing_validation.h"
 #include "mode_transition_handler.h"
 #include "aural_alert_system.h"
+#include "smooth_control_law_handover_validator.h"
 #include <chrono>
 #include <iostream>
 
@@ -251,7 +252,15 @@ StatusCode AutopilotFlightDirector::initialize() {
     
     // Reset last mode change time
     last_mode_change_time_ = std::chrono::steady_clock::now();
-    
+
+    // Initialize smooth control law handover validator
+    StatusCode handover_init_result = initializeHandoverValidator();
+    if (handover_init_result != StatusCode::OK) {
+        std::cerr << "Failed to initialize handover validator: "
+                  << static_cast<int>(handover_init_result) << std::endl;
+        // Non-fatal - continue with legacy handover validation
+    }
+
     return StatusCode::OK;
 }
 

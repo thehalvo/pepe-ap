@@ -42,6 +42,26 @@ target_link_libraries(hardware_integration_example
     stall_protection
 )
 
+# Build autopilot handover integration test
+add_executable(autopilot_handover_integration_test
+    test_autopilot_handover_integration.cpp
+)
+
+target_include_directories(autopilot_handover_integration_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+)
+
+target_link_libraries(autopilot_handover_integration_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_flight_director
+    flight_control_computer
+    sensor_interface
+)
+
 # Build flight dynamics certification test
 add_executable(flight_dynamics_certification_test
     flight_dynamics_certification_test.cpp
