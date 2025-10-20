@@ -1,4 +1,5 @@
 #include "autopilot_flight_director.h"
+#include "mode_annunciation_timing_validator.h"
 #include <algorithm>
 #include <iostream>
 #include <sstream>
@@ -8,7 +9,19 @@ namespace ap {
 
 ModeAnnunciationManager::ModeAnnunciationManager()
     : sequence_counter_(0) {
-    
+
+    // Create explicit timing validator for DO-178C Section 2.2 compliance
+    TimingValidationConfig timing_config;
+    timing_config.enable_real_time_monitoring = true;
+    timing_config.generate_certification_reports = true;
+    timing_config.enforce_strict_0_5s_limit = true;
+    timing_config.timing_tolerance_ms = 10.0;  // 10ms measurement tolerance
+    timing_config.event_history_size = 10000;
+    timing_config.enable_callbacks = true;
+    timing_config.enable_detailed_logging = false;  // Enable for debugging
+
+    timing_validator_ = std::make_unique<ModeAnnunciationTimingValidator>(timing_config);
+
     // Initialize timing metrics
     timing_metrics_["average_annunciation_time_ms"] = 0.0;
     timing_metrics_["max_annunciation_time_ms"] = 0.0;
@@ -30,7 +43,26 @@ ModeAnnunciationManager::ModeAnnunciationManager()
 
 StatusCode ModeAnnunciationManager::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
+    // Initialize timing validator
+    if (timing_validator_) {
+        StatusCode validator_status = timing_validator_->initialize();
+        if (validator_status != StatusCode::OK) {
+            std::cerr << "Failed to initialize mode annunciation timing validator" << std::endl;
+            return validator_status;
+        }
+
+        // Register timing violation callback for real-time monitoring
+        timing_validator_->registerViolationCallback(
+            [this](const AnnunciationTimingEvent& event) {
+                std::cerr << "[TIMING VALIDATOR] DO-178C 0.5s VIOLATION - "
+                          << "Mode: " << static_cast<int>(event.mode)
+                          << ", Display: " << event.display_identifier
+                          << ", Elapsed: " << event.elapsed_ms << "ms (limit: 500ms)"
+                          << ", Reason: " << event.violation_reason << std::endl;
+            });
+    }
+
     // Initialize default configurations for all autopilot modes
     initializeDefaultConfigurations();
     
@@ -55,7 +87,8 @@ StatusCode ModeAnnunciationManager::initialize() {
         annunciation.actual_display_time_ms = 0.0;
         annunciation.pilot_acknowledged = false;
         annunciation.update_sequence_number = 0;
-        
+        annunciation.timing_event_id = 0;
+
         mode_annunciations_[mode] = annunciation;
     }
     
@@ -98,6 +131,33 @@ StatusCode ModeAnnunciationManager::requestModeAnnunciation(AutopilotMode mode, 
         annunciation.timing_compliant = false;  // Will be set to true when display is updated
         annunciation.pilot_acknowledged = false;
         annunciation.update_sequence_number = ++sequence_counter_;
+
+        // Record timing event in explicit validator for DO-178C compliance
+        if (timing_validator_) {
+            // Determine display identifier based on annunciation type
+            std::string display_id;
+            switch (annunciation.type) {
+                case AnnunciationType::VISUAL_DISPLAY:
+                    display_id = "PFD_MODE_ANNUNCIATOR";
+                    break;
+                case AnnunciationType::AURAL_ALERT:
+                    display_id = "AURAL_ALERT_SYSTEM";
+                    break;
+                case AnnunciationType::STATUS_LIGHT:
+                    display_id = "MODE_STATUS_LIGHT";
+                    break;
+                case AnnunciationType::TEXT_MESSAGE:
+                    display_id = "CAS_MESSAGE_DISPLAY";
+                    break;
+                default:
+                    display_id = "UNKNOWN_DISPLAY";
+            }
+
+            // Store event ID for later validation
+            uint64_t event_id = timing_validator_->recordAnnunciationRequest(
+                mode, annunciation.type, priority, display_id);
+            annunciation.timing_event_id = event_id;
+        }
         
         // Set activation or deactivation time
         if (active && !annunciation.active) {
@@ -175,8 +235,25 @@ StatusCode ModeAnnunciationManager::acknowledgeModeAnnunciation(AutopilotMode mo
 
 std::map<std::string, double> ModeAnnunciationManager::getTimingMetrics() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     auto current_metrics = timing_metrics_;
+
+    // Add explicit timing validator metrics if available
+    if (timing_validator_) {
+        auto validator_metrics = timing_validator_->getComprehensiveMetrics();
+
+        // Add DO-178C specific metrics from validator
+        current_metrics["validator_total_events"] = validator_metrics.total_events;
+        current_metrics["validator_compliant_events"] = validator_metrics.compliant_events;
+        current_metrics["validator_violation_events"] = validator_metrics.violation_events;
+        current_metrics["validator_0_5s_compliance_percentage"] = validator_metrics.comprehensive_0_5s_compliance_percentage;
+        current_metrics["validator_min_timing_ms"] = validator_metrics.min_timing_ms;
+        current_metrics["validator_max_timing_ms"] = validator_metrics.max_timing_ms;
+        current_metrics["validator_avg_timing_ms"] = validator_metrics.avg_timing_ms;
+        current_metrics["validator_percentile_95_ms"] = validator_metrics.percentile_95_ms;
+        current_metrics["validator_percentile_99_ms"] = validator_metrics.percentile_99_ms;
+        current_metrics["validator_meets_do178c_requirements"] = validator_metrics.meets_do178c_requirements ? 1.0 : 0.0;
+    }
     
     // Calculate real-time metrics
     double total_annunciations = timing_metrics_.at("total_annunciations");
@@ -469,17 +546,19 @@ StatusCode ModeAnnunciationManager::processPendingUpdates() {
 
 StatusCode ModeAnnunciationManager::updateDisplay(ModeAnnunciation& annunciation) {
     // Note: No mutex lock here as this is called from methods that already have the lock
-    
+
     // Simulate display update based on annunciation type
     // In a real system, this would interface with actual display hardware/software
-    
+
     auto config_it = mode_configs_.find(annunciation.mode);
     if (config_it == mode_configs_.end()) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    
+
     const ModeAnnunciationConfig& config = config_it->second;
-    
+
+    // Perform actual display update
+    StatusCode display_result = StatusCode::OK;
     switch (annunciation.type) {
         case AnnunciationType::VISUAL_DISPLAY:
             // Update visual display
@@ -511,10 +590,20 @@ StatusCode ModeAnnunciationManager::updateDisplay(ModeAnnunciation& annunciation
             break;
             
         default:
-            return StatusCode::ERROR_NOT_SUPPORTED;
+            display_result = StatusCode::ERROR_NOT_SUPPORTED;
     }
-    
-    return StatusCode::OK;
+
+    // Record display completion in timing validator for explicit 0.5s validation
+    if (timing_validator_ && annunciation.timing_event_id > 0 && display_result == StatusCode::OK) {
+        bool compliant = timing_validator_->recordAnnunciationDisplay(annunciation.timing_event_id);
+
+        // Update comprehensive timing metrics
+        if (compliant) {
+            std::cout << "[TIMING VALIDATOR] Mode annunciation displayed within 0.5s requirement" << std::endl;
+        }
+    }
+
+    return display_result;
 }
 
 bool ModeAnnunciationManager::validateAnnunciationTiming(const ModeAnnunciation& annunciation) const {
@@ -619,6 +708,93 @@ double ModeAnnunciationManager::calculatePriorityComplianceRate(AnnunciationPrio
     }
     
     return (static_cast<double>(compliant_count) / static_cast<double>(total_count)) * 100.0;
+}
+
+std::string ModeAnnunciationManager::generateDO178CCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::ostringstream report;
+    report << std::fixed << std::setprecision(2);
+
+    report << "============================================\n";
+    report << "MODE ANNUNCIATION TIMING CERTIFICATION REPORT\n";
+    report << "DO-178C Section 2.2 Compliance Analysis\n";
+    report << "============================================\n\n";
+
+    // Check if timing validator is available
+    if (!timing_validator_) {
+        report << "ERROR: Timing validator not initialized\n";
+        report << "Unable to generate certification report\n";
+        return report.str();
+    }
+
+    // Get comprehensive report from timing validator
+    std::string validator_report = timing_validator_->generateCertificationReport();
+    report << validator_report << "\n\n";
+
+    // Add internal metrics
+    report << "INTERNAL ANNUNCIATION MANAGER METRICS\n";
+    report << "-------------------------------------\n";
+    report << "Total Annunciations Processed: " << timing_metrics_.at("total_annunciations") << "\n";
+    report << "Timing Violations Detected: " << timing_metrics_.at("timing_violations_count") << "\n";
+    report << "Critical Timing Violations: " << timing_metrics_.at("critical_timing_violations") << "\n";
+
+    // Add timing violation details
+    if (!timing_violations_.empty()) {
+        report << "\nTIMING VIOLATION DETAILS\n";
+        report << "------------------------\n";
+        size_t count = std::min(size_t(10), timing_violations_.size());
+        for (size_t i = 0; i < count; ++i) {
+            report << i + 1 << ". " << timing_violations_[i] << "\n";
+        }
+        if (timing_violations_.size() > 10) {
+            report << "... and " << (timing_violations_.size() - 10) << " more violations\n";
+        }
+    }
+
+    // Add compliance summary
+    report << "\nCOMPLIANCE SUMMARY\n";
+    report << "------------------\n";
+    bool meets_requirements = meetsDoTimingRequirements();
+    report << "DO-178C Section 2.2 Compliance: " << (meets_requirements ? "PASS" : "FAIL") << "\n";
+
+    if (!meets_requirements) {
+        report << "\nFAILURE REASONS:\n";
+        auto validator_metrics = timing_validator_->getComprehensiveMetrics();
+        for (const auto& issue : validator_metrics.certification_issues) {
+            report << "- " << issue << "\n";
+        }
+    }
+
+    // Add timestamp
+    auto now = std::chrono::system_clock::now();
+    auto time_t = std::chrono::system_clock::to_time_t(now);
+    report << "\nReport generated: " << std::ctime(&time_t);
+    report << "============================================\n";
+
+    return report.str();
+}
+
+bool ModeAnnunciationManager::meetsDoTimingRequirements() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!timing_validator_) {
+        return false;  // Cannot meet requirements without validator
+    }
+
+    // Check comprehensive 0.5s compliance from validator
+    bool validator_compliant = timing_validator_->meetsDoRequirements();
+
+    // Check internal metrics
+    bool internal_compliant = true;
+    if (timing_metrics_.at("timing_violations_count") > 0) {
+        internal_compliant = false;
+    }
+    if (timing_metrics_.at("comprehensive_0_5s_compliance_percentage") < 99.9) {
+        internal_compliant = false;
+    }
+
+    return validator_compliant && internal_compliant;
 }
 
 } // namespace ap

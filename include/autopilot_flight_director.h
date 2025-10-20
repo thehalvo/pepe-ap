@@ -361,6 +361,7 @@ struct ModeAnnunciation {
     double actual_display_time_ms;      // Actual time taken for display update
     bool pilot_acknowledged;            // Pilot acknowledgment status
     uint32_t update_sequence_number;    // Sequence number for tracking updates
+    uint64_t timing_event_id;           // Event ID from timing validator for explicit 0.5s tracking
 };
 
 /**
@@ -1702,6 +1703,30 @@ public:
      */
     std::vector<std::string> getTimingViolationReport() const;
 
+    /**
+     * @brief Get timing validator for explicit 0.5s validation
+     * @return Pointer to timing validator (may be null if not initialized)
+     */
+    class ModeAnnunciationTimingValidator* getTimingValidator() { return timing_validator_.get(); }
+
+    /**
+     * @brief Get timing validator for explicit 0.5s validation (const version)
+     * @return Const pointer to timing validator (may be null if not initialized)
+     */
+    const class ModeAnnunciationTimingValidator* getTimingValidator() const { return timing_validator_.get(); }
+
+    /**
+     * @brief Generate DO-178C Section 2.2 certification report for mode annunciation timing
+     * @return Formatted certification report string
+     */
+    std::string generateDO178CCertificationReport() const;
+
+    /**
+     * @brief Check if system meets DO-178C 0.5s timing requirements
+     * @return True if compliant, false otherwise
+     */
+    bool meetsDoTimingRequirements() const;
+
 private:
     /**
      * @brief Initialize default mode annunciation configurations
@@ -1764,7 +1789,10 @@ private:
     std::map<std::string, double> timing_metrics_;
     std::vector<std::string> timing_violations_;
     uint32_t sequence_counter_;
-    
+
+    // Explicit timing validator for DO-178C Section 2.2 compliance
+    std::unique_ptr<class ModeAnnunciationTimingValidator> timing_validator_;
+
     // Thread safety
     mutable std::mutex mutex_;
 };
