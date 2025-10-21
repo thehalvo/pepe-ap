@@ -49,7 +49,14 @@ SensorInterface::SensorInterface()
     // Initialize enhanced timing monitoring structures
     rate_monitor_ = ProcessingRateMonitor();
     latency_monitor_ = PipelineLatencyMonitor();
-    
+
+    // Initialize cross-sensor validation components (nullptr by default)
+    // They will be created when initializeCrossSensorValidation() is called
+    cross_sensor_validator_ = nullptr;
+    correlation_framework_ = nullptr;
+    anomaly_engine_ = nullptr;
+    health_prediction_system_ = nullptr;
+
     std::cout << "SensorInterface initialized with formal 40Hz rate and 50ms latency monitoring" << std::endl;
 }
 
@@ -867,6 +874,58 @@ StatusCode SensorInterface::update() {
             previous_sensor_data_ = current_sensor_data_;
             previous_data_time_ = current_time;
             current_sensor_data_ = new_sensor_data;
+
+            // Perform cross-sensor validation if initialized
+            if (cross_sensor_validator_ || correlation_framework_ ||
+                anomaly_engine_ || health_prediction_system_) {
+
+                // Determine flight phase for context-aware validation
+                auto flight_phase_ap = SensorReasonablenessBounds::determineFlightPhase(current_sensor_data_);
+                autopilot::FlightPhase flight_phase_autopilot = autopilot::FlightPhase::CRUISE;
+
+                // Convert flight phase
+                switch (flight_phase_ap) {
+                    case FlightPhase::TAXI:
+                    case FlightPhase::TAKEOFF_ROLL:
+                        flight_phase_autopilot = autopilot::FlightPhase::GROUND;
+                        break;
+                    case FlightPhase::INITIAL_CLIMB:
+                    case FlightPhase::CLIMB:
+                        flight_phase_autopilot = autopilot::FlightPhase::CLIMB;
+                        break;
+                    case FlightPhase::CRUISE:
+                        flight_phase_autopilot = autopilot::FlightPhase::CRUISE;
+                        break;
+                    case FlightPhase::DESCENT:
+                        flight_phase_autopilot = autopilot::FlightPhase::DESCENT;
+                        break;
+                    case FlightPhase::APPROACH:
+                        flight_phase_autopilot = autopilot::FlightPhase::APPROACH;
+                        break;
+                    case FlightPhase::LANDING:
+                    case FlightPhase::ROLLOUT:
+                        flight_phase_autopilot = autopilot::FlightPhase::LANDING;
+                        break;
+                    case FlightPhase::EMERGENCY:
+                        flight_phase_autopilot = autopilot::FlightPhase::GO_AROUND;
+                        break;
+                }
+
+                // Perform cross-sensor validation
+                auto crossValidationResult = performCrossSensorValidation(flight_phase_autopilot);
+
+                // Log critical alerts
+                for (const auto& alert : crossValidationResult.criticalAlerts) {
+                    AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACES,
+                                   "Cross-sensor validation alert: %s", alert.c_str());
+                }
+
+                // Update fault status if validation failed
+                if (!crossValidationResult.allValidationsPassed) {
+                    sensor_fault_status_ |= FAULT_DATA_QUALITY;
+                }
+            }
+
             return StatusCode::OK;
         } else {
             // Update fault status
@@ -1761,6 +1820,384 @@ bool SensorInterface::isSensorTimingCompliant() const {
                              latency_monitor_.latency_compliant;
 
     return system_compliant && internal_compliant;
+}
+
+// ==================== Cross-Sensor Validation Implementation ====================
+
+// Sensor adapter class to bridge ap::Sensor to autopilot::Sensor interface
+class SensorInterface::SensorAdapter : public autopilot::Sensor {
+public:
+    SensorAdapter(ap::Sensor* sensor, const std::string& type)
+        : sensor_(sensor), type_(type) {}
+
+    std::string getName() const override {
+        return sensor_->getName();
+    }
+
+    std::string getType() const {
+        return type_;
+    }
+
+    autopilot::SensorData getSensorData() const override {
+        autopilot::SensorData data;
+        data.timestamp = sensor_->getLastUpdateTime();
+        data.valid = sensor_->isValid();
+
+        // Extract value based on sensor type
+        if (auto airData = dynamic_cast<AirDataSensor*>(sensor_)) {
+            if (type_ == "airspeed") {
+                data.value = airData->getAirspeed();
+            } else if (type_ == "altitude") {
+                data.value = airData->getAltitude();
+            } else if (type_ == "aoa") {
+                data.value = airData->getAngleOfAttack();
+            }
+        } else if (auto inertial = dynamic_cast<InertialSensor*>(sensor_)) {
+            auto attitude = inertial->getAttitude();
+            if (type_ == "pitch") {
+                data.value = attitude.pitch_deg;
+            } else if (type_ == "roll") {
+                data.value = attitude.roll_deg;
+            } else if (type_ == "yaw") {
+                data.value = attitude.yaw_deg;
+            }
+        }
+
+        // Signal quality and noise level would need to be extracted from sensor-specific interfaces
+        data.signalQuality = data.valid ? 0.9 : 0.0;
+        data.noiseLevel = 0.01; // Default low noise
+        data.updateRate = 50.0; // 50Hz default
+
+        return data;
+    }
+
+private:
+    ap::Sensor* sensor_;
+    std::string type_;
+};
+
+std::shared_ptr<SensorInterface::SensorAdapter>
+SensorInterface::createSensorAdapter(Sensor* sensor) const {
+    // Determine sensor type
+    std::string type = "unknown";
+    if (dynamic_cast<AirDataSensor*>(sensor)) {
+        type = "airdata";
+    } else if (dynamic_cast<InertialSensor*>(sensor)) {
+        type = "inertial";
+    } else if (dynamic_cast<WeatherRadarSensor*>(sensor)) {
+        type = "weather";
+    } else if (dynamic_cast<RadioAltimeterSensor*>(sensor)) {
+        type = "radio_alt";
+    } else if (dynamic_cast<WindshearDetectionSensor*>(sensor)) {
+        type = "windshear";
+    }
+
+    return std::make_shared<SensorAdapter>(sensor, type);
+}
+
+StatusCode SensorInterface::initializeCrossSensorValidation(const CrossSensorValidationConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    try {
+        // Store configuration
+        cross_sensor_config_ = config;
+
+        // Initialize validation components
+        if (config.enableCrossSensorReasonableness) {
+            cross_sensor_validator_ = std::make_unique<autopilot::CrossSensorReasonablenessValidator>();
+        }
+
+        if (config.enableCorrelationAnalysis) {
+            correlation_framework_ = std::make_unique<autopilot::MultiSensorCorrelationFramework>();
+        }
+
+        if (config.enableAnomalyDetection) {
+            anomaly_engine_ = std::make_unique<autopilot::SensorAnomalyDetectionEngine>();
+        }
+
+        if (config.enableHealthPrediction) {
+            health_prediction_system_ = std::make_unique<autopilot::SensorHealthPredictionSystem>();
+        }
+
+        std::cout << "Cross-sensor validation initialized with features: "
+                  << "Reasonableness=" << config.enableCrossSensorReasonableness
+                  << ", Correlation=" << config.enableCorrelationAnalysis
+                  << ", Anomaly=" << config.enableAnomalyDetection
+                  << ", Health=" << config.enableHealthPrediction << std::endl;
+
+        return StatusCode::SUCCESS;
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to initialize cross-sensor validation: " << e.what() << std::endl;
+        return StatusCode::ERROR_GENERAL;
+    }
+}
+
+SensorInterface::ComprehensiveCrossSensorValidationResult
+SensorInterface::performCrossSensorValidation(autopilot::FlightPhase flightPhase) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    ComprehensiveCrossSensorValidationResult result;
+    result.timestamp = std::chrono::steady_clock::now();
+
+    // Convert sensors to shared_ptr format
+    auto sharedSensors = getAllSensorsAsSharedPtrs();
+
+    // Perform cross-sensor reasonableness validation
+    if (cross_sensor_validator_ && cross_sensor_config_.enableCrossSensorReasonableness) {
+        if (shouldRunValidation(crossValidationUpdateCounter_, cross_sensor_config_.crossValidationFrequency)) {
+            result.crossSensorResult = cross_sensor_validator_->validateCrossSensorConsistency(
+                sharedSensors, flightPhase);
+
+            if (!result.crossSensorResult.passed) {
+                result.allValidationsPassed = false;
+                result.criticalAlerts.push_back("Cross-sensor physics validation failed: " +
+                                              result.crossSensorResult.failureReason);
+            }
+
+            result.overallConfidence *= result.crossSensorResult.confidenceScore;
+        }
+    }
+
+    // Update sensor correlations
+    if (correlation_framework_ && cross_sensor_config_.enableCorrelationAnalysis) {
+        if (shouldRunValidation(correlationUpdateCounter_, cross_sensor_config_.correlationUpdateFrequency)) {
+            for (size_t i = 0; i < sharedSensors.size(); ++i) {
+                for (size_t j = i + 1; j < sharedSensors.size(); ++j) {
+                    auto corrResult = correlation_framework_->analyzeSensorPair(
+                        sharedSensors[i], sharedSensors[j]);
+
+                    std::string pairKey = sharedSensors[i]->getName() + "_" + sharedSensors[j]->getName();
+                    result.correlationResults[pairKey] = corrResult;
+
+                    if (corrResult.correlationCoefficient < cross_sensor_config_.correlationAlertThreshold) {
+                        result.warnings.push_back("Low correlation between " + pairKey +
+                                                ": " + std::to_string(corrResult.correlationCoefficient));
+                    }
+                }
+            }
+        }
+    }
+
+    // Detect anomalies
+    if (anomaly_engine_ && cross_sensor_config_.enableAnomalyDetection) {
+        if (shouldRunValidation(anomalyUpdateCounter_, cross_sensor_config_.anomalyCheckFrequency)) {
+            for (const auto& sensor : sharedSensors) {
+                auto anomalyResult = anomaly_engine_->detectAnomaly(sensor);
+                result.anomalyResults[sensor->getName()] = anomalyResult;
+
+                if (anomalyResult.isAnomaly && anomalyResult.anomalyScore > cross_sensor_config_.anomalyAlertThreshold) {
+                    result.warnings.push_back("Anomaly detected in " + sensor->getName() +
+                                            ": " + anomalyResult.anomalyType);
+                }
+            }
+        }
+    }
+
+    // Assess sensor health
+    if (health_prediction_system_ && cross_sensor_config_.enableHealthPrediction) {
+        if (shouldRunValidation(healthUpdateCounter_, cross_sensor_config_.healthAssessmentFrequency)) {
+            // Convert validation history
+            std::vector<autopilot::CrossSensorReasonablenessValidator::ValidationResult> valHistory;
+            for (const auto& hist : crossValidationHistory_) {
+                valHistory.push_back(hist.crossSensorResult);
+            }
+
+            for (const auto& sensor : sharedSensors) {
+                auto healthReport = health_prediction_system_->assessSensorHealth(sensor, valHistory);
+                result.healthReports[sensor->getName()] = healthReport;
+
+                if (healthReport.currentHealthScore < cross_sensor_config_.healthAlertThreshold) {
+                    result.warnings.push_back("Sensor " + sensor->getName() +
+                                            " health degraded: " + std::to_string(healthReport.currentHealthScore));
+                }
+
+                if (healthReport.maintenanceRequired) {
+                    result.maintenanceRecommendations.push_back(
+                        sensor->getName() + ": " + healthReport.maintenanceUrgency);
+                }
+            }
+        }
+    }
+
+    // Store result in history
+    latestCrossSensorValidationResult_ = result;
+    crossValidationHistory_.push_back(result);
+    while (crossValidationHistory_.size() > MAX_CROSS_VALIDATION_HISTORY) {
+        crossValidationHistory_.pop_front();
+    }
+
+    return result;
+}
+
+bool SensorInterface::isSensorCorrelationHealthy(
+    const std::string& sensor1Name,
+    const std::string& sensor2Name) const {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!correlation_framework_) {
+        return true; // Assume healthy if not initialized
+    }
+
+    std::string pairKey = sensor1Name + "_" + sensor2Name;
+    std::string reversePairKey = sensor2Name + "_" + sensor1Name;
+
+    // Check both orderings
+    auto it = latestCrossSensorValidationResult_.correlationResults.find(pairKey);
+    if (it == latestCrossSensorValidationResult_.correlationResults.end()) {
+        it = latestCrossSensorValidationResult_.correlationResults.find(reversePairKey);
+    }
+
+    if (it != latestCrossSensorValidationResult_.correlationResults.end()) {
+        return it->second.correlationCoefficient >= cross_sensor_config_.correlationAlertThreshold;
+    }
+
+    return true; // Assume healthy if no data
+}
+
+std::vector<autopilot::SensorAnomalyDetectionEngine::AnomalyResult>
+SensorInterface::getSensorAnomalyHistory(const std::string& sensorName, size_t maxCount) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::vector<autopilot::SensorAnomalyDetectionEngine::AnomalyResult> history;
+
+    // Extract from validation history
+    for (auto it = crossValidationHistory_.rbegin();
+         it != crossValidationHistory_.rend() && history.size() < maxCount; ++it) {
+        auto anomalyIt = it->anomalyResults.find(sensorName);
+        if (anomalyIt != it->anomalyResults.end()) {
+            history.push_back(anomalyIt->second);
+        }
+    }
+
+    return history;
+}
+
+std::optional<autopilot::SensorHealthPredictionSystem::HealthReport>
+SensorInterface::getSensorHealthPrediction(const std::string& sensorName) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto it = latestCrossSensorValidationResult_.healthReports.find(sensorName);
+    if (it != latestCrossSensorValidationResult_.healthReports.end()) {
+        return it->second;
+    }
+
+    return std::nullopt;
+}
+
+void SensorInterface::trainAnomalyModels(
+    const std::string& sensorName,
+    const std::vector<double>& trainingData) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!anomaly_engine_) {
+        return;
+    }
+
+    // Find the sensor
+    std::shared_ptr<autopilot::Sensor> targetSensor;
+    auto sharedSensors = getAllSensorsAsSharedPtrs();
+
+    for (const auto& sensor : sharedSensors) {
+        if (sensor->getName() == sensorName) {
+            targetSensor = sensor;
+            break;
+        }
+    }
+
+    if (targetSensor) {
+        anomaly_engine_->trainModels(targetSensor, trainingData);
+    }
+}
+
+void SensorInterface::addExpectedSensorRelationship(
+    const autopilot::MultiSensorCorrelationFramework::ExpectedRelationship& relationship) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (correlation_framework_) {
+        correlation_framework_->addExpectedRelationship(relationship);
+    }
+}
+
+void SensorInterface::setPhysicsValidationEnabled(
+    autopilot::CrossSensorReasonablenessValidator::PhysicsRelationship relationship,
+    bool enabled) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (cross_sensor_validator_) {
+        cross_sensor_validator_->setPhysicsRelationshipEnabled(relationship, enabled);
+    }
+}
+
+std::string SensorInterface::generateCrossSensorValidationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::stringstream report;
+    report << "=== Cross-Sensor Validation Report ===" << std::endl;
+    report << "Generated: " << std::chrono::system_clock::now().time_since_epoch().count() << std::endl;
+
+    if (cross_sensor_validator_) {
+        report << std::endl << cross_sensor_validator_->generateValidationReport();
+    }
+
+    if (correlation_framework_) {
+        report << std::endl << correlation_framework_->generateCorrelationReport();
+    }
+
+    if (anomaly_engine_) {
+        report << std::endl << anomaly_engine_->generateAnomalyReport();
+    }
+
+    if (health_prediction_system_) {
+        report << std::endl << health_prediction_system_->generateHealthReport();
+    }
+
+    return report.str();
+}
+
+std::vector<std::shared_ptr<autopilot::Sensor>>
+SensorInterface::getAllSensorsAsSharedPtrs() const {
+    std::vector<std::shared_ptr<autopilot::Sensor>> sharedSensors;
+
+    // Convert air data sensors
+    for (const auto& sensor : air_data_sensors_) {
+        if (sensor && sensor->isValid()) {
+            sharedSensors.push_back(createSensorAdapter(sensor.get()));
+        }
+    }
+
+    // Convert inertial sensors
+    for (const auto& sensor : inertial_sensors_) {
+        if (sensor && sensor->isValid()) {
+            sharedSensors.push_back(createSensorAdapter(sensor.get()));
+        }
+    }
+
+    // Convert weather radar sensors
+    for (const auto& sensor : weather_radar_sensors_) {
+        if (sensor && sensor->isValid()) {
+            sharedSensors.push_back(createSensorAdapter(sensor.get()));
+        }
+    }
+
+    // Convert radio altimeter sensors
+    for (const auto& sensor : radio_altimeter_sensors_) {
+        if (sensor && sensor->isValid()) {
+            sharedSensors.push_back(createSensorAdapter(sensor.get()));
+        }
+    }
+
+    // Convert windshear detection sensors
+    for (const auto& sensor : windshear_detection_sensors_) {
+        if (sensor && sensor->isValid()) {
+            sharedSensors.push_back(createSensorAdapter(sensor.get()));
+        }
+    }
+
+    return sharedSensors;
 }
 
 } // namespace ap

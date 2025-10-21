@@ -11,12 +11,17 @@
 #include "sensor_validation_manager.h"
 #include "sensor_periodic_bit.h"
 #include "sensor_timing_validation.h"
+#include "cross_sensor_reasonableness_validator.h"
+#include "multi_sensor_correlation_framework.h"
+#include "sensor_anomaly_detection_engine.h"
+#include "sensor_health_prediction_system.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <deque>
 
 namespace ap {
 
@@ -639,6 +644,133 @@ public:
      */
     bool isSensorTimingCompliant() const;
 
+    // =============== Cross-Sensor Validation ===============
+
+    /**
+     * @brief Configuration for enhanced cross-sensor validation
+     */
+    struct CrossSensorValidationConfig {
+        // Enable/disable features
+        bool enableCrossSensorReasonableness{true};
+        bool enableCorrelationAnalysis{true};
+        bool enableAnomalyDetection{true};
+        bool enableHealthPrediction{true};
+
+        // Update frequencies
+        size_t crossValidationFrequency{10};    // Every N sensor updates
+        size_t correlationUpdateFrequency{50};  // Every N sensor updates
+        size_t anomalyCheckFrequency{5};        // Every N sensor updates
+        size_t healthAssessmentFrequency{100};  // Every N sensor updates
+
+        // Thresholds
+        double minCrossSensorConfidence{0.7};   // Minimum acceptable confidence
+        double correlationAlertThreshold{0.3};  // Alert if correlation drops below
+        double anomalyAlertThreshold{0.7};      // Alert if anomaly score exceeds
+        double healthAlertThreshold{0.8};       // Alert if health drops below
+    };
+
+    /**
+     * @brief Comprehensive cross-sensor validation result
+     */
+    struct ComprehensiveCrossSensorValidationResult {
+        // Overall status
+        bool allValidationsPassed{true};
+        double overallConfidence{1.0};
+        std::chrono::steady_clock::time_point timestamp;
+
+        // Component results (using autopilot namespace for new components)
+        autopilot::CrossSensorReasonablenessValidator::ValidationResult crossSensorResult;
+        std::unordered_map<std::string, autopilot::MultiSensorCorrelationFramework::CorrelationResult> correlationResults;
+        std::unordered_map<std::string, autopilot::SensorAnomalyDetectionEngine::AnomalyResult> anomalyResults;
+        std::unordered_map<std::string, autopilot::SensorHealthPredictionSystem::HealthReport> healthReports;
+
+        // Alerts and warnings
+        std::vector<std::string> criticalAlerts;
+        std::vector<std::string> warnings;
+        std::vector<std::string> maintenanceRecommendations;
+    };
+
+    /**
+     * @brief Initialize enhanced cross-sensor validation
+     * @param config Configuration for validation features
+     * @return Status code
+     */
+    StatusCode initializeCrossSensorValidation(const CrossSensorValidationConfig& config = CrossSensorValidationConfig());
+
+    /**
+     * @brief Perform comprehensive cross-sensor validation
+     * @param flightPhase Current flight phase for context-aware validation
+     * @return Comprehensive validation result
+     */
+    ComprehensiveCrossSensorValidationResult performCrossSensorValidation(autopilot::FlightPhase flightPhase);
+
+    /**
+     * @brief Get latest cross-sensor validation result
+     * @return Most recent comprehensive validation result
+     */
+    const ComprehensiveCrossSensorValidationResult& getLatestCrossSensorValidationResult() const {
+        return latestCrossSensorValidationResult_;
+    }
+
+    /**
+     * @brief Check if specific sensor pair correlation is healthy
+     * @param sensor1Name First sensor name
+     * @param sensor2Name Second sensor name
+     * @return true if correlation is within expected bounds
+     */
+    bool isSensorCorrelationHealthy(const std::string& sensor1Name, const std::string& sensor2Name) const;
+
+    /**
+     * @brief Get anomaly history for specific sensor
+     * @param sensorName Sensor to query
+     * @param maxCount Maximum number of recent anomalies to return
+     * @return Vector of recent anomaly results
+     */
+    std::vector<autopilot::SensorAnomalyDetectionEngine::AnomalyResult> getSensorAnomalyHistory(
+        const std::string& sensorName, size_t maxCount = 10) const;
+
+    /**
+     * @brief Get health prediction for specific sensor
+     * @param sensorName Sensor to query
+     * @return Health report with RUL prediction
+     */
+    std::optional<autopilot::SensorHealthPredictionSystem::HealthReport> getSensorHealthPrediction(
+        const std::string& sensorName) const;
+
+    /**
+     * @brief Train anomaly detection models with historical data
+     * @param sensorName Sensor to train models for
+     * @param trainingData Historical normal data
+     */
+    void trainAnomalyModels(const std::string& sensorName, const std::vector<double>& trainingData);
+
+    /**
+     * @brief Configure expected sensor relationships
+     * @param relationship Expected relationship definition
+     */
+    void addExpectedSensorRelationship(
+        const autopilot::MultiSensorCorrelationFramework::ExpectedRelationship& relationship);
+
+    /**
+     * @brief Enable/disable specific physics validation
+     * @param relationship Physics relationship to configure
+     * @param enabled Enable or disable
+     */
+    void setPhysicsValidationEnabled(
+        autopilot::CrossSensorReasonablenessValidator::PhysicsRelationship relationship, bool enabled);
+
+    /**
+     * @brief Generate comprehensive cross-sensor validation report
+     * @return Detailed validation report in text format
+     */
+    std::string generateCrossSensorValidationReport() const;
+
+    /**
+     * @brief Convert all sensors to shared_ptr format for cross-validation
+     * @return Vector of all sensors as shared pointers
+     */
+    std::vector<std::shared_ptr<autopilot::Sensor>> getAllSensorsAsSharedPtrs() const;
+
 private:
     /**
      * @brief Validate sensor data
@@ -726,8 +858,26 @@ private:
     // Previous sensor data for rate calculations
     SensorData previous_sensor_data_;
     std::chrono::steady_clock::time_point previous_data_time_;
-    
+
     mutable std::mutex mutex_;
+
+    // Enhanced cross-sensor validation components
+    std::unique_ptr<autopilot::CrossSensorReasonablenessValidator> cross_sensor_validator_;
+    std::unique_ptr<autopilot::MultiSensorCorrelationFramework> correlation_framework_;
+    std::unique_ptr<autopilot::SensorAnomalyDetectionEngine> anomaly_engine_;
+    std::unique_ptr<autopilot::SensorHealthPredictionSystem> health_prediction_system_;
+
+    // Cross-sensor validation state
+    CrossSensorValidationConfig cross_sensor_config_;
+    ComprehensiveCrossSensorValidationResult latestCrossSensorValidationResult_;
+    std::deque<ComprehensiveCrossSensorValidationResult> crossValidationHistory_;
+    static constexpr size_t MAX_CROSS_VALIDATION_HISTORY = 1000;
+
+    // Update counters for frequency control
+    size_t crossValidationUpdateCounter_{0};
+    size_t correlationUpdateCounter_{0};
+    size_t anomalyUpdateCounter_{0};
+    size_t healthUpdateCounter_{0};
     
     // Sensor fault flags
     enum SensorFaultFlags {
@@ -740,6 +890,25 @@ private:
         FAULT_REDUNDANCY_LOSS = 0x40,
         FAULT_DATA_QUALITY = 0x80
     };
+
+    /**
+     * @brief Sensor adapter for cross-validation components
+     * Wraps ap::Sensor to provide autopilot::Sensor interface
+     */
+    class SensorAdapter;
+    std::shared_ptr<SensorAdapter> createSensorAdapter(Sensor* sensor) const;
+
+    /**
+     * @brief Helper to check if validation should run based on frequency
+     */
+    bool shouldRunValidation(size_t& counter, size_t frequency) const {
+        counter++;
+        if (counter >= frequency) {
+            counter = 0;
+            return true;
+        }
+        return false;
+    }
 };
 
 } // namespace ap
