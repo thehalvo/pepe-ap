@@ -1,5 +1,7 @@
 #include "../../../include/sensors/pitot_static_interface.h"
 #include "../../../include/hal/sensor_hal_interface.h"
+#include "../../../include/sensors/frozen_pitot_detector.h"
+#include "../../../include/sensors/frozen_pitot_physics_validator.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -39,6 +41,16 @@ private:
         float avg_latency_ms = 0.0f;
         std::chrono::steady_clock::time_point last_update;
     } performance_;
+
+    // Frozen pitot detection components
+    std::unique_ptr<SystemFrozenPitotDetector> frozen_pitot_detector_;
+    std::unique_ptr<FrozenPitotPhysicsValidator> physics_validator_;
+    std::unique_ptr<FrozenPitotTrendAnalyzer> trend_analyzer_;
+
+    // State for frozen pitot detection
+    std::vector<AircraftState> aircraft_state_history_;
+    std::vector<AirDataMeasurements> air_data_history_;
+    static constexpr size_t MAX_HISTORY_FOR_TREND = 50; // 1 second at 50Hz
     
     // Constants for fault detection
     static constexpr float BLOCKAGE_RATE_THRESHOLD_PA_S = 10.0f;
@@ -49,7 +61,7 @@ private:
     static constexpr float LEAK_RATE_THRESHOLD_PA_S = 5.0f;
     
 public:
-    PitotStaticDriver(hal::SensorHALInterface* hal_interface) 
+    PitotStaticDriver(hal::SensorHALInterface* hal_interface)
         : PitotStaticSystem(), hal_interface_(hal_interface) {
         // Default configuration
         config_.num_pitot_probes = 3;  // Triple redundancy
@@ -58,10 +70,15 @@ public:
         config_.has_probe_heating = true;
         config_.has_drain_system = true;
         config_.redundancy_mode = PitotStaticConfig::RedundancyMode::VOTING;
-        
+
         // Initialize probe status
         probe_status_.resize(config_.num_pitot_probes);
         probe_interfaces_.resize(config_.num_pitot_probes);
+
+        // Initialize frozen pitot detection components
+        frozen_pitot_detector_ = std::make_unique<SystemFrozenPitotDetector>();
+        physics_validator_ = std::make_unique<FrozenPitotPhysicsValidator>();
+        trend_analyzer_ = std::make_unique<FrozenPitotTrendAnalyzer>();
     }
     
     bool initialize() override {
@@ -488,51 +505,155 @@ private:
     void performFaultDetection(const std::vector<AirDataMeasurements>& measurements,
                                const PitotStaticRedundancyManager::RedundancyStatus& redundancy_status) {
         // Update history
-        fault_state_.pressure_history_pa[fault_state_.history_index] = 
+        fault_state_.pressure_history_pa[fault_state_.history_index] =
             current_air_data_.static_pressure_pa;
-        fault_state_.altitude_history_ft[fault_state_.history_index] = 
+        fault_state_.altitude_history_ft[fault_state_.history_index] =
             current_air_data_.pressure_altitude_ft;
         fault_state_.history_index = (fault_state_.history_index + 1) % 10;
-        
+
         // Check for blockages
         checkForBlockage();
-        
+
         // Check probe agreement
         if (redundancy_status.probe_agreement_score < 0.8f) {
             fault_state_.disagreement_counter++;
             if (fault_state_.disagreement_counter > 50) {  // 1 second at 50Hz
-                current_air_data_.failure_mode = 
+                current_air_data_.failure_mode =
                     PitotStaticFailureMode::CROSS_PROBE_DISAGREEMENT;
             }
         } else {
             fault_state_.disagreement_counter = 0;
         }
-        
+
         // Check individual probe health
         for (const auto& probe : probe_status_) {
             // Heater fault detection
-            if (probe.heater_on && 
+            if (probe.heater_on &&
                 (probe.heater_current_a < HEATER_CURRENT_MIN_A ||
                  probe.heater_current_a > HEATER_CURRENT_MAX_A)) {
                 const_cast<PitotProbeStatus&>(probe).heater_fault = true;
                 current_air_data_.failure_mode = PitotStaticFailureMode::PROBE_HEATER_FAILURE;
             }
-            
+
             // Temperature range check
             if (probe.probe_temperature_c < -55 || probe.probe_temperature_c > 85) {
-                current_air_data_.failure_mode = 
+                current_air_data_.failure_mode =
                     PitotStaticFailureMode::TEMPERATURE_OUT_OF_RANGE;
             }
         }
-        
+
         // Use redundancy manager for system-wide fault detection
-        PitotStaticFailureMode detected_fault = 
+        PitotStaticFailureMode detected_fault =
             PitotStaticRedundancyManager::detectSystemFault(probe_status_, measurements);
-        
+
         if (detected_fault != PitotStaticFailureMode::NONE) {
             current_air_data_.failure_mode = detected_fault;
         }
     }
+
+public:
+    /**
+     * @brief Perform frozen pitot detection with full aircraft state
+     *
+     * This method should be called by a higher-level system that has access
+     * to the full AircraftState (INS, GPS, etc)
+     *
+     * @param aircraft_state Current aircraft state from all sensors
+     * @return True if frozen pitot detected
+     */
+    bool detectFrozenPitot(const AircraftState& aircraft_state) {
+        if (!frozen_pitot_detector_ || !physics_validator_) {
+            return false;
+        }
+
+        // Add current data to history
+        aircraft_state_history_.push_back(aircraft_state);
+        air_data_history_.push_back(current_air_data_);
+
+        // Maintain history size
+        if (aircraft_state_history_.size() > MAX_HISTORY_FOR_TREND) {
+            aircraft_state_history_.erase(aircraft_state_history_.begin());
+            air_data_history_.erase(air_data_history_.begin());
+        }
+
+        // Get all probe measurements for system-wide detection
+        std::vector<AirDataMeasurements> probe_measurements;
+        for (uint8_t i = 0; i < config_.num_pitot_probes; i++) {
+            AirDataMeasurements measurement;
+            if (readProbe(i, measurement)) {
+                probe_measurements.push_back(measurement);
+            }
+        }
+
+        // Run frozen pitot detection
+        auto system_result = frozen_pitot_detector_->detectSystemWide(
+            probe_measurements, aircraft_state, probe_status_);
+
+        bool frozen_detected = false;
+
+        // Check if frozen pitot is confirmed
+        if (system_result.system_wide_frozen || system_result.num_affected_probes > 0) {
+            frozen_detected = true;
+
+            // Update failure mode
+            if (current_air_data_.failure_mode == PitotStaticFailureMode::NONE) {
+                current_air_data_.failure_mode = PitotStaticFailureMode::PITOT_BLOCKAGE;
+            }
+
+            // Log detection details
+            for (const auto& probe_result : system_result.probe_results) {
+                if (probe_result.status == FrozenPitotDetector::DetectionStatus::CONFIRMED ||
+                    probe_result.status == FrozenPitotDetector::DetectionStatus::CRITICAL) {
+                    // Log: Frozen pitot detected on probe X with confidence Y
+                    // Time to detect: Z ms
+                }
+            }
+        }
+
+        // Run physics validation
+        auto physics_result = physics_validator_->validate(aircraft_state, current_air_data_);
+        if (!physics_result.passed) {
+            // Check for frozen pitot specific signature
+            float anomaly_score = 0;
+            if (physics_validator_->checkFrozenPitotSignature(aircraft_state,
+                                                               current_air_data_,
+                                                               anomaly_score)) {
+                if (anomaly_score > 0.7f) {
+                    frozen_detected = true;
+                    if (current_air_data_.failure_mode == PitotStaticFailureMode::NONE) {
+                        current_air_data_.failure_mode = PitotStaticFailureMode::PITOT_BLOCKAGE;
+                    }
+                }
+            }
+        }
+
+        // Run trend analysis if we have enough history
+        if (aircraft_state_history_.size() >= 20) {
+            auto trend_result = trend_analyzer_->analyzeTrends(aircraft_state_history_,
+                                                              air_data_history_);
+            if (trend_result.frozen_pitot_trend_detected && trend_result.trend_confidence > 0.8f) {
+                frozen_detected = true;
+                if (current_air_data_.failure_mode == PitotStaticFailureMode::NONE) {
+                    current_air_data_.failure_mode = PitotStaticFailureMode::PITOT_BLOCKAGE;
+                }
+            }
+        }
+
+        return frozen_detected;
+    }
+
+    /**
+     * @brief Get frozen pitot detection results for diagnostics
+     */
+    std::vector<FrozenPitotDetector::DetectionResult> getFrozenPitotHistory() const {
+        if (!frozen_pitot_detector_) {
+            return {};
+        }
+        // Would need to aggregate from all detectors
+        return {};
+    }
+
+private:
     
     void checkIcingConditions() {
         // Check for icing conditions
