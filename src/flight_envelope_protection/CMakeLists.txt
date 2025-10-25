@@ -16,6 +16,7 @@ add_library(flight_envelope_protection STATIC
     fep_intervention_logic.cpp
     fep_bank_angle_coordinator.cpp
     fep_arp4754a_mapping.cpp
+    fep_warning_coordinator.cpp
 )
 
 # Create the Enhanced FEP with Metrics library

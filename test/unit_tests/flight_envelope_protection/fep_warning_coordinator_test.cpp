@@ -1,0 +1,452 @@
+#include "fep_warning_coordinator.h"
+#include "warning_system.h"
+#include "external_warning_interface.h"
+#include "stall_protection.h"
+#include "aircraft_configuration.h"
+#include <gtest/gtest.h>
+#include <memory>
+#include <thread>
+#include <chrono>
+
+using namespace ap;
+
+/**
+ * @brief Unit tests for FEP Warning Coordinator
+ *
+ * Tests explicit visual/aural warning integration per DO-178C Section 4.1:
+ * - Stick shaker activation for multiple envelope conditions
+ * - Explicit caution light states for each protection mode
+ * - Aural alert coordination and timing validation
+ * - 200ms intervention timing requirement (DO-178C Section 4.2)
+ */
+class FEPWarningCoordinatorTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create mock warning system
+        warning_system_ = createWarningSystem();
+        ASSERT_NE(warning_system_, nullptr);
+        ASSERT_EQ(warning_system_->initialize(), StatusCode::OK);
+
+        // Create mock external warning interface
+        external_warning_ = createExternalWarningInterface();
+        ASSERT_NE(external_warning_, nullptr);
+
+        ExternalWarningConfig ext_config;
+        ext_config.max_propagation_delay = std::chrono::milliseconds(100);
+        ext_config.max_acknowledgment_time = std::chrono::milliseconds(500);
+        ASSERT_EQ(external_warning_->initialize(ext_config), StatusCode::OK);
+
+        // Create mock stick shaker
+        stick_shaker_ = createStickShaker();
+        ASSERT_NE(stick_shaker_, nullptr);
+
+        // Create FEP warning coordinator
+        coordinator_ = std::make_unique<FEPWarningCoordinator>(
+            warning_system_.get(),
+            external_warning_.get(),
+            stick_shaker_.get()
+        );
+        ASSERT_NE(coordinator_, nullptr);
+        ASSERT_EQ(coordinator_->initialize(), StatusCode::OK);
+
+        // Setup test aircraft state
+        state_ = {};
+        state_.airspeed = 150.0;
+        state_.indicated_airspeed = 150.0;
+        state_.altitude = 5000.0;
+        state_.angle_of_attack = 5.0;
+        state_.stall_aoa = 15.0;
+        state_.stall_speed = 80.0;
+        state_.attitude.roll = 0.0;
+        state_.attitude.pitch = 5.0;
+        state_.nz = 1.0;
+    }
+
+    void TearDown() override {
+        coordinator_.reset();
+        stick_shaker_.reset();
+        external_warning_.reset();
+        warning_system_.reset();
+    }
+
+    // Helper to create envelope limit
+    EnvelopeLimit createLimit(LimitType type, double soft, double hard, double current,
+                             bool approaching, bool exceeding, const std::string& name) {
+        EnvelopeLimit limit;
+        limit.type = type;
+        limit.soft_limit = soft;
+        limit.hard_limit = hard;
+        limit.current_value = current;
+        limit.approaching = approaching;
+        limit.exceeding = exceeding;
+        limit.name = name;
+        return limit;
+    }
+
+    std::unique_ptr<WarningSystem> warning_system_;
+    std::unique_ptr<ExternalWarningInterface> external_warning_;
+    std::unique_ptr<StickShaker> stick_shaker_;
+    std::unique_ptr<FEPWarningCoordinator> coordinator_;
+    AircraftState state_;
+};
+
+// Test 1: Initialization
+TEST_F(FEPWarningCoordinatorTest, InitializationSuccess) {
+    EXPECT_TRUE(coordinator_->isTimingCompliant());
+
+    auto stats = coordinator_->getTimingComplianceStats();
+    EXPECT_EQ(stats.first, 0);  // No violations
+    EXPECT_EQ(stats.second, 0); // No activations yet
+}
+
+// Test 2: Stick shaker activation on stall AoA
+TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnStallAoA) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create MAX_AOA limit approaching stall
+    state_.angle_of_attack = 14.0;  // Near stall at 15.0
+    limits.push_back(createLimit(LimitType::MAX_AOA, 13.0, 15.0, 14.0,
+                                true, false, "Maximum Angle of Attack"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify stick shaker state
+    auto shaker_state = coordinator_->getStickShakerState();
+    EXPECT_TRUE(shaker_state.active);
+    EXPECT_EQ(shaker_state.primary_reason, StickShakerReason::STALL_WARNING);
+    EXPECT_TRUE(shaker_state.timing_compliant);
+    EXPECT_LE(shaker_state.response_time.count(), 200);  // DO-178C requirement
+}
+
+// Test 3: Stick shaker activation on overspeed with stall risk
+TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnOverspeedStallRisk) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create MAX_SPEED limit exceeding with elevated AoA
+    state_.airspeed = 260.0;
+    state_.angle_of_attack = 11.0;  // 70% of stall AoA (15.0 * 0.7 = 10.5)
+    limits.push_back(createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 260.0,
+                                false, true, "Maximum Speed"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify stick shaker state
+    auto shaker_state = coordinator_->getStickShakerState();
+    EXPECT_TRUE(shaker_state.active);
+
+    // Should have overspeed stall risk as a reason
+    bool has_overspeed_reason = false;
+    if (shaker_state.primary_reason == StickShakerReason::OVERSPEED_STALL_RISK) {
+        has_overspeed_reason = true;
+    }
+    for (const auto& reason : shaker_state.contributing_reasons) {
+        if (reason == StickShakerReason::OVERSPEED_STALL_RISK) {
+            has_overspeed_reason = true;
+        }
+    }
+    EXPECT_TRUE(has_overspeed_reason);
+}
+
+// Test 4: Stick shaker activation on high AoA during bank angle
+TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnHighAoABankAngle) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create MAX_BANK_ANGLE limit exceeding with elevated AoA
+    state_.attitude.roll = 70.0;
+    state_.angle_of_attack = 10.0;  // 60% of stall AoA (15.0 * 0.6 = 9.0)
+    limits.push_back(createLimit(LimitType::MAX_BANK_ANGLE, 60.0, 67.0, 70.0,
+                                false, true, "Maximum Bank Angle"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify stick shaker state
+    auto shaker_state = coordinator_->getStickShakerState();
+    EXPECT_TRUE(shaker_state.active);
+
+    // Should have high AoA bank angle as a reason
+    bool has_bank_reason = false;
+    if (shaker_state.primary_reason == StickShakerReason::HIGH_AOA_BANK_ANGLE) {
+        has_bank_reason = true;
+    }
+    for (const auto& reason : shaker_state.contributing_reasons) {
+        if (reason == StickShakerReason::HIGH_AOA_BANK_ANGLE) {
+            has_bank_reason = true;
+        }
+    }
+    EXPECT_TRUE(has_bank_reason);
+}
+
+// Test 5: Stick shaker activation on multiple envelope limits
+TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnMultipleLimits) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create multiple exceeding limits with elevated AoA
+    state_.airspeed = 260.0;
+    state_.attitude.roll = 70.0;
+    state_.angle_of_attack = 10.0;  // 60% of stall AoA
+
+    limits.push_back(createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 260.0,
+                                false, true, "Maximum Speed"));
+    limits.push_back(createLimit(LimitType::MAX_BANK_ANGLE, 60.0, 67.0, 70.0,
+                                false, true, "Maximum Bank Angle"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify stick shaker state
+    auto shaker_state = coordinator_->getStickShakerState();
+    EXPECT_TRUE(shaker_state.active);
+
+    // Should have multiple envelope limits as a reason
+    bool has_multiple_reason = false;
+    if (shaker_state.primary_reason == StickShakerReason::MULTIPLE_ENVELOPE_LIMITS) {
+        has_multiple_reason = true;
+    }
+    for (const auto& reason : shaker_state.contributing_reasons) {
+        if (reason == StickShakerReason::MULTIPLE_ENVELOPE_LIMITS) {
+            has_multiple_reason = true;
+        }
+    }
+    EXPECT_TRUE(has_multiple_reason);
+}
+
+// Test 6: Caution lights activation for overspeed
+TEST_F(FEPWarningCoordinatorTest, CautionLightsActivationOverspeed) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create MAX_SPEED limit approaching
+    state_.airspeed = 255.0;
+    limits.push_back(createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 255.0,
+                                true, false, "Maximum Speed"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify caution light state
+    auto light_state = coordinator_->getCautionLightState();
+    EXPECT_TRUE(light_state.master_caution_active);
+    EXPECT_TRUE(light_state.overspeed_light_active);
+    EXPECT_TRUE(light_state.envelope_protection_light_active);
+    EXPECT_TRUE(light_state.timing_compliant);
+    EXPECT_LE(light_state.update_latency.count(), 500);  // DO-178C requirement
+}
+
+// Test 7: Caution lights activation for critical overspeed
+TEST_F(FEPWarningCoordinatorTest, CautionLightsActivationCriticalOverspeed) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create MAX_SPEED limit exceeding
+    state_.airspeed = 265.0;
+    limits.push_back(createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 265.0,
+                                false, true, "Maximum Speed"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify caution light state
+    auto light_state = coordinator_->getCautionLightState();
+    EXPECT_TRUE(light_state.master_warning_active);  // Red warning
+    EXPECT_TRUE(light_state.overspeed_light_active);
+    EXPECT_TRUE(light_state.envelope_protection_light_active);
+}
+
+// Test 8: Caution lights activation for bank angle
+TEST_F(FEPWarningCoordinatorTest, CautionLightsActivationBankAngle) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create MAX_BANK_ANGLE limit approaching
+    state_.attitude.roll = 62.0;
+    limits.push_back(createLimit(LimitType::MAX_BANK_ANGLE, 60.0, 67.0, 62.0,
+                                true, false, "Maximum Bank Angle"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify caution light state
+    auto light_state = coordinator_->getCautionLightState();
+    EXPECT_TRUE(light_state.master_caution_active);
+    EXPECT_TRUE(light_state.bank_angle_light_active);
+    EXPECT_TRUE(light_state.envelope_protection_light_active);
+}
+
+// Test 9: Caution lights activation for load factor
+TEST_F(FEPWarningCoordinatorTest, CautionLightsActivationLoadFactor) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create MAX_LOAD_FACTOR limit approaching
+    state_.nz = 2.3;
+    limits.push_back(createLimit(LimitType::MAX_LOAD_FACTOR, 2.2, 2.5, 2.3,
+                                true, false, "Maximum Load Factor"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify caution light state
+    auto light_state = coordinator_->getCautionLightState();
+    EXPECT_TRUE(light_state.master_caution_active);
+    EXPECT_TRUE(light_state.load_factor_light_active);
+    EXPECT_TRUE(light_state.envelope_protection_light_active);
+}
+
+// Test 10: Timing validation for 200ms requirement
+TEST_F(FEPWarningCoordinatorTest, TimingValidation200ms) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create stall warning condition
+    state_.angle_of_attack = 14.5;
+    limits.push_back(createLimit(LimitType::MAX_AOA, 13.0, 15.0, 14.5,
+                                false, true, "Maximum Angle of Attack"));
+
+    auto start = std::chrono::steady_clock::now();
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    auto end = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
+
+    // Verify timing
+    EXPECT_LE(duration.count(), 200);  // Must complete within 200ms
+
+    // Verify stick shaker timing
+    auto shaker_state = coordinator_->getStickShakerState();
+    EXPECT_LE(shaker_state.response_time.count(), 200);
+    EXPECT_TRUE(shaker_state.timing_compliant);
+
+    // Verify overall timing compliance
+    EXPECT_TRUE(coordinator_->isTimingCompliant());
+}
+
+// Test 11: Warning deactivation
+TEST_F(FEPWarningCoordinatorTest, WarningDeactivation) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Activate warning
+    state_.angle_of_attack = 14.0;
+    limits.push_back(createLimit(LimitType::MAX_AOA, 13.0, 15.0, 14.0,
+                                true, false, "Maximum Angle of Attack"));
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify activation
+    auto shaker_state = coordinator_->getStickShakerState();
+    EXPECT_TRUE(shaker_state.active);
+
+    // Deactivate warning
+    limits.clear();
+    state_.angle_of_attack = 10.0;
+    limits.push_back(createLimit(LimitType::MAX_AOA, 13.0, 15.0, 10.0,
+                                false, false, "Maximum Angle of Attack"));
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Verify deactivation
+    shaker_state = coordinator_->getStickShakerState();
+    EXPECT_FALSE(shaker_state.active);
+}
+
+// Test 12: Active warnings tracking
+TEST_F(FEPWarningCoordinatorTest, ActiveWarningsTracking) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Create multiple warnings
+    state_.airspeed = 255.0;
+    state_.attitude.roll = 62.0;
+    limits.push_back(createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 255.0,
+                                true, false, "Maximum Speed"));
+    limits.push_back(createLimit(LimitType::MAX_BANK_ANGLE, 60.0, 67.0, 62.0,
+                                true, false, "Maximum Bank Angle"));
+
+    // Update warnings
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Get active warnings
+    auto active_warnings = coordinator_->getActiveWarnings();
+
+    // Should have at least the warnings we activated
+    EXPECT_GE(active_warnings.size(), 2);
+
+    // Verify all are timing compliant
+    for (const auto& warning : active_warnings) {
+        EXPECT_TRUE(warning.timing_compliant);
+    }
+}
+
+// Test 13: Timing compliance statistics
+TEST_F(FEPWarningCoordinatorTest, TimingComplianceStatistics) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Activate multiple warnings
+    for (int i = 0; i < 10; i++) {
+        state_.angle_of_attack = 14.0;
+        limits.clear();
+        limits.push_back(createLimit(LimitType::MAX_AOA, 13.0, 15.0, 14.0,
+                                    true, false, "Maximum Angle of Attack"));
+        ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+        // Small delay between activations
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        // Deactivate
+        state_.angle_of_attack = 10.0;
+        limits.clear();
+        limits.push_back(createLimit(LimitType::MAX_AOA, 13.0, 15.0, 10.0,
+                                    false, false, "Maximum Angle of Attack"));
+        ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+    }
+
+    // Get statistics
+    auto stats = coordinator_->getTimingComplianceStats();
+    EXPECT_GT(stats.second, 0);  // Should have activations
+
+    // All should be compliant (no violations)
+    EXPECT_EQ(stats.first, 0);
+}
+
+// Test 14: Certification report generation
+TEST_F(FEPWarningCoordinatorTest, CertificationReportGeneration) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Activate warning
+    state_.angle_of_attack = 14.0;
+    limits.push_back(createLimit(LimitType::MAX_AOA, 13.0, 15.0, 14.0,
+                                true, false, "Maximum Angle of Attack"));
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Generate report
+    std::string report = coordinator_->generateTimingCertificationReport();
+
+    // Verify report contains key information
+    EXPECT_TRUE(report.find("DO-178C Section 4.2") != std::string::npos);
+    EXPECT_TRUE(report.find("200ms") != std::string::npos);
+    EXPECT_TRUE(report.find("Stick shaker") != std::string::npos);
+    EXPECT_TRUE(report.find("timing compliant") != std::string::npos);
+}
+
+// Test 15: Warning activation report generation
+TEST_F(FEPWarningCoordinatorTest, WarningActivationReportGeneration) {
+    std::vector<EnvelopeLimit> limits;
+
+    // Activate multiple warnings
+    state_.airspeed = 255.0;
+    state_.attitude.roll = 62.0;
+    limits.push_back(createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 255.0,
+                                true, false, "Maximum Speed"));
+    limits.push_back(createLimit(LimitType::MAX_BANK_ANGLE, 60.0, 67.0, 62.0,
+                                true, false, "Maximum Bank Angle"));
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+
+    // Generate report
+    std::string report = coordinator_->generateWarningActivationReport();
+
+    // Verify report contains key information
+    EXPECT_TRUE(report.find("Active Warnings") != std::string::npos);
+    EXPECT_TRUE(report.find("Timing compliant") != std::string::npos);
+}
+
+// Run all tests
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
