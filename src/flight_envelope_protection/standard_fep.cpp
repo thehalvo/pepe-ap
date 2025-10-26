@@ -3,6 +3,7 @@
 #include "fep_bank_angle_coordinator.h"
 #include "fep_intervention_logic.h"
 #include "fep_overspeed_pitch_calculator.h"
+#include "fep_recovery_trajectory_optimizer.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -23,8 +24,10 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
       intervention_logic_(std::make_unique<FEPInterventionLogic>(config)),
       fep_overspeed_calculator_(std::make_unique<FEPOverspeedPitchCalculator>(config)),
+      recovery_trajectory_optimizer_(std::make_unique<FEPRecoveryTrajectoryOptimizer>(config)),
       stick_shaker_active_(false), visual_warnings_active_(false),
-      pilot_override_active_(false), pilot_override_blend_factor_(0.0) {
+      pilot_override_active_(false), pilot_override_blend_factor_(0.0),
+      recovery_trajectory_active_(false) {
     
     // Initialize limits using the aircraft configuration
     const auto& envelope = config.envelope_limits;
@@ -146,7 +149,30 @@ StatusCode StandardFEP::initialize() {
                     "Failed to initialize FEP overspeed pitch calculator");
         return overspeed_status;
     }
-    
+
+    // Initialize recovery trajectory optimizer
+    if (recovery_trajectory_optimizer_) {
+        StatusCode recovery_status = recovery_trajectory_optimizer_->initialize();
+        if (recovery_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Failed to initialize FEP recovery trajectory optimizer");
+            return recovery_status;
+        }
+
+        // Register callback to track recovery trajectory updates
+        recovery_trajectory_optimizer_->registerTrajectoryCallback(
+            [this](const RecoveryTrajectory& trajectory) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                current_recovery_trajectory_ = trajectory;
+
+                AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                           "Recovery trajectory computed: " + trajectory.recovery_strategy +
+                           ", time=" + std::to_string(trajectory.total_time_sec) + "s" +
+                           ", alt_loss=" + std::to_string(trajectory.altitude_loss_ft) + "ft");
+            }
+        );
+    }
+
     // Initialize FEP warnings if warning system is available
     if (warning_system_) {
         StatusCode status = initializeFEPWarnings();
@@ -361,7 +387,100 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         applyPitchAngleProtections(protected_commands, current_state_);
         applyLoadFactorProtections(protected_commands, current_state_);
     }
-    
+
+    // Compute optimal recovery trajectory if any limits are being approached or exceeded
+    if (recovery_trajectory_optimizer_) {
+        bool limits_violated = false;
+        bool limits_approaching = false;
+
+        std::vector<EnvelopeLimit> violated_limits;
+        std::vector<EnvelopeLimit> approaching_limits;
+
+        for (const auto& limit : limits_) {
+            if (limit.exceeding) {
+                limits_violated = true;
+                violated_limits.push_back(limit);
+            }
+            if (limit.approaching) {
+                limits_approaching = true;
+                approaching_limits.push_back(limit);
+            }
+        }
+
+        // Compute recovery trajectory when limits are violated or approaching
+        if (limits_violated || limits_approaching) {
+            if (!recovery_trajectory_active_) {
+                // Start new recovery trajectory
+                recovery_trajectory_active_ = true;
+                recovery_start_time_ = std::chrono::steady_clock::now();
+
+                // Build recovery scenario
+                RecoveryScenario scenario;
+                scenario.initial_state = current_state_;
+
+                // Target state is safe flight with nominal attitudes
+                scenario.target_state = current_state_;
+                scenario.target_state.attitude.pitch = 0.0;
+                scenario.target_state.attitude.roll = 0.0;
+                scenario.target_state.vertical_speed = 0.0;
+
+                // Set target airspeed to middle of envelope
+                scenario.target_state.airspeed =
+                    (aircraft_config_.envelope_limits.min_speed_knots.hard_limit +
+                     aircraft_config_.envelope_limits.max_speed_knots.hard_limit) / 2.0;
+
+                scenario.violated_limits = violated_limits;
+                scenario.approaching_limits = approaching_limits;
+
+                // Use default constraints from optimizer
+                scenario.constraints.max_recovery_time_sec = 10.0;
+                scenario.constraints.max_altitude_loss_ft = 1000.0;
+                scenario.constraints.max_g_load = 2.5;
+                scenario.constraints.max_bank_angle_deg = 45.0;
+                scenario.constraints.min_safety_margin = 0.1;
+
+                // Set objectives based on severity
+                if (limits_violated) {
+                    // Prioritize safety margin when limits are violated
+                    scenario.objectives.maximize_safety_margin = 0.4;
+                    scenario.objectives.minimize_time = 0.3;
+                    scenario.objectives.minimize_altitude_loss = 0.2;
+                    scenario.objectives.maximize_comfort = 0.1;
+                } else {
+                    // More balanced when just approaching
+                    scenario.objectives.maximize_safety_margin = 0.3;
+                    scenario.objectives.minimize_time = 0.2;
+                    scenario.objectives.minimize_altitude_loss = 0.3;
+                    scenario.objectives.maximize_comfort = 0.2;
+                }
+
+                // Compute optimal trajectory (runs in background via callback)
+                current_recovery_trajectory_ =
+                    recovery_trajectory_optimizer_->computeOptimalTrajectory(scenario);
+
+                AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                           "Optimal recovery trajectory computed: " +
+                           current_recovery_trajectory_.recovery_strategy);
+            } else {
+                // Update existing trajectory based on current progress
+                auto now = std::chrono::steady_clock::now();
+                double elapsed = std::chrono::duration<double>(
+                    now - recovery_start_time_).count();
+
+                current_recovery_trajectory_ =
+                    recovery_trajectory_optimizer_->updateTrajectory(
+                        current_recovery_trajectory_, current_state_, elapsed);
+            }
+        } else {
+            // No limits violated, deactivate recovery mode
+            if (recovery_trajectory_active_) {
+                AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                           "Recovery trajectory complete - returning to normal flight");
+                recovery_trajectory_active_ = false;
+            }
+        }
+    }
+
     // Record response time for DO-178C certification
     auto end_time = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
@@ -1633,6 +1752,16 @@ ProtectionStates StandardFEP::getCurrentProtectionStates() const {
         (pitch_down_limit != limits_.end() && (pitch_down_limit->exceeding || pitch_down_limit->approaching));
     
     return states;
+}
+
+RecoveryTrajectory StandardFEP::getOptimalRecoveryTrajectory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return current_recovery_trajectory_;
+}
+
+bool StandardFEP::isRecoveryTrajectoryActive() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return recovery_trajectory_active_;
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

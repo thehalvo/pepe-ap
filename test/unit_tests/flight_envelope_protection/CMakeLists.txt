@@ -65,6 +65,14 @@ target_link_libraries(test_fep_complete_system PRIVATE
     stall_protection
 )
 
+# FEP Recovery Trajectory Optimizer unit tests
+add_executable(test_fep_recovery_trajectory_optimizer test_fep_recovery_trajectory_optimizer.cpp)
+target_link_libraries(test_fep_recovery_trajectory_optimizer PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    flight_envelope_protection
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
@@ -74,3 +82,4 @@ add_test(NAME test_flight_envelope_calculator COMMAND test_flight_envelope_calcu
 add_test(NAME test_fep_dynamic_timing COMMAND test_fep_dynamic_timing)
 add_test(NAME test_fep_intervention_logic COMMAND test_fep_intervention_logic)
 add_test(NAME test_fep_complete_system COMMAND test_fep_complete_system)
+add_test(NAME test_fep_recovery_trajectory_optimizer COMMAND test_fep_recovery_trajectory_optimizer)

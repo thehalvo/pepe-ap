@@ -21,6 +21,7 @@ class PilotOverrideManager;
 class FEPBankAngleCoordinator;
 class FEPInterventionLogic;
 class FEPOverspeedPitchCalculator;
+class FEPRecoveryTrajectoryOptimizer;
 struct ProtectionStates;
     struct ProtectionStatus;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
@@ -247,6 +248,18 @@ public:
      */
     std::pair<size_t, size_t> getTimingComplianceStats() const;
 
+    /**
+     * @brief Get optimal recovery trajectory from current state
+     * @return Optimal recovery trajectory (empty if not in recovery mode)
+     */
+    RecoveryTrajectory getOptimalRecoveryTrajectory() const;
+
+    /**
+     * @brief Check if recovery trajectory optimization is active
+     * @return True if actively computing/following recovery trajectory
+     */
+    bool isRecoveryTrajectoryActive() const;
+
 protected:
     /**
      * @brief Apply coordinated bank angle protections
@@ -412,6 +425,7 @@ private:
     std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator
     std::unique_ptr<FEPInterventionLogic> intervention_logic_;  // Enhanced intervention logic manager
     std::unique_ptr<FEPOverspeedPitchCalculator> fep_overspeed_calculator_;  // Overspeed pitch command calculator
+    std::unique_ptr<FEPRecoveryTrajectoryOptimizer> recovery_trajectory_optimizer_;  // Recovery trajectory optimization
     
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
@@ -439,7 +453,12 @@ private:
     // Pilot override state
     bool pilot_override_active_;
     double pilot_override_blend_factor_;  // 0.0 = full FEP, 1.0 = full pilot
-    
+
+    // Recovery trajectory optimization state
+    bool recovery_trajectory_active_;
+    RecoveryTrajectory current_recovery_trajectory_;
+    std::chrono::steady_clock::time_point recovery_start_time_;
+
     mutable std::mutex mutex_;
 };
 
