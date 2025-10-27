@@ -4,6 +4,7 @@
 #include "fep_intervention_logic.h"
 #include "fep_overspeed_pitch_calculator.h"
 #include "fep_recovery_trajectory_optimizer.h"
+#include "fep_dynamic_margin_adjuster.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -25,9 +26,10 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       intervention_logic_(std::make_unique<FEPInterventionLogic>(config)),
       fep_overspeed_calculator_(std::make_unique<FEPOverspeedPitchCalculator>(config)),
       recovery_trajectory_optimizer_(std::make_unique<FEPRecoveryTrajectoryOptimizer>(config)),
+      dynamic_margin_adjuster_(std::make_unique<FEPDynamicMarginAdjuster>(config)),
       stick_shaker_active_(false), visual_warnings_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0),
-      recovery_trajectory_active_(false) {
+      recovery_trajectory_active_(false), dynamic_margins_enabled_(true) {
     
     // Initialize limits using the aircraft configuration
     const auto& envelope = config.envelope_limits;
@@ -173,6 +175,18 @@ StatusCode StandardFEP::initialize() {
         );
     }
 
+    // Initialize dynamic margin adjuster
+    if (dynamic_margin_adjuster_) {
+        StatusCode margin_status = dynamic_margin_adjuster_->initialize();
+        if (margin_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Failed to initialize FEP dynamic margin adjuster");
+            return margin_status;
+        }
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "FEP dynamic margin adjustment initialized");
+    }
+
     // Initialize FEP warnings if warning system is available
     if (warning_system_) {
         StatusCode status = initializeFEPWarnings();
@@ -282,44 +296,77 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     
     // Calculate dynamic envelope limits based on current state
     DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(state);
-    
-    // Update limit values with dynamic calculations
+
+    // Calculate adaptive margins if enabled
+    DynamicMargins adaptive_margins;
+    if (dynamic_margins_enabled_ && dynamic_margin_adjuster_) {
+        // Build flight condition factors
+        FlightConditionFactors flight_factors;
+        flight_factors.phase = state.flight_phase;
+        flight_factors.turbulence = state.environmental_condition;
+        flight_factors.icing_detected = state.icing_detected;
+        flight_factors.windshear_detected = state.windshear_detected;
+        flight_factors.heavy_rain = state.heavy_rain;
+        flight_factors.gust_intensity = state.gust_intensity;
+        flight_factors.sensor_degradation = state.sensor_degradation;
+        flight_factors.system_health = state.system_health;
+
+        // Build aircraft configuration factors
+        AircraftConfigFactors config_factors;
+        config_factors.flaps_extended = state.flaps_extended;
+        config_factors.flap_position = state.flap_position;
+        config_factors.gear_extended = state.gear_extended;
+        config_factors.weight_ratio = state.weight / aircraft_config_.mass_kg;
+        config_factors.cg_position_percent = state.cg_position;
+        config_factors.high_altitude = state.altitude > 35000.0;
+
+        // Calculate dynamic margins
+        adaptive_margins = dynamic_margin_adjuster_->calculateDynamicMargins(
+            state, flight_factors, config_factors);
+    } else {
+        // Use baseline fixed margins
+        adaptive_margins = dynamic_margin_adjuster_ ?
+            dynamic_margin_adjuster_->getBaselineMargins() :
+            DynamicMargins();  // Fallback to defaults
+    }
+
+    // Update limit values with dynamic calculations and adaptive margins
     for (auto& limit : limits_) {
         switch (limit.type) {
             case LimitType::MIN_SPEED:
-                limit.soft_limit = dynamic_limits.min_speed - 10.0;  // 10 knot warning margin
+                limit.soft_limit = dynamic_limits.min_speed - adaptive_margins.min_speed_warning_margin_kts;
                 limit.hard_limit = dynamic_limits.min_speed;
                 break;
             case LimitType::MAX_SPEED:
-                limit.soft_limit = dynamic_limits.max_speed - aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
+                limit.soft_limit = dynamic_limits.max_speed - adaptive_margins.max_speed_warning_margin_kts;
                 limit.hard_limit = dynamic_limits.max_speed;
                 break;
             case LimitType::MAX_AOA:
-                limit.soft_limit = dynamic_limits.stick_shaker_aoa;
+                limit.soft_limit = dynamic_limits.stick_shaker_aoa - adaptive_margins.max_aoa_warning_margin_deg;
                 limit.hard_limit = dynamic_limits.max_aoa;
                 break;
             case LimitType::MIN_AOA:
-                limit.soft_limit = dynamic_limits.min_aoa + 1.0;
+                limit.soft_limit = dynamic_limits.min_aoa + adaptive_margins.min_aoa_warning_margin_deg;
                 limit.hard_limit = dynamic_limits.min_aoa;
                 break;
             case LimitType::MAX_BANK_ANGLE:
-                limit.soft_limit = dynamic_limits.max_bank_angle - 5.0;
+                limit.soft_limit = dynamic_limits.max_bank_angle - adaptive_margins.max_bank_warning_margin_deg;
                 limit.hard_limit = dynamic_limits.max_bank_angle;
                 break;
             case LimitType::MAX_PITCH_UP:
-                limit.soft_limit = dynamic_limits.max_pitch_up - 5.0;
+                limit.soft_limit = dynamic_limits.max_pitch_up - adaptive_margins.max_pitch_up_warning_margin_deg;
                 limit.hard_limit = dynamic_limits.max_pitch_up;
                 break;
             case LimitType::MAX_PITCH_DOWN:
-                limit.soft_limit = dynamic_limits.max_pitch_down - 5.0;
+                limit.soft_limit = dynamic_limits.max_pitch_down - adaptive_margins.max_pitch_down_warning_margin_deg;
                 limit.hard_limit = dynamic_limits.max_pitch_down;
                 break;
             case LimitType::MAX_LOAD_FACTOR:
-                limit.soft_limit = dynamic_limits.max_load_factor - 0.2;
+                limit.soft_limit = dynamic_limits.max_load_factor - adaptive_margins.max_load_factor_warning_margin;
                 limit.hard_limit = dynamic_limits.max_load_factor;
                 break;
             case LimitType::MIN_LOAD_FACTOR:
-                limit.soft_limit = dynamic_limits.min_load_factor + 0.2;
+                limit.soft_limit = dynamic_limits.min_load_factor + adaptive_margins.min_load_factor_warning_margin;
                 limit.hard_limit = dynamic_limits.min_load_factor;
                 break;
         }
@@ -1762,6 +1809,34 @@ RecoveryTrajectory StandardFEP::getOptimalRecoveryTrajectory() const {
 bool StandardFEP::isRecoveryTrajectoryActive() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return recovery_trajectory_active_;
+}
+
+void StandardFEP::setDynamicMarginsEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    dynamic_margins_enabled_ = enabled;
+
+    if (enabled) {
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "Dynamic margin adjustment enabled - margins will adapt to flight conditions");
+    } else {
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "Dynamic margin adjustment disabled - using fixed baseline margins");
+    }
+}
+
+bool StandardFEP::isDynamicMarginsEnabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return dynamic_margins_enabled_;
+}
+
+std::string StandardFEP::getDynamicMarginReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!dynamic_margin_adjuster_) {
+        return "Dynamic margin adjuster not available";
+    }
+
+    return dynamic_margin_adjuster_->generateAdjustmentReport();
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

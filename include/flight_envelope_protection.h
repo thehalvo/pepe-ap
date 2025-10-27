@@ -22,6 +22,7 @@ class FEPBankAngleCoordinator;
 class FEPInterventionLogic;
 class FEPOverspeedPitchCalculator;
 class FEPRecoveryTrajectoryOptimizer;
+class FEPDynamicMarginAdjuster;
 struct ProtectionStates;
     struct ProtectionStatus;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
@@ -260,6 +261,24 @@ public:
      */
     bool isRecoveryTrajectoryActive() const;
 
+    /**
+     * @brief Enable or disable dynamic margin adjustment
+     * @param enabled True to enable dynamic margins, false for fixed margins
+     */
+    void setDynamicMarginsEnabled(bool enabled);
+
+    /**
+     * @brief Check if dynamic margin adjustment is enabled
+     * @return True if dynamic margins are enabled
+     */
+    bool isDynamicMarginsEnabled() const;
+
+    /**
+     * @brief Get current dynamic margins
+     * @return Current margin values (may be dynamically adjusted)
+     */
+    std::string getDynamicMarginReport() const;
+
 protected:
     /**
      * @brief Apply coordinated bank angle protections
@@ -426,6 +445,7 @@ private:
     std::unique_ptr<FEPInterventionLogic> intervention_logic_;  // Enhanced intervention logic manager
     std::unique_ptr<FEPOverspeedPitchCalculator> fep_overspeed_calculator_;  // Overspeed pitch command calculator
     std::unique_ptr<FEPRecoveryTrajectoryOptimizer> recovery_trajectory_optimizer_;  // Recovery trajectory optimization
+    std::unique_ptr<FEPDynamicMarginAdjuster> dynamic_margin_adjuster_;  // Dynamic margin adjustment based on flight conditions
     
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
@@ -458,6 +478,9 @@ private:
     bool recovery_trajectory_active_;
     RecoveryTrajectory current_recovery_trajectory_;
     std::chrono::steady_clock::time_point recovery_start_time_;
+
+    // Dynamic margin adjustment state
+    bool dynamic_margins_enabled_;
 
     mutable std::mutex mutex_;
 };
