@@ -79,6 +79,19 @@ target_link_libraries(stick_pusher_force_calibration_test PRIVATE
 # Register the test
 add_test(NAME stick_pusher_force_calibration_test COMMAND stick_pusher_force_calibration_test)
 
+# Stick Pusher Force Calibration Validator unit tests
+add_executable(stick_pusher_force_calibration_validator_test stick_pusher_force_calibration_validator_test.cpp)
+target_link_libraries(stick_pusher_force_calibration_validator_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stall_protection
+    flight_control_computers_lib
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME stick_pusher_force_calibration_validator_test COMMAND stick_pusher_force_calibration_validator_test)
+
 # SPS Warning Duration Validation unit tests
 add_executable(sps_warning_duration_validation_test sps_warning_duration_validation_test.cpp)
 target_link_libraries(sps_warning_duration_validation_test PRIVATE

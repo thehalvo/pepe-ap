@@ -8,6 +8,7 @@ add_library(stall_protection STATIC
     sps_timing_validator.cpp
     sps_warning_duration_validator.cpp
     stick_pusher_force_calibration.cpp
+    stick_pusher_force_calibration_validator.cpp
     sps_mcdc_coverage_reporter.cpp
     sps_fep_coordination_verifier.cpp
 )
