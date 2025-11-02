@@ -324,7 +324,17 @@ enum class StatusCode {
     SELF_TEST_FAILED = ERROR_SELF_TEST_FAILURE,
     INVALID_PARAMETER = ERROR_INVALID_PARAMETER,
     ALREADY_EXISTS = ERROR_ALREADY_EXISTS,
-    NOT_FOUND = ERROR_NOT_FOUND
+    NOT_FOUND = ERROR_NOT_FOUND,
+
+    // Additional status codes for reliability tracking and file I/O
+    FILE_WRITE_ERROR,             // File write operation failed
+    FILE_READ_ERROR,              // File read operation failed
+    ALREADY_INITIALIZED,          // System already initialized
+
+    // Aliases for reliability tracking compatibility
+    COMPONENT_ALREADY_EXISTS = ALREADY_EXISTS,
+    COMPONENT_NOT_FOUND = NOT_FOUND,
+    FAILURE_EVENT_NOT_FOUND = NOT_FOUND
 };
 
 } // namespace ap
