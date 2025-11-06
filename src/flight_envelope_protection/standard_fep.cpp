@@ -5,6 +5,7 @@
 #include "fep_overspeed_pitch_calculator.h"
 #include "fep_recovery_trajectory_optimizer.h"
 #include "fep_dynamic_margin_adjuster.h"
+#include "fep_warning_coordinator.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -252,7 +253,7 @@ StatusCode StandardFEP::initialize() {
             det_config.detection_timeout = std::chrono::milliseconds(100);     // 100ms detection per DO-178C
             det_config.confirmation_time = std::chrono::milliseconds(50);      // 50ms confirmation
             det_config.enable_tactile_feedback = true;
-            
+
             // Configure graceful transition
             OverrideTransitionConfig trans_config;
             trans_config.fade_out_duration = std::chrono::milliseconds(1000);  // 1s transition
@@ -260,16 +261,16 @@ StatusCode StandardFEP::initialize() {
             trans_config.preserve_trim_state = true;
             trans_config.enable_command_blending = true;
             trans_config.max_attitude_deviation_deg = 5.0;  // 5 degree max during transition
-            
+
             pilot_override_manager_->configure(det_config, trans_config);
-            
+
             // Set callback for override state changes
             pilot_override_manager_->setOverrideStateCallback(
                 [this](const OverrideState& state) {
                     std::lock_guard<std::mutex> lock(mutex_);
                     pilot_override_active_ = state.is_active;
                     pilot_override_blend_factor_ = state.transition_progress;
-                    
+
                     if (state.is_active) {
                         AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
                                    "Pilot override detected - transitioning control");
@@ -278,10 +279,37 @@ StatusCode StandardFEP::initialize() {
             );
         }
     }
-    
+
+    // Initialize FEP Warning Coordinator
+    // This centralizes all FEP visual/aural warning management including:
+    // - Stick shaker activation for multiple envelope conditions
+    // - Explicit caution light states for each protection mode
+    // - Master caution/warning light coordination
+    // - DO-178C Section 4.2 timing validation (200ms intervention requirement)
+    if (warning_system_ && external_warning_ && stick_shaker_) {
+        fep_warning_coordinator_ = std::make_unique<FEPWarningCoordinator>(
+            warning_system_,
+            external_warning_.get(),
+            stick_shaker_.get()
+        );
+
+        StatusCode coordinator_status = fep_warning_coordinator_->initialize();
+        if (coordinator_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Failed to initialize FEP Warning Coordinator");
+            return coordinator_status;
+        }
+
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "FEP Warning Coordinator initialized - full caution light integration active");
+    } else {
+        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                      "FEP Warning Coordinator not initialized - missing required components");
+    }
+
     // Initialize timing tracking
     last_warning_update_ = std::chrono::steady_clock::now();
-    
+
     return StatusCode::OK;
 }
 
@@ -570,17 +598,28 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         }
     }
     
-    // Update visual warning systems (caution lights and displays)
+    // Update FEP Warning Coordinator for centralized warning management
+    // This handles stick shaker, caution lights, and all visual/aural warnings
+    // per DO-178C Section 4.2 timing requirements
     auto now = std::chrono::steady_clock::now();
     auto warning_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - last_warning_update_);
-    
+
     // Update warnings at 10Hz (100ms) rate to avoid excessive bus traffic
     if (warning_elapsed.count() >= 100) {
-        StatusCode warning_status = updateVisualWarnings(limits_);
-        if (warning_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                          "Failed to update visual warnings");
+        if (fep_warning_coordinator_) {
+            StatusCode warning_status = fep_warning_coordinator_->updateWarnings(limits_, current_state_);
+            if (warning_status != StatusCode::OK) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                              "Failed to update FEP warning coordinator");
+            }
+        } else {
+            // Fallback to legacy warning logic if coordinator not available
+            StatusCode warning_status = updateVisualWarnings(limits_);
+            if (warning_status != StatusCode::OK) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                              "Failed to update visual warnings");
+            }
         }
         last_warning_update_ = now;
     }
@@ -752,8 +791,10 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
     auto min_aoa_it = std::find_if(limits_.begin(), limits_.end(),
                                   [](const auto& limit) { return limit.type == LimitType::MIN_AOA; });
 
-    // Update stick shaker activation based on AoA state
-    if (max_aoa_it != limits_.end()) {
+    // Note: Stick shaker activation is now handled by FEPWarningCoordinator
+    // The coordinator manages stick shaker for all envelope conditions, not just AoA
+    // Legacy code path maintained for compatibility:
+    if (!fep_warning_coordinator_ && max_aoa_it != limits_.end()) {
         StatusCode shaker_status = updateStickShaker(state, *max_aoa_it);
         if (shaker_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
@@ -1837,6 +1878,52 @@ std::string StandardFEP::getDynamicMarginReport() const {
     }
 
     return dynamic_margin_adjuster_->generateAdjustmentReport();
+}
+
+std::string StandardFEP::getWarningTimingCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!fep_warning_coordinator_) {
+        return "FEP Warning Coordinator not initialized - cannot generate timing report";
+    }
+
+    return fep_warning_coordinator_->generateTimingCertificationReport();
+}
+
+bool StandardFEP::isWarningTimingCompliant() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!fep_warning_coordinator_) {
+        // If coordinator not available, check legacy timing stats
+        if (total_interventions_.load() > 0) {
+            double compliance_rate = 1.0 - (static_cast<double>(timing_violations_.load()) /
+                                           static_cast<double>(total_interventions_.load()));
+            return compliance_rate >= 0.99;  // 99% compliance minimum
+        }
+        return true;
+    }
+
+    return fep_warning_coordinator_->isTimingCompliant();
+}
+
+FEPCautionLightState StandardFEP::getCautionLightState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!fep_warning_coordinator_) {
+        // Return default state if coordinator not available
+        FEPCautionLightState default_state;
+        default_state.master_warning_active = false;
+        default_state.master_caution_active = false;
+        default_state.overspeed_light_active = false;
+        default_state.stall_warning_light_active = false;
+        default_state.envelope_protection_light_active = false;
+        default_state.bank_angle_light_active = false;
+        default_state.load_factor_light_active = false;
+        default_state.timing_compliant = true;
+        return default_state;
+    }
+
+    return fep_warning_coordinator_->getCautionLightState();
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

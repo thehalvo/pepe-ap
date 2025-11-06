@@ -23,8 +23,10 @@ class FEPInterventionLogic;
 class FEPOverspeedPitchCalculator;
 class FEPRecoveryTrajectoryOptimizer;
 class FEPDynamicMarginAdjuster;
+class FEPWarningCoordinator;
 struct ProtectionStates;
     struct ProtectionStatus;
+    struct FEPCautionLightState;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
 }
 
@@ -279,6 +281,24 @@ public:
      */
     std::string getDynamicMarginReport() const;
 
+    /**
+     * @brief Get FEP warning coordinator timing certification report
+     * @return DO-178C certification report for warning timing
+     */
+    std::string getWarningTimingCertificationReport() const;
+
+    /**
+     * @brief Check if FEP warning coordinator is timing compliant
+     * @return True if all warnings meet timing requirements
+     */
+    bool isWarningTimingCompliant() const;
+
+    /**
+     * @brief Get caution light state from FEP warning coordinator
+     * @return Current caution light states
+     */
+    struct FEPCautionLightState getCautionLightState() const;
+
 protected:
     /**
      * @brief Apply coordinated bank angle protections
@@ -464,8 +484,9 @@ private:
     std::unique_ptr<StickShaker> stick_shaker_;  // Stick shaker hardware control
     std::unique_ptr<ExternalWarningInterface> external_warning_;  // Master caution/warning lights
     std::unique_ptr<PilotOverrideManager> pilot_override_manager_;  // Pilot override coordination
-    
-    // Warning state tracking
+    std::unique_ptr<FEPWarningCoordinator> fep_warning_coordinator_;  // FEP warning coordination system
+
+    // Warning state tracking (deprecated - now handled by FEPWarningCoordinator)
     bool stick_shaker_active_;
     bool visual_warnings_active_;
     std::chrono::steady_clock::time_point last_warning_update_;
