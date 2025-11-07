@@ -77,6 +77,12 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     // Initialize force calibration system
     force_calibration_ = createForceCalibration(config);
 
+    // Initialize AoA reduction tracker for certification compliance
+    aoa_reduction_tracker_ = std::make_unique<AoAReductionTracker>();
+
+    // Initialize stall protection metrics for certification reporting
+    metrics_ = createStallProtectionMetrics();
+
     // Initialize warning duration tracker
     warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
     warning_duration_tracker_.accumulated_duration_sec = 0.0;
@@ -898,8 +904,15 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
         if (!stick_pusher_.active && timing_enforced) {
             stick_pusher_.active = true;
             stick_pusher_.start_time = std::chrono::steady_clock::now();
-            
-            std::cout << "Stick pusher activated - AoA margin: " << filtered_aoa_margin_ 
+
+            // Start tracking AoA reduction rate for certification compliance
+            if (aoa_reduction_tracker_) {
+                aoa_reduction_tracker_->startTracking(state.angle_of_attack, TARGET_AOA_REDUCTION_RATE);
+                std::cout << "AoA reduction tracking started - Initial AoA: " << state.angle_of_attack
+                          << " deg, Target rate: " << TARGET_AOA_REDUCTION_RATE << " deg/sec" << std::endl;
+            }
+
+            std::cout << "Stick pusher activated - AoA margin: " << filtered_aoa_margin_
                       << " deg, Protection margin: " << protection_margin_ << " deg" << std::endl;
         }
         
@@ -1001,12 +1014,31 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
             }
         }
     } else {
+        // Complete AoA reduction tracking before deactivating pusher
+        if (stick_pusher_.active && aoa_reduction_tracker_) {
+            AoAReductionEvent event = aoa_reduction_tracker_->completeTracking();
+
+            // Record metrics for certification compliance
+            if (metrics_) {
+                metrics_->recordAoAReduction(event);
+
+                if (event.met_requirement) {
+                    std::cout << "AoA reduction requirement MET - Achieved rate: " << event.achieved_reduction_rate
+                              << " deg/sec (Target: " << event.target_reduction_rate << " deg/sec)" << std::endl;
+                } else {
+                    std::cout << "WARNING: AoA reduction requirement NOT MET - Achieved rate: " << event.achieved_reduction_rate
+                              << " deg/sec (Target: " << event.target_reduction_rate << " deg/sec)" << std::endl;
+                }
+            }
+        }
+
         // Deactivate stick pusher
+        bool was_active = stick_pusher_.active;
         stick_pusher_.active = false;
         stick_pusher_.force = 0.0;
-        
+
         // Deactivate hardware pusher if available
-        if (stick_pusher_hw_ && hardware_interfaces_initialized_ && stick_pusher_.active) {
+        if (stick_pusher_hw_ && hardware_interfaces_initialized_ && was_active) {
             stick_pusher_hw_->deactivatePusher(2.0); // Release rate
         }
     }
@@ -1519,30 +1551,68 @@ bool StandardSPS::enforcePusherTiming(const AircraftState& state) {
 
 bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCommands& commands) {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce 2°/second AoA reduction rate for stick pusher");
-    
+
     if (!stick_pusher_.active) {
         return true; // No enforcement needed when pusher not active
     }
-    
+
+    // Update AoA reduction tracker with current AoA and elevator command
+    double current_reduction_rate = 0.0;
+    if (aoa_reduction_tracker_) {
+        current_reduction_rate = aoa_reduction_tracker_->updateTracking(state.angle_of_attack, commands.elevator);
+    }
+
     // Calculate required elevator deflection for target AoA reduction rate
     double required_elevator = calculateElevatorForAoARate(state.angle_of_attack, TARGET_AOA_REDUCTION_RATE, state);
-    
+
+    // Check if we're achieving the target rate in real-time
+    bool achieving_target_rate = false;
+    if (aoa_reduction_tracker_) {
+        achieving_target_rate = aoa_reduction_tracker_->isAchievingTargetRate();
+
+        // If not achieving target rate, apply corrective action
+        if (!achieving_target_rate && current_reduction_rate > 0.0) {
+            // Calculate correction factor based on how far off we are
+            double rate_deficit = TARGET_AOA_REDUCTION_RATE - current_reduction_rate;
+            double correction_factor = 1.0 + (rate_deficit / TARGET_AOA_REDUCTION_RATE) * 0.5; // Up to 50% increase
+
+            // Apply correction to required elevator
+            required_elevator *= correction_factor;
+            required_elevator = std::min(1.0, required_elevator); // Cap at maximum deflection
+
+            std::cout << "CORRECTIVE ACTION: AoA reduction rate below target (" << current_reduction_rate
+                      << " deg/sec vs " << TARGET_AOA_REDUCTION_RATE << " deg/sec) - Applying correction factor: "
+                      << correction_factor << std::endl;
+        }
+    }
+
     // Enforce minimum elevator deflection to achieve target rate
     if (commands.elevator < required_elevator) {
         aoa_rate_violations_++;
-        std::cout << "ENFORCEMENT: AoA reduction rate requirement - Increasing elevator deflection from " 
-                  << commands.elevator << " to " << required_elevator 
-                  << " to achieve " << TARGET_AOA_REDUCTION_RATE << "°/sec rate (Violation #" 
+        std::cout << "ENFORCEMENT: AoA reduction rate requirement - Increasing elevator deflection from "
+                  << commands.elevator << " to " << required_elevator
+                  << " to achieve " << TARGET_AOA_REDUCTION_RATE << "°/sec rate (Violation #"
                   << aoa_rate_violations_ << ")" << std::endl;
-        
+
         commands.elevator = required_elevator;
     }
-    
+
+    // Log current tracking status
+    if (aoa_reduction_tracker_) {
+        auto tracking_status = aoa_reduction_tracker_->getTrackingStatus();
+        if (tracking_status.count("achieved_rate") > 0 && tracking_status.count("total_reduction") > 0) {
+            std::cout << "AoA Reduction Tracking: Current rate: " << tracking_status["achieved_rate"]
+                      << " deg/sec, Total reduction: " << tracking_status["total_reduction"]
+                      << " deg, Target rate: " << TARGET_AOA_REDUCTION_RATE << " deg/sec"
+                      << (achieving_target_rate ? " [MEETING TARGET]" : " [BELOW TARGET]") << std::endl;
+        }
+    }
+
     // Update previous state for rate calculations
     previous_state_ = state;
     previous_update_time_ = std::chrono::steady_clock::now();
     previous_state_valid_ = true;
-    
+
     return true;
 }
 

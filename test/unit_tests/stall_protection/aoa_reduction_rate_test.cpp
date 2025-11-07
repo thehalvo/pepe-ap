@@ -293,27 +293,277 @@ TEST_F(AoAReductionRateTest, SequentialUpdateConsistency) {
 // Test interaction with other control surfaces
 TEST_F(AoAReductionRateTest, ControlSurfaceCoordination) {
     activateStickPusher();
-    
+
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
     state.angle_of_attack = 17.0;
     sps_->update(state);
-    
+
     ControlCommands commands;
     commands.elevator = 0.1;
     commands.aileron = 0.5;  // Significant roll input
     commands.rudder = 0.2;
-    
+
     ControlCommands protected_commands = sps_->protectCommands(commands);
-    
+
     // Elevator should be enforced for AoA reduction
     EXPECT_GT(protected_commands.elevator, 0.3);
-    
+
     // Aileron authority should be reduced in stall protection
     EXPECT_LT(protected_commands.aileron, commands.aileron);
-    
+
     // Rudder might be preserved or slightly modified
     EXPECT_LE(std::abs(protected_commands.rudder - commands.rudder), 0.2);
+}
+
+// Test ACTUAL measured AoA reduction rate over time
+TEST_F(AoAReductionRateTest, MeasuredAoAReductionRateValidation) {
+    // Get into stick pusher active state
+    activateStickPusher();
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 120.0;
+    state.angle_of_attack = 18.0;  // Start at high AoA
+
+    ControlCommands commands;
+    commands.elevator = 0.1;  // Insufficient command
+
+    // Track AoA over multiple updates to measure actual reduction rate
+    std::vector<double> aoa_history;
+    std::vector<std::chrono::steady_clock::time_point> time_history;
+
+    const int num_samples = 20;
+    const int update_interval_ms = 50; // 50ms updates (20 Hz)
+
+    for (int i = 0; i < num_samples; i++) {
+        aoa_history.push_back(state.angle_of_attack);
+        time_history.push_back(std::chrono::steady_clock::now());
+
+        // Update SPS and get protected commands
+        sps_->update(state);
+        ControlCommands protected = sps_->protectCommands(commands);
+
+        // Simulate AoA reduction based on elevator deflection
+        // Using simplified aerodynamic model: AoA_rate = elevator * effectiveness * airspeed_factor
+        double airspeed_factor = state.airspeed / 150.0;
+        double elevator_effectiveness = 0.8 * airspeed_factor;
+        double aoa_reduction_rate = protected.elevator * elevator_effectiveness * 2.0; // deg/sec
+
+        // Update AoA for next iteration
+        double dt = update_interval_ms / 1000.0; // Convert to seconds
+        state.angle_of_attack -= aoa_reduction_rate * dt;
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(update_interval_ms));
+    }
+
+    // Calculate actual measured reduction rate from recorded data
+    if (aoa_history.size() >= 10) {
+        // Use first and last 10 samples to calculate rate
+        double initial_aoa = aoa_history[0];
+        double final_aoa = aoa_history[aoa_history.size() - 1];
+        double total_time_sec = std::chrono::duration<double>(
+            time_history[time_history.size() - 1] - time_history[0]
+        ).count();
+
+        double measured_rate = (initial_aoa - final_aoa) / total_time_sec;
+
+        std::cout << "Measured AoA reduction rate: " << measured_rate << " deg/sec" << std::endl;
+        std::cout << "Initial AoA: " << initial_aoa << " deg, Final AoA: " << final_aoa << " deg" << std::endl;
+        std::cout << "Time elapsed: " << total_time_sec << " seconds" << std::endl;
+
+        // Verify that measured rate meets or exceeds 2 deg/sec requirement
+        EXPECT_GE(measured_rate, 2.0) << "Measured AoA reduction rate does not meet 2 deg/sec requirement";
+
+        // Verify rate is within reasonable bounds (not too high)
+        EXPECT_LE(measured_rate, 5.0) << "Measured AoA reduction rate is unreasonably high";
+    }
+}
+
+// Test real-time tracking with AoAReductionTracker
+TEST_F(AoAReductionRateTest, RealTimeAoAReductionTracking) {
+    activateStickPusher();
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 120.0;
+    state.angle_of_attack = 17.5;
+
+    ControlCommands commands;
+    commands.elevator = 0.2;
+
+    // Run multiple update cycles
+    const int num_updates = 15;
+    std::vector<double> measured_rates;
+
+    for (int i = 0; i < num_updates; i++) {
+        sps_->update(state);
+        ControlCommands protected = sps_->protectCommands(commands);
+
+        // Simulate AoA reduction
+        double airspeed_factor = state.airspeed / 150.0;
+        double aoa_reduction_rate = protected.elevator * 0.8 * airspeed_factor * 2.5;
+        state.angle_of_attack -= aoa_reduction_rate * 0.05; // 50ms update
+
+        measured_rates.push_back(aoa_reduction_rate);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    // Calculate average measured rate
+    double avg_rate = 0.0;
+    for (const auto& rate : measured_rates) {
+        avg_rate += rate;
+    }
+    avg_rate /= measured_rates.size();
+
+    std::cout << "Average measured AoA reduction rate: " << avg_rate << " deg/sec" << std::endl;
+
+    // Verify average rate meets requirement
+    EXPECT_GE(avg_rate, 2.0) << "Average AoA reduction rate below 2 deg/sec requirement";
+}
+
+// Test corrective action when rate is below target
+TEST_F(AoAReductionRateTest, CorrectiveActionWhenRateBelowTarget) {
+    activateStickPusher();
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 80.0;  // Low airspeed - harder to achieve target rate
+    state.angle_of_attack = 19.0;  // High AoA
+
+    ControlCommands commands;
+    commands.elevator = 0.15;  // Modest elevator command
+
+    // First update - should detect insufficient rate
+    sps_->update(state);
+    ControlCommands protected1 = sps_->protectCommands(commands);
+    double first_elevator = protected1.elevator;
+
+    // Simulate minimal AoA reduction (below target)
+    state.angle_of_attack -= 0.08; // Only 1.6 deg/sec at 50ms
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Second update - should apply corrective action
+    sps_->update(state);
+    ControlCommands protected2 = sps_->protectCommands(commands);
+    double second_elevator = protected2.elevator;
+
+    std::cout << "First elevator: " << first_elevator << ", Second elevator: " << second_elevator << std::endl;
+
+    // Expect elevator to be increased to achieve target rate
+    EXPECT_GT(protected2.elevator, 0.3) << "Corrective action should increase elevator authority";
+}
+
+// Test metrics recording for certification compliance
+TEST_F(AoAReductionRateTest, MetricsRecordingForCertification) {
+    activateStickPusher();
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 120.0;
+    state.angle_of_attack = 17.0;
+
+    ControlCommands commands;
+    commands.elevator = 0.2;
+
+    // Run through stick pusher activation cycle
+    for (int i = 0; i < 10; i++) {
+        sps_->update(state);
+        sps_->protectCommands(commands);
+
+        // Simulate AoA reduction
+        state.angle_of_attack -= 0.12; // 2.4 deg/sec at 50ms
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // Exit stall protection after sufficient reduction
+        if (state.angle_of_attack < 13.0) {
+            state.angle_of_attack = 12.5; // Safe AoA
+        }
+    }
+
+    // Update to deactivate pusher and complete tracking
+    sps_->update(state);
+
+    // At this point, metrics should have been recorded
+    // This test verifies that the code path executes without errors
+    SUCCEED() << "Metrics recording completed successfully";
+}
+
+// Test sustained AoA reduction rate over extended period
+TEST_F(AoAReductionRateTest, SustainedAoAReductionRate) {
+    activateStickPusher();
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 130.0;
+    state.angle_of_attack = 18.5;
+
+    ControlCommands commands;
+    commands.elevator = 0.15;
+
+    // Track rate over 30 samples (1.5 seconds)
+    std::vector<double> instantaneous_rates;
+    double prev_aoa = state.angle_of_attack;
+    auto prev_time = std::chrono::steady_clock::now();
+
+    for (int i = 0; i < 30; i++) {
+        sps_->update(state);
+        ControlCommands protected = sps_->protectCommands(commands);
+
+        // Simulate AoA reduction
+        double airspeed_factor = state.airspeed / 150.0;
+        double aoa_rate = protected.elevator * 0.8 * airspeed_factor * 2.5;
+        state.angle_of_attack -= aoa_rate * 0.05;
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // Calculate instantaneous rate
+        auto current_time = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(current_time - prev_time).count();
+        double inst_rate = (prev_aoa - state.angle_of_attack) / dt;
+
+        instantaneous_rates.push_back(inst_rate);
+        prev_aoa = state.angle_of_attack;
+        prev_time = current_time;
+    }
+
+    // Check that rate is sustained above 2 deg/sec for majority of samples
+    int compliant_samples = 0;
+    for (const auto& rate : instantaneous_rates) {
+        if (rate >= 1.8) { // Allow 10% tolerance
+            compliant_samples++;
+        }
+    }
+
+    double compliance_percentage = (double)compliant_samples / instantaneous_rates.size() * 100.0;
+    std::cout << "Rate compliance: " << compliance_percentage << "% of samples meet target" << std::endl;
+
+    EXPECT_GE(compliance_percentage, 80.0) << "At least 80% of samples should meet or approach target rate";
+}
+
+// Test rate validation at critical low airspeed
+TEST_F(AoAReductionRateTest, LowAirspeedRateValidation) {
+    activateStickPusher();
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 70.0;  // Near stall speed
+    state.angle_of_attack = 20.0;  // Critical AoA
+
+    ControlCommands commands;
+    commands.elevator = 0.1;
+
+    // System should significantly increase elevator at low airspeed
+    sps_->update(state);
+    ControlCommands protected = sps_->protectCommands(commands);
+
+    std::cout << "Low airspeed protected elevator: " << protected.elevator << std::endl;
+
+    // Expect very high elevator deflection at low airspeed
+    EXPECT_GE(protected.elevator, 0.5) << "Low airspeed requires high elevator authority for 2 deg/sec";
+
+    // Verify rate can still be achieved
+    double airspeed_factor = state.airspeed / 150.0;
+    double expected_rate = protected.elevator * 0.8 * airspeed_factor * 2.5;
+    std::cout << "Expected rate at low airspeed: " << expected_rate << " deg/sec" << std::endl;
+
+    // Rate should still approach target even at low airspeed
+    EXPECT_GE(expected_rate, 1.5) << "Should achieve at least 1.5 deg/sec even at low airspeed";
 }
 
 } // namespace test

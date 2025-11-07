@@ -5,6 +5,7 @@
 #include "aircraft_configuration.h"
 #include "warning_system.h"
 #include "flight_envelope_calculator.h"
+#include "stall_protection_metrics.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -702,7 +703,13 @@ private:
 
     // Force calibration system
     std::unique_ptr<class StickPusherForceCalibration> force_calibration_;
-    
+
+    // AoA reduction rate tracking for certification compliance
+    std::unique_ptr<AoAReductionTracker> aoa_reduction_tracker_;
+
+    // Stall protection metrics for certification reporting
+    std::shared_ptr<StallProtectionMetrics> metrics_;
+
     // Configuration-specific stall characteristics
     struct ConfigurationStallData {
         double flap_position;        // Flap position in degrees
