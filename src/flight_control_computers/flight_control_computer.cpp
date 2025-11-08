@@ -11,6 +11,8 @@
 #include "timing_validation.h"
 #include "fcc_certification_manager.h"
 #include "sensor_timing_validation.h"
+#include "control_surface_mixer.h"
+#include "control_surface_actuator_manager.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -44,10 +46,14 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
       control_loop_name_("FCC_MainLoop"),
       max_observed_jitter_ns_(0.0) {
     // Create subcomponents
-    control_law_ = std::make_unique<ControlLawManager>();
+    control_law_ = std::make_unique<ControlLawManager>(aircraft_config_);
     redundancy_manager_ = std::make_unique<RedundancyManager>();
     fault_detector_ = std::make_unique<FaultDetector>();
-    
+
+    // Create control surface deflection components
+    control_surface_mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(aircraft_config_);
+    control_surface_actuator_manager_ = std::make_unique<ControlSurfaceActuatorManager>();
+
     // Create certification manager
     certification_manager_ = std::make_shared<FCCCertificationManager>();
 }
@@ -123,11 +129,33 @@ StatusCode FlightControlComputer::initialize() {
     // Initialize the fault detector
     status = fault_detector_->initialize();
     if (status != StatusCode::OK) {
-        AP_FCC_ERROR(FCCErrors::FAULT_DETECTOR_INITIALIZATION_FAILED, 
+        AP_FCC_ERROR(FCCErrors::FAULT_DETECTOR_INITIALIZATION_FAILED,
                     "Failed to initialize fault detector");
         return status;
     }
-    
+
+    // Initialize control surface mixer
+    if (control_surface_mixer_) {
+        status = control_surface_mixer_->initialize();
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                        "Failed to initialize control surface mixer");
+            return status;
+        }
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control surface mixer initialized");
+    }
+
+    // Initialize control surface actuator manager
+    if (control_surface_actuator_manager_) {
+        status = control_surface_actuator_manager_->initialize();
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                        "Failed to initialize control surface actuator manager");
+            return status;
+        }
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control surface actuator manager initialized");
+    }
+
     // Initialize BIT scheduler
     auto& bit_scheduler = BITScheduler::getInstance();
     bit_scheduler.initialize();
@@ -404,16 +432,41 @@ void FlightControlComputer::controlLoop() {
             }
         }
         auto control_end = steady_clock::now();
-        timing_breakdown.controlLawComputationTime = 
+        timing_breakdown.controlLawComputationTime =
             duration_cast<duration<double, std::milli>>(control_end - control_start).count();
         timing_breakdown.crossChannelCheckTime = 0.0; // Included in control law computation
-        
+
+        // Convert control commands to control surface deflections
+        ControlSurfaceDeflections surface_deflections;
+        if (control_surface_mixer_) {
+            auto mixer_start = steady_clock::now();
+            double dt = cycle_time_ms_ / 1000.0;  // Convert to seconds
+            surface_deflections = control_surface_mixer_->mix(commands, sensor_data.state, dt);
+            auto mixer_end = steady_clock::now();
+
+            AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                        "Control surface deflections - Elevator: " +
+                        std::to_string(surface_deflections.elevator_left) + " deg, " +
+                        "Aileron: " + std::to_string(surface_deflections.aileron_left) + " deg, " +
+                        "Rudder: " + std::to_string(surface_deflections.rudder_upper) + " deg");
+        }
+
         // Store the generated commands and simulate actuator command time
         auto actuator_start = steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             control_commands_ = commands;
         }
+
+        // Send deflections to actuators
+        if (control_surface_actuator_manager_ && healthy_) {
+            StatusCode actuator_status = control_surface_actuator_manager_->sendCommands(surface_deflections);
+            if (actuator_status != StatusCode::OK) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                             "Failed to send actuator commands");
+            }
+        }
+
         auto actuator_end = steady_clock::now();
         
         // Complete loop delay measurement for certification
@@ -1480,6 +1533,30 @@ bool FlightControlComputer::generateSensorTimingReport(const std::string& filena
     }
 
     return report_generated;
+}
+
+// Get control surface mixer
+ControlSurfaceMixer* FlightControlComputer::getControlSurfaceMixer() const {
+    return control_surface_mixer_.get();
+}
+
+// Get control surface actuator manager
+ControlSurfaceActuatorManager* FlightControlComputer::getControlSurfaceActuatorManager() const {
+    return control_surface_actuator_manager_.get();
+}
+
+// Get current control surface deflections
+ControlSurfaceDeflections FlightControlComputer::getCurrentSurfaceDeflections() const {
+    if (!control_surface_mixer_) {
+        return ControlSurfaceDeflections();
+    }
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    // Get the last commands and re-mix to get deflections
+    // In a real implementation, we might want to cache these
+    double dt = cycle_time_ms_ / 1000.0;
+    return control_surface_mixer_->mix(control_commands_, current_state_, dt);
 }
 
 } // namespace ap

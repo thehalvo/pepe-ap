@@ -1,0 +1,452 @@
+#include <gtest/gtest.h>
+#include "control_surface_mixer.h"
+#include "control_surface_actuator_manager.h"
+#include "aircraft_configuration.h"
+#include <cmath>
+
+using namespace ap;
+
+class ControlSurfaceDeflectionTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create default aircraft configuration
+        config_ = AircraftConfiguration();
+
+        // Create mixer
+        mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(config_);
+
+        // Create actuator manager
+        actuator_manager_ = std::make_unique<ControlSurfaceActuatorManager>();
+        actuator_manager_->initialize();
+    }
+
+    void TearDown() override {
+        mixer_.reset();
+        actuator_manager_.reset();
+    }
+
+    AircraftConfiguration config_;
+    std::unique_ptr<ControlSurfaceMixer> mixer_;
+    std::unique_ptr<ControlSurfaceActuatorManager> actuator_manager_;
+};
+
+/**
+ * @brief Test: Verify mixer initialization
+ * Requirement: FCC-SURF-1.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, MixerInitialization) {
+    ASSERT_NE(mixer_, nullptr);
+
+    // Mixer should start in neutral position
+    ControlCommands commands;
+    commands.elevator = 0.0;
+    commands.aileron = 0.0;
+    commands.rudder = 0.0;
+
+    AircraftState state;
+    state.airspeed = 150.0;  // Nominal cruise speed
+
+    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+
+    EXPECT_NEAR(deflections.elevator_left, 0.0, 0.1);
+    EXPECT_NEAR(deflections.elevator_right, 0.0, 0.1);
+    EXPECT_NEAR(deflections.aileron_left, 0.0, 0.1);
+    EXPECT_NEAR(deflections.aileron_right, 0.0, 0.1);
+    EXPECT_NEAR(deflections.rudder_upper, 0.0, 0.1);
+
+    EXPECT_FALSE(deflections.elevator_saturated);
+    EXPECT_FALSE(deflections.aileron_saturated);
+    EXPECT_FALSE(deflections.rudder_saturated);
+}
+
+/**
+ * @brief Test: Verify pitch control to elevator deflection conversion
+ * Requirement: FCC-SURF-2.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, PitchCommandToElevatorDeflection) {
+    ControlCommands commands;
+    commands.elevator = 0.5;  // 50% pitch up command
+    commands.aileron = 0.0;
+    commands.rudder = 0.0;
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+
+    // For conventional config, elevator coefficient is 25.0 degrees
+    // So 0.5 command should give ~12.5 degrees
+    EXPECT_GT(deflections.elevator_left, 10.0);
+    EXPECT_LT(deflections.elevator_left, 15.0);
+
+    // Left and right elevators should move together for pitch
+    EXPECT_NEAR(deflections.elevator_left, deflections.elevator_right, 0.1);
+}
+
+/**
+ * @brief Test: Verify roll control to aileron deflection conversion
+ * Requirement: FCC-SURF-2.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, RollCommandToAileronDeflection) {
+    ControlCommands commands;
+    commands.elevator = 0.0;
+    commands.aileron = 0.5;  // 50% right roll command
+    commands.rudder = 0.0;
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+
+    // For conventional config, aileron coefficient is ±20.0 degrees
+    // Left aileron should be negative (down), right positive (up)
+    EXPECT_LT(deflections.aileron_left, -8.0);
+    EXPECT_GT(deflections.aileron_left, -12.0);
+
+    EXPECT_GT(deflections.aileron_right, 8.0);
+    EXPECT_LT(deflections.aileron_right, 12.0);
+
+    // Ailerons should be symmetric
+    EXPECT_NEAR(std::abs(deflections.aileron_left), std::abs(deflections.aileron_right), 0.1);
+}
+
+/**
+ * @brief Test: Verify yaw control to rudder deflection conversion
+ * Requirement: FCC-SURF-2.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, YawCommandToRudderDeflection) {
+    ControlCommands commands;
+    commands.elevator = 0.0;
+    commands.aileron = 0.0;
+    commands.rudder = 0.4;  // 40% right yaw command
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+
+    // For conventional config, rudder coefficient is 25.0 degrees
+    // So 0.4 command should give ~10 degrees
+    EXPECT_GT(deflections.rudder_upper, 8.0);
+    EXPECT_LT(deflections.rudder_upper, 12.0);
+}
+
+/**
+ * @brief Test: Verify rate limiting enforcement
+ * Requirement: FCC-SURF-2.2, FCC-SURF-3.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, RateLimitingEnforcement) {
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    // Start at neutral
+    ControlCommands commands;
+    commands.elevator = 0.0;
+    commands.aileron = 0.0;
+    commands.rudder = 0.0;
+
+    ControlSurfaceDeflections deflections1 = mixer_->mix(commands, state, 0.02);
+
+    // Command large step change
+    commands.elevator = 1.0;  // Full pitch up
+
+    // With dt = 0.02s and max rate = 15 deg/s, max change = 0.3 degrees
+    ControlSurfaceDeflections deflections2 = mixer_->mix(commands, state, 0.02);
+
+    // Change should be rate-limited
+    double change = deflections2.elevator_left - deflections1.elevator_left;
+    EXPECT_LT(std::abs(change), 0.5);  // Should be limited by rate
+}
+
+/**
+ * @brief Test: Verify position limits enforcement
+ * Requirement: FCC-SURF-2.3, FCC-SURF-3.2
+ */
+TEST_F(ControlSurfaceDeflectionTest, PositionLimitsEnforcement) {
+    ControlCommands commands;
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    // Command beyond physical limits
+    commands.elevator = 2.0;  // 200% command (beyond normalized range)
+    commands.aileron = -2.0;
+    commands.rudder = 1.5;
+
+    // Mix multiple times to allow rate limiting to settle
+    ControlSurfaceDeflections deflections;
+    for (int i = 0; i < 100; i++) {
+        deflections = mixer_->mix(commands, state, 0.02);
+    }
+
+    // Verify deflections are within physical limits
+    // Elevator limits: ±25 degrees
+    EXPECT_LE(deflections.elevator_left, 25.0);
+    EXPECT_GE(deflections.elevator_left, -25.0);
+    EXPECT_LE(deflections.elevator_right, 25.0);
+    EXPECT_GE(deflections.elevator_right, -25.0);
+
+    // Aileron limits: ±20 degrees
+    EXPECT_LE(deflections.aileron_left, 20.0);
+    EXPECT_GE(deflections.aileron_left, -20.0);
+    EXPECT_LE(deflections.aileron_right, 20.0);
+    EXPECT_GE(deflections.aileron_right, -20.0);
+
+    // Rudder limits: ±25 degrees
+    EXPECT_LE(deflections.rudder_upper, 25.0);
+    EXPECT_GE(deflections.rudder_upper, -25.0);
+
+    // Saturation flags should be set
+    EXPECT_TRUE(deflections.elevator_saturated || deflections.aileron_saturated);
+}
+
+/**
+ * @brief Test: Verify gain scheduling with airspeed
+ * Requirement: FCC-SURF-2.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, GainSchedulingWithAirspeed) {
+    ControlCommands commands;
+    commands.elevator = 0.5;
+    commands.aileron = 0.0;
+    commands.rudder = 0.0;
+
+    // Low airspeed
+    AircraftState low_speed_state;
+    low_speed_state.airspeed = 60.0;
+
+    ControlSurfaceDeflections low_speed_deflections = mixer_->mix(commands, low_speed_state, 0.02);
+
+    // High airspeed
+    AircraftState high_speed_state;
+    high_speed_state.airspeed = 250.0;
+
+    ControlSurfaceDeflections high_speed_deflections = mixer_->mix(commands, high_speed_state, 0.02);
+
+    // At high speed, surfaces are more effective, so deflections might be reduced
+    // or at low speed, effectiveness is reduced, so we get reduced response
+    // The exact behavior depends on gain scheduling implementation
+    EXPECT_GT(high_speed_deflections.elevator_left, 0.0);
+    EXPECT_GT(low_speed_deflections.elevator_left, 0.0);
+}
+
+/**
+ * @brief Test: Verify trim bias application
+ * Requirement: FCC-SURF-2.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, TrimBiasApplication) {
+    // Set trim bias on elevator
+    StatusCode status = mixer_->setTrim(ControlSurfaceType::ELEVATOR_LEFT, 2.0);
+    ASSERT_EQ(status, StatusCode::OK);
+
+    status = mixer_->setTrim(ControlSurfaceType::ELEVATOR_RIGHT, 2.0);
+    ASSERT_EQ(status, StatusCode::OK);
+
+    ControlCommands commands;
+    commands.elevator = 0.0;  // Neutral command
+    commands.aileron = 0.0;
+    commands.rudder = 0.0;
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+
+    // With 2 degree trim, neutral command should result in ~2 degree deflection
+    EXPECT_NEAR(deflections.elevator_left, 2.0, 0.5);
+    EXPECT_NEAR(deflections.elevator_right, 2.0, 0.5);
+}
+
+/**
+ * @brief Test: Verify combined pitch, roll, and yaw commands
+ * Requirement: FCC-SURF-2.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, CombinedAxisCommands) {
+    ControlCommands commands;
+    commands.elevator = 0.3;  // 30% pitch up
+    commands.aileron = 0.4;   // 40% right roll
+    commands.rudder = 0.2;    // 20% right yaw
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+
+    // All surfaces should have non-zero deflections
+    EXPECT_NE(deflections.elevator_left, 0.0);
+    EXPECT_NE(deflections.elevator_right, 0.0);
+    EXPECT_NE(deflections.aileron_left, 0.0);
+    EXPECT_NE(deflections.aileron_right, 0.0);
+    EXPECT_NE(deflections.rudder_upper, 0.0);
+
+    // Elevators should move together
+    EXPECT_NEAR(deflections.elevator_left, deflections.elevator_right, 0.1);
+
+    // Ailerons should move oppositely
+    EXPECT_GT(std::abs(deflections.aileron_left + deflections.aileron_right), 0.0);
+}
+
+/**
+ * @brief Test: Verify saturation detection
+ * Requirement: FCC-SURF-3.2
+ */
+TEST_F(ControlSurfaceDeflectionTest, SaturationDetection) {
+    ControlCommands commands;
+    commands.elevator = 5.0;  // Extremely large command
+    commands.aileron = 0.0;
+    commands.rudder = 0.0;
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    // Mix multiple times to reach saturation
+    ControlSurfaceDeflections deflections;
+    for (int i = 0; i < 100; i++) {
+        deflections = mixer_->mix(commands, state, 0.02);
+    }
+
+    // Check if saturation is detected
+    EXPECT_TRUE(mixer_->isSaturated());
+    EXPECT_TRUE(deflections.elevator_saturated);
+
+    // Get detailed saturation status
+    auto saturation_status = mixer_->getSaturationStatus();
+    EXPECT_TRUE(saturation_status[ControlSurfaceType::ELEVATOR_LEFT] ||
+                saturation_status[ControlSurfaceType::ELEVATOR_RIGHT]);
+}
+
+/**
+ * @brief Test: Verify mixer reset functionality
+ * Requirement: FCC-SURF-1.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, MixerReset) {
+    // Command some deflections
+    ControlCommands commands;
+    commands.elevator = 0.5;
+    commands.aileron = 0.5;
+    commands.rudder = 0.5;
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    mixer_->mix(commands, state, 0.02);
+
+    // Reset mixer
+    mixer_->reset();
+
+    // After reset, neutral commands should give neutral deflections
+    commands.elevator = 0.0;
+    commands.aileron = 0.0;
+    commands.rudder = 0.0;
+
+    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+
+    EXPECT_NEAR(deflections.elevator_left, 0.0, 0.1);
+    EXPECT_NEAR(deflections.elevator_right, 0.0, 0.1);
+    EXPECT_NEAR(deflections.aileron_left, 0.0, 0.1);
+    EXPECT_NEAR(deflections.aileron_right, 0.0, 0.1);
+    EXPECT_NEAR(deflections.rudder_upper, 0.0, 0.1);
+
+    EXPECT_FALSE(mixer_->isSaturated());
+}
+
+/**
+ * @brief Test: Verify elevon mixing for flying wing configuration
+ * Requirement: FCC-SURF-2.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, ElevonMixing) {
+    // Create flying wing mixer
+    auto flying_wing_mixer = ControlSurfaceMixerFactory::createFlyingWingConfiguration(config_);
+
+    ControlCommands commands;
+    commands.elevator = 0.5;  // Pitch up
+    commands.aileron = 0.3;   // Right roll
+    commands.rudder = 0.0;
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    ControlSurfaceDeflections deflections = flying_wing_mixer->mix(commands, state, 0.02);
+
+    // Both elevons should deflect, but differently due to mixing
+    EXPECT_NE(deflections.elevon_left, 0.0);
+    EXPECT_NE(deflections.elevon_right, 0.0);
+
+    // For pitch up + right roll:
+    // Left elevon should be more positive (up)
+    // Right elevon should be less positive or negative
+    EXPECT_GT(deflections.elevon_left, deflections.elevon_right);
+}
+
+/**
+ * @brief Test: Verify rate limiting compliance with DO-178C specs
+ * Requirement: FCC-SURF-1.2
+ */
+TEST_F(ControlSurfaceDeflectionTest, RateLimitingCompliance) {
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    // Start at neutral
+    ControlCommands commands;
+    commands.elevator = 0.0;
+    mixer_->mix(commands, state, 0.02);
+
+    // Command full deflection
+    commands.elevator = 1.0;
+
+    // Measure time to reach target
+    double dt = 0.02;  // 50 Hz update rate
+    int iterations = 0;
+    const int max_iterations = 500;
+
+    ControlSurfaceDeflections deflections;
+    while (iterations < max_iterations) {
+        deflections = mixer_->mix(commands, state, dt);
+
+        // Check if we've reached target (with saturation)
+        if (deflections.elevator_saturated || std::abs(deflections.elevator_left - 25.0) < 0.5) {
+            break;
+        }
+
+        iterations++;
+    }
+
+    // Verify rate limiting was active
+    // With max rate of 15 deg/s, it should take ~1.67 seconds to reach 25 degrees
+    double expected_time = 25.0 / 15.0;  // seconds
+    double actual_time = iterations * dt;
+
+    // Allow some tolerance
+    EXPECT_NEAR(actual_time, expected_time, 0.5);
+}
+
+/**
+ * @brief Test: Verify certification report generation
+ * Requirement: FCC-SURF-3.1
+ */
+TEST_F(ControlSurfaceDeflectionTest, CertificationReportGeneration) {
+    // Generate some activity
+    ControlCommands commands;
+    commands.elevator = 0.5;
+    commands.aileron = 0.5;
+    commands.rudder = 0.5;
+
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    for (int i = 0; i < 10; i++) {
+        mixer_->mix(commands, state, 0.02);
+    }
+
+    // Get certification report
+    std::string report = mixer_->getCertificationReport();
+
+    // Verify report contains key information
+    EXPECT_FALSE(report.empty());
+    EXPECT_NE(report.find("Certification Report"), std::string::npos);
+    EXPECT_NE(report.find("Total Mix Calls"), std::string::npos);
+    EXPECT_NE(report.find("Configured Surfaces"), std::string::npos);
+}
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

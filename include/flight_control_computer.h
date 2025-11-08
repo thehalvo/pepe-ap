@@ -18,6 +18,8 @@ class RedundancyManager;
 class FaultDetector;
 class FlightEnvelopeProtection;
 class StallProtectionSystem;
+class ControlSurfaceMixer;
+class ControlSurfaceActuatorManager;
 
 // Hardware status enumeration
 enum class HardwareStatus {
@@ -250,6 +252,24 @@ public:
      */
     void setFlightPhase(FlightPhase phase);
 
+    /**
+     * @brief Get control surface mixer
+     * @return Pointer to control surface mixer
+     */
+    ControlSurfaceMixer* getControlSurfaceMixer() const;
+
+    /**
+     * @brief Get control surface actuator manager
+     * @return Pointer to control surface actuator manager
+     */
+    ControlSurfaceActuatorManager* getControlSurfaceActuatorManager() const;
+
+    /**
+     * @brief Get current control surface deflections
+     * @return Current control surface deflections in degrees
+     */
+    struct ControlSurfaceDeflections getCurrentSurfaceDeflections() const;
+
 private:
     /**
      * @brief Main control loop function
@@ -370,7 +390,11 @@ private:
     std::unique_ptr<FaultDetector> fault_detector_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<StallProtectionSystem> sps_;
-    
+
+    // Control surface deflection components
+    std::unique_ptr<ControlSurfaceMixer> control_surface_mixer_;
+    std::unique_ptr<ControlSurfaceActuatorManager> control_surface_actuator_manager_;
+
     // Last execution timestamp
     TimePoint last_execution_time_;
     
