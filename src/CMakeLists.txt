@@ -24,6 +24,8 @@ add_library(autopilot_system STATIC
     performance_metrics.cpp
     warning_system.cpp
     certification.cpp
+    # Watchdog monitoring [SR-FCC-08]
+    watchdog_monitor.cpp
     system_safety_assessment.cpp
     # Performance measurement tools
     performance_measurement_tools.cpp

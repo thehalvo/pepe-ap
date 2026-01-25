@@ -5,6 +5,7 @@
 #include "aircraft_configuration.h"
 #include "control_laws.h"
 #include "jitter_analysis.h"
+#include "watchdog_monitor.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -239,6 +240,22 @@ public:
      * @param sps Stall protection system
      */
     void setSPS(std::shared_ptr<StallProtectionSystem> sps);
+
+    /**
+     * @brief Set watchdog monitor for control loop monitoring
+     *
+     * The watchdog monitor is used to detect software lockup conditions
+     * in the FCC control loop per requirement [SR-FCC-08].
+     *
+     * @param watchdog Watchdog monitor instance
+     */
+    void setWatchdogMonitor(std::shared_ptr<WatchdogMonitor> watchdog);
+
+    /**
+     * @brief Get current watchdog status
+     * @return WatchdogStatus containing current watchdog state
+     */
+    WatchdogStatus getWatchdogStatus() const;
     
     /**
      * @brief Get current flight phase
@@ -412,6 +429,9 @@ private:
     
     // Certification manager
     std::shared_ptr<class FCCCertificationManager> certification_manager_;
+
+    // Watchdog monitor for control loop lockup detection [SR-FCC-08]
+    std::shared_ptr<WatchdogMonitor> watchdog_monitor_;
     
 public:
     /**

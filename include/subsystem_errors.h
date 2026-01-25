@@ -89,6 +89,32 @@ namespace FCCErrors {
     constexpr ErrorCode CHANNEL_SENSOR_VALIDATION_FAILED = static_cast<ErrorCode>(3042);
     constexpr ErrorCode CHANNEL_COMMAND_VALIDATION_FAILED = static_cast<ErrorCode>(3043);
     constexpr ErrorCode CHANNEL_PROCESSING_FAILED = static_cast<ErrorCode>(3044);
+    // Watchdog monitoring error codes [SR-FCC-08]
+    constexpr ErrorCode WATCHDOG_DEADLINE_MISSED = static_cast<ErrorCode>(3045);
+    constexpr ErrorCode WATCHDOG_ENABLE_FAILED = static_cast<ErrorCode>(3046);
+    constexpr ErrorCode WATCHDOG_KICK_FAILED = static_cast<ErrorCode>(3047);
+    // Additional timing and health monitoring error codes
+    constexpr ErrorCode JITTER_THRESHOLD_EXCEEDED = static_cast<ErrorCode>(3048);
+    constexpr ErrorCode CRITICAL_TIMING_VIOLATION = static_cast<ErrorCode>(3049);
+    constexpr ErrorCode SENSOR_UPDATE_RATE_VIOLATION = static_cast<ErrorCode>(3050);
+    constexpr ErrorCode HARDWARE_FAILURE = static_cast<ErrorCode>(3051);
+    constexpr ErrorCode BUILT_IN_TEST_FAILURE = static_cast<ErrorCode>(3052);
+    constexpr ErrorCode SUBCOMPONENT_FAILURE = static_cast<ErrorCode>(3053);
+    constexpr ErrorCode FCC_HEALTH_CHECK_FAILED = static_cast<ErrorCode>(3054);
+    // Additional redundancy/configuration error codes
+    constexpr ErrorCode INVALID_CONFIGURATION = static_cast<ErrorCode>(3055);
+    constexpr ErrorCode INVALID_VOTING_INPUT = static_cast<ErrorCode>(3056);
+    constexpr ErrorCode INPUT_DATA_VALIDATION_FAILED = static_cast<ErrorCode>(3057);
+    constexpr ErrorCode SYSTEM_NOT_INITIALIZED = static_cast<ErrorCode>(3058);
+    constexpr ErrorCode REDUNDANCY_DEGRADED = static_cast<ErrorCode>(3059);
+    constexpr ErrorCode TRANSIENT_REQUIREMENTS_VIOLATED = static_cast<ErrorCode>(3060);
+    constexpr ErrorCode NO_ACTIVE_CHANNELS = static_cast<ErrorCode>(3061);
+    constexpr ErrorCode CHANNEL_SYNC_INITIALIZATION_FAILED = static_cast<ErrorCode>(3062);
+    constexpr ErrorCode AUTO_SWITCHING_INITIALIZATION_FAILED = static_cast<ErrorCode>(3063);
+    constexpr ErrorCode CHANNEL_SYNC_START_FAILED = static_cast<ErrorCode>(3064);
+    constexpr ErrorCode CHANNEL_SYNC_LOST = static_cast<ErrorCode>(3065);
+    constexpr ErrorCode CROSS_CHANNEL_MONITOR_INITIALIZATION_FAILED = static_cast<ErrorCode>(3066);
+    constexpr ErrorCode MONITORING_INITIALIZATION_FAILED = static_cast<ErrorCode>(3067);
 }
 
 /**

@@ -1,0 +1,386 @@
+#include "flight_control_computer.h"
+#include "watchdog_monitor.h"
+#include "ap_types.h"
+#include <gtest/gtest.h>
+#include <memory>
+#include <thread>
+#include <chrono>
+
+namespace ap {
+namespace test {
+
+/**
+ * @brief Test fixture for watchdog monitor functionality
+ *
+ * Tests cover requirement [SR-FCC-08]: The system shall implement watchdog
+ * monitoring to detect software lockup conditions within 50 ms.
+ */
+class WatchdogMonitorTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        watchdog_ = std::make_unique<SoftwareWatchdogMonitor>();
+    }
+
+    void TearDown() override {
+        if (watchdog_ && watchdog_->isEnabled()) {
+            watchdog_->disable();
+        }
+    }
+
+    std::unique_ptr<SoftwareWatchdogMonitor> watchdog_;
+};
+
+/**
+ * @brief Test fixture for FCC with watchdog integration
+ */
+class FCCWatchdogIntegrationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create FCC with 100Hz for faster tests
+        fcc_ = std::make_unique<FlightControlComputer>(100.0);
+        ASSERT_TRUE(fcc_ != nullptr);
+
+        StatusCode status = fcc_->initialize();
+        ASSERT_EQ(status, StatusCode::OK);
+
+        // Create and inject watchdog monitor
+        watchdog_ = std::make_shared<SoftwareWatchdogMonitor>();
+        fcc_->setWatchdogMonitor(watchdog_);
+    }
+
+    void TearDown() override {
+        if (fcc_) {
+            fcc_->stop();
+        }
+    }
+
+    static SensorData createValidSensorData() {
+        SensorData data;
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.aoa_valid = true;
+        data.rates_valid = true;
+
+        data.state.airspeed = 250.0;
+        data.state.altitude = 10000.0;
+        data.state.attitude.pitch = 2.5;
+        data.state.attitude.roll = 0.0;
+        data.state.attitude.yaw = 45.0;
+        data.state.angle_of_attack = 2.0;
+
+        return data;
+    }
+
+    std::unique_ptr<FlightControlComputer> fcc_;
+    std::shared_ptr<SoftwareWatchdogMonitor> watchdog_;
+};
+
+// ============================================================================
+// SoftwareWatchdogMonitor Unit Tests
+// ============================================================================
+
+/**
+ * @brief Test watchdog enable with valid timeout
+ * Requirement: [SR-FCC-08] Watchdog monitoring with 50ms detection
+ */
+TEST_F(WatchdogMonitorTest, EnableWithValidTimeout) {
+    // Enable with FCC standard timeout (50ms)
+    WatchdogResult result = watchdog_->enable(FCC_WATCHDOG_TIMEOUT_MS);
+    EXPECT_EQ(result, WatchdogResult::SUCCESS);
+    EXPECT_TRUE(watchdog_->isEnabled());
+    EXPECT_EQ(watchdog_->getTimeoutMs(), FCC_WATCHDOG_TIMEOUT_MS);
+}
+
+/**
+ * @brief Test watchdog enable with minimum valid timeout
+ */
+TEST_F(WatchdogMonitorTest, EnableWithMinimumTimeout) {
+    WatchdogResult result = watchdog_->enable(10);
+    EXPECT_EQ(result, WatchdogResult::SUCCESS);
+    EXPECT_TRUE(watchdog_->isEnabled());
+    EXPECT_EQ(watchdog_->getTimeoutMs(), 10u);
+}
+
+/**
+ * @brief Test watchdog enable with maximum valid timeout
+ */
+TEST_F(WatchdogMonitorTest, EnableWithMaximumTimeout) {
+    WatchdogResult result = watchdog_->enable(1000);
+    EXPECT_EQ(result, WatchdogResult::SUCCESS);
+    EXPECT_TRUE(watchdog_->isEnabled());
+    EXPECT_EQ(watchdog_->getTimeoutMs(), 1000u);
+}
+
+/**
+ * @brief Test watchdog rejects invalid timeout (too low)
+ */
+TEST_F(WatchdogMonitorTest, RejectsInvalidTimeoutTooLow) {
+    WatchdogResult result = watchdog_->enable(5);  // Below 10ms minimum
+    EXPECT_EQ(result, WatchdogResult::ERROR_INVALID_PARAMETER);
+    EXPECT_FALSE(watchdog_->isEnabled());
+}
+
+/**
+ * @brief Test watchdog rejects invalid timeout (too high)
+ */
+TEST_F(WatchdogMonitorTest, RejectsInvalidTimeoutTooHigh) {
+    WatchdogResult result = watchdog_->enable(2000);  // Above 1000ms maximum
+    EXPECT_EQ(result, WatchdogResult::ERROR_INVALID_PARAMETER);
+    EXPECT_FALSE(watchdog_->isEnabled());
+}
+
+/**
+ * @brief Test watchdog prevents double-enable
+ */
+TEST_F(WatchdogMonitorTest, PreventsDoubleEnable) {
+    ASSERT_EQ(watchdog_->enable(50), WatchdogResult::SUCCESS);
+    WatchdogResult result = watchdog_->enable(50);
+    EXPECT_EQ(result, WatchdogResult::ERROR_ALREADY_ENABLED);
+}
+
+/**
+ * @brief Test watchdog kick succeeds when enabled
+ */
+TEST_F(WatchdogMonitorTest, KickSucceedsWhenEnabled) {
+    ASSERT_EQ(watchdog_->enable(50), WatchdogResult::SUCCESS);
+
+    WatchdogResult result = watchdog_->kick();
+    EXPECT_EQ(result, WatchdogResult::SUCCESS);
+
+    WatchdogStatus status = watchdog_->getStatus();
+    EXPECT_EQ(status.kick_count, 1u);
+}
+
+/**
+ * @brief Test watchdog kick fails when not enabled
+ */
+TEST_F(WatchdogMonitorTest, KickFailsWhenNotEnabled) {
+    WatchdogResult result = watchdog_->kick();
+    EXPECT_EQ(result, WatchdogResult::ERROR_NOT_ENABLED);
+}
+
+/**
+ * @brief Test watchdog disable succeeds
+ */
+TEST_F(WatchdogMonitorTest, DisableSucceeds) {
+    ASSERT_EQ(watchdog_->enable(50), WatchdogResult::SUCCESS);
+
+    WatchdogResult result = watchdog_->disable();
+    EXPECT_EQ(result, WatchdogResult::SUCCESS);
+    EXPECT_FALSE(watchdog_->isEnabled());
+}
+
+/**
+ * @brief Test watchdog disable fails when not enabled
+ */
+TEST_F(WatchdogMonitorTest, DisableFailsWhenNotEnabled) {
+    WatchdogResult result = watchdog_->disable();
+    EXPECT_EQ(result, WatchdogResult::ERROR_NOT_ENABLED);
+}
+
+/**
+ * @brief Test deadline miss detection
+ * Requirement: [SR-FCC-08] Detect software lockup within 50ms
+ */
+TEST_F(WatchdogMonitorTest, DeadlineMissDetection) {
+    ASSERT_EQ(watchdog_->enable(30), WatchdogResult::SUCCESS);  // 30ms timeout
+
+    // First kick
+    watchdog_->kick();
+    EXPECT_FALSE(watchdog_->wasDeadlineMissed());
+
+    // Wait longer than timeout
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Next kick should detect deadline miss
+    watchdog_->kick();
+    EXPECT_TRUE(watchdog_->wasDeadlineMissed());
+
+    WatchdogStatus status = watchdog_->getStatus();
+    EXPECT_EQ(status.missed_deadline_count, 1u);
+}
+
+/**
+ * @brief Test no deadline miss when kicking in time
+ */
+TEST_F(WatchdogMonitorTest, NoDeadlineMissWhenKickingInTime) {
+    ASSERT_EQ(watchdog_->enable(100), WatchdogResult::SUCCESS);  // 100ms timeout
+
+    // Kick multiple times within timeout
+    for (int i = 0; i < 5; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        watchdog_->kick();
+        EXPECT_FALSE(watchdog_->wasDeadlineMissed());
+    }
+
+    WatchdogStatus status = watchdog_->getStatus();
+    EXPECT_EQ(status.kick_count, 5u);
+    EXPECT_EQ(status.missed_deadline_count, 0u);
+}
+
+/**
+ * @brief Test timeout callback invocation
+ */
+TEST_F(WatchdogMonitorTest, TimeoutCallbackInvocation) {
+    bool callback_invoked = false;
+    watchdog_->setTimeoutCallback([&callback_invoked]() {
+        callback_invoked = true;
+    });
+
+    ASSERT_EQ(watchdog_->enable(20), WatchdogResult::SUCCESS);
+    watchdog_->kick();
+
+    // Wait for deadline to be missed
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    watchdog_->kick();
+
+    EXPECT_TRUE(callback_invoked);
+}
+
+/**
+ * @brief Test watchdog status reporting
+ */
+TEST_F(WatchdogMonitorTest, StatusReporting) {
+    ASSERT_EQ(watchdog_->enable(FCC_WATCHDOG_TIMEOUT_MS), WatchdogResult::SUCCESS);
+
+    // Kick several times
+    for (int i = 0; i < 10; ++i) {
+        watchdog_->kick();
+    }
+
+    WatchdogStatus status = watchdog_->getStatus();
+    EXPECT_TRUE(status.enabled);
+    EXPECT_EQ(status.timeout_ms, FCC_WATCHDOG_TIMEOUT_MS);
+    EXPECT_EQ(status.kick_count, 10u);
+    EXPECT_EQ(status.missed_deadline_count, 0u);
+}
+
+// ============================================================================
+// FCC Watchdog Integration Tests
+// ============================================================================
+
+/**
+ * @brief Test FCC starts with watchdog enabled
+ * Requirement: [SR-FCC-08] Watchdog monitoring in FCC control loop
+ */
+TEST_F(FCCWatchdogIntegrationTest, FCCStartsWithWatchdogEnabled) {
+    EXPECT_FALSE(watchdog_->isEnabled());
+
+    // Start FCC - watchdog should be enabled
+    StatusCode status = fcc_->start();
+    EXPECT_EQ(status, StatusCode::OK);
+
+    // Allow control loop to execute
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    EXPECT_TRUE(watchdog_->isEnabled());
+    EXPECT_EQ(watchdog_->getTimeoutMs(), FCC_WATCHDOG_TIMEOUT_MS);
+}
+
+/**
+ * @brief Test FCC stops with watchdog disabled
+ */
+TEST_F(FCCWatchdogIntegrationTest, FCCStopsWithWatchdogDisabled) {
+    fcc_->start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(watchdog_->isEnabled());
+
+    fcc_->stop();
+    EXPECT_FALSE(watchdog_->isEnabled());
+}
+
+/**
+ * @brief Test watchdog is kicked during control loop execution
+ * Requirement: [SR-FCC-08] Watchdog kick in each control cycle
+ */
+TEST_F(FCCWatchdogIntegrationTest, WatchdogKickedDuringControlLoop) {
+    fcc_->start();
+
+    // Run for several cycles (100Hz = 10ms per cycle, run for ~100ms = 10 cycles)
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+
+    WatchdogStatus status = watchdog_->getStatus();
+    EXPECT_GE(status.kick_count, 5u);  // Should have at least 5 kicks
+    EXPECT_EQ(status.missed_deadline_count, 0u);  // No deadline misses in normal operation
+
+    fcc_->stop();
+}
+
+/**
+ * @brief Test FCC watchdog status retrieval
+ */
+TEST_F(FCCWatchdogIntegrationTest, FCCWatchdogStatusRetrieval) {
+    fcc_->start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    WatchdogStatus status = fcc_->getWatchdogStatus();
+    EXPECT_TRUE(status.enabled);
+    EXPECT_EQ(status.timeout_ms, FCC_WATCHDOG_TIMEOUT_MS);
+    EXPECT_GT(status.kick_count, 0u);
+
+    fcc_->stop();
+}
+
+/**
+ * @brief Test FCC continues operating when watchdog not configured
+ */
+TEST_F(FCCWatchdogIntegrationTest, FCCOperatesWithoutWatchdog) {
+    // Create FCC without watchdog
+    auto fcc_no_wd = std::make_unique<FlightControlComputer>(100.0);
+    fcc_no_wd->initialize();
+
+    // Start should succeed
+    StatusCode status = fcc_no_wd->start();
+    EXPECT_EQ(status, StatusCode::OK);
+
+    // Run for a bit
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Verify FCC is healthy
+    EXPECT_TRUE(fcc_no_wd->isHealthy());
+
+    fcc_no_wd->stop();
+}
+
+/**
+ * @brief Test watchdog status returns empty when not configured
+ */
+TEST_F(FCCWatchdogIntegrationTest, WatchdogStatusEmptyWhenNotConfigured) {
+    auto fcc_no_wd = std::make_unique<FlightControlComputer>(100.0);
+    fcc_no_wd->initialize();
+
+    WatchdogStatus status = fcc_no_wd->getWatchdogStatus();
+    EXPECT_FALSE(status.enabled);
+    EXPECT_EQ(status.timeout_ms, 0u);
+    EXPECT_EQ(status.kick_count, 0u);
+}
+
+// ============================================================================
+// Watchdog Factory Tests
+// ============================================================================
+
+TEST(WatchdogMonitorFactoryTest, CreateSoftwareWatchdog) {
+    auto watchdog = WatchdogMonitorFactory::createSoftwareWatchdog();
+    ASSERT_NE(watchdog, nullptr);
+    EXPECT_FALSE(watchdog->isEnabled());
+
+    EXPECT_EQ(watchdog->enable(50), WatchdogResult::SUCCESS);
+    EXPECT_TRUE(watchdog->isEnabled());
+}
+
+// ============================================================================
+// FCC Watchdog Timeout Constant Tests
+// ============================================================================
+
+/**
+ * @brief Verify FCC watchdog timeout meets SR-FCC-08 requirement
+ * Requirement: [SR-FCC-08] Detect software lockup within 50ms
+ */
+TEST(FCCWatchdogConstantsTest, TimeoutMeetsRequirement) {
+    // SR-FCC-08 requires detection within 50ms
+    EXPECT_EQ(FCC_WATCHDOG_TIMEOUT_MS, 50u);
+}
+
+} // namespace test
+} // namespace ap

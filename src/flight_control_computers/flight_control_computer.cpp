@@ -198,13 +198,31 @@ StatusCode FlightControlComputer::initialize() {
 
 // Start the FCC control loop
 StatusCode FlightControlComputer::start() {
+    AP_REQUIREMENT_TRACE("SR-FCC-08", "Enable watchdog monitoring to detect software lockup within 50ms");
+
     if (running_) {
         return StatusCode::OK; // Already running
     }
-    
+
+    // Enable watchdog monitoring before starting the control loop [SR-FCC-08]
+    if (watchdog_monitor_) {
+        WatchdogResult wd_result = watchdog_monitor_->enable(FCC_WATCHDOG_TIMEOUT_MS);
+        if (wd_result != WatchdogResult::SUCCESS) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                          "Failed to enable watchdog monitor (result: " +
+                          std::to_string(static_cast<int>(wd_result)) + ")");
+            // Continue without watchdog - log for certification evidence
+            // In production, this might be a critical failure
+        } else {
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                       "Watchdog monitor enabled with " +
+                       std::to_string(FCC_WATCHDOG_TIMEOUT_MS) + "ms timeout");
+        }
+    }
+
     running_ = true;
     control_thread_ = std::make_unique<std::thread>(&FlightControlComputer::controlLoop, this);
-    
+
     return StatusCode::OK;
 }
 
@@ -213,14 +231,41 @@ StatusCode FlightControlComputer::stop() {
     if (!running_) {
         return StatusCode::OK; // Already stopped
     }
-    
+
     running_ = false;
-    
+
     if (control_thread_ && control_thread_->joinable()) {
         control_thread_->join();
     }
-    
+
+    // Disable watchdog monitoring after control loop has stopped [SR-FCC-08]
+    if (watchdog_monitor_ && watchdog_monitor_->isEnabled()) {
+        WatchdogResult wd_result = watchdog_monitor_->disable();
+        if (wd_result != WatchdogResult::SUCCESS) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                          "Failed to disable watchdog monitor (result: " +
+                          std::to_string(static_cast<int>(wd_result)) + ")");
+        } else {
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Watchdog monitor disabled");
+        }
+    }
+
     return StatusCode::OK;
+}
+
+// Set watchdog monitor for control loop monitoring [SR-FCC-08]
+void FlightControlComputer::setWatchdogMonitor(std::shared_ptr<WatchdogMonitor> watchdog) {
+    AP_REQUIREMENT_TRACE("SR-FCC-08", "Watchdog monitoring to detect software lockup within 50ms");
+    watchdog_monitor_ = std::move(watchdog);
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Watchdog monitor configured for FCC control loop");
+}
+
+// Get current watchdog status
+WatchdogStatus FlightControlComputer::getWatchdogStatus() const {
+    if (watchdog_monitor_) {
+        return watchdog_monitor_->getStatus();
+    }
+    return WatchdogStatus{};  // Return default status if no watchdog configured
 }
 
 // Set the active autopilot mode
@@ -555,7 +600,32 @@ void FlightControlComputer::controlLoop() {
         
         // Check if any performance thresholds have been breached
         monitor.checkThresholds();
-        
+
+        // Kick watchdog to indicate control loop is alive [SR-FCC-08]
+        // This must be done after all critical processing in each cycle
+        if (watchdog_monitor_ && watchdog_monitor_->isEnabled()) {
+            WatchdogResult wd_result = watchdog_monitor_->kick();
+            if (wd_result != WatchdogResult::SUCCESS) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                              "Watchdog kick failed (result: " +
+                              std::to_string(static_cast<int>(wd_result)) + ")");
+            }
+
+            // Check for deadline miss (soft warning before hardware watchdog triggers)
+            if (watchdog_monitor_->wasDeadlineMissed()) {
+                AP_FCC_WARNING(FCCErrors::WATCHDOG_DEADLINE_MISSED,
+                              "FCC control loop watchdog deadline missed - potential lockup detected");
+
+                // Record for certification evidence
+                if (certification_manager_) {
+                    WatchdogStatus wd_status = watchdog_monitor_->getStatus();
+                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                                  "Watchdog deadline miss count: " +
+                                  std::to_string(wd_status.missed_deadline_count));
+                }
+            }
+        }
+
         // Check if we're exceeding our timing budget
         if (execution_time > cycle_duration) {
             // Log warning about exceeding timing budget

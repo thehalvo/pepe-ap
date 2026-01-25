@@ -62,13 +62,24 @@ target_link_libraries(fcc_performance_validation_test PRIVATE
 )
 
 # FCC safety and redundancy tests
-add_executable(fcc_safety_redundancy_test 
+add_executable(fcc_safety_redundancy_test
     fcc_safety_redundancy_test.cpp
 )
-target_link_libraries(fcc_safety_redundancy_test PRIVATE 
-    GTest::gtest 
+target_link_libraries(fcc_safety_redundancy_test PRIVATE
+    GTest::gtest
     GTest::gtest_main
     fcc_lib
+)
+
+# FCC watchdog monitor tests [SR-FCC-08]
+add_executable(fcc_watchdog_monitor_test
+    fcc_watchdog_monitor_test.cpp
+)
+target_link_libraries(fcc_watchdog_monitor_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+    autopilot_system
 )
 
 # Register the tests
@@ -79,3 +90,4 @@ add_test(NAME fcc_enhanced_test COMMAND fcc_enhanced_test)
 add_test(NAME enhanced_control_laws_test COMMAND enhanced_control_laws_test)
 add_test(NAME fcc_performance_validation_test COMMAND fcc_performance_validation_test)
 add_test(NAME fcc_safety_redundancy_test COMMAND fcc_safety_redundancy_test)
+add_test(NAME fcc_watchdog_monitor_test COMMAND fcc_watchdog_monitor_test)
