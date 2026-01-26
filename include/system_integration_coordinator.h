@@ -28,6 +28,7 @@
 #include "actuator_health_monitor.h"
 #include "power_supply_fault_monitor.h"
 #include "environmental_conditions_monitor.h"
+#include "fcc_safe_state.h"
 
 // External interfaces
 #include "fms_interface.h"
@@ -179,11 +180,51 @@ public:
     // Callbacks for system events
     using SystemEventCallback = std::function<void(SystemIntegrationEvent, const IntegratedSystemStatus&)>;
     virtual void registerSystemEventCallback(SystemEventCallback callback) = 0;
-    
+
     // Performance metrics
     virtual float getIntegrationLatency() const = 0;
     virtual uint32_t getCrossSystemCommands() const = 0;
     virtual void resetPerformanceMetrics() = 0;
+
+    // Safe state management [SR-FCC-09]
+    /**
+     * @brief Register safe state manager for multiple channel failure handling
+     * @param safe_state_manager Safe state manager instance
+     * @return true if registration successful
+     */
+    virtual bool registerSafeStateManager(
+        std::shared_ptr<FCCSafeStateManager> safe_state_manager) = 0;
+
+    /**
+     * @brief Check if system is currently in safe state
+     * @return true if in safe state due to multiple channel failures
+     */
+    virtual bool isInSafeState() const = 0;
+
+    /**
+     * @brief Get the current safe state phase
+     * @return Current SafeStatePhase
+     */
+    virtual SafeStatePhase getSafeStatePhase() const = 0;
+
+    /**
+     * @brief Trigger safe state entry (for external triggering)
+     * @param condition Entry condition triggering safe state
+     * @return true if safe state was entered
+     */
+    virtual bool triggerSafeState(SafeStateEntryCondition condition) = 0;
+
+    /**
+     * @brief Attempt recovery from safe state
+     * @return true if recovery was successful
+     */
+    virtual bool attemptSafeStateRecovery() = 0;
+
+    /**
+     * @brief Get safe state certification report
+     * @return SafeStateCertificationReport for DO-178C compliance
+     */
+    virtual SafeStateCertificationReport getSafeStateCertificationReport() const = 0;
 };
 
 /**

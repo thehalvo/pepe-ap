@@ -8,6 +8,7 @@ add_library(fcc STATIC
     fcc_worst_case_load_tester.cpp
     fcc_structural_coverage_tools_integration.cpp
     fcc_channel_failover_test_scenarios.cpp
+    fcc_safe_state.cpp
 )
 
 # Add include path for this component

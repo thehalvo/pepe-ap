@@ -115,6 +115,19 @@ namespace FCCErrors {
     constexpr ErrorCode CHANNEL_SYNC_LOST = static_cast<ErrorCode>(3065);
     constexpr ErrorCode CROSS_CHANNEL_MONITOR_INITIALIZATION_FAILED = static_cast<ErrorCode>(3066);
     constexpr ErrorCode MONITORING_INITIALIZATION_FAILED = static_cast<ErrorCode>(3067);
+    // Safe state error codes [SR-FCC-09]
+    constexpr ErrorCode SAFE_STATE_ENTRY_TRIGGERED = static_cast<ErrorCode>(3068);
+    constexpr ErrorCode SAFE_STATE_MULTIPLE_CHANNEL_FAILURE = static_cast<ErrorCode>(3069);
+    constexpr ErrorCode SAFE_STATE_ALL_CHANNELS_DEGRADED = static_cast<ErrorCode>(3070);
+    constexpr ErrorCode SAFE_STATE_PERSISTENT_DISAGREEMENT = static_cast<ErrorCode>(3071);
+    constexpr ErrorCode SAFE_STATE_SENSOR_FAILURE = static_cast<ErrorCode>(3072);
+    constexpr ErrorCode SAFE_STATE_WATCHDOG_TIMEOUT = static_cast<ErrorCode>(3073);
+    constexpr ErrorCode SAFE_STATE_ACTUATOR_FAILURE = static_cast<ErrorCode>(3074);
+    constexpr ErrorCode SAFE_STATE_POWER_FAILURE = static_cast<ErrorCode>(3075);
+    constexpr ErrorCode SAFE_STATE_RECOVERY_FAILED = static_cast<ErrorCode>(3076);
+    constexpr ErrorCode SAFE_STATE_RECOVERY_SUCCESS = static_cast<ErrorCode>(3077);
+    constexpr ErrorCode SAFE_STATE_UNRECOVERABLE = static_cast<ErrorCode>(3078);
+    constexpr ErrorCode SAFE_STATE_CREW_NOTIFICATION_FAILED = static_cast<ErrorCode>(3079);
 }
 
 /**

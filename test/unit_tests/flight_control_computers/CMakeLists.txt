@@ -82,6 +82,17 @@ target_link_libraries(fcc_watchdog_monitor_test PRIVATE
     autopilot_system
 )
 
+# FCC safe state tests [SR-FCC-09]
+add_executable(fcc_safe_state_test
+    test_fcc_safe_state.cpp
+)
+target_link_libraries(fcc_safe_state_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+    autopilot_system
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -91,3 +102,4 @@ add_test(NAME enhanced_control_laws_test COMMAND enhanced_control_laws_test)
 add_test(NAME fcc_performance_validation_test COMMAND fcc_performance_validation_test)
 add_test(NAME fcc_safety_redundancy_test COMMAND fcc_safety_redundancy_test)
 add_test(NAME fcc_watchdog_monitor_test COMMAND fcc_watchdog_monitor_test)
+add_test(NAME fcc_safe_state_test COMMAND fcc_safe_state_test)

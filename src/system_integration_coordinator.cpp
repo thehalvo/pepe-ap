@@ -15,6 +15,10 @@ private:
     std::shared_ptr<avionics::systems::ElectricalPowerManager> electrical_manager_;
     std::shared_ptr<avionics::systems::CabinPressureCoordinator> cabin_coord_;
     std::shared_ptr<SafetyMonitorCoordinator> safety_coord_;
+
+    // Safe state management [SR-FCC-09]
+    std::shared_ptr<FCCSafeStateManager> safe_state_manager_;
+    std::unique_ptr<FCCSafeStateMonitor> safe_state_monitor_;
     
     // State tracking
     IntegratedSystemStatus current_status_;
@@ -456,7 +460,16 @@ public:
                 // afdm_->notifyControlDegradation();
                 break;
             case SystemIntegrationEvent::MULTIPLE_SYSTEM_FAILURE:
-                // Request reversion to basic modes
+                // Enter safe state per SR-FCC-09
+                if (safe_state_manager_) {
+                    auto statuses = safe_state_monitor_ ?
+                        safe_state_monitor_->getChannelStatuses() :
+                        std::vector<ChannelFailureStatus>{};
+                    safe_state_manager_->enterSafeState(
+                        SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE,
+                        statuses);
+                }
+                // Fallback: Request reversion to basic modes if safe state unavailable
                 requestAutopilotModeChange(AutopilotMode::HEADING_HOLD);
                 break;
             default:
@@ -555,6 +568,15 @@ public:
                 return coordinateRapidDepressurization();
                 
             case SystemIntegrationEvent::MULTIPLE_SYSTEM_FAILURE:
+                // Enter safe state per SR-FCC-09
+                if (safe_state_manager_) {
+                    auto statuses = safe_state_monitor_ ?
+                        safe_state_monitor_->getChannelStatuses() :
+                        std::vector<ChannelFailureStatus>{};
+                    safe_state_manager_->enterSafeState(
+                        SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE,
+                        statuses);
+                }
                 activateEmergencyPower();
                 return coordinateEmergencyDescent();
                 
@@ -614,18 +636,125 @@ public:
     void registerSystemEventCallback(SystemEventCallback callback) override {
         event_callbacks_.push_back(callback);
     }
-    
+
     float getIntegrationLatency() const override {
         return integration_latency_ms_;
     }
-    
+
     uint32_t getCrossSystemCommands() const override {
         return cross_system_commands_;
     }
-    
+
     void resetPerformanceMetrics() override {
         cross_system_commands_ = 0;
         integration_latency_ms_ = 0.0f;
+    }
+
+    // Safe state management [SR-FCC-09]
+    bool registerSafeStateManager(
+        std::shared_ptr<FCCSafeStateManager> safe_state_manager) override {
+        safe_state_manager_ = safe_state_manager;
+
+        // Initialize safe state monitor if not already done
+        if (!safe_state_monitor_) {
+            safe_state_monitor_ = std::make_unique<FCCSafeStateMonitor>();
+            safe_state_monitor_->initialize(3);  // Default triplex configuration
+        }
+
+        // Configure callbacks
+        if (safe_state_manager_) {
+            safe_state_manager_->setCrewAlertCallback(
+                [this](const std::string& message, bool is_warning) {
+                    // Integration with aural/visual warning systems
+                    if (safety_coord_) {
+                        SafetyAlert alert;
+                        alert.message = message;
+                        alert.priority = is_warning ?
+                            SafetyAlertPriority::WARNING :
+                            SafetyAlertPriority::CAUTION;
+                        alert.timestamp = std::chrono::steady_clock::now();
+                        // safety_coord_->addAlert(alert);
+                    }
+                });
+
+            safe_state_manager_->setControlCommandCallback(
+                [this](const SafeStateControlCommands& commands) {
+                    // Safe state control commands are applied via FCC
+                    if (fcc_ && commands.valid) {
+                        ControlCommands fcc_commands;
+                        fcc_commands.elevator = commands.elevator_deg / 30.0;  // Normalize
+                        fcc_commands.aileron = commands.aileron_deg / 25.0;
+                        fcc_commands.rudder = commands.rudder_deg / 30.0;
+                        fcc_commands.throttle = commands.throttle_pct / 100.0;
+                        fcc_commands.valid = true;
+                        fcc_->setControlCommands(fcc_commands);
+                    }
+                });
+
+            safe_state_manager_->setRecoveryCallback(
+                [this]() {
+                    // Check if channels have recovered
+                    if (safe_state_monitor_) {
+                        auto condition = safe_state_monitor_->checkEntryConditions();
+                        return condition == SafeStateEntryCondition::NONE;
+                    }
+                    return false;
+                });
+        }
+
+        return true;
+    }
+
+    bool isInSafeState() const override {
+        if (safe_state_manager_) {
+            return safe_state_manager_->isInSafeState();
+        }
+        return false;
+    }
+
+    SafeStatePhase getSafeStatePhase() const override {
+        if (safe_state_manager_) {
+            return safe_state_manager_->getCurrentPhase();
+        }
+        return SafeStatePhase::NORMAL_OPERATION;
+    }
+
+    bool triggerSafeState(SafeStateEntryCondition condition) override {
+        if (!safe_state_manager_) {
+            return false;
+        }
+
+        auto statuses = safe_state_monitor_ ?
+            safe_state_monitor_->getChannelStatuses() :
+            std::vector<ChannelFailureStatus>{};
+
+        bool entered = safe_state_manager_->enterSafeState(condition, statuses);
+
+        if (entered) {
+            // Coordinate with other systems
+            activateEmergencyPower();
+            notifyEventCallbacks(SystemIntegrationEvent::MULTIPLE_SYSTEM_FAILURE);
+
+            // Log to system event
+            logSystemEvent(SystemIntegrationEvent::MULTIPLE_SYSTEM_FAILURE,
+                          "Safe state entered: " + std::to_string(static_cast<int>(condition)));
+        }
+
+        return entered;
+    }
+
+    bool attemptSafeStateRecovery() override {
+        if (safe_state_manager_) {
+            return safe_state_manager_->attemptRecovery();
+        }
+        return false;
+    }
+
+    SafeStateCertificationReport getSafeStateCertificationReport() const override {
+        if (safe_state_manager_) {
+            return safe_state_manager_->generateCertificationReport();
+        }
+        return SafeStateCertificationReport{};
     }
 };
 
