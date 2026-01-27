@@ -39,11 +39,22 @@ target_link_libraries(dynamic_filter_test PRIVATE
 
 # Sensor Redundancy unit tests
 add_executable(sensor_redundancy_test sensor_redundancy_test.cpp)
-target_link_libraries(sensor_redundancy_test PRIVATE 
-    GTest::gtest 
+target_link_libraries(sensor_redundancy_test PRIVATE
+    GTest::gtest
     GTest::gtest_main
     sensor_fusion
     certification_lib
+)
+
+# GPS-Denied Sensor Fusion unit tests (VR-SIF-04)
+add_executable(gps_denied_sensor_fusion_test gps_denied_sensor_fusion_test.cpp)
+target_link_libraries(gps_denied_sensor_fusion_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    sensor_lib
+    data_fusion_lib
+    Eigen3::Eigen
 )
 
 # Register the tests
@@ -52,3 +63,4 @@ add_test(NAME enhanced_kalman_filter_test COMMAND enhanced_kalman_filter_test)
 add_test(NAME time_synchronization_test COMMAND time_synchronization_test)
 add_test(NAME dynamic_filter_test COMMAND dynamic_filter_test)
 add_test(NAME sensor_redundancy_test COMMAND sensor_redundancy_test)
+add_test(NAME gps_denied_sensor_fusion_test COMMAND gps_denied_sensor_fusion_test)
