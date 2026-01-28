@@ -32,6 +32,7 @@ class WarningSystem;
 class VNAVPathFollowing;
 class VNAVAutopilotIntegration;
 class SmoothControlLawHandoverValidator;
+class AFD_ARINC653_PartitionAdapter;
 struct AttitudeDeviationData;
 struct HandoverValidationMetrics;
 struct HandoverValidationConfig;
@@ -1246,6 +1247,94 @@ public:
      */
     std::vector<std::string> generateInterferenceAuditLog() const;
 
+    // ARINC 653 Partition Integration (DR-AFDM-03)
+
+    /**
+     * @brief Initialize ARINC 653 partition integration for IMA platforms
+     *
+     * Implements DR-AFDM-03: The system shall implement software partitioning
+     * per ARINC 653 if hosted on integrated modular avionics.
+     *
+     * @param enable_arinc653_mode Enable ARINC 653 partition-aware execution
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeARINC653Partitioning(bool enable_arinc653_mode);
+
+    /**
+     * @brief Check if ARINC 653 partition mode is enabled
+     * @return True if ARINC 653 mode is active
+     */
+    bool isARINC653ModeEnabled() const;
+
+    /**
+     * @brief Execute mode engagement using ARINC 653 partition-aware APIs
+     *
+     * When ARINC 653 mode is enabled, mode engagement is executed within
+     * the appropriate partition context with temporal isolation and
+     * budget enforcement.
+     *
+     * @param mode Mode to engage
+     * @return Status code indicating success or failure
+     */
+    StatusCode engageModeARINC653(AutopilotMode mode);
+
+    /**
+     * @brief Execute pilot override processing using ARINC 653 partition-aware APIs
+     *
+     * @param pilot_input Current pilot control inputs
+     * @param aircraft_state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    StatusCode processPilotOverrideARINC653(const ControlCommands& pilot_input,
+                                            const AircraftState& aircraft_state);
+
+    /**
+     * @brief Execute flight director guidance using ARINC 653 partition-aware APIs
+     *
+     * @param aircraft_state Current aircraft state
+     * @param guidance_output Output guidance commands
+     * @return Status code indicating success or failure
+     */
+    StatusCode executeFlightDirectorGuidanceARINC653(const AircraftState& aircraft_state,
+                                                     ControlCommands& guidance_output);
+
+    /**
+     * @brief Execute annunciation update using ARINC 653 partition-aware APIs
+     *
+     * @param mode Mode to annunciate
+     * @param active Whether mode is active
+     * @param armed Whether mode is armed
+     * @return Status code indicating success or failure
+     */
+    StatusCode executeAnnunciationARINC653(AutopilotMode mode, bool active, bool armed);
+
+    /**
+     * @brief Get ARINC 653 partition adapter
+     * @return Pointer to partition adapter (null if not initialized)
+     */
+    AFD_ARINC653_PartitionAdapter* getARINC653Adapter();
+
+    /**
+     * @brief Get ARINC 653 partition adapter (const version)
+     * @return Const pointer to partition adapter (null if not initialized)
+     */
+    const AFD_ARINC653_PartitionAdapter* getARINC653Adapter() const;
+
+    /**
+     * @brief Generate ARINC 653 partition compliance report
+     *
+     * Generates DO-178C compliance evidence for DR-AFDM-03 verification
+     *
+     * @return Formatted compliance report
+     */
+    std::string generateARINC653ComplianceReport() const;
+
+    /**
+     * @brief Perform ARINC 653 partition certification tests
+     * @return True if all certification tests pass
+     */
+    bool performARINC653CertificationTests();
+
 private:
     /**
      * @brief Check if a mode transition is valid
@@ -1525,7 +1614,10 @@ private:
     
     // Logical partitioning management
     std::unique_ptr<LogicalPartitionManager> partition_manager_;
-    
+
+    // ARINC 653 Partition Integration (DR-AFDM-03)
+    std::unique_ptr<AFD_ARINC653_PartitionAdapter> arinc653_adapter_;
+
     // VNAV Integration
     std::shared_ptr<VNAVPathFollowing> vnav_path_following_;
     std::shared_ptr<VNAVAutopilotIntegration> vnav_integration_;

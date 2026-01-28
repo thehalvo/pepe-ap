@@ -1,4 +1,5 @@
 #include "autopilot_flight_director.h"
+#include "afd_arinc653_partition_adapter.h"
 #include "timing_validation.h"
 #include "mode_transition_handler.h"
 #include "aural_alert_system.h"
@@ -2374,6 +2375,150 @@ void AutopilotFlightDirector::logInterferenceViolation(uint32_t source_partition
     
     // Log to standard error for immediate visibility
     std::cerr << "AUTOPILOT INTERFERENCE VIOLATION: " << violation_entry << std::endl;
+}
+
+// ARINC 653 Partition Integration Implementation (DR-AFDM-03)
+
+StatusCode AutopilotFlightDirector::initializeARINC653Partitioning(bool enable_arinc653_mode) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::cout << "Initializing ARINC 653 partitioning for AFD (DR-AFDM-03)" << std::endl;
+
+    // Create ARINC 653 partition adapter
+    arinc653_adapter_ = std::make_unique<AFD_ARINC653_PartitionAdapter>(*this);
+
+    // Configure adapter
+    AFD_ARINC653_PartitionAdapter::Configuration config;
+    config.enable_arinc653_mode = enable_arinc653_mode;
+    config.enable_temporal_partitioning = true;
+    config.enable_spatial_partitioning = true;
+    config.enable_health_monitoring = true;
+    config.major_frame_duration = std::chrono::milliseconds(100);
+    config.mode_management_budget = std::chrono::milliseconds(20);
+    config.flight_director_budget = std::chrono::milliseconds(20);
+    config.annunciation_budget = std::chrono::milliseconds(10);
+    config.max_consecutive_deadline_misses = 3;
+    config.message_validity_ms = 100;
+
+    StatusCode result = arinc653_adapter_->initialize(config);
+
+    if (result == StatusCode::OK) {
+        std::cout << "ARINC 653 partitioning initialized successfully" << std::endl;
+
+        // Add certification evidence
+        certification_evidence_["dr_afdm_03_compliant"] = enable_arinc653_mode ? "true" : "false";
+        certification_evidence_["arinc653_mode_enabled"] = enable_arinc653_mode ? "true" : "false";
+        certification_evidence_["arinc653_initialization_timestamp"] = std::to_string(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    } else {
+        std::cerr << "Failed to initialize ARINC 653 partitioning: "
+                  << static_cast<int>(result) << std::endl;
+    }
+
+    return result;
+}
+
+bool AutopilotFlightDirector::isARINC653ModeEnabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return arinc653_adapter_ && arinc653_adapter_->isARINC653ModeEnabled();
+}
+
+StatusCode AutopilotFlightDirector::engageModeARINC653(AutopilotMode mode) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!arinc653_adapter_) {
+        // Fall back to standard partitioned mode engagement
+        return engageModeWithPartitioning(mode, FunctionAuthorizationToken{});
+    }
+
+    // Execute mode engagement via ARINC 653 partition adapter
+    return arinc653_adapter_->executeModeEngagementPartitioned(mode);
+}
+
+StatusCode AutopilotFlightDirector::processPilotOverrideARINC653(
+    const ControlCommands& pilot_input, const AircraftState& aircraft_state) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!arinc653_adapter_) {
+        // Fall back to standard partitioned override processing
+        return processPilotOverridePartitioned(pilot_input, aircraft_state);
+    }
+
+    // Execute pilot override processing via ARINC 653 partition adapter
+    return arinc653_adapter_->executePilotOverridePartitioned(pilot_input, aircraft_state);
+}
+
+StatusCode AutopilotFlightDirector::executeFlightDirectorGuidanceARINC653(
+    const AircraftState& aircraft_state, ControlCommands& guidance_output) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!arinc653_adapter_) {
+        // Fall back to direct execution
+        guidance_output = generateControlCommands(aircraft_state, ControlCommands{});
+        return StatusCode::OK;
+    }
+
+    // Execute flight director guidance via ARINC 653 partition adapter
+    return arinc653_adapter_->executeFlightDirectorGuidancePartitioned(
+        aircraft_state, guidance_output);
+}
+
+StatusCode AutopilotFlightDirector::executeAnnunciationARINC653(
+    AutopilotMode mode, bool active, bool armed) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!arinc653_adapter_) {
+        // Fall back to standard annunciation
+        if (annunciation_manager_) {
+            return annunciation_manager_->requestModeAnnunciation(mode, active, armed);
+        }
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    // Execute annunciation via ARINC 653 partition adapter
+    return arinc653_adapter_->executeAnnunciationPartitioned(mode, active, armed);
+}
+
+AFD_ARINC653_PartitionAdapter* AutopilotFlightDirector::getARINC653Adapter() {
+    return arinc653_adapter_.get();
+}
+
+const AFD_ARINC653_PartitionAdapter* AutopilotFlightDirector::getARINC653Adapter() const {
+    return arinc653_adapter_.get();
+}
+
+std::string AutopilotFlightDirector::generateARINC653ComplianceReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!arinc653_adapter_) {
+        return "ARINC 653 Partition Adapter not initialized.\n"
+               "DR-AFDM-03 compliance: Not applicable (standalone mode)";
+    }
+
+    return arinc653_adapter_->generateComplianceReport();
+}
+
+bool AutopilotFlightDirector::performARINC653CertificationTests() {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!arinc653_adapter_) {
+        std::cerr << "ARINC 653 certification tests skipped - adapter not initialized" << std::endl;
+        return false;
+    }
+
+    bool result = arinc653_adapter_->performCertificationTests();
+
+    // Update certification evidence
+    certification_evidence_["arinc653_certification_tests_passed"] = result ? "true" : "false";
+    certification_evidence_["arinc653_certification_timestamp"] = std::to_string(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+
+    return result;
 }
 
 } // namespace ap

@@ -176,6 +176,21 @@ target_link_libraries(test_vnav_path_following
 
 add_test(NAME VNAVPathFollowingTests COMMAND test_vnav_path_following)
 
+# Test executable for AFD ARINC 653 partition integration (DR-AFDM-03)
+add_executable(test_afd_arinc653_integration
+    autopilot_flight_director/test_afd_arinc653_integration.cpp
+)
+
+target_link_libraries(test_afd_arinc653_integration
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME AFD_ARINC653_IntegrationTests COMMAND test_afd_arinc653_integration)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -191,6 +206,7 @@ set_tests_properties(
     JitterAnalysisTests
     WindCompensationTests
     VNAVPathFollowingTests
+    AFD_ARINC653_IntegrationTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"

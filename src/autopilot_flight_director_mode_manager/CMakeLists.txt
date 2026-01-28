@@ -19,6 +19,7 @@ add_library(autopilot_flight_director STATIC
     fms_procedure_transitions.cpp
     smooth_control_law_handover_validator.cpp
     handover_validation_integration.cpp
+    afd_arinc653_partition_adapter.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
@@ -34,6 +35,7 @@ target_link_libraries(autopilot_flight_director
     timing_requirements_verification
     certification_evidence_database
     logger
+    advanced_fault_handling
 )
 
 # Link enhanced AFD with dependencies
@@ -49,6 +51,7 @@ target_include_directories(autopilot_flight_director
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src/advanced_fault_handling
 )
 
 target_include_directories(enhanced_afd_with_fep_integration
@@ -71,6 +74,7 @@ target_compile_definitions(autopilot_flight_director PRIVATE
     AFD_MAX_MODE_TRANSITION_TIME_MS=1000
     AFD_MAX_PILOT_OVERRIDE_TIME_MS=100
     AFD_MAX_ANNUNCIATION_TIME_MS=500
+    AFD_ARINC653_INTEGRATION_ENABLED
 )
 
 target_compile_definitions(enhanced_afd_with_fep_integration PRIVATE
