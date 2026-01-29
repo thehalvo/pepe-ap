@@ -13,6 +13,7 @@
 #include "sensor_timing_validation.h"
 #include "control_surface_mixer.h"
 #include "control_surface_actuator_manager.h"
+#include "fcc_fms_navigation_interface.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -1627,6 +1628,53 @@ ControlSurfaceDeflections FlightControlComputer::getCurrentSurfaceDeflections() 
     // In a real implementation, we might want to cache these
     double dt = cycle_time_ms_ / 1000.0;
     return control_surface_mixer_->mix(control_commands_, current_state_, dt);
+}
+
+// Set FMS navigation interface for direct FMS-FCC communication [IR-FCC-06]
+void FlightControlComputer::setFMSNavigationInterface(
+    std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface) {
+    AP_REQUIREMENT_TRACE("IR-FCC-06",
+        "Interface with FMS to receive flight plan and navigation data");
+
+    fms_nav_interface_ = std::move(fms_nav_interface);
+
+    if (fms_nav_interface_) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "FMS navigation interface configured for direct FCC communication");
+    }
+}
+
+// Get FMS navigation interface
+std::shared_ptr<FCCFMSNavigationInterface> FlightControlComputer::getFMSNavigationInterface() const {
+    return fms_nav_interface_;
+}
+
+// Check if FMS navigation data is available and valid
+bool FlightControlComputer::isFMSNavigationValid() const {
+    if (!fms_nav_interface_) {
+        return false;
+    }
+
+    return fms_nav_interface_->isLateralGuidanceValid() ||
+           fms_nav_interface_->isVerticalGuidanceValid();
+}
+
+// Get cross-track error from FMS navigation
+double FlightControlComputer::getFMSCrossTrackError() const {
+    if (!fms_nav_interface_) {
+        return 0.0;
+    }
+
+    return fms_nav_interface_->getCrossTrackError();
+}
+
+// Get vertical deviation from FMS navigation
+double FlightControlComputer::getFMSVerticalDeviation() const {
+    if (!fms_nav_interface_) {
+        return 0.0;
+    }
+
+    return fms_nav_interface_->getVerticalDeviation();
 }
 
 } // namespace ap

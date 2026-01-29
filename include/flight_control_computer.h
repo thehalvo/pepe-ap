@@ -21,6 +21,7 @@ class FlightEnvelopeProtection;
 class StallProtectionSystem;
 class ControlSurfaceMixer;
 class ControlSurfaceActuatorManager;
+class FCCFMSNavigationInterface;
 
 // Hardware status enumeration
 enum class HardwareStatus {
@@ -287,6 +288,36 @@ public:
      */
     struct ControlSurfaceDeflections getCurrentSurfaceDeflections() const;
 
+    /**
+     * @brief Set FMS navigation interface for direct FMS-FCC communication
+     * @param fms_nav_interface FMS navigation interface instance
+     */
+    void setFMSNavigationInterface(std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface);
+
+    /**
+     * @brief Get FMS navigation interface
+     * @return Shared pointer to FMS navigation interface
+     */
+    std::shared_ptr<FCCFMSNavigationInterface> getFMSNavigationInterface() const;
+
+    /**
+     * @brief Check if FMS navigation data is available and valid
+     * @return True if FMS navigation guidance can be used
+     */
+    bool isFMSNavigationValid() const;
+
+    /**
+     * @brief Get cross-track error from FMS navigation
+     * @return Cross-track error in nautical miles (positive = right of course)
+     */
+    double getFMSCrossTrackError() const;
+
+    /**
+     * @brief Get vertical deviation from FMS navigation
+     * @return Vertical deviation in feet
+     */
+    double getFMSVerticalDeviation() const;
+
 private:
     /**
      * @brief Main control loop function
@@ -432,7 +463,10 @@ private:
 
     // Watchdog monitor for control loop lockup detection [SR-FCC-08]
     std::shared_ptr<WatchdogMonitor> watchdog_monitor_;
-    
+
+    // FMS navigation interface for direct FMS-FCC communication [IR-FCC-06]
+    std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface_;
+
 public:
     /**
      * @brief Get certification manager
