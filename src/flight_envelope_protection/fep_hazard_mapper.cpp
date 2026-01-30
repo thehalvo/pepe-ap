@@ -155,6 +155,50 @@ void FEPHazardMapper::initializeHazardDefinitions() {
             HazardCategory::CATASTROPHIC,
             {LimitType::MAX_AOA},
             "Conflicting protection commands leading to loss of control"
+        },
+
+        // Runaway Control Hazards per DR-FCC-03
+        {
+            "RC-HAZ-001",
+            "Trim runaway - uncommanded continuous trim movement",
+            HazardCategory::CATASTROPHIC,
+            {},  // System-level hazard
+            "Loss of pitch/yaw control due to runaway trim"
+        },
+        {
+            "RC-HAZ-002",
+            "Hardover failure - control surface uncommanded full deflection",
+            HazardCategory::CATASTROPHIC,
+            {},  // System-level hazard
+            "Rapid loss of control due to control surface hardover"
+        },
+        {
+            "RC-HAZ-003",
+            "Oscillatory instability - control loop oscillation",
+            HazardCategory::HAZARDOUS,
+            {},  // System-level hazard
+            "Pilot-induced oscillation or control system instability"
+        },
+        {
+            "RC-HAZ-004",
+            "Stuck actuator commanding full deflection",
+            HazardCategory::CATASTROPHIC,
+            {},  // System-level hazard
+            "Actuator failure with continuous command to limit"
+        },
+        {
+            "RC-HAZ-005",
+            "Control law instability - diverging tracking error",
+            HazardCategory::HAZARDOUS,
+            {},  // System-level hazard
+            "Control law divergence causing increasing tracking error"
+        },
+        {
+            "RC-HAZ-006",
+            "Servo valve failure - stuck open or closed",
+            HazardCategory::HAZARDOUS,
+            {},  // System-level hazard
+            "Servo valve failure affecting control authority"
         }
     };
 }

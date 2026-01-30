@@ -192,18 +192,40 @@ struct ControlCommands {
     double pitch = 0.0;      // Pitch angle command in degrees
     double roll = 0.0;       // Roll angle command in degrees
     double yaw = 0.0;        // Yaw angle command in degrees
-    
+
+    // Trim commands for runaway control detection (DR-FCC-03)
+    double pitch_trim = 0.0; // Pitch trim command (-1.0 to 1.0)
+    double yaw_trim = 0.0;   // Yaw/rudder trim command (-1.0 to 1.0)
+
     // Rate commands for constraint enforcement
     double pitch_rate_command = 0.0;     // Pitch rate command in deg/s
     double roll_rate_command = 0.0;      // Roll rate command in deg/s
     double yaw_rate_command = 0.0;       // Yaw rate command in deg/s
     double speed_change_command = 0.0;   // Speed change command in kts/s
-    
+
     // Angle commands for integrity validation
     double pitch_angle_command = 0.0;    // Commanded pitch angle in degrees
     double bank_angle_command = 0.0;     // Commanded bank angle in degrees
-    
+
     bool valid = false;      // Commands are valid
+};
+
+/**
+ * @brief Pilot control inputs for override and runaway detection
+ *
+ * Used by RunawayControlAnalyzer to distinguish between pilot-commanded
+ * and uncommanded control surface movements per DR-FCC-03.
+ */
+struct ControlInputs {
+    double pitch = 0.0;      // Pilot pitch input (-1.0 to 1.0)
+    double roll = 0.0;       // Pilot roll input (-1.0 to 1.0)
+    double yaw = 0.0;        // Pilot yaw input (-1.0 to 1.0)
+    double pitch_trim = 0.0; // Pilot pitch trim input (-1.0 to 1.0)
+    double yaw_trim = 0.0;   // Pilot yaw trim input (-1.0 to 1.0)
+    double throttle = 0.0;   // Pilot throttle input (0.0 to 1.0)
+    bool autopilot_disconnect_pressed = false;  // AP disconnect button pressed
+    bool trim_interrupt_pressed = false;        // Trim interrupt switch pressed
+    TimePoint timestamp = std::chrono::steady_clock::now();
 };
 
 // Forward declarations

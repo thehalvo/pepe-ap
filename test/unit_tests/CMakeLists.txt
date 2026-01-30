@@ -18,6 +18,9 @@ add_subdirectory(fep_afd_integration)
 # Stall Protection
 add_subdirectory(stall_protection)
 
+# Safety Monitors (Runaway Control Analysis per DR-FCC-03)
+add_subdirectory(safety_monitors)
+
 # Visualization
 add_subdirectory(visualization)
 

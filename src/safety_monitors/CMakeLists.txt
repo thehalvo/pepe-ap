@@ -7,6 +7,8 @@ add_library(safety_monitors STATIC
     power_supply_fault_monitor.cpp
     environmental_conditions_monitor.cpp
     safety_monitor_coordinator.cpp
+    runaway_control_analyzer.cpp
+    runaway_mitigation_controller.cpp
 )
 
 # Include directories

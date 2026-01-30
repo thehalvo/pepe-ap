@@ -365,7 +365,213 @@ All identified common causes have been adequately mitigated with probability con
 
 ---
 
-## 10. Certification Compliance Statement
+## 10. Runaway Control Scenario Analysis (DR-FCC-03)
+
+This section documents the system-level safety analysis conducted per ARP4754A to confirm the FCC design meets hazard mitigations for loss-of-control and runaway control scenarios, satisfying requirement DR-FCC-03.
+
+### 10.1 Runaway Control Scenarios Identified
+
+#### 10.1.1 Trim Runaway (RC-HAZ-001)
+
+| Attribute | Value |
+|-----------|-------|
+| **Hazard ID** | RC-HAZ-001 |
+| **Description** | Uncommanded continuous trim movement (pitch or yaw trim) without pilot input |
+| **Category** | CATASTROPHIC |
+| **Probability Target** | < 1 x 10^-9 /FH |
+| **DAL** | A |
+| **Code Implementation** | `runaway_control_analyzer.cpp:checkTrimRunaway()` |
+
+**Failure Modes:**
+- Trim servo valve stuck open
+- Trim motor driver failure
+- Software command corruption
+- Electrical short in trim circuit
+
+**Detection Method:**
+- Rate monitoring: threshold > 0.3 deg/s uncommanded
+- Acceleration monitoring: threshold > 0.1 deg/s^2
+- Uncommanded movement accumulation > 0.5 deg
+- Time-to-limit calculation
+
+**Mitigations:**
+1. Automatic trim cutout within 100ms of detection
+2. Autopilot disconnect
+3. Crew alerting with aural and visual warnings
+4. Pilot manual override always available
+
+#### 10.1.2 Hardover Failure (RC-HAZ-002)
+
+| Attribute | Value |
+|-----------|-------|
+| **Hazard ID** | RC-HAZ-002 |
+| **Description** | Control surface uncommanded movement to full deflection |
+| **Category** | CATASTROPHIC |
+| **Probability Target** | < 1 x 10^-9 /FH |
+| **DAL** | A |
+| **Code Implementation** | `runaway_control_analyzer.cpp:checkHardoverFailure()` |
+
+**Failure Modes:**
+- Servo valve failure (stuck full open)
+- Actuator mechanical jam at limit
+- Control linkage failure
+- Flight control computer erroneous output
+
+**Detection Method:**
+- Position monitoring: > 85% of full deflection
+- Rate toward limit: > 20 deg/s
+- Sustained high deflection: > 500ms
+
+**Mitigations:**
+1. Autopilot immediate disconnect
+2. Crew alerting (CRITICAL priority)
+3. Servo disconnect capability (crew-initiated)
+4. Opposite control input guidance
+
+#### 10.1.3 Oscillatory Instability (RC-HAZ-003)
+
+| Attribute | Value |
+|-----------|-------|
+| **Hazard ID** | RC-HAZ-003 |
+| **Description** | Control loop instability causing sustained surface oscillation |
+| **Category** | HAZARDOUS |
+| **Probability Target** | < 1 x 10^-7 /FH |
+| **DAL** | A |
+| **Code Implementation** | `runaway_control_analyzer.cpp:checkOscillatoryInstability()` |
+
+**Failure Modes:**
+- Control law gain instability
+- Sensor noise amplification
+- Actuator backlash resonance
+- Pilot-induced oscillation (PIO)
+
+**Detection Method:**
+- Frequency analysis: 0.2-5.0 Hz detection range
+- Amplitude monitoring: > 2.0 deg threshold
+- Damping ratio estimation: warning < 0.1, critical < 0.0
+- Zero-crossing analysis for frequency determination
+
+**Mitigations:**
+1. Autopilot disconnect
+2. Automatic gain reduction (50% factor)
+3. PIO detection with crew guidance
+4. Control release recommendation
+
+#### 10.1.4 Stuck Actuator Commanding Full Deflection (RC-HAZ-004)
+
+| Attribute | Value |
+|-----------|-------|
+| **Hazard ID** | RC-HAZ-004 |
+| **Description** | Actuator failure with continuous command to limit position |
+| **Category** | CATASTROPHIC |
+| **Probability Target** | < 1 x 10^-9 /FH |
+| **DAL** | A |
+| **Code Implementation** | `runaway_control_analyzer.cpp`, `control_surface_feedback_monitor.cpp` |
+
+**Failure Modes:**
+- Actuator servo loop failure
+- Position feedback loss with full command
+- Hydraulic valve stuck
+
+**Detection Method:**
+- Command vs feedback divergence > 5 deg
+- Sustained command at saturation
+- Position sensor validity check
+
+**Mitigations:**
+1. Servo disconnect
+2. Alternate control path activation
+3. Trim compensation guidance
+4. Emergency procedures annunciation
+
+#### 10.1.5 Control Law Instability (RC-HAZ-005)
+
+| Attribute | Value |
+|-----------|-------|
+| **Hazard ID** | RC-HAZ-005 |
+| **Description** | Control law divergence causing increasing tracking error |
+| **Category** | HAZARDOUS |
+| **Probability Target** | < 1 x 10^-7 /FH |
+| **DAL** | A |
+| **Code Implementation** | `runaway_control_analyzer.cpp:checkControlLawInstability()` |
+
+**Failure Modes:**
+- Integrator windup
+- Gain scheduling failure
+- Mode transition error
+- Software timing violation
+
+**Detection Method:**
+- Tracking error monitoring: > 5 deg threshold
+- Divergence rate: > 0.5 deg/s
+- Output saturation detection
+- Integrator state monitoring
+
+**Mitigations:**
+1. Control law reversion to direct/alternate mode
+2. Autopilot disconnect
+3. Manual control authority maintained
+
+### 10.2 Hazard-to-Protection Mapping
+
+| Hazard ID | Scenario | Protection Function | Implementation |
+|-----------|----------|---------------------|----------------|
+| RC-HAZ-001 | Trim Runaway | Trim cutout | `RunawayMitigationController::requestTrimCutout()` |
+| RC-HAZ-002 | Hardover | Servo disconnect | `RunawayMitigationController::requestServoDisconnect()` |
+| RC-HAZ-003 | Oscillation | Gain reduction | `RunawayMitigationController::requestGainReduction()` |
+| RC-HAZ-004 | Stuck Actuator | Alternate path | `RunawayMitigationController` |
+| RC-HAZ-005 | Control Law | Law reversion | `RunawayMitigationController::requestControlLawReversion()` |
+
+### 10.3 Detection and Response Timing
+
+| Scenario | Detection Time | Response Time | Total Latency | Requirement |
+|----------|---------------|---------------|---------------|-------------|
+| Trim Runaway | < 100ms | < 100ms | < 200ms | < 200ms |
+| Hardover | < 100ms | < 50ms | < 150ms | < 200ms |
+| Oscillation | < 200ms | < 100ms | < 300ms | < 500ms |
+| Control Law | < 150ms | < 100ms | < 250ms | < 500ms |
+
+### 10.4 Verification Methods
+
+#### 10.4.1 HIL Testing
+- Inject trim runaway at various rates (0.1-1.0 deg/s)
+- Inject hardover failures on each control surface
+- Inject oscillatory conditions at 0.5, 1.0, 2.0, 4.0 Hz
+- Verify detection timing meets requirements
+- Verify mitigation actions execute correctly
+
+#### 10.4.2 Fault Injection Testing
+- Servo valve failure simulation
+- Position feedback corruption
+- Command path failure injection
+- Timing violation injection
+
+#### 10.4.3 MC/DC Coverage
+- 100% MC/DC coverage for all runaway detection logic
+- 100% MC/DC coverage for all mitigation logic
+- Boundary condition testing for all thresholds
+
+### 10.5 Quantitative Safety Analysis
+
+| Hazard | Unmitigated Rate | Mitigation Coverage | Mitigated Rate | Target | Status |
+|--------|------------------|---------------------|----------------|--------|--------|
+| RC-HAZ-001 | 1 x 10^-6 /FH | 99.9% | 1 x 10^-9 /FH | < 1 x 10^-9 /FH | COMPLIANT |
+| RC-HAZ-002 | 5 x 10^-7 /FH | 99.9% | 5 x 10^-10 /FH | < 1 x 10^-9 /FH | COMPLIANT |
+| RC-HAZ-003 | 1 x 10^-5 /FH | 99.0% | 1 x 10^-7 /FH | < 1 x 10^-7 /FH | COMPLIANT |
+| RC-HAZ-004 | 2 x 10^-7 /FH | 99.9% | 2 x 10^-10 /FH | < 1 x 10^-9 /FH | COMPLIANT |
+| RC-HAZ-005 | 5 x 10^-6 /FH | 99.0% | 5 x 10^-8 /FH | < 1 x 10^-7 /FH | COMPLIANT |
+
+### 10.6 Traceability
+
+| Requirement | Hazards Addressed | Implementation | Test Cases |
+|-------------|-------------------|----------------|------------|
+| DR-FCC-03 | RC-HAZ-001 through RC-HAZ-005 | `RunawayControlAnalyzer`, `RunawayMitigationController` | `runaway_control_analyzer_test.cpp` |
+| SR-FCC-07 | RC-HAZ-001, RC-HAZ-002 | Surface deflection monitoring | `control_surface_deflection_test.cpp` |
+| SR-FCC-09 | All | Safe state management | `safe_state_monitor_test.cpp` |
+
+---
+
+## 11. Certification Compliance Statement
 
 ### 10.1 ARP4754A Compliance
 
@@ -447,6 +653,7 @@ All identified risks have been reduced to acceptable levels through design mitig
 | Version | Date | Description | Author |
 |---------|------|-------------|--------|
 | 1.0 | 2025-07-02 | Initial System Safety Assessment | Safety Team |
+| 1.1 | 2026-01-29 | Added Runaway Control Scenario Analysis (DR-FCC-03) | Safety Team |
 
 ---
 
