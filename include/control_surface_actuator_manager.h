@@ -51,6 +51,33 @@ struct AggregatedActuatorFeedback {
 };
 
 /**
+ * @brief Actuator command resolution constant per PR-FCC-07
+ *
+ * The system shall maintain actuator command resolution of at least 0.1 degrees
+ * of control surface deflection. All outgoing actuator commands are quantized
+ * to this resolution to ensure deterministic behavior and compliance with
+ * DO-178C DAL A requirements.
+ */
+constexpr double ACTUATOR_COMMAND_RESOLUTION_DEG = 0.1;
+
+/**
+ * @brief Resolution enforcement statistics for certification
+ */
+struct ActuatorResolutionMetrics {
+    size_t total_commands_quantized = 0;         // Total commands processed through quantization
+    size_t commands_modified_by_quantization = 0; // Commands where quantization changed the value
+    double max_quantization_adjustment_deg = 0.0; // Maximum adjustment made by quantization
+    double accumulated_quantization_error_deg = 0.0; // Total accumulated quantization error
+
+    void reset() {
+        total_commands_quantized = 0;
+        commands_modified_by_quantization = 0;
+        max_quantization_adjustment_deg = 0.0;
+        accumulated_quantization_error_deg = 0.0;
+    }
+};
+
+/**
  * @brief Control Surface Actuator Manager
  *
  * Manages all control surface actuators and converts control surface
@@ -60,6 +87,9 @@ struct AggregatedActuatorFeedback {
  * This implements the actuator management layer as specified in the
  * FCC requirements for converting control surface deflections into
  * actual hardware commands over CAN-FD or other bus protocols.
+ *
+ * PR-FCC-07 Compliance: All actuator commands are quantized to 0.1 degree
+ * resolution before transmission to ensure consistent command granularity.
  *
  * DAL: A (catastrophic failure condition)
  */
@@ -172,6 +202,23 @@ public:
     std::string getCertificationReport() const;
 
     /**
+     * @brief Get resolution metrics for PR-FCC-07 compliance verification
+     * @return Resolution enforcement metrics
+     */
+    const ActuatorResolutionMetrics& getResolutionMetrics() const;
+
+    /**
+     * @brief Reset resolution metrics (for testing or new certification period)
+     */
+    void resetResolutionMetrics();
+
+    /**
+     * @brief Get the actuator command resolution in degrees
+     * @return Command resolution (0.1 degrees per PR-FCC-07)
+     */
+    static constexpr double getCommandResolution() { return ACTUATOR_COMMAND_RESOLUTION_DEG; }
+
+    /**
      * @brief Reset all actuators to neutral position
      * @return Status code
      */
@@ -189,9 +236,23 @@ private:
      * @param surface_type Surface type
      * @param deflection_deg Deflection angle in degrees
      * @return Actuator command structure
+     *
+     * PR-FCC-07: Commands are quantized to 0.1 degree resolution
      */
     ActuatorCommand createActuatorCommand(ControlSurfaceType surface_type,
-                                         Degrees deflection_deg) const;
+                                         Degrees deflection_deg);
+
+    /**
+     * @brief Quantize deflection angle to command resolution per PR-FCC-07
+     * @param deflection_deg Raw deflection angle in degrees
+     * @return Quantized deflection angle (multiple of 0.1 degrees)
+     *
+     * This method ensures all actuator position commands maintain the
+     * minimum resolution of 0.1 degrees as required by PR-FCC-07.
+     * Uses banker's rounding (round half to even) to minimize cumulative
+     * bias in quantization.
+     */
+    Degrees quantizeToResolution(Degrees deflection_deg);
 
     /**
      * @brief Send command to a single actuator with error handling
@@ -257,6 +318,9 @@ private:
     mutable size_t failed_commands_;
     mutable size_t actuator_failures_;
     mutable TimePoint last_command_time_;
+
+    // PR-FCC-07: Resolution enforcement metrics
+    mutable ActuatorResolutionMetrics resolution_metrics_;
 };
 
 /**

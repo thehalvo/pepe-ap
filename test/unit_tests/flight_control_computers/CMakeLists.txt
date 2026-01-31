@@ -93,6 +93,26 @@ target_link_libraries(fcc_safe_state_test PRIVATE
     autopilot_system
 )
 
+# Actuator command resolution tests [PR-FCC-07]
+add_executable(actuator_command_resolution_test
+    actuator_command_resolution_test.cpp
+)
+target_link_libraries(actuator_command_resolution_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+)
+
+# Control surface deflection tests
+add_executable(control_surface_deflection_test
+    control_surface_deflection_test.cpp
+)
+target_link_libraries(control_surface_deflection_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -103,3 +123,5 @@ add_test(NAME fcc_performance_validation_test COMMAND fcc_performance_validation
 add_test(NAME fcc_safety_redundancy_test COMMAND fcc_safety_redundancy_test)
 add_test(NAME fcc_watchdog_monitor_test COMMAND fcc_watchdog_monitor_test)
 add_test(NAME fcc_safe_state_test COMMAND fcc_safe_state_test)
+add_test(NAME actuator_command_resolution_test COMMAND actuator_command_resolution_test)
+add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection_test)

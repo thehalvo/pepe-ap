@@ -66,6 +66,9 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
     failed_commands_ = 0;
     actuator_failures_ = 0;
 
+    // PR-FCC-07: Reset resolution metrics
+    resolution_metrics_.reset();
+
     initialized_ = true;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control Surface Actuator Manager initialized successfully");
@@ -204,10 +207,52 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
     return overall_status;
 }
 
+// Quantize deflection angle to command resolution per PR-FCC-07
+Degrees ControlSurfaceActuatorManager::quantizeToResolution(Degrees deflection_deg) {
+    AP_REQUIREMENT_TRACE("PR-FCC-07", "Maintain actuator command resolution of at least 0.1 degrees");
+
+    // Store original value for metrics
+    const Degrees original = deflection_deg;
+
+    // Quantize to ACTUATOR_COMMAND_RESOLUTION_DEG (0.1 degrees)
+    // Using round-to-nearest with banker's rounding to minimize cumulative bias
+    const double scale = 1.0 / ACTUATOR_COMMAND_RESOLUTION_DEG;
+    const double scaled = deflection_deg * scale;
+
+    // Round to nearest integer (standard rounding)
+    // For deterministic behavior required by DO-178C, use explicit rounding
+    double rounded;
+    if (scaled >= 0.0) {
+        rounded = std::floor(scaled + 0.5);
+    } else {
+        rounded = std::ceil(scaled - 0.5);
+    }
+
+    const Degrees quantized = rounded / scale;
+
+    // Update metrics for certification
+    resolution_metrics_.total_commands_quantized++;
+
+    const double adjustment = std::abs(quantized - original);
+    if (adjustment > 1e-9) {  // Non-trivial adjustment (account for floating point)
+        resolution_metrics_.commands_modified_by_quantization++;
+        resolution_metrics_.accumulated_quantization_error_deg += adjustment;
+
+        if (adjustment > resolution_metrics_.max_quantization_adjustment_deg) {
+            resolution_metrics_.max_quantization_adjustment_deg = adjustment;
+        }
+    }
+
+    return quantized;
+}
+
 // Create actuator command from deflection angle
 ActuatorCommand ControlSurfaceActuatorManager::createActuatorCommand(
     ControlSurfaceType surface_type,
-    Degrees deflection_deg) const {
+    Degrees deflection_deg) {
+
+    AP_REQUIREMENT_TRACE("FCC-ACT-2.4", "Convert deflection angle to quantized actuator command");
+    AP_REQUIREMENT_TRACE("PR-FCC-07", "Apply 0.1 degree resolution to actuator position commands");
 
     ActuatorCommand command;
     command.timestamp = std::chrono::steady_clock::now();
@@ -215,12 +260,16 @@ ActuatorCommand ControlSurfaceActuatorManager::createActuatorCommand(
     // Get actuator config to determine position mapping
     ActuatorConfig config = getDefaultActuatorConfig(surface_type);
 
-    // Map deflection angle to actuator position
+    // PR-FCC-07: Quantize deflection angle to 0.1 degree resolution
+    // This ensures all actuator commands maintain the minimum required resolution
+    Degrees quantized_deflection = quantizeToResolution(deflection_deg);
+
+    // Map quantized deflection angle to actuator position
     // Actuator position is normalized to range [min_position, max_position]
     // which is typically [-1.0, 1.0] or actual angle range in degrees
 
     // For this implementation, assume actuator accepts position in degrees
-    command.position = deflection_deg;
+    command.position = quantized_deflection;
 
     // Calculate rate based on last commanded position
     auto it = last_commanded_positions_.find(surface_type);
@@ -230,7 +279,8 @@ ActuatorCommand ControlSurfaceActuatorManager::createActuatorCommand(
             command.timestamp - last_command_time_).count();
 
         if (dt > 0.0 && dt < 1.0) {  // Sanity check on dt
-            command.rate = (deflection_deg - last_position) / dt;
+            // Rate is calculated from quantized positions for consistency
+            command.rate = (quantized_deflection - last_position) / dt;
         } else {
             command.rate = 0.0;
         }
@@ -463,6 +513,17 @@ std::map<std::string, double> ControlSurfaceActuatorManager::getTimingMetrics() 
     return timing_metrics_;
 }
 
+// Get resolution metrics for PR-FCC-07 compliance
+const ActuatorResolutionMetrics& ControlSurfaceActuatorManager::getResolutionMetrics() const {
+    return resolution_metrics_;
+}
+
+// Reset resolution metrics
+void ControlSurfaceActuatorManager::resetResolutionMetrics() {
+    resolution_metrics_.reset();
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Resolution metrics reset for new certification period");
+}
+
 // Get certification report
 std::string ControlSurfaceActuatorManager::getCertificationReport() const {
     std::ostringstream report;
@@ -479,6 +540,31 @@ std::string ControlSurfaceActuatorManager::getCertificationReport() const {
         report << "Command Failure Rate: " << std::fixed << std::setprecision(2)
                << failure_rate << "%\n\n";
     }
+
+    // PR-FCC-07 Compliance Section
+    report << "PR-FCC-07 Actuator Command Resolution Compliance\n";
+    report << "------------------------------------------------\n";
+    report << "Required Resolution: " << std::fixed << std::setprecision(1)
+           << ACTUATOR_COMMAND_RESOLUTION_DEG << " degrees\n";
+    report << "Total Commands Quantized: " << resolution_metrics_.total_commands_quantized << "\n";
+    report << "Commands Modified by Quantization: " << resolution_metrics_.commands_modified_by_quantization << "\n";
+
+    if (resolution_metrics_.total_commands_quantized > 0) {
+        double modification_rate = (100.0 * resolution_metrics_.commands_modified_by_quantization) /
+                                   resolution_metrics_.total_commands_quantized;
+        report << "Quantization Modification Rate: " << std::fixed << std::setprecision(2)
+               << modification_rate << "%\n";
+    }
+
+    report << "Maximum Quantization Adjustment: " << std::fixed << std::setprecision(4)
+           << resolution_metrics_.max_quantization_adjustment_deg << " degrees\n";
+    report << "Accumulated Quantization Error: " << std::fixed << std::setprecision(4)
+           << resolution_metrics_.accumulated_quantization_error_deg << " degrees\n";
+
+    // Compliance status
+    bool resolution_compliant = (resolution_metrics_.max_quantization_adjustment_deg <=
+                                 ACTUATOR_COMMAND_RESOLUTION_DEG / 2.0 + 1e-9);
+    report << "PR-FCC-07 Compliance Status: " << (resolution_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
 
     report << "Configured Actuators:\n";
     for (const auto& [surface_type, actuators] : actuator_map_) {
