@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "cockpit_display_status_interface.h"
 #include "control_laws.h"
 #include "jitter_analysis.h"
 #include "watchdog_monitor.h"
@@ -22,6 +23,7 @@ class StallProtectionSystem;
 class ControlSurfaceMixer;
 class ControlSurfaceActuatorManager;
 class FCCFMSNavigationInterface;
+class CockpitDisplayStatusInterface;
 
 // Hardware status enumeration
 enum class HardwareStatus {
@@ -318,6 +320,42 @@ public:
      */
     double getFMSVerticalDeviation() const;
 
+    /**
+     * @brief Set cockpit display status interface for status transmission [IR-FCC-04]
+     *
+     * The cockpit display status interface transmits status and health
+     * information to the cockpit display system at a minimum rate of 10 Hz
+     * per requirement IR-FCC-04.
+     *
+     * @param display_status_interface Cockpit display status interface instance
+     */
+    void setCockpitDisplayStatusInterface(
+        std::shared_ptr<CockpitDisplayStatusInterface> display_status_interface);
+
+    /**
+     * @brief Get cockpit display status interface
+     * @return Shared pointer to cockpit display status interface
+     */
+    std::shared_ptr<CockpitDisplayStatusInterface> getCockpitDisplayStatusInterface() const;
+
+    /**
+     * @brief Check if cockpit display status transmission is compliant with IR-FCC-04
+     * @return True if status is being transmitted at 10 Hz or higher
+     */
+    bool isCockpitDisplayStatusCompliant() const;
+
+    /**
+     * @brief Get the current display status data being transmitted
+     * @return Current display status data
+     */
+    DisplayStatusData getCurrentDisplayStatus() const;
+
+    /**
+     * @brief Generate cockpit display status compliance report for IR-FCC-04
+     * @return Compliance report string
+     */
+    std::string generateDisplayStatusComplianceReport() const;
+
 private:
     /**
      * @brief Main control loop function
@@ -457,6 +495,15 @@ private:
     void recordAccuracyMetrics();
     void checkComplianceThresholds();
     void recordJitterMetrics(const TimePoint& scheduled_time, const TimePoint& actual_time);
+
+    /**
+     * @brief Update cockpit display status data [IR-FCC-04]
+     *
+     * Called each control loop iteration to update the display status
+     * interface with current FCC status and health information. The interface
+     * handles the 10 Hz transmission rate independently.
+     */
+    void updateCockpitDisplayStatus();
     
     // Certification manager
     std::shared_ptr<class FCCCertificationManager> certification_manager_;
@@ -466,6 +513,9 @@ private:
 
     // FMS navigation interface for direct FMS-FCC communication [IR-FCC-06]
     std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface_;
+
+    // Cockpit display status interface for 10 Hz status transmission [IR-FCC-04]
+    std::shared_ptr<CockpitDisplayStatusInterface> display_status_interface_;
 
 public:
     /**

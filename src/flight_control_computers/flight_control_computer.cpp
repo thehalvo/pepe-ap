@@ -14,6 +14,8 @@
 #include "control_surface_mixer.h"
 #include "control_surface_actuator_manager.h"
 #include "fcc_fms_navigation_interface.h"
+#include "stall_protection.h"
+#include "flight_envelope_protection.h"
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -514,7 +516,11 @@ void FlightControlComputer::controlLoop() {
         }
 
         auto actuator_end = steady_clock::now();
-        
+
+        // Update cockpit display status data for 10 Hz transmission [IR-FCC-04]
+        // Called at 50 Hz control loop rate, interface handles 10 Hz transmission
+        updateCockpitDisplayStatus();
+
         // Complete loop delay measurement for certification
         if (certification_manager_) {
             certification_manager_->getLoopDelayValidator()->recordTimestamp(
@@ -1675,6 +1681,238 @@ double FlightControlComputer::getFMSVerticalDeviation() const {
     }
 
     return fms_nav_interface_->getVerticalDeviation();
+}
+
+// Set cockpit display status interface for 10 Hz status transmission [IR-FCC-04]
+void FlightControlComputer::setCockpitDisplayStatusInterface(
+    std::shared_ptr<CockpitDisplayStatusInterface> display_status_interface) {
+    AP_REQUIREMENT_TRACE("IR-FCC-04",
+        "Provide status and health information to cockpit display at 10 Hz minimum");
+
+    display_status_interface_ = std::move(display_status_interface);
+
+    if (display_status_interface_) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Cockpit display status interface configured for 10 Hz transmission");
+    }
+}
+
+// Get cockpit display status interface
+std::shared_ptr<CockpitDisplayStatusInterface> FlightControlComputer::getCockpitDisplayStatusInterface() const {
+    return display_status_interface_;
+}
+
+// Check if cockpit display status transmission is compliant with IR-FCC-04
+bool FlightControlComputer::isCockpitDisplayStatusCompliant() const {
+    if (!display_status_interface_) {
+        return false;
+    }
+
+    return display_status_interface_->isRateCompliant() &&
+           display_status_interface_->isTimingCompliant();
+}
+
+// Get the current display status data being transmitted
+DisplayStatusData FlightControlComputer::getCurrentDisplayStatus() const {
+    if (!display_status_interface_) {
+        return DisplayStatusData();
+    }
+
+    return display_status_interface_->getCurrentStatus();
+}
+
+// Generate cockpit display status compliance report for IR-FCC-04
+std::string FlightControlComputer::generateDisplayStatusComplianceReport() const {
+    AP_REQUIREMENT_TRACE("IR-FCC-04",
+        "Generate compliance report for cockpit display status transmission");
+
+    if (!display_status_interface_) {
+        return "ERROR: Cockpit display status interface not configured\n"
+               "IR-FCC-04 COMPLIANCE: NOT EVALUATED\n";
+    }
+
+    return display_status_interface_->generateComplianceReport();
+}
+
+// Update cockpit display status data [IR-FCC-04]
+void FlightControlComputer::updateCockpitDisplayStatus() {
+    if (!display_status_interface_) {
+        return;
+    }
+
+    // Build status data from current FCC state
+    DisplayStatusData status;
+
+    // Populate engagement status
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+
+        // Autopilot engagement status
+        status.engagement_status.status.bits.ap_engaged =
+            (current_mode_ != AutopilotMode::NONE) ? 1 : 0;
+        status.engagement_status.status.bits.fd_active = 1;  // FD typically always active
+        status.engagement_status.status.bits.at_armed = 0;   // Autothrottle state
+        status.engagement_status.status.bits.at_engaged = 0;
+        status.engagement_status.status.bits.ap_single_channel =
+            (redundancy_manager_ && redundancy_manager_->getActiveChannelCount() == 1) ? 1 : 0;
+        status.engagement_status.status.bits.ap_dual_channel =
+            (redundancy_manager_ && redundancy_manager_->getActiveChannelCount() >= 2) ? 1 : 0;
+        status.engagement_status.status.bits.ap_land_mode =
+            (current_mode_ == AutopilotMode::AUTOLAND ||
+             current_mode_ == AutopilotMode::LANDING) ? 1 : 0;
+        status.engagement_status.status.bits.ap_go_around =
+            (current_mode_ == AutopilotMode::GO_AROUND) ? 1 : 0;
+        status.engagement_status.status.bits.lateral_mode_engaged =
+            (current_mode_ == AutopilotMode::HEADING_HOLD ||
+             current_mode_ == AutopilotMode::LNAV ||
+             current_mode_ == AutopilotMode::LNAV_VNAV) ? 1 : 0;
+        status.engagement_status.status.bits.vertical_mode_engaged =
+            (current_mode_ == AutopilotMode::ALTITUDE_HOLD ||
+             current_mode_ == AutopilotMode::VNAV ||
+             current_mode_ == AutopilotMode::LNAV_VNAV ||
+             current_mode_ == AutopilotMode::CLIMB ||
+             current_mode_ == AutopilotMode::DESCENT) ? 1 : 0;
+        status.engagement_status.status.bits.mode_transition = 0;  // TODO: Track transitions
+        status.engagement_status.status.bits.fcc_fault = healthy_ ? 0 : 1;
+        status.engagement_status.status.bits.channel_mismatch =
+            (redundancy_manager_ && !redundancy_manager_->isNormal()) ? 1 : 0;
+        status.engagement_status.status.bits.envelope_protection =
+            (fep_ && fep_->isEnabled()) ? 1 : 0;
+        status.engagement_status.status.bits.stall_warning =
+            (sps_ && (sps_->getState() == StallProtectionState::STALL_WARNING ||
+                      sps_->getState() == StallProtectionState::STALL_PROTECTION)) ? 1 : 0;
+        status.engagement_status.status.bits.overspeed_warning =
+            (fep_ && fep_->getProtectionStatus(LimitType::MAX_SPEED).active) ? 1 : 0;
+        status.engagement_status.status.bits.data_valid = 1;
+
+        // Active modes
+        status.active_lateral_mode = current_mode_;
+        status.active_vertical_mode = current_mode_;
+        status.armed_lateral_mode = AutopilotMode::NONE;
+        status.armed_vertical_mode = AutopilotMode::NONE;
+
+        // Target values
+        status.target_altitude = target_altitude_;
+        status.target_heading = target_heading_;
+        status.target_speed = current_state_.airspeed;  // Use current speed as reference
+        status.target_vertical_speed = target_vertical_speed_;
+
+        // Tracking accuracy
+        status.altitude_error = current_altitude_error_.load();
+        status.heading_error = current_heading_error_.load();
+    }
+
+    // Health status
+    status.health_status.status.bits.overall_healthy = healthy_ ? 1 : 0;
+    status.health_status.status.bits.primary_channel_ok =
+        (redundancy_manager_ && redundancy_manager_->getActiveChannelCount() >= 1) ? 1 : 0;
+    status.health_status.status.bits.secondary_channel_ok =
+        (redundancy_manager_ && redundancy_manager_->getActiveChannelCount() >= 2) ? 1 : 0;
+    status.health_status.status.bits.sensor_interface_ok =
+        current_sensor_data_.airspeed_valid &&
+        current_sensor_data_.altitude_valid &&
+        current_sensor_data_.attitude_valid ? 1 : 0;
+    status.health_status.status.bits.actuator_interface_ok =
+        (control_surface_actuator_manager_ != nullptr) ? 1 : 0;
+    status.health_status.status.bits.control_law_ok =
+        (control_law_ && control_law_->isHealthy()) ? 1 : 0;
+    status.health_status.status.bits.timing_compliant = validateLatencyRequirement() ? 1 : 0;
+    status.health_status.status.bits.cpu_utilization_ok = validateCpuUtilization() ? 1 : 0;
+    status.health_status.status.bits.memory_ok = (getMemoryUsage() < 85.0) ? 1 : 0;
+    status.health_status.status.bits.watchdog_ok =
+        (watchdog_monitor_ && watchdog_monitor_->isEnabled()) ? 1 : 0;
+    status.health_status.status.bits.bit_passed =
+        (BITScheduler::getInstance().getBITStatus()) ? 1 : 0;
+    status.health_status.status.bits.arinc_tx_ok = 1;  // Assume functional
+    status.health_status.status.bits.arinc_rx_ok = 1;
+    status.health_status.status.bits.fep_active =
+        (fep_ && fep_->isEnabled()) ? 1 : 0;
+    status.health_status.status.bits.sps_active =
+        (sps_ && sps_->isEnabled()) ? 1 : 0;
+    status.health_status.status.bits.degraded_mode =
+        (redundancy_manager_ && !redundancy_manager_->isNormal()) ? 1 : 0;
+    status.health_status.status.bits.data_valid = 1;
+
+    // Performance metrics
+    status.cpu_utilization = cpu_utilization_.load();
+    status.last_cycle_time = last_cycle_time_.load();
+    status.input_output_latency = current_input_output_latency_.load();
+
+    // Protection status
+    status.envelope_protection_active = (fep_ && fep_->isProtectionActive());
+    status.stall_warning_active = (sps_ && (sps_->getState() == StallProtectionState::STALL_WARNING ||
+                                            sps_->getState() == StallProtectionState::STALL_PROTECTION));
+    status.overspeed_warning_active = (fep_ && fep_->getProtectionStatus(LimitType::MAX_SPEED).active);
+
+    // Mark data as valid
+    status.data_valid = true;
+
+    // Update the interface
+    display_status_interface_->updateStatusData(status);
+}
+
+// Set aircraft configuration
+void FlightControlComputer::setAircraftConfiguration(const AircraftConfiguration& config) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    aircraft_config_ = config;
+
+    // Update control law manager with new configuration
+    if (control_law_) {
+        control_law_->setAircraftConfiguration(config);
+    }
+
+    // Update control surface mixer with new configuration
+    if (control_surface_mixer_) {
+        control_surface_mixer_->setAircraftConfiguration(config);
+    }
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Aircraft configuration updated");
+}
+
+// Set flight envelope protection system
+void FlightControlComputer::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) {
+    fep_ = std::move(fep);
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Flight envelope protection system configured");
+}
+
+// Set stall protection system
+void FlightControlComputer::setSPS(std::shared_ptr<StallProtectionSystem> sps) {
+    sps_ = std::move(sps);
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Stall protection system configured");
+}
+
+// Get current flight phase
+FlightPhase FlightControlComputer::getFlightPhase() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return current_state_.flight_phase;
+}
+
+// Set flight phase manually
+void FlightControlComputer::setFlightPhase(FlightPhase phase) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    current_state_.flight_phase = phase;
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Flight phase set to: " + std::to_string(static_cast<int>(phase)));
+}
+
+// Set control commands (for autopilot integration)
+StatusCode FlightControlComputer::setControlCommands(const ControlCommands& commands) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    control_commands_ = commands;
+    return StatusCode::OK;
+}
+
+// Set automatic brake command
+StatusCode FlightControlComputer::setAutoBrake(double brake_command) {
+    if (brake_command < 0.0 || brake_command > 1.0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    // In a real implementation, this would interface with the autobrake system
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Autobrake command set to: " + std::to_string(brake_command));
+    return StatusCode::OK;
 }
 
 } // namespace ap

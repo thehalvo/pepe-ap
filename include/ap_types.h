@@ -157,6 +157,8 @@ struct AircraftState {
     double vertical_speed = 0.0;        // Vertical speed in feet per minute
     Knots ground_speed = 0.0;           // Ground speed in knots
     Degrees track = 0.0;                // Ground track in degrees
+    Degrees heading = 0.0;              // Magnetic heading in degrees
+    FlightPhase flight_phase = FlightPhase::CRUISE;  // Current flight phase
     Knots airspeed_reference = 0.0;     // Reference airspeed (Vref) in knots
     bool on_ground = false;             // Aircraft on ground
     bool gear_down = false;             // Landing gear down and locked
