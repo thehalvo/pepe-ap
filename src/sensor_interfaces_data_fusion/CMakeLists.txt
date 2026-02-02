@@ -20,6 +20,7 @@ add_library(sensor_fusion STATIC
     sensor_fault_injection_framework.cpp
     reference_instrumentation_comparison_framework.cpp
     formal_error_handling_path_coverage_verification.cpp
+    sensor_health_maintenance_interface.cpp
 )
 
 # Add include path for this component

@@ -191,6 +191,21 @@ target_link_libraries(test_afd_arinc653_integration
 
 add_test(NAME AFD_ARINC653_IntegrationTests COMMAND test_afd_arinc653_integration)
 
+# Test executable for sensor health maintenance interface (IR-SIF-06)
+add_executable(test_sensor_health_maintenance_interface
+    sensor_health_maintenance_interface_test.cpp
+)
+
+target_link_libraries(test_sensor_health_maintenance_interface
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME SensorHealthMaintenanceInterfaceTests COMMAND test_sensor_health_maintenance_interface)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -207,6 +222,7 @@ set_tests_properties(
     WindCompensationTests
     VNAVPathFollowingTests
     AFD_ARINC653_IntegrationTests
+    SensorHealthMaintenanceInterfaceTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"
