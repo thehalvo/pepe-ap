@@ -117,6 +117,9 @@ add_library(autopilot_system STATIC
     dashboard_http_server.cpp
     # Timing requirements verification system
     timing_requirements_verification.cpp
+    # DO-254 Hardware Compliance for Sensor Interface Boards (SR-SIF-02/SR-SIF-03)
+    sensor_interface_board_do254_compliance.cpp
+    dal_a_sensor_correction_validator.cpp
 )
 
 # Find required external libraries for certification artifacts

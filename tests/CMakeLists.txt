@@ -206,6 +206,36 @@ target_link_libraries(test_sensor_health_maintenance_interface
 
 add_test(NAME SensorHealthMaintenanceInterfaceTests COMMAND test_sensor_health_maintenance_interface)
 
+# Test executable for DO-254 sensor interface board compliance (SR-SIF-03)
+add_executable(test_sensor_interface_board_do254_compliance
+    test_sensor_interface_board_do254_compliance.cpp
+)
+
+target_link_libraries(test_sensor_interface_board_do254_compliance
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME SensorInterfaceBoardDO254ComplianceTests COMMAND test_sensor_interface_board_do254_compliance)
+
+# Test executable for DAL A sensor correction validator (SR-SIF-02)
+add_executable(test_dal_a_sensor_correction_validator
+    test_dal_a_sensor_correction_validator.cpp
+)
+
+target_link_libraries(test_dal_a_sensor_correction_validator
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME DALASensorCorrectionValidatorTests COMMAND test_dal_a_sensor_correction_validator)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -223,6 +253,8 @@ set_tests_properties(
     VNAVPathFollowingTests
     AFD_ARINC653_IntegrationTests
     SensorHealthMaintenanceInterfaceTests
+    SensorInterfaceBoardDO254ComplianceTests
+    DALASensorCorrectionValidatorTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"
