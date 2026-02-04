@@ -12,6 +12,7 @@
 #include "structural_coverage_analyzer.h"
 #include "ssa_artifact_generator_complete.h"
 #include "issue_anomaly_tracker.h"
+#include "issue_anomaly_log_generator.h"
 #include "hil_test_coverage_reporter.h"
 #include "flight_test_compliance_documentation.h"
 #include "formal_timing_verification_reporter.h"
@@ -166,6 +167,18 @@ public:
      * @return true if successful
      */
     bool generateSubmittalLetter(const std::string& output_file);
+
+    /**
+     * @brief Generate Issue and Anomaly Log (CR-DEL-04)
+     *
+     * Generates the formal DO-178C Issue and Anomaly Log deliverable.
+     * Per CR-DEL-04, this log must demonstrate no open catastrophic
+     * or hazardous defects exist at release.
+     *
+     * @param output_dir Output directory for log files
+     * @return true if successful and log is compliant
+     */
+    bool generateIssueAndAnomalyLog(const std::string& output_dir);
     
     /**
      * @brief Validate package completeness
@@ -187,6 +200,7 @@ public:
     void integrateCoverageAnalyzer(std::shared_ptr<StructuralCoverageAnalyzer> coverage);
     void integrateSSAGenerator(std::shared_ptr<safety::SSAArtifactGeneratorComplete> ssa);
     void integrateIssueTracker(std::shared_ptr<IssueAnomalyTracker> issues);
+    void integrateIssueLogGenerator(std::shared_ptr<IssueAndAnomalyLogGenerator> log_generator);
     void integrateHILReporter(std::shared_ptr<test::HILTestCoverageReporter> hil);
     void integrateFlightTest(std::shared_ptr<flight_test::FlightTestComplianceDocumentation> flight);
     void integrateTimingVerification(std::shared_ptr<FormalTimingVerificationReporter> timing);
@@ -219,6 +233,7 @@ private:
     std::shared_ptr<StructuralCoverageAnalyzer> coverage_analyzer_;
     std::shared_ptr<safety::SSAArtifactGeneratorComplete> ssa_generator_;
     std::shared_ptr<IssueAnomalyTracker> issue_tracker_;
+    std::shared_ptr<IssueAndAnomalyLogGenerator> issue_log_generator_;
     std::shared_ptr<test::HILTestCoverageReporter> hil_reporter_;
     std::shared_ptr<flight_test::FlightTestComplianceDocumentation> flight_test_;
     std::shared_ptr<FormalTimingVerificationReporter> timing_verifier_;

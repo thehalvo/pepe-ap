@@ -182,7 +182,14 @@ bool CertificationPackageGenerator::generateCertificationPackage() {
         
         std::string letter_file = config_.output_directory + "/submittal_letter.html";
         success &= generateSubmittalLetter(letter_file);
-        
+
+        // Generate Issue and Anomaly Log (CR-DEL-04 requirement)
+        std::string ial_dir = config_.output_directory + "/11_Issue_Anomaly_Log";
+        bool ial_compliant = generateIssueAndAnomalyLog(ial_dir);
+        if (!ial_compliant) {
+            std::cerr << "WARNING: Issue and Anomaly Log indicates non-compliance with CR-DEL-04" << std::endl;
+        }
+
         // Create archive if requested
         if (config_.create_zip_archive) {
             std::string archive_name = config_.project_name + "_v" + 
@@ -570,7 +577,8 @@ bool CertificationPackageGenerator::createPackageStructure() {
             config_.output_directory + "/07_Verification_Results",
             config_.output_directory + "/08_Safety_Assessment",
             config_.output_directory + "/09_Configuration_Management",
-            config_.output_directory + "/10_Accomplishment_Summary"
+            config_.output_directory + "/10_Accomplishment_Summary",
+            config_.output_directory + "/11_Issue_Anomaly_Log"
         };
         
         for (const auto& dir : directories) {
@@ -724,7 +732,8 @@ std::vector<std::string> CertificationPackageGenerator::getRequiredDeliverablesF
         "Software Verification Cases and Procedures",
         "Software Verification Results",
         "Software Configuration Index",
-        "Software Accomplishment Summary"
+        "Software Accomplishment Summary",
+        "Issue and Anomaly Log"  // CR-DEL-04 requirement
     };
     
     // Additional for DAL A/B
@@ -744,7 +753,7 @@ std::vector<std::string> CertificationPackageGenerator::getRequiredDeliverablesF
 
 bool CertificationPackageGenerator::checkDependencies(
     const CertificationDeliverable& deliverable) const {
-    
+
     for (const auto& dep : deliverable.dependencies) {
         bool found = false;
         for (const auto& [id, del] : deliverables_) {
@@ -760,6 +769,122 @@ bool CertificationPackageGenerator::checkDependencies(
         }
     }
     return true;
+}
+
+void CertificationPackageGenerator::integrateRTM(
+    std::shared_ptr<RequirementsTraceabilityMatrix> rtm) {
+    rtm_ = rtm;
+}
+
+void CertificationPackageGenerator::integrateCoverageAnalyzer(
+    std::shared_ptr<StructuralCoverageAnalyzer> coverage) {
+    coverage_analyzer_ = coverage;
+}
+
+void CertificationPackageGenerator::integrateSSAGenerator(
+    std::shared_ptr<safety::SSAArtifactGeneratorComplete> ssa) {
+    ssa_generator_ = ssa;
+}
+
+void CertificationPackageGenerator::integrateIssueTracker(
+    std::shared_ptr<IssueAnomalyTracker> issues) {
+    issue_tracker_ = issues;
+}
+
+void CertificationPackageGenerator::integrateIssueLogGenerator(
+    std::shared_ptr<IssueAndAnomalyLogGenerator> log_generator) {
+    issue_log_generator_ = log_generator;
+}
+
+void CertificationPackageGenerator::integrateHILReporter(
+    std::shared_ptr<test::HILTestCoverageReporter> hil) {
+    hil_reporter_ = hil;
+}
+
+void CertificationPackageGenerator::integrateFlightTest(
+    std::shared_ptr<flight_test::FlightTestComplianceDocumentation> flight) {
+    flight_test_ = flight;
+}
+
+void CertificationPackageGenerator::integrateTimingVerification(
+    std::shared_ptr<FormalTimingVerificationReporter> timing) {
+    timing_verifier_ = timing;
+}
+
+bool CertificationPackageGenerator::generateIssueAndAnomalyLog(const std::string& output_dir) {
+    try {
+        if (!issue_log_generator_) {
+            // Create default generator if not integrated
+            issue_log_generator_ = std::make_shared<IssueAndAnomalyLogGenerator>();
+
+            IssueLogGeneratorConfig log_config;
+            log_config.project_name = config_.project_name;
+            log_config.project_version = config_.project_version;
+            log_config.system_name = config_.project_name + " System";
+            log_config.dal_level = config_.dal_level;
+            log_config.certification_authority = config_.certification_authority;
+            log_config.applicant_organization = config_.applicant_name;
+            log_config.document_number = "IAL-" + config_.project_name + "-001";
+            log_config.revision = "A";
+            log_config.output_directory = output_dir;
+            log_config.include_closed_issues = true;
+            log_config.include_rejected_issues = false;
+            log_config.include_root_cause_analysis = true;
+            log_config.include_verification_records = true;
+            log_config.include_trend_analysis = true;
+            log_config.include_executive_summary = true;
+
+            issue_log_generator_->initialize(log_config);
+
+            if (issue_tracker_) {
+                issue_log_generator_->integrateIssueTracker(issue_tracker_);
+            }
+        }
+
+        // Validate CR-DEL-04 compliance before generating
+        if (!issue_log_generator_->validateCertificationReadiness()) {
+            std::cerr << "WARNING: Issue and Anomaly Log does not meet CR-DEL-04 requirements." << std::endl;
+            std::cerr << "Open catastrophic or hazardous defects exist." << std::endl;
+
+            auto blocking = issue_log_generator_->getCertificationBlockingIssues();
+            for (const auto& issue : blocking) {
+                std::cerr << "  - " << issue << std::endl;
+            }
+        }
+
+        // Generate the complete certification evidence package
+        StatusCode status = issue_log_generator_->generateCertificationEvidencePackage(output_dir);
+        if (status != StatusCode::SUCCESS) {
+            std::cerr << "Error generating Issue and Anomaly Log package" << std::endl;
+            return false;
+        }
+
+        // Register the Issue and Anomaly Log as a deliverable
+        CertificationDeliverable ial_deliverable;
+        ial_deliverable.deliverable_id = "DEL-IAL-001";
+        ial_deliverable.title = "Issue and Anomaly Log";
+        ial_deliverable.type = DeliverableType::VERIFICATION_RESULTS;
+        ial_deliverable.file_path = output_dir + "/issue_anomaly_log.html";
+        ial_deliverable.version = "1.0";
+        ial_deliverable.last_updated = std::chrono::system_clock::now();
+
+        auto compliance = issue_log_generator_->assessCompliance();
+        ial_deliverable.status = compliance.certification_ready ? "approved" : "review";
+        ial_deliverable.is_required_for_dal = true;
+        ial_deliverable.compliance_reference = "CR-DEL-04";
+
+        registerDeliverable(ial_deliverable);
+
+        std::cout << "Issue and Anomaly Log (CR-DEL-04) generated successfully." << std::endl;
+        std::cout << "Compliance Status: "
+                  << CertificationComplianceStatusToString(compliance.status) << std::endl;
+
+        return compliance.certification_ready;
+
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating Issue and Anomaly Log: " << e.what() << std::endl;
+        return false;
+    }
 }
 
 } // namespace certification

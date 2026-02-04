@@ -69,6 +69,7 @@ add_library(autopilot_system STATIC
     cache_wcet_analysis.cpp
     # Issue and anomaly tracking
     issue_anomaly_tracker.cpp
+    issue_anomaly_log_generator.cpp
     certification_integration.cpp
     # Hazard analysis and catastrophic defect tracking
     hazard_analysis_mapper.cpp

@@ -20,6 +20,11 @@ add_executable(formal_verification_evidence_generator_test
     formal_verification_evidence_generator_test.cpp
 )
 
+# Create the issue anomaly log generator test executable (CR-DEL-04)
+add_executable(issue_anomaly_log_generator_test
+    issue_anomaly_log_generator_test.cpp
+)
+
 # Link against the autopilot system library and GTest
 target_link_libraries(certification_framework_test
     PRIVATE
@@ -53,11 +58,20 @@ target_link_libraries(formal_verification_evidence_generator_test
     pthread
 )
 
+# Link issue anomaly log generator test (CR-DEL-04)
+target_link_libraries(issue_anomaly_log_generator_test
+    PRIVATE
+    autopilot_system
+    gtest
+    pthread
+)
+
 # Add the tests to CTest
 add_test(NAME CertificationFrameworkTest COMMAND certification_framework_test)
 add_test(NAME ComprehensiveCertificationTest COMMAND comprehensive_certification_test)
 add_test(NAME CertificationArtifactsCompleteTest COMMAND certification_artifacts_complete_test)
 add_test(NAME FormalVerificationEvidenceGeneratorTest COMMAND formal_verification_evidence_generator_test)
+add_test(NAME IssueAnomalyLogGeneratorTest COMMAND issue_anomaly_log_generator_test)
 
 # Set test properties
 set_tests_properties(CertificationFrameworkTest PROPERTIES
@@ -76,13 +90,18 @@ set_tests_properties(FormalVerificationEvidenceGeneratorTest PROPERTIES
     LABELS "certification;formal;evidence"
 )
 
+set_tests_properties(IssueAnomalyLogGeneratorTest PROPERTIES
+    LABELS "certification;issue-anomaly-log;CR-DEL-04"
+)
+
 # Add custom target for certification tests
 add_custom_target(certification_tests
-    DEPENDS certification_framework_test comprehensive_certification_test certification_artifacts_complete_test formal_verification_evidence_generator_test
+    DEPENDS certification_framework_test comprehensive_certification_test certification_artifacts_complete_test formal_verification_evidence_generator_test issue_anomaly_log_generator_test
     COMMAND certification_framework_test
     COMMAND comprehensive_certification_test
     COMMAND certification_artifacts_complete_test
     COMMAND formal_verification_evidence_generator_test
+    COMMAND issue_anomaly_log_generator_test
     COMMENT "Running all certification framework tests"
     VERBATIM
 )
