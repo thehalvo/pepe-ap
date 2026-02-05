@@ -70,6 +70,8 @@ add_library(autopilot_system STATIC
     # Issue and anomaly tracking
     issue_anomaly_tracker.cpp
     issue_anomaly_log_generator.cpp
+    # Software Configuration Index (CR-DEL-05)
+    software_configuration_index_generator.cpp
     certification_integration.cpp
     # Hazard analysis and catastrophic defect tracking
     hazard_analysis_mapper.cpp

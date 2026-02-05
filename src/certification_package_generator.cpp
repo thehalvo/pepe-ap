@@ -190,6 +190,13 @@ bool CertificationPackageGenerator::generateCertificationPackage() {
             std::cerr << "WARNING: Issue and Anomaly Log indicates non-compliance with CR-DEL-04" << std::endl;
         }
 
+        // Generate Software Configuration Index (CR-DEL-05 requirement)
+        std::string sci_dir = config_.output_directory + "/09_Configuration_Management";
+        bool sci_compliant = generateSoftwareConfigurationIndex(sci_dir);
+        if (!sci_compliant) {
+            std::cerr << "WARNING: Software Configuration Index indicates non-compliance with CR-DEL-05" << std::endl;
+        }
+
         // Create archive if requested
         if (config_.create_zip_archive) {
             std::string archive_name = config_.project_name + "_v" + 
@@ -796,6 +803,11 @@ void CertificationPackageGenerator::integrateIssueLogGenerator(
     issue_log_generator_ = log_generator;
 }
 
+void CertificationPackageGenerator::integrateSCIGenerator(
+    std::shared_ptr<SoftwareConfigurationIndexGenerator> sci_generator) {
+    sci_generator_ = sci_generator;
+}
+
 void CertificationPackageGenerator::integrateHILReporter(
     std::shared_ptr<test::HILTestCoverageReporter> hil) {
     hil_reporter_ = hil;
@@ -883,6 +895,85 @@ bool CertificationPackageGenerator::generateIssueAndAnomalyLog(const std::string
 
     } catch (const std::exception& e) {
         std::cerr << "Error generating Issue and Anomaly Log: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool CertificationPackageGenerator::generateSoftwareConfigurationIndex(const std::string& output_dir) {
+    try {
+        if (!sci_generator_) {
+            // Create default generator if not integrated
+            sci_generator_ = std::make_shared<SoftwareConfigurationIndexGenerator>();
+
+            SCIGeneratorConfig sci_config;
+            sci_config.project_name = config_.project_name;
+            sci_config.project_version = config_.project_version;
+            sci_config.system_name = config_.project_name + " System";
+            sci_config.part_number = "PN-" + config_.project_name + "-001";
+            sci_config.dal_level = config_.dal_level;
+            sci_config.certification_authority = config_.certification_authority;
+            sci_config.applicant_organization = config_.applicant_name;
+            sci_config.document_number = "SCI-" + config_.project_name + "-001";
+            sci_config.revision = "A";
+            sci_config.output_directory = output_dir;
+            sci_config.calculate_hashes = true;
+            sci_config.include_git_info = true;
+            sci_config.include_dependencies = true;
+            sci_config.include_object_code = true;
+            sci_config.include_third_party = false;
+            sci_config.include_test_files = true;
+            sci_config.include_documentation = true;
+
+            sci_generator_->initialize(sci_config);
+        }
+
+        // Validate CR-DEL-05 compliance before generating
+        if (!sci_generator_->validateCertificationReadiness()) {
+            std::cerr << "WARNING: Software Configuration Index does not meet CR-DEL-05 requirements." << std::endl;
+
+            auto compliance = sci_generator_->assessCompliance();
+            if (!compliance.uncontrolled_items.empty()) {
+                std::cerr << "Items not under configuration control:" << std::endl;
+                for (const auto& item : compliance.uncontrolled_items) {
+                    std::cerr << "  - " << item << std::endl;
+                }
+            }
+        }
+
+        // Generate the complete certification evidence package
+        StatusCode status = sci_generator_->generateCertificationEvidencePackage(output_dir);
+        if (status != StatusCode::SUCCESS) {
+            std::cerr << "Error generating Software Configuration Index package" << std::endl;
+            return false;
+        }
+
+        // Register the Software Configuration Index as a deliverable
+        CertificationDeliverable sci_deliverable;
+        sci_deliverable.deliverable_id = "DEL-SCI-001";
+        sci_deliverable.title = "Software Configuration Index";
+        sci_deliverable.type = DeliverableType::CONFIGURATION_INDEX;
+        sci_deliverable.file_path = output_dir + "/software_configuration_index.html";
+        sci_deliverable.version = "1.0";
+        sci_deliverable.last_updated = std::chrono::system_clock::now();
+
+        auto compliance = sci_generator_->assessCompliance();
+        sci_deliverable.status = compliance.is_certified_ready ? "approved" : "review";
+        sci_deliverable.is_required_for_dal = true;
+        sci_deliverable.compliance_reference = "CR-DEL-05";
+
+        registerDeliverable(sci_deliverable);
+
+        auto stats = sci_generator_->calculateStatistics();
+        std::cout << "Software Configuration Index (CR-DEL-05) generated successfully." << std::endl;
+        std::cout << "Total Configuration Items: " << stats.total_items << std::endl;
+        std::cout << "Source Files: " << stats.total_source_files << std::endl;
+        std::cout << "Header Files: " << stats.total_header_files << std::endl;
+        std::cout << "Compliance Status: " << (compliance.is_compliant ? "COMPLIANT" : "NON-COMPLIANT") << std::endl;
+
+        return compliance.is_certified_ready;
+
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating Software Configuration Index: " << e.what() << std::endl;
         return false;
     }
 }
