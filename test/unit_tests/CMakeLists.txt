@@ -339,3 +339,31 @@ set_tests_properties(TCASResolutionAdvisoryIntegrationTest PROPERTIES
     TIMEOUT 180
     LABELS "tcas;ra;resolution-advisory;collision-avoidance;do178c;critical"
 )
+
+# Add Software Accomplishment Summary Generator tests (CR-DEL-06)
+add_executable(software_accomplishment_summary_generator_test
+    ${PROJECT_SOURCE_DIR}/test/software_accomplishment_summary_generator_test.cpp
+)
+
+target_include_directories(software_accomplishment_summary_generator_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(software_accomplishment_summary_generator_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+# Add test to ctest
+add_test(NAME SoftwareAccomplishmentSummaryGeneratorTest COMMAND software_accomplishment_summary_generator_test)
+
+# Set test properties for SAS generator tests
+set_tests_properties(SoftwareAccomplishmentSummaryGeneratorTest PROPERTIES
+    TIMEOUT 120
+    LABELS "certification;sas;cr-del-06;do178c"
+)

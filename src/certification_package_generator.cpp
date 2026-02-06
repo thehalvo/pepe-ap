@@ -197,6 +197,13 @@ bool CertificationPackageGenerator::generateCertificationPackage() {
             std::cerr << "WARNING: Software Configuration Index indicates non-compliance with CR-DEL-05" << std::endl;
         }
 
+        // Generate Software Accomplishment Summary (CR-DEL-06 requirement)
+        std::string sas_dir = config_.output_directory + "/10_Accomplishment_Summary";
+        bool sas_compliant = generateSoftwareAccomplishmentSummary(sas_dir);
+        if (!sas_compliant) {
+            std::cerr << "WARNING: Software Accomplishment Summary indicates non-compliance with CR-DEL-06" << std::endl;
+        }
+
         // Create archive if requested
         if (config_.create_zip_archive) {
             std::string archive_name = config_.project_name + "_v" + 
@@ -974,6 +981,122 @@ bool CertificationPackageGenerator::generateSoftwareConfigurationIndex(const std
 
     } catch (const std::exception& e) {
         std::cerr << "Error generating Software Configuration Index: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+void CertificationPackageGenerator::integrateSASGenerator(
+    std::shared_ptr<SoftwareAccomplishmentSummaryGenerator> sas_generator) {
+    sas_generator_ = sas_generator;
+}
+
+bool CertificationPackageGenerator::generateSoftwareAccomplishmentSummary(const std::string& output_dir) {
+    try {
+        if (!sas_generator_) {
+            // Create default generator if not integrated
+            sas_generator_ = std::make_shared<SoftwareAccomplishmentSummaryGenerator>();
+
+            SASGeneratorConfig sas_config;
+            sas_config.project_name = config_.project_name;
+            sas_config.project_version = config_.project_version;
+            sas_config.system_name = config_.project_name + " System";
+            sas_config.dal_level = config_.dal_level;
+            sas_config.certification_authority = config_.certification_authority;
+            sas_config.applicant_organization = config_.applicant_name;
+            sas_config.document_number = "SAS-" + config_.project_name + "-001";
+            sas_config.revision = "A";
+            sas_config.output_directory = output_dir;
+            sas_config.include_executive_summary = true;
+            sas_config.include_compliance_matrix = true;
+            sas_config.include_coverage_summary = true;
+            sas_config.include_issue_summary = true;
+            sas_config.include_document_references = true;
+            sas_config.include_deviation_list = true;
+            sas_config.include_signature_page = true;
+            sas_config.verbose_compliance_statements = true;
+            sas_config.include_all_evidence_refs = true;
+
+            // Configure software identification
+            sas_config.software_id.software_name = config_.project_name;
+            sas_config.software_id.version = config_.project_version;
+            sas_config.software_id.dal_level = config_.dal_level;
+            sas_config.software_id.aircraft_type = config_.aircraft_type;
+
+            // Configure certification basis
+            sas_config.certification_basis.certification_authority = config_.certification_authority;
+            sas_config.certification_basis.certification_type = "Type Certificate";
+            sas_config.certification_basis.compliance_document = "DO-178C";
+            sas_config.certification_basis.regulation_reference = "14 CFR 25.1309";
+
+            sas_generator_->initialize(sas_config);
+
+            // Integrate with other tools if available
+            if (rtm_) {
+                sas_generator_->integrateRTM(rtm_);
+            }
+            if (coverage_analyzer_) {
+                sas_generator_->integrateCoverageAnalyzer(coverage_analyzer_);
+            }
+            if (issue_tracker_) {
+                sas_generator_->integrateIssueTracker(issue_tracker_);
+            }
+            if (issue_log_generator_) {
+                sas_generator_->integrateIssueLogGenerator(issue_log_generator_);
+            }
+            if (sci_generator_) {
+                sas_generator_->integrateSCIGenerator(sci_generator_);
+            }
+        }
+
+        // Validate CR-DEL-06 compliance before generating
+        if (!sas_generator_->validateCertificationReadiness()) {
+            std::cerr << "WARNING: Software Accomplishment Summary does not meet CR-DEL-06 requirements." << std::endl;
+
+            auto unsatisfied = sas_generator_->getUnsatisfiedObjectives();
+            if (!unsatisfied.empty()) {
+                std::cerr << "Unsatisfied DO-178C objectives:" << std::endl;
+                for (const auto& obj : unsatisfied) {
+                    std::cerr << "  - " << obj << std::endl;
+                }
+            }
+        }
+
+        // Generate the complete certification evidence package
+        StatusCode status = sas_generator_->generateCertificationEvidencePackage(output_dir);
+        if (status != StatusCode::SUCCESS) {
+            std::cerr << "Error generating Software Accomplishment Summary package" << std::endl;
+            return false;
+        }
+
+        // Register the Software Accomplishment Summary as a deliverable
+        CertificationDeliverable sas_deliverable;
+        sas_deliverable.deliverable_id = "DEL-SAS-001";
+        sas_deliverable.title = "Software Accomplishment Summary";
+        sas_deliverable.type = DeliverableType::ACCOMPLISHMENT_SUMMARY;
+        sas_deliverable.file_path = output_dir + "/software_accomplishment_summary.html";
+        sas_deliverable.version = "1.0";
+        sas_deliverable.last_updated = std::chrono::system_clock::now();
+
+        auto compliance = sas_generator_->assessCompliance();
+        sas_deliverable.status = compliance.is_certification_ready ? "approved" : "review";
+        sas_deliverable.is_required_for_dal = true;
+        sas_deliverable.compliance_reference = "CR-DEL-06";
+
+        registerDeliverable(sas_deliverable);
+
+        auto stats = sas_generator_->calculateStatistics();
+        std::cout << "Software Accomplishment Summary (CR-DEL-06) generated successfully." << std::endl;
+        std::cout << "Total DO-178C Objectives: " << stats.total_objectives << std::endl;
+        std::cout << "Satisfied Objectives: " << stats.satisfied_objectives << std::endl;
+        std::cout << "Alternative Means: " << stats.alternative_means << std::endl;
+        std::cout << "Compliance Percentage: " << std::fixed << std::setprecision(1)
+                  << compliance.compliance_percentage << "%" << std::endl;
+        std::cout << "Certification Ready: " << (compliance.is_certification_ready ? "YES" : "NO") << std::endl;
+
+        return compliance.is_certification_ready;
+
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating Software Accomplishment Summary: " << e.what() << std::endl;
         return false;
     }
 }

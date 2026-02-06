@@ -14,6 +14,7 @@
 #include "issue_anomaly_tracker.h"
 #include "issue_anomaly_log_generator.h"
 #include "software_configuration_index_generator.h"
+#include "software_accomplishment_summary_generator.h"
 #include "hil_test_coverage_reporter.h"
 #include "flight_test_compliance_documentation.h"
 #include "formal_timing_verification_reporter.h"
@@ -192,7 +193,20 @@ public:
      * @return true if successful and SCI is complete
      */
     bool generateSoftwareConfigurationIndex(const std::string& output_dir);
-    
+
+    /**
+     * @brief Generate Software Accomplishment Summary (CR-DEL-06)
+     *
+     * Generates the formal DO-178C Software Accomplishment Summary deliverable.
+     * Per CR-DEL-06, the SAS is the primary certification document submitted to
+     * authorities summarizing how software development and verification processes
+     * satisfied all applicable DO-178C objectives for the assigned DAL.
+     *
+     * @param output_dir Output directory for SAS files
+     * @return true if successful and SAS demonstrates full compliance
+     */
+    bool generateSoftwareAccomplishmentSummary(const std::string& output_dir);
+
     /**
      * @brief Validate package completeness
      * @return Vector of validation issues
@@ -215,6 +229,7 @@ public:
     void integrateIssueTracker(std::shared_ptr<IssueAnomalyTracker> issues);
     void integrateIssueLogGenerator(std::shared_ptr<IssueAndAnomalyLogGenerator> log_generator);
     void integrateSCIGenerator(std::shared_ptr<SoftwareConfigurationIndexGenerator> sci_generator);
+    void integrateSASGenerator(std::shared_ptr<SoftwareAccomplishmentSummaryGenerator> sas_generator);
     void integrateHILReporter(std::shared_ptr<test::HILTestCoverageReporter> hil);
     void integrateFlightTest(std::shared_ptr<flight_test::FlightTestComplianceDocumentation> flight);
     void integrateTimingVerification(std::shared_ptr<FormalTimingVerificationReporter> timing);
@@ -249,6 +264,7 @@ private:
     std::shared_ptr<IssueAnomalyTracker> issue_tracker_;
     std::shared_ptr<IssueAndAnomalyLogGenerator> issue_log_generator_;
     std::shared_ptr<SoftwareConfigurationIndexGenerator> sci_generator_;
+    std::shared_ptr<SoftwareAccomplishmentSummaryGenerator> sas_generator_;
     std::shared_ptr<test::HILTestCoverageReporter> hil_reporter_;
     std::shared_ptr<flight_test::FlightTestComplianceDocumentation> flight_test_;
     std::shared_ptr<FormalTimingVerificationReporter> timing_verifier_;
