@@ -1,3 +1,28 @@
+/**
+ * @file flight_envelope_boundary_testing.cpp
+ * @brief Acceptance tests for flight envelope boundary conditions per DO-178C
+ *
+ * This test file validates autopilot mode transitions at flight envelope limits
+ * as required by the Autopilot Flight Director/Mode Manager requirements:
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-AFDM-04]: Boundary condition testing shall exercise mode transitions at
+ *                 flight envelope limits
+ * - [VR-FEP-01]: Simulator and HIL test runs shall approach edges of flight envelope
+ *
+ * Functional Requirements Verified:
+ * - [FR-AFDM-04]: Implement explicit transition rules between modes
+ * - [FR-FEP-01-05]: Envelope monitoring and intervention requirements
+ *
+ * Performance Requirements Verified:
+ * - [PR-AFDM-06]: Mode command outputs within safe flight envelope parameters
+ * - [PR-FEP-01]: Detect envelope exceedance and initiate override within 200ms
+ *
+ * Safety Requirements Verified:
+ * - [SR-FEP-05]: System shall not produce false protection activations
+ * - [SR-FEP-06]: Maintain protection capability in presence of single sensor failures
+ */
+
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <chrono>
@@ -22,7 +47,12 @@ using ::testing::Return;
 using ::testing::AtLeast;
 using ::testing::Invoke;
 
-// Boundary test scenarios for flight envelope protection
+/**
+ * @brief Test fixture for flight envelope boundary condition testing
+ *
+ * Provides HIL simulation capability for VR-AFDM-04 verification of mode
+ * transitions at flight envelope limits.
+ */
 class FlightEnvelopeBoundaryTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -93,10 +123,16 @@ protected:
     std::unique_ptr<CertificationEvidenceCollector> cert_evidence_;
 };
 
-// Test 1: Maximum Operating Speed Boundary (VMO/MMO)
+/**
+ * @test Test 1: Maximum Operating Speed Boundary (VMO/MMO)
+ * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
+ *              at flight envelope limits
+ * @requirement [VR-FEP-01] Simulator and HIL test runs shall approach edges of flight envelope
+ * @requirement [PR-FEP-03] System shall initiate action when aircraft approaches 5 knots below VMO
+ */
 TEST_F(FlightEnvelopeBoundaryTest, MaximumOperatingSpeedBoundary) {
     SCOPED_TRACE("Testing VMO/MMO boundary protection");
-    cert_evidence_->beginTestCase("VMO/MMO Boundary Protection");
+    cert_evidence_->beginTestCase("VMO/MMO Boundary Protection - VR-AFDM-04 Verification");
 
     // Test at various altitudes to cover both VMO and MMO limits
     std::vector<std::tuple<double, double, double>> test_points = {
@@ -155,10 +191,16 @@ TEST_F(FlightEnvelopeBoundaryTest, MaximumOperatingSpeedBoundary) {
     }
 }
 
-// Test 2: Stall Speed Boundary (VS)
+/**
+ * @test Test 2: Stall Speed Boundary (VS)
+ * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
+ *              at flight envelope limits
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify warnings
+ * @requirement [PR-SP-01] Pre-stall warning at least 5 knots above actual stall speed
+ */
 TEST_F(FlightEnvelopeBoundaryTest, StallSpeedBoundary) {
     SCOPED_TRACE("Testing stall speed boundary protection");
-    cert_evidence_->beginTestCase("Stall Speed Boundary Protection");
+    cert_evidence_->beginTestCase("Stall Speed Boundary Protection - VR-AFDM-04 Verification");
 
     // Test at various configurations
     std::vector<std::tuple<std::string, double, double, double>> configs = {
@@ -230,10 +272,17 @@ TEST_F(FlightEnvelopeBoundaryTest, StallSpeedBoundary) {
     }
 }
 
-// Test 3: Bank Angle Limits
+/**
+ * @test Test 3: Bank Angle Limits
+ * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
+ *              at flight envelope limits
+ * @requirement [PR-AFDM-06] Mode command outputs within safe flight envelope parameters
+ *              including bank angle constraints
+ * @requirement [PR-FEP-04] System shall limit bank angle commands to prevent exceedance
+ */
 TEST_F(FlightEnvelopeBoundaryTest, BankAngleLimits) {
     SCOPED_TRACE("Testing bank angle limit protection");
-    cert_evidence_->beginTestCase("Bank Angle Limit Protection");
+    cert_evidence_->beginTestCase("Bank Angle Limit Protection - VR-AFDM-04 Verification");
 
     // Test different bank angle limits by flight phase
     std::vector<std::tuple<std::string, double, double, AutopilotMode>> phases = {
@@ -293,10 +342,17 @@ TEST_F(FlightEnvelopeBoundaryTest, BankAngleLimits) {
     }
 }
 
-// Test 4: Pitch Angle Limits
+/**
+ * @test Test 4: Pitch Angle Limits
+ * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
+ *              at flight envelope limits
+ * @requirement [PR-AFDM-06] Mode command outputs within safe flight envelope parameters
+ *              including pitch angle constraints
+ * @requirement [FR-FEP-04] System shall continuously monitor pitch angle relative to limits
+ */
 TEST_F(FlightEnvelopeBoundaryTest, PitchAngleLimits) {
     SCOPED_TRACE("Testing pitch angle limit protection");
-    cert_evidence_->beginTestCase("Pitch Angle Limit Protection");
+    cert_evidence_->beginTestCase("Pitch Angle Limit Protection - VR-AFDM-04 Verification");
 
     // Typical pitch limits
     const double PITCH_UP_LIMIT = 25.0;
@@ -349,10 +405,17 @@ TEST_F(FlightEnvelopeBoundaryTest, PitchAngleLimits) {
     );
 }
 
-// Test 5: Combined Envelope Boundaries
+/**
+ * @test Test 5: Combined Envelope Boundaries
+ * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
+ *              at flight envelope limits
+ * @requirement [VR-FEP-01] Simulator and HIL tests shall approach edges of flight envelope
+ *              including near-stall speeds, maximum operating speeds, and high bank angles
+ * @requirement [SR-FEP-04] Redundant monitoring paths for critical envelope parameters
+ */
 TEST_F(FlightEnvelopeBoundaryTest, CombinedEnvelopeBoundaries) {
     SCOPED_TRACE("Testing combined envelope boundary conditions");
-    cert_evidence_->beginTestCase("Combined Envelope Boundary Protection");
+    cert_evidence_->beginTestCase("Combined Envelope Boundary Protection - VR-AFDM-04 Verification");
 
     // Test scenarios with multiple parameters near limits
     std::vector<std::tuple<std::string, double, double, double, double, double>> scenarios = {
@@ -408,10 +471,16 @@ TEST_F(FlightEnvelopeBoundaryTest, CombinedEnvelopeBoundaries) {
     }
 }
 
-// Test 6: Dynamic Envelope Boundary Transitions
+/**
+ * @test Test 6: Dynamic Envelope Boundary Transitions
+ * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
+ *              at flight envelope limits
+ * @requirement [FR-AFDM-04] Implement explicit transition rules between modes
+ * @requirement [DR-FEP-01] Envelope limits as configurable parameters based on aircraft configuration
+ */
 TEST_F(FlightEnvelopeBoundaryTest, DynamicEnvelopeBoundaryTransitions) {
     SCOPED_TRACE("Testing dynamic envelope boundary transitions");
-    cert_evidence_->beginTestCase("Dynamic Envelope Boundary Transitions");
+    cert_evidence_->beginTestCase("Dynamic Envelope Boundary Transitions - VR-AFDM-04 Verification");
 
     // Test configuration changes affecting envelope
     setupAircraftState(3000, 180, 0, 2, 8);

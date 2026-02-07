@@ -1,3 +1,29 @@
+/**
+ * @file mode_annunciation_timing_test.cpp
+ * @brief Unit tests for Autopilot Flight Director mode annunciation timing per DO-178C
+ *
+ * This test file validates mode annunciation timing requirements for the Autopilot
+ * Flight Director/Mode Manager as required by:
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-AFDM-03]: Tests shall verify display and annunciation updates within 0.5 seconds
+ *                 via lab or flight test instrumentation logs
+ *
+ * Performance Requirements Verified:
+ * - [PR-AFDM-03]: System shall update mode annunciations on cockpit displays within
+ *                 0.5 seconds of mode engagement or disengagement
+ * - [PR-AFDM-04]: System shall activate aural alerts within 0.5 seconds of mode
+ *                 engagement or disengagement when applicable
+ *
+ * Safety Requirements Verified:
+ * - [SR-AFDM-04]: System shall annunciate all mode changes to flight crew within 0.5 seconds
+ * - [SR-AFDM-05]: System shall maintain mode status integrity (displayed mode matches active mode)
+ *
+ * Interface Requirements Verified:
+ * - [IR-AFDM-03]: System shall provide mode status information to PFD and ND
+ * - [IR-AFDM-05]: System shall interface with aural warning system for mode annunciations
+ */
+
 #include <gtest/gtest.h>
 #include <chrono>
 #include <thread>
@@ -7,6 +33,11 @@
 namespace ap {
 namespace test {
 
+/**
+ * @brief Test fixture for mode annunciation timing verification
+ *
+ * Provides common setup for annunciation timing tests verifying VR-AFDM-03.
+ */
 class ModeAnnunciationTimingTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -31,9 +62,15 @@ protected:
 
 /**
  * @brief Test basic annunciation timing compliance for status-level modes
- * 
+ *
  * Verifies that status-level annunciations (like ALTITUDE_HOLD) complete within 500ms
  * as required by DO-178C Section 2.2 Performance Requirements.
+ *
+ * @requirement [VR-AFDM-03] Tests shall verify display and annunciation updates within
+ *              0.5 seconds via lab or flight test instrumentation logs
+ * @requirement [PR-AFDM-03] System shall update mode annunciations on cockpit displays
+ *              within 0.5 seconds of mode engagement or disengagement
+ * @requirement [SR-AFDM-04] System shall annunciate all mode changes to flight crew within 0.5 seconds
  */
 TEST_F(ModeAnnunciationTimingTest, StatusLevelAnnunciationTiming) {
     auto start_time = std::chrono::steady_clock::now();
@@ -63,9 +100,15 @@ TEST_F(ModeAnnunciationTimingTest, StatusLevelAnnunciationTiming) {
 
 /**
  * @brief Test critical priority annunciation timing
- * 
+ *
  * Verifies that critical annunciations (like GO_AROUND) complete within 100ms
  * for immediate pilot awareness of critical flight mode changes.
+ *
+ * @requirement [VR-AFDM-03] Tests shall verify display and annunciation updates within
+ *              0.5 seconds via lab or flight test instrumentation logs
+ * @requirement [PR-AFDM-04] System shall activate aural alerts within 0.5 seconds of mode
+ *              engagement or disengagement when applicable
+ * @requirement [SR-AFDM-04] System shall annunciate all mode changes to flight crew within 0.5 seconds
  */
 TEST_F(ModeAnnunciationTimingTest, CriticalPriorityAnnunciationTiming) {
     auto start_time = std::chrono::steady_clock::now();
@@ -95,9 +138,13 @@ TEST_F(ModeAnnunciationTimingTest, CriticalPriorityAnnunciationTiming) {
 
 /**
  * @brief Test timing metrics collection and accuracy
- * 
+ *
  * Verifies that timing metrics are properly collected and accurately represent
  * the performance of the annunciation system for certification purposes.
+ *
+ * @requirement [VR-AFDM-03] Tests shall verify display and annunciation updates within
+ *              0.5 seconds via lab or flight test instrumentation logs
+ * @requirement [CR-DEL-01] Requirements Traceability Matrix showing coverage of requirements
  */
 TEST_F(ModeAnnunciationTimingTest, TimingMetricsCollection) {
     // Request multiple annunciations to generate metrics
@@ -172,9 +219,14 @@ TEST_F(ModeAnnunciationTimingTest, PilotAcknowledgmentHandling) {
 
 /**
  * @brief Test mode-specific configuration and priority handling
- * 
+ *
  * Verifies that different modes have appropriate configurations and that
  * priority-based timing requirements are properly enforced.
+ *
+ * @requirement [VR-AFDM-03] Tests shall verify display and annunciation updates within
+ *              0.5 seconds via lab or flight test instrumentation logs
+ * @requirement [PR-AFDM-03] System shall update mode annunciations on cockpit displays
+ *              within 0.5 seconds of mode engagement or disengagement
  */
 TEST_F(ModeAnnunciationTimingTest, ModeSpecificConfigurationAndPriority) {
     // Configure custom annunciation settings
@@ -304,9 +356,11 @@ TEST_F(ModeAnnunciationTimingTest, TimingViolationDetectionAndReporting) {
 
 /**
  * @brief Integration test with AutopilotFlightDirector
- * 
+ *
  * Tests the complete integration of the annunciation timing system
  * with the main autopilot flight director.
+ *
+ * Verifies VR-AFDM-03 requirements for display and annunciation updates.
  */
 class AutopilotFlightDirectorAnnunciationTest : public ::testing::Test {
 protected:
@@ -328,6 +382,13 @@ protected:
     std::unique_ptr<AutopilotFlightDirector> flight_director_;
 };
 
+/**
+ * @test Integrated annunciation timing verification
+ * @requirement [VR-AFDM-03] Tests shall verify display and annunciation updates within
+ *              0.5 seconds via lab or flight test instrumentation logs
+ * @requirement [SR-AFDM-05] System shall maintain mode status integrity (displayed mode
+ *              always matches active mode)
+ */
 TEST_F(AutopilotFlightDirectorAnnunciationTest, IntegratedAnnunciationTiming) {
     // Create test aircraft state
     AircraftState state;
@@ -370,6 +431,14 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, IntegratedAnnunciationTiming) {
     EXPECT_EQ(0.0, metrics.at("annunciation_timing_violations"));
 }
 
+/**
+ * @test Verify annunciation timing during mode transitions
+ * @requirement [VR-AFDM-03] Tests shall verify display and annunciation updates within
+ *              0.5 seconds via lab or flight test instrumentation logs
+ * @requirement [PR-AFDM-03] System shall update mode annunciations on cockpit displays
+ *              within 0.5 seconds of mode engagement or disengagement
+ * @requirement [SR-AFDM-04] System shall annunciate all mode changes to flight crew within 0.5 seconds
+ */
 TEST_F(AutopilotFlightDirectorAnnunciationTest, ModeTransitionAnnunciationTiming) {
     // Create test aircraft state
     AircraftState state;

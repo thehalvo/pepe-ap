@@ -1,3 +1,30 @@
+/**
+ * @file off_nominal_condition_tests.cpp
+ * @brief Acceptance tests for off-nominal autopilot conditions per DO-178C
+ *
+ * This test file validates autopilot mode functions under off-nominal (abnormal)
+ * operating conditions as required by the Autopilot Flight Director/Mode Manager:
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-AFDM-01]: Requirement-based testing per DO-178C Objectives A-3 and A-4 shall
+ *                 exercise each mode function under nominal and OFF-NOMINAL conditions
+ *
+ * Functional Requirements Verified:
+ * - [FR-AFDM-06]: System shall recognize pilot override inputs and disengage/suspend active mode
+ * - [FR-AFDM-08]: System shall support automatic mode reversions when engagement criteria not met
+ *
+ * Performance Requirements Verified:
+ * - [PR-AFDM-05]: System shall recognize pilot override inputs within 100ms
+ *
+ * Safety Requirements Verified:
+ * - [SR-AFDM-03]: System shall prevent simultaneous engagement of conflicting autopilot modes
+ * - [SR-AFDM-06]: System shall implement mode engagement interlocks
+ *
+ * This test suite exercises fault conditions, sensor failures, control surface failures,
+ * communication failures, timing anomalies, and concurrent fault scenarios to verify
+ * robust autopilot behavior under off-nominal conditions per VR-AFDM-01.
+ */
+
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <chrono>
@@ -22,7 +49,12 @@ using ::testing::_;
 using ::testing::Return;
 using ::testing::AtLeast;
 
-// Off-nominal condition test cases for autopilot certification
+/**
+ * @brief Test fixture for off-nominal autopilot condition testing
+ *
+ * Provides fault injection capability for VR-AFDM-01 verification of mode
+ * functions under off-nominal conditions per DO-178C Objectives A-3 and A-4.
+ */
 class OffNominalConditionTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -93,10 +125,17 @@ protected:
     std::unique_ptr<CertificationEvidenceCollector> cert_evidence_;
 };
 
-// Test 1: Sensor Failure During Critical Flight Phases
+/**
+ * @test Test 1: Sensor Failure During Critical Flight Phases
+ * @requirement [VR-AFDM-01] Requirement-based testing shall exercise each mode function
+ *              under nominal and off-nominal conditions
+ * @requirement [FR-AFDM-08] System shall support automatic mode reversions when engagement
+ *              criteria are no longer met
+ * @requirement [SR-FCC-03] System shall detect input data discrepancies within 100ms
+ */
 TEST_F(OffNominalConditionTest, SensorFailureDuringCriticalPhases) {
     SCOPED_TRACE("Testing sensor failures during critical flight phases");
-    cert_evidence_->beginTestCase("Sensor Failure - Critical Phases");
+    cert_evidence_->beginTestCase("Sensor Failure - Critical Phases - VR-AFDM-01 Verification");
 
     // Define critical flight phases
     std::vector<std::tuple<std::string, AutopilotMode, AircraftState>> critical_phases = {
@@ -169,10 +208,18 @@ TEST_F(OffNominalConditionTest, SensorFailureDuringCriticalPhases) {
     }
 }
 
-// Test 2: Mode Transition Failures
+/**
+ * @test Test 2: Mode Transition Failures
+ * @requirement [VR-AFDM-01] Requirement-based testing shall exercise each mode function
+ *              under nominal and off-nominal conditions
+ * @requirement [VR-AFDM-02] Tests shall verify successful mode transitions with no unexpected
+ *              pitch or roll transients
+ * @requirement [SR-AFDM-03] System shall prevent simultaneous engagement of conflicting autopilot modes
+ * @requirement [SR-AFDM-06] System shall implement mode engagement interlocks
+ */
 TEST_F(OffNominalConditionTest, ModeTransitionFailures) {
     SCOPED_TRACE("Testing mode transition failures");
-    cert_evidence_->beginTestCase("Mode Transition Failures");
+    cert_evidence_->beginTestCase("Mode Transition Failures - VR-AFDM-01/VR-AFDM-02 Verification");
 
     // Test invalid mode transitions
     std::vector<std::tuple<AutopilotMode, AutopilotMode, bool>> transitions = {
@@ -241,10 +288,17 @@ TEST_F(OffNominalConditionTest, ModeTransitionFailures) {
     }
 }
 
-// Test 3: Control Surface Failures
+/**
+ * @test Test 3: Control Surface Failures
+ * @requirement [VR-AFDM-01] Requirement-based testing shall exercise each mode function
+ *              under nominal and off-nominal conditions
+ * @requirement [SR-FCC-07] System shall not produce uncommanded control surface movements
+ *              exceeding +/- 2 degrees during channel failover
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel failover
+ */
 TEST_F(OffNominalConditionTest, ControlSurfaceFailures) {
     SCOPED_TRACE("Testing control surface failures");
-    cert_evidence_->beginTestCase("Control Surface Failures");
+    cert_evidence_->beginTestCase("Control Surface Failures - VR-AFDM-01 Verification");
 
     autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD);
 
@@ -668,10 +722,17 @@ TEST_F(OffNominalConditionTest, ConcurrentFaultScenarios) {
     }
 }
 
-// Test 9: Pilot Override During Failures
+/**
+ * @test Test 9: Pilot Override During Failures
+ * @requirement [VR-AFDM-01] Requirement-based testing shall exercise each mode function
+ *              under nominal and off-nominal conditions
+ * @requirement [FR-AFDM-06] System shall recognize pilot override inputs and disengage or
+ *              suspend the active mode as required
+ * @requirement [PR-AFDM-05] System shall recognize pilot override inputs within 100ms
+ */
 TEST_F(OffNominalConditionTest, PilotOverrideDuringFailures) {
     SCOPED_TRACE("Testing pilot override during failure conditions");
-    cert_evidence_->beginTestCase("Pilot Override During Failures");
+    cert_evidence_->beginTestCase("Pilot Override During Failures - VR-AFDM-01 Verification");
 
     // Test pilot override in various failure conditions
     std::vector<std::tuple<std::string, std::function<void()>>> failure_conditions = {

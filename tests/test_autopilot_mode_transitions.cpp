@@ -1,3 +1,28 @@
+/**
+ * @file test_autopilot_mode_transitions.cpp
+ * @brief Unit tests for Autopilot Flight Director mode transitions per DO-178C
+ *
+ * This test file validates autopilot mode transitions and control law handover
+ * behavior as required by the Autopilot Flight Director/Mode Manager requirements:
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-AFDM-01]: Requirement-based testing per DO-178C Objectives A-3 and A-4 shall
+ *                 exercise each mode function under nominal and off-nominal conditions
+ * - [VR-AFDM-02]: Tests shall verify successful mode transitions with no unexpected
+ *                 pitch or roll transients (+/- 5 degrees per PR-AFDM-02)
+ *
+ * Functional Requirements Verified:
+ * - [FR-AFDM-01]: Interpret pilot mode selections (heading, altitude, approach)
+ * - [FR-AFDM-03]: Issue discrete mode commands (ALT HOLD, HDG SEL, APP, GA) to FCC
+ * - [FR-AFDM-04]: Implement explicit transition rules between modes
+ * - [FR-AFDM-05]: Ensure no abrupt or contradictory control commands during transitions
+ *
+ * Performance Requirements Verified:
+ * - [PR-AFDM-01]: Engage new mode within 1 second after pilot selection
+ * - [PR-AFDM-02]: Smooth control law handover with no uncommanded attitude changes > +/- 5 degrees
+ * - [PR-AFDM-06]: Mode command outputs within safe flight envelope parameters
+ */
+
 #include <gtest/gtest.h>
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
@@ -7,6 +32,11 @@
 namespace ap {
 namespace test {
 
+/**
+ * @brief Test fixture for Autopilot Flight Director mode transition testing
+ *
+ * Provides common setup for mode transition tests verifying VR-AFDM-01 and VR-AFDM-02.
+ */
 class AutopilotModeTransitionTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -44,6 +74,12 @@ protected:
     }
 };
 
+/**
+ * @test Verify mode engagement with proper annunciation
+ * @requirement [VR-AFDM-01] Requirement-based testing exercises each mode function under nominal conditions
+ * @requirement [FR-AFDM-01] System shall interpret pilot mode selections
+ * @requirement [PR-AFDM-01] System shall engage new mode within 1 second after pilot selection
+ */
 TEST_F(AutopilotModeTransitionTest, ModeEngagementWithAuralAlertTest) {
     auto state = createTestState();
     ControlCommands pilot_input{};
@@ -73,54 +109,70 @@ TEST_F(AutopilotModeTransitionTest, ModeEngagementWithAuralAlertTest) {
     EXPECT_TRUE(alt_hold_annunciated);
 }
 
+/**
+ * @test Verify smooth mode transition with no unexpected attitude transients
+ * @requirement [VR-AFDM-02] Tests shall verify successful mode transitions with no unexpected
+ *              pitch or roll transients
+ * @requirement [PR-AFDM-02] Smooth control law handover with no uncommanded attitude changes
+ *              exceeding +/- 5 degrees
+ * @requirement [FR-AFDM-04] Implement explicit transition rules between modes
+ * @requirement [FR-AFDM-05] Ensure no abrupt or contradictory control commands during transitions
+ */
 TEST_F(AutopilotModeTransitionTest, SmoothModeTransitionTest) {
     auto state = createTestState();
     ControlCommands pilot_input{};
-    
+
     // Engage altitude hold
     autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD);
     autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, state.altitude);
-    
+
     // Process for a few cycles to establish baseline
     for (int i = 0; i < 10; ++i) {
         autopilot_->processInputs(state, pilot_input);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    
+
     // Transition to heading hold
     StatusCode result = autopilot_->engageMode(AutopilotMode::HEADING_HOLD);
     EXPECT_EQ(result, StatusCode::OK);
-    
-    // Monitor attitude changes during transition
+
+    // Monitor attitude changes during transition - VR-AFDM-02 verification
     double max_pitch_change = 0.0;
     double max_roll_change = 0.0;
     Attitude initial_attitude = state.attitude;
-    
+
     // Process transition over 2 seconds
     for (int i = 0; i < 100; ++i) {
         autopilot_->processInputs(state, pilot_input);
-        
+
         // Get control commands
         auto commands = autopilot_->generateControlCommands(state, pilot_input);
-        
+
         // Simulate attitude response (simplified)
         state.attitude.pitch += commands.elevator * 0.1;
         state.attitude.roll += commands.aileron * 0.2;
-        
+
         // Track maximum changes
-        max_pitch_change = std::max(max_pitch_change, 
+        max_pitch_change = std::max(max_pitch_change,
             std::abs(state.attitude.pitch - initial_attitude.pitch));
         max_roll_change = std::max(max_roll_change,
             std::abs(state.attitude.roll - initial_attitude.roll));
-        
+
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    
-    // Verify attitude changes stayed within ±5° limit
-    EXPECT_LE(max_pitch_change, 5.0);
-    EXPECT_LE(max_roll_change, 5.0);
+
+    // VR-AFDM-02/PR-AFDM-02: Verify attitude changes stayed within +/- 5 degree limit
+    EXPECT_LE(max_pitch_change, 5.0) << "Pitch transient exceeded +/- 5 deg limit per VR-AFDM-02";
+    EXPECT_LE(max_roll_change, 5.0) << "Roll transient exceeded +/- 5 deg limit per VR-AFDM-02";
 }
 
+/**
+ * @test Verify go-around mode transition from approach
+ * @requirement [VR-AFDM-01] Requirement-based testing exercises each mode function under nominal conditions
+ * @requirement [VR-AFDM-02] Tests shall verify successful mode transitions with no unexpected transients
+ * @requirement [FR-AFDM-04] Implement explicit transition rules including Approach to Go-Around
+ * @requirement [FR-AFDM-03] Issue discrete mode commands (GA) to Flight Control Computers
+ */
 TEST_F(AutopilotModeTransitionTest, GoAroundModeTest) {
     auto state = createTestState();
     state.altitude = 200.0; // Low altitude for approach
@@ -154,10 +206,18 @@ TEST_F(AutopilotModeTransitionTest, GoAroundModeTest) {
     EXPECT_GT(commands.throttle, 0.8);
 }
 
+/**
+ * @test Verify control law handover validation during mode transitions
+ * @requirement [VR-AFDM-02] Tests shall verify successful mode transitions with no unexpected
+ *              pitch or roll transients
+ * @requirement [PR-AFDM-02] Smooth control law handover with no uncommanded attitude changes
+ *              exceeding +/- 5 degrees
+ * @requirement [FR-AFDM-05] Ensure no abrupt or contradictory control commands during transitions
+ */
 TEST_F(AutopilotModeTransitionTest, ControlLawHandoverValidationTest) {
     auto state = createTestState();
     ControlCommands pilot_input{};
-    
+
     // Start handover validation
     Attitude baseline_attitude = state.attitude;
     StatusCode result = autopilot_->startHandoverValidation(
@@ -383,13 +443,23 @@ TEST_F(AutopilotModeTransitionTest, ConcurrentSystemsIntegrationTest) {
     EXPECT_EQ(autopilot_->getCurrentFlightPhase(), FlightPhase::APPROACH);
 }
 
+// =============================================================================
 // Performance Validation Tests for Control Law Handover
+// VR-AFDM-02 Verification: Mode transitions with no unexpected pitch/roll transients
+// =============================================================================
 
+/**
+ * @test Verify control law handover performance meets PR-AFDM-02 requirements
+ * @requirement [VR-AFDM-02] Tests shall verify successful mode transitions with no unexpected
+ *              pitch or roll transients
+ * @requirement [PR-AFDM-02] Smooth control law handover with no uncommanded attitude changes
+ *              exceeding +/- 5 degrees
+ */
 TEST_F(AutopilotModeTransitionTest, ControlLawHandoverPerformanceTest) {
     auto state = createTestState();
     ControlCommands pilot_input{};
-    
-    // Test 1: Smooth control law handover with no uncommanded attitude changes > ±5°
+
+    // VR-AFDM-02: Smooth control law handover with no uncommanded attitude changes > +/- 5 deg
     autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 5000.0);
     autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD);
     
@@ -441,11 +511,17 @@ TEST_F(AutopilotModeTransitionTest, ControlLawHandoverPerformanceTest) {
     EXPECT_TRUE(handover_state.validation_passed) << "Handover validation should pass";
 }
 
+/**
+ * @test Verify mode command integrity and envelope constraint enforcement
+ * @requirement [VR-AFDM-01] Requirement-based testing exercises each mode function under nominal conditions
+ * @requirement [PR-AFDM-06] Mode command outputs shall remain within safe flight envelope parameters
+ *              including bank angle, pitch angle, and speed constraints
+ */
 TEST_F(AutopilotModeTransitionTest, ModeCommandIntegrityTest) {
     auto state = createTestState();
     ControlCommands pilot_input{};
-    
-    // Test mode command integrity checks for safe flight envelope parameters
+
+    // Test mode command integrity checks for safe flight envelope parameters (PR-AFDM-06)
     autopilot_->setModeTarget(AutopilotMode::CLIMB, 2000.0); // 2000 fpm climb
     autopilot_->engageMode(AutopilotMode::CLIMB);
     
