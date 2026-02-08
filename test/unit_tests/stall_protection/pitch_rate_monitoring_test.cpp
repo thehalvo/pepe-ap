@@ -1,3 +1,23 @@
+/**
+ * @file pitch_rate_monitoring_test.cpp
+ * @brief Unit tests for pitch rate monitoring in stall prediction per DO-178C
+ *
+ * This test file validates pitch rate contribution to AoA prediction, including
+ * varying airspeeds, pitch rate direction/magnitude, integration effects, and
+ * interaction with stick shaker activation timing.
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-SP-01]: Tests shall induce near-stall flight conditions and verify timely
+ *              warnings and stick pusher behavior
+ *
+ * Functional Requirements Verified:
+ * - [FR-SP-03]: System shall monitor pitch rates to identify approach-to-stall events
+ * - [FR-SP-01]: System shall monitor AoA to identify approach-to-stall and stall events
+ *
+ * Safety Requirements Verified:
+ * - [SR-SP-01]: Stall Protection logic shall be DO-178C DAL A
+ */
+
 #include <gtest/gtest.h>
 #include "stall_protection.h"
 #include "test_helpers.h"

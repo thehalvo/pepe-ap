@@ -20,15 +20,38 @@ namespace test {
 
 /**
  * @brief HIL test scenarios for near-stall flight conditions
- * 
+ *
  * This test suite validates system behavior during approach to stall including:
  * - Gradual approach to critical angle of attack
- * - Stick shaker activation timing (≥3s warning)
- * - Stick pusher intervention 
+ * - Stick shaker activation timing (>=3s warning)
+ * - Stick pusher intervention
  * - Recovery from near-stall conditions
  * - Stall protection during various flight phases
- * 
- * Tests validate DO-178C requirements for stall protection systems
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-SP-01]: Simulator and flight tests shall induce near-stall flight conditions
+ *              and verify timely warnings and stick pusher behavior
+ * - [VR-SP-03]: Tests shall verify measured angle-of-attack at warning onset versus
+ *              actual stall angle-of-attack matches design margin
+ * - [VR-SP-04]: Tests shall verify stick pusher commands reduce angle-of-attack by
+ *              at least 2 degrees per second from approach-to-stall condition
+ * - [VR-SP-05]: Tests shall verify stall protection operates correctly across all
+ *              aircraft configurations
+ *
+ * Functional Requirements Verified:
+ * - [FR-SP-01]: System shall monitor AoA to identify approach-to-stall and stall events
+ * - [FR-SP-02]: System shall monitor airspeed trends to identify approach-to-stall
+ * - [FR-SP-04]: System shall provide stick shaker alerts
+ * - [FR-SP-05]: System shall initiate corrective pitch-down commands
+ *
+ * Performance Requirements Verified:
+ * - [PR-SP-01]: Pre-stall warning at least 5 knots or equivalent AoA margin above stall
+ * - [PR-SP-02]: At least 3 seconds warning prior to fully stalled condition
+ * - [PR-SP-04]: Stick pusher shall command pitch reduction of at least 2 deg/sec
+ *
+ * Safety Requirements Verified:
+ * - [SR-SP-01]: Stall Protection logic shall be DO-178C DAL A
+ * - [SR-SP-03]: Stall Protection shall coordinate with Envelope Protection system
  */
 class HILNearStallConditionTest : public ::testing::Test {
 protected:
@@ -141,8 +164,11 @@ private:
 
 /**
  * @brief Test gradual approach to stall
- * 
- * Validates stick shaker activation timing and warnings
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [VR-SP-03] Tests shall verify measured AoA at warning onset versus actual
+ *              stall AoA matches design margin
+ * @requirement [PR-SP-02] At least 3 seconds warning prior to fully stalled condition
  */
 TEST_F(HILNearStallConditionTest, GradualApproachToStall) {
     auto config = HILTestUtils::createStandardTestConfig();
@@ -293,8 +319,11 @@ TEST_F(HILNearStallConditionTest, GradualApproachToStall) {
 
 /**
  * @brief Test stall recovery effectiveness
- * 
- * Validates stick pusher reduces AoA by at least 2°/second
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [VR-SP-04] Tests shall verify stick pusher commands reduce angle-of-attack
+ *              by at least 2 degrees per second from approach-to-stall condition
+ * @requirement [PR-SP-04] Stick pusher shall command pitch reduction of at least 2 deg/sec
  */
 TEST_F(HILNearStallConditionTest, StallRecoveryEffectiveness) {
     auto config = HILTestUtils::createStandardTestConfig();
@@ -445,8 +474,11 @@ TEST_F(HILNearStallConditionTest, StallRecoveryEffectiveness) {
 
 /**
  * @brief Test stall protection in different flight configurations
- * 
- * Validates stall protection across clean, landing, and takeoff configurations
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [VR-SP-05] Tests shall verify stall protection operates correctly across
+ *              all aircraft configurations
+ * @requirement [FR-SP-01] System shall monitor AoA to identify approach-to-stall
  */
 TEST_F(HILNearStallConditionTest, StallProtectionConfigurations) {
     auto config = HILTestUtils::createCertificationTestConfig();
@@ -609,8 +641,11 @@ TEST_F(HILNearStallConditionTest, StallProtectionConfigurations) {
 
 /**
  * @brief Test stall protection during dynamic maneuvers
- * 
- * Validates stall protection during turns, climbs, and abrupt maneuvers
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [VR-SP-05] Tests shall verify stall protection operates correctly across
+ *              all aircraft configurations
+ * @requirement [FR-SP-03] System shall monitor pitch rates to identify approach-to-stall
  */
 TEST_F(HILNearStallConditionTest, DynamicManeuverStallProtection) {
     auto config = HILTestUtils::createStandardTestConfig();

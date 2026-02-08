@@ -1,3 +1,38 @@
+/**
+ * @file fep_stall_protection_test.cpp
+ * @brief Integration tests for FEP and Stall Protection coordination per DO-178C
+ *
+ * This test file validates the integration between Flight Envelope Protection and
+ * Stall Protection systems as required by the Stall Protection and FEP requirements:
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-SP-01]: Simulator and flight tests shall induce near-stall flight conditions
+ *              and verify timely warnings and stick pusher behavior
+ * - [VR-SP-02]: Tests shall confirm no nuisance activations occur with pusher deploying
+ *              far from stall conditions
+ * - [VR-SP-03]: Tests shall verify measured angle-of-attack at warning onset versus
+ *              actual stall angle-of-attack matches design margin
+ * - [VR-FEP-01]: Simulator and HIL tests shall approach edges of flight envelope
+ * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before limits breached
+ *
+ * Functional Requirements Verified:
+ * - [FR-SP-01]: System shall monitor AoA to identify approach-to-stall and stall events
+ * - [FR-SP-05]: System shall initiate corrective pitch-down commands via stick pusher
+ * - [FR-SP-06]: System shall coordinate with autopilot pitch commands
+ * - [FR-FEP-05]: System shall intervene when aircraft approaches safe operating limits
+ *
+ * Performance Requirements Verified:
+ * - [PR-SP-01]: Pre-stall warning at least 5 knots or equivalent AoA margin above stall
+ * - [PR-SP-02]: At least 3 seconds warning prior to fully stalled condition
+ * - [PR-SP-03]: Stick pusher activation within 1 second of sustained critical AoA
+ * - [PR-FEP-01]: Detect envelope exceedance and initiate override within 200ms
+ *
+ * Safety Requirements Verified:
+ * - [SR-SP-03]: Stall Protection shall coordinate with Envelope Protection system
+ * - [SR-SP-04]: No conflicting commands between stall protection and other protections
+ * - [SR-FEP-05]: System shall not produce false protection activations
+ */
+
 #include "../test_fixtures.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
@@ -311,9 +346,11 @@ TEST_F(FEPStallProtectionIntegrationTest, FEPStallProtectionCoordination) {
 
 /**
  * @brief Test stall detection according to section 5.1 and 5.2
- * 
- * Verifies that the stall protection system correctly detects
- * approach-to-stall conditions and provides appropriate alerts.
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [VR-SP-03] Tests shall verify measured AoA at warning onset versus
+ *              actual stall AoA matches design margin
+ * @requirement [FR-SP-01] System shall monitor AoA to identify approach-to-stall
  */
 TEST_F(FEPStallProtectionIntegrationTest, StallDetection) {
     // Get the current AOA margin
@@ -404,9 +441,9 @@ TEST_F(FEPStallProtectionIntegrationTest, StallDetection) {
 
 /**
  * @brief Test stick pusher timing according to section 5.2
- * 
- * Verifies that the stick pusher activates within the required
- * timeframe after a sustained critical AoA exceedance.
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [PR-SP-03] Stick pusher activation within 1 second of sustained critical AoA
  */
 TEST_F(FEPStallProtectionIntegrationTest, StickPusherTiming) {
     // Create a severe stall state
@@ -454,9 +491,10 @@ TEST_F(FEPStallProtectionIntegrationTest, StickPusherTiming) {
 
 /**
  * @brief Test stall warning threshold according to section 5.2
- * 
- * Verifies that the stall warning provides at least the required
- * margin above the actual stall speed/AoA.
+ * @requirement [VR-SP-03] Tests shall verify measured AoA at warning onset versus
+ *              actual stall AoA matches design margin
+ * @requirement [PR-SP-01] Pre-stall warning at least 5 knots or equivalent AoA margin above stall
+ * @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AoA
  */
 TEST_F(FEPStallProtectionIntegrationTest, StallWarningThreshold) {
     // First, determine the actual stall AoA by testing different AoA values
@@ -555,9 +593,9 @@ TEST_F(FEPStallProtectionIntegrationTest, StallWarningThreshold) {
 
 /**
  * @brief Test stall warning timing according to section 5.2
- * 
- * Verifies that the stall warning provides at least the required
- * 3-second warning prior to entering a stalled condition.
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [PR-SP-02] At least 3 seconds warning prior to fully stalled condition
  */
 TEST_F(FEPStallProtectionIntegrationTest, StallWarningTiming) {
     // First, reset to normal state

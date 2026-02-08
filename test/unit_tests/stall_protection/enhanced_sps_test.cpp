@@ -1,3 +1,33 @@
+/**
+ * @file enhanced_sps_test.cpp
+ * @brief Unit tests for configuration-aware stall protection features per DO-178C
+ *
+ * This test file validates stall protection behavior across different aircraft
+ * configurations including flap settings, weight, CG, bank angle, icing, and
+ * asymmetric thrust conditions.
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-SP-01]: Simulator and flight tests shall induce near-stall flight conditions
+ *              and verify timely warnings and stick pusher behavior
+ * - [VR-SP-02]: Tests shall confirm no nuisance activations occur with pusher deploying
+ *              far from stall conditions
+ * - [VR-SP-05]: Tests shall verify stall protection operates correctly across all
+ *              aircraft configurations
+ *
+ * Functional Requirements Verified:
+ * - [FR-SP-01]: System shall monitor AoA to identify approach-to-stall and stall events
+ * - [FR-SP-06]: System shall coordinate with autopilot pitch commands
+ *
+ * Safety Requirements Verified:
+ * - [SR-SP-01]: Stall Protection logic shall be DO-178C DAL A
+ * - [SR-SP-05]: System shall implement redundant AoA sensing for stall detection
+ * - [SR-SP-07]: System shall prevent inadvertent stick pusher activation
+ *
+ * Design Requirements Verified:
+ * - [DR-SP-01]: Stall warning thresholds configurable based on aircraft configuration
+ * - [DR-SP-02]: Stick pusher force limits to allow pilot override
+ */
+
 #include <gtest/gtest.h>
 #include "stall_protection.h"
 #include "aircraft_configuration.h"
@@ -40,7 +70,12 @@ protected:
     }
 };
 
-// Test configuration-based stall speed calculations
+/**
+ * @test Verify configuration-based stall speed calculations
+ * @requirement [VR-SP-05] Tests shall verify stall protection operates correctly across
+ *              all aircraft configurations
+ * @requirement [DR-SP-01] Stall warning thresholds configurable based on aircraft configuration
+ */
 TEST_F(EnhancedSPSTest, ConfigurationBasedStallSpeed) {
     AircraftState state = createTestState();
     
@@ -58,7 +93,11 @@ TEST_F(EnhancedSPSTest, ConfigurationBasedStallSpeed) {
     EXPECT_GT(flaps_margin, clean_margin);
 }
 
-// Test weight-based adjustments
+/**
+ * @test Verify weight-based stall protection adjustments
+ * @requirement [VR-SP-05] Tests shall verify stall protection operates correctly across
+ *              all aircraft configurations
+ */
 TEST_F(EnhancedSPSTest, WeightBasedAdjustments) {
     AircraftState state = createTestState();
     
@@ -76,7 +115,13 @@ TEST_F(EnhancedSPSTest, WeightBasedAdjustments) {
     EXPECT_LT(heavy_margin, light_margin);
 }
 
-// Test accelerated stall in turns
+/**
+ * @test Verify accelerated stall protection in turns
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [VR-SP-05] Tests shall verify stall protection operates correctly across
+ *              all aircraft configurations
+ */
 TEST_F(EnhancedSPSTest, AcceleratedStallProtection) {
     AircraftState state = createTestState();
     
@@ -204,7 +249,15 @@ TEST_F(EnhancedSPSTest, TimingCompliance) {
     EXPECT_LT(avg_time_ms, 200.0);
 }
 
-// Test combined effects
+/**
+ * @test Verify combined effects (approach + ice + engine failure + turning)
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [VR-SP-02] Tests shall confirm no nuisance activations occur with pusher
+ *              deploying far from stall conditions
+ * @requirement [VR-SP-05] Tests shall verify stall protection operates correctly across
+ *              all aircraft configurations
+ */
 TEST_F(EnhancedSPSTest, CombinedEffects) {
     AircraftState state = createTestState();
     

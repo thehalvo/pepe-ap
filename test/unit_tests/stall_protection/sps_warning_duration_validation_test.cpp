@@ -7,7 +7,18 @@
  * "The system shall maintain at least a 3-second warning prior to entering
  * a fully stalled condition, under nominal flight conditions."
  *
- * Requirements traced:
+ * DO-178C Verification Requirements:
+ * - [VR-SP-01]: Simulator and flight tests shall induce near-stall flight conditions
+ *              and verify timely warnings and stick pusher behavior
+ * - [VR-SP-03]: Tests shall verify measured angle-of-attack at warning onset versus
+ *              actual stall angle-of-attack matches design margin
+ *
+ * Performance Requirements Verified:
+ * - [PR-SP-01]: Pre-stall warning at least 5 knots or equivalent AoA margin above stall
+ * - [PR-SP-02]: At least 3 seconds warning prior to entering fully stalled condition
+ * - [PR-SP-06]: Stall warning threshold accuracy of +/- 1 degree AoA
+ *
+ * Internal Requirements traced:
  * - STALL-2.2: 3-second warning duration validation
  * - STALL-5.1: DAL A stall protection with proper warning timing
  *
@@ -59,8 +70,9 @@ protected:
 
 /**
  * @test Single scenario validation
- * Validates that a single nominal approach-to-stall scenario provides
- * at least 3 seconds of warning
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [PR-SP-02] At least 3 seconds warning prior to fully stalled condition
  */
 TEST_F(SPSWarningDurationValidationTest, SingleScenarioValidation) {
     std::cout << "\n=== Test: Single Scenario Validation ===" << std::endl;
@@ -250,7 +262,9 @@ TEST_F(SPSWarningDurationValidationTest, FastDecelerationScenario) {
 
 /**
  * @test Warning margin validation
- * Validates that warning activates with proper margin before stall
+ * @requirement [VR-SP-03] Tests shall verify measured AoA at warning onset versus
+ *              actual stall AoA matches design margin
+ * @requirement [PR-SP-01] Pre-stall warning at least 5 knots or equivalent AoA margin above stall
  */
 TEST_F(SPSWarningDurationValidationTest, WarningMarginValidation) {
     std::cout << "\n=== Test: Warning Margin Validation ===" << std::endl;

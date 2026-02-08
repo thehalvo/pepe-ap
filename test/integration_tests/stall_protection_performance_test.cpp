@@ -1,3 +1,32 @@
+/**
+ * @file stall_protection_performance_test.cpp
+ * @brief Performance and integration tests for Stall Protection System per DO-178C
+ *
+ * This test file validates stall protection system performance including pitch rate
+ * prediction accuracy, AoA reduction rate enforcement, early intervention capability,
+ * timing requirements, and robustness to sensor noise.
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-SP-01]: Simulator and flight tests shall induce near-stall flight conditions
+ *              and verify timely warnings and stick pusher behavior
+ * - [VR-SP-02]: Tests shall confirm no nuisance activations occur with pusher deploying
+ *              far from stall conditions
+ * - [VR-SP-04]: Tests shall verify stick pusher commands reduce angle-of-attack by
+ *              at least 2 degrees per second from approach-to-stall condition
+ *
+ * Functional Requirements Verified:
+ * - [FR-SP-03]: System shall monitor pitch rates to identify approach-to-stall
+ * - [FR-SP-05]: System shall initiate corrective pitch-down commands via stick pusher
+ *
+ * Performance Requirements Verified:
+ * - [PR-SP-04]: Stick pusher shall command pitch reduction of at least 2 deg/sec
+ * - [PR-SP-05]: System shall not activate nuisance activations more than 5 deg AoA below stall
+ *
+ * Safety Requirements Verified:
+ * - [SR-SP-01]: Stall Protection logic shall be DO-178C DAL A
+ * - [SR-SP-02]: System shall achieve DO-178C MC/DC coverage
+ */
+
 #include <gtest/gtest.h>
 #include "stall_protection.h"
 #include "flight_envelope_protection.h"
@@ -93,7 +122,12 @@ TEST_F(StallProtectionPerformanceTest, PitchRateImprovedPrediction) {
     }
 }
 
-// Integration test for 2°/second AoA reduction rate enforcement
+/**
+ * @test Verify 2 deg/sec AoA reduction rate enforcement in integrated scenario
+ * @requirement [VR-SP-04] Tests shall verify stick pusher commands reduce AoA by
+ *              at least 2 degrees per second from approach-to-stall condition
+ * @requirement [PR-SP-04] Stick pusher shall command pitch reduction of at least 2 deg/sec
+ */
 TEST_F(StallProtectionPerformanceTest, AoAReductionRatePerformance) {
     AP_REQUIREMENT_TRACE("STALL-PERF-2", "Verify 2°/second AoA reduction rate is achieved by stick pusher");
     
@@ -273,7 +307,14 @@ TEST_F(StallProtectionPerformanceTest, TimingRequirements) {
         << "Total intervention time must be within 200ms per requirement";
 }
 
-// Test robustness to sensor noise
+/**
+ * @test Verify robustness to sensor noise (no nuisance activations)
+ * @requirement [VR-SP-02] Tests shall confirm no nuisance activations occur with pusher
+ *              deploying far from stall conditions
+ * @requirement [PR-SP-05] System shall not activate nuisance activations more than
+ *              5 degrees AoA below actual stall AoA
+ * @requirement [SR-SP-07] System shall prevent inadvertent stick pusher activation
+ */
 TEST_F(StallProtectionPerformanceTest, RobustnessToNoise) {
     AP_REQUIREMENT_TRACE("STALL-PERF-5", "Verify system is robust to sensor noise");
     

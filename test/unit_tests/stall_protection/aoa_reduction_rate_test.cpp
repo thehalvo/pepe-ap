@@ -1,3 +1,34 @@
+/**
+ * @file aoa_reduction_rate_test.cpp
+ * @brief Unit tests for stick pusher AoA reduction rate enforcement per DO-178C
+ *
+ * This test file validates that the stick pusher commands achieve the required
+ * 2 degrees per second angle-of-attack reduction rate across various flight
+ * conditions including varying airspeeds, AoA values, and control surface states.
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-SP-04]: Tests shall verify stick pusher commands reduce angle-of-attack by
+ *              at least 2 degrees per second from approach-to-stall condition
+ * - [VR-SP-01]: Tests shall induce near-stall flight conditions and verify timely
+ *              warnings and stick pusher behavior
+ *
+ * Functional Requirements Verified:
+ * - [FR-SP-05]: System shall initiate corrective pitch-down commands via stick pusher
+ * - [FR-SP-06]: System shall coordinate with autopilot pitch commands during stall protection
+ *
+ * Performance Requirements Verified:
+ * - [PR-SP-04]: Stick pusher shall command pitch reduction sufficient to decrease AoA
+ *              by at least 2 degrees per second from approach-to-stall condition
+ * - [PR-SP-03]: Stick pusher activation within 1 second of sustained critical AoA
+ *
+ * Safety Requirements Verified:
+ * - [SR-SP-01]: Stall Protection logic shall be DO-178C DAL A
+ * - [SR-SP-02]: System shall achieve DO-178C MC/DC coverage
+ *
+ * Design Requirements Verified:
+ * - [DR-SP-02]: Stick pusher force limits to allow pilot override
+ */
+
 #include <gtest/gtest.h>
 #include "stall_protection.h"
 #include "test_helpers.h"
@@ -36,7 +67,12 @@ protected:
     std::unique_ptr<StallProtectionSystem> sps_;
 };
 
-// Test basic 2°/second AoA reduction rate enforcement
+/**
+ * @test Verify basic 2 deg/sec AoA reduction rate enforcement
+ * @requirement [VR-SP-04] Tests shall verify stick pusher commands reduce AoA by
+ *              at least 2 degrees per second from approach-to-stall condition
+ * @requirement [PR-SP-04] Stick pusher shall command pitch reduction of at least 2 deg/sec
+ */
 TEST_F(AoAReductionRateTest, BasicAoAReductionRateEnforcement) {
     // Get into stick pusher active state
     activateStickPusher();
@@ -170,7 +206,12 @@ TEST_F(AoAReductionRateTest, RateEnforcementOnlyWhenPusherActive) {
     EXPECT_LE(std::abs(protected_commands.elevator - commands.elevator), 0.5);
 }
 
-// Test coordination with pilot inputs
+/**
+ * @test Verify AoA reduction rate enforcement overrides pilot pull-up input
+ * @requirement [VR-SP-04] Tests shall verify stick pusher commands reduce AoA by
+ *              at least 2 degrees per second from approach-to-stall condition
+ * @requirement [FR-SP-06] System shall coordinate with autopilot pitch commands
+ */
 TEST_F(AoAReductionRateTest, PilotInputCoordination) {
     activateStickPusher();
     
@@ -316,7 +357,12 @@ TEST_F(AoAReductionRateTest, ControlSurfaceCoordination) {
     EXPECT_LE(std::abs(protected_commands.rudder - commands.rudder), 0.2);
 }
 
-// Test ACTUAL measured AoA reduction rate over time
+/**
+ * @test Verify actual measured AoA reduction rate over time meets 2 deg/sec requirement
+ * @requirement [VR-SP-04] Tests shall verify stick pusher commands reduce AoA by
+ *              at least 2 degrees per second from approach-to-stall condition
+ * @requirement [PR-SP-04] Stick pusher shall command pitch reduction of at least 2 deg/sec
+ */
 TEST_F(AoAReductionRateTest, MeasuredAoAReductionRateValidation) {
     // Get into stick pusher active state
     activateStickPusher();
@@ -486,7 +532,11 @@ TEST_F(AoAReductionRateTest, MetricsRecordingForCertification) {
     SUCCEED() << "Metrics recording completed successfully";
 }
 
-// Test sustained AoA reduction rate over extended period
+/**
+ * @test Verify sustained AoA reduction rate over extended period
+ * @requirement [VR-SP-04] Tests shall verify stick pusher commands reduce AoA by
+ *              at least 2 degrees per second from approach-to-stall condition
+ */
 TEST_F(AoAReductionRateTest, SustainedAoAReductionRate) {
     activateStickPusher();
 

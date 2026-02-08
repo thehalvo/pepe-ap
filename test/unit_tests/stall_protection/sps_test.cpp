@@ -1,3 +1,35 @@
+/**
+ * @file sps_test.cpp
+ * @brief Unit tests for Stall Protection System core functionality per DO-178C
+ *
+ * This test file validates stall protection system behavior including approach-to-stall
+ * detection, stall warning (stick shaker), stall protection (stick pusher), and recovery
+ * as required by the Stall Protection requirements:
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-SP-01]: Simulator and flight tests shall induce near-stall flight conditions
+ *              and verify timely warnings and stick pusher behavior
+ * - [VR-SP-02]: Tests shall confirm no nuisance activations occur with pusher deploying
+ *              far from stall conditions
+ * - [VR-SP-03]: Tests shall verify measured angle-of-attack at warning onset versus
+ *              actual stall angle-of-attack matches design margin
+ *
+ * Functional Requirements Verified:
+ * - [FR-SP-01]: System shall monitor angle-of-attack to identify approach-to-stall and stall events
+ * - [FR-SP-04]: System shall provide stick shaker alerts when approach-to-stall detected
+ * - [FR-SP-05]: System shall initiate corrective pitch-down commands via stick pusher
+ * - [FR-SP-06]: System shall coordinate with autopilot pitch commands during stall protection
+ *
+ * Performance Requirements Verified:
+ * - [PR-SP-01]: Pre-stall warning at least 5 knots or equivalent AoA margin above stall
+ * - [PR-SP-02]: At least 3 seconds warning prior to fully stalled condition
+ * - [PR-SP-03]: Stick pusher activation within 1 second of sustained critical AoA exceedance
+ *
+ * Safety Requirements Verified:
+ * - [SR-SP-01]: Stall Protection logic shall be DO-178C DAL A
+ * - [SR-SP-07]: System shall prevent inadvertent stick pusher activation
+ */
+
 #include "stall_protection.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
@@ -100,7 +132,12 @@ TEST_F(StallProtectionTest, Initialization) {
     EXPECT_DOUBLE_EQ(pusher.force, 0.0);
 }
 
-// Test normal operation
+/**
+ * @test Verify normal operation with no spurious warnings
+ * @requirement [VR-SP-02] Tests shall confirm no nuisance activations occur with pusher
+ *              deploying far from stall conditions
+ * @requirement [SR-SP-07] System shall prevent inadvertent stick pusher activation
+ */
 TEST_F(StallProtectionTest, NormalOperation) {
     // Create a normal aircraft state
     AircraftState state = createNormalAircraftState();
@@ -128,7 +165,12 @@ TEST_F(StallProtectionTest, NormalOperation) {
     EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
 }
 
-// Test approach to stall
+/**
+ * @test Verify approach-to-stall detection
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [FR-SP-01] System shall monitor angle-of-attack to identify approach-to-stall
+ */
 TEST_F(StallProtectionTest, ApproachToStall) {
     // Get a standard SPS implementation
     auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
@@ -167,7 +209,15 @@ TEST_F(StallProtectionTest, ApproachToStall) {
     EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
 }
 
-// Test stall warning
+/**
+ * @test Verify stall warning activation with stick shaker
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [VR-SP-03] Tests shall verify measured AoA at warning onset versus actual
+ *              stall AoA matches design margin
+ * @requirement [FR-SP-04] System shall provide stick shaker alerts when approach-to-stall detected
+ * @requirement [PR-SP-01] Pre-stall warning at least 5 knots or equivalent AoA margin above stall
+ */
 TEST_F(StallProtectionTest, StallWarning) {
     // Get a standard SPS implementation
     auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
@@ -223,7 +273,13 @@ TEST_F(StallProtectionTest, StallWarning) {
     EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
 }
 
-// Test stall protection
+/**
+ * @test Verify stall protection with stick pusher activation
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [FR-SP-05] System shall initiate corrective pitch-down commands via stick pusher
+ * @requirement [FR-SP-06] System shall coordinate with autopilot pitch commands during stall protection
+ */
 TEST_F(StallProtectionTest, StallProtection) {
     // Get a standard SPS implementation
     auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
@@ -266,7 +322,12 @@ TEST_F(StallProtectionTest, StallProtection) {
     EXPECT_NEAR(protected_cmds.aileron, original_cmds.aileron * 0.5, 0.01);
 }
 
-// Test stalled condition
+/**
+ * @test Verify stalled condition detection and maximum stick pusher response
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [FR-SP-05] System shall initiate corrective pitch-down commands via stick pusher
+ */
 TEST_F(StallProtectionTest, StalledCondition) {
     // Create a state with AoA beyond the stall threshold
     AircraftState state = createHighAoAState(17.0); // Well above the default stall AoA
@@ -300,7 +361,12 @@ TEST_F(StallProtectionTest, StalledCondition) {
     EXPECT_NEAR(protected_cmds.aileron, original_cmds.aileron * 0.5, 0.01);
 }
 
-// Test recovery from stall
+/**
+ * @test Verify recovery from stall through all protection states
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [FR-SP-01] System shall monitor AoA to identify stall events
+ */
 TEST_F(StallProtectionTest, StallRecovery) {
     // First put the aircraft into a stall
     AircraftState stalled_state = createHighAoAState(17.0);
@@ -397,7 +463,12 @@ TEST_F(StallProtectionTest, DisablingSPS) {
     EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
 }
 
-// Test timing requirements for stall warning
+/**
+ * @test Verify 3-second warning timing requirement before stall
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [PR-SP-02] At least 3 seconds warning prior to entering fully stalled condition
+ */
 TEST_F(StallProtectionTest, TimingRequirements) {
     // Per requirements, the stall warning system must provide at least 3 seconds warning
     // before entering a fully stalled condition, under nominal flight conditions
@@ -463,7 +534,12 @@ TEST_F(StallProtectionTest, TimingRequirements) {
         << " seconds, which is less than the required 3 seconds";
 }
 
-// Test stick pusher activation timing
+/**
+ * @test Verify stick pusher activation within 1 second of sustained critical AoA
+ * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
+ *              timely warnings and stick pusher behavior
+ * @requirement [PR-SP-03] Stick pusher activation within 1 second of sustained critical AoA exceedance
+ */
 TEST_F(StallProtectionTest, StickPusherTiming) {
     // According to requirements (5.2), if the pilot does not correct the approach to stall,
     // a stick pusher command shall activate within 1 second of sustained critical AoA exceedance
