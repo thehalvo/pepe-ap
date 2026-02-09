@@ -1,6 +1,22 @@
 #ifndef FCC_CHANNEL_FAILOVER_TRANSIENT_VALIDATOR_H
 #define FCC_CHANNEL_FAILOVER_TRANSIENT_VALIDATOR_H
 
+/**
+ * @file fcc_channel_failover_transient_validator.h
+ * @brief Transient Validation for FCC Channel Failover Events
+ *
+ * DO-178C DAL A Verification Evidence:
+ * - [VR-FCC-04]: Fault injection tests shall demonstrate correct channel failover
+ *                with no unintended control surface commands
+ * - [SR-FCC-05]: System shall continue providing valid control commands from healthy
+ *                channels without significant transient disruptions
+ * - [SR-FCC-07]: System shall not produce uncommanded control surface movements
+ *                exceeding +/- 2 degrees during channel failover
+ *
+ * This module provides explicit quantitative validation criteria for FCC channel
+ * failover transients as required for DO-178C DAL A compliance.
+ */
+
 #include "ap_types.h"
 #include "control_laws.h"
 #include "certification.h"
@@ -133,13 +149,18 @@ struct FCCFailoverTransientValidationReport {
  * This validator formally defines what "without significant transient disruptions"
  * means in measurable, quantitative terms for DO-178C DAL A compliance.
  *
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ * @requirement [SR-FCC-07] System shall not produce uncommanded control surface
+ *              movements exceeding +/- 2 degrees during channel failover
+ *
  * Key Requirements Addressed:
  * - FCC-1.3: "If one channel fails or exhibits anomalous behavior, the healthy
  *            channel(s) shall continue providing valid control commands without
  *            significant transient disruptions."
  * - FCC-1.3.3: "The FCCs shall detect input data discrepancies (e.g., sensor mismatch)
  *              within 100 ms of occurrence and automatically switch to a fallback mode"
- * - Section 2.2: "no uncommanded attitude changes > ±5°"
+ * - Section 2.2: "no uncommanded attitude changes > +/- 5 degrees"
  *
  * DAL: A (catastrophic failure condition)
  */
@@ -413,6 +434,9 @@ private:
 } // namespace ap
 
 // Requirement traceability for DO-178C DAL A compliance
+AP_REQUIREMENT_TRACE("VR-FCC-04", "Fault injection tests shall demonstrate correct channel failover with no unintended control surface commands");
+AP_REQUIREMENT_TRACE("SR-FCC-05", "System shall continue providing valid control commands without significant transient disruptions");
+AP_REQUIREMENT_TRACE("SR-FCC-07", "System shall not produce uncommanded control surface movements exceeding +/- 2 degrees during failover");
 AP_REQUIREMENT_TRACE("FCC-1.3", "Channel failover without significant transient disruptions");
 AP_REQUIREMENT_TRACE("FCC-1.3.1", "Redundant Channel Architecture");
 AP_REQUIREMENT_TRACE("FCC-1.3.2", "Control surface rate limits during failover");

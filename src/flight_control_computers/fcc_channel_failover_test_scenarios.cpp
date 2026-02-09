@@ -1,3 +1,21 @@
+/**
+ * @file fcc_channel_failover_test_scenarios.cpp
+ * @brief Implementation of Fault Injection and Channel Failover Test Scenarios
+ *
+ * DO-178C DAL A/B Verification Evidence:
+ * - [VR-FCC-04]: Fault injection tests shall demonstrate correct channel failover
+ *                with no unintended control surface commands
+ * - [SR-FCC-05]: System shall continue providing valid control commands from healthy
+ *                channels without significant transient disruptions
+ * - [SR-FCC-06]: System shall detect and isolate failed channels within 200ms
+ * - [SR-FCC-07]: System shall not produce uncommanded control surface movements
+ *                exceeding +/- 2 degrees during channel failover
+ *
+ * This implementation provides fault injection test scenarios including total failure,
+ * Byzantine failure, intermittent failures, timing violations, and simultaneous
+ * multi-channel failures to validate FCC redundancy management.
+ */
+
 #include "fcc_channel_failover_test_scenarios.h"
 #include <algorithm>
 #include <numeric>

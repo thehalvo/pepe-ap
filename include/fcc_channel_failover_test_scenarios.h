@@ -1,6 +1,24 @@
 #ifndef FCC_CHANNEL_FAILOVER_TEST_SCENARIOS_H
 #define FCC_CHANNEL_FAILOVER_TEST_SCENARIOS_H
 
+/**
+ * @file fcc_channel_failover_test_scenarios.h
+ * @brief Fault Injection and Channel Failover Test Scenarios for FCC
+ *
+ * DO-178C DAL A/B Verification Evidence:
+ * - [VR-FCC-04]: Fault injection tests shall demonstrate correct channel failover
+ *                with no unintended control surface commands
+ * - [SR-FCC-05]: System shall continue providing valid control commands from healthy
+ *                channels without significant transient disruptions when one channel
+ *                fails or exhibits anomalous behavior
+ * - [SR-FCC-06]: System shall detect and isolate failed channels within 200ms
+ * - [SR-FCC-07]: System shall not produce uncommanded control surface movements
+ *                exceeding +/- 2 degrees during channel failover
+ *
+ * This module provides fault injection test scenarios to validate FCC channel
+ * failover behavior under various failure conditions per DO-178C requirements.
+ */
+
 #include <memory>
 #include <vector>
 #include <string>
@@ -126,8 +144,15 @@ struct FailoverTestResults {
 /**
  * @brief Channel Failover Test Scenarios
  *
- * Comprehensive test scenarios for validating FCC channel failover
- * behavior under various failure conditions per DO-178C requirements.
+ * Test scenarios for validating FCC channel failover behavior under
+ * various failure conditions per DO-178C requirements.
+ *
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ * @requirement [SR-FCC-05] System shall continue providing valid control commands
+ *              from healthy channels without significant transient disruptions
+ * @requirement [SR-FCC-07] System shall not produce uncommanded control surface
+ *              movements exceeding +/- 2 degrees during channel failover
  *
  * DAL: A (critical for redundancy validation)
  */

@@ -1,6 +1,22 @@
 #ifndef FCC_MCDC_COVERAGE_REPORTER_H
 #define FCC_MCDC_COVERAGE_REPORTER_H
 
+/**
+ * @file fcc_mcdc_coverage_reporter.h
+ * @brief MC/DC Coverage Reporter for Flight Control Computer
+ *
+ * DO-178C DAL A/B Verification Evidence:
+ * - [VR-FCC-02]: Structural coverage analysis shall meet DO-178C DAL A/B guidelines
+ *                with no missed or partial paths for flight-critical logic
+ * - [DR-FCC-02]: Software shall achieve MC/DC (Modified Condition/Decision Coverage)
+ *                for DAL A allocation
+ * - [CR-SW-01]: All DAL A software modules shall achieve MC/DC structural coverage
+ *
+ * This module provides MC/DC coverage tracking and reporting for DO-178C
+ * certification. MC/DC requires demonstrating that each condition in a decision
+ * independently affects the decision outcome.
+ */
+
 #include "ap_types.h"
 #include "certification.h"
 #include <chrono>
@@ -80,11 +96,15 @@ struct MCDCCoverageStatistics {
 
 /**
  * @brief FCC MC/DC Coverage Reporter
- * 
- * Tracks and reports Modified Condition/Decision Coverage (MC/DC) 
- * for DO-178C DAL A compliance. MC/DC requires showing that each 
+ *
+ * Tracks and reports Modified Condition/Decision Coverage (MC/DC)
+ * for DO-178C DAL A compliance. MC/DC requires showing that each
  * condition independently affects the decision outcome.
- * 
+ *
+ * @requirement [VR-FCC-02] Structural coverage analysis shall meet DO-178C DAL A/B
+ *              guidelines with no missed or partial paths for flight-critical logic
+ * @requirement [DR-FCC-02] Software shall achieve MC/DC for DAL A allocation
+ *
  * DAL: A (certification-critical)
  */
 class FCCMCDCCoverageReporter {

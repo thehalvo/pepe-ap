@@ -1,6 +1,22 @@
 #ifndef FCC_STRUCTURAL_COVERAGE_TOOLS_INTEGRATION_H
 #define FCC_STRUCTURAL_COVERAGE_TOOLS_INTEGRATION_H
 
+/**
+ * @file fcc_structural_coverage_tools_integration.h
+ * @brief Structural Coverage Tools Integration for Flight Control Computer
+ *
+ * DO-178C DAL A/B Verification Evidence:
+ * - [VR-FCC-02]: Structural coverage analysis shall meet DO-178C DAL A/B guidelines
+ *                with no missed or partial paths for flight-critical logic
+ * - [CR-SW-01]: All DAL A software modules shall achieve MC/DC structural coverage
+ * - [CR-SW-02]: All DAL B software modules shall achieve Decision Coverage with MC/DC recommended
+ * - [CR-DEL-02]: Structural Coverage Analysis Report ensuring DO-178C objectives are met
+ *
+ * This module provides integration with industry-standard structural coverage
+ * analysis tools (gcov, LCOV, BullseyeCoverage, VectorCAST, LDRA) to support
+ * DO-178C certification requirements for DAL A/B flight-critical software.
+ */
+
 #include <memory>
 #include <vector>
 #include <string>
@@ -111,9 +127,13 @@ struct CoverageSession {
 /**
  * @brief FCC Structural Coverage Tools Integration
  *
- * Provides comprehensive integration with various structural coverage
- * analysis tools to support DO-178C certification requirements for
- * Flight Control Computer software.
+ * Provides integration with various structural coverage analysis tools
+ * to support DO-178C certification requirements for Flight Control
+ * Computer software.
+ *
+ * @requirement [VR-FCC-02] Structural coverage analysis shall meet DO-178C DAL A/B
+ *              guidelines with no missed or partial paths for flight-critical logic
+ * @requirement [DR-FCC-02] Software shall achieve MC/DC for DAL A allocation
  *
  * DAL: A (certification-critical tooling)
  */

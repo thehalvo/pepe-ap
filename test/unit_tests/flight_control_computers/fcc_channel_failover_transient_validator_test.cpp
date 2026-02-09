@@ -1,3 +1,18 @@
+/**
+ * @file fcc_channel_failover_transient_validator_test.cpp
+ * @brief Tests for FCC Channel Failover Transient Validation
+ *
+ * DO-178C DAL A Verification Evidence:
+ * - [VR-FCC-04]: Fault injection tests shall demonstrate correct channel failover
+ *                with no unintended control surface commands
+ * - [SR-FCC-07]: System shall not produce uncommanded control surface movements
+ *                exceeding +/- 2 degrees during channel failover
+ * - [SR-FCC-06]: System shall detect and isolate failed channels within 200ms
+ *
+ * This test suite validates that channel failover transients remain within
+ * acceptable limits as defined by DO-178C DAL A requirements.
+ */
+
 #include <gtest/gtest.h>
 #include "fcc_channel_failover_transient_validator.h"
 #include "control_laws.h"
@@ -8,6 +23,9 @@ using namespace ap;
 
 /**
  * @brief Test fixture for FCC Channel Failover Transient Validator
+ *
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
  *
  * Tests explicit quantitative validation criteria for DO-178C DAL A compliance
  */
@@ -71,7 +89,14 @@ TEST_F(FCCChannelFailoverTransientValidatorTest, CustomCriteriaConfiguration) {
     EXPECT_EQ(updated.max_pitch_excursion_deg, 3.0);
 }
 
-// Requirement: FCC-1.3.2 - Control surface rate limit validation
+/**
+ * @test Elevator rate limit compliance during failover
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ * @requirement [SR-FCC-07] System shall not produce uncommanded control surface
+ *              movements exceeding +/- 2 degrees during channel failover
+ * Requirement: FCC-1.3.2 - Control surface rate limit validation
+ */
 TEST_F(FCCChannelFailoverTransientValidatorTest, ElevatorRateLimitCompliance) {
     auto detection_time = std::chrono::steady_clock::now();
     validator_->startFailoverValidation(0, 1, initial_commands_, detection_time);
@@ -317,7 +342,12 @@ TEST_F(FCCChannelFailoverTransientValidatorTest, DeflectionChangeViolation) {
     EXPECT_FALSE(report.overall_pass);
 }
 
-// Requirement: FCC-1.3 - Complete failover validation with all criteria
+/**
+ * @test Complete failover validation with all criteria
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ * Requirement: FCC-1.3 - Complete failover validation with all criteria
+ */
 TEST_F(FCCChannelFailoverTransientValidatorTest, CompleteFailoverValidation) {
     auto detection_time = std::chrono::steady_clock::now();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));  // 50ms detection
@@ -403,7 +433,12 @@ TEST_F(FCCChannelFailoverTransientValidatorTest, ViolationCallback) {
     validator_->endFailoverValidation(current_commands, current_attitude);
 }
 
-// Requirement: FCC-1.3 - Certification evidence generation
+/**
+ * @test Certification evidence generation for failover validation
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ * Requirement: FCC-1.3 - Certification evidence generation
+ */
 TEST_F(FCCChannelFailoverTransientValidatorTest, CertificationEvidenceGeneration) {
     // Perform several failovers
     for (int i = 0; i < 5; ++i) {

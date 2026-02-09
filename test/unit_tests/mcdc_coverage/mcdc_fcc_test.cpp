@@ -1,16 +1,23 @@
 /**
  * @file mcdc_fcc_test.cpp
  * @brief MC/DC Coverage Tests for Flight Control Computers (DAL A)
- * 
+ *
+ * DO-178C DAL A Verification Evidence:
+ * - [VR-FCC-02]: Structural coverage analysis shall meet DO-178C DAL A/B guidelines
+ *                with no missed or partial paths for flight-critical logic
+ * - [DR-FCC-02]: Software shall achieve MC/DC (Modified Condition/Decision Coverage)
+ *                for DAL A allocation
+ * - [CR-SW-01]: All DAL A software modules shall achieve MC/DC structural coverage
+ *
  * This test suite is designed to achieve 100% Modified Condition/Decision Coverage
  * as required by DO-178C for Design Assurance Level A software.
- * 
+ *
  * Test objectives:
  * - Exercise all decision outcomes in FCC control logic
  * - Ensure each condition independently affects decision outcomes
  * - Verify redundancy management and fault detection
  * - Validate timing requirements for control loops and fault detection
- * 
+ *
  * Requirements traced:
  * - FCC-1.1: Real-time control law execution
  * - FCC-1.2: Sensor input processing and validation
@@ -82,9 +89,13 @@ protected:
 
 /**
  * @test MC/DC Test for Control Law Selection
+ * @requirement [VR-FCC-02] Structural coverage analysis shall meet DO-178C DAL A/B
+ *              guidelines with no missed or partial paths for flight-critical logic
+ * @requirement [DR-FCC-02] Software shall achieve MC/DC for DAL A allocation
+ *
  * Tests control law selection based on flight phase and mode
- * 
- * Decision: (altitude_hold_mode && altitude_error_small) ? altitude_hold_law : 
+ *
+ * Decision: (altitude_hold_mode && altitude_error_small) ? altitude_hold_law :
  *           (heading_hold_mode && heading_error_small) ? heading_hold_law : manual_law
  */
 TEST_F(MCDCFlightControlComputerTest, ControlLawSelection_MCDC) {
@@ -125,8 +136,11 @@ TEST_F(MCDCFlightControlComputerTest, ControlLawSelection_MCDC) {
 
 /**
  * @test MC/DC Test for Sensor Input Validation
+ * @requirement [VR-FCC-02] Structural coverage analysis shall meet DO-178C DAL A/B
+ *              guidelines with no missed or partial paths for flight-critical logic
+ *
  * Tests sensor validation and fault detection logic
- * 
+ *
  * Decision: (sensor_valid && value_in_range && rate_check_passed && cross_check_passed) ? use_sensor : use_backup
  */
 TEST_F(MCDCFlightControlComputerTest, SensorInputValidation_MCDC) {
@@ -178,10 +192,15 @@ TEST_F(MCDCFlightControlComputerTest, SensorInputValidation_MCDC) {
 
 /**
  * @test MC/DC Test for Cross-Channel Comparison
+ * @requirement [VR-FCC-02] Structural coverage analysis shall meet DO-178C DAL A/B
+ *              guidelines with no missed or partial paths for flight-critical logic
+ * @requirement [SR-FCC-02] System shall implement cross-check logic comparing
+ *              critical parameters between redundant channels
+ *
  * Tests redundancy manager cross-channel comparison logic
- * 
- * Decision: (primary_valid && secondary_valid && channels_agree) ? dual_channel : 
- *           (primary_valid && !secondary_valid) ? primary_only : 
+ *
+ * Decision: (primary_valid && secondary_valid && channels_agree) ? dual_channel :
+ *           (primary_valid && !secondary_valid) ? primary_only :
  *           (!primary_valid && secondary_valid) ? secondary_only : failed
  */
 TEST_F(MCDCFlightControlComputerTest, CrossChannelComparison_MCDC) {

@@ -1,3 +1,22 @@
+/**
+ * @file fcc_safety_redundancy_test.cpp
+ * @brief Safety and Redundancy Tests for Flight Control Computer
+ *
+ * DO-178C DAL A Verification Evidence:
+ * - [VR-FCC-04]: Fault injection tests shall demonstrate correct channel failover
+ *                with no unintended control surface commands
+ * - [SR-FCC-01]: System shall operate in at least dual-redundant configuration
+ * - [SR-FCC-02]: System shall implement cross-check logic comparing critical
+ *                parameters between redundant channels
+ * - [SR-FCC-03]: System shall detect input data discrepancies within 100ms
+ * - [SR-FCC-05]: System shall continue providing valid control commands from healthy
+ *                channels without significant transient disruptions
+ * - [SR-FCC-06]: System shall detect and isolate failed channels within 200ms
+ *
+ * This test suite validates FCC redundancy management, cross-channel comparison,
+ * fault detection timing, and channel failover behavior.
+ */
+
 #include <gtest/gtest.h>
 #include "redundancy_manager.h"
 #include "fault_detection_timing_monitor.h"
@@ -8,6 +27,12 @@
 
 using namespace ap;
 
+/**
+ * @brief Test fixture for FCC Safety and Redundancy Testing
+ *
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ */
 class FCCSafetyRedundancyTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -93,7 +118,13 @@ TEST_F(FCCSafetyRedundancyTest, FaultDetectionTimingRequirement) {
     }
 }
 
-// Test 3: Channel failover transient analysis
+/**
+ * @test Test 3: Channel failover transient analysis
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ * @requirement [SR-FCC-07] System shall not produce uncommanded control surface
+ *              movements exceeding +/- 2 degrees during channel failover
+ */
 TEST_F(FCCSafetyRedundancyTest, ChannelFailoverTransientAnalysis) {
     const ChannelFailoverTransientAnalyzer& transient_analyzer = redundancy_manager_->getTransientAnalyzer();
     
@@ -120,7 +151,12 @@ TEST_F(FCCSafetyRedundancyTest, ChannelFailoverTransientAnalysis) {
     EXPECT_LE(optimal_duration, ChannelFailoverTransientAnalyzer::MAX_TRANSIENT_DURATION_MS);
 }
 
-// Test 4: Forced channel failover with timing and transient validation
+/**
+ * @test Test 4: Forced channel failover with timing and transient validation
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ * @requirement [SR-FCC-06] System shall detect and isolate failed channels within 200ms
+ */
 TEST_F(FCCSafetyRedundancyTest, ForcedChannelFailoverValidation) {
     // Process some data first to establish channel states
     SensorData sensor_data;
@@ -162,7 +198,13 @@ TEST_F(FCCSafetyRedundancyTest, ForcedChannelFailoverValidation) {
     EXPECT_LE(transient_metrics.max_throttle_transient, 5.0);
 }
 
-// Test 5: Multiple rapid failovers stress test
+/**
+ * @test Test 5: Multiple rapid failovers stress test
+ * @requirement [VR-FCC-04] Fault injection tests shall demonstrate correct channel
+ *              failover with no unintended control surface commands
+ * @requirement [SR-FCC-05] System shall continue providing valid control commands
+ *              from healthy channels without significant transient disruptions
+ */
 TEST_F(FCCSafetyRedundancyTest, RapidFailoverStressTest) {
     SensorData sensor_data;
     sensor_data.airspeed = 250.0;

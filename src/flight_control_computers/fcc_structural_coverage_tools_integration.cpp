@@ -1,3 +1,19 @@
+/**
+ * @file fcc_structural_coverage_tools_integration.cpp
+ * @brief Implementation of Structural Coverage Tools Integration for FCC
+ *
+ * DO-178C DAL A/B Verification Evidence:
+ * - [VR-FCC-02]: Structural coverage analysis shall meet DO-178C DAL A/B guidelines
+ *                with no missed or partial paths for flight-critical logic
+ * - [CR-SW-01]: All DAL A software modules shall achieve MC/DC structural coverage
+ * - [CR-SW-02]: All DAL B software modules shall achieve Decision Coverage
+ * - [CR-DEL-02]: Structural Coverage Analysis Report ensuring DO-178C objectives
+ *
+ * This implementation integrates with industry-standard coverage tools (gcov, LCOV,
+ * BullseyeCoverage, VectorCAST, LDRA) to collect, analyze, and report structural
+ * coverage metrics for DO-178C certification.
+ */
+
 #include "fcc_structural_coverage_tools_integration.h"
 #include <algorithm>
 #include <fstream>
