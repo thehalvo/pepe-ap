@@ -4,10 +4,21 @@
  * @file formal_error_handling_path_coverage_verification.h
  * @brief Formal Error-Handling Path Coverage Verification Framework
  *
- * This framework provides comprehensive verification of error-handling paths
+ * DO-178C Verification Requirement Traceability:
+ * - [VR-SIF-02]: Decision coverage or MC/DC coverage in sensor-interface modules shall
+ *                verify all error-handling and fallback paths for DAL B or DAL A
+ *
+ * This framework provides verification of error-handling paths
  * in sensor interfaces and data fusion components. It ensures complete coverage
  * of all error conditions, exception paths, and recovery mechanisms as required
  * by DO-178C DAL A/B certification.
+ *
+ * Related Requirements:
+ * - [SR-SIF-01]: Software shall meet DO-178C DAL B for safety-critical sensor data
+ * - [SR-SIF-02]: Software shall meet DO-178C DAL A for advanced corrections
+ * - [DR-SIF-01]: System shall implement input validation including range checks
+ * - [CR-SW-01]: All DAL A software modules shall achieve MC/DC structural coverage
+ * - [CR-SW-02]: All DAL B software modules shall achieve Decision Coverage
  *
  * Requirements addressed:
  * - Sensor Interfaces & Data Fusion: Formal error-handling path coverage verification

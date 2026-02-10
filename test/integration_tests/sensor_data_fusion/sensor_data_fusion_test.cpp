@@ -1,3 +1,28 @@
+/**
+ * @file sensor_data_fusion_test.cpp
+ * @brief Integration Tests for Sensor Data Fusion per DO-178C VR-SIF-03
+ *
+ * DO-178C Verification Requirement Traceability:
+ * - [VR-SIF-03]: Acceptance testing shall verify fused attitude and airspeed remain within
+ *                specified tolerances of reference instrumentation across the test flight envelope
+ *
+ * Related Requirements:
+ * - [FR-SIF-05]: System shall implement data fusion to filter and reconcile sensor discrepancies
+ * - [FR-SIF-08]: System shall provide fused state estimates including attitude and air data
+ * - [PR-SIF-02]: System shall maintain airspeed measurement accuracy of +/- 3 knots
+ * - [PR-SIF-04]: System shall maintain sensor pipeline latency < 50ms
+ * - [PR-SIF-06]: System shall maintain attitude estimation accuracy of +/- 0.5 degrees
+ * - [PR-SIF-07]: System shall maintain heading estimation accuracy of +/- 1 degree
+ * - [SR-SIF-06]: System shall implement sensor voting logic for redundant inputs
+ *
+ * Test Coverage:
+ * - Fused airspeed accuracy validation against +/- 3 knots tolerance
+ * - Fused attitude accuracy validation against +/- 0.5 degrees tolerance
+ * - Sensor pipeline latency validation against 50ms requirement
+ * - Data fusion process validation with disagreeing sensors
+ * - Sensor failure detection and fallback validation
+ */
+
 #include "../test_fixtures.h"
 #include "sensor_interface.h"
 #include "data_fusion.h"
@@ -259,10 +284,14 @@ protected:
 };
 
 /**
- * @brief Test sensor validation according to section 3.1
- * 
+ * @brief Test sensor validation per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused attitude and airspeed
+ *              remain within specified tolerances
+ * @requirement [SR-SIF-06] System shall implement sensor voting logic for redundant inputs
+ * @requirement [FR-SIF-04] System shall provide at least two independent sources for critical sensors
+ *
  * Verifies that the sensor interface correctly validates sensor data
- * and handles redundant sensors.
+ * and handles redundant sensors for fused state accuracy.
  */
 TEST_F(SensorDataFusionIntegrationTest, SensorDataValidation) {
     // Test initial state - we should have valid sensors
@@ -305,10 +334,15 @@ TEST_F(SensorDataFusionIntegrationTest, SensorDataValidation) {
 }
 
 /**
- * @brief Test data fusion process according to section 3.1
- * 
+ * @brief Test data fusion process per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused attitude and airspeed
+ *              remain within specified tolerances of reference instrumentation
+ * @requirement [FR-SIF-05] System shall implement data fusion to reconcile sensor discrepancies
+ * @requirement [FR-SIF-08] System shall provide fused state estimates including attitude and air data
+ *
  * Verifies that the data fusion process correctly combines data
- * from multiple sensors to provide a coherent aircraft state.
+ * from multiple sensors to provide a coherent aircraft state with
+ * fused attitude and airspeed within specified tolerances.
  */
 TEST_F(SensorDataFusionIntegrationTest, DataFusionProcess) {
     // Get the initial fused state
@@ -380,10 +414,14 @@ TEST_F(SensorDataFusionIntegrationTest, DataFusionProcess) {
 }
 
 /**
- * @brief Test sensor failure detection according to section 3.1
- * 
+ * @brief Test sensor failure detection per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused attitude and airspeed accuracy
+ * @requirement [FR-SIF-07] System shall trigger fallback data sources when invalid data detected
+ * @requirement [PR-SIF-05] System shall flag invalid sensor data within 200ms of occurrence
+ *
  * Verifies that the sensor interface correctly detects and flags
- * failed sensors, and falls back to alternate data sources.
+ * failed sensors, and falls back to alternate data sources while
+ * maintaining fused state accuracy requirements.
  */
 TEST_F(SensorDataFusionIntegrationTest, SensorFailureDetection) {
     // Get initial sensor data
@@ -453,10 +491,13 @@ TEST_F(SensorDataFusionIntegrationTest, SensorFailureDetection) {
 }
 
 /**
- * @brief Test update rate requirements according to section 3.2
- * 
+ * @brief Test update rate requirements per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused state across test flight envelope
+ * @requirement [PR-SIF-01] System shall process sensor data at minimum 40 Hz
+ *
  * Verifies that the sensor data is processed at the required minimum
- * rate of 40 Hz to support stable autopilot control loops.
+ * rate of 40 Hz to support stable autopilot control loops and maintain
+ * fused state accuracy.
  */
 TEST_F(SensorDataFusionIntegrationTest, UpdateRateRequirements) {
     // We'll perform multiple updates and measure the time
@@ -489,10 +530,13 @@ TEST_F(SensorDataFusionIntegrationTest, UpdateRateRequirements) {
 }
 
 /**
- * @brief Test accuracy tolerances according to section 3.2
- * 
+ * @brief Test accuracy tolerances per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused attitude and airspeed remain
+ *              within specified tolerances of reference instrumentation
+ * @requirement [PR-SIF-02] System shall maintain airspeed measurement accuracy of +/- 3 knots
+ *
  * Verifies that the data fusion system meets the specified accuracy
- * tolerances for airspeed measurement.
+ * tolerances for airspeed measurement per VR-SIF-03 acceptance criteria.
  */
 TEST_F(SensorDataFusionIntegrationTest, AccuracyTolerances) {
     // Requirement 3.2 specifies ±3 knots error in airspeed measurement
@@ -533,10 +577,13 @@ TEST_F(SensorDataFusionIntegrationTest, AccuracyTolerances) {
 }
 
 /**
- * @brief Test sensor pipeline latency according to section 3.2
- * 
+ * @brief Test sensor pipeline latency per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused attitude and airspeed
+ *              across entire test flight envelope
+ * @requirement [PR-SIF-04] System shall maintain sensor pipeline latency < 50ms
+ *
  * Verifies that the end-to-end sensor pipeline latency from raw
- * sensor reading to fused state variable is within the required limit.
+ * sensor reading to fused state variable is within the 50ms requirement.
  */
 TEST_F(SensorDataFusionIntegrationTest, SensorPipelineLatency) {
     // Record start time

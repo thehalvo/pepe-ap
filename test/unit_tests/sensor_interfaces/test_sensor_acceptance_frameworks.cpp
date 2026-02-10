@@ -1,8 +1,27 @@
 /**
  * @file test_sensor_acceptance_frameworks.cpp
- * @brief Unit tests for sensor acceptance criteria frameworks
+ * @brief Unit tests for sensor acceptance criteria frameworks per DO-178C VR-SIF-02
  *
- * Tests the three newly implemented frameworks:
+ * DO-178C Verification Requirement Traceability:
+ * - [VR-SIF-02]: Decision coverage or MC/DC coverage in sensor-interface modules shall
+ *                verify all error-handling and fallback paths for DAL B or DAL A
+ *
+ * Related Requirements:
+ * - [SR-SIF-01]: Software shall meet DO-178C DAL B for safety-critical sensor data
+ * - [SR-SIF-02]: Software shall meet DO-178C DAL A for advanced corrections
+ * - [DR-SIF-01]: System shall implement input validation including range checks,
+ *                rate-of-change checks, and cross-sensor comparisons
+ * - [CR-SW-01]: All DAL A software modules shall achieve MC/DC structural coverage
+ * - [CR-SW-02]: All DAL B software modules shall achieve Decision Coverage
+ *
+ * Test Coverage:
+ * - Sensor fault injection framework verification
+ * - Reference instrumentation comparison framework
+ * - Formal error-handling path coverage verification
+ * - MC/DC coverage of sensor validation decisions
+ * - DO-178C certification evidence collection
+ *
+ * Tests the three acceptance criteria frameworks:
  * 1. Artificial sensor fault injection framework
  * 2. Reference instrumentation comparison framework
  * 3. Formal error-handling path coverage verification
@@ -267,6 +286,12 @@ TEST_F(SensorAcceptanceFrameworkTest, TestContinuousComparison) {
 // Error Handling Path Coverage Tests
 //=============================================================================
 
+/**
+ * @brief Test error path registration per VR-SIF-02
+ * @requirement [VR-SIF-02] Decision coverage in sensor-interface modules shall verify
+ *              all error-handling and fallback paths for DAL B
+ * @requirement [DR-SIF-01] System shall implement input validation including range checks
+ */
 TEST_F(SensorAcceptanceFrameworkTest, TestErrorPathRegistration) {
     // Register error injection point
     verification::ErrorInjectionPoint error_point;
@@ -297,6 +322,13 @@ TEST_F(SensorAcceptanceFrameworkTest, TestErrorPathRegistration) {
     EXPECT_TRUE(error_injected);
 }
 
+/**
+ * @brief Test MC/DC coverage verification per VR-SIF-02
+ * @requirement [VR-SIF-02] MC/DC coverage in sensor-interface modules shall verify
+ *              all error-handling and fallback paths for DAL A
+ * @requirement [CR-SW-01] All DAL A software modules shall achieve MC/DC structural coverage
+ * @requirement [SR-SIF-02] Software shall meet DO-178C DAL A for advanced corrections
+ */
 TEST_F(SensorAcceptanceFrameworkTest, TestMCDCCoverage) {
     // Register decision point with multiple conditions
     verification::ErrorInjectionPoint mcdc_point;
@@ -320,6 +352,12 @@ TEST_F(SensorAcceptanceFrameworkTest, TestMCDCCoverage) {
     EXPECT_GE(mcdc_result.independence_results.size(), 3);
 }
 
+/**
+ * @brief Test systematic error exploration per VR-SIF-02
+ * @requirement [VR-SIF-02] Coverage in sensor-interface modules shall verify all
+ *              error-handling and fallback paths
+ * @requirement [CR-SW-02] All DAL B software modules shall achieve Decision Coverage
+ */
 TEST_F(SensorAcceptanceFrameworkTest, TestSystematicErrorExploration) {
     // Register multiple error points
     for (int i = 0; i < 5; ++i) {
@@ -349,6 +387,11 @@ TEST_F(SensorAcceptanceFrameworkTest, TestSystematicErrorExploration) {
     EXPECT_GT(coverage.path_coverage_percentage, 0.0);
 }
 
+/**
+ * @brief Test certification evidence collection per VR-SIF-02
+ * @requirement [VR-SIF-02] MC/DC coverage verification for DAL A sensor modules
+ * @requirement [CR-SW-03] Verification artifacts shall trace back to each software requirement
+ */
 TEST_F(SensorAcceptanceFrameworkTest, TestCertificationEvidenceCollection) {
     // Execute some error paths
     verification::ErrorInjectionPoint point;

@@ -1,3 +1,29 @@
+/**
+ * @file hil_sensor_fault_injection_test.cpp
+ * @brief HIL Integration Tests for Sensor Fault Injection per DO-178C VR-SIF-01
+ *
+ * DO-178C Verification Requirement Traceability:
+ * - [VR-SIF-01]: HIL testing shall inject artificial sensor drift, spikes, and dropouts
+ *                to confirm the autopilot rejects faulty data or switches to alternate channels
+ *
+ * Related Requirements:
+ * - [FR-SIF-05]: System shall implement data fusion to filter and reconcile sensor discrepancies
+ * - [FR-SIF-06]: System shall flag invalid or spurious sensor data including frozen pitot conditions
+ * - [FR-SIF-07]: System shall trigger fallback data sources when invalid sensor data detected
+ * - [PR-SIF-05]: System shall flag invalid or spurious sensor data within 200ms of occurrence
+ * - [SR-SIF-06]: System shall implement sensor voting logic for redundant sensor inputs
+ * - [SR-SIF-07]: System shall detect and annunciate sensor failures to flight crew within 500ms
+ * - [DR-SIF-01]: System shall implement input data validation including range checks,
+ *                rate-of-change checks, and cross-sensor comparisons
+ *
+ * Test Coverage:
+ * - Sensor drift fault injection and detection validation
+ * - Sensor spike fault injection and transient handling
+ * - Sensor dropout fault injection and alternate channel switching
+ * - Combined multi-sensor fault scenarios
+ * - Critical flight phase sensor fault handling
+ */
+
 #include <gtest/gtest.h>
 #include <memory>
 #include <chrono>
@@ -19,14 +45,16 @@ namespace ap {
 namespace test {
 
 /**
- * @brief HIL test scenarios for sensor fault injection
- * 
- * This test suite implements comprehensive sensor fault scenarios including:
- * - Sensor drift (gradual degradation)
- * - Sensor spikes (transient errors)
- * - Sensor dropouts (intermittent loss)
- * - Combined fault scenarios
- * 
+ * @brief HIL test scenarios for sensor fault injection per VR-SIF-01
+ * @requirement [VR-SIF-01] HIL testing shall inject artificial sensor drift, spikes, and dropouts
+ *              to confirm the autopilot rejects faulty data or switches to alternate channels
+ *
+ * This test suite implements sensor fault scenarios including:
+ * - Sensor drift (gradual degradation) per VR-SIF-01
+ * - Sensor spikes (transient errors) per VR-SIF-01
+ * - Sensor dropouts (intermittent loss) per VR-SIF-01
+ * - Combined fault scenarios per VR-SIF-01
+ *
  * Tests validate fault detection timing and system response per DO-178C requirements
  */
 class HILSensorFaultInjectionTest : public ::testing::Test {
@@ -127,9 +155,16 @@ private:
 };
 
 /**
- * @brief Test sensor drift injection
- * 
- * Validates system response to gradual sensor degradation
+ * @brief Test sensor drift injection per VR-SIF-01
+ * @requirement [VR-SIF-01] HIL testing shall inject artificial sensor drift to confirm
+ *              the autopilot rejects faulty data or switches to alternate channels
+ * @requirement [FR-SIF-06] System shall flag invalid or spurious sensor data
+ * @requirement [PR-SIF-05] System shall flag invalid sensor data within 200ms
+ *
+ * Validates system response to gradual sensor degradation including:
+ * - Detection of drift beyond acceptable thresholds
+ * - Fault detection within 200ms timing requirement
+ * - Maintenance of control with remaining valid sensors
  */
 TEST_F(HILSensorFaultInjectionTest, SensorDriftInjection) {
     auto config = HILTestUtils::createStandardTestConfig();
@@ -205,9 +240,16 @@ TEST_F(HILSensorFaultInjectionTest, SensorDriftInjection) {
 }
 
 /**
- * @brief Test sensor spike injection
- * 
- * Validates system response to transient sensor errors
+ * @brief Test sensor spike injection per VR-SIF-01
+ * @requirement [VR-SIF-01] HIL testing shall inject artificial sensor spikes to confirm
+ *              the autopilot rejects faulty data or switches to alternate channels
+ * @requirement [FR-SIF-05] System shall implement data fusion to filter sensor discrepancies
+ * @requirement [DR-SIF-01] System shall implement input validation including rate-of-change checks
+ *
+ * Validates system response to transient sensor errors including:
+ * - Filtering of spike transients via data fusion
+ * - Rate-of-change check validation
+ * - Autopilot stability during spike events
  */
 TEST_F(HILSensorFaultInjectionTest, SensorSpikeInjection) {
     auto config = HILTestUtils::createStandardTestConfig();
@@ -295,9 +337,17 @@ TEST_F(HILSensorFaultInjectionTest, SensorSpikeInjection) {
 }
 
 /**
- * @brief Test sensor dropout injection
- * 
- * Validates system response to intermittent sensor loss
+ * @brief Test sensor dropout injection per VR-SIF-01
+ * @requirement [VR-SIF-01] HIL testing shall inject artificial sensor dropouts to confirm
+ *              the autopilot rejects faulty data or switches to alternate channels
+ * @requirement [FR-SIF-07] System shall trigger fallback data sources when invalid data detected
+ * @requirement [SR-SIF-06] System shall implement sensor voting logic for redundant inputs
+ * @requirement [SR-SIF-07] System shall detect and annunciate sensor failures within 500ms
+ *
+ * Validates system response to intermittent sensor loss including:
+ * - Dropout detection within timing requirements
+ * - Automatic switchover to alternate sensor channels
+ * - Maintained approach mode during dropout events
  */
 TEST_F(HILSensorFaultInjectionTest, SensorDropoutInjection) {
     auto config = HILTestUtils::createStandardTestConfig();
@@ -415,9 +465,17 @@ TEST_F(HILSensorFaultInjectionTest, SensorDropoutInjection) {
 }
 
 /**
- * @brief Test combined sensor faults
- * 
- * Validates system response to multiple simultaneous fault types
+ * @brief Test combined sensor faults per VR-SIF-01
+ * @requirement [VR-SIF-01] HIL testing shall inject artificial sensor drift, spikes, and dropouts
+ *              to confirm autopilot rejects faulty data or switches to alternate channels
+ * @requirement [FR-SIF-04] System shall provide at least two independent sources for critical sensors
+ * @requirement [DR-SIF-02] System shall maintain separate processing paths for redundant channels
+ *
+ * Validates system response to multiple simultaneous fault types including:
+ * - Progressive fault injection (single, dual, triple)
+ * - Graceful degradation with multiple faults
+ * - Detection of all injected fault types
+ * - System recovery when faults are cleared
  */
 TEST_F(HILSensorFaultInjectionTest, CombinedSensorFaults) {
     auto config = HILTestUtils::createCertificationTestConfig();
@@ -541,9 +599,17 @@ TEST_F(HILSensorFaultInjectionTest, CombinedSensorFaults) {
 }
 
 /**
- * @brief Test sensor fault during critical flight phases
- * 
- * Validates fault handling during takeoff, landing, and go-around
+ * @brief Test sensor fault during critical flight phases per VR-SIF-01
+ * @requirement [VR-SIF-01] HIL testing shall inject artificial sensor drift, spikes, and dropouts
+ *              to confirm autopilot rejects faulty data or switches to alternate channels
+ * @requirement [SR-SIF-01] Software shall meet DO-178C DAL B for safety-critical sensor data
+ * @requirement [SR-SIF-02] Software shall meet DO-178C DAL A for advanced corrections
+ *
+ * Validates fault handling during critical flight phases including:
+ * - Takeoff phase sensor spike handling
+ * - Approach phase sensor drift handling
+ * - Go-around phase sensor failure handling
+ * - Fault injection and recovery in each critical phase
  */
 TEST_F(HILSensorFaultInjectionTest, CriticalPhaseSensorFaults) {
     auto config = HILTestUtils::createCertificationTestConfig();

@@ -1,3 +1,28 @@
+/**
+ * @file enhanced_sensor_fusion_integration_test.cpp
+ * @brief Integration Tests for Sensor Fusion Accuracy per DO-178C VR-SIF-03
+ *
+ * DO-178C Verification Requirement Traceability:
+ * - [VR-SIF-03]: Acceptance testing shall verify fused attitude and airspeed remain within
+ *                specified tolerances of reference instrumentation across the test flight envelope
+ *
+ * Related Requirements:
+ * - [FR-SIF-05]: System shall implement data fusion to filter and reconcile sensor discrepancies
+ * - [FR-SIF-08]: System shall provide fused state estimates including attitude and air data
+ * - [PR-SIF-02]: System shall maintain airspeed measurement accuracy of +/- 3 knots
+ * - [PR-SIF-04]: System shall maintain sensor pipeline latency < 50ms
+ * - [PR-SIF-06]: System shall maintain attitude estimation accuracy of +/- 0.5 degrees
+ * - [PR-SIF-07]: System shall maintain heading estimation accuracy of +/- 1 degree
+ * - [DR-SIF-03]: System shall implement configurable sensor weighting for fusion algorithms
+ *
+ * Test Coverage:
+ * - Realistic flight scenario accuracy validation
+ * - Sensor fault handling and recovery validation
+ * - Redundancy cross-validation testing
+ * - Dynamic parameter adjustment integration
+ * - State continuity and smoothness validation
+ */
+
 #include <gtest/gtest.h>
 #include "data_fusion.h"
 #include "sensor_interface.h"
@@ -103,7 +128,18 @@ protected:
     std::default_random_engine random_engine_;
 };
 
-// Test complete sensor fusion pipeline with realistic flight data
+/**
+ * @brief Test sensor fusion with realistic flight data per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused attitude and airspeed remain
+ *              within specified tolerances across the entire test flight envelope
+ * @requirement [PR-SIF-04] System shall maintain sensor pipeline latency < 50ms
+ * @requirement [PR-SIF-06] System shall maintain attitude estimation accuracy of +/- 0.5 degrees
+ *
+ * Tests complete sensor fusion pipeline with realistic flight data including:
+ * - State continuity and smoothness validation
+ * - Timing performance under realistic conditions
+ * - Fused state validity throughout flight envelope
+ */
 TEST_F(EnhancedSensorFusionIntegrationTest, RealisticFlightScenario) {
     const int NUM_UPDATES = 200;
     const double UPDATE_INTERVAL = 0.025; // 40Hz update rate
@@ -190,7 +226,14 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RealisticFlightScenario) {
     }
 }
 
-// Test sensor fault detection and handling
+/**
+ * @brief Test sensor fault handling during fusion per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused attitude and airspeed accuracy
+ * @requirement [FR-SIF-07] System shall trigger fallback data sources when invalid data detected
+ *
+ * Tests sensor fault detection and handling to maintain fused state accuracy
+ * during normal operation, fault injection, and recovery phases.
+ */
 TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
     const int NUM_NORMAL_UPDATES = 50;
     const int NUM_FAULT_UPDATES = 20;
@@ -253,7 +296,15 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
     std::cout << "Sensor fault handling test completed successfully" << std::endl;
 }
 
-// Test redundancy and cross-validation
+/**
+ * @brief Test redundancy and cross-validation per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused state tolerances
+ * @requirement [FR-SIF-04] System shall provide at least two independent sources for critical sensors
+ * @requirement [DR-SIF-02] System shall maintain separate processing paths for redundant channels
+ *
+ * Tests redundancy and cross-validation to ensure consistent fused state
+ * with multiple redundant filter implementations.
+ */
 TEST_F(EnhancedSensorFusionIntegrationTest, RedundancyCrossValidation) {
     // Add a third filter for enhanced redundancy
     auto kalman3 = std::make_unique<KalmanFilter>();
@@ -296,7 +347,16 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RedundancyCrossValidation) {
     std::cout << "  Filters consistent: " << (final_cross_val.filters_consistent ? "Yes" : "No") << std::endl;
 }
 
-// Test accuracy requirements under various conditions
+/**
+ * @brief Test accuracy requirements per VR-SIF-03
+ * @requirement [VR-SIF-03] Acceptance testing shall verify fused attitude and airspeed remain
+ *              within specified tolerances of reference instrumentation
+ * @requirement [PR-SIF-02] System shall maintain airspeed measurement accuracy of +/- 3 knots
+ * @requirement [PR-SIF-06] System shall maintain attitude estimation accuracy of +/- 0.5 degrees
+ *
+ * Tests accuracy requirements under various conditions to validate that
+ * fused state meets DO-178C specified tolerances per VR-SIF-03.
+ */
 TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
     const int WARMUP_UPDATES = 50;
     const int TEST_UPDATES = 100;

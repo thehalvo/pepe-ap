@@ -93,11 +93,30 @@ target_link_libraries(mcdc_fcc_test
     ${CMAKE_THREAD_LIBS_INIT}
 )
 
+# MC/DC test for Sensor Interface Modules (VR-SIF-02)
+add_executable(mcdc_sensor_interface_test
+    mcdc_sensor_interface_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/sensor_interfaces_data_fusion/sensor_interface.cpp
+    ${PROJECT_SOURCE_DIR}/src/sensor_interfaces_data_fusion/sensor_validation_manager.cpp
+    ${PROJECT_SOURCE_DIR}/src/sensor_interfaces_data_fusion/sensor_redundancy.cpp
+    ${PROJECT_SOURCE_DIR}/src/sensor_interfaces_data_fusion/sensor_fallback_manager.cpp
+    ${PROJECT_SOURCE_DIR}/src/sensor_interfaces_data_fusion/sensor_reasonableness_bounds.cpp
+    ${PROJECT_SOURCE_DIR}/src/sensor_interfaces_data_fusion/data_fusion_filters/data_fusion_manager.cpp
+    ${PROJECT_SOURCE_DIR}/src/sensor_interfaces_data_fusion/data_fusion_filters/kalman_filter.cpp
+    ${PROJECT_SOURCE_DIR}/test/mock_aircraft_simulation.cpp
+)
+
+target_link_libraries(mcdc_sensor_interface_test
+    gtest_main
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+
 # Register tests with CTest
 add_test(NAME MCDC_FEP_Test COMMAND mcdc_fep_test)
 add_test(NAME MCDC_SPS_Test COMMAND mcdc_sps_test)
 add_test(NAME MCDC_SPS_Comprehensive_Test COMMAND mcdc_sps_comprehensive_test)
 add_test(NAME MCDC_FCC_Test COMMAND mcdc_fcc_test)
+add_test(NAME MCDC_SensorInterface_Test COMMAND mcdc_sensor_interface_test)
 
 # Set test properties for MC/DC analysis
 set_tests_properties(MCDC_FEP_Test PROPERTIES
@@ -120,10 +139,15 @@ set_tests_properties(MCDC_FCC_Test PROPERTIES
     TIMEOUT 300
 )
 
+set_tests_properties(MCDC_SensorInterface_Test PROPERTIES
+    LABELS "MCDC;DAL_A;DAL_B;SIF;VR-SIF-02"
+    TIMEOUT 300
+)
+
 # Custom target to run only MC/DC tests
 add_custom_target(run_mcdc_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --label-regex "MCDC"
-    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test
+    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test mcdc_sensor_interface_test
     COMMENT "Running MC/DC coverage tests for DAL A components"
 )
 
@@ -131,9 +155,9 @@ add_custom_target(run_mcdc_tests
 add_custom_target(mcdc_test_and_coverage
     COMMAND ${CMAKE_CTEST_COMMAND} --label-regex "MCDC"
     COMMAND ${CMAKE_COMMAND} -E echo "Generating MC/DC coverage analysis..."
-    COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/mcdc_analysis_tool.py 
-            --build-dir ${CMAKE_BINARY_DIR} 
+    COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/mcdc_analysis_tool.py
+            --build-dir ${CMAKE_BINARY_DIR}
             --output ${CMAKE_BINARY_DIR}/mcdc_coverage_report.json
-    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test
+    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test mcdc_sensor_interface_test
     COMMENT "Running MC/DC tests and generating coverage analysis"
 )
