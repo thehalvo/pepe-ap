@@ -3,20 +3,32 @@
  * @brief Acceptance tests for flight envelope boundary conditions per DO-178C
  *
  * This test file validates autopilot mode transitions at flight envelope limits
- * as required by the Autopilot Flight Director/Mode Manager requirements:
+ * as required by the Autopilot Flight Director/Mode Manager and FEP requirements:
  *
  * DO-178C Verification Requirements:
  * - [VR-AFDM-04]: Boundary condition testing shall exercise mode transitions at
  *                 flight envelope limits
  * - [VR-FEP-01]: Simulator and HIL test runs shall approach edges of flight envelope
+ *                including near-stall speeds, maximum operating speeds, and high bank angles
+ * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before actual limits are breached
+ * - [VR-FEP-03]: Tests shall verify recovery to safe flight condition occurs swiftly after
+ *                protection activation
+ * - [VR-FEP-04]: Tests shall verify FEP response occurs within the specified 200 ms limit
+ * - [VR-FEP-05]: Tests shall verify protective deflections do not cause unintended attitude excursions
+ * - [VR-FEP-07]: All protective paths shall be tested to ensure no missed condition
  *
  * Functional Requirements Verified:
  * - [FR-AFDM-04]: Implement explicit transition rules between modes
- * - [FR-FEP-01-05]: Envelope monitoring and intervention requirements
+ * - [FR-FEP-01]: System shall continuously monitor aircraft speed relative to VMO and minimum speed
+ * - [FR-FEP-02]: System shall continuously monitor angle-of-attack relative to maximum limits
+ * - [FR-FEP-03]: System shall continuously monitor bank angle relative to maximum limits
+ * - [FR-FEP-05]: System shall intervene when aircraft approaches or exceeds safe operating limits
  *
  * Performance Requirements Verified:
  * - [PR-AFDM-06]: Mode command outputs within safe flight envelope parameters
- * - [PR-FEP-01]: Detect envelope exceedance and initiate override within 200ms
+ * - [PR-FEP-01]: Detect envelope exceedance and initiate override within 200 ms
+ * - [PR-FEP-03]: Initiate nose-up pitch when aircraft approaches 5 knots below VMO
+ * - [PR-FEP-04]: Limit bank angle commands to prevent exceedance +/- 2 degrees
  *
  * Safety Requirements Verified:
  * - [SR-FEP-05]: System shall not produce false protection activations
@@ -128,6 +140,9 @@ protected:
  * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
  *              at flight envelope limits
  * @requirement [VR-FEP-01] Simulator and HIL test runs shall approach edges of flight envelope
+ *              including maximum operating speeds
+ * @requirement [VR-FEP-02] Tests shall verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-04] Tests shall verify FEP response occurs within 200 ms
  * @requirement [PR-FEP-03] System shall initiate action when aircraft approaches 5 knots below VMO
  */
 TEST_F(FlightEnvelopeBoundaryTest, MaximumOperatingSpeedBoundary) {
@@ -195,6 +210,10 @@ TEST_F(FlightEnvelopeBoundaryTest, MaximumOperatingSpeedBoundary) {
  * @test Test 2: Stall Speed Boundary (VS)
  * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
  *              at flight envelope limits
+ * @requirement [VR-FEP-01] Simulator and HIL test runs shall approach edges of flight envelope
+ *              including near-stall speeds
+ * @requirement [VR-FEP-02] Tests shall verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-03] Tests shall verify recovery to safe flight condition swiftly
  * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify warnings
  * @requirement [PR-SP-01] Pre-stall warning at least 5 knots above actual stall speed
  */
@@ -276,6 +295,11 @@ TEST_F(FlightEnvelopeBoundaryTest, StallSpeedBoundary) {
  * @test Test 3: Bank Angle Limits
  * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
  *              at flight envelope limits
+ * @requirement [VR-FEP-01] Simulator and HIL test runs shall approach edges of flight envelope
+ *              including high bank angles
+ * @requirement [VR-FEP-02] Tests shall verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-04] Tests shall verify FEP response occurs within 200 ms
+ * @requirement [VR-FEP-05] Tests shall verify protective deflections do not cause unintended excursions
  * @requirement [PR-AFDM-06] Mode command outputs within safe flight envelope parameters
  *              including bank angle constraints
  * @requirement [PR-FEP-04] System shall limit bank angle commands to prevent exceedance
@@ -346,6 +370,9 @@ TEST_F(FlightEnvelopeBoundaryTest, BankAngleLimits) {
  * @test Test 4: Pitch Angle Limits
  * @requirement [VR-AFDM-04] Boundary condition testing shall exercise mode transitions
  *              at flight envelope limits
+ * @requirement [VR-FEP-01] Simulator and HIL test runs shall approach edges of flight envelope
+ * @requirement [VR-FEP-02] Tests shall verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests shall verify protective deflections do not cause unintended excursions
  * @requirement [PR-AFDM-06] Mode command outputs within safe flight envelope parameters
  *              including pitch angle constraints
  * @requirement [FR-FEP-04] System shall continuously monitor pitch angle relative to limits
@@ -411,6 +438,9 @@ TEST_F(FlightEnvelopeBoundaryTest, PitchAngleLimits) {
  *              at flight envelope limits
  * @requirement [VR-FEP-01] Simulator and HIL tests shall approach edges of flight envelope
  *              including near-stall speeds, maximum operating speeds, and high bank angles
+ * @requirement [VR-FEP-02] Tests shall verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests shall verify protective deflections do not cause unintended excursions
+ * @requirement [VR-FEP-07] All protective paths tested including multiple simultaneous conditions
  * @requirement [SR-FEP-04] Redundant monitoring paths for critical envelope parameters
  */
 TEST_F(FlightEnvelopeBoundaryTest, CombinedEnvelopeBoundaries) {

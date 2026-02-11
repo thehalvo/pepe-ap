@@ -13,7 +13,12 @@
  * - [VR-SP-03]: Tests shall verify measured angle-of-attack at warning onset versus
  *              actual stall angle-of-attack matches design margin
  * - [VR-FEP-01]: Simulator and HIL tests shall approach edges of flight envelope
+ *               including near-stall speeds, maximum operating speeds, and high bank angles
  * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before limits breached
+ * - [VR-FEP-03]: Tests shall verify recovery to safe flight condition swiftly after protection activation
+ * - [VR-FEP-04]: Tests shall verify FEP response occurs within specified 200 ms limit
+ * - [VR-FEP-05]: Tests shall verify protective deflections do not cause unintended attitude excursions
+ * - [VR-FEP-07]: All protective paths shall be tested to ensure no missed condition
  *
  * Functional Requirements Verified:
  * - [FR-SP-01]: System shall monitor AoA to identify approach-to-stall and stall events
@@ -81,7 +86,10 @@ protected:
 
 /**
  * @brief Test FEP response to high AoA according to section 4.1 and 4.2
- * 
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall conditions
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-04] Tests verify FEP response occurs within 200 ms
+ *
  * Verifies that FEP detects high angle of attack and intervenes
  * with appropriate control actions.
  */
@@ -158,7 +166,9 @@ TEST_F(FEPStallProtectionIntegrationTest, HighAoAResponse) {
 
 /**
  * @brief Test FEP response to overspeed according to section 4.1 and 4.2
- * 
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including maximum operating speeds
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ *
  * Verifies that FEP detects overspeed conditions and intervenes
  * with appropriate control actions.
  */
@@ -221,7 +231,10 @@ TEST_F(FEPStallProtectionIntegrationTest, OverspeedResponse) {
 
 /**
  * @brief Test FEP response to excessive bank angle according to section 4.1 and 4.2
- * 
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including high bank angles
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended excursions
+ *
  * Verifies that FEP detects excessive bank angles and intervenes
  * with appropriate control actions.
  */
@@ -282,7 +295,10 @@ TEST_F(FEPStallProtectionIntegrationTest, ExcessiveBankAngleResponse) {
 
 /**
  * @brief Test coordination between FEP and stall protection according to sections 4.3 and 5.3
- * 
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended excursions
+ * @requirement [VR-FEP-07] All protective paths tested including FEP-stall coordination
+ *
  * Verifies that FEP and stall protection systems coordinate their actions
  * to prevent conflicting commands.
  */

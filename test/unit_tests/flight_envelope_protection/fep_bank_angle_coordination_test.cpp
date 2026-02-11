@@ -1,3 +1,22 @@
+/**
+ * @file fep_bank_angle_coordination_test.cpp
+ * @brief Unit tests for FEP bank angle coordination per DO-178C DAL A
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-FEP-01]: Simulator and HIL test runs shall approach edges of flight envelope
+ *                including high bank angles
+ * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before actual limits are breached
+ * - [VR-FEP-05]: Tests shall verify protective deflections do not cause unintended attitude excursions
+ * - [VR-FEP-07]: All protective paths shall be tested to ensure no missed condition
+ *
+ * Functional Requirements Verified:
+ * - [FR-FEP-03]: System shall continuously monitor bank angle relative to maximum limits
+ * - [FR-FEP-09]: System shall provide graduated protection response proportional to proximity
+ *
+ * Performance Requirements Verified:
+ * - [PR-FEP-04]: System shall limit bank angle commands to prevent exceedance +/- 2 degrees
+ */
+
 #include <gtest/gtest.h>
 #include "flight_envelope_protection.h"
 #include "fep_bank_angle_coordinator.h"
@@ -55,7 +74,11 @@ protected:
     std::unique_ptr<StandardFEP> fep_;
 };
 
-// Test basic bank angle coordination without conflicts
+/**
+ * @test Test basic bank angle coordination without conflicts
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended excursions
+ */
 TEST_F(FEPBankAngleCoordinationTest, BasicBankProtectionNoConflicts) {
     AircraftState state = createTestState(40.0);  // 40° bank
     ProtectionStates protection_states = createProtectionStates();
@@ -110,7 +133,12 @@ TEST_F(FEPBankAngleCoordinationTest, BankCoordinationWithLoadFactorProtection) {
     EXPECT_EQ(result.active_protections[0].priority, 1);  // Highest priority
 }
 
-// Test conflict detection - coffin corner scenario
+/**
+ * @test Test conflict detection - coffin corner scenario
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope with multiple conditions
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended excursions
+ * @requirement [VR-FEP-07] All protective paths tested including coffin corner coordination
+ */
 TEST_F(FEPBankAngleCoordinationTest, CoffinCornerConflictDetection) {
     AircraftState state = createTestState(30.0, 14.0, 340.0);  // Near stall AND overspeed
     ProtectionStates protection_states = createProtectionStates(true, true, false);
@@ -161,7 +189,12 @@ TEST_F(FEPBankAngleCoordinationTest, MultipleActiveProtections) {
     EXPECT_TRUE(correct_priority);
 }
 
-// Test smooth transition behavior
+/**
+ * @test Test smooth transition behavior
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude
+ *              excursions through smooth transition validation
+ * @requirement [DR-FEP-02] System shall implement hysteresis to prevent oscillation
+ */
 TEST_F(FEPBankAngleCoordinationTest, SmoothTransitionTest) {
     AircraftState state = createTestState(30.0);
     ProtectionStates protection_states = createProtectionStates();

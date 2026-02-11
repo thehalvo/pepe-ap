@@ -1,3 +1,28 @@
+/**
+ * @file fep_test.cpp
+ * @brief Unit tests for Flight Envelope Protection per DO-178C DAL A
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-FEP-01]: Simulator and HIL test runs shall approach edges of flight envelope
+ *                including near-stall speeds, maximum operating speeds, and high bank angles
+ * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before actual limits are breached
+ * - [VR-FEP-04]: Tests shall verify FEP response occurs within the specified 200 ms limit
+ * - [VR-FEP-05]: Tests shall verify protective deflections do not cause unintended attitude excursions
+ *
+ * Functional Requirements Verified:
+ * - [FR-FEP-01]: System shall continuously monitor aircraft speed relative to VMO and minimum speed
+ * - [FR-FEP-02]: System shall continuously monitor angle-of-attack relative to maximum limits
+ * - [FR-FEP-03]: System shall continuously monitor bank angle relative to maximum limits
+ * - [FR-FEP-05]: System shall intervene when aircraft approaches or exceeds safe operating limits
+ * - [FR-FEP-06]: System shall override or limit autopilot control inputs
+ *
+ * Performance Requirements Verified:
+ * - [PR-FEP-01]: Detect envelope exceedance and initiate override within 200 ms
+ * - [PR-FEP-02]: Limit pitch-up commands to maintain AoA below critical threshold with +/- 0.5 deg accuracy
+ * - [PR-FEP-03]: Initiate nose-up pitch when aircraft approaches 5 knots below VMO
+ * - [PR-FEP-04]: Limit bank angle commands to prevent exceedance of maximum +/- 2 degrees
+ */
+
 #include "flight_envelope_protection.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
@@ -114,7 +139,12 @@ TEST_F(FlightEnvelopeProtectionTest, Initialization) {
     }
 }
 
-// Test minimum speed protection
+/**
+ * @test Test minimum speed protection
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall speeds
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [FR-FEP-01] System shall monitor aircraft speed relative to minimum operating speed
+ */
 TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedProtection) {
     // Create a normal state
     AircraftState state = createNormalAircraftState();
@@ -159,7 +189,13 @@ TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedProtection) {
     EXPECT_DOUBLE_EQ(min_speed_limit->current_value, state.airspeed);
 }
 
-// Test maximum speed protection
+/**
+ * @test Test maximum speed protection
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including maximum operating speeds
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [FR-FEP-01] System shall monitor aircraft speed relative to VMO
+ * @requirement [PR-FEP-03] Initiate action when aircraft approaches 5 knots below VMO
+ */
 TEST_F(FlightEnvelopeProtectionTest, MaximumSpeedProtection) {
     // Create a normal state
     AircraftState state = createNormalAircraftState();
@@ -201,7 +237,13 @@ TEST_F(FlightEnvelopeProtectionTest, MaximumSpeedProtection) {
     EXPECT_DOUBLE_EQ(max_speed_limit->current_value, state.airspeed);
 }
 
-// Test maximum angle of attack protection
+/**
+ * @test Test maximum angle of attack protection
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall conditions
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [FR-FEP-02] System shall monitor angle-of-attack relative to maximum limits
+ * @requirement [PR-FEP-02] Limit pitch-up commands to maintain AoA below critical threshold
+ */
 TEST_F(FlightEnvelopeProtectionTest, MaximumAoAProtection) {
     // Create a normal state
     AircraftState state = createNormalAircraftState();
@@ -275,7 +317,14 @@ TEST_F(FlightEnvelopeProtectionTest, MinimumAoAProtection) {
     EXPECT_DOUBLE_EQ(min_aoa_limit->current_value, state.angle_of_attack);
 }
 
-// Test maximum bank angle protection
+/**
+ * @test Test maximum bank angle protection
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including high bank angles
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ * @requirement [FR-FEP-03] System shall monitor bank angle relative to maximum limits
+ * @requirement [PR-FEP-04] Limit bank angle commands to prevent exceedance +/- 2 degrees
+ */
 TEST_F(FlightEnvelopeProtectionTest, MaximumBankAngleProtection) {
     // Create a normal state
     AircraftState state = createNormalAircraftState();
@@ -527,7 +576,11 @@ TEST_F(FlightEnvelopeProtectionTest, CustomLimits) {
     EXPECT_TRUE(max_bank_limit->exceeding);
 }
 
-// Test timing requirements for FEP
+/**
+ * @test Test timing requirements for FEP
+ * @requirement [VR-FEP-04] Tests verify FEP response occurs within specified 200 ms limit
+ * @requirement [PR-FEP-01] Detect envelope exceedance and initiate override within 200 ms
+ */
 TEST_F(FlightEnvelopeProtectionTest, TimingRequirements) {
     // The specification requires FEP to respond within 200ms of detecting exceedance
     
@@ -557,7 +610,12 @@ TEST_F(FlightEnvelopeProtectionTest, TimingRequirements) {
     EXPECT_NE(protected_cmds.elevator, original_cmds.elevator);
 }
 
-// Test VMO-5 knots overspeed prevention logic
+/**
+ * @test Test VMO-5 knots overspeed prevention logic
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including maximum operating speeds
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [PR-FEP-03] Initiate nose-up pitch when aircraft approaches 5 knots below VMO
+ */
 TEST_F(FlightEnvelopeProtectionTest, VMOOverspeedPrevention) {
     // Get aircraft configuration to determine VMO
     AircraftConfiguration config;
@@ -612,7 +670,12 @@ TEST_F(FlightEnvelopeProtectionTest, VMOOverspeedPrevention) {
     EXPECT_LT(protected_cmds.elevator, -0.1); // Strong nose-up command
 }
 
-// Test AoA accuracy validation (±0.5° requirement)
+/**
+ * @test Test AoA accuracy validation (+/- 0.5 degree requirement)
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ * @requirement [PR-FEP-02] Limit pitch-up commands with accuracy of +/- 0.5 degrees AoA
+ */
 TEST_F(FlightEnvelopeProtectionTest, AoAAccuracyValidation) {
     // This test verifies the formal AoA accuracy requirement per DO-178C Section 4.2
     

@@ -18,6 +18,16 @@ namespace test {
  * - Flight test validation framework
  * - Recovery validation to safe flight conditions
  * - Category 1/2 anomaly tracking system
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-FEP-01]: Simulator and HIL test runs shall approach edges of flight envelope
+ *                including near-stall speeds, maximum operating speeds, and high bank angles
+ * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before actual limits are breached
+ * - [VR-FEP-03]: Tests shall verify recovery to safe flight condition occurs swiftly after
+ *                protection activation
+ * - [VR-FEP-04]: Tests shall verify FEP response occurs within the specified 200 ms limit
+ * - [VR-FEP-05]: Tests shall verify protective deflections do not cause unintended attitude excursions
+ * - [VR-FEP-07]: All protective paths shall be tested to ensure no missed condition
  */
 class FEPCompleteValidationTest : public ::testing::Test {
 protected:
@@ -60,6 +70,9 @@ protected:
 
 /**
  * @brief Test simulator-based edge-of-envelope scenarios
+ * @requirement [VR-FEP-01] Simulator and HIL test runs shall approach edges of flight envelope
+ * @requirement [VR-FEP-03] Tests verify recovery to safe flight condition occurs swiftly
+ * @requirement [VR-FEP-04] Tests verify FEP response occurs within 200 ms
  */
 TEST_F(FEPCompleteValidationTest, SimulatorEdgeOfEnvelopeScenarios) {
     // Execute coffin corner scenario
@@ -137,6 +150,10 @@ TEST_F(FEPCompleteValidationTest, FlightTestValidationFramework) {
 
 /**
  * @brief Test recovery validation system
+ * @requirement [VR-FEP-03] Tests verify recovery to safe flight condition occurs swiftly
+ *              after protection activation
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended excursions
+ * @requirement [PR-FEP-06] System shall recover aircraft to safe flight condition within 5 seconds
  */
 TEST_F(FEPCompleteValidationTest, RecoveryValidationSystem) {
     // Test stall recovery
@@ -251,6 +268,12 @@ TEST_F(FEPCompleteValidationTest, Category12AnomalyTracking) {
 
 /**
  * @brief Integration test of all validation systems
+ * @requirement [VR-FEP-01] Simulator and HIL tests approach edges of flight envelope
+ * @requirement [VR-FEP-02] FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-03] Recovery to safe flight condition occurs swiftly
+ * @requirement [VR-FEP-04] FEP response occurs within 200 ms
+ * @requirement [VR-FEP-05] Protective deflections do not cause unintended excursions
+ * @requirement [VR-FEP-07] All protective paths tested - complete certification validation
  */
 TEST_F(FEPCompleteValidationTest, CompleteValidationIntegration) {
     // 1. Run simulator scenarios

@@ -13,9 +13,18 @@ namespace certification {
 
 /**
  * @brief FEP Edge Case Certification Test Suite
- * 
+ *
  * Tests critical edge cases required for DO-178C certification
  * These tests verify system behavior in extreme and boundary conditions
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-FEP-01]: Simulator and HIL test runs shall approach edges of flight envelope
+ *                including near-stall speeds, maximum operating speeds, and high bank angles
+ * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before actual limits are breached
+ * - [VR-FEP-03]: Tests shall verify recovery to safe flight condition occurs swiftly after protection activation
+ * - [VR-FEP-04]: Tests shall verify FEP response occurs within the specified 200 ms limit
+ * - [VR-FEP-05]: Tests shall verify protective deflections do not cause unintended attitude excursions
+ * - [VR-FEP-07]: All protective paths shall be tested to ensure no missed condition
  */
 class FEPEdgeCaseCertificationTest : public ::testing::Test {
 protected:
@@ -52,7 +61,11 @@ protected:
 
 /**
  * @brief Test Case 1: Simultaneous Stall and Overspeed (Coffin Corner)
- * 
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall and overspeed
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ * @requirement [VR-FEP-07] All protective paths tested including coffin corner scenario
+ *
  * Certification Requirement: System must handle conflicting protection requirements
  * at high altitude where stall and overspeed margins converge
  */
@@ -113,7 +126,10 @@ TEST_F(FEPEdgeCaseCertificationTest, CoffinCornerScenario) {
 
 /**
  * @brief Test Case 2: Severe Windshear During Approach
- * 
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall speeds
+ * @requirement [VR-FEP-03] Tests verify recovery to safe flight condition occurs swiftly
+ * @requirement [VR-FEP-07] All protective paths tested including windshear scenario
+ *
  * Certification Requirement: Protection system must handle rapid environmental
  * changes without hindering recovery
  */
@@ -169,7 +185,10 @@ TEST_F(FEPEdgeCaseCertificationTest, WindshearDuringApproach) {
 
 /**
  * @brief Test Case 3: Wake Turbulence Upset Recovery
- * 
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including high bank angles
+ * @requirement [VR-FEP-03] Tests verify recovery to safe flight condition occurs swiftly
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ *
  * Certification Requirement: System must not interfere with upset recovery
  */
 TEST_F(FEPEdgeCaseCertificationTest, WakeTurbulenceUpsetRecovery) {
@@ -373,7 +392,9 @@ TEST_F(FEPEdgeCaseCertificationTest, PilotOverrideForceBoundaryTest) {
 
 /**
  * @brief Test Case 7: Protection Timing Critical Path
- * 
+ * @requirement [VR-FEP-04] Tests verify FEP response occurs within specified 200 ms limit
+ * @requirement [PR-FEP-01] Detect envelope exceedance and initiate override within 200 ms
+ *
  * Certification Requirement: 200ms response time under all conditions
  */
 TEST_F(FEPEdgeCaseCertificationTest, ProtectionTimingCriticalPath) {
@@ -432,7 +453,10 @@ TEST_F(FEPEdgeCaseCertificationTest, ProtectionTimingCriticalPath) {
 
 /**
  * @brief Test Case 8: Mach Tuck Recovery
- * 
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including maximum operating speeds
+ * @requirement [VR-FEP-03] Tests verify recovery to safe flight condition occurs swiftly
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ *
  * Certification Requirement: Protection during high-speed pitch instability
  */
 TEST_F(FEPEdgeCaseCertificationTest, MachTuckRecovery) {

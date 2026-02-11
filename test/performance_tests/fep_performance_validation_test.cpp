@@ -1,3 +1,24 @@
+/**
+ * @file fep_performance_validation_test.cpp
+ * @brief Performance validation tests for Flight Envelope Protection per DO-178C DAL A
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-FEP-01]: Simulator and HIL test runs shall approach edges of flight envelope
+ *                including near-stall speeds, maximum operating speeds, and high bank angles
+ * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before actual limits are breached
+ * - [VR-FEP-04]: Tests shall verify FEP response occurs within the specified 200 ms limit
+ * - [VR-FEP-05]: Tests shall verify protective deflections do not cause unintended attitude excursions
+ *
+ * Functional Requirements Verified:
+ * - [FR-FEP-01]: System shall continuously monitor aircraft speed relative to VMO and minimum speed
+ * - [FR-FEP-05]: System shall intervene when aircraft approaches or exceeds safe operating limits
+ *
+ * Performance Requirements Verified:
+ * - [PR-FEP-01]: Detect envelope exceedance and initiate override within 200 ms
+ * - [PR-FEP-03]: Initiate nose-up pitch when aircraft approaches 5 knots below VMO
+ * - [PR-FEP-05]: Envelope protection response shall not induce loads exceeding limit load factors
+ */
+
 #include <gtest/gtest.h>
 #include <chrono>
 #include <thread>
@@ -41,7 +62,11 @@ protected:
     std::unique_ptr<FlightEnvelopeProtection> fep_;
 };
 
-// Test 1: 200ms intervention timing requirement validation
+/**
+ * @test 200ms intervention timing requirement validation
+ * @requirement [VR-FEP-04] Tests verify FEP response occurs within specified 200 ms limit
+ * @requirement [PR-FEP-01] Detect envelope exceedance and initiate override within 200 ms
+ */
 TEST_F(FEPPerformanceValidationTest, InterventionTimingRequirement200ms) {
     // Create an overspeed scenario
     AircraftState state;
@@ -106,7 +131,12 @@ TEST_F(FEPPerformanceValidationTest, InterventionTimingRequirement200ms) {
               << (violations_count == 0 ? "PASS" : "FAIL") << std::endl;
 }
 
-// Test 2: 5 knots below VMO trigger for overspeed prevention
+/**
+ * @test 5 knots below VMO trigger for overspeed prevention
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including maximum operating speeds
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [PR-FEP-03] Initiate nose-up pitch when aircraft approaches 5 knots below VMO
+ */
 TEST_F(FEPPerformanceValidationTest, VMOMinusFiveKnotsTrigger) {
     // Test at various speeds around VMO-5
     struct TestCase {
@@ -165,7 +195,13 @@ TEST_F(FEPPerformanceValidationTest, VMOMinusFiveKnotsTrigger) {
     std::cout << "VMO-5 knots overspeed prevention trigger validation: PASS" << std::endl;
 }
 
-// Test 3: Load factor envelope monitoring implementation
+/**
+ * @test Load factor envelope monitoring implementation
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ * @requirement [PR-FEP-05] Protection response shall not induce loads exceeding limit load factors
+ */
 TEST_F(FEPPerformanceValidationTest, LoadFactorEnvelopeMonitoring) {
     // Test various load factor scenarios
     struct LoadFactorTest {
@@ -223,7 +259,13 @@ TEST_F(FEPPerformanceValidationTest, LoadFactorEnvelopeMonitoring) {
     std::cout << "Load factor envelope monitoring validation: PASS" << std::endl;
 }
 
-// Test 4: Combined performance requirements under stress
+/**
+ * @test Combined performance requirements under stress
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope with multiple simultaneous violations
+ * @requirement [VR-FEP-04] Tests verify FEP response occurs within 200 ms even under stress
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ * @requirement [VR-FEP-07] All protective paths tested including multiple simultaneous limit conditions
+ */
 TEST_F(FEPPerformanceValidationTest, CombinedPerformanceUnderStress) {
     // Create a scenario with multiple simultaneous violations
     AircraftState state;
@@ -276,7 +318,11 @@ TEST_F(FEPPerformanceValidationTest, CombinedPerformanceUnderStress) {
               << (max_stress_time <= 200.0 ? "PASS" : "FAIL") << std::endl;
 }
 
-// Test 5: Timing consistency and determinism
+/**
+ * @test Timing consistency and determinism
+ * @requirement [VR-FEP-04] Tests verify FEP response timing is consistent and deterministic
+ * @requirement [PR-FEP-01] Detect envelope exceedance and initiate override within 200 ms
+ */
 TEST_F(FEPPerformanceValidationTest, TimingConsistencyAndDeterminism) {
     // Test timing consistency across repeated identical scenarios
     AircraftState state;

@@ -1,24 +1,33 @@
 /**
  * @file mcdc_fep_test.cpp
  * @brief MC/DC Coverage Tests for Flight Envelope Protection (DAL A)
- * 
+ *
  * This test suite is designed to achieve 100% Modified Condition/Decision Coverage
  * as required by DO-178C for Design Assurance Level A software.
- * 
+ *
+ * DO-178C Verification Requirements:
+ * - [VR-FEP-01]: Simulator and HIL test runs shall approach edges of flight envelope
+ *                including near-stall speeds, maximum operating speeds, and high bank angles
+ * - [VR-FEP-02]: Tests shall verify FEP intervenes consistently before actual limits are breached
+ * - [VR-FEP-04]: Tests shall verify FEP response occurs within the specified 200 ms limit
+ * - [VR-FEP-05]: Tests shall verify protective deflections do not cause unintended attitude excursions
+ * - [VR-FEP-07]: All protective paths shall be tested to ensure no missed condition that could
+ *                lead to an unsafe situation (MC/DC coverage for all decision paths)
+ *
  * Test objectives:
  * - Exercise all decision outcomes in FEP logic
  * - Ensure each condition independently affects decision outcomes
  * - Verify protective actions under all envelope limit scenarios
  * - Validate timing requirements for 200ms intervention
- * 
- * Requirements traced:
- * - FEP-1.1: Envelope limit monitoring and detection
- * - FEP-1.2: Protective action timing (<200ms)
- * - FEP-1.3: Override logic for autopilot commands
- * - FEP-2.1: Speed envelope protection (VMO/VMN)
- * - FEP-2.2: Angle of attack protection
- * - FEP-2.3: Bank angle limitations
- * - FEP-3.1: Emergency recovery procedures
+ *
+ * Functional Requirements traced:
+ * - [FR-FEP-01]: Speed envelope monitoring (VMO/VMN)
+ * - [FR-FEP-02]: Angle of attack protection
+ * - [FR-FEP-03]: Bank angle limitations
+ * - [FR-FEP-05]: Intervention when approaching limits
+ *
+ * Safety Requirements traced:
+ * - [SR-FEP-02]: DO-178C MC/DC coverage for all protective logic
  */
 
 #include <gtest/gtest.h>
@@ -75,13 +84,18 @@ protected:
 
 /**
  * @test MC/DC Test for Speed Envelope Protection
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including maximum/minimum speeds
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-07] All protective paths tested - MC/DC for speed protection decision
+ * @requirement [SR-FEP-02] DO-178C MC/DC coverage for protective logic
+ *
  * Tests all decision paths in speed limit logic
- * 
+ *
  * Decision: (airspeed > max_speed) || (airspeed < min_speed)
  * Conditions:
  * - C1: airspeed > max_speed
  * - C2: airspeed < min_speed
- * 
+ *
  * MC/DC Test cases:
  * 1. C1=true, C2=false  -> Decision=true  (overspeed)
  * 2. C1=false, C2=true  -> Decision=true  (underspeed)
@@ -118,8 +132,13 @@ TEST_F(MCDCFEPTest, SpeedEnvelopeProtection_MCDC) {
 
 /**
  * @test MC/DC Test for Angle of Attack Protection
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall conditions
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-07] All protective paths tested - MC/DC for AoA protection decision
+ * @requirement [SR-FEP-02] DO-178C MC/DC coverage for protective logic
+ *
  * Tests complex decision with multiple conditions
- * 
+ *
  * Decision: (aoa > max_aoa) && (protection_enabled) && (rate_of_change > threshold)
  * Conditions:
  * - C1: aoa > max_aoa
@@ -170,8 +189,13 @@ TEST_F(MCDCFEPTest, AngleOfAttackProtection_MCDC) {
 
 /**
  * @test MC/DC Test for Bank Angle Limitations
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope including high bank angles
+ * @requirement [VR-FEP-02] Tests verify FEP intervenes consistently before limits breached
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ * @requirement [VR-FEP-07] All protective paths tested - MC/DC for bank angle decision
+ *
  * Tests nested conditional logic
- * 
+ *
  * Decision: (abs(bank_angle) > max_bank) && ((altitude < min_alt) || (speed < min_speed))
  */
 TEST_F(MCDCFEPTest, BankAngleProtection_MCDC) {
@@ -206,6 +230,10 @@ TEST_F(MCDCFEPTest, BankAngleProtection_MCDC) {
 
 /**
  * @test MC/DC Test for Multiple Simultaneous Limits
+ * @requirement [VR-FEP-01] Tests approach edges of flight envelope with multiple simultaneous violations
+ * @requirement [VR-FEP-05] Tests verify protective deflections do not cause unintended attitude excursions
+ * @requirement [VR-FEP-07] All protective paths tested - MC/DC for multiple protection decisions
+ *
  * Tests complex boolean expressions with multiple protection systems
  */
 TEST_F(MCDCFEPTest, MultipleSimultaneousLimits_MCDC) {
@@ -230,6 +258,10 @@ TEST_F(MCDCFEPTest, MultipleSimultaneousLimits_MCDC) {
 
 /**
  * @test MC/DC Test for Protection Timing Requirements
+ * @requirement [VR-FEP-04] Tests verify FEP response occurs within specified 200 ms limit
+ * @requirement [VR-FEP-07] All protective paths tested including timing verification
+ * @requirement [PR-FEP-01] Detect envelope exceedance and initiate override within 200 ms
+ *
  * Verifies 200ms intervention requirement (FEP-1.2) with formal certification validation
  */
 TEST_F(MCDCFEPTest, ProtectionTiming_MCDC) {
