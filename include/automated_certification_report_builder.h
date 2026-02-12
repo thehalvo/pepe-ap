@@ -282,6 +282,7 @@ private:
     // Document formatting
     std::string formatDocument(const std::vector<CertificationReportSection>& sections,
                               DO178CDocument document_type);
+    std::string formatPSACDocument(const std::vector<CertificationReportSection>& sections);
     std::string generateTableOfContents(const std::vector<CertificationReportSection>& sections);
     std::string generateSignatureBlock();
     std::string generateRevisionHistory();
