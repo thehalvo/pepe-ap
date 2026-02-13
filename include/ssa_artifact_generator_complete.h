@@ -226,6 +226,13 @@ public:
      * @return true if successful
      */
     bool generateCertificationEvidenceMatrix(const std::string& output_file);
+
+    /**
+     * @brief Generate ARP4754A compliance checklist
+     * @param output_file Output file path
+     * @return true if successful
+     */
+    bool generateComplianceChecklist(const std::string& output_file);
     
     /**
      * @brief Validate SSA completeness
@@ -280,6 +287,9 @@ private:
     bool validateFTAConsistency() const;
     bool validatePSSAAllocation() const;
     bool checkDALAllocationConsistency() const;
+
+    // Count helper
+    size_t countBasicEvents() const;
 };
 
 /**
@@ -338,24 +348,25 @@ public:
      * @return Validation issues
      */
     static std::vector<std::string> validateFHA(const std::string& fha_content);
-    
+
     /**
      * @brief Validate FMEA completeness
      * @param fmea_records FMEA records
      * @return Validation issues
      */
     static std::vector<std::string> validateFMEA(
-        const std::vector<FMEARecord>& fmea_records);
-    
+        const std::vector<SSAArtifactGeneratorComplete::FMEARecord>& fmea_records);
+
     /**
      * @brief Check DAL allocation consistency
      * @param pssa_results PSSA results
      * @param system_architecture System architecture
      * @return true if consistent
      */
-    static bool checkDALConsistency(const std::vector<PSSAResult>& pssa_results,
-                                   const std::string& system_architecture);
-    
+    static bool checkDALConsistency(
+        const std::vector<SSAArtifactGeneratorComplete::PSSAResult>& pssa_results,
+        const std::string& system_architecture);
+
     /**
      * @brief Validate fault tree logic
      * @param fta_events FTA events
@@ -363,7 +374,7 @@ public:
      * @return Validation issues
      */
     static std::vector<std::string> validateFaultTree(
-        const std::map<std::string, FTAEvent>& fta_events,
+        const std::map<std::string, SSAArtifactGeneratorComplete::FTAEvent>& fta_events,
         const std::string& top_event);
 };
 
