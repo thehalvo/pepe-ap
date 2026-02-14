@@ -24,7 +24,7 @@ public:
     static constexpr double AIRSPEED_ACCURACY_TOLERANCE_KNOTS = 3.0;
     static constexpr double GPS_POSITION_ACCURACY_TOLERANCE_METERS = 10.0;
     static constexpr double ALTITUDE_ACCURACY_TOLERANCE_FEET = 50.0;
-    static constexpr double HEADING_ACCURACY_TOLERANCE_DEGREES = 2.0;
+    static constexpr double HEADING_ACCURACY_TOLERANCE_DEGREES = 1.0;
     
     // Validation time windows
     static constexpr int ACCURACY_HISTORY_SIZE = 100;
@@ -95,10 +95,10 @@ public:
     bool validateAltitudeAccuracy(Feet measured_altitude, Feet reference_altitude);
     
     /**
-     * @brief Validate heading accuracy for heading hold mode
+     * @brief Validate heading estimation accuracy per PR-SIF-07
      * @param measured_heading Current measured heading in degrees
-     * @param reference_heading Reference heading (target or redundant sensor)
-     * @return true if within ±2 degrees tolerance
+     * @param reference_heading Reference heading (reference instrumentation or redundant sensor)
+     * @return true if within ±1 degree tolerance per PR-SIF-07
      */
     bool validateHeadingAccuracy(Degrees measured_heading, Degrees reference_heading);
     

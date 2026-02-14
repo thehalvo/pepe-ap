@@ -58,10 +58,16 @@ void testAccuracyValidation() {
               << (altitude_ok ? "PASSED" : "FAILED") << std::endl;
     
     Degrees measured_heading = 90.0;
-    Degrees reference_heading = 91.5;  // Within ±2 degrees
+    Degrees reference_heading = 90.8;  // Within ±1 degree per PR-SIF-07
     bool heading_ok = validator.validateHeadingAccuracy(measured_heading, reference_heading);
-    std::cout << "Heading accuracy test (90 vs 91.5 deg): " 
+    std::cout << "Heading accuracy test (90 vs 90.8 deg): "
               << (heading_ok ? "PASSED" : "FAILED") << std::endl;
+
+    // Test with violation - exceeds ±1 degree tolerance
+    reference_heading = 91.5;
+    heading_ok = validator.validateHeadingAccuracy(measured_heading, reference_heading);
+    std::cout << "Heading accuracy test (90 vs 91.5 deg): "
+              << (heading_ok ? "PASSED" : "FAILED") << " (expected failure)" << std::endl;
 }
 
 void testReasonablenessBounds() {
