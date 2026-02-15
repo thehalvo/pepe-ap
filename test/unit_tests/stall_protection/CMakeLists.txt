@@ -103,3 +103,15 @@ target_link_libraries(sps_warning_duration_validation_test PRIVATE
 
 # Register the test
 add_test(NAME sps_warning_duration_validation_test COMMAND sps_warning_duration_validation_test)
+
+# SPS Warning Threshold Accuracy Validation unit tests (PR-SP-06)
+add_executable(sps_warning_threshold_accuracy_test sps_warning_threshold_accuracy_test.cpp)
+target_link_libraries(sps_warning_threshold_accuracy_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stall_protection
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME sps_warning_threshold_accuracy_test COMMAND sps_warning_threshold_accuracy_test)

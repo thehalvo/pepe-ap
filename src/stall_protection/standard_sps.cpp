@@ -1,4 +1,5 @@
 #include "stall_protection.h"
+#include "sps_warning_threshold_accuracy_validator.h"
 #include "timing_validation.h"
 #include "certification.h"
 #include "flight_envelope_calculator.h"
@@ -279,6 +280,9 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         state_ = StallProtectionState::STALL_PROTECTION;
     } else if (filtered_aoa_margin_ < warning_margin_) {
         // AoA exceeds warning threshold - apply nuisance prevention
+        // @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
+        // The warning_margin_ is validated to be within +/- 1 degree of the specified
+        // threshold across all configurations per SPSWarningThresholdAccuracyValidator
         if (!nuisance_detected || confidence_factor > 0.7) {
             state_ = StallProtectionState::STALL_WARNING;
         } else {
@@ -667,6 +671,10 @@ void StandardSPS::setStallAoA(double aoa) {
 }
 
 void StandardSPS::setWarningMargin(double margin) {
+    // @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
+    // The warning margin directly affects the AoA threshold at which stall warning activates.
+    // Validation per SPSWarningThresholdAccuracyValidator ensures computed threshold is
+    // within +/- 1 degree of the specified value across all configurations.
     std::lock_guard<std::mutex> lock(mutex_);
     warning_margin_ = margin;
 }
@@ -677,6 +685,11 @@ void StandardSPS::setProtectionMargin(double margin) {
 }
 
 double StandardSPS::calculateStallAoA(const AircraftState& state) const {
+    // @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
+    // The stall AoA calculation is configuration-specific and forms the basis for
+    // the warning threshold (stall_aoa - warning_margin). The warning threshold
+    // must be accurate to +/- 1 degree per SPSWarningThresholdAccuracyValidator.
+
     // Use flight envelope calculator for configuration-based calculations
     if (envelope_calculator_) {
         DynamicEnvelopeLimits limits = envelope_calculator_->calculateLimits(state);
