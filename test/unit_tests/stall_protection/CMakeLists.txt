@@ -115,3 +115,17 @@ target_link_libraries(sps_warning_threshold_accuracy_test PRIVATE
 
 # Register the test
 add_test(NAME sps_warning_threshold_accuracy_test COMMAND sps_warning_threshold_accuracy_test)
+
+# DR-SP-04: Airspeed Backup Stall Warning unit tests
+add_executable(airspeed_backup_stall_warning_test airspeed_backup_stall_warning_test.cpp)
+target_link_libraries(airspeed_backup_stall_warning_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GMock::gmock
+    stall_protection
+    warning_system_lib
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME airspeed_backup_stall_warning_test COMMAND airspeed_backup_stall_warning_test)

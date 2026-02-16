@@ -98,7 +98,20 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     nuisance_prevention_.last_activation_time = std::chrono::steady_clock::now();
     nuisance_prevention_.rapid_activation_count = 0;
     nuisance_prevention_.in_turbulence = false;
-    
+
+    // DR-SP-04: Initialize airspeed backup stall warning state
+    airspeed_backup_state_.active = false;
+    airspeed_backup_state_.warning_triggered = false;
+    airspeed_backup_state_.airspeed_rate_kts_per_sec = 0.0;
+    airspeed_backup_state_.filtered_airspeed_rate = 0.0;
+    airspeed_backup_state_.accumulated_deceleration = 0.0;
+    airspeed_backup_state_.time_in_backup_mode_sec = 0.0;
+    airspeed_backup_state_.backup_mode_start_time = std::chrono::steady_clock::now();
+    airspeed_backup_state_.last_airspeed_sample_time = std::chrono::steady_clock::now();
+    airspeed_backup_state_.last_airspeed_kts = 0.0;
+    airspeed_backup_state_.last_airspeed_valid = false;
+    airspeed_backup_state_.airspeed_history.reserve(AirspeedBackupWarningState::AIRSPEED_HISTORY_SIZE);
+
     // Initialize configuration-specific stall data
     // These values would typically come from aircraft flight manual data
     configuration_data_ = {
@@ -169,7 +182,21 @@ StatusCode StandardSPS::initialize() {
     
     // Clear other protection systems
     other_protection_systems_.clear();
-    
+
+    // DR-SP-04: Reset airspeed backup stall warning state
+    airspeed_backup_state_.active = false;
+    airspeed_backup_state_.warning_triggered = false;
+    airspeed_backup_state_.airspeed_rate_kts_per_sec = 0.0;
+    airspeed_backup_state_.filtered_airspeed_rate = 0.0;
+    airspeed_backup_state_.accumulated_deceleration = 0.0;
+    airspeed_backup_state_.time_in_backup_mode_sec = 0.0;
+    airspeed_backup_state_.backup_mode_start_time = std::chrono::steady_clock::now();
+    airspeed_backup_state_.last_airspeed_sample_time = std::chrono::steady_clock::now();
+    airspeed_backup_state_.last_airspeed_kts = 0.0;
+    airspeed_backup_state_.last_airspeed_valid = false;
+    airspeed_backup_state_.airspeed_history.clear();
+    airspeed_backup_state_.airspeed_time_history.clear();
+
     // Initialize warnings if warning system is available
     if (warning_system_) {
         StatusCode status = initializeWarnings();
@@ -235,72 +262,110 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     
     // Store the current state
     current_state_ = state;
-    
+
     // Update configuration-specific stall characteristics
     updateConfigurationData(state);
-    
+
     // Update nuisance prevention filters first
     updateNuisancePrevention(state);
-    
+
     // Update approach phase status
     updateApproachPhaseStatus(state);
-    
+
+    // DR-SP-04: Update airspeed backup stall warning state
+    // This must be called before AOA-based detection to track airspeed trends
+    updateAirspeedBackupWarning(state);
+
     // Check for deep stall condition if T-tail aircraft
     if (is_t_tail_aircraft_) {
         deep_stall_detected_ = detectDeepStall(state);
         if (deep_stall_detected_) {
-            std::cout << "CRITICAL: Deep stall detected - Pitch: " << state.attitude.pitch 
+            std::cout << "CRITICAL: Deep stall detected - Pitch: " << state.attitude.pitch
                       << " deg, AoA: " << state.angle_of_attack << " deg" << std::endl;
         }
     }
-    
+
     // Calculate AoA margin to stall with timing validation
     auto detection_start = std::chrono::steady_clock::now();
-    aoa_margin_ = calculateAoAMargin(state);
-    
-    // Integrate pitch rate effect into AoA margin calculation
-    double pitch_adjusted_margin = integratePitchRateEffect(state, aoa_margin_);
-    
-    // Apply low-pass filter to AoA margin to prevent flapping
-    constexpr double alpha = 0.8; // Filter coefficient (higher = more filtering)
-    filtered_aoa_margin_ = alpha * filtered_aoa_margin_ + (1.0 - alpha) * pitch_adjusted_margin;
-    
+
     // Update stall protection state based on AoA margin
     StallProtectionState previous_state = state_;
-    
-    // Check for nuisance conditions before state determination
-    bool nuisance_detected = detectNuisanceConditions(state);
-    double confidence_factor = nuisance_prevention_.activation_confidence;
-    
-    if (filtered_aoa_margin_ < 0.0) {
-        // AoA exceeds stall AoA
-        state_ = StallProtectionState::STALLED;
-    } else if (filtered_aoa_margin_ < protection_margin_) {
-        // AoA exceeds protection threshold
-        state_ = StallProtectionState::STALL_PROTECTION;
-    } else if (filtered_aoa_margin_ < warning_margin_) {
-        // AoA exceeds warning threshold - apply nuisance prevention
-        // @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
-        // The warning_margin_ is validated to be within +/- 1 degree of the specified
-        // threshold across all configurations per SPSWarningThresholdAccuracyValidator
-        if (!nuisance_detected || confidence_factor > 0.7) {
-            state_ = StallProtectionState::STALL_WARNING;
-        } else {
-            // Suppress warning due to nuisance conditions
-            state_ = StallProtectionState::APPROACHING_STALL;
-            std::cout << "Nuisance prevention: Suppressing stall warning (confidence: " 
-                      << confidence_factor << ")" << std::endl;
-        }
-    } else if (filtered_aoa_margin_ < warning_margin_ * 1.5) {
-        // Approaching warning threshold - apply lighter nuisance prevention
-        if (!nuisance_detected || confidence_factor > 0.5) {
+
+    // DR-SP-04: Check if all AOA sensors are invalid - use airspeed backup
+    if (areAllAoASensorsInvalid(state)) {
+        AP_REQUIREMENT_TRACE("DR-SP-04", "Using airspeed backup for stall warning - AOA sensors invalid");
+
+        // Use airspeed backup warning logic instead of AOA-based detection
+        bool airspeed_warning = evaluateAirspeedBackupWarning(state);
+
+        // Set filtered AoA margin to estimated value based on airspeed
+        double estimated_stall_speed = estimateStallSpeedFromConfiguration(state);
+        double airspeed_margin = state.airspeed - estimated_stall_speed;
+
+        // Convert airspeed margin to approximate AoA margin for interface compatibility
+        // Rough approximation: 1 knot margin ~ 0.2-0.3 deg AoA margin
+        filtered_aoa_margin_ = airspeed_margin * 0.25;
+        aoa_margin_ = filtered_aoa_margin_;
+
+        // Determine state based on airspeed backup warning
+        if (airspeed_warning) {
+            // Calculate severity based on margin
+            if (airspeed_margin < AirspeedBackupStallWarningCalculator::MARGIN_CRITICAL_THRESHOLD_KTS) {
+                state_ = StallProtectionState::STALL_PROTECTION;
+            } else {
+                state_ = StallProtectionState::STALL_WARNING;
+            }
+        } else if (airspeed_margin < AIRSPEED_STALL_MARGIN_KTS * 1.5) {
             state_ = StallProtectionState::APPROACHING_STALL;
         } else {
             state_ = StallProtectionState::NORMAL;
         }
+
     } else {
-        // Normal operation
-        state_ = StallProtectionState::NORMAL;
+        // Normal AOA-based stall detection
+        aoa_margin_ = calculateAoAMargin(state);
+
+        // Integrate pitch rate effect into AoA margin calculation
+        double pitch_adjusted_margin = integratePitchRateEffect(state, aoa_margin_);
+
+        // Apply low-pass filter to AoA margin to prevent flapping
+        constexpr double alpha = 0.8; // Filter coefficient (higher = more filtering)
+        filtered_aoa_margin_ = alpha * filtered_aoa_margin_ + (1.0 - alpha) * pitch_adjusted_margin;
+
+        // Check for nuisance conditions before state determination
+        bool nuisance_detected = detectNuisanceConditions(state);
+        double confidence_factor = nuisance_prevention_.activation_confidence;
+
+        if (filtered_aoa_margin_ < 0.0) {
+            // AoA exceeds stall AoA
+            state_ = StallProtectionState::STALLED;
+        } else if (filtered_aoa_margin_ < protection_margin_) {
+            // AoA exceeds protection threshold
+            state_ = StallProtectionState::STALL_PROTECTION;
+        } else if (filtered_aoa_margin_ < warning_margin_) {
+            // AoA exceeds warning threshold - apply nuisance prevention
+            // @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
+            // The warning_margin_ is validated to be within +/- 1 degree of the specified
+            // threshold across all configurations per SPSWarningThresholdAccuracyValidator
+            if (!nuisance_detected || confidence_factor > 0.7) {
+                state_ = StallProtectionState::STALL_WARNING;
+            } else {
+                // Suppress warning due to nuisance conditions
+                state_ = StallProtectionState::APPROACHING_STALL;
+                std::cout << "Nuisance prevention: Suppressing stall warning (confidence: "
+                          << confidence_factor << ")" << std::endl;
+            }
+        } else if (filtered_aoa_margin_ < warning_margin_ * 1.5) {
+            // Approaching warning threshold - apply lighter nuisance prevention
+            if (!nuisance_detected || confidence_factor > 0.5) {
+                state_ = StallProtectionState::APPROACHING_STALL;
+            } else {
+                state_ = StallProtectionState::NORMAL;
+            }
+        } else {
+            // Normal operation
+            state_ = StallProtectionState::NORMAL;
+        }
     }
     
     auto detection_time = std::chrono::steady_clock::now() - detection_start;
@@ -1151,7 +1216,45 @@ StatusCode StandardSPS::initializeWarnings() {
     predicted_config.aural_intensity = 0.4;  // Subtler aural warning
     predicted_config.aural_frequency_hz = 400;  // Lower frequency tone
     predicted_config.source = Subsystem::STALL_PROTECTION;
-    
+
+    // 6. DR-SP-04: AOA sensors failed warning (caution for awareness)
+    WarningConfig aoa_failed_config;
+    aoa_failed_config.id = "AOA_SENSORS_FAILED";
+    aoa_failed_config.message = "AOA SENSORS FAILED - AIRSPEED BACKUP MODE";
+    aoa_failed_config.priority = WarningPriority::HIGH;
+    aoa_failed_config.type = WarningType::COMBINED;
+    aoa_failed_config.repeatable = true;
+    aoa_failed_config.auto_reset = false;
+    aoa_failed_config.repeat_interval = std::chrono::milliseconds(30000);  // 30 seconds
+    aoa_failed_config.display_delay = std::chrono::milliseconds(200);     // Quick display
+    aoa_failed_config.aural_delay = std::chrono::milliseconds(100);       // Quick aural
+    aoa_failed_config.visual_intensity = 1.0;
+    aoa_failed_config.visual_color = "amber";
+    aoa_failed_config.aural_intensity = 0.8;
+    aoa_failed_config.aural_frequency_hz = 600;  // 600 Hz tone
+    aoa_failed_config.source = Subsystem::STALL_PROTECTION;
+    aoa_failed_config.dal_b_required = true;
+
+    // 7. DR-SP-04: Airspeed backup stall warning (critical when airspeed indicates stall)
+    WarningConfig airspeed_backup_config;
+    airspeed_backup_config.id = "AIRSPEED_BACKUP_STALL_WARNING";
+    airspeed_backup_config.message = "STALL WARNING (AIRSPEED BACKUP)";
+    airspeed_backup_config.priority = WarningPriority::HIGH;
+    airspeed_backup_config.type = WarningType::COMBINED;
+    airspeed_backup_config.repeatable = true;
+    airspeed_backup_config.auto_reset = false;
+    airspeed_backup_config.repeat_interval = std::chrono::milliseconds(5000);  // 5 seconds
+    airspeed_backup_config.display_delay = std::chrono::milliseconds(200);
+    airspeed_backup_config.aural_delay = std::chrono::milliseconds(100);
+    airspeed_backup_config.visual_intensity = 1.0;
+    airspeed_backup_config.visual_color = "red";
+    airspeed_backup_config.aural_intensity = 1.0;
+    airspeed_backup_config.aural_frequency_hz = 700;  // 700 Hz tone (distinct from AOA-based)
+    airspeed_backup_config.source = Subsystem::STALL_PROTECTION;
+    airspeed_backup_config.coordination = WarningCoordination::COORDINATED;
+    airspeed_backup_config.coordinates_with = {"STALL_WARNING", "FEP_ENVELOPE_PROTECTION"};
+    airspeed_backup_config.dal_b_required = true;
+
     // Register the warnings with the warning system
     StatusCode status;
     
@@ -1179,7 +1282,18 @@ StatusCode StandardSPS::initializeWarnings() {
     if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
         return status;
     }
-    
+
+    // DR-SP-04: Register airspeed backup warnings
+    status = warning_system_->registerWarning(aoa_failed_config);
+    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
+        return status;
+    }
+
+    status = warning_system_->registerWarning(airspeed_backup_config);
+    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
+        return status;
+    }
+
     warnings_initialized_ = true;
     return StatusCode::OK;
 }
@@ -2246,6 +2360,411 @@ StandardSPS::ConfigurationStallData StandardSPS::getConfigurationStallData(
     }
     
     return best_match;
+}
+
+// ===========================================================================
+// DR-SP-04: Airspeed Backup Stall Warning Implementation
+// ===========================================================================
+
+bool StandardSPS::areAllAoASensorsInvalid(const AircraftState& state) const {
+    AP_REQUIREMENT_TRACE("DR-SP-04", "Check if all AOA sensors are declared invalid");
+
+    // Check the aggregate sensor status
+    return state.sensor_status.all_aoa_invalid;
+}
+
+void StandardSPS::updateAirspeedBackupWarning(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("DR-SP-04", "Update airspeed backup stall warning state");
+
+    auto current_time = std::chrono::steady_clock::now();
+
+    // Check if we should be in airspeed backup mode
+    bool aoa_sensors_failed = areAllAoASensorsInvalid(state);
+
+    if (aoa_sensors_failed && !airspeed_backup_state_.active) {
+        // Entering airspeed backup mode
+        airspeed_backup_state_.active = true;
+        airspeed_backup_state_.backup_mode_start_time = current_time;
+        airspeed_backup_state_.time_in_backup_mode_sec = 0.0;
+        airspeed_backup_state_.accumulated_deceleration = 0.0;
+        airspeed_backup_state_.airspeed_history.clear();
+        airspeed_backup_state_.airspeed_time_history.clear();
+
+        std::cout << "DR-SP-04: AIRSPEED BACKUP STALL WARNING MODE ACTIVATED - All AOA sensors invalid"
+                  << std::endl;
+
+        // Activate caution/warning via warning system
+        if (warning_system_ && warnings_initialized_) {
+            std::unordered_map<std::string, std::string> context;
+            context["reason"] = "All AOA sensors invalid";
+            context["backup_mode"] = "airspeed_degradation";
+            warning_system_->activateWarning("AOA_SENSORS_FAILED", context);
+        }
+    } else if (!aoa_sensors_failed && airspeed_backup_state_.active) {
+        // Exiting airspeed backup mode - AOA sensors recovered
+        double time_in_backup = std::chrono::duration<double>(
+            current_time - airspeed_backup_state_.backup_mode_start_time).count();
+
+        std::cout << "DR-SP-04: Airspeed backup mode deactivated after "
+                  << time_in_backup << " seconds - AOA sensors recovered" << std::endl;
+
+        airspeed_backup_state_.active = false;
+        airspeed_backup_state_.warning_triggered = false;
+
+        // Deactivate warning
+        if (warning_system_ && warnings_initialized_) {
+            warning_system_->deactivateWarning("AOA_SENSORS_FAILED");
+            warning_system_->deactivateWarning("AIRSPEED_BACKUP_STALL_WARNING");
+        }
+    }
+
+    // Update airspeed history and rate tracking if in backup mode
+    if (airspeed_backup_state_.active) {
+        // Update time in backup mode
+        airspeed_backup_state_.time_in_backup_mode_sec = std::chrono::duration<double>(
+            current_time - airspeed_backup_state_.backup_mode_start_time).count();
+
+        // Calculate airspeed rate
+        double airspeed_rate = calculateAirspeedRate(state);
+        airspeed_backup_state_.airspeed_rate_kts_per_sec = airspeed_rate;
+
+        // Apply low-pass filter to airspeed rate
+        airspeed_backup_state_.filtered_airspeed_rate =
+            AIRSPEED_RATE_FILTER_ALPHA * airspeed_rate +
+            (1.0 - AIRSPEED_RATE_FILTER_ALPHA) * airspeed_backup_state_.filtered_airspeed_rate;
+
+        // Track accumulated deceleration
+        if (airspeed_rate < 0.0) {
+            double dt = 0.02;  // Assume 50Hz update rate
+            if (airspeed_backup_state_.last_airspeed_valid) {
+                dt = std::chrono::duration<double>(
+                    current_time - airspeed_backup_state_.last_airspeed_sample_time).count();
+            }
+            airspeed_backup_state_.accumulated_deceleration += std::abs(airspeed_rate) * dt;
+        }
+
+        // Update airspeed history for trend analysis
+        airspeed_backup_state_.airspeed_history.push_back(state.airspeed);
+        airspeed_backup_state_.airspeed_time_history.push_back(current_time);
+
+        // Limit history size
+        while (airspeed_backup_state_.airspeed_history.size() >
+               AirspeedBackupWarningState::AIRSPEED_HISTORY_SIZE) {
+            airspeed_backup_state_.airspeed_history.erase(
+                airspeed_backup_state_.airspeed_history.begin());
+            airspeed_backup_state_.airspeed_time_history.erase(
+                airspeed_backup_state_.airspeed_time_history.begin());
+        }
+
+        // Update last sample tracking
+        airspeed_backup_state_.last_airspeed_kts = state.airspeed;
+        airspeed_backup_state_.last_airspeed_sample_time = current_time;
+        airspeed_backup_state_.last_airspeed_valid = true;
+    }
+}
+
+double StandardSPS::calculateAirspeedRate(const AircraftState& state) {
+    // Calculate airspeed rate of change
+    if (!airspeed_backup_state_.last_airspeed_valid) {
+        return 0.0;
+    }
+
+    auto current_time = std::chrono::steady_clock::now();
+    double dt = std::chrono::duration<double>(
+        current_time - airspeed_backup_state_.last_airspeed_sample_time).count();
+
+    if (dt < 0.001) {
+        return airspeed_backup_state_.airspeed_rate_kts_per_sec;  // Return previous rate
+    }
+
+    double rate = (state.airspeed - airspeed_backup_state_.last_airspeed_kts) / dt;
+
+    // Limit to reasonable range
+    return std::max(-50.0, std::min(50.0, rate));
+}
+
+double StandardSPS::estimateStallSpeedFromConfiguration(const AircraftState& state) const {
+    AP_REQUIREMENT_TRACE("DR-SP-04", "Estimate stall speed when AOA unavailable");
+
+    // Use configuration data to estimate stall speed
+    // Base stall speed from aircraft configuration
+    double base_stall_speed = aircraft_config_.stall_params.base_stall_speed_kts;
+    if (base_stall_speed <= 0.0) {
+        base_stall_speed = 100.0;  // Default fallback
+    }
+
+    // Apply configuration-specific factor
+    double config_factor = current_config_data_.stall_speed_factor;
+    if (config_factor <= 0.0) {
+        config_factor = 1.0;
+    }
+
+    // Apply weight correction (stall speed varies with sqrt of weight ratio)
+    double weight_factor = 1.0;
+    if (state.weight_kg > 0.0 && aircraft_config_.mtow_kg > 0.0) {
+        weight_factor = std::sqrt(state.weight_kg / aircraft_config_.mtow_kg);
+    }
+
+    // Apply altitude correction (TAS increases with altitude)
+    double altitude_factor = 1.0;
+    if (state.altitude > 0.0) {
+        // Simplified density altitude correction
+        // TAS increases approximately 2% per 1000ft
+        altitude_factor = 1.0 + (state.altitude / 1000.0) * 0.02;
+    }
+
+    // Apply ice contamination if present
+    double ice_factor = 1.0;
+    if (ice_contamination_factor_ > 0.0) {
+        ice_factor = 1.0 + (ice_contamination_factor_ * 0.25);  // Up to 25% increase
+    }
+
+    // Apply bank angle correction (stall speed increases with bank)
+    double bank_factor = 1.0;
+    double bank_rad = std::abs(state.attitude.roll) * M_PI / 180.0;
+    if (bank_rad > 0.1) {
+        // Vs increases by 1/sqrt(cos(bank))
+        bank_factor = 1.0 / std::sqrt(std::max(0.3, std::cos(bank_rad)));
+    }
+
+    double estimated_stall_speed = base_stall_speed * config_factor * weight_factor *
+                                   altitude_factor * ice_factor * bank_factor;
+
+    return estimated_stall_speed;
+}
+
+double StandardSPS::calculateAirspeedTrend() const {
+    AP_REQUIREMENT_TRACE("DR-SP-04", "Calculate airspeed trend using linear regression");
+
+    const auto& history = airspeed_backup_state_.airspeed_history;
+    const auto& time_history = airspeed_backup_state_.airspeed_time_history;
+
+    if (history.size() < 5) {
+        return 0.0;  // Not enough data points
+    }
+
+    // Calculate linear regression slope
+    size_t n = history.size();
+    double sum_t = 0.0, sum_v = 0.0, sum_tv = 0.0, sum_t2 = 0.0;
+
+    // Use time relative to first sample
+    auto base_time = time_history[0];
+
+    for (size_t i = 0; i < n; ++i) {
+        double t = std::chrono::duration<double>(time_history[i] - base_time).count();
+        double v = history[i];
+
+        sum_t += t;
+        sum_v += v;
+        sum_tv += t * v;
+        sum_t2 += t * t;
+    }
+
+    double denom = n * sum_t2 - sum_t * sum_t;
+    if (std::abs(denom) < 1e-6) {
+        return 0.0;  // Avoid division by zero
+    }
+
+    // Slope = (n * sum_tv - sum_t * sum_v) / (n * sum_t2 - sum_t * sum_t)
+    double slope = (n * sum_tv - sum_t * sum_v) / denom;
+
+    return slope;  // knots per second
+}
+
+bool StandardSPS::evaluateAirspeedBackupWarning(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("DR-SP-04", "Evaluate airspeed-based backup stall warning");
+
+    if (!airspeed_backup_state_.active) {
+        return false;
+    }
+
+    // Check if airspeed is valid and above minimum
+    if (!state.sensor_status.any_airspeed_valid ||
+        state.airspeed < MIN_AIRSPEED_FOR_BACKUP_KTS) {
+        // Cannot provide backup warning without valid airspeed
+        return false;
+    }
+
+    // Estimate stall speed from configuration
+    double estimated_stall_speed = estimateStallSpeedFromConfiguration(state);
+
+    // Calculate current margins
+    double airspeed_margin = state.airspeed - estimated_stall_speed;
+    double airspeed_rate = airspeed_backup_state_.filtered_airspeed_rate;
+    double airspeed_trend = calculateAirspeedTrend();
+
+    // Use the AirspeedBackupStallWarningCalculator
+    auto result = AirspeedBackupStallWarningCalculator::evaluate(
+        state.airspeed,
+        estimated_stall_speed,
+        airspeed_rate,
+        airspeed_trend
+    );
+
+    // Check if warning should be triggered
+    bool should_warn = result.warning_active;
+
+    // Additional check: rapid sustained deceleration
+    if (!should_warn && airspeed_backup_state_.accumulated_deceleration > 10.0 &&
+        airspeed_rate < AIRSPEED_DECEL_WARNING_THRESHOLD_KTS_PER_SEC) {
+        should_warn = true;
+        result.trigger_reason = "Sustained rapid deceleration";
+    }
+
+    // Handle warning state transitions
+    if (should_warn && !airspeed_backup_state_.warning_triggered) {
+        // Trigger warning
+        airspeed_backup_state_.warning_triggered = true;
+
+        std::cout << "DR-SP-04: AIRSPEED BACKUP STALL WARNING TRIGGERED" << std::endl;
+        std::cout << "  Reason: " << result.trigger_reason << std::endl;
+        std::cout << "  Airspeed: " << state.airspeed << " kts" << std::endl;
+        std::cout << "  Est. stall speed: " << estimated_stall_speed << " kts" << std::endl;
+        std::cout << "  Margin: " << result.estimated_margin_kts << " kts" << std::endl;
+        std::cout << "  Airspeed rate: " << airspeed_rate << " kts/s" << std::endl;
+        std::cout << "  Time to stall: " << result.time_to_estimated_stall << " sec" << std::endl;
+        std::cout << "  Confidence: " << (result.confidence * 100.0) << "%" << std::endl;
+
+        // Activate warning via warning system
+        if (warning_system_ && warnings_initialized_) {
+            std::unordered_map<std::string, std::string> context;
+            context["trigger_reason"] = result.trigger_reason;
+            context["airspeed"] = std::to_string(state.airspeed);
+            context["estimated_stall_speed"] = std::to_string(estimated_stall_speed);
+            context["margin_kts"] = std::to_string(result.estimated_margin_kts);
+            context["time_to_stall"] = std::to_string(result.time_to_estimated_stall);
+            context["confidence"] = std::to_string(result.confidence);
+            warning_system_->activateWarning("AIRSPEED_BACKUP_STALL_WARNING", context);
+        }
+
+        // Also activate stick shaker if margin is critical
+        if (result.estimated_margin_kts < AirspeedBackupStallWarningCalculator::MARGIN_CRITICAL_THRESHOLD_KTS) {
+            stick_shaker_.active = true;
+            stick_shaker_.intensity = 0.8 * result.confidence;
+            stick_shaker_.start_time = std::chrono::steady_clock::now();
+
+            if (stick_shaker_hw_ && hardware_interfaces_initialized_) {
+                stick_shaker_hw_->activateShaker(stick_shaker_.intensity, 100);
+            }
+        }
+
+    } else if (!should_warn && airspeed_backup_state_.warning_triggered) {
+        // Clear warning
+        airspeed_backup_state_.warning_triggered = false;
+
+        std::cout << "DR-SP-04: Airspeed backup stall warning cleared" << std::endl;
+
+        if (warning_system_ && warnings_initialized_) {
+            warning_system_->deactivateWarning("AIRSPEED_BACKUP_STALL_WARNING");
+        }
+    }
+
+    return should_warn;
+}
+
+// ===========================================================================
+// AirspeedBackupStallWarningCalculator Implementation
+// ===========================================================================
+
+AirspeedBackupStallWarningCalculator::WarningResult
+AirspeedBackupStallWarningCalculator::evaluate(
+    double current_airspeed,
+    double estimated_stall_speed,
+    double airspeed_rate,
+    double airspeed_trend) {
+
+    WarningResult result;
+    result.airspeed_rate = airspeed_rate;
+    result.estimated_margin_kts = current_airspeed - estimated_stall_speed;
+
+    // Calculate time to stall based on current rate
+    if (airspeed_rate < -0.5) {
+        // Decelerating - estimate time to stall
+        result.time_to_estimated_stall = result.estimated_margin_kts / std::abs(airspeed_rate);
+    } else if (airspeed_rate > 0.5) {
+        // Accelerating - no imminent stall
+        result.time_to_estimated_stall = std::numeric_limits<double>::max();
+    } else {
+        // Nearly constant speed - check margin only
+        result.time_to_estimated_stall = std::numeric_limits<double>::max();
+    }
+
+    // Evaluate warning conditions
+    bool margin_warning = result.estimated_margin_kts < MARGIN_WARNING_THRESHOLD_KTS;
+    bool margin_critical = result.estimated_margin_kts < MARGIN_CRITICAL_THRESHOLD_KTS;
+    bool decel_warning = airspeed_rate < DECEL_WARNING_THRESHOLD_KTS_S;
+    bool decel_critical = airspeed_rate < DECEL_CRITICAL_THRESHOLD_KTS_S;
+    bool time_warning = result.time_to_estimated_stall < TIME_TO_STALL_WARNING_SEC;
+    bool time_critical = result.time_to_estimated_stall < TIME_TO_STALL_CRITICAL_SEC;
+
+    // Trend-based warning
+    bool trend_warning = airspeed_trend < DECEL_WARNING_THRESHOLD_KTS_S;
+
+    // Calculate confidence based on multiple indicators
+    int warning_indicators = 0;
+    if (margin_warning) warning_indicators++;
+    if (decel_warning) warning_indicators++;
+    if (time_warning) warning_indicators++;
+    if (trend_warning) warning_indicators++;
+
+    // Warning is active if any critical condition or multiple warning conditions
+    if (margin_critical || decel_critical || time_critical) {
+        result.warning_active = true;
+        result.confidence = 0.9;
+
+        if (margin_critical) {
+            result.trigger_reason = "Critical margin to stall speed";
+        } else if (decel_critical) {
+            result.trigger_reason = "Critical deceleration rate";
+        } else {
+            result.trigger_reason = "Critical time to stall";
+        }
+    } else if (warning_indicators >= 2) {
+        result.warning_active = true;
+        result.confidence = 0.5 + 0.1 * warning_indicators;
+
+        if (margin_warning && time_warning) {
+            result.trigger_reason = "Low margin with rapid approach to stall";
+        } else if (margin_warning && decel_warning) {
+            result.trigger_reason = "Low margin with deceleration";
+        } else if (decel_warning && time_warning) {
+            result.trigger_reason = "Deceleration approaching stall speed";
+        } else {
+            result.trigger_reason = "Multiple stall approach indicators";
+        }
+    } else {
+        result.warning_active = false;
+        result.confidence = 0.0;
+    }
+
+    return result;
+}
+
+double AirspeedBackupStallWarningCalculator::estimateStallSpeed(
+    double weight_kg,
+    double flap_position_deg,
+    bool gear_extended,
+    double altitude_ft,
+    double clean_stall_speed_kts) {
+
+    // Apply flap correction (stall speed decreases with flaps)
+    double flap_factor = 1.0;
+    if (flap_position_deg > 0.0) {
+        // Approximate reduction: 1% per degree of flap (up to 30%)
+        flap_factor = 1.0 - std::min(0.30, flap_position_deg * 0.01);
+    }
+
+    // Apply gear correction (slight increase with gear down due to drag)
+    double gear_factor = gear_extended ? 1.02 : 1.0;
+
+    // Apply altitude correction (TAS for same IAS increases with altitude)
+    double altitude_factor = 1.0;
+    if (altitude_ft > 0.0) {
+        // Simplified: about 2% per 1000 ft
+        altitude_factor = 1.0 + (altitude_ft / 1000.0) * 0.02;
+    }
+
+    return clean_stall_speed_kts * flap_factor * gear_factor * altitude_factor;
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,

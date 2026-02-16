@@ -89,6 +89,7 @@ struct ControlLawParameters {
  */
 struct StallProtectionParameters {
     double base_stall_aoa_deg = 14.0;       // Base stall angle of attack in degrees
+    double base_stall_speed_kts = 100.0;    // Base stall speed in knots (clean config, 1g)
     double warning_margin_deg = 3.0;        // Warning margin before stall in degrees
     double protection_margin_deg = 2.0;     // Protection margin before stall in degrees
     double max_stick_shaker_intensity = 1.0; // Maximum stick shaker intensity
@@ -135,6 +136,9 @@ struct AircraftConfiguration {
     
     // Aircraft physical parameters
     double mass_kg = 50000.0;                 // Aircraft mass in kg
+    double mtow_kg = 79000.0;                 // Maximum takeoff weight in kg
+    double mtow_lbs = 174165.0;               // Maximum takeoff weight in lbs
+    double num_engines = 2;                   // Number of engines
     double wing_area_m2 = 120.0;              // Wing area in m^2
     double wing_span_m = 35.0;                // Wing span in m
     double mean_aerodynamic_chord_m = 4.0;    // Mean aerodynamic chord in m

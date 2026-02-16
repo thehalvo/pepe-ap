@@ -743,6 +743,147 @@ private:
      * @return Configuration-specific stall data
      */
     ConfigurationStallData getConfigurationStallData(double flap_position, bool gear_extended) const;
+
+    // Airspeed backup stall warning members for DR-SP-04
+    /**
+     * @brief Airspeed backup stall warning state
+     * @requirement [DR-SP-04] AoA based stall warning with airspeed backup
+     *
+     * Tracks airspeed degradation trends to activate stall warning
+     * when all AOA sensors are declared invalid.
+     */
+    struct AirspeedBackupWarningState {
+        bool active = false;                  // Airspeed backup mode active
+        bool warning_triggered = false;       // Warning triggered via airspeed backup
+        double airspeed_rate_kts_per_sec = 0.0; // Current airspeed rate of change
+        double filtered_airspeed_rate = 0.0;  // Low-pass filtered airspeed rate
+        double accumulated_deceleration = 0.0; // Total deceleration accumulated
+        double time_in_backup_mode_sec = 0.0; // Time operating in backup mode
+        std::chrono::steady_clock::time_point backup_mode_start_time;
+        std::chrono::steady_clock::time_point last_airspeed_sample_time;
+        double last_airspeed_kts = 0.0;       // Previous airspeed sample
+        bool last_airspeed_valid = false;     // Previous sample was valid
+
+        // Airspeed history for trend analysis
+        static constexpr size_t AIRSPEED_HISTORY_SIZE = 50;
+        std::vector<double> airspeed_history;
+        std::vector<std::chrono::steady_clock::time_point> airspeed_time_history;
+    };
+
+    AirspeedBackupWarningState airspeed_backup_state_;
+
+    // Airspeed backup warning thresholds (per DR-SP-04)
+    static constexpr double AIRSPEED_DECEL_WARNING_THRESHOLD_KTS_PER_SEC = -3.0;  // Rapid decel
+    static constexpr double AIRSPEED_STALL_MARGIN_KTS = 15.0;   // Margin above estimated stall
+    static constexpr double AIRSPEED_RATE_FILTER_ALPHA = 0.3;   // Low-pass filter coefficient
+    static constexpr double MIN_AIRSPEED_FOR_BACKUP_KTS = 60.0; // Min airspeed for valid backup
+
+    /**
+     * @brief Check if airspeed backup stall warning should be activated
+     * @param state Current aircraft state
+     * @return true if airspeed backup warning should activate
+     */
+    bool evaluateAirspeedBackupWarning(const AircraftState& state);
+
+    /**
+     * @brief Update airspeed backup warning state
+     * @param state Current aircraft state
+     */
+    void updateAirspeedBackupWarning(const AircraftState& state);
+
+    /**
+     * @brief Calculate airspeed rate of change
+     * @param state Current aircraft state
+     * @return Airspeed rate in knots per second
+     */
+    double calculateAirspeedRate(const AircraftState& state);
+
+    /**
+     * @brief Estimate stall speed based on configuration (used when AOA unavailable)
+     * @param state Current aircraft state
+     * @return Estimated stall speed in knots
+     */
+    double estimateStallSpeedFromConfiguration(const AircraftState& state) const;
+
+    /**
+     * @brief Calculate airspeed trend using linear regression
+     * @return Predicted airspeed rate based on trend analysis
+     */
+    double calculateAirspeedTrend() const;
+
+    /**
+     * @brief Check if all AOA sensors are invalid
+     * @param state Current aircraft state
+     * @return true if all AOA sensors are declared invalid
+     */
+    bool areAllAoASensorsInvalid(const AircraftState& state) const;
+};
+
+/**
+ * @brief Airspeed-based backup stall warning calculator
+ *
+ * @requirement [DR-SP-04] AoA based stall warning with airspeed backup
+ *
+ * Provides stall warning capability based solely on airspeed degradation
+ * trends when all AOA sensors are declared invalid. Uses multiple methods
+ * to detect approach-to-stall conditions:
+ * 1. Airspeed rate of change (rapid deceleration)
+ * 2. Proximity to estimated stall speed
+ * 3. Airspeed trend extrapolation
+ *
+ * DAL: A (safety-critical fallback mechanism)
+ */
+class AirspeedBackupStallWarningCalculator {
+public:
+    /**
+     * @brief Result of airspeed backup warning evaluation
+     */
+    struct WarningResult {
+        bool warning_active = false;        // Whether warning should be active
+        double confidence = 0.0;            // Confidence level (0.0-1.0)
+        double estimated_margin_kts = 0.0;  // Estimated margin to stall speed
+        double airspeed_rate = 0.0;         // Current airspeed rate
+        double time_to_estimated_stall = std::numeric_limits<double>::max();
+        std::string trigger_reason;         // Reason for warning activation
+    };
+
+    /**
+     * @brief Evaluate airspeed-based stall warning
+     * @param current_airspeed Current indicated airspeed in knots
+     * @param estimated_stall_speed Estimated stall speed for configuration
+     * @param airspeed_rate Current airspeed rate of change (kts/sec)
+     * @param airspeed_trend Predicted airspeed trend from history
+     * @return Warning evaluation result
+     */
+    static WarningResult evaluate(
+        double current_airspeed,
+        double estimated_stall_speed,
+        double airspeed_rate,
+        double airspeed_trend);
+
+    /**
+     * @brief Calculate stall speed estimate from weight and configuration
+     * @param weight_kg Aircraft weight in kg
+     * @param flap_position_deg Flap position in degrees
+     * @param gear_extended Whether gear is extended
+     * @param altitude_ft Current altitude in feet
+     * @param clean_stall_speed_kts Clean configuration stall speed
+     * @return Estimated stall speed for current configuration
+     */
+    static double estimateStallSpeed(
+        double weight_kg,
+        double flap_position_deg,
+        bool gear_extended,
+        double altitude_ft,
+        double clean_stall_speed_kts);
+
+    // Warning thresholds
+    static constexpr double MARGIN_WARNING_THRESHOLD_KTS = 15.0;  // Warning margin
+    static constexpr double MARGIN_CRITICAL_THRESHOLD_KTS = 8.0;  // Critical margin
+    static constexpr double DECEL_WARNING_THRESHOLD_KTS_S = -3.0; // Decel warning
+    static constexpr double DECEL_CRITICAL_THRESHOLD_KTS_S = -5.0; // Critical decel
+    static constexpr double TIME_TO_STALL_WARNING_SEC = 5.0;      // Time warning
+    static constexpr double TIME_TO_STALL_CRITICAL_SEC = 3.0;     // Time critical
 };
 
 /**

@@ -129,6 +129,51 @@ struct WeatherData {
 };
 
 /**
+ * @brief Sensor status structure for tracking sensor validity
+ *
+ * @requirement [DR-SP-04] AoA based stall warning with airspeed backup
+ * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+ * @requirement [FR-SIF-06] Flag invalid or spurious sensor data
+ * @requirement [FR-SIF-07] Trigger fallback data sources or pilot alerts
+ */
+struct SensorStatus {
+    // AOA sensor validity - tracks individual AOA sensors for redundancy
+    bool aoa_primary_valid = true;      // Primary AOA sensor valid
+    bool aoa_secondary_valid = true;    // Secondary AOA sensor valid
+    bool aoa_tertiary_valid = false;    // Tertiary AOA sensor valid (if installed)
+    bool aoa_computed_valid = false;    // Computed/synthetic AOA available
+
+    // Airspeed sensor validity
+    bool airspeed_primary_valid = true;   // Primary airspeed sensor valid
+    bool airspeed_secondary_valid = true; // Secondary airspeed sensor valid
+    bool airspeed_standby_valid = true;   // Standby airspeed indicator valid
+
+    // Aggregate validity flags
+    bool any_aoa_valid = true;          // At least one AOA source valid
+    bool all_aoa_invalid = false;       // All AOA sensors declared invalid
+    bool any_airspeed_valid = true;     // At least one airspeed source valid
+
+    // Sensor degradation indicators
+    bool aoa_degraded = false;          // AOA data quality degraded
+    bool airspeed_degraded = false;     // Airspeed data quality degraded
+
+    // Timestamp of last validity update
+    TimePoint last_update = std::chrono::steady_clock::now();
+
+    /**
+     * @brief Update aggregate validity flags based on individual sensor status
+     */
+    void updateAggregateStatus() {
+        any_aoa_valid = aoa_primary_valid || aoa_secondary_valid ||
+                        aoa_tertiary_valid || aoa_computed_valid;
+        all_aoa_invalid = !any_aoa_valid;
+        any_airspeed_valid = airspeed_primary_valid || airspeed_secondary_valid ||
+                            airspeed_standby_valid;
+        last_update = std::chrono::steady_clock::now();
+    }
+};
+
+/**
  * @brief Aircraft state including attitude, angular rates, accelerations, position, and velocity
  */
 struct AircraftState {
@@ -169,10 +214,20 @@ struct AircraftState {
     double flap_position_deg = 0.0;     // Flap position in degrees (0=clean, max depends on aircraft)
     double slat_position_deg = 0.0;     // Slat position in degrees (0=retracted)
     double weight_kg = 0.0;             // Current aircraft weight in kg
+    double weight_lbs = 0.0;            // Current aircraft weight in lbs
     double center_of_gravity_pct = 25.0; // Center of gravity as % of mean aerodynamic chord (MAC)
+    double cg_mac = 25.0;               // Center of gravity as % MAC (alias)
     double mach_number = 0.0;           // Current Mach number for MMO calculations
     bool gear_extended = false;         // Landing gear extended (different from gear_down which indicates locked)
     double thrust_setting_pct = 0.0;    // Engine thrust setting as percentage (0-100%)
+
+    // Additional state parameters for stall protection and envelope monitoring
+    double temperature_c = 15.0;        // Outside air temperature in Celsius
+    double bank_angle = 0.0;            // Bank angle in degrees (same as attitude.roll)
+    double load_factor_g = 1.0;         // Current load factor in g
+    double vertical_acceleration = 0.0; // Vertical acceleration in g
+    int num_engines_operating = 2;      // Number of engines currently operating
+    double wind_crosswind_kt = 0.0;     // Crosswind component in knots
     
     // Computed reference speeds for current configuration
     Knots vref_landing = 0.0;           // Landing reference speed (1.3 * Vs)
@@ -181,6 +236,10 @@ struct AircraftState {
     Knots vle = 0.0;                    // Maximum landing gear extended speed
     Knots vlo_extend = 0.0;             // Maximum landing gear operating speed (extension)
     Knots vlo_retract = 0.0;            // Maximum landing gear operating speed (retraction)
+
+    // Sensor status for fallback mechanism activation
+    // @requirement [DR-SP-04] AoA based stall warning with airspeed backup
+    SensorStatus sensor_status;
 };
 
 /**
