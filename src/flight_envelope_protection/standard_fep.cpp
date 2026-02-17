@@ -6,6 +6,7 @@
 #include "fep_recovery_trajectory_optimizer.h"
 #include "fep_dynamic_margin_adjuster.h"
 #include "fep_warning_coordinator.h"
+#include "fep_redundant_monitoring_channels.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -1924,6 +1925,89 @@ FEPCautionLightState StandardFEP::getCautionLightState() const {
     }
 
     return fep_warning_coordinator_->getCautionLightState();
+}
+
+// ============================================================================
+// SR-FEP-04: Redundant Monitoring Channels Implementation
+// ============================================================================
+
+FEPRedundantMonitoringChannels* StandardFEP::getRedundantMonitoring() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return redundant_monitoring_.get();
+}
+
+bool StandardFEP::isRedundantMonitoringAvailable() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!redundant_monitoring_) {
+        return false;
+    }
+    return redundant_monitoring_->isProtectionAvailable();
+}
+
+std::string StandardFEP::getRedundantMonitoringCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!redundant_monitoring_) {
+        return "Redundant Monitoring Channels not initialized - SR-FEP-04 not implemented";
+    }
+    return redundant_monitoring_->generateCertificationReport();
+}
+
+void StandardFEP::setRedundantMonitoringEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (enabled && !redundant_monitoring_) {
+        // Initialize redundant monitoring channels if not already created
+        RedundantMonitoringConfig config;
+        config.num_channels = 3;  // Triplex configuration for maximum safety
+        config.min_channels_for_protection = 1;  // Single channel fallback allowed
+        config.airspeed_discrepancy_threshold_kts = 5.0;
+        config.aoa_discrepancy_threshold_deg = 1.0;
+        config.bank_angle_discrepancy_threshold_deg = 2.0;
+
+        redundant_monitoring_ = std::make_unique<FEPRedundantMonitoringChannels>(
+            aircraft_config_, config);
+
+        StatusCode status = redundant_monitoring_->initialize();
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Failed to initialize redundant monitoring channels for SR-FEP-04");
+            redundant_monitoring_.reset();
+            return;
+        }
+
+        // Set up callbacks for discrepancy notifications
+        redundant_monitoring_->setDiscrepancyCallback(
+            [](const ChannelDiscrepancy& discrepancy) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                              "Redundant monitoring discrepancy: type="
+                              << static_cast<int>(discrepancy.parameter_type)
+                              << " magnitude=" << discrepancy.discrepancy_magnitude);
+            });
+
+        redundant_monitoring_->setChannelFailureCallback(
+            [](int channel_id, const std::string& reason) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                            "Redundant monitoring channel " << channel_id
+                            << " failed: " << reason);
+            });
+
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "SR-FEP-04: Redundant monitoring channels enabled with triplex configuration");
+    } else if (!enabled && redundant_monitoring_) {
+        redundant_monitoring_.reset();
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "SR-FEP-04: Redundant monitoring channels disabled");
+    }
+}
+
+StatusCode StandardFEP::updateRedundantMonitoring(const std::vector<AircraftState>& states) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!redundant_monitoring_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    return redundant_monitoring_->update(states);
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

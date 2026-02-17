@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "flight_envelope_calculator.h"
+#include "fep_redundant_monitoring_channels.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -299,6 +300,37 @@ public:
      */
     struct FEPCautionLightState getCautionLightState() const;
 
+    /**
+     * @brief Get redundant monitoring channels for SR-FEP-04 compliance
+     * @return Pointer to redundant monitoring channels, or nullptr if not initialized
+     */
+    FEPRedundantMonitoringChannels* getRedundantMonitoring();
+
+    /**
+     * @brief Check if redundant monitoring is available
+     * @return True if redundant monitoring channels are operational
+     */
+    bool isRedundantMonitoringAvailable() const;
+
+    /**
+     * @brief Get redundant monitoring certification report
+     * @return DO-178C certification report for redundant monitoring channels
+     */
+    std::string getRedundantMonitoringCertificationReport() const;
+
+    /**
+     * @brief Enable or disable redundant monitoring channels
+     * @param enabled True to enable, false to disable
+     */
+    void setRedundantMonitoringEnabled(bool enabled);
+
+    /**
+     * @brief Update redundant monitoring channels with sensor data
+     * @param states Vector of aircraft states from independent sensor paths
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateRedundantMonitoring(const std::vector<AircraftState>& states);
+
 protected:
     /**
      * @brief Apply coordinated bank angle protections
@@ -466,7 +498,8 @@ private:
     std::unique_ptr<FEPOverspeedPitchCalculator> fep_overspeed_calculator_;  // Overspeed pitch command calculator
     std::unique_ptr<FEPRecoveryTrajectoryOptimizer> recovery_trajectory_optimizer_;  // Recovery trajectory optimization
     std::unique_ptr<FEPDynamicMarginAdjuster> dynamic_margin_adjuster_;  // Dynamic margin adjustment based on flight conditions
-    
+    std::unique_ptr<FEPRedundantMonitoringChannels> redundant_monitoring_;  // Redundant monitoring channels per SR-FEP-04
+
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
     std::vector<ProtectionStatus> other_protection_systems_;

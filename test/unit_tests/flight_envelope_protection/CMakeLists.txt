@@ -73,6 +73,23 @@ target_link_libraries(test_fep_recovery_trajectory_optimizer PRIVATE
     flight_envelope_protection
 )
 
+# FEP Dynamic Margin Adjuster unit tests
+add_executable(test_fep_dynamic_margin_adjuster test_fep_dynamic_margin_adjuster.cpp)
+target_link_libraries(test_fep_dynamic_margin_adjuster PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    flight_envelope_protection
+)
+
+# FEP Redundant Monitoring Channels unit tests (SR-FEP-04)
+add_executable(fep_redundant_monitoring_channels_test fep_redundant_monitoring_channels_test.cpp)
+target_link_libraries(fep_redundant_monitoring_channels_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    flight_envelope_protection
+    sensor_fusion
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
@@ -83,3 +100,5 @@ add_test(NAME test_fep_dynamic_timing COMMAND test_fep_dynamic_timing)
 add_test(NAME test_fep_intervention_logic COMMAND test_fep_intervention_logic)
 add_test(NAME test_fep_complete_system COMMAND test_fep_complete_system)
 add_test(NAME test_fep_recovery_trajectory_optimizer COMMAND test_fep_recovery_trajectory_optimizer)
+add_test(NAME test_fep_dynamic_margin_adjuster COMMAND test_fep_dynamic_margin_adjuster)
+add_test(NAME fep_redundant_monitoring_channels_test COMMAND fep_redundant_monitoring_channels_test)

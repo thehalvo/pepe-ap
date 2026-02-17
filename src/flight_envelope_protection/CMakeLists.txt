@@ -22,6 +22,8 @@ add_library(flight_envelope_protection STATIC
     fep_flight_test_validation.cpp
     fep_simulator_test_framework.cpp
     fep_category_anomaly_tracker.cpp
+    fep_dynamic_margin_adjuster.cpp
+    fep_redundant_monitoring_channels.cpp
 )
 
 # Create the Enhanced FEP with Metrics library
@@ -45,6 +47,13 @@ target_link_libraries(enhanced_fep_with_metrics
 target_link_libraries(fep_afd_coordination
     flight_envelope_protection
     enhanced_fep_with_metrics
+    logger
+)
+
+# Link flight_envelope_protection with dependencies
+target_link_libraries(flight_envelope_protection
+    PUBLIC
+    sensor_fusion
     logger
 )
 
