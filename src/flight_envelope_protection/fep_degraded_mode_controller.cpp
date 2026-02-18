@@ -1,0 +1,1012 @@
+#include "fep_degraded_mode_controller.h"
+#include "logger.h"
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <numeric>
+#include <sstream>
+
+namespace ap {
+
+// ============================================================================
+// Helper Functions
+// ============================================================================
+
+std::string sensorTypeToString(FEPSensorType type) {
+    switch (type) {
+        case FEPSensorType::AIRSPEED_PRIMARY: return "Airspeed Primary";
+        case FEPSensorType::AIRSPEED_SECONDARY: return "Airspeed Secondary";
+        case FEPSensorType::AIRSPEED_STANDBY: return "Airspeed Standby";
+        case FEPSensorType::AOA_PRIMARY: return "AOA Primary";
+        case FEPSensorType::AOA_SECONDARY: return "AOA Secondary";
+        case FEPSensorType::AOA_TERTIARY: return "AOA Tertiary";
+        case FEPSensorType::AOA_COMPUTED: return "AOA Computed";
+        case FEPSensorType::BANK_ANGLE_PRIMARY: return "Bank Angle Primary";
+        case FEPSensorType::BANK_ANGLE_SECONDARY: return "Bank Angle Secondary";
+        case FEPSensorType::PITCH_ANGLE_PRIMARY: return "Pitch Angle Primary";
+        case FEPSensorType::PITCH_ANGLE_SECONDARY: return "Pitch Angle Secondary";
+        case FEPSensorType::LOAD_FACTOR_PRIMARY: return "Load Factor Primary";
+        case FEPSensorType::LOAD_FACTOR_SECONDARY: return "Load Factor Secondary";
+        default: return "Unknown";
+    }
+}
+
+std::string severityToString(DegradedModeSeverity severity) {
+    switch (severity) {
+        case DegradedModeSeverity::NORMAL: return "NORMAL";
+        case DegradedModeSeverity::MINOR: return "MINOR";
+        case DegradedModeSeverity::MODERATE: return "MODERATE";
+        case DegradedModeSeverity::SEVERE: return "SEVERE";
+        case DegradedModeSeverity::CRITICAL: return "CRITICAL";
+        default: return "UNKNOWN";
+    }
+}
+
+// ============================================================================
+// FEPDegradedModeController Implementation
+// ============================================================================
+
+FEPDegradedModeController::FEPDegradedModeController(
+    const AircraftConfiguration& config,
+    const FEPDegradedModeConfig& degraded_config)
+    : aircraft_config_(config),
+      degraded_config_(degraded_config),
+      protection_available_(true),
+      previous_protection_available_(true) {
+
+    // Initialize sensor health for all sensor types
+    auto initSensor = [this](FEPSensorType type, bool is_primary) {
+        FEPSensorHealth health;
+        health.sensor_type = type;
+        health.is_valid = true;
+        health.is_primary = is_primary;
+        health.is_in_use = is_primary;
+        health.confidence = 1.0;
+        health.last_valid_time = std::chrono::steady_clock::now();
+        sensor_health_[type] = health;
+    };
+
+    // Airspeed sensors
+    initSensor(FEPSensorType::AIRSPEED_PRIMARY, true);
+    initSensor(FEPSensorType::AIRSPEED_SECONDARY, false);
+    initSensor(FEPSensorType::AIRSPEED_STANDBY, false);
+
+    // AOA sensors
+    initSensor(FEPSensorType::AOA_PRIMARY, true);
+    initSensor(FEPSensorType::AOA_SECONDARY, false);
+    initSensor(FEPSensorType::AOA_TERTIARY, false);
+    initSensor(FEPSensorType::AOA_COMPUTED, false);
+
+    // Attitude sensors
+    initSensor(FEPSensorType::BANK_ANGLE_PRIMARY, true);
+    initSensor(FEPSensorType::BANK_ANGLE_SECONDARY, false);
+    initSensor(FEPSensorType::PITCH_ANGLE_PRIMARY, true);
+    initSensor(FEPSensorType::PITCH_ANGLE_SECONDARY, false);
+
+    // Load factor sensors
+    initSensor(FEPSensorType::LOAD_FACTOR_PRIMARY, true);
+    initSensor(FEPSensorType::LOAD_FACTOR_SECONDARY, false);
+
+    // Initialize degraded state
+    degraded_state_.severity = DegradedModeSeverity::NORMAL;
+    degraded_state_.is_degraded = false;
+    degraded_state_.protection_available = true;
+
+    // Initialize timing
+    last_update_time_ = std::chrono::steady_clock::now();
+    last_switchover_time_ = std::chrono::steady_clock::now();
+}
+
+StatusCode FEPDegradedModeController::initialize() {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // Run self-test to verify initial sensor configuration
+    StatusCode test_result = runSelfTest();
+    if (test_result != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                    "FEP Degraded Mode Controller self-test failed");
+        return test_result;
+    }
+
+    // Reset statistics
+    {
+        std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+        statistics_ = FEPDegradedModeStatistics();
+    }
+
+    // Reset state
+    degraded_state_.severity = DegradedModeSeverity::NORMAL;
+    degraded_state_.is_degraded = false;
+    degraded_state_.protection_available = true;
+    protection_available_ = true;
+
+    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+               "FEP Degraded Mode Controller initialized (SR-FEP-06 compliance)");
+
+    return StatusCode::OK;
+}
+
+StatusCode FEPDegradedModeController::updateSensorStatus(const AircraftState& state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto update_start = std::chrono::steady_clock::now();
+
+    // Store previous state for change detection
+    previous_state_ = degraded_state_;
+    previous_protection_available_ = protection_available_;
+
+    // Update sensor health from SensorStatus in AircraftState
+    updateAirspeedSensorHealth(state);
+    updateAOASensorHealth(state);
+    updateAttitudeSensorHealth(state);
+
+    // Select best available sources for each parameter
+    selectBestAirspeedSource();
+    selectBestAOASource();
+    selectBestBankAngleSource();
+
+    // Update fused sensor values with best available data
+    updateFusedSensorValues(state);
+
+    // Update degraded mode state
+    updateDegradedModeState();
+
+    // Check protection availability
+    protection_available_ = degraded_state_.protection_available;
+
+    // Check timing compliance
+    auto update_end = std::chrono::steady_clock::now();
+    auto update_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        update_end - update_start);
+
+    if (update_duration > degraded_config_.max_degraded_detection_time) {
+        timing_violations_++;
+        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                      "Degraded mode detection timing violation: "
+                      << update_duration.count() << " ms > "
+                      << degraded_config_.max_degraded_detection_time.count() << " ms");
+    }
+
+    last_update_time_ = update_end;
+
+    // Update statistics
+    updateStatistics();
+
+    // Invoke callbacks if state changed
+    invokeCallbacks();
+
+    return StatusCode::OK;
+}
+
+void FEPDegradedModeController::updateAirspeedSensorHealth(const AircraftState& state) {
+    const auto& sensor_status = state.sensor_status;
+    auto now = std::chrono::steady_clock::now();
+
+    // Primary airspeed sensor
+    auto& primary = sensor_health_[FEPSensorType::AIRSPEED_PRIMARY];
+    if (sensor_status.airspeed_primary_valid) {
+        primary.is_valid = true;
+        primary.current_value = state.airspeed;
+        primary.last_valid_value = state.airspeed;
+        primary.last_valid_time = now;
+        primary.confidence = 1.0;
+        primary.consecutive_failures = 0;
+    } else {
+        if (primary.is_valid) {
+            markSensorFailed(FEPSensorType::AIRSPEED_PRIMARY, "Primary airspeed sensor invalid");
+        }
+        primary.is_valid = false;
+        primary.consecutive_failures++;
+    }
+
+    // Secondary airspeed sensor
+    auto& secondary = sensor_health_[FEPSensorType::AIRSPEED_SECONDARY];
+    if (sensor_status.airspeed_secondary_valid) {
+        secondary.is_valid = true;
+        secondary.current_value = state.airspeed;  // Would use secondary source if available
+        secondary.last_valid_value = state.airspeed;
+        secondary.last_valid_time = now;
+        secondary.confidence = 0.95;
+        secondary.consecutive_failures = 0;
+    } else {
+        if (secondary.is_valid) {
+            markSensorFailed(FEPSensorType::AIRSPEED_SECONDARY, "Secondary airspeed sensor invalid");
+        }
+        secondary.is_valid = false;
+        secondary.consecutive_failures++;
+    }
+
+    // Standby airspeed sensor
+    auto& standby = sensor_health_[FEPSensorType::AIRSPEED_STANDBY];
+    if (sensor_status.airspeed_standby_valid) {
+        standby.is_valid = true;
+        standby.current_value = state.airspeed;
+        standby.last_valid_value = state.airspeed;
+        standby.last_valid_time = now;
+        standby.confidence = 0.85;  // Lower confidence for standby
+        standby.consecutive_failures = 0;
+    } else {
+        if (standby.is_valid) {
+            markSensorFailed(FEPSensorType::AIRSPEED_STANDBY, "Standby airspeed sensor invalid");
+        }
+        standby.is_valid = false;
+        standby.consecutive_failures++;
+    }
+}
+
+void FEPDegradedModeController::updateAOASensorHealth(const AircraftState& state) {
+    const auto& sensor_status = state.sensor_status;
+    auto now = std::chrono::steady_clock::now();
+
+    // Primary AOA sensor
+    auto& primary = sensor_health_[FEPSensorType::AOA_PRIMARY];
+    if (sensor_status.aoa_primary_valid) {
+        primary.is_valid = true;
+        primary.current_value = state.angle_of_attack;
+        primary.last_valid_value = state.angle_of_attack;
+        primary.last_valid_time = now;
+        primary.confidence = 1.0;
+        primary.consecutive_failures = 0;
+    } else {
+        if (primary.is_valid) {
+            markSensorFailed(FEPSensorType::AOA_PRIMARY, "Primary AOA sensor invalid");
+        }
+        primary.is_valid = false;
+        primary.consecutive_failures++;
+    }
+
+    // Secondary AOA sensor
+    auto& secondary = sensor_health_[FEPSensorType::AOA_SECONDARY];
+    if (sensor_status.aoa_secondary_valid) {
+        secondary.is_valid = true;
+        secondary.current_value = state.angle_of_attack;
+        secondary.last_valid_value = state.angle_of_attack;
+        secondary.last_valid_time = now;
+        secondary.confidence = 0.95;
+        secondary.consecutive_failures = 0;
+    } else {
+        if (secondary.is_valid) {
+            markSensorFailed(FEPSensorType::AOA_SECONDARY, "Secondary AOA sensor invalid");
+        }
+        secondary.is_valid = false;
+        secondary.consecutive_failures++;
+    }
+
+    // Tertiary AOA sensor
+    auto& tertiary = sensor_health_[FEPSensorType::AOA_TERTIARY];
+    if (sensor_status.aoa_tertiary_valid) {
+        tertiary.is_valid = true;
+        tertiary.current_value = state.angle_of_attack;
+        tertiary.last_valid_value = state.angle_of_attack;
+        tertiary.last_valid_time = now;
+        tertiary.confidence = 0.90;
+        tertiary.consecutive_failures = 0;
+    } else {
+        tertiary.is_valid = false;
+        tertiary.consecutive_failures++;
+    }
+
+    // Computed AOA (synthetic from airspeed/altitude if enabled)
+    auto& computed = sensor_health_[FEPSensorType::AOA_COMPUTED];
+    if (degraded_config_.enable_computed_aoa && sensor_status.aoa_computed_valid) {
+        computed.is_valid = true;
+        computed.current_value = state.angle_of_attack;  // Would be computed value
+        computed.last_valid_value = state.angle_of_attack;
+        computed.last_valid_time = now;
+        computed.confidence = 0.7;  // Lower confidence for computed
+        computed.consecutive_failures = 0;
+    } else {
+        computed.is_valid = false;
+    }
+}
+
+void FEPDegradedModeController::updateAttitudeSensorHealth(const AircraftState& state) {
+    auto now = std::chrono::steady_clock::now();
+
+    // Bank angle primary (from AHRS A)
+    auto& bank_primary = sensor_health_[FEPSensorType::BANK_ANGLE_PRIMARY];
+    // Assume valid if attitude data is present (would check specific AHRS status)
+    bool bank_valid = std::isfinite(state.attitude.roll) &&
+                      std::abs(state.attitude.roll) <= 90.0;
+    if (bank_valid) {
+        bank_primary.is_valid = true;
+        bank_primary.current_value = state.attitude.roll;
+        bank_primary.last_valid_value = state.attitude.roll;
+        bank_primary.last_valid_time = now;
+        bank_primary.confidence = 1.0;
+        bank_primary.consecutive_failures = 0;
+    } else {
+        if (bank_primary.is_valid) {
+            markSensorFailed(FEPSensorType::BANK_ANGLE_PRIMARY, "Primary bank angle invalid");
+        }
+        bank_primary.is_valid = false;
+        bank_primary.consecutive_failures++;
+    }
+
+    // Bank angle secondary (from AHRS B)
+    auto& bank_secondary = sensor_health_[FEPSensorType::BANK_ANGLE_SECONDARY];
+    // In real system, this would read from separate AHRS channel
+    bank_secondary.is_valid = bank_valid;
+    if (bank_valid) {
+        bank_secondary.current_value = state.attitude.roll;
+        bank_secondary.last_valid_value = state.attitude.roll;
+        bank_secondary.last_valid_time = now;
+        bank_secondary.confidence = 0.95;
+        bank_secondary.consecutive_failures = 0;
+    }
+
+    // Pitch angle sensors (similar pattern)
+    auto& pitch_primary = sensor_health_[FEPSensorType::PITCH_ANGLE_PRIMARY];
+    bool pitch_valid = std::isfinite(state.attitude.pitch) &&
+                       std::abs(state.attitude.pitch) <= 90.0;
+    if (pitch_valid) {
+        pitch_primary.is_valid = true;
+        pitch_primary.current_value = state.attitude.pitch;
+        pitch_primary.last_valid_value = state.attitude.pitch;
+        pitch_primary.last_valid_time = now;
+        pitch_primary.confidence = 1.0;
+        pitch_primary.consecutive_failures = 0;
+    } else {
+        pitch_primary.is_valid = false;
+        pitch_primary.consecutive_failures++;
+    }
+
+    auto& pitch_secondary = sensor_health_[FEPSensorType::PITCH_ANGLE_SECONDARY];
+    pitch_secondary.is_valid = pitch_valid;
+    if (pitch_valid) {
+        pitch_secondary.current_value = state.attitude.pitch;
+        pitch_secondary.last_valid_value = state.attitude.pitch;
+        pitch_secondary.last_valid_time = now;
+        pitch_secondary.confidence = 0.95;
+    }
+
+    // Load factor sensors
+    auto& load_primary = sensor_health_[FEPSensorType::LOAD_FACTOR_PRIMARY];
+    bool load_valid = std::isfinite(state.load_factor_g) &&
+                      state.load_factor_g >= -3.0 && state.load_factor_g <= 6.0;
+    if (load_valid) {
+        load_primary.is_valid = true;
+        load_primary.current_value = state.load_factor_g;
+        load_primary.last_valid_value = state.load_factor_g;
+        load_primary.last_valid_time = now;
+        load_primary.confidence = 1.0;
+        load_primary.consecutive_failures = 0;
+    } else {
+        load_primary.is_valid = false;
+    }
+
+    auto& load_secondary = sensor_health_[FEPSensorType::LOAD_FACTOR_SECONDARY];
+    load_secondary.is_valid = load_valid;
+    if (load_valid) {
+        load_secondary.current_value = state.load_factor_g;
+        load_secondary.last_valid_value = state.load_factor_g;
+        load_secondary.last_valid_time = now;
+        load_secondary.confidence = 0.95;
+    }
+}
+
+void FEPDegradedModeController::selectBestAirspeedSource() {
+    // Priority: Primary > Secondary > Standby
+    std::vector<FEPSensorType> airspeed_sensors = {
+        FEPSensorType::AIRSPEED_PRIMARY,
+        FEPSensorType::AIRSPEED_SECONDARY,
+        FEPSensorType::AIRSPEED_STANDBY
+    };
+
+    FEPSensorType best_source = FEPSensorType::AIRSPEED_PRIMARY;
+    double best_confidence = 0.0;
+    bool found_valid = false;
+
+    for (auto sensor : airspeed_sensors) {
+        auto& health = sensor_health_[sensor];
+        health.is_in_use = false;
+
+        if (health.is_valid && health.confidence > best_confidence) {
+            best_source = sensor;
+            best_confidence = health.confidence;
+            found_valid = true;
+        }
+    }
+
+    if (found_valid) {
+        sensor_health_[best_source].is_in_use = true;
+        degraded_state_.active_airspeed_source = best_source;
+
+        // Check if we switched from primary
+        if (best_source != FEPSensorType::AIRSPEED_PRIMARY) {
+            degraded_state_.airspeed_degraded = true;
+            last_switchover_time_ = std::chrono::steady_clock::now();
+
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "Airspeed source switched to " << sensorTypeToString(best_source)
+                          << " (SR-FEP-06 degraded mode)");
+        } else {
+            degraded_state_.airspeed_degraded = false;
+        }
+    } else {
+        degraded_state_.airspeed_degraded = true;
+        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                    "No valid airspeed sensor available - protection degraded");
+    }
+}
+
+void FEPDegradedModeController::selectBestAOASource() {
+    // Priority: Primary > Secondary > Tertiary > Computed
+    std::vector<FEPSensorType> aoa_sensors = {
+        FEPSensorType::AOA_PRIMARY,
+        FEPSensorType::AOA_SECONDARY,
+        FEPSensorType::AOA_TERTIARY,
+        FEPSensorType::AOA_COMPUTED
+    };
+
+    FEPSensorType best_source = FEPSensorType::AOA_PRIMARY;
+    double best_confidence = 0.0;
+    bool found_valid = false;
+
+    for (auto sensor : aoa_sensors) {
+        auto& health = sensor_health_[sensor];
+        health.is_in_use = false;
+
+        if (health.is_valid && health.confidence > best_confidence) {
+            best_source = sensor;
+            best_confidence = health.confidence;
+            found_valid = true;
+        }
+    }
+
+    if (found_valid) {
+        sensor_health_[best_source].is_in_use = true;
+        degraded_state_.active_aoa_source = best_source;
+
+        if (best_source != FEPSensorType::AOA_PRIMARY) {
+            degraded_state_.aoa_degraded = true;
+            last_switchover_time_ = std::chrono::steady_clock::now();
+
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "AOA source switched to " << sensorTypeToString(best_source)
+                          << " (SR-FEP-06 degraded mode)");
+        } else {
+            degraded_state_.aoa_degraded = false;
+        }
+    } else {
+        degraded_state_.aoa_degraded = true;
+        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                    "No valid AOA sensor available - protection degraded");
+    }
+}
+
+void FEPDegradedModeController::selectBestBankAngleSource() {
+    std::vector<FEPSensorType> bank_sensors = {
+        FEPSensorType::BANK_ANGLE_PRIMARY,
+        FEPSensorType::BANK_ANGLE_SECONDARY
+    };
+
+    FEPSensorType best_source = FEPSensorType::BANK_ANGLE_PRIMARY;
+    double best_confidence = 0.0;
+    bool found_valid = false;
+
+    for (auto sensor : bank_sensors) {
+        auto& health = sensor_health_[sensor];
+        health.is_in_use = false;
+
+        if (health.is_valid && health.confidence > best_confidence) {
+            best_source = sensor;
+            best_confidence = health.confidence;
+            found_valid = true;
+        }
+    }
+
+    if (found_valid) {
+        sensor_health_[best_source].is_in_use = true;
+        degraded_state_.active_bank_source = best_source;
+
+        if (best_source != FEPSensorType::BANK_ANGLE_PRIMARY) {
+            degraded_state_.bank_angle_degraded = true;
+            last_switchover_time_ = std::chrono::steady_clock::now();
+
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "Bank angle source switched to " << sensorTypeToString(best_source)
+                          << " (SR-FEP-06 degraded mode)");
+        } else {
+            degraded_state_.bank_angle_degraded = false;
+        }
+    } else {
+        degraded_state_.bank_angle_degraded = true;
+    }
+}
+
+void FEPDegradedModeController::updateFusedSensorValues(const AircraftState& state) {
+    auto now = std::chrono::steady_clock::now();
+    fused_values_.timestamp = now;
+
+    // Airspeed
+    auto& airspeed_source = sensor_health_[degraded_state_.active_airspeed_source];
+    if (airspeed_source.is_valid) {
+        fused_values_.airspeed_kts = airspeed_source.current_value;
+        fused_values_.airspeed_confidence = airspeed_source.confidence;
+        fused_values_.airspeed_valid = true;
+        fused_values_.airspeed_source = degraded_state_.active_airspeed_source;
+    } else {
+        // Try to use last valid value with reduced confidence
+        fused_values_.airspeed_kts = airspeed_source.last_valid_value;
+        fused_values_.airspeed_confidence = 0.3;
+        fused_values_.airspeed_valid = false;
+    }
+
+    // AOA
+    auto& aoa_source = sensor_health_[degraded_state_.active_aoa_source];
+    if (aoa_source.is_valid) {
+        fused_values_.aoa_deg = aoa_source.current_value;
+        fused_values_.aoa_confidence = aoa_source.confidence;
+        fused_values_.aoa_valid = true;
+        fused_values_.aoa_source = degraded_state_.active_aoa_source;
+    } else {
+        fused_values_.aoa_deg = aoa_source.last_valid_value;
+        fused_values_.aoa_confidence = 0.3;
+        fused_values_.aoa_valid = false;
+    }
+
+    // Bank Angle
+    auto& bank_source = sensor_health_[degraded_state_.active_bank_source];
+    if (bank_source.is_valid) {
+        fused_values_.bank_angle_deg = bank_source.current_value;
+        fused_values_.bank_angle_confidence = bank_source.confidence;
+        fused_values_.bank_angle_valid = true;
+        fused_values_.bank_source = degraded_state_.active_bank_source;
+    } else {
+        fused_values_.bank_angle_deg = bank_source.last_valid_value;
+        fused_values_.bank_angle_confidence = 0.3;
+        fused_values_.bank_angle_valid = false;
+    }
+
+    // Pitch Angle
+    auto& pitch_source = sensor_health_[degraded_state_.active_pitch_source];
+    if (pitch_source.is_valid) {
+        fused_values_.pitch_angle_deg = pitch_source.current_value;
+        fused_values_.pitch_angle_confidence = pitch_source.confidence;
+        fused_values_.pitch_valid = true;
+        fused_values_.pitch_source = degraded_state_.active_pitch_source;
+    } else {
+        fused_values_.pitch_angle_deg = pitch_source.last_valid_value;
+        fused_values_.pitch_angle_confidence = 0.3;
+        fused_values_.pitch_valid = false;
+    }
+
+    // Load Factor
+    auto& load_source = sensor_health_[degraded_state_.active_load_factor_source];
+    if (load_source.is_valid) {
+        fused_values_.load_factor_g = load_source.current_value;
+        fused_values_.load_factor_confidence = load_source.confidence;
+        fused_values_.load_factor_valid = true;
+        fused_values_.load_factor_source = degraded_state_.active_load_factor_source;
+    } else {
+        fused_values_.load_factor_g = 1.0;  // Default to 1g
+        fused_values_.load_factor_confidence = 0.3;
+        fused_values_.load_factor_valid = false;
+    }
+
+    // Determine overall validity
+    // Critical sensors: airspeed, AOA, bank angle
+    fused_values_.all_critical_valid = fused_values_.airspeed_valid &&
+                                       fused_values_.aoa_valid &&
+                                       fused_values_.bank_angle_valid;
+
+    // Check if protection is feasible
+    int valid_airspeed_count = countValidSensors({
+        FEPSensorType::AIRSPEED_PRIMARY,
+        FEPSensorType::AIRSPEED_SECONDARY,
+        FEPSensorType::AIRSPEED_STANDBY
+    });
+
+    int valid_aoa_count = countValidSensors({
+        FEPSensorType::AOA_PRIMARY,
+        FEPSensorType::AOA_SECONDARY,
+        FEPSensorType::AOA_TERTIARY,
+        FEPSensorType::AOA_COMPUTED
+    });
+
+    int valid_attitude_count = countValidSensors({
+        FEPSensorType::BANK_ANGLE_PRIMARY,
+        FEPSensorType::BANK_ANGLE_SECONDARY
+    });
+
+    fused_values_.protection_feasible =
+        (valid_airspeed_count >= degraded_config_.min_airspeed_sensors) &&
+        (valid_aoa_count >= degraded_config_.min_aoa_sensors) &&
+        (valid_attitude_count >= degraded_config_.min_attitude_sensors);
+}
+
+void FEPDegradedModeController::updateDegradedModeState() {
+    auto now = std::chrono::steady_clock::now();
+
+    // Update failed/degraded sensor lists
+    degraded_state_.failed_sensors.clear();
+    degraded_state_.degraded_sensors.clear();
+
+    for (const auto& [type, health] : sensor_health_) {
+        if (!health.is_valid && health.is_primary) {
+            degraded_state_.failed_sensors.push_back(type);
+        } else if (health.is_valid && health.confidence < 0.9) {
+            degraded_state_.degraded_sensors.push_back(type);
+        }
+    }
+
+    // Determine if in degraded mode
+    degraded_state_.is_degraded = !degraded_state_.failed_sensors.empty() ||
+                                   !degraded_state_.degraded_sensors.empty();
+
+    // Calculate severity
+    degraded_state_.severity = calculateSeverity();
+
+    // Determine protection availability
+    degraded_state_.protection_available = fused_values_.protection_feasible;
+
+    // Determine if crew alert required
+    degraded_state_.crew_alert_required =
+        (degraded_state_.severity >= DegradedModeSeverity::MODERATE) ||
+        (!degraded_state_.failed_sensors.empty() && degraded_config_.alert_on_single_failure);
+
+    // Update timing in degraded mode
+    if (degraded_state_.is_degraded) {
+        if (!previous_state_.is_degraded) {
+            // Just entered degraded mode
+            degraded_state_.degraded_mode_entry_time = now;
+        }
+        degraded_state_.time_in_degraded_mode =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - degraded_state_.degraded_mode_entry_time);
+    } else {
+        degraded_state_.time_in_degraded_mode = std::chrono::milliseconds{0};
+    }
+
+    // Generate summary
+    std::ostringstream summary;
+    if (degraded_state_.is_degraded) {
+        summary << "DEGRADED MODE (" << severityToString(degraded_state_.severity) << "): ";
+        if (!degraded_state_.failed_sensors.empty()) {
+            summary << "Failed: ";
+            for (size_t i = 0; i < degraded_state_.failed_sensors.size(); ++i) {
+                if (i > 0) summary << ", ";
+                summary << sensorTypeToString(degraded_state_.failed_sensors[i]);
+            }
+        }
+        summary << " | Protection: " << (degraded_state_.protection_available ? "AVAILABLE" : "DEGRADED");
+    } else {
+        summary << "NORMAL: All sensors operational";
+    }
+    degraded_state_.summary = summary.str();
+}
+
+DegradedModeSeverity FEPDegradedModeController::calculateSeverity() const {
+    if (!fused_values_.protection_feasible) {
+        return DegradedModeSeverity::CRITICAL;
+    }
+
+    int failed_count = static_cast<int>(degraded_state_.failed_sensors.size());
+    bool critical_sensor_failed = false;
+
+    for (auto sensor : degraded_state_.failed_sensors) {
+        // Check if a primary sensor is failed
+        if (sensor == FEPSensorType::AIRSPEED_PRIMARY ||
+            sensor == FEPSensorType::AOA_PRIMARY ||
+            sensor == FEPSensorType::BANK_ANGLE_PRIMARY) {
+            critical_sensor_failed = true;
+        }
+    }
+
+    if (failed_count >= 3 || !fused_values_.all_critical_valid) {
+        return DegradedModeSeverity::SEVERE;
+    } else if (failed_count >= 2 || critical_sensor_failed) {
+        return DegradedModeSeverity::MODERATE;
+    } else if (failed_count >= 1) {
+        return DegradedModeSeverity::MINOR;
+    }
+
+    return DegradedModeSeverity::NORMAL;
+}
+
+int FEPDegradedModeController::countValidSensors(
+    const std::vector<FEPSensorType>& sensors) const {
+    int count = 0;
+    for (auto sensor : sensors) {
+        auto it = sensor_health_.find(sensor);
+        if (it != sensor_health_.end() && it->second.is_valid) {
+            count++;
+        }
+    }
+    return count;
+}
+
+void FEPDegradedModeController::markSensorFailed(FEPSensorType sensor_type,
+                                                  const std::string& reason) {
+    auto& health = sensor_health_[sensor_type];
+    health.is_valid = false;
+    health.failure_reason = reason;
+    health.failure_time = std::chrono::steady_clock::now();
+    health.total_failures++;
+
+    AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                  "Sensor failure: " << sensorTypeToString(sensor_type)
+                  << " - " << reason << " (SR-FEP-06 failover active)");
+
+    // Invoke sensor failure callback
+    if (sensor_failure_callback_) {
+        sensor_failure_callback_(sensor_type, reason);
+    }
+
+    // Update statistics
+    {
+        std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+        statistics_.total_sensor_failures++;
+
+        switch (sensor_type) {
+            case FEPSensorType::AIRSPEED_PRIMARY:
+            case FEPSensorType::AIRSPEED_SECONDARY:
+            case FEPSensorType::AIRSPEED_STANDBY:
+                statistics_.airspeed_failures++;
+                break;
+            case FEPSensorType::AOA_PRIMARY:
+            case FEPSensorType::AOA_SECONDARY:
+            case FEPSensorType::AOA_TERTIARY:
+            case FEPSensorType::AOA_COMPUTED:
+                statistics_.aoa_failures++;
+                break;
+            case FEPSensorType::BANK_ANGLE_PRIMARY:
+            case FEPSensorType::BANK_ANGLE_SECONDARY:
+                statistics_.bank_angle_failures++;
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+void FEPDegradedModeController::updateStatistics() {
+    std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+
+    // Update degraded mode statistics
+    if (degraded_state_.is_degraded && !previous_state_.is_degraded) {
+        statistics_.degraded_mode_entries++;
+    }
+
+    // Track protection continuation
+    if (degraded_state_.is_degraded && degraded_state_.protection_available) {
+        statistics_.protection_continuations++;
+    }
+
+    // Update switchover timing
+    if (last_switchover_time_ > previous_state_.degraded_mode_entry_time) {
+        auto switchover_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - last_switchover_time_);
+        double switchover_ms = static_cast<double>(switchover_duration.count());
+
+        if (statistics_.successful_failovers == 0) {
+            statistics_.avg_switchover_time_ms = switchover_ms;
+        } else {
+            statistics_.avg_switchover_time_ms =
+                (statistics_.avg_switchover_time_ms * statistics_.successful_failovers + switchover_ms) /
+                (statistics_.successful_failovers + 1);
+        }
+        statistics_.max_switchover_time_ms = std::max(statistics_.max_switchover_time_ms, switchover_ms);
+        statistics_.successful_failovers++;
+    }
+
+    // Update timing in degraded mode
+    if (degraded_state_.is_degraded) {
+        double time_ms = static_cast<double>(degraded_state_.time_in_degraded_mode.count());
+        statistics_.max_time_in_degraded_mode_ms = std::max(
+            statistics_.max_time_in_degraded_mode_ms, time_ms);
+
+        if (statistics_.degraded_mode_entries > 0) {
+            statistics_.avg_time_in_degraded_mode_ms =
+                (statistics_.avg_time_in_degraded_mode_ms * (statistics_.degraded_mode_entries - 1) + time_ms) /
+                statistics_.degraded_mode_entries;
+        }
+    }
+
+    // Update protection availability
+    if (!degraded_state_.protection_available && previous_protection_available_) {
+        statistics_.protection_loss_events++;
+    }
+
+    statistics_.timing_violations = timing_violations_.load();
+}
+
+void FEPDegradedModeController::invokeCallbacks() {
+    // Check if degraded mode state changed
+    if (degraded_state_.is_degraded != previous_state_.is_degraded ||
+        degraded_state_.severity != previous_state_.severity) {
+        if (degraded_mode_callback_) {
+            degraded_mode_callback_(degraded_state_);
+        }
+    }
+
+    // Check if protection availability changed
+    if (protection_available_ != previous_protection_available_) {
+        if (protection_status_callback_) {
+            std::string reason = protection_available_ ?
+                "Protection restored" : "Protection degraded - insufficient sensors";
+            protection_status_callback_(protection_available_, reason);
+        }
+    }
+}
+
+FEPFusedSensorValues FEPDegradedModeController::getFusedSensorValues() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fused_values_;
+}
+
+FEPDegradedModeState FEPDegradedModeController::getDegradedModeState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return degraded_state_;
+}
+
+bool FEPDegradedModeController::isProtectionAvailable() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return protection_available_;
+}
+
+bool FEPDegradedModeController::isInDegradedMode() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return degraded_state_.is_degraded;
+}
+
+FEPSensorHealth FEPDegradedModeController::getSensorHealth(FEPSensorType sensor_type) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = sensor_health_.find(sensor_type);
+    if (it != sensor_health_.end()) {
+        return it->second;
+    }
+    FEPSensorHealth invalid;
+    invalid.sensor_type = sensor_type;
+    invalid.is_valid = false;
+    invalid.failure_reason = "Sensor not found";
+    return invalid;
+}
+
+std::vector<FEPSensorHealth> FEPDegradedModeController::getAllSensorHealth() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<FEPSensorHealth> result;
+    for (const auto& [type, health] : sensor_health_) {
+        result.push_back(health);
+    }
+    return result;
+}
+
+FEPDegradedModeStatistics FEPDegradedModeController::getStatistics() const {
+    std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+    return statistics_;
+}
+
+void FEPDegradedModeController::setDegradedModeCallback(DegradedModeCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    degraded_mode_callback_ = callback;
+}
+
+void FEPDegradedModeController::setSensorFailureCallback(SensorFailureCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sensor_failure_callback_ = callback;
+}
+
+void FEPDegradedModeController::setProtectionStatusCallback(ProtectionStatusCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    protection_status_callback_ = callback;
+}
+
+void FEPDegradedModeController::forceSensorFailure(FEPSensorType sensor_type,
+                                                    const std::string& reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    markSensorFailed(sensor_type, reason);
+}
+
+StatusCode FEPDegradedModeController::restoreSensor(FEPSensorType sensor_type) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto it = sensor_health_.find(sensor_type);
+    if (it == sensor_health_.end()) {
+        return StatusCode::ERROR_NOT_FOUND;
+    }
+
+    it->second.is_valid = true;
+    it->second.consecutive_failures = 0;
+    it->second.failure_reason.clear();
+    it->second.confidence = it->second.is_primary ? 1.0 : 0.95;
+
+    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+               "Sensor restored: " << sensorTypeToString(sensor_type));
+
+    return StatusCode::OK;
+}
+
+StatusCode FEPDegradedModeController::runSelfTest() {
+    // Verify all sensor entries exist
+    if (sensor_health_.size() < 10) {
+        return StatusCode::ERROR_SELF_TEST_FAILURE;
+    }
+
+    // Verify primary sensors exist for critical parameters
+    std::vector<FEPSensorType> required_primaries = {
+        FEPSensorType::AIRSPEED_PRIMARY,
+        FEPSensorType::AOA_PRIMARY,
+        FEPSensorType::BANK_ANGLE_PRIMARY
+    };
+
+    for (auto sensor : required_primaries) {
+        if (sensor_health_.find(sensor) == sensor_health_.end()) {
+            return StatusCode::ERROR_SELF_TEST_FAILURE;
+        }
+    }
+
+    return StatusCode::OK;
+}
+
+std::string FEPDegradedModeController::generateCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+
+    std::ostringstream report;
+
+    report << "=================================================================\n";
+    report << "FEP DEGRADED MODE CONTROLLER CERTIFICATION REPORT\n";
+    report << "=================================================================\n\n";
+
+    report << "REQUIREMENT COMPLIANCE: SR-FEP-06\n";
+    report << "-----------------------------------------------------------------\n";
+    report << "The system shall maintain protection capability in the presence of\n";
+    report << "single sensor failures.\n\n";
+
+    report << "Current State:\n";
+    report << "  Degraded Mode: " << (degraded_state_.is_degraded ? "YES" : "NO") << "\n";
+    report << "  Severity: " << severityToString(degraded_state_.severity) << "\n";
+    report << "  Protection Available: " << (protection_available_ ? "YES" : "NO") << "\n\n";
+
+    report << "Sensor Status:\n";
+    for (const auto& [type, health] : sensor_health_) {
+        if (health.is_primary) {
+            report << "  " << sensorTypeToString(type) << ": "
+                   << (health.is_valid ? "VALID" : "FAILED");
+            if (health.is_in_use) report << " [IN USE]";
+            if (!health.is_valid) report << " (" << health.failure_reason << ")";
+            report << "\n";
+        }
+    }
+    report << "\n";
+
+    report << "Active Sources:\n";
+    report << "  Airspeed: " << sensorTypeToString(degraded_state_.active_airspeed_source) << "\n";
+    report << "  AOA: " << sensorTypeToString(degraded_state_.active_aoa_source) << "\n";
+    report << "  Bank Angle: " << sensorTypeToString(degraded_state_.active_bank_source) << "\n\n";
+
+    report << "Statistics:\n";
+    report << "  Total Sensor Failures: " << statistics_.total_sensor_failures << "\n";
+    report << "  Degraded Mode Entries: " << statistics_.degraded_mode_entries << "\n";
+    report << "  Protection Continuations: " << statistics_.protection_continuations << "\n";
+    report << "  Successful Failovers: " << statistics_.successful_failovers << "\n";
+    report << "  Average Switchover Time: " << std::fixed << std::setprecision(2)
+           << statistics_.avg_switchover_time_ms << " ms\n";
+    report << "  Max Switchover Time: " << statistics_.max_switchover_time_ms << " ms\n";
+    report << "  Timing Violations: " << statistics_.timing_violations << "\n\n";
+
+    // Compliance summary
+    bool compliant = protection_available_ &&
+                     statistics_.timing_violations == 0 &&
+                     statistics_.max_switchover_time_ms <=
+                         static_cast<double>(degraded_config_.max_switchover_time.count());
+
+    report << "SR-FEP-06 COMPLIANCE: " << (compliant ? "PASS" : "REVIEW REQUIRED") << "\n";
+    report << "=================================================================\n";
+
+    return report.str();
+}
+
+bool FEPDegradedModeController::meetsTimingRequirements() const {
+    return timing_violations_.load() == 0;
+}
+
+// Factory function
+std::unique_ptr<FEPDegradedModeController> createDegradedModeController(
+    const AircraftConfiguration& config) {
+    return std::make_unique<FEPDegradedModeController>(config);
+}
+
+} // namespace ap

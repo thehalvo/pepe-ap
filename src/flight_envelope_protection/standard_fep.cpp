@@ -7,6 +7,7 @@
 #include "fep_dynamic_margin_adjuster.h"
 #include "fep_warning_coordinator.h"
 #include "fep_redundant_monitoring_channels.h"
+#include "fep_degraded_mode_controller.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -29,6 +30,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       fep_overspeed_calculator_(std::make_unique<FEPOverspeedPitchCalculator>(config)),
       recovery_trajectory_optimizer_(std::make_unique<FEPRecoveryTrajectoryOptimizer>(config)),
       dynamic_margin_adjuster_(std::make_unique<FEPDynamicMarginAdjuster>(config)),
+      degraded_mode_controller_(std::make_unique<FEPDegradedModeController>(config)),
       stick_shaker_active_(false), visual_warnings_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0),
       recovery_trajectory_active_(false), dynamic_margins_enabled_(true) {
@@ -311,17 +313,98 @@ StatusCode StandardFEP::initialize() {
     // Initialize timing tracking
     last_warning_update_ = std::chrono::steady_clock::now();
 
+    // Initialize SR-FEP-06 Degraded Mode Controller
+    // This enables FEP to continue protection with single sensor failures
+    if (degraded_mode_controller_) {
+        StatusCode degraded_status = degraded_mode_controller_->initialize();
+        if (degraded_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Failed to initialize FEP Degraded Mode Controller");
+            return degraded_status;
+        }
+
+        // Set up callbacks for degraded mode notifications
+        degraded_mode_controller_->setDegradedModeCallback(
+            [](const FEPDegradedModeState& state) {
+                if (state.is_degraded) {
+                    AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                                  "SR-FEP-06: FEP entering degraded mode - " << state.summary);
+                } else {
+                    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                               "SR-FEP-06: FEP returning to normal operation");
+                }
+            });
+
+        degraded_mode_controller_->setSensorFailureCallback(
+            [](FEPSensorType sensor, const std::string& reason) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                              "SR-FEP-06: Sensor failure detected - "
+                              << sensorTypeToString(sensor) << ": " << reason);
+            });
+
+        degraded_mode_controller_->setProtectionStatusCallback(
+            [](bool available, const std::string& reason) {
+                if (!available) {
+                    AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                                "SR-FEP-06: Protection availability changed - " << reason);
+                }
+            });
+
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "SR-FEP-06: Degraded Mode Controller initialized - single sensor failure protection enabled");
+    }
+
     return StatusCode::OK;
 }
 
 StatusCode StandardFEP::update(const AircraftState& state) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     // Record update time for timing certification
     last_update_time_ = std::chrono::steady_clock::now();
-    
+
     // Store the current state
     current_state_ = state;
+
+    // SR-FEP-06: Update degraded mode controller with sensor status
+    // This enables FEP to continue protection with single sensor failures
+    if (degraded_mode_controller_) {
+        StatusCode degraded_status = degraded_mode_controller_->updateSensorStatus(state);
+        if (degraded_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "SR-FEP-06: Failed to update degraded mode controller");
+        }
+
+        // If in degraded mode, use fused sensor values for protection
+        // This ensures protection continues with remaining healthy sensors
+        if (degraded_mode_controller_->isInDegradedMode()) {
+            FEPFusedSensorValues fused = degraded_mode_controller_->getFusedSensorValues();
+
+            // Apply fused values to current state for protection calculations
+            if (fused.airspeed_valid) {
+                current_state_.airspeed = fused.airspeed_kts;
+            }
+            if (fused.aoa_valid) {
+                current_state_.angle_of_attack = fused.aoa_deg;
+            }
+            if (fused.bank_angle_valid) {
+                current_state_.attitude.roll = fused.bank_angle_deg;
+            }
+            if (fused.pitch_valid) {
+                current_state_.attitude.pitch = fused.pitch_angle_deg;
+            }
+            if (fused.load_factor_valid) {
+                current_state_.load_factor_g = fused.load_factor_g;
+            }
+
+            // Check if protection is still feasible
+            if (!fused.protection_feasible) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                            "SR-FEP-06: Insufficient sensors for protection - "
+                            "FEP operating with reduced capability");
+            }
+        }
+    }
     
     // Calculate dynamic envelope limits based on current state
     DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(state);
@@ -2008,6 +2091,70 @@ StatusCode StandardFEP::updateRedundantMonitoring(const std::vector<AircraftStat
     }
 
     return redundant_monitoring_->update(states);
+}
+
+// ============================================================================
+// SR-FEP-06: Degraded Mode Controller Implementation
+// ============================================================================
+
+FEPDegradedModeController* StandardFEP::getDegradedModeController() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return degraded_mode_controller_.get();
+}
+
+bool StandardFEP::isInDegradedMode() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!degraded_mode_controller_) {
+        return false;
+    }
+    return degraded_mode_controller_->isInDegradedMode();
+}
+
+FEPDegradedModeState StandardFEP::getDegradedModeState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!degraded_mode_controller_) {
+        FEPDegradedModeState default_state;
+        default_state.severity = DegradedModeSeverity::NORMAL;
+        default_state.is_degraded = false;
+        default_state.protection_available = true;
+        default_state.summary = "Degraded mode controller not initialized";
+        return default_state;
+    }
+    return degraded_mode_controller_->getDegradedModeState();
+}
+
+FEPFusedSensorValues StandardFEP::getFusedSensorValues() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!degraded_mode_controller_) {
+        FEPFusedSensorValues default_values;
+        default_values.airspeed_kts = current_state_.airspeed;
+        default_values.airspeed_valid = true;
+        default_values.airspeed_confidence = 1.0;
+        default_values.aoa_deg = current_state_.angle_of_attack;
+        default_values.aoa_valid = true;
+        default_values.aoa_confidence = 1.0;
+        default_values.bank_angle_deg = current_state_.attitude.roll;
+        default_values.bank_angle_valid = true;
+        default_values.bank_angle_confidence = 1.0;
+        default_values.pitch_angle_deg = current_state_.attitude.pitch;
+        default_values.pitch_valid = true;
+        default_values.pitch_angle_confidence = 1.0;
+        default_values.load_factor_g = current_state_.load_factor_g;
+        default_values.load_factor_valid = true;
+        default_values.load_factor_confidence = 1.0;
+        default_values.all_critical_valid = true;
+        default_values.protection_feasible = true;
+        return default_values;
+    }
+    return degraded_mode_controller_->getFusedSensorValues();
+}
+
+std::string StandardFEP::getDegradedModeCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!degraded_mode_controller_) {
+        return "Degraded Mode Controller not initialized - SR-FEP-06 not implemented";
+    }
+    return degraded_mode_controller_->generateCertificationReport();
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

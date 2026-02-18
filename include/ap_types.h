@@ -228,7 +228,21 @@ struct AircraftState {
     double vertical_acceleration = 0.0; // Vertical acceleration in g
     int num_engines_operating = 2;      // Number of engines currently operating
     double wind_crosswind_kt = 0.0;     // Crosswind component in knots
-    
+
+    // Environmental hazard detection flags
+    bool icing_detected = false;        // Icing conditions detected
+    bool windshear_detected = false;    // Windshear/microburst detected
+    bool heavy_rain = false;            // Heavy precipitation detected
+    double gust_intensity = 0.0;        // Wind gust intensity (0.0-1.0)
+    double sensor_degradation = 0.0;    // Sensor accuracy degradation (0.0-1.0)
+    double system_health = 1.0;         // Overall system health (1.0=healthy, 0.0=degraded)
+
+    // Extended configuration for dynamic margin adjustment
+    bool flaps_extended = false;        // Flaps extended indicator
+    int flap_position = 0;              // Flap detent position (0=clean, 1-5=extended)
+    double weight = 0.0;                // Current aircraft weight in kg
+    double cg_position = 25.0;          // CG position as % MAC
+
     // Computed reference speeds for current configuration
     Knots vref_landing = 0.0;           // Landing reference speed (1.3 * Vs)
     Knots vstall_current = 0.0;         // Current stall speed based on weight/config

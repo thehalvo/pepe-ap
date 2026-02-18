@@ -90,6 +90,15 @@ target_link_libraries(fep_redundant_monitoring_channels_test PRIVATE
     sensor_fusion
 )
 
+# FEP Degraded Mode Controller unit tests (SR-FEP-06)
+add_executable(fep_degraded_mode_test fep_degraded_mode_test.cpp)
+target_link_libraries(fep_degraded_mode_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    flight_envelope_protection
+    sensor_fusion
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
@@ -102,3 +111,4 @@ add_test(NAME test_fep_complete_system COMMAND test_fep_complete_system)
 add_test(NAME test_fep_recovery_trajectory_optimizer COMMAND test_fep_recovery_trajectory_optimizer)
 add_test(NAME test_fep_dynamic_margin_adjuster COMMAND test_fep_dynamic_margin_adjuster)
 add_test(NAME fep_redundant_monitoring_channels_test COMMAND fep_redundant_monitoring_channels_test)
+add_test(NAME fep_degraded_mode_test COMMAND fep_degraded_mode_test)

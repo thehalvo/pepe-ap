@@ -5,6 +5,7 @@
 #include "aircraft_configuration.h"
 #include "flight_envelope_calculator.h"
 #include "fep_redundant_monitoring_channels.h"
+#include "fep_degraded_mode_controller.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -331,6 +332,36 @@ public:
      */
     StatusCode updateRedundantMonitoring(const std::vector<AircraftState>& states);
 
+    /**
+     * @brief Get degraded mode controller for SR-FEP-06 compliance
+     * @return Pointer to degraded mode controller, or nullptr if not initialized
+     */
+    FEPDegradedModeController* getDegradedModeController();
+
+    /**
+     * @brief Check if FEP is operating in degraded mode
+     * @return True if any sensor has failed but protection continues
+     */
+    bool isInDegradedMode() const;
+
+    /**
+     * @brief Get degraded mode state summary
+     * @return Current degraded mode state
+     */
+    FEPDegradedModeState getDegradedModeState() const;
+
+    /**
+     * @brief Get fused sensor values from degraded mode controller
+     * @return Best available sensor values considering sensor failures
+     */
+    FEPFusedSensorValues getFusedSensorValues() const;
+
+    /**
+     * @brief Generate SR-FEP-06 degraded mode certification report
+     * @return DO-178C certification report for degraded mode operation
+     */
+    std::string getDegradedModeCertificationReport() const;
+
 protected:
     /**
      * @brief Apply coordinated bank angle protections
@@ -499,6 +530,7 @@ private:
     std::unique_ptr<FEPRecoveryTrajectoryOptimizer> recovery_trajectory_optimizer_;  // Recovery trajectory optimization
     std::unique_ptr<FEPDynamicMarginAdjuster> dynamic_margin_adjuster_;  // Dynamic margin adjustment based on flight conditions
     std::unique_ptr<FEPRedundantMonitoringChannels> redundant_monitoring_;  // Redundant monitoring channels per SR-FEP-04
+    std::unique_ptr<FEPDegradedModeController> degraded_mode_controller_;  // Degraded mode controller per SR-FEP-06
 
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
