@@ -129,3 +129,17 @@ target_link_libraries(airspeed_backup_stall_warning_test PRIVATE
 
 # Register the test
 add_test(NAME airspeed_backup_stall_warning_test COMMAND airspeed_backup_stall_warning_test)
+
+# SR-SP-06: SPS Failure Annunciation unit tests
+add_executable(sps_failure_annunciation_test sps_failure_annunciation_test.cpp)
+target_link_libraries(sps_failure_annunciation_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GMock::gmock
+    stall_protection
+    warning_system_lib
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME sps_failure_annunciation_test COMMAND sps_failure_annunciation_test)
