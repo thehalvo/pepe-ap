@@ -40,12 +40,12 @@ static inline AircraftConfiguration createTestAircraftConfiguration() {
     config.envelope_limits.min_load_factor_g = {-1.0, -1.5};  // soft, hard
     
     // Stall protection parameters
-    config.stall_protection_params.aoa_margin_deg = 3.0;
-    config.stall_protection_params.speed_margin_knots = 5.0;
-    config.stall_protection_params.stick_shaker_enabled = true;
-    config.stall_protection_params.stick_pusher_enabled = true;
-    config.stall_protection_params.warning_time_sec = 3.0;
-    config.stall_protection_params.pusher_delay_sec = 1.0;
+    config.stall_params.base_stall_aoa_deg = 14.0;
+    config.stall_params.base_stall_speed_kts = 100.0;
+    config.stall_params.warning_margin_deg = 3.0;
+    config.stall_params.protection_margin_deg = 2.0;
+    config.stall_params.max_stick_shaker_intensity = 1.0;
+    config.stall_params.max_stick_pusher_force = 1.0;
     
     // Sensor configuration
     config.sensor_config.num_aoa_sensors = 2;

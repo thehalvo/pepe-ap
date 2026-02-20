@@ -143,3 +143,17 @@ target_link_libraries(sps_failure_annunciation_test PRIVATE
 
 # Register the test
 add_test(NAME sps_failure_annunciation_test COMMAND sps_failure_annunciation_test)
+
+# PR-SP-04: Stick Pusher Pitch Reduction Rate Validation unit tests
+add_executable(stick_pusher_pitch_reduction_rate_validation_test stick_pusher_pitch_reduction_rate_validation_test.cpp)
+target_link_libraries(stick_pusher_pitch_reduction_rate_validation_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GMock::gmock
+    stall_protection
+    flight_control_computers_lib
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME stick_pusher_pitch_reduction_rate_validation_test COMMAND stick_pusher_pitch_reduction_rate_validation_test)
