@@ -11,11 +11,13 @@ namespace ap {
 
 /**
  * @brief Sensor accuracy validation per DO-178C Section 3.2 requirements
- * 
+ *
  * Enforces explicit accuracy tolerances:
- * - ±3 knots airspeed accuracy
- * - ±10m GPS position accuracy
- * 
+ * - ±3 knots airspeed accuracy (PR-SIF-02)
+ * - ±10m GPS position accuracy (PR-SIF-03)
+ * - ±0.5 degrees attitude (roll/pitch) accuracy (PR-SIF-06)
+ * - ±1 degree heading accuracy (PR-SIF-07)
+ *
  * DAL: B (hazardous failure condition)
  */
 class SensorAccuracyValidation {
@@ -25,6 +27,9 @@ public:
     static constexpr double GPS_POSITION_ACCURACY_TOLERANCE_METERS = 10.0;
     static constexpr double ALTITUDE_ACCURACY_TOLERANCE_FEET = 50.0;
     static constexpr double HEADING_ACCURACY_TOLERANCE_DEGREES = 1.0;
+
+    // PR-SIF-06: Attitude estimation accuracy of +/- 0.5 degrees for roll and pitch
+    static constexpr double ATTITUDE_ACCURACY_TOLERANCE_DEGREES = 0.5;
     
     // Validation time windows
     static constexpr int ACCURACY_HISTORY_SIZE = 100;
@@ -35,18 +40,25 @@ public:
         bool gps_position_accurate;
         bool altitude_accurate;
         bool heading_accurate;
+        bool roll_accurate;          // PR-SIF-06: Roll accuracy within +/- 0.5 degrees
+        bool pitch_accurate;         // PR-SIF-06: Pitch accuracy within +/- 0.5 degrees
+        bool attitude_accurate;      // PR-SIF-06: Combined roll and pitch accuracy
         bool overall_accurate;
-        
+
         double airspeed_error_knots;
         double gps_position_error_meters;
         double altitude_error_feet;
         double heading_error_degrees;
-        
+        double roll_error_degrees;   // PR-SIF-06: Roll error in degrees
+        double pitch_error_degrees;  // PR-SIF-06: Pitch error in degrees
+
         int consecutive_airspeed_violations;
         int consecutive_gps_violations;
         int consecutive_altitude_violations;
         int consecutive_heading_violations;
-        
+        int consecutive_roll_violations;   // PR-SIF-06
+        int consecutive_pitch_violations;  // PR-SIF-06
+
         std::chrono::steady_clock::time_point last_validation_time;
     };
     
@@ -101,14 +113,38 @@ public:
      * @return true if within ±1 degree tolerance per PR-SIF-07
      */
     bool validateHeadingAccuracy(Degrees measured_heading, Degrees reference_heading);
-    
+
+    /**
+     * @brief Validate roll estimation accuracy per PR-SIF-06
+     * @param measured_roll Current measured roll angle in degrees
+     * @param reference_roll Reference roll angle from reference instrumentation
+     * @return true if within ±0.5 degree tolerance per PR-SIF-06
+     */
+    bool validateRollAccuracy(Degrees measured_roll, Degrees reference_roll);
+
+    /**
+     * @brief Validate pitch estimation accuracy per PR-SIF-06
+     * @param measured_pitch Current measured pitch angle in degrees
+     * @param reference_pitch Reference pitch angle from reference instrumentation
+     * @return true if within ±0.5 degree tolerance per PR-SIF-06
+     */
+    bool validatePitchAccuracy(Degrees measured_pitch, Degrees reference_pitch);
+
+    /**
+     * @brief Validate combined attitude (roll and pitch) estimation accuracy per PR-SIF-06
+     * @param measured_attitude Current measured attitude
+     * @param reference_attitude Reference attitude from reference instrumentation
+     * @return true if both roll and pitch are within ±0.5 degree tolerance per PR-SIF-06
+     */
+    bool validateAttitudeAccuracy(const Attitude& measured_attitude, const Attitude& reference_attitude);
+
     /**
      * @brief Perform comprehensive accuracy validation across all parameters
      * @param sensor_data Current sensor data
      * @param reference_data Reference sensor data (optional)
      * @return Comprehensive accuracy status
      */
-    AccuracyStatus validateAllAccuracy(const SensorData& sensor_data, 
+    AccuracyStatus validateAllAccuracy(const SensorData& sensor_data,
                                       const SensorData* reference_data = nullptr);
     
     /**
@@ -137,6 +173,8 @@ public:
         double gps_error_trend;           // Positive = increasing error
         double altitude_error_trend;      // Positive = increasing error
         double heading_error_trend;       // Positive = increasing error
+        double roll_error_trend;          // Positive = increasing error (PR-SIF-06)
+        double pitch_error_trend;         // Positive = increasing error (PR-SIF-06)
         bool degrading_accuracy;          // Overall trend indicates degradation
     };
     

@@ -66,6 +66,15 @@ target_link_libraries(fused_heading_accuracy_test PRIVATE
     data_fusion_lib
 )
 
+# Fused Attitude Accuracy unit tests (PR-SIF-06)
+add_executable(fused_attitude_accuracy_test fused_attitude_accuracy_test.cpp)
+target_link_libraries(fused_attitude_accuracy_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_lib
+    data_fusion_lib
+)
+
 # Register the tests
 add_test(NAME sensor_interface_test COMMAND sensor_interface_test)
 add_test(NAME enhanced_kalman_filter_test COMMAND enhanced_kalman_filter_test)
@@ -74,3 +83,4 @@ add_test(NAME dynamic_filter_test COMMAND dynamic_filter_test)
 add_test(NAME sensor_redundancy_test COMMAND sensor_redundancy_test)
 add_test(NAME gps_denied_sensor_fusion_test COMMAND gps_denied_sensor_fusion_test)
 add_test(NAME fused_heading_accuracy_test COMMAND fused_heading_accuracy_test)
+add_test(NAME fused_attitude_accuracy_test COMMAND fused_attitude_accuracy_test)

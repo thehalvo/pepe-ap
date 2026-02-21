@@ -11,25 +11,34 @@ SensorAccuracyValidation::SensorAccuracyValidation() {
     current_status_.gps_position_accurate = true;
     current_status_.altitude_accurate = true;
     current_status_.heading_accurate = true;
+    current_status_.roll_accurate = true;
+    current_status_.pitch_accurate = true;
+    current_status_.attitude_accurate = true;
     current_status_.overall_accurate = true;
-    
+
     current_status_.airspeed_error_knots = 0.0;
     current_status_.gps_position_error_meters = 0.0;
     current_status_.altitude_error_feet = 0.0;
     current_status_.heading_error_degrees = 0.0;
-    
+    current_status_.roll_error_degrees = 0.0;
+    current_status_.pitch_error_degrees = 0.0;
+
     current_status_.consecutive_airspeed_violations = 0;
     current_status_.consecutive_gps_violations = 0;
     current_status_.consecutive_altitude_violations = 0;
     current_status_.consecutive_heading_violations = 0;
-    
+    current_status_.consecutive_roll_violations = 0;
+    current_status_.consecutive_pitch_violations = 0;
+
     current_status_.last_validation_time = std::chrono::steady_clock::now();
-    
+
     // Initialize error history maps
     error_history_["airspeed"] = ErrorHistory();
     error_history_["gps"] = ErrorHistory();
     error_history_["altitude"] = ErrorHistory();
     error_history_["heading"] = ErrorHistory();
+    error_history_["roll"] = ErrorHistory();
+    error_history_["pitch"] = ErrorHistory();
 }
 
 bool SensorAccuracyValidation::validateAirspeedAccuracy(Knots measured_airspeed, Knots reference_airspeed) {
@@ -115,23 +124,79 @@ bool SensorAccuracyValidation::validateAltitudeAccuracy(Feet measured_altitude, 
 
 bool SensorAccuracyValidation::validateHeadingAccuracy(Degrees measured_heading, Degrees reference_heading) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     double diff = measured_heading - reference_heading;
     double error = std::abs(normalizeHeadingDifference(diff));
     current_status_.heading_error_degrees = error;
-    
+
     bool accurate = error <= HEADING_ACCURACY_TOLERANCE_DEGREES;
-    
+
     if (!accurate) {
         current_status_.consecutive_heading_violations++;
     } else {
         current_status_.consecutive_heading_violations = 0;
     }
-    
+
     current_status_.heading_accurate = accurate;
     updateAccuracyHistory("heading", error);
-    
+
     return accurate;
+}
+
+bool SensorAccuracyValidation::validateRollAccuracy(Degrees measured_roll, Degrees reference_roll) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    double error = std::abs(measured_roll - reference_roll);
+    current_status_.roll_error_degrees = error;
+
+    bool accurate = error <= ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
+
+    if (!accurate) {
+        current_status_.consecutive_roll_violations++;
+    } else {
+        current_status_.consecutive_roll_violations = 0;
+    }
+
+    current_status_.roll_accurate = accurate;
+    updateAccuracyHistory("roll", error);
+
+    // Update combined attitude accuracy
+    current_status_.attitude_accurate = current_status_.roll_accurate && current_status_.pitch_accurate;
+
+    return accurate;
+}
+
+bool SensorAccuracyValidation::validatePitchAccuracy(Degrees measured_pitch, Degrees reference_pitch) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    double error = std::abs(measured_pitch - reference_pitch);
+    current_status_.pitch_error_degrees = error;
+
+    bool accurate = error <= ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
+
+    if (!accurate) {
+        current_status_.consecutive_pitch_violations++;
+    } else {
+        current_status_.consecutive_pitch_violations = 0;
+    }
+
+    current_status_.pitch_accurate = accurate;
+    updateAccuracyHistory("pitch", error);
+
+    // Update combined attitude accuracy
+    current_status_.attitude_accurate = current_status_.roll_accurate && current_status_.pitch_accurate;
+
+    return accurate;
+}
+
+bool SensorAccuracyValidation::validateAttitudeAccuracy(const Attitude& measured_attitude,
+                                                         const Attitude& reference_attitude) {
+    // Validate roll and pitch separately per PR-SIF-06
+    // Note: We unlock and relock between calls since each method takes the lock
+    bool roll_accurate = validateRollAccuracy(measured_attitude.roll, reference_attitude.roll);
+    bool pitch_accurate = validatePitchAccuracy(measured_attitude.pitch, reference_attitude.pitch);
+
+    return roll_accurate && pitch_accurate;
 }
 
 SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAccuracy(
@@ -156,12 +221,13 @@ SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAc
         }
     }
     
-    // Update overall accuracy status
+    // Update overall accuracy status including attitude per PR-SIF-06
     current_status_.overall_accurate = current_status_.airspeed_accurate &&
                                      current_status_.gps_position_accurate &&
                                      current_status_.altitude_accurate &&
-                                     current_status_.heading_accurate;
-    
+                                     current_status_.heading_accurate &&
+                                     current_status_.attitude_accurate;
+
     return current_status_;
 }
 
@@ -172,11 +238,13 @@ SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::getAccuracySt
 
 void SensorAccuracyValidation::resetViolationCounters() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     current_status_.consecutive_airspeed_violations = 0;
     current_status_.consecutive_gps_violations = 0;
     current_status_.consecutive_altitude_violations = 0;
     current_status_.consecutive_heading_violations = 0;
+    current_status_.consecutive_roll_violations = 0;
+    current_status_.consecutive_pitch_violations = 0;
 }
 
 bool SensorAccuracyValidation::meetsAccuracyRequirements() const {
@@ -186,19 +254,23 @@ bool SensorAccuracyValidation::meetsAccuracyRequirements() const {
 
 SensorAccuracyValidation::AccuracyTrend SensorAccuracyValidation::getAccuracyTrend() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     AccuracyTrend trend;
     trend.airspeed_error_trend = calculateErrorTrend("airspeed");
     trend.gps_error_trend = calculateErrorTrend("gps");
     trend.altitude_error_trend = calculateErrorTrend("altitude");
     trend.heading_error_trend = calculateErrorTrend("heading");
-    
-    // Check if any parameter shows degrading accuracy
+    trend.roll_error_trend = calculateErrorTrend("roll");
+    trend.pitch_error_trend = calculateErrorTrend("pitch");
+
+    // Check if any parameter shows degrading accuracy (including attitude per PR-SIF-06)
     trend.degrading_accuracy = (trend.airspeed_error_trend > TREND_THRESHOLD ||
                                trend.gps_error_trend > TREND_THRESHOLD ||
                                trend.altitude_error_trend > TREND_THRESHOLD ||
-                               trend.heading_error_trend > TREND_THRESHOLD);
-    
+                               trend.heading_error_trend > TREND_THRESHOLD ||
+                               trend.roll_error_trend > TREND_THRESHOLD ||
+                               trend.pitch_error_trend > TREND_THRESHOLD);
+
     return trend;
 }
 
