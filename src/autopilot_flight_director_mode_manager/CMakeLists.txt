@@ -20,6 +20,7 @@ add_library(autopilot_flight_director STATIC
     smooth_control_law_handover_validator.cpp
     handover_validation_integration.cpp
     afd_arinc653_partition_adapter.cpp
+    flight_director_cue_consistency_validator.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library

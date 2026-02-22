@@ -804,12 +804,25 @@ public:
     std::map<std::string, double> getTimingMetrics() const;
     
     /**
+    /**
      * @brief Generate autopilot control commands with graceful override handling
+     *
+     * FR-AFDM-07: The system shall maintain flight director guidance cues consistent
+     * with the active autopilot mode.
+     *
+     * This function generates flight director pitch and roll command bar outputs
+     * based on the currently active autopilot mode. The generated guidance cues are:
+     * - Mode-specific: Each mode generates appropriate pitch/roll guidance
+     * - Consistent: Cues immediately reflect mode changes
+     * - Neutral when NONE: Zero guidance when no mode is active
+     *
      * @param state Current aircraft state
      * @param pilot_input Current pilot inputs
      * @return Control commands (blended if in transition, pure AP or manual otherwise)
+     *
+     * @requirement FR-AFDM-07 Flight director cue consistency
      */
-    ControlCommands generateControlCommands(const AircraftState& state, 
+    ControlCommands generateControlCommands(const AircraftState& state,
                                           const ControlCommands& pilot_input);
     
     /**

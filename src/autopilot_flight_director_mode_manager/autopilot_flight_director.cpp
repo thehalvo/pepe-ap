@@ -1303,16 +1303,25 @@ StatusCode AutopilotFlightDirector::processAdvancedPilotOverride(const ControlCo
                                           active_mode_);
 }
 
-ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftState& state, 
+ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftState& state,
                                                                 const ControlCommands& pilot_input) {
+    // FR-AFDM-07: The system shall maintain flight director guidance cues consistent
+    // with the active autopilot mode.
+    // This function generates FD pitch/roll command bar outputs based on the currently
+    // active autopilot mode. The generated cues are mode-specific and consistent with
+    // the guidance requirements of each mode.
+
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // If override manager is not available, return pilot input when override is active
+
+    // FR-AFDM-07: If no autopilot engaged (override active), return pilot input
+    // or neutral commands. FD cues should not provide misleading guidance.
     if (!override_manager_) {
         return pilot_override_active_ ? pilot_input : ControlCommands{};
     }
-    
-    // Generate autopilot commands based on current mode and target
+
+    // FR-AFDM-07: Generate autopilot commands based on current mode and target.
+    // The generateAutopilotCommands function implements mode-specific guidance
+    // via switch statement to ensure FD cues match the active mode.
     ControlCommands autopilot_commands = generateAutopilotCommands(state);
     
     // Validate mode command integrity for safe flight envelope parameters
@@ -1438,20 +1447,34 @@ std::map<std::string, double> AutopilotFlightDirector::getOverrideMetrics() cons
 }
 
 ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const AircraftState& state) {
+        // FR-AFDM-07: Generate mode-specific flight director guidance cues.
+        // This function implements the core FR-AFDM-07 requirement by generating
+        // pitch and roll command bar values consistent with the active autopilot mode.
+        //
+        // The switch statement below ensures that:
+        // - NONE mode: Returns zero/neutral commands (no guidance)
+        // - ALTITUDE_HOLD: Generates pitch guidance for altitude maintenance
+        // - HEADING_HOLD: Generates roll guidance for heading maintenance
+        // - APPROACH: Generates both pitch and roll guidance
+        // - GO_AROUND: Generates pitch-up guidance for climb-out
+        // - CLIMB/DESCENT: Generates appropriate pitch guidance
+        // - LNAV/VNAV: Generates FMS-coupled guidance
+        //
         // Note: No mutex lock here as this is called from methods that already have the lock
-        
+
         ControlCommands commands{};
-        
+
         // Constants for control gains and rate limits (per DO-178C requirements)
         const double MAX_PITCH_RATE = 3.0;       // deg/s
         const double MAX_ROLL_RATE = 5.0;        // deg/s
         const double MAX_SPEED_CHANGE = 5.0;     // kts/s
-        
+
         // Get current envelope constraints
         const double max_bank_angle = envelope_constraint_status_.max_allowed_bank_angle;
         const double max_pitch_angle = envelope_constraint_status_.max_allowed_pitch_angle;
-        
-        // Generate commands based on active mode
+
+        // FR-AFDM-07: Generate commands based on active mode
+        // Each case generates guidance cues appropriate for that specific mode
         switch (active_mode_) {
             case AutopilotMode::ALTITUDE_HOLD: {
                 double target_altitude = mode_targets_[AutopilotMode::ALTITUDE_HOLD];
@@ -1619,7 +1642,15 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             
             case AutopilotMode::NONE:
             default:
-                // No autopilot commands
+                // FR-AFDM-07: When no autopilot mode is active, FD guidance cues
+                // should be neutral/zero to avoid providing misleading guidance.
+                // All command values remain at their initialized zero values.
+                commands.pitch = 0.0;
+                commands.roll = 0.0;
+                commands.pitch_angle_command = 0.0;
+                commands.bank_angle_command = 0.0;
+                commands.pitch_rate_command = 0.0;
+                commands.roll_rate_command = 0.0;
                 commands.valid = false;
                 break;
         }
