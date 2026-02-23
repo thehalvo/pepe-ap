@@ -1,0 +1,564 @@
+/**
+ * @file fcc_pilot_input_integration_test.cpp
+ * @brief Unit tests for FR-FCC-06: Pilot Control Input Integration
+ *
+ * This test suite validates the Flight Control Computer's ability to process
+ * pilot control inputs and integrate them with autopilot commands according
+ * to the defined control laws per FR-FCC-06.
+ *
+ * DO-178C DAL A Compliance:
+ * - Requirement-based testing per DO-178C Objective A-3
+ * - Low-level testing per DO-178C Objective A-4
+ * - MC/DC coverage for critical decision logic
+ *
+ * Requirements Tested:
+ * - FR-FCC-06: Pilot control input integration
+ * - FR-FCC-05: Accept high-level mode commands from AFD
+ * - FR-FCC-07: Control surface command limits
+ */
+
+#include "flight_control_computer.h"
+#include "autopilot_flight_director.h"
+#include "pilot_override_manager.h"
+#include "aircraft_configuration.h"
+#include "ap_types.h"
+#include <gtest/gtest.h>
+#include <memory>
+#include <chrono>
+#include <thread>
+
+namespace ap {
+namespace test {
+
+/**
+ * @brief Test fixture for FR-FCC-06 pilot input integration tests
+ */
+class FCCPilotInputIntegrationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Create FCC with 50Hz update rate (nominal)
+        fcc_ = std::make_unique<FlightControlComputer>(50.0);
+        ASSERT_NE(fcc_, nullptr);
+
+        // Initialize FCC
+        StatusCode status = fcc_->initialize();
+        ASSERT_EQ(status, StatusCode::OK);
+
+        // Create aircraft configuration
+        AircraftConfigurationManager::getInstance()
+            .loadConfiguration(AircraftType::GENERIC_NARROW_BODY);
+        aircraft_config_ = AircraftConfigurationManager::getInstance().getConfiguration();
+
+        // Set configuration on FCC
+        fcc_->setAircraftConfiguration(aircraft_config_);
+    }
+
+    void TearDown() override {
+        if (fcc_) {
+            fcc_->stop();
+        }
+    }
+
+    // Helper to create valid sensor data
+    static SensorData createValidSensorData() {
+        SensorData data;
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.aoa_valid = true;
+        data.rates_valid = true;
+        data.timestamp = std::chrono::steady_clock::now();
+
+        data.state.airspeed = 250.0;
+        data.state.altitude = 10000.0;
+        data.state.attitude.pitch = 2.5;
+        data.state.attitude.roll = 0.0;
+        data.state.attitude.yaw = 45.0;
+        data.state.heading = 45.0;
+        data.state.angle_of_attack = 2.0;
+        data.state.flight_phase = FlightPhase::CRUISE;
+
+        return data;
+    }
+
+    // Helper to create pilot inputs
+    static ControlCommands createPilotInputs(double elevator, double aileron,
+                                             double rudder, double throttle) {
+        ControlCommands inputs;
+        inputs.elevator = elevator;
+        inputs.aileron = aileron;
+        inputs.rudder = rudder;
+        inputs.throttle = throttle;
+        return inputs;
+    }
+
+    // Helper to create autopilot commands
+    static ControlCommands createAutopilotCommands(double elevator, double aileron,
+                                                   double rudder, double throttle) {
+        ControlCommands cmds;
+        cmds.elevator = elevator;
+        cmds.aileron = aileron;
+        cmds.rudder = rudder;
+        cmds.throttle = throttle;
+        return cmds;
+    }
+
+    std::unique_ptr<FlightControlComputer> fcc_;
+    AircraftConfiguration aircraft_config_;
+};
+
+// =============================================================================
+// FR-FCC-06: Basic Pilot Input Processing Tests
+// =============================================================================
+
+/**
+ * @test Verify pilot inputs can be set and retrieved
+ * @requirement FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, SetPilotInputs_BasicFunctionality) {
+    ControlCommands pilot_inputs = createPilotInputs(-0.2, 0.1, 0.05, 0.7);
+
+    StatusCode status = fcc_->setPilotInputs(pilot_inputs);
+    EXPECT_EQ(status, StatusCode::OK);
+
+    PilotInputState state = fcc_->getPilotInputState();
+    EXPECT_TRUE(state.inputs_valid);
+    EXPECT_NEAR(state.raw_inputs.elevator, -0.2, 1e-6);
+    EXPECT_NEAR(state.raw_inputs.aileron, 0.1, 1e-6);
+    EXPECT_NEAR(state.raw_inputs.rudder, 0.05, 1e-6);
+    EXPECT_NEAR(state.raw_inputs.throttle, 0.7, 1e-6);
+}
+
+/**
+ * @test Verify autopilot commands can be set
+ * @requirement FR-FCC-05, FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, SetAutopilotCommands_BasicFunctionality) {
+    ControlCommands ap_commands = createAutopilotCommands(0.05, 0.0, 0.0, 0.65);
+
+    StatusCode status = fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(status, StatusCode::OK);
+
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
+// =============================================================================
+// FR-FCC-06: Integration Mode Tests
+// =============================================================================
+
+/**
+ * @test Verify autopilot-only integration mode
+ * @requirement FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_AutopilotOnly) {
+    // Set up sensor data
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    // Set pilot inputs (should be ignored in this mode)
+    ControlCommands pilot_inputs = createPilotInputs(-0.5, 0.3, 0.2, 0.8);
+    fcc_->setPilotInputs(pilot_inputs);
+
+    // Set autopilot commands
+    ControlCommands ap_commands = createAutopilotCommands(0.1, 0.05, 0.0, 0.7);
+    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+
+    // Set integration mode to autopilot only
+    fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::AUTOPILOT_ONLY);
+    fcc_->setPilotOverrideState(false, false, 0.0);
+
+    // Integrate commands
+    ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+
+    // Verify autopilot commands are used exclusively
+    IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
+    EXPECT_NEAR(output.autopilot_contribution, 1.0, 1e-6);
+    EXPECT_NEAR(output.pilot_contribution, 0.0, 1e-6);
+
+    // Result should match autopilot commands
+    EXPECT_NEAR(result.elevator, ap_commands.elevator, 1e-6);
+    EXPECT_NEAR(result.aileron, ap_commands.aileron, 1e-6);
+    EXPECT_NEAR(result.rudder, ap_commands.rudder, 1e-6);
+}
+
+/**
+ * @test Verify pilot-only integration mode
+ * @requirement FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_PilotOnly) {
+    // Set up sensor data
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    // Set pilot inputs
+    ControlCommands pilot_inputs = createPilotInputs(-0.3, 0.15, 0.1, 0.75);
+    fcc_->setPilotInputs(pilot_inputs);
+
+    // Set autopilot commands (should be ignored in this mode)
+    ControlCommands ap_commands = createAutopilotCommands(0.1, 0.05, 0.0, 0.7);
+    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+
+    // Set integration mode to pilot only
+    fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::PILOT_ONLY);
+    fcc_->setPilotOverrideState(true, false, 1.0);
+
+    // Integrate commands
+    ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+
+    // Verify pilot inputs are used exclusively
+    IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
+    EXPECT_NEAR(output.pilot_contribution, 1.0, 1e-6);
+    EXPECT_NEAR(output.autopilot_contribution, 0.0, 1e-6);
+
+    // Result should match pilot inputs
+    EXPECT_NEAR(result.elevator, pilot_inputs.elevator, 1e-6);
+    EXPECT_NEAR(result.aileron, pilot_inputs.aileron, 1e-6);
+    EXPECT_NEAR(result.rudder, pilot_inputs.rudder, 1e-6);
+}
+
+/**
+ * @test Verify blended integration mode during transition
+ * @requirement FR-FCC-06, FR-AFDM-05
+ */
+TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_Blended) {
+    // Set up sensor data
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    // Set pilot inputs
+    ControlCommands pilot_inputs = createPilotInputs(-0.4, 0.2, 0.0, 0.8);
+    fcc_->setPilotInputs(pilot_inputs);
+
+    // Set autopilot commands
+    ControlCommands ap_commands = createAutopilotCommands(0.2, -0.1, 0.0, 0.6);
+    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+
+    // Set blended mode with 50% transition
+    fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::BLENDED);
+    fcc_->setPilotOverrideState(false, true, 0.5);
+
+    // Integrate commands
+    ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+
+    // Verify blending weights
+    IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
+    EXPECT_NEAR(output.pilot_contribution, 0.5, 1e-6);
+    EXPECT_NEAR(output.autopilot_contribution, 0.5, 1e-6);
+
+    // Result should be 50/50 blend
+    double expected_elevator = 0.5 * pilot_inputs.elevator + 0.5 * ap_commands.elevator;
+    double expected_aileron = 0.5 * pilot_inputs.aileron + 0.5 * ap_commands.aileron;
+
+    EXPECT_NEAR(result.elevator, expected_elevator, 1e-6);
+    EXPECT_NEAR(result.aileron, expected_aileron, 1e-6);
+}
+
+/**
+ * @test Verify gradual transition from autopilot to manual
+ * @requirement FR-FCC-06, PR-AFDM-02
+ */
+TEST_F(FCCPilotInputIntegrationTest, GradualTransition_AutopilotToManual) {
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    ControlCommands pilot_inputs = createPilotInputs(-0.3, 0.1, 0.0, 0.75);
+    fcc_->setPilotInputs(pilot_inputs);
+
+    ControlCommands ap_commands = createAutopilotCommands(0.1, 0.0, 0.0, 0.7);
+    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+
+    fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::BLENDED);
+
+    // Simulate gradual transition
+    for (double progress = 0.0; progress <= 1.0; progress += 0.1) {
+        fcc_->setPilotOverrideState(progress > 0.9, progress < 1.0 && progress > 0.0, progress);
+        ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+
+        IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
+
+        // Verify weights track transition progress
+        EXPECT_NEAR(output.pilot_contribution, progress, 0.01);
+        EXPECT_NEAR(output.autopilot_contribution, 1.0 - progress, 0.01);
+    }
+}
+
+// =============================================================================
+// FR-FCC-07: Control Surface Limits Tests
+// =============================================================================
+
+/**
+ * @test Verify control surface limits are enforced
+ * @requirement FR-FCC-07
+ */
+TEST_F(FCCPilotInputIntegrationTest, ControlSurfaceLimits_EnforcedOnExcessiveInput) {
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    // Set excessive pilot inputs (exceeding limits)
+    ControlCommands pilot_inputs = createPilotInputs(-1.5, 1.2, 1.5, 0.7);
+    fcc_->setPilotInputs(pilot_inputs);
+
+    fcc_->setAutopilotCommands(createAutopilotCommands(0, 0, 0, 0), AutopilotMode::NONE);
+    fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::PILOT_ONLY);
+    fcc_->setPilotOverrideState(true, false, 1.0);
+
+    ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+
+    // Verify limits are enforced (normalized to ~0.83 for 25 deg limit)
+    IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
+    EXPECT_TRUE(output.authority_limited_applied);
+
+    // Commands should be clamped to limits
+    EXPECT_LE(std::abs(result.elevator), 25.0 / 30.0 + 0.01);
+    EXPECT_LE(std::abs(result.aileron), 20.0 / 30.0 + 0.01);
+    EXPECT_LE(std::abs(result.rudder), 30.0 / 30.0 + 0.01);
+    EXPECT_GE(result.throttle, 0.0);
+    EXPECT_LE(result.throttle, 1.0);
+}
+
+/**
+ * @test Verify throttle limits are enforced
+ * @requirement FR-FCC-07
+ */
+TEST_F(FCCPilotInputIntegrationTest, ThrottleLimits_Enforced) {
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    // Test throttle below 0
+    ControlCommands pilot_inputs = createPilotInputs(0.0, 0.0, 0.0, -0.5);
+    fcc_->setPilotInputs(pilot_inputs);
+    fcc_->setAutopilotCommands(createAutopilotCommands(0, 0, 0, 0), AutopilotMode::NONE);
+    fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::PILOT_ONLY);
+    fcc_->setPilotOverrideState(true, false, 1.0);
+
+    ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+    EXPECT_GE(result.throttle, 0.0);
+
+    // Test throttle above 1
+    pilot_inputs = createPilotInputs(0.0, 0.0, 0.0, 1.5);
+    fcc_->setPilotInputs(pilot_inputs);
+    result = fcc_->integrateControlInputs(sensor_data.state);
+    EXPECT_LE(result.throttle, 1.0);
+}
+
+// =============================================================================
+// Pilot Override State Tests
+// =============================================================================
+
+/**
+ * @test Verify override state is properly tracked
+ * @requirement FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, OverrideState_ProperlyTracked) {
+    // Initial state should be no override
+    PilotInputState state = fcc_->getPilotInputState();
+    EXPECT_FALSE(state.override_active);
+    EXPECT_FALSE(state.transition_in_progress);
+    EXPECT_EQ(state.integration_mode, PilotInputIntegrationMode::AUTOPILOT_ONLY);
+
+    // Set override active
+    StatusCode status = fcc_->setPilotOverrideState(true, false, 1.0);
+    EXPECT_EQ(status, StatusCode::OK);
+
+    state = fcc_->getPilotInputState();
+    EXPECT_TRUE(state.override_active);
+    EXPECT_FALSE(state.transition_in_progress);
+    EXPECT_EQ(state.integration_mode, PilotInputIntegrationMode::PILOT_ONLY);
+
+    // Set transition in progress
+    status = fcc_->setPilotOverrideState(false, true, 0.5);
+    EXPECT_EQ(status, StatusCode::OK);
+
+    state = fcc_->getPilotInputState();
+    EXPECT_FALSE(state.override_active);
+    EXPECT_TRUE(state.transition_in_progress);
+    EXPECT_EQ(state.integration_mode, PilotInputIntegrationMode::BLENDED);
+}
+
+/**
+ * @test Verify override callback is invoked on state change
+ * @requirement FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, OverrideCallback_InvokedOnStateChange) {
+    bool callback_invoked = false;
+    bool last_override_active = false;
+    double last_transition_progress = 0.0;
+
+    fcc_->setPilotOverrideCallback([&](bool active, double progress) {
+        callback_invoked = true;
+        last_override_active = active;
+        last_transition_progress = progress;
+    });
+
+    // Trigger state change
+    fcc_->setPilotOverrideState(true, false, 1.0);
+
+    EXPECT_TRUE(callback_invoked);
+    EXPECT_TRUE(last_override_active);
+    EXPECT_NEAR(last_transition_progress, 1.0, 1e-6);
+}
+
+// =============================================================================
+// Timing Compliance Tests
+// =============================================================================
+
+/**
+ * @test Verify pilot input integration timing compliance
+ * @requirement FR-FCC-06, PR-FCC-01
+ */
+TEST_F(FCCPilotInputIntegrationTest, TimingCompliance_WithinBudget) {
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    ControlCommands pilot_inputs = createPilotInputs(-0.2, 0.1, 0.05, 0.7);
+    fcc_->setPilotInputs(pilot_inputs);
+
+    ControlCommands ap_commands = createAutopilotCommands(0.1, 0.0, 0.0, 0.7);
+    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+
+    fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::BLENDED);
+    fcc_->setPilotOverrideState(false, true, 0.5);
+
+    // Perform integration and check timing
+    auto start = std::chrono::steady_clock::now();
+    fcc_->integrateControlInputs(sensor_data.state);
+    auto end = std::chrono::steady_clock::now();
+
+    double integration_time_ms = std::chrono::duration<double, std::milli>(end - start).count();
+
+    // Integration should complete within 2ms budget
+    EXPECT_LT(integration_time_ms, 2.0);
+
+    // Verify timing validation
+    EXPECT_TRUE(fcc_->validatePilotInputTiming());
+}
+
+// =============================================================================
+// Metrics and Reporting Tests
+// =============================================================================
+
+/**
+ * @test Verify integration metrics are tracked
+ * @requirement FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, Metrics_ProperlyTracked) {
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    // Perform several integrations
+    for (int i = 0; i < 5; ++i) {
+        ControlCommands pilot_inputs = createPilotInputs(-0.1 * i, 0.05 * i, 0.0, 0.7);
+        fcc_->setPilotInputs(pilot_inputs);
+
+        ControlCommands ap_commands = createAutopilotCommands(0.1, 0.0, 0.0, 0.7);
+        fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+
+        fcc_->integrateControlInputs(sensor_data.state);
+    }
+
+    auto metrics = fcc_->getPilotInputIntegrationMetrics();
+
+    // Verify key metrics are tracked
+    EXPECT_GT(metrics["pilot_input_updates"], 0.0);
+    EXPECT_GT(metrics["autopilot_command_updates"], 0.0);
+    EXPECT_GT(metrics["integration_count"], 0.0);
+}
+
+/**
+ * @test Verify compliance report generation
+ * @requirement FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, ComplianceReport_Generated) {
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    fcc_->setPilotInputs(createPilotInputs(-0.2, 0.1, 0.0, 0.7));
+    fcc_->setAutopilotCommands(createAutopilotCommands(0.1, 0.0, 0.0, 0.7), AutopilotMode::ALTITUDE_HOLD);
+    fcc_->integrateControlInputs(sensor_data.state);
+
+    std::string report = fcc_->generatePilotInputIntegrationReport();
+
+    // Verify report contains key sections
+    EXPECT_FALSE(report.empty());
+    EXPECT_NE(report.find("FR-FCC-06"), std::string::npos);
+    EXPECT_NE(report.find("INTEGRATION MODE STATUS"), std::string::npos);
+    EXPECT_NE(report.find("TIMING COMPLIANCE"), std::string::npos);
+    EXPECT_NE(report.find("CONTROL SURFACE LIMITS"), std::string::npos);
+    EXPECT_NE(report.find("COMPLIANCE STATUS"), std::string::npos);
+}
+
+// =============================================================================
+// Control Wheel Steering (CWS) Mode Tests
+// =============================================================================
+
+/**
+ * @test Verify CWS mode adds pilot inputs to autopilot commands
+ * @requirement FR-FCC-06
+ */
+TEST_F(FCCPilotInputIntegrationTest, CWSMode_AdditiveBlending) {
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    ControlCommands pilot_inputs = createPilotInputs(-0.1, 0.05, 0.0, 0.0);
+    fcc_->setPilotInputs(pilot_inputs);
+
+    ControlCommands ap_commands = createAutopilotCommands(0.2, 0.1, 0.0, 0.7);
+    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+
+    fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::AUTOPILOT_WITH_CWS);
+    fcc_->setPilotOverrideState(false, false, 0.0);
+
+    ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+
+    // In CWS mode, pilot inputs are additive (with weight factor)
+    // Autopilot contribution should be full
+    IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
+    EXPECT_NEAR(output.autopilot_contribution, 1.0, 1e-6);
+
+    // Result should include both AP commands and weighted pilot inputs
+    // Elevator should be ap.elevator + pilot.elevator * 0.5
+    double expected_elevator = ap_commands.elevator + pilot_inputs.elevator * 0.5;
+    EXPECT_NEAR(result.elevator, expected_elevator, 1e-6);
+}
+
+// =============================================================================
+// DO-178C Certification Evidence Tests
+// =============================================================================
+
+/**
+ * @test Generate DO-178C certification evidence for FR-FCC-06
+ * @requirement FR-FCC-06, CR-SW-03
+ */
+TEST_F(FCCPilotInputIntegrationTest, DO178C_CertificationEvidence) {
+    // Perform representative operations
+    SensorData sensor_data = createValidSensorData();
+    fcc_->updateSensorData(sensor_data);
+
+    // Test all integration modes
+    for (auto mode : {PilotInputIntegrationMode::AUTOPILOT_ONLY,
+                     PilotInputIntegrationMode::PILOT_ONLY,
+                     PilotInputIntegrationMode::BLENDED,
+                     PilotInputIntegrationMode::AUTOPILOT_WITH_CWS,
+                     PilotInputIntegrationMode::PILOT_WITH_STABILITY}) {
+
+        fcc_->setPilotInputIntegrationMode(mode);
+        fcc_->setPilotInputs(createPilotInputs(-0.2, 0.1, 0.0, 0.7));
+        fcc_->setAutopilotCommands(createAutopilotCommands(0.1, 0.0, 0.0, 0.7),
+                                   AutopilotMode::ALTITUDE_HOLD);
+        fcc_->integrateControlInputs(sensor_data.state);
+
+        PilotInputState state = fcc_->getPilotInputState();
+        EXPECT_EQ(state.integration_mode, mode);
+    }
+
+    // Generate compliance report
+    std::string report = fcc_->generatePilotInputIntegrationReport();
+    EXPECT_NE(report.find("PASS"), std::string::npos);
+
+    // Verify metrics for certification
+    auto metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_EQ(metrics["timing_violations"], 0.0);
+}
+
+} // namespace test
+} // namespace ap

@@ -113,6 +113,17 @@ target_link_libraries(control_surface_deflection_test PRIVATE
     fcc_lib
 )
 
+# FCC pilot input integration tests [FR-FCC-06]
+add_executable(fcc_pilot_input_integration_test
+    fcc_pilot_input_integration_test.cpp
+)
+target_link_libraries(fcc_pilot_input_integration_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+    autopilot_system
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -125,3 +136,4 @@ add_test(NAME fcc_watchdog_monitor_test COMMAND fcc_watchdog_monitor_test)
 add_test(NAME fcc_safe_state_test COMMAND fcc_safe_state_test)
 add_test(NAME actuator_command_resolution_test COMMAND actuator_command_resolution_test)
 add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection_test)
+add_test(NAME fcc_pilot_input_integration_test COMMAND fcc_pilot_input_integration_test)

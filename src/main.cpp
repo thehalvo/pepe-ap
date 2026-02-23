@@ -103,9 +103,12 @@ int main(int argc, char** argv) {
     
     // Create autopilot flight director
     auto afdm = std::make_unique<AutopilotFlightDirector>(aircraft_config);
-    
-    // Create flight control computer
-    auto fcc = std::make_unique<FlightControlComputer>(aircraft_config);
+
+    // Create flight control computer (50Hz nominal update rate)
+    auto fcc = std::make_unique<FlightControlComputer>(50.0);
+
+    // Set aircraft configuration on FCC
+    fcc->setAircraftConfiguration(aircraft_config);
     
     // Initialize components
     std::cout << "Initializing components..." << std::endl;
@@ -264,15 +267,37 @@ int main(int argc, char** argv) {
         pilot_input.aileron = 0.0;    // Wings level
         pilot_input.rudder = 0.0;     // Neutral rudder
         pilot_input.throttle = 0.7;   // 70% throttle
-        
-        // Update flight director
+
+        // Update flight director with pilot inputs
         afdm->processInputs(fused_state, pilot_input);
-        
+
+        // Process pilot override detection via AFD (FR-AFDM-06)
+        afdm->processAdvancedPilotOverride(pilot_input, fused_state);
+
+        // =====================================================================
+        // FR-FCC-06: Pilot Control Input Integration
+        // Coordinate AFD and FCC for proper pilot input handling
+        // =====================================================================
+
         // Update FCC with sensor data
         fcc->updateSensorData(sensor_data);
-        
-        // Get current control commands from FCC
-        ControlCommands commands = fcc->getControlCommands();
+
+        // Pass pilot inputs to FCC for integration
+        fcc->setPilotInputs(pilot_input);
+
+        // Get autopilot commands from AFD and pass to FCC
+        ControlCommands autopilot_commands = afdm->generateControlCommands(fused_state, pilot_input);
+        fcc->setAutopilotCommands(autopilot_commands, afdm->getActiveMode());
+
+        // Pass override state from AFD to FCC for proper command blending
+        fcc->setPilotOverrideState(
+            afdm->isPilotOverrideActive(),
+            afdm->isGracefulTransitionInProgress(),
+            afdm->isPilotOverrideActive() ? 1.0 : (afdm->isGracefulTransitionInProgress() ? 0.5 : 0.0)
+        );
+
+        // Integrate control inputs per FR-FCC-06
+        ControlCommands commands = fcc->integrateControlInputs(fused_state);
         
         // Apply flight envelope protection
         commands = fep->protectCommands(commands);

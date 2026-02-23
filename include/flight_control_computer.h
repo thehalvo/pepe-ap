@@ -8,6 +8,7 @@
 #include "jitter_analysis.h"
 #include "watchdog_monitor.h"
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -24,6 +25,8 @@ class ControlSurfaceMixer;
 class ControlSurfaceActuatorManager;
 class FCCFMSNavigationInterface;
 class CockpitDisplayStatusInterface;
+class PilotOverrideManager;
+class AutopilotFlightDirector;
 
 // Hardware status enumeration
 enum class HardwareStatus {
@@ -50,6 +53,85 @@ enum class BITResult {
     FAIL,
     INCONCLUSIVE,
     NOT_EXECUTED
+};
+
+/**
+ * @brief Pilot input integration mode for FR-FCC-06 compliance
+ *
+ * Defines how pilot inputs are integrated with autopilot commands
+ * according to the defined control laws.
+ */
+enum class PilotInputIntegrationMode {
+    AUTOPILOT_ONLY,      // No pilot input - pure autopilot control
+    PILOT_ONLY,          // No autopilot - pure manual control
+    BLENDED,             // Blending during transition (graceful handover)
+    AUTOPILOT_WITH_CWS,  // Control wheel steering - pilot commands rate changes
+    PILOT_WITH_STABILITY // Manual with stability augmentation
+};
+
+/**
+ * @brief Pilot input state for control input integration per FR-FCC-06
+ *
+ * Tracks the current pilot input state and override status
+ * for integration with autopilot commands.
+ */
+struct PilotInputState {
+    // Raw pilot control inputs
+    ControlCommands raw_inputs;
+
+    // Processed/filtered pilot inputs
+    ControlCommands processed_inputs;
+
+    // Override detection flags
+    bool override_active;           // Pilot is actively overriding
+    bool transition_in_progress;    // Transitioning between AP and manual
+    double transition_progress;     // 0.0 = full AP, 1.0 = full manual
+
+    // Integration mode
+    PilotInputIntegrationMode integration_mode;
+
+    // Timing information
+    std::chrono::steady_clock::time_point last_input_time;
+    std::chrono::steady_clock::time_point override_start_time;
+
+    // Validation flags
+    bool inputs_valid;
+    bool timing_compliant;
+
+    // Constructor with default values
+    PilotInputState()
+        : override_active(false)
+        , transition_in_progress(false)
+        , transition_progress(0.0)
+        , integration_mode(PilotInputIntegrationMode::AUTOPILOT_ONLY)
+        , inputs_valid(false)
+        , timing_compliant(true) {}
+};
+
+/**
+ * @brief Integrated control output from FR-FCC-06 processing
+ *
+ * Contains the final control commands after integrating pilot
+ * inputs with autopilot commands according to control laws.
+ */
+struct IntegratedControlOutput {
+    // Final integrated commands
+    ControlCommands commands;
+
+    // Source attribution
+    double pilot_contribution;      // 0.0-1.0 pilot contribution
+    double autopilot_contribution;  // 0.0-1.0 autopilot contribution
+
+    // Control law compliance
+    bool within_envelope_limits;
+    bool rate_limited_applied;
+    bool authority_limited_applied;
+
+    // Integration mode used
+    PilotInputIntegrationMode mode_used;
+
+    // Timestamp
+    std::chrono::steady_clock::time_point timestamp;
 };
 
 /**
@@ -356,6 +438,138 @@ public:
      */
     std::string generateDisplayStatusComplianceReport() const;
 
+    // =====================================================================
+    // FR-FCC-06: Pilot Control Input Integration
+    // =====================================================================
+
+    /**
+     * @brief Set pilot control inputs for integration with autopilot commands
+     *
+     * Implements FR-FCC-06: The system shall process pilot control inputs and
+     * integrate them with autopilot commands according to the defined control laws.
+     *
+     * @param pilot_inputs Raw pilot control inputs from control column/wheel
+     * @return Status code indicating success or failure
+     *
+     * @requirement FR-FCC-06 Pilot control input integration
+     */
+    StatusCode setPilotInputs(const ControlCommands& pilot_inputs);
+
+    /**
+     * @brief Set autopilot commands from Autopilot Flight Director
+     *
+     * Receives high-level autopilot commands from AFD/Mode Manager for integration
+     * with pilot inputs according to FR-FCC-06 control laws.
+     *
+     * @param autopilot_commands Control commands from autopilot
+     * @param active_mode Currently active autopilot mode
+     * @return Status code indicating success or failure
+     *
+     * @requirement FR-FCC-05 Accept high-level mode commands from AFD
+     * @requirement FR-FCC-06 Integrate with autopilot commands
+     */
+    StatusCode setAutopilotCommands(const ControlCommands& autopilot_commands,
+                                   AutopilotMode active_mode);
+
+    /**
+     * @brief Set pilot override state from Autopilot Flight Director
+     *
+     * Receives override state from PilotOverrideManager via AFD for proper
+     * command blending during pilot override transitions.
+     *
+     * @param override_active True if pilot override is active
+     * @param transition_in_progress True if transitioning between AP and manual
+     * @param transition_progress Progress (0.0 = AP, 1.0 = manual)
+     * @return Status code indicating success or failure
+     *
+     * @requirement FR-FCC-06 Pilot control input integration
+     */
+    StatusCode setPilotOverrideState(bool override_active,
+                                    bool transition_in_progress,
+                                    double transition_progress);
+
+    /**
+     * @brief Set pilot input integration mode
+     *
+     * Configures how pilot inputs are integrated with autopilot commands.
+     *
+     * @param mode Integration mode to use
+     * @return Status code indicating success or failure
+     *
+     * @requirement FR-FCC-06 Pilot control input integration
+     */
+    StatusCode setPilotInputIntegrationMode(PilotInputIntegrationMode mode);
+
+    /**
+     * @brief Get current pilot input integration mode
+     * @return Current integration mode
+     */
+    PilotInputIntegrationMode getPilotInputIntegrationMode() const;
+
+    /**
+     * @brief Get current pilot input state
+     * @return Current pilot input state including override status
+     */
+    PilotInputState getPilotInputState() const;
+
+    /**
+     * @brief Get integrated control output
+     *
+     * Returns the final integrated control commands after blending pilot
+     * inputs with autopilot commands according to control laws.
+     *
+     * @return Integrated control output with attribution
+     *
+     * @requirement FR-FCC-06 Pilot control input integration
+     */
+    IntegratedControlOutput getIntegratedControlOutput() const;
+
+    /**
+     * @brief Process pilot inputs and integrate with autopilot commands
+     *
+     * Main integration function that implements FR-FCC-06. Called each control
+     * cycle to process pilot inputs and integrate them with autopilot commands
+     * according to the defined control laws and current integration mode.
+     *
+     * @param state Current aircraft state
+     * @return Integrated control commands
+     *
+     * @requirement FR-FCC-06 Pilot control input integration
+     */
+    ControlCommands integrateControlInputs(const AircraftState& state);
+
+    /**
+     * @brief Set callback for pilot override state changes
+     *
+     * Registers a callback to be invoked when pilot override state changes.
+     *
+     * @param callback Function to call on state change
+     */
+    void setPilotOverrideCallback(
+        std::function<void(bool override_active, double transition_progress)> callback);
+
+    /**
+     * @brief Get pilot input integration compliance status for certification
+     * @return Map of compliance metrics for FR-FCC-06 verification
+     */
+    std::map<std::string, double> getPilotInputIntegrationMetrics() const;
+
+    /**
+     * @brief Generate FR-FCC-06 compliance report
+     * @return Formatted compliance report string
+     */
+    std::string generatePilotInputIntegrationReport() const;
+
+    /**
+     * @brief Validate pilot input integration timing requirements
+     *
+     * Ensures pilot inputs are processed within timing constraints
+     * per DO-178C requirements.
+     *
+     * @return True if timing requirements are met
+     */
+    bool validatePilotInputTiming() const;
+
 private:
     /**
      * @brief Main control loop function
@@ -433,6 +647,18 @@ private:
     
     // Status string conversion helpers
     std::string hardwareStatusToString(HardwareStatus status);
+
+    /**
+     * @brief Internal pilot input integration (no lock)
+     *
+     * Called from control loop when data_mutex_ is already held.
+     *
+     * @param state Current aircraft state
+     * @return Integrated control commands
+     *
+     * @requirement FR-FCC-06 Pilot control input integration
+     */
+    ControlCommands integrateControlInputsInternal(const AircraftState& state);
     std::string powerStatusToString(PowerStatus status);
 
     // Control loop parameters
@@ -459,7 +685,15 @@ private:
     // Control commands and sensor data
     ControlCommands control_commands_;
     SensorData current_sensor_data_;
-    
+
+    // FR-FCC-06: Pilot control input integration
+    PilotInputState pilot_input_state_;
+    ControlCommands autopilot_commands_;
+    IntegratedControlOutput integrated_output_;
+    std::function<void(bool, double)> pilot_override_callback_;
+    mutable std::map<std::string, double> pilot_input_metrics_;
+    std::chrono::steady_clock::time_point last_pilot_input_time_;
+
     // Metrics and status
     std::atomic<bool> healthy_;
     std::atomic<bool> running_;
