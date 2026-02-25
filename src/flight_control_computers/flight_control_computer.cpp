@@ -16,6 +16,7 @@
 #include "fcc_fms_navigation_interface.h"
 #include "stall_protection.h"
 #include "flight_envelope_protection.h"
+#include "fcc_memory_protection_controller.h"
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -203,6 +204,7 @@ StatusCode FlightControlComputer::initialize() {
 // Start the FCC control loop
 StatusCode FlightControlComputer::start() {
     AP_REQUIREMENT_TRACE("SR-FCC-08", "Enable watchdog monitoring to detect software lockup within 50ms");
+    AP_REQUIREMENT_TRACE("DR-FCC-05", "Enable runtime memory protection enforcement");
 
     if (running_) {
         return StatusCode::OK; // Already running
@@ -221,6 +223,21 @@ StatusCode FlightControlComputer::start() {
             AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                        "Watchdog monitor enabled with " +
                        std::to_string(FCC_WATCHDOG_TIMEOUT_MS) + "ms timeout");
+        }
+    }
+
+    // Enable memory protection before starting the control loop [DR-FCC-05]
+    if (memory_protection_controller_) {
+        StatusCode mp_result = memory_protection_controller_->enable();
+        if (mp_result != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                          "DR-FCC-05: Failed to enable memory protection (result: " +
+                          std::to_string(static_cast<int>(mp_result)) + ")");
+            // Continue without memory protection - log for certification evidence
+            // In production, this might be a critical failure requiring abort
+        } else {
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                       "DR-FCC-05: Memory protection enabled for FCC control loop");
         }
     }
 
@@ -251,6 +268,19 @@ StatusCode FlightControlComputer::stop() {
                           std::to_string(static_cast<int>(wd_result)) + ")");
         } else {
             AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Watchdog monitor disabled");
+        }
+    }
+
+    // Disable memory protection after control loop has stopped [DR-FCC-05]
+    if (memory_protection_controller_ && memory_protection_controller_->isProtectionEnabled()) {
+        StatusCode mp_result = memory_protection_controller_->disable();
+        if (mp_result != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                          "DR-FCC-05: Failed to disable memory protection (result: " +
+                          std::to_string(static_cast<int>(mp_result)) + ")");
+        } else {
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                       "DR-FCC-05: Memory protection disabled");
         }
     }
 
@@ -462,9 +492,19 @@ void FlightControlComputer::controlLoop() {
             performComprehensiveFaultDetection(sensor_data, last_cycle_time_);
         }
         auto health_end = steady_clock::now();
-        timing_breakdown.healthMonitoringTime = 
+        timing_breakdown.healthMonitoringTime =
             duration_cast<duration<double, std::milli>>(health_end - health_start).count();
-        
+
+        // Validate memory protection is active [DR-FCC-05]
+        if (memory_protection_controller_ &&
+            memory_protection_controller_->isProtectionEnabled()) {
+            if (!memory_protection_controller_->validateControlLoopProtection()) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                              "DR-FCC-05: Memory protection validation failed in control loop");
+                // Note: The controller handles failsafe triggering internally
+            }
+        }
+
         // Generate control commands if healthy via redundancy manager
         ControlCommands commands;
         auto control_start = steady_clock::now();
@@ -2380,6 +2420,149 @@ bool FlightControlComputer::validatePilotInputTiming() const {
     const double MAX_INPUT_AGE_MS = cycle_time_ms_ * 2.0;  // Allow 2 cycles
 
     return input_age <= MAX_INPUT_AGE_MS && pilot_input_state_.timing_compliant;
+}
+
+// =============================================================================
+// DR-FCC-05: Runtime Memory Protection Implementation
+// =============================================================================
+
+// Set memory protection controller for runtime protection [DR-FCC-05]
+void FlightControlComputer::setMemoryProtectionController(
+    std::shared_ptr<FCCMemoryProtectionController> memory_protection) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-05", "Configure runtime memory protection enforcement");
+
+    memory_protection_controller_ = std::move(memory_protection);
+
+    if (memory_protection_controller_) {
+        // Register failsafe callback to trigger FCC failsafe on critical violations
+        memory_protection_controller_->setFailsafeCallback(
+            [this](ViolationSeverity severity, const std::string& reason) {
+                AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                               "DR-FCC-05: Memory protection triggered failsafe - " + reason);
+
+                // Set FCC to unhealthy state which triggers failsafe behavior
+                healthy_ = false;
+
+                // Log for certification evidence
+                AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                           "DR-FCC-05: FCC entering degraded mode due to memory violation");
+            });
+
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "DR-FCC-05: Memory protection controller configured for FCC");
+    }
+}
+
+// Set platform HAL for hardware access [DR-FCC-05]
+void FlightControlComputer::setPlatformHAL(
+    std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-05", "Configure platform HAL for MPU access");
+
+    platform_hal_ = std::move(platform_hal);
+
+    // If we have both HAL and memory protection controller, initialize MPU
+    if (platform_hal_ && memory_protection_controller_) {
+        auto mpu = platform_hal_->get_mpu();
+        if (mpu) {
+            auto status = memory_protection_controller_->initialize(mpu);
+            if (status == StatusCode::OK) {
+                // Configure default regions
+                status = memory_protection_controller_->configureDefaultRegions();
+                if (status == StatusCode::OK) {
+                    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                                "DR-FCC-05: Memory protection initialized with default regions");
+                } else {
+                    AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                                 "DR-FCC-05: Failed to configure default memory regions");
+                }
+            } else {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                             "DR-FCC-05: Failed to initialize memory protection");
+            }
+        } else {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                           "DR-FCC-05: Platform HAL does not provide MPU interface");
+        }
+    }
+
+    if (platform_hal_) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "DR-FCC-05: Platform HAL configured for FCC");
+    }
+}
+
+// Get memory protection controller
+std::shared_ptr<FCCMemoryProtectionController> FlightControlComputer::getMemoryProtectionController() const {
+    return memory_protection_controller_;
+}
+
+// Check if memory protection is enabled and functioning [DR-FCC-05]
+bool FlightControlComputer::isMemoryProtectionEnabled() const {
+    AP_REQUIREMENT_TRACE("DR-FCC-05", "Check runtime memory protection status");
+
+    if (!memory_protection_controller_) {
+        return false;
+    }
+
+    return memory_protection_controller_->isProtectionEnabled();
+}
+
+// Get memory protection status for monitoring [DR-FCC-05]
+FCCMemoryProtectionStatus FlightControlComputer::getMemoryProtectionStatus() const {
+    AP_REQUIREMENT_TRACE("DR-FCC-05", "Get runtime memory protection status");
+
+    if (!memory_protection_controller_) {
+        FCCMemoryProtectionStatus status;
+        status.mpu_enabled = false;
+        status.all_regions_configured = false;
+        status.active_region_count = 0;
+        status.total_violations = 0;
+        status.critical_violations = 0;
+        status.validation_passed = false;
+        status.runtime_integrity_score = 0.0;
+        return status;
+    }
+
+    return memory_protection_controller_->getStatus();
+}
+
+// Perform memory protection self-test [DR-FCC-05]
+bool FlightControlComputer::performMemoryProtectionSelfTest() {
+    AP_REQUIREMENT_TRACE("DR-FCC-05", "Perform memory protection self-test");
+
+    if (!memory_protection_controller_) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "DR-FCC-05: Self-test skipped - memory protection not configured");
+        return false;
+    }
+
+    bool result = memory_protection_controller_->performSelfTest();
+
+    if (result) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "DR-FCC-05: Memory protection self-test PASSED");
+    } else {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: Memory protection self-test FAILED");
+    }
+
+    return result;
+}
+
+// Generate DR-FCC-05 certification report
+std::string FlightControlComputer::generateMemoryProtectionReport() const {
+    AP_REQUIREMENT_TRACE("DR-FCC-05", "Generate memory protection certification report");
+
+    if (!memory_protection_controller_) {
+        return "DR-FCC-05 COMPLIANCE REPORT\n"
+               "===========================\n\n"
+               "ERROR: Memory protection controller not configured\n"
+               "DR-FCC-05 COMPLIANCE STATUS: NOT EVALUATED\n";
+    }
+
+    return memory_protection_controller_->generateCertificationReport();
 }
 
 } // namespace ap

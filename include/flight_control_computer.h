@@ -5,8 +5,10 @@
 #include "aircraft_configuration.h"
 #include "cockpit_display_status_interface.h"
 #include "control_laws.h"
+#include "fcc_memory_protection_controller.h"
 #include "jitter_analysis.h"
 #include "watchdog_monitor.h"
+#include "hal/platform/platform_hal.h"
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -27,6 +29,7 @@ class FCCFMSNavigationInterface;
 class CockpitDisplayStatusInterface;
 class PilotOverrideManager;
 class AutopilotFlightDirector;
+class FCCMemoryProtectionController;
 
 // Hardware status enumeration
 enum class HardwareStatus {
@@ -570,6 +573,74 @@ public:
      */
     bool validatePilotInputTiming() const;
 
+    // =====================================================================
+    // DR-FCC-05: Runtime Memory Protection Enforcement
+    // =====================================================================
+
+    /**
+     * @brief Set memory protection controller for runtime protection [DR-FCC-05]
+     *
+     * Configures the memory protection controller that enforces runtime
+     * memory protection via the MPU. Must be called before start().
+     *
+     * @param memory_protection Memory protection controller instance
+     *
+     * @requirement DR-FCC-05 Runtime memory protection enforcement
+     */
+    void setMemoryProtectionController(
+        std::shared_ptr<FCCMemoryProtectionController> memory_protection);
+
+    /**
+     * @brief Set platform HAL for hardware access [DR-FCC-05]
+     *
+     * Provides the platform HAL which gives access to the Memory Protection
+     * Unit hardware interface. Required for DR-FCC-05 compliance.
+     *
+     * @param platform_hal Platform HAL instance
+     *
+     * @requirement DR-FCC-05 Runtime memory protection enforcement
+     */
+    void setPlatformHAL(
+        std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal);
+
+    /**
+     * @brief Get memory protection controller
+     * @return Shared pointer to memory protection controller
+     */
+    std::shared_ptr<FCCMemoryProtectionController> getMemoryProtectionController() const;
+
+    /**
+     * @brief Check if memory protection is enabled and functioning [DR-FCC-05]
+     * @return True if memory protection is active
+     *
+     * @requirement DR-FCC-05 Runtime memory protection enforcement
+     */
+    bool isMemoryProtectionEnabled() const;
+
+    /**
+     * @brief Get memory protection status for monitoring [DR-FCC-05]
+     * @return Current memory protection status
+     *
+     * @requirement DR-FCC-05 Runtime memory protection enforcement
+     */
+    FCCMemoryProtectionStatus getMemoryProtectionStatus() const;
+
+    /**
+     * @brief Perform memory protection self-test [DR-FCC-05]
+     * @return True if self-test passes
+     *
+     * @requirement DR-FCC-05 Runtime memory protection enforcement
+     */
+    bool performMemoryProtectionSelfTest();
+
+    /**
+     * @brief Generate DR-FCC-05 certification report
+     * @return Formatted certification report string
+     *
+     * @requirement DR-FCC-05 Certification evidence
+     */
+    std::string generateMemoryProtectionReport() const;
+
 private:
     /**
      * @brief Main control loop function
@@ -750,6 +821,12 @@ private:
 
     // Cockpit display status interface for 10 Hz status transmission [IR-FCC-04]
     std::shared_ptr<CockpitDisplayStatusInterface> display_status_interface_;
+
+    // Memory protection controller for DR-FCC-05 compliance
+    std::shared_ptr<FCCMemoryProtectionController> memory_protection_controller_;
+
+    // Platform HAL for hardware access (MPU, timers, etc.)
+    std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal_;
 
 public:
     /**
