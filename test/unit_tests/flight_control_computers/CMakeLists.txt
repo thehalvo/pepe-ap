@@ -124,6 +124,19 @@ target_link_libraries(fcc_pilot_input_integration_test PRIVATE
     autopilot_system
 )
 
+# FCC sensor reasonableness bounds tests [SR-SIF-05]
+add_executable(fcc_sensor_reasonableness_test
+    fcc_sensor_reasonableness_test.cpp
+)
+target_link_libraries(fcc_sensor_reasonableness_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    fcc_lib
+    sensor_lib
+    autopilot_system
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -137,3 +150,4 @@ add_test(NAME fcc_safe_state_test COMMAND fcc_safe_state_test)
 add_test(NAME actuator_command_resolution_test COMMAND actuator_command_resolution_test)
 add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection_test)
 add_test(NAME fcc_pilot_input_integration_test COMMAND fcc_pilot_input_integration_test)
+add_test(NAME fcc_sensor_reasonableness_test COMMAND fcc_sensor_reasonableness_test)

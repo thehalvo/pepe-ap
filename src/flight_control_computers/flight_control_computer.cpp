@@ -17,13 +17,15 @@
 #include "stall_protection.h"
 #include "flight_envelope_protection.h"
 #include "fcc_memory_protection_controller.h"
+#include "sensor_reasonableness_bounds.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <sstream>
 #include <thread>
-#include <algorithm>
 
 namespace ap {
 
@@ -61,6 +63,11 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
 
     // Create certification manager
     certification_manager_ = std::make_shared<FCCCertificationManager>();
+
+    // Create sensor reasonableness bounds checker for SR-SIF-05 compliance
+    // This validates sensor data at FCC input per DO-178C requirements
+    reasonableness_bounds_ = std::make_unique<SensorReasonablenessBounds>();
+    previous_sensor_data_time_ = std::chrono::steady_clock::now();
 }
 
 // Destructor
@@ -809,10 +816,80 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
                       "One or more critical sensors not meeting 50Hz update rate");
     }
 
-    // In a real implementation, we would validate sensor data,
-    // cross-check multiple sensor sources, apply filters, etc.
+    // SR-SIF-05: Sensor reasonableness bounds checking at FCC input
+    // Validates sensor data against physical limits and rate of change bounds
+    // per DO-178C DAL B requirements
+    AP_REQUIREMENT_TRACE("SR-SIF-05", "Sensor reasonableness bounds checking at FCC input");
 
-    // Simply update the current state
+    if (reasonableness_bounds_) {
+        auto current_time = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(current_time - previous_sensor_data_time_).count();
+
+        // Determine current flight phase for phase-specific bounds
+        auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(sensor_data);
+
+        // Perform reasonableness bounds checking on all sensor data
+        auto reasonableness_results = reasonableness_bounds_->checkAllSensorData(
+            sensor_data, previous_sensor_data_, dt, flight_phase);
+
+        // Track statistics for certification evidence
+        total_reasonableness_checks_++;
+        bool any_failure = false;
+
+        for (const auto& [param, result] : reasonableness_results) {
+            if (!result.overall_reasonable) {
+                any_failure = true;
+                failed_reasonableness_checks_++;
+
+                // Track specific failure types
+                if (!result.value_in_bounds) {
+                    out_of_bounds_value_count_++;
+                }
+                if (!result.rate_in_bounds) {
+                    excessive_rate_count_++;
+                }
+
+                AP_FCC_WARNING(FCCErrors::SENSOR_DATA_UNREASONABLE,
+                              "SR-SIF-05: Sensor reasonableness check failed for " + param +
+                              ": " + result.failure_reason +
+                              " (value=" + std::to_string(result.actual_value) +
+                              ", rate=" + std::to_string(result.actual_rate) + ")");
+
+                // Record failure in performance metrics for DO-178C traceability
+                AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
+                                "FlightControlComputer", "sensorReasonablenessFailure_" + param);
+            }
+        }
+
+        // Store results for status queries
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            last_reasonableness_results_ = reasonableness_results;
+        }
+
+        // Update previous sensor data for next iteration rate calculations
+        previous_sensor_data_ = sensor_data;
+        previous_sensor_data_time_ = current_time;
+
+        // If reasonableness check fails, flag data as suspect but continue processing
+        // The FCC should degrade gracefully rather than fail completely
+        if (any_failure) {
+            AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 0.0,
+                            MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
+
+            // Log for certification evidence
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                          "SR-SIF-05: Sensor reasonableness bounds exceeded. "
+                          "FCC continuing with suspect data. "
+                          "Total checks: " + std::to_string(total_reasonableness_checks_.load()) +
+                          ", Failures: " + std::to_string(failed_reasonableness_checks_.load()));
+        } else {
+            AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 1.0,
+                            MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
+        }
+    }
+
+    // Update the current state with validated sensor data
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         current_state_ = sensor_data.state;
@@ -2563,6 +2640,143 @@ std::string FlightControlComputer::generateMemoryProtectionReport() const {
     }
 
     return memory_protection_controller_->generateCertificationReport();
+}
+
+// =====================================================================
+// SR-SIF-05: Sensor Reasonableness Bounds Checking at FCC Input
+// =====================================================================
+
+// Check if sensor reasonableness validation is enabled
+bool FlightControlComputer::isSensorReasonablenessCheckEnabled() const {
+    AP_REQUIREMENT_TRACE("SR-SIF-05", "Check sensor reasonableness validation status");
+    return reasonableness_bounds_ != nullptr;
+}
+
+// Get the last sensor reasonableness validation results
+std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>
+FlightControlComputer::getLastReasonablenessResults() const {
+    AP_REQUIREMENT_TRACE("SR-SIF-05", "Get last reasonableness check results");
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return last_reasonableness_results_;
+}
+
+// Get sensor reasonableness validation statistics
+std::map<std::string, double> FlightControlComputer::getSensorReasonablenessStatistics() const {
+    AP_REQUIREMENT_TRACE("SR-SIF-05", "Get sensor reasonableness statistics for certification");
+
+    std::map<std::string, double> stats;
+
+    stats["total_checks"] = static_cast<double>(total_reasonableness_checks_.load());
+    stats["failed_checks"] = static_cast<double>(failed_reasonableness_checks_.load());
+    stats["out_of_bounds_value_count"] = static_cast<double>(out_of_bounds_value_count_.load());
+    stats["excessive_rate_count"] = static_cast<double>(excessive_rate_count_.load());
+
+    // Calculate compliance percentage
+    uint64_t total = total_reasonableness_checks_.load();
+    uint64_t failed = failed_reasonableness_checks_.load();
+    if (total > 0) {
+        stats["compliance_percentage"] = 100.0 * static_cast<double>(total - failed) / static_cast<double>(total);
+    } else {
+        stats["compliance_percentage"] = 100.0;
+    }
+
+    // Flag indicating if bounds checker is active
+    stats["bounds_checker_enabled"] = reasonableness_bounds_ ? 1.0 : 0.0;
+
+    return stats;
+}
+
+// Generate SR-SIF-05 certification report
+std::string FlightControlComputer::generateSensorReasonablenessReport() const {
+    AP_REQUIREMENT_TRACE("SR-SIF-05", "Generate sensor reasonableness certification report");
+
+    std::ostringstream report;
+
+    report << "SR-SIF-05 COMPLIANCE REPORT\n";
+    report << "============================\n";
+    report << "Sensor Reasonableness Bounds Checking at FCC Input\n\n";
+
+    report << "REQUIREMENT: SR-SIF-05\n";
+    report << "The system shall perform periodic built-in tests including\n";
+    report << "reasonableness checks during operation.\n\n";
+
+    report << "DAL LEVEL: B (Hazardous failure condition)\n\n";
+
+    // Check if bounds checker is configured
+    if (!reasonableness_bounds_) {
+        report << "STATUS: NOT CONFIGURED\n";
+        report << "ERROR: Sensor reasonableness bounds checker not initialized\n";
+        report << "SR-SIF-05 COMPLIANCE: FAIL\n";
+        return report.str();
+    }
+
+    report << "CONFIGURATION STATUS: ACTIVE\n\n";
+
+    // Get statistics
+    auto stats = getSensorReasonablenessStatistics();
+
+    report << "VALIDATION STATISTICS:\n";
+    report << "  Total Reasonableness Checks:     " << static_cast<uint64_t>(stats["total_checks"]) << "\n";
+    report << "  Failed Reasonableness Checks:    " << static_cast<uint64_t>(stats["failed_checks"]) << "\n";
+    report << "  Out of Bounds Value Count:       " << static_cast<uint64_t>(stats["out_of_bounds_value_count"]) << "\n";
+    report << "  Excessive Rate of Change Count:  " << static_cast<uint64_t>(stats["excessive_rate_count"]) << "\n";
+    report << "  Compliance Percentage:           " << std::fixed << std::setprecision(2) << stats["compliance_percentage"] << "%\n\n";
+
+    // Get last results for detailed breakdown
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    report << "LAST VALIDATION RESULTS:\n";
+    if (last_reasonableness_results_.empty()) {
+        report << "  No validation results available yet\n";
+    } else {
+        for (const auto& [param, result] : last_reasonableness_results_) {
+            report << "  " << param << ":\n";
+            report << "    Value in bounds:        " << (result.value_in_bounds ? "YES" : "NO") << "\n";
+            report << "    Rate in bounds:         " << (result.rate_in_bounds ? "YES" : "NO") << "\n";
+            report << "    Overall reasonable:     " << (result.overall_reasonable ? "YES" : "NO") << "\n";
+            report << "    Actual value:           " << std::fixed << std::setprecision(4) << result.actual_value << "\n";
+            report << "    Actual rate:            " << std::fixed << std::setprecision(4) << result.actual_rate << "\n";
+            if (!result.overall_reasonable) {
+                report << "    Failure reason:         " << result.failure_reason << "\n";
+            }
+            report << "\n";
+        }
+    }
+
+    report << "BOUNDS CONFIGURATION:\n";
+    report << "  Airspeed:      40-500 knots, max rate 20 kt/s\n";
+    report << "  Altitude:      -1000 to 50000 ft, max rate 6000 fpm\n";
+    report << "  Pitch:         +/-30 degrees, max rate 10 deg/s\n";
+    report << "  Roll:          +/-60 degrees, max rate 20 deg/s\n";
+    report << "  Heading:       0-360 degrees, max rate 30 deg/s\n";
+    report << "  Angle of Attack: -10 to +25 degrees, max rate 5 deg/s\n";
+    report << "  Angular Rates: Per axis limits with rate limiting\n\n";
+
+    // Compliance determination
+    bool compliant = true;
+    if (stats["total_checks"] == 0) {
+        report << "SR-SIF-05 COMPLIANCE STATUS: INCOMPLETE (No checks performed)\n";
+        compliant = false;
+    } else if (stats["compliance_percentage"] < 95.0) {
+        report << "SR-SIF-05 COMPLIANCE STATUS: DEGRADED (Compliance below 95%)\n";
+        compliant = false;
+    } else {
+        report << "SR-SIF-05 COMPLIANCE STATUS: PASS\n";
+    }
+
+    report << "\nDO-178C TRACEABILITY:\n";
+    report << "  Requirement: SR-SIF-05 (Reasonableness checks during operation)\n";
+    report << "  Implementation: FlightControlComputer::processSensorData()\n";
+    report << "  Validation: SensorReasonablenessBounds::checkAllSensorData()\n";
+    report << "  Test Coverage: fcc_sensor_reasonableness_test.cpp\n";
+
+    return report.str();
+}
+
+// Get the sensor reasonableness bounds checker
+SensorReasonablenessBounds* FlightControlComputer::getSensorReasonablenessBounds() const {
+    return reasonableness_bounds_.get();
 }
 
 } // namespace ap

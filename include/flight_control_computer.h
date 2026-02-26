@@ -7,12 +7,16 @@
 #include "control_laws.h"
 #include "fcc_memory_protection_controller.h"
 #include "jitter_analysis.h"
+#include "sensor_reasonableness_bounds.h"
 #include "watchdog_monitor.h"
 #include "hal/platform/platform_hal.h"
 #include <atomic>
+#include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace ap {
@@ -641,6 +645,51 @@ public:
      */
     std::string generateMemoryProtectionReport() const;
 
+    // =====================================================================
+    // SR-SIF-05: Sensor Reasonableness Bounds Checking at FCC Input
+    // =====================================================================
+
+    /**
+     * @brief Check if sensor reasonableness validation is enabled
+     * @return True if sensor reasonableness bounds checking is active
+     *
+     * @requirement SR-SIF-05 Sensor reasonableness bounds checking at FCC input
+     */
+    bool isSensorReasonablenessCheckEnabled() const;
+
+    /**
+     * @brief Get the last sensor reasonableness validation results
+     * @return Map of parameter names to check results from last validation
+     *
+     * @requirement SR-SIF-05 Sensor reasonableness bounds checking at FCC input
+     */
+    std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>
+        getLastReasonablenessResults() const;
+
+    /**
+     * @brief Get sensor reasonableness validation statistics
+     * @return Map of statistic names to values for certification evidence
+     *
+     * @requirement SR-SIF-05 Sensor reasonableness bounds checking at FCC input
+     */
+    std::map<std::string, double> getSensorReasonablenessStatistics() const;
+
+    /**
+     * @brief Generate SR-SIF-05 certification report
+     * @return Formatted certification report string for DO-178C compliance
+     *
+     * @requirement SR-SIF-05 Certification evidence
+     */
+    std::string generateSensorReasonablenessReport() const;
+
+    /**
+     * @brief Get the sensor reasonableness bounds checker
+     * @return Pointer to the SensorReasonablenessBounds instance
+     *
+     * @requirement SR-SIF-05 Sensor reasonableness bounds checking at FCC input
+     */
+    SensorReasonablenessBounds* getSensorReasonablenessBounds() const;
+
 private:
     /**
      * @brief Main control loop function
@@ -827,6 +876,17 @@ private:
 
     // Platform HAL for hardware access (MPU, timers, etc.)
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal_;
+
+    // SR-SIF-05: Sensor reasonableness bounds checking at FCC input
+    std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
+    SensorData previous_sensor_data_;
+    std::chrono::steady_clock::time_point previous_sensor_data_time_;
+    mutable std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>
+        last_reasonableness_results_;
+    mutable std::atomic<uint64_t> total_reasonableness_checks_{0};
+    mutable std::atomic<uint64_t> failed_reasonableness_checks_{0};
+    mutable std::atomic<uint64_t> out_of_bounds_value_count_{0};
+    mutable std::atomic<uint64_t> excessive_rate_count_{0};
 
 public:
     /**
