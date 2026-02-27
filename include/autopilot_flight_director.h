@@ -379,6 +379,36 @@ struct FlightPhaseContext {
 };
 
 /**
+ * @brief Flight phase change event for callback notifications [FR-FCC-05, DR-AFDM-02]
+ *
+ * Contains all information about a flight phase transition for logging
+ * and downstream component synchronization. Used by AFD to notify FCC
+ * and other components when flight phase transitions occur.
+ *
+ * @requirement FR-FCC-05 Accept high level mode commands from AFD
+ * @requirement DR-AFDM-02 Log all mode transitions with timestamps
+ */
+struct FlightPhaseChangeEvent {
+    FlightPhase previous_phase;                                 // Phase before transition
+    FlightPhase new_phase;                                      // Phase after transition
+    std::chrono::steady_clock::time_point transition_time;      // When transition occurred
+    std::string transition_reason;                              // Why transition occurred
+    bool is_automatic;                                          // True if automatic transition
+    double phase_duration_seconds;                              // Duration in previous phase
+    uint64_t transition_sequence_number;                        // Sequential counter for all transitions
+
+    // Default constructor
+    FlightPhaseChangeEvent()
+        : previous_phase(FlightPhase::TAXI)
+        , new_phase(FlightPhase::TAXI)
+        , transition_time(std::chrono::steady_clock::now())
+        , transition_reason("")
+        , is_automatic(false)
+        , phase_duration_seconds(0.0)
+        , transition_sequence_number(0) {}
+};
+
+/**
  * @brief DO-178C Logical Partition Manager for Autopilot Flight Director
  * 
  * Implements formal logical partitioning mechanisms to ensure DO-178C compliance.
@@ -879,7 +909,48 @@ public:
      * @return Flight phase context information
      */
     FlightPhaseContext getFlightPhaseContext() const;
-    
+
+    // =====================================================================
+    // FR-FCC-05: Flight Phase Synchronization with FCC
+    // =====================================================================
+
+    /**
+     * @brief Register callback for flight phase changes [FR-FCC-05, DR-AFDM-02]
+     *
+     * Registers a callback function that will be invoked whenever a flight
+     * phase transition occurs. This enables downstream components (like FCC)
+     * to synchronize their state with AFD.
+     *
+     * @param callback Function to call when flight phase changes
+     *
+     * @requirement FR-FCC-05 Accept high level mode commands from AFD
+     * @requirement DR-AFDM-02 Log all mode transitions with timestamps
+     */
+    void setFlightPhaseChangeCallback(
+        std::function<void(const FlightPhaseChangeEvent&)> callback);
+
+    /**
+     * @brief Get flight phase transition history for certification [DR-AFDM-02]
+     * @return Vector of flight phase change events
+     *
+     * @requirement DR-AFDM-02 Log all mode transitions with timestamps
+     */
+    std::vector<FlightPhaseChangeEvent> getFlightPhaseHistory() const;
+
+    /**
+     * @brief Generate flight phase transition certification report [DR-AFDM-02]
+     * @return Formatted certification report string
+     *
+     * @requirement DR-AFDM-02 Certification evidence generation
+     */
+    std::string generateFlightPhaseTransitionReport() const;
+
+    /**
+     * @brief Get the total number of flight phase transitions since initialization
+     * @return Count of flight phase transitions
+     */
+    uint64_t getFlightPhaseTransitionCount() const;
+
     /**
      * @brief Get valid autopilot modes for current flight phase
      * @return Vector of valid modes for current phase
@@ -1575,7 +1646,17 @@ private:
     FlightPhaseContext flight_phase_context_;
     std::vector<FlightPhaseTransition> valid_flight_phase_transitions_;
     std::map<FlightPhase, std::vector<AutopilotMode>> phase_mode_matrix_;
-    
+
+    // Flight phase change callback for FCC synchronization [FR-FCC-05]
+    std::function<void(const FlightPhaseChangeEvent&)> flight_phase_change_callback_;
+
+    // Flight phase transition history for certification [DR-AFDM-02]
+    std::vector<FlightPhaseChangeEvent> flight_phase_history_;
+    static constexpr size_t MAX_FLIGHT_PHASE_HISTORY = 100;
+
+    // Transition sequence counter for certification tracing
+    uint64_t flight_phase_transition_sequence_{0};
+
     // Timing
     std::chrono::steady_clock::time_point last_mode_change_time_;
     

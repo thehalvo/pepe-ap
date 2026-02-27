@@ -34,6 +34,7 @@ class CockpitDisplayStatusInterface;
 class PilotOverrideManager;
 class AutopilotFlightDirector;
 class FCCMemoryProtectionController;
+struct FlightPhaseChangeEvent;  // For FR-FCC-05 flight phase synchronization
 
 // Hardware status enumeration
 enum class HardwareStatus {
@@ -360,6 +361,42 @@ public:
      * @param phase Flight phase to set
      */
     void setFlightPhase(FlightPhase phase);
+
+    // =====================================================================
+    // FR-FCC-05: Flight Phase Synchronization with AFD
+    // =====================================================================
+
+    /**
+     * @brief Receive flight phase update from AFD [FR-FCC-05]
+     *
+     * Called by AFD (via callback) to synchronize flight phase state
+     * between AFD and FCC. This ensures FCC uses the same flight phase
+     * as determined by AFD's state machine.
+     *
+     * @param event Flight phase change event from AFD
+     * @return Status code indicating success or failure
+     *
+     * @requirement FR-FCC-05 Accept high level mode commands from AFD
+     */
+    StatusCode onFlightPhaseChange(const FlightPhaseChangeEvent& event);
+
+    /**
+     * @brief Get the last received flight phase change event
+     * @return Last flight phase change event from AFD
+     */
+    FlightPhaseChangeEvent getLastFlightPhaseEvent() const;
+
+    /**
+     * @brief Check if FCC flight phase is synchronized with AFD
+     * @return True if FCC has received at least one phase update from AFD
+     */
+    bool isFlightPhaseSynchronized() const;
+
+    /**
+     * @brief Get flight phase synchronization statistics for certification
+     * @return Map of synchronization metrics
+     */
+    std::map<std::string, double> getFlightPhaseSyncMetrics() const;
 
     /**
      * @brief Get control surface mixer
@@ -813,6 +850,12 @@ private:
     std::function<void(bool, double)> pilot_override_callback_;
     mutable std::map<std::string, double> pilot_input_metrics_;
     std::chrono::steady_clock::time_point last_pilot_input_time_;
+
+    // Flight phase synchronization with AFD [FR-FCC-05]
+    FlightPhaseChangeEvent last_flight_phase_event_;
+    bool flight_phase_synchronized_{false};
+    uint64_t flight_phase_updates_received_{0};
+    std::chrono::steady_clock::time_point last_flight_phase_sync_time_;
 
     // Metrics and status
     std::atomic<bool> healthy_;

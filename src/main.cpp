@@ -171,7 +171,20 @@ int main(int argc, char** argv) {
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize flight control computer");
         return 1;
     }
-    
+
+    // =====================================================================
+    // FR-FCC-05: Flight Phase Synchronization between AFD and FCC
+    // Register AFD flight phase callback to synchronize FCC state
+    // =====================================================================
+    afdm->setFlightPhaseChangeCallback(
+        [&fcc](const FlightPhaseChangeEvent& event) {
+            fcc->onFlightPhaseChange(event);
+        });
+
+    // Set initial flight phase synchronization
+    fcc->setFlightPhase(afdm->getCurrentFlightPhase());
+    std::cout << "Flight phase synchronization established between AFD and FCC" << std::endl;
+
     // Run self-tests
     std::cout << "Running self-tests..." << std::endl;
     AP_LOG_INFO(Subsystem::GENERAL, "Running self-tests");

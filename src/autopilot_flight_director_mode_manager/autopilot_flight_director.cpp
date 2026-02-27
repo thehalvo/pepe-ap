@@ -6,6 +6,7 @@
 #include "smooth_control_law_handover_validator.h"
 #include <chrono>
 #include <iostream>
+#include <sstream>
 
 namespace ap {
 
@@ -1049,6 +1050,50 @@ FlightPhaseContext AutopilotFlightDirector::getFlightPhaseContext() const {
     return flight_phase_context_;
 }
 
+// =====================================================================
+// FR-FCC-05: Flight Phase Synchronization with FCC
+// =====================================================================
+
+void AutopilotFlightDirector::setFlightPhaseChangeCallback(
+    std::function<void(const FlightPhaseChangeEvent&)> callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    flight_phase_change_callback_ = callback;
+}
+
+std::vector<FlightPhaseChangeEvent> AutopilotFlightDirector::getFlightPhaseHistory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return flight_phase_history_;
+}
+
+std::string AutopilotFlightDirector::generateFlightPhaseTransitionReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::ostringstream report;
+    report << "Flight Phase Transition Report [DR-AFDM-02]\n";
+    report << "==========================================\n";
+    report << "Total transitions: " << flight_phase_transition_sequence_ << "\n\n";
+
+    for (const auto& event : flight_phase_history_) {
+        auto time_since_epoch = event.transition_time.time_since_epoch();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(time_since_epoch).count();
+
+        report << "Seq #" << event.transition_sequence_number << ": ";
+        report << static_cast<int>(event.previous_phase) << " -> ";
+        report << static_cast<int>(event.new_phase);
+        report << " | Reason: " << event.transition_reason;
+        report << " | Auto: " << (event.is_automatic ? "Yes" : "No");
+        report << " | Duration: " << event.phase_duration_seconds << "s";
+        report << " | Time: " << ms << "ms\n";
+    }
+
+    return report.str();
+}
+
+uint64_t AutopilotFlightDirector::getFlightPhaseTransitionCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return flight_phase_transition_sequence_;
+}
+
 std::vector<AutopilotMode> AutopilotFlightDirector::getValidModesForCurrentPhase() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -1163,10 +1208,15 @@ void AutopilotFlightDirector::initializeFlightPhaseTransitions() {
 
 StatusCode AutopilotFlightDirector::performFlightPhaseTransition(FlightPhase target_phase, const std::string& reason) {
     // Note: No mutex lock here as this is called from methods that already have the lock
-    
+
     FlightPhase previous_phase = flight_phase_context_.current_phase;
     auto current_time = std::chrono::steady_clock::now();
-    
+
+    // Calculate duration in previous phase
+    double previous_phase_duration =
+        std::chrono::duration<double>(
+            current_time - flight_phase_context_.phase_entry_time).count();
+
     // Update flight phase context
     flight_phase_context_.previous_phase = previous_phase;
     flight_phase_context_.current_phase = target_phase;
@@ -1175,15 +1225,36 @@ StatusCode AutopilotFlightDirector::performFlightPhaseTransition(FlightPhase tar
     flight_phase_context_.transition_in_progress = false;
     flight_phase_context_.transition_reason = reason;
     flight_phase_context_.phase_duration_seconds = 0.0;
-    
+
     // Update mode availability for new phase
     updateModeAvailabilityForPhase(target_phase);
-    
-    // Log phase transition for certification
-    std::cout << "Flight phase transition: " << static_cast<int>(previous_phase) 
-              << " -> " << static_cast<int>(target_phase) 
-              << " (" << reason << ")" << std::endl;
-    
+
+    // Create flight phase change event for notification and logging [FR-FCC-05, DR-AFDM-02]
+    FlightPhaseChangeEvent event;
+    event.previous_phase = previous_phase;
+    event.new_phase = target_phase;
+    event.transition_time = current_time;
+    event.transition_reason = reason;
+    event.is_automatic = (reason != "Pilot requested");
+    event.phase_duration_seconds = previous_phase_duration;
+    event.transition_sequence_number = ++flight_phase_transition_sequence_;
+
+    // Record in history for certification [DR-AFDM-02]
+    if (flight_phase_history_.size() >= MAX_FLIGHT_PHASE_HISTORY) {
+        flight_phase_history_.erase(flight_phase_history_.begin());
+    }
+    flight_phase_history_.push_back(event);
+
+    // Notify callback if registered [FR-FCC-05]
+    if (flight_phase_change_callback_) {
+        flight_phase_change_callback_(event);
+    }
+
+    // Log phase transition for certification [DR-AFDM-02]
+    std::cout << "Flight phase transition: " << static_cast<int>(previous_phase)
+              << " -> " << static_cast<int>(target_phase)
+              << " (" << reason << ") seq=" << event.transition_sequence_number << std::endl;
+
     return StatusCode::OK;
 }
 

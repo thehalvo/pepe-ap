@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "autopilot_flight_director.h"  // For FlightPhaseChangeEvent [FR-FCC-05]
 #include "control_laws.h"
 #include "redundancy_manager.h"
 #include "fault_detector.h"
@@ -2044,6 +2045,60 @@ void FlightControlComputer::setFlightPhase(FlightPhase phase) {
     current_state_.flight_phase = phase;
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Flight phase set to: " + std::to_string(static_cast<int>(phase)));
+}
+
+// =============================================================================
+// FR-FCC-05: Flight Phase Synchronization with AFD
+// =============================================================================
+
+StatusCode FlightControlComputer::onFlightPhaseChange(const FlightPhaseChangeEvent& event) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    // Store the event for reference
+    last_flight_phase_event_ = event;
+
+    // Update the internal flight phase state
+    current_state_.flight_phase = event.new_phase;
+
+    // Track synchronization metrics
+    flight_phase_synchronized_ = true;
+    flight_phase_updates_received_++;
+    last_flight_phase_sync_time_ = std::chrono::steady_clock::now();
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+        "FCC flight phase synchronized: " +
+        std::to_string(static_cast<int>(event.previous_phase)) + " -> " +
+        std::to_string(static_cast<int>(event.new_phase)) +
+        " (seq=" + std::to_string(event.transition_sequence_number) + ")");
+
+    return StatusCode::OK;
+}
+
+FlightPhaseChangeEvent FlightControlComputer::getLastFlightPhaseEvent() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return last_flight_phase_event_;
+}
+
+bool FlightControlComputer::isFlightPhaseSynchronized() const {
+    return flight_phase_synchronized_;
+}
+
+std::map<std::string, double> FlightControlComputer::getFlightPhaseSyncMetrics() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    std::map<std::string, double> metrics;
+    metrics["updates_received"] = static_cast<double>(flight_phase_updates_received_);
+    metrics["synchronized"] = flight_phase_synchronized_ ? 1.0 : 0.0;
+    metrics["current_phase"] = static_cast<double>(current_state_.flight_phase);
+
+    if (flight_phase_synchronized_) {
+        auto now = std::chrono::steady_clock::now();
+        auto time_since_sync = std::chrono::duration<double>(
+            now - last_flight_phase_sync_time_).count();
+        metrics["time_since_last_sync_s"] = time_since_sync;
+    }
+
+    return metrics;
 }
 
 // Set control commands (for autopilot integration)
