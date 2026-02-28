@@ -137,6 +137,17 @@ target_link_libraries(fcc_sensor_reasonableness_test PRIVATE
     autopilot_system
 )
 
+# FCC WCET analysis tests [DR-FCC-04, CR-PT-05]
+add_executable(fcc_wcet_analysis_test
+    fcc_wcet_analysis_test.cpp
+)
+target_link_libraries(fcc_wcet_analysis_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+    autopilot_system
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -151,3 +162,4 @@ add_test(NAME actuator_command_resolution_test COMMAND actuator_command_resoluti
 add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection_test)
 add_test(NAME fcc_pilot_input_integration_test COMMAND fcc_pilot_input_integration_test)
 add_test(NAME fcc_sensor_reasonableness_test COMMAND fcc_sensor_reasonableness_test)
+add_test(NAME fcc_wcet_analysis_test COMMAND fcc_wcet_analysis_test)

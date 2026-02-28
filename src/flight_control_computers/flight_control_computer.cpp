@@ -622,7 +622,20 @@ void FlightControlComputer::controlLoop() {
         
         // Calculate CPU utilization
         cpu_utilization_ = (static_cast<double>(execution_time.count()) / cycle_time_ms_) * 100.0;
-        
+
+        // DR-FCC-04, CR-PT-05: Record WCET sample for control loop
+        // Convert execution time to nanoseconds for WCET analysis
+        if (wcet_analysis_enabled_) {
+            double execution_time_ns = std::chrono::duration<double, std::nano>(end_time - start_time).count();
+            recordWCETSample("FCC_ControlLoop", execution_time_ns);
+
+            // Record individual function timing samples (approximated from breakdown)
+            recordWCETSample("processSensorData", timing_breakdown.sensorReadTime * 1000000.0 +
+                                                  timing_breakdown.dataValidationTime * 1000000.0);
+            recordWCETSample("performHealthCheck", timing_breakdown.healthMonitoringTime * 1000000.0);
+            recordWCETSample("generateControlCommands", timing_breakdown.controlLawComputationTime * 1000000.0);
+        }
+
         // Calculate end-to-end loop delay (sensor timestamp to actuator command)
         if (sensor_data_timestamp != TimePoint()) {
             auto total_delay = duration_cast<milliseconds>(actuator_end - sensor_data_timestamp).count();
@@ -2832,6 +2845,568 @@ std::string FlightControlComputer::generateSensorReasonablenessReport() const {
 // Get the sensor reasonableness bounds checker
 SensorReasonablenessBounds* FlightControlComputer::getSensorReasonablenessBounds() const {
     return reasonableness_bounds_.get();
+}
+
+// =====================================================================
+// DR-FCC-04, CR-PT-05: WCET Analysis Execution and Reporting
+// =====================================================================
+
+// Enable WCET analysis for FCC control loop [DR-FCC-04]
+StatusCode FlightControlComputer::enableWCETAnalysis(
+    const WCETAnalysisTools::AnalysisOptions& options) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-04", "Enable deterministic real time scheduling with WCET analysis");
+    AP_REQUIREMENT_TRACE("CR-PT-05", "Enable worst case execution time analysis for time critical functions");
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    // Store analysis options
+    wcet_options_ = options;
+
+    // Initialize WCET requirements for FCC functions
+    initializeWCETRequirements();
+
+    // Configure the WCET analysis tools
+    auto& wcet_tools = WCETAnalysisTools::getInstance();
+    wcet_tools.configureAnalysis(wcet_options_);
+
+    // Register requirements with WCET tools
+    for (const auto& [id, req] : wcet_requirements_) {
+        wcet_tools.registerRequirement(req);
+    }
+
+    // Start real time WCET monitoring
+    wcet_tools.startMonitoring();
+
+    // Record start time for analysis duration tracking
+    wcet_analysis_start_time_ = std::chrono::steady_clock::now();
+
+    // Reset counters
+    total_wcet_samples_ = 0;
+    total_wcet_violations_ = 0;
+    max_measured_cycle_time_ns_ = 0.0;
+    wcet_violations_.clear();
+
+    wcet_analysis_enabled_ = true;
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "DR-FCC-04: WCET analysis enabled with " +
+                std::to_string(wcet_requirements_.size()) + " registered requirements");
+
+    return StatusCode::OK;
+}
+
+// Disable WCET analysis
+StatusCode FlightControlComputer::disableWCETAnalysis() {
+    AP_REQUIREMENT_TRACE("DR-FCC-04", "Disable WCET analysis");
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    if (!wcet_analysis_enabled_) {
+        return StatusCode::OK;  // Already disabled
+    }
+
+    // Stop monitoring
+    auto& wcet_tools = WCETAnalysisTools::getInstance();
+    wcet_tools.stopMonitoring();
+
+    wcet_analysis_enabled_ = false;
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "DR-FCC-04: WCET analysis disabled. Total samples: " +
+                std::to_string(total_wcet_samples_.load()) +
+                ", Violations: " + std::to_string(total_wcet_violations_.load()));
+
+    return StatusCode::OK;
+}
+
+// Check if WCET analysis is enabled [DR-FCC-04]
+bool FlightControlComputer::isWCETAnalysisEnabled() const {
+    return wcet_analysis_enabled_.load();
+}
+
+// Perform WCET analysis for control loop [DR-FCC-04, CR-PT-05]
+FlightControlComputer::FCCWCETResult FlightControlComputer::performWCETAnalysis() {
+    AP_REQUIREMENT_TRACE("DR-FCC-04", "Perform worst case execution time analysis");
+    AP_REQUIREMENT_TRACE("CR-PT-05", "WCET analysis for time critical FCC functions");
+
+    FCCWCETResult result;
+    result.function_name = "FCC_ControlLoop";
+    result.analysis_timestamp = std::chrono::system_clock::now();
+
+    auto& wcet_tools = WCETAnalysisTools::getInstance();
+
+    // Analyze the main control loop
+    auto wcet_result = wcet_tools.analyzeFunction("FCC_ControlLoop",
+        WCETAnalysisTools::AnalysisMethod::HYBRID);
+
+    result.wcet_ns = wcet_result.wcet_estimate_ns;
+    result.wcet_bound_ns = wcet_result.wcet_bound_ns;
+    result.bcet_ns = wcet_result.bcet_ns;
+    result.average_ns = wcet_result.average_execution_ns;
+    result.measured_max_ns = max_measured_cycle_time_ns_.load();
+    result.sample_count = wcet_result.sample_count;
+
+    // Get the requirement for control loop (20ms = 20,000,000 ns)
+    result.requirement_ns = 20.0 * 1000000.0;  // 20ms in nanoseconds
+    result.meets_requirement = (result.wcet_bound_ns <= result.requirement_ns);
+
+    if (result.meets_requirement) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "DR-FCC-04: Control loop WCET analysis PASSED. "
+                    "WCET bound: " + std::to_string(result.wcet_bound_ns / 1000000.0) +
+                    " ms <= " + std::to_string(result.requirement_ns / 1000000.0) + " ms requirement");
+    } else {
+        AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
+                       "DR-FCC-04: Control loop WCET exceeds requirement. "
+                       "WCET bound: " + std::to_string(result.wcet_bound_ns / 1000000.0) +
+                       " ms > " + std::to_string(result.requirement_ns / 1000000.0) + " ms");
+    }
+
+    return result;
+}
+
+// Perform WCET analysis for specific function [CR-PT-05]
+FlightControlComputer::FCCWCETResult FlightControlComputer::analyzeFunction(
+    const std::string& function_name) {
+
+    AP_REQUIREMENT_TRACE("CR-PT-05", "WCET analysis for specific time critical function");
+
+    FCCWCETResult result;
+    result.function_name = function_name;
+    result.analysis_timestamp = std::chrono::system_clock::now();
+
+    auto& wcet_tools = WCETAnalysisTools::getInstance();
+
+    // Analyze the specified function
+    auto wcet_result = wcet_tools.analyzeFunction(function_name,
+        WCETAnalysisTools::AnalysisMethod::HYBRID);
+
+    result.wcet_ns = wcet_result.wcet_estimate_ns;
+    result.wcet_bound_ns = wcet_result.wcet_bound_ns;
+    result.bcet_ns = wcet_result.bcet_ns;
+    result.average_ns = wcet_result.average_execution_ns;
+    result.sample_count = wcet_result.sample_count;
+
+    // Look up requirement for this function
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    result.requirement_ns = 0.0;
+    result.meets_requirement = true;
+
+    for (const auto& [id, req] : wcet_requirements_) {
+        if (req.function_name == function_name) {
+            result.requirement_ns = req.max_allowed_time_ns;
+            result.meets_requirement = (result.wcet_bound_ns <= result.requirement_ns);
+            break;
+        }
+    }
+
+    return result;
+}
+
+// Get current WCET statistics [DR-FCC-04]
+std::map<std::string, double> FlightControlComputer::getWCETStatistics() const {
+    AP_REQUIREMENT_TRACE("DR-FCC-04", "Get WCET statistics for certification evidence");
+
+    std::map<std::string, double> stats;
+
+    stats["total_samples"] = static_cast<double>(total_wcet_samples_.load());
+    stats["total_violations"] = static_cast<double>(total_wcet_violations_.load());
+    stats["max_measured_cycle_time_ns"] = max_measured_cycle_time_ns_.load();
+    stats["max_measured_cycle_time_ms"] = max_measured_cycle_time_ns_.load() / 1000000.0;
+    stats["wcet_analysis_enabled"] = wcet_analysis_enabled_.load() ? 1.0 : 0.0;
+
+    // Calculate violation rate
+    uint64_t total = total_wcet_samples_.load();
+    if (total > 0) {
+        stats["violation_rate_percent"] =
+            100.0 * static_cast<double>(total_wcet_violations_.load()) / static_cast<double>(total);
+        stats["compliance_percent"] =
+            100.0 - stats["violation_rate_percent"];
+    } else {
+        stats["violation_rate_percent"] = 0.0;
+        stats["compliance_percent"] = 100.0;
+    }
+
+    // Analysis duration
+    if (wcet_analysis_enabled_) {
+        auto now = std::chrono::steady_clock::now();
+        auto duration = std::chrono::duration<double>(now - wcet_analysis_start_time_).count();
+        stats["analysis_duration_seconds"] = duration;
+    }
+
+    return stats;
+}
+
+// Get WCET violations count [DR-FCC-04]
+std::map<std::string, uint64_t> FlightControlComputer::getWCETViolations() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return wcet_violations_;
+}
+
+// Verify WCET requirements are met [CR-PT-05]
+bool FlightControlComputer::verifyWCETRequirements() const {
+    AP_REQUIREMENT_TRACE("CR-PT-05", "Verify all WCET requirements are met");
+
+    if (!wcet_analysis_enabled_) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "CR-PT-05: WCET analysis not enabled, cannot verify requirements");
+        return false;
+    }
+
+    auto& wcet_tools = WCETAnalysisTools::getInstance();
+    return wcet_tools.verifyAllWCETRequirements();
+}
+
+// Generate WCET certification report [DR-FCC-04, CR-PT-05]
+FlightControlComputer::FCCWCETReport FlightControlComputer::generateWCETReport() const {
+    AP_REQUIREMENT_TRACE("DR-FCC-04", "Generate WCET certification report");
+    AP_REQUIREMENT_TRACE("CR-PT-05", "Generate certification evidence for WCET analysis");
+
+    FCCWCETReport report;
+    report.report_timestamp = std::chrono::system_clock::now();
+    report.report_id = "FCC-WCET-" +
+        std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
+            report.report_timestamp.time_since_epoch()).count());
+    report.dal = DevelopmentAssuranceLevel::DAL_A;
+
+    auto& wcet_tools = WCETAnalysisTools::getInstance();
+
+    // Analyze control loop
+    auto loop_result = wcet_tools.analyzeFunction("FCC_ControlLoop",
+        WCETAnalysisTools::AnalysisMethod::HYBRID);
+
+    report.control_loop_wcet.function_name = "FCC_ControlLoop";
+    report.control_loop_wcet.wcet_ns = loop_result.wcet_estimate_ns;
+    report.control_loop_wcet.wcet_bound_ns = loop_result.wcet_bound_ns;
+    report.control_loop_wcet.bcet_ns = loop_result.bcet_ns;
+    report.control_loop_wcet.average_ns = loop_result.average_execution_ns;
+    report.control_loop_wcet.measured_max_ns = max_measured_cycle_time_ns_.load();
+    report.control_loop_wcet.requirement_ns = 20.0 * 1000000.0;  // 20ms
+    report.control_loop_wcet.meets_requirement =
+        (loop_result.wcet_bound_ns <= report.control_loop_wcet.requirement_ns);
+    report.control_loop_wcet.sample_count = loop_result.sample_count;
+    report.control_loop_wcet.analysis_timestamp = report.report_timestamp;
+
+    // Analyze individual functions
+    std::vector<std::string> critical_functions = {
+        "processSensorData",
+        "generateControlCommands",
+        "performHealthCheck",
+        "integrateControlInputs",
+        "validateTimingRequirements"
+    };
+
+    report.all_requirements_met = report.control_loop_wcet.meets_requirement;
+    report.total_violations = total_wcet_violations_.load();
+
+    for (const auto& func_name : critical_functions) {
+        auto func_result = wcet_tools.analyzeFunction(func_name,
+            WCETAnalysisTools::AnalysisMethod::HYBRID);
+
+        FCCWCETResult fcc_result;
+        fcc_result.function_name = func_name;
+        fcc_result.wcet_ns = func_result.wcet_estimate_ns;
+        fcc_result.wcet_bound_ns = func_result.wcet_bound_ns;
+        fcc_result.bcet_ns = func_result.bcet_ns;
+        fcc_result.average_ns = func_result.average_execution_ns;
+        fcc_result.sample_count = func_result.sample_count;
+        fcc_result.analysis_timestamp = report.report_timestamp;
+
+        // Look up requirement
+        fcc_result.requirement_ns = 0.0;
+        fcc_result.meets_requirement = true;
+
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            for (const auto& [id, req] : wcet_requirements_) {
+                if (req.function_name == func_name) {
+                    fcc_result.requirement_ns = req.max_allowed_time_ns;
+                    fcc_result.meets_requirement =
+                        (fcc_result.wcet_bound_ns <= fcc_result.requirement_ns);
+                    break;
+                }
+            }
+        }
+
+        if (!fcc_result.meets_requirement) {
+            report.all_requirements_met = false;
+            report.non_compliant_functions.push_back(func_name);
+        }
+
+        report.function_wcets[func_name] = fcc_result;
+    }
+
+    // Analysis configuration
+    report.analysis_method = "HYBRID (Static + Measurement)";
+    report.confidence_level = wcet_options_.confidence_level;
+    report.safety_margin = wcet_options_.safety_margin;
+
+    return report;
+}
+
+// Generate WCET certification report string [DR-FCC-04, CR-PT-05]
+std::string FlightControlComputer::generateWCETCertificationReport() const {
+    AP_REQUIREMENT_TRACE("DR-FCC-04", "Generate formatted WCET certification report");
+    AP_REQUIREMENT_TRACE("CR-PT-05", "Generate DO-178C WCET certification evidence");
+
+    auto report = generateWCETReport();
+
+    std::ostringstream ss;
+
+    ss << "===============================================================\n";
+    ss << "FCC WCET ANALYSIS CERTIFICATION REPORT\n";
+    ss << "===============================================================\n";
+    ss << "Report ID: " << report.report_id << "\n";
+
+    // Format timestamp
+    auto time_t = std::chrono::system_clock::to_time_t(report.report_timestamp);
+    ss << "Generated: " << std::ctime(&time_t);
+    ss << "DAL Level: A (Catastrophic failure condition)\n\n";
+
+    ss << "REQUIREMENTS ADDRESSED:\n";
+    ss << "  DR-FCC-04: Deterministic real time scheduling with WCET analysis\n";
+    ss << "  CR-PT-05: Worst case execution time analysis for time critical functions\n\n";
+
+    ss << "---------------------------------------------------------------\n";
+    ss << "1. CONTROL LOOP WCET ANALYSIS\n";
+    ss << "---------------------------------------------------------------\n";
+    ss << "Function: FCC_ControlLoop (50 Hz, 20ms cycle)\n";
+    ss << std::fixed << std::setprecision(3);
+    ss << "  WCET Estimate:      " << report.control_loop_wcet.wcet_ns / 1000000.0 << " ms\n";
+    ss << "  WCET Bound:         " << report.control_loop_wcet.wcet_bound_ns / 1000000.0 << " ms\n";
+    ss << "  BCET:               " << report.control_loop_wcet.bcet_ns / 1000000.0 << " ms\n";
+    ss << "  Average:            " << report.control_loop_wcet.average_ns / 1000000.0 << " ms\n";
+    ss << "  Max Measured:       " << report.control_loop_wcet.measured_max_ns / 1000000.0 << " ms\n";
+    ss << "  Requirement:        " << report.control_loop_wcet.requirement_ns / 1000000.0 << " ms\n";
+    ss << "  Samples:            " << report.control_loop_wcet.sample_count << "\n";
+    ss << "  Status:             " << (report.control_loop_wcet.meets_requirement ? "PASS" : "FAIL") << "\n\n";
+
+    ss << "---------------------------------------------------------------\n";
+    ss << "2. CRITICAL FUNCTION WCET ANALYSIS\n";
+    ss << "---------------------------------------------------------------\n";
+
+    for (const auto& [name, func_wcet] : report.function_wcets) {
+        ss << "\nFunction: " << name << "\n";
+        ss << "  WCET Estimate:      " << func_wcet.wcet_ns / 1000000.0 << " ms\n";
+        ss << "  WCET Bound:         " << func_wcet.wcet_bound_ns / 1000000.0 << " ms\n";
+        ss << "  Average:            " << func_wcet.average_ns / 1000000.0 << " ms\n";
+        ss << "  Samples:            " << func_wcet.sample_count << "\n";
+        if (func_wcet.requirement_ns > 0) {
+            ss << "  Requirement:        " << func_wcet.requirement_ns / 1000000.0 << " ms\n";
+            ss << "  Status:             " << (func_wcet.meets_requirement ? "PASS" : "FAIL") << "\n";
+        } else {
+            ss << "  Requirement:        Not specified\n";
+        }
+    }
+
+    ss << "\n---------------------------------------------------------------\n";
+    ss << "3. ANALYSIS CONFIGURATION\n";
+    ss << "---------------------------------------------------------------\n";
+    ss << "Method:               " << report.analysis_method << "\n";
+    ss << std::setprecision(2);
+    ss << "Confidence Level:     " << (report.confidence_level * 100.0) << "%\n";
+    ss << "Safety Margin:        " << (report.safety_margin * 100.0) << "%\n\n";
+
+    ss << "---------------------------------------------------------------\n";
+    ss << "4. RUNTIME STATISTICS\n";
+    ss << "---------------------------------------------------------------\n";
+    auto stats = getWCETStatistics();
+    ss << "Total Samples:        " << static_cast<uint64_t>(stats["total_samples"]) << "\n";
+    ss << "Total Violations:     " << static_cast<uint64_t>(stats["total_violations"]) << "\n";
+    ss << "Violation Rate:       " << stats["violation_rate_percent"] << "%\n";
+    ss << "Compliance Rate:      " << stats["compliance_percent"] << "%\n";
+    if (stats.count("analysis_duration_seconds")) {
+        ss << "Analysis Duration:    " << stats["analysis_duration_seconds"] << " seconds\n";
+    }
+
+    ss << "\n---------------------------------------------------------------\n";
+    ss << "5. COMPLIANCE STATUS\n";
+    ss << "---------------------------------------------------------------\n";
+    ss << "DR-FCC-04 Compliance: " << (report.all_requirements_met ? "PASS" : "FAIL") << "\n";
+    ss << "CR-PT-05 Compliance:  " << (report.all_requirements_met ? "PASS" : "FAIL") << "\n";
+
+    if (!report.non_compliant_functions.empty()) {
+        ss << "\nNon-compliant Functions:\n";
+        for (const auto& func : report.non_compliant_functions) {
+            ss << "  - " << func << "\n";
+        }
+    }
+
+    ss << "\n---------------------------------------------------------------\n";
+    ss << "6. DO-178C TRACEABILITY\n";
+    ss << "---------------------------------------------------------------\n";
+    ss << "Requirement DR-FCC-04:\n";
+    ss << "  Description: Deterministic real time scheduling with WCET analysis\n";
+    ss << "  Implementation: FlightControlComputer control loop with WCET recording\n";
+    ss << "  Verification: Runtime WCET monitoring and analysis\n\n";
+    ss << "Requirement CR-PT-05:\n";
+    ss << "  Description: WCET analysis for all time critical functions\n";
+    ss << "  Implementation: WCETAnalysisTools integration in FCC\n";
+    ss << "  Verification: Per function WCET analysis and requirement validation\n";
+
+    ss << "\n===============================================================\n";
+    ss << "END OF WCET CERTIFICATION REPORT\n";
+    ss << "===============================================================\n";
+
+    return ss.str();
+}
+
+// Export WCET data to file [DR-FCC-04]
+bool FlightControlComputer::exportWCETData(const std::string& filename) const {
+    AP_REQUIREMENT_TRACE("DR-FCC-04", "Export WCET data for certification evidence");
+
+    try {
+        auto& wcet_tools = WCETAnalysisTools::getInstance();
+        wcet_tools.exportWCETDataToCSV(filename);
+
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "DR-FCC-04: WCET data exported to " + filename);
+        return true;
+    } catch (const std::exception& e) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-04: Failed to export WCET data: " + std::string(e.what()));
+        return false;
+    }
+}
+
+// Register WCET requirement for function [CR-PT-05]
+void FlightControlComputer::registerWCETRequirement(
+    const std::string& function_name,
+    double max_time_ns,
+    DevelopmentAssuranceLevel dal) {
+
+    AP_REQUIREMENT_TRACE("CR-PT-05", "Register WCET requirement for function");
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    WCETAnalysisTools::WCETRequirement req;
+    req.requirement_id = "REQ-FCC-WCET-" + function_name;
+    req.function_name = function_name;
+    req.component_name = "FlightControlComputer";
+    req.max_allowed_time_ns = max_time_ns;
+    req.dal = dal;
+    req.description = "WCET requirement for " + function_name + " per DR-FCC-04/CR-PT-05";
+    req.enabled = true;
+
+    wcet_requirements_[req.requirement_id] = req;
+
+    // Also register with WCET tools if analysis is enabled
+    if (wcet_analysis_enabled_) {
+        auto& wcet_tools = WCETAnalysisTools::getInstance();
+        wcet_tools.registerRequirement(req);
+    }
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "CR-PT-05: Registered WCET requirement for " + function_name +
+                ": " + std::to_string(max_time_ns / 1000000.0) + " ms");
+}
+
+// Get WCET analysis tools instance
+WCETAnalysisTools* FlightControlComputer::getWCETAnalysisTools() const {
+    return &WCETAnalysisTools::getInstance();
+}
+
+// Record WCET sample for function [DR-FCC-04] (private)
+void FlightControlComputer::recordWCETSample(
+    const std::string& function_name,
+    double execution_time_ns) {
+
+    if (!wcet_analysis_enabled_) {
+        return;
+    }
+
+    // Record with WCET tools
+    auto& wcet_tools = WCETAnalysisTools::getInstance();
+    wcet_tools.recordExecutionTime(function_name, execution_time_ns);
+
+    // Update counters
+    total_wcet_samples_++;
+
+    // Track maximum for control loop
+    if (function_name == "FCC_ControlLoop") {
+        double current_max = max_measured_cycle_time_ns_.load();
+        while (execution_time_ns > current_max &&
+               !max_measured_cycle_time_ns_.compare_exchange_weak(
+                   current_max, execution_time_ns)) {
+            // CAS loop to atomically update max
+        }
+    }
+
+    // Check for violation
+    checkWCETViolation(function_name, execution_time_ns);
+}
+
+// Check WCET violation and record if exceeded [DR-FCC-04] (private)
+void FlightControlComputer::checkWCETViolation(
+    const std::string& function_name,
+    double execution_time_ns) {
+
+    if (!wcet_analysis_enabled_) {
+        return;
+    }
+
+    // Look up requirement
+    double max_allowed_ns = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        for (const auto& [id, req] : wcet_requirements_) {
+            if (req.function_name == function_name) {
+                max_allowed_ns = req.max_allowed_time_ns;
+                break;
+            }
+        }
+    }
+
+    // If no requirement found, no violation check needed
+    if (max_allowed_ns <= 0.0) {
+        return;
+    }
+
+    // Check for violation
+    if (execution_time_ns > max_allowed_ns) {
+        total_wcet_violations_++;
+
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            wcet_violations_[function_name]++;
+        }
+
+        AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
+                       "DR-FCC-04: WCET violation for " + function_name +
+                       ": " + std::to_string(execution_time_ns / 1000000.0) +
+                       " ms > " + std::to_string(max_allowed_ns / 1000000.0) + " ms limit");
+    }
+}
+
+// Initialize WCET requirements for FCC functions [CR-PT-05] (private)
+void FlightControlComputer::initializeWCETRequirements() {
+    AP_REQUIREMENT_TRACE("CR-PT-05", "Initialize WCET requirements for FCC functions");
+
+    // Control loop requirement: 20ms (50 Hz update rate)
+    registerWCETRequirement("FCC_ControlLoop", 20.0 * 1000000.0, DevelopmentAssuranceLevel::DAL_A);
+
+    // Sensor data processing: 5ms allocation
+    registerWCETRequirement("processSensorData", 5.0 * 1000000.0, DevelopmentAssuranceLevel::DAL_A);
+
+    // Control command generation: 8ms allocation
+    registerWCETRequirement("generateControlCommands", 8.0 * 1000000.0, DevelopmentAssuranceLevel::DAL_A);
+
+    // Health check: 2ms allocation
+    registerWCETRequirement("performHealthCheck", 2.0 * 1000000.0, DevelopmentAssuranceLevel::DAL_A);
+
+    // Pilot input integration (FR-FCC-06): 2ms allocation
+    registerWCETRequirement("integrateControlInputs", 2.0 * 1000000.0, DevelopmentAssuranceLevel::DAL_A);
+
+    // Timing validation: 1ms allocation
+    registerWCETRequirement("validateTimingRequirements", 1.0 * 1000000.0, DevelopmentAssuranceLevel::DAL_A);
+
+    // Fault detection: 3ms allocation
+    registerWCETRequirement("performComprehensiveFaultDetection", 3.0 * 1000000.0, DevelopmentAssuranceLevel::DAL_A);
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "CR-PT-05: Initialized " + std::to_string(wcet_requirements_.size()) +
+                " WCET requirements for FCC functions");
 }
 
 } // namespace ap

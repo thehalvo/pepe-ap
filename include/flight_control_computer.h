@@ -6,9 +6,11 @@
 #include "cockpit_display_status_interface.h"
 #include "control_laws.h"
 #include "fcc_memory_protection_controller.h"
+#include "fep_safety_allocation.h"  // For DevelopmentAssuranceLevel [DR-FCC-04, CR-PT-05]
 #include "jitter_analysis.h"
 #include "sensor_reasonableness_bounds.h"
 #include "watchdog_monitor.h"
+#include "wcet_analysis_tools.h"
 #include "hal/platform/platform_hal.h"
 #include <atomic>
 #include <chrono>
@@ -727,6 +729,213 @@ public:
      */
     SensorReasonablenessBounds* getSensorReasonablenessBounds() const;
 
+    // =====================================================================
+    // DR-FCC-04, CR-PT-05: WCET Analysis Execution and Reporting
+    // =====================================================================
+
+    /**
+     * @brief WCET analysis result for FCC functions
+     *
+     * Contains the results of worst case execution time analysis for
+     * individual FCC functions and the overall control loop.
+     */
+    struct FCCWCETResult {
+        std::string function_name;
+        double wcet_ns;                     // Worst case execution time in nanoseconds
+        double wcet_bound_ns;               // Safe upper bound with safety margin
+        double bcet_ns;                     // Best case execution time
+        double average_ns;                  // Average execution time
+        double measured_max_ns;             // Maximum measured execution time
+        double requirement_ns;              // Timing requirement in nanoseconds
+        bool meets_requirement;             // True if WCET bound meets requirement
+        uint64_t sample_count;              // Number of samples analyzed
+        std::chrono::system_clock::time_point analysis_timestamp;
+    };
+
+    /**
+     * @brief WCET analysis report for DO-178C certification
+     *
+     * Contains WCET analysis results for all critical FCC functions
+     * with certification evidence for DR-FCC-04 and CR-PT-05.
+     */
+    struct FCCWCETReport {
+        std::chrono::system_clock::time_point report_timestamp;
+        std::string report_id;
+        DevelopmentAssuranceLevel dal;
+
+        // Overall control loop WCET
+        FCCWCETResult control_loop_wcet;
+
+        // Individual function WCETs
+        std::map<std::string, FCCWCETResult> function_wcets;
+
+        // Compliance status
+        bool all_requirements_met;
+        uint64_t total_violations;
+        std::vector<std::string> non_compliant_functions;
+
+        // Analysis method used
+        std::string analysis_method;
+        double confidence_level;
+        double safety_margin;
+    };
+
+    /**
+     * @brief Enable WCET analysis for FCC control loop [DR-FCC-04]
+     *
+     * Enables runtime WCET analysis and recording of execution times
+     * for all critical FCC functions. Must be called before start().
+     *
+     * @param options WCET analysis options (uses DAL A defaults if not specified)
+     * @return Status code indicating success or failure
+     *
+     * @requirement DR-FCC-04 Deterministic real time scheduling with WCET analysis
+     */
+    StatusCode enableWCETAnalysis(
+        const WCETAnalysisTools::AnalysisOptions& options =
+            WCETAnalysisTools::getDAL_A_Options());
+
+    /**
+     * @brief Disable WCET analysis
+     * @return Status code indicating success or failure
+     *
+     * @requirement DR-FCC-04 WCET analysis control
+     */
+    StatusCode disableWCETAnalysis();
+
+    /**
+     * @brief Check if WCET analysis is enabled [DR-FCC-04]
+     * @return True if WCET analysis is active
+     *
+     * @requirement DR-FCC-04 WCET analysis status
+     */
+    bool isWCETAnalysisEnabled() const;
+
+    /**
+     * @brief Perform WCET analysis for control loop [DR-FCC-04, CR-PT-05]
+     *
+     * Executes WCET analysis using configured analysis method and
+     * returns results for the FCC control loop and all critical functions.
+     *
+     * @return WCET analysis result for the control loop
+     *
+     * @requirement DR-FCC-04 Worst case execution time analysis
+     * @requirement CR-PT-05 WCET analysis for time critical functions
+     */
+    FCCWCETResult performWCETAnalysis();
+
+    /**
+     * @brief Perform WCET analysis for specific function [CR-PT-05]
+     *
+     * @param function_name Name of the function to analyze
+     * @return WCET analysis result for the specified function
+     *
+     * @requirement CR-PT-05 WCET analysis for time critical functions
+     */
+    FCCWCETResult analyzeFunction(const std::string& function_name);
+
+    /**
+     * @brief Get current WCET statistics [DR-FCC-04]
+     *
+     * Returns current WCET statistics collected during runtime
+     * for the FCC control loop.
+     *
+     * @return Map of metric names to values
+     *
+     * @requirement DR-FCC-04 WCET monitoring
+     */
+    std::map<std::string, double> getWCETStatistics() const;
+
+    /**
+     * @brief Get WCET violations count [DR-FCC-04]
+     *
+     * Returns the number of times the measured execution time
+     * exceeded the WCET bound during runtime.
+     *
+     * @return Map of function names to violation counts
+     *
+     * @requirement DR-FCC-04 WCET violation tracking
+     */
+    std::map<std::string, uint64_t> getWCETViolations() const;
+
+    /**
+     * @brief Verify WCET requirements are met [CR-PT-05]
+     *
+     * Checks if all time critical FCC functions meet their
+     * WCET requirements based on analyzed data.
+     *
+     * @return True if all WCET requirements are met
+     *
+     * @requirement CR-PT-05 WCET requirement verification
+     */
+    bool verifyWCETRequirements() const;
+
+    /**
+     * @brief Generate WCET certification report [DR-FCC-04, CR-PT-05]
+     *
+     * Generates a DO-178C compliant WCET analysis report containing
+     * all required certification evidence for timing analysis.
+     *
+     * @return WCET report structure with all analysis results
+     *
+     * @requirement DR-FCC-04 Certification evidence
+     * @requirement CR-PT-05 Certification evidence
+     */
+    FCCWCETReport generateWCETReport() const;
+
+    /**
+     * @brief Generate WCET certification report string [DR-FCC-04, CR-PT-05]
+     *
+     * Generates a formatted string report suitable for inclusion
+     * in DO-178C certification documentation.
+     *
+     * @return Formatted certification report string
+     *
+     * @requirement DR-FCC-04 Certification evidence
+     * @requirement CR-PT-05 Certification evidence
+     */
+    std::string generateWCETCertificationReport() const;
+
+    /**
+     * @brief Export WCET data to file [DR-FCC-04]
+     *
+     * Exports all collected WCET data and analysis results
+     * to the specified file for certification evidence.
+     *
+     * @param filename Output file path
+     * @return True if export was successful
+     *
+     * @requirement DR-FCC-04 Certification evidence export
+     */
+    bool exportWCETData(const std::string& filename) const;
+
+    /**
+     * @brief Register WCET requirement for function [CR-PT-05]
+     *
+     * Registers a timing requirement for a specific FCC function
+     * that will be validated during WCET analysis.
+     *
+     * @param function_name Name of the function
+     * @param max_time_ns Maximum allowed execution time in nanoseconds
+     * @param dal Development assurance level
+     *
+     * @requirement CR-PT-05 WCET requirement registration
+     */
+    void registerWCETRequirement(
+        const std::string& function_name,
+        double max_time_ns,
+        DevelopmentAssuranceLevel dal = DevelopmentAssuranceLevel::DAL_A);
+
+    /**
+     * @brief Get WCET analysis tools instance
+     *
+     * Returns pointer to the WCETAnalysisTools singleton for
+     * advanced analysis and configuration.
+     *
+     * @return Pointer to WCETAnalysisTools instance
+     */
+    WCETAnalysisTools* getWCETAnalysisTools() const;
+
 private:
     /**
      * @brief Main control loop function
@@ -886,7 +1095,53 @@ private:
     std::atomic<double> max_observed_jitter_ns_;
     TimePoint scheduled_execution_time_;
     TimePoint actual_execution_time_;
-    
+
+    // DR-FCC-04, CR-PT-05: WCET analysis integration
+    std::atomic<bool> wcet_analysis_enabled_{false};
+    WCETAnalysisTools::AnalysisOptions wcet_options_;
+    std::map<std::string, WCETAnalysisTools::WCETRequirement> wcet_requirements_;
+    mutable std::map<std::string, uint64_t> wcet_violations_;
+    mutable std::atomic<uint64_t> total_wcet_samples_{0};
+    mutable std::atomic<uint64_t> total_wcet_violations_{0};
+    mutable std::atomic<double> max_measured_cycle_time_ns_{0.0};
+    std::chrono::steady_clock::time_point wcet_analysis_start_time_;
+
+    /**
+     * @brief Record WCET sample for function [DR-FCC-04]
+     *
+     * Called during control loop execution to record execution times
+     * for WCET analysis. Thread safe.
+     *
+     * @param function_name Name of the function being measured
+     * @param execution_time_ns Execution time in nanoseconds
+     *
+     * @requirement DR-FCC-04 WCET sample recording
+     */
+    void recordWCETSample(const std::string& function_name, double execution_time_ns);
+
+    /**
+     * @brief Check WCET violation and record if exceeded [DR-FCC-04]
+     *
+     * Checks if the measured execution time exceeds the registered
+     * WCET requirement and records violation if so.
+     *
+     * @param function_name Name of the function
+     * @param execution_time_ns Measured execution time in nanoseconds
+     *
+     * @requirement DR-FCC-04 WCET violation detection
+     */
+    void checkWCETViolation(const std::string& function_name, double execution_time_ns);
+
+    /**
+     * @brief Initialize WCET requirements for FCC functions [CR-PT-05]
+     *
+     * Registers default WCET requirements for all time critical
+     * FCC functions per DO-178C DAL A requirements.
+     *
+     * @requirement CR-PT-05 WCET requirement initialization
+     */
+    void initializeWCETRequirements();
+
     // Performance validation helpers
     void validatePerformanceRequirements();
     void recordAccuracyMetrics();
