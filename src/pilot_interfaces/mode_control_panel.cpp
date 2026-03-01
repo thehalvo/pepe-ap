@@ -31,12 +31,24 @@ void ModeControlPanel::initialize(AutopilotFlightDirector* afd,
 void ModeControlPanel::onButtonPress(MCPButton button) {
     uint32_t current_time_ms = getCurrentTimeMs();
     ButtonState& btn_state = button_states_[button];
-    
+
+    // Update fault handler with button state
+    if (fault_handler_) {
+        auto now = std::chrono::steady_clock::now();
+        fault_handler_->updateButtonState(static_cast<uint8_t>(button), true, now);
+
+        // Check if button is operational before processing
+        if (!fault_handler_->isButtonOperational(static_cast<uint8_t>(button))) {
+            // Button has hardware fault, log but do not process
+            return;
+        }
+    }
+
     // Debounce check
     if (current_time_ms - btn_state.release_time_ms < DEBOUNCE_TIME_MS) {
         return;
     }
-    
+
     btn_state.pressed = true;
     btn_state.press_time_ms = current_time_ms;
     
@@ -74,7 +86,13 @@ void ModeControlPanel::onButtonPress(MCPButton button) {
 void ModeControlPanel::onButtonRelease(MCPButton button) {
     uint32_t current_time_ms = getCurrentTimeMs();
     ButtonState& btn_state = button_states_[button];
-    
+
+    // Update fault handler with button state
+    if (fault_handler_) {
+        auto now = std::chrono::steady_clock::now();
+        fault_handler_->updateButtonState(static_cast<uint8_t>(button), false, now);
+    }
+
     btn_state.pressed = false;
     btn_state.release_time_ms = current_time_ms;
 }
@@ -196,12 +214,26 @@ void ModeControlPanel::setSelectedCourse(uint16_t course, bool is_captain) {
 
 void ModeControlPanel::update(double dt) {
     uint32_t start_time = getCurrentTimeMs();
-    
+
+    // Update fault handler
+    if (fault_handler_) {
+        fault_handler_->update(dt);
+
+        // Check if MCP is still operational
+        if (!fault_handler_->isMCPOperational()) {
+            // MCP has critical fault, do not process inputs
+            // Sync state only for display purposes
+            syncWithAutopilot();
+            last_update_time_ms_ = getCurrentTimeMs() - start_time;
+            return;
+        }
+    }
+
     // Process any pending mode changes
     if (state_.mode_change_requested && afd_) {
         afd_->selectMode(state_.requested_mode);
         state_.mode_change_requested = false;
-        
+
         // Update annunciator
         if (annunciator_) {
             annunciator_->updateModeAnnunciation(
@@ -210,10 +242,10 @@ void ModeControlPanel::update(double dt) {
             );
         }
     }
-    
+
     // Sync state with autopilot
     syncWithAutopilot();
-    
+
     // Update timing compliance
     last_update_time_ms_ = getCurrentTimeMs() - start_time;
 }
@@ -497,6 +529,108 @@ uint32_t ModeControlPanel::getCurrentTimeMs() const {
             steady_clock::now().time_since_epoch()
         ).count()
     );
+}
+
+// =========================================================================
+// MCP Hardware Fault Handling Implementation
+// =========================================================================
+
+ap::StatusCode ModeControlPanel::initializeFaultHandler() {
+    fault_handler_ = std::make_unique<MCPFaultHandler>();
+    return fault_handler_->initialize();
+}
+
+ap::StatusCode ModeControlPanel::initializeFaultHandler(const MCPFaultHandlerConfig& config) {
+    fault_handler_ = std::make_unique<MCPFaultHandler>(config);
+    return fault_handler_->initialize();
+}
+
+ap::StatusCode ModeControlPanel::executePowerOnSelfTest() {
+    if (!fault_handler_) {
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    return fault_handler_->executePowerOnSelfTest();
+}
+
+ap::StatusCode ModeControlPanel::startContinuousBIT() {
+    if (!fault_handler_) {
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    return fault_handler_->startContinuousBIT();
+}
+
+void ModeControlPanel::stopContinuousBIT() {
+    if (fault_handler_) {
+        fault_handler_->stopContinuousBIT();
+    }
+}
+
+bool ModeControlPanel::isMCPOperational() const {
+    if (!fault_handler_) {
+        return true; // Assume operational if no fault handler
+    }
+    return fault_handler_->isMCPOperational();
+}
+
+bool ModeControlPanel::isMCPDegraded() const {
+    if (!fault_handler_) {
+        return false;
+    }
+    return fault_handler_->isMCPDegraded();
+}
+
+MCPHardwareFaultStatus ModeControlPanel::getMCPFaultStatus() const {
+    if (!fault_handler_) {
+        return MCPHardwareFaultStatus{};
+    }
+    return fault_handler_->getFaultStatus();
+}
+
+void ModeControlPanel::registerFaultCallback(MCPFaultHandler::FaultCallback callback) {
+    if (fault_handler_) {
+        fault_handler_->registerFaultCallback(callback);
+    }
+}
+
+std::vector<uint8_t> ModeControlPanel::checkForStuckButtons() {
+    if (!fault_handler_) {
+        return {};
+    }
+    return fault_handler_->checkForStuckButtons();
+}
+
+void ModeControlPanel::updatePowerMeasurements(double supply_voltage_v, double total_current_ma) {
+    if (fault_handler_) {
+        fault_handler_->updatePowerMeasurements(supply_voltage_v, total_current_ma);
+    }
+}
+
+bool ModeControlPanel::processMCPMessage(const uint8_t* message_data, size_t length, uint32_t crc) {
+    if (!fault_handler_) {
+        return true; // Pass through if no fault handler
+    }
+    return fault_handler_->processReceivedMessage(message_data, length, crc);
+}
+
+std::string ModeControlPanel::generateMCPBITReport() const {
+    if (!fault_handler_) {
+        return "MCP Fault Handler not initialized";
+    }
+    return fault_handler_->generateBITReport();
+}
+
+std::string ModeControlPanel::generateMCPFaultReport() const {
+    if (!fault_handler_) {
+        return "MCP Fault Handler not initialized";
+    }
+    return fault_handler_->generateFaultReport();
+}
+
+std::map<std::string, double> ModeControlPanel::getMCPHealthMetrics() const {
+    if (!fault_handler_) {
+        return {};
+    }
+    return fault_handler_->getHealthMetrics();
 }
 
 } // namespace pilot_interfaces

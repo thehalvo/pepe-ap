@@ -4,6 +4,7 @@ cmake_minimum_required(VERSION 3.14)
 # Create the pilot_interfaces library
 add_library(pilot_interfaces STATIC
     mode_control_panel.cpp
+    mcp_fault_handler.cpp
     primary_flight_display.cpp
     navigation_display.cpp
     cockpit_display_coordinator.cpp
@@ -59,6 +60,7 @@ endif()
 # Install headers
 install(FILES
     mode_control_panel.h
+    mcp_fault_handler.h
     primary_flight_display.h
     navigation_display.h
     cockpit_display_coordinator.h

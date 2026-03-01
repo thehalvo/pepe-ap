@@ -21,6 +21,9 @@ add_subdirectory(stall_protection)
 # Safety Monitors (Runaway Control Analysis per DR-FCC-03)
 add_subdirectory(safety_monitors)
 
+# Pilot Interfaces (MCP Fault Handling per IR-AFDM-01, DR-FCC-06)
+add_subdirectory(pilot_interfaces)
+
 # Visualization
 add_subdirectory(visualization)
 

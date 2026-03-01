@@ -3,10 +3,15 @@
 
 #include "../autopilot_flight_director_mode_manager/autopilot_flight_director.h"
 #include "../autopilot_flight_director_mode_manager/mode_annunciation_manager.h"
+#include "mcp_fault_handler.h"
 #include <cstdint>
 #include <functional>
 #include <atomic>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace pilot_interfaces {
 
@@ -121,11 +126,133 @@ public:
     // DO-178C timing compliance
     uint32_t getLastUpdateTime() const { return last_update_time_ms_; }
     bool isUpdateTimeCompliant() const;
-    
+
+    // =====================================================================
+    // MCP Hardware Fault Handling (IR-AFDM-01, DR-FCC-06)
+    // =====================================================================
+
+    /**
+     * @brief Initialize MCP hardware fault handler
+     * @return Status code indicating success or failure
+     *
+     * @requirement IR-AFDM-01 Receive pilot mode selection inputs via MCP interface
+     * @requirement DR-FCC-06 Implement BIT capabilities for power up and continuous monitoring
+     */
+    ap::StatusCode initializeFaultHandler();
+
+    /**
+     * @brief Initialize MCP hardware fault handler with custom configuration
+     * @param config Fault handler configuration
+     * @return Status code indicating success or failure
+     */
+    ap::StatusCode initializeFaultHandler(const MCPFaultHandlerConfig& config);
+
+    /**
+     * @brief Execute MCP power on self test
+     * @return Status code indicating POST result
+     *
+     * @requirement DR-FCC-06 Implement BIT capabilities for power up
+     */
+    ap::StatusCode executePowerOnSelfTest();
+
+    /**
+     * @brief Start continuous built in testing
+     * @return Status code indicating success or failure
+     *
+     * @requirement DR-FCC-06 Implement BIT capabilities for continuous monitoring
+     */
+    ap::StatusCode startContinuousBIT();
+
+    /**
+     * @brief Stop continuous built in testing
+     */
+    void stopContinuousBIT();
+
+    /**
+     * @brief Check if MCP hardware is operational
+     * @return True if MCP can accept inputs
+     */
+    bool isMCPOperational() const;
+
+    /**
+     * @brief Check if MCP is in degraded mode
+     * @return True if MCP is operational but has faults
+     */
+    bool isMCPDegraded() const;
+
+    /**
+     * @brief Get MCP hardware fault status
+     * @return Current fault status
+     */
+    MCPHardwareFaultStatus getMCPFaultStatus() const;
+
+    /**
+     * @brief Get MCP fault handler
+     * @return Pointer to fault handler (nullptr if not initialized)
+     */
+    MCPFaultHandler* getFaultHandler() { return fault_handler_.get(); }
+
+    /**
+     * @brief Get MCP fault handler (const version)
+     * @return Const pointer to fault handler (nullptr if not initialized)
+     */
+    const MCPFaultHandler* getFaultHandler() const { return fault_handler_.get(); }
+
+    /**
+     * @brief Register callback for MCP fault notifications
+     * @param callback Callback function
+     */
+    void registerFaultCallback(MCPFaultHandler::FaultCallback callback);
+
+    /**
+     * @brief Check for stuck buttons and handle appropriately
+     * @return Vector of stuck button IDs
+     */
+    std::vector<uint8_t> checkForStuckButtons();
+
+    /**
+     * @brief Update MCP power measurements
+     * @param supply_voltage_v Supply voltage in volts
+     * @param total_current_ma Total current in milliamps
+     */
+    void updatePowerMeasurements(double supply_voltage_v, double total_current_ma);
+
+    /**
+     * @brief Process received MCP hardware message
+     * @param message_data Raw message data
+     * @param length Message length
+     * @param crc CRC value
+     * @return True if message is valid
+     */
+    bool processMCPMessage(const uint8_t* message_data, size_t length, uint32_t crc);
+
+    /**
+     * @brief Generate MCP BIT report for certification
+     * @return Formatted BIT report string
+     *
+     * @requirement DR-FCC-06 BIT certification evidence
+     */
+    std::string generateMCPBITReport() const;
+
+    /**
+     * @brief Generate MCP fault report for certification
+     * @return Formatted fault report string
+     */
+    std::string generateMCPFaultReport() const;
+
+    /**
+     * @brief Get MCP health metrics for certification
+     * @return Map of health metrics
+     */
+    std::map<std::string, double> getMCPHealthMetrics() const;
+
 private:
     MCPState state_;
     AutopilotFlightDirector* afd_{nullptr};
     ModeAnnunciationManager* annunciator_{nullptr};
+
+    // MCP hardware fault handler
+    std::unique_ptr<MCPFaultHandler> fault_handler_;
     
     // State change notification
     std::vector<StateChangeCallback> state_callbacks_;
