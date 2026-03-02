@@ -1,6 +1,7 @@
 #include "cockpit_display_coordinator.h"
 #include <chrono>
 #include <algorithm>
+#include <iostream>
 
 namespace pilot_interfaces {
 
@@ -26,32 +27,40 @@ void CockpitDisplayCoordinator::initialize(
     TCASInterface* tcas,
     WeatherRadarInterface* weather_radar,
     WarningSystem* warning_system) {
-    
+
     afd_ = afd;
     warning_system_ = warning_system;
-    
+
     // Initialize MCP
     if (afd) {
         auto annunciator = afd->getModeAnnunciationManager();
         mcp_->initialize(afd, annunciator);
-        
+
+        // Initialize MCP lamp driver for button illumination
+        // Requirement: IR-AFDM-01, SR-AFDM-05, PR-AFDM-03
+        ap::StatusCode lamp_result = mcp_->initializeLampDriver();
+        if (lamp_result != ap::StatusCode::SUCCESS) {
+            std::cerr << "[COCKPIT DISPLAY] Warning: MCP lamp driver initialization failed"
+                      << std::endl;
+        }
+
         // Register MCP state change callback
         mcp_->registerStateChangeCallback(
             [this](const MCPState& state) { onMCPStateChange(state); }
         );
     }
-    
+
     // Initialize PFD
     pfd_->initialize(afd, sensors, fep, warning_system);
-    
+
     // Initialize ND
     nd_->initialize(fms, nav_db, tcas, weather_radar);
-    
+
     // Get aural system reference
     if (afd) {
         aural_system_ = afd->getAuralAlertSystem();
     }
-    
+
     // Create external warning interface if needed
     if (!external_warnings_) {
         external_warnings_ = new ExternalWarningInterface();
@@ -61,30 +70,40 @@ void CockpitDisplayCoordinator::initialize(
 
 void CockpitDisplayCoordinator::update(double dt) {
     uint32_t start_time = getCurrentTimeMs();
-    
+
     // Update all display components
     mcp_->update(dt);
     pfd_->update(dt);
     nd_->update(dt);
-    
+
+    // Update MCP lamp driver if initialized
+    if (mcp_->getLampDriver()) {
+        mcp_->getLampDriver()->update(dt);
+
+        // Update button illumination based on autopilot state
+        if (!mcp_->isLampTestActive()) {
+            mcp_->updateButtonIllumination();
+        }
+    }
+
     // Coordinate displays
     coordinateModeChanges();
     coordinateWarnings();
     coordinateAuralAlerts();
-    
+
     // Update alert display
     updateAlertDisplay();
     pruneExpiredAlerts();
-    
+
     // Process system warnings
     processWarningSystemAlerts();
     processFEPAlerts();
     processTCASAlerts();
-    
+
     // Sync displays
     syncMCPWithAutopilot();
     syncDisplaysWithMCP();
-    
+
     // Update compliance metrics
     updateComplianceMetrics();
     compliance_metrics_.last_update_duration_ms = getCurrentTimeMs() - start_time;
@@ -271,7 +290,15 @@ void CockpitDisplayCoordinator::activateDisplayTest(bool active) {
 
 void CockpitDisplayCoordinator::activateLampTest(bool active) {
     display_state_.lamp_test = active;
-    // In real implementation, this would light all annunciators
+
+    // Control MCP lamp test via lamp driver
+    if (mcp_) {
+        if (active) {
+            mcp_->startLampTest();
+        } else {
+            mcp_->stopLampTest();
+        }
+    }
 }
 
 CockpitDisplayCoordinator::ComplianceMetrics 
@@ -465,6 +492,13 @@ std::string CockpitDisplayCoordinator::getModeName(AutopilotMode mode) const {
         case AutopilotMode::GO_AROUND: return "GO AROUND";
         case AutopilotMode::VERTICAL_SPEED: return "VERTICAL SPEED";
         case AutopilotMode::FLIGHT_LEVEL_CHANGE: return "FLIGHT LEVEL CHANGE";
+        case AutopilotMode::LNAV: return "LNAV";
+        case AutopilotMode::VNAV: return "VNAV";
+        case AutopilotMode::LNAV_VNAV: return "LNAV VNAV";
+        case AutopilotMode::NAVIGATION: return "NAV";
+        case AutopilotMode::CLIMB: return "CLIMB";
+        case AutopilotMode::DESCENT: return "DESCENT";
+        case AutopilotMode::AUTOLAND: return "AUTOLAND";
         default: return "";
     }
 }
@@ -482,10 +516,16 @@ void CockpitDisplayCoordinator::updateComplianceMetrics() {
     compliance_metrics_.mcp_timing_compliant = mcp_->isUpdateTimeCompliant();
     compliance_metrics_.pfd_timing_compliant = pfd_->isUpdateRateCompliant();
     compliance_metrics_.nd_timing_compliant = nd_->isUpdateRateCompliant();
-    
+
+    // Include lamp timing compliance in MCP compliance check
+    if (mcp_->getLampDriver()) {
+        compliance_metrics_.mcp_timing_compliant =
+            compliance_metrics_.mcp_timing_compliant && mcp_->isLampTimingCompliant();
+    }
+
     // Check coordination time
     if (compliance_metrics_.last_update_duration_ms > MAX_COORDINATION_TIME_MS) {
-        compliance_metrics_.max_coordination_time_ms = 
+        compliance_metrics_.max_coordination_time_ms =
             std::max(compliance_metrics_.max_coordination_time_ms,
                     compliance_metrics_.last_update_duration_ms);
     }

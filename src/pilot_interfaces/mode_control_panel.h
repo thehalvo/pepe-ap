@@ -4,6 +4,7 @@
 #include "../autopilot_flight_director_mode_manager/autopilot_flight_director.h"
 #include "../autopilot_flight_director_mode_manager/mode_annunciation_manager.h"
 #include "mcp_fault_handler.h"
+#include "mcp_lamp_driver.h"
 #include <cstdint>
 #include <functional>
 #include <atomic>
@@ -246,6 +247,131 @@ public:
      */
     std::map<std::string, double> getMCPHealthMetrics() const;
 
+    // =====================================================================
+    // MCP Button Lamp Illumination (IR-AFDM-01, SR-AFDM-05, PR-AFDM-03)
+    // =====================================================================
+
+    /**
+     * @brief Initialize MCP lamp driver for button illumination
+     * @return Status code indicating success or failure
+     *
+     * @requirement IR-AFDM-01 Receive pilot mode selection inputs via MCP interface
+     * @requirement SR-AFDM-05 Mode status integrity (displayed mode matches active mode)
+     */
+    ap::StatusCode initializeLampDriver();
+
+    /**
+     * @brief Initialize lamp driver with custom configuration
+     * @param config Lamp driver configuration
+     * @return Status code indicating success or failure
+     */
+    ap::StatusCode initializeLampDriver(const MCPLampDriverConfig& config);
+
+    /**
+     * @brief Get lamp driver
+     * @return Pointer to lamp driver (nullptr if not initialized)
+     */
+    MCPLampDriver* getLampDriver() { return lamp_driver_.get(); }
+
+    /**
+     * @brief Get lamp driver (const version)
+     * @return Const pointer to lamp driver
+     */
+    const MCPLampDriver* getLampDriver() const { return lamp_driver_.get(); }
+
+    /**
+     * @brief Get lamp controller
+     * @return Pointer to lamp controller (nullptr if not initialized)
+     */
+    MCPLampController* getLampController() { return lamp_controller_.get(); }
+
+    /**
+     * @brief Get lamp controller (const version)
+     * @return Const pointer to lamp controller
+     */
+    const MCPLampController* getLampController() const { return lamp_controller_.get(); }
+
+    /**
+     * @brief Update button lamp illumination based on current mode state
+     * @return Status code indicating success or failure
+     *
+     * @requirement SR-AFDM-05 Displayed mode matches active mode
+     * @requirement PR-AFDM-03 Update within 0.5 seconds
+     */
+    ap::StatusCode updateButtonIllumination();
+
+    /**
+     * @brief Set specific button lamp state
+     * @param button The MCP button
+     * @param state The lamp state
+     * @param color Optional lamp color
+     * @return Status code indicating success or failure
+     */
+    ap::StatusCode setButtonLampState(MCPButton button, LampState state,
+                                       LampColor color = LampColor::GREEN);
+
+    /**
+     * @brief Get current lamp state for a button
+     * @param button The MCP button
+     * @return Current lamp state
+     */
+    MCPButtonLampState getButtonLampState(MCPButton button) const;
+
+    /**
+     * @brief Start MCP lamp test
+     * @return Status code indicating success or failure
+     *
+     * @requirement DR-FCC-06 Implement BIT capabilities
+     */
+    ap::StatusCode startLampTest();
+
+    /**
+     * @brief Stop MCP lamp test
+     * @return Status code indicating success or failure
+     */
+    ap::StatusCode stopLampTest();
+
+    /**
+     * @brief Check if lamp test is active
+     * @return True if lamp test is running
+     */
+    bool isLampTestActive() const;
+
+    /**
+     * @brief Get lamp test results
+     * @return Map of button to test result (true = passed)
+     */
+    std::map<MCPButton, bool> getLampTestResults() const;
+
+    /**
+     * @brief Synchronize lamp illumination with mode annunciations
+     * @return Status code indicating success or failure
+     *
+     * This ensures MCP button illumination matches the current annunciated
+     * mode states for compliance with SR-AFDM-05.
+     */
+    ap::StatusCode syncLampsWithAnnunciations();
+
+    /**
+     * @brief Generate lamp driver compliance report
+     * @return Formatted compliance report string
+     *
+     * @requirement PR-AFDM-03 Mode annunciation update within 0.5s
+     */
+    std::string generateLampDriverReport() const;
+
+    /**
+     * @brief Get lamp driver timing statistics
+     * @return Map of timing metrics
+     */
+    std::map<std::string, double> getLampTimingStatistics() const;
+
+    /**
+     * @brief Check if lamp updates are timing compliant
+     * @return True if all updates meet PR-AFDM-03 requirements
+     */
+    bool isLampTimingCompliant() const;
+
 private:
     MCPState state_;
     AutopilotFlightDirector* afd_{nullptr};
@@ -253,6 +379,10 @@ private:
 
     // MCP hardware fault handler
     std::unique_ptr<MCPFaultHandler> fault_handler_;
+
+    // MCP button lamp driver and controller
+    std::unique_ptr<MCPLampDriver> lamp_driver_;
+    std::unique_ptr<MCPLampController> lamp_controller_;
     
     // State change notification
     std::vector<StateChangeCallback> state_callbacks_;

@@ -72,8 +72,8 @@ enum class AutopilotMode {
     GO_AROUND,          // Go around mode
     CLIMB,              // Climb to target altitude
     DESCENT,            // Descend to target altitude
-    LNAV,               // Lateral Navigation - FMS flight plan following
-    VNAV,               // Vertical Navigation - FMS vertical profile following
+    LNAV,               // Lateral Navigation FMS flight plan following
+    VNAV,               // Vertical Navigation FMS vertical profile following
     LNAV_VNAV,          // Combined lateral and vertical FMS navigation
     APPROACH_LNAV,      // Approach mode with FMS lateral navigation
     APPROACH_VNAV,      // Approach mode with FMS vertical navigation
@@ -81,7 +81,10 @@ enum class AutopilotMode {
     LANDING,            // Landing mode during flare and touchdown
     ROLLOUT,            // Rollout mode after touchdown
     EMERGENCY_DESCENT,  // Automatic emergency descent mode
-    WINDSHEAR_ESCAPE    // Windshear escape guidance mode
+    WINDSHEAR_ESCAPE,   // Windshear escape guidance mode
+    VERTICAL_SPEED,     // Vertical speed hold mode
+    FLIGHT_LEVEL_CHANGE,// Flight level change mode (FLC)
+    NAVIGATION          // Basic navigation mode (NAV)
 };
 
 /**

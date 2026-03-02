@@ -633,4 +633,153 @@ std::map<std::string, double> ModeControlPanel::getMCPHealthMetrics() const {
     return fault_handler_->getHealthMetrics();
 }
 
+// =========================================================================
+// MCP Button Lamp Illumination Implementation
+// =========================================================================
+
+ap::StatusCode ModeControlPanel::initializeLampDriver() {
+    lamp_driver_ = std::make_unique<MCPLampDriver>();
+    ap::StatusCode result = lamp_driver_->initialize();
+    if (result != ap::StatusCode::SUCCESS) {
+        lamp_driver_.reset();
+        return result;
+    }
+
+    lamp_controller_ = std::make_unique<MCPLampController>();
+    result = lamp_controller_->initialize(lamp_driver_.get());
+    if (result != ap::StatusCode::SUCCESS) {
+        lamp_controller_.reset();
+        lamp_driver_.reset();
+        return result;
+    }
+
+    return ap::StatusCode::SUCCESS;
+}
+
+ap::StatusCode ModeControlPanel::initializeLampDriver(const MCPLampDriverConfig& config) {
+    lamp_driver_ = std::make_unique<MCPLampDriver>(config);
+    ap::StatusCode result = lamp_driver_->initialize();
+    if (result != ap::StatusCode::SUCCESS) {
+        lamp_driver_.reset();
+        return result;
+    }
+
+    lamp_controller_ = std::make_unique<MCPLampController>();
+    result = lamp_controller_->initialize(lamp_driver_.get());
+    if (result != ap::StatusCode::SUCCESS) {
+        lamp_controller_.reset();
+        lamp_driver_.reset();
+        return result;
+    }
+
+    return ap::StatusCode::SUCCESS;
+}
+
+ap::StatusCode ModeControlPanel::updateButtonIllumination() {
+    if (!lamp_controller_ || !afd_) {
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    // Get current autopilot state and update lamp illumination
+    const AutopilotState& ap_state = afd_->getCurrentState();
+    return lamp_controller_->updateFromAutopilotState(ap_state);
+}
+
+ap::StatusCode ModeControlPanel::setButtonLampState(MCPButton button, LampState state,
+                                                     LampColor color) {
+    if (!lamp_driver_) {
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    return lamp_driver_->setLampState(button, state, color);
+}
+
+MCPButtonLampState ModeControlPanel::getButtonLampState(MCPButton button) const {
+    if (!lamp_driver_) {
+        return MCPButtonLampState{};
+    }
+
+    return lamp_driver_->getLampState(button);
+}
+
+ap::StatusCode ModeControlPanel::startLampTest() {
+    if (!lamp_driver_) {
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    return lamp_driver_->startLampTest();
+}
+
+ap::StatusCode ModeControlPanel::stopLampTest() {
+    if (!lamp_driver_) {
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    return lamp_driver_->stopLampTest();
+}
+
+bool ModeControlPanel::isLampTestActive() const {
+    if (!lamp_driver_) {
+        return false;
+    }
+
+    return lamp_driver_->isLampTestActive();
+}
+
+std::map<MCPButton, bool> ModeControlPanel::getLampTestResults() const {
+    if (!lamp_driver_) {
+        return {};
+    }
+
+    return lamp_driver_->getLampTestResults();
+}
+
+ap::StatusCode ModeControlPanel::syncLampsWithAnnunciations() {
+    if (!lamp_controller_ || !annunciator_) {
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    // Get active annunciations and sync lamp states
+    std::vector<ModeAnnunciation> active_annunciations = annunciator_->getActiveAnnunciations();
+    return lamp_controller_->syncWithAnnunciations(active_annunciations);
+}
+
+std::string ModeControlPanel::generateLampDriverReport() const {
+    if (!lamp_driver_) {
+        return "MCP Lamp Driver not initialized";
+    }
+
+    return lamp_driver_->generateComplianceReport();
+}
+
+std::map<std::string, double> ModeControlPanel::getLampTimingStatistics() const {
+    std::map<std::string, double> stats;
+
+    if (lamp_controller_) {
+        stats = lamp_controller_->getTimingStatistics();
+    }
+
+    if (lamp_driver_) {
+        MCPLampDriverMetrics metrics = lamp_driver_->getMetrics();
+        stats["lamp_total_updates"] = static_cast<double>(metrics.total_updates.load());
+        stats["lamp_successful_updates"] = static_cast<double>(metrics.successful_updates.load());
+        stats["lamp_failed_updates"] = static_cast<double>(metrics.failed_updates.load());
+        stats["lamp_avg_update_time_us"] = metrics.avg_update_time_us.load();
+        stats["lamp_max_update_time_us"] = metrics.max_update_time_us.load();
+        stats["lamp_timing_compliance_rate"] = metrics.timing_compliance_rate.load();
+        stats["lamp_flash_cycles"] = static_cast<double>(metrics.flash_cycles.load());
+        stats["lamp_test_count"] = static_cast<double>(metrics.lamp_test_count.load());
+    }
+
+    return stats;
+}
+
+bool ModeControlPanel::isLampTimingCompliant() const {
+    if (!lamp_driver_) {
+        return true;  // No driver means no violations
+    }
+
+    return lamp_driver_->isTimingCompliant();
+}
+
 } // namespace pilot_interfaces

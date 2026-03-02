@@ -45,3 +45,44 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         -ftest-coverage
     )
 endif()
+
+# MCP Lamp Driver Test
+add_executable(mcp_lamp_driver_test
+    mcp_lamp_driver_test.cpp
+)
+
+target_include_directories(mcp_lamp_driver_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src/pilot_interfaces
+    ${GTEST_INCLUDE_DIRS}
+)
+
+target_link_libraries(mcp_lamp_driver_test
+    pilot_interfaces
+    afdm
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads
+)
+
+# Set C++ standard
+set_target_properties(mcp_lamp_driver_test PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+# Add to CTest
+add_test(NAME MCPLampDriverTest COMMAND mcp_lamp_driver_test)
+
+# DO-178C coverage options
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_options(mcp_lamp_driver_test PRIVATE
+        -fprofile-arcs
+        -ftest-coverage
+    )
+    target_link_options(mcp_lamp_driver_test PRIVATE
+        -fprofile-arcs
+        -ftest-coverage
+    )
+endif()

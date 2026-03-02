@@ -173,6 +173,7 @@ private:
     // Utility functions
     uint32_t getCurrentTimeMs() const;
     void updateComplianceMetrics();
+    std::string getModeName(AutopilotMode mode) const;
     
     // Constants
     static constexpr uint32_t MAX_ALERTS = 10;
