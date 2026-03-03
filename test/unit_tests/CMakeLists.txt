@@ -6,6 +6,9 @@ add_subdirectory(flight_control_computers)
 # Autopilot Flight Director
 add_subdirectory(autopilot_flight_director)
 
+# Hardware Abstraction Layer
+add_subdirectory(hal)
+
 # Sensor Interfaces & Data Fusion
 add_subdirectory(sensor_interfaces_data_fusion)
 

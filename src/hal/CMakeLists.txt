@@ -7,6 +7,8 @@ add_library(hal STATIC
     milstd1553_hal_interface.cpp
     afdx_hal_interface.cpp
     can_hal_interface.cpp
+    adc_driver.cpp
+    pressure_sensor_adc_interface.cpp
     # Platform implementations
     platform/simulation_hal.cpp
     # Future platform implementations will go here:
