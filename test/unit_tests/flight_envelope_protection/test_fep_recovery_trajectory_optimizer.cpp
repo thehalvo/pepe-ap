@@ -68,8 +68,8 @@ protected:
         speed_limit.exceeding = false;
         scenario.violated_limits.push_back(speed_limit);
 
-        // Set constraints
-        scenario.constraints.max_recovery_time_sec = 10.0;
+        // Set constraints per PR-FEP-06: recover within 5 seconds
+        scenario.constraints.max_recovery_time_sec = 5.0;
         scenario.constraints.max_altitude_loss_ft = 1000.0;
         scenario.constraints.max_g_load = 2.5;
         scenario.constraints.max_bank_angle_deg = 45.0;
@@ -115,8 +115,8 @@ protected:
         speed_limit.exceeding = true;
         scenario.violated_limits.push_back(speed_limit);
 
-        // Set constraints
-        scenario.constraints.max_recovery_time_sec = 8.0;
+        // Set constraints per PR-FEP-06: recover within 5 seconds
+        scenario.constraints.max_recovery_time_sec = 5.0;
         scenario.constraints.max_altitude_loss_ft = 1500.0;
         scenario.constraints.max_g_load = 2.5;
 

@@ -53,7 +53,7 @@ FEPRecoveryValidation::FEPRecoveryValidation()
     RecoveryValidationCriteria default_criteria;
     default_criteria.max_detection_time_ms = 200.0;
     default_criteria.max_intervention_time_ms = 200.0;
-    default_criteria.max_recovery_time_sec = 10.0;
+    default_criteria.max_recovery_time_sec = 5.0;  // PR-FEP-06: recover within 5 seconds
     default_criteria.min_recovery_margin = 0.1; // 10% margin
     default_criteria.max_altitude_loss_ft = 1000.0;
     default_criteria.max_speed_excursion_kts = 20.0;
@@ -728,7 +728,7 @@ RecoveryScenarioGenerator::generateStallRecoveryScenario(
     RecoveryValidationCriteria criteria;
     criteria.max_detection_time_ms = 200.0;
     criteria.max_intervention_time_ms = 200.0;
-    criteria.max_recovery_time_sec = 5.0 + (severity * 5.0);
+    criteria.max_recovery_time_sec = 5.0;  // PR-FEP-06: recover within 5 seconds regardless of severity
     criteria.min_recovery_margin = 0.2; // 20% margin from stall
     criteria.max_altitude_loss_ft = 500.0 + (severity * 500.0);
     criteria.max_g_excursion = 0.5;
@@ -751,7 +751,7 @@ RecoveryScenarioGenerator::generateOverspeedRecoveryScenario(
     RecoveryValidationCriteria criteria;
     criteria.max_detection_time_ms = 200.0;
     criteria.max_intervention_time_ms = 200.0;
-    criteria.max_recovery_time_sec = 8.0;
+    criteria.max_recovery_time_sec = 5.0;  // PR-FEP-06: recover within 5 seconds
     criteria.max_speed_excursion_kts = speed_excess;
     criteria.max_altitude_loss_ft = 1500.0;
 

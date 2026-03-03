@@ -33,8 +33,8 @@ FEPRecoveryTrajectoryOptimizer::FEPRecoveryTrajectoryOptimizer(
     objectives_.maximize_comfort = 0.10;
     objectives_.minimize_control_effort = 0.05;
 
-    // Set default constraints based on DO-178C Section 4.2
-    constraints_.max_recovery_time_sec = 10.0;
+    // Set default constraints per PR-FEP-06: recover within 5 seconds
+    constraints_.max_recovery_time_sec = 5.0;
     constraints_.max_altitude_loss_ft = 1000.0;
     constraints_.max_g_load = 2.5;
     constraints_.max_bank_angle_deg = 45.0;
