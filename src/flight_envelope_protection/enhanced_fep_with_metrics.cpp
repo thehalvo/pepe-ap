@@ -1,6 +1,7 @@
 #include "flight_envelope_protection.h"
 #include "fep_performance_metrics.h"
 #include "fep_safety_allocation.h"
+#include "fep_flight_data_logger.h"
 #include "timing_validation.h"
 #include "logger.h"
 #include "certification.h"
@@ -164,17 +165,40 @@ public:
         bool protection_applied = isProtectionApplied(commands, protected_commands);
         
         if (protection_applied) {
+            // Determine engagement type
+            FEPEngagementType engagement_type = determineEngagementType(commands, protected_commands);
+
             // Start performance monitoring if not already active
             if (!performance_monitor_->isMonitoringActive()) {
-                FEPEngagementType engagement_type = determineEngagementType(commands, protected_commands);
                 performance_monitor_->beginProtectionMonitoring(engagement_type, current_state_, commands);
             }
-            
+
             // Record the control protection
             performance_monitor_->recordControlProtection(commands, protected_commands);
-            
+
             // Record accuracy metrics with formal validation
             recordAccuracyMetrics();
+
+            // DR-FEP-03: Record protection activation to Flight Data Recorder
+            if (fdr_logger_ && fdr_logger_->isHealthy()) {
+                // Find the limit being protected
+                auto limits = base_fep_->getLimits();
+                for (const auto& limit : limits) {
+                    if (limit.exceeding || limit.approaching) {
+                        fdr_logger_->recordProtectionActivation(
+                            engagement_type,
+                            current_state_,
+                            commands,
+                            limit.type,
+                            limit.hard_limit,
+                            limit.current_value);
+                        break;
+                    }
+                }
+
+                // Record control override details
+                fdr_logger_->recordControlOverride(commands, protected_commands, current_state_);
+            }
         }
         
         // Calculate total response time (detection + intervention)
@@ -190,19 +214,29 @@ public:
         // Formal certification validation for 200ms timing requirement
         validateCertificationTiming(detectionTimeMs, interventionTimeMs, totalResponseTimeMs, envelopeParam);
         
+        // DR-FEP-03: Record timing compliance to FDR
+        bool meets200msRequirement = (totalResponseTimeMs <= 200.0);
+        if (fdr_logger_ && fdr_logger_->isHealthy() && protection_applied) {
+            fdr_logger_->recordTimingCompliance(
+                detectionTimeMs,
+                interventionTimeMs,
+                totalResponseTimeMs,
+                meets200msRequirement);
+        }
+
         if (totalResponseTimeMs > 200.0) {
             Logger::getInstance().log(LogLevel::ERROR,
-                "CRITICAL: FEP intervention timing violation: " + std::to_string(totalResponseTimeMs) + 
+                "CRITICAL: FEP intervention timing violation: " + std::to_string(totalResponseTimeMs) +
                 "ms exceeds 200ms requirement (Section 4.2)");
-            
+
             // Record formal certification violation
-            recordCertificationViolation("FEP-1.2", "200ms intervention timing", 
+            recordCertificationViolation("FEP-1.2", "200ms intervention timing",
                                         totalResponseTimeMs, 200.0, envelopeParam);
         }
-        
+
         if (detectionTimeMs > 50.0) {
             Logger::getInstance().log(LogLevel::WARNING,
-                "FEP detection timing concern: " + std::to_string(detectionTimeMs) + 
+                "FEP detection timing concern: " + std::to_string(detectionTimeMs) +
                 "ms may be too slow for timely intervention");
         }
         
@@ -264,7 +298,70 @@ public:
     const FEPPerformanceMonitor& getPerformanceMonitor() const {
         return *performance_monitor_;
     }
-    
+
+    /**
+     * @brief Set Flight Data Recorder interface for persistent logging per DR-FEP-03
+     * @param fdr_interface Shared pointer to Flight Data Recorder interface
+     * @return Status code indicating success or failure
+     */
+    StatusCode setFlightDataRecorder(std::shared_ptr<FlightDataRecorderInterface> fdr_interface) {
+        AP_REQUIREMENT_TRACE("DR-FEP-03", "Log all protection activations with timestamps and aircraft state");
+
+        if (!fdr_interface) {
+            Logger::getInstance().log(LogLevel::ERROR,
+                "DR-FEP-03: Cannot set null FDR interface");
+            return StatusCode::INVALID_PARAMETER;
+        }
+
+        // Create FDR logger with provided interface
+        fdr_logger_ = createFEPFlightDataLogger(fdr_interface);
+        if (!fdr_logger_) {
+            Logger::getInstance().log(LogLevel::ERROR,
+                "DR-FEP-03: Failed to create FEP Flight Data Logger");
+            return StatusCode::INITIALIZATION_FAILED;
+        }
+
+        // Initialize with default configuration
+        FEPFlightDataLoggerConfig fdr_config;
+        fdr_config.enable_activation_logging = true;
+        fdr_config.enable_parameter_logging = true;
+        fdr_config.enable_aircraft_state_logging = true;
+        fdr_config.enable_certification_logging = true;
+        fdr_config.enable_timing_logging = true;
+
+        StatusCode status = fdr_logger_->initialize(fdr_config);
+        if (status != StatusCode::OK) {
+            Logger::getInstance().log(LogLevel::ERROR,
+                "DR-FEP-03: Failed to initialize FEP Flight Data Logger");
+            fdr_logger_.reset();
+            return status;
+        }
+
+        Logger::getInstance().log(LogLevel::INFO,
+            "DR-FEP-03: FEP Flight Data Logger initialized for persistent activation logging");
+
+        return StatusCode::OK;
+    }
+
+    /**
+     * @brief Check if FDR logger is available and healthy
+     * @return true if FDR logger is available and recording
+     */
+    bool isFDRLoggingEnabled() const {
+        return fdr_logger_ && fdr_logger_->isHealthy();
+    }
+
+    /**
+     * @brief Get FDR logging compliance report per DR-FEP-03
+     * @return Compliance report string
+     */
+    std::string getFDRComplianceReport() const {
+        if (!fdr_logger_) {
+            return "FDR logging not configured";
+        }
+        return fdr_logger_->generateComplianceReport();
+    }
+
     /**
      * @brief Check if system meets all performance requirements
      * @return true if all requirements are met, false otherwise
@@ -448,13 +545,22 @@ private:
         if (!performance_monitor_->isMonitoringActive()) {
             return;
         }
-        
+
         auto limits = base_fep_->getLimits();
-        
+
         for (const auto& limit : limits) {
             if (limit.exceeding) {
                 performance_monitor_->recordLimitViolation(
                     limit.type, limit.current_value, limit.hard_limit);
+
+                // DR-FEP-03: Record limit violation to Flight Data Recorder
+                if (fdr_logger_ && fdr_logger_->isHealthy()) {
+                    fdr_logger_->recordLimitViolation(
+                        limit.type,
+                        limit.hard_limit,
+                        limit.current_value,
+                        state);
+                }
             }
         }
     }
@@ -761,10 +867,49 @@ private:
                 StatusCode status = warning_system_->deactivateWarning(warning_id);
                 if (status == StatusCode::OK) {
                     warning_active_state_[limit.type] = false;
-                    
+
                     Logger::getInstance().log(LogLevel::INFO,
-                        "Envelope violation warning deactivated: " + warning_id + 
+                        "Envelope violation warning deactivated: " + warning_id +
                         " (Current: " + std::to_string(limit.current_value) + ")");
+
+                    // DR-FEP-03: Record protection deactivation to Flight Data Recorder
+                    if (fdr_logger_ && fdr_logger_->isHealthy()) {
+                        FEPEngagementType engagement_type = mapLimitToEngagementType(limit.type);
+
+                        // Calculate recovery time if available from metrics
+                        uint32_t recovery_time_ms = 0;
+                        if (performance_monitor_->isMonitoringActive()) {
+                            auto stats = performance_monitor_->getLatestStatistics();
+                            recovery_time_ms = static_cast<uint32_t>(stats.average_recovery_time_ms);
+                        }
+
+                        fdr_logger_->recordProtectionDeactivation(
+                            engagement_type,
+                            state,
+                            true,  // Successful recovery since warning cleared
+                            recovery_time_ms);
+
+                        // End performance monitoring when all limits clear
+                        bool any_limit_active = false;
+                        for (const auto& [lt, active] : warning_active_state_) {
+                            if (active) {
+                                any_limit_active = true;
+                                break;
+                            }
+                        }
+
+                        if (!any_limit_active && performance_monitor_->isMonitoringActive()) {
+                            // Record complete engagement event to FDR
+                            uint64_t event_id = performance_monitor_->getCurrentEventId();
+                            if (event_id > 0) {
+                                FEPEngagementEvent event = metrics_collector_->getEngagementEvent(event_id);
+                                if (event.event_id > 0) {
+                                    fdr_logger_->recordEngagementEvent(event);
+                                }
+                            }
+                            performance_monitor_->endProtectionMonitoring();
+                        }
+                    }
                 }
             }
         }
@@ -1223,6 +1368,7 @@ private:
     std::shared_ptr<FlightEnvelopeProtection> base_fep_;
     std::shared_ptr<FEPPerformanceMetricsCollector> metrics_collector_;
     std::unique_ptr<FEPPerformanceMonitor> performance_monitor_;
+    std::unique_ptr<FEPFlightDataLogger> fdr_logger_;  // DR-FEP-03: Persistent activation logging
     AircraftState current_state_;
     WarningSystem* warning_system_;  // Pointer to warning system (may be external)
     std::unique_ptr<WarningSystem> owned_warning_system_;  // Owned warning system if none provided

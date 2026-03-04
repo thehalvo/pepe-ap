@@ -99,6 +99,15 @@ target_link_libraries(fep_degraded_mode_test PRIVATE
     sensor_fusion
 )
 
+# FEP Flight Data Logger unit tests (DR-FEP-03)
+add_executable(fep_flight_data_logger_test fep_flight_data_logger_test.cpp)
+target_link_libraries(fep_flight_data_logger_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    flight_envelope_protection
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
@@ -112,3 +121,4 @@ add_test(NAME test_fep_recovery_trajectory_optimizer COMMAND test_fep_recovery_t
 add_test(NAME test_fep_dynamic_margin_adjuster COMMAND test_fep_dynamic_margin_adjuster)
 add_test(NAME fep_redundant_monitoring_channels_test COMMAND fep_redundant_monitoring_channels_test)
 add_test(NAME fep_degraded_mode_test COMMAND fep_degraded_mode_test)
+add_test(NAME fep_flight_data_logger_test COMMAND fep_flight_data_logger_test)

@@ -3,6 +3,7 @@ add_library(flight_envelope_protection STATIC
     standard_fep.cpp
     fep_safety_allocation.cpp
     fep_performance_metrics.cpp
+    fep_flight_data_logger.cpp
     enhanced_fep_validation.cpp
     fep_timing_validator.cpp
     load_factor_monitor.cpp
