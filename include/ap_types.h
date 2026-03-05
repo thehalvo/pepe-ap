@@ -99,6 +99,11 @@ enum class DAL {
 };
 
 /**
+ * @brief Alias for DAL for compatibility with certification module
+ */
+using DesignAssuranceLevel = DAL;
+
+/**
  * @brief Aircraft attitude representation
  */
 struct Attitude {
@@ -434,7 +439,14 @@ enum class StatusCode {
     // Aliases for reliability tracking compatibility
     COMPONENT_ALREADY_EXISTS = ALREADY_EXISTS,
     COMPONENT_NOT_FOUND = NOT_FOUND,
-    FAILURE_EVENT_NOT_FOUND = NOT_FOUND
+    FAILURE_EVENT_NOT_FOUND = NOT_FOUND,
+
+    // Additional status codes for MC/DC coverage reporting
+    NULL_POINTER,                 // Null pointer passed to function
+    CONFIGURATION_ERROR,          // Configuration error detected
+    NOT_ACTIVE,                   // Operation not active
+    ALREADY_ACTIVE,               // Operation already active
+    FILE_ERROR                    // File I/O error
 };
 
 } // namespace ap

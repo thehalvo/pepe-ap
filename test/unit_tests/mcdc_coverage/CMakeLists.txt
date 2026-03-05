@@ -77,6 +77,21 @@ target_link_libraries(test_sps_mcdc_coverage_reporter
     ${CMAKE_THREAD_LIBS_INIT}
 )
 
+# MC/DC test for FEP MC/DC Coverage Reporter (SR-FEP-02)
+add_executable(test_fep_mcdc_coverage_reporter
+    test_fep_mcdc_coverage_reporter.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_envelope_protection/fep_mcdc_coverage_reporter.cpp
+    ${PROJECT_SOURCE_DIR}/src/flight_envelope_protection/standard_fep.cpp
+    ${PROJECT_SOURCE_DIR}/src/certification/mcdc_coverage_tool_adapter.cpp
+    ${PROJECT_SOURCE_DIR}/src/certification.cpp
+)
+
+target_link_libraries(test_fep_mcdc_coverage_reporter
+    gtest_main
+    flight_envelope_protection
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+
 # MC/DC test for Flight Control Computers
 add_executable(mcdc_fcc_test
     mcdc_fcc_test.cpp
@@ -115,6 +130,8 @@ target_link_libraries(mcdc_sensor_interface_test
 add_test(NAME MCDC_FEP_Test COMMAND mcdc_fep_test)
 add_test(NAME MCDC_SPS_Test COMMAND mcdc_sps_test)
 add_test(NAME MCDC_SPS_Comprehensive_Test COMMAND mcdc_sps_comprehensive_test)
+add_test(NAME Test_SPS_MCDC_Coverage_Reporter COMMAND test_sps_mcdc_coverage_reporter)
+add_test(NAME Test_FEP_MCDC_Coverage_Reporter COMMAND test_fep_mcdc_coverage_reporter)
 add_test(NAME MCDC_FCC_Test COMMAND mcdc_fcc_test)
 add_test(NAME MCDC_SensorInterface_Test COMMAND mcdc_sensor_interface_test)
 
@@ -144,10 +161,20 @@ set_tests_properties(MCDC_SensorInterface_Test PROPERTIES
     TIMEOUT 300
 )
 
+set_tests_properties(Test_SPS_MCDC_Coverage_Reporter PROPERTIES
+    LABELS "MCDC;DAL_A;SPS;REPORTER;SR-SP-02"
+    TIMEOUT 300
+)
+
+set_tests_properties(Test_FEP_MCDC_Coverage_Reporter PROPERTIES
+    LABELS "MCDC;DAL_A;FEP;REPORTER;SR-FEP-02"
+    TIMEOUT 300
+)
+
 # Custom target to run only MC/DC tests
 add_custom_target(run_mcdc_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --label-regex "MCDC"
-    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test mcdc_sensor_interface_test
+    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test mcdc_sensor_interface_test test_sps_mcdc_coverage_reporter test_fep_mcdc_coverage_reporter
     COMMENT "Running MC/DC coverage tests for DAL A components"
 )
 
@@ -158,6 +185,6 @@ add_custom_target(mcdc_test_and_coverage
     COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/mcdc_analysis_tool.py
             --build-dir ${CMAKE_BINARY_DIR}
             --output ${CMAKE_BINARY_DIR}/mcdc_coverage_report.json
-    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test mcdc_sensor_interface_test
+    DEPENDS mcdc_fep_test mcdc_sps_test mcdc_sps_comprehensive_test mcdc_fcc_test mcdc_sensor_interface_test test_sps_mcdc_coverage_reporter test_fep_mcdc_coverage_reporter
     COMMENT "Running MC/DC tests and generating coverage analysis"
 )

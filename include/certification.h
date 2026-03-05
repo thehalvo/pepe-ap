@@ -26,6 +26,9 @@
 namespace ap {
 namespace certification {
 
+// Import DesignAssuranceLevel from parent namespace
+using ap::DesignAssuranceLevel;
+
 /**
  * @brief Requirement verification status
  */
