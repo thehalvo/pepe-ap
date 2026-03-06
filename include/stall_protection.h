@@ -380,6 +380,36 @@ public:
      */
     void setThrustAsymmetryFactor(double factor);
 
+    /**
+     * @brief Check if pitch rate trend warning is active per FR-SP-03
+     * @requirement [FR-SP-03] Monitor pitch rates to identify approach to stall events
+     * @return true if pitch rate trend indicates potential stall approach
+     */
+    bool isPitchRateTrendWarningActive() const;
+
+    /**
+     * @brief Get pitch rate trend severity
+     * @requirement [FR-SP-03] Independent pitch rate trend monitoring
+     * @return Current pitch rate in deg/sec (filtered)
+     */
+    double getSustainedPitchRate() const;
+
+    /**
+     * @brief Get pitch acceleration (rate of change of pitch rate)
+     * @return Pitch acceleration in deg/sec^2
+     */
+    double getPitchAcceleration() const;
+
+    /**
+     * @brief Configure pitch rate trend monitoring thresholds
+     * @param sustained_rate_threshold Threshold for sustained rate warning (deg/sec)
+     * @param acceleration_threshold Threshold for acceleration warning (deg/sec^2)
+     * @param sustained_duration_sec Duration required for sustained rate (seconds)
+     */
+    void configurePitchRateTrendThresholds(double sustained_rate_threshold,
+                                            double acceleration_threshold,
+                                            double sustained_duration_sec);
+
 private:
     /**
      * @brief Calculate the stall AoA based on current flight conditions
@@ -609,6 +639,55 @@ private:
     // Pitch rate integration state
     double pitch_rate_contribution_;       // Contribution to AoA prediction
     double integrated_pitch_effect_;       // Integrated effect on AoA margin
+
+    // Independent pitch rate trend monitoring for FR-SP-03
+    // Provides standalone stall warning trigger based on pitch rate trends
+    // independent of AoA based detection
+    struct PitchRateTrendMonitor {
+        // Pitch rate history for trend analysis
+        static constexpr size_t PITCH_RATE_HISTORY_SIZE = 20;
+        std::vector<double> pitch_rate_history;           // deg/sec samples
+        std::vector<std::chrono::steady_clock::time_point> pitch_rate_times;
+
+        // Trend detection state
+        double pitch_rate_trend;              // Rate of change of pitch rate (deg/sec^2)
+        double sustained_pitch_rate;          // Filtered sustained pitch rate
+        double peak_pitch_rate;               // Maximum pitch rate in window
+        double pitch_rate_integral;           // Integrated pitch rate over window
+
+        // Warning trigger state
+        bool trend_warning_active;            // Independent trend warning triggered
+        bool sustained_rate_warning;          // Sustained high rate warning
+        bool acceleration_warning;            // Rapid pitch acceleration warning
+        std::chrono::steady_clock::time_point warning_start_time;
+        double warning_duration_sec;          // Duration warning has been active
+
+        // Detection thresholds (configurable per aircraft)
+        double sustained_rate_threshold;      // deg/sec threshold for sustained warning
+        double acceleration_threshold;        // deg/sec^2 threshold for acceleration warning
+        double trend_window_sec;              // Time window for trend analysis
+        double sustained_duration_threshold;  // Duration for sustained rate detection
+
+        // Default constructor
+        PitchRateTrendMonitor()
+            : pitch_rate_trend(0.0),
+              sustained_pitch_rate(0.0),
+              peak_pitch_rate(0.0),
+              pitch_rate_integral(0.0),
+              trend_warning_active(false),
+              sustained_rate_warning(false),
+              acceleration_warning(false),
+              warning_start_time(std::chrono::steady_clock::now()),
+              warning_duration_sec(0.0),
+              sustained_rate_threshold(4.0),      // 4 deg/sec nose up
+              acceleration_threshold(3.0),        // 3 deg/sec^2 pitch acceleration
+              trend_window_sec(2.0),              // 2 second analysis window
+              sustained_duration_threshold(1.0)   // 1 second sustained
+        {
+            pitch_rate_history.reserve(PITCH_RATE_HISTORY_SIZE);
+            pitch_rate_times.reserve(PITCH_RATE_HISTORY_SIZE);
+        }
+    } pitch_rate_trend_monitor_;
     
     // Deep stall prevention for T-tail aircraft
     bool is_t_tail_aircraft_;              // Whether aircraft has T-tail configuration
@@ -695,7 +774,41 @@ private:
      * @return Adjusted AoA margin accounting for pitch rate
      */
     double integratePitchRateEffect(const AircraftState& state, double base_margin);
-    
+
+    /**
+     * @brief Update independent pitch rate trend monitoring per FR-SP-03
+     * @requirement [FR-SP-03] Monitor pitch rates to identify approach to stall events
+     * @param state Current aircraft state
+     */
+    void updatePitchRateTrendMonitor(const AircraftState& state);
+
+    /**
+     * @brief Detect approach to stall based on pitch rate trends independent of AoA
+     * @requirement [FR-SP-03] Independent pitch rate trend monitoring
+     * @param state Current aircraft state
+     * @return true if pitch rate trend indicates approach to stall condition
+     */
+    bool detectPitchRateTrendWarning(const AircraftState& state) const;
+
+    /**
+     * @brief Calculate pitch rate acceleration (rate of change of pitch rate)
+     * @param state Current aircraft state
+     * @return Pitch acceleration in deg/sec^2
+     */
+    double calculatePitchAcceleration(const AircraftState& state) const;
+
+    /**
+     * @brief Check if pitch rate has been sustained above threshold
+     * @return true if sustained high pitch rate detected
+     */
+    bool isSustainedHighPitchRate() const;
+
+    /**
+     * @brief Get the pitch rate trend warning severity level
+     * @return Protection state based on pitch rate trend analysis
+     */
+    StallProtectionState getPitchRateTrendSeverity() const;
+
     // Hardware interface members
     std::unique_ptr<class StickPusherInterface> stick_pusher_hw_;
     std::unique_ptr<class StickShakerInterface> stick_shaker_hw_;

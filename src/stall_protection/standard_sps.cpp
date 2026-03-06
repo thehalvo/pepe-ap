@@ -99,6 +99,14 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     nuisance_prevention_.rapid_activation_count = 0;
     nuisance_prevention_.in_turbulence = false;
 
+    // FR-SP-03: Initialize pitch rate trend monitor
+    // The struct has a default constructor that sets thresholds
+    // Reserve space for history vectors
+    pitch_rate_trend_monitor_.pitch_rate_history.reserve(
+        PitchRateTrendMonitor::PITCH_RATE_HISTORY_SIZE);
+    pitch_rate_trend_monitor_.pitch_rate_times.reserve(
+        PitchRateTrendMonitor::PITCH_RATE_HISTORY_SIZE);
+
     // DR-SP-04: Initialize airspeed backup stall warning state
     airspeed_backup_state_.active = false;
     airspeed_backup_state_.warning_triggered = false;
@@ -197,6 +205,19 @@ StatusCode StandardSPS::initialize() {
     airspeed_backup_state_.airspeed_history.clear();
     airspeed_backup_state_.airspeed_time_history.clear();
 
+    // FR-SP-03: Reset pitch rate trend monitor state
+    pitch_rate_trend_monitor_.pitch_rate_history.clear();
+    pitch_rate_trend_monitor_.pitch_rate_times.clear();
+    pitch_rate_trend_monitor_.pitch_rate_trend = 0.0;
+    pitch_rate_trend_monitor_.sustained_pitch_rate = 0.0;
+    pitch_rate_trend_monitor_.peak_pitch_rate = 0.0;
+    pitch_rate_trend_monitor_.pitch_rate_integral = 0.0;
+    pitch_rate_trend_monitor_.trend_warning_active = false;
+    pitch_rate_trend_monitor_.sustained_rate_warning = false;
+    pitch_rate_trend_monitor_.acceleration_warning = false;
+    pitch_rate_trend_monitor_.warning_start_time = std::chrono::steady_clock::now();
+    pitch_rate_trend_monitor_.warning_duration_sec = 0.0;
+
     // Initialize warnings if warning system is available
     if (warning_system_) {
         StatusCode status = initializeWarnings();
@@ -271,6 +292,10 @@ StatusCode StandardSPS::update(const AircraftState& state) {
 
     // Update approach phase status
     updateApproachPhaseStatus(state);
+
+    // FR-SP-03: Update independent pitch rate trend monitoring
+    // This provides standalone stall warning capability based on pitch rate trends
+    updatePitchRateTrendMonitor(state);
 
     // DR-SP-04: Update airspeed backup stall warning state
     // This must be called before AOA-based detection to track airspeed trends
@@ -366,8 +391,31 @@ StatusCode StandardSPS::update(const AircraftState& state) {
             // Normal operation
             state_ = StallProtectionState::NORMAL;
         }
+
+        // FR-SP-03: Independent pitch rate trend monitoring can escalate state
+        // This allows pitch rate trends to trigger warnings independently of AoA
+        if (pitch_rate_trend_monitor_.trend_warning_active) {
+            StallProtectionState pitch_rate_severity = getPitchRateTrendSeverity();
+
+            // Pitch rate trend can escalate state but not downgrade it
+            // This ensures that if AoA already indicates a warning, we don't clear it
+            // based on pitch rate alone, but we can elevate NORMAL to APPROACHING_STALL
+            // or APPROACHING_STALL to STALL_WARNING based on pitch rate trends
+            if (static_cast<int>(pitch_rate_severity) > static_cast<int>(state_)) {
+                StallProtectionState previous_state_for_log = state_;
+                state_ = pitch_rate_severity;
+
+                std::cout << "FR-SP-03: State escalated by pitch rate trend from "
+                          << static_cast<int>(previous_state_for_log) << " to "
+                          << static_cast<int>(state_) << std::endl;
+                std::cout << "  Sustained pitch rate: "
+                          << pitch_rate_trend_monitor_.sustained_pitch_rate << " deg/s" << std::endl;
+                std::cout << "  Pitch acceleration: "
+                          << pitch_rate_trend_monitor_.pitch_rate_trend << " deg/s^2" << std::endl;
+            }
+        }
     }
-    
+
     auto detection_time = std::chrono::steady_clock::now() - detection_start;
     double detectionTimeMs = std::chrono::duration<double, std::milli>(detection_time).count();
     timingValidator.recordPhase("stall_detection_complete");
@@ -2765,6 +2813,330 @@ double AirspeedBackupStallWarningCalculator::estimateStallSpeed(
     }
 
     return clean_stall_speed_kts * flap_factor * gear_factor * altitude_factor;
+}
+
+// ===========================================================================
+// FR-SP-03: Independent Pitch Rate Trend Monitoring Implementation
+// ===========================================================================
+
+void StandardSPS::updatePitchRateTrendMonitor(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("FR-SP-03", "Update independent pitch rate trend monitoring");
+
+    auto current_time = std::chrono::steady_clock::now();
+
+    // Add current pitch rate to history
+    pitch_rate_trend_monitor_.pitch_rate_history.push_back(state.pitch_rate);
+    pitch_rate_trend_monitor_.pitch_rate_times.push_back(current_time);
+
+    // Maintain history size
+    while (pitch_rate_trend_monitor_.pitch_rate_history.size() >
+           PitchRateTrendMonitor::PITCH_RATE_HISTORY_SIZE) {
+        pitch_rate_trend_monitor_.pitch_rate_history.erase(
+            pitch_rate_trend_monitor_.pitch_rate_history.begin());
+        pitch_rate_trend_monitor_.pitch_rate_times.erase(
+            pitch_rate_trend_monitor_.pitch_rate_times.begin());
+    }
+
+    // Need minimum samples for trend analysis
+    if (pitch_rate_trend_monitor_.pitch_rate_history.size() < 3) {
+        return;
+    }
+
+    // Calculate filtered sustained pitch rate using exponential moving average
+    constexpr double alpha = 0.3;  // Filter coefficient
+    pitch_rate_trend_monitor_.sustained_pitch_rate =
+        alpha * state.pitch_rate +
+        (1.0 - alpha) * pitch_rate_trend_monitor_.sustained_pitch_rate;
+
+    // Track peak pitch rate in the window
+    pitch_rate_trend_monitor_.peak_pitch_rate = 0.0;
+    for (const auto& rate : pitch_rate_trend_monitor_.pitch_rate_history) {
+        if (rate > pitch_rate_trend_monitor_.peak_pitch_rate) {
+            pitch_rate_trend_monitor_.peak_pitch_rate = rate;
+        }
+    }
+
+    // Calculate pitch rate trend (pitch acceleration) using linear regression
+    pitch_rate_trend_monitor_.pitch_rate_trend = calculatePitchAcceleration(state);
+
+    // Calculate integrated pitch rate (area under curve)
+    pitch_rate_trend_monitor_.pitch_rate_integral = 0.0;
+    for (size_t i = 1; i < pitch_rate_trend_monitor_.pitch_rate_history.size(); ++i) {
+        double dt = std::chrono::duration<double>(
+            pitch_rate_trend_monitor_.pitch_rate_times[i] -
+            pitch_rate_trend_monitor_.pitch_rate_times[i - 1]).count();
+        double avg_rate = (pitch_rate_trend_monitor_.pitch_rate_history[i] +
+                          pitch_rate_trend_monitor_.pitch_rate_history[i - 1]) / 2.0;
+        pitch_rate_trend_monitor_.pitch_rate_integral += avg_rate * dt;
+    }
+
+    // Detect sustained high pitch rate
+    bool previously_sustained = pitch_rate_trend_monitor_.sustained_rate_warning;
+    pitch_rate_trend_monitor_.sustained_rate_warning = isSustainedHighPitchRate();
+
+    // Detect rapid pitch acceleration
+    pitch_rate_trend_monitor_.acceleration_warning =
+        pitch_rate_trend_monitor_.pitch_rate_trend >
+        pitch_rate_trend_monitor_.acceleration_threshold;
+
+    // Determine overall trend warning
+    bool new_trend_warning = detectPitchRateTrendWarning(state);
+
+    // Handle warning state transitions
+    if (new_trend_warning && !pitch_rate_trend_monitor_.trend_warning_active) {
+        // Warning becoming active
+        pitch_rate_trend_monitor_.trend_warning_active = true;
+        pitch_rate_trend_monitor_.warning_start_time = current_time;
+        pitch_rate_trend_monitor_.warning_duration_sec = 0.0;
+
+        std::string reason;
+        if (pitch_rate_trend_monitor_.sustained_rate_warning) {
+            reason = "Sustained high nose-up pitch rate";
+        } else if (pitch_rate_trend_monitor_.acceleration_warning) {
+            reason = "Rapid pitch acceleration";
+        } else {
+            reason = "Pitch rate trend indicates approach to stall";
+        }
+
+        std::cout << "FR-SP-03: PITCH RATE TREND WARNING TRIGGERED" << std::endl;
+        std::cout << "  Reason: " << reason << std::endl;
+        std::cout << "  Sustained pitch rate: " << pitch_rate_trend_monitor_.sustained_pitch_rate
+                  << " deg/s" << std::endl;
+        std::cout << "  Pitch acceleration: " << pitch_rate_trend_monitor_.pitch_rate_trend
+                  << " deg/s^2" << std::endl;
+        std::cout << "  Peak pitch rate: " << pitch_rate_trend_monitor_.peak_pitch_rate
+                  << " deg/s" << std::endl;
+
+        // Activate warning via warning system if available
+        if (warning_system_ && warnings_initialized_) {
+            std::unordered_map<std::string, std::string> context;
+            context["reason"] = reason;
+            context["sustained_pitch_rate"] =
+                std::to_string(pitch_rate_trend_monitor_.sustained_pitch_rate);
+            context["pitch_acceleration"] =
+                std::to_string(pitch_rate_trend_monitor_.pitch_rate_trend);
+            context["peak_pitch_rate"] =
+                std::to_string(pitch_rate_trend_monitor_.peak_pitch_rate);
+            warning_system_->activateWarning("PITCH_RATE_TREND_WARNING", context);
+        }
+
+    } else if (!new_trend_warning && pitch_rate_trend_monitor_.trend_warning_active) {
+        // Warning cleared
+        pitch_rate_trend_monitor_.trend_warning_active = false;
+
+        double warning_duration = std::chrono::duration<double>(
+            current_time - pitch_rate_trend_monitor_.warning_start_time).count();
+
+        std::cout << "FR-SP-03: Pitch rate trend warning cleared after "
+                  << warning_duration << " seconds" << std::endl;
+
+        if (warning_system_ && warnings_initialized_) {
+            warning_system_->deactivateWarning("PITCH_RATE_TREND_WARNING");
+        }
+    }
+
+    // Update warning duration if active
+    if (pitch_rate_trend_monitor_.trend_warning_active) {
+        pitch_rate_trend_monitor_.warning_duration_sec = std::chrono::duration<double>(
+            current_time - pitch_rate_trend_monitor_.warning_start_time).count();
+    }
+}
+
+bool StandardSPS::detectPitchRateTrendWarning(const AircraftState& state) const {
+    AP_REQUIREMENT_TRACE("FR-SP-03", "Detect approach to stall based on pitch rate trends");
+
+    // Skip detection at very low airspeeds where pitch rate is less relevant
+    if (state.airspeed < 60.0) {
+        return false;
+    }
+
+    // Check multiple criteria for pitch rate trend warning
+
+    // Criterion 1: Sustained high positive pitch rate
+    // This indicates aggressive pull-up that could lead to stall
+    bool sustained_warning = pitch_rate_trend_monitor_.sustained_rate_warning;
+
+    // Criterion 2: Rapid pitch acceleration (increasing pitch rate)
+    // This indicates rapidly worsening situation
+    bool acceleration_warning = pitch_rate_trend_monitor_.acceleration_warning;
+
+    // Criterion 3: High integrated pitch effect
+    // This indicates cumulative nose-up trend over time window
+    bool integrated_warning =
+        pitch_rate_trend_monitor_.pitch_rate_integral >
+        (pitch_rate_trend_monitor_.trend_window_sec *
+         pitch_rate_trend_monitor_.sustained_rate_threshold * 0.7);
+
+    // Criterion 4: Peak pitch rate combined with current rate
+    // Detects situation where pilot is in aggressive pull-up maneuver
+    bool peak_rate_warning =
+        pitch_rate_trend_monitor_.peak_pitch_rate >
+        (pitch_rate_trend_monitor_.sustained_rate_threshold * 1.5) &&
+        pitch_rate_trend_monitor_.sustained_pitch_rate >
+        (pitch_rate_trend_monitor_.sustained_rate_threshold * 0.5);
+
+    // Criterion 5: Low airspeed combined with any pitch-up
+    // More conservative at lower speeds
+    bool low_speed_pitch_warning = false;
+    if (state.airspeed < 120.0 && filtered_aoa_margin_ < warning_margin_ * 2.0) {
+        // At low speeds and moderate AoA, be more sensitive to pitch-up
+        low_speed_pitch_warning =
+            pitch_rate_trend_monitor_.sustained_pitch_rate >
+            (pitch_rate_trend_monitor_.sustained_rate_threshold * 0.5);
+    }
+
+    // Trigger warning if primary criteria met or combination of secondary criteria
+    bool warning_triggered = false;
+
+    // Primary triggers (any single condition)
+    if (sustained_warning && acceleration_warning) {
+        // Both sustained rate AND acceleration: definite warning
+        warning_triggered = true;
+    } else if (acceleration_warning &&
+               pitch_rate_trend_monitor_.pitch_rate_trend >
+               pitch_rate_trend_monitor_.acceleration_threshold * 1.5) {
+        // Very rapid acceleration alone
+        warning_triggered = true;
+    } else if (sustained_warning && integrated_warning) {
+        // Sustained high rate with significant integral
+        warning_triggered = true;
+    }
+
+    // Secondary triggers (combinations)
+    int warning_count = 0;
+    if (sustained_warning) warning_count++;
+    if (acceleration_warning) warning_count++;
+    if (integrated_warning) warning_count++;
+    if (peak_rate_warning) warning_count++;
+    if (low_speed_pitch_warning) warning_count++;
+
+    if (warning_count >= 3) {
+        warning_triggered = true;
+    }
+
+    return warning_triggered;
+}
+
+double StandardSPS::calculatePitchAcceleration(const AircraftState& state) const {
+    const auto& history = pitch_rate_trend_monitor_.pitch_rate_history;
+    const auto& time_history = pitch_rate_trend_monitor_.pitch_rate_times;
+
+    if (history.size() < 3) {
+        return 0.0;
+    }
+
+    // Use linear regression to find pitch rate trend (acceleration)
+    size_t n = history.size();
+    double sum_t = 0.0, sum_r = 0.0, sum_tr = 0.0, sum_t2 = 0.0;
+
+    auto base_time = time_history[0];
+    for (size_t i = 0; i < n; ++i) {
+        double t = std::chrono::duration<double>(time_history[i] - base_time).count();
+        double r = history[i];
+
+        sum_t += t;
+        sum_r += r;
+        sum_tr += t * r;
+        sum_t2 += t * t;
+    }
+
+    double denom = n * sum_t2 - sum_t * sum_t;
+    if (std::abs(denom) < 1e-6) {
+        return 0.0;
+    }
+
+    // Slope = pitch acceleration in deg/s^2
+    double slope = (n * sum_tr - sum_t * sum_r) / denom;
+    return slope;
+}
+
+bool StandardSPS::isSustainedHighPitchRate() const {
+    const auto& history = pitch_rate_trend_monitor_.pitch_rate_history;
+    const auto& time_history = pitch_rate_trend_monitor_.pitch_rate_times;
+
+    if (history.size() < 5) {
+        return false;
+    }
+
+    // Check how long pitch rate has been above threshold
+    double sustained_duration = 0.0;
+    double threshold = pitch_rate_trend_monitor_.sustained_rate_threshold;
+
+    for (size_t i = 1; i < history.size(); ++i) {
+        if (history[i] > threshold && history[i - 1] > threshold) {
+            double dt = std::chrono::duration<double>(
+                time_history[i] - time_history[i - 1]).count();
+            sustained_duration += dt;
+        } else {
+            // Reset if we drop below threshold
+            sustained_duration = 0.0;
+        }
+    }
+
+    return sustained_duration >= pitch_rate_trend_monitor_.sustained_duration_threshold;
+}
+
+StallProtectionState StandardSPS::getPitchRateTrendSeverity() const {
+    if (!pitch_rate_trend_monitor_.trend_warning_active) {
+        return StallProtectionState::NORMAL;
+    }
+
+    // Determine severity based on pitch rate magnitude and acceleration
+    double sustained_rate = pitch_rate_trend_monitor_.sustained_pitch_rate;
+    double acceleration = pitch_rate_trend_monitor_.pitch_rate_trend;
+    double threshold = pitch_rate_trend_monitor_.sustained_rate_threshold;
+    double accel_threshold = pitch_rate_trend_monitor_.acceleration_threshold;
+
+    // Critical: Very high sustained rate or rapid acceleration
+    if (sustained_rate > threshold * 2.0 ||
+        acceleration > accel_threshold * 2.0) {
+        return StallProtectionState::STALL_WARNING;
+    }
+
+    // Warning: High sustained rate or significant acceleration
+    if (sustained_rate > threshold * 1.5 ||
+        acceleration > accel_threshold * 1.5) {
+        return StallProtectionState::APPROACHING_STALL;
+    }
+
+    // Early warning: Above threshold
+    return StallProtectionState::APPROACHING_STALL;
+}
+
+bool StandardSPS::isPitchRateTrendWarningActive() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pitch_rate_trend_monitor_.trend_warning_active;
+}
+
+double StandardSPS::getSustainedPitchRate() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pitch_rate_trend_monitor_.sustained_pitch_rate;
+}
+
+double StandardSPS::getPitchAcceleration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pitch_rate_trend_monitor_.pitch_rate_trend;
+}
+
+void StandardSPS::configurePitchRateTrendThresholds(double sustained_rate_threshold,
+                                                     double acceleration_threshold,
+                                                     double sustained_duration_sec) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    pitch_rate_trend_monitor_.sustained_rate_threshold =
+        std::max(1.0, std::min(10.0, sustained_rate_threshold));
+    pitch_rate_trend_monitor_.acceleration_threshold =
+        std::max(0.5, std::min(10.0, acceleration_threshold));
+    pitch_rate_trend_monitor_.sustained_duration_threshold =
+        std::max(0.5, std::min(5.0, sustained_duration_sec));
+
+    std::cout << "FR-SP-03: Pitch rate trend thresholds configured:" << std::endl;
+    std::cout << "  Sustained rate threshold: "
+              << pitch_rate_trend_monitor_.sustained_rate_threshold << " deg/s" << std::endl;
+    std::cout << "  Acceleration threshold: "
+              << pitch_rate_trend_monitor_.acceleration_threshold << " deg/s^2" << std::endl;
+    std::cout << "  Sustained duration: "
+              << pitch_rate_trend_monitor_.sustained_duration_threshold << " s" << std::endl;
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
