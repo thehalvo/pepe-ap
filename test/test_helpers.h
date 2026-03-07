@@ -137,6 +137,17 @@ inline AircraftState createDefaultAircraftState() {
     state.sensor_status.all_aoa_invalid = false;
     state.sensor_status.any_airspeed_valid = true;
 
+    // SR-SP-05: Triplex AoA sensor values (default to same as angle_of_attack)
+    state.sensor_status.aoa_primary_deg = state.angle_of_attack;
+    state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
+    state.sensor_status.aoa_tertiary_deg = 0.0;  // Tertiary not installed by default
+    state.sensor_status.aoa_computed_deg = 0.0;
+
+    // AoA sensor quality factors
+    state.sensor_status.aoa_primary_quality = 1.0;
+    state.sensor_status.aoa_secondary_quality = 1.0;
+    state.sensor_status.aoa_tertiary_quality = 0.0;
+
     return state;
 }
 

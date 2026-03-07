@@ -6,6 +6,8 @@
 #include "actuator_interface.h"
 #include "data_fusion.h"
 #include "stick_pusher_force_calibration.h"
+#include "sensor_voting_algorithms.h"
+#include "sensor_redundancy.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -153,6 +155,25 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     
     // Set initial configuration to clean
     current_config_data_ = configuration_data_[0];
+
+    // SR-SP-05: Initialize AoA sensor voting for redundant sensing
+    aoa_sensor_voter_ = std::make_unique<SensorVotingAlgorithms>();
+    SensorVotingAlgorithms::VotingConfiguration voting_config;
+    voting_config.threshold_percent = 2.0;  // 2% threshold for AoA disagreement
+    voting_config.min_valid_sensors = 2;     // Require at least 2 valid sensors
+    voting_config.enable_adaptive_thresholds = true;
+    voting_config.enable_fault_accommodation = true;
+    voting_config.min_confidence_required = 0.7;
+    aoa_sensor_voter_->initialize(voting_config);
+
+    // Initialize AoA voting configuration
+    aoa_voting_config_.disagreement_threshold_deg = 2.0;
+    aoa_voting_config_.min_sensors_required = 2;
+    aoa_voting_config_.use_conservative_near_stall = true;
+    aoa_voting_config_.near_stall_margin_deg = 3.0;
+
+    // Initialize AoA voting result
+    aoa_voting_result_ = AoASensorVotingResult();
 }
 
 StatusCode StandardSPS::initialize() {
@@ -301,6 +322,24 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     // This must be called before AOA-based detection to track airspeed trends
     updateAirspeedBackupWarning(state);
 
+    // SR-SP-05: Perform AoA sensor voting and cross-check for redundant sensing
+    // This must be called before any AoA based stall detection to ensure we use
+    // the voted/validated AoA value from triplex sensor inputs
+    if (!areAllAoASensorsInvalid(state)) {
+        aoa_voting_result_ = performAoASensorVoting(state);
+
+        // Handle sensor disagreement if detected
+        if (!aoa_voting_result_.sensors_in_agreement) {
+            handleAoASensorDisagreement(aoa_voting_result_, state);
+        }
+
+        // Log degraded mode operation
+        if (aoa_voting_result_.degraded_mode) {
+            std::cout << "SR-SP-05: Operating in degraded AoA sensor mode with "
+                      << aoa_voting_result_.valid_sensor_count << " sensors" << std::endl;
+        }
+    }
+
     // Check for deep stall condition if T-tail aircraft
     if (is_t_tail_aircraft_) {
         deep_stall_detected_ = detectDeepStall(state);
@@ -348,7 +387,24 @@ StatusCode StandardSPS::update(const AircraftState& state) {
 
     } else {
         // Normal AOA-based stall detection
-        aoa_margin_ = calculateAoAMargin(state);
+        // SR-SP-05: Use voted AoA value from sensor voting when available
+        // This ensures we use the cross-checked triplex sensor value for stall detection
+        if (aoa_voting_result_.voting_valid && aoa_voting_result_.confidence >= 0.7) {
+            // Calculate stall AoA and use voted AoA for margin
+            double stall_aoa = calculateStallAoA(state);
+            aoa_margin_ = stall_aoa - aoa_voting_result_.voted_aoa_deg;
+
+            // Log use of voted AoA for traceability
+            if (std::abs(aoa_voting_result_.voted_aoa_deg - state.angle_of_attack) > 0.5) {
+                std::cout << "SR-SP-05: Using voted AoA " << aoa_voting_result_.voted_aoa_deg
+                          << " deg (state: " << state.angle_of_attack << " deg, diff: "
+                          << std::abs(aoa_voting_result_.voted_aoa_deg - state.angle_of_attack)
+                          << " deg)" << std::endl;
+            }
+        } else {
+            // Fallback to single sensor value if voting not valid
+            aoa_margin_ = calculateAoAMargin(state);
+        }
 
         // Integrate pitch rate effect into AoA margin calculation
         double pitch_adjusted_margin = integratePitchRateEffect(state, aoa_margin_);
@@ -3137,6 +3193,307 @@ void StandardSPS::configurePitchRateTrendThresholds(double sustained_rate_thresh
               << pitch_rate_trend_monitor_.acceleration_threshold << " deg/s^2" << std::endl;
     std::cout << "  Sustained duration: "
               << pitch_rate_trend_monitor_.sustained_duration_threshold << " s" << std::endl;
+}
+
+// SR-SP-05: AoA Sensor Voting Implementation
+// These methods implement redundant AoA sensing for stall detection per SR-SP-05
+
+AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("SR-SP-05", "Perform AoA sensor voting for redundant sensing");
+
+    auto voting_start = std::chrono::steady_clock::now();
+    AoASensorVotingResult result;
+    result.voting_time = voting_start;
+
+    // Build sensor measurements from aircraft state
+    std::vector<SensorMeasurement> measurements = buildAoASensorMeasurements(state);
+
+    // Count valid sensors
+    result.valid_sensor_count = 0;
+    for (const auto& m : measurements) {
+        if (m.is_valid && m.health != SensorHealth::FAILED) {
+            result.valid_sensor_count++;
+        }
+    }
+
+    // Check minimum sensor requirement
+    if (result.valid_sensor_count < aoa_voting_config_.min_sensors_required) {
+        result.voting_valid = false;
+        result.degraded_mode = true;
+        result.confidence = 0.0;
+        result.fault_description = "Insufficient valid AoA sensors for voting";
+
+        // Use single available sensor if any
+        for (const auto& m : measurements) {
+            if (m.is_valid && m.health != SensorHealth::FAILED) {
+                result.voted_aoa_deg = m.value;
+                result.confidence = 0.5;  // Reduced confidence for single sensor
+                break;
+            }
+        }
+
+        auto voting_end = std::chrono::steady_clock::now();
+        result.voting_duration_us = std::chrono::duration<double, std::micro>(
+            voting_end - voting_start).count();
+
+        return result;
+    }
+
+    // Determine if near stall condition for conservative voting
+    bool near_stall = isNearStallCondition(state);
+
+    // Perform voting using SensorVotingAlgorithms
+    SensorVotingAlgorithms::VotingResult voting_result;
+
+    if (aoa_sensor_voter_) {
+        // Use specialized AoA voting which selects most conservative value near stall
+        voting_result = SpecializedSensorVoting::aoaVoting(measurements, near_stall);
+    } else {
+        // Fallback: Simple median or average
+        double sum = 0.0;
+        int count = 0;
+        for (const auto& m : measurements) {
+            if (m.is_valid && m.health != SensorHealth::FAILED) {
+                sum += m.value;
+                count++;
+            }
+        }
+        voting_result.voted_value = (count > 0) ? sum / count : 0.0;
+        voting_result.confidence = (count >= 2) ? 0.8 : 0.5;
+    }
+
+    // Populate result
+    result.voted_aoa_deg = voting_result.voted_value;
+    result.confidence = voting_result.confidence;
+    result.voting_valid = (result.confidence >= 0.5);
+    result.algorithm_used = voting_result.algorithm_used;
+    result.degraded_mode = (result.valid_sensor_count < 3);
+
+    // Track sensor contributions
+    result.primary_contributed = state.sensor_status.aoa_primary_valid;
+    result.secondary_contributed = state.sensor_status.aoa_secondary_valid;
+    result.tertiary_contributed = state.sensor_status.aoa_tertiary_valid;
+
+    // Check sensor agreement
+    if (!validateAoASensorCrossCheck(state)) {
+        result.sensors_in_agreement = false;
+        result.fault_detected = true;
+
+        // Calculate max disagreement
+        double max_val = std::numeric_limits<double>::lowest();
+        double min_val = std::numeric_limits<double>::max();
+        for (const auto& m : measurements) {
+            if (m.is_valid && m.health != SensorHealth::FAILED) {
+                max_val = std::max(max_val, m.value);
+                min_val = std::min(min_val, m.value);
+            }
+        }
+        result.max_disagreement_deg = max_val - min_val;
+
+        // Find rejected sensor (the outlier)
+        double mean = result.voted_aoa_deg;
+        double max_deviation = 0.0;
+        for (const auto& m : measurements) {
+            if (m.is_valid) {
+                double deviation = std::abs(m.value - mean);
+                if (deviation > max_deviation) {
+                    max_deviation = deviation;
+                    result.rejected_sensor = m.sensor_id;
+                }
+            }
+        }
+        result.fault_description = "AoA sensor disagreement detected: " +
+                                    std::to_string(result.max_disagreement_deg) + " deg";
+    } else {
+        result.sensors_in_agreement = true;
+    }
+
+    auto voting_end = std::chrono::steady_clock::now();
+    result.voting_duration_us = std::chrono::duration<double, std::micro>(
+        voting_end - voting_start).count();
+
+    return result;
+}
+
+bool StandardSPS::validateAoASensorCrossCheck(const AircraftState& state) const {
+    AP_REQUIREMENT_TRACE("SR-SIF-06", "Validate AoA sensor cross-check for redundant inputs");
+
+    const auto& ss = state.sensor_status;
+
+    // Collect valid sensor values
+    std::vector<double> values;
+    if (ss.aoa_primary_valid) {
+        values.push_back(ss.aoa_primary_deg);
+    }
+    if (ss.aoa_secondary_valid) {
+        values.push_back(ss.aoa_secondary_deg);
+    }
+    if (ss.aoa_tertiary_valid) {
+        values.push_back(ss.aoa_tertiary_deg);
+    }
+
+    // Need at least 2 sensors for cross-check
+    if (values.size() < 2) {
+        return true;  // Cannot cross-check with single sensor
+    }
+
+    // Check pairwise disagreement
+    for (size_t i = 0; i < values.size(); ++i) {
+        for (size_t j = i + 1; j < values.size(); ++j) {
+            double disagreement = std::abs(values[i] - values[j]);
+            if (disagreement > aoa_voting_config_.disagreement_threshold_deg) {
+                return false;  // Sensors disagree beyond threshold
+            }
+        }
+    }
+
+    return true;
+}
+
+std::vector<SensorMeasurement> StandardSPS::buildAoASensorMeasurements(
+    const AircraftState& state) const {
+
+    std::vector<SensorMeasurement> measurements;
+    const auto& ss = state.sensor_status;
+    auto now = std::chrono::steady_clock::now();
+
+    // Primary AoA sensor
+    SensorMeasurement primary;
+    primary.sensor_id = "AOA_PRIMARY";
+    primary.value = ss.aoa_primary_deg;
+    primary.uncertainty = 0.5;  // Typical uncertainty +/- 0.5 deg
+    primary.health = ss.aoa_primary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+    primary.timestamp = now;
+    primary.quality_factor = ss.aoa_primary_quality;
+    primary.is_valid = ss.aoa_primary_valid;
+    measurements.push_back(primary);
+
+    // Secondary AoA sensor
+    SensorMeasurement secondary;
+    secondary.sensor_id = "AOA_SECONDARY";
+    secondary.value = ss.aoa_secondary_deg;
+    secondary.uncertainty = 0.5;
+    secondary.health = ss.aoa_secondary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+    secondary.timestamp = now;
+    secondary.quality_factor = ss.aoa_secondary_quality;
+    secondary.is_valid = ss.aoa_secondary_valid;
+    measurements.push_back(secondary);
+
+    // Tertiary AoA sensor (if installed)
+    if (ss.aoa_tertiary_valid || ss.aoa_tertiary_quality > 0.0) {
+        SensorMeasurement tertiary;
+        tertiary.sensor_id = "AOA_TERTIARY";
+        tertiary.value = ss.aoa_tertiary_deg;
+        tertiary.uncertainty = 0.5;
+        tertiary.health = ss.aoa_tertiary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+        tertiary.timestamp = now;
+        tertiary.quality_factor = ss.aoa_tertiary_quality;
+        tertiary.is_valid = ss.aoa_tertiary_valid;
+        measurements.push_back(tertiary);
+    }
+
+    return measurements;
+}
+
+void StandardSPS::handleAoASensorDisagreement(const AoASensorVotingResult& result,
+                                               const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("SR-SIF-07", "Handle AoA sensor disagreement detection");
+
+    // Log the disagreement for maintenance and analysis
+    std::cout << "WARNING: AoA sensor disagreement detected" << std::endl;
+    std::cout << "  Max disagreement: " << result.max_disagreement_deg << " deg" << std::endl;
+    std::cout << "  Rejected sensor: " << result.rejected_sensor << std::endl;
+    std::cout << "  Voted AoA: " << result.voted_aoa_deg << " deg" << std::endl;
+    std::cout << "  Confidence: " << result.confidence << std::endl;
+
+    // Activate warning if disagreement is significant
+    if (result.max_disagreement_deg > aoa_voting_config_.disagreement_threshold_deg * 2.0) {
+        if (warning_system_ && warnings_initialized_) {
+            std::unordered_map<std::string, std::string> context;
+            context["disagreement_deg"] = std::to_string(result.max_disagreement_deg);
+            context["rejected_sensor"] = result.rejected_sensor;
+            context["voted_aoa"] = std::to_string(result.voted_aoa_deg);
+
+            warning_system_->activateWarning("AOA_SENSOR_DISAGREE", context);
+        }
+    }
+
+    // Record in metrics for certification
+    if (metrics_) {
+        // Metrics would be recorded here for DO-178C compliance
+    }
+}
+
+bool StandardSPS::isNearStallCondition(const AircraftState& state) const {
+    // Calculate current AoA margin using the single sensor value
+    // This is used to determine if we need conservative voting
+    double stall_aoa = calculateStallAoA(state);
+    double current_margin = stall_aoa - state.angle_of_attack;
+
+    return (current_margin < aoa_voting_config_.near_stall_margin_deg);
+}
+
+AoASensorVotingResult StandardSPS::getAoASensorVotingResult() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return aoa_voting_result_;
+}
+
+double StandardSPS::getVotedAoA() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (aoa_voting_result_.voting_valid) {
+        return aoa_voting_result_.voted_aoa_deg;
+    }
+    return current_state_.angle_of_attack;  // Fallback to single sensor
+}
+
+double StandardSPS::getAoASensorVotingConfidence() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return aoa_voting_result_.confidence;
+}
+
+bool StandardSPS::areAoASensorsInAgreement() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return aoa_voting_result_.sensors_in_agreement;
+}
+
+bool StandardSPS::isAoASensorDegradedMode() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return aoa_voting_result_.degraded_mode;
+}
+
+int StandardSPS::getValidAoASensorCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return aoa_voting_result_.valid_sensor_count;
+}
+
+void StandardSPS::configureAoASensorVoting(double disagreement_threshold_deg,
+                                            int min_sensors_required,
+                                            bool use_conservative_near_stall) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    aoa_voting_config_.disagreement_threshold_deg =
+        std::max(0.5, std::min(5.0, disagreement_threshold_deg));
+    aoa_voting_config_.min_sensors_required =
+        std::max(1, std::min(3, min_sensors_required));
+    aoa_voting_config_.use_conservative_near_stall = use_conservative_near_stall;
+
+    // Reconfigure the voter if it exists
+    if (aoa_sensor_voter_) {
+        SensorVotingAlgorithms::VotingConfiguration config;
+        config.threshold_percent = (disagreement_threshold_deg / 15.0) * 100.0;  // Convert to percent
+        config.min_valid_sensors = min_sensors_required;
+        config.enable_adaptive_thresholds = true;
+        config.enable_fault_accommodation = true;
+        aoa_sensor_voter_->initialize(config);
+    }
+
+    std::cout << "SR-SP-05: AoA sensor voting configured:" << std::endl;
+    std::cout << "  Disagreement threshold: " << aoa_voting_config_.disagreement_threshold_deg
+              << " deg" << std::endl;
+    std::cout << "  Min sensors required: " << aoa_voting_config_.min_sensors_required << std::endl;
+    std::cout << "  Conservative near stall: "
+              << (aoa_voting_config_.use_conservative_near_stall ? "enabled" : "disabled")
+              << std::endl;
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,

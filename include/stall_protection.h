@@ -6,6 +6,8 @@
 #include "warning_system.h"
 #include "flight_envelope_calculator.h"
 #include "stall_protection_metrics.h"
+#include "sensor_voting_algorithms.h"
+#include "sensor_redundancy.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -15,6 +17,9 @@
 #include <functional>
 
 namespace ap {
+
+// Type alias for sensor voting internal result type
+using SensorVotingResult = SensorVotingAlgorithms::VotingResult;
 
 /**
  * @brief Stall warning and protection states
@@ -62,12 +67,56 @@ struct ProtectionStatus {
     std::string reason;                // Reason for protection activation
     
     // Constructor with default values
-    ProtectionStatus() 
+    ProtectionStatus()
         : system(ProtectionSystem::NONE),
           priority(ProtectionPriority::NONE),
           active(false),
           activation_time(std::chrono::steady_clock::now()),
           reason("") {}
+};
+
+/**
+ * @brief AoA sensor voting result for SR-SP-05 compliance
+ *
+ * Tracks the result of triplex AoA sensor voting/cross-check operations.
+ * Used by StandardSPS to ensure redundant AoA sensing for stall detection.
+ *
+ * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+ * @requirement [SR-SIF-06] Sensor voting logic for redundant sensor inputs
+ */
+struct AoASensorVotingResult {
+    double voted_aoa_deg = 0.0;         // Final voted AoA value in degrees
+    double confidence = 0.0;            // Confidence in voted value (0.0 to 1.0)
+    bool voting_valid = false;          // Whether voting produced a valid result
+
+    // Sensor contribution tracking
+    bool primary_contributed = false;    // Primary sensor contributed to vote
+    bool secondary_contributed = false;  // Secondary sensor contributed to vote
+    bool tertiary_contributed = false;   // Tertiary sensor contributed to vote
+
+    // Sensor disagreement detection
+    bool sensors_in_agreement = true;    // All valid sensors agree within threshold
+    double max_disagreement_deg = 0.0;   // Maximum disagreement between sensors
+
+    // Fault detection
+    bool fault_detected = false;         // Sensor fault was detected
+    std::string fault_description;       // Description of detected fault
+    std::string rejected_sensor;         // ID of rejected sensor (if any)
+
+    // Voting algorithm used
+    VotingAlgorithm algorithm_used = VotingAlgorithm::MEDIAN_SELECT;
+
+    // Degraded mode indicators
+    bool degraded_mode = false;          // Operating in degraded sensor mode
+    int valid_sensor_count = 0;          // Number of valid sensors available
+
+    // Timing information
+    std::chrono::steady_clock::time_point voting_time;
+    double voting_duration_us = 0.0;     // Time to compute vote in microseconds
+
+    // Constructor
+    AoASensorVotingResult()
+        : voting_time(std::chrono::steady_clock::now()) {}
 };
 
 /**
@@ -409,6 +458,55 @@ public:
     void configurePitchRateTrendThresholds(double sustained_rate_threshold,
                                             double acceleration_threshold,
                                             double sustained_duration_sec);
+
+    /**
+     * @brief Get the latest AoA sensor voting result
+     * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+     * @return Most recent AoA sensor voting result
+     */
+    AoASensorVotingResult getAoASensorVotingResult() const;
+
+    /**
+     * @brief Get the voted AoA value from sensor voting
+     * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+     * @return Voted AoA value in degrees
+     */
+    double getVotedAoA() const;
+
+    /**
+     * @brief Get the AoA sensor voting confidence
+     * @return Confidence level (0.0 to 1.0)
+     */
+    double getAoASensorVotingConfidence() const;
+
+    /**
+     * @brief Check if AoA sensors are in agreement
+     * @requirement [SR-SIF-06] Sensor voting logic for redundant sensor inputs
+     * @return true if all valid sensors agree within threshold
+     */
+    bool areAoASensorsInAgreement() const;
+
+    /**
+     * @brief Check if operating in degraded AoA sensor mode
+     * @return true if less than full redundancy available
+     */
+    bool isAoASensorDegradedMode() const;
+
+    /**
+     * @brief Get the number of valid AoA sensors
+     * @return Count of valid AoA sensors (0 to 3)
+     */
+    int getValidAoASensorCount() const;
+
+    /**
+     * @brief Configure AoA sensor voting parameters
+     * @param disagreement_threshold_deg Maximum allowed disagreement (degrees)
+     * @param min_sensors_required Minimum sensors for valid vote
+     * @param use_conservative_near_stall Use most conservative value near stall
+     */
+    void configureAoASensorVoting(double disagreement_threshold_deg,
+                                   int min_sensors_required,
+                                   bool use_conservative_near_stall);
 
 private:
     /**
@@ -813,6 +911,59 @@ private:
     std::unique_ptr<class StickPusherInterface> stick_pusher_hw_;
     std::unique_ptr<class StickShakerInterface> stick_shaker_hw_;
     bool hardware_interfaces_initialized_;
+
+    // AoA sensor voting members per SR-SP-05
+    // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+    std::unique_ptr<SensorVotingAlgorithms> aoa_sensor_voter_;
+    AoASensorVotingResult aoa_voting_result_;
+
+    // AoA sensor voting configuration
+    struct AoASensorVotingConfig {
+        double disagreement_threshold_deg = 2.0;  // Max disagreement for valid vote
+        int min_sensors_required = 2;             // Minimum sensors for valid vote
+        bool use_conservative_near_stall = true;  // Use highest AoA near stall
+        double near_stall_margin_deg = 3.0;       // Margin defining "near stall"
+
+        AoASensorVotingConfig() = default;
+    } aoa_voting_config_;
+
+    /**
+     * @brief Perform AoA sensor voting and cross-check
+     * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+     * @param state Current aircraft state with sensor readings
+     * @return Voting result with voted AoA value
+     */
+    AoASensorVotingResult performAoASensorVoting(const AircraftState& state);
+
+    /**
+     * @brief Validate AoA sensor cross-check between sensors
+     * @requirement [SR-SIF-06] Sensor voting logic for redundant sensor inputs
+     * @param state Current aircraft state
+     * @return true if sensors pass cross-check validation
+     */
+    bool validateAoASensorCrossCheck(const AircraftState& state) const;
+
+    /**
+     * @brief Build sensor measurements from aircraft state for voting
+     * @param state Current aircraft state
+     * @return Vector of sensor measurements for voting algorithm
+     */
+    std::vector<SensorMeasurement> buildAoASensorMeasurements(const AircraftState& state) const;
+
+    /**
+     * @brief Handle AoA sensor disagreement detected during voting
+     * @param result Voting result with disagreement
+     * @param state Current aircraft state
+     */
+    void handleAoASensorDisagreement(const AoASensorVotingResult& result,
+                                      const AircraftState& state);
+
+    /**
+     * @brief Determine if near stall condition for conservative voting
+     * @param state Current aircraft state
+     * @return true if aircraft is near stall condition
+     */
+    bool isNearStallCondition(const AircraftState& state) const;
 
     // Force calibration system
     std::unique_ptr<class StickPusherForceCalibration> force_calibration_;

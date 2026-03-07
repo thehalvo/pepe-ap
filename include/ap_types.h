@@ -151,6 +151,18 @@ struct SensorStatus {
     bool aoa_tertiary_valid = false;    // Tertiary AOA sensor valid (if installed)
     bool aoa_computed_valid = false;    // Computed/synthetic AOA available
 
+    // Triplex AOA sensor values for voting per SR-SP-05
+    // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+    double aoa_primary_deg = 0.0;       // Primary AOA sensor reading (degrees)
+    double aoa_secondary_deg = 0.0;     // Secondary AOA sensor reading (degrees)
+    double aoa_tertiary_deg = 0.0;      // Tertiary AOA sensor reading (degrees)
+    double aoa_computed_deg = 0.0;      // Computed/synthetic AOA value (degrees)
+
+    // AOA sensor quality factors for weighted voting (0.0 to 1.0)
+    double aoa_primary_quality = 1.0;   // Primary sensor quality factor
+    double aoa_secondary_quality = 1.0; // Secondary sensor quality factor
+    double aoa_tertiary_quality = 0.0;  // Tertiary sensor quality factor
+
     // Airspeed sensor validity
     bool airspeed_primary_valid = true;   // Primary airspeed sensor valid
     bool airspeed_secondary_valid = true; // Secondary airspeed sensor valid
