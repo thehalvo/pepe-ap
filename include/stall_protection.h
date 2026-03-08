@@ -138,6 +138,149 @@ struct StickPusherStatus {
 };
 
 /**
+ * @brief Autopilot engagement status for SPS coordination
+ * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+ */
+enum class AutopilotEngagementStatus {
+    DISENGAGED,             // Autopilot is not engaged
+    ENGAGED,                // Autopilot is engaged and operating normally
+    DISCONNECT_REQUESTED,   // SPS has requested autopilot disconnect
+    DISCONNECT_CONFIRMED,   // Autopilot has confirmed disconnect
+    OVERRIDE_ACTIVE         // SPS is overriding autopilot commands
+};
+
+/**
+ * @brief Autopilot disconnect reason for SPS coordination
+ * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+ */
+enum class AutopilotDisconnectReason {
+    NONE,                       // No disconnect requested
+    STICK_PUSHER_ACTIVE,        // Disconnect due to stick pusher activation
+    STALL_PROTECTION_ACTIVE,    // Disconnect due to active stall protection
+    PILOT_OVERRIDE,             // Pilot is overriding protection
+    STALL_RECOVERY,             // Disconnect for stall recovery maneuver
+    SENSOR_FAILURE,             // Disconnect due to AoA sensor failure
+    COORDINATION_CONFLICT       // Disconnect due to conflicting commands
+};
+
+/**
+ * @brief SPS override authority levels
+ * @requirement [FR-SP-06] Override autopilot pitch commands to reduce AoA
+ */
+enum class SPSOverrideAuthority {
+    NONE,                   // No override authority
+    PITCH_LIMITING,         // Can limit pitch up commands
+    PITCH_OVERRIDE,         // Can override pitch commands with push commands
+    FULL_PITCH_CONTROL,     // Full control of pitch axis
+    EMERGENCY_OVERRIDE      // Emergency full override (stick pusher active)
+};
+
+/**
+ * @brief Autopilot coordination state for SPS
+ * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+ */
+struct AutopilotCoordinationState {
+    // Current autopilot status
+    AutopilotEngagementStatus engagement_status = AutopilotEngagementStatus::DISENGAGED;
+    AutopilotMode current_mode = AutopilotMode::NONE;
+    bool autopilot_pitch_command_active = false;
+    double autopilot_pitch_command = 0.0;         // Current AP pitch command (degrees)
+
+    // SPS override state
+    SPSOverrideAuthority override_authority = SPSOverrideAuthority::NONE;
+    bool override_active = false;
+    double sps_pitch_command = 0.0;               // SPS pitch command (degrees)
+    double authority_blend_factor = 0.0;          // 0.0 = full AP, 1.0 = full SPS
+
+    // Disconnect handling
+    AutopilotDisconnectReason disconnect_reason = AutopilotDisconnectReason::NONE;
+    bool disconnect_pending = false;
+    std::chrono::steady_clock::time_point disconnect_request_time;
+    std::chrono::steady_clock::time_point disconnect_confirm_time;
+
+    // Timing compliance
+    bool disconnect_timing_compliant = true;      // Within required response time
+    double disconnect_response_time_ms = 0.0;     // Actual response time
+
+    // Coordination metrics
+    size_t override_activations = 0;
+    size_t disconnect_requests = 0;
+    size_t disconnect_confirmations = 0;
+    size_t coordination_conflicts = 0;
+
+    // Default constructor
+    AutopilotCoordinationState()
+        : disconnect_request_time(std::chrono::steady_clock::now())
+        , disconnect_confirm_time(std::chrono::steady_clock::now()) {}
+};
+
+/**
+ * @brief Autopilot interface for SPS coordination
+ * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+ *
+ * This interface allows SPS to interact with the autopilot system for
+ * coordination during stall protection events.
+ */
+class IAutopilotInterface {
+public:
+    virtual ~IAutopilotInterface() = default;
+
+    /**
+     * @brief Check if autopilot is currently engaged
+     * @return true if autopilot is engaged
+     */
+    virtual bool isAutopilotEngaged() const = 0;
+
+    /**
+     * @brief Get current autopilot mode
+     * @return Current autopilot mode
+     */
+    virtual AutopilotMode getCurrentMode() const = 0;
+
+    /**
+     * @brief Get current autopilot pitch command
+     * @return Pitch command in degrees (positive = nose up)
+     */
+    virtual double getAutopilotPitchCommand() const = 0;
+
+    /**
+     * @brief Request autopilot disconnect
+     * @param reason Reason for disconnect request
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode requestDisconnect(AutopilotDisconnectReason reason) = 0;
+
+    /**
+     * @brief Notify autopilot of SPS override activation
+     * @param authority Override authority level being asserted
+     * @param sps_pitch_command SPS pitch command being applied
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode notifyOverrideActivation(SPSOverrideAuthority authority,
+                                                 double sps_pitch_command) = 0;
+
+    /**
+     * @brief Notify autopilot of SPS override deactivation
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode notifyOverrideDeactivation() = 0;
+
+    /**
+     * @brief Request mode change for safer operation
+     * @param target_mode Recommended mode for current conditions
+     * @param reason Reason for mode change request
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode requestModeChange(AutopilotMode target_mode,
+                                          const std::string& reason) = 0;
+};
+
+/**
+ * @brief Callback type for autopilot status notifications
+ */
+using AutopilotStatusCallback = std::function<void(AutopilotEngagementStatus, AutopilotMode)>;
+
+/**
  * @brief Stall Protection System interface
  * 
  * Defines the interface for different stall protection implementations
@@ -267,6 +410,61 @@ public:
      * @return Status code indicating success or failure
      */
     virtual StatusCode notifyProtectionStatus(const ProtectionStatus& status) = 0;
+
+    // FR-SP-06: Autopilot coordination interface
+
+    /**
+     * @brief Set the autopilot interface for coordination
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     * @param interface Pointer to autopilot interface implementation
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode setAutopilotInterface(IAutopilotInterface* interface) = 0;
+
+    /**
+     * @brief Get current autopilot coordination state
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     * @return Current autopilot coordination state
+     */
+    virtual AutopilotCoordinationState getAutopilotCoordinationState() const = 0;
+
+    /**
+     * @brief Request autopilot disconnect due to stall protection
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     * @param reason Reason for disconnect request
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode requestAutopilotDisconnect(AutopilotDisconnectReason reason) = 0;
+
+    /**
+     * @brief Get current SPS override authority level
+     * @requirement [FR-SP-06] Override autopilot pitch commands to reduce AoA
+     * @return Current override authority level
+     */
+    virtual SPSOverrideAuthority getOverrideAuthority() const = 0;
+
+    /**
+     * @brief Check if SPS is currently overriding autopilot
+     * @requirement [FR-SP-06] Override autopilot pitch commands to reduce AoA
+     * @return true if override is active
+     */
+    virtual bool isAutopilotOverrideActive() const = 0;
+
+    /**
+     * @brief Handle autopilot status update
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     * @param status New autopilot engagement status
+     * @param mode Current autopilot mode
+     */
+    virtual void handleAutopilotStatusUpdate(AutopilotEngagementStatus status,
+                                              AutopilotMode mode) = 0;
+
+    /**
+     * @brief Register callback for autopilot status notifications
+     * @param callback Function to call when autopilot status changes
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode registerAutopilotStatusCallback(AutopilotStatusCallback callback) = 0;
 };
 
 /**
@@ -392,7 +590,62 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode notifyProtectionStatus(const ProtectionStatus& status) override;
-    
+
+    // FR-SP-06: Autopilot coordination implementation
+
+    /**
+     * @brief Set the autopilot interface for coordination
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     * @param interface Pointer to autopilot interface implementation
+     * @return Status code indicating success or failure
+     */
+    StatusCode setAutopilotInterface(IAutopilotInterface* interface) override;
+
+    /**
+     * @brief Get current autopilot coordination state
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     * @return Current autopilot coordination state
+     */
+    AutopilotCoordinationState getAutopilotCoordinationState() const override;
+
+    /**
+     * @brief Request autopilot disconnect due to stall protection
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     * @param reason Reason for disconnect request
+     * @return Status code indicating success or failure
+     */
+    StatusCode requestAutopilotDisconnect(AutopilotDisconnectReason reason) override;
+
+    /**
+     * @brief Get current SPS override authority level
+     * @requirement [FR-SP-06] Override autopilot pitch commands to reduce AoA
+     * @return Current override authority level
+     */
+    SPSOverrideAuthority getOverrideAuthority() const override;
+
+    /**
+     * @brief Check if SPS is currently overriding autopilot
+     * @requirement [FR-SP-06] Override autopilot pitch commands to reduce AoA
+     * @return true if override is active
+     */
+    bool isAutopilotOverrideActive() const override;
+
+    /**
+     * @brief Handle autopilot status update
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     * @param status New autopilot engagement status
+     * @param mode Current autopilot mode
+     */
+    void handleAutopilotStatusUpdate(AutopilotEngagementStatus status,
+                                      AutopilotMode mode) override;
+
+    /**
+     * @brief Register callback for autopilot status notifications
+     * @param callback Function to call when autopilot status changes
+     * @return Status code indicating success or failure
+     */
+    StatusCode registerAutopilotStatusCallback(AutopilotStatusCallback callback) override;
+
     /**
      * @brief Set the stall angle of attack
      * @param aoa Stall angle of attack in degrees
@@ -657,7 +910,52 @@ private:
     ProtectionStatus protection_status_;
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
     std::vector<ProtectionStatus> other_protection_systems_;
-    
+
+    // FR-SP-06: Autopilot coordination members
+    IAutopilotInterface* autopilot_interface_;
+    AutopilotCoordinationState autopilot_coordination_state_;
+    std::vector<AutopilotStatusCallback> autopilot_status_callbacks_;
+
+    // Autopilot override timing constants
+    static constexpr double AUTOPILOT_DISCONNECT_TIMEOUT_MS = 200.0;   // Max time to confirm disconnect
+    static constexpr double OVERRIDE_BLEND_RATE = 0.1;                  // Authority transfer rate per update
+    static constexpr double PILOT_OVERRIDE_FORCE_THRESHOLD = 0.7;       // Force threshold for pilot override
+
+    /**
+     * @brief Determine appropriate override authority based on SPS state
+     * @requirement [FR-SP-06] Override autopilot pitch commands to reduce AoA
+     * @return Override authority level for current state
+     */
+    SPSOverrideAuthority determineOverrideAuthority() const;
+
+    /**
+     * @brief Update autopilot coordination based on current SPS state
+     * @requirement [FR-SP-06] Coordinate with or override autopilot pitch commands
+     */
+    void updateAutopilotCoordination();
+
+    /**
+     * @brief Apply SPS override to autopilot pitch commands
+     * @requirement [FR-SP-06] Override autopilot pitch commands to reduce AoA
+     * @param commands Control commands to modify
+     * @return Commands with SPS override applied
+     */
+    ControlCommands applyAutopilotOverride(const ControlCommands& commands);
+
+    /**
+     * @brief Handle pilot override of SPS commands
+     * @requirement [DR-SP-02] Stick pusher force limits to allow pilot override
+     * @param pilot_force Current pilot control force
+     */
+    void handlePilotOverride(double pilot_force);
+
+    /**
+     * @brief Notify registered callbacks of autopilot status change
+     * @param status New engagement status
+     * @param mode New autopilot mode
+     */
+    void notifyAutopilotStatusCallbacks(AutopilotEngagementStatus status, AutopilotMode mode);
+
     /**
      * @brief Determine the current protection priority based on state
      * @return Priority level for current state

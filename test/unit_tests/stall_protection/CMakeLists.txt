@@ -157,3 +157,18 @@ target_link_libraries(stick_pusher_pitch_reduction_rate_validation_test PRIVATE
 
 # Register the test
 add_test(NAME stick_pusher_pitch_reduction_rate_validation_test COMMAND stick_pusher_pitch_reduction_rate_validation_test)
+
+# FR-SP-06: SPS Autopilot Coordination unit tests
+add_executable(sps_autopilot_coordination_test sps_autopilot_coordination_test.cpp)
+target_link_libraries(sps_autopilot_coordination_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GMock::gmock
+    stall_protection
+    autopilot_flight_director_lib
+    flight_control_computers_lib
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME sps_autopilot_coordination_test COMMAND sps_autopilot_coordination_test)

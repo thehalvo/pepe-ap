@@ -55,8 +55,9 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       rudder_effectiveness_factor_(1.0),
       approach_phase_active_(false),
       approach_phase_margin_factor_(1.3),  // 30% additional margin in approach
-      hardware_interfaces_initialized_(false) {
-    
+      hardware_interfaces_initialized_(false),
+      autopilot_interface_(nullptr) {
+
     // Initialize stick shaker
     stick_shaker_.active = false;
     stick_shaker_.intensity = 0.0;
@@ -73,7 +74,10 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     protection_status_.active = false;
     protection_status_.activation_time = std::chrono::steady_clock::now();
     protection_status_.reason = "Initialized";
-    
+
+    // FR-SP-06: Initialize autopilot coordination state
+    autopilot_coordination_state_ = AutopilotCoordinationState();
+
     // Initialize predictive stall detector
     stall_detector_ = createPredictiveStallDetector();
 
@@ -529,8 +533,11 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         
         // Update protection status and notify registered callbacks
         updateProtectionStatus();
+
+        // FR-SP-06: Update autopilot coordination based on current state
+        updateAutopilotCoordination();
     }
-    
+
     // Log predictive stall transitions
     if (predicted_stall_ != previous_predicted_stall) {
         if (predicted_stall_) {
@@ -624,10 +631,16 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
     
     // Create a copy of the commands
     ControlCommands protected_commands = commands;
-    
+
     // First, handle coordination with other protection systems
     protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
-    
+
+    // FR-SP-06: Apply autopilot override if active
+    // This modifies elevator commands based on SPS authority and stall margin
+    if (autopilot_coordination_state_.override_active) {
+        protected_commands = applyAutopilotOverride(protected_commands);
+    }
+
     // Handle asymmetric thrust conditions if present
     if (thrust_asymmetry_factor_ > 0.0) {
         protected_commands = handleAsymmetricThrust(protected_commands, current_state_);
@@ -1190,9 +1203,14 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
             }
             
             // Check for pilot override
-            if (stick_pusher_hw_->isPilotOverriding(0.7)) {
-                std::cout << "Pilot override detected on stick pusher" << std::endl;
-                // Could implement override logic here if needed
+            // FR-SP-06 & DR-SP-02: Handle pilot override with autopilot coordination
+            double pilot_force = std::abs(stick_pusher_hw_->getPilotForce());
+            if (stick_pusher_hw_->isPilotOverriding(PILOT_OVERRIDE_FORCE_THRESHOLD)) {
+                std::cout << "Pilot override detected on stick pusher, force: "
+                          << pilot_force << std::endl;
+
+                // Implement override logic per DR-SP-02 and FR-SP-06
+                handlePilotOverride(pilot_force);
             }
         }
     } else {
@@ -3494,6 +3512,371 @@ void StandardSPS::configureAoASensorVoting(double disagreement_threshold_deg,
     std::cout << "  Conservative near stall: "
               << (aoa_voting_config_.use_conservative_near_stall ? "enabled" : "disabled")
               << std::endl;
+}
+
+// FR-SP-06: Autopilot coordination implementation
+
+StatusCode StandardSPS::setAutopilotInterface(IAutopilotInterface* interface) {
+    AP_REQUIREMENT_TRACE("FR-SP-06", "Set autopilot interface for coordination");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    autopilot_interface_ = interface;
+
+    if (interface) {
+        // Initialize coordination state from current autopilot status
+        autopilot_coordination_state_.engagement_status =
+            interface->isAutopilotEngaged() ?
+            AutopilotEngagementStatus::ENGAGED :
+            AutopilotEngagementStatus::DISENGAGED;
+        autopilot_coordination_state_.current_mode = interface->getCurrentMode();
+        autopilot_coordination_state_.autopilot_pitch_command = interface->getAutopilotPitchCommand();
+
+        std::cout << "FR-SP-06: Autopilot interface connected, mode: "
+                  << static_cast<int>(autopilot_coordination_state_.current_mode) << std::endl;
+    } else {
+        // Reset coordination state
+        autopilot_coordination_state_ = AutopilotCoordinationState();
+    }
+
+    return StatusCode::OK;
+}
+
+AutopilotCoordinationState StandardSPS::getAutopilotCoordinationState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return autopilot_coordination_state_;
+}
+
+StatusCode StandardSPS::requestAutopilotDisconnect(AutopilotDisconnectReason reason) {
+    AP_REQUIREMENT_TRACE("FR-SP-06", "Request autopilot disconnect for stall protection");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!autopilot_interface_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    // Check if autopilot is actually engaged
+    if (!autopilot_interface_->isAutopilotEngaged()) {
+        autopilot_coordination_state_.engagement_status = AutopilotEngagementStatus::DISENGAGED;
+        return StatusCode::OK;
+    }
+
+    // Record disconnect request timing
+    autopilot_coordination_state_.disconnect_request_time = std::chrono::steady_clock::now();
+    autopilot_coordination_state_.disconnect_reason = reason;
+    autopilot_coordination_state_.disconnect_pending = true;
+    autopilot_coordination_state_.engagement_status = AutopilotEngagementStatus::DISCONNECT_REQUESTED;
+    autopilot_coordination_state_.disconnect_requests++;
+
+    // Send disconnect request to autopilot
+    StatusCode status = autopilot_interface_->requestDisconnect(reason);
+
+    if (status == StatusCode::OK) {
+        std::cout << "FR-SP-06: Autopilot disconnect requested, reason: "
+                  << static_cast<int>(reason) << std::endl;
+    } else {
+        std::cout << "FR-SP-06: Autopilot disconnect request failed" << std::endl;
+        autopilot_coordination_state_.coordination_conflicts++;
+    }
+
+    return status;
+}
+
+SPSOverrideAuthority StandardSPS::getOverrideAuthority() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return autopilot_coordination_state_.override_authority;
+}
+
+bool StandardSPS::isAutopilotOverrideActive() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return autopilot_coordination_state_.override_active;
+}
+
+void StandardSPS::handleAutopilotStatusUpdate(AutopilotEngagementStatus status, AutopilotMode mode) {
+    AP_REQUIREMENT_TRACE("FR-SP-06", "Handle autopilot status update for coordination");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AutopilotEngagementStatus previous_status = autopilot_coordination_state_.engagement_status;
+    AutopilotMode previous_mode = autopilot_coordination_state_.current_mode;
+
+    // Update state
+    autopilot_coordination_state_.current_mode = mode;
+
+    // Handle disconnect confirmation
+    if (autopilot_coordination_state_.disconnect_pending &&
+        status == AutopilotEngagementStatus::DISENGAGED) {
+
+        autopilot_coordination_state_.disconnect_confirm_time = std::chrono::steady_clock::now();
+        autopilot_coordination_state_.disconnect_pending = false;
+        autopilot_coordination_state_.engagement_status = AutopilotEngagementStatus::DISCONNECT_CONFIRMED;
+        autopilot_coordination_state_.disconnect_confirmations++;
+
+        // Calculate response time
+        auto response_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+            autopilot_coordination_state_.disconnect_confirm_time -
+            autopilot_coordination_state_.disconnect_request_time).count();
+        autopilot_coordination_state_.disconnect_response_time_ms = static_cast<double>(response_time);
+
+        // Check timing compliance
+        autopilot_coordination_state_.disconnect_timing_compliant =
+            (response_time <= AUTOPILOT_DISCONNECT_TIMEOUT_MS);
+
+        if (!autopilot_coordination_state_.disconnect_timing_compliant) {
+            std::cout << "FR-SP-06 WARNING: Autopilot disconnect exceeded "
+                      << AUTOPILOT_DISCONNECT_TIMEOUT_MS << "ms limit, actual: "
+                      << response_time << "ms" << std::endl;
+        }
+
+        std::cout << "FR-SP-06: Autopilot disconnect confirmed in "
+                  << response_time << "ms" << std::endl;
+    } else {
+        autopilot_coordination_state_.engagement_status = status;
+    }
+
+    // Notify callbacks if status changed
+    if (previous_status != autopilot_coordination_state_.engagement_status ||
+        previous_mode != mode) {
+        notifyAutopilotStatusCallbacks(autopilot_coordination_state_.engagement_status, mode);
+    }
+}
+
+StatusCode StandardSPS::registerAutopilotStatusCallback(AutopilotStatusCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!callback) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+
+    autopilot_status_callbacks_.push_back(callback);
+    return StatusCode::OK;
+}
+
+SPSOverrideAuthority StandardSPS::determineOverrideAuthority() const {
+    // Determine override authority based on current SPS state
+    // Higher states get more authority
+
+    switch (state_) {
+        case StallProtectionState::NORMAL:
+            return SPSOverrideAuthority::NONE;
+
+        case StallProtectionState::APPROACHING_STALL:
+            return SPSOverrideAuthority::PITCH_LIMITING;
+
+        case StallProtectionState::STALL_WARNING:
+            return SPSOverrideAuthority::PITCH_OVERRIDE;
+
+        case StallProtectionState::STALL_PROTECTION:
+            return SPSOverrideAuthority::FULL_PITCH_CONTROL;
+
+        case StallProtectionState::STALLED:
+            return SPSOverrideAuthority::EMERGENCY_OVERRIDE;
+
+        default:
+            return SPSOverrideAuthority::NONE;
+    }
+}
+
+void StandardSPS::updateAutopilotCoordination() {
+    AP_REQUIREMENT_TRACE("FR-SP-06", "Update autopilot coordination based on SPS state");
+
+    // Update override authority based on current state
+    SPSOverrideAuthority new_authority = determineOverrideAuthority();
+
+    if (new_authority != autopilot_coordination_state_.override_authority) {
+        autopilot_coordination_state_.override_authority = new_authority;
+
+        // Determine if override should be active
+        bool should_override = (new_authority >= SPSOverrideAuthority::PITCH_OVERRIDE);
+
+        if (should_override && !autopilot_coordination_state_.override_active) {
+            // Activate override
+            autopilot_coordination_state_.override_active = true;
+            autopilot_coordination_state_.override_activations++;
+            autopilot_coordination_state_.authority_blend_factor = 0.0; // Start blend
+
+            // Notify autopilot of override activation
+            if (autopilot_interface_) {
+                autopilot_interface_->notifyOverrideActivation(
+                    new_authority,
+                    autopilot_coordination_state_.sps_pitch_command);
+            }
+
+            std::cout << "FR-SP-06: SPS override activated, authority: "
+                      << static_cast<int>(new_authority) << std::endl;
+
+        } else if (!should_override && autopilot_coordination_state_.override_active) {
+            // Deactivate override
+            autopilot_coordination_state_.override_active = false;
+            autopilot_coordination_state_.authority_blend_factor = 0.0;
+
+            // Notify autopilot of override deactivation
+            if (autopilot_interface_) {
+                autopilot_interface_->notifyOverrideDeactivation();
+            }
+
+            std::cout << "FR-SP-06: SPS override deactivated" << std::endl;
+        }
+    }
+
+    // Update blend factor for smooth authority transfer
+    if (autopilot_coordination_state_.override_active) {
+        // Ramp up authority blend
+        double target_blend = 1.0;
+        if (autopilot_coordination_state_.override_authority == SPSOverrideAuthority::PITCH_OVERRIDE) {
+            target_blend = 0.7; // Partial override
+        } else if (autopilot_coordination_state_.override_authority == SPSOverrideAuthority::PITCH_LIMITING) {
+            target_blend = 0.3; // Light limiting
+        }
+
+        // Smooth transition
+        autopilot_coordination_state_.authority_blend_factor +=
+            (target_blend - autopilot_coordination_state_.authority_blend_factor) * OVERRIDE_BLEND_RATE;
+    }
+
+    // Request autopilot disconnect for emergency states
+    // Called directly through interface to avoid recursive mutex acquisition
+    if (state_ >= StallProtectionState::STALL_PROTECTION) {
+        if (autopilot_interface_ && autopilot_interface_->isAutopilotEngaged() &&
+            !autopilot_coordination_state_.disconnect_pending) {
+
+            AutopilotDisconnectReason reason =
+                (state_ == StallProtectionState::STALLED) ?
+                AutopilotDisconnectReason::STALL_RECOVERY :
+                AutopilotDisconnectReason::STICK_PUSHER_ACTIVE;
+
+            // Record disconnect request timing
+            autopilot_coordination_state_.disconnect_request_time = std::chrono::steady_clock::now();
+            autopilot_coordination_state_.disconnect_reason = reason;
+            autopilot_coordination_state_.disconnect_pending = true;
+            autopilot_coordination_state_.engagement_status = AutopilotEngagementStatus::DISCONNECT_REQUESTED;
+            autopilot_coordination_state_.disconnect_requests++;
+
+            // Send disconnect request directly through interface
+            StatusCode status = autopilot_interface_->requestDisconnect(reason);
+
+            if (status == StatusCode::OK) {
+                std::cout << "FR-SP-06: Autopilot disconnect requested, reason: "
+                          << static_cast<int>(reason) << std::endl;
+            } else {
+                std::cout << "FR-SP-06: Autopilot disconnect request failed" << std::endl;
+                autopilot_coordination_state_.coordination_conflicts++;
+                autopilot_coordination_state_.disconnect_pending = false;
+            }
+        }
+    }
+
+    // Update pitch command tracking
+    if (autopilot_interface_) {
+        autopilot_coordination_state_.autopilot_pitch_command =
+            autopilot_interface_->getAutopilotPitchCommand();
+        autopilot_coordination_state_.autopilot_pitch_command_active =
+            autopilot_interface_->isAutopilotEngaged() &&
+            std::abs(autopilot_coordination_state_.autopilot_pitch_command) > 0.1;
+    }
+}
+
+ControlCommands StandardSPS::applyAutopilotOverride(const ControlCommands& commands) {
+    AP_REQUIREMENT_TRACE("FR-SP-06", "Apply SPS override to autopilot pitch commands");
+
+    ControlCommands modified_commands = commands;
+
+    if (!autopilot_coordination_state_.override_active) {
+        return modified_commands;
+    }
+
+    // Calculate SPS pitch command based on stall margin
+    double sps_pitch_correction = 0.0;
+
+    if (filtered_aoa_margin_ < protection_margin_) {
+        // Stall protection active: command nose down
+        // More aggressive correction as margin decreases
+        double urgency = 1.0 - (filtered_aoa_margin_ / protection_margin_);
+        urgency = std::max(0.0, std::min(1.0, urgency));
+
+        // Calculate required pitch down command
+        // Target: reduce AoA by at least 2 deg/sec (PR-SP-04)
+        sps_pitch_correction = urgency * 0.8; // Up to 80% nose down
+
+    } else if (filtered_aoa_margin_ < warning_margin_) {
+        // Stall warning: gentle nose down pressure
+        double urgency = 1.0 - ((filtered_aoa_margin_ - protection_margin_) /
+                                (warning_margin_ - protection_margin_));
+        urgency = std::max(0.0, std::min(1.0, urgency));
+
+        sps_pitch_correction = urgency * 0.3; // Up to 30% nose down
+    }
+
+    autopilot_coordination_state_.sps_pitch_command = sps_pitch_correction;
+
+    // Apply override based on authority level and blend factor
+    switch (autopilot_coordination_state_.override_authority) {
+        case SPSOverrideAuthority::PITCH_LIMITING:
+            // Limit pitch up commands only
+            if (modified_commands.elevator < 0) { // Nose up
+                double limit = -0.3 * (1.0 - autopilot_coordination_state_.authority_blend_factor);
+                modified_commands.elevator = std::max(modified_commands.elevator, limit);
+            }
+            break;
+
+        case SPSOverrideAuthority::PITCH_OVERRIDE:
+            // Blend autopilot and SPS commands
+            modified_commands.elevator =
+                modified_commands.elevator * (1.0 - autopilot_coordination_state_.authority_blend_factor) +
+                sps_pitch_correction * autopilot_coordination_state_.authority_blend_factor;
+            break;
+
+        case SPSOverrideAuthority::FULL_PITCH_CONTROL:
+        case SPSOverrideAuthority::EMERGENCY_OVERRIDE:
+            // Full SPS control of pitch
+            modified_commands.elevator = sps_pitch_correction;
+            break;
+
+        default:
+            break;
+    }
+
+    return modified_commands;
+}
+
+void StandardSPS::handlePilotOverride(double pilot_force) {
+    AP_REQUIREMENT_TRACE("DR-SP-02", "Handle pilot override of stick pusher");
+
+    // Check if pilot is applying significant force against pusher
+    if (pilot_force > PILOT_OVERRIDE_FORCE_THRESHOLD) {
+        // Pilot is overriding stall protection
+
+        if (autopilot_coordination_state_.override_active) {
+            // Reduce SPS authority when pilot is overriding
+            autopilot_coordination_state_.authority_blend_factor *= 0.5;
+
+            std::cout << "DR-SP-02: Pilot override detected (force: " << pilot_force
+                      << "), reducing SPS authority" << std::endl;
+        }
+
+        // Log the override for certification compliance
+        if (metrics_) {
+            // Note: Would record pilot override event
+        }
+
+        // Notify autopilot interface of pilot override
+        if (autopilot_interface_ &&
+            autopilot_coordination_state_.engagement_status != AutopilotEngagementStatus::DISENGAGED) {
+            // Request mode change to a safer mode if pilot is fighting protection
+            autopilot_interface_->requestModeChange(
+                AutopilotMode::VERTICAL_SPEED,
+                "Pilot override during stall protection");
+        }
+    }
+}
+
+void StandardSPS::notifyAutopilotStatusCallbacks(AutopilotEngagementStatus status, AutopilotMode mode) {
+    for (const auto& callback : autopilot_status_callbacks_) {
+        if (callback) {
+            callback(status, mode);
+        }
+    }
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
