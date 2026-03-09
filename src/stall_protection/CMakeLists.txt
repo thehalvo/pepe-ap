@@ -14,6 +14,7 @@ add_library(stall_protection STATIC
     sps_mcdc_coverage_reporter.cpp
     sps_fep_coordination_verifier.cpp
     sps_failure_annunciation.cpp
+    sps_sensor_fusion_provider.cpp
 )
 
 # Add include path for this component

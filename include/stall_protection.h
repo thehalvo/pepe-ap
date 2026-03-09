@@ -8,6 +8,7 @@
 #include "stall_protection_metrics.h"
 #include "sensor_voting_algorithms.h"
 #include "sensor_redundancy.h"
+#include "sps_sensor_fusion_interface.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -465,6 +466,79 @@ public:
      * @return Status code indicating success or failure
      */
     virtual StatusCode registerAutopilotStatusCallback(AutopilotStatusCallback callback) = 0;
+
+    // Explicit SPS sensor fusion interface
+    // Provides visibility into data sources, sensor selection, and fusion decisions
+
+    /**
+     * @brief Set the SPS sensor fusion interface
+     * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+     * @param interface Pointer to sensor fusion interface implementation
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode setSensorFusionInterface(ISPSSensorFusionInterface* interface) = 0;
+
+    /**
+     * @brief Get the SPS sensor fusion interface
+     * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+     * @return Pointer to sensor fusion interface or nullptr if not set
+     */
+    virtual ISPSSensorFusionInterface* getSensorFusionInterface() const = 0;
+
+    /**
+     * @brief Get fused sensor data with provenance tracking
+     * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+     * @return Fused sensor data with source information
+     */
+    virtual SPSFusedSensorData getFusedSensorData() const = 0;
+
+    /**
+     * @brief Get the current sensor fusion contract
+     * @return Current contract requirements
+     */
+    virtual SPSSensorFusionContract getSensorFusionContract() const = 0;
+
+    /**
+     * @brief Update sensor fusion contract requirements
+     * @param contract New contract requirements
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode updateSensorFusionContract(const SPSSensorFusionContract& contract) = 0;
+
+    /**
+     * @brief Validate current sensor data against fusion contract
+     * @return Validation result with detailed diagnostics
+     */
+    virtual SPSContractValidationResult validateSensorFusionContract() const = 0;
+
+    /**
+     * @brief Check if minimum sensor redundancy is available
+     * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+     * @return true if minimum redundancy requirements are met
+     */
+    virtual bool hasSensorRedundancy() const = 0;
+
+    /**
+     * @brief Get current sensor fusion operational mode
+     * @return String describing current mode (NORMAL, DEGRADED, BACKUP)
+     */
+    virtual std::string getSensorFusionMode() const = 0;
+
+    /**
+     * @brief Get sensor channel data for visibility into individual sensors
+     * @param measurement_type Type of measurement (e.g., "aoa", "airspeed")
+     * @return Vector of channel data for all sensors of that type
+     */
+    virtual std::vector<SPSSensorChannelData> getSensorChannelData(
+        const std::string& measurement_type) const = 0;
+
+    /**
+     * @brief Get selection decision record for a measurement type
+     * @param measurement_type Type of measurement
+     * @return Selection decision with provenance information
+     */
+    virtual SPSSensorSelectionDecision getSensorSelectionDecision(
+        const std::string& measurement_type) const = 0;
 };
 
 /**
@@ -645,6 +719,88 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode registerAutopilotStatusCallback(AutopilotStatusCallback callback) override;
+
+    // Explicit SPS sensor fusion interface overrides
+
+    /**
+     * @brief Set the SPS sensor fusion interface
+     * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+     * @param interface Pointer to sensor fusion interface implementation
+     * @return Status code indicating success or failure
+     */
+    StatusCode setSensorFusionInterface(ISPSSensorFusionInterface* interface) override;
+
+    /**
+     * @brief Get the SPS sensor fusion interface
+     * @return Pointer to sensor fusion interface or nullptr
+     */
+    ISPSSensorFusionInterface* getSensorFusionInterface() const override;
+
+    /**
+     * @brief Get fused sensor data with provenance tracking
+     * @return Fused sensor data with source information
+     */
+    SPSFusedSensorData getFusedSensorData() const override;
+
+    /**
+     * @brief Get the current sensor fusion contract
+     * @return Current contract requirements
+     */
+    SPSSensorFusionContract getSensorFusionContract() const override;
+
+    /**
+     * @brief Update sensor fusion contract requirements
+     * @param contract New contract requirements
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateSensorFusionContract(const SPSSensorFusionContract& contract) override;
+
+    /**
+     * @brief Validate current sensor data against fusion contract
+     * @return Validation result with diagnostics
+     */
+    SPSContractValidationResult validateSensorFusionContract() const override;
+
+    /**
+     * @brief Check if minimum sensor redundancy is available
+     * @return true if minimum redundancy requirements are met
+     */
+    bool hasSensorRedundancy() const override;
+
+    /**
+     * @brief Get current sensor fusion operational mode
+     * @return Mode string (NORMAL, DEGRADED, BACKUP)
+     */
+    std::string getSensorFusionMode() const override;
+
+    /**
+     * @brief Get sensor channel data for visibility
+     * @param measurement_type Type of measurement
+     * @return Vector of channel data
+     */
+    std::vector<SPSSensorChannelData> getSensorChannelData(
+        const std::string& measurement_type) const override;
+
+    /**
+     * @brief Get selection decision for a measurement
+     * @param measurement_type Type of measurement
+     * @return Selection decision record
+     */
+    SPSSensorSelectionDecision getSensorSelectionDecision(
+        const std::string& measurement_type) const override;
+
+    /**
+     * @brief Initialize sensor fusion interface with contract
+     * @param contract Sensor fusion requirements contract
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeSensorFusionInterface(const SPSSensorFusionContract& contract);
+
+    /**
+     * @brief Create and initialize default sensor fusion provider
+     * @return Status code indicating success or failure
+     */
+    StatusCode createDefaultSensorFusionProvider();
 
     /**
      * @brief Set the stall angle of attack
@@ -1214,6 +1370,14 @@ private:
     // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
     std::unique_ptr<SensorVotingAlgorithms> aoa_sensor_voter_;
     AoASensorVotingResult aoa_voting_result_;
+
+    // Explicit SPS sensor fusion interface
+    // Provides visibility into data sources, sensor selection, and fusion decisions
+    // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
+    // @requirement [DR-SP-04] AoA based stall warning with airspeed backup
+    std::unique_ptr<ISPSSensorFusionInterface> sensor_fusion_interface_;
+    SPSSensorFusionContract sensor_fusion_contract_;
+    bool sensor_fusion_interface_active_;
 
     // AoA sensor voting configuration
     struct AoASensorVotingConfig {

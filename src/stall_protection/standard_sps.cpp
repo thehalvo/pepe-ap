@@ -1,4 +1,5 @@
 #include "stall_protection.h"
+#include "sps_sensor_fusion_interface.h"
 #include "sps_warning_threshold_accuracy_validator.h"
 #include "timing_validation.h"
 #include "certification.h"
@@ -56,7 +57,12 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       approach_phase_active_(false),
       approach_phase_margin_factor_(1.3),  // 30% additional margin in approach
       hardware_interfaces_initialized_(false),
-      autopilot_interface_(nullptr) {
+      autopilot_interface_(nullptr),
+      sensor_fusion_interface_(nullptr),
+      sensor_fusion_interface_active_(false) {
+
+    // Initialize sensor fusion contract with default DO-178C DAL A requirements
+    sensor_fusion_contract_ = SPSSensorFusionContract();
 
     // Initialize stick shaker
     stick_shaker_.active = false;
@@ -3877,6 +3883,232 @@ void StandardSPS::notifyAutopilotStatusCallbacks(AutopilotEngagementStatus statu
             callback(status, mode);
         }
     }
+}
+
+// Explicit SPS Sensor Fusion Interface Implementation
+
+StatusCode StandardSPS::setSensorFusionInterface(ISPSSensorFusionInterface* interface) {
+    AP_REQUIREMENT_TRACE("SR-SP-05", "Set explicit SPS sensor fusion interface");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (interface == nullptr) {
+        // Clearing the interface
+        sensor_fusion_interface_.reset();
+        sensor_fusion_interface_active_ = false;
+        std::cout << "StandardSPS: Sensor fusion interface cleared" << std::endl;
+        return StatusCode::OK;
+    }
+
+    // Take ownership of the interface if not already set
+    // Note: If we are passed an external interface, we wrap it
+    sensor_fusion_interface_.reset(interface);
+    sensor_fusion_interface_active_ = true;
+
+    // Initialize the interface with our contract if not already initialized
+    if (!interface->isReady()) {
+        StatusCode status = interface->initialize(sensor_fusion_contract_);
+        if (status != StatusCode::OK) {
+            std::cout << "StandardSPS: Failed to initialize sensor fusion interface" << std::endl;
+            sensor_fusion_interface_active_ = false;
+            return status;
+        }
+    }
+
+    // Connect the Kalman filter if available
+    if (kalman_filter_ != nullptr) {
+        interface->setKalmanFilter(kalman_filter_);
+    }
+
+    std::cout << "StandardSPS: Sensor fusion interface set and active" << std::endl;
+    return StatusCode::OK;
+}
+
+ISPSSensorFusionInterface* StandardSPS::getSensorFusionInterface() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sensor_fusion_interface_.get();
+}
+
+SPSFusedSensorData StandardSPS::getFusedSensorData() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
+        return sensor_fusion_interface_->getFusedData();
+    }
+
+    // Return basic data constructed from current state if no interface
+    SPSFusedSensorData data;
+    data.aoa_deg = current_state_.angle_of_attack;
+    data.aoa_uncertainty_deg = 1.0;
+    data.aoa_source = SPSSensorSource::UNKNOWN;
+
+    data.airspeed_kts = current_state_.airspeed;
+    data.airspeed_uncertainty_kts = 3.0;
+    data.airspeed_source = SPSSensorSource::UNKNOWN;
+
+    data.pitch_rate_deg_s = current_state_.pitch_rate;
+    data.pitch_rate_uncertainty_deg_s = 0.5;
+    data.pitch_rate_source = SPSSensorSource::UNKNOWN;
+
+    data.overall_confidence = 0.5;
+    data.meets_sps_requirements = false;
+    data.quality_assessment = "No explicit sensor fusion interface configured";
+    data.fusion_time = std::chrono::steady_clock::now();
+    data.degraded_mode = true;
+    data.degradation_reason = "Using legacy data path without provenance tracking";
+
+    return data;
+}
+
+SPSSensorFusionContract StandardSPS::getSensorFusionContract() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sensor_fusion_contract_;
+}
+
+StatusCode StandardSPS::updateSensorFusionContract(const SPSSensorFusionContract& contract) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    sensor_fusion_contract_ = contract;
+
+    if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
+        return sensor_fusion_interface_->updateContract(contract);
+    }
+
+    return StatusCode::OK;
+}
+
+SPSContractValidationResult StandardSPS::validateSensorFusionContract() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
+        return sensor_fusion_interface_->validateContract();
+    }
+
+    // Return a validation result indicating no interface
+    SPSContractValidationResult result;
+    result.contract_satisfied = false;
+    result.violations.push_back("No sensor fusion interface configured");
+    result.compliance_score = 0.0;
+    result.validation_time = std::chrono::steady_clock::now();
+
+    return result;
+}
+
+bool StandardSPS::hasSensorRedundancy() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
+        return sensor_fusion_interface_->hasMinimumRedundancy();
+    }
+
+    // Check legacy AoA voting result
+    return aoa_voting_result_.valid_sensor_count >= 2;
+}
+
+std::string StandardSPS::getSensorFusionMode() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
+        return sensor_fusion_interface_->getOperationalMode();
+    }
+
+    // Return legacy mode indication
+    if (aoa_voting_result_.degraded_mode) {
+        return "DEGRADED";
+    }
+    return "LEGACY";
+}
+
+std::vector<SPSSensorChannelData> StandardSPS::getSensorChannelData(
+    const std::string& measurement_type) const {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
+        return sensor_fusion_interface_->getChannelData(measurement_type);
+    }
+
+    // Return empty vector if no interface
+    return {};
+}
+
+SPSSensorSelectionDecision StandardSPS::getSensorSelectionDecision(
+    const std::string& measurement_type) const {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
+        return sensor_fusion_interface_->getSelectionDecision(measurement_type);
+    }
+
+    // Return empty decision if no interface
+    SPSSensorSelectionDecision decision;
+    decision.selected_source = SPSSensorSource::UNKNOWN;
+    decision.selection_reason = "No sensor fusion interface configured";
+    decision.selection_confidence = 0.0;
+    decision.decision_time = std::chrono::steady_clock::now();
+
+    return decision;
+}
+
+StatusCode StandardSPS::initializeSensorFusionInterface(const SPSSensorFusionContract& contract) {
+    AP_REQUIREMENT_TRACE("SR-SP-05", "Initialize explicit SPS sensor fusion interface");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    sensor_fusion_contract_ = contract;
+
+    // Create a new sensor fusion provider if one doesn't exist
+    if (!sensor_fusion_interface_) {
+        sensor_fusion_interface_ = std::make_unique<SPSSensorFusionProvider>();
+    }
+
+    StatusCode status = sensor_fusion_interface_->initialize(contract);
+    if (status != StatusCode::OK) {
+        std::cout << "StandardSPS: Failed to initialize sensor fusion interface" << std::endl;
+        sensor_fusion_interface_active_ = false;
+        return status;
+    }
+
+    // Connect the Kalman filter if available
+    if (kalman_filter_ != nullptr) {
+        sensor_fusion_interface_->setKalmanFilter(kalman_filter_);
+    }
+
+    sensor_fusion_interface_active_ = true;
+
+    std::cout << "StandardSPS: Sensor fusion interface initialized with contract:" << std::endl;
+    std::cout << "  Min AoA sensors: " << contract.min_aoa_sensors_required << std::endl;
+    std::cout << "  Min airspeed sensors: " << contract.min_airspeed_sensors_required << std::endl;
+    std::cout << "  Max AoA uncertainty: " << contract.max_aoa_uncertainty_deg << " deg" << std::endl;
+    std::cout << "  Min confidence threshold: " << contract.min_confidence_threshold << std::endl;
+
+    return StatusCode::OK;
+}
+
+StatusCode StandardSPS::createDefaultSensorFusionProvider() {
+    AP_REQUIREMENT_TRACE("SR-SP-05", "Create default SPS sensor fusion provider");
+
+    // Create default contract with DO-178C DAL A requirements
+    SPSSensorFusionContract default_contract;
+    default_contract.min_aoa_sensors_required = 2;
+    default_contract.min_airspeed_sensors_required = 2;
+    default_contract.require_pitch_rate = true;
+    default_contract.max_aoa_uncertainty_deg = 1.0;
+    default_contract.max_airspeed_uncertainty_kts = 3.0;
+    default_contract.max_sensor_latency_ms = 50.0;
+    default_contract.min_confidence_threshold = 0.7;
+    default_contract.required_aoa_redundancy = RedundancyLevel::TRIPLEX;
+    default_contract.required_airspeed_redundancy = RedundancyLevel::DUPLEX;
+    default_contract.min_update_rate_hz = 50.0;
+    default_contract.max_data_age_ms = 100.0;
+    default_contract.preferred_voting_algorithm = VotingAlgorithm::MEDIAN_SELECT;
+    default_contract.voting_threshold_percent = 5.0;
+    default_contract.require_analytical_backup = true;
+    default_contract.allow_single_sensor_operation = true;
+    default_contract.single_sensor_confidence_penalty = 0.3;
+
+    return initializeSensorFusionInterface(default_contract);
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
