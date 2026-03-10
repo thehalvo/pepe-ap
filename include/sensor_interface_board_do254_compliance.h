@@ -20,6 +20,7 @@
  * - Configuration management artifacts for certification
  * - Verification results documentation
  * - DO-254 compliance evidence generation
+ * - FPGA/ASIC synthesis tracking integration (see fpga_synthesis_compliance_tracker.h)
  *
  * Reference Standards:
  * - DO-254 Design Assurance Guidance for Airborne Electronic Hardware
@@ -52,7 +53,7 @@ enum class DO254LifecyclePhase {
     REQUIREMENTS_CAPTURE,   ///< Requirements capture and validation
     CONCEPTUAL_DESIGN,      ///< Conceptual design phase
     DETAILED_DESIGN,        ///< Detailed design phase
-    IMPLEMENTATION,         ///< Implementation phase (PCB, FPGA synthesis)
+    IMPLEMENTATION,         ///< Implementation phase (PCB, FPGA/ASIC synthesis tracked via FPGASynthesisComplianceTracker)
     VERIFICATION,           ///< Verification and testing phase
     PRODUCTION,             ///< Production transition phase
     OPERATION               ///< Operational phase
@@ -209,6 +210,19 @@ struct SensorInterfaceBoardRecord {
     // Environmental Qualification
     bool do160g_qualified;
     std::string do160g_categories;              ///< Temperature, altitude, vibration categories
+
+    // FPGA/ASIC Synthesis Tracking (for programmable logic boards)
+    bool contains_fpga;                         ///< Board contains FPGA/CPLD
+    bool contains_asic;                         ///< Board contains custom ASIC
+    std::string fpga_part_number;               ///< FPGA device part number
+    std::string asic_part_number;               ///< ASIC device part number
+    std::string synthesis_project_id;           ///< Link to FPGA synthesis project
+    std::string hdl_baseline_id;                ///< HDL design baseline identifier
+    std::string bitstream_version;              ///< Current bitstream/configuration version
+    std::string bitstream_checksum;             ///< Bitstream integrity checksum
+    bool synthesis_timing_closed;               ///< Timing closure achieved
+    bool synthesis_reviewed;                    ///< Synthesis results reviewed and approved
+    std::chrono::system_clock::time_point last_synthesis_date;
 };
 
 /**
@@ -583,6 +597,83 @@ public:
      * @return Compliance report string
      */
     std::string generateComplianceReport() const;
+
+    // =========================================================================
+    // FPGA/ASIC Synthesis Integration
+    // =========================================================================
+
+    /**
+     * @brief Link board to FPGA synthesis project
+     * @param board_id Board identifier
+     * @param synthesis_project_id Synthesis project identifier from FPGASynthesisComplianceTracker
+     * @param fpga_part_number FPGA device part number
+     * @return Status code
+     */
+    StatusCode linkFPGASynthesisProject(
+        const std::string& board_id,
+        const std::string& synthesis_project_id,
+        const std::string& fpga_part_number);
+
+    /**
+     * @brief Update board FPGA bitstream information
+     * @param board_id Board identifier
+     * @param bitstream_version Bitstream version identifier
+     * @param bitstream_checksum Bitstream integrity checksum
+     * @param timing_closed Whether timing closure was achieved
+     * @return Status code
+     */
+    StatusCode updateFPGABitstreamInfo(
+        const std::string& board_id,
+        const std::string& bitstream_version,
+        const std::string& bitstream_checksum,
+        bool timing_closed);
+
+    /**
+     * @brief Mark FPGA synthesis as reviewed and approved
+     * @param board_id Board identifier
+     * @param reviewer Reviewer identifier
+     * @return Status code
+     */
+    StatusCode approveFPGASynthesis(
+        const std::string& board_id,
+        const std::string& reviewer);
+
+    /**
+     * @brief Get boards containing FPGA/programmable logic
+     * @return Vector of board records containing FPGA
+     */
+    std::vector<SensorInterfaceBoardRecord> getFPGABoards() const;
+
+    /**
+     * @brief Get boards with pending FPGA synthesis review
+     * @return Vector of board records pending synthesis review
+     */
+    std::vector<SensorInterfaceBoardRecord> getPendingSynthesisReview() const;
+
+    /**
+     * @brief Validate FPGA synthesis compliance for board
+     *
+     * Checks that all FPGA synthesis requirements are met including:
+     * - Synthesis project linked and tracked
+     * - Timing closure achieved
+     * - Synthesis results reviewed and approved
+     * - Bitstream integrity verified
+     *
+     * @param board_id Board identifier
+     * @return Vector of synthesis compliance issues
+     */
+    std::vector<std::string> validateFPGASynthesisCompliance(
+        const std::string& board_id) const;
+
+    /**
+     * @brief Generate FPGA synthesis status report for board
+     * @param board_id Board identifier
+     * @param output_path Output file path
+     * @return Status code
+     */
+    StatusCode generateFPGASynthesisStatusReport(
+        const std::string& board_id,
+        const std::string& output_path);
 
     // =========================================================================
     // Callbacks and Notifications
