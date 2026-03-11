@@ -1,0 +1,358 @@
+# DO-178C Compliance Checks
+# Lightweight compliance verification for pull requests
+# Ensures code changes maintain certification readiness
+#
+# This workflow performs rapid compliance verification including:
+# - Code quality and safety checks
+# - Requirement annotation verification
+# - Test coverage validation
+# - Timing constraint pre-checks
+
+name: DO-178C Compliance
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'test/**'
+  push:
+    branches:
+      - develop
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'test/**'
+
+env:
+  BUILD_TYPE: Debug
+
+jobs:
+  # Quick build verification
+  quick-build:
+    name: Quick Build Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Build Environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc g++
+
+      - name: Configure and Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
+          cmake --build build --parallel 4
+
+  # Requirement annotation check
+  requirement-annotations:
+    name: Requirement Annotations
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check Requirement Tags in Changed Files
+        run: |
+          echo "Checking for requirement annotations in changed files..."
+
+          # Get list of changed source files
+          CHANGED_FILES=$(git diff --name-only HEAD~1 -- 'src/**/*.cpp' 'src/**/*.h' 'include/**/*.h' || echo "")
+
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "No source files changed"
+            exit 0
+          fi
+
+          MISSING_REQ=0
+
+          for file in $CHANGED_FILES; do
+            if [ -f "$file" ]; then
+              # Check for any requirement annotations
+              if ! grep -qE '@requirement|@req|REQ-|FR-|SR-|PR-|DR-|VR-|IR-|CR-' "$file"; then
+                echo "WARNING: $file has no requirement annotations"
+                MISSING_REQ=$((MISSING_REQ + 1))
+              fi
+            fi
+          done
+
+          if [ $MISSING_REQ -gt 0 ]; then
+            echo ""
+            echo "WARNING: $MISSING_REQ files missing requirement annotations"
+            echo "For DO-178C compliance, all code should trace to requirements"
+          fi
+
+      - name: Validate Requirement Format
+        run: |
+          python3 tools/requirements_scanner.py \
+            --source-dir src \
+            --output requirement_scan.json \
+            --validate-format || true
+
+  # Safety critical code checks
+  safety-checks:
+    name: Safety Critical Code Checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check for Prohibited Constructs
+        run: |
+          echo "Checking for prohibited constructs in safety critical code..."
+
+          ISSUES=0
+
+          # Check for dynamic memory allocation in critical paths
+          if grep -rn "new\|malloc\|calloc\|realloc" src/flight_control_computers/ src/stall_protection/ src/flight_envelope_protection/ 2>/dev/null; then
+            echo "WARNING: Dynamic memory allocation found in safety critical code"
+            ISSUES=$((ISSUES + 1))
+          fi
+
+          # Check for recursion
+          if grep -rn "recursive" src/flight_control_computers/ src/stall_protection/ src/flight_envelope_protection/ 2>/dev/null; then
+            echo "WARNING: Potential recursion found in safety critical code"
+            ISSUES=$((ISSUES + 1))
+          fi
+
+          # Check for unbounded loops
+          if grep -rn "while\s*(true)\|while\s*(1)\|for\s*(;;\)" src/flight_control_computers/ src/stall_protection/ src/flight_envelope_protection/ 2>/dev/null; then
+            echo "WARNING: Unbounded loop found in safety critical code"
+            ISSUES=$((ISSUES + 1))
+          fi
+
+          if [ $ISSUES -gt 0 ]; then
+            echo ""
+            echo "Found $ISSUES potential safety concerns. Review required."
+          else
+            echo "No prohibited constructs detected"
+          fi
+
+      - name: Check Exception Handling
+        run: |
+          echo "Verifying exception handling in DAL A code..."
+
+          # DAL A code should have deterministic error handling
+          if grep -rn "throw\|try\|catch" src/flight_control_computers/ src/stall_protection/ src/flight_envelope_protection/ 2>/dev/null | grep -v "\.md:" | head -20; then
+            echo ""
+            echo "NOTE: Exception handling found. Verify this is appropriate for DAL A requirements."
+          fi
+
+  # Quick test run
+  quick-tests:
+    name: Quick Test Run
+    runs-on: ubuntu-latest
+    needs: quick-build
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc g++
+
+      - name: Build and Test
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build --parallel 4
+          cd build && ctest --output-on-failure --timeout 120 -j4
+
+  # Code complexity analysis
+  complexity-analysis:
+    name: Code Complexity Analysis
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Analysis Tools
+        run: |
+          pip3 install lizard
+
+      - name: Run Complexity Analysis
+        run: |
+          echo "Analyzing code complexity..."
+
+          # Run lizard complexity analysis
+          lizard src/ --CCN 15 --length 100 --arguments 6 --warnings_only > complexity_warnings.txt || true
+
+          if [ -s complexity_warnings.txt ]; then
+            echo "Complexity warnings found:"
+            cat complexity_warnings.txt
+            echo ""
+            echo "High complexity code may impact testability and certification"
+          else
+            echo "No complexity warnings"
+          fi
+
+      - name: Check Cyclomatic Complexity Limits
+        run: |
+          # For DAL A, cyclomatic complexity should typically be <= 10
+          python3 -c "
+          import subprocess
+          import json
+
+          result = subprocess.run(
+              ['lizard', 'src/', '--CCN', '10', '-l', 'cpp', '--json'],
+              capture_output=True, text=True
+          )
+
+          try:
+              data = json.loads(result.stdout)
+              violations = []
+              for func in data.get('function_list', []):
+                  if func.get('cyclomatic_complexity', 0) > 10:
+                      violations.append({
+                          'function': func.get('name'),
+                          'file': func.get('file'),
+                          'complexity': func.get('cyclomatic_complexity')
+                      })
+
+              if violations:
+                  print(f'WARNING: {len(violations)} functions exceed DAL A complexity guideline (CCN > 10)')
+                  for v in violations[:10]:
+                      print(f'  {v[\"function\"]} in {v[\"file\"]}: CCN={v[\"complexity\"]}')
+              else:
+                  print('All functions within complexity guidelines')
+          except json.JSONDecodeError:
+              print('Could not parse complexity results')
+          "
+
+  # Traceability verification
+  traceability-check:
+    name: Traceability Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Quick RTM Check
+        run: |
+          python3 tools/automated_rtm_generator.py \
+            --source-dir src \
+            --test-dir test \
+            --output rtm_check.json \
+            --quick-check || true
+
+      - name: Verify Test Coverage for Changed Requirements
+        run: |
+          python3 -c "
+          import json
+          import os
+
+          # Load RTM if it exists
+          if os.path.exists('rtm_check.json'):
+              with open('rtm_check.json') as f:
+                  data = json.load(f)
+
+              total_reqs = len(data.get('requirements', []))
+              traced_reqs = sum(1 for r in data.get('requirements', []) if r.get('tests'))
+
+              if total_reqs > 0:
+                  coverage = (traced_reqs / total_reqs) * 100
+                  print(f'Requirement Traceability: {coverage:.1f}% ({traced_reqs}/{total_reqs})')
+
+                  if coverage < 90:
+                      print('WARNING: Traceability below 90% threshold')
+              else:
+                  print('No requirements found in scan')
+          else:
+              print('RTM check file not generated')
+          "
+
+  # Static analysis
+  static-analysis:
+    name: Static Analysis
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Static Analysis Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cppcheck
+
+      - name: Run Cppcheck
+        run: |
+          cppcheck --enable=all \
+            --suppress=missingIncludeSystem \
+            --suppress=unusedFunction \
+            --error-exitcode=0 \
+            --xml \
+            --output-file=cppcheck_results.xml \
+            src/ include/ 2>/dev/null || true
+
+      - name: Parse Cppcheck Results
+        run: |
+          python3 -c "
+          import xml.etree.ElementTree as ET
+          import os
+
+          if os.path.exists('cppcheck_results.xml'):
+              tree = ET.parse('cppcheck_results.xml')
+              root = tree.getroot()
+
+              errors = root.findall('.//error')
+
+              critical = [e for e in errors if e.get('severity') in ['error', 'warning']]
+
+              if critical:
+                  print(f'Found {len(critical)} critical issues:')
+                  for e in critical[:10]:
+                      loc = e.find('location')
+                      file_name = loc.get('file', 'unknown') if loc is not None else 'unknown'
+                      line = loc.get('line', '?') if loc is not None else '?'
+                      msg = e.get('msg', 'No message')
+                      print(f'  {file_name}:{line}: {msg}')
+              else:
+                  print('No critical static analysis issues found')
+          else:
+              print('No cppcheck results file found')
+          "
+
+  # PR compliance summary
+  compliance-summary:
+    name: Compliance Summary
+    runs-on: ubuntu-latest
+    needs: [quick-build, requirement-annotations, safety-checks, quick-tests, complexity-analysis, traceability-check, static-analysis]
+    if: always()
+
+    steps:
+      - name: Generate Compliance Summary
+        run: |
+          echo "# DO-178C Compliance Check Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Build | ${{ needs.quick-build.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Requirement Annotations | ${{ needs.requirement-annotations.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Safety Checks | ${{ needs.safety-checks.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Tests | ${{ needs.quick-tests.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Complexity | ${{ needs.complexity-analysis.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Traceability | ${{ needs.traceability-check.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Static Analysis | ${{ needs.static-analysis.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [[ "${{ needs.quick-build.result }}" != "success" ]] || \
+             [[ "${{ needs.quick-tests.result }}" != "success" ]]; then
+            echo "**Status: FAILED** - Build or test failures detected" >> $GITHUB_STEP_SUMMARY
+            exit 1
+          else
+            echo "**Status: PASSED** - Basic compliance checks passed" >> $GITHUB_STEP_SUMMARY
+          fi

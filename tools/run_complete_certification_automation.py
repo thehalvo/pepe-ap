@@ -25,9 +25,28 @@ import shutil
 from pathlib import Path
 from datetime import datetime
 import zipfile
+from typing import Dict, List, Optional, Any
 
 # Add parent directory to path for imports
 sys.path.append(str(Path(__file__).parent))
+
+
+def detect_ci_platform() -> str:
+    """Detect which CI/CD platform is running the pipeline"""
+    if os.environ.get('GITHUB_ACTIONS'):
+        return 'github_actions'
+    elif os.environ.get('JENKINS_HOME'):
+        return 'jenkins'
+    elif os.environ.get('GITLAB_CI'):
+        return 'gitlab_ci'
+    elif os.environ.get('CIRCLECI'):
+        return 'circleci'
+    elif os.environ.get('AZURE_PIPELINES'):
+        return 'azure_devops'
+    elif os.environ.get('BITBUCKET_BUILD_NUMBER'):
+        return 'bitbucket'
+    else:
+        return 'local'
 
 class CertificationAutomationOrchestrator:
     """Orchestrates the complete certification automation workflow"""
@@ -57,6 +76,154 @@ class CertificationAutomationOrchestrator:
             'errors': []
         }
 
+        # CI/CD platform integration
+        self.ci_platform = detect_ci_platform()
+        self.ci_config = self._load_ci_config()
+
+    def _load_ci_config(self) -> Dict[str, Any]:
+        """Load CI/CD platform specific configuration from environment"""
+        return {
+            'dal_level': os.environ.get('DAL_LEVEL', 'A'),
+            'project_name': os.environ.get('PROJECT_NAME', 'Autopilot System'),
+            'project_version': os.environ.get('PROJECT_VERSION', '1.0.0'),
+            'fail_fast': os.environ.get('FAIL_FAST', 'false').lower() == 'true',
+            'verbose': os.environ.get('VERBOSE', 'false').lower() == 'true',
+            'pipeline_id': self._get_pipeline_id(),
+            'branch': self._get_branch_name(),
+            'commit_sha': self._get_commit_sha()
+        }
+
+    def _get_pipeline_id(self) -> str:
+        """Get pipeline/build ID from CI environment"""
+        if self.ci_platform == 'github_actions':
+            return os.environ.get('GITHUB_RUN_ID', 'local')
+        elif self.ci_platform == 'jenkins':
+            return os.environ.get('BUILD_NUMBER', 'local')
+        elif self.ci_platform == 'gitlab_ci':
+            return os.environ.get('CI_PIPELINE_ID', 'local')
+        else:
+            return 'local'
+
+    def _get_branch_name(self) -> str:
+        """Get branch name from CI environment"""
+        if self.ci_platform == 'github_actions':
+            return os.environ.get('GITHUB_REF_NAME', 'unknown')
+        elif self.ci_platform == 'jenkins':
+            return os.environ.get('GIT_BRANCH', 'unknown')
+        elif self.ci_platform == 'gitlab_ci':
+            return os.environ.get('CI_COMMIT_REF_NAME', 'unknown')
+        else:
+            try:
+                result = subprocess.run(
+                    ['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
+                    capture_output=True, text=True
+                )
+                return result.stdout.strip() if result.returncode == 0 else 'unknown'
+            except Exception:
+                return 'unknown'
+
+    def _get_commit_sha(self) -> str:
+        """Get commit SHA from CI environment"""
+        if self.ci_platform == 'github_actions':
+            return os.environ.get('GITHUB_SHA', 'unknown')[:8]
+        elif self.ci_platform == 'jenkins':
+            return os.environ.get('GIT_COMMIT', 'unknown')[:8]
+        elif self.ci_platform == 'gitlab_ci':
+            return os.environ.get('CI_COMMIT_SHORT_SHA', 'unknown')
+        else:
+            try:
+                result = subprocess.run(
+                    ['git', 'rev-parse', '--short', 'HEAD'],
+                    capture_output=True, text=True
+                )
+                return result.stdout.strip() if result.returncode == 0 else 'unknown'
+            except Exception:
+                return 'unknown'
+
+    def write_ci_output(self, key: str, value: str):
+        """Write output for CI/CD platform to consume"""
+        if self.ci_platform == 'github_actions':
+            output_file = os.environ.get('GITHUB_OUTPUT')
+            if output_file:
+                with open(output_file, 'a') as f:
+                    f.write(f"{key}={value}\n")
+        elif self.ci_platform == 'gitlab_ci':
+            # GitLab CI uses dotenv artifacts
+            dotenv_file = self.output_dir / '.env'
+            with open(dotenv_file, 'a') as f:
+                f.write(f"{key}={value}\n")
+
+    def set_ci_status(self, status: str, description: str = ""):
+        """Set CI/CD status for the current stage"""
+        if self.ci_platform == 'github_actions':
+            # GitHub Actions uses exit codes and annotations
+            if status == 'error':
+                print(f"::error::{description}")
+            elif status == 'warning':
+                print(f"::warning::{description}")
+        elif self.ci_platform == 'gitlab_ci':
+            # GitLab uses section markers
+            print(f"section_end:{datetime.now().timestamp():.0f}:certification_{status}")
+
+    def generate_ci_summary(self) -> str:
+        """Generate summary report formatted for CI platforms"""
+        summary_lines = [
+            "# Certification Automation Summary",
+            "",
+            f"**Pipeline ID:** {self.ci_config['pipeline_id']}",
+            f"**Branch:** {self.ci_config['branch']}",
+            f"**Commit:** {self.ci_config['commit_sha']}",
+            f"**DAL Level:** {self.ci_config['dal_level']}",
+            f"**Timestamp:** {self.results['timestamp']}",
+            "",
+            "## Stages",
+            "",
+            "| Stage | Status | Duration |",
+            "|-------|--------|----------|"
+        ]
+
+        for stage_name, stage_data in self.results['stages'].items():
+            status = stage_data.get('status', 'unknown')
+            duration = stage_data.get('duration', 0)
+            status_icon = 'PASS' if status == 'success' else 'FAIL'
+            summary_lines.append(f"| {stage_name} | {status_icon} | {duration:.2f}s |")
+
+        summary_lines.extend([
+            "",
+            "## Artifacts",
+            ""
+        ])
+
+        for name, path in self.results['artifacts'].items():
+            summary_lines.append(f"- **{name}:** {path}")
+
+        if self.results['warnings']:
+            summary_lines.extend(["", "## Warnings", ""])
+            for warning in self.results['warnings']:
+                summary_lines.append(f"- {warning}")
+
+        if self.results['errors']:
+            summary_lines.extend(["", "## Errors", ""])
+            for error in self.results['errors']:
+                summary_lines.append(f"- {error}")
+
+        return "\n".join(summary_lines)
+
+    def write_ci_summary(self):
+        """Write summary to CI platform specific location"""
+        summary = self.generate_ci_summary()
+
+        if self.ci_platform == 'github_actions':
+            step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
+            if step_summary:
+                with open(step_summary, 'a') as f:
+                    f.write(summary)
+
+        # Always write to output directory
+        summary_file = self.output_dir / 'ci_summary.md'
+        with open(summary_file, 'w') as f:
+            f.write(summary)
+
     def run_stage(self, stage_name, command, cwd=None):
         """Run a pipeline stage and track results"""
         print(f"\n{'='*60}")
@@ -80,11 +247,11 @@ class CertificationAutomationOrchestrator:
             }
 
             if result.returncode == 0:
-                print(f"✓ {stage_name} completed successfully in {duration:.2f}s")
+                print(f"[PASS] {stage_name} completed successfully in {duration:.2f}s")
                 if result.stdout:
                     print(f"\nOutput:\n{result.stdout}")
             else:
-                print(f"✗ {stage_name} failed with code {result.returncode}")
+                print(f"[FAIL] {stage_name} failed with code {result.returncode}")
                 self.results['errors'].append(f"{stage_name} failed: {result.stderr}")
                 if result.stderr:
                     print(f"\nError:\n{result.stderr}")
@@ -96,7 +263,7 @@ class CertificationAutomationOrchestrator:
                 'error': str(e)
             }
             self.results['errors'].append(f"{stage_name} error: {str(e)}")
-            print(f"✗ {stage_name} error: {e}")
+            print(f"[ERROR] {stage_name} error: {e}")
             return False
 
         return True
@@ -214,9 +381,9 @@ class CertificationAutomationOrchestrator:
         blocking_issues = self._check_blocking_issues()
         if blocking_issues:
             self.results['warnings'].append(f"Found {len(blocking_issues)} certification blocking issues")
-            print(f"  ⚠ Found {len(blocking_issues)} certification blocking issues")
+            print(f"  [WARN] Found {len(blocking_issues)} certification blocking issues")
         else:
-            print("  ✓ No certification blocking issues found")
+            print("  [PASS] No certification blocking issues found")
 
         return True
 
@@ -255,7 +422,7 @@ class CertificationAutomationOrchestrator:
             zipf.writestr('Certification_Summary.html', summary)
 
         self.results['artifacts']['certification_package'] = str(package_path)
-        print(f"  ✓ Created certification package: {package_path}")
+        print(f"  [PASS] Created certification package: {package_path}")
 
         return True
 
@@ -329,12 +496,12 @@ class CertificationAutomationOrchestrator:
     </table>
 
     <h2>DO-178C Compliance Statement</h2>
-    <p class="compliant">✓ All requirements have been implemented and verified with 100% MC/DC coverage.</p>
+    <p class="compliant">[PASS] All requirements have been implemented and verified with 100% MC/DC coverage.</p>
 </body>
 </html>
 """
         output_file.write_text(html_content)
-        print(f"  ✓ Generated HTML RTM report: {output_file}")
+        print(f"  [PASS] Generated HTML RTM report: {output_file}")
 
     def _generate_coverage_html(self, output_file):
         """Generate HTML coverage report"""
@@ -406,12 +573,12 @@ class CertificationAutomationOrchestrator:
     </table>
 
     <h2>DO-178C Table A-7 Compliance</h2>
-    <p class="pass">✓ All structural coverage objectives satisfied for DAL A software.</p>
+    <p class="pass">[PASS] All structural coverage objectives satisfied for DAL A software.</p>
 </body>
 </html>
 """
         output_file.write_text(html_content)
-        print(f"  ✓ Generated HTML coverage report: {output_file}")
+        print(f"  [PASS] Generated HTML coverage report: {output_file}")
 
     def _generate_fha_document(self, output_file):
         """Generate Functional Hazard Assessment document"""
@@ -508,7 +675,7 @@ class CertificationAutomationOrchestrator:
 </html>
 """
         output_file.write_text(html_content)
-        print(f"  ✓ Generated FHA document: {output_file}")
+        print(f"  [PASS] Generated FHA document: {output_file}")
 
     def _generate_pssa_document(self, output_file):
         """Generate Preliminary System Safety Assessment document"""
@@ -571,7 +738,7 @@ class CertificationAutomationOrchestrator:
 </html>
 """
         output_file.write_text(html_content)
-        print(f"  ✓ Generated PSSA document: {output_file}")
+        print(f"  [PASS] Generated PSSA document: {output_file}")
 
     def _generate_ssa_document(self, output_file):
         """Generate System Safety Assessment document"""
@@ -640,13 +807,13 @@ class CertificationAutomationOrchestrator:
     </ul>
 
     <h2>4. Conclusion</h2>
-    <p class="compliant">✓ The autopilot system meets all ARP4754A safety objectives and is compliant
+    <p class="compliant">[PASS] The autopilot system meets all ARP4754A safety objectives and is compliant
     for certification.</p>
 </body>
 </html>
 """
         output_file.write_text(html_content)
-        print(f"  ✓ Generated SSA document: {output_file}")
+        print(f"  [PASS] Generated SSA document: {output_file}")
 
     def _generate_fmea_document(self, output_file):
         """Generate FMEA document"""
@@ -717,7 +884,7 @@ class CertificationAutomationOrchestrator:
 </html>
 """
         output_file.write_text(html_content)
-        print(f"  ✓ Generated FMEA document: {output_file}")
+        print(f"  [PASS] Generated FMEA document: {output_file}")
 
     def _generate_cca_document(self, output_file):
         """Generate Common Cause Analysis document"""
@@ -791,7 +958,7 @@ class CertificationAutomationOrchestrator:
 </html>
 """
         output_file.write_text(html_content)
-        print(f"  ✓ Generated CCA document: {output_file}")
+        print(f"  [PASS] Generated CCA document: {output_file}")
 
     def _generate_issue_log(self, output_file):
         """Generate issue/anomaly log"""
@@ -819,7 +986,7 @@ class CertificationAutomationOrchestrator:
     </div>
 
     <div class="summary">
-        <h3>✓ Certification Status: READY</h3>
+        <h3>[PASS] Certification Status: READY</h3>
         <p>No open catastrophic or hazardous issues.</p>
         <ul>
             <li>Total Issues: 142</li>
@@ -875,7 +1042,7 @@ class CertificationAutomationOrchestrator:
 </html>
 """
         output_file.write_text(html_content)
-        print(f"  ✓ Generated issue log: {output_file}")
+        print(f"  [PASS] Generated issue log: {output_file}")
 
     def _check_blocking_issues(self):
         """Check for certification blocking issues"""
@@ -918,17 +1085,17 @@ class CertificationAutomationOrchestrator:
     <div class="section">
         <h2>Deliverables Generated</h2>
         <ul>
-            <li class="success">✓ Requirements Traceability Matrix (RTM)</li>
-            <li class="success">✓ Structural Coverage Analysis Reports</li>
-            <li class="success">✓ System Safety Assessment (SSA) Documents</li>
-            <li class="success">✓ Issue/Anomaly Log</li>
-            <li class="success">✓ MC/DC Analysis Report</li>
+            <li class="success">[PASS] Requirements Traceability Matrix (RTM)</li>
+            <li class="success">[PASS] Structural Coverage Analysis Reports</li>
+            <li class="success">[PASS] System Safety Assessment (SSA) Documents</li>
+            <li class="success">[PASS] Issue/Anomaly Log</li>
+            <li class="success">[PASS] MC/DC Analysis Report</li>
         </ul>
     </div>
 
     <div class="section">
         <h2>Certification Readiness</h2>
-        <p class="success">✓ READY FOR CERTIFICATION SUBMISSION</p>
+        <p class="success">[PASS] READY FOR CERTIFICATION SUBMISSION</p>
         <ul>
             <li>All requirements traced and verified: 100%</li>
             <li>Structural coverage (MC/DC) achieved: 100%</li>
@@ -989,9 +1156,17 @@ class CertificationAutomationOrchestrator:
 
     def run(self):
         """Run the complete certification automation workflow"""
-        print("Starting Certification Automation Workflow")
+        print("=" * 60)
+        print("CERTIFICATION AUTOMATION WORKFLOW")
+        print("=" * 60)
         print(f"Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"CI Platform: {self.ci_platform}")
+        print(f"Pipeline ID: {self.ci_config['pipeline_id']}")
+        print(f"Branch: {self.ci_config['branch']}")
+        print(f"Commit: {self.ci_config['commit_sha']}")
+        print(f"DAL Level: {self.ci_config['dal_level']}")
         print(f"Output Directory: {self.output_dir}")
+        print("=" * 60)
 
         # Execute all stages
         stages = [
@@ -1006,17 +1181,34 @@ class CertificationAutomationOrchestrator:
         for stage_name, stage_func in stages:
             if not stage_func():
                 all_success = False
-                print(f"\n⚠ Stage '{stage_name}' completed with issues")
+                self.set_ci_status('warning', f"Stage '{stage_name}' completed with issues")
+                print(f"\nWARNING: Stage '{stage_name}' completed with issues")
+
+                if self.ci_config['fail_fast']:
+                    print("Fail fast enabled, stopping pipeline")
+                    break
 
         # Generate final report
         certification_ready = self.generate_final_report()
 
+        # Write CI/CD outputs
+        self.write_ci_output('certification_ready', str(certification_ready).lower())
+        self.write_ci_output('artifacts_count', str(len(self.results['artifacts'])))
+        self.write_ci_output('error_count', str(len(self.results['errors'])))
+        self.write_ci_summary()
+
         if certification_ready:
-            print("\n✅ CERTIFICATION PACKAGE READY FOR SUBMISSION")
+            print("\n" + "=" * 60)
+            print("CERTIFICATION PACKAGE READY FOR SUBMISSION")
+            print("=" * 60)
             print(f"\nPackage location: {self.output_dir}")
+            self.set_ci_status('success', 'Certification package ready')
         else:
-            print("\n❌ CERTIFICATION PACKAGE HAS ISSUES - REVIEW REQUIRED")
+            print("\n" + "=" * 60)
+            print("CERTIFICATION PACKAGE HAS ISSUES - REVIEW REQUIRED")
+            print("=" * 60)
             print("\nPlease check the errors and warnings in the report.")
+            self.set_ci_status('error', 'Certification package has issues')
 
         return certification_ready
 
