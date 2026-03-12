@@ -127,3 +127,27 @@ add_custom_target(certification_tests
 
 # Add certification test dependency to the certification package
 add_dependencies(certification_package certification_tests)
+
+# Create the FCC flight test certification test executable (VR-FCC-01 through VR-FCC-05)
+add_executable(fcc_flight_test_certification_test
+    fcc_flight_test_certification_test.cpp
+)
+
+# Link FCC flight test certification test
+target_link_libraries(fcc_flight_test_certification_test
+    PRIVATE
+    autopilot_system
+    gtest
+    pthread
+)
+
+# Add FCC flight test certification test to CTest
+add_test(NAME FCCFlightTestCertificationTest COMMAND fcc_flight_test_certification_test)
+
+# Set test properties for FCC flight test certification
+set_tests_properties(FCCFlightTestCertificationTest PROPERTIES
+    LABELS "certification;flight-test;VR-FCC"
+)
+
+# Add to certification tests target
+add_dependencies(certification_tests fcc_flight_test_certification_test)

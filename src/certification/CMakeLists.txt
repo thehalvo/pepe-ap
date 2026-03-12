@@ -8,6 +8,7 @@ set(CERTIFICATION_SOURCES
     do178c_decision_coverage_tool.cpp
     mcdc_coverage_tool_adapter.cpp
     release_readiness_validator.cpp
+    fcc_flight_test_certification.cpp
 )
 
 # Create certification library
@@ -25,6 +26,7 @@ target_link_libraries(certification
     PUBLIC
     ${JSONCPP_LIBRARIES}
     ${LIBXML2_LIBRARIES}
+    flight_test
     PRIVATE
     OpenSSL::SSL
     OpenSSL::Crypto

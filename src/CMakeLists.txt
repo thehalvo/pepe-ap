@@ -15,6 +15,7 @@ add_subdirectory(simulation)
 add_subdirectory(drivers)
 add_subdirectory(advanced_fault_handling)
 add_subdirectory(certification)
+add_subdirectory(flight_test)
 
 # Create the main library
 add_library(autopilot_system STATIC
@@ -187,6 +188,7 @@ target_link_libraries(autopilot_system
     autopilot_drivers
     advanced_fault_handling
     certification
+    flight_test
     # External libraries for certification artifacts
     OpenSSL::SSL
     OpenSSL::Crypto
