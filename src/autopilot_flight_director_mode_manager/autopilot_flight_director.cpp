@@ -28,7 +28,14 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     // Initialize mode transition handler
     mode_transition_handler_ = std::make_unique<ModeTransitionHandler>();
     mode_transition_handler_->initialize();
-    
+
+    // Initialize mode conflict detector (SR-AFDM-03)
+    mode_conflict_detector_ = std::make_unique<AutopilotModeConflictDetector>();
+    StatusCode conflict_init = mode_conflict_detector_->initialize();
+    if (conflict_init != StatusCode::OK) {
+        std::cerr << "WARNING: Failed to initialize mode conflict detector" << std::endl;
+    }
+
     // Initialize aural alert system
     aural_alert_system_ = createAuralAlertSystem();
     std::shared_ptr<WarningSystem> warning_system; // Will be set during system initialization
@@ -418,7 +425,53 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     timingValidator.recordPhase("transition_validation_complete");
-    
+
+    // SR-AFDM-03: Check for conflicting mode engagement
+    // This prevents simultaneous engagement of incompatible modes like ALT_HOLD and DESCENT
+    if (mode_conflict_detector_ && mode_conflict_detector_->isInitialized()) {
+        ConflictDetectionResult conflict_result = mode_conflict_detector_->checkModeConflict(
+            mode, active_mode_);
+
+        if (conflict_result.conflict_detected) {
+            std::cerr << "[SR-AFDM-03] Mode engagement blocked: " << conflict_result.conflict_reason << std::endl;
+            std::cerr << "  Requested mode: " << autopilotModeToString(mode) << std::endl;
+            std::cerr << "  Current mode: " << autopilotModeToString(active_mode_) << std::endl;
+            std::cerr << "  Conflict severity: ";
+            switch (conflict_result.severity) {
+                case ConflictSeverity::CRITICAL: std::cerr << "CRITICAL"; break;
+                case ConflictSeverity::HAZARDOUS: std::cerr << "HAZARDOUS"; break;
+                case ConflictSeverity::MAJOR: std::cerr << "MAJOR"; break;
+                case ConflictSeverity::MINOR: std::cerr << "MINOR"; break;
+                default: std::cerr << "NONE"; break;
+            }
+            std::cerr << std::endl;
+            std::cerr << "  Recommended action: " << conflict_result.recommended_action << std::endl;
+
+            // Record conflict detection for certification tracking
+            timing_metrics_["mode_conflicts_blocked"] = timing_metrics_.count("mode_conflicts_blocked")
+                ? timing_metrics_["mode_conflicts_blocked"] + 1 : 1;
+
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+
+        // Also check flight phase conflict
+        ConflictDetectionResult phase_conflict = mode_conflict_detector_->checkFlightPhaseConflict(
+            mode, flight_phase_context_.current_phase);
+
+        if (phase_conflict.conflict_detected) {
+            std::cerr << "[SR-AFDM-03] Mode engagement blocked due to flight phase conflict: "
+                      << phase_conflict.conflict_reason << std::endl;
+            std::cerr << "  Requested mode: " << autopilotModeToString(mode) << std::endl;
+            std::cerr << "  Current phase: " << flightPhaseToString(flight_phase_context_.current_phase) << std::endl;
+
+            timing_metrics_["phase_conflicts_blocked"] = timing_metrics_.count("phase_conflicts_blocked")
+                ? timing_metrics_["phase_conflicts_blocked"] + 1 : 1;
+
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+    }
+    timingValidator.recordPhase("conflict_detection_complete");
+
     // Validate flight envelope constraints (using current state from handover state for now)
     // In a real system, this would use the most recent aircraft state
     AircraftState current_state = {};
@@ -645,6 +698,66 @@ ModeAnnunciationManager& AutopilotFlightDirector::getAnnunciationManager() {
         throw std::runtime_error("Annunciation manager not initialized");
     }
     return *annunciation_manager_;
+}
+
+// SR-AFDM-03: Mode Conflict Detection Methods
+
+ConflictDetectionResult AutopilotFlightDirector::checkModeConflict(AutopilotMode requested_mode) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!mode_conflict_detector_ || !mode_conflict_detector_->isInitialized()) {
+        ConflictDetectionResult result;
+        result.conflict_detected = false;
+        result.conflict_type = ConflictType::NONE;
+        result.severity = ConflictSeverity::NONE;
+        result.conflict_reason = "Conflict detector not initialized";
+        return result;
+    }
+
+    // Use const_cast to call non-const method on const object (safe since checkModeConflict
+    // only modifies internal statistics counters protected by their own mutex)
+    return const_cast<AutopilotModeConflictDetector*>(mode_conflict_detector_.get())->checkModeConflict(
+        requested_mode, active_mode_);
+}
+
+ConflictDetectionResult AutopilotFlightDirector::checkFlightPhaseConflict(AutopilotMode requested_mode) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!mode_conflict_detector_ || !mode_conflict_detector_->isInitialized()) {
+        ConflictDetectionResult result;
+        result.conflict_detected = false;
+        result.conflict_type = ConflictType::NONE;
+        result.severity = ConflictSeverity::NONE;
+        result.conflict_reason = "Conflict detector not initialized";
+        return result;
+    }
+
+    return const_cast<AutopilotModeConflictDetector*>(mode_conflict_detector_.get())->checkFlightPhaseConflict(
+        requested_mode, flight_phase_context_.current_phase);
+}
+
+AutopilotModeConflictDetector* AutopilotFlightDirector::getModeConflictDetector() {
+    return mode_conflict_detector_.get();
+}
+
+const AutopilotModeConflictDetector* AutopilotFlightDirector::getModeConflictDetector() const {
+    return mode_conflict_detector_.get();
+}
+
+std::string AutopilotFlightDirector::generateConflictDetectionReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!mode_conflict_detector_ || !mode_conflict_detector_->isInitialized()) {
+        return "Mode conflict detector not initialized";
+    }
+
+    return mode_conflict_detector_->generateComplianceReport();
+}
+
+void AutopilotFlightDirector::registerConflictCallback(AutopilotModeConflictDetector::ConflictCallback callback) {
+    if (mode_conflict_detector_) {
+        mode_conflict_detector_->registerConflictCallback(callback);
+    }
 }
 
 StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {

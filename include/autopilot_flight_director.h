@@ -7,6 +7,7 @@
 #include "mode_reversion_manager.h"
 #include "certification_test_mode_manager.h"
 #include "fms_autopilot_integration.h"
+#include "autopilot_mode_conflict_detector.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -744,7 +745,59 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode armMode(AutopilotMode mode);
-    
+
+    // Mode Conflict Detection Methods (SR-AFDM-03)
+
+    /**
+     * @brief Check if requested mode conflicts with currently active mode
+     *
+     * This method implements SR-AFDM-03 requirement to prevent simultaneous
+     * engagement of conflicting autopilot modes. It should be called before
+     * any mode engagement attempt.
+     *
+     * @param requested_mode The mode being requested for engagement
+     * @return ConflictDetectionResult containing conflict status and details
+     *
+     * @requirement SR-AFDM-03 Prevent simultaneous engagement of conflicting modes
+     */
+    ConflictDetectionResult checkModeConflict(AutopilotMode requested_mode) const;
+
+    /**
+     * @brief Check if requested mode conflicts with current flight phase
+     *
+     * @param requested_mode The mode being requested
+     * @return ConflictDetectionResult with flight phase compatibility status
+     */
+    ConflictDetectionResult checkFlightPhaseConflict(AutopilotMode requested_mode) const;
+
+    /**
+     * @brief Get the mode conflict detector for advanced conflict checking
+     *
+     * @return Pointer to the conflict detector (nullptr if not initialized)
+     */
+    AutopilotModeConflictDetector* getModeConflictDetector();
+
+    /**
+     * @brief Get the mode conflict detector (const version)
+     *
+     * @return Const pointer to the conflict detector
+     */
+    const AutopilotModeConflictDetector* getModeConflictDetector() const;
+
+    /**
+     * @brief Generate conflict detection compliance report for certification
+     *
+     * @return Formatted compliance report string
+     */
+    std::string generateConflictDetectionReport() const;
+
+    /**
+     * @brief Register callback for conflict detection events
+     *
+     * @param callback Function to call when mode conflict is detected
+     */
+    void registerConflictCallback(AutopilotModeConflictDetector::ConflictCallback callback);
+
     /**
      * @brief Disengage all autopilot modes
      * @return Status code indicating success or failure
@@ -1702,7 +1755,10 @@ private:
     
     // Mode Reversion Manager
     std::unique_ptr<ModeReversionManager> mode_reversion_manager_;
-    
+
+    // Mode Conflict Detector (SR-AFDM-03)
+    std::unique_ptr<AutopilotModeConflictDetector> mode_conflict_detector_;
+
     // Certification Test Manager
     std::unique_ptr<CertificationTestModeManager> certification_test_manager_;
     

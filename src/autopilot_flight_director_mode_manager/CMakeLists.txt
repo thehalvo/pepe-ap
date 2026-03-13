@@ -2,6 +2,7 @@
 add_library(autopilot_flight_director STATIC
     autopilot_flight_director.cpp
     autopilot_flight_director_fms_integration.cpp
+    autopilot_mode_conflict_detector.cpp
     mode_annunciation_manager.cpp
     mode_reversion_manager.cpp
     certification_test_mode_manager.cpp
@@ -76,6 +77,7 @@ target_compile_definitions(autopilot_flight_director PRIVATE
     AFD_MAX_PILOT_OVERRIDE_TIME_MS=100
     AFD_MAX_ANNUNCIATION_TIME_MS=500
     AFD_ARINC653_INTEGRATION_ENABLED
+    AFD_MODE_CONFLICT_DETECTION_ENABLED
 )
 
 target_compile_definitions(enhanced_afd_with_fep_integration PRIVATE
