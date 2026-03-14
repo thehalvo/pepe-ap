@@ -22,6 +22,7 @@ add_library(autopilot_flight_director STATIC
     handover_validation_integration.cpp
     afd_arinc653_partition_adapter.cpp
     flight_director_cue_consistency_validator.cpp
+    mode_status_integrity_validator.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
@@ -78,6 +79,7 @@ target_compile_definitions(autopilot_flight_director PRIVATE
     AFD_MAX_ANNUNCIATION_TIME_MS=500
     AFD_ARINC653_INTEGRATION_ENABLED
     AFD_MODE_CONFLICT_DETECTION_ENABLED
+    AFD_MODE_STATUS_INTEGRITY_ENABLED
 )
 
 target_compile_definitions(enhanced_afd_with_fep_integration PRIVATE

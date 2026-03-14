@@ -458,7 +458,20 @@ enum class StatusCode {
     CONFIGURATION_ERROR,          // Configuration error detected
     NOT_ACTIVE,                   // Operation not active
     ALREADY_ACTIVE,               // Operation already active
-    FILE_ERROR                    // File I/O error
+    FILE_ERROR,                   // File I/O error
+
+    // Additional status codes for mode status integrity validation (SR-AFDM-05)
+    ERROR_CHECKSUM_MISMATCH,      // CRC or checksum validation failed
+    ERROR_INTEGRITY_VIOLATION,    // Data integrity violation detected
+    ERROR_SEQUENCE_GAP,           // Missing messages in sequence
+    ERROR_SEQUENCE_DUPLICATE,     // Duplicate sequence number detected
+    ERROR_DATA_STALE,             // Data is too old
+    ERROR_TIMESTAMP_INVALID,      // Timestamp validation failed
+    ERROR_VERSION_MISMATCH,       // Protocol version mismatch
+    ERROR_INVALID_SOURCE,         // Invalid source system
+    ERROR_INVALID_MODE,           // Invalid mode value
+    ERROR_MODE_MISMATCH,          // Mode status mismatch between systems
+    ERROR_QUEUE_FULL              // Message queue is full
 };
 
 } // namespace ap

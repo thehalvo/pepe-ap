@@ -45,6 +45,10 @@ void DisplayStatusMetrics::reset() {
     max_transmission_time_ms = 0.0;
     rate_compliant = true;
     timing_compliant = true;
+    // SR-AFDM-05 mode integrity metrics
+    mode_integrity_validations = 0;
+    mode_integrity_failures = 0;
+    mode_integrity_compliant = true;
 }
 
 // CockpitDisplayStatusInterface implementation
@@ -415,6 +419,29 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
 
     StatusCode overall_result = StatusCode::SUCCESS;
 
+    // Calculate mode integrity code if enabled (SR-AFDM-05)
+    uint16_t mode_integrity_code = 0;
+    if (config_.enable_mode_integrity_validation) {
+        mode_integrity_code = calculateModeIntegrityCode(status);
+
+        // Update mode integrity metrics
+        metrics_.mode_integrity_validations++;
+
+        // Store mode status message for later verification
+        if (mode_integrity_validator_) {
+            std::lock_guard<std::mutex> lock(mode_status_mutex_);
+            last_mode_status_message_ = mode_integrity_validator_->createModeStatusMessage(
+                status.active_vertical_mode,
+                status.active_lateral_mode,
+                status.armed_vertical_mode,
+                status.armed_lateral_mode,
+                status.engagement_status.status.bits.ap_engaged,
+                status.engagement_status.status.bits.fd_active,
+                status.current_flight_phase,
+                ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR);
+        }
+    }
+
     // Transmit all status words
     std::vector<avionics::ARINC429Word> words = {
         encodeEngagementStatus(status.engagement_status),
@@ -427,6 +454,12 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
         encodeHealthStatus(status.health_status),
         encodeSyncWord(status.sequence_number)
     };
+
+    // Add mode integrity CRC words if enabled (SR-AFDM-05)
+    if (config_.enable_mode_integrity_validation) {
+        words.push_back(encodeModeIntegrityCRCHigh(mode_integrity_code));
+        words.push_back(encodeModeIntegrityCRCLow(mode_integrity_code));
+    }
 
     bool all_success = true;
     for (const auto& word : words) {
@@ -598,6 +631,127 @@ uint32_t CockpitDisplayStatusInterface::getCurrentTimeMs() {
     auto duration = now.time_since_epoch();
     return static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+}
+
+// SR-AFDM-05: Mode status integrity methods
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeModeIntegrityCRCHigh(uint16_t integrity_code) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.mode_integrity_crc_high_label));
+
+    // Encode high byte of CRC plus sequence info
+    uint32_t data = (integrity_code >> 8) & 0xFF;
+    // Include sequence number in lower bits for additional correlation
+    data |= ((sequence_number_.load() & 0xFF) << 8);
+    word.setData(data);
+    word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    word.calculateParity();
+    return word;
+}
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeModeIntegrityCRCLow(uint16_t integrity_code) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.mode_integrity_crc_low_label));
+
+    // Encode low byte of CRC
+    uint32_t data = integrity_code & 0xFF;
+    // Include timestamp fraction for freshness validation
+    data |= ((getCurrentTimeMs() % 256) << 8);
+    word.setData(data);
+    word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    word.calculateParity();
+    return word;
+}
+
+uint16_t CockpitDisplayStatusInterface::calculateModeIntegrityCode(const DisplayStatusData& status) {
+    // If we have a mode integrity validator, use it
+    if (mode_integrity_validator_) {
+        ModeStatusMessage msg = mode_integrity_validator_->createModeStatusMessage(
+            status.active_vertical_mode,
+            status.active_lateral_mode,
+            status.armed_vertical_mode,
+            status.armed_lateral_mode,
+            status.engagement_status.status.bits.ap_engaged,
+            status.engagement_status.status.bits.fd_active,
+            status.current_flight_phase,
+            ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR);
+
+        return msg.integrity_code;
+    }
+
+    // Fallback: calculate simple CRC using same algorithm as ModeStatusIntegrityValidator
+    std::vector<uint8_t> buffer;
+    buffer.reserve(16);
+
+    // Include mode status fields
+    buffer.push_back(static_cast<uint8_t>(status.active_vertical_mode));
+    buffer.push_back(static_cast<uint8_t>(status.active_lateral_mode));
+    buffer.push_back(static_cast<uint8_t>(status.armed_vertical_mode));
+    buffer.push_back(static_cast<uint8_t>(status.armed_lateral_mode));
+
+    // Include engagement flags
+    uint8_t engagement_flags = 0;
+    if (status.engagement_status.status.bits.ap_engaged) engagement_flags |= 0x01;
+    if (status.engagement_status.status.bits.fd_active) engagement_flags |= 0x02;
+    if (status.engagement_status.status.bits.at_engaged) engagement_flags |= 0x04;
+    buffer.push_back(engagement_flags);
+
+    // Include flight phase
+    buffer.push_back(static_cast<uint8_t>(status.current_flight_phase));
+
+    // Include sequence number
+    uint32_t seq = status.sequence_number;
+    buffer.push_back(static_cast<uint8_t>((seq >> 24) & 0xFF));
+    buffer.push_back(static_cast<uint8_t>((seq >> 16) & 0xFF));
+    buffer.push_back(static_cast<uint8_t>((seq >> 8) & 0xFF));
+    buffer.push_back(static_cast<uint8_t>(seq & 0xFF));
+
+    // Calculate CRC-16-CCITT
+    uint16_t crc = ModeStatusIntegrityValidator::calculateCRC16(buffer.data(), buffer.size());
+
+    // XOR with magic number
+    return crc ^ MODE_STATUS_MAGIC;
+}
+
+void CockpitDisplayStatusInterface::setModeStatusIntegrityValidator(
+    std::shared_ptr<ModeStatusIntegrityValidator> validator) {
+    mode_integrity_validator_ = std::move(validator);
+}
+
+std::shared_ptr<ModeStatusIntegrityValidator> CockpitDisplayStatusInterface::getModeStatusIntegrityValidator() const {
+    return mode_integrity_validator_;
+}
+
+bool CockpitDisplayStatusInterface::isModeIntegrityCompliant() const {
+    if (!config_.enable_mode_integrity_validation) {
+        return true;  // Integrity validation disabled, assume compliant
+    }
+
+    // Check basic metrics
+    if (!metrics_.mode_integrity_compliant.load()) {
+        return false;
+    }
+
+    // If we have a validator, check its health
+    if (mode_integrity_validator_) {
+        return mode_integrity_validator_->isIntegrityHealthy();
+    }
+
+    // Check failure rate
+    uint64_t total = metrics_.mode_integrity_validations.load();
+    uint64_t failures = metrics_.mode_integrity_failures.load();
+
+    if (total == 0) {
+        return true;  // No validations yet
+    }
+
+    double failure_rate = static_cast<double>(failures) / static_cast<double>(total);
+    return failure_rate < 0.01;  // Less than 1% failure rate required
+}
+
+ModeStatusMessage CockpitDisplayStatusInterface::getLastModeStatusMessage() const {
+    std::lock_guard<std::mutex> lock(mode_status_mutex_);
+    return last_mode_status_message_;
 }
 
 std::unique_ptr<CockpitDisplayStatusInterface> createCockpitDisplayStatusInterface() {

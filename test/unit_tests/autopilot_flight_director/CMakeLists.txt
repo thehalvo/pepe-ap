@@ -78,6 +78,22 @@ target_link_libraries(flight_director_cue_consistency_test PRIVATE
     autopilot_flight_director
 )
 
+# Mode Status Integrity Validator tests (SR-AFDM-05)
+add_executable(mode_status_integrity_validator_test mode_status_integrity_validator_test.cpp)
+target_link_libraries(mode_status_integrity_validator_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+
+# Mode Conflict Detection tests (SR-AFDM-03)
+add_executable(mode_conflict_detection_test mode_conflict_detection_test.cpp)
+target_link_libraries(mode_conflict_detection_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+
 # Register the tests
 add_test(NAME afd_test COMMAND afd_test)
 add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
@@ -89,3 +105,5 @@ add_test(NAME logical_partitioning_test COMMAND logical_partitioning_test)
 add_test(NAME formal_interference_prevention_test COMMAND formal_interference_prevention_test)
 add_test(NAME smooth_control_law_handover_validator_test COMMAND smooth_control_law_handover_validator_test)
 add_test(NAME flight_director_cue_consistency_test COMMAND flight_director_cue_consistency_test)
+add_test(NAME mode_status_integrity_validator_test COMMAND mode_status_integrity_validator_test)
+add_test(NAME mode_conflict_detection_test COMMAND mode_conflict_detection_test)

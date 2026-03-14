@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "arinc_429_interface.h"
+#include "mode_status_integrity_validator.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -18,7 +19,7 @@ namespace ap {
 /**
  * @brief ARINC 429 labels for cockpit display status transmission
  *
- * Labels 280-289 are reserved for FCC-to-display status communication
+ * Labels 280-299 are reserved for FCC-to-display status communication
  * per IR-FCC-04 requirements.
  */
 enum class DisplayStatusLabel : uint8_t {
@@ -31,7 +32,9 @@ enum class DisplayStatusLabel : uint8_t {
     TARGET_SPEED = 286,           // Selected/target airspeed
     FCC_HEALTH_STATUS = 287,      // FCC health and fault status
     SYSTEM_STATUS_WORD = 288,     // System status discrete word
-    DISPLAY_SYNC_WORD = 289       // Display synchronization timestamp
+    DISPLAY_SYNC_WORD = 289,      // Display synchronization timestamp
+    MODE_INTEGRITY_CRC_HIGH = 290, // Mode status integrity CRC high byte (SR-AFDM-05)
+    MODE_INTEGRITY_CRC_LOW = 291   // Mode status integrity CRC low byte (SR-AFDM-05)
 };
 
 /**
@@ -137,6 +140,11 @@ struct DisplayStatusData {
 
     // Data validity
     bool data_valid = false;
+
+    // Mode status integrity (SR-AFDM-05)
+    uint16_t mode_integrity_code = 0;         // CRC-16 for mode status fields
+    bool mode_integrity_valid = false;        // True if integrity validated
+    FlightPhase current_flight_phase = FlightPhase::TAXI;  // Current flight phase for context
 };
 
 /**
@@ -169,6 +177,11 @@ struct DisplayStatusConfig {
     DisplayStatusLabel health_status_label = DisplayStatusLabel::FCC_HEALTH_STATUS;
     DisplayStatusLabel system_status_label = DisplayStatusLabel::SYSTEM_STATUS_WORD;
     DisplayStatusLabel sync_word_label = DisplayStatusLabel::DISPLAY_SYNC_WORD;
+
+    // Mode status integrity configuration (SR-AFDM-05)
+    bool enable_mode_integrity_validation = true;  // Enable CRC for mode status
+    DisplayStatusLabel mode_integrity_crc_high_label = DisplayStatusLabel::MODE_INTEGRITY_CRC_HIGH;
+    DisplayStatusLabel mode_integrity_crc_low_label = DisplayStatusLabel::MODE_INTEGRITY_CRC_LOW;
 };
 
 /**
@@ -194,6 +207,11 @@ struct DisplayStatusMetrics {
     // Compliance metrics
     std::atomic<bool> rate_compliant{true};
     std::atomic<bool> timing_compliant{true};
+
+    // Mode status integrity metrics (SR-AFDM-05)
+    std::atomic<uint64_t> mode_integrity_validations{0};
+    std::atomic<uint64_t> mode_integrity_failures{0};
+    std::atomic<bool> mode_integrity_compliant{true};
 
     // Computed metrics
     double getUpdateRate() const;
@@ -351,6 +369,30 @@ public:
      */
     double getActualUpdateRate() const;
 
+    /**
+     * @brief Set mode status integrity validator for SR-AFDM-05 compliance
+     * @param validator Integrity validator to use
+     */
+    void setModeStatusIntegrityValidator(std::shared_ptr<ModeStatusIntegrityValidator> validator);
+
+    /**
+     * @brief Get mode status integrity validator
+     * @return Integrity validator instance
+     */
+    std::shared_ptr<ModeStatusIntegrityValidator> getModeStatusIntegrityValidator() const;
+
+    /**
+     * @brief Check if mode status integrity is compliant with SR-AFDM-05
+     * @return true if mode integrity validation is healthy
+     */
+    bool isModeIntegrityCompliant() const;
+
+    /**
+     * @brief Get the last validated mode status message
+     * @return Last mode status message with integrity
+     */
+    ModeStatusMessage getLastModeStatusMessage() const;
+
 private:
     /**
      * @brief Transmission thread function
@@ -424,6 +466,27 @@ private:
     avionics::ARINC429Word encodeSyncWord(uint32_t sequence_number);
 
     /**
+     * @brief Encode mode integrity CRC high byte to ARINC 429 word (SR-AFDM-05)
+     * @param integrity_code 16-bit CRC value
+     * @return ARINC 429 word containing high byte
+     */
+    avionics::ARINC429Word encodeModeIntegrityCRCHigh(uint16_t integrity_code);
+
+    /**
+     * @brief Encode mode integrity CRC low byte to ARINC 429 word (SR-AFDM-05)
+     * @param integrity_code 16-bit CRC value
+     * @return ARINC 429 word containing low byte
+     */
+    avionics::ARINC429Word encodeModeIntegrityCRCLow(uint16_t integrity_code);
+
+    /**
+     * @brief Calculate mode status integrity code from display status
+     * @param status Display status data
+     * @return Calculated integrity code
+     */
+    uint16_t calculateModeIntegrityCode(const DisplayStatusData& status);
+
+    /**
      * @brief Update performance metrics after transmission
      * @param transmission_time Time taken for transmission
      * @param success Whether transmission was successful
@@ -465,6 +528,11 @@ private:
 
     // ARINC 429 interface
     std::shared_ptr<avionics::ARINC429Interface> arinc429_;
+
+    // Mode status integrity validator (SR-AFDM-05)
+    std::shared_ptr<ModeStatusIntegrityValidator> mode_integrity_validator_;
+    mutable std::mutex mode_status_mutex_;
+    ModeStatusMessage last_mode_status_message_;
 
     // Threading
     std::unique_ptr<std::thread> transmission_thread_;
