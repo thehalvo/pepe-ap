@@ -4,6 +4,7 @@ add_library(hal STATIC
     board_support_package.cpp
     sensor_hal_interface.cpp
     arinc_hal_interface.cpp
+    arinc429_hardware_drivers.cpp
     milstd1553_hal_interface.cpp
     afdx_hal_interface.cpp
     can_hal_interface.cpp

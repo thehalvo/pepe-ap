@@ -1,9 +1,12 @@
 #include "arinc_429_interface.h"
+#include "hal/arinc429_hardware_drivers.h"
 #include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
+
+using namespace autopilot;
 
 namespace avionics {
 
@@ -76,53 +79,257 @@ private:
     std::queue<ARINC429Word> mock_rx_buffer_;
     std::mutex mock_mutex_;
     bool initialized_{false};
-    
+
 public:
     StatusCode initialize(const ARINC429Interface::Config& config) override {
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = true;
         return StatusCode::OK;
     }
-    
+
     StatusCode shutdown() override {
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = false;
         return StatusCode::OK;
     }
-    
+
     StatusCode transmitWord(const ARINC429Word& word) override {
         if (!initialized_) return StatusCode::NOT_INITIALIZED;
-        
+
         std::lock_guard<std::mutex> lock(mock_mutex_);
         mock_rx_buffer_.push(word);
         return StatusCode::OK;
     }
-    
+
     StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) override {
         if (!initialized_) return StatusCode::NOT_INITIALIZED;
-        
+
         std::lock_guard<std::mutex> lock(mock_mutex_);
         if (mock_rx_buffer_.empty()) {
             return StatusCode::TIMEOUT;
         }
-        
+
         word = mock_rx_buffer_.front();
         mock_rx_buffer_.pop();
         return StatusCode::OK;
     }
-    
+
     StatusCode runBuiltInTest() override {
         return initialized_ ? StatusCode::OK : StatusCode::NOT_INITIALIZED;
     }
-    
+
     bool isHealthy() const override {
         return initialized_;
     }
 };
 
-ARINC429Interface::ARINC429Interface(const Config& config) 
-    : config_(config), hardware_(std::make_unique<MockARINC429Hardware>()) {
+// Production hardware adapter that wraps HAL drivers for use with ARINC429Interface
+// This bridges the HAL layer (ARINC429HAL) with the interface layer (ARINC429Hardware)
+// Supports HOLT HI-3593, HOLT HI-3598, and DDC BU-65170 transceivers
+// DO-178C DAL B compliant for IR-FCC-01, IR-SIF-01, IR-SIF-02, IR-AFDM-04
+class ProductionARINC429Hardware : public ARINC429Hardware {
+private:
+    std::unique_ptr<hal::ARINC429HAL> hal_driver_;
+    hal::ARINC429HAL::HardwareConfig hal_config_;
+    bool initialized_{false};
+    mutable std::mutex mutex_;
+
+    static hal::ARINC429HAL::HardwareConfig::TransceiverType
+    detectTransceiverType(const std::string& port_name) {
+        // Parse transceiver type from port name or configuration
+        // Format: "hi3593:0x40000000" or "hi3598:0x40001000" or "bu65170:0x40002000"
+        if (port_name.find("hi3593") != std::string::npos) {
+            return hal::ARINC429HAL::HardwareConfig::TransceiverType::HOLT_HI_3593;
+        } else if (port_name.find("hi3598") != std::string::npos) {
+            return hal::ARINC429HAL::HardwareConfig::TransceiverType::HOLT_HI_3598;
+        } else if (port_name.find("bu65170") != std::string::npos) {
+            return hal::ARINC429HAL::HardwareConfig::TransceiverType::DDC_BU_65170;
+        }
+        return hal::ARINC429HAL::HardwareConfig::TransceiverType::HOLT_HI_3593;
+    }
+
+    static uintptr_t parseBaseAddress(const std::string& port_name) {
+        // Parse base address from port name
+        // Format: "type:0xADDRESS"
+        auto colon_pos = port_name.find(':');
+        if (colon_pos != std::string::npos && colon_pos + 3 < port_name.size()) {
+            std::string addr_str = port_name.substr(colon_pos + 1);
+            try {
+                return static_cast<uintptr_t>(std::stoul(addr_str, nullptr, 16));
+            } catch (...) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    static hal::HALResult halResultToStatus(StatusCode code) {
+        switch (code) {
+            case StatusCode::OK: return hal::HALResult::SUCCESS;
+            case StatusCode::TIMEOUT: return hal::HALResult::ERROR_TIMEOUT;
+            case StatusCode::NOT_INITIALIZED: return hal::HALResult::ERROR_NOT_INITIALIZED;
+            case StatusCode::INVALID_PARAMETER: return hal::HALResult::ERROR_INVALID_PARAMETER;
+            default: return hal::HALResult::ERROR_HARDWARE_FAULT;
+        }
+    }
+
+    static StatusCode statusCodeFromHal(hal::HALResult result) {
+        switch (result) {
+            case hal::HALResult::SUCCESS: return StatusCode::OK;
+            case hal::HALResult::ERROR_TIMEOUT: return StatusCode::TIMEOUT;
+            case hal::HALResult::ERROR_NOT_INITIALIZED: return StatusCode::NOT_INITIALIZED;
+            case hal::HALResult::ERROR_INVALID_PARAMETER: return StatusCode::INVALID_PARAMETER;
+            case hal::HALResult::ERROR_BUSY: return StatusCode::BUFFER_FULL;
+            case hal::HALResult::ERROR_SELF_TEST_FAILED: return StatusCode::FAULT_DETECTED;
+            default: return StatusCode::INTERNAL_ERROR;
+        }
+    }
+
+public:
+    StatusCode initialize(const ARINC429Interface::Config& config) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (initialized_) {
+            return StatusCode::ALREADY_INITIALIZED;
+        }
+
+        // Configure HAL driver based on interface config
+        hal_config_.channel_id = 0;
+        hal_config_.transceiver_type = detectTransceiverType(config.port_name);
+        hal_config_.clock_source = hal::ARINC429HAL::HardwareConfig::ClockSource::INTERNAL;
+        hal_config_.enable_parity_check = config.enable_parity_check;
+        hal_config_.enable_hardware_filtering = true;
+        hal_config_.rx_buffer_size = config.rx_buffer_size;
+        hal_config_.tx_buffer_size = config.tx_buffer_size;
+        hal_config_.base_address = parseBaseAddress(config.port_name);
+        hal_config_.irq_number = 0;
+        hal_config_.interrupt_priority = hal::InterruptPriority::HIGH;
+
+        if (hal_config_.base_address == 0) {
+            return StatusCode::INVALID_PARAMETER;
+        }
+
+        // Create production HAL driver
+        hal_driver_ = hal::ProductionARINCHALFactory::create_production_arinc429_hal(hal_config_);
+        if (!hal_driver_) {
+            return StatusCode::INTERNAL_ERROR;
+        }
+
+        // Enable transmitter and receiver
+        auto result = hal_driver_->enable_transmitter();
+        if (result != hal::HALResult::SUCCESS && result != hal::HALResult::ERROR_NOT_SUPPORTED) {
+            return statusCodeFromHal(result);
+        }
+
+        result = hal_driver_->enable_receiver();
+        if (result != hal::HALResult::SUCCESS) {
+            return statusCodeFromHal(result);
+        }
+
+        initialized_ = true;
+        return StatusCode::OK;
+    }
+
+    StatusCode shutdown() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        if (hal_driver_) {
+            hal_driver_->disable_transmitter();
+            hal_driver_->disable_receiver();
+            hal_driver_->shutdown();
+            hal_driver_.reset();
+        }
+
+        initialized_ = false;
+        return StatusCode::OK;
+    }
+
+    StatusCode transmitWord(const ARINC429Word& word) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !hal_driver_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        auto result = hal_driver_->write_word(word.raw_word);
+        return statusCodeFromHal(result);
+    }
+
+    StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) override {
+        if (!initialized_ || !hal_driver_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        // Poll for data with timeout
+        auto start = std::chrono::steady_clock::now();
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (hal_driver_->is_data_available()) {
+                    uint32_t raw_word = 0;
+                    auto result = hal_driver_->read_word(raw_word);
+                    if (result == hal::HALResult::SUCCESS) {
+                        word.raw_word = raw_word;
+                        word.timestamp = std::chrono::steady_clock::now();
+                        return StatusCode::OK;
+                    }
+                    return statusCodeFromHal(result);
+                }
+            }
+
+            auto elapsed = std::chrono::steady_clock::now() - start;
+            if (elapsed >= timeout) {
+                return StatusCode::TIMEOUT;
+            }
+
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+
+    StatusCode runBuiltInTest() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !hal_driver_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        auto result = hal_driver_->perform_bit_test();
+        return statusCodeFromHal(result);
+    }
+
+    bool isHealthy() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !hal_driver_) {
+            return false;
+        }
+
+        auto status = hal_driver_->get_transceiver_status();
+        return !status.parity_error && !status.framing_error && !status.overflow_error;
+    }
+};
+
+ARINC429Interface::ARINC429Interface(const Config& config)
+    : config_(config) {
     metrics_.reset();
+
+    // Determine if this is production hardware or simulation
+    // Production hardware is indicated by a port name containing transceiver type
+    // Format: "hi3593:0xADDRESS", "hi3598:0xADDRESS", "bu65170:0xADDRESS"
+    bool is_production_hardware =
+        config.port_name.find("hi3593:") != std::string::npos ||
+        config.port_name.find("hi3598:") != std::string::npos ||
+        config.port_name.find("bu65170:") != std::string::npos;
+
+    if (is_production_hardware) {
+        hardware_ = std::make_unique<ProductionARINC429Hardware>();
+    } else {
+        hardware_ = std::make_unique<MockARINC429Hardware>();
+    }
 }
 
 ARINC429Interface::~ARINC429Interface() {

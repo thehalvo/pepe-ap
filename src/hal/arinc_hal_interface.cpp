@@ -1,4 +1,5 @@
 #include "../../include/hal/arinc_hal_interface.h"
+#include "../../include/hal/arinc429_hardware_drivers.h"
 #include <cstring>
 #include <thread>
 
@@ -340,7 +341,15 @@ private:
 
 std::unique_ptr<ARINC429HAL> ARINCHALFactory::create_arinc429_hal(
     const ARINC429HAL::HardwareConfig& config) {
-    
+
+    // For production hardware, use the appropriate driver based on transceiver type
+    // The base_address field indicates whether this is real hardware (non-zero) or simulation
+    if (config.base_address != 0) {
+        // Production hardware path: use ProductionARINCHALFactory
+        return ProductionARINCHALFactory::create_production_arinc429_hal(config);
+    }
+
+    // Simulation path: use SimulationARINC429HAL for testing and development
     auto hal = std::make_unique<SimulationARINC429HAL>();
     hal->initialize(config);
     return hal;
