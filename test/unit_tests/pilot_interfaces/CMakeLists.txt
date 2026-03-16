@@ -86,3 +86,47 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         -ftest-coverage
     )
 endif()
+
+# ARINC 664 Display Driver Test (IR-AFDM-03)
+add_executable(arinc664_display_driver_test
+    arinc664_display_driver_test.cpp
+)
+
+target_include_directories(arinc664_display_driver_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include/hal
+    ${CMAKE_SOURCE_DIR}/src/pilot_interfaces
+    ${GTEST_INCLUDE_DIRS}
+)
+
+target_link_libraries(arinc664_display_driver_test
+    pilot_interfaces
+    afdm
+    cockpit_display
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    Threads::Threads
+)
+
+# Set C++ standard
+set_target_properties(arinc664_display_driver_test PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+# Add to CTest
+add_test(NAME ARINC664DisplayDriverTest COMMAND arinc664_display_driver_test)
+
+# DO-178C coverage options
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_options(arinc664_display_driver_test PRIVATE
+        -fprofile-arcs
+        -ftest-coverage
+    )
+    target_link_options(arinc664_display_driver_test PRIVATE
+        -fprofile-arcs
+        -ftest-coverage
+    )
+endif()

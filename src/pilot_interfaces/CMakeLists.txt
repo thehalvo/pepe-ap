@@ -9,11 +9,15 @@ add_library(pilot_interfaces STATIC
     primary_flight_display.cpp
     navigation_display.cpp
     cockpit_display_coordinator.cpp
+    arinc664_display_driver.cpp
+    cockpit_display_renderer.cpp
 )
 
 # Set include directories
 target_include_directories(pilot_interfaces PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include/hal
 )
 
 # Link required libraries
@@ -66,5 +70,7 @@ install(FILES
     primary_flight_display.h
     navigation_display.h
     cockpit_display_coordinator.h
+    ${CMAKE_SOURCE_DIR}/include/arinc664_display_driver.h
+    ${CMAKE_SOURCE_DIR}/include/cockpit_display_renderer.h
     DESTINATION include/pilot_interfaces
 )

@@ -11,10 +11,16 @@ namespace hal {
 class HALBase {
 public:
     HALBase() = default;
+    explicit HALBase(HardwareType type) : hardware_type_(type) {}
     virtual ~HALBase() = default;
-    
+
     HALBase(const HALBase&) = delete;
     HALBase& operator=(const HALBase&) = delete;
+
+    HardwareType get_hardware_type() const { return hardware_type_; }
+
+protected:
+    HardwareType hardware_type_ = HardwareType::GENERIC;
     
     virtual HALResult initialize() = 0;
     virtual HALResult shutdown() = 0;

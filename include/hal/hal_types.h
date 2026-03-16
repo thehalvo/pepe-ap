@@ -95,6 +95,17 @@ enum class TimerChannel {
     TIMER_5 = 5
 };
 
+enum class HardwareType {
+    SENSOR_INTERFACE,
+    ACTUATOR_CONTROLLER,
+    COMMUNICATION_INTERFACE,
+    DISPLAY_CONTROLLER,
+    POWER_MANAGEMENT,
+    MEMORY_CONTROLLER,
+    TIMING_CONTROLLER,
+    GENERIC
+};
+
 enum class GPIOPin {
     PIN_0 = (1 << 0),
     PIN_1 = (1 << 1),
@@ -183,6 +194,9 @@ using TimerCallback = std::function<void()>;
 constexpr std::chrono::microseconds HAL_DEFAULT_TIMEOUT{1000};
 constexpr uint32_t HAL_MAX_RETRY_COUNT = 3;
 constexpr uint32_t HAL_WATCHDOG_TIMEOUT_MS = 100;
+
+// Alias for HALResult for interface compatibility
+using HALStatus = HALResult;
 
 inline const char* hal_result_to_string(HALResult result) {
     switch (result) {
