@@ -94,6 +94,15 @@ target_link_libraries(mode_conflict_detection_test PRIVATE
     autopilot_flight_director
 )
 
+# Mode Transition FDR Logger tests (DR-AFDM-02)
+add_executable(mode_transition_fdr_logger_test mode_transition_fdr_logger_test.cpp)
+target_link_libraries(mode_transition_fdr_logger_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    autopilot_flight_director
+)
+
 # Register the tests
 add_test(NAME afd_test COMMAND afd_test)
 add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
@@ -107,3 +116,4 @@ add_test(NAME smooth_control_law_handover_validator_test COMMAND smooth_control_
 add_test(NAME flight_director_cue_consistency_test COMMAND flight_director_cue_consistency_test)
 add_test(NAME mode_status_integrity_validator_test COMMAND mode_status_integrity_validator_test)
 add_test(NAME mode_conflict_detection_test COMMAND mode_conflict_detection_test)
+add_test(NAME mode_transition_fdr_logger_test COMMAND mode_transition_fdr_logger_test)
