@@ -373,3 +373,31 @@ set_tests_properties(SoftwareAccomplishmentSummaryGeneratorTest PROPERTIES
     TIMEOUT 120
     LABELS "certification;sas;cr-del-06;do178c"
 )
+
+# Add AutopilotRTOSScheduler tests (DR-AFDM-03, DR-AFDM-04, DR-FCC-04)
+add_executable(autopilot_rtos_scheduler_test
+    rtos/autopilot_rtos_scheduler_test.cpp
+)
+
+target_include_directories(autopilot_rtos_scheduler_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(autopilot_rtos_scheduler_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+# Add test to ctest
+add_test(NAME AutopilotRTOSSchedulerTest COMMAND autopilot_rtos_scheduler_test)
+
+# Set test properties for RTOS scheduler tests
+set_tests_properties(AutopilotRTOSSchedulerTest PROPERTIES
+    TIMEOUT 120
+    LABELS "rtos;scheduler;dr-afdm-03;dr-afdm-04;dr-fcc-04;do178c"
+)

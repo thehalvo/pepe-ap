@@ -2,6 +2,7 @@
 #define AP_RTOS_INTEGRATION_H
 
 #include "rtos_integration_specification.h"
+#include "autopilot_rtos_scheduler.h"
 
 namespace ap {
 

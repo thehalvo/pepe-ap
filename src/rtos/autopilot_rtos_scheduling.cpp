@@ -1,3 +1,19 @@
+/**
+ * @file autopilot_rtos_scheduling.cpp
+ * @brief LEGACY FILE: This file has been superseded by autopilot_rtos_scheduler.cpp
+ *
+ * The functionality previously in this file has been moved to
+ * autopilot_rtos_scheduler.cpp which provides full DR-AFDM-03 compliance
+ * with explicit external RTOS delegation documentation and verification.
+ *
+ * See: include/autopilot_rtos_scheduler.h for the new interface
+ * See: src/rtos/autopilot_rtos_scheduler.cpp for the implementation
+ *
+ * This file is retained for historical reference only and is not compiled.
+ */
+
+#if 0 // BEGIN LEGACY CODE (not compiled)
+
 #include "rtos_integration_specification.h"
 #include "logger.h"
 #include "error_management.h"
@@ -13,39 +29,28 @@
 namespace ap {
 
 /**
- * @brief Autopilot RTOS Scheduling Manager
- * 
- * This class manages the scheduling of tasks for the autopilot system.
- * It creates the necessary tasks based on timing requirements and assigns priorities.
+ * @brief Autopilot RTOS Scheduling Manager (LEGACY)
+ *
+ * This class has been replaced by the new AutopilotRTOSScheduler in
+ * autopilot_rtos_scheduler.cpp which provides DR-AFDM-03 compliance.
  */
-class AutopilotRTOSScheduler {
+class AutopilotRTOSScheduler_Legacy {
 public:
-    /**
-     * @brief Get the AutopilotRTOSScheduler instance
-     * 
-     * @return AutopilotRTOSScheduler& The AutopilotRTOSScheduler instance
-     */
-    static AutopilotRTOSScheduler& getInstance() {
-        static AutopilotRTOSScheduler instance;
+    static AutopilotRTOSScheduler_Legacy& getInstance() {
+        static AutopilotRTOSScheduler_Legacy instance;
         return instance;
     }
 
-    /**
-     * @brief Initialize the scheduler
-     * 
-     * @param rtos_interface RTOS system interface
-     * @return bool True if scheduler was initialized successfully
-     */
     bool initialize(RTOSSystemInterface* rtos_interface) {
         if (!rtos_interface) {
             AP_LOG_CRITICAL(Subsystem::RTOS, "Cannot initialize scheduler with null RTOS interface");
             return false;
         }
-        
+
         rtos_ = rtos_interface;
-        AP_LOG_INFO(Subsystem::RTOS, "Autopilot RTOS Scheduler initialized with " + 
+        AP_LOG_INFO(Subsystem::RTOS, "Autopilot RTOS Scheduler initialized with " +
                     rtos_->getRTOSName() + " " + rtos_->getRTOSVersion());
-        
+
         return true;
     }
 
@@ -412,12 +417,12 @@ private:
 };
 
 /**
- * @brief Get the AutopilotRTOSScheduler instance
- * 
- * @return AutopilotRTOSScheduler& The AutopilotRTOSScheduler instance
+ * @brief Get the AutopilotRTOSScheduler instance (LEGACY)
  */
-AutopilotRTOSScheduler& getAutopilotRTOSScheduler() {
-    return AutopilotRTOSScheduler::getInstance();
+AutopilotRTOSScheduler_Legacy& getAutopilotRTOSScheduler_Legacy() {
+    return AutopilotRTOSScheduler_Legacy::getInstance();
 }
 
 } // namespace ap
+
+#endif // END LEGACY CODE

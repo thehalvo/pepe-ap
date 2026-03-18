@@ -41,8 +41,9 @@ enum class Subsystem {
     ENVELOPE_PROTECTION,    // Flight envelope protection errors
     STALL_PROTECTION,       // Stall protection system errors
     REDUNDANCY_MANAGEMENT,  // Redundancy management errors
-    FAULT_DETECTION,        // Fault detection errors 
-    HARDWARE_INTERFACE      // Hardware interface errors
+    FAULT_DETECTION,        // Fault detection errors
+    HARDWARE_INTERFACE,     // Hardware interface errors
+    RTOS                    // Real Time Operating System scheduling and timing
 };
 
 /**

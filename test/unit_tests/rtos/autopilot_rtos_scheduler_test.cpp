@@ -1,0 +1,671 @@
+#include "autopilot_rtos_scheduler.h"
+#include "rtos_integration_specification.h"
+#include "logger.h"
+#include "error_management.h"
+#include <gtest/gtest.h>
+#include <memory>
+#include <map>
+#include <string>
+
+namespace ap {
+namespace test {
+
+/**
+ * @brief Mock RTOS Task Interface for testing
+ */
+class MockRTOSTaskInterface : public RTOSTaskInterface {
+public:
+    bool createTask(const std::string& name,
+                   RTOSPriority priority,
+                   uint32_t stack_size,
+                   std::function<void()> task_function) override {
+        created_tasks_[name] = priority;
+        return true;
+    }
+
+    bool deleteTask(const std::string& name) override {
+        created_tasks_.erase(name);
+        return true;
+    }
+
+    bool suspendTask(const std::string& name) override {
+        return created_tasks_.find(name) != created_tasks_.end();
+    }
+
+    bool resumeTask(const std::string& name) override {
+        return created_tasks_.find(name) != created_tasks_.end();
+    }
+
+    RTOSTaskStats getTaskStats(const std::string& name) const override {
+        RTOSTaskStats stats;
+        stats.total_runtime_us = 0;
+        stats.last_runtime_us = 0;
+        stats.max_runtime_us = 0;
+        stats.deadline_misses = 0;
+        stats.execution_count = 0;
+        stats.cpu_usage_percent = 0.0f;
+        stats.stack_high_water_mark = 0;
+        return stats;
+    }
+
+    RTOSTaskStatus getTaskStatus(const std::string& name) const override {
+        if (created_tasks_.find(name) != created_tasks_.end()) {
+            return RTOSTaskStatus::RUNNING;
+        }
+        return RTOSTaskStatus::DELETED;
+    }
+
+    size_t getCreatedTaskCount() const { return created_tasks_.size(); }
+    bool hasTask(const std::string& name) const {
+        return created_tasks_.find(name) != created_tasks_.end();
+    }
+
+private:
+    std::map<std::string, RTOSPriority> created_tasks_;
+};
+
+/**
+ * @brief Mock RTOS Time Interface for testing
+ */
+class MockRTOSTimeInterface : public RTOSTimeInterface {
+public:
+    uint32_t getTickCount() const override { return tick_count_; }
+    uint32_t getTickFrequency() const override { return 1000; }
+    uint32_t millisecondsToTicks(uint32_t ms) const override { return ms; }
+    uint32_t ticksToMilliseconds(uint32_t ticks) const override { return ticks; }
+    void delayMilliseconds(uint32_t ms) override { tick_count_ += ms; }
+    void delayUntilTick(uint32_t tick_count) override { tick_count_ = tick_count; }
+
+    void setTickCount(uint32_t count) { tick_count_ = count; }
+
+private:
+    mutable uint32_t tick_count_ = 0;
+};
+
+/**
+ * @brief Mock RTOS Interrupt Interface for testing
+ */
+class MockRTOSInterruptInterface : public RTOSInterruptInterface {
+public:
+    uint32_t enterCriticalSection() override { return 0; }
+    void exitCriticalSection(uint32_t state) override {}
+    void disableInterrupts() override {}
+    void enableInterrupts() override {}
+    bool areInterruptsEnabled() const override { return true; }
+};
+
+/**
+ * @brief Mock RTOS Memory Interface for testing
+ */
+class MockRTOSMemoryInterface : public RTOSMemoryInterface {
+public:
+    void* allocate(uint32_t size) override { return nullptr; }
+    void free(void* ptr) override {}
+    uint32_t getHeapSize() const override { return 1048576; }
+    uint32_t getFreeHeapSize() const override { return 512000; }
+    uint32_t getMinimumFreeHeapSize() const override { return 256000; }
+};
+
+/**
+ * @brief Mock RTOS Semaphore Interface for testing
+ */
+class MockRTOSSemaphoreInterface : public RTOSSemaphoreInterface {
+public:
+    bool createBinarySemaphore(const std::string& name, uint32_t initial_count) override { return true; }
+    bool createCountingSemaphore(const std::string& name, uint32_t initial_count, uint32_t max_count) override { return true; }
+    bool takeSemaphore(const std::string& name, uint32_t timeout_ms) override { return true; }
+    bool giveSemaphore(const std::string& name) override { return true; }
+    bool deleteSemaphore(const std::string& name) override { return true; }
+};
+
+/**
+ * @brief Mock RTOS Mutex Interface for testing
+ */
+class MockRTOSMutexInterface : public RTOSMutexInterface {
+public:
+    bool createMutex(const std::string& name) override { return true; }
+    bool takeMutex(const std::string& name, uint32_t timeout_ms) override { return true; }
+    bool giveMutex(const std::string& name) override { return true; }
+    bool deleteMutex(const std::string& name) override { return true; }
+};
+
+/**
+ * @brief Mock RTOS Queue Interface for testing
+ */
+class MockRTOSQueueInterface : public RTOSQueueInterface {
+public:
+    bool createQueue(const std::string& name, uint32_t item_size, uint32_t queue_length) override { return true; }
+    bool sendToQueue(const std::string& name, const void* item, uint32_t timeout_ms) override { return true; }
+    bool receiveFromQueue(const std::string& name, void* buffer, uint32_t timeout_ms) override { return true; }
+    bool peekQueue(const std::string& name, void* buffer) override { return true; }
+    uint32_t getQueueCount(const std::string& name) const override { return 0; }
+    bool deleteQueue(const std::string& name) override { return true; }
+};
+
+/**
+ * @brief Mock RTOS Event Group Interface for testing
+ */
+class MockRTOSEventGroupInterface : public RTOSEventGroupInterface {
+public:
+    bool createEventGroup(const std::string& name) override { return true; }
+    bool setBits(const std::string& name, uint32_t bits) override { return true; }
+    bool clearBits(const std::string& name, uint32_t bits) override { return true; }
+    uint32_t waitBits(const std::string& name, uint32_t bits, bool clear_on_exit, bool wait_for_all, uint32_t timeout_ms) override { return bits; }
+    uint32_t getBits(const std::string& name) const override { return 0; }
+    bool deleteEventGroup(const std::string& name) override { return true; }
+};
+
+/**
+ * @brief Mock RTOS Timer Interface for testing
+ */
+class MockRTOSTimerInterface : public RTOSTimerInterface {
+public:
+    bool createTimer(const std::string& name, uint32_t period_ms, bool is_periodic, std::function<void()> callback) override { return true; }
+    bool startTimer(const std::string& name) override { return true; }
+    bool stopTimer(const std::string& name) override { return true; }
+    bool resetTimer(const std::string& name) override { return true; }
+    bool deleteTimer(const std::string& name) override { return true; }
+};
+
+/**
+ * @brief Mock RTOS System Interface for testing
+ *
+ * This mock implements the RTOSSystemInterface that would be provided
+ * by an external RTOS per DR-AFDM-03 requirements.
+ */
+class MockRTOSSystemInterface : public RTOSSystemInterface {
+public:
+    MockRTOSSystemInterface()
+        : task_interface_(std::make_unique<MockRTOSTaskInterface>())
+        , timer_interface_(std::make_unique<MockRTOSTimerInterface>())
+        , semaphore_interface_(std::make_unique<MockRTOSSemaphoreInterface>())
+        , queue_interface_(std::make_unique<MockRTOSQueueInterface>())
+        , mutex_interface_(std::make_unique<MockRTOSMutexInterface>())
+        , event_interface_(std::make_unique<MockRTOSEventGroupInterface>())
+        , memory_interface_(std::make_unique<MockRTOSMemoryInterface>())
+        , interrupt_interface_(std::make_unique<MockRTOSInterruptInterface>())
+        , time_interface_(std::make_unique<MockRTOSTimeInterface>()) {}
+
+    bool initialize() override { return true; }
+    bool startScheduler() override { return true; }
+    bool stopScheduler() override { return true; }
+    std::string getRTOSName() const override { return "MockRTOS"; }
+    std::string getRTOSVersion() const override { return "1.0.0"; }
+
+    RTOSTaskInterface* getTaskInterface() override { return task_interface_.get(); }
+    RTOSTimerInterface* getTimerInterface() override { return timer_interface_.get(); }
+    RTOSSemaphoreInterface* getSemaphoreInterface() override { return semaphore_interface_.get(); }
+    RTOSQueueInterface* getQueueInterface() override { return queue_interface_.get(); }
+    RTOSMutexInterface* getMutexInterface() override { return mutex_interface_.get(); }
+    RTOSEventGroupInterface* getEventGroupInterface() override { return event_interface_.get(); }
+    RTOSMemoryInterface* getMemoryInterface() override { return memory_interface_.get(); }
+    RTOSInterruptInterface* getInterruptInterface() override { return interrupt_interface_.get(); }
+    RTOSTimeInterface* getTimeInterface() override { return time_interface_.get(); }
+
+    MockRTOSTaskInterface* getMockTaskInterface() {
+        return static_cast<MockRTOSTaskInterface*>(task_interface_.get());
+    }
+
+private:
+    std::unique_ptr<MockRTOSTaskInterface> task_interface_;
+    std::unique_ptr<MockRTOSTimerInterface> timer_interface_;
+    std::unique_ptr<MockRTOSSemaphoreInterface> semaphore_interface_;
+    std::unique_ptr<MockRTOSQueueInterface> queue_interface_;
+    std::unique_ptr<MockRTOSMutexInterface> mutex_interface_;
+    std::unique_ptr<MockRTOSEventGroupInterface> event_interface_;
+    std::unique_ptr<MockRTOSMemoryInterface> memory_interface_;
+    std::unique_ptr<MockRTOSInterruptInterface> interrupt_interface_;
+    std::unique_ptr<MockRTOSTimeInterface> time_interface_;
+};
+
+/**
+ * @brief Partial Mock RTOS with missing interfaces for testing failure cases
+ */
+class PartialMockRTOSSystemInterface : public RTOSSystemInterface {
+public:
+    bool initialize() override { return true; }
+    bool startScheduler() override { return true; }
+    bool stopScheduler() override { return true; }
+    std::string getRTOSName() const override { return "PartialMockRTOS"; }
+    std::string getRTOSVersion() const override { return "0.1.0"; }
+
+    RTOSTaskInterface* getTaskInterface() override { return nullptr; }
+    RTOSTimerInterface* getTimerInterface() override { return nullptr; }
+    RTOSSemaphoreInterface* getSemaphoreInterface() override { return nullptr; }
+    RTOSQueueInterface* getQueueInterface() override { return nullptr; }
+    RTOSMutexInterface* getMutexInterface() override { return nullptr; }
+    RTOSEventGroupInterface* getEventGroupInterface() override { return nullptr; }
+    RTOSMemoryInterface* getMemoryInterface() override { return nullptr; }
+    RTOSInterruptInterface* getInterruptInterface() override { return nullptr; }
+    RTOSTimeInterface* getTimeInterface() override { return nullptr; }
+};
+
+/**
+ * @brief Test fixture for AutopilotRTOSScheduler tests
+ */
+class AutopilotRTOSSchedulerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ErrorManager::getInstance().initialize();
+        Logger::getInstance().initialize(LogLevel::DEBUG, LogLevel::DEBUG, "");
+
+        mock_rtos_ = std::make_unique<MockRTOSSystemInterface>();
+    }
+
+    void TearDown() override {
+    }
+
+    std::unique_ptr<MockRTOSSystemInterface> mock_rtos_;
+};
+
+/**
+ * @brief Test DR-AFDM-03: Scheduler requires external RTOS interface
+ */
+TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_RequiresExternalRTOS) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+
+    bool result = scheduler.initialize(nullptr);
+    EXPECT_FALSE(result) << "Scheduler should fail initialization without external RTOS";
+}
+
+/**
+ * @brief Test DR-AFDM-03: Scheduler initializes with valid external RTOS
+ */
+TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_InitializesWithExternalRTOS) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+
+    bool result = scheduler.initialize(mock_rtos_.get());
+    EXPECT_TRUE(result) << "Scheduler should initialize with valid external RTOS";
+
+    EXPECT_EQ(scheduler.getRTOSInterface(), mock_rtos_.get())
+        << "Scheduler should store reference to external RTOS";
+}
+
+/**
+ * @brief Test DR-AFDM-03: Verify all required RTOS interfaces present
+ */
+TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_VerifyRTOSDelegation) {
+    RTOSDelegationVerification verification = verifyRTOSDelegation(mock_rtos_.get());
+
+    EXPECT_TRUE(verification.has_task_interface)
+        << "External RTOS must provide task interface for preemption";
+    EXPECT_TRUE(verification.has_time_interface)
+        << "External RTOS must provide time interface for timing enforcement";
+    EXPECT_TRUE(verification.has_interrupt_interface)
+        << "External RTOS must provide interrupt interface for interrupt handling";
+    EXPECT_TRUE(verification.all_required_interfaces_present)
+        << "All required interfaces must be present for DR-AFDM-03 compliance";
+    EXPECT_TRUE(verification.missing_interfaces.empty())
+        << "No interfaces should be missing";
+}
+
+/**
+ * @brief Test DR-AFDM-03: Detect missing RTOS interfaces
+ */
+TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_DetectMissingInterfaces) {
+    auto partial_rtos = std::make_unique<PartialMockRTOSSystemInterface>();
+
+    RTOSDelegationVerification verification = verifyRTOSDelegation(partial_rtos.get());
+
+    EXPECT_FALSE(verification.has_task_interface);
+    EXPECT_FALSE(verification.has_time_interface);
+    EXPECT_FALSE(verification.has_interrupt_interface);
+    EXPECT_FALSE(verification.all_required_interfaces_present);
+    EXPECT_FALSE(verification.missing_interfaces.empty());
+}
+
+/**
+ * @brief Test DR-AFDM-03: Scheduler fails with incomplete RTOS
+ */
+TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_FailsWithIncompleteRTOS) {
+    auto partial_rtos = std::make_unique<PartialMockRTOSSystemInterface>();
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+
+    bool result = scheduler.initialize(partial_rtos.get());
+    EXPECT_FALSE(result)
+        << "Scheduler should fail with incomplete external RTOS";
+}
+
+/**
+ * @brief Test PR-FCC-05: Utilization within 70% limit
+ */
+TEST_F(AutopilotRTOSSchedulerTest, PR_FCC_05_UtilizationLimit) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+    scheduler.configureTasks();
+
+    double utilization = scheduler.getUtilization();
+    EXPECT_LE(utilization, 0.70)
+        << "CPU utilization must not exceed 70% per PR-FCC-05";
+
+    EXPECT_TRUE(scheduler.isUtilizationWithinLimit())
+        << "isUtilizationWithinLimit should return true when under 70%";
+}
+
+/**
+ * @brief Test PR-FCC-01: 20ms FCC cycle time
+ */
+TEST_F(AutopilotRTOSSchedulerTest, PR_FCC_01_CycleTime) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+    scheduler.configureTasks();
+
+    std::vector<RTOSTaskConfig> configs = scheduler.getAllTaskConfigs();
+
+    bool has_20ms_task = false;
+    for (const auto& config : configs) {
+        if (config.timing_category == RTOSTimingCategory::CRITICAL_CONTROL) {
+            EXPECT_EQ(config.period_ms, 20)
+                << "Control law tasks must have 20ms period per PR-FCC-01";
+            has_20ms_task = true;
+        }
+    }
+
+    EXPECT_TRUE(has_20ms_task)
+        << "At least one control law task must be configured per PR-FCC-01";
+}
+
+/**
+ * @brief Test task configuration creates correct task set
+ */
+TEST_F(AutopilotRTOSSchedulerTest, TaskConfigurationCreatesTaskSet) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+
+    bool result = scheduler.configureTasks();
+    EXPECT_TRUE(result) << "Task configuration should succeed";
+
+    std::vector<RTOSTaskConfig> configs = scheduler.getAllTaskConfigs();
+    EXPECT_GT(configs.size(), 0) << "Should have configured tasks";
+
+    bool has_control_law = false;
+    bool has_sensor = false;
+    bool has_protection = false;
+    bool has_mode_management = false;
+    bool has_monitoring = false;
+
+    for (const auto& config : configs) {
+        if (config.timing_category == RTOSTimingCategory::CRITICAL_CONTROL) {
+            has_control_law = true;
+        }
+        if (config.timing_category == RTOSTimingCategory::SENSOR_PROCESSING) {
+            has_sensor = true;
+        }
+        if (config.timing_category == RTOSTimingCategory::PROTECTION_SYSTEMS) {
+            has_protection = true;
+        }
+        if (config.timing_category == RTOSTimingCategory::MODE_MANAGEMENT) {
+            has_mode_management = true;
+        }
+        if (config.timing_category == RTOSTimingCategory::MONITORING) {
+            has_monitoring = true;
+        }
+    }
+
+    EXPECT_TRUE(has_control_law) << "Should have control law tasks";
+    EXPECT_TRUE(has_sensor) << "Should have sensor tasks";
+    EXPECT_TRUE(has_protection) << "Should have protection tasks";
+    EXPECT_TRUE(has_mode_management) << "Should have mode management tasks";
+    EXPECT_TRUE(has_monitoring) << "Should have monitoring tasks";
+}
+
+/**
+ * @brief Test task creation delegates to external RTOS
+ */
+TEST_F(AutopilotRTOSSchedulerTest, TaskCreationDelegatesToExternalRTOS) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+    scheduler.configureTasks();
+
+    bool result = scheduler.createRTOSTasks();
+    EXPECT_TRUE(result) << "Task creation should succeed";
+
+    MockRTOSTaskInterface* mock_task = mock_rtos_->getMockTaskInterface();
+    EXPECT_GT(mock_task->getCreatedTaskCount(), 0)
+        << "Tasks should be created in external RTOS";
+
+    EXPECT_TRUE(mock_task->hasTask("pitch_control_law"))
+        << "Pitch control law task should be created in external RTOS";
+    EXPECT_TRUE(mock_task->hasTask("roll_control_law"))
+        << "Roll control law task should be created in external RTOS";
+    EXPECT_TRUE(mock_task->hasTask("yaw_control_law"))
+        << "Yaw control law task should be created in external RTOS";
+}
+
+/**
+ * @brief Test compliance status reports correct values
+ */
+TEST_F(AutopilotRTOSSchedulerTest, ComplianceStatusReporting) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+    scheduler.configureTasks();
+
+    SchedulerComplianceStatus status = scheduler.checkComplianceStatus();
+
+    EXPECT_TRUE(status.dr_afdm_03_compliant)
+        << "DR-AFDM-03 should be compliant with valid external RTOS";
+    EXPECT_TRUE(status.pr_fcc_05_compliant)
+        << "PR-FCC-05 should be compliant with utilization under 70%";
+    EXPECT_EQ(status.rtos_name, "MockRTOS")
+        << "Should report external RTOS name";
+    EXPECT_EQ(status.rtos_version, "1.0.0")
+        << "Should report external RTOS version";
+    EXPECT_EQ(status.maximum_allowed_utilization, 0.70)
+        << "Maximum utilization should be 70%";
+}
+
+/**
+ * @brief Test schedulability analysis
+ */
+TEST_F(AutopilotRTOSSchedulerTest, SchedulabilityAnalysis) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+    scheduler.configureTasks();
+
+    ScheduleAnalysisResult result = scheduler.analyzeSchedulability();
+
+    EXPECT_TRUE(result.is_schedulable)
+        << "Default task set should be schedulable";
+    EXPECT_LE(result.cpu_utilization, 1.0)
+        << "CPU utilization should be <= 100%";
+    EXPECT_EQ(result.analysis_method, "Rate Monotonic Analysis with WCRT")
+        << "Should use RMA for analysis";
+}
+
+/**
+ * @brief Test task registration with schedulability check
+ */
+TEST_F(AutopilotRTOSSchedulerTest, TaskRegistrationSchedulabilityCheck) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+
+    auto result = scheduler.registerTask(
+        "test_task",
+        RTOSPriority::MONITORING,
+        RTOSTimingCategory::MONITORING,
+        100,
+        10,
+        4096,
+        []() {}
+    );
+
+    EXPECT_EQ(result, TaskRegistrationStatus::SUCCESS)
+        << "Valid task registration should succeed";
+
+    auto duplicate_result = scheduler.registerTask(
+        "test_task",
+        RTOSPriority::MONITORING,
+        RTOSTimingCategory::MONITORING,
+        100,
+        10,
+        4096,
+        []() {}
+    );
+
+    EXPECT_EQ(duplicate_result, TaskRegistrationStatus::ALREADY_EXISTS)
+        << "Duplicate task registration should fail";
+}
+
+/**
+ * @brief Test task registration rejects invalid parameters
+ */
+TEST_F(AutopilotRTOSSchedulerTest, TaskRegistrationInvalidParameters) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+
+    auto result_zero_period = scheduler.registerTask(
+        "invalid_task_1",
+        RTOSPriority::MONITORING,
+        RTOSTimingCategory::MONITORING,
+        0,
+        10,
+        4096,
+        []() {}
+    );
+
+    EXPECT_EQ(result_zero_period, TaskRegistrationStatus::INVALID_PARAMETERS)
+        << "Zero period should be rejected";
+
+    auto result_wcet_exceeds_period = scheduler.registerTask(
+        "invalid_task_2",
+        RTOSPriority::MONITORING,
+        RTOSTimingCategory::MONITORING,
+        10,
+        20,
+        4096,
+        []() {}
+    );
+
+    EXPECT_EQ(result_wcet_exceeds_period, TaskRegistrationStatus::INVALID_PARAMETERS)
+        << "WCET exceeding period should be rejected";
+}
+
+/**
+ * @brief Test compliance report generation
+ */
+TEST_F(AutopilotRTOSSchedulerTest, ComplianceReportGeneration) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+    scheduler.configureTasks();
+
+    std::string report = scheduler.generateComplianceReport();
+
+    EXPECT_FALSE(report.empty()) << "Compliance report should not be empty";
+    EXPECT_NE(report.find("DR-AFDM-03"), std::string::npos)
+        << "Report should mention DR-AFDM-03";
+    EXPECT_NE(report.find("PR-FCC-05"), std::string::npos)
+        << "Report should mention PR-FCC-05";
+    EXPECT_NE(report.find("MockRTOS"), std::string::npos)
+        << "Report should include external RTOS name";
+}
+
+/**
+ * @brief Test delegation evidence generation
+ */
+TEST_F(AutopilotRTOSSchedulerTest, DelegationEvidenceGeneration) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+
+    std::string evidence = scheduler.generateDelegationEvidence();
+
+    EXPECT_FALSE(evidence.empty()) << "Delegation evidence should not be empty";
+    EXPECT_NE(evidence.find("DR-AFDM-03"), std::string::npos)
+        << "Evidence should reference DR-AFDM-03";
+    EXPECT_NE(evidence.find("preemption"), std::string::npos)
+        << "Evidence should mention preemption delegation";
+    EXPECT_NE(evidence.find("context switching"), std::string::npos)
+        << "Evidence should mention context switching delegation";
+    EXPECT_NE(evidence.find("interrupt handling"), std::string::npos)
+        << "Evidence should mention interrupt handling delegation";
+    EXPECT_NE(evidence.find("RTOSTaskInterface"), std::string::npos)
+        << "Evidence should list task interface";
+    EXPECT_NE(evidence.find("RTOSTimeInterface"), std::string::npos)
+        << "Evidence should list time interface";
+}
+
+/**
+ * @brief Test null RTOS delegation verification
+ */
+TEST_F(AutopilotRTOSSchedulerTest, NullRTOSDelegationVerification) {
+    RTOSDelegationVerification verification = verifyRTOSDelegation(nullptr);
+
+    EXPECT_FALSE(verification.has_task_interface);
+    EXPECT_FALSE(verification.has_time_interface);
+    EXPECT_FALSE(verification.has_interrupt_interface);
+    EXPECT_FALSE(verification.all_required_interfaces_present);
+    EXPECT_FALSE(verification.missing_interfaces.empty());
+}
+
+/**
+ * @brief Test task unregistration
+ */
+TEST_F(AutopilotRTOSSchedulerTest, TaskUnregistration) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+
+    scheduler.registerTask(
+        "temp_task",
+        RTOSPriority::MONITORING,
+        RTOSTimingCategory::MONITORING,
+        100,
+        10,
+        4096,
+        []() {}
+    );
+
+    EXPECT_NE(scheduler.getTaskConfig("temp_task"), nullptr)
+        << "Task should exist after registration";
+
+    bool unregistered = scheduler.unregisterTask("temp_task");
+    EXPECT_TRUE(unregistered) << "Unregistration should succeed";
+
+    EXPECT_EQ(scheduler.getTaskConfig("temp_task"), nullptr)
+        << "Task should not exist after unregistration";
+}
+
+/**
+ * @brief Test DR-AFDM-04: Deterministic scheduling for mode management
+ */
+TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_04_DeterministicScheduling) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+    scheduler.configureTasks();
+
+    SchedulerComplianceStatus status = scheduler.checkComplianceStatus();
+
+    EXPECT_TRUE(status.dr_afdm_04_compliant)
+        << "DR-AFDM-04 should be compliant when tasks are configured";
+
+    bool found_dr_afdm_04_note = false;
+    for (const auto& note : status.compliance_notes) {
+        if (note.find("DR-AFDM-04") != std::string::npos) {
+            found_dr_afdm_04_note = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_dr_afdm_04_note)
+        << "Compliance notes should include DR-AFDM-04";
+}
+
+/**
+ * @brief Test DR-FCC-04: Deterministic RT scheduling with WCET
+ */
+TEST_F(AutopilotRTOSSchedulerTest, DR_FCC_04_WCETAnalysis) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.initialize(mock_rtos_.get());
+    scheduler.configureTasks();
+
+    ScheduleAnalysisResult analysis = scheduler.analyzeSchedulability();
+
+    for (const auto& config : scheduler.getAllTaskConfigs()) {
+        EXPECT_TRUE(analysis.task_schedulability.find(config.name) != analysis.task_schedulability.end())
+            << "Each task should have schedulability result";
+        EXPECT_TRUE(analysis.worst_case_response_times.find(config.name) != analysis.worst_case_response_times.end())
+            << "Each task should have WCRT calculation";
+        EXPECT_TRUE(analysis.task_utilization.find(config.name) != analysis.task_utilization.end())
+            << "Each task should have utilization calculation";
+    }
+}
+
+} // namespace test
+} // namespace ap

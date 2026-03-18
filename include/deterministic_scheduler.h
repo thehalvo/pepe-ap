@@ -2,7 +2,7 @@
 #define AP_DETERMINISTIC_SCHEDULER_H
 
 #include "rtos_integration_specification.h"
-#include "wcet_analysis_tools.h"
+#include "reliability_compliance_validator.h"
 #include <string>
 #include <vector>
 #include <map>

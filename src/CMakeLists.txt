@@ -126,6 +126,15 @@ add_library(autopilot_system STATIC
     # DO-254 Hardware Compliance for Sensor Interface Boards (SR-SIF-02/SR-SIF-03)
     sensor_interface_board_do254_compliance.cpp
     dal_a_sensor_correction_validator.cpp
+    # RTOS Scheduling Framework (DR-AFDM-03, DR-AFDM-04, DR-FCC-04)
+    # autopilot_rtos_scheduler.cpp replaces autopilot_rtos_scheduling.cpp with DR-AFDM-03 compliance
+    rtos/autopilot_rtos_scheduler.cpp
+    rtos/rate_monotonic_scheduler.cpp
+    rtos/rtos_integration_manager.cpp
+    rtos/rtos_factory.cpp
+    rtos/deadline_monitor.cpp
+    rtos/priority_inheritance_protocol.cpp
+    rtos/timing_verification_tools.cpp
 )
 
 # Find required external libraries for certification artifacts
