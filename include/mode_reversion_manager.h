@@ -3,11 +3,13 @@
 
 #include "ap_types.h"
 #include "autopilot_flight_director.h"
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
-#include <functional>
 
 namespace ap {
 
@@ -38,6 +40,20 @@ enum class FailureSeverity : uint8_t {
 };
 
 /**
+ * @brief Safety priority level for reversion targets
+ *
+ * Lower values indicate higher priority (more conservative/safer choice).
+ * Used for conflict resolution when multiple failures require different targets.
+ */
+enum class ReversionPriority : uint8_t {
+    EMERGENCY = 0,      // Immediate safety critical (disconnect autopilot, go around)
+    CRITICAL = 1,       // Critical safety mode (basic manual modes)
+    HIGH = 2,           // High priority reversions (basic holds)
+    STANDARD = 3,       // Standard mode degradation
+    LOW = 4             // Low priority convenience reversions
+};
+
+/**
  * @brief Mode reversion rule defining automatic mode transitions
  */
 struct ModeReversionRule {
@@ -49,6 +65,32 @@ struct ModeReversionRule {
     std::string reversion_reason;
     bool requires_pilot_notification;
     std::chrono::milliseconds max_reversion_time;
+    ReversionPriority priority;  // Priority for conflict resolution (lower = higher priority)
+};
+
+/**
+ * @brief Candidate reversion for priority based selection
+ */
+struct ReversionCandidate {
+    AutopilotMode target_mode;
+    SystemFailureType triggering_failure;
+    FailureSeverity failure_severity;
+    ReversionPriority priority;
+    std::string reason;
+    std::chrono::milliseconds max_time;
+    bool requires_notification;
+};
+
+/**
+ * @brief Result of reversion conflict analysis
+ */
+struct ReversionConflictAnalysis {
+    bool conflict_detected;
+    size_t candidate_count;
+    std::vector<ReversionCandidate> all_candidates;
+    ReversionCandidate selected_candidate;
+    std::string resolution_rationale;
+    std::chrono::steady_clock::time_point analysis_timestamp;
 };
 
 /**
@@ -106,11 +148,39 @@ public:
      * @param state Current aircraft state
      * @param active_failures Map of active system failures
      * @return Recommended mode to revert to, or current mode if no reversion needed
+     *
+     * @note When multiple failures occur simultaneously requiring different reversion
+     *       targets, this method uses priority based selection per FR-AFDM-08.
+     *       The highest priority (lowest ReversionPriority value) candidate is selected.
      */
     AutopilotMode checkForReversion(
         AutopilotMode current_mode,
         const AircraftState& state,
         const std::map<SystemFailureType, FailureSeverity>& active_failures);
+
+    /**
+     * @brief Analyze reversion candidates with priority conflict resolution
+     *
+     * Collects all applicable reversion candidates from active failures and
+     * applies priority matrix to select the appropriate target when conflicts exist.
+     *
+     * @param current_mode Current autopilot mode
+     * @param state Current aircraft state
+     * @param active_failures Map of active system failures
+     * @return Analysis result with all candidates and selected reversion
+     *
+     * @requirement FR-AFDM-08 Support automatic mode reversions with conflict resolution
+     */
+    ReversionConflictAnalysis analyzeReversionCandidates(
+        AutopilotMode current_mode,
+        const AircraftState& state,
+        const std::map<SystemFailureType, FailureSeverity>& active_failures);
+
+    /**
+     * @brief Get priority matrix configuration for certification evidence
+     * @return Map of target modes to their assigned priorities
+     */
+    std::map<AutopilotMode, ReversionPriority> getReversionPriorityMatrix() const;
 
     /**
      * @brief Execute mode reversion with safety checks
@@ -170,6 +240,41 @@ private:
     void loadDefaultReversionRules();
 
     /**
+     * @brief Initialize the priority matrix for reversion targets
+     */
+    void initializeReversionPriorityMatrix();
+
+    /**
+     * @brief Collect all applicable reversion candidates for current state
+     * @param current_mode Current autopilot mode
+     * @param state Current aircraft state
+     * @param active_failures Map of active system failures
+     * @return Vector of all applicable reversion candidates
+     */
+    std::vector<ReversionCandidate> collectReversionCandidates(
+        AutopilotMode current_mode,
+        const AircraftState& state,
+        const std::map<SystemFailureType, FailureSeverity>& active_failures) const;
+
+    /**
+     * @brief Select highest priority candidate using priority matrix
+     * @param candidates Vector of reversion candidates
+     * @return Selected candidate (first candidate if vector empty after filtering)
+     */
+    ReversionCandidate selectHighestPriorityCandidate(
+        const std::vector<ReversionCandidate>& candidates) const;
+
+    /**
+     * @brief Generate rationale for priority based selection
+     * @param selected Selected candidate
+     * @param all_candidates All considered candidates
+     * @return Human readable rationale string
+     */
+    std::string generateResolutionRationale(
+        const ReversionCandidate& selected,
+        const std::vector<ReversionCandidate>& all_candidates) const;
+
+    /**
      * @brief Validate reversion safety before execution
      * @param from_mode Current mode
      * @param to_mode Target mode
@@ -187,20 +292,35 @@ private:
      */
     void logReversionEvent(const ReversionEvent& event);
 
+    /**
+     * @brief Convert priority enum to string for logging
+     * @param priority Priority level
+     * @return String representation
+     */
+    std::string priorityToString(ReversionPriority priority) const;
+
     // Reversion rules organized by failure type
     std::map<SystemFailureType, std::vector<ModeReversionRule>> reversion_rules_;
-    
+
+    // Priority matrix for target mode selection (lower value = higher priority)
+    std::map<AutopilotMode, ReversionPriority> reversion_priority_matrix_;
+
     // Reversion history for certification evidence
     std::vector<ReversionEvent> reversion_history_;
     mutable std::mutex history_mutex_;
-    
+
+    // Conflict analysis history for certification
+    std::vector<ReversionConflictAnalysis> conflict_history_;
+    mutable std::mutex conflict_history_mutex_;
+
     // Pilot notification callback
     std::function<void(const std::string&)> pilot_notification_callback_;
-    
+
     // Performance metrics
     std::atomic<uint32_t> total_reversions_{0};
     std::atomic<uint32_t> successful_reversions_{0};
     std::atomic<uint32_t> failed_reversions_{0};
+    std::atomic<uint32_t> priority_conflicts_resolved_{0};
     std::chrono::steady_clock::time_point last_reversion_time_;
 };
 

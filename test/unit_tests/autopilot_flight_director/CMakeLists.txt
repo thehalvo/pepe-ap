@@ -103,6 +103,14 @@ target_link_libraries(mode_transition_fdr_logger_test PRIVATE
     autopilot_flight_director
 )
 
+# Mode Reversion Priority Matrix tests (FR-AFDM-08)
+add_executable(mode_reversion_priority_matrix_test mode_reversion_priority_matrix_test.cpp)
+target_link_libraries(mode_reversion_priority_matrix_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+
 # Register the tests
 add_test(NAME afd_test COMMAND afd_test)
 add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
@@ -117,3 +125,4 @@ add_test(NAME flight_director_cue_consistency_test COMMAND flight_director_cue_c
 add_test(NAME mode_status_integrity_validator_test COMMAND mode_status_integrity_validator_test)
 add_test(NAME mode_conflict_detection_test COMMAND mode_conflict_detection_test)
 add_test(NAME mode_transition_fdr_logger_test COMMAND mode_transition_fdr_logger_test)
+add_test(NAME mode_reversion_priority_matrix_test COMMAND mode_reversion_priority_matrix_test)

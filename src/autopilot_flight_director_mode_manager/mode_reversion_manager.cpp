@@ -14,8 +14,44 @@ ModeReversionManager::~ModeReversionManager() {
 }
 
 StatusCode ModeReversionManager::initialize() {
+    initializeReversionPriorityMatrix();
     loadDefaultReversionRules();
     return StatusCode::OK;
+}
+
+void ModeReversionManager::initializeReversionPriorityMatrix() {
+    // Priority matrix defines the safety criticality of each reversion target
+    // Lower priority value = higher safety priority (selected first in conflicts)
+    //
+    // EMERGENCY (0): Immediate pilot intervention required
+    // CRITICAL (1): Basic manual modes for degraded operation
+    // HIGH (2): Simple hold modes maintaining current state
+    // STANDARD (3): Standard mode degradation paths
+    // LOW (4): Convenience or optimization reversions
+
+    reversion_priority_matrix_[AutopilotMode::NONE] = ReversionPriority::EMERGENCY;
+    reversion_priority_matrix_[AutopilotMode::GO_AROUND] = ReversionPriority::EMERGENCY;
+    reversion_priority_matrix_[AutopilotMode::EMERGENCY_DESCENT] = ReversionPriority::EMERGENCY;
+    reversion_priority_matrix_[AutopilotMode::WINDSHEAR_ESCAPE] = ReversionPriority::EMERGENCY;
+
+    reversion_priority_matrix_[AutopilotMode::HEADING_HOLD] = ReversionPriority::CRITICAL;
+    reversion_priority_matrix_[AutopilotMode::ALTITUDE_HOLD] = ReversionPriority::HIGH;
+    reversion_priority_matrix_[AutopilotMode::VERTICAL_SPEED] = ReversionPriority::HIGH;
+
+    reversion_priority_matrix_[AutopilotMode::CLIMB] = ReversionPriority::STANDARD;
+    reversion_priority_matrix_[AutopilotMode::DESCENT] = ReversionPriority::STANDARD;
+    reversion_priority_matrix_[AutopilotMode::FLIGHT_LEVEL_CHANGE] = ReversionPriority::STANDARD;
+    reversion_priority_matrix_[AutopilotMode::NAVIGATION] = ReversionPriority::STANDARD;
+
+    reversion_priority_matrix_[AutopilotMode::LNAV] = ReversionPriority::LOW;
+    reversion_priority_matrix_[AutopilotMode::VNAV] = ReversionPriority::LOW;
+    reversion_priority_matrix_[AutopilotMode::LNAV_VNAV] = ReversionPriority::LOW;
+    reversion_priority_matrix_[AutopilotMode::APPROACH] = ReversionPriority::LOW;
+    reversion_priority_matrix_[AutopilotMode::APPROACH_LNAV] = ReversionPriority::LOW;
+    reversion_priority_matrix_[AutopilotMode::APPROACH_VNAV] = ReversionPriority::LOW;
+    reversion_priority_matrix_[AutopilotMode::AUTOLAND] = ReversionPriority::LOW;
+    reversion_priority_matrix_[AutopilotMode::LANDING] = ReversionPriority::LOW;
+    reversion_priority_matrix_[AutopilotMode::ROLLOUT] = ReversionPriority::LOW;
 }
 
 void ModeReversionManager::loadDefaultReversionRules() {
@@ -28,7 +64,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .condition_check = [](const AircraftState&) { return true; },
         .reversion_reason = "FMS failure - reverting to basic heading hold",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(500)
+        .max_reversion_time = std::chrono::milliseconds(500),
+        .priority = ReversionPriority::CRITICAL
     });
 
     registerReversionRule({
@@ -39,7 +76,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .condition_check = [](const AircraftState&) { return true; },
         .reversion_reason = "FMS failure - reverting to altitude hold",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(500)
+        .max_reversion_time = std::chrono::milliseconds(500),
+        .priority = ReversionPriority::HIGH
     });
 
     registerReversionRule({
@@ -50,7 +88,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .condition_check = [](const AircraftState&) { return true; },
         .reversion_reason = "FMS failure - reverting to basic modes",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(500)
+        .max_reversion_time = std::chrono::milliseconds(500),
+        .priority = ReversionPriority::HIGH
     });
 
     // Sensor Failure Reversions
@@ -64,7 +103,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         },
         .reversion_reason = "Critical sensor failure during approach - initiating go-around",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(200)
+        .max_reversion_time = std::chrono::milliseconds(200),
+        .priority = ReversionPriority::EMERGENCY
     });
 
     registerReversionRule({
@@ -77,7 +117,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         },
         .reversion_reason = "Navigation sensor failure during LNAV approach - go-around",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(200)
+        .max_reversion_time = std::chrono::milliseconds(200),
+        .priority = ReversionPriority::EMERGENCY
     });
 
     registerReversionRule({
@@ -90,7 +131,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         },
         .reversion_reason = "Altitude sensor failure during VNAV approach - go-around",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(200)
+        .max_reversion_time = std::chrono::milliseconds(200),
+        .priority = ReversionPriority::EMERGENCY
     });
 
     // Control Surface Failure Reversions
@@ -102,7 +144,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .condition_check = [](const AircraftState&) { return true; },
         .reversion_reason = "Control surface failure - autopilot disconnect",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(100)
+        .max_reversion_time = std::chrono::milliseconds(100),
+        .priority = ReversionPriority::EMERGENCY
     });
 
     registerReversionRule({
@@ -113,7 +156,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .condition_check = [](const AircraftState&) { return true; },
         .reversion_reason = "Control surface failure - autopilot disconnect",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(100)
+        .max_reversion_time = std::chrono::milliseconds(100),
+        .priority = ReversionPriority::EMERGENCY
     });
 
     // Envelope Violation Reversions
@@ -127,7 +171,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         },
         .reversion_reason = "Envelope protection activated - excessive pitch",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(300)
+        .max_reversion_time = std::chrono::milliseconds(300),
+        .priority = ReversionPriority::HIGH
     });
 
     registerReversionRule({
@@ -140,7 +185,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         },
         .reversion_reason = "Approaching overspeed - leveling off",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(300)
+        .max_reversion_time = std::chrono::milliseconds(300),
+        .priority = ReversionPriority::HIGH
     });
 
     // Electrical Failure Reversions
@@ -152,7 +198,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .condition_check = [](const AircraftState&) { return true; },
         .reversion_reason = "Electrical failure - reverting to basic mode",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(400)
+        .max_reversion_time = std::chrono::milliseconds(400),
+        .priority = ReversionPriority::CRITICAL
     });
 
     // Computational Failure Reversions
@@ -164,7 +211,8 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .condition_check = [](const AircraftState&) { return true; },
         .reversion_reason = "Computational overload - simplifying autopilot mode",
         .requires_pilot_notification = true,
-        .max_reversion_time = std::chrono::milliseconds(300)
+        .max_reversion_time = std::chrono::milliseconds(300),
+        .priority = ReversionPriority::HIGH
     });
 }
 
@@ -177,36 +225,179 @@ AutopilotMode ModeReversionManager::checkForReversion(
     AutopilotMode current_mode,
     const AircraftState& state,
     const std::map<SystemFailureType, FailureSeverity>& active_failures) {
-    
-    // Check each active failure against reversion rules
+
+    // Use priority based analysis for conflict resolution per FR-AFDM-08
+    ReversionConflictAnalysis analysis = analyzeReversionCandidates(
+        current_mode, state, active_failures);
+
+    if (analysis.candidate_count == 0) {
+        return current_mode; // No reversion needed
+    }
+
+    // Execute the selected highest priority reversion
+    auto status = executeReversion(
+        current_mode,
+        analysis.selected_candidate.target_mode,
+        analysis.selected_candidate.triggering_failure,
+        analysis.selected_candidate.failure_severity);
+
+    if (status == StatusCode::OK) {
+        return analysis.selected_candidate.target_mode;
+    }
+
+    return current_mode;
+}
+
+ReversionConflictAnalysis ModeReversionManager::analyzeReversionCandidates(
+    AutopilotMode current_mode,
+    const AircraftState& state,
+    const std::map<SystemFailureType, FailureSeverity>& active_failures) {
+
+    ReversionConflictAnalysis analysis;
+    analysis.analysis_timestamp = std::chrono::steady_clock::now();
+    analysis.conflict_detected = false;
+    analysis.candidate_count = 0;
+
+    // Collect all applicable reversion candidates
+    analysis.all_candidates = collectReversionCandidates(current_mode, state, active_failures);
+    analysis.candidate_count = analysis.all_candidates.size();
+
+    if (analysis.candidate_count == 0) {
+        // No reversion needed
+        analysis.resolution_rationale = "No applicable reversion rules for current failure conditions";
+        return analysis;
+    }
+
+    if (analysis.candidate_count == 1) {
+        // Single candidate, no conflict
+        analysis.selected_candidate = analysis.all_candidates[0];
+        analysis.resolution_rationale = "Single reversion candidate selected: " +
+            analysis.selected_candidate.reason;
+        return analysis;
+    }
+
+    // Multiple candidates detected, conflict resolution required
+    analysis.conflict_detected = true;
+    priority_conflicts_resolved_++;
+
+    // Select highest priority candidate
+    analysis.selected_candidate = selectHighestPriorityCandidate(analysis.all_candidates);
+    analysis.resolution_rationale = generateResolutionRationale(
+        analysis.selected_candidate, analysis.all_candidates);
+
+    // Log conflict analysis for certification evidence
+    {
+        std::lock_guard<std::mutex> lock(conflict_history_mutex_);
+        conflict_history_.push_back(analysis);
+        if (conflict_history_.size() > 1000) {
+            conflict_history_.erase(conflict_history_.begin());
+        }
+    }
+
+    return analysis;
+}
+
+std::vector<ReversionCandidate> ModeReversionManager::collectReversionCandidates(
+    AutopilotMode current_mode,
+    const AircraftState& state,
+    const std::map<SystemFailureType, FailureSeverity>& active_failures) const {
+
+    std::vector<ReversionCandidate> candidates;
+
     for (const auto& [failure_type, severity] : active_failures) {
         auto it = reversion_rules_.find(failure_type);
         if (it == reversion_rules_.end()) {
-            continue; // No rules for this failure type
+            continue;
         }
 
-        // Check all rules for this failure type
         for (const auto& rule : it->second) {
-            // Check if rule applies to current mode and severity
-            if (rule.from_mode == current_mode && 
+            // Check if rule applies to current mode and severity threshold
+            if (rule.from_mode == current_mode &&
                 severity <= rule.min_severity &&
                 rule.condition_check(state)) {
-                
-                // Execute reversion
-                auto status = executeReversion(
-                    current_mode, 
-                    rule.to_mode, 
-                    failure_type, 
-                    severity);
-                
-                if (status == StatusCode::OK) {
-                    return rule.to_mode;
-                }
+
+                ReversionCandidate candidate;
+                candidate.target_mode = rule.to_mode;
+                candidate.triggering_failure = failure_type;
+                candidate.failure_severity = severity;
+                candidate.priority = rule.priority;
+                candidate.reason = rule.reversion_reason;
+                candidate.max_time = rule.max_reversion_time;
+                candidate.requires_notification = rule.requires_pilot_notification;
+
+                candidates.push_back(candidate);
             }
         }
     }
-    
-    return current_mode; // No reversion needed
+
+    return candidates;
+}
+
+ReversionCandidate ModeReversionManager::selectHighestPriorityCandidate(
+    const std::vector<ReversionCandidate>& candidates) const {
+
+    if (candidates.empty()) {
+        return ReversionCandidate{};
+    }
+
+    // Find candidate with lowest priority value (highest priority)
+    auto best_it = candidates.begin();
+    for (auto it = candidates.begin(); it != candidates.end(); ++it) {
+        // Lower enum value = higher priority
+        if (static_cast<uint8_t>(it->priority) < static_cast<uint8_t>(best_it->priority)) {
+            best_it = it;
+        } else if (it->priority == best_it->priority) {
+            // Tie breaker: prefer higher failure severity
+            if (static_cast<uint8_t>(it->failure_severity) <
+                static_cast<uint8_t>(best_it->failure_severity)) {
+                best_it = it;
+            }
+        }
+    }
+
+    return *best_it;
+}
+
+std::string ModeReversionManager::generateResolutionRationale(
+    const ReversionCandidate& selected,
+    const std::vector<ReversionCandidate>& all_candidates) const {
+
+    std::stringstream ss;
+    ss << "Priority conflict resolved: " << all_candidates.size()
+       << " candidates evaluated. Selected '"
+       << selected.reason << "' with priority "
+       << priorityToString(selected.priority) << ". ";
+
+    // List rejected candidates for certification traceability
+    ss << "Rejected candidates: ";
+    bool first = true;
+    for (const auto& candidate : all_candidates) {
+        if (candidate.target_mode != selected.target_mode ||
+            candidate.triggering_failure != selected.triggering_failure) {
+            if (!first) {
+                ss << ", ";
+            }
+            ss << priorityToString(candidate.priority);
+            first = false;
+        }
+    }
+
+    return ss.str();
+}
+
+std::string ModeReversionManager::priorityToString(ReversionPriority priority) const {
+    switch (priority) {
+        case ReversionPriority::EMERGENCY: return "EMERGENCY";
+        case ReversionPriority::CRITICAL: return "CRITICAL";
+        case ReversionPriority::HIGH: return "HIGH";
+        case ReversionPriority::STANDARD: return "STANDARD";
+        case ReversionPriority::LOW: return "LOW";
+        default: return "UNKNOWN";
+    }
+}
+
+std::map<AutopilotMode, ReversionPriority> ModeReversionManager::getReversionPriorityMatrix() const {
+    return reversion_priority_matrix_;
 }
 
 StatusCode ModeReversionManager::executeReversion(
@@ -320,18 +511,19 @@ void ModeReversionManager::clearReversionHistory() {
 
 std::map<std::string, double> ModeReversionManager::getCertificationMetrics() const {
     std::map<std::string, double> metrics;
-    
+
     metrics["total_reversions"] = static_cast<double>(total_reversions_.load());
     metrics["successful_reversions"] = static_cast<double>(successful_reversions_.load());
     metrics["failed_reversions"] = static_cast<double>(failed_reversions_.load());
-    
+    metrics["priority_conflicts_resolved"] = static_cast<double>(priority_conflicts_resolved_.load());
+
     if (total_reversions_ > 0) {
-        metrics["success_rate"] = static_cast<double>(successful_reversions_) / 
+        metrics["success_rate"] = static_cast<double>(successful_reversions_) /
                                  static_cast<double>(total_reversions_);
     } else {
         metrics["success_rate"] = 1.0;
     }
-    
+
     // Calculate average reversion time
     double avg_time = 0.0;
     {
@@ -344,7 +536,22 @@ std::map<std::string, double> ModeReversionManager::getCertificationMetrics() co
         }
     }
     metrics["average_reversion_time_ms"] = avg_time;
-    
+
+    // Conflict resolution statistics
+    {
+        std::lock_guard<std::mutex> lock(conflict_history_mutex_);
+        metrics["total_conflict_analyses"] = static_cast<double>(conflict_history_.size());
+
+        double avg_candidates = 0.0;
+        if (!conflict_history_.empty()) {
+            for (const auto& analysis : conflict_history_) {
+                avg_candidates += static_cast<double>(analysis.candidate_count);
+            }
+            avg_candidates /= conflict_history_.size();
+        }
+        metrics["average_candidates_per_analysis"] = avg_candidates;
+    }
+
     return metrics;
 }
 

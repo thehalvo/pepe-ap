@@ -270,6 +270,7 @@ struct AircraftState {
     Knots vle = 0.0;                    // Maximum landing gear extended speed
     Knots vlo_extend = 0.0;             // Maximum landing gear operating speed (extension)
     Knots vlo_retract = 0.0;            // Maximum landing gear operating speed (retraction)
+    Knots vmo = 350.0;                  // Maximum operating speed (VMO) for envelope protection
 
     // Sensor status for fallback mechanism activation
     // @requirement [DR-SP-04] AoA based stall warning with airspeed backup
