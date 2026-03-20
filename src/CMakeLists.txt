@@ -100,6 +100,12 @@ add_library(autopilot_system STATIC
     # Coupled go-around system
     coupled_go_around_system.cpp
     coupled_go_around_autopilot_integration.cpp
+    # GPWS System and Autopilot Integration
+    gpws_system/gpws_system.cpp
+    gpws_system/gpws_modes.cpp
+    gpws_system/taws_integration.cpp
+    gpws_system/taws_system.cpp
+    gpws_system/gpws_autopilot_integration.cpp
     # Enhanced certification automation components
     external_defect_tracking_integration.cpp
     formal_rtm_report_generator.cpp

@@ -401,3 +401,82 @@ set_tests_properties(AutopilotRTOSSchedulerTest PROPERTIES
     TIMEOUT 120
     LABELS "rtos;scheduler;dr-afdm-03;dr-afdm-04;dr-fcc-04;do178c"
 )
+
+# GPWS System and Autopilot Integration Tests
+add_executable(gpws_system_test
+    gpws_system/gpws_system_test.cpp
+)
+
+target_include_directories(gpws_system_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(gpws_system_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+add_test(NAME GPWSSystemTest COMMAND gpws_system_test)
+
+set_tests_properties(GPWSSystemTest PROPERTIES
+    TIMEOUT 60
+    LABELS "gpws;terrain-awareness;do178c"
+)
+
+# GPWS Modes Tests
+add_executable(gpws_modes_test
+    gpws_system/gpws_modes_test.cpp
+)
+
+target_include_directories(gpws_modes_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(gpws_modes_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+add_test(NAME GPWSModesTest COMMAND gpws_modes_test)
+
+set_tests_properties(GPWSModesTest PROPERTIES
+    TIMEOUT 60
+    LABELS "gpws;modes;terrain-awareness;do178c"
+)
+
+# GPWS Autopilot Integration Tests
+add_executable(gpws_autopilot_integration_test
+    gpws_system/gpws_autopilot_integration_test.cpp
+)
+
+target_include_directories(gpws_autopilot_integration_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(gpws_autopilot_integration_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+)
+
+add_test(NAME GPWSAutopilotIntegrationTest COMMAND gpws_autopilot_integration_test)
+
+set_tests_properties(GPWSAutopilotIntegrationTest PROPERTIES
+    TIMEOUT 180
+    LABELS "gpws;autopilot-integration;terrain-avoidance;command-blending;do178c;critical"
+)
