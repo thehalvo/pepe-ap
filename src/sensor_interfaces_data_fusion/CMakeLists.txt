@@ -21,6 +21,7 @@ add_library(sensor_fusion STATIC
     reference_instrumentation_comparison_framework.cpp
     formal_error_handling_path_coverage_verification.cpp
     sensor_health_maintenance_interface.cpp
+    magnetic_variation_converter.cpp
 )
 
 # Add include path for this component

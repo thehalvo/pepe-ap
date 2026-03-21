@@ -84,3 +84,24 @@ add_test(NAME sensor_redundancy_test COMMAND sensor_redundancy_test)
 add_test(NAME gps_denied_sensor_fusion_test COMMAND gps_denied_sensor_fusion_test)
 add_test(NAME fused_heading_accuracy_test COMMAND fused_heading_accuracy_test)
 add_test(NAME fused_attitude_accuracy_test COMMAND fused_attitude_accuracy_test)
+
+# Magnetic Variation Converter unit tests (PR-SIF-07 declination application)
+add_executable(magnetic_variation_converter_test magnetic_variation_converter_test.cpp)
+target_link_libraries(magnetic_variation_converter_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_fusion
+    navigation_database_lib
+)
+add_test(NAME magnetic_variation_converter_test COMMAND magnetic_variation_converter_test)
+
+# Magnetic Heading Declination Application tests (PR-SIF-07)
+add_executable(magnetic_heading_declination_test magnetic_heading_declination_test.cpp)
+target_link_libraries(magnetic_heading_declination_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_fusion
+    sensor_lib
+    data_fusion_lib
+)
+add_test(NAME magnetic_heading_declination_test COMMAND magnetic_heading_declination_test)
