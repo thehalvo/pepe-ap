@@ -43,6 +43,17 @@ KalmanFilter::KalmanFilter()
     dynamic_config_.enable_flight_phase_adaptation = true;
     dynamic_config_.enable_sensor_quality_adaptation = true;
     dynamic_config_.enable_environmental_adaptation = true;
+
+    // Temperature dependent covariance tuning configuration per DR-SIF-01
+    dynamic_config_.enable_temperature_adaptation = true;
+    dynamic_config_.nominal_temperature_c = 15.0;      // ISA standard day temperature
+    dynamic_config_.cold_threshold_c = -30.0;          // Extreme cold threshold
+    dynamic_config_.hot_threshold_c = 40.0;            // Extreme hot threshold
+    dynamic_config_.icing_min_temp_c = -10.0;          // Minimum icing temperature
+    dynamic_config_.icing_max_temp_c = 2.0;            // Maximum icing temperature
+    dynamic_config_.temperature_noise_scale_per_10c = 0.05;  // 5% per 10C deviation
+    dynamic_config_.icing_condition_noise_scale = 1.5;       // 50% increase for icing
+    dynamic_config_.temperature_rate_threshold_c_per_min = 5.0;  // Rapid temperature change threshold
     
     // Initialize dynamic adjustment metrics
     dynamic_metrics_.dynamic_adjustment_active = false;
@@ -53,6 +64,14 @@ KalmanFilter::KalmanFilter()
     dynamic_metrics_.sensor_quality_factor = 1.0;
     dynamic_metrics_.parameter_adjustments_count = 0;
     dynamic_metrics_.last_adjustment_time = std::chrono::steady_clock::now();
+
+    // Initialize temperature dependent metrics per DR-SIF-01
+    dynamic_metrics_.current_temperature_c = 15.0;     // ISA standard day
+    dynamic_metrics_.temperature_noise_scale_factor = 1.0;
+    dynamic_metrics_.temperature_rate_c_per_min = 0.0;
+    dynamic_metrics_.icing_conditions_detected = false;
+    dynamic_metrics_.temperature_adaptation_active = false;
+    dynamic_metrics_.temperature_adjustments_count = 0;
     
     // Reserve space for history tracking
     latency_history_.reserve(1000);
@@ -60,6 +79,10 @@ KalmanFilter::KalmanFilter()
     acceleration_history_.reserve(50);
     angular_rate_history_.reserve(50);
     innovation_magnitude_history_.reserve(100);
+
+    // Reserve space for temperature history per DR-SIF-01
+    temperature_history_.reserve(TEMPERATURE_HISTORY_SIZE);
+    temperature_timestamps_.reserve(TEMPERATURE_HISTORY_SIZE);
     
     // Initialize last angular rates
     last_wx_ = 0.0;
@@ -784,7 +807,7 @@ void KalmanFilter::enableDynamicParameterAdjustment(bool enable) {
 
 void KalmanFilter::setDynamicAdjustmentConfig(const DynamicAdjustmentConfig& config) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     // Validate and clamp configuration values for safety
     dynamic_config_.turbulence_threshold = std::max(0.1, std::min(1.0, config.turbulence_threshold));
     dynamic_config_.high_dynamics_threshold = std::max(5.0, std::min(50.0, config.high_dynamics_threshold));
@@ -795,6 +818,17 @@ void KalmanFilter::setDynamicAdjustmentConfig(const DynamicAdjustmentConfig& con
     dynamic_config_.enable_flight_phase_adaptation = config.enable_flight_phase_adaptation;
     dynamic_config_.enable_sensor_quality_adaptation = config.enable_sensor_quality_adaptation;
     dynamic_config_.enable_environmental_adaptation = config.enable_environmental_adaptation;
+
+    // Temperature dependent covariance tuning configuration per DR-SIF-01
+    dynamic_config_.enable_temperature_adaptation = config.enable_temperature_adaptation;
+    dynamic_config_.nominal_temperature_c = std::max(-40.0, std::min(40.0, config.nominal_temperature_c));
+    dynamic_config_.cold_threshold_c = std::max(-60.0, std::min(0.0, config.cold_threshold_c));
+    dynamic_config_.hot_threshold_c = std::max(20.0, std::min(55.0, config.hot_threshold_c));
+    dynamic_config_.icing_min_temp_c = std::max(-40.0, std::min(0.0, config.icing_min_temp_c));
+    dynamic_config_.icing_max_temp_c = std::max(-5.0, std::min(10.0, config.icing_max_temp_c));
+    dynamic_config_.temperature_noise_scale_per_10c = std::max(0.01, std::min(0.2, config.temperature_noise_scale_per_10c));
+    dynamic_config_.icing_condition_noise_scale = std::max(1.0, std::min(3.0, config.icing_condition_noise_scale));
+    dynamic_config_.temperature_rate_threshold_c_per_min = std::max(1.0, std::min(20.0, config.temperature_rate_threshold_c_per_min));
 }
 
 KalmanFilter::DynamicAdjustmentMetrics KalmanFilter::getDynamicAdjustmentMetrics() const {
@@ -825,12 +859,17 @@ void KalmanFilter::updateDynamicParameters(const SensorData& sensor_data) {
     if (innovation_magnitude_history_.size() > 100) {
         innovation_magnitude_history_.erase(innovation_magnitude_history_.begin());
     }
-    
+
+    // Update temperature tracking per DR-SIF-01
+    if (dynamic_config_.enable_temperature_adaptation) {
+        updateTemperatureTracking(sensor_data);
+    }
+
     // Detect current flight phase and environmental conditions
     if (dynamic_config_.enable_flight_phase_adaptation) {
         dynamic_metrics_.current_flight_phase = detectFlightPhase(sensor_data);
     }
-    
+
     if (dynamic_config_.enable_environmental_adaptation) {
         dynamic_metrics_.current_environment = detectEnvironmentalCondition(sensor_data);
     }
@@ -883,10 +922,42 @@ void KalmanFilter::updateDynamicParameters(const SensorData& sensor_data) {
     if (dynamic_config_.enable_sensor_quality_adaptation) {
         double quality_factor = calculateSensorQualityFactor();
         dynamic_metrics_.sensor_quality_factor = quality_factor;
-        
+
         if (quality_factor < 0.8) {
             measurement_scale *= (1.0 + (1.0 - quality_factor));
         }
+    }
+
+    // Temperature dependent covariance adjustment per DR-SIF-01
+    if (dynamic_config_.enable_temperature_adaptation && !temperature_history_.empty()) {
+        double temp_noise_scale = calculateTemperatureNoiseScale(dynamic_metrics_.current_temperature_c);
+        dynamic_metrics_.temperature_noise_scale_factor = temp_noise_scale;
+
+        // Apply temperature scaling to both process and measurement noise
+        // Process noise increases with extreme temperatures due to thermal effects on aircraft dynamics
+        process_scale *= temp_noise_scale;
+
+        // Measurement noise increases due to sensor performance degradation at extreme temperatures
+        measurement_scale *= temp_noise_scale;
+
+        // Additional adjustment for icing conditions
+        if (dynamic_metrics_.icing_conditions_detected) {
+            // Icing significantly degrades pitot/static sensor accuracy
+            measurement_scale *= dynamic_config_.icing_condition_noise_scale;
+
+            // Apply targeted adjustment to airspeed and altitude states (indices 6 and 7 in measurement)
+            applyTemperatureCovarianceAdjustment(dynamic_config_.icing_condition_noise_scale);
+        }
+
+        // Rapid temperature changes indicate atmospheric instability
+        double temp_rate = calculateTemperatureRateOfChange();
+        dynamic_metrics_.temperature_rate_c_per_min = temp_rate;
+        if (std::abs(temp_rate) > dynamic_config_.temperature_rate_threshold_c_per_min) {
+            // Increase process noise during rapid temperature transitions
+            process_scale *= (1.0 + std::abs(temp_rate) / 20.0);  // 5% increase per C/min above threshold
+        }
+
+        dynamic_metrics_.temperature_adaptation_active = true;
     }
     
     // Apply safety bounds
@@ -959,7 +1030,31 @@ FlightPhase KalmanFilter::detectFlightPhase(const SensorData& sensor_data) {
 EnvironmentalCondition KalmanFilter::detectEnvironmentalCondition(const SensorData& sensor_data) {
     // Calculate turbulence level based on acceleration variations
     double turbulence_level = calculateTurbulenceLevel(sensor_data);
-    
+
+    // Check for icing conditions using actual temperature per DR-SIF-01
+    // Icing typically occurs at temperatures between -10C and +2C with visible moisture
+    double temperature_c = sensor_data.state.temperature_c;
+    bool temperature_in_icing_range = (temperature_c >= dynamic_config_.icing_min_temp_c &&
+                                       temperature_c <= dynamic_config_.icing_max_temp_c);
+
+    // Check for moisture indicators (precipitation, high humidity, or explicit icing flag)
+    bool moisture_present = sensor_data.state.icing_detected ||
+                           sensor_data.state.heavy_rain ||
+                           sensor_data.state.sensor_degradation > 0.2;  // Sensor degradation often indicates icing
+
+    // Detect icing from temperature and moisture conditions
+    if (detectIcingFromTemperature(temperature_c, moisture_present)) {
+        dynamic_metrics_.icing_conditions_detected = true;
+        return EnvironmentalCondition::ICING;
+    } else {
+        dynamic_metrics_.icing_conditions_detected = false;
+    }
+
+    // Check for precipitation conditions
+    if (sensor_data.state.heavy_rain) {
+        return EnvironmentalCondition::PRECIPITATION;
+    }
+
     // Classify environmental condition based on turbulence
     if (turbulence_level > 0.8) {
         return EnvironmentalCondition::SEVERE_TURBULENCE;
@@ -968,16 +1063,16 @@ EnvironmentalCondition KalmanFilter::detectEnvironmentalCondition(const SensorDa
     } else if (turbulence_level > 0.2) {
         return EnvironmentalCondition::LIGHT_TURBULENCE;
     }
-    
+
     // Check for high angular rates indicating dynamic conditions
     double total_angular_rate = sqrt(sensor_data.state.pitch_rate * sensor_data.state.pitch_rate +
                                    sensor_data.state.roll_rate * sensor_data.state.roll_rate +
                                    sensor_data.state.yaw_rate * sensor_data.state.yaw_rate);
-    
+
     if (total_angular_rate > dynamic_config_.high_dynamics_threshold) {
         return EnvironmentalCondition::HIGH_WIND;
     }
-    
+
     return EnvironmentalCondition::CALM;
 }
 
@@ -1020,18 +1115,167 @@ double KalmanFilter::calculateSensorQualityFactor() {
 void KalmanFilter::applyParameterAdjustments(double process_scale, double measurement_scale) {
     // Apply scaling to process noise matrix
     Q_ = base_Q_ * process_scale;
-    
+
     // Apply scaling to measurement noise matrix
     R_ = base_R_ * measurement_scale;
-    
+
     // Ensure matrices remain positive definite
     for (int i = 0; i < Q_.rows(); ++i) {
         Q_(i, i) = std::max(Q_(i, i), 1e-12);
     }
-    
+
     for (int i = 0; i < R_.rows(); ++i) {
         R_(i, i) = std::max(R_(i, i), 1e-12);
     }
+}
+
+// Temperature dependent covariance tuning implementation per DR-SIF-01
+
+void KalmanFilter::updateTemperatureTracking(const SensorData& sensor_data) {
+    AP_REQUIREMENT_TRACE("DR-SIF-01", "Temperature dependent covariance tuning");
+
+    // Get current temperature from sensor data
+    double current_temp = sensor_data.state.temperature_c;
+    auto current_time = std::chrono::steady_clock::now();
+
+    // Update temperature history
+    temperature_history_.push_back(current_temp);
+    temperature_timestamps_.push_back(current_time);
+
+    // Maintain fixed history size
+    if (temperature_history_.size() > TEMPERATURE_HISTORY_SIZE) {
+        temperature_history_.erase(temperature_history_.begin());
+        temperature_timestamps_.erase(temperature_timestamps_.begin());
+    }
+
+    // Update current temperature metric
+    dynamic_metrics_.current_temperature_c = current_temp;
+
+    // Validate temperature reading is within reasonable bounds
+    // Aircraft operate in temperature range of approximately -70C to +50C
+    if (current_temp < -70.0 || current_temp > 60.0) {
+        // Temperature reading appears invalid, use last valid value
+        if (temperature_history_.size() > 1) {
+            dynamic_metrics_.current_temperature_c = temperature_history_[temperature_history_.size() - 2];
+        } else {
+            dynamic_metrics_.current_temperature_c = dynamic_config_.nominal_temperature_c;
+        }
+    }
+
+    // Calculate temperature rate of change for metrics
+    dynamic_metrics_.temperature_rate_c_per_min = calculateTemperatureRateOfChange();
+}
+
+double KalmanFilter::calculateTemperatureNoiseScale(double temperature_c) const {
+    // Base scale factor of 1.0 at nominal temperature
+    double scale = 1.0;
+
+    // Calculate deviation from nominal temperature
+    double deviation_c = temperature_c - dynamic_config_.nominal_temperature_c;
+    double abs_deviation = std::abs(deviation_c);
+
+    // Apply progressive noise scaling based on temperature deviation
+    // Per DR-SIF-01: temperature affects sensor calibration and measurement noise
+    double deviation_factor = abs_deviation / 10.0 * dynamic_config_.temperature_noise_scale_per_10c;
+    scale += deviation_factor;
+
+    // Additional scaling for extreme cold (below cold threshold)
+    // Cold temperatures affect sensor electronics, pitot heating, and fluid properties
+    if (temperature_c < dynamic_config_.cold_threshold_c) {
+        double cold_excess = dynamic_config_.cold_threshold_c - temperature_c;
+        // Apply exponential scaling for extreme cold (aircraft sensors degrade significantly below -40C)
+        scale *= (1.0 + 0.1 * cold_excess / 10.0);  // 10% additional per 10C below threshold
+    }
+
+    // Additional scaling for extreme heat (above hot threshold)
+    // Hot temperatures affect sensor electronics and air density calculations
+    if (temperature_c > dynamic_config_.hot_threshold_c) {
+        double hot_excess = temperature_c - dynamic_config_.hot_threshold_c;
+        // Apply scaling for extreme heat
+        scale *= (1.0 + 0.08 * hot_excess / 10.0);  // 8% additional per 10C above threshold
+    }
+
+    // Clamp scale factor to reasonable bounds
+    scale = std::max(0.5, std::min(3.0, scale));
+
+    return scale;
+}
+
+bool KalmanFilter::detectIcingFromTemperature(double temperature_c, bool moisture_present) const {
+    // Icing occurs when temperature is in the critical range AND moisture is present
+    // Critical icing range is typically -10C to +2C at altitude
+    bool in_icing_temperature_range = (temperature_c >= dynamic_config_.icing_min_temp_c &&
+                                       temperature_c <= dynamic_config_.icing_max_temp_c);
+
+    // If moisture is present and temperature is in icing range, icing is likely
+    if (in_icing_temperature_range && moisture_present) {
+        return true;
+    }
+
+    // Super cooled water can exist down to about -40C
+    // Below -40C, precipitation is ice crystals which cause less ice accretion
+    bool in_supercooled_range = (temperature_c >= -40.0 && temperature_c < dynamic_config_.icing_min_temp_c);
+
+    // In supercooled range, icing can still occur with visible moisture
+    if (in_supercooled_range && moisture_present) {
+        // Less likely but still possible
+        return true;
+    }
+
+    return false;
+}
+
+double KalmanFilter::calculateTemperatureRateOfChange() const {
+    // Need at least 2 samples to calculate rate
+    if (temperature_history_.size() < 2 || temperature_timestamps_.size() < 2) {
+        return 0.0;
+    }
+
+    // Use last 10 samples or available samples for rate calculation
+    size_t samples_to_use = std::min(temperature_history_.size(), static_cast<size_t>(10));
+    size_t start_idx = temperature_history_.size() - samples_to_use;
+
+    double temp_start = temperature_history_[start_idx];
+    double temp_end = temperature_history_.back();
+
+    auto time_start = temperature_timestamps_[start_idx];
+    auto time_end = temperature_timestamps_.back();
+
+    double elapsed_seconds = std::chrono::duration<double>(time_end - time_start).count();
+
+    if (elapsed_seconds < 0.1) {  // Avoid division by very small numbers
+        return 0.0;
+    }
+
+    // Calculate rate in degrees C per minute
+    double rate_per_second = (temp_end - temp_start) / elapsed_seconds;
+    double rate_per_minute = rate_per_second * 60.0;
+
+    return rate_per_minute;
+}
+
+void KalmanFilter::applyTemperatureCovarianceAdjustment(double temp_scale) {
+    // Apply targeted covariance adjustment for icing conditions
+    // Icing primarily affects pitot/static sensors (airspeed and altitude)
+
+    // Measurement indices:
+    // 6 = airspeed, 7 = altitude, 8 = AoA (also affected by icing on vanes)
+
+    // Airspeed measurement noise increases significantly during icing
+    // Blocked pitot tubes can cause erroneous airspeed readings
+    R_(6, 6) = base_R_(6, 6) * temp_scale * 2.0;  // Double additional factor for airspeed
+
+    // Altitude measurement noise increases due to static port blockage
+    R_(7, 7) = base_R_(7, 7) * temp_scale * 1.5;
+
+    // AoA vane icing can cause erroneous AoA readings
+    R_(8, 8) = base_R_(8, 8) * temp_scale * 1.8;
+
+    // Track adjustment count
+    dynamic_metrics_.temperature_adjustments_count++;
+
+    // Log icing covariance adjustment for certification evidence
+    AP_REQUIREMENT_TRACE("DR-SIF-01", "Applied icing condition covariance adjustment");
 }
 
 } // namespace ap

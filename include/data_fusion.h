@@ -115,6 +115,17 @@ public:
         bool enable_flight_phase_adaptation;  // Enable flight phase specific tuning
         bool enable_sensor_quality_adaptation; // Enable sensor quality based tuning
         bool enable_environmental_adaptation; // Enable environmental condition based tuning
+
+        // Temperature dependent covariance tuning per DR-SIF-01
+        bool enable_temperature_adaptation;   // Enable temperature based covariance tuning
+        double nominal_temperature_c;         // Nominal operating temperature in Celsius (default: 15.0)
+        double cold_threshold_c;              // Temperature below which cold adjustment applies (default: -30.0)
+        double hot_threshold_c;               // Temperature above which hot adjustment applies (default: 40.0)
+        double icing_min_temp_c;              // Minimum icing temperature (default: -10.0)
+        double icing_max_temp_c;              // Maximum icing temperature (default: 2.0)
+        double temperature_noise_scale_per_10c; // Noise scale factor per 10C deviation from nominal (default: 0.05)
+        double icing_condition_noise_scale;   // Additional noise scale for icing conditions (default: 1.5)
+        double temperature_rate_threshold_c_per_min; // Temperature rate change threshold (default: 5.0)
     };
     
     void setDynamicAdjustmentConfig(const DynamicAdjustmentConfig& config);
@@ -132,6 +143,14 @@ public:
         double sensor_quality_factor;
         int parameter_adjustments_count;
         std::chrono::steady_clock::time_point last_adjustment_time;
+
+        // Temperature dependent metrics per DR-SIF-01
+        double current_temperature_c;              // Current outside air temperature
+        double temperature_noise_scale_factor;     // Temperature based noise scaling
+        double temperature_rate_c_per_min;         // Rate of temperature change
+        bool icing_conditions_detected;            // Icing conditions detected from temperature
+        bool temperature_adaptation_active;        // Temperature adaptation currently active
+        int temperature_adjustments_count;         // Number of temperature based adjustments
     };
     
     DynamicAdjustmentMetrics getDynamicAdjustmentMetrics() const;
@@ -218,6 +237,18 @@ private:
     double calculateTurbulenceLevel(const SensorData& sensor_data);
     double calculateSensorQualityFactor();
     void applyParameterAdjustments(double process_scale, double measurement_scale);
+
+    // Temperature dependent covariance tuning methods per DR-SIF-01
+    void updateTemperatureTracking(const SensorData& sensor_data);
+    double calculateTemperatureNoiseScale(double temperature_c) const;
+    bool detectIcingFromTemperature(double temperature_c, bool moisture_present) const;
+    double calculateTemperatureRateOfChange() const;
+    void applyTemperatureCovarianceAdjustment(double temp_scale);
+
+    // Temperature tracking history
+    std::vector<double> temperature_history_;
+    std::vector<std::chrono::steady_clock::time_point> temperature_timestamps_;
+    static constexpr size_t TEMPERATURE_HISTORY_SIZE = 60; // 60 samples for rate calculation
     
     // State vector indices
     enum StateIndex {

@@ -402,7 +402,10 @@ struct SensorData {
     
     WindshearDetectionData windshear_detection;
     bool windshear_detection_valid = false;
-    
+
+    // Temperature sensor validity (required for DR-SIF-01 temperature-dependent covariance tuning)
+    bool temperature_valid = false;
+
     TimePoint timestamp = std::chrono::steady_clock::now(); // Timestamp when data was acquired
 };
 

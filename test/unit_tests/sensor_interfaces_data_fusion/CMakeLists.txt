@@ -105,3 +105,13 @@ target_link_libraries(magnetic_heading_declination_test PRIVATE
     data_fusion_lib
 )
 add_test(NAME magnetic_heading_declination_test COMMAND magnetic_heading_declination_test)
+
+# Temperature Dependent Kalman Covariance Tuning tests (DR-SIF-01)
+add_executable(temperature_dependent_kalman_tuning_test temperature_dependent_kalman_tuning_test.cpp)
+target_link_libraries(temperature_dependent_kalman_tuning_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    data_fusion_lib
+    Eigen3::Eigen
+)
+add_test(NAME temperature_dependent_kalman_tuning_test COMMAND temperature_dependent_kalman_tuning_test)
