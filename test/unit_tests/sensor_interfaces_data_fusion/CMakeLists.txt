@@ -115,3 +115,15 @@ target_link_libraries(temperature_dependent_kalman_tuning_test PRIVATE
     Eigen3::Eigen
 )
 add_test(NAME temperature_dependent_kalman_tuning_test COMMAND temperature_dependent_kalman_tuning_test)
+
+# AoA and Sideslip Aerodynamic Coupling tests (DR-SIF-01)
+# Tests aerodynamic coupling where sideslip influences AoA measurement
+add_executable(aoa_sideslip_coupling_test aoa_sideslip_coupling_test.cpp)
+target_link_libraries(aoa_sideslip_coupling_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    data_fusion_lib
+    Eigen3::Eigen
+)
+add_test(NAME aoa_sideslip_coupling_test COMMAND aoa_sideslip_coupling_test)

@@ -126,6 +126,17 @@ public:
         double temperature_noise_scale_per_10c; // Noise scale factor per 10C deviation from nominal (default: 0.05)
         double icing_condition_noise_scale;   // Additional noise scale for icing conditions (default: 1.5)
         double temperature_rate_threshold_c_per_min; // Temperature rate change threshold (default: 5.0)
+
+        // AoA and sideslip aerodynamic coupling per DR-SIF-01
+        // Real aerodynamic coupling where sideslip influences AoA measurement
+        bool enable_aoa_sideslip_coupling;    // Enable aerodynamic coupling model (default: true)
+        double aoa_sideslip_coupling_k;       // Coupling coefficient: alpha_measured = alpha_true + k * beta (default: 0.15)
+        double sideslip_aoa_coupling_k;       // Coupling coefficient: beta_measured = beta_true + k * alpha (default: 0.05)
+        double coupling_airspeed_scale;       // Airspeed scaling factor for coupling (default: 1.0 at 150 kts reference)
+        double coupling_reference_airspeed;   // Reference airspeed for coupling scaling in knots (default: 150.0)
+        double aoa_sideslip_covariance;       // Cross covariance between AoA and sideslip measurements in rad squared (default: 0.002)
+        double coupling_high_aoa_threshold;   // AoA threshold above which coupling increases in degrees (default: 12.0)
+        double coupling_high_aoa_scale;       // Scale factor for coupling at high AoA (default: 1.5)
     };
     
     void setDynamicAdjustmentConfig(const DynamicAdjustmentConfig& config);
@@ -151,6 +162,15 @@ public:
         bool icing_conditions_detected;            // Icing conditions detected from temperature
         bool temperature_adaptation_active;        // Temperature adaptation currently active
         int temperature_adjustments_count;         // Number of temperature based adjustments
+
+        // AoA sideslip coupling metrics per DR-SIF-01
+        bool aoa_sideslip_coupling_active;         // Coupling model currently applied
+        double current_aoa_sideslip_coupling_k;    // Current effective AoA to sideslip coupling coefficient
+        double current_sideslip_aoa_coupling_k;    // Current effective sideslip to AoA coupling coefficient
+        double coupling_scale_factor;              // Current airspeed based coupling scale factor
+        double aoa_measurement_correction_rad;     // AoA measurement correction due to sideslip in radians
+        double sideslip_measurement_correction_rad;// Sideslip measurement correction due to AoA in radians
+        int coupling_adjustments_count;            // Number of coupling adjustments applied
     };
     
     DynamicAdjustmentMetrics getDynamicAdjustmentMetrics() const;
@@ -245,10 +265,25 @@ private:
     double calculateTemperatureRateOfChange() const;
     void applyTemperatureCovarianceAdjustment(double temp_scale);
 
+    // AoA sideslip aerodynamic coupling methods per DR-SIF-01
+    void applyAoaSideslipCoupling(Eigen::MatrixXd& H, const SensorData& sensor_data);
+    double calculateCouplingScaleFactor(double airspeed_kts) const;
+    void updateCouplingCovariance();
+    void updateCouplingMetrics(const SensorData& sensor_data);
+
     // Temperature tracking history
     std::vector<double> temperature_history_;
     std::vector<std::chrono::steady_clock::time_point> temperature_timestamps_;
     static constexpr size_t TEMPERATURE_HISTORY_SIZE = 60; // 60 samples for rate calculation
+
+    // Measurement vector indices for coupling reference
+    enum MeasurementIndex {
+        MEAS_PITCH = 0, MEAS_ROLL = 1, MEAS_YAW = 2,
+        MEAS_P = 3, MEAS_Q = 4, MEAS_R = 5,
+        MEAS_AIRSPEED = 6, MEAS_ALTITUDE = 7,
+        MEAS_AOA = 8, MEAS_SIDESLIP = 9,
+        MEAS_AX = 10, MEAS_AY = 11, MEAS_AZ = 12
+    };
     
     // State vector indices
     enum StateIndex {

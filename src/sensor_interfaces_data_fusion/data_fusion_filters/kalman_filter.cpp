@@ -54,7 +54,18 @@ KalmanFilter::KalmanFilter()
     dynamic_config_.temperature_noise_scale_per_10c = 0.05;  // 5% per 10C deviation
     dynamic_config_.icing_condition_noise_scale = 1.5;       // 50% increase for icing
     dynamic_config_.temperature_rate_threshold_c_per_min = 5.0;  // Rapid temperature change threshold
-    
+
+    // AoA sideslip aerodynamic coupling configuration per DR-SIF-01
+    // Models real aerodynamic coupling where sideslip influences AoA measurement
+    dynamic_config_.enable_aoa_sideslip_coupling = true;
+    dynamic_config_.aoa_sideslip_coupling_k = 0.15;           // Sideslip effect on AoA measurement
+    dynamic_config_.sideslip_aoa_coupling_k = 0.05;           // AoA effect on sideslip measurement
+    dynamic_config_.coupling_airspeed_scale = 1.0;            // Airspeed scaling factor
+    dynamic_config_.coupling_reference_airspeed = 150.0;      // Reference airspeed in knots
+    dynamic_config_.aoa_sideslip_covariance = 0.002;          // Cross covariance in rad squared
+    dynamic_config_.coupling_high_aoa_threshold = 12.0;       // High AoA threshold in degrees
+    dynamic_config_.coupling_high_aoa_scale = 1.5;            // Scale factor at high AoA
+
     // Initialize dynamic adjustment metrics
     dynamic_metrics_.dynamic_adjustment_active = false;
     dynamic_metrics_.current_flight_phase = FlightPhase::CRUISE;
@@ -72,6 +83,15 @@ KalmanFilter::KalmanFilter()
     dynamic_metrics_.icing_conditions_detected = false;
     dynamic_metrics_.temperature_adaptation_active = false;
     dynamic_metrics_.temperature_adjustments_count = 0;
+
+    // Initialize AoA sideslip coupling metrics per DR-SIF-01
+    dynamic_metrics_.aoa_sideslip_coupling_active = false;
+    dynamic_metrics_.current_aoa_sideslip_coupling_k = 0.15;
+    dynamic_metrics_.current_sideslip_aoa_coupling_k = 0.05;
+    dynamic_metrics_.coupling_scale_factor = 1.0;
+    dynamic_metrics_.aoa_measurement_correction_rad = 0.0;
+    dynamic_metrics_.sideslip_measurement_correction_rad = 0.0;
+    dynamic_metrics_.coupling_adjustments_count = 0;
     
     // Reserve space for history tracking
     latency_history_.reserve(1000);
@@ -307,10 +327,16 @@ void KalmanFilter::predict(double dt) {
 StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
     // Create measurement vector
     Eigen::VectorXd z = createMeasurementVector(sensor_data);
-    
+
     // Create observation matrix
     H_ = createObservationMatrix();
-    
+
+    // Apply AoA sideslip aerodynamic coupling per DR-SIF-01
+    if (dynamic_config_.enable_aoa_sideslip_coupling) {
+        applyAoaSideslipCoupling(H_, sensor_data);
+        updateCouplingMetrics(sensor_data);
+    }
+
     // Calculate innovation: y = z - H * x
     Eigen::VectorXd y = z - H_ * x_;
     
@@ -741,17 +767,24 @@ void KalmanFilter::initializeMatrices() {
     Q_.block<4,4>(QUAT_W, QUAT_W) = Eigen::Matrix4d::Identity() * 0.001;   // Attitude process noise
     Q_.block<3,3>(BIAS_GX, BIAS_GX) = Eigen::Matrix3d::Identity() * 1e-6;  // Gyro bias process noise
     Q_.block<3,3>(BIAS_AX, BIAS_AX) = Eigen::Matrix3d::Identity() * 1e-5;  // Accel bias process noise
-    
+
     // Initialize measurement noise covariance R
     R_.setZero();
     R_.block<3,3>(0, 0) = Eigen::Matrix3d::Identity() * 0.01;      // Attitude measurement noise (rad²)
     R_.block<3,3>(3, 3) = Eigen::Matrix3d::Identity() * 0.001;     // Angular rate measurement noise (rad²/s²)
     R_(6, 6) = 1.0;                                                // Airspeed measurement noise (m²/s²)
     R_(7, 7) = 10.0;                                               // Altitude measurement noise (m²)
-    R_(8, 8) = 0.01;                                               // AoA measurement noise (rad²)
-    R_(9, 9) = 0.01;                                               // Sideslip measurement noise (rad²)
+    R_(MEAS_AOA, MEAS_AOA) = 0.01;                                 // AoA measurement noise (rad²)
+    R_(MEAS_SIDESLIP, MEAS_SIDESLIP) = 0.01;                       // Sideslip measurement noise (rad²)
+
+    // AoA and sideslip cross covariance per DR-SIF-01
+    // Models the correlated measurement errors due to aerodynamic coupling
+    // When sideslip is present, both AoA and sideslip sensors experience correlated errors
+    R_(MEAS_AOA, MEAS_SIDESLIP) = dynamic_config_.aoa_sideslip_covariance;
+    R_(MEAS_SIDESLIP, MEAS_AOA) = dynamic_config_.aoa_sideslip_covariance;
+
     R_.block<3,3>(10, 10) = Eigen::Matrix3d::Identity() * 0.1;     // Acceleration measurement noise (m²/s⁴)
-    
+
     // Store base matrices for dynamic adjustment
     base_Q_ = Q_;
     base_R_ = R_;
@@ -829,6 +862,21 @@ void KalmanFilter::setDynamicAdjustmentConfig(const DynamicAdjustmentConfig& con
     dynamic_config_.temperature_noise_scale_per_10c = std::max(0.01, std::min(0.2, config.temperature_noise_scale_per_10c));
     dynamic_config_.icing_condition_noise_scale = std::max(1.0, std::min(3.0, config.icing_condition_noise_scale));
     dynamic_config_.temperature_rate_threshold_c_per_min = std::max(1.0, std::min(20.0, config.temperature_rate_threshold_c_per_min));
+
+    // AoA sideslip aerodynamic coupling configuration per DR-SIF-01
+    dynamic_config_.enable_aoa_sideslip_coupling = config.enable_aoa_sideslip_coupling;
+    dynamic_config_.aoa_sideslip_coupling_k = std::max(0.0, std::min(0.5, config.aoa_sideslip_coupling_k));
+    dynamic_config_.sideslip_aoa_coupling_k = std::max(0.0, std::min(0.3, config.sideslip_aoa_coupling_k));
+    dynamic_config_.coupling_airspeed_scale = std::max(0.5, std::min(2.0, config.coupling_airspeed_scale));
+    dynamic_config_.coupling_reference_airspeed = std::max(50.0, std::min(300.0, config.coupling_reference_airspeed));
+    dynamic_config_.aoa_sideslip_covariance = std::max(0.0, std::min(0.01, config.aoa_sideslip_covariance));
+    dynamic_config_.coupling_high_aoa_threshold = std::max(5.0, std::min(20.0, config.coupling_high_aoa_threshold));
+    dynamic_config_.coupling_high_aoa_scale = std::max(1.0, std::min(3.0, config.coupling_high_aoa_scale));
+
+    // Update the measurement noise covariance with coupling cross terms
+    if (dynamic_config_.enable_aoa_sideslip_coupling) {
+        updateCouplingCovariance();
+    }
 }
 
 KalmanFilter::DynamicAdjustmentMetrics KalmanFilter::getDynamicAdjustmentMetrics() const {
@@ -1276,6 +1324,196 @@ void KalmanFilter::applyTemperatureCovarianceAdjustment(double temp_scale) {
 
     // Log icing covariance adjustment for certification evidence
     AP_REQUIREMENT_TRACE("DR-SIF-01", "Applied icing condition covariance adjustment");
+}
+
+void KalmanFilter::applyAoaSideslipCoupling(Eigen::MatrixXd& H, const SensorData& sensor_data) {
+    // Implements aerodynamic coupling between AoA and sideslip measurements per DR-SIF-01
+    // Real aerodynamic coupling where sideslip influences AoA measurement and vice versa
+    //
+    // Physical basis:
+    // When the aircraft has sideslip (beta), the AoA vane sees an apparent AoA change
+    // because the airflow is no longer aligned with the aircraft longitudinal axis.
+    // Similarly, AoA affects the sideslip measurement due to flow field interactions.
+    //
+    // Measurement model with coupling:
+    //   alpha_measured = alpha_true + K_ab * beta_true
+    //   beta_measured  = beta_true  + K_ba * alpha_true
+    //
+    // For the observation matrix H, we need to add the coupling Jacobian terms:
+    //   d(alpha_measured)/d(beta) = K_ab
+    //   d(beta_measured)/d(alpha) = K_ba
+    //
+    // Since alpha and beta are computed from velocity components, we chain the derivatives.
+
+    // Calculate current airspeed dependent coupling scale factor
+    double airspeed_kts = sensor_data.state.airspeed;
+    double coupling_scale = calculateCouplingScaleFactor(airspeed_kts);
+
+    // Get current state velocities for Jacobian computation
+    double vx = x_(VEL_X);
+    double vy = x_(VEL_Y);
+    double vz = x_(VEL_Z);
+    double v_horizontal = sqrt(vx * vx + vz * vz);
+    double v_total = sqrt(vx * vx + vy * vy + vz * vz);
+
+    // Avoid division by zero
+    if (v_horizontal < 1.0 || v_total < 1.0) {
+        dynamic_metrics_.aoa_sideslip_coupling_active = false;
+        return;
+    }
+
+    // Get coupling coefficients with current scaling
+    double k_ab = dynamic_config_.aoa_sideslip_coupling_k * coupling_scale;
+    double k_ba = dynamic_config_.sideslip_aoa_coupling_k * coupling_scale;
+
+    // Apply high AoA scaling if above threshold
+    double current_aoa_deg = sensor_data.state.angle_of_attack;
+    if (std::abs(current_aoa_deg) > dynamic_config_.coupling_high_aoa_threshold) {
+        double aoa_excess = std::abs(current_aoa_deg) - dynamic_config_.coupling_high_aoa_threshold;
+        double aoa_scale = 1.0 + (dynamic_config_.coupling_high_aoa_scale - 1.0) *
+                           std::min(1.0, aoa_excess / 8.0);  // Gradual increase over 8 degrees
+        k_ab *= aoa_scale;
+        k_ba *= aoa_scale;
+    }
+
+    // Store effective coupling coefficients in metrics
+    dynamic_metrics_.current_aoa_sideslip_coupling_k = k_ab;
+    dynamic_metrics_.current_sideslip_aoa_coupling_k = k_ba;
+    dynamic_metrics_.coupling_scale_factor = coupling_scale;
+
+    // Compute coupling Jacobian terms
+    // AoA is computed as: alpha = atan2(vz, vx)
+    // Sideslip is computed as: beta = atan2(vy, sqrt(vx^2 + vz^2))
+    //
+    // The coupling model adds cross terms to relate:
+    //   d(alpha_measured)/d(vy) includes contribution from sideslip coupling
+    //   d(beta_measured)/d(vz) includes contribution from AoA coupling
+
+    // Compute sideslip partial derivatives with respect to velocity
+    // beta = atan2(vy, v_horizontal)
+    double denom_beta = vy * vy + v_horizontal * v_horizontal;
+    double dbeta_dvx = -vy * vx / (v_horizontal * denom_beta);
+    double dbeta_dvy = v_horizontal / denom_beta;
+    double dbeta_dvz = -vy * vz / (v_horizontal * denom_beta);
+
+    // Compute AoA partial derivatives with respect to velocity
+    // alpha = atan2(vz, vx)
+    double denom_alpha = vx * vx + vz * vz;
+    double dalpha_dvx = -vz / denom_alpha;
+    double dalpha_dvz = vx / denom_alpha;
+
+    // Add coupling terms to the observation matrix
+    // Row MEAS_AOA: add coupling from sideslip effect
+    // d(alpha_meas)/d(vx) += k_ab * d(beta)/d(vx)
+    // d(alpha_meas)/d(vy) += k_ab * d(beta)/d(vy)
+    // d(alpha_meas)/d(vz) += k_ab * d(beta)/d(vz)
+    H(MEAS_AOA, VEL_X) += k_ab * dbeta_dvx;
+    H(MEAS_AOA, VEL_Y) += k_ab * dbeta_dvy;
+    H(MEAS_AOA, VEL_Z) += k_ab * dbeta_dvz;
+
+    // Row MEAS_SIDESLIP: add coupling from AoA effect
+    // d(beta_meas)/d(vx) += k_ba * d(alpha)/d(vx)
+    // d(beta_meas)/d(vz) += k_ba * d(alpha)/d(vz)
+    H(MEAS_SIDESLIP, VEL_X) += k_ba * dalpha_dvx;
+    H(MEAS_SIDESLIP, VEL_Z) += k_ba * dalpha_dvz;
+
+    // Calculate approximate measurement corrections for metrics
+    double beta_rad = sensor_data.state.sideslip_angle * M_PI / 180.0;
+    double alpha_rad = sensor_data.state.angle_of_attack * M_PI / 180.0;
+    dynamic_metrics_.aoa_measurement_correction_rad = k_ab * beta_rad;
+    dynamic_metrics_.sideslip_measurement_correction_rad = k_ba * alpha_rad;
+
+    // Mark coupling as active
+    dynamic_metrics_.aoa_sideslip_coupling_active = true;
+    dynamic_metrics_.coupling_adjustments_count++;
+
+    // Log coupling application for certification evidence
+    AP_REQUIREMENT_TRACE("DR-SIF-01", "Applied AoA sideslip aerodynamic coupling to observation matrix");
+}
+
+double KalmanFilter::calculateCouplingScaleFactor(double airspeed_kts) const {
+    // Coupling effect varies with dynamic pressure which scales with velocity squared
+    // At low speeds, coupling effects are more pronounced relative to measurement noise
+    // At high speeds, the coupling becomes more linear and predictable
+
+    // Ensure minimum airspeed for valid calculation
+    if (airspeed_kts < 10.0) {
+        return dynamic_config_.coupling_airspeed_scale;
+    }
+
+    // Calculate scale factor based on ratio to reference airspeed
+    // Coupling effect is roughly proportional to 1/V^n where n is between 0.5 and 1
+    // Using 0.5 power law as reasonable approximation for subsonic flow
+    double airspeed_ratio = dynamic_config_.coupling_reference_airspeed / airspeed_kts;
+    double scale_factor = dynamic_config_.coupling_airspeed_scale * sqrt(airspeed_ratio);
+
+    // Clamp to reasonable bounds
+    return std::max(0.5, std::min(2.0, scale_factor));
+}
+
+void KalmanFilter::updateCouplingCovariance() {
+    // Update measurement noise covariance matrix with coupling cross terms
+    // This accounts for the correlated measurement errors between AoA and sideslip
+    // sensors due to their aerodynamic coupling.
+
+    // Restore base values first
+    R_(MEAS_AOA, MEAS_AOA) = base_R_(MEAS_AOA, MEAS_AOA);
+    R_(MEAS_SIDESLIP, MEAS_SIDESLIP) = base_R_(MEAS_SIDESLIP, MEAS_SIDESLIP);
+
+    // Compute coupled covariance
+    // The cross covariance depends on coupling strength
+    double k_ab = dynamic_config_.aoa_sideslip_coupling_k;
+    double k_ba = dynamic_config_.sideslip_aoa_coupling_k;
+
+    // Base cross covariance from configuration
+    double cross_cov = dynamic_config_.aoa_sideslip_covariance;
+
+    // Scale cross covariance with coupling strength
+    // Stronger coupling implies more correlated measurement errors
+    double coupling_strength = sqrt(k_ab * k_ba);
+    double effective_cross_cov = cross_cov * (1.0 + coupling_strength);
+
+    // Update the cross covariance terms (symmetric)
+    R_(MEAS_AOA, MEAS_SIDESLIP) = effective_cross_cov;
+    R_(MEAS_SIDESLIP, MEAS_AOA) = effective_cross_cov;
+
+    // Increase individual variances slightly to account for coupling uncertainty
+    double variance_increase = 1.0 + 0.5 * coupling_strength;
+    R_(MEAS_AOA, MEAS_AOA) *= variance_increase;
+    R_(MEAS_SIDESLIP, MEAS_SIDESLIP) *= variance_increase;
+
+    // Ensure R remains positive definite by checking the 2x2 AoA/sideslip submatrix
+    double det = R_(MEAS_AOA, MEAS_AOA) * R_(MEAS_SIDESLIP, MEAS_SIDESLIP) -
+                 R_(MEAS_AOA, MEAS_SIDESLIP) * R_(MEAS_SIDESLIP, MEAS_AOA);
+    if (det <= 0) {
+        // Reduce cross covariance to maintain positive definiteness
+        double max_cross = 0.99 * sqrt(R_(MEAS_AOA, MEAS_AOA) * R_(MEAS_SIDESLIP, MEAS_SIDESLIP));
+        R_(MEAS_AOA, MEAS_SIDESLIP) = std::min(effective_cross_cov, max_cross);
+        R_(MEAS_SIDESLIP, MEAS_AOA) = R_(MEAS_AOA, MEAS_SIDESLIP);
+    }
+
+    AP_REQUIREMENT_TRACE("DR-SIF-01", "Updated AoA sideslip coupling covariance matrix");
+}
+
+void KalmanFilter::updateCouplingMetrics(const SensorData& sensor_data) {
+    // Update coupling related metrics for monitoring and certification evidence
+
+    // Calculate current sideslip and AoA for metric logging
+    double beta_deg = sensor_data.state.sideslip_angle;
+    double alpha_deg = sensor_data.state.angle_of_attack;
+    double airspeed_kts = sensor_data.state.airspeed;
+
+    // Update scale factor metric
+    dynamic_metrics_.coupling_scale_factor = calculateCouplingScaleFactor(airspeed_kts);
+
+    // Log significant coupling events for certification
+    bool significant_sideslip = std::abs(beta_deg) > 3.0;  // More than 3 degrees sideslip
+    bool high_aoa = std::abs(alpha_deg) > dynamic_config_.coupling_high_aoa_threshold;
+
+    if (significant_sideslip || high_aoa) {
+        // Coupling effects are more significant in these conditions
+        AP_REQUIREMENT_TRACE("DR-SIF-01", "Significant AoA/sideslip coupling condition detected");
+    }
 }
 
 } // namespace ap
