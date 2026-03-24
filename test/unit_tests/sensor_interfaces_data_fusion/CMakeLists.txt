@@ -127,3 +127,15 @@ target_link_libraries(aoa_sideslip_coupling_test PRIVATE
     Eigen3::Eigen
 )
 add_test(NAME aoa_sideslip_coupling_test COMMAND aoa_sideslip_coupling_test)
+
+# Cascading Sensor Failure Procedures tests (SR-SIF-04, SR-SIF-05)
+# Tests explicit documented procedures for handling 2+ simultaneous sensor failures
+add_executable(cascading_sensor_failure_procedures_test cascading_sensor_failure_procedures_test.cpp)
+target_link_libraries(cascading_sensor_failure_procedures_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_fusion
+    stall_protection_lib
+    certification_lib
+)
+add_test(NAME cascading_sensor_failure_procedures_test COMMAND cascading_sensor_failure_procedures_test)

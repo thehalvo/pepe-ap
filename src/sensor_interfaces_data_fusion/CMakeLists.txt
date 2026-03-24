@@ -22,6 +22,7 @@ add_library(sensor_fusion STATIC
     formal_error_handling_path_coverage_verification.cpp
     sensor_health_maintenance_interface.cpp
     magnetic_variation_converter.cpp
+    cascading_sensor_failure_procedures.cpp
 )
 
 # Add include path for this component
