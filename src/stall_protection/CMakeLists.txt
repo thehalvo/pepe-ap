@@ -15,6 +15,7 @@ add_library(stall_protection STATIC
     sps_fep_coordination_verifier.cpp
     sps_failure_annunciation.cpp
     sps_sensor_fusion_provider.cpp
+    sps_wcet_instrumentation.cpp
 )
 
 # Add include path for this component

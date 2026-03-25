@@ -186,3 +186,15 @@ target_link_libraries(sps_sensor_fusion_interface_test PRIVATE
 
 # Register the test
 add_test(NAME sps_sensor_fusion_interface_test COMMAND sps_sensor_fusion_interface_test)
+
+# CR-PT-05: SPS WCET Instrumentation unit tests
+add_executable(sps_wcet_instrumentation_test sps_wcet_instrumentation_test.cpp)
+target_link_libraries(sps_wcet_instrumentation_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stall_protection
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME sps_wcet_instrumentation_test COMMAND sps_wcet_instrumentation_test)
