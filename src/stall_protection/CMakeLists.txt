@@ -16,6 +16,7 @@ add_library(stall_protection STATIC
     sps_failure_annunciation.cpp
     sps_sensor_fusion_provider.cpp
     sps_wcet_instrumentation.cpp
+    sps_flight_condition_threshold_mapper.cpp
 )
 
 # Add include path for this component

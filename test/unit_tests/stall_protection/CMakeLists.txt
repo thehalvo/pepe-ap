@@ -198,3 +198,16 @@ target_link_libraries(sps_wcet_instrumentation_test PRIVATE
 
 # Register the test
 add_test(NAME sps_wcet_instrumentation_test COMMAND sps_wcet_instrumentation_test)
+
+# PR-SP-05: SPS Flight Condition Threshold Mapper unit tests
+add_executable(sps_flight_condition_threshold_mapper_test sps_flight_condition_threshold_mapper_test.cpp)
+target_link_libraries(sps_flight_condition_threshold_mapper_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stall_protection
+    flight_envelope_protection
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME sps_flight_condition_threshold_mapper_test COMMAND sps_flight_condition_threshold_mapper_test)
