@@ -5,6 +5,8 @@
 #include "fep_flight_test_validation.h"
 #include "sps_flight_test_environment.h"
 #include "reference_instrumentation_comparison_framework.h"
+#include "flight_data_recorder_acquisition.h"
+#include "airborne_telemetry_acquisition.h"
 #include <string>
 #include <vector>
 #include <map>
@@ -258,6 +260,69 @@ public:
     void importFromHILFramework(const std::string& hil_log_path);
     void importFromFEPFlightTest(const FlightTestDataPoint& data);
     void importFromSPSFlightTest(const SPSTestDataPoint& data);
+
+    // Import from actual flight test data files (CSV/DAT)
+    // Requirements: VR-FCC-01, VR-FCC-03, VR-FCC-05, CR-PT-03, CR-DEL-01
+    struct FileImportResult {
+        bool success = false;
+        std::string error_message;
+        std::string test_id;
+        uint64_t rows_imported = 0;
+        double data_completeness_percent = 0.0;
+        std::string chain_of_custody_hash;
+        std::vector<std::string> warnings;
+    };
+
+    // Import flight test data from CSV file
+    FileImportResult importFlightTestCSV(
+        const std::string& csv_filepath,
+        TestScenarioType scenario_type);
+
+    // Import flight test data from DAT file (raw FDR format)
+    FileImportResult importFlightTestDAT(
+        const std::string& dat_filepath,
+        TestScenarioType scenario_type);
+
+    // Import HIL test data from CSV file
+    FileImportResult importHILTestCSV(
+        const std::string& csv_filepath,
+        TestScenarioType scenario_type);
+
+    // Batch import multiple flight test files
+    std::vector<FileImportResult> importFlightTestDirectory(
+        const std::string& directory_path,
+        TestScenarioType scenario_type);
+
+    // Batch import multiple HIL test files
+    std::vector<FileImportResult> importHILTestDirectory(
+        const std::string& directory_path,
+        TestScenarioType scenario_type);
+
+    // Import from FDR acquisition system
+    FileImportResult importFromFDRAcquisition(
+        const std::vector<ap::flight_test::FDRDataFrame>& frames,
+        const std::string& test_id,
+        TestScenarioType scenario_type);
+
+    // Import from telemetry acquisition system
+    FileImportResult importFromTelemetryAcquisition(
+        const std::vector<ap::flight_test::TelemetryFrame>& frames,
+        const std::string& test_id,
+        TestScenarioType scenario_type);
+
+    // Validate imported data against timing requirements
+    // Requirements: PR-FCC-01 (20ms cycle), PR-SIF-01 (40Hz sensor rate)
+    struct DataValidation {
+        bool valid = false;
+        bool timing_valid = false;
+        bool range_valid = false;
+        double measured_sample_rate_hz = 0.0;
+        double max_sample_interval_ms = 0.0;
+        bool meets_50hz_requirement = false;
+        std::vector<std::string> validation_errors;
+        std::vector<std::string> validation_warnings;
+    };
+    DataValidation validateImportedData(const std::string& test_id);
 
     // Scenario matching
     struct ScenarioMatch {

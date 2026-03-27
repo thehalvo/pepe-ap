@@ -1,4 +1,5 @@
 #include "flight_test_data_correlation.h"
+#include "flight_test_file_parser.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -1191,6 +1192,305 @@ QuickCorrelationCheck quickCheckParameter(
     }
 
     return check;
+}
+
+// File import methods implementation
+
+FlightTestDataCorrelationEngine::FileImportResult
+FlightTestDataCorrelationEngine::importFlightTestCSV(
+    const std::string& csv_filepath,
+    TestScenarioType scenario_type) {
+
+    FileImportResult result;
+
+    // Create file parser with standard configuration
+    auto parser = std::make_unique<FlightTestFileParser>();
+    FileParserConfig config;
+    config.format = FlightDataFileFormat::AUTO_DETECT;
+    config.test_id_prefix = "FLT";
+    config.compute_chain_of_custody_hash = true;
+    parser->setConfig(config);
+
+    // Parse the file
+    ParseResult parse_result = parser->parseCSV(csv_filepath, scenario_type, nullptr);
+
+    result.success = parse_result.success;
+    result.error_message = parse_result.error_message;
+    result.test_id = parse_result.data.test_id;
+    result.rows_imported = parse_result.valid_rows;
+    result.data_completeness_percent = parse_result.data_completeness_percent;
+    result.chain_of_custody_hash = parse_result.chain_of_custody_hash;
+    result.warnings = parse_result.parse_warnings;
+
+    if (result.success) {
+        // Add to flight test data collection
+        loadFlightTestData(parse_result.data);
+    }
+
+    return result;
+}
+
+FlightTestDataCorrelationEngine::FileImportResult
+FlightTestDataCorrelationEngine::importFlightTestDAT(
+    const std::string& dat_filepath,
+    TestScenarioType scenario_type) {
+
+    FileImportResult result;
+
+    auto parser = std::make_unique<FlightTestFileParser>();
+    FileParserConfig config;
+    config.format = FlightDataFileFormat::AUTO_DETECT;
+    config.test_id_prefix = "FDR";
+    config.compute_chain_of_custody_hash = true;
+    parser->setConfig(config);
+
+    ParseResult parse_result = parser->parseDAT(dat_filepath, scenario_type, nullptr);
+
+    result.success = parse_result.success;
+    result.error_message = parse_result.error_message;
+    result.test_id = parse_result.data.test_id;
+    result.rows_imported = parse_result.valid_rows;
+    result.data_completeness_percent = parse_result.data_completeness_percent;
+    result.chain_of_custody_hash = parse_result.chain_of_custody_hash;
+    result.warnings = parse_result.parse_warnings;
+
+    if (result.success) {
+        loadFlightTestData(parse_result.data);
+    }
+
+    return result;
+}
+
+FlightTestDataCorrelationEngine::FileImportResult
+FlightTestDataCorrelationEngine::importHILTestCSV(
+    const std::string& csv_filepath,
+    TestScenarioType scenario_type) {
+
+    FileImportResult result;
+
+    auto parser = std::make_unique<FlightTestFileParser>();
+    FileParserConfig config;
+    config.format = FlightDataFileFormat::CSV_STANDARD;
+    config.test_id_prefix = "HIL";
+    config.compute_chain_of_custody_hash = true;
+    parser->setConfig(config);
+
+    ParseResult parse_result = parser->parseCSV(csv_filepath, scenario_type, nullptr);
+
+    result.success = parse_result.success;
+    result.error_message = parse_result.error_message;
+    result.test_id = parse_result.data.test_id;
+    result.rows_imported = parse_result.valid_rows;
+    result.data_completeness_percent = parse_result.data_completeness_percent;
+    result.chain_of_custody_hash = parse_result.chain_of_custody_hash;
+    result.warnings = parse_result.parse_warnings;
+
+    if (result.success) {
+        // Change source to HIL and add to HIL data collection
+        parse_result.data.source = GenericTestDataPoint::DataSource::HIL_SIMULATION;
+        for (auto& point : parse_result.data.data_points) {
+            point.source = GenericTestDataPoint::DataSource::HIL_SIMULATION;
+        }
+        loadHILTestData(parse_result.data);
+    }
+
+    return result;
+}
+
+std::vector<FlightTestDataCorrelationEngine::FileImportResult>
+FlightTestDataCorrelationEngine::importFlightTestDirectory(
+    const std::string& directory_path,
+    TestScenarioType scenario_type) {
+
+    std::vector<FileImportResult> results;
+
+    if (!std::filesystem::exists(directory_path) ||
+        !std::filesystem::is_directory(directory_path)) {
+        FileImportResult error_result;
+        error_result.success = false;
+        error_result.error_message = "Directory not found: " + directory_path;
+        results.push_back(error_result);
+        return results;
+    }
+
+    // Iterate over CSV and DAT files in directory
+    for (const auto& entry : std::filesystem::directory_iterator(directory_path)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+
+        std::string extension = entry.path().extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
+
+        if (extension == ".csv") {
+            results.push_back(importFlightTestCSV(entry.path().string(), scenario_type));
+        } else if (extension == ".dat" || extension == ".raw" || extension == ".bin") {
+            results.push_back(importFlightTestDAT(entry.path().string(), scenario_type));
+        }
+    }
+
+    return results;
+}
+
+std::vector<FlightTestDataCorrelationEngine::FileImportResult>
+FlightTestDataCorrelationEngine::importHILTestDirectory(
+    const std::string& directory_path,
+    TestScenarioType scenario_type) {
+
+    std::vector<FileImportResult> results;
+
+    if (!std::filesystem::exists(directory_path) ||
+        !std::filesystem::is_directory(directory_path)) {
+        FileImportResult error_result;
+        error_result.success = false;
+        error_result.error_message = "Directory not found: " + directory_path;
+        results.push_back(error_result);
+        return results;
+    }
+
+    for (const auto& entry : std::filesystem::directory_iterator(directory_path)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+
+        std::string extension = entry.path().extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
+
+        if (extension == ".csv") {
+            results.push_back(importHILTestCSV(entry.path().string(), scenario_type));
+        }
+    }
+
+    return results;
+}
+
+FlightTestDataCorrelationEngine::FileImportResult
+FlightTestDataCorrelationEngine::importFromFDRAcquisition(
+    const std::vector<ap::flight_test::FDRDataFrame>& frames,
+    const std::string& test_id,
+    TestScenarioType scenario_type) {
+
+    FileImportResult result;
+
+    if (frames.empty()) {
+        result.success = false;
+        result.error_message = "No FDR frames provided";
+        return result;
+    }
+
+    auto parser = std::make_unique<FlightTestFileParser>();
+    TestDataTimeSeries series = parser->convertFDRFrames(frames, test_id, scenario_type);
+
+    result.success = !series.data_points.empty();
+    result.test_id = test_id;
+    result.rows_imported = series.data_points.size();
+
+    if (result.success) {
+        // Compute data completeness based on expected vs actual frames
+        int valid_frames = 0;
+        for (const auto& frame : frames) {
+            if (frame.frame_valid) {
+                valid_frames++;
+            }
+        }
+        result.data_completeness_percent = 100.0 * valid_frames / frames.size();
+
+        loadFlightTestData(series);
+    } else {
+        result.error_message = "Failed to convert FDR frames to time series";
+    }
+
+    return result;
+}
+
+FlightTestDataCorrelationEngine::FileImportResult
+FlightTestDataCorrelationEngine::importFromTelemetryAcquisition(
+    const std::vector<ap::flight_test::TelemetryFrame>& frames,
+    const std::string& test_id,
+    TestScenarioType scenario_type) {
+
+    FileImportResult result;
+
+    if (frames.empty()) {
+        result.success = false;
+        result.error_message = "No telemetry frames provided";
+        return result;
+    }
+
+    auto parser = std::make_unique<FlightTestFileParser>();
+    TestDataTimeSeries series = parser->convertTelemetryFrames(frames, test_id, scenario_type);
+
+    result.success = !series.data_points.empty();
+    result.test_id = test_id;
+    result.rows_imported = series.data_points.size();
+
+    if (result.success) {
+        int valid_frames = 0;
+        for (const auto& frame : frames) {
+            if (frame.frame_valid) {
+                valid_frames++;
+            }
+        }
+        result.data_completeness_percent = 100.0 * valid_frames / frames.size();
+
+        loadFlightTestData(series);
+    } else {
+        result.error_message = "Failed to convert telemetry frames to time series";
+    }
+
+    return result;
+}
+
+FlightTestDataCorrelationEngine::DataValidation
+FlightTestDataCorrelationEngine::validateImportedData(const std::string& test_id) {
+
+    DataValidation validation;
+
+    // Find the test data
+    const TestDataTimeSeries* data = nullptr;
+
+    for (const auto& series : flight_test_data_) {
+        if (series.test_id == test_id) {
+            data = &series;
+            break;
+        }
+    }
+
+    if (!data) {
+        for (const auto& series : hil_test_data_) {
+            if (series.test_id == test_id) {
+                data = &series;
+                break;
+            }
+        }
+    }
+
+    if (!data) {
+        validation.valid = false;
+        validation.validation_errors.push_back("Test data not found: " + test_id);
+        return validation;
+    }
+
+    if (data->data_points.empty()) {
+        validation.valid = false;
+        validation.validation_errors.push_back("No data points in test series");
+        return validation;
+    }
+
+    // Validate using file parser
+    FlightTestFileParser parser;
+    auto parse_validation = parser.validateData(*data);
+
+    validation.valid = parse_validation.valid;
+    validation.timing_valid = parse_validation.timing_valid;
+    validation.range_valid = parse_validation.range_valid;
+    validation.measured_sample_rate_hz = parse_validation.measured_sample_rate_hz;
+    validation.max_sample_interval_ms = parse_validation.max_sample_interval_ms;
+    validation.meets_50hz_requirement = parse_validation.meets_50hz_requirement;
+    validation.validation_errors = parse_validation.validation_errors;
+    validation.validation_warnings = parse_validation.validation_warnings;
+
+    return validation;
 }
 
 } // namespace flight_test_correlation

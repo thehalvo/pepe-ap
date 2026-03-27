@@ -236,6 +236,42 @@ target_link_libraries(test_dal_a_sensor_correction_validator
 
 add_test(NAME DALASensorCorrectionValidatorTests COMMAND test_dal_a_sensor_correction_validator)
 
+# Test executable for flight test data correlation (VR-FCC-01, VR-FCC-03, VR-FCC-05)
+add_executable(test_flight_test_data_correlation
+    test_flight_test_data_correlation.cpp
+)
+
+target_link_libraries(test_flight_test_data_correlation
+    PRIVATE
+    autopilot_system
+    flight_test
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+    OpenSSL::SSL
+    OpenSSL::Crypto
+)
+
+add_test(NAME FlightTestDataCorrelationTests COMMAND test_flight_test_data_correlation)
+
+# Test executable for flight test file parser (CSV/DAT flight recorder data)
+add_executable(test_flight_test_file_parser
+    test_flight_test_file_parser.cpp
+)
+
+target_link_libraries(test_flight_test_file_parser
+    PRIVATE
+    autopilot_system
+    flight_test
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+    OpenSSL::SSL
+    OpenSSL::Crypto
+)
+
+add_test(NAME FlightTestFileParserTests COMMAND test_flight_test_file_parser)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -255,6 +291,8 @@ set_tests_properties(
     SensorHealthMaintenanceInterfaceTests
     SensorInterfaceBoardDO254ComplianceTests
     DALASensorCorrectionValidatorTests
+    FlightTestDataCorrelationTests
+    FlightTestFileParserTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"

@@ -5,6 +5,8 @@
 set(FLIGHT_TEST_SOURCES
     airborne_telemetry_acquisition.cpp
     flight_data_recorder_acquisition.cpp
+    ../flight_test_data_correlation.cpp
+    ../flight_test_file_parser.cpp
 )
 
 # Create flight test library
