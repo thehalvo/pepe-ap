@@ -309,19 +309,22 @@ class AutopilotFormalProperties {
 public:
     // Flight Control Computer properties
     static std::vector<FormalSpecification> generateFCCProperties();
-    
+
     // Envelope protection properties
     static std::vector<FormalSpecification> generateEnvelopeProtectionProperties();
-    
+
     // Mode logic properties
     static std::vector<FormalSpecification> generateModeLogicProperties();
-    
+
     // Redundancy management properties
     static std::vector<FormalSpecification> generateRedundancyProperties();
-    
+
     // Sensor fusion properties
     static std::vector<FormalSpecification> generateSensorFusionProperties();
-    
+
+    // Stall protection properties
+    static std::vector<FormalSpecification> generateStallProtectionProperties();
+
     // Create complete property set for DO-178C
     static std::vector<FormalSpecification> createDO178CPropertySet(
         DevelopmentAssuranceLevel dal);

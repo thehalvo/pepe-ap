@@ -20,6 +20,11 @@ add_executable(formal_verification_evidence_generator_test
     formal_verification_evidence_generator_test.cpp
 )
 
+# Create the formal verification integration test executable
+add_executable(formal_verification_integration_test
+    formal_verification_integration_test.cpp
+)
+
 # Create the issue anomaly log generator test executable (CR-DEL-04)
 add_executable(issue_anomaly_log_generator_test
     issue_anomaly_log_generator_test.cpp
@@ -63,6 +68,15 @@ target_link_libraries(formal_verification_evidence_generator_test
     pthread
 )
 
+# Link formal verification integration test
+target_link_libraries(formal_verification_integration_test
+    PRIVATE
+    autopilot_system
+    gtest
+    gmock
+    pthread
+)
+
 # Link issue anomaly log generator test (CR-DEL-04)
 target_link_libraries(issue_anomaly_log_generator_test
     PRIVATE
@@ -84,6 +98,7 @@ add_test(NAME CertificationFrameworkTest COMMAND certification_framework_test)
 add_test(NAME ComprehensiveCertificationTest COMMAND comprehensive_certification_test)
 add_test(NAME CertificationArtifactsCompleteTest COMMAND certification_artifacts_complete_test)
 add_test(NAME FormalVerificationEvidenceGeneratorTest COMMAND formal_verification_evidence_generator_test)
+add_test(NAME FormalVerificationIntegrationTest COMMAND formal_verification_integration_test)
 add_test(NAME IssueAnomalyLogGeneratorTest COMMAND issue_anomaly_log_generator_test)
 add_test(NAME SoftwareConfigurationIndexGeneratorTest COMMAND software_configuration_index_generator_test)
 
@@ -104,6 +119,10 @@ set_tests_properties(FormalVerificationEvidenceGeneratorTest PROPERTIES
     LABELS "certification;formal;evidence"
 )
 
+set_tests_properties(FormalVerificationIntegrationTest PROPERTIES
+    LABELS "certification;formal;verification-tools"
+)
+
 set_tests_properties(IssueAnomalyLogGeneratorTest PROPERTIES
     LABELS "certification;issue-anomaly-log;CR-DEL-04"
 )
@@ -114,11 +133,12 @@ set_tests_properties(SoftwareConfigurationIndexGeneratorTest PROPERTIES
 
 # Add custom target for certification tests
 add_custom_target(certification_tests
-    DEPENDS certification_framework_test comprehensive_certification_test certification_artifacts_complete_test formal_verification_evidence_generator_test issue_anomaly_log_generator_test software_configuration_index_generator_test
+    DEPENDS certification_framework_test comprehensive_certification_test certification_artifacts_complete_test formal_verification_evidence_generator_test formal_verification_integration_test issue_anomaly_log_generator_test software_configuration_index_generator_test
     COMMAND certification_framework_test
     COMMAND comprehensive_certification_test
     COMMAND certification_artifacts_complete_test
     COMMAND formal_verification_evidence_generator_test
+    COMMAND formal_verification_integration_test
     COMMAND issue_anomaly_log_generator_test
     COMMAND software_configuration_index_generator_test
     COMMENT "Running all certification framework tests"
