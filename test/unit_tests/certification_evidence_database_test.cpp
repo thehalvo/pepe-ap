@@ -495,6 +495,243 @@ TEST_F(CertificationEvidenceDatabaseTest, EvidenceHistory) {
     EXPECT_EQ("approved", std::get<1>(history[3]));
 }
 
+TEST_F(CertificationEvidenceDatabaseTest, BackupAndRestore) {
+    // Add evidence to backup
+    for (int i = 1; i <= 5; ++i) {
+        auto evidence = createTestEvidence(
+            "BACKUP-" + std::to_string(i),
+            EvidenceType::REQUIREMENT,
+            EvidenceStatus::APPROVED
+        );
+        ASSERT_EQ(StatusCode::OK, database_->addEvidence(*evidence));
+    }
+
+    // Verify evidence exists
+    int initial_count = database_->countEvidence(EvidenceQuery());
+    EXPECT_EQ(5, initial_count);
+
+    // Create backup
+    std::string backup_path = "test_evidence_backup.db";
+    EXPECT_EQ(StatusCode::OK, database_->backupDatabase(backup_path));
+
+    // Verify backup file exists
+    EXPECT_TRUE(std::filesystem::exists(backup_path));
+    EXPECT_TRUE(std::filesystem::exists(backup_path + ".meta"));
+
+    // Delete all evidence from current database
+    for (int i = 1; i <= 5; ++i) {
+        EXPECT_EQ(StatusCode::OK,
+                  database_->deleteEvidence("BACKUP-" + std::to_string(i)));
+    }
+
+    // Verify evidence is deleted
+    EXPECT_EQ(0, database_->countEvidence(EvidenceQuery()));
+
+    // Restore from backup
+    EXPECT_EQ(StatusCode::OK, database_->restoreDatabase(backup_path));
+
+    // Verify evidence is restored
+    int restored_count = database_->countEvidence(EvidenceQuery());
+    EXPECT_EQ(5, restored_count);
+
+    // Verify individual items
+    auto restored = database_->getEvidence("BACKUP-1");
+    ASSERT_NE(nullptr, restored);
+    EXPECT_EQ("Test Evidence BACKUP-1", restored->getMetadata().title);
+
+    // Clean up backup files
+    std::filesystem::remove(backup_path);
+    std::filesystem::remove(backup_path + ".meta");
+}
+
+TEST_F(CertificationEvidenceDatabaseTest, BackupWithNonexistentPath) {
+    // Try to restore from nonexistent file
+    EXPECT_EQ(StatusCode::ERROR_NOT_FOUND,
+              database_->restoreDatabase("nonexistent_backup.db"));
+}
+
+TEST_F(CertificationEvidenceDatabaseTest, ArchiveOldEvidence) {
+    // Create evidence with different timestamps
+    auto old_time = std::chrono::system_clock::now() - std::chrono::hours(24 * 365);  // 1 year ago
+    auto recent_time = std::chrono::system_clock::now() - std::chrono::hours(24);     // 1 day ago
+
+    // Create old evidence (approved, should be archived)
+    auto old_evidence = createTestEvidence("OLD-001", EvidenceType::REQUIREMENT,
+                                           EvidenceStatus::APPROVED);
+    EvidenceMetadata old_meta = old_evidence->getMetadata();
+    old_meta.modified_date = old_time;
+    old_evidence->setMetadata(old_meta);
+    ASSERT_EQ(StatusCode::OK, database_->addEvidence(*old_evidence));
+
+    // Create recent evidence (should not be archived)
+    auto recent_evidence = createTestEvidence("RECENT-001", EvidenceType::REQUIREMENT,
+                                              EvidenceStatus::APPROVED);
+    ASSERT_EQ(StatusCode::OK, database_->addEvidence(*recent_evidence));
+
+    // Create old draft evidence (should not be archived because not approved)
+    auto old_draft = createTestEvidence("DRAFT-001", EvidenceType::REQUIREMENT,
+                                        EvidenceStatus::DRAFT);
+    EvidenceMetadata draft_meta = old_draft->getMetadata();
+    draft_meta.modified_date = old_time;
+    old_draft->setMetadata(draft_meta);
+    ASSERT_EQ(StatusCode::OK, database_->addEvidence(*old_draft));
+
+    // Archive evidence older than 30 days
+    auto cutoff = std::chrono::system_clock::now() - std::chrono::hours(24 * 30);
+    EXPECT_EQ(StatusCode::OK, database_->archiveOldEvidence(cutoff));
+
+    // Query archived evidence
+    auto archived = database_->queryEvidence(
+        EvidenceQuery().whereStatus(EvidenceStatus::ARCHIVED));
+    EXPECT_GE(archived.size(), 1u);
+
+    // Verify the old approved evidence is archived
+    auto old_item = database_->getEvidence("OLD-001");
+    ASSERT_NE(nullptr, old_item);
+    EXPECT_EQ(EvidenceStatus::ARCHIVED, old_item->getMetadata().status);
+
+    // Verify recent evidence is not archived
+    auto recent_item = database_->getEvidence("RECENT-001");
+    ASSERT_NE(nullptr, recent_item);
+    EXPECT_NE(EvidenceStatus::ARCHIVED, recent_item->getMetadata().status);
+
+    // Verify draft evidence is not archived (only approved items are archived)
+    auto draft_item = database_->getEvidence("DRAFT-001");
+    ASSERT_NE(nullptr, draft_item);
+    EXPECT_EQ(EvidenceStatus::DRAFT, draft_item->getMetadata().status);
+}
+
+TEST_F(CertificationEvidenceDatabaseTest, PurgeArchivedEvidence) {
+    // Create evidence with archived status
+    for (int i = 1; i <= 3; ++i) {
+        auto evidence = createTestEvidence(
+            "ARCHIVED-" + std::to_string(i),
+            EvidenceType::TEST_RESULT,
+            EvidenceStatus::ARCHIVED
+        );
+        ASSERT_EQ(StatusCode::OK, database_->addEvidence(*evidence));
+    }
+
+    // Create active evidence
+    for (int i = 1; i <= 2; ++i) {
+        auto evidence = createTestEvidence(
+            "ACTIVE-" + std::to_string(i),
+            EvidenceType::REQUIREMENT,
+            EvidenceStatus::APPROVED
+        );
+        ASSERT_EQ(StatusCode::OK, database_->addEvidence(*evidence));
+    }
+
+    // Add relationships involving archived evidence
+    database_->addRelationship("ARCHIVED-1", "ACTIVE-1", "related_to");
+
+    // Verify initial counts
+    EXPECT_EQ(5, database_->countEvidence(EvidenceQuery()));
+    auto archived = database_->queryEvidence(
+        EvidenceQuery().whereStatus(EvidenceStatus::ARCHIVED));
+    EXPECT_EQ(3u, archived.size());
+
+    // Purge archived evidence
+    EXPECT_EQ(StatusCode::OK, database_->purgeArchivedEvidence());
+
+    // Verify archived evidence is deleted
+    EXPECT_EQ(2, database_->countEvidence(EvidenceQuery()));
+
+    // Verify active evidence remains
+    auto active = database_->getEvidence("ACTIVE-1");
+    ASSERT_NE(nullptr, active);
+    EXPECT_EQ(EvidenceStatus::APPROVED, active->getMetadata().status);
+
+    // Verify archived evidence is gone
+    auto purged = database_->getEvidence("ARCHIVED-1");
+    EXPECT_EQ(nullptr, purged);
+}
+
+TEST_F(CertificationEvidenceDatabaseTest, OptimizeDatabase) {
+    // Add and delete evidence to create fragmentation
+    for (int i = 1; i <= 100; ++i) {
+        auto evidence = createTestEvidence(
+            "OPTIMIZE-" + std::to_string(i),
+            EvidenceType::TEST_RESULT
+        );
+        ASSERT_EQ(StatusCode::OK, database_->addEvidence(*evidence));
+    }
+
+    // Delete half the evidence
+    for (int i = 1; i <= 50; ++i) {
+        ASSERT_EQ(StatusCode::OK,
+                  database_->deleteEvidence("OPTIMIZE-" + std::to_string(i)));
+    }
+
+    // Get database size before optimization
+    auto stats_before = database_->getDatabaseStatistics();
+
+    // Run optimization
+    EXPECT_EQ(StatusCode::OK, database_->optimizeDatabase());
+
+    // Verify remaining evidence is still accessible
+    auto remaining = database_->getEvidence("OPTIMIZE-51");
+    ASSERT_NE(nullptr, remaining);
+
+    // Verify count is correct
+    EXPECT_EQ(50, database_->countEvidence(EvidenceQuery()));
+}
+
+TEST_F(CertificationEvidenceDatabaseTest, ArchivePurgeIntegration) {
+    // Integration test for the full archive and purge workflow
+
+    // Create evidence with varying ages and statuses
+    auto now = std::chrono::system_clock::now();
+
+    // Very old approved evidence (should be archived and can be purged)
+    for (int i = 1; i <= 3; ++i) {
+        auto evidence = createTestEvidence(
+            "VERY-OLD-" + std::to_string(i),
+            EvidenceType::REVIEW_RECORD,
+            EvidenceStatus::APPROVED
+        );
+        EvidenceMetadata meta = evidence->getMetadata();
+        meta.modified_date = now - std::chrono::hours(24 * 400);  // Over 1 year old
+        evidence->setMetadata(meta);
+        ASSERT_EQ(StatusCode::OK, database_->addEvidence(*evidence));
+    }
+
+    // Current active evidence (should not be affected)
+    for (int i = 1; i <= 2; ++i) {
+        auto evidence = createTestEvidence(
+            "CURRENT-" + std::to_string(i),
+            EvidenceType::REQUIREMENT,
+            EvidenceStatus::APPROVED
+        );
+        ASSERT_EQ(StatusCode::OK, database_->addEvidence(*evidence));
+    }
+
+    EXPECT_EQ(5, database_->countEvidence(EvidenceQuery()));
+
+    // Archive evidence older than 6 months
+    auto cutoff = now - std::chrono::hours(24 * 180);
+    EXPECT_EQ(StatusCode::OK, database_->archiveOldEvidence(cutoff));
+
+    // Verify 3 items are now archived
+    auto archived = database_->queryEvidence(
+        EvidenceQuery().whereStatus(EvidenceStatus::ARCHIVED));
+    EXPECT_EQ(3u, archived.size());
+
+    // Still have 5 total items
+    EXPECT_EQ(5, database_->countEvidence(EvidenceQuery()));
+
+    // Purge the archived items
+    EXPECT_EQ(StatusCode::OK, database_->purgeArchivedEvidence());
+
+    // Now only 2 items remain
+    EXPECT_EQ(2, database_->countEvidence(EvidenceQuery()));
+
+    // All remaining are current approved items
+    auto remaining = database_->queryEvidence(
+        EvidenceQuery().whereStatus(EvidenceStatus::APPROVED));
+    EXPECT_EQ(2u, remaining.size());
+}
+
 } // namespace test
 } // namespace certification
 } // namespace ap

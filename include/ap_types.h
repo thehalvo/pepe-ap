@@ -464,6 +464,12 @@ enum class StatusCode {
     ALREADY_ACTIVE,               // Operation already active
     FILE_ERROR,                   // File I/O error
 
+    // Additional status codes for certification evidence database
+    DATABASE_ERROR,               // Database operation failed
+    VALIDATION_FAILED,            // Validation check failed
+    BACKUP_FAILED,                // Database backup operation failed
+    RESTORE_FAILED,               // Database restore operation failed
+
     // Additional status codes for mode status integrity validation (SR-AFDM-05)
     ERROR_CHECKSUM_MISMATCH,      // CRC or checksum validation failed
     ERROR_INTEGRITY_VIOLATION,    // Data integrity violation detected
