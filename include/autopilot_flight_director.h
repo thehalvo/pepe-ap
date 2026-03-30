@@ -311,6 +311,72 @@ struct TimingConstraints {
 };
 
 /**
+ * @brief Configuration for automatic altitude capture and mode transitions
+ *
+ * Implements FR-AFDM-04: The system shall implement explicit transition rules
+ * between modes including transitions from Climb to Cruise.
+ *
+ * These parameters control the automatic CLIMB to ALTITUDE_HOLD and
+ * DESCENT to ALTITUDE_HOLD transitions when the aircraft approaches
+ * the target altitude.
+ *
+ * @requirement FR-AFDM-04 Explicit transition rules between modes
+ * @requirement PR-FCC-03 Altitude hold accuracy of plus or minus 50 ft
+ */
+struct AltitudeCaptureConfig {
+    // Altitude capture parameters
+    Feet capture_distance_ft = 1000.0;              // Distance from target to begin capture (feet)
+    Feet level_off_threshold_ft = 100.0;            // Threshold to consider at target altitude (feet)
+    double vertical_speed_threshold_fpm = 200.0;    // VS below which capture is confirmed (ft/min)
+
+    // Hysteresis parameters to prevent oscillation
+    Feet hysteresis_band_ft = 50.0;                 // Hysteresis band width (feet)
+    double rate_of_closure_factor = 0.5;            // Factor for rate of closure calculation
+
+    // Timing parameters
+    std::chrono::milliseconds capture_arm_delay = std::chrono::milliseconds(500);    // Delay before arming capture
+    std::chrono::milliseconds capture_confirm_time = std::chrono::milliseconds(1000); // Time to confirm capture
+
+    // Safety limits per PR-FCC-03 (altitude hold accuracy of plus or minus 50 ft)
+    Feet max_altitude_deviation_ft = 50.0;          // Maximum deviation from target per PR-FCC-03
+
+    // Enable automatic transitions
+    bool auto_climb_to_altitude_hold_enabled = true;     // Enable CLIMB to ALTITUDE_HOLD
+    bool auto_descent_to_altitude_hold_enabled = true;   // Enable DESCENT to ALTITUDE_HOLD
+};
+
+/**
+ * @brief State tracking for altitude capture process
+ *
+ * Tracks the state of altitude capture for automatic mode transitions.
+ * Used by evaluateAutomaticModeTransitions to determine when to trigger
+ * CLIMB to ALTITUDE_HOLD or DESCENT to ALTITUDE_HOLD transitions.
+ *
+ * @requirement FR-AFDM-04 Explicit transition rules between modes
+ */
+struct AltitudeCaptureState {
+    bool capture_armed = false;                     // Capture mode armed (approaching target)
+    bool capture_in_progress = false;               // Currently in capture phase
+    Feet target_altitude_ft = 0.0;                  // Target altitude for capture
+    std::chrono::steady_clock::time_point arm_time; // Time when capture was armed
+    std::chrono::steady_clock::time_point level_off_start_time; // Time when level off began
+    double last_vertical_speed_fpm = 0.0;           // Previous vertical speed for rate calculation
+    Feet altitude_at_capture_start = 0.0;           // Altitude when capture started
+    bool is_climbing = true;                        // True if climbing, false if descending
+    uint32_t capture_sequence_number = 0;           // Sequence number for traceability
+
+    // Reset capture state
+    void reset() {
+        capture_armed = false;
+        capture_in_progress = false;
+        target_altitude_ft = 0.0;
+        last_vertical_speed_fpm = 0.0;
+        altitude_at_capture_start = 0.0;
+        is_climbing = true;
+    }
+};
+
+/**
  * @brief Annunciation type for different display types
  */
 enum class AnnunciationType {
@@ -1004,6 +1070,59 @@ public:
      */
     uint64_t getFlightPhaseTransitionCount() const;
 
+    // =====================================================================
+    // FR-AFDM-04: Automatic Mode Transition Getters
+    // =====================================================================
+
+    /**
+     * @brief Get the current altitude capture state for monitoring and certification
+     *
+     * Returns the current state of the altitude capture mechanism used for
+     * automatic CLIMB to ALTITUDE_HOLD and DESCENT to ALTITUDE_HOLD transitions.
+     *
+     * @return Current altitude capture state
+     *
+     * @requirement FR-AFDM-04 Explicit transition rules between modes
+     * @requirement DR-AFDM-02 Log all mode transitions with timestamps
+     */
+    AltitudeCaptureState getAltitudeCaptureState() const;
+
+    /**
+     * @brief Get the altitude capture configuration
+     *
+     * Returns the current configuration for automatic altitude capture,
+     * including capture distance, level off threshold, and hysteresis parameters.
+     *
+     * @return Altitude capture configuration
+     *
+     * @requirement FR-AFDM-04 Explicit transition rules
+     */
+    AltitudeCaptureConfig getAltitudeCaptureConfig() const;
+
+    /**
+     * @brief Set altitude capture configuration
+     *
+     * Allows configuration of the automatic altitude capture parameters
+     * for tuning the CLIMB to ALTITUDE_HOLD transition behavior.
+     *
+     * @param config New altitude capture configuration
+     *
+     * @requirement FR-AFDM-04 Explicit transition rules
+     */
+    void setAltitudeCaptureConfig(const AltitudeCaptureConfig& config);
+
+    /**
+     * @brief Get the count of automatic mode transitions for certification
+     *
+     * Returns the total number of automatic mode transitions that have
+     * occurred since initialization (e.g., CLIMB to ALTITUDE_HOLD).
+     *
+     * @return Count of automatic mode transitions
+     *
+     * @requirement DR-AFDM-02 Log all mode transitions with timestamps
+     */
+    uint64_t getAutomaticModeTransitionCount() const;
+
     /**
      * @brief Get valid autopilot modes for current flight phase
      * @return Vector of valid modes for current phase
@@ -1646,7 +1765,52 @@ private:
      * @return Status code indicating success or failure
      */
     StatusCode evaluateAutomaticFlightPhaseTransitions(const AircraftState& state);
-    
+
+    /**
+     * @brief Evaluate automatic autopilot mode transitions based on aircraft state
+     *
+     * Implements FR-AFDM-04: The system shall implement explicit transition rules
+     * between modes including transitions from Climb to Cruise.
+     *
+     * This method monitors the aircraft state and automatically triggers mode
+     * transitions when capture conditions are met. Currently supports:
+     * - CLIMB to ALTITUDE_HOLD: When aircraft reaches target cruise altitude
+     * - DESCENT to ALTITUDE_HOLD: When aircraft reaches target descent altitude
+     *
+     * @param state Current aircraft state
+     * @return Status code indicating success or failure
+     *
+     * @requirement FR-AFDM-04 Explicit transition rules between modes
+     * @requirement PR-AFDM-02 Smooth control law handover during mode transitions
+     */
+    StatusCode evaluateAutomaticModeTransitions(const AircraftState& state);
+
+    /**
+     * @brief Check if altitude capture conditions are met for automatic transition
+     *
+     * Uses hysteresis based altitude capture logic to determine when the aircraft
+     * has reached the target altitude and should transition from CLIMB/DESCENT
+     * to ALTITUDE_HOLD mode.
+     *
+     * Capture conditions:
+     * - Within capture distance of target altitude
+     * - Vertical speed reducing (rate of closure)
+     * - No pilot override active
+     *
+     * @param current_altitude Current aircraft altitude in feet
+     * @param target_altitude Target altitude in feet
+     * @param vertical_speed Current vertical speed in feet per minute
+     * @param is_climbing True if currently climbing, false if descending
+     * @return True if capture conditions are met
+     *
+     * @requirement FR-AFDM-04 Explicit transition rules
+     * @requirement PR-FCC-03 Altitude hold accuracy of plus or minus 50 ft
+     */
+    bool isAltitudeCaptureConditionMet(Feet current_altitude,
+                                       Feet target_altitude,
+                                       double vertical_speed,
+                                       bool is_climbing) const;
+
     /**
      * @brief Check if aircraft state meets transition criteria
      * @param state Current aircraft state
@@ -1699,6 +1863,11 @@ private:
     FlightPhaseContext flight_phase_context_;
     std::vector<FlightPhaseTransition> valid_flight_phase_transitions_;
     std::map<FlightPhase, std::vector<AutopilotMode>> phase_mode_matrix_;
+
+    // Automatic mode transition state for FR-AFDM-04
+    AltitudeCaptureConfig altitude_capture_config_;     // Configuration for altitude capture
+    AltitudeCaptureState altitude_capture_state_;       // Current state of altitude capture
+    uint64_t automatic_mode_transition_count_{0};       // Counter for certification traceability
 
     // Flight phase change callback for FCC synchronization [FR-FCC-05]
     std::function<void(const FlightPhaseChangeEvent&)> flight_phase_change_callback_;

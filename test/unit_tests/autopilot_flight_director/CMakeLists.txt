@@ -111,6 +111,15 @@ target_link_libraries(mode_reversion_priority_matrix_test PRIVATE
     autopilot_flight_director
 )
 
+# Automatic Mode Transition tests (FR-AFDM-04)
+# Tests automatic CLIMB to ALTITUDE_HOLD transition when reaching cruise altitude
+add_executable(automatic_mode_transition_test automatic_mode_transition_test.cpp)
+target_link_libraries(automatic_mode_transition_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+
 # Register the tests
 add_test(NAME afd_test COMMAND afd_test)
 add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
@@ -126,3 +135,4 @@ add_test(NAME mode_status_integrity_validator_test COMMAND mode_status_integrity
 add_test(NAME mode_conflict_detection_test COMMAND mode_conflict_detection_test)
 add_test(NAME mode_transition_fdr_logger_test COMMAND mode_transition_fdr_logger_test)
 add_test(NAME mode_reversion_priority_matrix_test COMMAND mode_reversion_priority_matrix_test)
+add_test(NAME automatic_mode_transition_test COMMAND automatic_mode_transition_test)

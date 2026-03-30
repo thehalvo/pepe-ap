@@ -5,6 +5,7 @@
 #include "aural_alert_system.h"
 #include "smooth_control_law_handover_validator.h"
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <sstream>
 
@@ -1132,19 +1133,29 @@ FlightPhase AutopilotFlightDirector::getCurrentFlightPhase() const {
 
 StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const AircraftState& state) {
     // Note: No mutex lock here as this is called from methods that already have the lock
-    
+
     // Update phase duration
     auto current_time = std::chrono::steady_clock::now();
     auto duration = current_time - flight_phase_context_.phase_entry_time;
     flight_phase_context_.phase_duration_seconds = std::chrono::duration<double>(duration).count();
-    
+
     // Evaluate automatic flight phase transitions
     StatusCode result = evaluateAutomaticFlightPhaseTransitions(state);
-    
+    if (result != StatusCode::OK) {
+        return result;
+    }
+
+    // FR-AFDM-04: Evaluate automatic autopilot mode transitions
+    // This implements the automatic CLIMB to ALTITUDE_HOLD transition when reaching cruise altitude
+    result = evaluateAutomaticModeTransitions(state);
+    if (result != StatusCode::OK) {
+        return result;
+    }
+
     // Update mode availability for current phase
     updateModeAvailabilityForPhase(flight_phase_context_.current_phase);
-    
-    return result;
+
+    return StatusCode::OK;
 }
 
 StatusCode AutopilotFlightDirector::requestFlightPhaseTransition(FlightPhase target_phase) {
@@ -1205,6 +1216,30 @@ std::string AutopilotFlightDirector::generateFlightPhaseTransitionReport() const
 uint64_t AutopilotFlightDirector::getFlightPhaseTransitionCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return flight_phase_transition_sequence_;
+}
+
+// =====================================================================
+// FR-AFDM-04: Automatic Mode Transition Getters
+// =====================================================================
+
+AltitudeCaptureState AutopilotFlightDirector::getAltitudeCaptureState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return altitude_capture_state_;
+}
+
+AltitudeCaptureConfig AutopilotFlightDirector::getAltitudeCaptureConfig() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return altitude_capture_config_;
+}
+
+void AutopilotFlightDirector::setAltitudeCaptureConfig(const AltitudeCaptureConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    altitude_capture_config_ = config;
+}
+
+uint64_t AutopilotFlightDirector::getAutomaticModeTransitionCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return automatic_mode_transition_count_;
 }
 
 std::vector<AutopilotMode> AutopilotFlightDirector::getValidModesForCurrentPhase() const {
@@ -1392,14 +1427,174 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticFlightPhaseTransitions(cons
     return StatusCode::OK;
 }
 
+// =====================================================================
+// FR-AFDM-04: Automatic Mode Transition Implementation
+// Climb to Cruise (ALTITUDE_HOLD) Automatic Transition Mechanism
+// =====================================================================
+
+StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const AircraftState& state) {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+
+    // Skip if pilot override is active
+    if (pilot_override_active_) {
+        altitude_capture_state_.reset();
+        return StatusCode::OK;
+    }
+
+    // Get target altitude from mode targets (ALTITUDE_HOLD target is the cruise altitude)
+    auto target_it = mode_targets_.find(AutopilotMode::ALTITUDE_HOLD);
+    if (target_it == mode_targets_.end() || target_it->second <= 0.0) {
+        // No valid target altitude set
+        return StatusCode::OK;
+    }
+
+    Feet target_altitude = target_it->second;
+    Feet current_altitude = state.altitude;
+    double vertical_speed = state.vertical_speed;
+
+    // Evaluate CLIMB to ALTITUDE_HOLD transition
+    if (active_mode_ == AutopilotMode::CLIMB && altitude_capture_config_.auto_climb_to_altitude_hold_enabled) {
+        // Check if we should trigger automatic transition
+        if (isAltitudeCaptureConditionMet(current_altitude, target_altitude, vertical_speed, true)) {
+            // Log the automatic transition for certification (DR-AFDM-02)
+            std::ostringstream log_msg;
+            log_msg << "FR-AFDM-04: Automatic CLIMB to ALTITUDE_HOLD transition triggered. "
+                    << "Current altitude: " << current_altitude << " ft, "
+                    << "Target altitude: " << target_altitude << " ft, "
+                    << "Vertical speed: " << vertical_speed << " fpm";
+            std::cout << log_msg.str() << std::endl;
+
+            // Set the target altitude for altitude hold mode
+            mode_targets_[AutopilotMode::ALTITUDE_HOLD] = target_altitude;
+
+            // Perform the mode transition
+            StatusCode result = performTransition(AutopilotMode::ALTITUDE_HOLD);
+            if (result == StatusCode::OK) {
+                // Update flight phase to CRUISE if currently in CLIMB phase
+                if (flight_phase_context_.current_phase == FlightPhase::CLIMB) {
+                    performFlightPhaseTransition(FlightPhase::CRUISE,
+                        "Automatic transition to cruise altitude (FR-AFDM-04)");
+                }
+
+                // Increment transition counter for traceability
+                automatic_mode_transition_count_++;
+
+                // Reset capture state
+                altitude_capture_state_.reset();
+                altitude_capture_state_.capture_sequence_number++;
+            }
+            return result;
+        }
+
+        // Arm capture if approaching target altitude
+        if (!altitude_capture_state_.capture_armed &&
+            current_altitude < target_altitude &&
+            (target_altitude - current_altitude) <= altitude_capture_config_.capture_distance_ft) {
+            altitude_capture_state_.capture_armed = true;
+            altitude_capture_state_.arm_time = std::chrono::steady_clock::now();
+            altitude_capture_state_.target_altitude_ft = target_altitude;
+            altitude_capture_state_.is_climbing = true;
+            altitude_capture_state_.altitude_at_capture_start = current_altitude;
+        }
+    }
+
+    // Evaluate DESCENT to ALTITUDE_HOLD transition
+    if (active_mode_ == AutopilotMode::DESCENT && altitude_capture_config_.auto_descent_to_altitude_hold_enabled) {
+        // Check if we should trigger automatic transition
+        if (isAltitudeCaptureConditionMet(current_altitude, target_altitude, vertical_speed, false)) {
+            // Log the automatic transition for certification (DR-AFDM-02)
+            std::ostringstream log_msg;
+            log_msg << "FR-AFDM-04: Automatic DESCENT to ALTITUDE_HOLD transition triggered. "
+                    << "Current altitude: " << current_altitude << " ft, "
+                    << "Target altitude: " << target_altitude << " ft, "
+                    << "Vertical speed: " << vertical_speed << " fpm";
+            std::cout << log_msg.str() << std::endl;
+
+            // Set the target altitude for altitude hold mode
+            mode_targets_[AutopilotMode::ALTITUDE_HOLD] = target_altitude;
+
+            // Perform the mode transition
+            StatusCode result = performTransition(AutopilotMode::ALTITUDE_HOLD);
+            if (result == StatusCode::OK) {
+                // Increment transition counter for traceability
+                automatic_mode_transition_count_++;
+
+                // Reset capture state
+                altitude_capture_state_.reset();
+                altitude_capture_state_.capture_sequence_number++;
+            }
+            return result;
+        }
+
+        // Arm capture if approaching target altitude
+        if (!altitude_capture_state_.capture_armed &&
+            current_altitude > target_altitude &&
+            (current_altitude - target_altitude) <= altitude_capture_config_.capture_distance_ft) {
+            altitude_capture_state_.capture_armed = true;
+            altitude_capture_state_.arm_time = std::chrono::steady_clock::now();
+            altitude_capture_state_.target_altitude_ft = target_altitude;
+            altitude_capture_state_.is_climbing = false;
+            altitude_capture_state_.altitude_at_capture_start = current_altitude;
+        }
+    }
+
+    // Track vertical speed for rate of change calculations
+    altitude_capture_state_.last_vertical_speed_fpm = vertical_speed;
+
+    return StatusCode::OK;
+}
+
+bool AutopilotFlightDirector::isAltitudeCaptureConditionMet(
+    Feet current_altitude,
+    Feet target_altitude,
+    double vertical_speed,
+    bool is_climbing) const {
+    // Note: No mutex lock here as this is called from methods that already have the lock
+
+    // Calculate distance to target
+    Feet distance_to_target = is_climbing ?
+        (target_altitude - current_altitude) :
+        (current_altitude - target_altitude);
+
+    // Check if we are within level off threshold (approaching the target)
+    if (distance_to_target > altitude_capture_config_.level_off_threshold_ft) {
+        return false;
+    }
+
+    // For climbing, distance should be positive but small; for descending, same logic
+    // If we've passed the target (overshooting), still capture
+    if (distance_to_target < -altitude_capture_config_.hysteresis_band_ft) {
+        // Significantly past target, still trigger capture to correct
+        return true;
+    }
+
+    // Check if vertical speed is reducing (rate of closure)
+    // For climb: VS should be positive but decreasing
+    // For descent: VS should be negative but increasing (becoming less negative)
+    double abs_vertical_speed = std::abs(vertical_speed);
+
+    // If vertical speed is below threshold, capture is confirmed
+    if (abs_vertical_speed <= altitude_capture_config_.vertical_speed_threshold_fpm) {
+        return true;
+    }
+
+    // Additional check: if within hysteresis band and VS is reasonable
+    if (std::abs(distance_to_target) <= altitude_capture_config_.hysteresis_band_ft &&
+        abs_vertical_speed < altitude_capture_config_.vertical_speed_threshold_fpm * 2.0) {
+        return true;
+    }
+
+    return false;
+}
+
 bool AutopilotFlightDirector::meetsTransitionCriteria(const AircraftState& state, const FlightPhaseTransition& transition) const {
     // Note: No mutex lock here as this is called from methods that already have the lock
-    
+
     // Check altitude criteria
     if (state.altitude < transition.min_altitude || state.altitude > transition.max_altitude) {
         return false;
     }
-    
+
     // Check airspeed criteria
     if (state.airspeed < transition.min_airspeed || state.airspeed > transition.max_airspeed) {
         return false;
