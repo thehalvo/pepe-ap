@@ -1,4 +1,5 @@
 #include "coupled_go_around_system.h"
+#include "automatic_go_around_trigger.h"
 #include "aural_alert_system.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
@@ -224,6 +225,10 @@ void CoupledGoAroundSystem::setAutopilotInterface(std::shared_ptr<AutopilotFligh
 
 void CoupledGoAroundSystem::setEnvelopeProtection(std::shared_ptr<FlightEnvelopeProtection> fep) {
     fep_ = fep;
+}
+
+void CoupledGoAroundSystem::setAutomaticTrigger(std::shared_ptr<AutomaticGoAroundTrigger> trigger) {
+    automatic_trigger_ = trigger;
 }
 
 CoupledGoAroundPerformanceMetrics CoupledGoAroundSystem::getPerformanceMetrics() const {

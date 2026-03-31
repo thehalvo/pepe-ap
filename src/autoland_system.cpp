@@ -1,4 +1,6 @@
 #include "autoland_system.h"
+#include "automatic_go_around_trigger.h"
+#include "coupled_go_around_system.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include <cmath>
@@ -1165,9 +1167,41 @@ StatusCode AutolandSystem::update(const AircraftState& aircraft_state,
             return safety_result;
         }
         
-        // Check for abort conditions
+        // Check for abort conditions from safety monitor
         if (safety_monitor_->isAbortRequired()) {
             return executeAbort(safety_monitor_->getAbortReason());
+        }
+
+        // Update automatic go-around trigger if available (FR-AFDM-04/FR-AFDM-08)
+        // This monitors for unstable approach, excessive descent rate, and low energy state
+        if (automatic_go_around_trigger_) {
+            SensorData sensor_data;
+            sensor_data.state = aircraft_state;
+            sensor_data.airspeed_valid = true;
+            sensor_data.altitude_valid = true;
+            sensor_data.attitude_valid = true;
+
+            automatic_go_around_trigger_->update(aircraft_state, sensor_data);
+
+            // Check if automatic go-around was triggered
+            if (automatic_go_around_trigger_->shouldTriggerGoAround()) {
+                std::string trigger_reason;
+                switch (automatic_go_around_trigger_->getTriggerReason()) {
+                    case GoAroundTriggerReason::UNSTABLE_APPROACH:
+                        trigger_reason = "UNSTABLE APPROACH";
+                        break;
+                    case GoAroundTriggerReason::EXCESSIVE_DESCENT_RATE:
+                        trigger_reason = "EXCESSIVE DESCENT RATE";
+                        break;
+                    case GoAroundTriggerReason::LOW_ENERGY_STATE:
+                        trigger_reason = "LOW ENERGY STATE";
+                        break;
+                    default:
+                        trigger_reason = "AUTOMATIC GO-AROUND";
+                        break;
+                }
+                return executeAbort(trigger_reason);
+            }
         }
         
         // Update guidance system if autoland is active
@@ -1278,21 +1312,32 @@ StatusCode AutolandSystem::disengageAutoland() {
 
 StatusCode AutolandSystem::executeAbort(const std::string& reason) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     try {
         // Set abort phase
         current_phase_ = AutolandPhase::ABORT;
-        
+
         // Disengage autoland
         guidance_system_->disengageAutoland();
-        
+
+        // Trigger go-around per FR-AFDM-04 (automatic transition to GO_AROUND)
+        // This ensures the aircraft transitions to go-around mode when
+        // landing abort conditions are detected
+        if (coupled_go_around_) {
+            StatusCode ga_result = coupled_go_around_->activateGoAround(false);
+            if (ga_result != StatusCode::SUCCESS) {
+                std::cerr << "AutolandSystem: Failed to activate coupled go-around" << std::endl;
+            }
+        }
+
         // Update certification evidence
         certification_evidence_["Abort"] = "EXECUTED";
         certification_evidence_["Abort_Reason"] = reason;
         certification_evidence_["Abort_Time"] = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        
+        certification_evidence_["Go_Around_Triggered"] = coupled_go_around_ ? "YES" : "NO";
+
         return StatusCode::SUCCESS;
-        
+
     } catch (const std::exception& e) {
         std::cerr << "AutolandSystem::executeAbort() failed: " << e.what() << std::endl;
         return StatusCode::FAILURE;
@@ -1406,28 +1451,50 @@ std::map<std::string, std::string> AutolandSystem::generateCertificationEvidence
 bool AutolandSystem::validateAutolandCapability(const RunwayApproachData& runway_data,
                                                const AircraftState& aircraft_state,
                                                const WeatherData& weather_data) const {
-    
+
     // Check if autoland is enabled
     if (!config_.enable_autoland) {
         return false;
     }
-    
+
     // Check runway autoland certification
     if (!runway_data.autoland_certified) {
         return false;
     }
-    
+
     // Check approach conditions
     if (!guidance_system_->validateApproachConditions(aircraft_state)) {
         return false;
     }
-    
+
     // Check landing conditions
     if (!safety_monitor_->validateLandingConditions(aircraft_state, weather_data)) {
         return false;
     }
-    
+
     return true;
+}
+
+void AutolandSystem::setAutomaticGoAroundTrigger(
+    std::shared_ptr<AutomaticGoAroundTrigger> trigger) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    automatic_go_around_trigger_ = trigger;
+
+    // Connect the trigger to the coupled go-around system
+    if (trigger && coupled_go_around_) {
+        trigger->setCoupledGoAroundSystem(coupled_go_around_);
+    }
+}
+
+void AutolandSystem::setCoupledGoAroundSystem(
+    std::shared_ptr<CoupledGoAroundSystem> go_around) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    coupled_go_around_ = go_around;
+
+    // Update the automatic trigger with the new go-around system
+    if (automatic_go_around_trigger_ && go_around) {
+        automatic_go_around_trigger_->setCoupledGoAroundSystem(go_around);
+    }
 }
 
 // Helper functions for CAT III autoland enhancements

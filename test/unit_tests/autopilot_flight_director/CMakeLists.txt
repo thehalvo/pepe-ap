@@ -136,3 +136,14 @@ add_test(NAME mode_conflict_detection_test COMMAND mode_conflict_detection_test)
 add_test(NAME mode_transition_fdr_logger_test COMMAND mode_transition_fdr_logger_test)
 add_test(NAME mode_reversion_priority_matrix_test COMMAND mode_reversion_priority_matrix_test)
 add_test(NAME automatic_mode_transition_test COMMAND automatic_mode_transition_test)
+
+# Automatic Go-Around Trigger tests (FR-AFDM-04, FR-AFDM-08, PR-FEP-01)
+# Tests automatic go-around trigger criteria for landing abort conditions
+add_executable(automatic_go_around_trigger_test automatic_go_around_trigger_test.cpp)
+target_link_libraries(automatic_go_around_trigger_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+    autopilot_system
+)
+add_test(NAME automatic_go_around_trigger_test COMMAND automatic_go_around_trigger_test)

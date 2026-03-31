@@ -21,6 +21,8 @@ class GPSReceiver;
 class AutolandFlareController;
 class AutolandSafetyMonitor;
 class AutolandPerformanceMonitor;
+class AutomaticGoAroundTrigger;
+class CoupledGoAroundSystem;
 
 /**
  * @brief CAT III approach category definitions
@@ -671,6 +673,21 @@ public:
                                   const AircraftState& aircraft_state,
                                   const WeatherData& weather_data) const;
 
+    /**
+     * @brief Set automatic go-around trigger interface
+     * @param trigger Automatic go-around trigger system
+     *
+     * Per FR-AFDM-04: Enables automatic transition from Approach to
+     * Go-Around when landing abort conditions are detected.
+     */
+    void setAutomaticGoAroundTrigger(std::shared_ptr<AutomaticGoAroundTrigger> trigger);
+
+    /**
+     * @brief Set coupled go-around system interface
+     * @param go_around Coupled go-around system
+     */
+    void setCoupledGoAroundSystem(std::shared_ptr<CoupledGoAroundSystem> go_around);
+
 private:
     /**
      * @brief Integrate guidance commands with FCC
@@ -700,7 +717,9 @@ private:
     
     std::shared_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<AutopilotFlightDirector> afd_;
-    
+    std::shared_ptr<AutomaticGoAroundTrigger> automatic_go_around_trigger_;
+    std::shared_ptr<CoupledGoAroundSystem> coupled_go_around_;
+
     std::atomic<bool> autoland_active_;
     std::atomic<bool> initialized_;
     mutable std::mutex mutex_;

@@ -24,6 +24,7 @@ add_library(autopilot_flight_director STATIC
     afd_arinc653_partition_adapter.cpp
     flight_director_cue_consistency_validator.cpp
     mode_status_integrity_validator.cpp
+    automatic_go_around_trigger.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library

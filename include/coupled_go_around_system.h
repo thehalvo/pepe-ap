@@ -18,6 +18,7 @@ namespace ap {
 class FlightEnvelopeProtection;
 class StallProtectionSystem;
 class AuralAlertSystem;
+class AutomaticGoAroundTrigger;
 
 /**
  * @brief Coupled go-around phases
@@ -231,6 +232,15 @@ public:
      * @param fep Flight envelope protection
      */
     void setEnvelopeProtection(std::shared_ptr<FlightEnvelopeProtection> fep);
+
+    /**
+     * @brief Set automatic go-around trigger interface
+     * @param trigger Automatic go-around trigger system
+     *
+     * Per FR-AFDM-04/FR-AFDM-08: Enables automatic transition from
+     * Approach to Go-Around when landing abort conditions are detected.
+     */
+    void setAutomaticTrigger(std::shared_ptr<AutomaticGoAroundTrigger> trigger);
     
     /**
      * @brief Get performance metrics
@@ -318,7 +328,8 @@ private:
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<StallProtectionSystem> sps_;
     std::shared_ptr<AuralAlertSystem> aural_alerts_;
-    
+    std::shared_ptr<AutomaticGoAroundTrigger> automatic_trigger_;
+
     // Thread safety
     mutable std::mutex status_mutex_;
     std::atomic<bool> initialized_;
