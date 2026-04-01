@@ -25,6 +25,7 @@ add_library(autopilot_flight_director STATIC
     flight_director_cue_consistency_validator.cpp
     mode_status_integrity_validator.cpp
     automatic_go_around_trigger.cpp
+    mode_wcet_bounds.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
@@ -82,6 +83,7 @@ target_compile_definitions(autopilot_flight_director PRIVATE
     AFD_ARINC653_INTEGRATION_ENABLED
     AFD_MODE_CONFLICT_DETECTION_ENABLED
     AFD_MODE_STATUS_INTEGRITY_ENABLED
+    AFD_MODE_WCET_BOUNDS_ENABLED
 )
 
 target_compile_definitions(enhanced_afd_with_fep_integration PRIVATE

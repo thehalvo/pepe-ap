@@ -147,3 +147,15 @@ target_link_libraries(automatic_go_around_trigger_test PRIVATE
     autopilot_system
 )
 add_test(NAME automatic_go_around_trigger_test COMMAND automatic_go_around_trigger_test)
+
+# Mode WCET Bounds tests (PR-FCC-01, DR-FCC-04, CR-PT-05)
+# Tests per mode WCET bounds specification for DO-178C compliance
+add_executable(mode_wcet_bounds_test mode_wcet_bounds_test.cpp)
+target_link_libraries(mode_wcet_bounds_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    autopilot_flight_director
+    wcet_analysis_lib
+)
+add_test(NAME mode_wcet_bounds_test COMMAND mode_wcet_bounds_test)

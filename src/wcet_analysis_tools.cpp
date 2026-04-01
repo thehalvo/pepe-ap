@@ -3,6 +3,7 @@
 #include "performance_measurement_tools.h"
 #include "certification.h"
 #include "rtos_integration.h"
+#include "mode_wcet_bounds.h"
 #include "logger.h"
 #include <algorithm>
 #include <numeric>
@@ -1949,6 +1950,20 @@ void AutopilotWCETAnalysis::registerAFDRequirements(WCETAnalysisTools& wcet_tool
         "AFD pilot override recognition time requirement (DAL B)",
         true
     });
+
+    // Register per mode WCET bounds per DR-FCC-04 and CR-PT-05
+    // Initialize and register all mode specific WCET requirements
+    auto& mode_wcet_spec = ModeWCETBoundsSpecification::getInstance();
+    ModeWCETBoundsConfig mode_config;
+    mode_config.default_safety_margin = 0.2;  // 20% margin
+    mode_config.cycle_time_budget_ns = 20.0 * 1e6;  // 20ms per PR-FCC-01
+    mode_config.mode_processing_budget_ns = 5.0 * 1e6;
+    mode_config.transition_budget_ns = 2.0 * 1e6;
+    mode_config.enable_runtime_monitoring = true;
+    mode_config.generate_certification_evidence = true;
+    mode_config.evidence_output_directory = "./wcet_evidence/modes";
+    mode_wcet_spec.initialize(mode_config);
+    mode_wcet_spec.registerWithWCETTools(wcet_tools);
 }
 
 // Register DO-178C DAL B requirements for sensor interfaces
