@@ -139,3 +139,17 @@ target_link_libraries(cascading_sensor_failure_procedures_test PRIVATE
     certification_lib
 )
 add_test(NAME cascading_sensor_failure_procedures_test COMMAND cascading_sensor_failure_procedures_test)
+
+# GPS Denied Condition Testing Framework tests (VR-SIF-04)
+# Dedicated test harness for simulating and testing GPS outage scenarios
+add_executable(gps_denied_condition_testing_framework_test gps_denied_condition_testing_framework_test.cpp)
+target_link_libraries(gps_denied_condition_testing_framework_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    sensor_fusion
+    sensor_lib
+    data_fusion_lib
+    Eigen3::Eigen
+)
+add_test(NAME gps_denied_condition_testing_framework_test COMMAND gps_denied_condition_testing_framework_test)

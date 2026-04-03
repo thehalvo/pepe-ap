@@ -23,6 +23,7 @@ add_library(sensor_fusion STATIC
     sensor_health_maintenance_interface.cpp
     magnetic_variation_converter.cpp
     cascading_sensor_failure_procedures.cpp
+    gps_denied_condition_testing_framework.cpp
 )
 
 # Add include path for this component
