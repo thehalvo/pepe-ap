@@ -153,3 +153,16 @@ target_link_libraries(gps_denied_condition_testing_framework_test PRIVATE
     Eigen3::Eigen
 )
 add_test(NAME gps_denied_condition_testing_framework_test COMMAND gps_denied_condition_testing_framework_test)
+
+# Flight Phase Sensor Weighting Adapter tests (DR-SIF-03)
+# Tests adaptive sensor weighting based on flight phase and dynamics
+add_executable(flight_phase_sensor_weighting_adapter_test flight_phase_sensor_weighting_adapter_test.cpp)
+target_link_libraries(flight_phase_sensor_weighting_adapter_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_fusion
+    sensor_lib
+    data_fusion_lib
+    Eigen3::Eigen
+)
+add_test(NAME flight_phase_sensor_weighting_adapter_test COMMAND flight_phase_sensor_weighting_adapter_test)

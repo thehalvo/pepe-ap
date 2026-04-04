@@ -105,3 +105,18 @@ set_target_properties(certification_system_demo
     PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
 )
+
+# Flight Phase Sensor Weighting Example
+add_executable(flight_phase_sensor_weighting_example
+    flight_phase_sensor_weighting_example.cpp
+)
+
+target_link_libraries(flight_phase_sensor_weighting_example
+    sensor_fusion
+    autopilot_system
+)
+
+set_target_properties(flight_phase_sensor_weighting_example
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/examples"
+)
