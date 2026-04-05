@@ -27,6 +27,7 @@ add_library(flight_envelope_protection STATIC
     fep_redundant_monitoring_channels.cpp
     fep_degraded_mode_controller.cpp
     fep_mcdc_coverage_reporter.cpp
+    pitch_authority_reserve_enforcer.cpp
 )
 
 # Create the Enhanced FEP with Metrics library

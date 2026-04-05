@@ -108,6 +108,14 @@ target_link_libraries(fep_flight_data_logger_test PRIVATE
     flight_envelope_protection
 )
 
+# Pitch Authority Reserve Enforcer unit tests (FR-FCC-07, DR-FEP-02)
+add_executable(pitch_authority_reserve_enforcer_test pitch_authority_reserve_enforcer_test.cpp)
+target_link_libraries(pitch_authority_reserve_enforcer_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    flight_envelope_protection
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
@@ -122,3 +130,4 @@ add_test(NAME test_fep_dynamic_margin_adjuster COMMAND test_fep_dynamic_margin_a
 add_test(NAME fep_redundant_monitoring_channels_test COMMAND fep_redundant_monitoring_channels_test)
 add_test(NAME fep_degraded_mode_test COMMAND fep_degraded_mode_test)
 add_test(NAME fep_flight_data_logger_test COMMAND fep_flight_data_logger_test)
+add_test(NAME pitch_authority_reserve_enforcer_test COMMAND pitch_authority_reserve_enforcer_test)
