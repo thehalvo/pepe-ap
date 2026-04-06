@@ -171,3 +171,28 @@ set_tests_properties(FCCFlightTestCertificationTest PROPERTIES
 
 # Add to certification tests target
 add_dependencies(certification_tests fcc_flight_test_certification_test)
+
+# Create the IV&V tracking system test executable
+add_executable(ivv_tracking_system_test
+    ivv_tracking_system_test.cpp
+)
+
+# Link IV&V tracking system test
+target_link_libraries(ivv_tracking_system_test
+    PRIVATE
+    autopilot_system
+    gtest
+    gtest_main
+    pthread
+)
+
+# Add IV&V tracking system test to CTest
+add_test(NAME IVVTrackingSystemTest COMMAND ivv_tracking_system_test)
+
+# Set test properties for IV&V tracking system
+set_tests_properties(IVVTrackingSystemTest PROPERTIES
+    LABELS "certification;ivv;independence;DO-178C"
+)
+
+# Add to certification tests target
+add_dependencies(certification_tests ivv_tracking_system_test)
