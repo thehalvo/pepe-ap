@@ -236,6 +236,21 @@ target_link_libraries(test_dal_a_sensor_correction_validator
 
 add_test(NAME DALASensorCorrectionValidatorTests COMMAND test_dal_a_sensor_correction_validator)
 
+# Test executable for DO-254 hardware design artifacts generator (CR-HW-01/CR-HW-02/CR-HW-03)
+add_executable(test_hardware_design_artifacts_generator
+    test_hardware_design_artifacts_generator.cpp
+)
+
+target_link_libraries(test_hardware_design_artifacts_generator
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME HardwareDesignArtifactsGeneratorTests COMMAND test_hardware_design_artifacts_generator)
+
 # Test executable for flight test data correlation (VR-FCC-01, VR-FCC-03, VR-FCC-05)
 add_executable(test_flight_test_data_correlation
     test_flight_test_data_correlation.cpp
@@ -291,6 +306,7 @@ set_tests_properties(
     SensorHealthMaintenanceInterfaceTests
     SensorInterfaceBoardDO254ComplianceTests
     DALASensorCorrectionValidatorTests
+    HardwareDesignArtifactsGeneratorTests
     FlightTestDataCorrelationTests
     FlightTestFileParserTests
     PROPERTIES
