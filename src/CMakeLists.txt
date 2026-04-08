@@ -134,6 +134,8 @@ add_library(autopilot_system STATIC
     dal_a_sensor_correction_validator.cpp
     # DO-254 Hardware Design Artifacts Generation (CR-HW-01/CR-HW-02/CR-HW-03)
     hardware_design_artifacts_generator.cpp
+    # DO-254 Hardware Design Review Records Automation (CR-HW-01/CR-HW-02/CR-HW-03)
+    hardware_design_review_records_generator.cpp
     # RTOS Scheduling Framework (DR-AFDM-03, DR-AFDM-04, DR-FCC-04)
     # autopilot_rtos_scheduler.cpp replaces autopilot_rtos_scheduling.cpp with DR-AFDM-03 compliance
     rtos/autopilot_rtos_scheduler.cpp

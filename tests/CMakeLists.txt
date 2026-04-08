@@ -251,6 +251,21 @@ target_link_libraries(test_hardware_design_artifacts_generator
 
 add_test(NAME HardwareDesignArtifactsGeneratorTests COMMAND test_hardware_design_artifacts_generator)
 
+# Test executable for hardware design review records generator (CR-HW-01/CR-HW-02/CR-HW-03)
+add_executable(test_hardware_design_review_records_generator
+    test_hardware_design_review_records_generator.cpp
+)
+
+target_link_libraries(test_hardware_design_review_records_generator
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME HardwareDesignReviewRecordsGeneratorTests COMMAND test_hardware_design_review_records_generator)
+
 # Test executable for flight test data correlation (VR-FCC-01, VR-FCC-03, VR-FCC-05)
 add_executable(test_flight_test_data_correlation
     test_flight_test_data_correlation.cpp
