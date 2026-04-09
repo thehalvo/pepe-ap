@@ -480,3 +480,29 @@ set_tests_properties(GPWSAutopilotIntegrationTest PROPERTIES
     TIMEOUT 180
     LABELS "gpws;autopilot-integration;terrain-avoidance;command-blending;do178c;critical"
 )
+
+# Cache Timing WCET Analyzer Tests (DR-FCC-04, CR-PT-05)
+add_executable(cache_timing_wcet_analyzer_test
+    performance/cache_timing_wcet_analyzer_test.cpp
+)
+
+target_include_directories(cache_timing_wcet_analyzer_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(cache_timing_wcet_analyzer_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+add_test(NAME CacheTimingWCETAnalyzerTest COMMAND cache_timing_wcet_analyzer_test)
+
+set_tests_properties(CacheTimingWCETAnalyzerTest PROPERTIES
+    TIMEOUT 120
+    LABELS "wcet;cache-timing;dr-fcc-04;cr-pt-05;do178c;timing"
+)

@@ -68,6 +68,7 @@ add_library(autopilot_system STATIC
     memory_fragmentation_analysis.cpp
     thermal_timing_analysis.cpp
     cache_wcet_analysis.cpp
+    cache_timing_wcet_analyzer.cpp
     # Issue and anomaly tracking
     issue_anomaly_tracker.cpp
     issue_anomaly_log_generator.cpp
