@@ -506,3 +506,29 @@ set_tests_properties(CacheTimingWCETAnalyzerTest PROPERTIES
     TIMEOUT 120
     LABELS "wcet;cache-timing;dr-fcc-04;cr-pt-05;do178c;timing"
 )
+
+# Multi-Core Timing Analysis Tests (DR-FCC-04, CR-PT-05, CAST-32A)
+add_executable(multicore_timing_analysis_test
+    performance/multicore_timing_analysis_test.cpp
+)
+
+target_include_directories(multicore_timing_analysis_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(multicore_timing_analysis_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+add_test(NAME MultiCoreTimingAnalysisTest COMMAND multicore_timing_analysis_test)
+
+set_tests_properties(MultiCoreTimingAnalysisTest PROPERTIES
+    TIMEOUT 180
+    LABELS "wcet;multicore;timing;interference;dr-fcc-04;cr-pt-05;cast-32a;do178c"
+)

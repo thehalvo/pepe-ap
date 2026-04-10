@@ -69,6 +69,8 @@ add_library(autopilot_system STATIC
     thermal_timing_analysis.cpp
     cache_wcet_analysis.cpp
     cache_timing_wcet_analyzer.cpp
+    # Multi-core timing analysis framework (DR-FCC-04, CR-PT-05)
+    multicore_timing_analysis.cpp
     # Issue and anomaly tracking
     issue_anomaly_tracker.cpp
     issue_anomaly_log_generator.cpp
