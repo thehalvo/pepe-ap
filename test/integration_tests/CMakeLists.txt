@@ -394,3 +394,32 @@ target_link_libraries(test_sps_fep_coordination_verification
 )
 
 add_test(NAME SPSFEPCoordinationVerificationTest COMMAND test_sps_fep_coordination_verification)
+
+# MCP FMS Mode Annunciation Integration Test
+# Tests complete chain: MCP button press -> FMS validation -> mode transition -> annunciation timing
+add_executable(mcp_fms_mode_annunciation_integration_test
+    mcp_fms_mode_annunciation_integration_test.cpp
+)
+
+target_include_directories(mcp_fms_mode_annunciation_integration_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(mcp_fms_mode_annunciation_integration_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    pilot_interfaces
+    fms_interface
+    flight_control_computer
+    sensor_interface
+    data_fusion
+)
+
+add_test(NAME MCPFMSModeAnnunciationIntegrationTest COMMAND mcp_fms_mode_annunciation_integration_test)
