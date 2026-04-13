@@ -3,4 +3,8 @@ target_sources(sensor_fusion
     PRIVATE
     sample_air_data_sensor.cpp
     sample_inertial_sensor.cpp
+    air_data_sensor_driver.cpp
+    gps_sensor_driver.cpp
+    pitot_static_driver.cpp
+    ins_sensor_driver.cpp
 )

@@ -166,3 +166,20 @@ target_link_libraries(flight_phase_sensor_weighting_adapter_test PRIVATE
     Eigen3::Eigen
 )
 add_test(NAME flight_phase_sensor_weighting_adapter_test COMMAND flight_phase_sensor_weighting_adapter_test)
+
+# Air Data Sensor Driver tests (FR-SIF-01, PR-SIF-01, PR-SIF-02, SR-SIF-04, SR-SIF-06)
+# Production level air data sensor driver with redundancy, integrity monitoring, and fault detection
+add_executable(air_data_sensor_driver_test ${PROJECT_SOURCE_DIR}/test/air_data_sensor_driver_test.cpp)
+target_link_libraries(air_data_sensor_driver_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    sensor_fusion
+    hal
+)
+add_test(NAME air_data_sensor_driver_test COMMAND air_data_sensor_driver_test)
+
+set_tests_properties(air_data_sensor_driver_test PROPERTIES
+    TIMEOUT 120
+    LABELS "sensor;air-data;pitot;static;redundancy;integrity;fr-sif-01;pr-sif-01;pr-sif-02;sr-sif-04;sr-sif-06;do178c"
+)
