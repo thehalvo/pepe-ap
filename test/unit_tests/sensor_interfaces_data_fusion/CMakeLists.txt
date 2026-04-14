@@ -183,3 +183,22 @@ set_tests_properties(air_data_sensor_driver_test PROPERTIES
     TIMEOUT 120
     LABELS "sensor;air-data;pitot;static;redundancy;integrity;fr-sif-01;pr-sif-01;pr-sif-02;sr-sif-04;sr-sif-06;do178c"
 )
+
+# RTK Ambiguity Resolution tests (FR-SIF-02, FR-SIF-05, PR-SIF-03, PR-SIF-04, PR-FCC-01)
+# LAMBDA algorithm for carrier phase integer ambiguity resolution with cycle slip detection
+add_executable(rtk_ambiguity_resolution_test rtk_ambiguity_resolution_test.cpp)
+target_link_libraries(rtk_ambiguity_resolution_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    sensor_fusion
+    sensor_lib
+    data_fusion_lib
+    Eigen3::Eigen
+)
+add_test(NAME rtk_ambiguity_resolution_test COMMAND rtk_ambiguity_resolution_test)
+
+set_tests_properties(rtk_ambiguity_resolution_test PROPERTIES
+    TIMEOUT 120
+    LABELS "sensor;gps;rtk;ambiguity;lambda;cycle-slip;fr-sif-02;fr-sif-05;pr-sif-03;pr-sif-04;pr-fcc-01;do178c"
+)
