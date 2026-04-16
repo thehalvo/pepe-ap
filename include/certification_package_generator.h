@@ -15,6 +15,8 @@
 #include "issue_anomaly_log_generator.h"
 #include "software_configuration_index_generator.h"
 #include "software_accomplishment_summary_generator.h"
+#include "object_file_package_generator.h"
+#include "source_file_package_generator.h"
 #include "hil_test_coverage_reporter.h"
 #include "flight_test_compliance_documentation.h"
 #include "formal_timing_verification_reporter.h"
@@ -208,6 +210,34 @@ public:
     bool generateSoftwareAccomplishmentSummary(const std::string& output_dir);
 
     /**
+     * @brief Generate Object File Package (DO-178C OFP)
+     *
+     * Generates the formal DO-178C Object File Package deliverable.
+     * The OFP provides the complete inventory of all compiled object code
+     * and executable files that comprise the certified software load,
+     * including integrity verification (SHA-256 hashes), build environment
+     * documentation, and load image manifests.
+     *
+     * @param output_dir Output directory for OFP files
+     * @return true if successful and OFP is complete
+     */
+    bool generateObjectFilePackage(const std::string& output_dir);
+
+    /**
+     * @brief Generate Source File Package (DO-178C SFP)
+     *
+     * Generates the formal DO-178C Source File Package deliverable.
+     * The SFP provides the complete inventory of all source code files
+     * that comprise the certified software, including integrity verification,
+     * coding standards compliance evidence, complexity metrics, and
+     * requirements traceability at the file and function level.
+     *
+     * @param output_dir Output directory for SFP files
+     * @return true if successful and SFP is complete
+     */
+    bool generateSourceFilePackage(const std::string& output_dir);
+
+    /**
      * @brief Validate package completeness
      * @return Vector of validation issues
      */
@@ -230,6 +260,8 @@ public:
     void integrateIssueLogGenerator(std::shared_ptr<IssueAndAnomalyLogGenerator> log_generator);
     void integrateSCIGenerator(std::shared_ptr<SoftwareConfigurationIndexGenerator> sci_generator);
     void integrateSASGenerator(std::shared_ptr<SoftwareAccomplishmentSummaryGenerator> sas_generator);
+    void integrateOFPGenerator(std::shared_ptr<ObjectFilePackageGenerator> ofp_generator);
+    void integrateSFPGenerator(std::shared_ptr<SourceFilePackageGenerator> sfp_generator);
     void integrateHILReporter(std::shared_ptr<test::HILTestCoverageReporter> hil);
     void integrateFlightTest(std::shared_ptr<flight_test::FlightTestComplianceDocumentation> flight);
     void integrateTimingVerification(std::shared_ptr<FormalTimingVerificationReporter> timing);
@@ -265,6 +297,8 @@ private:
     std::shared_ptr<IssueAndAnomalyLogGenerator> issue_log_generator_;
     std::shared_ptr<SoftwareConfigurationIndexGenerator> sci_generator_;
     std::shared_ptr<SoftwareAccomplishmentSummaryGenerator> sas_generator_;
+    std::shared_ptr<ObjectFilePackageGenerator> ofp_generator_;
+    std::shared_ptr<SourceFilePackageGenerator> sfp_generator_;
     std::shared_ptr<test::HILTestCoverageReporter> hil_reporter_;
     std::shared_ptr<flight_test::FlightTestComplianceDocumentation> flight_test_;
     std::shared_ptr<FormalTimingVerificationReporter> timing_verifier_;

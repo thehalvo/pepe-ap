@@ -78,6 +78,10 @@ add_library(autopilot_system STATIC
     software_configuration_index_generator.cpp
     # Software Accomplishment Summary (CR-DEL-06)
     software_accomplishment_summary_generator.cpp
+    # Object File Package Generator (DO-178C OFP deliverable)
+    object_file_package_generator.cpp
+    # Source File Package Generator (DO-178C SFP deliverable)
+    source_file_package_generator.cpp
     certification_integration.cpp
     # Hazard analysis and catastrophic defect tracking
     hazard_analysis_mapper.cpp

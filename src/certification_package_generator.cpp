@@ -1101,5 +1101,176 @@ bool CertificationPackageGenerator::generateSoftwareAccomplishmentSummary(const 
     }
 }
 
+void CertificationPackageGenerator::integrateOFPGenerator(
+    std::shared_ptr<ObjectFilePackageGenerator> ofp_generator) {
+    ofp_generator_ = ofp_generator;
+}
+
+void CertificationPackageGenerator::integrateSFPGenerator(
+    std::shared_ptr<SourceFilePackageGenerator> sfp_generator) {
+    sfp_generator_ = sfp_generator;
+}
+
+bool CertificationPackageGenerator::generateObjectFilePackage(const std::string& output_dir) {
+    try {
+        if (!ofp_generator_) {
+            // Create default generator if not integrated
+            ofp_generator_ = std::make_shared<ObjectFilePackageGenerator>();
+
+            OFPGeneratorConfig ofp_config;
+            ofp_config.project_name = config_.project_name;
+            ofp_config.project_version = config_.project_version;
+            ofp_config.dal_level = config_.dal_level;
+            ofp_config.document_number = "OFP-" + config_.project_name + "-001";
+            ofp_config.revision = "A";
+            ofp_config.applicant_organization = config_.applicant_name;
+            ofp_config.output_directory = output_dir;
+            ofp_config.calculate_hashes = true;
+            ofp_config.verify_integrity = true;
+            ofp_config.include_build_environment = true;
+            ofp_config.include_load_images = true;
+            ofp_config.track_dependencies = true;
+            ofp_config.verify_compiler_options = true;
+
+            ofp_generator_->initialize(ofp_config);
+        }
+
+        // Validate OFP compliance before generating
+        auto compliance = ofp_generator_->assessCompliance();
+        if (!compliance.is_compliant) {
+            std::cerr << "WARNING: Object File Package does not meet DO-178C requirements." << std::endl;
+            for (const auto& finding : compliance.findings) {
+                std::cerr << "  Severity " << static_cast<int>(finding.severity)
+                          << ": " << finding.finding << std::endl;
+            }
+        }
+
+        // Generate OFP in multiple formats
+        fs::create_directories(output_dir);
+
+        bool html_success = ofp_generator_->exportToHTML(output_dir + "/object_file_package.html");
+        bool xml_success = ofp_generator_->exportToXML(output_dir + "/object_file_package.xml");
+        bool json_success = ofp_generator_->exportToJSON(output_dir + "/object_file_package.json");
+
+        if (!html_success || !xml_success || !json_success) {
+            std::cerr << "Error generating one or more Object File Package formats" << std::endl;
+            return false;
+        }
+
+        // Register the Object File Package as a deliverable
+        CertificationDeliverable ofp_deliverable;
+        ofp_deliverable.deliverable_id = "DEL-OFP-001";
+        ofp_deliverable.title = "Object File Package";
+        ofp_deliverable.type = DeliverableType::SOURCE_CODE;
+        ofp_deliverable.file_path = output_dir + "/object_file_package.html";
+        ofp_deliverable.version = "1.0";
+        ofp_deliverable.last_updated = std::chrono::system_clock::now();
+        ofp_deliverable.status = compliance.is_compliant ? "approved" : "review";
+        ofp_deliverable.is_required_for_dal = true;
+        ofp_deliverable.compliance_reference = "DO-178C Data Item";
+
+        registerDeliverable(ofp_deliverable);
+
+        auto stats = ofp_generator_->calculateStatistics();
+        std::cout << "Object File Package (DO-178C OFP) generated successfully." << std::endl;
+        std::cout << "Total Object Files: " << stats.total_files << std::endl;
+        std::cout << "Total Size: " << stats.total_object_size_bytes << " bytes" << std::endl;
+        std::cout << "Build Environments: " << stats.build_environments << std::endl;
+        std::cout << "Load Images: " << stats.total_load_images << std::endl;
+        std::cout << "Integrity Verified: " << (stats.files_missing_hash == 0 ? "YES" : "NO") << std::endl;
+
+        return compliance.is_compliant;
+
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating Object File Package: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool CertificationPackageGenerator::generateSourceFilePackage(const std::string& output_dir) {
+    try {
+        if (!sfp_generator_) {
+            // Create default generator if not integrated
+            sfp_generator_ = std::make_shared<SourceFilePackageGenerator>();
+
+            SFPGeneratorConfig sfp_config;
+            sfp_config.project_name = config_.project_name;
+            sfp_config.project_version = config_.project_version;
+            sfp_config.dal_level = config_.dal_level;
+            sfp_config.document_number = "SFP-" + config_.project_name + "-001";
+            sfp_config.revision = "A";
+            sfp_config.applicant_organization = config_.applicant_name;
+            sfp_config.output_directory = output_dir;
+            sfp_config.calculate_hashes = true;
+            sfp_config.verify_integrity = true;
+            sfp_config.calculate_metrics = true;
+            sfp_config.check_coding_standards = true;
+            sfp_config.track_requirements = true;
+            sfp_config.analyze_complexity = true;
+            sfp_config.max_cyclomatic_complexity = 15;
+            sfp_config.max_function_length = 200;
+            sfp_config.coding_standard = "MISRA-C:2012";
+
+            sfp_generator_->initialize(sfp_config);
+        }
+
+        // Validate SFP compliance before generating
+        auto compliance = sfp_generator_->assessCompliance();
+        if (!compliance.is_compliant) {
+            std::cerr << "WARNING: Source File Package does not meet DO-178C requirements." << std::endl;
+            for (const auto& finding : compliance.findings) {
+                std::cerr << "  Severity " << static_cast<int>(finding.severity)
+                          << ": " << finding.finding << std::endl;
+            }
+        }
+
+        // Generate SFP in multiple formats
+        fs::create_directories(output_dir);
+
+        bool html_success = sfp_generator_->exportToHTML(output_dir + "/source_file_package.html");
+        bool xml_success = sfp_generator_->exportToXML(output_dir + "/source_file_package.xml");
+        bool json_success = sfp_generator_->exportToJSON(output_dir + "/source_file_package.json");
+
+        if (!html_success || !xml_success || !json_success) {
+            std::cerr << "Error generating one or more Source File Package formats" << std::endl;
+            return false;
+        }
+
+        // Generate additional reports
+        sfp_generator_->generateComplexityReport(output_dir + "/complexity_report.html");
+        sfp_generator_->generateTraceabilityReport(output_dir + "/source_traceability_report.html");
+
+        // Register the Source File Package as a deliverable
+        CertificationDeliverable sfp_deliverable;
+        sfp_deliverable.deliverable_id = "DEL-SFP-001";
+        sfp_deliverable.title = "Source File Package";
+        sfp_deliverable.type = DeliverableType::SOURCE_CODE;
+        sfp_deliverable.file_path = output_dir + "/source_file_package.html";
+        sfp_deliverable.version = "1.0";
+        sfp_deliverable.last_updated = std::chrono::system_clock::now();
+        sfp_deliverable.status = compliance.is_compliant ? "approved" : "review";
+        sfp_deliverable.is_required_for_dal = true;
+        sfp_deliverable.compliance_reference = "DO-178C Data Item";
+
+        registerDeliverable(sfp_deliverable);
+
+        auto stats = sfp_generator_->calculateStatistics();
+        std::cout << "Source File Package (DO-178C SFP) generated successfully." << std::endl;
+        std::cout << "Total Source Files: " << stats.total_files << std::endl;
+        std::cout << "Total Lines of Code: " << stats.total_lines_of_code << std::endl;
+        std::cout << "Total Functions: " << stats.total_functions << std::endl;
+        std::cout << "Average Complexity: " << std::fixed << std::setprecision(2)
+                  << stats.avg_cyclomatic_complexity << std::endl;
+        std::cout << "Approved Deviations: " << stats.approved_deviations << "/" << stats.total_deviations << std::endl;
+        std::cout << "Files with Traceability: " << stats.files_with_requirements << std::endl;
+
+        return compliance.is_compliant;
+
+    } catch (const std::exception& e) {
+        std::cerr << "Error generating Source File Package: " << e.what() << std::endl;
+        return false;
+    }
+}
+
 } // namespace certification
 } // namespace ap
