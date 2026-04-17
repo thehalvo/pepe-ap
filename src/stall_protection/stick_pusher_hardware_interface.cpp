@@ -23,6 +23,10 @@ namespace ap {
  * - Built-in safety limits and fault detection
  * - Real-time performance metrics for DO-178C compliance
  *
+ * @requirement [IR-SP-04] Interface with the stick pusher mechanism or equivalent elevator override
+ * @requirement [FR-SP-05] Initiate corrective pitch down commands via autopilot or direct elevator override
+ * @requirement [DR-SP-02] Implement stick pusher force limits to allow pilot override
+ *
  * DAL: A (catastrophic failure condition)
  */
 class StickPusherHardwareInterface : public StickPusherInterface {
@@ -341,6 +345,11 @@ public:
         return force_gradient_;
     }
 
+    /**
+     * @brief Activate stick pusher mechanism with configurable force profile
+     * @requirement [IR-SP-04] Interface with the stick pusher mechanism or equivalent elevator override
+     * @requirement [DR-SP-02] Implement stick pusher force limits to allow pilot override
+     */
     StatusCode activatePusher(double initial_force,
                             double ramp_rate,
                             double max_force) override {
@@ -425,6 +434,11 @@ public:
         return pilot_force_;
     }
 
+    /**
+     * @brief Detect if pilot is overriding the stick pusher
+     * @requirement [IR-SP-04] Interface with stick pusher mechanism with pilot override detection
+     * @requirement [DR-SP-02] Allow pilot override of stick pusher force
+     */
     bool isPilotOverriding(double threshold) const override {
         std::lock_guard<std::mutex> lock(mutex_);
 

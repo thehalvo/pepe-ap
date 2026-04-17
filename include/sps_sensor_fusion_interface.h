@@ -86,6 +86,8 @@ struct SPSSensorChannelData {
  * Contains all sensor values needed by SPS for stall detection with
  * complete traceability to source sensors and fusion decisions.
  *
+ * @requirement [IR-SP-01] Receive angle of attack data from the sensor fusion subsystem
+ * @requirement [IR-SP-02] Receive airspeed data from the sensor fusion subsystem
  * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
  * @requirement [FR-SP-03] Monitor pitch rates to identify approach to stall
  */
@@ -143,6 +145,8 @@ struct SPSFusedSensorData {
  * Defines the minimum requirements that sensor fusion providers must meet
  * to supply valid data to the Stall Protection System.
  *
+ * @requirement [IR-SP-01] Receive angle of attack data from the sensor fusion subsystem
+ * @requirement [IR-SP-02] Receive airspeed data from the sensor fusion subsystem
  * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
  * @requirement [DR-SP-04] AoA based stall warning with airspeed backup
  *
@@ -231,6 +235,8 @@ using SPSContractViolationCallback = std::function<void(const SPSContractValidat
  * 3. Quality metrics specific to stall detection requirements
  * 4. Contract validation for sensor fusion requirements
  *
+ * @requirement [IR-SP-01] Receive angle of attack data from the sensor fusion subsystem
+ * @requirement [IR-SP-02] Receive airspeed data from the sensor fusion subsystem
  * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
  * @requirement [DR-SP-04] AoA based stall warning with airspeed backup
  * @requirement [FR-SP-03] Monitor pitch rates to identify approach to stall

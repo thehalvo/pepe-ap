@@ -251,9 +251,13 @@ public:
 
 /**
  * @brief Stick pusher hardware interface
- * 
+ *
  * Specialized interface for stick pusher actuator with force control
- * 
+ *
+ * @requirement [IR-SP-04] Interface with the stick pusher mechanism or equivalent elevator override
+ * @requirement [FR-SP-05] Initiate corrective pitch down commands via autopilot or direct elevator override
+ * @requirement [DR-SP-02] Implement stick pusher force limits to allow pilot override
+ *
  * DAL: A (catastrophic failure condition)
  */
 class StickPusherInterface : public ActuatorInterface {
@@ -314,9 +318,12 @@ public:
 
 /**
  * @brief Stick shaker hardware interface
- * 
+ *
  * Specialized interface for stick shaker actuator
- * 
+ *
+ * @requirement [IR-SP-03] Interface with the stick shaker mechanism
+ * @requirement [FR-SP-04] Provide stick shaker alerts when approach to stall conditions are detected
+ *
  * DAL: A (catastrophic failure condition)
  */
 class StickShakerInterface : public ActuatorInterface {

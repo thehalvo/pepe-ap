@@ -622,6 +622,7 @@ StatusCode StandardSPS::update(const AircraftState& state) {
 }
 
 ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
+    AP_REQUIREMENT_TRACE("IR-SP-05", "Transmit stall protection commands to the Flight Control Computers");
     AP_REQUIREMENT_TRACE("STALL-2.1", "Apply stall warning at 5 knots above stall speed threshold");
     AP_REQUIREMENT_TRACE("STALL-2.2", "Activate stick pusher within 1 second of sustained critical AoA");
     AP_REQUIREMENT_TRACE("STALL-1.2", "Coordinate with autopilot or override pitch commands to reduce AoA");

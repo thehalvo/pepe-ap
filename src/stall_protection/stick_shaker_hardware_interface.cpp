@@ -25,6 +25,9 @@ namespace ap {
  * - Built-in safety limits and fault detection
  * - Real-time performance metrics for DO-178C compliance
  *
+ * @requirement [IR-SP-03] Interface with the stick shaker mechanism
+ * @requirement [FR-SP-04] Provide stick shaker alerts when approach to stall conditions are detected
+ *
  * DAL: A (catastrophic failure condition)
  */
 class StickShakerHardwareInterface : public StickShakerInterface {
@@ -327,6 +330,10 @@ public:
         return StatusCode::SUCCESS;
     }
 
+    /**
+     * @brief Activate stick shaker mechanism
+     * @requirement [IR-SP-03] Interface with the stick shaker mechanism
+     */
     StatusCode activateShaker(double intensity,
                             uint32_t ramp_time_ms) override {
         std::lock_guard<std::mutex> lock(mutex_);

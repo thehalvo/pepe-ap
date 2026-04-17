@@ -320,6 +320,7 @@ public:
     
     /**
      * @brief Apply stall protection to control commands
+     * @requirement [IR-SP-05] Transmit stall protection commands to the Flight Control Computers
      * @param commands Original control commands
      * @return Protected control commands
      */

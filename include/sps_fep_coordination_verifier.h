@@ -80,8 +80,9 @@ struct CommandConflict {
  * ARP4754A requirements.
  *
  * Requirements addressed:
- * - Missing: Formal coordination verification with broader Envelope Protection system
- * - ARP4754A: System-level safety assessment for integrated protection systems
+ * - @requirement [IR-SP-06] Provide stall protection status to the Flight Envelope Protection system
+ * - @requirement [SR-SP-03] Coordinate with or embed within the broader Envelope Protection system
+ * - ARP4754A: System level safety assessment for integrated protection systems
  * - DO-178C Section 4.3: Integration with broader FEP system
  *
  * DAL: A (catastrophic failure condition)

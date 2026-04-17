@@ -6,6 +6,15 @@
 #include <iomanip>
 #include <cmath>
 
+/**
+ * @file sps_fep_coordination_verifier.cpp
+ * @brief SPS to FEP coordination verification implementation
+ *
+ * @requirement [IR-SP-06] Provide stall protection status to the Flight Envelope Protection system
+ * @requirement [SR-SP-03] Coordinate with or embed within the broader Envelope Protection system
+ * @requirement [SR-FEP-06] Maintain protection capability in the presence of single sensor failures
+ */
+
 namespace ap {
 
 SPSFEPCoordinationVerifier::SPSFEPCoordinationVerifier()
@@ -30,9 +39,14 @@ SPSFEPCoordinationVerifier::~SPSFEPCoordinationVerifier() {
     }
 }
 
+/**
+ * @brief Initialize SPS to FEP coordination verifier
+ * @requirement [IR-SP-06] Provide stall protection status to the Flight Envelope Protection system
+ */
 StatusCode SPSFEPCoordinationVerifier::initialize(
     StallProtectionSystem* sps,
     FlightEnvelopeProtection* fep) {
+    AP_REQUIREMENT_TRACE("IR-SP-06", "Initialize SPS to FEP status interface for coordination");
 
     if (!sps || !fep) {
         return StatusCode::NULL_POINTER;
@@ -193,10 +207,12 @@ StatusCode SPSFEPCoordinationVerifier::verifyCoordinationCycle(
     }
 
     // Get protection status from both systems
+    // IR-SP-06: Provide stall protection status to the Flight Envelope Protection system
     ProtectionStatus sps_protection = sps_->getProtectionStatus();
     ProtectionStatus fep_protection = fep_->getProtectionStatus();
 
     // Apply protections to commands
+    // IR-SP-05/IR-SP-06: Coordinate SPS and FEP protection commands
     ControlCommands fep_protected = fep_->protectCommands(input_commands);
     ControlCommands sps_protected = sps_->protectCommands(fep_protected);
 
