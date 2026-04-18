@@ -8,6 +8,7 @@
 #include "certification_test_mode_manager.h"
 #include "fms_autopilot_integration.h"
 #include "autopilot_mode_conflict_detector.h"
+#include "afdm_sensor_input_validator.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -1299,7 +1300,88 @@ public:
      * @return True if system is healthy and operational
      */
     bool isSystemHealthy() const;
-    
+
+    // =====================================================================
+    // IR-AFDM-06: Independent Sensor Input Validation Methods
+    // =====================================================================
+
+    /**
+     * @brief Validate aircraft state before using for mode logic
+     *
+     * Performs independent cross-check and reasonableness validation of the
+     * pre-fused sensor data from the sensor fusion subsystem before AFDM uses
+     * it for mode logic and flight director guidance computations.
+     *
+     * @param state AircraftState from sensor fusion subsystem
+     * @return ValidationResult with detailed validation status
+     *
+     * @requirement IR-AFDM-06 Independent validation of aircraft state
+     * @requirement SR-FCC-03 Detect discrepancies within 100 ms
+     * @requirement DR-SIF-01 Range, rate, and cross-sensor validation
+     */
+    AFDMSensorInputValidator::ValidationResult validateSensorInputs(const AircraftState& state);
+
+    /**
+     * @brief Check if current sensor data is valid for autopilot operations
+     *
+     * Quick check that can be used before mode engagement decisions.
+     *
+     * @return true if sensor data is valid for autopilot operations
+     *
+     * @requirement IR-AFDM-06 Independent sensor validation
+     */
+    bool areSensorInputsValid() const;
+
+    /**
+     * @brief Get confidence score for current sensor data
+     *
+     * Returns a confidence score (0.0 to 1.0) indicating the reliability
+     * of the sensor data based on validation history.
+     *
+     * @return Confidence score between 0.0 and 1.0
+     */
+    double getSensorDataConfidence() const;
+
+    /**
+     * @brief Get the sensor input validator
+     * @return Pointer to the sensor input validator
+     *
+     * @requirement IR-AFDM-06 Access to validation subsystem
+     */
+    AFDMSensorInputValidator* getSensorInputValidator();
+
+    /**
+     * @brief Get the sensor input validator (const version)
+     * @return Const pointer to the sensor input validator
+     */
+    const AFDMSensorInputValidator* getSensorInputValidator() const;
+
+    /**
+     * @brief Get sensor validation statistics for certification
+     * @return Validation statistics structure
+     *
+     * @requirement VR-AFDM-01 Certification evidence generation
+     */
+    AFDMSensorInputValidator::ValidationStatistics getSensorValidationStatistics() const;
+
+    /**
+     * @brief Generate sensor validation compliance report
+     * @return Formatted compliance report for IR-AFDM-06
+     */
+    std::string generateSensorValidationReport() const;
+
+    /**
+     * @brief Register callback for sensor validation failures
+     *
+     * The callback will be invoked when sensor validation fails,
+     * allowing integration with pilot alerting systems.
+     *
+     * @param callback Function to call on validation failure
+     *
+     * @requirement SR-FCC-04 Alert pilot on sensor discrepancies
+     */
+    void registerSensorValidationCallback(AFDMSensorInputValidator::ValidationFailureCallback callback);
+
     // VNAV Integration Methods
     
     /**
@@ -1927,6 +2009,14 @@ private:
 
     // Mode Conflict Detector (SR-AFDM-03)
     std::unique_ptr<AutopilotModeConflictDetector> mode_conflict_detector_;
+
+    // Independent Sensor Input Validator (IR-AFDM-06)
+    // Provides independent cross-check and reasonableness validation of sensor inputs
+    // before using them for mode logic and flight director guidance computations
+    std::unique_ptr<AFDMSensorInputValidator> sensor_input_validator_;
+
+    // Last sensor validation result for quick access
+    AFDMSensorInputValidator::ValidationResult last_sensor_validation_;
 
     // Certification Test Manager
     std::unique_ptr<CertificationTestModeManager> certification_test_manager_;

@@ -3,6 +3,7 @@ add_library(autopilot_flight_director STATIC
     autopilot_flight_director.cpp
     autopilot_flight_director_fms_integration.cpp
     autopilot_mode_conflict_detector.cpp
+    afdm_sensor_input_validator.cpp
     mode_annunciation_manager.cpp
     mode_reversion_manager.cpp
     certification_test_mode_manager.cpp
@@ -80,10 +81,12 @@ target_compile_definitions(autopilot_flight_director PRIVATE
     AFD_MAX_MODE_TRANSITION_TIME_MS=1000
     AFD_MAX_PILOT_OVERRIDE_TIME_MS=100
     AFD_MAX_ANNUNCIATION_TIME_MS=500
+    AFD_MAX_SENSOR_VALIDATION_TIME_MS=100
     AFD_ARINC653_INTEGRATION_ENABLED
     AFD_MODE_CONFLICT_DETECTION_ENABLED
     AFD_MODE_STATUS_INTEGRITY_ENABLED
     AFD_MODE_WCET_BOUNDS_ENABLED
+    AFD_SENSOR_INPUT_VALIDATION_ENABLED
 )
 
 target_compile_definitions(enhanced_afd_with_fep_integration PRIVATE

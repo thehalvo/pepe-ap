@@ -6,6 +6,7 @@
 #include "smooth_control_law_handover_validator.h"
 #include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 
@@ -35,6 +36,22 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     StatusCode conflict_init = mode_conflict_detector_->initialize();
     if (conflict_init != StatusCode::OK) {
         std::cerr << "WARNING: Failed to initialize mode conflict detector" << std::endl;
+    }
+
+    // Initialize independent sensor input validator (IR-AFDM-06)
+    // Provides independent cross-check and reasonableness validation of sensor inputs
+    // before using them for mode logic and flight director guidance computations
+    // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
+    AFDMSensorInputValidator::ValidationConfig validator_config;
+    // Configure validation bounds based on aircraft configuration
+    validator_config.max_airspeed_kts = aircraft_config_.max_speed + 50.0;  // Allow margin above VMO
+    validator_config.max_altitude_ft = aircraft_config_.max_altitude + 2000.0;  // Allow margin above ceiling
+    validator_config.max_pitch_deg = aircraft_config_.max_pitch_angle + 10.0;
+    validator_config.max_roll_deg = aircraft_config_.max_bank_angle + 10.0;
+    sensor_input_validator_ = std::make_unique<AFDMSensorInputValidator>(validator_config);
+    StatusCode validator_init = sensor_input_validator_->initialize();
+    if (validator_init != StatusCode::OK) {
+        std::cerr << "WARNING: Failed to initialize sensor input validator" << std::endl;
     }
 
     // Initialize aural alert system
@@ -278,13 +295,57 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // Start comprehensive timing validation for pilot override detection per DO-178C Section 2.1
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "processInputs");
     auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "processInputs");
-    
+
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     // Record processing start time for pilot override detection
     auto processing_start_time = std::chrono::steady_clock::now();
     timingValidator.recordPhase("input_processing_start");
-    
+
+    // =========================================================================
+    // IR-AFDM-06: Independent Sensor Input Validation
+    // Perform independent cross-check and reasonableness validation of sensor
+    // inputs before using them for mode logic and flight director guidance.
+    // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
+    // =========================================================================
+    if (sensor_input_validator_) {
+        auto validation_start = std::chrono::steady_clock::now();
+
+        // Validate the AircraftState from sensor fusion subsystem
+        last_sensor_validation_ = sensor_input_validator_->validateAircraftState(state);
+
+        auto validation_time = std::chrono::steady_clock::now() - validation_start;
+        double validationTimeMs = std::chrono::duration<double, std::milli>(validation_time).count();
+        timingValidator.recordMetric("sensor_validation_time_ms", validationTimeMs);
+
+        // Check timing compliance per SR-FCC-03 (100ms detection requirement)
+        if (!last_sensor_validation_.timing_compliant) {
+            std::cerr << "WARNING: Sensor validation timing violation: " << validationTimeMs
+                      << "ms exceeds 100ms requirement (SR-FCC-03)" << std::endl;
+        }
+
+        // Handle validation failures per SR-FCC-04
+        if (!last_sensor_validation_.critical_valid) {
+            // Critical sensor data is invalid, log the issue
+            std::cerr << "WARNING: Critical sensor data validation failed:" << std::endl;
+            for (const auto& desc : last_sensor_validation_.failure_descriptions) {
+                std::cerr << "  - " << desc << std::endl;
+            }
+
+            // If we have an autopilot mode active, consider mode reversion
+            if (active_mode_ != AutopilotMode::NONE) {
+                // Log the condition but continue processing with caution
+                // The mode reversion manager will handle automatic disengagement if needed
+                timing_metrics_["sensor_validation_failures"] += 1.0;
+            }
+        }
+
+        // Update timing metrics for certification evidence
+        timing_metrics_["sensor_validation_time_ms"] = validationTimeMs;
+        timing_metrics_["sensor_data_confidence"] = last_sensor_validation_.overall_confidence;
+    }
+    timingValidator.recordPhase("sensor_input_validation_complete");
+
     // Process flight phase state machine first - this determines valid modes for current flight phase
     StatusCode phase_result = processFlightPhaseStateMachine(state);
     if (phase_result != StatusCode::OK) {
@@ -2929,6 +2990,118 @@ bool AutopilotFlightDirector::performARINC653CertificationTests() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 
     return result;
+}
+
+// =============================================================================
+// IR-AFDM-06: Independent Sensor Input Validation Methods
+// =============================================================================
+
+AFDMSensorInputValidator::ValidationResult
+AutopilotFlightDirector::validateSensorInputs(const AircraftState& state) {
+    // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!sensor_input_validator_) {
+        AFDMSensorInputValidator::ValidationResult result;
+        result.all_valid = false;
+        result.critical_valid = false;
+        result.failure_descriptions.push_back("Sensor input validator not initialized");
+        return result;
+    }
+
+    last_sensor_validation_ = sensor_input_validator_->validateAircraftState(state);
+    return last_sensor_validation_;
+}
+
+bool AutopilotFlightDirector::areSensorInputsValid() const {
+    // AP_REQUIREMENT_TRACE: IR-AFDM-06
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_sensor_validation_.critical_valid;
+}
+
+double AutopilotFlightDirector::getSensorDataConfidence() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_sensor_validation_.overall_confidence;
+}
+
+AFDMSensorInputValidator* AutopilotFlightDirector::getSensorInputValidator() {
+    return sensor_input_validator_.get();
+}
+
+const AFDMSensorInputValidator* AutopilotFlightDirector::getSensorInputValidator() const {
+    return sensor_input_validator_.get();
+}
+
+AFDMSensorInputValidator::ValidationStatistics
+AutopilotFlightDirector::getSensorValidationStatistics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!sensor_input_validator_) {
+        return AFDMSensorInputValidator::ValidationStatistics{};
+    }
+
+    return sensor_input_validator_->getStatistics();
+}
+
+std::string AutopilotFlightDirector::generateSensorValidationReport() const {
+    // AP_REQUIREMENT_TRACE: IR-AFDM-06, VR-AFDM-01
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::ostringstream report;
+    report << "================================================================\n";
+    report << "IR-AFDM-06 Sensor Input Validation Compliance Report\n";
+    report << "================================================================\n\n";
+
+    if (!sensor_input_validator_) {
+        report << "ERROR: Sensor input validator not initialized\n";
+        return report.str();
+    }
+
+    // Get detailed report from validator
+    report << sensor_input_validator_->generateComplianceReport();
+
+    // Add AFDM-specific information
+    report << "\nAFDM Integration Status:\n";
+    report << "  Validator initialized: YES\n";
+    report << "  Last validation result:\n";
+    report << "    All parameters valid: " << (last_sensor_validation_.all_valid ? "YES" : "NO") << "\n";
+    report << "    Critical parameters valid: " << (last_sensor_validation_.critical_valid ? "YES" : "NO") << "\n";
+    report << "    Overall confidence: " << std::fixed << std::setprecision(2)
+           << last_sensor_validation_.overall_confidence * 100.0 << "%\n";
+    report << "    Validation latency: " << last_sensor_validation_.validation_latency_ms << " ms\n";
+    report << "    Timing compliant (100ms): " << (last_sensor_validation_.timing_compliant ? "YES" : "NO") << "\n";
+
+    if (!last_sensor_validation_.failures.empty()) {
+        report << "  Last validation failures:\n";
+        for (const auto& desc : last_sensor_validation_.failure_descriptions) {
+            report << "    - " << desc << "\n";
+        }
+    }
+
+    // Cross-check results
+    report << "\n  Cross-check Results:\n";
+    report << "    Airspeed/Altitude consistent: "
+           << (last_sensor_validation_.airspeed_altitude_consistent ? "YES" : "NO") << "\n";
+    report << "    Attitude/Rate consistent: "
+           << (last_sensor_validation_.attitude_rate_consistent ? "YES" : "NO") << "\n";
+    report << "    VS/Pitch consistent: "
+           << (last_sensor_validation_.vertical_speed_pitch_consistent ? "YES" : "NO") << "\n";
+    report << "    Track/Heading consistent: "
+           << (last_sensor_validation_.ground_track_heading_consistent ? "YES" : "NO") << "\n";
+    report << "    Energy balance valid: "
+           << (last_sensor_validation_.energy_balance_valid ? "YES" : "NO") << "\n";
+
+    return report.str();
+}
+
+void AutopilotFlightDirector::registerSensorValidationCallback(
+    AFDMSensorInputValidator::ValidationFailureCallback callback) {
+    // AP_REQUIREMENT_TRACE: SR-FCC-04
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_input_validator_) {
+        sensor_input_validator_->registerFailureCallback(callback);
+    }
 }
 
 } // namespace ap

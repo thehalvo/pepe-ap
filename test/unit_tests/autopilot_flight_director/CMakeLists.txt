@@ -159,3 +159,13 @@ target_link_libraries(mode_wcet_bounds_test PRIVATE
     wcet_analysis_lib
 )
 add_test(NAME mode_wcet_bounds_test COMMAND mode_wcet_bounds_test)
+
+# AFDM Sensor Input Validator tests (IR-AFDM-06, SR-FCC-03, DR-SIF-01)
+# Tests independent sensor input validation within AFDM before mode logic
+add_executable(afdm_sensor_input_validator_test afdm_sensor_input_validator_test.cpp)
+target_link_libraries(afdm_sensor_input_validator_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+add_test(NAME afdm_sensor_input_validator_test COMMAND afdm_sensor_input_validator_test)
