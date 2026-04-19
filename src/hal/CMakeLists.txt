@@ -10,11 +10,14 @@ add_library(hal STATIC
     can_hal_interface.cpp
     adc_driver.cpp
     pressure_sensor_adc_interface.cpp
+    gpio_controller.cpp
+    sensor_hal_hardware_compliance.cpp
+    avionics_target_bsp.cpp
+    hardware_board_compliance_verification.cpp
     # Platform implementations
     platform/simulation_hal.cpp
-    # Future platform implementations will go here:
-    # platform/cortex_m7_hal.cpp
-    # platform/powerpc_hal.cpp
+    platform/cortex_m7_arinc429.cpp
+    platform/powerpc_arinc429.cpp
 )
 
 # Add include path for HAL

@@ -60,3 +60,35 @@ set_tests_properties(ARINC429HardwareDriversTest PROPERTIES
     TIMEOUT 120
     LABELS "hal;arinc429;ir-fcc-01;ir-sif-01;ir-sif-02;ir-afdm-04;pr-sif-01;sr-fcc-03;do178c"
 )
+
+# GPIO Controller and ARINC 429 Platform Configuration Tests
+# Tests SR-SIF-03 GPIO abstraction, CR-HW-01/02/03 DO-254 compliance
+# Tests platform-specific register configs, GPIO mappings, and init sequences
+add_executable(gpio_controller_test
+    gpio_controller_test.cpp
+)
+
+target_include_directories(gpio_controller_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include/hal
+    ${CMAKE_SOURCE_DIR}/include/hal/platform
+    ${CMAKE_SOURCE_DIR}/test
+)
+
+target_link_libraries(gpio_controller_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    hal
+)
+
+# Add test to ctest
+add_test(NAME GPIOControllerTest COMMAND gpio_controller_test)
+
+# Set test properties for GPIO controller tests
+set_tests_properties(GPIOControllerTest PROPERTIES
+    TIMEOUT 120
+    LABELS "hal;gpio;sr-sif-03;cr-hw-01;cr-hw-02;cr-hw-03;dr-fcc-06;do254"
+)
