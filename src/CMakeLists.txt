@@ -152,6 +152,10 @@ add_library(autopilot_system STATIC
     rtos/deadline_monitor.cpp
     rtos/priority_inheritance_protocol.cpp
     rtos/timing_verification_tools.cpp
+    # RTOS specific time synchronization (DR-FCC-04, PR-FCC-01, PR-FCC-02, CR-PT-01, CR-PT-05)
+    rtos/rtos_time_synchronization.cpp
+    rtos/qnx_rtos_time_synchronization.cpp
+    rtos/vxworks_rtos_time_synchronization.cpp
 )
 
 # Find required external libraries for certification artifacts
