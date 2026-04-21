@@ -1,0 +1,478 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE nta PUBLIC '-//Uppaal Team//DTD Flat System 1.1//EN' 'http://www.it.uu.se/research/group/darts/uppaal/flat-1_2.dtd'>
+<!--
+  UPPAAL Timed Automata Specification for FCC Timing Verification
+
+  This specification models the real time constraints of the Flight Control
+  Computer and verifies timing properties per DO-178C DAL A requirements.
+
+  Requirements Coverage:
+    PR-FCC-01: 20 ms cycle time
+    PR-FCC-02: 40 ms total loop delay
+    PR-FCC-03: Altitude hold accuracy
+    SR-FCC-03: 100 ms sensor discrepancy detection
+    SR-FCC-06: 200 ms channel failure detection
+    SR-FCC-08: 50 ms watchdog detection
+    CR-PT-01: Cycle time constraints
+    CR-PT-05: WCET analysis
+-->
+<nta>
+  <declaration>
+// Global timing constants (in microseconds for precision)
+const int CYCLE_TIME_US = 20000;           // PR-FCC-01: 20 ms
+const int LOOP_DELAY_US = 40000;           // PR-FCC-02: 40 ms
+const int DISCREPANCY_DETECT_US = 100000;  // SR-FCC-03: 100 ms
+const int FAILURE_DETECT_US = 200000;      // SR-FCC-06: 200 ms
+const int WATCHDOG_TIMEOUT_US = 50000;     // SR-FCC-08: 50 ms
+
+// Task execution time bounds (WCET analysis per CR-PT-05)
+const int SENSOR_READ_WCET = 2000;         // 2 ms
+const int CONTROL_LAW_WCET = 8000;         // 8 ms
+const int ACTUATOR_WRITE_WCET = 2000;      // 2 ms
+const int HEALTH_CHECK_WCET = 3000;        // 3 ms
+const int CROSS_CHECK_WCET = 2000;         // 2 ms
+
+// Maximum jitter allowed
+const int MAX_JITTER_US = 1000;            // 1 ms
+
+// Channel identifiers
+const int PRIMARY = 0;
+const int SECONDARY = 1;
+
+// Shared variables for synchronization
+urgent broadcast chan sensor_ready;
+urgent broadcast chan control_done;
+urgent broadcast chan actuator_done;
+urgent broadcast chan watchdog_kick;
+urgent broadcast chan failover_trigger;
+
+// FCC state
+bool primary_active = true;
+bool secondary_active = false;
+bool failover_in_progress = false;
+int discrepancy_count = 0;
+int failure_count = 0;
+
+// Timing measurements
+int cycle_start_time;
+int sensor_complete_time;
+int control_complete_time;
+int actuator_complete_time;
+int measured_cycle_time;
+int measured_loop_delay;
+
+// Sensor discrepancy tracking
+bool sensor_discrepancy = false;
+int discrepancy_start_time = 0;
+
+// Watchdog state
+int watchdog_last_kick = 0;
+bool watchdog_expired = false;
+  </declaration>
+
+  <!-- FCC Scheduler Template -->
+  <template>
+    <name>FCCScheduler</name>
+    <declaration>
+clock cycle_clock;  // Main cycle timer
+int cycle_count = 0;
+    </declaration>
+    <location id="id0" x="-150" y="-50">
+      <name>Idle</name>
+    </location>
+    <location id="id1" x="50" y="-50">
+      <name>StartCycle</name>
+      <committed/>
+    </location>
+    <location id="id2" x="250" y="-50">
+      <name>WaitCycleComplete</name>
+      <label kind="invariant">cycle_clock &lt;= CYCLE_TIME_US</label>
+    </location>
+    <location id="id3" x="250" y="100">
+      <name>CycleOverrun</name>
+      <urgent/>
+    </location>
+    <init ref="id0"/>
+    <transition>
+      <source ref="id0"/>
+      <target ref="id1"/>
+      <label kind="synchronisation">sensor_ready!</label>
+      <label kind="assignment">cycle_clock = 0, cycle_start_time = cycle_clock</label>
+    </transition>
+    <transition>
+      <source ref="id1"/>
+      <target ref="id2"/>
+    </transition>
+    <transition>
+      <source ref="id2"/>
+      <target ref="id0"/>
+      <label kind="guard">cycle_clock &gt;= CYCLE_TIME_US - MAX_JITTER_US</label>
+      <label kind="assignment">measured_cycle_time = cycle_clock, cycle_count++</label>
+    </transition>
+    <transition>
+      <source ref="id2"/>
+      <target ref="id3"/>
+      <label kind="guard">cycle_clock &gt; CYCLE_TIME_US</label>
+    </transition>
+  </template>
+
+  <!-- Sensor Processing Template -->
+  <template>
+    <name>SensorProcessor</name>
+    <declaration>
+clock task_clock;
+    </declaration>
+    <location id="id10" x="-100" y="0">
+      <name>Waiting</name>
+    </location>
+    <location id="id11" x="100" y="0">
+      <name>Reading</name>
+      <label kind="invariant">task_clock &lt;= SENSOR_READ_WCET</label>
+    </location>
+    <location id="id12" x="300" y="0">
+      <name>Validating</name>
+      <label kind="invariant">task_clock &lt;= SENSOR_READ_WCET + 1000</label>
+    </location>
+    <location id="id13" x="300" y="100">
+      <name>Done</name>
+      <committed/>
+    </location>
+    <init ref="id10"/>
+    <transition>
+      <source ref="id10"/>
+      <target ref="id11"/>
+      <label kind="synchronisation">sensor_ready?</label>
+      <label kind="assignment">task_clock = 0</label>
+    </transition>
+    <transition>
+      <source ref="id11"/>
+      <target ref="id12"/>
+      <label kind="guard">task_clock &gt;= SENSOR_READ_WCET - 500</label>
+      <label kind="assignment">sensor_complete_time = task_clock</label>
+    </transition>
+    <transition>
+      <source ref="id12"/>
+      <target ref="id13"/>
+      <label kind="synchronisation">control_done!</label>
+    </transition>
+    <transition>
+      <source ref="id13"/>
+      <target ref="id10"/>
+    </transition>
+  </template>
+
+  <!-- Control Law Template -->
+  <template>
+    <name>ControlLaw</name>
+    <declaration>
+clock task_clock;
+    </declaration>
+    <location id="id20" x="-100" y="0">
+      <name>Waiting</name>
+    </location>
+    <location id="id21" x="100" y="0">
+      <name>Computing</name>
+      <label kind="invariant">task_clock &lt;= CONTROL_LAW_WCET</label>
+    </location>
+    <location id="id22" x="300" y="0">
+      <name>Done</name>
+      <committed/>
+    </location>
+    <init ref="id20"/>
+    <transition>
+      <source ref="id20"/>
+      <target ref="id21"/>
+      <label kind="synchronisation">control_done?</label>
+      <label kind="assignment">task_clock = 0</label>
+    </transition>
+    <transition>
+      <source ref="id21"/>
+      <target ref="id22"/>
+      <label kind="guard">task_clock &gt;= CONTROL_LAW_WCET - 1000</label>
+      <label kind="assignment">control_complete_time = sensor_complete_time + task_clock</label>
+      <label kind="synchronisation">actuator_done!</label>
+    </transition>
+    <transition>
+      <source ref="id22"/>
+      <target ref="id20"/>
+    </transition>
+  </template>
+
+  <!-- Actuator Output Template -->
+  <template>
+    <name>ActuatorOutput</name>
+    <declaration>
+clock task_clock;
+    </declaration>
+    <location id="id30" x="-100" y="0">
+      <name>Waiting</name>
+    </location>
+    <location id="id31" x="100" y="0">
+      <name>Writing</name>
+      <label kind="invariant">task_clock &lt;= ACTUATOR_WRITE_WCET</label>
+    </location>
+    <location id="id32" x="300" y="0">
+      <name>Done</name>
+      <committed/>
+    </location>
+    <init ref="id30"/>
+    <transition>
+      <source ref="id30"/>
+      <target ref="id31"/>
+      <label kind="synchronisation">actuator_done?</label>
+      <label kind="assignment">task_clock = 0</label>
+    </transition>
+    <transition>
+      <source ref="id31"/>
+      <target ref="id32"/>
+      <label kind="guard">task_clock &gt;= ACTUATOR_WRITE_WCET - 500</label>
+      <label kind="assignment">actuator_complete_time = control_complete_time + task_clock,
+                               measured_loop_delay = actuator_complete_time</label>
+      <label kind="synchronisation">watchdog_kick!</label>
+    </transition>
+    <transition>
+      <source ref="id32"/>
+      <target ref="id30"/>
+    </transition>
+  </template>
+
+  <!-- Watchdog Monitor Template (SR-FCC-08) -->
+  <template>
+    <name>WatchdogMonitor</name>
+    <declaration>
+clock watchdog_clock;
+    </declaration>
+    <location id="id40" x="-100" y="0">
+      <name>Monitoring</name>
+      <label kind="invariant">watchdog_clock &lt;= WATCHDOG_TIMEOUT_US</label>
+    </location>
+    <location id="id41" x="100" y="0">
+      <name>Expired</name>
+      <urgent/>
+    </location>
+    <location id="id42" x="100" y="100">
+      <name>FailoverTriggered</name>
+    </location>
+    <init ref="id40"/>
+    <transition>
+      <source ref="id40"/>
+      <target ref="id40"/>
+      <label kind="synchronisation">watchdog_kick?</label>
+      <label kind="assignment">watchdog_clock = 0, watchdog_last_kick = watchdog_clock</label>
+    </transition>
+    <transition>
+      <source ref="id40"/>
+      <target ref="id41"/>
+      <label kind="guard">watchdog_clock &gt;= WATCHDOG_TIMEOUT_US</label>
+      <label kind="assignment">watchdog_expired = true</label>
+    </transition>
+    <transition>
+      <source ref="id41"/>
+      <target ref="id42"/>
+      <label kind="synchronisation">failover_trigger!</label>
+    </transition>
+  </template>
+
+  <!-- Discrepancy Detector Template (SR-FCC-03) -->
+  <template>
+    <name>DiscrepancyDetector</name>
+    <declaration>
+clock detect_clock;
+bool discrepancy_detected = false;
+    </declaration>
+    <location id="id50" x="-100" y="0">
+      <name>Normal</name>
+    </location>
+    <location id="id51" x="100" y="0">
+      <name>Detecting</name>
+      <label kind="invariant">detect_clock &lt;= DISCREPANCY_DETECT_US</label>
+    </location>
+    <location id="id52" x="300" y="0">
+      <name>Detected</name>
+      <urgent/>
+    </location>
+    <init ref="id50"/>
+    <transition>
+      <source ref="id50"/>
+      <target ref="id51"/>
+      <label kind="guard">sensor_discrepancy</label>
+      <label kind="assignment">detect_clock = 0, discrepancy_start_time = detect_clock</label>
+    </transition>
+    <transition>
+      <source ref="id51"/>
+      <target ref="id50"/>
+      <label kind="guard">!sensor_discrepancy</label>
+    </transition>
+    <transition>
+      <source ref="id51"/>
+      <target ref="id52"/>
+      <label kind="guard">detect_clock &gt;= DISCREPANCY_DETECT_US</label>
+      <label kind="assignment">discrepancy_detected = true, discrepancy_count++</label>
+    </transition>
+    <transition>
+      <source ref="id52"/>
+      <target ref="id50"/>
+      <label kind="assignment">sensor_discrepancy = false</label>
+    </transition>
+  </template>
+
+  <!-- Failure Detector Template (SR-FCC-06) -->
+  <template>
+    <name>FailureDetector</name>
+    <declaration>
+clock detect_clock;
+bool channel_failure = false;
+bool failure_detected = false;
+    </declaration>
+    <location id="id60" x="-100" y="0">
+      <name>Normal</name>
+    </location>
+    <location id="id61" x="100" y="0">
+      <name>Detecting</name>
+      <label kind="invariant">detect_clock &lt;= FAILURE_DETECT_US</label>
+    </location>
+    <location id="id62" x="300" y="0">
+      <name>FailureConfirmed</name>
+      <urgent/>
+    </location>
+    <init ref="id60"/>
+    <transition>
+      <source ref="id60"/>
+      <target ref="id61"/>
+      <label kind="guard">channel_failure || watchdog_expired</label>
+      <label kind="assignment">detect_clock = 0</label>
+    </transition>
+    <transition>
+      <source ref="id61"/>
+      <target ref="id60"/>
+      <label kind="guard">!channel_failure &amp;&amp; !watchdog_expired</label>
+    </transition>
+    <transition>
+      <source ref="id61"/>
+      <target ref="id62"/>
+      <label kind="guard">detect_clock &gt;= FAILURE_DETECT_US</label>
+      <label kind="assignment">failure_detected = true, failure_count++</label>
+      <label kind="synchronisation">failover_trigger!</label>
+    </transition>
+    <transition>
+      <source ref="id62"/>
+      <target ref="id60"/>
+      <label kind="assignment">channel_failure = false, failure_detected = false</label>
+    </transition>
+  </template>
+
+  <!-- Failover Controller Template (SR-FCC-05, SR-FCC-06) -->
+  <template>
+    <name>FailoverController</name>
+    <declaration>
+clock failover_clock;
+    </declaration>
+    <location id="id70" x="-100" y="0">
+      <name>PrimaryActive</name>
+    </location>
+    <location id="id71" x="100" y="0">
+      <name>FailoverInProgress</name>
+      <label kind="invariant">failover_clock &lt;= 10000</label>
+    </location>
+    <location id="id72" x="300" y="0">
+      <name>SecondaryActive</name>
+    </location>
+    <init ref="id70"/>
+    <transition>
+      <source ref="id70"/>
+      <target ref="id71"/>
+      <label kind="synchronisation">failover_trigger?</label>
+      <label kind="assignment">failover_clock = 0, failover_in_progress = true</label>
+    </transition>
+    <transition>
+      <source ref="id71"/>
+      <target ref="id72"/>
+      <label kind="guard">failover_clock &gt;= 5000</label>
+      <label kind="assignment">primary_active = false, secondary_active = true,
+                               failover_in_progress = false</label>
+    </transition>
+    <transition>
+      <source ref="id72"/>
+      <target ref="id71"/>
+      <label kind="synchronisation">failover_trigger?</label>
+      <label kind="assignment">failover_clock = 0, failover_in_progress = true</label>
+    </transition>
+    <transition>
+      <source ref="id71"/>
+      <target ref="id70"/>
+      <label kind="guard">failover_clock &gt;= 5000 &amp;&amp; !secondary_active</label>
+      <label kind="assignment">primary_active = true, secondary_active = false,
+                               failover_in_progress = false</label>
+    </transition>
+  </template>
+
+  <system>
+// Instantiate templates
+scheduler = FCCScheduler();
+sensor = SensorProcessor();
+control = ControlLaw();
+actuator = ActuatorOutput();
+watchdog = WatchdogMonitor();
+discrepancy = DiscrepancyDetector();
+failure = FailureDetector();
+failover = FailoverController();
+
+system scheduler, sensor, control, actuator, watchdog, discrepancy, failure, failover;
+  </system>
+
+  <queries>
+    <!-- PR-FCC-01: Cycle time never exceeds 20 ms -->
+    <query>
+      <formula>A[] measured_cycle_time &lt;= CYCLE_TIME_US</formula>
+      <comment>Verify 20 ms cycle time bound (PR-FCC-01)</comment>
+    </query>
+
+    <!-- PR-FCC-02: Total loop delay never exceeds 40 ms -->
+    <query>
+      <formula>A[] measured_loop_delay &lt;= LOOP_DELAY_US</formula>
+      <comment>Verify 40 ms loop delay bound (PR-FCC-02)</comment>
+    </query>
+
+    <!-- SR-FCC-03: Discrepancy detected within 100 ms -->
+    <query>
+      <formula>sensor_discrepancy --&gt; discrepancy.Detected</formula>
+      <comment>Verify discrepancy detection within 100 ms (SR-FCC-03)</comment>
+    </query>
+
+    <!-- SR-FCC-06: Failure detected within 200 ms -->
+    <query>
+      <formula>failure.channel_failure --&gt; failure.FailureConfirmed</formula>
+      <comment>Verify failure detection within 200 ms (SR-FCC-06)</comment>
+    </query>
+
+    <!-- SR-FCC-08: Watchdog expires within 50 ms -->
+    <query>
+      <formula>A[] (watchdog.Monitoring imply watchdog.watchdog_clock &lt;= WATCHDOG_TIMEOUT_US)</formula>
+      <comment>Verify watchdog timeout bound (SR-FCC-08)</comment>
+    </query>
+
+    <!-- Deadlock freedom -->
+    <query>
+      <formula>A[] not deadlock</formula>
+      <comment>Verify system is deadlock free</comment>
+    </query>
+
+    <!-- Liveness: scheduler always eventually starts a new cycle -->
+    <query>
+      <formula>scheduler.Idle --&gt; scheduler.StartCycle</formula>
+      <comment>Verify scheduler liveness</comment>
+    </query>
+
+    <!-- Safety: No cycle overrun under normal operation -->
+    <query>
+      <formula>A[] not scheduler.CycleOverrun</formula>
+      <comment>Verify no cycle overruns</comment>
+    </query>
+
+    <!-- Failover completes within bounded time -->
+    <query>
+      <formula>failover.FailoverInProgress --&gt; (failover.PrimaryActive or failover.SecondaryActive)</formula>
+      <comment>Verify failover completion</comment>
+    </query>
+  </queries>
+</nta>

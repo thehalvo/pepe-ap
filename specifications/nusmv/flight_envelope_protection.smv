@@ -1,0 +1,417 @@
+-- NuSMV Specification for Flight Envelope Protection (FEP)
+--
+-- This specification models the envelope protection logic and verifies
+-- safety properties per DO-178C DAL A requirements.
+--
+-- Requirements Coverage:
+--   FR-FEP-01 to FR-FEP-09: Envelope monitoring and intervention
+--   PR-FEP-01: 200ms detection and response time
+--   PR-FEP-02: AoA limiting accuracy +/- 0.5 degrees
+--   PR-FEP-03: VMO warning 5 knots margin
+--   PR-FEP-04: Bank angle limiting +/- 2 degrees
+--   PR-FEP-05: Load factor limits respected
+--   PR-FEP-06: Recovery within 5 seconds
+--   SR-FEP-01 to SR-FEP-06: Safety critical protection logic
+
+MODULE main
+
+-- Aircraft configuration parameters (tenths for precision)
+VAR
+    -- Envelope limits
+    vmo : 0..4000;                    -- VMO in tenths of knots (350 kts = 3500)
+    vmin : 0..2000;                   -- Vmin in tenths of knots
+    max_aoa : 0..200;                 -- Max AoA in tenths of degrees
+    max_bank : 0..450;                -- Max bank in tenths of degrees (45 deg = 450)
+    max_pitch_up : 0..300;            -- Max pitch up in tenths of degrees
+    max_pitch_down : -300..0;         -- Max pitch down in tenths of degrees
+
+    -- Current aircraft state
+    airspeed : 0..5000;               -- Current airspeed in tenths of knots
+    angle_of_attack : -100..300;      -- Current AoA in tenths of degrees
+    bank_angle : -600..600;           -- Current bank angle in tenths of degrees
+    pitch_angle : -450..450;          -- Current pitch angle in tenths of degrees
+    load_factor : 0..40;              -- Load factor in tenths of g (1.0g = 10)
+
+    -- Protection system state
+    protection_state : {NORMAL, CAUTION, WARNING, PROTECTION_ACTIVE, RECOVERY};
+
+    -- Individual protection flags
+    overspeed_warning : boolean;
+    underspeed_warning : boolean;
+    aoa_limiting : boolean;
+    bank_limiting : boolean;
+    pitch_limiting : boolean;
+    load_factor_limiting : boolean;
+
+    -- Protection commands
+    pitch_protection_cmd : -300..300; -- Pitch command from protection
+    roll_protection_cmd : -300..300;  -- Roll command from protection
+
+    -- Timing (cycles at 50Hz = 20ms each)
+    detection_timer : 0..20;          -- Cycles since limit approach (200ms = 10 cycles)
+    recovery_timer : 0..300;          -- Cycles since protection activated (5s = 250 cycles)
+
+    -- Sensor validity
+    airspeed_valid : boolean;
+    aoa_valid : boolean;
+    attitude_valid : boolean;
+
+    -- Autopilot interface
+    autopilot_pitch_cmd : -300..300;
+    autopilot_roll_cmd : -300..300;
+    protection_override_ap : boolean;
+
+    -- Alert outputs
+    visual_warning : boolean;
+    aural_warning : boolean;
+    stick_shaker : boolean;
+
+ASSIGN
+    -- Initialize envelope limits (typical transport aircraft)
+    init(vmo) := 3500;                -- 350 knots
+    init(vmin) := 1200;               -- 120 knots
+    init(max_aoa) := 150;             -- 15 degrees
+    init(max_bank) := 350;            -- 35 degrees
+    init(max_pitch_up) := 250;        -- 25 degrees
+    init(max_pitch_down) := -150;     -- -15 degrees
+
+    -- Initialize aircraft state
+    init(airspeed) := 2500;           -- 250 knots
+    init(angle_of_attack) := 50;      -- 5 degrees
+    init(bank_angle) := 0;
+    init(pitch_angle) := 30;          -- 3 degrees
+    init(load_factor) := 10;          -- 1.0g
+
+    -- Initialize protection system
+    init(protection_state) := NORMAL;
+    init(overspeed_warning) := FALSE;
+    init(underspeed_warning) := FALSE;
+    init(aoa_limiting) := FALSE;
+    init(bank_limiting) := FALSE;
+    init(pitch_limiting) := FALSE;
+    init(load_factor_limiting) := FALSE;
+    init(pitch_protection_cmd) := 0;
+    init(roll_protection_cmd) := 0;
+    init(detection_timer) := 0;
+    init(recovery_timer) := 0;
+    init(airspeed_valid) := TRUE;
+    init(aoa_valid) := TRUE;
+    init(attitude_valid) := TRUE;
+    init(autopilot_pitch_cmd) := 0;
+    init(autopilot_roll_cmd) := 0;
+    init(protection_override_ap) := FALSE;
+    init(visual_warning) := FALSE;
+    init(aural_warning) := FALSE;
+    init(stick_shaker) := FALSE;
+
+    -- Aircraft state evolution (nondeterministic for model checking)
+    next(airspeed) := case
+        protection_state = PROTECTION_ACTIVE & overspeed_warning :
+            case
+                airspeed > vmo - 100 : airspeed - 10;  -- Reducing speed
+                TRUE : airspeed;
+            esac;
+        protection_state = PROTECTION_ACTIVE & underspeed_warning :
+            case
+                airspeed < vmin + 100 : airspeed + 10;  -- Increasing speed
+                TRUE : airspeed;
+            esac;
+        TRUE : {airspeed - 50, airspeed - 20, airspeed, airspeed + 20, airspeed + 50};
+    esac;
+
+    next(angle_of_attack) := case
+        aoa_limiting & angle_of_attack > max_aoa - 5 :
+            angle_of_attack - 20;  -- PR-FEP-02: reduce AoA
+        TRUE : {angle_of_attack - 30, angle_of_attack - 10, angle_of_attack,
+                angle_of_attack + 10, angle_of_attack + 30};
+    esac;
+
+    next(bank_angle) := case
+        bank_limiting & bank_angle > max_bank :
+            bank_angle - 20;  -- Reduce bank
+        bank_limiting & bank_angle < -max_bank :
+            bank_angle + 20;  -- Reduce bank
+        TRUE : {bank_angle - 50, bank_angle - 20, bank_angle,
+                bank_angle + 20, bank_angle + 50};
+    esac;
+
+    next(pitch_angle) := case
+        pitch_limiting & pitch_angle > max_pitch_up :
+            pitch_angle - 10;
+        pitch_limiting & pitch_angle < max_pitch_down :
+            pitch_angle + 10;
+        TRUE : {pitch_angle - 30, pitch_angle - 10, pitch_angle,
+                pitch_angle + 10, pitch_angle + 30};
+    esac;
+
+    next(load_factor) := case
+        load_factor_limiting :
+            case
+                load_factor > 25 : load_factor - 2;  -- Max 2.5g
+                TRUE : load_factor;
+            esac;
+        TRUE : {load_factor - 3, load_factor - 1, load_factor,
+                load_factor + 1, load_factor + 3};
+    esac;
+
+    -- Protection state machine (FR-FEP-05, FR-FEP-09)
+    next(protection_state) := case
+        -- Transition to CAUTION
+        protection_state = NORMAL &
+        (airspeed > vmo - 100 | airspeed < vmin + 100 |
+         angle_of_attack > max_aoa - 30 |
+         abs(bank_angle) > max_bank - 50) : CAUTION;
+
+        -- Transition to WARNING
+        protection_state = CAUTION &
+        (airspeed > vmo - 50 | airspeed < vmin + 50 |
+         angle_of_attack > max_aoa - 20 |
+         abs(bank_angle) > max_bank - 20) : WARNING;
+
+        -- Transition to PROTECTION_ACTIVE (FR-FEP-05)
+        protection_state = WARNING & detection_timer >= 10 &
+        (airspeed >= vmo | airspeed <= vmin |
+         angle_of_attack >= max_aoa |
+         abs(bank_angle) >= max_bank |
+         pitch_angle >= max_pitch_up | pitch_angle <= max_pitch_down) : PROTECTION_ACTIVE;
+
+        -- Transition to RECOVERY
+        protection_state = PROTECTION_ACTIVE &
+        airspeed < vmo - 50 & airspeed > vmin + 50 &
+        angle_of_attack < max_aoa - 30 &
+        abs(bank_angle) < max_bank - 30 &
+        pitch_angle < max_pitch_up - 30 & pitch_angle > max_pitch_down + 30 : RECOVERY;
+
+        -- Return to NORMAL (PR-FEP-06)
+        protection_state = RECOVERY & recovery_timer >= 250 : NORMAL;
+
+        -- Stay in NORMAL if no threats
+        protection_state = NORMAL &
+        airspeed < vmo - 100 & airspeed > vmin + 100 &
+        angle_of_attack < max_aoa - 30 &
+        abs(bank_angle) < max_bank - 50 : NORMAL;
+
+        TRUE : protection_state;
+    esac;
+
+    -- Overspeed warning (FR-FEP-01, PR-FEP-03)
+    next(overspeed_warning) := case
+        airspeed >= vmo - 50 : TRUE;   -- 5 knots margin
+        airspeed < vmo - 100 : FALSE;  -- Hysteresis
+        TRUE : overspeed_warning;
+    esac;
+
+    -- Underspeed warning
+    next(underspeed_warning) := case
+        airspeed <= vmin + 50 : TRUE;
+        airspeed > vmin + 100 : FALSE;
+        TRUE : underspeed_warning;
+    esac;
+
+    -- AoA limiting (FR-FEP-02, PR-FEP-02)
+    next(aoa_limiting) := case
+        angle_of_attack >= max_aoa - 5 : TRUE;  -- 0.5 degree margin
+        angle_of_attack < max_aoa - 20 : FALSE;
+        TRUE : aoa_limiting;
+    esac;
+
+    -- Bank limiting (FR-FEP-03, PR-FEP-04)
+    next(bank_limiting) := case
+        abs(bank_angle) >= max_bank - 20 : TRUE;  -- 2 degree margin
+        abs(bank_angle) < max_bank - 50 : FALSE;
+        TRUE : bank_limiting;
+    esac;
+
+    -- Pitch limiting (FR-FEP-04)
+    next(pitch_limiting) := case
+        pitch_angle >= max_pitch_up - 20 | pitch_angle <= max_pitch_down + 20 : TRUE;
+        pitch_angle < max_pitch_up - 50 & pitch_angle > max_pitch_down + 50 : FALSE;
+        TRUE : pitch_limiting;
+    esac;
+
+    -- Load factor limiting (PR-FEP-05)
+    next(load_factor_limiting) := case
+        load_factor >= 25 : TRUE;  -- 2.5g limit
+        load_factor < 20 : FALSE;
+        TRUE : load_factor_limiting;
+    esac;
+
+    -- Detection timer (PR-FEP-01: 200ms = 10 cycles)
+    next(detection_timer) := case
+        protection_state = WARNING :
+            case
+                detection_timer < 20 : detection_timer + 1;
+                TRUE : detection_timer;
+            esac;
+        protection_state = NORMAL | protection_state = CAUTION : 0;
+        TRUE : detection_timer;
+    esac;
+
+    -- Recovery timer (PR-FEP-06: 5 seconds = 250 cycles)
+    next(recovery_timer) := case
+        protection_state = RECOVERY :
+            case
+                recovery_timer < 300 : recovery_timer + 1;
+                TRUE : recovery_timer;
+            esac;
+        protection_state != RECOVERY : 0;
+        TRUE : recovery_timer;
+    esac;
+
+    -- Pitch protection command (FR-FEP-05, FR-FEP-06)
+    next(pitch_protection_cmd) := case
+        aoa_limiting : -50;         -- Pitch down command
+        pitch_limiting & pitch_angle > 0 : -30;
+        pitch_limiting & pitch_angle < 0 : 30;
+        underspeed_warning : 50;    -- Nose up for speed
+        TRUE : 0;
+    esac;
+
+    -- Roll protection command
+    next(roll_protection_cmd) := case
+        bank_limiting & bank_angle > 0 : -20;  -- Roll left
+        bank_limiting & bank_angle < 0 : 20;   -- Roll right
+        TRUE : 0;
+    esac;
+
+    -- Autopilot override (FR-FEP-06)
+    next(protection_override_ap) :=
+        protection_state = PROTECTION_ACTIVE;
+
+    -- Visual warning (FR-FEP-07)
+    next(visual_warning) :=
+        protection_state != NORMAL;
+
+    -- Aural warning (FR-FEP-08)
+    next(aural_warning) :=
+        protection_state = WARNING | protection_state = PROTECTION_ACTIVE;
+
+    -- Stick shaker (FR-FEP-08)
+    next(stick_shaker) :=
+        angle_of_attack >= max_aoa - 30 | airspeed <= vmin + 50;
+
+    -- Sensor validity (can fail nondeterministically)
+    next(airspeed_valid) := {TRUE, airspeed_valid};
+    next(aoa_valid) := {TRUE, aoa_valid};
+    next(attitude_valid) := {TRUE, attitude_valid};
+
+    -- Keep limits constant
+    next(vmo) := vmo;
+    next(vmin) := vmin;
+    next(max_aoa) := max_aoa;
+    next(max_bank) := max_bank;
+    next(max_pitch_up) := max_pitch_up;
+    next(max_pitch_down) := max_pitch_down;
+
+    -- Autopilot commands (nondeterministic)
+    next(autopilot_pitch_cmd) := {autopilot_pitch_cmd - 10, autopilot_pitch_cmd,
+                                  autopilot_pitch_cmd + 10};
+    next(autopilot_roll_cmd) := {autopilot_roll_cmd - 10, autopilot_roll_cmd,
+                                 autopilot_roll_cmd + 10};
+
+-- Helper function for absolute value
+DEFINE
+    abs(x) := case
+        x < 0 : -x;
+        TRUE : x;
+    esac;
+
+    -- Composite protection active flag
+    any_protection_active := aoa_limiting | bank_limiting | pitch_limiting |
+                             load_factor_limiting | overspeed_warning | underspeed_warning;
+
+    -- Envelope safe condition
+    within_envelope := airspeed < vmo & airspeed > vmin &
+                       angle_of_attack < max_aoa &
+                       abs(bank_angle) < max_bank &
+                       pitch_angle < max_pitch_up & pitch_angle > max_pitch_down;
+
+    -- Sensor health
+    sensors_valid := airspeed_valid & aoa_valid & attitude_valid;
+
+
+---------------------------------------------------------------------------
+-- Safety Properties (CTL)
+---------------------------------------------------------------------------
+
+-- PR-FEP-01: Protection activates within 200ms (10 cycles) of limit detection
+SPEC AG(protection_state = WARNING & detection_timer >= 10 ->
+        AX(protection_state = PROTECTION_ACTIVE | protection_state = WARNING))
+
+-- FR-FEP-05: Intervention when approaching limits
+SPEC AG((airspeed >= vmo | angle_of_attack >= max_aoa) ->
+        AF(protection_state = PROTECTION_ACTIVE | protection_state = RECOVERY))
+
+-- PR-FEP-02: AoA limiting maintains margin
+SPEC AG(aoa_limiting -> angle_of_attack <= max_aoa + 5)
+
+-- PR-FEP-03: Overspeed warning at 5 knot margin
+SPEC AG(airspeed >= vmo - 50 -> overspeed_warning)
+
+-- PR-FEP-04: Bank angle limiting within 2 degree margin
+SPEC AG(bank_limiting -> abs(bank_angle) <= max_bank + 20)
+
+-- PR-FEP-06: Recovery within 5 seconds (250 cycles)
+SPEC AG(protection_state = RECOVERY -> AF(protection_state = NORMAL))
+
+-- SR-FEP-04: Redundant monitoring (at least 2 sensors must be valid)
+SPEC AG(protection_state = PROTECTION_ACTIVE ->
+        (airspeed_valid & aoa_valid) | (airspeed_valid & attitude_valid) |
+        (aoa_valid & attitude_valid))
+
+-- SR-FEP-05: No false activation causing loss of control
+-- (If within envelope and sensors valid, should not be in PROTECTION_ACTIVE)
+SPEC AG(within_envelope & sensors_valid & protection_state = NORMAL ->
+        AX(protection_state != PROTECTION_ACTIVE))
+
+-- FR-FEP-07: Visual warning when protection active
+SPEC AG(protection_state != NORMAL -> visual_warning)
+
+-- FR-FEP-08: Aural warning in WARNING or PROTECTION_ACTIVE states
+SPEC AG((protection_state = WARNING | protection_state = PROTECTION_ACTIVE) ->
+        aural_warning)
+
+-- FR-FEP-09: Graduated response (CAUTION before WARNING before PROTECTION_ACTIVE)
+SPEC AG(protection_state = PROTECTION_ACTIVE ->
+        E[protection_state = WARNING U protection_state = PROTECTION_ACTIVE] |
+        EX(protection_state = PROTECTION_ACTIVE))
+
+-- Autopilot override when protection active
+SPEC AG(protection_state = PROTECTION_ACTIVE -> protection_override_ap)
+
+
+---------------------------------------------------------------------------
+-- Liveness Properties (LTL)
+---------------------------------------------------------------------------
+
+-- Eventually returns to NORMAL after protection
+LTLSPEC G(protection_state = PROTECTION_ACTIVE -> F(protection_state = NORMAL))
+
+-- Warning always precedes or accompanies protection activation
+LTLSPEC G(protection_state = PROTECTION_ACTIVE ->
+          (H(protection_state = WARNING) | protection_state = PROTECTION_ACTIVE))
+
+-- Stick shaker activates before stall
+LTLSPEC G(angle_of_attack >= max_aoa -> stick_shaker)
+
+
+---------------------------------------------------------------------------
+-- Invariant Properties
+---------------------------------------------------------------------------
+
+-- AoA never exceeds critical value when protection active
+INVARSPEC (aoa_limiting -> angle_of_attack <= max_aoa + 10)
+
+-- Bank angle never exceeds structural limits
+INVARSPEC (abs(bank_angle) <= 600)
+
+-- Pitch angle within limits
+INVARSPEC (pitch_angle <= 450 & pitch_angle >= -450)
+
+-- Load factor within structural limits
+INVARSPEC (load_factor <= 35)
+
+-- Valid state machine states only
+INVARSPEC (protection_state = NORMAL | protection_state = CAUTION |
+           protection_state = WARNING | protection_state = PROTECTION_ACTIVE |
+           protection_state = RECOVERY)

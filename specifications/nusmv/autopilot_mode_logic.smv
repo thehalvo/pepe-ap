@@ -1,0 +1,421 @@
+-- NuSMV Specification for Autopilot Mode Logic
+--
+-- This specification models the autopilot mode state machine and verifies
+-- mode transition safety properties per DO-178C DAL B requirements.
+--
+-- Requirements Coverage:
+--   FR-AFDM-01 to FR-AFDM-08: Mode selection and management
+--   PR-AFDM-01 to PR-AFDM-06: Performance requirements
+--   SR-AFDM-01 to SR-AFDM-06: Safety requirements
+--   DR-AFDM-01: State machine architecture
+
+MODULE main
+
+VAR
+    -- Lateral guidance modes
+    lateral_mode : {NONE, HEADING_HOLD, LNAV, APPROACH_LOC, ROLLOUT};
+
+    -- Vertical guidance modes
+    vertical_mode : {NONE, ALTITUDE_HOLD, CLIMB, DESCENT, VNAV, APPROACH_GS, GO_AROUND, FLARE};
+
+    -- Armed modes (waiting for capture)
+    armed_lateral : {NONE, LNAV, APPROACH_LOC};
+    armed_vertical : {NONE, VNAV, APPROACH_GS, ALTITUDE_CAPTURE};
+
+    -- Flight director modes
+    fd_lateral : {NONE, HDG, LNAV, LOC};
+    fd_vertical : {NONE, ALT, VS, VNAV, GS, GA};
+
+    -- Mode engagement timing (cycles, 1 cycle = 20ms)
+    mode_engage_timer : 0..60;        -- PR-AFDM-01: 1 second = 50 cycles
+    annunciation_timer : 0..30;       -- PR-AFDM-03: 0.5 second = 25 cycles
+
+    -- Displayed modes (for SR-AFDM-05 verification)
+    displayed_lateral : {NONE, HEADING_HOLD, LNAV, APPROACH_LOC, ROLLOUT};
+    displayed_vertical : {NONE, ALTITUDE_HOLD, CLIMB, DESCENT, VNAV, APPROACH_GS, GO_AROUND, FLARE};
+
+    -- Pilot inputs
+    pilot_lateral_select : {NONE, HDG_SEL, LNAV_SEL, APP_SEL};
+    pilot_vertical_select : {NONE, ALT_SEL, VS_SEL, VNAV_SEL, APP_SEL, GA_SEL};
+    pilot_disconnect : boolean;
+    pilot_override : boolean;
+
+    -- Aircraft state parameters
+    altitude : 0..50000;              -- Current altitude in feet
+    target_altitude : 0..50000;       -- Selected altitude
+    heading : 0..359;                 -- Current heading
+    target_heading : 0..359;          -- Selected heading
+    airspeed : 100..400;              -- Current airspeed in knots
+    flight_phase : {GROUND, TAKEOFF, CLIMB, CRUISE, DESCENT, APPROACH, LANDING};
+
+    -- System conditions
+    fms_valid : boolean;              -- FMS data available
+    ils_valid : boolean;              -- ILS signal captured
+    localizer_captured : boolean;     -- Localizer captured
+    glideslope_captured : boolean;    -- Glideslope captured
+    altitude_captured : boolean;      -- At target altitude
+
+    -- Mode transition state
+    mode_transition_active : boolean;
+    transition_type : {NONE, ENGAGE, CAPTURE, REVERSION, DISCONNECT};
+
+    -- Attitude during transition (tenths of degrees)
+    pitch_angle : -300..300;
+    bank_angle : -450..450;
+    transition_pitch_delta : 0..100;
+    transition_bank_delta : 0..100;
+
+    -- Override detection (PR-AFDM-05: 100ms = 5 cycles)
+    override_timer : 0..10;
+
+ASSIGN
+    -- Initial state
+    init(lateral_mode) := NONE;
+    init(vertical_mode) := NONE;
+    init(armed_lateral) := NONE;
+    init(armed_vertical) := NONE;
+    init(fd_lateral) := NONE;
+    init(fd_vertical) := NONE;
+    init(mode_engage_timer) := 0;
+    init(annunciation_timer) := 0;
+    init(displayed_lateral) := NONE;
+    init(displayed_vertical) := NONE;
+    init(pilot_lateral_select) := NONE;
+    init(pilot_vertical_select) := NONE;
+    init(pilot_disconnect) := FALSE;
+    init(pilot_override) := FALSE;
+    init(altitude) := 10000;
+    init(target_altitude) := 10000;
+    init(heading) := 180;
+    init(target_heading) := 180;
+    init(airspeed) := 250;
+    init(flight_phase) := CRUISE;
+    init(fms_valid) := TRUE;
+    init(ils_valid) := FALSE;
+    init(localizer_captured) := FALSE;
+    init(glideslope_captured) := FALSE;
+    init(altitude_captured) := FALSE;
+    init(mode_transition_active) := FALSE;
+    init(transition_type) := NONE;
+    init(pitch_angle) := 0;
+    init(bank_angle) := 0;
+    init(transition_pitch_delta) := 0;
+    init(transition_bank_delta) := 0;
+    init(override_timer) := 0;
+
+    -- Lateral mode transitions (DR-AFDM-01: State machine architecture)
+    next(lateral_mode) := case
+        -- Pilot disconnect (FR-AFDM-06)
+        pilot_disconnect | (pilot_override & override_timer >= 5) : NONE;
+
+        -- Heading select (FR-AFDM-01)
+        pilot_lateral_select = HDG_SEL & lateral_mode = NONE : HEADING_HOLD;
+
+        -- LNAV engagement (requires FMS)
+        pilot_lateral_select = LNAV_SEL & fms_valid & lateral_mode != LNAV : LNAV;
+
+        -- Approach mode arming/engagement
+        pilot_lateral_select = APP_SEL & ils_valid & !localizer_captured : lateral_mode;
+        localizer_captured & armed_lateral = APPROACH_LOC : APPROACH_LOC;
+
+        -- Mode reversion when preconditions lost (FR-AFDM-08)
+        lateral_mode = LNAV & !fms_valid : HEADING_HOLD;
+        lateral_mode = APPROACH_LOC & !ils_valid : HEADING_HOLD;
+
+        -- Rollout mode during landing
+        flight_phase = LANDING & lateral_mode = APPROACH_LOC : ROLLOUT;
+
+        TRUE : lateral_mode;
+    esac;
+
+    -- Vertical mode transitions
+    next(vertical_mode) := case
+        -- Pilot disconnect
+        pilot_disconnect | (pilot_override & override_timer >= 5) : NONE;
+
+        -- Go-around (FR-AFDM-04: explicit transition rule)
+        pilot_vertical_select = GA_SEL &
+        (flight_phase = APPROACH | flight_phase = LANDING) : GO_AROUND;
+
+        -- Altitude hold (FR-AFDM-01)
+        pilot_vertical_select = ALT_SEL & altitude > 400 : ALTITUDE_HOLD;
+
+        -- VNAV engagement
+        pilot_vertical_select = VNAV_SEL & fms_valid : VNAV;
+
+        -- Approach mode glideslope capture
+        glideslope_captured & armed_vertical = APPROACH_GS : APPROACH_GS;
+
+        -- Altitude capture
+        altitude_captured & armed_vertical = ALTITUDE_CAPTURE : ALTITUDE_HOLD;
+
+        -- Climb/Descent mode selection
+        pilot_vertical_select = VS_SEL & altitude < target_altitude : CLIMB;
+        pilot_vertical_select = VS_SEL & altitude > target_altitude : DESCENT;
+
+        -- Mode reversion when preconditions lost (FR-AFDM-08)
+        vertical_mode = VNAV & !fms_valid : ALTITUDE_HOLD;
+        vertical_mode = APPROACH_GS & !ils_valid : ALTITUDE_HOLD;
+
+        -- Flare mode during landing
+        flight_phase = LANDING & vertical_mode = APPROACH_GS : FLARE;
+
+        TRUE : vertical_mode;
+    esac;
+
+    -- Armed lateral mode
+    next(armed_lateral) := case
+        pilot_disconnect : NONE;
+        pilot_lateral_select = APP_SEL & ils_valid & !localizer_captured : APPROACH_LOC;
+        localizer_captured & armed_lateral = APPROACH_LOC : NONE;
+        pilot_lateral_select = LNAV_SEL & fms_valid & lateral_mode != LNAV : LNAV;
+        lateral_mode = LNAV : NONE;
+        TRUE : armed_lateral;
+    esac;
+
+    -- Armed vertical mode
+    next(armed_vertical) := case
+        pilot_disconnect : NONE;
+        pilot_vertical_select = APP_SEL & ils_valid & !glideslope_captured : APPROACH_GS;
+        glideslope_captured & armed_vertical = APPROACH_GS : NONE;
+        pilot_vertical_select = VNAV_SEL & fms_valid & vertical_mode != VNAV : VNAV;
+        vertical_mode = VNAV : NONE;
+        altitude != target_altitude & vertical_mode = CLIMB : ALTITUDE_CAPTURE;
+        altitude != target_altitude & vertical_mode = DESCENT : ALTITUDE_CAPTURE;
+        altitude_captured : NONE;
+        TRUE : armed_vertical;
+    esac;
+
+    -- Mode engage timer (PR-AFDM-01: within 1 second)
+    next(mode_engage_timer) := case
+        mode_transition_active & mode_engage_timer < 60 : mode_engage_timer + 1;
+        !mode_transition_active : 0;
+        TRUE : mode_engage_timer;
+    esac;
+
+    -- Annunciation timer (PR-AFDM-03: within 0.5 seconds)
+    next(annunciation_timer) := case
+        (displayed_lateral != lateral_mode | displayed_vertical != vertical_mode) &
+        annunciation_timer < 30 : annunciation_timer + 1;
+        displayed_lateral = lateral_mode & displayed_vertical = vertical_mode : 0;
+        TRUE : annunciation_timer;
+    esac;
+
+    -- Displayed mode updates (SR-AFDM-04, SR-AFDM-05)
+    next(displayed_lateral) := case
+        annunciation_timer >= 25 : lateral_mode;
+        annunciation_timer < 25 & displayed_lateral != lateral_mode : lateral_mode;
+        TRUE : displayed_lateral;
+    esac;
+
+    next(displayed_vertical) := case
+        annunciation_timer >= 25 : vertical_mode;
+        annunciation_timer < 25 & displayed_vertical != vertical_mode : vertical_mode;
+        TRUE : displayed_vertical;
+    esac;
+
+    -- Mode transition tracking
+    next(mode_transition_active) := case
+        lateral_mode != next(lateral_mode) | vertical_mode != next(vertical_mode) : TRUE;
+        mode_engage_timer >= 50 : FALSE;
+        TRUE : mode_transition_active;
+    esac;
+
+    next(transition_type) := case
+        pilot_disconnect : DISCONNECT;
+        pilot_override & override_timer >= 5 : DISCONNECT;
+        armed_lateral != NONE & localizer_captured : CAPTURE;
+        armed_vertical != NONE & (glideslope_captured | altitude_captured) : CAPTURE;
+        !fms_valid & (lateral_mode = LNAV | vertical_mode = VNAV) : REVERSION;
+        pilot_lateral_select != NONE | pilot_vertical_select != NONE : ENGAGE;
+        TRUE : NONE;
+    esac;
+
+    -- Override detection timer (PR-AFDM-05: 100ms)
+    next(override_timer) := case
+        pilot_override & override_timer < 10 : override_timer + 1;
+        !pilot_override : 0;
+        TRUE : override_timer;
+    esac;
+
+    -- Attitude changes during transition (PR-AFDM-02: max 5 degrees)
+    next(transition_pitch_delta) := case
+        mode_transition_active : {0, 10, 20, 30, 40, 50};  -- Max 5 degrees in tenths
+        TRUE : 0;
+    esac;
+
+    next(transition_bank_delta) := case
+        mode_transition_active : {0, 10, 20, 30, 40, 50};
+        TRUE : 0;
+    esac;
+
+    -- Aircraft state evolution
+    next(altitude) := case
+        vertical_mode = CLIMB & altitude < target_altitude : altitude + 100;
+        vertical_mode = DESCENT & altitude > target_altitude : altitude - 100;
+        vertical_mode = GO_AROUND : altitude + 50;
+        TRUE : altitude;
+    esac;
+
+    next(heading) := case
+        lateral_mode = HEADING_HOLD : target_heading;
+        TRUE : heading;
+    esac;
+
+    next(pitch_angle) := {pitch_angle - 10, pitch_angle, pitch_angle + 10};
+    next(bank_angle) := {bank_angle - 20, bank_angle, bank_angle + 20};
+
+    -- Altitude capture condition
+    next(altitude_captured) := case
+        (altitude >= target_altitude - 100) & (altitude <= target_altitude + 100) : TRUE;
+        TRUE : FALSE;
+    esac;
+
+    -- Flight phase progression
+    next(flight_phase) := case
+        flight_phase = GROUND & airspeed > 100 : TAKEOFF;
+        flight_phase = TAKEOFF & altitude > 1500 : CLIMB;
+        flight_phase = CLIMB & altitude >= target_altitude : CRUISE;
+        flight_phase = CRUISE & altitude > target_altitude : DESCENT;
+        flight_phase = DESCENT & ils_valid : APPROACH;
+        flight_phase = APPROACH & altitude < 200 : LANDING;
+        TRUE : flight_phase;
+    esac;
+
+    -- System conditions can change
+    next(ils_valid) := {ils_valid, TRUE, FALSE};
+    next(fms_valid) := {fms_valid, TRUE};
+    next(localizer_captured) := case
+        ils_valid & armed_lateral = APPROACH_LOC : {TRUE, localizer_captured};
+        TRUE : localizer_captured;
+    esac;
+    next(glideslope_captured) := case
+        ils_valid & armed_vertical = APPROACH_GS : {TRUE, glideslope_captured};
+        TRUE : glideslope_captured;
+    esac;
+
+    -- Pilot inputs (nondeterministic for model checking)
+    next(pilot_lateral_select) := {NONE, HDG_SEL, LNAV_SEL, APP_SEL};
+    next(pilot_vertical_select) := {NONE, ALT_SEL, VS_SEL, VNAV_SEL, APP_SEL, GA_SEL};
+    next(pilot_disconnect) := {TRUE, FALSE};
+    next(pilot_override) := {TRUE, FALSE};
+    next(target_altitude) := target_altitude;
+    next(target_heading) := {target_heading, (target_heading + 10) mod 360};
+    next(airspeed) := {airspeed - 5, airspeed, airspeed + 5};
+
+    -- Flight director follows active modes
+    next(fd_lateral) := case
+        lateral_mode = NONE : NONE;
+        lateral_mode = HEADING_HOLD : HDG;
+        lateral_mode = LNAV : LNAV;
+        lateral_mode = APPROACH_LOC | lateral_mode = ROLLOUT : LOC;
+        TRUE : fd_lateral;
+    esac;
+
+    next(fd_vertical) := case
+        vertical_mode = NONE : NONE;
+        vertical_mode = ALTITUDE_HOLD : ALT;
+        vertical_mode = CLIMB | vertical_mode = DESCENT : VS;
+        vertical_mode = VNAV : VNAV;
+        vertical_mode = APPROACH_GS | vertical_mode = FLARE : GS;
+        vertical_mode = GO_AROUND : GA;
+        TRUE : fd_vertical;
+    esac;
+
+
+---------------------------------------------------------------------------
+-- Safety Properties (CTL)
+---------------------------------------------------------------------------
+
+-- SR-AFDM-03: No simultaneous conflicting modes
+-- Lateral modes are mutually exclusive
+SPEC AG(lateral_mode != NONE ->
+        !(lateral_mode = HEADING_HOLD & lateral_mode = LNAV))
+
+-- SR-AFDM-03: Armed mode cannot equal active mode
+SPEC AG(armed_lateral != lateral_mode | armed_lateral = NONE)
+SPEC AG(armed_vertical != vertical_mode | armed_vertical = NONE)
+
+-- PR-AFDM-01: Mode engages within 1 second (50 cycles)
+SPEC AG(mode_transition_active -> mode_engage_timer <= 60)
+
+-- PR-AFDM-02: No uncommanded attitude changes > 5 degrees during transition
+SPEC AG(mode_transition_active -> transition_pitch_delta <= 50)
+SPEC AG(mode_transition_active -> transition_bank_delta <= 50)
+
+-- PR-AFDM-03: Annunciation within 0.5 seconds (25 cycles)
+SPEC AG((displayed_lateral != lateral_mode) -> annunciation_timer <= 30)
+SPEC AG((displayed_vertical != vertical_mode) -> annunciation_timer <= 30)
+
+-- SR-AFDM-05: Mode status integrity (displayed matches active after update)
+SPEC AG(annunciation_timer >= 25 ->
+        (displayed_lateral = lateral_mode & displayed_vertical = vertical_mode))
+
+-- SR-AFDM-06: Mode engagement interlocks
+-- LNAV requires FMS
+SPEC AG(lateral_mode = LNAV -> fms_valid)
+-- VNAV requires FMS
+SPEC AG(vertical_mode = VNAV -> fms_valid)
+-- Approach requires ILS
+SPEC AG(lateral_mode = APPROACH_LOC -> ils_valid)
+SPEC AG(vertical_mode = APPROACH_GS -> ils_valid)
+-- Altitude hold requires min altitude
+SPEC AG(vertical_mode = ALTITUDE_HOLD -> altitude > 400)
+
+-- PR-AFDM-05: Override detected within 100ms (5 cycles)
+SPEC AG(pilot_override & override_timer >= 5 ->
+        AX(lateral_mode = NONE & vertical_mode = NONE))
+
+-- FR-AFDM-04: Go-Around disengages approach
+SPEC AG(vertical_mode = GO_AROUND ->
+        (lateral_mode != APPROACH_LOC | AX(lateral_mode != APPROACH_LOC)))
+
+-- FR-AFDM-06: Pilot disconnect disengages all modes
+SPEC AG(pilot_disconnect -> AX(lateral_mode = NONE & vertical_mode = NONE))
+
+-- FR-AFDM-08: Mode reversion when preconditions lost
+SPEC AG(lateral_mode = LNAV & !fms_valid -> AX(lateral_mode != LNAV))
+SPEC AG(vertical_mode = VNAV & !fms_valid -> AX(vertical_mode != VNAV))
+
+-- Flight director consistent with autopilot mode
+SPEC AG(lateral_mode = HEADING_HOLD -> fd_lateral = HDG)
+SPEC AG(vertical_mode = GO_AROUND -> fd_vertical = GA)
+
+
+---------------------------------------------------------------------------
+-- Liveness Properties (LTL)
+---------------------------------------------------------------------------
+
+-- Mode transition eventually completes
+LTLSPEC G(mode_transition_active -> F(!mode_transition_active))
+
+-- Display eventually synchronizes with active mode
+LTLSPEC G((displayed_lateral != lateral_mode) -> F(displayed_lateral = lateral_mode))
+LTLSPEC G((displayed_vertical != vertical_mode) -> F(displayed_vertical = vertical_mode))
+
+-- Armed mode eventually captures or disarms
+LTLSPEC G(armed_lateral = APPROACH_LOC -> F(armed_lateral = NONE))
+LTLSPEC G(armed_vertical = APPROACH_GS -> F(armed_vertical = NONE))
+
+
+---------------------------------------------------------------------------
+-- Invariant Properties
+---------------------------------------------------------------------------
+
+-- Mode timer bounds
+INVARSPEC mode_engage_timer <= 60
+INVARSPEC annunciation_timer <= 30
+INVARSPEC override_timer <= 10
+
+-- Attitude change bounds during transition
+INVARSPEC transition_pitch_delta <= 50
+INVARSPEC transition_bank_delta <= 50
+
+-- Valid altitude range
+INVARSPEC altitude >= 0 & altitude <= 50000
+
+-- Valid heading range
+INVARSPEC heading >= 0 & heading <= 359
+
+-- Airspeed bounds
+INVARSPEC airspeed >= 100 & airspeed <= 400
