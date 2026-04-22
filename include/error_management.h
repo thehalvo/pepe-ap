@@ -43,7 +43,8 @@ enum class Subsystem {
     REDUNDANCY_MANAGEMENT,  // Redundancy management errors
     FAULT_DETECTION,        // Fault detection errors
     HARDWARE_INTERFACE,     // Hardware interface errors
-    RTOS                    // Real Time Operating System scheduling and timing
+    RTOS,                   // Real Time Operating System scheduling and timing
+    CERTIFICATION           // Certification and verification tools
 };
 
 /**

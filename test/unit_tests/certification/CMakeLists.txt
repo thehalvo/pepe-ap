@@ -234,3 +234,28 @@ set_tests_properties(IVVTrackingSystemTest PROPERTIES
 
 # Add to certification tests target
 add_dependencies(certification_tests ivv_tracking_system_test)
+
+# Create the automated test case generator test executable (VR-FCC-02, CR-SW-01, CR-SW-08)
+add_executable(automated_test_case_generator_test
+    automated_test_case_generator_test.cpp
+)
+
+# Link automated test case generator test
+target_link_libraries(automated_test_case_generator_test
+    PRIVATE
+    autopilot_system
+    gtest
+    gtest_main
+    pthread
+)
+
+# Add automated test case generator test to CTest
+add_test(NAME AutomatedTestCaseGeneratorTest COMMAND automated_test_case_generator_test)
+
+# Set test properties for automated test case generator
+set_tests_properties(AutomatedTestCaseGeneratorTest PROPERTIES
+    LABELS "certification;mcdc;test-generation;VR-FCC-02;CR-SW-01;CR-SW-08"
+)
+
+# Add to certification tests target
+add_dependencies(certification_tests automated_test_case_generator_test)

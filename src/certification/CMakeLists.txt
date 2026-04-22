@@ -3,6 +3,7 @@ set(CERTIFICATION_SOURCES
     automated_certification_report_builder.cpp
     automated_coverage_report_generator.cpp
     automated_requirements_coverage_reporter.cpp
+    automated_test_case_generator.cpp
     certification_authority_liaison.cpp
     coverage_rtm_integration.cpp
     do178c_decision_coverage_tool.cpp
