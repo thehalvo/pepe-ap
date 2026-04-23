@@ -532,3 +532,31 @@ set_tests_properties(MultiCoreTimingAnalysisTest PROPERTIES
     TIMEOUT 180
     LABELS "wcet;multicore;timing;interference;dr-fcc-04;cr-pt-05;cast-32a;do178c"
 )
+
+# Quantitative Safety Analysis Tests (ARP4761, CR-SYS-03, CR-SYS-04, CR-SYS-05)
+add_executable(quantitative_safety_analysis_test
+    quantitative_safety_analysis_test.cpp
+)
+
+target_include_directories(quantitative_safety_analysis_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(quantitative_safety_analysis_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+    Eigen3::Eigen
+)
+
+add_test(NAME QuantitativeSafetyAnalysisTest COMMAND quantitative_safety_analysis_test)
+
+set_tests_properties(QuantitativeSafetyAnalysisTest PROPERTIES
+    TIMEOUT 300
+    LABELS "safety;arp4761;markov;monte-carlo;fpta;cr-sys-03;cr-sys-04;cr-sys-05;arp4754a"
+)

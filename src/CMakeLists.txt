@@ -127,6 +127,8 @@ add_library(autopilot_system STATIC
     ssa_artifact_generator_complete.cpp
     # SSA documentation generator
     ssa_documentation_generator.cpp
+    # Quantitative probabilistic safety analysis (ARP4761)
+    quantitative_safety_analysis.cpp
     # Certification package generator
     certification_package_generator.cpp
     # Certification dashboard
@@ -173,6 +175,9 @@ endif()
 
 # Find CURL for external defect tracking integration
 find_package(CURL REQUIRED)
+
+# Find Eigen for matrix operations in quantitative safety analysis
+find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 
 # Find libzip for package generation
 find_package(PkgConfig REQUIRED)
@@ -232,6 +237,8 @@ target_link_libraries(autopilot_system
     Boost::system
     Boost::thread
     ${JSONCPP_LIBRARIES}
+    # Eigen for quantitative safety analysis matrix operations
+    Eigen3::Eigen
 )
 
 # Set include directories for users of this library
