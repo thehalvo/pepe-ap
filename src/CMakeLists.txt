@@ -158,6 +158,10 @@ add_library(autopilot_system STATIC
     rtos/rtos_time_synchronization.cpp
     rtos/qnx_rtos_time_synchronization.cpp
     rtos/vxworks_rtos_time_synchronization.cpp
+    # RTOS kernel bindings for SafeRTOS, VxWorks, QNX Neutrino (DR-FCC-04, DR-FCC-01, SR-FCC-05)
+    rtos/safertos_kernel_binding.cpp
+    rtos/vxworks_kernel_binding.cpp
+    rtos/qnx_kernel_binding.cpp
 )
 
 # Find required external libraries for certification artifacts

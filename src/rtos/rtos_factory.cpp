@@ -8,6 +8,11 @@
 
 namespace ap {
 
+// Forward declarations for RTOS system factory functions
+extern RTOSSystemInterface* createSafeRTOSSystem(const AutopilotRTOSConfig& config);
+extern RTOSSystemInterface* createVxWorksSystem(const AutopilotRTOSConfig& config);
+extern RTOSSystemInterface* createQNXNeutrinoSystem(const AutopilotRTOSConfig& config);
+
 /**
  * @brief RTOS Factory implementation
  * 
@@ -119,7 +124,7 @@ public:
 
     /**
      * @brief Check if an RTOS is available
-     * 
+     *
      * @param name RTOS name
      * @return bool True if RTOS is available
      */
@@ -131,6 +136,58 @@ public:
             }
         }
         return false;
+    }
+
+    /**
+     * @brief Create a specific RTOS by name
+     *
+     * Allows explicit selection of RTOS implementation regardless of
+     * configuration settings. This is useful for testing specific
+     * RTOS implementations or when the application requires a
+     * particular RTOS for certification purposes.
+     *
+     * Supported names:
+     *   "SafeRTOS"      : DO-178C DAL A certified FreeRTOS derivative
+     *   "VxWorks"       : Wind River DO-178C DAL A certified RTOS
+     *   "QNX Neutrino"  : BlackBerry QNX DO-178C DAL A certified microkernel
+     *
+     * @param name RTOS name
+     * @param config RTOS configuration
+     * @return RTOSSystemInterface* RTOS system interface or nullptr if not available
+     */
+    RTOSSystemInterface* createRTOSByName(const std::string& name,
+                                          const AutopilotRTOSConfig& config) {
+        AP_LOG_INFO(Subsystem::RTOS,
+            "Creating RTOS by name: " + name);
+
+        if (name == "SafeRTOS") {
+            return createSafeRTOSSystem(config);
+        } else if (name == "VxWorks") {
+            return createVxWorksSystem(config);
+        } else if (name == "QNX Neutrino" || name == "QNX") {
+            return createQNXNeutrinoSystem(config);
+        }
+
+        AP_LOG_ERROR(Subsystem::RTOS,
+            "Unknown RTOS name: " + name + ". Supported: SafeRTOS, VxWorks, QNX Neutrino");
+        return nullptr;
+    }
+
+    /**
+     * @brief Get the detected platform type
+     *
+     * @return std::string Platform type name
+     */
+    std::string getDetectedPlatform() const {
+#if defined(SAFERTOS) || defined(__SAFERTOS__)
+        return "SafeRTOS";
+#elif defined(__VXWORKS__) || defined(VXWORKS)
+        return "VxWorks";
+#elif defined(__QNX__) || defined(__QNXNTO__)
+        return "QNX Neutrino";
+#else
+        return "Simulation";
+#endif
     }
 
 private:
@@ -164,32 +221,44 @@ class GenericRTOSSystem;
 
 /**
  * @brief Create a SafeRTOS instance
- * 
+ *
  * @param config RTOS configuration
  * @return RTOSSystemInterface* RTOS system interface
  */
 RTOSSystemInterface* RTOSFactory::createSafeRTOS(const AutopilotRTOSConfig& config) {
     AP_LOG_INFO(Subsystem::RTOS, "Creating SafeRTOS instance");
-    
-    // SafeRTOS implementation would be created here
-    // For now, return nullptr as the actual implementation would be vendor-specific
-    AP_LOG_ERROR(Subsystem::RTOS, "SafeRTOS implementation not available");
-    return nullptr;
+
+    // Create SafeRTOS system using the kernel binding implementation
+    // This provides DO-178C DAL A compliant RTOS functionality
+    return createSafeRTOSSystem(config);
 }
 
 /**
  * @brief Create a generic RTOS instance
- * 
+ *
+ * Detects the current platform and creates the appropriate RTOS implementation.
+ * Supports VxWorks and QNX Neutrino for dynamic allocation configurations.
+ *
  * @param config RTOS configuration
  * @return RTOSSystemInterface* RTOS system interface
  */
 RTOSSystemInterface* RTOSFactory::createGenericRTOS(const AutopilotRTOSConfig& config) {
     AP_LOG_INFO(Subsystem::RTOS, "Creating generic RTOS instance");
-    
-    // Generic RTOS implementation would be created here
-    // For now, return nullptr as the actual implementation would be vendor-specific
-    AP_LOG_ERROR(Subsystem::RTOS, "Generic RTOS implementation not available");
-    return nullptr;
+
+    // Detect platform and create appropriate RTOS implementation
+#if defined(__VXWORKS__) || defined(VXWORKS)
+    AP_LOG_INFO(Subsystem::RTOS, "Detected VxWorks platform");
+    return createVxWorksSystem(config);
+#elif defined(__QNX__) || defined(__QNXNTO__)
+    AP_LOG_INFO(Subsystem::RTOS, "Detected QNX Neutrino platform");
+    return createQNXNeutrinoSystem(config);
+#else
+    // For simulation or testing on non-RTOS platforms,
+    // default to VxWorks simulation mode
+    AP_LOG_INFO(Subsystem::RTOS,
+        "No native RTOS detected, using VxWorks simulation mode");
+    return createVxWorksSystem(config);
+#endif
 }
 
 /**
