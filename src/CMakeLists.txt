@@ -162,6 +162,17 @@ add_library(autopilot_system STATIC
     rtos/safertos_kernel_binding.cpp
     rtos/vxworks_kernel_binding.cpp
     rtos/qnx_kernel_binding.cpp
+    # TCAS system components (IR-FCC-01, SR-SIF-06)
+    ../src/tcas_system/tcas_interface.cpp
+    ../src/tcas_system/tcas_transponder_sensor.cpp
+    ../src/tcas_system/tcas_threat_assessment.cpp
+    ../src/tcas_system/tcas_display_interface.cpp
+    ../src/tcas_system/tcas_performance_monitor.cpp
+    # Datalink components: CPDLC, ACARS, ADS-B (IR-FCC-01, FR-SIF-08, DR-FCC-01)
+    datalink/cpdlc_system.cpp
+    datalink/acars_system.cpp
+    datalink/adsb_system.cpp
+    datalink/datalink_autopilot_integration.cpp
 )
 
 # Find required external libraries for certification artifacts

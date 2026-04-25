@@ -560,3 +560,30 @@ set_tests_properties(QuantitativeSafetyAnalysisTest PROPERTIES
     TIMEOUT 300
     LABELS "safety;arp4761;markov;monte-carlo;fpta;cr-sys-03;cr-sys-04;cr-sys-05;arp4754a"
 )
+
+# ADS-B System Tests (IR-FCC-01, FR-SIF-08, SR-SIF-06, DR-FCC-01)
+add_executable(adsb_system_test
+    adsb_system_test.cpp
+)
+
+target_include_directories(adsb_system_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(adsb_system_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+)
+
+add_test(NAME ADSBSystemTest COMMAND adsb_system_test)
+
+set_tests_properties(ADSBSystemTest PROPERTIES
+    TIMEOUT 180
+    LABELS "adsb;surveillance;cns;do260b;ir-fcc-01;fr-sif-08;sr-sif-06;dr-fcc-01;do178c"
+)
