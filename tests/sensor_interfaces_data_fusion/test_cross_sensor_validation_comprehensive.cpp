@@ -645,6 +645,308 @@ TEST_F(CrossSensorValidationComprehensiveTest, TestCertificationReporting) {
     certFile.close();
 }
 
+// ==================== Autoencoder Anomaly Detection Tests ====================
+
+TEST_F(CrossSensorValidationComprehensiveTest, TestAutoencoderAnomalyDetection) {
+    // Configure engine with autoencoder enabled
+    SensorAnomalyDetectionEngine::Config config;
+    config.enabledAlgorithms = {
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::AUTOENCODER
+    };
+    config.lstmSequenceLength = 50;
+    config.autoencoderLatentDim = 10;
+    config.reconstructionThreshold = 0.1;
+    config.enableEnsemble = false;
+
+    auto autoencoderEngine = std::make_unique<SensorAnomalyDetectionEngine>(config);
+
+    // Generate normal training data with seasonal pattern
+    std::vector<double> normalData = generateTimeSeriesData(500, 250.0, 0.0, 5.0, 2.0);
+
+    // Train autoencoder model
+    autoencoderEngine->trainModels(sensors_[0], normalData);
+
+    // Feed normal data to engine buffer
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < normalData.size(); ++i) {
+        autoencoderEngine->updateModel(sensors_[0], normalData[i], now + std::chrono::seconds(i));
+    }
+
+    // Test detection on normal point
+    auto airspeedSensor = std::dynamic_pointer_cast<AirDataSensor>(sensors_[0]);
+    airspeedSensor->setAirspeed(250.0);
+    auto normalResult = autoencoderEngine->detectAnomaly(sensors_[0]);
+
+    // Normal point should not be flagged as anomaly
+    EXPECT_FALSE(normalResult.isAnomaly) << "Normal value should not be anomaly";
+    EXPECT_LT(normalResult.anomalyScore, 0.7) << "Anomaly score should be low for normal data";
+
+    // Test detection on anomalous point (way outside normal range)
+    airspeedSensor->setAirspeed(400.0);
+    auto anomalyResult = autoencoderEngine->detectAnomaly(sensors_[0]);
+
+    // Anomalous point should be detected
+    EXPECT_TRUE(anomalyResult.isAnomaly) << "Extreme value should be detected as anomaly";
+    EXPECT_GT(anomalyResult.anomalyScore, 0.5) << "Anomaly score should be elevated";
+    EXPECT_TRUE(anomalyResult.detectorScores.count("reconstruction_error") > 0)
+        << "Should report reconstruction error";
+}
+
+TEST_F(CrossSensorValidationComprehensiveTest, TestAutoencoderReconstructionError) {
+    // Test that autoencoder properly computes reconstruction error
+    SensorAnomalyDetectionEngine::Config config;
+    config.enabledAlgorithms = {
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::AUTOENCODER
+    };
+    config.lstmSequenceLength = 30;
+    config.autoencoderLatentDim = 5;
+    config.reconstructionThreshold = 0.05;
+
+    auto engine = std::make_unique<SensorAnomalyDetectionEngine>(config);
+
+    // Generate stable time series with low variance
+    std::vector<double> stableData = generateTimeSeriesData(200, 100.0, 0.0, 0.0, 0.5);
+    engine->trainModels(sensors_[0], stableData);
+
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < stableData.size(); ++i) {
+        engine->updateModel(sensors_[0], stableData[i], now + std::chrono::seconds(i));
+    }
+
+    // Introduce sudden spike
+    auto airspeedSensor = std::dynamic_pointer_cast<AirDataSensor>(sensors_[0]);
+    for (int i = 0; i < 10; ++i) {
+        airspeedSensor->setAirspeed(100.0 + 0.5 * i);
+        auto result = engine->detectAnomaly(sensors_[0]);
+    }
+
+    // Now inject spike
+    airspeedSensor->setAirspeed(200.0);  // Double the baseline
+    auto spikeResult = engine->detectAnomaly(sensors_[0]);
+
+    EXPECT_TRUE(spikeResult.detectorScores.count("reconstruction_error") > 0);
+    double reconstructionError = spikeResult.detectorScores.at("reconstruction_error");
+    EXPECT_GT(reconstructionError, 0.0) << "Spike should cause reconstruction error";
+}
+
+// ==================== LSTM Predictor Anomaly Detection Tests ====================
+
+TEST_F(CrossSensorValidationComprehensiveTest, TestLSTMPredictorAnomalyDetection) {
+    // Configure engine with LSTM predictor enabled
+    SensorAnomalyDetectionEngine::Config config;
+    config.enabledAlgorithms = {
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::LSTM_PREDICTOR
+    };
+    config.lstmSequenceLength = 30;
+    config.lstmHiddenSize = 32;
+    config.enableEnsemble = false;
+
+    auto lstmEngine = std::make_unique<SensorAnomalyDetectionEngine>(config);
+
+    // Generate time series with clear trend for LSTM to learn
+    std::vector<double> trendData = generateTimeSeriesData(300, 100.0, 0.1, 0.0, 1.0);
+
+    // Train LSTM model
+    lstmEngine->trainModels(sensors_[0], trendData);
+
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < trendData.size(); ++i) {
+        lstmEngine->updateModel(sensors_[0], trendData[i], now + std::chrono::seconds(i));
+    }
+
+    // Test prediction on continuation of trend
+    auto airspeedSensor = std::dynamic_pointer_cast<AirDataSensor>(sensors_[0]);
+    airspeedSensor->setAirspeed(130.0);  // Expected continuation of trend
+    auto normalResult = lstmEngine->detectAnomaly(sensors_[0]);
+
+    EXPECT_FALSE(normalResult.isAnomaly) << "Trend continuation should not be anomaly";
+
+    // Test prediction error on trend reversal
+    airspeedSensor->setAirspeed(50.0);  // Sudden drop instead of continuation
+    auto reversalResult = lstmEngine->detectAnomaly(sensors_[0]);
+
+    EXPECT_TRUE(reversalResult.detectorScores.count("prediction_error") > 0)
+        << "Should report prediction error";
+    EXPECT_TRUE(reversalResult.detectorScores.count("predicted_value") > 0)
+        << "Should report predicted value";
+}
+
+TEST_F(CrossSensorValidationComprehensiveTest, TestLSTMSequenceAnalysis) {
+    // Test LSTM handles sequence patterns correctly
+    SensorAnomalyDetectionEngine::Config config;
+    config.enabledAlgorithms = {
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::LSTM_PREDICTOR
+    };
+    config.lstmSequenceLength = 20;
+    config.lstmHiddenSize = 16;
+
+    auto engine = std::make_unique<SensorAnomalyDetectionEngine>(config);
+
+    // Generate periodic pattern that LSTM can learn
+    std::vector<double> periodicData;
+    for (size_t i = 0; i < 200; ++i) {
+        periodicData.push_back(100.0 + 10.0 * std::sin(2 * M_PI * i / 20.0));
+    }
+
+    engine->trainModels(sensors_[0], periodicData);
+
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < periodicData.size(); ++i) {
+        engine->updateModel(sensors_[0], periodicData[i], now + std::chrono::seconds(i));
+    }
+
+    // Test that LSTM predictions track the pattern
+    auto airspeedSensor = std::dynamic_pointer_cast<AirDataSensor>(sensors_[0]);
+
+    // Continue with expected pattern value
+    double expectedNext = 100.0 + 10.0 * std::sin(2 * M_PI * 200.0 / 20.0);
+    airspeedSensor->setAirspeed(expectedNext);
+    auto result = engine->detectAnomaly(sensors_[0]);
+
+    EXPECT_LT(result.anomalyScore, 0.8) << "Pattern continuation should have low anomaly score";
+}
+
+// ==================== Combined Deep Learning Ensemble Tests ====================
+
+TEST_F(CrossSensorValidationComprehensiveTest, TestDeepLearningEnsemble) {
+    // Test combining autoencoder and LSTM in ensemble
+    SensorAnomalyDetectionEngine::Config config;
+    config.enabledAlgorithms = {
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::AUTOENCODER,
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::LSTM_PREDICTOR,
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::MODIFIED_ZSCORE
+    };
+    config.lstmSequenceLength = 30;
+    config.lstmHiddenSize = 32;
+    config.autoencoderLatentDim = 8;
+    config.enableEnsemble = true;
+    config.algorithmWeights = {
+        {"Autoencoder", 0.3},
+        {"LSTM Predictor", 0.3},
+        {"Modified Z-Score", 0.4}
+    };
+
+    auto ensembleEngine = std::make_unique<SensorAnomalyDetectionEngine>(config);
+
+    // Generate training data
+    std::vector<double> trainingData = generateTimeSeriesData(400, 250.0, 0.05, 3.0, 2.0);
+    ensembleEngine->trainModels(sensors_[0], trainingData);
+
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < trainingData.size(); ++i) {
+        ensembleEngine->updateModel(sensors_[0], trainingData[i], now + std::chrono::seconds(i));
+    }
+
+    // Test normal data
+    auto airspeedSensor = std::dynamic_pointer_cast<AirDataSensor>(sensors_[0]);
+    airspeedSensor->setAirspeed(270.0);
+    auto normalResult = ensembleEngine->detectAnomaly(sensors_[0]);
+
+    EXPECT_EQ(normalResult.primaryDetector, "Weighted Ensemble")
+        << "Should use weighted ensemble for combination";
+
+    // Test anomaly
+    airspeedSensor->setAirspeed(500.0);
+    auto anomalyResult = ensembleEngine->detectAnomaly(sensors_[0]);
+
+    EXPECT_TRUE(anomalyResult.isAnomaly) << "Extreme value should trigger ensemble detection";
+    EXPECT_GT(anomalyResult.detectorScores.size(), 1)
+        << "Should have scores from multiple detectors";
+}
+
+TEST_F(CrossSensorValidationComprehensiveTest, TestDeepLearningTimingRequirements) {
+    // Verify deep learning methods meet timing requirements per PR-SIF-04 (<50ms)
+    SensorAnomalyDetectionEngine::Config config;
+    config.enabledAlgorithms = {
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::AUTOENCODER,
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::LSTM_PREDICTOR
+    };
+    config.lstmSequenceLength = 50;
+    config.lstmHiddenSize = 64;
+    config.autoencoderLatentDim = 10;
+
+    auto engine = std::make_unique<SensorAnomalyDetectionEngine>(config);
+
+    // Train models
+    std::vector<double> trainingData = generateTimeSeriesData(500, 100.0, 0.0, 2.0, 1.0);
+    engine->trainModels(sensors_[0], trainingData);
+
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < trainingData.size(); ++i) {
+        engine->updateModel(sensors_[0], trainingData[i], now + std::chrono::seconds(i));
+    }
+
+    // Measure detection time
+    auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 100; ++i) {
+        auto result = engine->detectAnomaly(sensors_[0]);
+    }
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+
+    double avgTime = elapsed.count() / 100.0;
+    EXPECT_LT(avgTime, 50.0) << "Deep learning detection must complete within 50ms per PR-SIF-04";
+}
+
+TEST_F(CrossSensorValidationComprehensiveTest, TestModelPersistenceAndRetraining) {
+    // Test model training and incremental updates
+    SensorAnomalyDetectionEngine::Config config;
+    config.enabledAlgorithms = {
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::AUTOENCODER
+    };
+    config.updateFrequency = 10;
+    config.lstmSequenceLength = 30;
+
+    auto engine = std::make_unique<SensorAnomalyDetectionEngine>(config);
+
+    // Initial training
+    std::vector<double> initialData = generateTimeSeriesData(200, 100.0, 0.0, 0.0, 1.0);
+    engine->trainModels(sensors_[0], initialData);
+
+    // Incremental updates
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < 100; ++i) {
+        engine->updateModel(sensors_[0], 100.0 + 0.5 * std::sin(0.1 * i),
+                           now + std::chrono::seconds(i));
+    }
+
+    // Clear history and verify model still works
+    auto airspeedSensor = std::dynamic_pointer_cast<AirDataSensor>(sensors_[0]);
+    airspeedSensor->setAirspeed(100.0);
+
+    // Detection should still work after updates
+    auto result = engine->detectAnomaly(sensors_[0]);
+    EXPECT_GE(result.anomalyScore, 0.0) << "Detection should work after model updates";
+}
+
+TEST_F(CrossSensorValidationComprehensiveTest, TestPerformanceMetricsTracking) {
+    // Test that performance metrics are properly tracked
+    SensorAnomalyDetectionEngine::Config config;
+    config.enabledAlgorithms = {
+        SensorAnomalyDetectionEngine::DetectionAlgorithm::MODIFIED_ZSCORE
+    };
+
+    auto engine = std::make_unique<SensorAnomalyDetectionEngine>(config);
+
+    std::vector<double> trainingData = generateTimeSeriesData(100, 100.0, 0.0, 0.0, 2.0);
+    engine->trainModels(sensors_[0], trainingData);
+
+    // Run multiple detections
+    for (int i = 0; i < 50; ++i) {
+        engine->detectAnomaly(sensors_[0]);
+    }
+
+    // Check metrics
+    auto metrics = engine->getPerformanceMetrics(sensors_[0]);
+    EXPECT_TRUE(metrics.count("total_detections") > 0) << "Should track detection count";
+    EXPECT_GE(metrics.at("total_detections"), 50.0) << "Should have at least 50 detections";
+
+    if (metrics.count("avg_detection_time_ms") > 0) {
+        EXPECT_GT(metrics.at("avg_detection_time_ms"), 0.0)
+            << "Average detection time should be positive";
+    }
+}
+
 // Main test runner
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);

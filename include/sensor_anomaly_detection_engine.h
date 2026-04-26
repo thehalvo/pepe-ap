@@ -425,6 +425,15 @@ private:
         const ARIMAModel& model,
         const std::vector<double>& history);
 
+    // Model training methods
+    void trainAutoencoderModel(
+        const std::string& sensorName,
+        const std::vector<double>& trainingData);
+
+    void trainLSTMModel(
+        const std::string& sensorName,
+        const std::vector<double>& trainingData);
+
     // Utility functions
     std::vector<size_t> findKNearestNeighbors(
         size_t pointIdx,
