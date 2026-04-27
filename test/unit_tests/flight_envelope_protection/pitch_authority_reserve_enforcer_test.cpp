@@ -474,5 +474,164 @@ TEST_F(PitchAuthorityReserveEnforcerTest, ConcurrentAccessToStatus) {
     EXPECT_EQ(success_count.load(), 1000);
 }
 
+// ============================================================================
+// HYSTERESIS DEADBAND API TESTS (DR-FEP-02)
+// ============================================================================
+
+TEST_F(PitchAuthorityReserveEnforcerTest, DefaultHysteresisConfiguration) {
+    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Verify default hysteresis configuration matches documented values
+    HysteresisConfiguration config = enforcer_->getHysteresis();
+
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 2.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 2.0);
+    EXPECT_EQ(config.min_enforcement_duration_ms.count(), 500);
+    EXPECT_DOUBLE_EQ(config.enforcement_rate_limit, 0.1);
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, SetHysteresisValidValues) {
+    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Test setting valid entry/exit offsets
+    EXPECT_TRUE(enforcer_->setHysteresis(3.0, 4.0));
+
+    HysteresisConfiguration config = enforcer_->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 3.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 4.0);
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, SetHysteresisRejectsNegativeValues) {
+    // Negative offsets should be rejected
+    EXPECT_FALSE(enforcer_->setHysteresis(-1.0, 2.0));
+    EXPECT_FALSE(enforcer_->setHysteresis(2.0, -1.0));
+
+    // Verify original values unchanged
+    HysteresisConfiguration config = enforcer_->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 2.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 2.0);
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, SetHysteresisRejectsExcessiveValues) {
+    // Values above 10% should be rejected
+    EXPECT_FALSE(enforcer_->setHysteresis(15.0, 2.0));
+    EXPECT_FALSE(enforcer_->setHysteresis(2.0, 12.0));
+
+    // Verify original values unchanged
+    HysteresisConfiguration config = enforcer_->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 2.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 2.0);
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, ConfigureHysteresisFullConfiguration) {
+    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Test full hysteresis configuration
+    HysteresisConfiguration new_config;
+    new_config.entry_offset_pct = 1.5;
+    new_config.exit_offset_pct = 3.5;
+    new_config.min_enforcement_duration_ms = std::chrono::milliseconds(750);
+    new_config.enforcement_rate_limit = 0.2;
+
+    EXPECT_TRUE(enforcer_->configureHysteresis(new_config));
+
+    HysteresisConfiguration applied = enforcer_->getHysteresis();
+    EXPECT_DOUBLE_EQ(applied.entry_offset_pct, 1.5);
+    EXPECT_DOUBLE_EQ(applied.exit_offset_pct, 3.5);
+    EXPECT_EQ(applied.min_enforcement_duration_ms.count(), 750);
+    EXPECT_DOUBLE_EQ(applied.enforcement_rate_limit, 0.2);
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, ConfigureHysteresisRejectsInvalidDuration) {
+    // Duration below 100ms should be rejected
+    HysteresisConfiguration invalid_config;
+    invalid_config.entry_offset_pct = 2.0;
+    invalid_config.exit_offset_pct = 2.0;
+    invalid_config.min_enforcement_duration_ms = std::chrono::milliseconds(50);
+    invalid_config.enforcement_rate_limit = 0.1;
+
+    EXPECT_FALSE(enforcer_->configureHysteresis(invalid_config));
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, ConfigureHysteresisRejectsExcessiveDuration) {
+    // Duration above 5000ms should be rejected
+    HysteresisConfiguration invalid_config;
+    invalid_config.entry_offset_pct = 2.0;
+    invalid_config.exit_offset_pct = 2.0;
+    invalid_config.min_enforcement_duration_ms = std::chrono::milliseconds(6000);
+    invalid_config.enforcement_rate_limit = 0.1;
+
+    EXPECT_FALSE(enforcer_->configureHysteresis(invalid_config));
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, ConfigureHysteresisRejectsInvalidRateLimit) {
+    // Rate limit 0.0 or negative should be rejected
+    HysteresisConfiguration invalid_config;
+    invalid_config.entry_offset_pct = 2.0;
+    invalid_config.exit_offset_pct = 2.0;
+    invalid_config.min_enforcement_duration_ms = std::chrono::milliseconds(500);
+    invalid_config.enforcement_rate_limit = 0.0;
+
+    EXPECT_FALSE(enforcer_->configureHysteresis(invalid_config));
+
+    // Rate limit above 1.0 should be rejected
+    invalid_config.enforcement_rate_limit = 1.5;
+    EXPECT_FALSE(enforcer_->configureHysteresis(invalid_config));
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, HysteresisConfigurationValidation) {
+    // Test the isValid() method directly
+    HysteresisConfiguration valid_config;
+    valid_config.entry_offset_pct = 2.0;
+    valid_config.exit_offset_pct = 2.0;
+    valid_config.min_enforcement_duration_ms = std::chrono::milliseconds(500);
+    valid_config.enforcement_rate_limit = 0.1;
+    EXPECT_TRUE(valid_config.isValid());
+
+    HysteresisConfiguration invalid_entry = valid_config;
+    invalid_entry.entry_offset_pct = -1.0;
+    EXPECT_FALSE(invalid_entry.isValid());
+
+    HysteresisConfiguration invalid_exit = valid_config;
+    invalid_exit.exit_offset_pct = 11.0;
+    EXPECT_FALSE(invalid_exit.isValid());
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, SetHysteresisZeroOffsets) {
+    // Zero offsets should be valid (no hysteresis deadband)
+    EXPECT_TRUE(enforcer_->setHysteresis(0.0, 0.0));
+
+    HysteresisConfiguration config = enforcer_->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 0.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 0.0);
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, SetHysteresisMaximumOffsets) {
+    // Maximum valid offsets (10%) should be accepted
+    EXPECT_TRUE(enforcer_->setHysteresis(10.0, 10.0));
+
+    HysteresisConfiguration config = enforcer_->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 10.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 10.0);
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, HysteresisConfigPreservedAcrossReset) {
+    // Custom hysteresis should be reset to defaults after reset()
+    EXPECT_TRUE(enforcer_->setHysteresis(5.0, 5.0));
+
+    enforcer_->reset();
+
+    // After reset, configuration should be preserved (reset only clears state, not config)
+    HysteresisConfiguration config = enforcer_->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 5.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 5.0);
+}
+
+TEST_F(PitchAuthorityReserveEnforcerTest, AsymmetricHysteresisConfiguration) {
+    // Asymmetric entry/exit offsets should work correctly
+    EXPECT_TRUE(enforcer_->setHysteresis(1.0, 5.0));
+
+    HysteresisConfiguration config = enforcer_->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 1.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 5.0);
+}
+
 } // namespace test
 } // namespace ap

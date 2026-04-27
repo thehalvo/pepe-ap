@@ -8,6 +8,7 @@
 #include "fep_warning_coordinator.h"
 #include "fep_redundant_monitoring_channels.h"
 #include "fep_degraded_mode_controller.h"
+#include "pitch_authority_reserve_enforcer.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -31,6 +32,8 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       recovery_trajectory_optimizer_(std::make_unique<FEPRecoveryTrajectoryOptimizer>(config)),
       dynamic_margin_adjuster_(std::make_unique<FEPDynamicMarginAdjuster>(config)),
       degraded_mode_controller_(std::make_unique<FEPDegradedModeController>(config)),
+      pitch_authority_enforcer_(std::make_unique<PitchAuthorityReserveEnforcer>(config)),
+      pitch_authority_enforcement_enabled_(true),
       stick_shaker_active_(false), visual_warnings_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0),
       recovery_trajectory_active_(false), dynamic_margins_enabled_(true) {
@@ -2155,6 +2158,64 @@ std::string StandardFEP::getDegradedModeCertificationReport() const {
         return "Degraded Mode Controller not initialized - SR-FEP-06 not implemented";
     }
     return degraded_mode_controller_->generateCertificationReport();
+}
+
+bool StandardFEP::configureHysteresis(const HysteresisConfiguration& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!pitch_authority_enforcer_) {
+        LOG_ERROR("Pitch authority enforcer not initialized, cannot configure hysteresis");
+        return false;
+    }
+
+    bool result = pitch_authority_enforcer_->configureHysteresis(config);
+    if (result) {
+        LOG_INFO("FEP hysteresis configuration updated via system level API");
+    }
+    return result;
+}
+
+bool StandardFEP::setHysteresis(double entry_offset_pct, double exit_offset_pct) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!pitch_authority_enforcer_) {
+        LOG_ERROR("Pitch authority enforcer not initialized, cannot set hysteresis");
+        return false;
+    }
+
+    bool result = pitch_authority_enforcer_->setHysteresis(entry_offset_pct, exit_offset_pct);
+    if (result) {
+        LOG_INFO("FEP hysteresis deadband set: entry=" << entry_offset_pct
+                 << "%, exit=" << exit_offset_pct << "%");
+    }
+    return result;
+}
+
+HysteresisConfiguration StandardFEP::getHysteresis() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!pitch_authority_enforcer_) {
+        LOG_WARNING("Pitch authority enforcer not initialized, returning default hysteresis");
+        return HysteresisConfiguration{};
+    }
+
+    return pitch_authority_enforcer_->getHysteresis();
+}
+
+PitchAuthorityReserveEnforcer* StandardFEP::getPitchAuthorityReserveEnforcer() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pitch_authority_enforcer_.get();
+}
+
+bool StandardFEP::isPitchAuthorityEnforcementEnabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pitch_authority_enforcement_enabled_ && pitch_authority_enforcer_ != nullptr;
+}
+
+void StandardFEP::setPitchAuthorityEnforcementEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pitch_authority_enforcement_enabled_ = enabled;
+    LOG_INFO("Pitch authority enforcement " << (enabled ? "enabled" : "disabled"));
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

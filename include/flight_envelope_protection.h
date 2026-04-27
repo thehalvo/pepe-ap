@@ -6,6 +6,7 @@
 #include "flight_envelope_calculator.h"
 #include "fep_redundant_monitoring_channels.h"
 #include "fep_degraded_mode_controller.h"
+#include "pitch_authority_reserve_enforcer.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -362,6 +363,54 @@ public:
      */
     std::string getDegradedModeCertificationReport() const;
 
+    /**
+     * @brief Configure hysteresis deadband for pitch authority reserve enforcement
+     * @param config Hysteresis configuration parameters
+     * @return True if configuration is valid and was applied
+     *
+     * Provides FEP system level control over the hysteresis deadband used
+     * in pitch authority reserve enforcement per DR-FEP-02.
+     *
+     * Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+     */
+    bool configureHysteresis(const HysteresisConfiguration& config);
+
+    /**
+     * @brief Set hysteresis entry and exit offsets for pitch authority reserve
+     * @param entry_offset_pct Entry threshold offset below minimum reserve (percentage)
+     * @param exit_offset_pct Exit threshold offset above minimum reserve (percentage)
+     * @return True if offsets are valid and were applied
+     *
+     * Simplified API for configuring deadband control at the FEP system level.
+     *
+     * Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+     */
+    bool setHysteresis(double entry_offset_pct, double exit_offset_pct);
+
+    /**
+     * @brief Get current hysteresis configuration
+     * @return Current hysteresis configuration for pitch authority reserve
+     */
+    HysteresisConfiguration getHysteresis() const;
+
+    /**
+     * @brief Get the pitch authority reserve enforcer
+     * @return Pointer to pitch authority reserve enforcer, or nullptr if not initialized
+     */
+    PitchAuthorityReserveEnforcer* getPitchAuthorityReserveEnforcer();
+
+    /**
+     * @brief Check if pitch authority reserve enforcement is enabled
+     * @return True if pitch authority reserve enforcement is operational
+     */
+    bool isPitchAuthorityEnforcementEnabled() const;
+
+    /**
+     * @brief Enable or disable pitch authority reserve enforcement
+     * @param enabled True to enable, false to disable
+     */
+    void setPitchAuthorityEnforcementEnabled(bool enabled);
+
 protected:
     /**
      * @brief Apply coordinated bank angle protections
@@ -531,6 +580,8 @@ private:
     std::unique_ptr<FEPDynamicMarginAdjuster> dynamic_margin_adjuster_;  // Dynamic margin adjustment based on flight conditions
     std::unique_ptr<FEPRedundantMonitoringChannels> redundant_monitoring_;  // Redundant monitoring channels per SR-FEP-04
     std::unique_ptr<FEPDegradedModeController> degraded_mode_controller_;  // Degraded mode controller per SR-FEP-06
+    std::unique_ptr<PitchAuthorityReserveEnforcer> pitch_authority_enforcer_;  // Pitch authority reserve enforcer per DR-FEP-02
+    bool pitch_authority_enforcement_enabled_;  // Enable flag for pitch authority enforcement
 
     // Protection coordination
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;

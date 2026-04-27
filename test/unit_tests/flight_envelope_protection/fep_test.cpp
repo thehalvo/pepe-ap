@@ -808,6 +808,106 @@ TEST_F(FlightEnvelopeProtectionTest, AoAAccuracyErrorConditions) {
     EXPECT_LE(protected_cmds.elevator, 1.0);
 }
 
+// ============================================================================
+// HYSTERESIS DEADBAND API TESTS (DR-FEP-02)
+// ============================================================================
+
+TEST_F(FlightEnvelopeProtectionTest, FEPHysteresisApiAvailable) {
+    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Verify the FEP system level hysteresis API is accessible
+
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+
+    // Get current hysteresis configuration
+    HysteresisConfiguration config = standard_fep->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 2.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 2.0);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, FEPSetHysteresis) {
+    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Test setting hysteresis through FEP system level API
+
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+
+    EXPECT_TRUE(standard_fep->setHysteresis(3.0, 4.0));
+
+    HysteresisConfiguration config = standard_fep->getHysteresis();
+    EXPECT_DOUBLE_EQ(config.entry_offset_pct, 3.0);
+    EXPECT_DOUBLE_EQ(config.exit_offset_pct, 4.0);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, FEPConfigureHysteresis) {
+    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Test full hysteresis configuration through FEP system level API
+
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+
+    HysteresisConfiguration new_config;
+    new_config.entry_offset_pct = 1.5;
+    new_config.exit_offset_pct = 2.5;
+    new_config.min_enforcement_duration_ms = std::chrono::milliseconds(600);
+    new_config.enforcement_rate_limit = 0.15;
+
+    EXPECT_TRUE(standard_fep->configureHysteresis(new_config));
+
+    HysteresisConfiguration applied = standard_fep->getHysteresis();
+    EXPECT_DOUBLE_EQ(applied.entry_offset_pct, 1.5);
+    EXPECT_DOUBLE_EQ(applied.exit_offset_pct, 2.5);
+    EXPECT_EQ(applied.min_enforcement_duration_ms.count(), 600);
+    EXPECT_DOUBLE_EQ(applied.enforcement_rate_limit, 0.15);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, FEPPitchAuthorityEnforcerAccess) {
+    // Verify access to the pitch authority reserve enforcer
+
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+
+    PitchAuthorityReserveEnforcer* enforcer = standard_fep->getPitchAuthorityReserveEnforcer();
+    ASSERT_NE(enforcer, nullptr);
+
+    // Should be enabled by default
+    EXPECT_TRUE(standard_fep->isPitchAuthorityEnforcementEnabled());
+}
+
+TEST_F(FlightEnvelopeProtectionTest, FEPPitchAuthorityEnforcementToggle) {
+    // Test enabling/disabling pitch authority enforcement
+
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+
+    // Disable
+    standard_fep->setPitchAuthorityEnforcementEnabled(false);
+    EXPECT_FALSE(standard_fep->isPitchAuthorityEnforcementEnabled());
+
+    // Re-enable
+    standard_fep->setPitchAuthorityEnforcementEnabled(true);
+    EXPECT_TRUE(standard_fep->isPitchAuthorityEnforcementEnabled());
+}
+
+TEST_F(FlightEnvelopeProtectionTest, FEPHysteresisRejectsInvalidConfiguration) {
+    // Test that invalid hysteresis configurations are rejected
+
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+
+    // Store original config
+    HysteresisConfiguration original = standard_fep->getHysteresis();
+
+    // Try invalid values
+    EXPECT_FALSE(standard_fep->setHysteresis(-1.0, 2.0));
+    EXPECT_FALSE(standard_fep->setHysteresis(2.0, 15.0));
+
+    // Verify original unchanged
+    HysteresisConfiguration after_invalid = standard_fep->getHysteresis();
+    EXPECT_DOUBLE_EQ(after_invalid.entry_offset_pct, original.entry_offset_pct);
+    EXPECT_DOUBLE_EQ(after_invalid.exit_offset_pct, original.exit_offset_pct);
+}
+
 } // namespace test
 } // namespace ap
 

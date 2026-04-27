@@ -429,7 +429,7 @@ double PitchAuthorityReserveEnforcer::enforceAuthorityReserve(
         static double previous_limited_command = 0.0;
         double dt = std::chrono::duration<double>(start_time - last_update_time_).count();
         if (dt > 0.0 && dt < 1.0) {
-            double max_change = ENFORCEMENT_RATE_LIMIT * dt;
+            double max_change = hysteresis_config_.enforcement_rate_limit * dt;
             double change = limited_command - previous_limited_command;
             if (std::abs(change) > max_change) {
                 limited_command = previous_limited_command +
@@ -560,12 +560,12 @@ bool PitchAuthorityReserveEnforcer::applyEnforcementHysteresis(
     double required_reserve) {
 
     // Implements hysteresis per Section 6 and DR-FEP-02:
-    //   Entry threshold: reserve less than (minimum minus 2%)
-    //   Exit threshold: reserve greater than (minimum plus 2%)
-    //   Minimum enforcement duration: 500ms once activated
+    //   Entry threshold: reserve less than (minimum minus entry_offset)
+    //   Exit threshold: reserve greater than (minimum plus exit_offset)
+    //   Minimum enforcement duration: configurable once activated
 
-    double entry_threshold = required_reserve - HYSTERESIS_ENTRY_OFFSET_PCT;
-    double exit_threshold = required_reserve + HYSTERESIS_EXIT_OFFSET_PCT;
+    double entry_threshold = required_reserve - hysteresis_config_.entry_offset_pct;
+    double exit_threshold = required_reserve + hysteresis_config_.exit_offset_pct;
 
     auto now = std::chrono::steady_clock::now();
 
@@ -575,7 +575,7 @@ bool PitchAuthorityReserveEnforcer::applyEnforcementHysteresis(
             now - hysteresis_start_time_);
 
         // Must maintain enforcement for minimum duration
-        if (enforcement_duration < MIN_ENFORCEMENT_DURATION_MS) {
+        if (enforcement_duration < hysteresis_config_.min_enforcement_duration_ms) {
             return true;
         }
 
@@ -706,6 +706,45 @@ void PitchAuthorityReserveEnforcer::setSteadyStateCriteria(
     steady_state_criteria_ = criteria;
 
     LOG_INFO("Updated steady state detection criteria");
+}
+
+bool PitchAuthorityReserveEnforcer::configureHysteresis(const HysteresisConfiguration& config) {
+    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Validates and applies hysteresis configuration for deadband control
+
+    if (!config.isValid()) {
+        LOG_ERROR("Invalid hysteresis configuration: entry_offset=" << config.entry_offset_pct
+                  << ", exit_offset=" << config.exit_offset_pct
+                  << ", min_duration=" << config.min_enforcement_duration_ms.count()
+                  << ", rate_limit=" << config.enforcement_rate_limit);
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    hysteresis_config_ = config;
+
+    LOG_INFO("Hysteresis configuration updated: entry_offset=" << config.entry_offset_pct
+             << "%, exit_offset=" << config.exit_offset_pct
+             << "%, min_duration=" << config.min_enforcement_duration_ms.count()
+             << "ms, rate_limit=" << config.enforcement_rate_limit);
+
+    return true;
+}
+
+bool PitchAuthorityReserveEnforcer::setHysteresis(double entry_offset_pct, double exit_offset_pct) {
+    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Simplified API for configuring entry/exit deadband offsets
+
+    HysteresisConfiguration config = hysteresis_config_;
+    config.entry_offset_pct = entry_offset_pct;
+    config.exit_offset_pct = exit_offset_pct;
+
+    return configureHysteresis(config);
+}
+
+HysteresisConfiguration PitchAuthorityReserveEnforcer::getHysteresis() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return hysteresis_config_;
 }
 
 PhaseAuthorityReserveRequirements PitchAuthorityReserveEnforcer::getPhaseRequirements(

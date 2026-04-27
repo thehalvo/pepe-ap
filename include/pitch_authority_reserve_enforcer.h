@@ -136,6 +136,34 @@ namespace ap {
  */
 
 /**
+ * @brief Hysteresis configuration for deadband control
+ *
+ * Configures the hysteresis behavior for authority reserve enforcement
+ * to prevent oscillation per DR-FEP-02. Entry and exit offsets define
+ * the deadband around the minimum reserve threshold.
+ *
+ * DAL: A (Safety critical configuration affecting flight control)
+ *
+ * Requirements Traceability:
+ *   DR-FEP-02: Hysteresis in protection activation/deactivation
+ *   PR-FCC-03: Altitude hold accuracy (prevents oscillation)
+ */
+struct HysteresisConfiguration {
+    double entry_offset_pct = 2.0;
+    double exit_offset_pct = 2.0;
+    std::chrono::milliseconds min_enforcement_duration_ms{500};
+    double enforcement_rate_limit = 0.1;
+
+    bool isValid() const {
+        return entry_offset_pct >= 0.0 && entry_offset_pct <= 10.0 &&
+               exit_offset_pct >= 0.0 && exit_offset_pct <= 10.0 &&
+               min_enforcement_duration_ms.count() >= 100 &&
+               min_enforcement_duration_ms.count() <= 5000 &&
+               enforcement_rate_limit > 0.0 && enforcement_rate_limit <= 1.0;
+    }
+};
+
+/**
  * @brief Steady state detection criteria
  */
 struct SteadyStateDetectionCriteria {
@@ -362,6 +390,39 @@ public:
     void setSteadyStateCriteria(const SteadyStateDetectionCriteria& criteria);
 
     /**
+     * @brief Configure hysteresis deadband parameters
+     * @param config Hysteresis configuration parameters
+     * @return True if configuration is valid and was applied
+     *
+     * Allows runtime configuration of hysteresis deadband control for
+     * authority reserve enforcement. This replaces the default values
+     * and affects oscillation prevention behavior per DR-FEP-02.
+     *
+     * Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+     */
+    bool configureHysteresis(const HysteresisConfiguration& config);
+
+    /**
+     * @brief Set hysteresis entry and exit offsets
+     * @param entry_offset_pct Entry threshold offset below minimum reserve (percentage)
+     * @param exit_offset_pct Exit threshold offset above minimum reserve (percentage)
+     * @return True if offsets are valid and were applied
+     *
+     * Simplified API for configuring only the entry/exit deadband offsets.
+     * Entry threshold: reserve less than (minimum minus entry_offset_pct)
+     * Exit threshold: reserve greater than (minimum plus exit_offset_pct)
+     *
+     * Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+     */
+    bool setHysteresis(double entry_offset_pct, double exit_offset_pct);
+
+    /**
+     * @brief Get current hysteresis configuration
+     * @return Current hysteresis configuration
+     */
+    HysteresisConfiguration getHysteresis() const;
+
+    /**
      * @brief Get authority reserve requirements for a phase
      * @param phase Flight phase
      * @return Phase authority reserve requirements
@@ -528,11 +589,10 @@ private:
     // Thread safety
     mutable std::mutex mutex_;
 
-    // Constants for hysteresis
-    static constexpr double HYSTERESIS_ENTRY_OFFSET_PCT = 2.0;
-    static constexpr double HYSTERESIS_EXIT_OFFSET_PCT = 2.0;
-    static constexpr std::chrono::milliseconds MIN_ENFORCEMENT_DURATION_MS{500};
-    static constexpr double ENFORCEMENT_RATE_LIMIT = 0.1;
+    // Configurable hysteresis parameters (replaces former static constants)
+    HysteresisConfiguration hysteresis_config_;
+
+    // Constants that remain fixed
     static constexpr std::chrono::milliseconds PERSISTENT_VIOLATION_THRESHOLD_MS{5000};
     static constexpr size_t MAX_HISTORY_SIZE = 1000;
 };
