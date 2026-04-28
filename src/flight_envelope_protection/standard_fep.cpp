@@ -1,6 +1,7 @@
 #include "flight_envelope_protection.h"
 #include "flight_envelope_calculator.h"
 #include "fep_bank_angle_coordinator.h"
+#include "fep_load_factor_coordinator.h"
 #include "fep_intervention_logic.h"
 #include "fep_overspeed_pitch_calculator.h"
 #include "fep_recovery_trajectory_optimizer.h"
@@ -27,6 +28,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       timing_violations_(0), total_interventions_(0),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
+      load_factor_coordinator_(std::make_unique<FEPLoadFactorCoordinator>(config, this)),
       intervention_logic_(std::make_unique<FEPInterventionLogic>(config)),
       fep_overspeed_calculator_(std::make_unique<FEPOverspeedPitchCalculator>(config)),
       recovery_trajectory_optimizer_(std::make_unique<FEPRecoveryTrajectoryOptimizer>(config)),
@@ -120,7 +122,19 @@ StatusCode StandardFEP::initialize() {
             return coord_status;
         }
     }
-    
+
+    // Initialize load factor coordinator
+    if (load_factor_coordinator_) {
+        StatusCode load_factor_status = load_factor_coordinator_->initialize();
+        if (load_factor_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Failed to initialize load factor coordinator");
+            return load_factor_status;
+        }
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "FEP load factor coordination initialized");
+    }
+
     // Reset protection statuses
     for (auto& [type, status] : protection_statuses_) {
         status.priority = ProtectionPriority::NONE;
@@ -503,6 +517,19 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         if (strategy_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
                           "Failed to update intervention strategies");
+        }
+    }
+
+    // Update load factor coordinator with current state
+    if (load_factor_coordinator_) {
+        auto time_since_last = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - last_update_time_).count();
+        double dt = std::max(0.001, std::min(time_since_last, 0.1));
+
+        StatusCode load_factor_status = load_factor_coordinator_->update(state, dt);
+        if (load_factor_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                          "Failed to update load factor coordinator");
         }
     }
 
@@ -1083,54 +1110,48 @@ void StandardFEP::applyPitchAngleProtections(ControlCommands& commands, const Ai
 }
 
 void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const AircraftState& state) {
-    // Find load factor limits
+    // Use dedicated load factor coordinator if available
+    if (load_factor_coordinator_ && load_factor_coordinator_->isProtectionActive()) {
+        double original_pitch = commands.elevator;
+        double protected_pitch = load_factor_coordinator_->applyProtection(original_pitch, state);
+        commands.elevator = protected_pitch;
+
+        if (protected_pitch != original_pitch) {
+            AP_LOG_DEBUG(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Load factor coordinator applied protection: " +
+                        std::to_string(original_pitch) + " -> " + std::to_string(protected_pitch));
+        }
+        return;
+    }
+
+    // Fall back to basic protection logic if coordinator not active
     auto max_load_factor_it = std::find_if(limits_.begin(), limits_.end(),
                                           [](const auto& limit) { return limit.type == LimitType::MAX_LOAD_FACTOR; });
-    
+
     auto min_load_factor_it = std::find_if(limits_.begin(), limits_.end(),
                                           [](const auto& limit) { return limit.type == LimitType::MIN_LOAD_FACTOR; });
-    
+
     // Apply maximum load factor protection
     if (max_load_factor_it != limits_.end() && max_load_factor_it->exceeding) {
-        // Above maximum load factor, limit the ability to increase load factor further
-        // Limit the ability to pull up (negative elevator) which increases load factor
         if (commands.elevator < 0.0) {
-            // Calculate how far above the hard limit we are
             double load_ratio = std::max(0.0, (state.nz - max_load_factor_it->hard_limit) / max_load_factor_it->hard_limit);
-            
-            // Scale the elevator command based on how far above the limit we are
-            // The more we're above, the less we allow pull-up
             commands.elevator *= std::max(0.0, 1.0 - load_ratio * 2.0);
-            
-            // For severe cases, apply nose-down command to reduce load factor
+
             if (load_ratio > 0.1) {
-                // Add nose-down command (positive elevator)
                 commands.elevator += load_ratio * 0.5;
-                
-                // Limit to valid range [0, 1] (only allowing nose down)
                 commands.elevator = std::max(0.0, std::min(1.0, commands.elevator));
             }
         }
     }
-    
+
     // Apply minimum load factor protection
     if (min_load_factor_it != limits_.end() && min_load_factor_it->exceeding) {
-        // Below minimum load factor, limit the ability to decrease load factor further
-        // Limit the ability to push down (positive elevator) which decreases load factor
         if (commands.elevator > 0.0) {
-            // Calculate how far below the hard limit we are
             double load_ratio = std::max(0.0, (min_load_factor_it->hard_limit - state.nz) / min_load_factor_it->hard_limit);
-            
-            // Scale the elevator command based on how far below the limit we are
-            // The more we're below, the less we allow push-down
             commands.elevator *= std::max(0.0, 1.0 - load_ratio * 2.0);
-            
-            // For severe cases, apply nose-up command to increase load factor
+
             if (load_ratio > 0.1) {
-                // Add nose-up command (negative elevator)
                 commands.elevator -= load_ratio * 0.5;
-                
-                // Limit to valid range [-1, 0] (only allowing nose up)
                 commands.elevator = std::max(-1.0, std::min(0.0, commands.elevator));
             }
         }
@@ -2216,6 +2237,39 @@ void StandardFEP::setPitchAuthorityEnforcementEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     pitch_authority_enforcement_enabled_ = enabled;
     LOG_INFO("Pitch authority enforcement " << (enabled ? "enabled" : "disabled"));
+}
+
+// ============================================================================
+// Load Factor Coordinator Implementation
+// ============================================================================
+
+FEPLoadFactorCoordinator* StandardFEP::getLoadFactorCoordinator() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return load_factor_coordinator_.get();
+}
+
+bool StandardFEP::isLoadFactorProtectionActive() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!load_factor_coordinator_) {
+        return false;
+    }
+    return load_factor_coordinator_->isProtectionActive();
+}
+
+void StandardFEP::setLoadFactorCoordinationEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (load_factor_coordinator_) {
+        load_factor_coordinator_->setEnabled(enabled);
+        LOG_INFO("Load factor coordination " << (enabled ? "enabled" : "disabled"));
+    }
+}
+
+std::string StandardFEP::getLoadFactorCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!load_factor_coordinator_) {
+        return "Load factor coordinator not initialized";
+    }
+    return load_factor_coordinator_->generateCertificationReport();
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {

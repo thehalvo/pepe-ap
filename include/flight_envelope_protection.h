@@ -22,6 +22,7 @@ class StickShaker;
 class ExternalWarningInterface;
 class PilotOverrideManager;
 class FEPBankAngleCoordinator;
+class FEPLoadFactorCoordinator;
 class FEPInterventionLogic;
 class FEPOverspeedPitchCalculator;
 class FEPRecoveryTrajectoryOptimizer;
@@ -411,6 +412,30 @@ public:
      */
     void setPitchAuthorityEnforcementEnabled(bool enabled);
 
+    /**
+     * @brief Get the load factor coordinator
+     * @return Pointer to load factor coordinator, or nullptr if not initialized
+     */
+    FEPLoadFactorCoordinator* getLoadFactorCoordinator();
+
+    /**
+     * @brief Check if load factor protection is active
+     * @return True if load factor protection is currently engaged
+     */
+    bool isLoadFactorProtectionActive() const;
+
+    /**
+     * @brief Enable or disable load factor coordination
+     * @param enabled True to enable, false to disable
+     */
+    void setLoadFactorCoordinationEnabled(bool enabled);
+
+    /**
+     * @brief Get load factor coordinator certification report
+     * @return DO-178C certification report for load factor coordination
+     */
+    std::string getLoadFactorCertificationReport() const;
+
 protected:
     /**
      * @brief Apply coordinated bank angle protections
@@ -574,6 +599,7 @@ private:
     WarningSystem* warning_system_;  // Warning system for coordinated alerts
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
     std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator
+    std::unique_ptr<FEPLoadFactorCoordinator> load_factor_coordinator_;  // Load factor protection coordinator
     std::unique_ptr<FEPInterventionLogic> intervention_logic_;  // Enhanced intervention logic manager
     std::unique_ptr<FEPOverspeedPitchCalculator> fep_overspeed_calculator_;  // Overspeed pitch command calculator
     std::unique_ptr<FEPRecoveryTrajectoryOptimizer> recovery_trajectory_optimizer_;  // Recovery trajectory optimization
