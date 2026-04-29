@@ -23,6 +23,7 @@ class ExternalWarningInterface;
 class PilotOverrideManager;
 class FEPBankAngleCoordinator;
 class FEPLoadFactorCoordinator;
+class FEPPitchCoordinator;
 class FEPInterventionLogic;
 class FEPOverspeedPitchCalculator;
 class FEPRecoveryTrajectoryOptimizer;
@@ -436,6 +437,30 @@ public:
      */
     std::string getLoadFactorCertificationReport() const;
 
+    /**
+     * @brief Get the pitch coordinator for cross system pitch protection
+     * @return Pointer to pitch coordinator, or nullptr if not initialized
+     */
+    FEPPitchCoordinator* getPitchCoordinator();
+
+    /**
+     * @brief Check if pitch coordination is active
+     * @return True if pitch coordination is currently engaged
+     */
+    bool isPitchCoordinationActive() const;
+
+    /**
+     * @brief Enable or disable pitch coordination
+     * @param enabled True to enable, false to disable
+     */
+    void setPitchCoordinationEnabled(bool enabled);
+
+    /**
+     * @brief Get pitch coordinator certification report
+     * @return DO-178C certification report for pitch coordination
+     */
+    std::string getPitchCoordinationCertificationReport() const;
+
 protected:
     /**
      * @brief Apply coordinated bank angle protections
@@ -600,6 +625,7 @@ private:
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
     std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator
     std::unique_ptr<FEPLoadFactorCoordinator> load_factor_coordinator_;  // Load factor protection coordinator
+    std::unique_ptr<FEPPitchCoordinator> pitch_coordinator_;  // Pitch protection coordinator for cross system coordination
     std::unique_ptr<FEPInterventionLogic> intervention_logic_;  // Enhanced intervention logic manager
     std::unique_ptr<FEPOverspeedPitchCalculator> fep_overspeed_calculator_;  // Overspeed pitch command calculator
     std::unique_ptr<FEPRecoveryTrajectoryOptimizer> recovery_trajectory_optimizer_;  // Recovery trajectory optimization

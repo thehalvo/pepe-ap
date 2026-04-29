@@ -2,6 +2,7 @@
 #include "flight_envelope_calculator.h"
 #include "fep_bank_angle_coordinator.h"
 #include "fep_load_factor_coordinator.h"
+#include "fep_pitch_coordinator.h"
 #include "fep_intervention_logic.h"
 #include "fep_overspeed_pitch_calculator.h"
 #include "fep_recovery_trajectory_optimizer.h"
@@ -29,6 +30,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
       load_factor_coordinator_(std::make_unique<FEPLoadFactorCoordinator>(config, this)),
+      pitch_coordinator_(std::make_unique<FEPPitchCoordinator>(config, this, nullptr)),
       intervention_logic_(std::make_unique<FEPInterventionLogic>(config)),
       fep_overspeed_calculator_(std::make_unique<FEPOverspeedPitchCalculator>(config)),
       recovery_trajectory_optimizer_(std::make_unique<FEPRecoveryTrajectoryOptimizer>(config)),
@@ -133,6 +135,22 @@ StatusCode StandardFEP::initialize() {
         }
         AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
                    "FEP load factor coordination initialized");
+    }
+
+    // Initialize pitch coordinator for cross system pitch protection
+    if (pitch_coordinator_) {
+        if (pitch_authority_enforcer_) {
+            pitch_coordinator_ = std::make_unique<FEPPitchCoordinator>(
+                aircraft_config_, this, pitch_authority_enforcer_.get());
+        }
+        StatusCode pitch_coord_status = pitch_coordinator_->initialize();
+        if (pitch_coord_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        "Failed to initialize pitch coordinator");
+            return pitch_coord_status;
+        }
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "FEP pitch coordination initialized with cross system integration");
     }
 
     // Reset protection statuses
@@ -2270,6 +2288,40 @@ std::string StandardFEP::getLoadFactorCertificationReport() const {
         return "Load factor coordinator not initialized";
     }
     return load_factor_coordinator_->generateCertificationReport();
+}
+
+// ============================================================================
+// Pitch Coordinator Implementation
+// ============================================================================
+
+FEPPitchCoordinator* StandardFEP::getPitchCoordinator() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pitch_coordinator_.get();
+}
+
+bool StandardFEP::isPitchCoordinationActive() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!pitch_coordinator_) {
+        return false;
+    }
+    return pitch_coordinator_->isCoordinationActive();
+}
+
+void StandardFEP::setPitchCoordinationEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pitch_coordinator_) {
+        pitch_coordinator_->setEnabled(enabled);
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "Pitch coordination " + std::string(enabled ? "enabled" : "disabled"));
+    }
+}
+
+std::string StandardFEP::getPitchCoordinationCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!pitch_coordinator_) {
+        return "Pitch coordinator not initialized";
+    }
+    return pitch_coordinator_->generateCertificationReportString();
 }
 
 std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {
