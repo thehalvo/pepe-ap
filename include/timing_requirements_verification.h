@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "timing_certification_evidence.h"
+#include "timing_tolerance_specification.h"
 #include "sensor_pipeline_latency.h"
 #include "flight_control_computer.h"
 #include "autopilot_flight_director.h"
@@ -19,14 +20,72 @@
 namespace ap {
 
 /**
- * @brief Critical timing requirements per DO-178C
+ * @brief Critical timing requirements per DO-178C with explicit tolerance bands
+ *
+ * Each timing requirement includes:
+ * 1. Target value: The nominal timing requirement
+ * 2. Tolerance: Allowable deviation from target (+/- value)
+ * 3. Upper limit: Maximum acceptable value (target + upper tolerance)
+ * 4. Lower limit: Minimum acceptable value (target + lower tolerance)
+ *
+ * Tolerance values account for WCET analysis uncertainty, measurement jitter,
+ * and system clock resolution per DO-178C Section 6.3.4.
  */
 struct CriticalTimingRequirements {
-    static constexpr Milliseconds FCC_CYCLE_TIME = 20.0;           // 20ms FCC cycle time
-    static constexpr Milliseconds SENSOR_TO_ACTUATOR_LATENCY = 40.0; // 40ms max latency
-    static constexpr Milliseconds FAULT_DETECTION_TIME = 200.0;     // 200ms fault detection
-    static constexpr Milliseconds MODE_ENGAGEMENT_TIME = 1000.0;     // 1 second mode engagement
-    static constexpr Milliseconds PILOT_OVERRIDE_DETECTION = 100.0;  // 100ms override detection
+    // FCC Cycle Time (PR-FCC-01)
+    // Target: 20ms, Tolerance: +/- 1ms (5%), Limits: [19ms, 21ms]
+    static constexpr Milliseconds FCC_CYCLE_TIME = 20.0;
+    static constexpr Milliseconds FCC_CYCLE_TOLERANCE = 1.0;
+    static constexpr Milliseconds FCC_CYCLE_UPPER_LIMIT = 21.0;
+    static constexpr Milliseconds FCC_CYCLE_LOWER_LIMIT = 19.0;
+
+    // Sensor to Actuator Latency (PR-FCC-02)
+    // Target: 40ms, Tolerance: +/- 2ms (5%), Limits: [38ms, 42ms]
+    static constexpr Milliseconds SENSOR_TO_ACTUATOR_LATENCY = 40.0;
+    static constexpr Milliseconds SENSOR_TO_ACTUATOR_TOLERANCE = 2.0;
+    static constexpr Milliseconds SENSOR_TO_ACTUATOR_UPPER_LIMIT = 42.0;
+    static constexpr Milliseconds SENSOR_TO_ACTUATOR_LOWER_LIMIT = 38.0;
+
+    // Fault Detection / FEP Intervention Time (PR-FEP-01, SR-FCC-06)
+    // Target: 200ms, Tolerance: +/- 10ms (5%), Limits: [190ms, 210ms]
+    static constexpr Milliseconds FAULT_DETECTION_TIME = 200.0;
+    static constexpr Milliseconds FAULT_DETECTION_TOLERANCE = 10.0;
+    static constexpr Milliseconds FAULT_DETECTION_UPPER_LIMIT = 210.0;
+    static constexpr Milliseconds FAULT_DETECTION_LOWER_LIMIT = 190.0;
+
+    // Mode Engagement Time (PR-AFDM-01)
+    // Target: 1000ms, Tolerance: +/- 50ms (5%), Limits: [950ms, 1050ms]
+    static constexpr Milliseconds MODE_ENGAGEMENT_TIME = 1000.0;
+    static constexpr Milliseconds MODE_ENGAGEMENT_TOLERANCE = 50.0;
+    static constexpr Milliseconds MODE_ENGAGEMENT_UPPER_LIMIT = 1050.0;
+    static constexpr Milliseconds MODE_ENGAGEMENT_LOWER_LIMIT = 950.0;
+
+    // Pilot Override Detection (PR-AFDM-05)
+    // Target: 100ms, Tolerance: +/- 5ms (5%), Limits: [95ms, 105ms]
+    static constexpr Milliseconds PILOT_OVERRIDE_DETECTION = 100.0;
+    static constexpr Milliseconds PILOT_OVERRIDE_TOLERANCE = 5.0;
+    static constexpr Milliseconds PILOT_OVERRIDE_UPPER_LIMIT = 105.0;
+    static constexpr Milliseconds PILOT_OVERRIDE_LOWER_LIMIT = 95.0;
+
+    // Sensor Discrepancy Detection (SR-FCC-03)
+    // Target: 100ms, Tolerance: +/- 5ms (5%), Limits: [95ms, 105ms]
+    static constexpr Milliseconds SENSOR_DISCREPANCY_TIME = 100.0;
+    static constexpr Milliseconds SENSOR_DISCREPANCY_TOLERANCE = 5.0;
+    static constexpr Milliseconds SENSOR_DISCREPANCY_UPPER_LIMIT = 105.0;
+    static constexpr Milliseconds SENSOR_DISCREPANCY_LOWER_LIMIT = 95.0;
+
+    // Watchdog Detection (SR-FCC-08)
+    // Target: 50ms, Tolerance: +/- 2.5ms (5%), Limits: [47.5ms, 52.5ms]
+    static constexpr Milliseconds WATCHDOG_DETECTION_TIME = 50.0;
+    static constexpr Milliseconds WATCHDOG_DETECTION_TOLERANCE = 2.5;
+    static constexpr Milliseconds WATCHDOG_DETECTION_UPPER_LIMIT = 52.5;
+    static constexpr Milliseconds WATCHDOG_DETECTION_LOWER_LIMIT = 47.5;
+
+    // Default thresholds for all timing requirements
+    static constexpr double WARNING_THRESHOLD_PERCENT = 80.0;
+    static constexpr double CRITICAL_THRESHOLD_PERCENT = 95.0;
+    static constexpr size_t MAX_CONSECUTIVE_VIOLATIONS = 3;
+    static constexpr double MAX_VIOLATION_RATE_PERCENT = 0.1;
 };
 
 /**

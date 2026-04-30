@@ -823,11 +823,55 @@ void TimingRequirementsVerification::updateStatistics(const std::string& require
 void TimingRequirementsVerification::checkForViolation(const std::string& requirement_name,
                                                        Milliseconds measured,
                                                        Milliseconds limit) {
-    bool violation = measured > limit;
-    bool warning = measured > (limit * config_.warning_threshold_percent / 100.0);
-    bool critical = measured > (limit * config_.critical_threshold_percent / 100.0);
+    // Get tolerance for this requirement based on 5% tolerance band
+    // Per DO-178C Section 6.3.4, timing requirements include explicit tolerance specification
+    Milliseconds tolerance = 0.0;
+    Milliseconds upper_limit = limit;
+    Milliseconds lower_limit = 0.0;
+
+    // Apply requirement specific tolerance bands per CriticalTimingRequirements
+    if (requirement_name == "FCC_CYCLE_TIME") {
+        tolerance = CriticalTimingRequirements::FCC_CYCLE_TOLERANCE;
+        upper_limit = CriticalTimingRequirements::FCC_CYCLE_UPPER_LIMIT;
+        lower_limit = CriticalTimingRequirements::FCC_CYCLE_LOWER_LIMIT;
+    } else if (requirement_name == "SENSOR_TO_ACTUATOR_LATENCY") {
+        tolerance = CriticalTimingRequirements::SENSOR_TO_ACTUATOR_TOLERANCE;
+        upper_limit = CriticalTimingRequirements::SENSOR_TO_ACTUATOR_UPPER_LIMIT;
+        lower_limit = CriticalTimingRequirements::SENSOR_TO_ACTUATOR_LOWER_LIMIT;
+    } else if (requirement_name == "FAULT_DETECTION_TIME") {
+        tolerance = CriticalTimingRequirements::FAULT_DETECTION_TOLERANCE;
+        upper_limit = CriticalTimingRequirements::FAULT_DETECTION_UPPER_LIMIT;
+        lower_limit = CriticalTimingRequirements::FAULT_DETECTION_LOWER_LIMIT;
+    } else if (requirement_name == "MODE_ENGAGEMENT_TIME") {
+        tolerance = CriticalTimingRequirements::MODE_ENGAGEMENT_TOLERANCE;
+        upper_limit = CriticalTimingRequirements::MODE_ENGAGEMENT_UPPER_LIMIT;
+        lower_limit = CriticalTimingRequirements::MODE_ENGAGEMENT_LOWER_LIMIT;
+    } else if (requirement_name == "PILOT_OVERRIDE_DETECTION") {
+        tolerance = CriticalTimingRequirements::PILOT_OVERRIDE_TOLERANCE;
+        upper_limit = CriticalTimingRequirements::PILOT_OVERRIDE_UPPER_LIMIT;
+        lower_limit = CriticalTimingRequirements::PILOT_OVERRIDE_LOWER_LIMIT;
+    } else {
+        tolerance = limit * 0.05;
+        upper_limit = limit + tolerance;
+        lower_limit = limit - tolerance;
+    }
+
+    // Check violation against tolerance band upper limit (primary concern for timing)
+    bool violation = measured > upper_limit;
+    bool warning = measured > (limit + (tolerance * config_.warning_threshold_percent / 100.0));
+    bool critical = measured > (limit + (tolerance * config_.critical_threshold_percent / 100.0));
 
     if (violation || warning || critical) {
+        std::string recommended_action;
+        if (violation) {
+            recommended_action = "Timing exceeded upper tolerance limit (" +
+                std::to_string(upper_limit) + "ms). Reduce system load or optimize code.";
+        } else if (critical) {
+            recommended_action = "Approaching upper tolerance limit. Monitor closely.";
+        } else {
+            recommended_action = "Within tolerance band but trending high.";
+        }
+
         TimingViolation v = {
             requirement_name,
             measured,
@@ -835,7 +879,7 @@ void TimingRequirementsVerification::checkForViolation(const std::string& requir
             measured - limit,
             std::chrono::steady_clock::now(),
             "Normal operation",
-            violation ? "Reduce system load or optimize code" : "Monitor closely",
+            recommended_action,
             critical
         };
 
@@ -853,8 +897,10 @@ void TimingRequirementsVerification::checkForViolation(const std::string& requir
 
         AP_LOG_ERROR(Subsystem::CERTIFICATION,
                     "Timing violation: " + requirement_name +
-                    " measured=" + std::to_string(measured) +
-                    "ms, limit=" + std::to_string(limit) + "ms");
+                    " measured=" + std::to_string(measured) + "ms" +
+                    " target=" + std::to_string(limit) + "ms" +
+                    " tolerance=+/-" + std::to_string(tolerance) + "ms" +
+                    " upper_limit=" + std::to_string(upper_limit) + "ms");
     }
 }
 

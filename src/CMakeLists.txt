@@ -138,6 +138,8 @@ add_library(autopilot_system STATIC
     dashboard_http_server.cpp
     # Timing requirements verification system
     timing_requirements_verification.cpp
+    # Timing tolerance specification per PR-FEP-01/PR-FCC-01/PR-FCC-02/SR-FCC-06
+    timing_tolerance_specification.cpp
     # DO-254 Hardware Compliance for Sensor Interface Boards (SR-SIF-02/SR-SIF-03)
     sensor_interface_board_do254_compliance.cpp
     dal_a_sensor_correction_validator.cpp

@@ -147,6 +147,28 @@ target_link_libraries(timing_validation_tests
 # Add test to ctest
 add_test(NAME TimingValidationTests COMMAND timing_validation_tests)
 
+# Build timing tolerance specification tests (PR-FEP-01/PR-FCC-01/PR-FCC-02/SR-FCC-06)
+add_executable(timing_tolerance_specification_tests
+    timing_tolerance_specification_test.cpp
+)
+
+target_include_directories(timing_tolerance_specification_tests
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(timing_tolerance_specification_tests
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+# Add test to ctest
+add_test(NAME TimingToleranceSpecificationTests COMMAND timing_tolerance_specification_tests)
+
 # Build real-time fault constraint validation tests
 add_executable(real_time_fault_constraint_tests 
     real_time_fault_constraint_test.cpp

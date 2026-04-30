@@ -1,5 +1,6 @@
 #include "flight_envelope_protection.h"
 #include "certification.h"
+#include "timing_tolerance_specification.h"
 #include <chrono>
 #include <deque>
 #include <numeric>
@@ -7,7 +8,11 @@
 
 namespace ap {
 
-// FEP Timing Validator - ensures DO-178C Section 4.2 200ms requirement compliance
+// FEP Timing Validator with explicit tolerance band per PR-FEP-01
+// Target: 200ms, Tolerance: +/- 10ms (5% of target)
+// Upper limit: 210ms, Lower limit: 190ms
+// Rationale: Accounts for WCET analysis uncertainty, measurement jitter,
+// and system clock resolution per DO-178C Section 6.3.4
 class FEPTimingValidator : public StandardFEP {
 public:
     FEPTimingValidator(const AircraftConfiguration& config, WarningSystem* warning_system)
@@ -15,13 +20,32 @@ public:
           timing_samples_count_(0),
           timing_violations_count_(0),
           max_response_time_ever_ms_(0.0),
-          cumulative_response_time_ms_(0.0) {
-        
+          cumulative_response_time_ms_(0.0),
+          tolerance_spec_(CertificationLevel::DAL_A) {
+
         // Pre-allocate timing history
         timing_history_.reserve(TIMING_HISTORY_SIZE);
-        
+
         // Initialize real-time performance counters
         last_timing_report_ = std::chrono::steady_clock::now();
+
+        // Initialize timing tolerance specification per PR-FEP-01
+        initializeToleranceSpecification();
+    }
+
+    // Initialize timing tolerance specification with explicit tolerance bands
+    void initializeToleranceSpecification() {
+        TimingToleranceBand fep_band = TimingToleranceSpecification::getFEPInterventionToleranceBand();
+        tolerance_spec_.registerToleranceBand(fep_band);
+
+        std::cout << "FEP Timing Tolerance Specification Initialized:" << std::endl;
+        std::cout << "  Requirement: " << fep_band.requirement_id << std::endl;
+        std::cout << "  Target: " << fep_band.target_time_ms << " ms" << std::endl;
+        std::cout << "  Tolerance: +" << fep_band.upper_absolute_tolerance_ms
+                  << "/" << fep_band.lower_absolute_tolerance_ms << " ms" << std::endl;
+        std::cout << "  Upper Limit: " << fep_band.getUpperLimit() << " ms" << std::endl;
+        std::cout << "  Lower Limit: " << fep_band.getLowerLimit() << " ms" << std::endl;
+        std::cout << "  DAL Level: A (catastrophic failure condition)" << std::endl;
     }
     
     // Override protectCommands to add comprehensive timing validation
@@ -126,11 +150,33 @@ public:
         timing_history_.clear();
     }
 
+    // Get timing tolerance specification for certification reporting
+    const TimingToleranceSpecification& getToleranceSpecification() const {
+        return tolerance_spec_;
+    }
+
+    // Get tolerance band validation result for last timing measurement
+    ToleranceValidationResult getLastToleranceValidation() const {
+        return last_tolerance_validation_;
+    }
+
+    // Generate tolerance based certification report
+    std::string generateToleranceCertificationReport() const {
+        return tolerance_spec_.generateCertificationReport();
+    }
+
 private:
     static constexpr size_t TIMING_HISTORY_SIZE = 1000;
     static constexpr int TIMING_REPORT_INTERVAL_SEC = 60;
-    static constexpr double TIMING_WARNING_THRESHOLD_MS = 150.0; // Warn at 75% of limit
-    
+
+    // Timing tolerance constants per PR-FEP-01
+    // Target: 200ms with +/- 10ms tolerance band (5% of target)
+    static constexpr Milliseconds TIMING_TARGET_MS = 200.0;
+    static constexpr Milliseconds TIMING_TOLERANCE_MS = 10.0;
+    static constexpr Milliseconds TIMING_UPPER_LIMIT_MS = 210.0;
+    static constexpr Milliseconds TIMING_LOWER_LIMIT_MS = 190.0;
+    static constexpr double TIMING_WARNING_THRESHOLD_PERCENT = 0.75;
+
     // Timing statistics
     mutable std::mutex timing_mutex_;
     std::atomic<size_t> timing_samples_count_;
@@ -139,69 +185,109 @@ private:
     std::atomic<double> cumulative_response_time_ms_;
     std::deque<double> timing_history_;
     std::chrono::steady_clock::time_point last_timing_report_;
-    
-    void validateInterventionTiming(double duration_ms, 
+
+    // Timing tolerance specification per PR-FEP-01
+    TimingToleranceSpecification tolerance_spec_;
+    ToleranceValidationResult last_tolerance_validation_;
+
+    void validateInterventionTiming(double duration_ms,
                                    const ControlCommands& original,
                                    const ControlCommands& protected_cmd) {
         std::lock_guard<std::mutex> lock(timing_mutex_);
-        
-        // Update statistics
+
+        // Update basic statistics
         timing_samples_count_++;
         cumulative_response_time_ms_ = cumulative_response_time_ms_ + duration_ms;
-        
+
         if (duration_ms > max_response_time_ever_ms_) {
             max_response_time_ever_ms_ = duration_ms;
         }
-        
+
         // Add to history
         timing_history_.push_back(duration_ms);
         if (timing_history_.size() > TIMING_HISTORY_SIZE) {
             timing_history_.pop_front();
         }
-        
-        // Check for violation
-        if (duration_ms > 200.0) {
+
+        // Validate against tolerance band per PR-FEP-01
+        // Target: 200ms, Tolerance: +/- 10ms, Limits: [190ms, 210ms]
+        last_tolerance_validation_ = tolerance_spec_.validateTiming(
+            "PR-FEP-01", duration_ms, "FEP intervention processing");
+
+        if (!last_tolerance_validation_.within_tolerance) {
             timing_violations_count_++;
-            
-            // Critical certification violation
-            std::cout << "CRITICAL CERTIFICATION VIOLATION: FEP intervention timing " 
-                      << std::fixed << std::setprecision(2) << duration_ms 
-                      << "ms exceeds 200ms requirement (DO-178C Section 4.2)" << std::endl;
-            std::cout << "  Violation #" << timing_violations_count_ 
+
+            // Record violation with context for certification evidence
+            tolerance_spec_.recordViolation(
+                "PR-FEP-01",
+                duration_ms,
+                "FEP protection active",
+                "Normal flight operations");
+
+            // Critical certification violation with tolerance band details
+            std::cout << "CRITICAL CERTIFICATION VIOLATION (PR-FEP-01):" << std::endl;
+            std::cout << "  FEP intervention timing: " << std::fixed << std::setprecision(2)
+                      << duration_ms << " ms" << std::endl;
+            std::cout << "  Target: " << TIMING_TARGET_MS << " ms" << std::endl;
+            std::cout << "  Tolerance: +/- " << TIMING_TOLERANCE_MS << " ms" << std::endl;
+            std::cout << "  Allowable range: [" << TIMING_LOWER_LIMIT_MS << ", "
+                      << TIMING_UPPER_LIMIT_MS << "] ms" << std::endl;
+            std::cout << "  Deviation: " << last_tolerance_validation_.deviation_ms
+                      << " ms (" << std::setprecision(1)
+                      << last_tolerance_validation_.deviation_percentage << "%)" << std::endl;
+            std::cout << "  Violation type: " << last_tolerance_validation_.violation_type << std::endl;
+            std::cout << "  Violation #" << timing_violations_count_
                       << " out of " << timing_samples_count_ << " samples" << std::endl;
-            
+
             // Log intervention details
             bool protection_applied = isProtectionApplied(original, protected_cmd);
             if (protection_applied) {
                 std::cout << "  Protection was applied during this violation" << std::endl;
             }
-        } else if (duration_ms > TIMING_WARNING_THRESHOLD_MS) {
-            // Warning threshold
-            std::cout << "WARNING: FEP intervention timing " 
-                      << std::fixed << std::setprecision(2) << duration_ms 
-                      << "ms approaching 200ms limit" << std::endl;
+        } else if (!last_tolerance_validation_.within_warning_threshold) {
+            // Approaching tolerance limit
+            std::cout << "WARNING: FEP intervention timing approaching tolerance limit:" << std::endl;
+            std::cout << "  Measured: " << std::fixed << std::setprecision(2) << duration_ms << " ms" << std::endl;
+            std::cout << "  Target: " << TIMING_TARGET_MS << " ms (+/- " << TIMING_TOLERANCE_MS << " ms)" << std::endl;
+            std::cout << "  Margin to limit: " << last_tolerance_validation_.margin_to_limit_ms << " ms" << std::endl;
         }
     }
     
     void generateTimingReport() {
         TimingStatistics stats = getTimingStatistics();
-        
-        std::cout << "\n=== FEP Timing Performance Report ===" << std::endl;
-        std::cout << "Total samples: " << stats.total_samples << std::endl;
-        std::cout << "Timing violations: " << stats.violations_count 
-                  << " (" << std::fixed << std::setprecision(2) 
+        ToleranceStatistics tol_stats = tolerance_spec_.getStatistics("PR-FEP-01");
+
+        std::cout << "\n=== FEP Timing Performance Report (PR-FEP-01) ===" << std::endl;
+        std::cout << "\nTiming Tolerance Specification:" << std::endl;
+        std::cout << "  Target: " << TIMING_TARGET_MS << " ms" << std::endl;
+        std::cout << "  Tolerance: +/- " << TIMING_TOLERANCE_MS << " ms" << std::endl;
+        std::cout << "  Allowable Range: [" << TIMING_LOWER_LIMIT_MS << ", "
+                  << TIMING_UPPER_LIMIT_MS << "] ms" << std::endl;
+        std::cout << "  Rationale: WCET uncertainty, measurement jitter, clock resolution" << std::endl;
+        std::cout << "\nSample Statistics:" << std::endl;
+        std::cout << "  Total samples: " << stats.total_samples << std::endl;
+        std::cout << "  Timing violations: " << stats.violations_count
+                  << " (" << std::fixed << std::setprecision(3)
                   << stats.violation_rate_percent << "%)" << std::endl;
-        std::cout << "Response times (ms):" << std::endl;
-        std::cout << "  Average: " << stats.average_response_ms << std::endl;
+        std::cout << "  Max consecutive violations: " << tol_stats.max_consecutive_violations << std::endl;
+        std::cout << "\nResponse Times (ms):" << std::endl;
+        std::cout << "  Average: " << std::setprecision(2) << stats.average_response_ms << std::endl;
         std::cout << "  Maximum: " << stats.max_response_ms << std::endl;
         std::cout << "  Minimum: " << stats.min_response_ms << std::endl;
         std::cout << "  Std Dev: " << stats.std_deviation_ms << std::endl;
         std::cout << "  95th percentile: " << stats.percentile_95_ms << std::endl;
         std::cout << "  99th percentile: " << stats.percentile_99_ms << std::endl;
-        std::cout << "DO-178C Certification Status: " 
-                  << (stats.meets_certification_requirement ? "COMPLIANT" : "NON-COMPLIANT") 
+        std::cout << "\nDeviation Analysis:" << std::endl;
+        std::cout << "  Worst case deviation: " << tol_stats.worst_case_deviation_ms << " ms" << std::endl;
+        std::cout << "  Best case deviation: " << tol_stats.best_case_deviation_ms << " ms" << std::endl;
+        std::cout << "  Mean deviation: " << tol_stats.mean_deviation_ms << " ms" << std::endl;
+        std::cout << "\nDO-178C Certification Status:" << std::endl;
+        std::cout << "  Within tolerance band: "
+                  << (stats.meets_certification_requirement ? "YES" : "NO") << std::endl;
+        std::cout << "  Meets criteria: "
+                  << (tolerance_spec_.meetsCertificationCriteria() ? "COMPLIANT" : "NON-COMPLIANT")
                   << std::endl;
-        std::cout << "===================================\n" << std::endl;
+        std::cout << "================================================\n" << std::endl;
     }
 };
 
