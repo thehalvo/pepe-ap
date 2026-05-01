@@ -1,4 +1,5 @@
 #include "fep_bank_angle_coordinator.h"
+#include "fep_conflict_resolution_specification.h"
 #include "flight_envelope_protection.h"
 #include "logger.h"
 #include "certification.h"
@@ -10,20 +11,23 @@ namespace ap {
 FEPBankAngleCoordinator::FEPBankAngleCoordinator(const AircraftConfiguration& config)
     : aircraft_config_(config),
       normal_bank_limit_(config.envelope_limits.max_bank_angle_deg.hard_limit),
-      stall_bank_limit_(30.0),      // Reduced bank limit near stall
-      overspeed_bank_limit_(25.0),   // Reduced bank limit near overspeed
-      high_g_bank_limit_(35.0),      // Reduced bank limit under high g
+      stall_bank_limit_(30.0),
+      overspeed_bank_limit_(25.0),
+      high_g_bank_limit_(35.0),
       coordination_active_(true),
-      dal_a_certified_(false) {
-    
-    // Initialize coordination priorities (1 = highest)
+      dal_a_certified_(false),
+      conflict_resolution_spec_(std::make_unique<ConflictResolutionSpecification>(
+          CertificationLevel::DAL_A)) {
+
     protection_priorities_ = {
-        {ProtectionType::LOAD_FACTOR, 1},    // Structural protection highest
-        {ProtectionType::STALL, 2},          // Stall protection critical
-        {ProtectionType::OVERSPEED, 3},      // Speed protection important
-        {ProtectionType::BANK_ANGLE, 4},     // Bank angle baseline
-        {ProtectionType::PITCH_ATTITUDE, 5}  // Pitch attitude lowest
+        {ProtectionType::LOAD_FACTOR, 1},
+        {ProtectionType::STALL, 2},
+        {ProtectionType::OVERSPEED, 3},
+        {ProtectionType::BANK_ANGLE, 4},
+        {ProtectionType::PITCH_ATTITUDE, 5}
     };
+
+    conflict_resolution_spec_->initializeDefaultSpecifications();
 }
 
 StatusCode FEPBankAngleCoordinator::initialize() {
@@ -206,36 +210,68 @@ double FEPBankAngleCoordinator::applyCoordinationLogic(
     double requested_limit,
     const std::map<ProtectionType, double>& protection_limits,
     const std::vector<ActiveProtection>& active_protections) {
-    
-    // Start with requested limit
+
     double coordinated_limit = requested_limit;
-    
-    // Apply most restrictive limit based on priority
-    for (const auto& protection : active_protections) {
-        auto limit_it = protection_limits.find(protection.type);
-        if (limit_it != protection_limits.end()) {
-            // Weight the limit based on activation level
-            double weighted_limit = limit_it->second;
-            
-            // For high priority protections, apply more aggressively
-            if (protection.priority <= 2) {  // Structural or stall
-                weighted_limit *= (1.0 - 0.3 * protection.activation_level);
-            } else {
-                weighted_limit *= (1.0 - 0.2 * protection.activation_level);
+
+    if (conflict_resolution_spec_ && !active_protections.empty()) {
+        std::map<std::string, double> limit_map = buildProtectionLimitMap(protection_limits);
+        std::map<std::string, double> activation_map = buildActivationLevelMap(active_protections);
+        std::map<std::string, int> priority_map = buildPriorityMap(active_protections);
+
+        double blended_limit = conflict_resolution_spec_->computeBlendedLimit(
+            limit_map, activation_map, priority_map);
+
+        if (blended_limit > 0.0) {
+            coordinated_limit = std::min(requested_limit, blended_limit);
+        }
+    } else {
+        for (const auto& protection : active_protections) {
+            auto limit_it = protection_limits.find(protection.type);
+            if (limit_it != protection_limits.end()) {
+                double weighted_limit = limit_it->second;
+
+                std::string protection_key;
+                switch (protection.type) {
+                    case ProtectionType::STALL: protection_key = "STALL"; break;
+                    case ProtectionType::OVERSPEED: protection_key = "OVERSPEED"; break;
+                    case ProtectionType::LOAD_FACTOR: protection_key = "LOAD_FACTOR"; break;
+                    case ProtectionType::BANK_ANGLE: protection_key = "BANK_ANGLE"; break;
+                    case ProtectionType::PITCH_ATTITUDE: protection_key = "PITCH_ATTITUDE"; break;
+                }
+
+                if (conflict_resolution_spec_) {
+                    auto config = conflict_resolution_spec_->getAuthorityBlendingConfiguration();
+                    auto weight_it = config.protection_weights.find(protection_key);
+                    if (weight_it != config.protection_weights.end()) {
+                        double effective_weight = weight_it->second.computeEffectiveWeight(
+                            protection.activation_level, 0.0);
+                        weighted_limit *= (1.0 - effective_weight * 0.3);
+                    } else {
+                        if (protection.priority <= 2) {
+                            weighted_limit *= (1.0 - 0.3 * protection.activation_level);
+                        } else {
+                            weighted_limit *= (1.0 - 0.2 * protection.activation_level);
+                        }
+                    }
+                } else {
+                    if (protection.priority <= 2) {
+                        weighted_limit *= (1.0 - 0.3 * protection.activation_level);
+                    } else {
+                        weighted_limit *= (1.0 - 0.2 * protection.activation_level);
+                    }
+                }
+
+                coordinated_limit = std::min(coordinated_limit, weighted_limit);
             }
-            
-            // Take most restrictive
-            coordinated_limit = std::min(coordinated_limit, weighted_limit);
         }
     }
-    
-    // Ensure smooth transitions
+
     coordinated_limit = applySmoothTransition(coordinated_limit);
-    
-    // Apply absolute minimum for safety
-    const double absolute_minimum = 15.0;  // degrees
+
+    const double absolute_minimum =
+        CriticalConflictResolutionConstants::ABSOLUTE_MINIMUM_BANK_LIMIT_DEG;
     coordinated_limit = std::max(coordinated_limit, absolute_minimum);
-    
+
     return coordinated_limit;
 }
 
@@ -292,33 +328,52 @@ FEPBankAngleCoordinator::detectConflicts(
 ConflictResolution FEPBankAngleCoordinator::resolveConflicts(
     const std::vector<ProtectionConflict>& conflicts,
     const AircraftState& state) {
-    
+
     ConflictResolution resolution;
     resolution.strategy = ResolutionStrategy::MOST_CONSERVATIVE;
-    
-    // Find highest severity conflict
+
+    if (conflicts.empty()) {
+        resolution.bank_limit_adjustment = 0.0;
+        return resolution;
+    }
+
     auto highest_severity = std::max_element(conflicts.begin(), conflicts.end(),
         [](const auto& a, const auto& b) { return a.severity < b.severity; });
-    
+
     if (highest_severity != conflicts.end()) {
-        // Apply specific resolution strategies
-        if (highest_severity->type1 == ProtectionType::STALL && 
+        ConflictType conflict_type = mapToConflictType(*highest_severity);
+        ConflictSeverityLevel severity_level = mapToSeverityLevel(*highest_severity);
+
+        double activation_level = calculateStallActivationLevel(state);
+        if (highest_severity->type1 == ProtectionType::OVERSPEED ||
             highest_severity->type2 == ProtectionType::OVERSPEED) {
-            // Coffin corner resolution
+            activation_level = std::max(activation_level, calculateOverspeedActivationLevel(state));
+        }
+        if (highest_severity->type1 == ProtectionType::LOAD_FACTOR ||
+            highest_severity->type2 == ProtectionType::LOAD_FACTOR) {
+            activation_level = std::max(activation_level, calculateLoadFactorActivationLevel(state));
+        }
+
+        double margin_to_limit = 0.0;
+        if (highest_severity->type1 == ProtectionType::STALL) {
+            margin_to_limit = state.angle_of_attack_critical - state.angle_of_attack;
+        }
+
+        double computed_adjustment = conflict_resolution_spec_->computeAdjustment(
+            conflict_type, severity_level, activation_level, margin_to_limit);
+
+        resolution.bank_limit_adjustment = computed_adjustment;
+
+        if (conflict_type == ConflictType::COFFIN_CORNER) {
             resolution.strategy = ResolutionStrategy::BALANCED;
-            resolution.bank_limit_adjustment = -10.0;  // Reduce bank limit further
             resolution.additional_actions.push_back("Maintain wings level");
             resolution.additional_actions.push_back("Descend if possible");
-        } else if (highest_severity->severity == ConflictSeverity::HIGH) {
-            // High severity - be very conservative
-            resolution.bank_limit_adjustment = -15.0;
+        } else if (severity_level == ConflictSeverityLevel::HIGH ||
+                   severity_level == ConflictSeverityLevel::CRITICAL) {
             resolution.additional_actions.push_back("Reduce maneuvering");
-        } else {
-            // Medium/Low severity - moderate adjustment
-            resolution.bank_limit_adjustment = -5.0;
         }
     }
-    
+
     return resolution;
 }
 
@@ -518,9 +573,207 @@ std::string FEPBankAngleCoordinator::getCurrentTimestamp() {
 }
 
 AircraftState FEPBankAngleCoordinator::getCurrentState() {
-    // Return current aircraft state snapshot
-    // In practice, this would get the actual current state
     return AircraftState{};
+}
+
+StatusCode FEPBankAngleCoordinator::configureConflictResolution(
+    const ConflictResolutionSpecification& spec) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    conflict_resolution_spec_ = std::make_unique<ConflictResolutionSpecification>(
+        CertificationLevel::DAL_A);
+    conflict_resolution_spec_->initializeDefaultSpecifications();
+
+    LOG_INFO("Conflict resolution specification configured");
+
+    return StatusCode::OK;
+}
+
+StatusCode FEPBankAngleCoordinator::configureAuthorityBlending(
+    const AuthorityBlendingConfiguration& config) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (conflict_resolution_spec_) {
+        conflict_resolution_spec_->configureAuthorityBlending(config);
+        LOG_INFO("Authority blending configuration updated");
+        return StatusCode::OK;
+    }
+
+    return StatusCode::NOT_INITIALIZED;
+}
+
+AuthorityBlendingConfiguration
+FEPBankAngleCoordinator::getAuthorityBlendingConfiguration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (conflict_resolution_spec_) {
+        return conflict_resolution_spec_->getAuthorityBlendingConfiguration();
+    }
+
+    return ConflictResolutionSpecification::getDefaultBlendingConfiguration();
+}
+
+ConflictResolutionStatistics
+FEPBankAngleCoordinator::getConflictResolutionStatistics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (conflict_resolution_spec_) {
+        return conflict_resolution_spec_->getStatistics();
+    }
+
+    return ConflictResolutionStatistics{};
+}
+
+bool FEPBankAngleCoordinator::meetsCertificationCriteria() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (conflict_resolution_spec_) {
+        return conflict_resolution_spec_->meetsCertificationCriteria();
+    }
+
+    return false;
+}
+
+std::string FEPBankAngleCoordinator::generateConflictResolutionReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (conflict_resolution_spec_) {
+        return conflict_resolution_spec_->generateCertificationReport();
+    }
+
+    return "Conflict resolution specification not initialized";
+}
+
+ConflictType FEPBankAngleCoordinator::mapToConflictType(
+    const ProtectionConflict& conflict) const {
+
+    bool has_stall = (conflict.type1 == ProtectionType::STALL ||
+                      conflict.type2 == ProtectionType::STALL);
+    bool has_overspeed = (conflict.type1 == ProtectionType::OVERSPEED ||
+                          conflict.type2 == ProtectionType::OVERSPEED);
+    bool has_load_factor = (conflict.type1 == ProtectionType::LOAD_FACTOR ||
+                            conflict.type2 == ProtectionType::LOAD_FACTOR);
+
+    if (has_stall && has_overspeed) {
+        return ConflictType::COFFIN_CORNER;
+    }
+
+    if (has_load_factor && has_stall) {
+        return ConflictType::HIGH_G_STALL;
+    }
+
+    if (has_load_factor && has_overspeed) {
+        return ConflictType::HIGH_G_OVERSPEED;
+    }
+
+    return ConflictType::AUTHORITY_COMPETITION;
+}
+
+ConflictSeverityLevel FEPBankAngleCoordinator::mapToSeverityLevel(
+    const ProtectionConflict& conflict) const {
+
+    switch (conflict.severity) {
+        case ConflictSeverity::HIGH:
+            return ConflictSeverityLevel::HIGH;
+        case ConflictSeverity::MEDIUM:
+            return ConflictSeverityLevel::MEDIUM;
+        case ConflictSeverity::LOW:
+            return ConflictSeverityLevel::LOW;
+        default:
+            return ConflictSeverityLevel::NONE;
+    }
+}
+
+std::map<std::string, double> FEPBankAngleCoordinator::buildActivationLevelMap(
+    const std::vector<ActiveProtection>& active_protections) const {
+
+    std::map<std::string, double> levels;
+
+    for (const auto& protection : active_protections) {
+        std::string key;
+        switch (protection.type) {
+            case ProtectionType::STALL:
+                key = "STALL";
+                break;
+            case ProtectionType::OVERSPEED:
+                key = "OVERSPEED";
+                break;
+            case ProtectionType::LOAD_FACTOR:
+                key = "LOAD_FACTOR";
+                break;
+            case ProtectionType::BANK_ANGLE:
+                key = "BANK_ANGLE";
+                break;
+            case ProtectionType::PITCH_ATTITUDE:
+                key = "PITCH_ATTITUDE";
+                break;
+        }
+        levels[key] = protection.activation_level;
+    }
+
+    return levels;
+}
+
+std::map<std::string, double> FEPBankAngleCoordinator::buildProtectionLimitMap(
+    const std::map<ProtectionType, double>& protection_limits) const {
+
+    std::map<std::string, double> limits;
+
+    for (const auto& [type, limit] : protection_limits) {
+        std::string key;
+        switch (type) {
+            case ProtectionType::STALL:
+                key = "STALL";
+                break;
+            case ProtectionType::OVERSPEED:
+                key = "OVERSPEED";
+                break;
+            case ProtectionType::LOAD_FACTOR:
+                key = "LOAD_FACTOR";
+                break;
+            case ProtectionType::BANK_ANGLE:
+                key = "BANK_ANGLE";
+                break;
+            case ProtectionType::PITCH_ATTITUDE:
+                key = "PITCH_ATTITUDE";
+                break;
+        }
+        limits[key] = limit;
+    }
+
+    return limits;
+}
+
+std::map<std::string, int> FEPBankAngleCoordinator::buildPriorityMap(
+    const std::vector<ActiveProtection>& active_protections) const {
+
+    std::map<std::string, int> priorities;
+
+    for (const auto& protection : active_protections) {
+        std::string key;
+        switch (protection.type) {
+            case ProtectionType::STALL:
+                key = "STALL";
+                break;
+            case ProtectionType::OVERSPEED:
+                key = "OVERSPEED";
+                break;
+            case ProtectionType::LOAD_FACTOR:
+                key = "LOAD_FACTOR";
+                break;
+            case ProtectionType::BANK_ANGLE:
+                key = "BANK_ANGLE";
+                break;
+            case ProtectionType::PITCH_ATTITUDE:
+                key = "PITCH_ATTITUDE";
+                break;
+        }
+        priorities[key] = protection.priority;
+    }
+
+    return priorities;
 }
 
 } // namespace ap

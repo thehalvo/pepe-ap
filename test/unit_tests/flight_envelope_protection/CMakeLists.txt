@@ -140,6 +140,14 @@ target_link_libraries(fep_bank_angle_coordination_test PRIVATE
     flight_envelope_protection
 )
 
+# FEP Conflict Resolution Specification unit tests
+add_executable(fep_conflict_resolution_specification_test fep_conflict_resolution_specification_test.cpp)
+target_link_libraries(fep_conflict_resolution_specification_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    flight_envelope_protection
+)
+
 # FEP Warning Coordinator unit tests
 add_executable(fep_warning_coordinator_test fep_warning_coordinator_test.cpp)
 target_link_libraries(fep_warning_coordinator_test PRIVATE
@@ -166,4 +174,5 @@ add_test(NAME pitch_authority_reserve_enforcer_test COMMAND pitch_authority_rese
 add_test(NAME fep_load_factor_coordinator_test COMMAND fep_load_factor_coordinator_test)
 add_test(NAME fep_pitch_coordinator_test COMMAND fep_pitch_coordinator_test)
 add_test(NAME fep_bank_angle_coordination_test COMMAND fep_bank_angle_coordination_test)
+add_test(NAME fep_conflict_resolution_specification_test COMMAND fep_conflict_resolution_specification_test)
 add_test(NAME fep_warning_coordinator_test COMMAND fep_warning_coordinator_test)

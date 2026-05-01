@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "fep_conflict_resolution_specification.h"
 #include <memory>
 #include <vector>
 #include <map>
@@ -152,7 +153,53 @@ public:
      * @brief Enable/disable coordination
      */
     void setCoordinationActive(bool active) { coordination_active_ = active; }
-    
+
+    /**
+     * @brief Get the conflict resolution specification
+     * @return Reference to conflict resolution specification
+     */
+    const ConflictResolutionSpecification& getConflictResolutionSpecification() const {
+        return *conflict_resolution_spec_;
+    }
+
+    /**
+     * @brief Configure conflict resolution specification
+     * @param spec Conflict resolution specification configuration
+     * @return Status code
+     */
+    StatusCode configureConflictResolution(const ConflictResolutionSpecification& spec);
+
+    /**
+     * @brief Configure authority blending
+     * @param config Authority blending configuration
+     * @return Status code
+     */
+    StatusCode configureAuthorityBlending(const AuthorityBlendingConfiguration& config);
+
+    /**
+     * @brief Get current authority blending configuration
+     * @return Authority blending configuration
+     */
+    AuthorityBlendingConfiguration getAuthorityBlendingConfiguration() const;
+
+    /**
+     * @brief Get conflict resolution statistics for certification
+     * @return Conflict resolution statistics
+     */
+    ConflictResolutionStatistics getConflictResolutionStatistics() const;
+
+    /**
+     * @brief Check if conflict resolution meets certification criteria
+     * @return True if certification compliant
+     */
+    bool meetsCertificationCriteria() const;
+
+    /**
+     * @brief Generate conflict resolution certification report
+     * @return Formatted certification report
+     */
+    std::string generateConflictResolutionReport() const;
+
 private:
     // Configuration
     const AircraftConfiguration& aircraft_config_;
@@ -184,7 +231,10 @@ private:
     
     // Thread safety
     mutable std::mutex mutex_;
-    
+
+    // Conflict resolution specification (formal mathematical specification)
+    std::unique_ptr<ConflictResolutionSpecification> conflict_resolution_spec_;
+
     // Internal methods
     std::vector<ActiveProtection> identifyActiveProtections(
         const AircraftState& state,
@@ -213,12 +263,21 @@ private:
     double calculateBankForLoadFactor(const AircraftState& state, double available_g);
     double applySmoothTransition(double new_limit);
     double calculateEffectiveness(double original_limit, double coordinated_limit, size_t active_count);
-    
+
     void addToHistory(const BankCoordinationResult& result);
-    
+
     std::string protectionTypeToString(ProtectionType type);
     std::string getCurrentTimestamp();
     AircraftState getCurrentState();
+
+    ConflictType mapToConflictType(const ProtectionConflict& conflict) const;
+    ConflictSeverityLevel mapToSeverityLevel(const ProtectionConflict& conflict) const;
+    std::map<std::string, double> buildActivationLevelMap(
+        const std::vector<ActiveProtection>& active_protections) const;
+    std::map<std::string, double> buildProtectionLimitMap(
+        const std::map<ProtectionType, double>& protection_limits) const;
+    std::map<std::string, int> buildPriorityMap(
+        const std::vector<ActiveProtection>& active_protections) const;
 };
 
 } // namespace ap

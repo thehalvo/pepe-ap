@@ -16,6 +16,7 @@ add_library(flight_envelope_protection STATIC
     fep_speed_intervention_coordinator.cpp
     fep_intervention_logic.cpp
     fep_bank_angle_coordinator.cpp
+    fep_conflict_resolution_specification.cpp
     fep_load_factor_coordinator.cpp
     fep_pitch_coordinator.cpp
     fep_arp4754a_mapping.cpp
