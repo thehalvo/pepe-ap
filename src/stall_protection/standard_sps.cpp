@@ -614,10 +614,30 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     
     // Critical: If pusher activation > 1000ms, violates Section 5.2 requirement
     if (pusherTimeMs > 1000.0) {
-        std::cerr << "CRITICAL: Stick pusher timing violation: " << pusherTimeMs 
+        std::cerr << "CRITICAL: Stick pusher timing violation: " << pusherTimeMs
                   << "ms exceeds 1000ms requirement (Section 5.2)" << std::endl;
     }
-    
+
+    // DR-SP-03: Record stall protection telemetry to FDR
+    if (fdr_integration_ && fdr_integration_->isEnabled()) {
+        fdr_integration_->recordTelemetry(this, state);
+
+        // Record state transitions
+        if (state_ != previous_state) {
+            fdr_integration_->recordStateTransition(previous_state, state_, filtered_aoa_margin_);
+        }
+
+        // Record timing compliance for certification
+        if (state_ == StallProtectionState::STALL_PROTECTION ||
+            state_ == StallProtectionState::STALL_WARNING) {
+            fdr_integration_->recordTimingCompliance(
+                "PR-SP-03",
+                pusherTimeMs,
+                1000.0,
+                pusherTimeMs <= 1000.0);
+        }
+    }
+
     return StatusCode::OK;
 }
 
@@ -4110,6 +4130,100 @@ StatusCode StandardSPS::createDefaultSensorFusionProvider() {
     default_contract.single_sensor_confidence_penalty = 0.3;
 
     return initializeSensorFusionInterface(default_contract);
+}
+
+StatusCode StandardSPS::initializeFDRIntegration(FlightDataRecorderInterface* fdr_interface,
+                                                  const SPSFDRConfig& config) {
+    AP_REQUIREMENT_TRACE("DR-SP-03", "Initialize FDR integration for stall protection telemetry recording");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (fdr_integration_) {
+        LOG_WARNING("SPS FDR integration already initialized");
+        return StatusCode::ALREADY_INITIALIZED;
+    }
+
+    fdr_integration_ = createSPSFlightDataRecorderIntegration();
+    if (!fdr_integration_) {
+        LOG_ERROR("Failed to create SPS FDR integration");
+        return StatusCode::MEMORY_ALLOCATION_FAILED;
+    }
+
+    StatusCode status = fdr_integration_->initialize(fdr_interface, config);
+    if (status != StatusCode::SUCCESS) {
+        LOG_ERROR("Failed to initialize SPS FDR integration");
+        fdr_integration_.reset();
+        return status;
+    }
+
+    LOG_INFO("SPS FDR integration initialized successfully");
+    return StatusCode::SUCCESS;
+}
+
+SPSFlightDataRecorderIntegration* StandardSPS::getFDRIntegration() const {
+    return fdr_integration_.get();
+}
+
+bool StandardSPS::isFDRRecordingActive() const {
+    return fdr_integration_ && fdr_integration_->isOperational();
+}
+
+void StandardSPS::setFDRRecordingEnabled(bool enabled) {
+    if (fdr_integration_) {
+        fdr_integration_->setEnabled(enabled);
+    }
+}
+
+StatusCode StandardSPS::recordToFDR(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("DR-SP-03", "Record stall protection telemetry to FDR");
+
+    if (!fdr_integration_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    if (!fdr_integration_->isEnabled()) {
+        return StatusCode::SUCCESS;
+    }
+
+    StatusCode status = fdr_integration_->recordTelemetry(this, state);
+
+    if (stick_shaker_.active) {
+        double speed_margin = state.getIndicatedAirspeed() - estimateStallSpeedFromConfiguration(state);
+        fdr_integration_->recordStickShakerActivation(
+            stick_shaker_.intensity,
+            aoa_margin_,
+            state.getIndicatedAirspeed());
+    }
+
+    if (stick_pusher_.active) {
+        auto now = std::chrono::steady_clock::now();
+        double activation_latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - stick_pusher_.start_time).count();
+
+        fdr_integration_->recordStickPusherActivation(
+            stick_pusher_.force,
+            aoa_margin_,
+            activation_latency_ms);
+    }
+
+    return status;
+}
+
+SPSFDRMetrics StandardSPS::getFDRMetrics() const {
+    if (fdr_integration_) {
+        return fdr_integration_->getMetrics();
+    }
+    return SPSFDRMetrics();
+}
+
+StatusCode StandardSPS::generateFDRComplianceReport(const std::string& filepath) const {
+    AP_REQUIREMENT_TRACE("DR-SP-03", "Generate FDR compliance report for certification");
+
+    if (!fdr_integration_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    return fdr_integration_->generateComplianceReport(filepath);
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,

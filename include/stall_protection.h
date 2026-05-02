@@ -9,6 +9,7 @@
 #include "sensor_voting_algorithms.h"
 #include "sensor_redundancy.h"
 #include "sps_sensor_fusion_interface.h"
+#include "sps_flight_data_recorder_integration.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -798,6 +799,54 @@ public:
     StatusCode initializeSensorFusionInterface(const SPSSensorFusionContract& contract);
 
     /**
+     * @brief Initialize FDR integration for direct telemetry recording
+     * @requirement [DR-SP-03] Log all stall warning and stick pusher activations
+     * @param fdr_interface Optional FDR interface (creates one if null)
+     * @param config FDR recording configuration
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeFDRIntegration(FlightDataRecorderInterface* fdr_interface = nullptr,
+                                        const SPSFDRConfig& config = SPSFDRConfig());
+
+    /**
+     * @brief Get the FDR integration instance
+     * @return Pointer to FDR integration or nullptr if not initialized
+     */
+    SPSFlightDataRecorderIntegration* getFDRIntegration() const;
+
+    /**
+     * @brief Check if FDR integration is active
+     * @return true if FDR recording is enabled and operational
+     */
+    bool isFDRRecordingActive() const;
+
+    /**
+     * @brief Enable or disable FDR recording
+     * @param enabled true to enable, false to disable
+     */
+    void setFDRRecordingEnabled(bool enabled);
+
+    /**
+     * @brief Record stall protection telemetry to FDR
+     * @param state Current aircraft state
+     * @return Status code indicating success or failure
+     */
+    StatusCode recordToFDR(const AircraftState& state);
+
+    /**
+     * @brief Get FDR recording metrics
+     * @return Current FDR metrics or default if not initialized
+     */
+    SPSFDRMetrics getFDRMetrics() const;
+
+    /**
+     * @brief Generate FDR compliance report for certification
+     * @param filepath Path to save report
+     * @return Status code indicating success or failure
+     */
+    StatusCode generateFDRComplianceReport(const std::string& filepath) const;
+
+    /**
      * @brief Create and initialize default sensor fusion provider
      * @return Status code indicating success or failure
      */
@@ -1436,6 +1485,9 @@ private:
 
     // Stall protection metrics for certification reporting
     std::shared_ptr<StallProtectionMetrics> metrics_;
+
+    // FDR integration for direct telemetry recording per DR-SP-03
+    std::unique_ptr<SPSFlightDataRecorderIntegration> fdr_integration_;
 
     // Configuration-specific stall characteristics
     struct ConfigurationStallData {
