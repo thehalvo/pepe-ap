@@ -10,6 +10,7 @@
 #include "sensor_redundancy.h"
 #include "sps_sensor_fusion_interface.h"
 #include "sps_flight_data_recorder_integration.h"
+#include "sps_deep_stall_threshold_specification.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -875,7 +876,90 @@ public:
      * @param enabled true to enable T-tail mode
      */
     void setTTailMode(bool enabled) { is_t_tail_aircraft_ = enabled; }
-    
+
+    /**
+     * @brief Check if T-tail mode is enabled
+     * @return true if T-tail deep stall prevention is enabled
+     */
+    bool isTTailModeEnabled() const { return is_t_tail_aircraft_; }
+
+    /**
+     * @brief Configure deep stall threshold parameters
+     * @param params Threshold parameter configuration
+     * @return true if configuration was applied successfully
+     * @requirement [DR-SP-01] Configurable stall warning thresholds
+     */
+    bool configureDeepStallThresholds(const DeepStallThresholdParameters& params);
+
+    /**
+     * @brief Configure for a specific T-tail variant
+     * @param variant The T-tail variant to configure for
+     * @return true if configuration was applied
+     */
+    bool configureForTTailVariant(TTailVariant variant);
+
+    /**
+     * @brief Set adaptive mode for deep stall threshold adjustment
+     * @param mode The adaptive mode to use
+     */
+    void setDeepStallAdaptiveMode(DeepStallAdaptiveMode mode);
+
+    /**
+     * @brief Get current deep stall adaptive mode
+     * @return Current adaptive mode setting
+     */
+    DeepStallAdaptiveMode getDeepStallAdaptiveMode() const;
+
+    /**
+     * @brief Update adaptive factors for deep stall thresholds based on flight conditions
+     * @param altitude_ft Current pressure altitude
+     * @param temperature_c Current outside air temperature
+     * @param weight_fraction Current weight as fraction of MTOW
+     * @param cg_position Current CG position as fraction of MAC
+     * @param flap_position Current flap position (0.0 to 1.0)
+     */
+    void updateDeepStallAdaptiveFactors(double altitude_ft,
+                                         double temperature_c,
+                                         double weight_fraction,
+                                         double cg_position,
+                                         double flap_position);
+
+    /**
+     * @brief Get current effective deep stall thresholds
+     * @return Current threshold parameters with adaptive adjustments
+     */
+    DeepStallThresholdParameters getEffectiveDeepStallThresholds() const;
+
+    /**
+     * @brief Get deep stall threshold specification for direct access
+     * @return Pointer to the threshold specification (nullptr if not initialized)
+     */
+    DeepStallThresholdSpecification* getDeepStallThresholdSpecification();
+
+    /**
+     * @brief Get const deep stall threshold specification
+     * @return Const pointer to the threshold specification
+     */
+    const DeepStallThresholdSpecification* getDeepStallThresholdSpecification() const;
+
+    /**
+     * @brief Check if deep stall is currently detected
+     * @return true if deep stall condition is detected
+     */
+    bool isDeepStallDetected() const { return deep_stall_detected_; }
+
+    /**
+     * @brief Get deep stall detection result with full diagnostics
+     * @return Latest detection result
+     */
+    DeepStallDetectionResult getDeepStallDetectionResult() const;
+
+    /**
+     * @brief Generate deep stall threshold certification report
+     * @return Formatted certification report string
+     */
+    std::string generateDeepStallCertificationReport() const;
+
     /**
      * @brief Set ice contamination level
      * @param factor Ice contamination factor (0.0 = clean, 1.0 = severe icing)
@@ -1293,9 +1377,11 @@ private:
     
     // Deep stall prevention for T-tail aircraft
     bool is_t_tail_aircraft_;              // Whether aircraft has T-tail configuration
-    double deep_stall_pitch_threshold_;    // Pitch angle threshold for deep stall
-    double deep_stall_recovery_pitch_rate_; // Required pitch rate for recovery
+    double deep_stall_pitch_threshold_;    // Pitch angle threshold for deep stall (legacy, use specification)
+    double deep_stall_recovery_pitch_rate_; // Required pitch rate for recovery (legacy, use specification)
     bool deep_stall_detected_;             // Current deep stall status
+    std::unique_ptr<DeepStallThresholdSpecification> deep_stall_specification_;  // Configurable threshold specification
+    mutable DeepStallDetectionResult last_deep_stall_result_;  // Latest detection result
     
     // Ice contamination adjustment factors
     double ice_contamination_factor_;      // Factor for ice effect on stall (0.0 = no ice, 1.0 = severe)

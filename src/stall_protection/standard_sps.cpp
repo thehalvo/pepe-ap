@@ -46,9 +46,10 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       integrated_pitch_effect_(0.0),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       is_t_tail_aircraft_(false),
-      deep_stall_pitch_threshold_(30.0),  // 30 degrees pitch up for deep stall
-      deep_stall_recovery_pitch_rate_(-5.0),  // -5 deg/sec pitch down for recovery
+      deep_stall_pitch_threshold_(30.0),  // Legacy: 30 degrees pitch up for deep stall
+      deep_stall_recovery_pitch_rate_(-5.0),  // Legacy: -5 deg/sec pitch down for recovery
       deep_stall_detected_(false),
+      deep_stall_specification_(std::make_unique<DeepStallThresholdSpecification>()),
       ice_contamination_factor_(0.0),
       ice_stall_speed_increase_(0.0),
       ice_stall_aoa_reduction_(0.0),
@@ -118,6 +119,13 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
         PitchRateTrendMonitor::PITCH_RATE_HISTORY_SIZE);
     pitch_rate_trend_monitor_.pitch_rate_times.reserve(
         PitchRateTrendMonitor::PITCH_RATE_HISTORY_SIZE);
+
+    // DR-SP-01: Initialize deep stall threshold specification with default configuration
+    if (deep_stall_specification_) {
+        deep_stall_specification_->configureForVariant(TTailVariant::CONVENTIONAL_T_TAIL);
+        deep_stall_specification_->setAdaptiveMode(DeepStallAdaptiveMode::FIXED);
+        deep_stall_specification_->setCertificationLevel(CertificationLevel::DAL_A);
+    }
 
     // DR-SP-04: Initialize airspeed backup stall warning state
     airspeed_backup_state_.active = false;
@@ -675,21 +683,36 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
     
     // Priority handling for deep stall if detected
     if (deep_stall_detected_ && is_t_tail_aircraft_) {
-        // Deep stall requires aggressive nose-down input
-        protected_commands.elevator = std::max(0.8, protected_commands.elevator);
-        
-        // Ensure adequate pitch rate for recovery
-        if (current_state_.pitch_rate > deep_stall_recovery_pitch_rate_) {
-            // Not enough nose-down rate, increase elevator
-            protected_commands.elevator = 1.0;  // Full nose down
+        // Use specification based recovery guidance if available
+        if (deep_stall_specification_ && deep_stall_specification_->isEnabled()) {
+            DeepStallRecoveryGuidance guidance =
+                deep_stall_specification_->computeRecoveryGuidance(
+                    last_deep_stall_result_,
+                    current_state_.pitch_rate);
+
+            protected_commands.elevator = std::max(guidance.elevator_command,
+                                                    protected_commands.elevator);
+
+            if (guidance.power_reduction_required) {
+                protected_commands.throttle = std::min(guidance.throttle_command,
+                                                        protected_commands.throttle);
+            }
+
+            std::cout << "DEEP STALL RECOVERY (specification): "
+                      << guidance.guidance_rationale << std::endl;
+        } else {
+            // Legacy fallback using hardcoded values
+            protected_commands.elevator = std::max(0.8, protected_commands.elevator);
+
+            if (current_state_.pitch_rate > deep_stall_recovery_pitch_rate_) {
+                protected_commands.elevator = 1.0;
+            }
+
+            protected_commands.throttle = std::min(0.3, protected_commands.throttle);
+
+            std::cout << "DEEP STALL RECOVERY (legacy): Full nose down elevator commanded" << std::endl;
         }
-        
-        // Reduce power to help nose drop
-        protected_commands.throttle = std::min(0.3, protected_commands.throttle);
-        
-        std::cout << "DEEP STALL RECOVERY: Full nose down elevator commanded" << std::endl;
-        
-        // Deep stall recovery takes absolute priority
+
         return protected_commands;
     }
     
@@ -2205,34 +2228,67 @@ double StandardSPS::integratePitchRateEffect(const AircraftState& state, double 
 }
 
 bool StandardSPS::detectDeepStall(const AircraftState& state) const {
-    // Deep stall detection for T-tail aircraft
-    // Criteria:
-    // 1. High pitch attitude (> threshold)
-    // 2. High angle of attack
-    // 3. Low or negative pitch rate (unable to recover)
-    // 4. Low airspeed
-    // 5. Elevator effectiveness reduced (stabilizer in wing wake)
-    
-    bool high_pitch = state.attitude.pitch > deep_stall_pitch_threshold_;
-    bool high_aoa = state.angle_of_attack > (base_stall_aoa_ - 5.0);  // Within 5 deg of stall
-    bool insufficient_pitch_rate = state.pitch_rate > -2.0;  // Not pitching down enough
-    bool low_airspeed = state.airspeed < 150.0;  // Below normal operating speed
-    
-    // Check if we're already in a stalled state
-    bool already_stalled = (state_ == StallProtectionState::STALLED || 
+    // Deep stall detection for T-tail aircraft using specification based thresholds
+    // per DR-SP-01 requirement for configurable detection criteria
+
+    bool already_stalled = (state_ == StallProtectionState::STALLED ||
                            state_ == StallProtectionState::STALL_PROTECTION);
-    
-    // Deep stall condition met if all criteria satisfied
-    bool deep_stall = high_pitch && high_aoa && insufficient_pitch_rate && 
+
+    // Use specification if available, otherwise fall back to legacy hardcoded values
+    if (deep_stall_specification_ && deep_stall_specification_->isEnabled()) {
+        DeepStallDetectionResult result = deep_stall_specification_->evaluateDeepStall(
+            state.attitude.pitch,
+            state.pitch_rate,
+            state.airspeed,
+            state.angle_of_attack,
+            base_stall_aoa_,
+            already_stalled);
+
+        last_deep_stall_result_ = result;
+
+        if (result.deep_stall_detected) {
+            std::cout << "Deep stall detected via specification: "
+                      << result.detection_context << std::endl;
+        }
+
+        return result.deep_stall_detected;
+    }
+
+    // Legacy fallback using hardcoded values
+    DeepStallThresholdParameters thresholds;
+    thresholds.pitch_threshold_deg = deep_stall_pitch_threshold_;
+    thresholds.recovery_pitch_rate_deg_sec = deep_stall_recovery_pitch_rate_;
+    thresholds.pitch_rate_detection_threshold_deg_sec = -2.0;
+    thresholds.airspeed_threshold_kts = 150.0;
+
+    bool high_pitch = state.attitude.pitch > thresholds.pitch_threshold_deg;
+    bool high_aoa = state.angle_of_attack > (base_stall_aoa_ - 5.0);
+    bool insufficient_pitch_rate = state.pitch_rate > thresholds.pitch_rate_detection_threshold_deg_sec;
+    bool low_airspeed = state.airspeed < thresholds.airspeed_threshold_kts;
+
+    bool deep_stall = high_pitch && high_aoa && insufficient_pitch_rate &&
                      low_airspeed && already_stalled;
-    
+
     if (deep_stall) {
-        std::cout << "Deep stall criteria: Pitch=" << state.attitude.pitch 
-                  << " AoA=" << state.angle_of_attack 
-                  << " PitchRate=" << state.pitch_rate 
+        std::cout << "Deep stall criteria (legacy): Pitch=" << state.attitude.pitch
+                  << " AoA=" << state.angle_of_attack
+                  << " PitchRate=" << state.pitch_rate
                   << " Airspeed=" << state.airspeed << std::endl;
     }
-    
+
+    // Update last result for legacy path
+    last_deep_stall_result_.deep_stall_detected = deep_stall;
+    last_deep_stall_result_.pitch_value_deg = state.attitude.pitch;
+    last_deep_stall_result_.pitch_threshold_applied_deg = thresholds.pitch_threshold_deg;
+    last_deep_stall_result_.pitch_criterion_met = high_pitch;
+    last_deep_stall_result_.pitch_rate_value_deg_sec = state.pitch_rate;
+    last_deep_stall_result_.pitch_rate_criterion_met = insufficient_pitch_rate;
+    last_deep_stall_result_.airspeed_value_kts = state.airspeed;
+    last_deep_stall_result_.airspeed_threshold_applied_kts = thresholds.airspeed_threshold_kts;
+    last_deep_stall_result_.airspeed_criterion_met = low_airspeed;
+    last_deep_stall_result_.already_stalled = already_stalled;
+    last_deep_stall_result_.detection_time = std::chrono::steady_clock::now();
+
     return deep_stall;
 }
 
@@ -4224,6 +4280,120 @@ StatusCode StandardSPS::generateFDRComplianceReport(const std::string& filepath)
     }
 
     return fdr_integration_->generateComplianceReport(filepath);
+}
+
+bool StandardSPS::configureDeepStallThresholds(const DeepStallThresholdParameters& params) {
+    AP_REQUIREMENT_TRACE("DR-SP-01", "Configure deep stall thresholds");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!deep_stall_specification_) {
+        deep_stall_specification_ = std::make_unique<DeepStallThresholdSpecification>();
+    }
+
+    bool success = deep_stall_specification_->configureThresholds(params);
+
+    if (success) {
+        deep_stall_pitch_threshold_ = params.pitch_threshold_deg;
+        deep_stall_recovery_pitch_rate_ = params.recovery_pitch_rate_deg_sec;
+
+        std::cout << "Deep stall thresholds configured: pitch=" << params.pitch_threshold_deg
+                  << " deg, recovery rate=" << params.recovery_pitch_rate_deg_sec
+                  << " deg/s, airspeed=" << params.airspeed_threshold_kts << " kts" << std::endl;
+    }
+
+    return success;
+}
+
+bool StandardSPS::configureForTTailVariant(TTailVariant variant) {
+    AP_REQUIREMENT_TRACE("DR-SP-01", "Configure for T-tail variant");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!deep_stall_specification_) {
+        deep_stall_specification_ = std::make_unique<DeepStallThresholdSpecification>();
+    }
+
+    bool success = deep_stall_specification_->configureForVariant(variant);
+
+    if (success) {
+        DeepStallThresholdParameters params = deep_stall_specification_->getBaseThresholds();
+        deep_stall_pitch_threshold_ = params.pitch_threshold_deg;
+        deep_stall_recovery_pitch_rate_ = params.recovery_pitch_rate_deg_sec;
+    }
+
+    return success;
+}
+
+void StandardSPS::setDeepStallAdaptiveMode(DeepStallAdaptiveMode mode) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (deep_stall_specification_) {
+        deep_stall_specification_->setAdaptiveMode(mode);
+    }
+}
+
+DeepStallAdaptiveMode StandardSPS::getDeepStallAdaptiveMode() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (deep_stall_specification_) {
+        return deep_stall_specification_->getAdaptiveMode();
+    }
+
+    return DeepStallAdaptiveMode::FIXED;
+}
+
+void StandardSPS::updateDeepStallAdaptiveFactors(double altitude_ft,
+                                                  double temperature_c,
+                                                  double weight_fraction,
+                                                  double cg_position,
+                                                  double flap_position) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (deep_stall_specification_) {
+        deep_stall_specification_->updateAdaptiveFactors(
+            altitude_ft, temperature_c, weight_fraction, cg_position, flap_position);
+    }
+}
+
+DeepStallThresholdParameters StandardSPS::getEffectiveDeepStallThresholds() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (deep_stall_specification_) {
+        return deep_stall_specification_->getEffectiveThresholds();
+    }
+
+    DeepStallThresholdParameters legacy;
+    legacy.pitch_threshold_deg = deep_stall_pitch_threshold_;
+    legacy.recovery_pitch_rate_deg_sec = deep_stall_recovery_pitch_rate_;
+    legacy.pitch_rate_detection_threshold_deg_sec = -2.0;
+    legacy.airspeed_threshold_kts = 150.0;
+    return legacy;
+}
+
+DeepStallThresholdSpecification* StandardSPS::getDeepStallThresholdSpecification() {
+    return deep_stall_specification_.get();
+}
+
+const DeepStallThresholdSpecification* StandardSPS::getDeepStallThresholdSpecification() const {
+    return deep_stall_specification_.get();
+}
+
+DeepStallDetectionResult StandardSPS::getDeepStallDetectionResult() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_deep_stall_result_;
+}
+
+std::string StandardSPS::generateDeepStallCertificationReport() const {
+    AP_REQUIREMENT_TRACE("DR-SP-03", "Generate deep stall threshold certification report");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (deep_stall_specification_) {
+        return deep_stall_specification_->generateCertificationReport();
+    }
+
+    return "Deep stall threshold specification not initialized";
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,

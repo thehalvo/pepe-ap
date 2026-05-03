@@ -211,3 +211,15 @@ target_link_libraries(sps_flight_condition_threshold_mapper_test PRIVATE
 
 # Register the test
 add_test(NAME sps_flight_condition_threshold_mapper_test COMMAND sps_flight_condition_threshold_mapper_test)
+
+# DR-SP-01: SPS Deep Stall Threshold Specification unit tests
+add_executable(sps_deep_stall_threshold_specification_test sps_deep_stall_threshold_specification_test.cpp)
+target_link_libraries(sps_deep_stall_threshold_specification_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stall_protection
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME sps_deep_stall_threshold_specification_test COMMAND sps_deep_stall_threshold_specification_test)
