@@ -609,3 +609,31 @@ set_tests_properties(ADSBSystemTest PROPERTIES
     TIMEOUT 180
     LABELS "adsb;surveillance;cns;do260b;ir-fcc-01;fr-sif-08;sr-sif-06;dr-fcc-01;do178c"
 )
+
+# System Safety Plan (SSP) Tests per ARP4754A Section 5.2.1
+# Requirements: CR-SYS-01, CR-SYS-02, CR-SYS-03, CR-DEL-03, DR-FCC-03, SR-FEP-03
+add_executable(test_system_safety_plan
+    test_system_safety_plan.cpp
+)
+
+target_include_directories(test_system_safety_plan
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_system_safety_plan
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+)
+
+add_test(NAME SystemSafetyPlanTest COMMAND test_system_safety_plan)
+
+set_tests_properties(SystemSafetyPlanTest PROPERTIES
+    TIMEOUT 180
+    LABELS "safety;ssp;arp4754a;cr-sys-01;cr-sys-02;cr-sys-03;cr-del-03;dr-fcc-03;sr-fep-03;do178c"
+)

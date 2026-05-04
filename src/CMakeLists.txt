@@ -28,6 +28,8 @@ add_library(autopilot_system STATIC
     # Watchdog monitoring [SR-FCC-08]
     watchdog_monitor.cpp
     system_safety_assessment.cpp
+    # System Safety Plan (SSP) per ARP4754A Section 5.2.1
+    system_safety_plan.cpp
     # Performance measurement tools
     performance_measurement_tools.cpp
     autopilot_performance_metrics.cpp
