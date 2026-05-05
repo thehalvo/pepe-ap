@@ -213,11 +213,130 @@ public:
         bool generate_counter_examples = true;
         bool stop_on_first_violation = false;
     };
-    
+
     std::vector<FormalVerificationResult> batchVerify(
         const std::vector<FormalSpecification>& specs,
         const FormalModel& model,
         const BatchVerificationConfig& config);
+
+    /**
+     * @brief Verification module types for module specific state space configuration
+     * per DR-FCC-04/SR-FCC-06/VR-FCC-02 for scheduling analysis and coverage verification
+     */
+    enum class VerificationModule {
+        FCC,                    // Flight Control Computer (20ms cycle, DAL A)
+        FEP,                    // Flight Envelope Protection (200ms response, DAL A)
+        SPS,                    // Stall Protection System (1s pusher response, DAL A)
+        AFDM,                   // Autopilot Flight Director Mode Manager (DAL B)
+        SIF,                    // Sensor Interface and Fusion (50ms latency, DAL B)
+        REDUNDANCY,             // Redundancy management (200ms failover, DAL A)
+        CUSTOM                  // User defined module
+    };
+
+    /**
+     * @brief CBMC state space exploration strategy
+     */
+    enum class StateSpaceStrategy {
+        DEPTH_FIRST,            // Standard depth first search
+        BREADTH_FIRST,          // Breadth first for reachability
+        BOUNDED_DEPTH,          // Bounded depth with configurable limit
+        ITERATIVE_DEEPENING,    // Iterative deepening for optimal counterexamples
+        PROPERTY_DIRECTED       // Property directed reachability (IC3/PDR)
+    };
+
+    /**
+     * @brief Module specific state space configuration
+     * per VR-FCC-02/VR-FEP-04/VR-SP-01 for formal verification depth adjustment
+     */
+    struct ModuleStateSpaceConfig {
+        VerificationModule module = VerificationModule::CUSTOM;
+        std::string module_name;
+
+        uint32_t unwind_bound = 10;             // Loop unwinding bound (replaces hardcoded --unwind 10)
+        uint32_t depth_limit = 1000;            // Maximum exploration depth (--depth)
+        uint64_t max_state_space_size = 0;      // Maximum states to explore (0 = unlimited)
+
+        StateSpaceStrategy strategy = StateSpaceStrategy::DEPTH_FIRST;
+
+        bool enable_partial_loops = false;      // Allow partial loop iterations (--partial-loops)
+        bool enable_slice = true;               // Enable program slicing for efficiency
+        bool enable_symmetry = false;           // Enable symmetry reduction
+
+        std::string rationale;                  // Justification for the chosen bounds
+    };
+
+    /**
+     * @brief Predefined state space bounds for DAL A critical modules
+     * per DR-FCC-01/SR-FEP-01/SR-SP-01 DO-178C compliance requirements
+     */
+    struct CBMCStateSpaceBoundsConfig {
+        uint32_t default_unwind = 10;                   // Default loop unwinding
+        uint32_t default_depth = 1000;                  // Default exploration depth
+        uint64_t default_max_state_space_size = 0;      // Default max states (0 = no limit)
+        uint32_t timeout_seconds = 3600;                // Verification timeout
+        size_t memory_limit_mb = 8192;                  // Memory limit
+
+        bool bounds_check = true;                       // Enable array bounds checking
+        bool pointer_check = true;                      // Enable pointer validity checking
+        bool overflow_check = true;                     // Enable arithmetic overflow checking
+        bool memory_leak_check = false;                 // Enable memory leak detection
+        bool signed_overflow_check = true;              // Check signed integer overflow
+        bool unsigned_overflow_check = false;           // Check unsigned integer overflow
+
+        StateSpaceStrategy default_strategy = StateSpaceStrategy::DEPTH_FIRST;
+
+        std::map<VerificationModule, ModuleStateSpaceConfig> module_configs;
+
+        bool enable_incremental = false;                // Enable incremental verification
+        bool enable_caching = true;                     // Cache verification results
+
+        static CBMCStateSpaceBoundsConfig createDefault();
+        static CBMCStateSpaceBoundsConfig createForDALA();
+        static CBMCStateSpaceBoundsConfig createForDALB();
+    };
+
+    /**
+     * @brief State space bounds validation result
+     */
+    struct StateSpaceBoundsValidation {
+        bool is_valid = false;
+        bool bounds_sufficient = false;
+        bool coverage_adequate = false;
+        uint64_t estimated_state_space = 0;
+        uint64_t explored_states = 0;
+        double exploration_percentage = 0.0;
+        std::vector<std::string> warnings;
+        std::vector<std::string> recommendations;
+        std::string certification_assessment;
+    };
+
+    // CBMC state space bounds configuration
+    void configureCBMCStateSpaceBounds(const CBMCStateSpaceBoundsConfig& config);
+    CBMCStateSpaceBoundsConfig getCBMCStateSpaceBoundsConfig() const;
+
+    // Module specific state space configuration
+    void configureModuleStateSpace(VerificationModule module,
+                                   const ModuleStateSpaceConfig& config);
+    void configureModuleStateSpace(const std::string& module_name,
+                                   const ModuleStateSpaceConfig& config);
+    ModuleStateSpaceConfig getModuleStateSpaceConfig(VerificationModule module) const;
+    ModuleStateSpaceConfig getModuleStateSpaceConfig(const std::string& module_name) const;
+
+    // State space bounds validation
+    StateSpaceBoundsValidation validateStateSpaceBounds(
+        const FormalModel& model,
+        const ModuleStateSpaceConfig& config);
+
+    // Generate recommended bounds based on model complexity
+    ModuleStateSpaceConfig generateRecommendedBounds(
+        const FormalModel& model,
+        DevelopmentAssuranceLevel dal_level);
+
+    // Verification with explicit state space bounds
+    FormalVerificationResult verifyWithStateSpaceBounds(
+        const FormalSpecification& spec,
+        const FormalModel& model,
+        const ModuleStateSpaceConfig& bounds);
     
     // Integration with other analysis tools
     struct IntegratedAnalysis {

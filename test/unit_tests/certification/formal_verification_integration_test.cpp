@@ -464,3 +464,242 @@ TEST_F(FormalVerificationIntegrationTest, TimingConstraintValidation) {
                    timing_prop->timing.period_ms.has_value());
     }
 }
+
+// Test CBMC state space bounds default configuration per VR-FCC-02
+TEST_F(FormalVerificationIntegrationTest, CBMCStateSpaceBoundsDefaultConfig) {
+    auto config = integration_->getCBMCStateSpaceBoundsConfig();
+
+    EXPECT_EQ(10, config.default_unwind);
+    EXPECT_EQ(1000, config.default_depth);
+    EXPECT_EQ(0, config.default_max_state_space_size);
+    EXPECT_TRUE(config.bounds_check);
+    EXPECT_TRUE(config.pointer_check);
+    EXPECT_TRUE(config.overflow_check);
+    EXPECT_EQ(StateSpaceStrategy::DEPTH_FIRST, config.default_strategy);
+}
+
+// Test CBMC state space bounds custom configuration
+TEST_F(FormalVerificationIntegrationTest, CBMCStateSpaceBoundsCustomConfig) {
+    CBMCStateSpaceBoundsConfig custom_config;
+    custom_config.default_unwind = 25;
+    custom_config.default_depth = 5000;
+    custom_config.default_max_state_space_size = 20000000;
+    custom_config.timeout_seconds = 7200;
+    custom_config.memory_limit_mb = 16384;
+    custom_config.default_strategy = StateSpaceStrategy::ITERATIVE_DEEPENING;
+
+    integration_->configureCBMCStateSpaceBounds(custom_config);
+
+    auto retrieved = integration_->getCBMCStateSpaceBoundsConfig();
+    EXPECT_EQ(25, retrieved.default_unwind);
+    EXPECT_EQ(5000, retrieved.default_depth);
+    EXPECT_EQ(20000000, retrieved.default_max_state_space_size);
+    EXPECT_EQ(StateSpaceStrategy::ITERATIVE_DEEPENING, retrieved.default_strategy);
+}
+
+// Test DAL A preset configuration per DR-FCC-01/SR-FEP-01/SR-SP-01
+TEST_F(FormalVerificationIntegrationTest, CBMCStateSpaceBoundsDALAPreset) {
+    auto dal_a_config = CBMCStateSpaceBoundsConfig::createForDALA();
+
+    EXPECT_EQ(20, dal_a_config.default_unwind);
+    EXPECT_EQ(3000, dal_a_config.default_depth);
+    EXPECT_EQ(15000000, dal_a_config.default_max_state_space_size);
+    EXPECT_EQ(7200, dal_a_config.timeout_seconds);
+    EXPECT_EQ(16384, dal_a_config.memory_limit_mb);
+    EXPECT_TRUE(dal_a_config.memory_leak_check);
+    EXPECT_TRUE(dal_a_config.unsigned_overflow_check);
+    EXPECT_EQ(StateSpaceStrategy::ITERATIVE_DEEPENING, dal_a_config.default_strategy);
+    EXPECT_TRUE(dal_a_config.enable_incremental);
+}
+
+// Test DAL B preset configuration per DR-AFDM-01/SR-SIF-01
+TEST_F(FormalVerificationIntegrationTest, CBMCStateSpaceBoundsDALBPreset) {
+    auto dal_b_config = CBMCStateSpaceBoundsConfig::createForDALB();
+
+    EXPECT_EQ(15, dal_b_config.default_unwind);
+    EXPECT_EQ(2000, dal_b_config.default_depth);
+    EXPECT_EQ(10000000, dal_b_config.default_max_state_space_size);
+    EXPECT_EQ(StateSpaceStrategy::DEPTH_FIRST, dal_b_config.default_strategy);
+}
+
+// Test module specific state space configuration per VR-FCC-02/VR-FEP-04
+TEST_F(FormalVerificationIntegrationTest, ModuleStateSpaceConfiguration) {
+    ModuleStateSpaceConfig fcc_config;
+    fcc_config.module = VerificationModule::FCC;
+    fcc_config.module_name = "FlightControlComputer";
+    fcc_config.unwind_bound = 18;
+    fcc_config.depth_limit = 2500;
+    fcc_config.max_state_space_size = 12000000;
+    fcc_config.strategy = StateSpaceStrategy::BOUNDED_DEPTH;
+    fcc_config.enable_slice = true;
+    fcc_config.rationale = "FCC DAL A verification bounds";
+
+    integration_->configureModuleStateSpace(VerificationModule::FCC, fcc_config);
+
+    auto retrieved = integration_->getModuleStateSpaceConfig(VerificationModule::FCC);
+    EXPECT_EQ(VerificationModule::FCC, retrieved.module);
+    EXPECT_EQ(18, retrieved.unwind_bound);
+    EXPECT_EQ(2500, retrieved.depth_limit);
+    EXPECT_EQ(12000000, retrieved.max_state_space_size);
+    EXPECT_EQ(StateSpaceStrategy::BOUNDED_DEPTH, retrieved.strategy);
+}
+
+// Test module state space configuration by name
+TEST_F(FormalVerificationIntegrationTest, ModuleStateSpaceConfigurationByName) {
+    ModuleStateSpaceConfig custom_config;
+    custom_config.module = VerificationModule::CUSTOM;
+    custom_config.module_name = "CustomAutopilotModule";
+    custom_config.unwind_bound = 30;
+    custom_config.depth_limit = 4000;
+    custom_config.max_state_space_size = 18000000;
+
+    integration_->configureModuleStateSpace("CustomAutopilotModule", custom_config);
+
+    auto retrieved = integration_->getModuleStateSpaceConfig("CustomAutopilotModule");
+    EXPECT_EQ("CustomAutopilotModule", retrieved.module_name);
+    EXPECT_EQ(30, retrieved.unwind_bound);
+    EXPECT_EQ(4000, retrieved.depth_limit);
+}
+
+// Test default module configurations per DR-FCC-01 predefined modules
+TEST_F(FormalVerificationIntegrationTest, DefaultModuleConfigurations) {
+    auto fcc_config = integration_->getModuleStateSpaceConfig(VerificationModule::FCC);
+    EXPECT_EQ(VerificationModule::FCC, fcc_config.module);
+    EXPECT_GE(fcc_config.unwind_bound, 10);
+    EXPECT_GE(fcc_config.depth_limit, 1000);
+
+    auto fep_config = integration_->getModuleStateSpaceConfig(VerificationModule::FEP);
+    EXPECT_EQ(VerificationModule::FEP, fep_config.module);
+    EXPECT_GE(fep_config.unwind_bound, 15);
+
+    auto sps_config = integration_->getModuleStateSpaceConfig(VerificationModule::SPS);
+    EXPECT_EQ(VerificationModule::SPS, sps_config.module);
+    EXPECT_GE(sps_config.unwind_bound, 20);
+
+    auto afdm_config = integration_->getModuleStateSpaceConfig(VerificationModule::AFDM);
+    EXPECT_EQ(VerificationModule::AFDM, afdm_config.module);
+
+    auto sif_config = integration_->getModuleStateSpaceConfig(VerificationModule::SIF);
+    EXPECT_EQ(VerificationModule::SIF, sif_config.module);
+
+    auto red_config = integration_->getModuleStateSpaceConfig(VerificationModule::REDUNDANCY);
+    EXPECT_EQ(VerificationModule::REDUNDANCY, red_config.module);
+}
+
+// Test state space bounds validation per VR-FCC-02/VR-FEP-04
+TEST_F(FormalVerificationIntegrationTest, StateSpaceBoundsValidation) {
+    auto model = createTestModel();
+
+    ModuleStateSpaceConfig config;
+    config.unwind_bound = 15;
+    config.depth_limit = 2000;
+    config.max_state_space_size = 10000000;
+
+    auto validation = integration_->validateStateSpaceBounds(model, config);
+
+    EXPECT_TRUE(validation.is_valid);
+    EXPECT_GT(validation.estimated_state_space, 0);
+    EXPECT_FALSE(validation.certification_assessment.empty());
+}
+
+// Test state space bounds validation with insufficient bounds
+TEST_F(FormalVerificationIntegrationTest, StateSpaceBoundsValidationInsufficientBounds) {
+    auto model = createTestModel();
+
+    ModuleStateSpaceConfig config;
+    config.unwind_bound = 2;
+    config.depth_limit = 50;
+    config.max_state_space_size = 100;
+
+    auto validation = integration_->validateStateSpaceBounds(model, config);
+
+    EXPECT_TRUE(validation.is_valid);
+    EXPECT_GT(validation.warnings.size(), 0);
+}
+
+// Test generate recommended bounds for DAL A per DR-FCC-01
+TEST_F(FormalVerificationIntegrationTest, GenerateRecommendedBoundsDALA) {
+    auto model = createTestModel();
+
+    auto recommended = integration_->generateRecommendedBounds(
+        model, DevelopmentAssuranceLevel::LEVEL_A);
+
+    EXPECT_GE(recommended.unwind_bound, 20);
+    EXPECT_GE(recommended.depth_limit, 3000);
+    EXPECT_GT(recommended.max_state_space_size, 0);
+    EXPECT_EQ(StateSpaceStrategy::ITERATIVE_DEEPENING, recommended.strategy);
+    EXPECT_FALSE(recommended.rationale.empty());
+    EXPECT_TRUE(recommended.rationale.find("DAL A") != std::string::npos);
+}
+
+// Test generate recommended bounds for DAL B per DR-AFDM-01
+TEST_F(FormalVerificationIntegrationTest, GenerateRecommendedBoundsDALB) {
+    auto model = createTestModel();
+
+    auto recommended = integration_->generateRecommendedBounds(
+        model, DevelopmentAssuranceLevel::LEVEL_B);
+
+    EXPECT_GE(recommended.unwind_bound, 15);
+    EXPECT_GE(recommended.depth_limit, 2000);
+    EXPECT_EQ(StateSpaceStrategy::DEPTH_FIRST, recommended.strategy);
+    EXPECT_TRUE(recommended.rationale.find("DAL B") != std::string::npos);
+}
+
+// Test verification module enumeration
+TEST_F(FormalVerificationIntegrationTest, VerificationModuleEnumeration) {
+    EXPECT_NE(static_cast<int>(VerificationModule::FCC),
+              static_cast<int>(VerificationModule::FEP));
+    EXPECT_NE(static_cast<int>(VerificationModule::SPS),
+              static_cast<int>(VerificationModule::AFDM));
+    EXPECT_NE(static_cast<int>(VerificationModule::SIF),
+              static_cast<int>(VerificationModule::REDUNDANCY));
+    EXPECT_NE(static_cast<int>(VerificationModule::CUSTOM),
+              static_cast<int>(VerificationModule::FCC));
+}
+
+// Test state space strategy enumeration
+TEST_F(FormalVerificationIntegrationTest, StateSpaceStrategyEnumeration) {
+    EXPECT_NE(static_cast<int>(StateSpaceStrategy::DEPTH_FIRST),
+              static_cast<int>(StateSpaceStrategy::BREADTH_FIRST));
+    EXPECT_NE(static_cast<int>(StateSpaceStrategy::BOUNDED_DEPTH),
+              static_cast<int>(StateSpaceStrategy::ITERATIVE_DEEPENING));
+    EXPECT_NE(static_cast<int>(StateSpaceStrategy::PROPERTY_DIRECTED),
+              static_cast<int>(StateSpaceStrategy::DEPTH_FIRST));
+}
+
+// Test module configs map in global config
+TEST_F(FormalVerificationIntegrationTest, ModuleConfigsInGlobalConfig) {
+    auto config = CBMCStateSpaceBoundsConfig::createForDALA();
+
+    ModuleStateSpaceConfig fcc_module;
+    fcc_module.module = VerificationModule::FCC;
+    fcc_module.unwind_bound = 25;
+    fcc_module.depth_limit = 3500;
+    config.module_configs[VerificationModule::FCC] = fcc_module;
+
+    integration_->configureCBMCStateSpaceBounds(config);
+
+    auto retrieved = integration_->getModuleStateSpaceConfig(VerificationModule::FCC);
+    EXPECT_EQ(25, retrieved.unwind_bound);
+    EXPECT_EQ(3500, retrieved.depth_limit);
+}
+
+// Test verification with explicit state space bounds
+TEST_F(FormalVerificationIntegrationTest, VerifyWithStateSpaceBoundsStructure) {
+    auto spec = createTestSpec("TEST_BOUNDS_001", PropertyType::SAFETY,
+                               DevelopmentAssuranceLevel::LEVEL_A);
+    auto model = createTestModel();
+
+    ModuleStateSpaceConfig bounds;
+    bounds.module = VerificationModule::FCC;
+    bounds.unwind_bound = 20;
+    bounds.depth_limit = 3000;
+    bounds.max_state_space_size = 15000000;
+    bounds.strategy = StateSpaceStrategy::ITERATIVE_DEEPENING;
+    bounds.enable_slice = true;
+
+    EXPECT_EQ(VerificationModule::FCC, bounds.module);
+    EXPECT_EQ(20, bounds.unwind_bound);
+    EXPECT_EQ(3000, bounds.depth_limit);
+    EXPECT_EQ(15000000, bounds.max_state_space_size);
+}

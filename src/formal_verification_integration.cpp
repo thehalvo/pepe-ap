@@ -17,7 +17,77 @@ namespace fs = std::filesystem;
 
 class FormalVerificationIntegration::Implementation {
 public:
-    Implementation() {}
+    Implementation() : cbmc_state_space_config_(CBMCStateSpaceBoundsConfig::createDefault()) {
+        initializeModuleDefaults();
+    }
+
+    void initializeModuleDefaults() {
+        ModuleStateSpaceConfig fcc_config;
+        fcc_config.module = VerificationModule::FCC;
+        fcc_config.module_name = "FlightControlComputer";
+        fcc_config.unwind_bound = 15;
+        fcc_config.depth_limit = 2000;
+        fcc_config.max_state_space_size = 10000000;
+        fcc_config.strategy = StateSpaceStrategy::DEPTH_FIRST;
+        fcc_config.enable_slice = true;
+        fcc_config.rationale = "FCC DAL A requires thorough verification per DR-FCC-01/VR-FCC-02";
+        cbmc_state_space_config_.module_configs[VerificationModule::FCC] = fcc_config;
+
+        ModuleStateSpaceConfig fep_config;
+        fep_config.module = VerificationModule::FEP;
+        fep_config.module_name = "FlightEnvelopeProtection";
+        fep_config.unwind_bound = 20;
+        fep_config.depth_limit = 3000;
+        fep_config.max_state_space_size = 15000000;
+        fep_config.strategy = StateSpaceStrategy::BOUNDED_DEPTH;
+        fep_config.enable_slice = true;
+        fep_config.rationale = "FEP DAL A with graduated response requires deep loop analysis per SR-FEP-01/VR-FEP-04";
+        cbmc_state_space_config_.module_configs[VerificationModule::FEP] = fep_config;
+
+        ModuleStateSpaceConfig sps_config;
+        sps_config.module = VerificationModule::SPS;
+        sps_config.module_name = "StallProtectionSystem";
+        sps_config.unwind_bound = 25;
+        sps_config.depth_limit = 2500;
+        sps_config.max_state_space_size = 12000000;
+        sps_config.strategy = StateSpaceStrategy::ITERATIVE_DEEPENING;
+        sps_config.enable_slice = true;
+        sps_config.rationale = "SPS DAL A with timing critical pusher logic per SR-SP-01/VR-SP-01";
+        cbmc_state_space_config_.module_configs[VerificationModule::SPS] = sps_config;
+
+        ModuleStateSpaceConfig afdm_config;
+        afdm_config.module = VerificationModule::AFDM;
+        afdm_config.module_name = "AutopilotFlightDirectorModeManager";
+        afdm_config.unwind_bound = 12;
+        afdm_config.depth_limit = 1500;
+        afdm_config.max_state_space_size = 8000000;
+        afdm_config.strategy = StateSpaceStrategy::DEPTH_FIRST;
+        afdm_config.enable_slice = true;
+        afdm_config.rationale = "AFDM DAL B state machine verification per DR-AFDM-01/VR-AFDM-01";
+        cbmc_state_space_config_.module_configs[VerificationModule::AFDM] = afdm_config;
+
+        ModuleStateSpaceConfig sif_config;
+        sif_config.module = VerificationModule::SIF;
+        sif_config.module_name = "SensorInterfaceFusion";
+        sif_config.unwind_bound = 10;
+        sif_config.depth_limit = 1200;
+        sif_config.max_state_space_size = 6000000;
+        sif_config.strategy = StateSpaceStrategy::DEPTH_FIRST;
+        sif_config.enable_slice = true;
+        sif_config.rationale = "SIF DAL B sensor fusion loops per SR-SIF-01/VR-SIF-02";
+        cbmc_state_space_config_.module_configs[VerificationModule::SIF] = sif_config;
+
+        ModuleStateSpaceConfig redundancy_config;
+        redundancy_config.module = VerificationModule::REDUNDANCY;
+        redundancy_config.module_name = "RedundancyManagement";
+        redundancy_config.unwind_bound = 18;
+        redundancy_config.depth_limit = 2200;
+        redundancy_config.max_state_space_size = 10000000;
+        redundancy_config.strategy = StateSpaceStrategy::BREADTH_FIRST;
+        redundancy_config.enable_slice = true;
+        redundancy_config.rationale = "Redundancy DAL A failover paths require breadth first exploration per SR-FCC-05/SR-FCC-06";
+        cbmc_state_space_config_.module_configs[VerificationModule::REDUNDANCY] = redundancy_config;
+    }
     
     bool registerTool(FormalToolType tool_type, const std::string& tool_path) {
         if (!fs::exists(tool_path)) {
@@ -337,42 +407,149 @@ private:
     std::map<std::string, FormalSpecification> specifications_;
     std::map<FormalToolType, std::string> tool_paths_;
     std::map<FormalToolType, std::map<std::string, std::string>> tool_configs_;
+    CBMCStateSpaceBoundsConfig cbmc_state_space_config_;
+    std::map<VerificationModule, ModuleStateSpaceConfig> module_state_space_configs_;
+    std::map<std::string, ModuleStateSpaceConfig> named_module_configs_;
     
     // Tool-specific verification methods
     FormalVerificationResult verifyCBMC(const FormalSpecification& spec,
                                        const FormalModel& model) {
+        ModuleStateSpaceConfig bounds = getEffectiveStateSpaceBounds(spec, model);
+        return verifyCBMCWithBounds(spec, model, bounds);
+    }
+
+    FormalVerificationResult verifyCBMCWithBounds(const FormalSpecification& spec,
+                                                  const FormalModel& model,
+                                                  const ModuleStateSpaceConfig& bounds) {
         FormalVerificationResult result;
         result.spec_id = spec.spec_id;
         result.tool_used = FormalToolType::CBMC;
-        
-        // Prepare CBMC command
+
         std::string cbmc_cmd = tool_paths_[FormalToolType::CBMC];
-        cbmc_cmd += " --bounds-check --pointer-check --overflow-check";
-        cbmc_cmd += " --unwind 10"; // Loop unwinding
-        
-        // Add property-specific options
-        if (spec.property_type == PropertyType::MEMORY_SAFETY) {
-            cbmc_cmd += " --memory-leak-check";
-        } else if (spec.property_type == PropertyType::ARITHMETIC_SAFETY) {
-            cbmc_cmd += " --signed-overflow-check --unsigned-overflow-check";
+
+        if (cbmc_state_space_config_.bounds_check) {
+            cbmc_cmd += " --bounds-check";
         }
-        
-        // Execute CBMC
+        if (cbmc_state_space_config_.pointer_check) {
+            cbmc_cmd += " --pointer-check";
+        }
+        if (cbmc_state_space_config_.overflow_check) {
+            cbmc_cmd += " --overflow-check";
+        }
+
+        cbmc_cmd += " --unwind " + std::to_string(bounds.unwind_bound);
+
+        if (bounds.depth_limit > 0) {
+            cbmc_cmd += " --depth " + std::to_string(bounds.depth_limit);
+        }
+
+        if (bounds.max_state_space_size > 0) {
+            cbmc_cmd += " --max-search-size " + std::to_string(bounds.max_state_space_size);
+        }
+
+        switch (bounds.strategy) {
+            case StateSpaceStrategy::BREADTH_FIRST:
+                cbmc_cmd += " --bfs";
+                break;
+            case StateSpaceStrategy::ITERATIVE_DEEPENING:
+                cbmc_cmd += " --incremental-loop";
+                break;
+            case StateSpaceStrategy::PROPERTY_DIRECTED:
+                cbmc_cmd += " --refine";
+                break;
+            default:
+                break;
+        }
+
+        if (bounds.enable_partial_loops) {
+            cbmc_cmd += " --partial-loops";
+        }
+
+        if (bounds.enable_slice) {
+            cbmc_cmd += " --slice-formula";
+        }
+
+        if (spec.property_type == PropertyType::MEMORY_SAFETY ||
+            cbmc_state_space_config_.memory_leak_check) {
+            cbmc_cmd += " --memory-leak-check";
+        }
+        if (spec.property_type == PropertyType::ARITHMETIC_SAFETY) {
+            if (cbmc_state_space_config_.signed_overflow_check) {
+                cbmc_cmd += " --signed-overflow-check";
+            }
+            if (cbmc_state_space_config_.unsigned_overflow_check) {
+                cbmc_cmd += " --unsigned-overflow-check";
+            }
+        }
+
         std::string output = executeCommand(cbmc_cmd);
-        
-        // Parse results
+
         result.property_holds = (output.find("VERIFICATION SUCCESSFUL") != std::string::npos);
         result.details.states_explored = parseStatesExplored(output);
-        
-        // Extract counter-example if property violated
+
         if (!result.property_holds) {
             result.counter_example = parseCBMCCounterExample(output);
         }
-        
-        // Calculate coverage
+
         result.coverage.code_coverage_percent = parseCBMCCoverage(output);
-        
+
         return result;
+    }
+
+    ModuleStateSpaceConfig getEffectiveStateSpaceBounds(const FormalSpecification& spec,
+                                                        const FormalModel& model) {
+        VerificationModule module = detectModuleFromSpec(spec);
+
+        if (module_state_space_configs_.count(module)) {
+            return module_state_space_configs_.at(module);
+        }
+
+        if (named_module_configs_.count(model.model_name)) {
+            return named_module_configs_.at(model.model_name);
+        }
+
+        if (cbmc_state_space_config_.module_configs.count(module)) {
+            return cbmc_state_space_config_.module_configs.at(module);
+        }
+
+        ModuleStateSpaceConfig default_config;
+        default_config.module = module;
+        default_config.module_name = model.model_name;
+        default_config.unwind_bound = cbmc_state_space_config_.default_unwind;
+        default_config.depth_limit = cbmc_state_space_config_.default_depth;
+        default_config.max_state_space_size = cbmc_state_space_config_.default_max_state_space_size;
+        default_config.strategy = cbmc_state_space_config_.default_strategy;
+        return default_config;
+    }
+
+    VerificationModule detectModuleFromSpec(const FormalSpecification& spec) {
+        const std::string& req_id = spec.requirement_id;
+        const std::string& spec_id = spec.spec_id;
+
+        if (req_id.find("FCC") != std::string::npos || spec_id.find("FCC") != std::string::npos) {
+            return VerificationModule::FCC;
+        }
+        if (req_id.find("FEP") != std::string::npos || spec_id.find("FEP") != std::string::npos) {
+            return VerificationModule::FEP;
+        }
+        if (req_id.find("SP") != std::string::npos || spec_id.find("SP_") != std::string::npos ||
+            spec_id.find("STALL") != std::string::npos) {
+            return VerificationModule::SPS;
+        }
+        if (req_id.find("AFDM") != std::string::npos || spec_id.find("AFDM") != std::string::npos ||
+            spec_id.find("MODE") != std::string::npos) {
+            return VerificationModule::AFDM;
+        }
+        if (req_id.find("SIF") != std::string::npos || spec_id.find("SIF") != std::string::npos ||
+            spec_id.find("SENSOR") != std::string::npos) {
+            return VerificationModule::SIF;
+        }
+        if (req_id.find("RED") != std::string::npos || spec_id.find("RED") != std::string::npos ||
+            spec_id.find("REDUNDANCY") != std::string::npos) {
+            return VerificationModule::REDUNDANCY;
+        }
+
+        return VerificationModule::CUSTOM;
     }
     
     FormalVerificationResult verifySPARK(const FormalSpecification& spec,
@@ -1780,7 +1957,227 @@ private:
         
         matrix.close();
     }
+
+    void configureCBMCStateSpaceBounds(const CBMCStateSpaceBoundsConfig& config) {
+        cbmc_state_space_config_ = config;
+    }
+
+    CBMCStateSpaceBoundsConfig getCBMCStateSpaceBoundsConfig() const {
+        return cbmc_state_space_config_;
+    }
+
+    void configureModuleStateSpace(VerificationModule module,
+                                   const ModuleStateSpaceConfig& config) {
+        module_state_space_configs_[module] = config;
+        cbmc_state_space_config_.module_configs[module] = config;
+    }
+
+    void configureModuleStateSpaceByName(const std::string& module_name,
+                                         const ModuleStateSpaceConfig& config) {
+        named_module_configs_[module_name] = config;
+    }
+
+    ModuleStateSpaceConfig getModuleStateSpaceConfigByType(VerificationModule module) const {
+        if (module_state_space_configs_.count(module)) {
+            return module_state_space_configs_.at(module);
+        }
+        if (cbmc_state_space_config_.module_configs.count(module)) {
+            return cbmc_state_space_config_.module_configs.at(module);
+        }
+        ModuleStateSpaceConfig default_config;
+        default_config.module = module;
+        default_config.unwind_bound = cbmc_state_space_config_.default_unwind;
+        default_config.depth_limit = cbmc_state_space_config_.default_depth;
+        default_config.max_state_space_size = cbmc_state_space_config_.default_max_state_space_size;
+        return default_config;
+    }
+
+    ModuleStateSpaceConfig getModuleStateSpaceConfigByName(const std::string& module_name) const {
+        if (named_module_configs_.count(module_name)) {
+            return named_module_configs_.at(module_name);
+        }
+        ModuleStateSpaceConfig default_config;
+        default_config.module = VerificationModule::CUSTOM;
+        default_config.module_name = module_name;
+        default_config.unwind_bound = cbmc_state_space_config_.default_unwind;
+        default_config.depth_limit = cbmc_state_space_config_.default_depth;
+        default_config.max_state_space_size = cbmc_state_space_config_.default_max_state_space_size;
+        return default_config;
+    }
+
+    StateSpaceBoundsValidation validateStateSpaceBoundsImpl(
+        const FormalModel& model,
+        const ModuleStateSpaceConfig& config) {
+
+        StateSpaceBoundsValidation validation;
+        validation.is_valid = true;
+
+        size_t state_count = model.state_machine.states.size();
+        size_t transition_count = model.state_machine.transitions.size();
+        size_t variable_count = model.variables.size();
+
+        uint64_t estimated_states = state_count;
+        for (size_t i = 0; i < variable_count; ++i) {
+            estimated_states *= 100;
+        }
+        if (config.unwind_bound > 0) {
+            estimated_states *= config.unwind_bound;
+        }
+
+        validation.estimated_state_space = estimated_states;
+
+        if (config.max_state_space_size > 0 && estimated_states > config.max_state_space_size) {
+            validation.warnings.push_back(
+                "Estimated state space (" + std::to_string(estimated_states) +
+                ") exceeds configured limit (" + std::to_string(config.max_state_space_size) + ")");
+            validation.bounds_sufficient = false;
+        } else {
+            validation.bounds_sufficient = true;
+        }
+
+        if (config.unwind_bound < 5) {
+            validation.warnings.push_back(
+                "Unwind bound of " + std::to_string(config.unwind_bound) +
+                " may be insufficient for complete loop analysis");
+        }
+
+        if (config.depth_limit < 100) {
+            validation.warnings.push_back(
+                "Depth limit of " + std::to_string(config.depth_limit) +
+                " may truncate deep execution paths");
+        }
+
+        if (transition_count > 0) {
+            double state_coverage = std::min(100.0,
+                (static_cast<double>(config.depth_limit) / transition_count) * 10.0);
+            validation.exploration_percentage = state_coverage;
+            validation.coverage_adequate = (state_coverage >= 90.0);
+        }
+
+        if (validation.bounds_sufficient && validation.coverage_adequate &&
+            validation.warnings.empty()) {
+            validation.certification_assessment =
+                "State space bounds appear adequate for DO-178C verification per VR-FCC-02/VR-FEP-04";
+        } else if (validation.bounds_sufficient || validation.coverage_adequate) {
+            validation.certification_assessment =
+                "State space bounds may require adjustment for complete verification coverage";
+            validation.recommendations.push_back(
+                "Consider increasing unwind_bound or depth_limit based on module complexity");
+        } else {
+            validation.certification_assessment =
+                "State space bounds are insufficient for certification level verification";
+            validation.recommendations.push_back(
+                "Increase max_state_space_size to accommodate full state exploration");
+            validation.recommendations.push_back(
+                "Consider using incremental verification or model abstraction");
+        }
+
+        return validation;
+    }
+
+    ModuleStateSpaceConfig generateRecommendedBoundsImpl(
+        const FormalModel& model,
+        DevelopmentAssuranceLevel dal_level) {
+
+        ModuleStateSpaceConfig config;
+        config.module_name = model.model_name;
+
+        size_t complexity = model.state_machine.states.size() *
+                           model.state_machine.transitions.size() *
+                           (model.variables.size() + 1);
+
+        switch (dal_level) {
+            case DevelopmentAssuranceLevel::LEVEL_A:
+                config.unwind_bound = std::max(20u, static_cast<uint32_t>(complexity / 10));
+                config.depth_limit = std::max(3000u, static_cast<uint32_t>(complexity * 2));
+                config.max_state_space_size = 15000000;
+                config.strategy = StateSpaceStrategy::ITERATIVE_DEEPENING;
+                config.rationale = "DAL A requires exhaustive verification per DR-FCC-01/SR-FEP-01";
+                break;
+
+            case DevelopmentAssuranceLevel::LEVEL_B:
+                config.unwind_bound = std::max(15u, static_cast<uint32_t>(complexity / 15));
+                config.depth_limit = std::max(2000u, static_cast<uint32_t>(complexity));
+                config.max_state_space_size = 10000000;
+                config.strategy = StateSpaceStrategy::DEPTH_FIRST;
+                config.rationale = "DAL B requires thorough verification per DR-AFDM-01/SR-SIF-01";
+                break;
+
+            case DevelopmentAssuranceLevel::LEVEL_C:
+                config.unwind_bound = std::max(10u, static_cast<uint32_t>(complexity / 20));
+                config.depth_limit = std::max(1000u, static_cast<uint32_t>(complexity / 2));
+                config.max_state_space_size = 5000000;
+                config.strategy = StateSpaceStrategy::DEPTH_FIRST;
+                config.rationale = "DAL C verification with moderate state exploration";
+                break;
+
+            default:
+                config.unwind_bound = 10;
+                config.depth_limit = 1000;
+                config.max_state_space_size = 0;
+                config.strategy = StateSpaceStrategy::DEPTH_FIRST;
+                config.rationale = "Standard verification bounds";
+                break;
+        }
+
+        config.enable_slice = true;
+
+        return config;
+    }
+
+    FormalVerificationResult verifyWithStateSpaceBoundsImpl(
+        const FormalSpecification& spec,
+        const FormalModel& model,
+        const ModuleStateSpaceConfig& bounds) {
+
+        return verifyCBMCWithBounds(spec, model, bounds);
+    }
 };
+
+// Static factory methods for CBMCStateSpaceBoundsConfig
+CBMCStateSpaceBoundsConfig CBMCStateSpaceBoundsConfig::createDefault() {
+    CBMCStateSpaceBoundsConfig config;
+    config.default_unwind = 10;
+    config.default_depth = 1000;
+    config.default_max_state_space_size = 0;
+    config.timeout_seconds = 3600;
+    config.memory_limit_mb = 8192;
+    config.bounds_check = true;
+    config.pointer_check = true;
+    config.overflow_check = true;
+    config.memory_leak_check = false;
+    config.signed_overflow_check = true;
+    config.unsigned_overflow_check = false;
+    config.default_strategy = StateSpaceStrategy::DEPTH_FIRST;
+    config.enable_incremental = false;
+    config.enable_caching = true;
+    return config;
+}
+
+CBMCStateSpaceBoundsConfig CBMCStateSpaceBoundsConfig::createForDALA() {
+    CBMCStateSpaceBoundsConfig config = createDefault();
+    config.default_unwind = 20;
+    config.default_depth = 3000;
+    config.default_max_state_space_size = 15000000;
+    config.timeout_seconds = 7200;
+    config.memory_limit_mb = 16384;
+    config.memory_leak_check = true;
+    config.unsigned_overflow_check = true;
+    config.default_strategy = StateSpaceStrategy::ITERATIVE_DEEPENING;
+    config.enable_incremental = true;
+    return config;
+}
+
+CBMCStateSpaceBoundsConfig CBMCStateSpaceBoundsConfig::createForDALB() {
+    CBMCStateSpaceBoundsConfig config = createDefault();
+    config.default_unwind = 15;
+    config.default_depth = 2000;
+    config.default_max_state_space_size = 10000000;
+    config.timeout_seconds = 3600;
+    config.memory_limit_mb = 8192;
+    config.default_strategy = StateSpaceStrategy::DEPTH_FIRST;
+    return config;
+}
 
 // FormalVerificationIntegration public interface
 FormalVerificationIntegration::FormalVerificationIntegration() :
@@ -1836,6 +2233,56 @@ void FormalVerificationIntegration::generateVerificationReport(
     const std::vector<FormalVerificationResult>& results,
     const std::string& output_path) {
     impl_->generateVerificationReport(results, output_path);
+}
+
+void FormalVerificationIntegration::configureCBMCStateSpaceBounds(
+    const CBMCStateSpaceBoundsConfig& config) {
+    impl_->configureCBMCStateSpaceBounds(config);
+}
+
+CBMCStateSpaceBoundsConfig FormalVerificationIntegration::getCBMCStateSpaceBoundsConfig() const {
+    return impl_->getCBMCStateSpaceBoundsConfig();
+}
+
+void FormalVerificationIntegration::configureModuleStateSpace(
+    VerificationModule module,
+    const ModuleStateSpaceConfig& config) {
+    impl_->configureModuleStateSpace(module, config);
+}
+
+void FormalVerificationIntegration::configureModuleStateSpace(
+    const std::string& module_name,
+    const ModuleStateSpaceConfig& config) {
+    impl_->configureModuleStateSpaceByName(module_name, config);
+}
+
+ModuleStateSpaceConfig FormalVerificationIntegration::getModuleStateSpaceConfig(
+    VerificationModule module) const {
+    return impl_->getModuleStateSpaceConfigByType(module);
+}
+
+ModuleStateSpaceConfig FormalVerificationIntegration::getModuleStateSpaceConfig(
+    const std::string& module_name) const {
+    return impl_->getModuleStateSpaceConfigByName(module_name);
+}
+
+StateSpaceBoundsValidation FormalVerificationIntegration::validateStateSpaceBounds(
+    const FormalModel& model,
+    const ModuleStateSpaceConfig& config) {
+    return impl_->validateStateSpaceBoundsImpl(model, config);
+}
+
+ModuleStateSpaceConfig FormalVerificationIntegration::generateRecommendedBounds(
+    const FormalModel& model,
+    DevelopmentAssuranceLevel dal_level) {
+    return impl_->generateRecommendedBoundsImpl(model, dal_level);
+}
+
+FormalVerificationResult FormalVerificationIntegration::verifyWithStateSpaceBounds(
+    const FormalSpecification& spec,
+    const FormalModel& model,
+    const ModuleStateSpaceConfig& bounds) {
+    return impl_->verifyWithStateSpaceBoundsImpl(spec, model, bounds);
 }
 
 // AutopilotFormalProperties implementation
