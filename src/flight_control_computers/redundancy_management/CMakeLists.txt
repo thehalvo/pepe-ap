@@ -6,4 +6,10 @@ target_sources(fcc
     redundancy_manager_bit.cpp
     fault_detection_timing_monitor.cpp
     channel_failover_transient_analyzer.cpp
+    dual_redundant_fcc_architecture.cpp
+    cross_channel_monitor.cpp
+    automatic_channel_switching.cpp
+    input_data_mismatch_detector.cpp
+    enhanced_channel_voting_mechanism.cpp
+    transient_disruption_validator.cpp
 )
