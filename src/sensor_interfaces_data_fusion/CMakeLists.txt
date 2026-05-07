@@ -21,6 +21,8 @@ add_library(sensor_fusion STATIC
     reference_instrumentation_comparison_framework.cpp
     formal_error_handling_path_coverage_verification.cpp
     sensor_health_maintenance_interface.cpp
+    sensor_health_prediction_system.cpp
+    aging_degradation_models.cpp
     magnetic_variation_converter.cpp
     cascading_sensor_failure_procedures.cpp
     gps_denied_condition_testing_framework.cpp

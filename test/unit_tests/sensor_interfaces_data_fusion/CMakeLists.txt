@@ -202,3 +202,20 @@ set_tests_properties(rtk_ambiguity_resolution_test PROPERTIES
     TIMEOUT 120
     LABELS "sensor;gps;rtk;ambiguity;lambda;cycle-slip;fr-sif-02;fr-sif-05;pr-sif-03;pr-sif-04;pr-fcc-01;do178c"
 )
+
+# Aging Degradation Models tests (SR-FCC-01, SR-FCC-02, SR-SIF-04, SR-SIF-05, DR-FCC-06)
+# Mathematical models for component wear, lifetime prediction, and time-based degradation
+add_executable(aging_degradation_models_test aging_degradation_models_test.cpp)
+target_link_libraries(aging_degradation_models_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_fusion
+    sensor_lib
+    data_fusion_lib
+)
+add_test(NAME aging_degradation_models_test COMMAND aging_degradation_models_test)
+
+set_tests_properties(aging_degradation_models_test PROPERTIES
+    TIMEOUT 120
+    LABELS "sensor;degradation;weibull;aging;lifetime;sr-fcc-01;sr-fcc-02;sr-sif-04;sr-sif-05;dr-fcc-06;do178c"
+)

@@ -368,6 +368,13 @@ private:
     std::pair<double, double> predictRULGaussianProcess(
         const HealthHistory& history) const;
 
+    std::pair<double, double> predictRULLinear(
+        const HealthHistory& history) const;
+
+    std::pair<double, double> predictRULWeibull(
+        const HealthHistory& history,
+        const HealthIndicators& indicators) const;
+
     // Failure mode detectors
     double detectDriftFailure(
         const HealthIndicators& indicators,

@@ -270,6 +270,12 @@ std::pair<double, double> SensorHealthPredictionSystem::predictRemainingUsefulLi
         case PrognosticModel::EXPONENTIAL_DEGRADATION:
             return predictRULExponential(history);
 
+        case PrognosticModel::LINEAR_DEGRADATION:
+            return predictRULLinear(history);
+
+        case PrognosticModel::WEIBULL_DISTRIBUTION:
+            return predictRULWeibull(history, indicators);
+
         case PrognosticModel::PARTICLE_FILTER:
             return predictRULParticleFilter(history, indicators);
 
@@ -277,7 +283,6 @@ std::pair<double, double> SensorHealthPredictionSystem::predictRemainingUsefulLi
             return predictRULGaussianProcess(history);
 
         default:
-            // Default to exponential model
             return predictRULExponential(history);
     }
 }
@@ -355,6 +360,155 @@ std::pair<double, double> SensorHealthPredictionSystem::predictRULParticleFilter
 
     // Estimate RUL
     return pf.estimateRUL(config_.failedThreshold);
+}
+
+std::pair<double, double> SensorHealthPredictionSystem::predictRULLinear(
+    const HealthHistory& history) const {
+
+    auto scores = history.getRecentScores(config_.rulPredictionWindow);
+    if (scores.size() < 10) {
+        return {1e6, 1e5};
+    }
+
+    std::vector<double> times;
+    double timeStep = 1.0;
+    for (size_t i = 0; i < scores.size(); ++i) {
+        times.push_back(i * timeStep);
+    }
+
+    auto [slope, intercept] = linearRegression(times, scores);
+
+    if (slope >= 0) {
+        return {1e6, 1e5};
+    }
+
+    double timeToFailure = (config_.failedThreshold - intercept) / slope - times.back();
+    if (timeToFailure < 0) {
+        timeToFailure = 0;
+    }
+
+    double sumSquaredError = 0.0;
+    for (size_t i = 0; i < times.size(); ++i) {
+        double predicted = slope * times[i] + intercept;
+        sumSquaredError += std::pow(scores[i] - predicted, 2);
+    }
+
+    double rmse = std::sqrt(sumSquaredError / times.size());
+    double confidenceInterval = 2.0 * rmse / std::abs(slope);
+
+    return {timeToFailure, confidenceInterval};
+}
+
+std::pair<double, double> SensorHealthPredictionSystem::predictRULWeibull(
+    const HealthHistory& history,
+    const HealthIndicators& indicators) const {
+
+    auto scores = history.getRecentScores(config_.rulPredictionWindow);
+    if (scores.size() < 10) {
+        return {1e6, 1e5};
+    }
+
+    double currentHealth = scores.back();
+
+    std::vector<double> times;
+    for (size_t i = 0; i < scores.size(); ++i) {
+        times.push_back(static_cast<double>(i));
+    }
+
+    std::vector<double> transformedScores;
+    std::vector<double> transformedTimes;
+    for (size_t i = 0; i < scores.size(); ++i) {
+        double failureProb = 1.0 - scores[i];
+        if (failureProb > EPSILON && failureProb < 1.0 - EPSILON) {
+            transformedScores.push_back(std::log(-std::log(1.0 - failureProb)));
+            transformedTimes.push_back(std::log(times[i] + 1.0));
+        }
+    }
+
+    if (transformedScores.size() < 5) {
+        return predictRULExponential(history);
+    }
+
+    auto [beta, eta_ln] = linearRegression(transformedTimes, transformedScores);
+    double eta = std::exp(-eta_ln / beta);
+
+    if (beta <= 0 || eta <= 0) {
+        return predictRULExponential(history);
+    }
+
+    double currentAge = times.back();
+    double currentReliability = currentHealth;
+
+    double targetReliability = config_.failedThreshold;
+    double timeAtFailure = eta * std::pow(-std::log(targetReliability), 1.0 / beta);
+
+    double rul = std::max(0.0, timeAtFailure - currentAge);
+
+    double varianceFactor = 0.3;
+    double confidenceInterval = rul * varianceFactor;
+
+    return {rul, confidenceInterval};
+}
+
+std::pair<double, double> SensorHealthPredictionSystem::predictRULGaussianProcess(
+    const HealthHistory& history) const {
+
+    auto scores = history.getRecentScores(config_.rulPredictionWindow);
+    if (scores.size() < 10) {
+        return {1e6, 1e5};
+    }
+
+    std::vector<double> times;
+    for (size_t i = 0; i < scores.size(); ++i) {
+        times.push_back(static_cast<double>(i));
+    }
+
+    double n = times.size();
+    double meanTime = 0, meanScore = 0;
+    for (size_t i = 0; i < n; ++i) {
+        meanTime += times[i];
+        meanScore += scores[i];
+    }
+    meanTime /= n;
+    meanScore /= n;
+
+    double lengthScale = n / 4.0;
+    double signalVariance = 1.0;
+
+    std::vector<double> alpha(n);
+    double sumAlpha = 0;
+    for (size_t i = 0; i < n; ++i) {
+        double weight = std::exp(-0.5 * std::pow((times[i] - times.back()) / lengthScale, 2));
+        alpha[i] = weight * (scores[i] - meanScore);
+        sumAlpha += weight;
+    }
+
+    double trend = 0;
+    for (size_t i = 0; i < n; ++i) {
+        trend += alpha[i];
+    }
+    trend /= (sumAlpha + EPSILON);
+
+    double currentHealth = scores.back();
+    double healthDecline = (scores.front() - scores.back()) / (n - 1);
+
+    if (healthDecline <= 0) {
+        return {1e6, 1e5};
+    }
+
+    double rul = (currentHealth - config_.failedThreshold) / healthDecline;
+    rul = std::max(0.0, rul);
+
+    double variance = 0;
+    for (size_t i = 0; i < n; ++i) {
+        double predicted = meanScore + trend * (times[i] - meanTime);
+        variance += std::pow(scores[i] - predicted, 2);
+    }
+    variance /= (n - 1);
+
+    double confidenceInterval = 2.0 * std::sqrt(variance) / (healthDecline + EPSILON);
+
+    return {rul, confidenceInterval};
 }
 
 std::unordered_map<SensorHealthPredictionSystem::FailureMode, double>
