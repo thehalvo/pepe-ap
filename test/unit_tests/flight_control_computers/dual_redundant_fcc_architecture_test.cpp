@@ -118,19 +118,20 @@ TEST_F(DualRedundantFCCArchitectureTest, InputDataValidation) {
 TEST_F(DualRedundantFCCArchitectureTest, ChannelStateMonitoring) {
     ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
 
-    // Allow system to stabilize
-    std::this_thread::sleep_for(100ms);
+    std::this_thread::sleep_for(200ms);
 
     DualChannelState state = fcc_architecture_->getChannelState();
 
     EXPECT_EQ(state.primary_mode, ChannelMode::PRIMARY);
     EXPECT_EQ(state.secondary_mode, ChannelMode::HOT_STANDBY);
 
-    // Initially may not be synchronized
-    // EXPECT_TRUE(state.channels_synchronized);  // May take time
+    EXPECT_TRUE(state.channels_synchronized)
+        << "Channels should be synchronized after 200ms initialization period";
 
     EXPECT_GE(state.command_agreement, 0.0);
     EXPECT_LE(state.command_agreement, 1.0);
+    EXPECT_LT(state.sync_latency_ms, 10.0)
+        << "Synchronization latency should be under 10ms";
 }
 
 TEST_F(DualRedundantFCCArchitectureTest, HealthPrediction) {
@@ -529,6 +530,156 @@ TEST_F(EnhancedChannelVotingMechanismTest, PerformanceStatistics) {
     EXPECT_GT(stats.high_confidence_votes + stats.medium_confidence_votes, 50);
     EXPECT_GT(stats.average_consensus_score, 0.5);
     EXPECT_LT(stats.average_voting_time_ms, 5.0);
+}
+
+/**
+ * @test Validate cross channel timing agreement within bounds.
+ * @requirement SR-FCC-03, IR-FCC-05
+ */
+TEST_F(DualRedundantFCCArchitectureTest, CrossChannelTimingAgreement) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    std::this_thread::sleep_for(200ms);
+
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    std::vector<double> sync_latencies;
+    std::vector<double> agreements;
+
+    for (int i = 0; i < 50; i++) {
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        fcc_architecture_->processSensorData(sensor_data, mode);
+
+        DualChannelState state = fcc_architecture_->getChannelState();
+        sync_latencies.push_back(state.sync_latency_ms);
+        agreements.push_back(state.command_agreement);
+
+        std::this_thread::sleep_for(20ms);
+    }
+
+    double max_latency = *std::max_element(sync_latencies.begin(), sync_latencies.end());
+    double min_agreement = *std::min_element(agreements.begin(), agreements.end());
+
+    EXPECT_LT(max_latency, 10.0)
+        << "Maximum sync latency " << max_latency << "ms exceeded 10ms bound";
+
+    EXPECT_GE(min_agreement, 0.90)
+        << "Minimum command agreement " << min_agreement << " below 0.90 threshold";
+}
+
+/**
+ * @test Validate synchronization jitter measurement.
+ * @requirement PR-FCC-01, IR-FCC-05
+ */
+TEST_F(DualRedundantFCCArchitectureTest, SynchronizationJitterMeasurement) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    std::this_thread::sleep_for(200ms);
+
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    std::vector<double> sync_latencies;
+
+    for (int i = 0; i < 100; i++) {
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        fcc_architecture_->processSensorData(sensor_data, mode);
+
+        DualChannelState state = fcc_architecture_->getChannelState();
+        sync_latencies.push_back(state.sync_latency_ms);
+
+        std::this_thread::sleep_for(10ms);
+    }
+
+    double min_latency = *std::min_element(sync_latencies.begin(), sync_latencies.end());
+    double max_latency = *std::max_element(sync_latencies.begin(), sync_latencies.end());
+    double jitter = max_latency - min_latency;
+
+    EXPECT_LT(jitter, 5.0)
+        << "Synchronization jitter " << jitter << "ms exceeded 5ms limit";
+}
+
+/**
+ * @test Validate failover timing meets <100ms requirement.
+ * @requirement SR-FCC-06, VR-FCC-04
+ */
+TEST_F(DualRedundantFCCArchitectureTest, FailoverTimingValidation) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    for (int i = 0; i < 30; i++) {
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        fcc_architecture_->processSensorData(sensor_data, mode);
+        std::this_thread::sleep_for(20ms);
+    }
+
+    std::vector<double> failover_times;
+
+    for (int test = 0; test < 3; test++) {
+        auto start = std::chrono::steady_clock::now();
+        bool success = fcc_architecture_->forceManualSwitchover();
+        auto end = std::chrono::steady_clock::now();
+
+        ASSERT_TRUE(success) << "Failover " << test << " failed";
+
+        double failover_time = std::chrono::duration<double, std::milli>(end - start).count();
+        failover_times.push_back(failover_time);
+
+        EXPECT_LT(failover_time, 100.0)
+            << "Failover " << test << " took " << failover_time << "ms, exceeding 100ms";
+
+        std::this_thread::sleep_for(300ms);
+    }
+
+    double max_failover = *std::max_element(failover_times.begin(), failover_times.end());
+    EXPECT_LT(max_failover, 100.0)
+        << "All failovers must complete within 100ms per SR-FCC-06";
+}
+
+/**
+ * @test Validate synchronization maintained during continuous operation.
+ * @requirement SR-FCC-01, SR-FCC-02, SR-FCC-05
+ */
+TEST_F(DualRedundantFCCArchitectureTest, SynchronizationMaintainedDuringOperation) {
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+
+    std::this_thread::sleep_for(200ms);
+
+    SensorData sensor_data = createTestSensorData();
+    AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
+
+    int sync_failures = 0;
+    int total_checks = 0;
+
+    for (int i = 0; i < 100; i++) {
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        sensor_data.altitude_ft = 10000.0 + std::sin(i * 0.1) * 100.0;
+        sensor_data.indicated_airspeed_kt = 250.0 + std::cos(i * 0.1) * 10.0;
+
+        fcc_architecture_->processSensorData(sensor_data, mode);
+
+        DualChannelState state = fcc_architecture_->getChannelState();
+        total_checks++;
+
+        if (!state.channels_synchronized) {
+            sync_failures++;
+        }
+
+        std::this_thread::sleep_for(20ms);
+    }
+
+    double sync_success_rate = static_cast<double>(total_checks - sync_failures) / total_checks;
+
+    EXPECT_GE(sync_success_rate, 0.99)
+        << "Synchronization success rate " << (sync_success_rate * 100.0)
+        << "% below 99% target";
+
+    DualChannelState final_state = fcc_architecture_->getChannelState();
+    EXPECT_TRUE(final_state.channels_synchronized)
+        << "Channels must be synchronized at end of continuous operation";
 }
 
 // Main test runner

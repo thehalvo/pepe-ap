@@ -148,6 +148,30 @@ target_link_libraries(fcc_wcet_analysis_test PRIVATE
     autopilot_system
 )
 
+# Dual redundant FCC architecture tests [SR-FCC-01 to SR-FCC-07]
+add_executable(dual_redundant_fcc_architecture_test
+    dual_redundant_fcc_architecture_test.cpp
+)
+target_link_libraries(dual_redundant_fcc_architecture_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    fcc_lib
+    autopilot_system
+)
+
+# Channel synchronization timing validation tests [SR-FCC-03, SR-FCC-06, PR-FCC-01]
+add_executable(channel_synchronization_timing_validation_test
+    channel_synchronization_timing_validation_test.cpp
+)
+target_link_libraries(channel_synchronization_timing_validation_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    fcc_lib
+    autopilot_system
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -163,3 +187,5 @@ add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection
 add_test(NAME fcc_pilot_input_integration_test COMMAND fcc_pilot_input_integration_test)
 add_test(NAME fcc_sensor_reasonableness_test COMMAND fcc_sensor_reasonableness_test)
 add_test(NAME fcc_wcet_analysis_test COMMAND fcc_wcet_analysis_test)
+add_test(NAME dual_redundant_fcc_architecture_test COMMAND dual_redundant_fcc_architecture_test)
+add_test(NAME channel_synchronization_timing_validation_test COMMAND channel_synchronization_timing_validation_test)
