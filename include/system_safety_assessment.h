@@ -137,6 +137,72 @@ struct FaultToleranceStrategy {
 };
 
 /**
+ * @brief Fault tree gate types per ARP4761
+ */
+enum class FaultTreeGateType {
+    AND,            ///< All inputs must occur for output
+    OR,             ///< Any input causes output
+    XOR,            ///< Exactly one input causes output
+    PRIORITY_AND,   ///< Inputs must occur in specific sequence
+    INHIBIT,        ///< Output occurs if input and condition present
+    VOTING          ///< M out of N inputs required
+};
+
+/**
+ * @brief Fault tree event types
+ */
+enum class FaultTreeEventType {
+    TOP,            ///< Top level undesired event
+    INTERMEDIATE,   ///< Intermediate event with sub events
+    BASIC,          ///< Basic failure event with probability
+    UNDEVELOPED,    ///< Event not further developed
+    HOUSE,          ///< House event (always true or false)
+    TRANSFER        ///< Transfer to another tree
+};
+
+/**
+ * @brief Fault tree event for FTA diagrams
+ */
+struct FaultTreeEvent {
+    std::string event_id;                    ///< Unique event identifier
+    std::string event_name;                  ///< Display name
+    std::string description;                 ///< Detailed description
+    FaultTreeEventType event_type;           ///< Type of event
+    FaultTreeGateType gate_type;             ///< Gate type if intermediate
+    double probability;                      ///< Failure probability per flight hour
+    std::vector<std::string> input_events;   ///< Input event IDs
+    bool is_common_cause;                    ///< Common cause failure indicator
+    std::string failure_condition_id;        ///< Link to failure condition
+    int voting_m;                            ///< M value for voting gate
+    int voting_n;                            ///< N value for voting gate
+};
+
+/**
+ * @brief Diagram output format enumeration
+ */
+enum class DiagramOutputFormat {
+    SVG,            ///< Scalable Vector Graphics format
+    DOT,            ///< Graphviz DOT format
+    PNG,            ///< Portable Network Graphics (requires graphviz)
+    PDF             ///< PDF format (requires graphviz)
+};
+
+/**
+ * @brief Configuration options for diagram generation
+ */
+struct DiagramConfiguration {
+    int width = 1200;                        ///< Canvas width in pixels
+    int height = 900;                        ///< Canvas height in pixels
+    bool show_probabilities = true;          ///< Show probability values
+    bool show_legend = true;                 ///< Show diagram legend
+    bool use_colors = true;                  ///< Use color coding by severity
+    std::string font_family = "Arial";       ///< Font family for text
+    int font_size = 10;                      ///< Base font size
+    bool compact_mode = false;               ///< Use compact layout
+    std::string background_color = "#ffffff"; ///< Background color
+};
+
+/**
  * @brief System Safety Assessment generator and manager
  */
 class SystemSafetyAssessment {
@@ -202,6 +268,31 @@ public:
     bool exportToHTML(const std::string& filepath) const;
     bool importFromJSON(const std::string& filepath);
 
+    // Fault Tree Analysis
+    void addFaultTreeEvent(const FaultTreeEvent& event);
+    std::map<std::string, FaultTreeEvent> getFaultTreeEvents() const;
+    void clearFaultTree();
+    void buildDefaultFaultTree();
+    double calculateTopEventProbability() const;
+    std::vector<std::vector<std::string>> findMinimalCutSets() const;
+
+    // Graphical visualization for FHA diagrams
+    std::string generateFHADiagramSVG(const DiagramConfiguration& config = DiagramConfiguration()) const;
+    std::string generateFHADiagramDOT() const;
+    bool exportFHADiagram(const std::string& filepath, DiagramOutputFormat format,
+                          const DiagramConfiguration& config = DiagramConfiguration()) const;
+
+    // Graphical visualization for Fault Tree diagrams
+    std::string generateFaultTreeDiagramSVG(const std::string& top_event = "",
+                                            const DiagramConfiguration& config = DiagramConfiguration()) const;
+    std::string generateFaultTreeDiagramDOT(const std::string& top_event = "") const;
+    bool exportFaultTreeDiagram(const std::string& filepath, DiagramOutputFormat format,
+                                const std::string& top_event = "",
+                                const DiagramConfiguration& config = DiagramConfiguration()) const;
+
+    // Combined certification documentation package
+    bool generateCertificationDiagramPackage(const std::string& output_directory) const;
+
 private:
     std::string m_system_name;
     std::vector<FunctionalHazard> m_functional_hazards;
@@ -210,12 +301,28 @@ private:
     std::vector<ParticularRisk> m_particular_risks;
     std::vector<InterfaceRequirement> m_interface_requirements;
     std::vector<FaultToleranceStrategy> m_fault_tolerance_strategies;
-    
+    std::map<std::string, FaultTreeEvent> m_fault_tree_events;
+
     // Helper functions
     std::string failureConditionCategoryToString(FailureConditionCategory category) const;
     std::string probabilityRequirementToString(ProbabilityRequirement requirement) const;
     std::string getCurrentDateTime() const;
     double getProbabilityThreshold(FailureConditionCategory category) const;
+
+    // Diagram generation helpers
+    std::string getSeverityColor(FailureConditionCategory category) const;
+    std::string getSeverityGradientId(FailureConditionCategory category) const;
+    std::string faultTreeGateTypeToString(FaultTreeGateType gate_type) const;
+    std::string faultTreeEventTypeToString(FaultTreeEventType event_type) const;
+    std::string escapeXML(const std::string& text) const;
+    std::string escapeDOT(const std::string& text) const;
+    double calculateEventProbability(const std::string& event_id) const;
+    std::string findTopEvent() const;
+    void collectMinimalCutSets(const std::string& event_id,
+                               std::vector<std::string>& current_set,
+                               std::vector<std::vector<std::string>>& cut_sets) const;
+    bool executeGraphviz(const std::string& dot_content, const std::string& output_path,
+                         DiagramOutputFormat format) const;
 };
 
 /**

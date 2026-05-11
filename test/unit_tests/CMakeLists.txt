@@ -637,3 +637,31 @@ set_tests_properties(SystemSafetyPlanTest PROPERTIES
     TIMEOUT 180
     LABELS "safety;ssp;arp4754a;cr-sys-01;cr-sys-02;cr-sys-03;cr-del-03;dr-fcc-03;sr-fep-03;do178c"
 )
+
+# System Safety Assessment Visualization Tests (CR-SYS-03, CR-SYS-04, CR-DEL-03)
+# Tests for FHA and Fault Tree diagram generation in SVG, DOT, and PNG formats
+add_executable(system_safety_assessment_visualization_test
+    system_safety_assessment_visualization_test.cpp
+)
+
+target_include_directories(system_safety_assessment_visualization_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(system_safety_assessment_visualization_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+)
+
+add_test(NAME SystemSafetyAssessmentVisualizationTest COMMAND system_safety_assessment_visualization_test)
+
+set_tests_properties(SystemSafetyAssessmentVisualizationTest PROPERTIES
+    TIMEOUT 120
+    LABELS "safety;visualization;fha;fta;svg;dot;arp4754a;arp4761;cr-sys-03;cr-sys-04;cr-del-03;do178c"
+)
