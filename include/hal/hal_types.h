@@ -21,7 +21,8 @@ enum class HALResult {
     ERROR_ALREADY_INITIALIZED = -9,
     ERROR_SELF_TEST_FAILED = -10,
     ERROR_OVERTEMPERATURE = -11,
-    ERROR_INVALID_MODE = -12
+    ERROR_INVALID_MODE = -12,
+    ERROR_NO_DATA = -13
 };
 
 enum class HALState {

@@ -5,6 +5,7 @@
 #include "../arinc_429_interface.h"
 #include "../arinc_629_interface.h"
 #include <memory>
+#include <chrono>
 
 namespace autopilot {
 namespace hal {
@@ -77,6 +78,20 @@ public:
     
     virtual HALResult get_rx_timestamp(std::chrono::microseconds& timestamp) const = 0;
     virtual HALResult get_signal_quality(float& quality_percent) const = 0;
+};
+
+// ARINC 629 schedule entry for HAL layer message scheduling
+struct ARINC629Schedule {
+    avionics::ARINC629MessageID message_id;
+    avionics::ARINC629Priority priority;
+    std::chrono::microseconds period;
+    std::chrono::microseconds offset;
+    bool enabled{true};
+
+    ARINC629Schedule() = default;
+    ARINC629Schedule(avionics::ARINC629MessageID id, avionics::ARINC629Priority prio,
+                    std::chrono::microseconds per, std::chrono::microseconds off = std::chrono::microseconds{0})
+        : message_id(id), priority(prio), period(per), offset(off), enabled(true) {}
 };
 
 class ARINC629HAL {

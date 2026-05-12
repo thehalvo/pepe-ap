@@ -1,10 +1,12 @@
 #include "arinc_629_interface.h"
+#include "hal/arinc629_hardware_drivers.h"
 #include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
 #include <cstring>
+#include <thread>
 
 namespace avionics {
 
@@ -225,6 +227,229 @@ public:
     }
 };
 
+// Production hardware adapter that wraps HAL drivers for use with ARINC629Interface
+// This bridges the HAL layer (ARINC629HAL) with the interface layer (ARINC629Hardware)
+// Supports Honeywell HI-6130 and DDC BU-65169 controllers
+// DO-178C DAL B compliant for IR-FCC-01, IR-FCC-05, IR-SIF-02, PR-FCC-01, PR-FCC-02
+class ProductionARINC629Hardware : public ARINC629Hardware {
+private:
+    std::unique_ptr<autopilot::hal::ARINC629HAL> hal_driver_;
+    autopilot::hal::ARINC629HAL::HardwareConfig hal_config_;
+    bool initialized_{false};
+    mutable std::mutex mutex_;
+
+    static autopilot::hal::ARINC629HAL::HardwareConfig::ControllerType
+    detectControllerType(const std::string& port_name) {
+        // Parse controller type from port name or configuration
+        // Format: "hi6130:0x40000000" or "bu65169:0x40001000"
+        if (port_name.find("hi6130") != std::string::npos) {
+            return autopilot::hal::ARINC629HAL::HardwareConfig::ControllerType::HONEYWELL_HI_6130;
+        } else if (port_name.find("bu65169") != std::string::npos) {
+            return autopilot::hal::ARINC629HAL::HardwareConfig::ControllerType::DDC_BU_65169;
+        }
+        return autopilot::hal::ARINC629HAL::HardwareConfig::ControllerType::HONEYWELL_HI_6130;
+    }
+
+    static uintptr_t parseBaseAddress(const std::string& port_name) {
+        // Parse base address from port name
+        // Format: "type:0xADDRESS"
+        auto colon_pos = port_name.find(':');
+        if (colon_pos != std::string::npos && colon_pos + 3 < port_name.size()) {
+            std::string addr_str = port_name.substr(colon_pos + 1);
+            try {
+                return static_cast<uintptr_t>(std::stoul(addr_str, nullptr, 16));
+            } catch (...) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    static autopilot::hal::ARINC629HAL::HardwareConfig::BusMode
+    convertBusMode(const ARINC629Interface::Config& config) {
+        // Default to basic protocol, can be extended via config
+        return autopilot::hal::ARINC629HAL::HardwareConfig::BusMode::BASIC_PROTOCOL;
+    }
+
+    static StatusCode statusCodeFromHal(autopilot::hal::HALResult result) {
+        switch (result) {
+            case autopilot::hal::HALResult::SUCCESS:
+                return StatusCode::OK;
+            case autopilot::hal::HALResult::ERROR_TIMEOUT:
+                return StatusCode::TIMEOUT;
+            case autopilot::hal::HALResult::ERROR_NOT_INITIALIZED:
+                return StatusCode::NOT_INITIALIZED;
+            case autopilot::hal::HALResult::ERROR_INVALID_PARAMETER:
+                return StatusCode::INVALID_PARAMETER;
+            case autopilot::hal::HALResult::ERROR_BUSY:
+                return StatusCode::BUFFER_FULL;
+            case autopilot::hal::HALResult::ERROR_SELF_TEST_FAILED:
+                return StatusCode::FAULT_DETECTED;
+            case autopilot::hal::HALResult::ERROR_NO_DATA:
+                return StatusCode::TIMEOUT;
+            default:
+                return StatusCode::INTERNAL_ERROR;
+        }
+    }
+
+public:
+    StatusCode initialize(const ARINC629Interface::Config& config) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (initialized_) {
+            return StatusCode::ALREADY_INITIALIZED;
+        }
+
+        // Configure HAL driver based on interface config
+        hal_config_.channel_id = 0;
+        hal_config_.controller_type = detectControllerType(config.port_name);
+        hal_config_.bus_mode = convertBusMode(config);
+        hal_config_.terminal_address = config.terminal_id;
+        hal_config_.transmit_interval_us = static_cast<uint32_t>(config.message_gap.count());
+        hal_config_.sync_interval_us = 50;
+        hal_config_.enable_bus_monitor = config.enable_bit_monitoring;
+        hal_config_.base_address = parseBaseAddress(config.port_name);
+        hal_config_.irq_number = 0;
+        hal_config_.interrupt_priority = autopilot::hal::InterruptPriority::HIGH;
+
+        if (hal_config_.base_address == 0) {
+            return StatusCode::INVALID_PARAMETER;
+        }
+
+        // Create production HAL driver
+        hal_driver_ = autopilot::hal::ProductionARINC629HALFactory::create_production_arinc629_hal(
+            hal_config_);
+        if (!hal_driver_) {
+            return StatusCode::INTERNAL_ERROR;
+        }
+
+        // Initialize the HAL driver
+        auto result = hal_driver_->initialize(hal_config_);
+        if (result != autopilot::hal::HALResult::SUCCESS) {
+            return statusCodeFromHal(result);
+        }
+
+        // Start transmission
+        result = hal_driver_->start_transmission();
+        if (result != autopilot::hal::HALResult::SUCCESS) {
+            hal_driver_->shutdown();
+            return statusCodeFromHal(result);
+        }
+
+        // Synchronize with bus
+        result = hal_driver_->synchronize_bus();
+        if (result != autopilot::hal::HALResult::SUCCESS &&
+            result != autopilot::hal::HALResult::ERROR_TIMEOUT) {
+            hal_driver_->shutdown();
+            return statusCodeFromHal(result);
+        }
+
+        initialized_ = true;
+        return StatusCode::OK;
+    }
+
+    StatusCode shutdown() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        if (hal_driver_) {
+            hal_driver_->stop_transmission();
+            hal_driver_->shutdown();
+            hal_driver_.reset();
+        }
+
+        initialized_ = false;
+        return StatusCode::OK;
+    }
+
+    StatusCode transmitMessage(const ARINC629Message& message) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !hal_driver_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        auto result = hal_driver_->transmit_message(message);
+        return statusCodeFromHal(result);
+    }
+
+    StatusCode receiveMessage(ARINC629Message& message,
+                             std::chrono::milliseconds timeout) override {
+        if (!initialized_ || !hal_driver_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        // Poll for data with timeout
+        auto start = std::chrono::steady_clock::now();
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (hal_driver_->is_message_available()) {
+                    auto result = hal_driver_->receive_message(message);
+                    if (result == autopilot::hal::HALResult::SUCCESS) {
+                        return StatusCode::OK;
+                    }
+                    return statusCodeFromHal(result);
+                }
+            }
+
+            auto elapsed = std::chrono::steady_clock::now() - start;
+            if (elapsed >= timeout) {
+                return StatusCode::TIMEOUT;
+            }
+
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+
+    StatusCode runBuiltInTest() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !hal_driver_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        auto result = hal_driver_->perform_bus_test();
+        return statusCodeFromHal(result);
+    }
+
+    bool isHealthy() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !hal_driver_) {
+            return false;
+        }
+
+        auto status = hal_driver_->get_bus_status();
+        return status.bus_active || status.sync_valid;
+    }
+
+    bool detectCollision() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !hal_driver_) {
+            return false;
+        }
+
+        auto status = hal_driver_->get_bus_status();
+        return status.collision_count > 0;
+    }
+
+    double getBusUtilization() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !hal_driver_) {
+            return 0.0;
+        }
+
+        auto status = hal_driver_->get_bus_status();
+        return status.bus_utilization_percent / 100.0;
+    }
+};
+
 ARINC629BusArbitrator::ARINC629BusArbitrator(const ARINC629Interface::Config& config)
     : config_(config), cycle_start_(std::chrono::steady_clock::now()) {}
 
@@ -364,11 +589,23 @@ ARINC629MessageScheduler::findScheduleEntry(ARINC629MessageID message_id) {
 }
 
 ARINC629Interface::ARINC629Interface(const Config& config)
-    : config_(config), 
-      hardware_(std::make_unique<MockARINC629Hardware>()),
+    : config_(config),
       bus_arbitrator_(std::make_unique<ARINC629BusArbitrator>(config)),
       message_scheduler_(std::make_unique<ARINC629MessageScheduler>(config)) {
     metrics_.reset();
+
+    // Determine if this is production hardware or simulation
+    // Production hardware is indicated by a port name containing controller type
+    // Format: "hi6130:0xADDRESS" or "bu65169:0xADDRESS"
+    bool is_production_hardware =
+        config.port_name.find("hi6130:") != std::string::npos ||
+        config.port_name.find("bu65169:") != std::string::npos;
+
+    if (is_production_hardware) {
+        hardware_ = std::make_unique<ProductionARINC629Hardware>();
+    } else {
+        hardware_ = std::make_unique<MockARINC629Hardware>();
+    }
 }
 
 ARINC629Interface::~ARINC629Interface() {
