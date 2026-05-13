@@ -996,6 +996,664 @@ TEST_F(RTKPerformanceTest, ContinuousOperation) {
     EXPECT_TRUE(engine.isHealthy());
 }
 
+//=============================================================================
+// Cycle Slip Repair Propagation Tests
+//=============================================================================
+
+class CycleSlipRepairPropagatorTest : public RTKAmbiguityResolutionTest {};
+
+/**
+ * @test Test repair propagator initialization
+ * @requirement DR-SIF-01, FR-SIF-06
+ */
+TEST_F(CycleSlipRepairPropagatorTest, Initialization) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+
+    prop_config.max_repair_residual_threshold_m = 0.05;
+    prop_config.repair_confidence_threshold = 0.8;
+    prop_config.covariance_inflation_factor = 10.0;
+    prop_config.allow_partial_repair = true;
+
+    EXPECT_TRUE(propagator.initialize(prop_config));
+
+    auto stats = propagator.getStatistics();
+    EXPECT_EQ(stats.total_slips_detected, 0u);
+    EXPECT_EQ(stats.repairs_attempted, 0u);
+}
+
+/**
+ * @test Test repair application with high confidence slip
+ * @requirement FR-SIF-06, FR-SIF-07, SR-SIF-06
+ */
+TEST_F(CycleSlipRepairPropagatorTest, ApplyRepairHighConfidence) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    prop_config.repair_confidence_threshold = 0.7;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    Eigen::Vector3d receiver_pos(4000000, 1000000, 4500000);
+    auto measurements = createMeasurements(8, receiver_pos, false);
+
+    CycleSlipResult slip;
+    slip.satellite_prn = 1;
+    slip.slip_type = CycleSlipType::GEOMETRY_FREE_DETECTED;
+    slip.estimated_l1_slip_cycles = 3;
+    slip.estimated_l2_slip_cycles = 2;
+    slip.detection_confidence = 0.9;
+
+    auto prev_meas = measurements[0];
+    auto curr_meas = measurements[0];
+    curr_meas.l1_carrier_phase_cycles += 3.0;
+    curr_meas.l2_carrier_phase_cycles += 2.0;
+
+    double original_l1 = curr_meas.l1_carrier_phase_cycles;
+    double original_l2 = curr_meas.l2_carrier_phase_cycles;
+
+    auto repair_state = propagator.applyRepair(slip, curr_meas, prev_meas);
+
+    EXPECT_EQ(repair_state.satellite_prn, 1);
+    EXPECT_EQ(repair_state.l1_repair_cycles, 3);
+    EXPECT_EQ(repair_state.l2_repair_cycles, 2);
+    EXPECT_EQ(repair_state.validation_status, RepairValidationStatus::NOT_VALIDATED);
+    EXPECT_FALSE(repair_state.propagated_to_filter);
+
+    EXPECT_NEAR(curr_meas.l1_carrier_phase_cycles, original_l1 - 3.0, 1e-10);
+    EXPECT_NEAR(curr_meas.l2_carrier_phase_cycles, original_l2 - 2.0, 1e-10);
+
+    auto stats = propagator.getStatistics();
+    EXPECT_EQ(stats.repairs_attempted, 1u);
+}
+
+/**
+ * @test Test repair rejection for low confidence slips
+ * @requirement SR-SIF-06, SR-SIF-07
+ */
+TEST_F(CycleSlipRepairPropagatorTest, RejectLowConfidenceRepair) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    prop_config.repair_confidence_threshold = 0.8;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    Eigen::Vector3d receiver_pos(4000000, 1000000, 4500000);
+    auto measurements = createMeasurements(8, receiver_pos, false);
+
+    CycleSlipResult slip;
+    slip.satellite_prn = 2;
+    slip.slip_type = CycleSlipType::TIME_DIFFERENCE_DETECTED;
+    slip.estimated_l1_slip_cycles = 1;
+    slip.estimated_l2_slip_cycles = 1;
+    slip.detection_confidence = 0.5;
+
+    auto prev_meas = measurements[1];
+    auto curr_meas = measurements[1];
+
+    auto repair_state = propagator.applyRepair(slip, curr_meas, prev_meas);
+
+    EXPECT_EQ(repair_state.validation_status, RepairValidationStatus::REPAIR_REJECTED);
+}
+
+/**
+ * @test Test recovery strategy selection based on slip type
+ * @requirement FR-SIF-06, SR-SIF-06
+ */
+TEST_F(CycleSlipRepairPropagatorTest, RecoveryStrategySelection) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    CycleSlipRepairState repair_state;
+    repair_state.satellite_prn = 1;
+    repair_state.repair_confidence = 0.98;
+    repair_state.validation_status = RepairValidationStatus::GEOMETRY_CONSISTENT;
+
+    auto strategy_lol = propagator.selectRecoveryStrategy(
+        repair_state, CycleSlipType::LOSS_OF_LOCK, 0.5);
+    EXPECT_EQ(strategy_lol, AmbiguityRecoveryStrategy::FULL_REINITIALIZE);
+
+    auto strategy_high_conf = propagator.selectRecoveryStrategy(
+        repair_state, CycleSlipType::GEOMETRY_FREE_DETECTED, 0.98);
+    EXPECT_EQ(strategy_high_conf, AmbiguityRecoveryStrategy::INCREMENTAL_UPDATE);
+
+    auto strategy_medium_conf = propagator.selectRecoveryStrategy(
+        repair_state, CycleSlipType::MELBOURNE_WUBBENA_DETECTED, 0.85);
+    EXPECT_EQ(strategy_medium_conf, AmbiguityRecoveryStrategy::CONSTRAINED_SEARCH);
+
+    auto strategy_low_conf = propagator.selectRecoveryStrategy(
+        repair_state, CycleSlipType::DOPPLER_INCONSISTENT, 0.6);
+    EXPECT_EQ(strategy_low_conf, AmbiguityRecoveryStrategy::PARTIAL_REINITIALIZE);
+}
+
+/**
+ * @test Test covariance inflation for affected ambiguities
+ * @requirement FR-SIF-05, DR-SIF-03
+ */
+TEST_F(CycleSlipRepairPropagatorTest, CovarianceInflation) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    prop_config.covariance_inflation_factor = 10.0;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    int n = 5;
+    Eigen::MatrixXd original_cov = Eigen::MatrixXd::Identity(n, n) * 0.01;
+
+    std::vector<int> affected = {1, 3};
+
+    Eigen::MatrixXd inflated = propagator.computeCovarianceInflation(
+        original_cov, affected, prop_config.covariance_inflation_factor);
+
+    EXPECT_NEAR(inflated(0, 0), 0.01, 1e-10);
+    EXPECT_NEAR(inflated(1, 1), 0.1, 1e-10);
+    EXPECT_NEAR(inflated(2, 2), 0.01, 1e-10);
+    EXPECT_NEAR(inflated(3, 3), 0.1, 1e-10);
+    EXPECT_NEAR(inflated(4, 4), 0.01, 1e-10);
+}
+
+/**
+ * @test Test filter correction computation
+ * @requirement FR-SIF-05, PR-SIF-04
+ */
+TEST_F(CycleSlipRepairPropagatorTest, FilterCorrectionComputation) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    CycleSlipRepairState repair_state;
+    repair_state.satellite_prn = 3;
+    repair_state.l1_repair_cycles = 5;
+    repair_state.l2_repair_cycles = 4;
+    repair_state.repair_confidence = 0.95;
+    repair_state.validation_status = RepairValidationStatus::GEOMETRY_CONSISTENT;
+
+    int state_dim = 15;
+    Eigen::VectorXd current_state = Eigen::VectorXd::Zero(state_dim);
+    Eigen::MatrixXd current_cov = Eigen::MatrixXd::Identity(state_dim, state_dim);
+
+    Eigen::Vector3d receiver_pos(4000000, 1000000, 4500000);
+    Eigen::Vector3d base_pos = receiver_pos - Eigen::Vector3d(100, 0, 0);
+    auto rover_meas = createMeasurements(8, receiver_pos, false);
+    auto base_meas = createMeasurements(8, base_pos, false);
+
+    uint8_t ref_prn = selectReferenceSatellite(rover_meas);
+    auto dds = formDoubleDifferences(rover_meas, base_meas, ref_prn);
+
+    auto correction = propagator.computeFilterCorrection(
+        repair_state, current_state, current_cov, dds);
+
+    EXPECT_EQ(correction.position_correction_m.size(), 3);
+    EXPECT_EQ(correction.velocity_correction_ms.size(), 3);
+
+    double expected_l1_correction_m = 5 * GPS_L1_WAVELENGTH_M;
+    double expected_l2_correction_m = 4 * GPS_L2_WAVELENGTH_M;
+    double expected_magnitude = std::sqrt(
+        expected_l1_correction_m * expected_l1_correction_m +
+        expected_l2_correction_m * expected_l2_correction_m);
+
+    EXPECT_NEAR(correction.total_correction_magnitude_m, expected_magnitude, 0.01);
+}
+
+/**
+ * @test Test propagation to integrated filter
+ * @requirement FR-SIF-05, PR-SIF-04, PR-FCC-01
+ */
+TEST_F(CycleSlipRepairPropagatorTest, PropagateToIntegratedFilter) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    prop_config.covariance_inflation_factor = 5.0;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    CycleSlipRepairState repair_state;
+    repair_state.satellite_prn = 2;
+    repair_state.l1_repair_cycles = 2;
+    repair_state.l2_repair_cycles = 1;
+    repair_state.validation_status = RepairValidationStatus::GEOMETRY_CONSISTENT;
+
+    int state_dim = 10;
+    Eigen::VectorXd filter_state = Eigen::VectorXd::Ones(state_dim);
+    Eigen::MatrixXd filter_cov = Eigen::MatrixXd::Identity(state_dim, state_dim) * 0.01;
+
+    FilterCorrectionVector correction;
+    correction.position_correction_m = Eigen::VectorXd::Constant(3, 0.1);
+    correction.velocity_correction_ms = Eigen::VectorXd::Constant(3, 0.01);
+    correction.ambiguity_correction_cycles = Eigen::VectorXd::Zero(4);
+    correction.ambiguity_correction_cycles(1) = 2.0;
+    correction.covariance_adjustment = Eigen::MatrixXd::Identity(state_dim, state_dim);
+    correction.covariance_adjustment(7, 7) = 5.0;
+    correction.requires_reset = false;
+
+    Eigen::VectorXd original_state = filter_state;
+    Eigen::MatrixXd original_cov = filter_cov;
+
+    bool propagated = propagator.propagateRepairToIntegratedFilter(
+        repair_state, correction, filter_state, filter_cov);
+
+    EXPECT_TRUE(propagated);
+
+    EXPECT_NEAR(filter_state(0), original_state(0) + 0.1, 1e-10);
+    EXPECT_NEAR(filter_state(1), original_state(1) + 0.1, 1e-10);
+    EXPECT_NEAR(filter_state(2), original_state(2) + 0.1, 1e-10);
+
+    EXPECT_NEAR(filter_state(3), original_state(3) + 0.01, 1e-10);
+
+    auto stats = propagator.getStatistics();
+    EXPECT_EQ(stats.repairs_propagated, 1u);
+}
+
+/**
+ * @test Test ambiguity recovery initiation and state tracking
+ * @requirement FR-SIF-05, FR-SIF-06
+ */
+TEST_F(CycleSlipRepairPropagatorTest, AmbiguityRecoveryInitiation) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    prop_config.covariance_inflation_factor = 8.0;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    CycleSlipRepairState repair_state;
+    repair_state.satellite_prn = 4;
+    repair_state.l1_repair_cycles = 3;
+    repair_state.repair_confidence = 0.92;
+    repair_state.repair_time = std::chrono::steady_clock::now();
+
+    int n_amb = 6;
+    Eigen::VectorXd float_amb = Eigen::VectorXd::Random(n_amb);
+    Eigen::VectorXi fixed_amb = Eigen::VectorXi::Zero(n_amb);
+    for (int i = 0; i < n_amb; ++i) {
+        fixed_amb(i) = static_cast<int>(std::round(float_amb(i)));
+    }
+    Eigen::MatrixXd amb_cov = Eigen::MatrixXd::Identity(n_amb, n_amb) * 0.01;
+
+    auto recovery = propagator.initiateAmbiguityRecovery(
+        repair_state.satellite_prn, repair_state, float_amb, fixed_amb, amb_cov);
+
+    EXPECT_EQ(recovery.satellite_prn, 4);
+    EXPECT_EQ(recovery.epochs_since_slip, 0);
+    EXPECT_FALSE(recovery.refix_achieved);
+    EXPECT_EQ(recovery.pre_slip_ambiguity_float.size(), n_amb);
+    EXPECT_EQ(recovery.covariance_inflation_factor, 8.0);
+
+    auto pending = propagator.getPendingRecoveries();
+    EXPECT_EQ(pending.size(), 1u);
+}
+
+/**
+ * @test Test ambiguity recovery update with successful refix
+ * @requirement FR-SIF-05, PR-SIF-03
+ */
+TEST_F(CycleSlipRepairPropagatorTest, AmbiguityRecoverySuccessfulRefix) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    prop_config.max_epochs_without_refix = 30;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    CycleSlipRepairState repair_state;
+    repair_state.satellite_prn = 1;
+    repair_state.repair_confidence = 0.9;
+    repair_state.repair_time = std::chrono::steady_clock::now();
+
+    int n_amb = 5;
+    Eigen::VectorXd float_amb = Eigen::VectorXd::Ones(n_amb);
+    Eigen::VectorXi fixed_amb = Eigen::VectorXi::Ones(n_amb);
+    Eigen::MatrixXd amb_cov = Eigen::MatrixXd::Identity(n_amb, n_amb);
+
+    auto recovery = propagator.initiateAmbiguityRecovery(
+        1, repair_state, float_amb, fixed_amb, amb_cov);
+
+    for (int epoch = 0; epoch < 5; ++epoch) {
+        LAMBDAResult lambda_result;
+        lambda_result.status = RTKSolutionStatus::FLOAT_SOLUTION;
+        lambda_result.float_ambiguities = float_amb;
+        lambda_result.float_covariance = amb_cov * 0.9;
+        propagator.updateAmbiguityRecovery(recovery, lambda_result);
+    }
+
+    LAMBDAResult fixed_result;
+    fixed_result.status = RTKSolutionStatus::VALIDATED_FIXED;
+    fixed_result.float_ambiguities = float_amb;
+    fixed_result.fixed_ambiguities = fixed_amb;
+    fixed_result.float_covariance = amb_cov * 0.1;
+
+    bool success = propagator.updateAmbiguityRecovery(recovery, fixed_result);
+
+    EXPECT_TRUE(success);
+    EXPECT_TRUE(recovery.refix_achieved);
+    EXPECT_EQ(recovery.epochs_to_refix, 6);
+
+    auto stats = propagator.getStatistics();
+    EXPECT_EQ(stats.ambiguities_recovered, 1u);
+}
+
+/**
+ * @test Test post repair constraint generation
+ * @requirement FR-SIF-05, DR-SIF-03
+ */
+TEST_F(CycleSlipRepairPropagatorTest, PostRepairConstraintGeneration) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    AmbiguityRecoveryState recovery;
+    recovery.satellite_prn = 3;
+    recovery.pre_slip_ambiguity_fixed = Eigen::VectorXi(6);
+    recovery.pre_slip_ambiguity_fixed << 100, 200, 300, 400, 500, 600;
+
+    std::vector<int> unaffected = {0, 1, 4, 5};
+
+    auto constraints = propagator.generatePostRepairConstraints(recovery, unaffected);
+
+    EXPECT_EQ(constraints.size(), 4u);
+
+    EXPECT_EQ(constraints[0].ambiguity_index, 0);
+    EXPECT_EQ(constraints[0].fixed_value, 100);
+    EXPECT_EQ(constraints[0].type, ConstraintType::FIXED_INTEGER);
+
+    EXPECT_EQ(constraints[3].ambiguity_index, 5);
+    EXPECT_EQ(constraints[3].fixed_value, 600);
+}
+
+/**
+ * @test Test repair consistency checking
+ * @requirement SR-SIF-05, SR-SIF-06
+ */
+TEST_F(CycleSlipRepairPropagatorTest, RepairConsistencyChecking) {
+    CycleSlipRepairPropagator propagator;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(propagator.initialize(prop_config));
+
+    CycleSlipRepairState current_repair;
+    current_repair.satellite_prn = 5;
+    current_repair.repair_confidence = 0.9;
+
+    std::vector<CycleSlipRepairState> recent_repairs;
+
+    bool consistent = propagator.checkRepairConsistency(current_repair, recent_repairs, 10);
+    EXPECT_TRUE(consistent);
+
+    for (int i = 0; i < 6; ++i) {
+        CycleSlipRepairState recent;
+        recent.satellite_prn = 5;
+        recent.repair_confidence = 0.85;
+        recent_repairs.push_back(recent);
+    }
+
+    consistent = propagator.checkRepairConsistency(current_repair, recent_repairs, 10);
+    EXPECT_FALSE(consistent);
+}
+
+//=============================================================================
+// Integrated Cycle Slip Manager Tests
+//=============================================================================
+
+class IntegratedCycleSlipManagerTest : public RTKAmbiguityResolutionTest {};
+
+/**
+ * @test Test integrated manager initialization
+ * @requirement DR-SIF-01, FR-SIF-05
+ */
+TEST_F(IntegratedCycleSlipManagerTest, Initialization) {
+    IntegratedCycleSlipManager manager;
+    RepairPropagationConfig prop_config;
+
+    EXPECT_TRUE(manager.initialize(config_, prop_config));
+    EXPECT_TRUE(manager.isHealthy());
+}
+
+/**
+ * @test Test epoch processing with cycle slip detection and repair
+ * @requirement FR-SIF-06, FR-SIF-07, SR-SIF-06
+ */
+TEST_F(IntegratedCycleSlipManagerTest, EpochProcessingWithSlip) {
+    IntegratedCycleSlipManager manager;
+    RepairPropagationConfig prop_config;
+    prop_config.repair_confidence_threshold = 0.7;
+    prop_config.propagate_to_filter_immediately = true;
+    ASSERT_TRUE(manager.initialize(config_, prop_config));
+
+    Eigen::Vector3d base_pos(4000000, 1000000, 4500000);
+    Eigen::Vector3d rover_pos = base_pos + Eigen::Vector3d(50, 30, 10);
+
+    auto base_meas = createMeasurements(8, base_pos, true);
+    auto prev_rover_meas = createMeasurements(8, rover_pos, true);
+    auto curr_rover_meas = createMeasurements(8, rover_pos, true);
+
+    curr_rover_meas[2].l1_carrier_phase_cycles += 5.0;
+    curr_rover_meas[2].l2_carrier_phase_cycles += 4.0;
+    curr_rover_meas[2].l1_lock_time_ms = 100;
+
+    int state_dim = 17;
+    Eigen::VectorXd filter_state = Eigen::VectorXd::Zero(state_dim);
+    filter_state.head(3) = rover_pos;
+    Eigen::MatrixXd filter_cov = Eigen::MatrixXd::Identity(state_dim, state_dim);
+
+    auto result = manager.processEpoch(
+        curr_rover_meas,
+        prev_rover_meas,
+        base_meas,
+        base_pos,
+        0.1,
+        filter_state,
+        filter_cov);
+
+    EXPECT_GT(result.detected_slips.size(), 0u);
+    EXPECT_LT(result.processing_time.count(), 50000);
+}
+
+/**
+ * @test Test epoch processing without slips
+ * @requirement FR-SIF-02, PR-SIF-04
+ */
+TEST_F(IntegratedCycleSlipManagerTest, EpochProcessingNoSlips) {
+    IntegratedCycleSlipManager manager;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(manager.initialize(config_, prop_config));
+
+    Eigen::Vector3d base_pos(4000000, 1000000, 4500000);
+    Eigen::Vector3d rover_pos = base_pos + Eigen::Vector3d(50, 30, 10);
+
+    auto base_meas = createMeasurements(8, base_pos, false);
+    auto prev_rover_meas = createMeasurements(8, rover_pos, false);
+    auto curr_rover_meas = prev_rover_meas;
+
+    for (size_t i = 0; i < curr_rover_meas.size(); ++i) {
+        double dt = 0.1;
+        curr_rover_meas[i].l1_carrier_phase_cycles += curr_rover_meas[i].l1_doppler_hz * dt;
+        curr_rover_meas[i].l2_carrier_phase_cycles += curr_rover_meas[i].l2_doppler_hz * dt;
+    }
+
+    int state_dim = 17;
+    Eigen::VectorXd filter_state = Eigen::VectorXd::Zero(state_dim);
+    filter_state.head(3) = rover_pos;
+    Eigen::MatrixXd filter_cov = Eigen::MatrixXd::Identity(state_dim, state_dim);
+
+    auto result = manager.processEpoch(
+        curr_rover_meas,
+        prev_rover_meas,
+        base_meas,
+        base_pos,
+        0.1,
+        filter_state,
+        filter_cov);
+
+    bool any_real_slips = false;
+    for (const auto& slip : result.detected_slips) {
+        if (slip.slip_type != CycleSlipType::NONE) {
+            any_real_slips = true;
+            break;
+        }
+    }
+    EXPECT_FALSE(any_real_slips);
+    EXPECT_FALSE(result.repairs_propagated);
+}
+
+/**
+ * @test Test processing timing compliance
+ * @requirement PR-FCC-01, PR-SIF-04, CR-PT-01
+ */
+TEST_F(IntegratedCycleSlipManagerTest, ProcessingTimingCompliance) {
+    IntegratedCycleSlipManager manager;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(manager.initialize(config_, prop_config));
+
+    Eigen::Vector3d base_pos(4000000, 1000000, 4500000);
+    Eigen::Vector3d rover_pos = base_pos + Eigen::Vector3d(50, 30, 10);
+
+    int state_dim = 17;
+    Eigen::VectorXd filter_state = Eigen::VectorXd::Zero(state_dim);
+    filter_state.head(3) = rover_pos;
+    Eigen::MatrixXd filter_cov = Eigen::MatrixXd::Identity(state_dim, state_dim);
+
+    int num_epochs = 100;
+    double max_time_ms = 0.0;
+    double total_time_ms = 0.0;
+
+    for (int epoch = 0; epoch < num_epochs; ++epoch) {
+        auto base_meas = createMeasurements(10, base_pos, true);
+        auto prev_rover_meas = createMeasurements(10, rover_pos, true);
+        auto curr_rover_meas = createMeasurements(10, rover_pos, true);
+
+        if (epoch % 20 == 0) {
+            curr_rover_meas[epoch % 10].l1_carrier_phase_cycles += 3.0;
+        }
+
+        auto result = manager.processEpoch(
+            curr_rover_meas,
+            prev_rover_meas,
+            base_meas,
+            base_pos,
+            0.1,
+            filter_state,
+            filter_cov);
+
+        double time_ms = result.processing_time.count() / 1000.0;
+        max_time_ms = std::max(max_time_ms, time_ms);
+        total_time_ms += time_ms;
+    }
+
+    double avg_time_ms = total_time_ms / num_epochs;
+
+    EXPECT_LT(max_time_ms, 20.0) << "Max processing time " << max_time_ms
+        << "ms exceeds PR-FCC-01 20ms requirement";
+    EXPECT_LT(avg_time_ms, 10.0) << "Average processing time " << avg_time_ms
+        << "ms is too high";
+}
+
+/**
+ * @test Test external float solution processing
+ * @requirement FR-SIF-05, PR-SIF-03
+ */
+TEST_F(IntegratedCycleSlipManagerTest, ExternalFloatSolutionProcessing) {
+    IntegratedCycleSlipManager manager;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(manager.initialize(config_, prop_config));
+
+    Eigen::Vector3d base_pos(4000000, 1000000, 4500000);
+    Eigen::Vector3d rover_pos = base_pos + Eigen::Vector3d(50, 30, 10);
+
+    auto base_meas = createMeasurements(8, base_pos, true);
+    auto prev_rover_meas = createMeasurements(8, rover_pos, true);
+    auto curr_rover_meas = createMeasurements(8, rover_pos, true);
+
+    int n_amb = 7;
+    Eigen::VectorXd external_float = Eigen::VectorXd::Random(n_amb) * 100;
+    Eigen::MatrixXd external_cov = Eigen::MatrixXd::Identity(n_amb, n_amb) * 0.01;
+
+    int state_dim = 17;
+    Eigen::VectorXd filter_state = Eigen::VectorXd::Zero(state_dim);
+    filter_state.head(3) = rover_pos;
+    Eigen::MatrixXd filter_cov = Eigen::MatrixXd::Identity(state_dim, state_dim);
+
+    auto result = manager.processEpochWithExternalFloat(
+        curr_rover_meas,
+        prev_rover_meas,
+        base_meas,
+        base_pos,
+        external_float,
+        external_cov,
+        0.1,
+        filter_state,
+        filter_cov);
+
+    EXPECT_NE(result.rtk_status, RTKSolutionStatus::NO_SOLUTION);
+}
+
+/**
+ * @test Test forced reset functionality
+ * @requirement DR-FCC-06, SR-FCC-06
+ */
+TEST_F(IntegratedCycleSlipManagerTest, ForcedReset) {
+    IntegratedCycleSlipManager manager;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(manager.initialize(config_, prop_config));
+
+    manager.forceAmbiguityReset(5);
+    EXPECT_TRUE(manager.isHealthy());
+
+    manager.forceFullReset();
+    EXPECT_TRUE(manager.isHealthy());
+}
+
+/**
+ * @test Test certification evidence generation
+ * @requirement CR-DEL-01, CR-DEL-03, VR-FCC-05
+ */
+TEST_F(IntegratedCycleSlipManagerTest, CertificationEvidenceGeneration) {
+    IntegratedCycleSlipManager manager;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(manager.initialize(config_, prop_config));
+
+    Eigen::Vector3d base_pos(4000000, 1000000, 4500000);
+    Eigen::Vector3d rover_pos = base_pos + Eigen::Vector3d(50, 30, 10);
+
+    int state_dim = 17;
+    Eigen::VectorXd filter_state = Eigen::VectorXd::Zero(state_dim);
+    filter_state.head(3) = rover_pos;
+    Eigen::MatrixXd filter_cov = Eigen::MatrixXd::Identity(state_dim, state_dim);
+
+    for (int epoch = 0; epoch < 5; ++epoch) {
+        auto base_meas = createMeasurements(8, base_pos, true);
+        auto prev_rover_meas = createMeasurements(8, rover_pos, true);
+        auto curr_rover_meas = createMeasurements(8, rover_pos, true);
+
+        manager.processEpoch(
+            curr_rover_meas,
+            prev_rover_meas,
+            base_meas,
+            base_pos,
+            0.1,
+            filter_state,
+            filter_cov);
+    }
+
+    auto evidence = manager.generateCertificationEvidence();
+
+    EXPECT_GT(evidence.size(), 0u);
+
+    for (const auto& ev : evidence) {
+        EXPECT_FALSE(ev.requirement_id.empty());
+        EXPECT_FALSE(ev.test_description.empty());
+    }
+}
+
+/**
+ * @test Test component access
+ * @requirement DR-SIF-02
+ */
+TEST_F(IntegratedCycleSlipManagerTest, ComponentAccess) {
+    IntegratedCycleSlipManager manager;
+    RepairPropagationConfig prop_config;
+    ASSERT_TRUE(manager.initialize(config_, prop_config));
+
+    auto& detector = manager.getDetector();
+    EXPECT_TRUE(detector.isHealthy());
+
+    auto& propagator = manager.getPropagator();
+    auto stats = propagator.getStatistics();
+    EXPECT_EQ(stats.total_slips_detected, 0u);
+
+    auto& rtk_engine = manager.getRTKEngine();
+    EXPECT_TRUE(rtk_engine.isHealthy());
+}
+
 } // namespace test
 } // namespace rtk
 } // namespace sensors

@@ -9,6 +9,7 @@
 #include <array>
 #include <deque>
 #include <optional>
+#include <string>
 
 namespace autopilot {
 namespace sensors {
@@ -493,6 +494,238 @@ double melbourneWubbena(
 
 // Geometry free combination
 double geometryFreePhase(double l1_phase, double l2_phase);
+
+//=============================================================================
+// Cycle Slip Repair Propagation
+//=============================================================================
+
+enum class RepairValidationStatus {
+    NOT_VALIDATED = 0,
+    GEOMETRY_CONSISTENT = 1,
+    AMBIGUITY_RECOVERED = 2,
+    PARTIAL_RECOVERY = 3,
+    REPAIR_FAILED = 4,
+    REPAIR_REJECTED = 5
+};
+
+enum class AmbiguityRecoveryStrategy {
+    FULL_REINITIALIZE = 0,
+    PARTIAL_REINITIALIZE = 1,
+    CONSTRAINED_SEARCH = 2,
+    INCREMENTAL_UPDATE = 3,
+    HOLD_LAST_VALID = 4
+};
+
+struct CycleSlipRepairState {
+    uint8_t satellite_prn;
+    int32_t l1_repair_cycles;
+    int32_t l2_repair_cycles;
+    double repair_confidence;
+    RepairValidationStatus validation_status;
+
+    double pre_repair_residual;
+    double post_repair_residual;
+    double residual_improvement_ratio;
+
+    bool propagated_to_filter;
+    bool ambiguity_recovered;
+    std::chrono::steady_clock::time_point repair_time;
+    std::chrono::steady_clock::time_point validation_time;
+};
+
+struct AmbiguityRecoveryState {
+    uint8_t satellite_prn;
+    AmbiguityRecoveryStrategy strategy_used;
+
+    Eigen::VectorXd pre_slip_ambiguity_float;
+    Eigen::VectorXi pre_slip_ambiguity_fixed;
+    Eigen::MatrixXd pre_slip_covariance;
+
+    Eigen::VectorXd post_repair_ambiguity_float;
+    Eigen::VectorXi post_repair_ambiguity_fixed;
+    Eigen::MatrixXd post_repair_covariance;
+
+    double covariance_inflation_factor;
+    int epochs_since_slip;
+    int epochs_to_refix;
+    bool refix_achieved;
+
+    std::chrono::steady_clock::time_point slip_time;
+    std::chrono::steady_clock::time_point recovery_time;
+};
+
+struct RepairPropagationConfig {
+    double max_repair_residual_threshold_m = 0.05;
+    double repair_confidence_threshold = 0.8;
+    double covariance_inflation_factor = 10.0;
+    double refix_ratio_threshold = 2.5;
+    int max_epochs_without_refix = 60;
+    int min_epochs_for_validation = 3;
+    bool allow_partial_repair = true;
+    bool propagate_to_filter_immediately = false;
+
+    static constexpr uint32_t MAX_PROPAGATION_TIME_MS = 5;
+    static constexpr double MAX_POSITION_JUMP_M = 0.1;
+};
+
+struct FilterCorrectionVector {
+    Eigen::VectorXd position_correction_m;
+    Eigen::VectorXd velocity_correction_ms;
+    Eigen::VectorXd ambiguity_correction_cycles;
+    Eigen::MatrixXd covariance_adjustment;
+
+    double total_correction_magnitude_m;
+    bool requires_reset;
+    std::string correction_reason;
+};
+
+class CycleSlipRepairPropagator {
+public:
+    CycleSlipRepairPropagator();
+    ~CycleSlipRepairPropagator();
+
+    bool initialize(const RepairPropagationConfig& config);
+
+    CycleSlipRepairState applyRepair(
+        const CycleSlipResult& detected_slip,
+        CarrierPhaseMeasurement& measurement,
+        const CarrierPhaseMeasurement& previous_measurement);
+
+    bool validateRepair(
+        CycleSlipRepairState& repair_state,
+        const std::vector<CarrierPhaseMeasurement>& current_measurements,
+        const std::vector<DoubleDifference>& double_differences,
+        const Eigen::Vector3d& current_position_ecef);
+
+    FilterCorrectionVector computeFilterCorrection(
+        const CycleSlipRepairState& repair_state,
+        const Eigen::VectorXd& current_state,
+        const Eigen::MatrixXd& current_covariance,
+        const std::vector<DoubleDifference>& observations);
+
+    AmbiguityRecoveryState initiateAmbiguityRecovery(
+        uint8_t satellite_prn,
+        const CycleSlipRepairState& repair_state,
+        const Eigen::VectorXd& float_ambiguities,
+        const Eigen::VectorXi& fixed_ambiguities,
+        const Eigen::MatrixXd& ambiguity_covariance);
+
+    bool updateAmbiguityRecovery(
+        AmbiguityRecoveryState& recovery_state,
+        const LAMBDAResult& new_lambda_result);
+
+    AmbiguityRecoveryStrategy selectRecoveryStrategy(
+        const CycleSlipRepairState& repair_state,
+        const CycleSlipType slip_type,
+        double repair_confidence);
+
+    Eigen::MatrixXd computeCovarianceInflation(
+        const Eigen::MatrixXd& pre_slip_covariance,
+        const std::vector<int>& affected_indices,
+        double inflation_factor);
+
+    bool propagateRepairToIntegratedFilter(
+        const CycleSlipRepairState& repair_state,
+        const FilterCorrectionVector& correction,
+        Eigen::VectorXd& filter_state,
+        Eigen::MatrixXd& filter_covariance);
+
+    std::vector<IntegerConstraint> generatePostRepairConstraints(
+        const AmbiguityRecoveryState& recovery_state,
+        const std::vector<int>& unaffected_satellite_indices);
+
+    bool checkRepairConsistency(
+        const CycleSlipRepairState& repair_state,
+        const std::vector<CycleSlipRepairState>& recent_repairs,
+        int consistency_window_epochs);
+
+    std::vector<CycleSlipRepairState> getActiveRepairs() const;
+    std::vector<AmbiguityRecoveryState> getPendingRecoveries() const;
+
+    struct PropagationStatistics {
+        uint64_t total_slips_detected;
+        uint64_t repairs_attempted;
+        uint64_t repairs_validated;
+        uint64_t repairs_propagated;
+        uint64_t ambiguities_recovered;
+        uint64_t recovery_failures;
+        double average_repair_confidence;
+        double average_epochs_to_recovery;
+        double average_residual_improvement;
+        std::chrono::microseconds average_propagation_time;
+    };
+    PropagationStatistics getStatistics() const;
+
+    void reset();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> pImpl_;
+};
+
+class IntegratedCycleSlipManager {
+public:
+    IntegratedCycleSlipManager();
+    ~IntegratedCycleSlipManager();
+
+    bool initialize(
+        const RTKConfig& rtk_config,
+        const RepairPropagationConfig& propagation_config);
+
+    struct ProcessingResult {
+        std::vector<CycleSlipResult> detected_slips;
+        std::vector<CycleSlipRepairState> applied_repairs;
+        std::vector<AmbiguityRecoveryState> recovery_states;
+        FilterCorrectionVector filter_correction;
+        RTKSolutionStatus rtk_status;
+        bool repairs_propagated;
+        std::chrono::microseconds processing_time;
+    };
+
+    ProcessingResult processEpoch(
+        std::vector<CarrierPhaseMeasurement>& rover_measurements,
+        const std::vector<CarrierPhaseMeasurement>& previous_rover_measurements,
+        const std::vector<CarrierPhaseMeasurement>& base_measurements,
+        const Eigen::Vector3d& base_position_ecef,
+        double dt_seconds,
+        Eigen::VectorXd& filter_state,
+        Eigen::MatrixXd& filter_covariance);
+
+    ProcessingResult processEpochWithExternalFloat(
+        std::vector<CarrierPhaseMeasurement>& rover_measurements,
+        const std::vector<CarrierPhaseMeasurement>& previous_rover_measurements,
+        const std::vector<CarrierPhaseMeasurement>& base_measurements,
+        const Eigen::Vector3d& base_position_ecef,
+        const Eigen::VectorXd& external_float_ambiguities,
+        const Eigen::MatrixXd& external_float_covariance,
+        double dt_seconds,
+        Eigen::VectorXd& filter_state,
+        Eigen::MatrixXd& filter_covariance);
+
+    void forceAmbiguityReset(uint8_t satellite_prn);
+    void forceFullReset();
+
+    CycleSlipDetector& getDetector();
+    CycleSlipRepairPropagator& getPropagator();
+    RTKPositioningEngine& getRTKEngine();
+    LAMBDAAlgorithm& getLAMBDAAlgorithm();
+
+    bool isHealthy() const;
+
+    struct CertificationEvidence {
+        std::string requirement_id;
+        std::string test_description;
+        bool passed;
+        double measured_value;
+        double required_value;
+        std::chrono::steady_clock::time_point timestamp;
+    };
+    std::vector<CertificationEvidence> generateCertificationEvidence() const;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> pImpl_;
+};
 
 } // namespace rtk
 } // namespace sensors

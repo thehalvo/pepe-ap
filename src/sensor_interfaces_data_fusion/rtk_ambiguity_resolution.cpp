@@ -4,6 +4,7 @@
 #include <numeric>
 #include <limits>
 #include <queue>
+#include <map>
 
 namespace autopilot {
 namespace sensors {
@@ -1466,6 +1467,849 @@ double RTKPositioningEngine::getAverageSuccessRate() const {
 
 std::vector<RTKPositioningEngine::CertificationEvidence>
 RTKPositioningEngine::generateCertificationEvidence() const {
+    return pImpl_->evidence_;
+}
+
+//=============================================================================
+// Cycle Slip Repair Propagator Implementation
+//=============================================================================
+
+class CycleSlipRepairPropagator::Impl {
+public:
+    RepairPropagationConfig config_;
+    bool initialized_ = false;
+
+    std::vector<CycleSlipRepairState> active_repairs_;
+    std::vector<AmbiguityRecoveryState> pending_recoveries_;
+    std::deque<CycleSlipRepairState> repair_history_;
+    static constexpr size_t MAX_HISTORY_SIZE = 100;
+
+    PropagationStatistics stats_{};
+
+    struct SatelliteRepairState {
+        uint8_t prn = 0;
+        int32_t cumulative_l1_repair = 0;
+        int32_t cumulative_l2_repair = 0;
+        int epochs_since_last_repair = 0;
+        double last_repair_confidence = 0.0;
+        bool repair_pending_validation = false;
+        std::chrono::steady_clock::time_point last_repair_time;
+    };
+
+    std::array<SatelliteRepairState, 256> satellite_states_;
+
+    double computeRepairResidual(
+        const CarrierPhaseMeasurement& measurement,
+        const std::vector<DoubleDifference>& dds,
+        const Eigen::Vector3d& position_ecef,
+        int32_t l1_repair,
+        int32_t l2_repair) {
+
+        double total_residual = 0.0;
+        int count = 0;
+
+        for (const auto& dd : dds) {
+            if (dd.satellite_prn == measurement.satellite_prn && dd.valid) {
+                double corrected_l1 = measurement.l1_carrier_phase_cycles - l1_repair;
+                double predicted_range = dd.geometry_vector.dot(position_ecef);
+                double residual = std::abs(corrected_l1 * GPS_L1_WAVELENGTH_M - predicted_range);
+                total_residual += residual * residual;
+                count++;
+            }
+        }
+
+        return count > 0 ? std::sqrt(total_residual / count) : std::numeric_limits<double>::max();
+    }
+
+    int findAffectedAmbiguityIndex(uint8_t prn, const std::vector<DoubleDifference>& dds) {
+        for (size_t i = 0; i < dds.size(); ++i) {
+            if (dds[i].satellite_prn == prn) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+};
+
+CycleSlipRepairPropagator::CycleSlipRepairPropagator() : pImpl_(std::make_unique<Impl>()) {}
+
+CycleSlipRepairPropagator::~CycleSlipRepairPropagator() = default;
+
+bool CycleSlipRepairPropagator::initialize(const RepairPropagationConfig& config) {
+    pImpl_->config_ = config;
+    pImpl_->initialized_ = true;
+    pImpl_->stats_ = PropagationStatistics{};
+    pImpl_->active_repairs_.clear();
+    pImpl_->pending_recoveries_.clear();
+    pImpl_->repair_history_.clear();
+
+    for (auto& state : pImpl_->satellite_states_) {
+        state = Impl::SatelliteRepairState{};
+    }
+
+    return true;
+}
+
+CycleSlipRepairState CycleSlipRepairPropagator::applyRepair(
+    const CycleSlipResult& detected_slip,
+    CarrierPhaseMeasurement& measurement,
+    const CarrierPhaseMeasurement& previous_measurement) {
+
+    auto start_time = std::chrono::steady_clock::now();
+
+    CycleSlipRepairState repair_state;
+    repair_state.satellite_prn = detected_slip.satellite_prn;
+    repair_state.l1_repair_cycles = detected_slip.estimated_l1_slip_cycles;
+    repair_state.l2_repair_cycles = detected_slip.estimated_l2_slip_cycles;
+    repair_state.repair_confidence = detected_slip.detection_confidence;
+    repair_state.validation_status = RepairValidationStatus::NOT_VALIDATED;
+    repair_state.propagated_to_filter = false;
+    repair_state.ambiguity_recovered = false;
+    repair_state.repair_time = start_time;
+
+    pImpl_->stats_.total_slips_detected++;
+
+    if (detected_slip.slip_type == CycleSlipType::NONE) {
+        return repair_state;
+    }
+
+    pImpl_->stats_.repairs_attempted++;
+
+    if (repair_state.repair_confidence < pImpl_->config_.repair_confidence_threshold) {
+        repair_state.validation_status = RepairValidationStatus::REPAIR_REJECTED;
+        return repair_state;
+    }
+
+    double pre_repair_l1 = measurement.l1_carrier_phase_cycles;
+    double pre_repair_l2 = measurement.l2_carrier_phase_cycles;
+
+    measurement.l1_carrier_phase_cycles -= repair_state.l1_repair_cycles;
+    if (measurement.l2_valid) {
+        measurement.l2_carrier_phase_cycles -= repair_state.l2_repair_cycles;
+    }
+
+    double expected_l1_change = (previous_measurement.l1_doppler_hz + measurement.l1_doppler_hz) / 2.0 * 0.1;
+    double actual_l1_change = measurement.l1_carrier_phase_cycles - previous_measurement.l1_carrier_phase_cycles;
+
+    repair_state.pre_repair_residual = std::abs(
+        (pre_repair_l1 - previous_measurement.l1_carrier_phase_cycles) - expected_l1_change);
+    repair_state.post_repair_residual = std::abs(actual_l1_change - expected_l1_change);
+
+    if (repair_state.pre_repair_residual > 1e-10) {
+        repair_state.residual_improvement_ratio =
+            repair_state.pre_repair_residual / std::max(repair_state.post_repair_residual, 1e-10);
+    } else {
+        repair_state.residual_improvement_ratio = 1.0;
+    }
+
+    auto& sat_state = pImpl_->satellite_states_[detected_slip.satellite_prn];
+    sat_state.prn = detected_slip.satellite_prn;
+    sat_state.cumulative_l1_repair += repair_state.l1_repair_cycles;
+    sat_state.cumulative_l2_repair += repair_state.l2_repair_cycles;
+    sat_state.epochs_since_last_repair = 0;
+    sat_state.last_repair_confidence = repair_state.repair_confidence;
+    sat_state.repair_pending_validation = true;
+    sat_state.last_repair_time = start_time;
+
+    pImpl_->active_repairs_.push_back(repair_state);
+
+    pImpl_->stats_.average_repair_confidence =
+        (pImpl_->stats_.average_repair_confidence *
+         (pImpl_->stats_.repairs_attempted - 1) + repair_state.repair_confidence) /
+        pImpl_->stats_.repairs_attempted;
+
+    pImpl_->stats_.average_residual_improvement =
+        (pImpl_->stats_.average_residual_improvement *
+         (pImpl_->stats_.repairs_attempted - 1) + repair_state.residual_improvement_ratio) /
+        pImpl_->stats_.repairs_attempted;
+
+    return repair_state;
+}
+
+bool CycleSlipRepairPropagator::validateRepair(
+    CycleSlipRepairState& repair_state,
+    const std::vector<CarrierPhaseMeasurement>& current_measurements,
+    const std::vector<DoubleDifference>& double_differences,
+    const Eigen::Vector3d& current_position_ecef) {
+
+    if (repair_state.validation_status == RepairValidationStatus::REPAIR_REJECTED) {
+        return false;
+    }
+
+    const CarrierPhaseMeasurement* meas = nullptr;
+    for (const auto& m : current_measurements) {
+        if (m.satellite_prn == repair_state.satellite_prn) {
+            meas = &m;
+            break;
+        }
+    }
+
+    if (!meas) {
+        repair_state.validation_status = RepairValidationStatus::REPAIR_FAILED;
+        return false;
+    }
+
+    double post_repair_residual = pImpl_->computeRepairResidual(
+        *meas, double_differences, current_position_ecef,
+        repair_state.l1_repair_cycles, repair_state.l2_repair_cycles);
+
+    if (post_repair_residual < pImpl_->config_.max_repair_residual_threshold_m) {
+        repair_state.validation_status = RepairValidationStatus::GEOMETRY_CONSISTENT;
+        repair_state.validation_time = std::chrono::steady_clock::now();
+        pImpl_->stats_.repairs_validated++;
+
+        auto& sat_state = pImpl_->satellite_states_[repair_state.satellite_prn];
+        sat_state.repair_pending_validation = false;
+
+        return true;
+    }
+
+    if (repair_state.residual_improvement_ratio > 2.0 && pImpl_->config_.allow_partial_repair) {
+        repair_state.validation_status = RepairValidationStatus::PARTIAL_RECOVERY;
+        repair_state.validation_time = std::chrono::steady_clock::now();
+        return true;
+    }
+
+    repair_state.validation_status = RepairValidationStatus::REPAIR_FAILED;
+    return false;
+}
+
+FilterCorrectionVector CycleSlipRepairPropagator::computeFilterCorrection(
+    const CycleSlipRepairState& repair_state,
+    const Eigen::VectorXd& current_state,
+    const Eigen::MatrixXd& current_covariance,
+    const std::vector<DoubleDifference>& observations) {
+
+    FilterCorrectionVector correction;
+    correction.requires_reset = false;
+
+    int n_pos = 3;
+    int n_vel = 3;
+    int n_amb = observations.size();
+
+    correction.position_correction_m = Eigen::VectorXd::Zero(n_pos);
+    correction.velocity_correction_ms = Eigen::VectorXd::Zero(n_vel);
+    correction.ambiguity_correction_cycles = Eigen::VectorXd::Zero(n_amb);
+    correction.covariance_adjustment = Eigen::MatrixXd::Identity(
+        current_covariance.rows(), current_covariance.cols());
+
+    int amb_index = pImpl_->findAffectedAmbiguityIndex(repair_state.satellite_prn, observations);
+
+    if (amb_index >= 0 && amb_index < n_amb) {
+        correction.ambiguity_correction_cycles(amb_index) =
+            static_cast<double>(repair_state.l1_repair_cycles);
+
+        double l1_correction_m = repair_state.l1_repair_cycles * GPS_L1_WAVELENGTH_M;
+        double l2_correction_m = repair_state.l2_repair_cycles * GPS_L2_WAVELENGTH_M;
+
+        correction.total_correction_magnitude_m = std::sqrt(
+            l1_correction_m * l1_correction_m + l2_correction_m * l2_correction_m);
+
+        if (correction.total_correction_magnitude_m > RepairPropagationConfig::MAX_POSITION_JUMP_M * 10) {
+            correction.requires_reset = true;
+            correction.correction_reason = "Repair magnitude exceeds threshold for incremental update";
+        }
+
+        int state_dim = current_covariance.rows();
+        int amb_state_start = n_pos + n_vel;
+        if (amb_state_start + amb_index < state_dim) {
+            int full_index = amb_state_start + amb_index;
+            correction.covariance_adjustment(full_index, full_index) =
+                pImpl_->config_.covariance_inflation_factor;
+        }
+    }
+
+    return correction;
+}
+
+AmbiguityRecoveryState CycleSlipRepairPropagator::initiateAmbiguityRecovery(
+    uint8_t satellite_prn,
+    const CycleSlipRepairState& repair_state,
+    const Eigen::VectorXd& float_ambiguities,
+    const Eigen::VectorXi& fixed_ambiguities,
+    const Eigen::MatrixXd& ambiguity_covariance) {
+
+    AmbiguityRecoveryState recovery;
+    recovery.satellite_prn = satellite_prn;
+    recovery.slip_time = repair_state.repair_time;
+    recovery.epochs_since_slip = 0;
+    recovery.epochs_to_refix = 0;
+    recovery.refix_achieved = false;
+
+    recovery.pre_slip_ambiguity_float = float_ambiguities;
+    recovery.pre_slip_ambiguity_fixed = fixed_ambiguities;
+    recovery.pre_slip_covariance = ambiguity_covariance;
+
+    recovery.strategy_used = selectRecoveryStrategy(
+        repair_state, CycleSlipType::GEOMETRY_FREE_DETECTED, repair_state.repair_confidence);
+
+    recovery.covariance_inflation_factor = pImpl_->config_.covariance_inflation_factor;
+
+    recovery.post_repair_ambiguity_float = float_ambiguities;
+    recovery.post_repair_covariance = ambiguity_covariance;
+
+    std::vector<int> affected_indices;
+    for (int i = 0; i < static_cast<int>(float_ambiguities.size()); ++i) {
+        affected_indices.push_back(i);
+    }
+
+    recovery.post_repair_covariance = computeCovarianceInflation(
+        ambiguity_covariance, affected_indices, recovery.covariance_inflation_factor);
+
+    pImpl_->pending_recoveries_.push_back(recovery);
+
+    return recovery;
+}
+
+bool CycleSlipRepairPropagator::updateAmbiguityRecovery(
+    AmbiguityRecoveryState& recovery_state,
+    const LAMBDAResult& new_lambda_result) {
+
+    recovery_state.epochs_since_slip++;
+
+    if (new_lambda_result.status == RTKSolutionStatus::VALIDATED_FIXED ||
+        new_lambda_result.status == RTKSolutionStatus::FIXED_SOLUTION) {
+
+        recovery_state.post_repair_ambiguity_fixed = new_lambda_result.fixed_ambiguities;
+        recovery_state.refix_achieved = true;
+        recovery_state.epochs_to_refix = recovery_state.epochs_since_slip;
+        recovery_state.recovery_time = std::chrono::steady_clock::now();
+
+        pImpl_->stats_.ambiguities_recovered++;
+
+        auto it = std::find_if(pImpl_->pending_recoveries_.begin(),
+                               pImpl_->pending_recoveries_.end(),
+                               [&](const AmbiguityRecoveryState& r) {
+                                   return r.satellite_prn == recovery_state.satellite_prn;
+                               });
+        if (it != pImpl_->pending_recoveries_.end()) {
+            pImpl_->pending_recoveries_.erase(it);
+        }
+
+        pImpl_->stats_.average_epochs_to_recovery =
+            (pImpl_->stats_.average_epochs_to_recovery *
+             (pImpl_->stats_.ambiguities_recovered - 1) +
+             recovery_state.epochs_to_refix) / pImpl_->stats_.ambiguities_recovered;
+
+        return true;
+    }
+
+    recovery_state.post_repair_ambiguity_float = new_lambda_result.float_ambiguities;
+    recovery_state.post_repair_covariance = new_lambda_result.float_covariance;
+
+    if (recovery_state.epochs_since_slip > pImpl_->config_.max_epochs_without_refix) {
+        pImpl_->stats_.recovery_failures++;
+        return false;
+    }
+
+    return true;
+}
+
+AmbiguityRecoveryStrategy CycleSlipRepairPropagator::selectRecoveryStrategy(
+    const CycleSlipRepairState& repair_state,
+    const CycleSlipType slip_type,
+    double repair_confidence) {
+
+    if (slip_type == CycleSlipType::LOSS_OF_LOCK) {
+        return AmbiguityRecoveryStrategy::FULL_REINITIALIZE;
+    }
+
+    if (repair_confidence >= 0.95 &&
+        repair_state.validation_status == RepairValidationStatus::GEOMETRY_CONSISTENT) {
+        return AmbiguityRecoveryStrategy::INCREMENTAL_UPDATE;
+    }
+
+    if (repair_confidence >= 0.8) {
+        return AmbiguityRecoveryStrategy::CONSTRAINED_SEARCH;
+    }
+
+    if (repair_confidence >= 0.5) {
+        return AmbiguityRecoveryStrategy::PARTIAL_REINITIALIZE;
+    }
+
+    return AmbiguityRecoveryStrategy::FULL_REINITIALIZE;
+}
+
+Eigen::MatrixXd CycleSlipRepairPropagator::computeCovarianceInflation(
+    const Eigen::MatrixXd& pre_slip_covariance,
+    const std::vector<int>& affected_indices,
+    double inflation_factor) {
+
+    Eigen::MatrixXd inflated = pre_slip_covariance;
+
+    for (int idx : affected_indices) {
+        if (idx >= 0 && idx < inflated.rows()) {
+            inflated(idx, idx) *= inflation_factor;
+
+            for (int j = 0; j < inflated.cols(); ++j) {
+                if (j != idx) {
+                    double correlation_factor = std::sqrt(inflation_factor);
+                    inflated(idx, j) *= correlation_factor;
+                    inflated(j, idx) *= correlation_factor;
+                }
+            }
+        }
+    }
+
+    return inflated;
+}
+
+bool CycleSlipRepairPropagator::propagateRepairToIntegratedFilter(
+    const CycleSlipRepairState& repair_state,
+    const FilterCorrectionVector& correction,
+    Eigen::VectorXd& filter_state,
+    Eigen::MatrixXd& filter_covariance) {
+
+    auto start_time = std::chrono::steady_clock::now();
+
+    if (correction.requires_reset) {
+        pImpl_->stats_.repairs_propagated++;
+        return false;
+    }
+
+    int n_pos = 3;
+    int n_vel = 3;
+
+    if (filter_state.size() >= n_pos) {
+        filter_state.head(n_pos) += correction.position_correction_m;
+    }
+
+    if (filter_state.size() >= n_pos + n_vel) {
+        filter_state.segment(n_pos, n_vel) += correction.velocity_correction_ms;
+    }
+
+    int amb_start = n_pos + n_vel;
+    int n_amb = correction.ambiguity_correction_cycles.size();
+    if (filter_state.size() >= amb_start + n_amb) {
+        filter_state.segment(amb_start, n_amb) += correction.ambiguity_correction_cycles;
+    }
+
+    if (filter_covariance.rows() == correction.covariance_adjustment.rows() &&
+        filter_covariance.cols() == correction.covariance_adjustment.cols()) {
+
+        Eigen::MatrixXd adjustment_sqrt = correction.covariance_adjustment.array().sqrt().matrix();
+        filter_covariance = adjustment_sqrt * filter_covariance * adjustment_sqrt.transpose();
+    }
+
+    for (auto& repair : pImpl_->active_repairs_) {
+        if (repair.satellite_prn == repair_state.satellite_prn) {
+            repair.propagated_to_filter = true;
+            break;
+        }
+    }
+
+    pImpl_->stats_.repairs_propagated++;
+
+    auto end_time = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
+    pImpl_->stats_.average_propagation_time = std::chrono::microseconds(
+        (pImpl_->stats_.average_propagation_time.count() *
+         (pImpl_->stats_.repairs_propagated - 1) + duration.count()) /
+        pImpl_->stats_.repairs_propagated);
+
+    return true;
+}
+
+std::vector<IntegerConstraint> CycleSlipRepairPropagator::generatePostRepairConstraints(
+    const AmbiguityRecoveryState& recovery_state,
+    const std::vector<int>& unaffected_satellite_indices) {
+
+    std::vector<IntegerConstraint> constraints;
+
+    for (int idx : unaffected_satellite_indices) {
+        if (idx >= 0 && idx < recovery_state.pre_slip_ambiguity_fixed.size()) {
+            IntegerConstraint constraint;
+            constraint.ambiguity_index = idx;
+            constraint.type = ConstraintType::FIXED_INTEGER;
+            constraint.fixed_value = recovery_state.pre_slip_ambiguity_fixed(idx);
+            constraints.push_back(constraint);
+        }
+    }
+
+    return constraints;
+}
+
+bool CycleSlipRepairPropagator::checkRepairConsistency(
+    const CycleSlipRepairState& repair_state,
+    const std::vector<CycleSlipRepairState>& recent_repairs,
+    int consistency_window_epochs) {
+
+    int same_sat_repairs = 0;
+    double total_confidence = 0.0;
+
+    for (const auto& recent : recent_repairs) {
+        if (recent.satellite_prn == repair_state.satellite_prn) {
+            same_sat_repairs++;
+            total_confidence += recent.repair_confidence;
+        }
+    }
+
+    if (same_sat_repairs > consistency_window_epochs / 2) {
+        return false;
+    }
+
+    if (same_sat_repairs > 0) {
+        double avg_confidence = total_confidence / same_sat_repairs;
+        if (avg_confidence < 0.5) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+std::vector<CycleSlipRepairState> CycleSlipRepairPropagator::getActiveRepairs() const {
+    return pImpl_->active_repairs_;
+}
+
+std::vector<AmbiguityRecoveryState> CycleSlipRepairPropagator::getPendingRecoveries() const {
+    return pImpl_->pending_recoveries_;
+}
+
+CycleSlipRepairPropagator::PropagationStatistics CycleSlipRepairPropagator::getStatistics() const {
+    return pImpl_->stats_;
+}
+
+void CycleSlipRepairPropagator::reset() {
+    pImpl_->active_repairs_.clear();
+    pImpl_->pending_recoveries_.clear();
+    pImpl_->repair_history_.clear();
+    pImpl_->stats_ = PropagationStatistics{};
+
+    for (auto& state : pImpl_->satellite_states_) {
+        state = Impl::SatelliteRepairState{};
+    }
+}
+
+//=============================================================================
+// Integrated Cycle Slip Manager Implementation
+//=============================================================================
+
+class IntegratedCycleSlipManager::Impl {
+public:
+    RTKConfig rtk_config_;
+    RepairPropagationConfig propagation_config_;
+    bool initialized_ = false;
+
+    CycleSlipDetector detector_;
+    CycleSlipRepairPropagator propagator_;
+    RTKPositioningEngine rtk_engine_;
+    LAMBDAAlgorithm lambda_algorithm_;
+    IntegerConstraintSolver constraint_solver_;
+
+    std::vector<CarrierPhaseMeasurement> previous_measurements_;
+    std::vector<CertificationEvidence> evidence_;
+
+    std::map<uint8_t, AmbiguityRecoveryState> active_recoveries_;
+};
+
+IntegratedCycleSlipManager::IntegratedCycleSlipManager() : pImpl_(std::make_unique<Impl>()) {}
+
+IntegratedCycleSlipManager::~IntegratedCycleSlipManager() = default;
+
+bool IntegratedCycleSlipManager::initialize(
+    const RTKConfig& rtk_config,
+    const RepairPropagationConfig& propagation_config) {
+
+    pImpl_->rtk_config_ = rtk_config;
+    pImpl_->propagation_config_ = propagation_config;
+
+    bool success = true;
+    success &= pImpl_->detector_.initialize(rtk_config);
+    success &= pImpl_->propagator_.initialize(propagation_config);
+    success &= pImpl_->rtk_engine_.initialize(rtk_config);
+    success &= pImpl_->lambda_algorithm_.initialize(rtk_config);
+    success &= pImpl_->constraint_solver_.initialize(rtk_config);
+
+    pImpl_->initialized_ = success;
+    return success;
+}
+
+IntegratedCycleSlipManager::ProcessingResult IntegratedCycleSlipManager::processEpoch(
+    std::vector<CarrierPhaseMeasurement>& rover_measurements,
+    const std::vector<CarrierPhaseMeasurement>& previous_rover_measurements,
+    const std::vector<CarrierPhaseMeasurement>& base_measurements,
+    const Eigen::Vector3d& base_position_ecef,
+    double dt_seconds,
+    Eigen::VectorXd& filter_state,
+    Eigen::MatrixXd& filter_covariance) {
+
+    auto start_time = std::chrono::steady_clock::now();
+
+    ProcessingResult result;
+    result.repairs_propagated = false;
+    result.rtk_status = RTKSolutionStatus::NO_SOLUTION;
+
+    if (!pImpl_->initialized_) {
+        result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start_time);
+        return result;
+    }
+
+    result.detected_slips = pImpl_->detector_.detect(
+        rover_measurements, previous_rover_measurements, dt_seconds);
+
+    for (const auto& slip : result.detected_slips) {
+        if (slip.slip_type == CycleSlipType::NONE) {
+            continue;
+        }
+
+        CarrierPhaseMeasurement* meas = nullptr;
+        const CarrierPhaseMeasurement* prev_meas = nullptr;
+
+        for (auto& m : rover_measurements) {
+            if (m.satellite_prn == slip.satellite_prn) {
+                meas = &m;
+                break;
+            }
+        }
+
+        for (const auto& m : previous_rover_measurements) {
+            if (m.satellite_prn == slip.satellite_prn) {
+                prev_meas = &m;
+                break;
+            }
+        }
+
+        if (meas && prev_meas) {
+            auto repair_state = pImpl_->propagator_.applyRepair(slip, *meas, *prev_meas);
+            result.applied_repairs.push_back(repair_state);
+        }
+    }
+
+    uint8_t ref_prn = selectReferenceSatellite(rover_measurements);
+    auto dds = formDoubleDifferences(rover_measurements, base_measurements, ref_prn);
+
+    Eigen::Vector3d current_position = base_position_ecef;
+    if (filter_state.size() >= 3) {
+        current_position = filter_state.head(3);
+    }
+
+    for (auto& repair_state : result.applied_repairs) {
+        pImpl_->propagator_.validateRepair(repair_state, rover_measurements, dds, current_position);
+    }
+
+    auto lambda_result = pImpl_->rtk_engine_.process(
+        rover_measurements, base_measurements, base_position_ecef);
+    result.rtk_status = lambda_result.status;
+
+    for (auto& repair_state : result.applied_repairs) {
+        if (repair_state.validation_status == RepairValidationStatus::GEOMETRY_CONSISTENT ||
+            repair_state.validation_status == RepairValidationStatus::PARTIAL_RECOVERY) {
+
+            auto correction = pImpl_->propagator_.computeFilterCorrection(
+                repair_state, filter_state, filter_covariance, dds);
+
+            if (pImpl_->propagation_config_.propagate_to_filter_immediately || !correction.requires_reset) {
+                bool propagated = pImpl_->propagator_.propagateRepairToIntegratedFilter(
+                    repair_state, correction, filter_state, filter_covariance);
+
+                if (propagated) {
+                    result.repairs_propagated = true;
+                    result.filter_correction = correction;
+                }
+            }
+
+            if (lambda_result.float_ambiguities.size() > 0) {
+                auto recovery = pImpl_->propagator_.initiateAmbiguityRecovery(
+                    repair_state.satellite_prn,
+                    repair_state,
+                    lambda_result.float_ambiguities,
+                    lambda_result.fixed_ambiguities,
+                    lambda_result.float_covariance);
+
+                pImpl_->active_recoveries_[repair_state.satellite_prn] = recovery;
+                result.recovery_states.push_back(recovery);
+            }
+        }
+    }
+
+    for (auto& [prn, recovery] : pImpl_->active_recoveries_) {
+        if (!recovery.refix_achieved) {
+            pImpl_->propagator_.updateAmbiguityRecovery(recovery, lambda_result);
+        }
+    }
+
+    auto end_time = std::chrono::steady_clock::now();
+    result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
+        end_time - start_time);
+
+    CertificationEvidence timing_evidence;
+    timing_evidence.requirement_id = "PR-FCC-01";
+    timing_evidence.test_description = "Cycle slip repair propagation within timing budget";
+    timing_evidence.measured_value = result.processing_time.count() / 1000.0;
+    timing_evidence.required_value = RepairPropagationConfig::MAX_PROPAGATION_TIME_MS;
+    timing_evidence.passed = result.processing_time.count() <=
+        RepairPropagationConfig::MAX_PROPAGATION_TIME_MS * 1000;
+    timing_evidence.timestamp = end_time;
+    pImpl_->evidence_.push_back(timing_evidence);
+
+    pImpl_->previous_measurements_ = rover_measurements;
+
+    return result;
+}
+
+IntegratedCycleSlipManager::ProcessingResult IntegratedCycleSlipManager::processEpochWithExternalFloat(
+    std::vector<CarrierPhaseMeasurement>& rover_measurements,
+    const std::vector<CarrierPhaseMeasurement>& previous_rover_measurements,
+    const std::vector<CarrierPhaseMeasurement>& base_measurements,
+    const Eigen::Vector3d& base_position_ecef,
+    const Eigen::VectorXd& external_float_ambiguities,
+    const Eigen::MatrixXd& external_float_covariance,
+    double dt_seconds,
+    Eigen::VectorXd& filter_state,
+    Eigen::MatrixXd& filter_covariance) {
+
+    auto start_time = std::chrono::steady_clock::now();
+
+    ProcessingResult result;
+    result.repairs_propagated = false;
+    result.rtk_status = RTKSolutionStatus::NO_SOLUTION;
+
+    if (!pImpl_->initialized_) {
+        result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start_time);
+        return result;
+    }
+
+    result.detected_slips = pImpl_->detector_.detect(
+        rover_measurements, previous_rover_measurements, dt_seconds);
+
+    for (const auto& slip : result.detected_slips) {
+        if (slip.slip_type == CycleSlipType::NONE) {
+            continue;
+        }
+
+        CarrierPhaseMeasurement* meas = nullptr;
+        const CarrierPhaseMeasurement* prev_meas = nullptr;
+
+        for (auto& m : rover_measurements) {
+            if (m.satellite_prn == slip.satellite_prn) {
+                meas = &m;
+                break;
+            }
+        }
+
+        for (const auto& m : previous_rover_measurements) {
+            if (m.satellite_prn == slip.satellite_prn) {
+                prev_meas = &m;
+                break;
+            }
+        }
+
+        if (meas && prev_meas) {
+            auto repair_state = pImpl_->propagator_.applyRepair(slip, *meas, *prev_meas);
+            result.applied_repairs.push_back(repair_state);
+        }
+    }
+
+    uint8_t ref_prn = selectReferenceSatellite(rover_measurements);
+    auto dds = formDoubleDifferences(rover_measurements, base_measurements, ref_prn);
+
+    Eigen::Vector3d current_position = base_position_ecef;
+    if (filter_state.size() >= 3) {
+        current_position = filter_state.head(3);
+    }
+
+    for (auto& repair_state : result.applied_repairs) {
+        pImpl_->propagator_.validateRepair(repair_state, rover_measurements, dds, current_position);
+    }
+
+    auto lambda_result = pImpl_->rtk_engine_.processWithFloatSolution(
+        external_float_ambiguities,
+        external_float_covariance,
+        rover_measurements,
+        base_measurements,
+        base_position_ecef);
+    result.rtk_status = lambda_result.status;
+
+    for (auto& repair_state : result.applied_repairs) {
+        if (repair_state.validation_status == RepairValidationStatus::GEOMETRY_CONSISTENT ||
+            repair_state.validation_status == RepairValidationStatus::PARTIAL_RECOVERY) {
+
+            auto correction = pImpl_->propagator_.computeFilterCorrection(
+                repair_state, filter_state, filter_covariance, dds);
+
+            if (pImpl_->propagation_config_.propagate_to_filter_immediately || !correction.requires_reset) {
+                bool propagated = pImpl_->propagator_.propagateRepairToIntegratedFilter(
+                    repair_state, correction, filter_state, filter_covariance);
+
+                if (propagated) {
+                    result.repairs_propagated = true;
+                    result.filter_correction = correction;
+                }
+            }
+
+            if (external_float_ambiguities.size() > 0) {
+                auto recovery = pImpl_->propagator_.initiateAmbiguityRecovery(
+                    repair_state.satellite_prn,
+                    repair_state,
+                    external_float_ambiguities,
+                    lambda_result.fixed_ambiguities,
+                    external_float_covariance);
+
+                pImpl_->active_recoveries_[repair_state.satellite_prn] = recovery;
+                result.recovery_states.push_back(recovery);
+            }
+        }
+    }
+
+    for (auto& [prn, recovery] : pImpl_->active_recoveries_) {
+        if (!recovery.refix_achieved) {
+            pImpl_->propagator_.updateAmbiguityRecovery(recovery, lambda_result);
+        }
+    }
+
+    auto end_time = std::chrono::steady_clock::now();
+    result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
+        end_time - start_time);
+
+    pImpl_->previous_measurements_ = rover_measurements;
+
+    return result;
+}
+
+void IntegratedCycleSlipManager::forceAmbiguityReset(uint8_t satellite_prn) {
+    pImpl_->constraint_solver_.removeConstraint(satellite_prn);
+    pImpl_->active_recoveries_.erase(satellite_prn);
+    pImpl_->detector_.resetSatellite(satellite_prn);
+}
+
+void IntegratedCycleSlipManager::forceFullReset() {
+    pImpl_->detector_.reset();
+    pImpl_->propagator_.reset();
+    pImpl_->rtk_engine_.reset();
+    pImpl_->lambda_algorithm_.reset();
+    pImpl_->constraint_solver_.clearConstraints();
+    pImpl_->active_recoveries_.clear();
+    pImpl_->previous_measurements_.clear();
+    pImpl_->evidence_.clear();
+}
+
+CycleSlipDetector& IntegratedCycleSlipManager::getDetector() {
+    return pImpl_->detector_;
+}
+
+CycleSlipRepairPropagator& IntegratedCycleSlipManager::getPropagator() {
+    return pImpl_->propagator_;
+}
+
+RTKPositioningEngine& IntegratedCycleSlipManager::getRTKEngine() {
+    return pImpl_->rtk_engine_;
+}
+
+LAMBDAAlgorithm& IntegratedCycleSlipManager::getLAMBDAAlgorithm() {
+    return pImpl_->lambda_algorithm_;
+}
+
+bool IntegratedCycleSlipManager::isHealthy() const {
+    return pImpl_->initialized_ &&
+           pImpl_->detector_.isHealthy() &&
+           pImpl_->rtk_engine_.isHealthy();
+}
+
+std::vector<IntegratedCycleSlipManager::CertificationEvidence>
+IntegratedCycleSlipManager::generateCertificationEvidence() const {
     return pImpl_->evidence_;
 }
 
