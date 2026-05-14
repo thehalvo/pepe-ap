@@ -28,6 +28,7 @@ add_library(sensor_fusion STATIC
     gps_denied_condition_testing_framework.cpp
     flight_phase_sensor_weighting_adapter.cpp
     rtk_ambiguity_resolution.cpp
+    pitot_water_ingestion_detector.cpp
 )
 
 # Add include path for this component

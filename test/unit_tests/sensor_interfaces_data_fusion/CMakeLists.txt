@@ -184,6 +184,23 @@ set_tests_properties(air_data_sensor_driver_test PROPERTIES
     LABELS "sensor;air-data;pitot;static;redundancy;integrity;fr-sif-01;pr-sif-01;pr-sif-02;sr-sif-04;sr-sif-06;do178c"
 )
 
+# Pitot Water Ingestion Detector tests (FR-SIF-06, SR-SIF-06, SR-SIF-07)
+# Direct water ingestion detection with moisture sensors, drain monitoring, and accumulation tracking
+add_executable(pitot_water_ingestion_detector_test
+    ${PROJECT_SOURCE_DIR}/test/sensor_interfaces_data_fusion/pitot_water_ingestion_detector_test.cpp)
+target_link_libraries(pitot_water_ingestion_detector_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_fusion
+    sensor_lib
+)
+add_test(NAME pitot_water_ingestion_detector_test COMMAND pitot_water_ingestion_detector_test)
+
+set_tests_properties(pitot_water_ingestion_detector_test PROPERTIES
+    TIMEOUT 120
+    LABELS "sensor;air-data;pitot;water-ingestion;moisture;drain;fr-sif-06;sr-sif-06;sr-sif-07;do178c"
+)
+
 # RTK Ambiguity Resolution tests (FR-SIF-02, FR-SIF-05, PR-SIF-03, PR-SIF-04, PR-FCC-01)
 # LAMBDA algorithm for carrier phase integer ambiguity resolution with cycle slip detection
 add_executable(rtk_ambiguity_resolution_test rtk_ambiguity_resolution_test.cpp)
