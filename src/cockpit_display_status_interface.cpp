@@ -49,6 +49,10 @@ void DisplayStatusMetrics::reset() {
     mode_integrity_validations = 0;
     mode_integrity_failures = 0;
     mode_integrity_compliant = true;
+    // IR-FEP-03 FEP detailed status metrics
+    fep_status_transmissions = 0;
+    fep_status_failures = 0;
+    fep_status_compliant = true;
 }
 
 // CockpitDisplayStatusInterface implementation
@@ -461,6 +465,16 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
         words.push_back(encodeModeIntegrityCRCLow(mode_integrity_code));
     }
 
+    // Add FEP detailed status words if enabled (IR-FEP-03)
+    if (config_.enable_fep_detailed_status && status.fep_detailed_status.data_valid) {
+        auto fep_result = transmitFEPStatusWords(status.fep_detailed_status);
+        if (fep_result != StatusCode::SUCCESS) {
+            metrics_.fep_status_failures++;
+        } else {
+            metrics_.fep_status_transmissions++;
+        }
+    }
+
     bool all_success = true;
     for (const auto& word : words) {
         auto result = arinc429_->transmitWord(word);
@@ -752,6 +766,376 @@ bool CockpitDisplayStatusInterface::isModeIntegrityCompliant() const {
 ModeStatusMessage CockpitDisplayStatusInterface::getLastModeStatusMessage() const {
     std::lock_guard<std::mutex> lock(mode_status_mutex_);
     return last_mode_status_message_;
+}
+
+// IR-FEP-03: FEP detailed status methods
+
+StatusCode CockpitDisplayStatusInterface::updateFEPDetailedStatus(const FEPDetailedDisplayStatus& fep_status) {
+    if (!initialized_.load()) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    std::lock_guard<std::mutex> lock(fep_status_mutex_);
+    fep_detailed_status_ = fep_status;
+    fep_detailed_status_.timestamp = std::chrono::steady_clock::now();
+    fep_detailed_status_.data_valid = true;
+
+    // Also update the embedded FEP status in current_status_
+    {
+        std::lock_guard<std::mutex> status_lock(status_mutex_);
+        current_status_.fep_detailed_status = fep_detailed_status_;
+    }
+
+    return StatusCode::SUCCESS;
+}
+
+FEPDetailedDisplayStatus CockpitDisplayStatusInterface::getFEPDetailedStatus() const {
+    std::lock_guard<std::mutex> lock(fep_status_mutex_);
+    return fep_detailed_status_;
+}
+
+bool CockpitDisplayStatusInterface::isFEPStatusCompliant() const {
+    if (!config_.enable_fep_detailed_status) {
+        return true;  // FEP status disabled, assume compliant
+    }
+
+    // Check failure rate
+    uint64_t total = metrics_.fep_status_transmissions.load();
+    uint64_t failures = metrics_.fep_status_failures.load();
+
+    if (total == 0) {
+        return true;  // No transmissions yet
+    }
+
+    double failure_rate = static_cast<double>(failures) / static_cast<double>(total);
+    return failure_rate < 0.01;  // Less than 1% failure rate required
+}
+
+std::string CockpitDisplayStatusInterface::generateFEPStatusComplianceReport() const {
+    std::ostringstream report;
+
+    report << "========================================\n";
+    report << "IR-FEP-03 FEP Detailed Status Compliance Report\n";
+    report << "Cockpit Display FEP Integration\n";
+    report << "========================================\n\n";
+
+    report << "REQUIREMENT: IR-FEP-03\n";
+    report << "The system shall provide envelope protection status to the\n";
+    report << "cockpit display system including margins, intensity values,\n";
+    report << "protection authority, and degradation status.\n\n";
+
+    report << "CONFIGURATION:\n";
+    report << "  FEP detailed status enabled: " << (config_.enable_fep_detailed_status ? "YES" : "NO") << "\n";
+    report << "  Update rate: 10 Hz (with basic status per IR-FCC-04)\n\n";
+
+    report << "FEP STATUS METRICS:\n";
+    report << "  Total transmissions: " << metrics_.fep_status_transmissions.load() << "\n";
+    report << "  Failed transmissions: " << metrics_.fep_status_failures.load() << "\n";
+
+    uint64_t total = metrics_.fep_status_transmissions.load();
+    if (total > 0) {
+        double success_rate = 1.0 - (static_cast<double>(metrics_.fep_status_failures.load()) / static_cast<double>(total));
+        report << "  Success rate: " << std::fixed << std::setprecision(2) << (success_rate * 100.0) << "%\n";
+    }
+    report << "\n";
+
+    report << "FEP STATUS ELEMENTS TRANSMITTED:\n";
+    report << "  - Speed Margins (Label 292): VMO/stall margins in 0.1 kt resolution\n";
+    report << "  - AoA Margins (Label 293): Stall margin, stick shaker proximity\n";
+    report << "  - Attitude Margins (Label 294): Bank/pitch margin percentages\n";
+    report << "  - Protection Authority (Label 295): FEP intervention percentages\n";
+    report << "  - Warning Intensity (Label 296): Graduated warning levels\n";
+    report << "  - Degraded Status (Label 297): Sensor failures, protection availability\n";
+    report << "  - Load Factor Margin (Label 298): G limits and margins\n\n";
+
+    report << "COMPLIANCE STATUS:\n";
+    bool compliant = isFEPStatusCompliant();
+    report << "  FEP Status Transmission: " << (compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
+
+    report << "TRACED REQUIREMENTS:\n";
+    report << "  IR-FEP-03: FEP status to cockpit displays\n";
+    report << "  FR-FEP-09: Graduated protection response\n";
+    report << "  SR-FEP-06: Degradation mode indication\n";
+
+    report << "\n========================================\n";
+    report << "Report generated at: " << getCurrentTimeMs() << " ms\n";
+    report << "========================================\n";
+
+    return report.str();
+}
+
+StatusCode CockpitDisplayStatusInterface::transmitFEPStatusWords(const FEPDetailedDisplayStatus& fep_status) {
+    if (!fep_status.data_valid) {
+        return StatusCode::INVALID_DATA;
+    }
+
+    // If no ARINC 429 interface, simulate successful transmission
+    if (!arinc429_) {
+        return StatusCode::SUCCESS;
+    }
+
+    StatusCode overall_result = StatusCode::SUCCESS;
+
+    // Encode all FEP status words
+    std::vector<avionics::ARINC429Word> fep_words = {
+        encodeFEPSpeedMargins(fep_status.speed_margins),
+        encodeFEPAoAMargins(fep_status.aoa_margins),
+        encodeFEPAttitudeMargins(fep_status.attitude_margins),
+        encodeFEPProtectionAuthority(fep_status.protection_authority),
+        encodeFEPWarningIntensity(fep_status.warning_intensity),
+        encodeFEPDegradedStatus(fep_status.degradation_status),
+        encodeFEPLoadFactorMargins(fep_status.load_factor_margins)
+    };
+
+    // Transmit all FEP status words
+    for (const auto& word : fep_words) {
+        auto result = arinc429_->transmitWord(word);
+        if (result != StatusCode::SUCCESS) {
+            overall_result = result;
+        }
+    }
+
+    return overall_result;
+}
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeFEPSpeedMargins(const FEPSpeedMargins& margins) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.fep_speed_margins_label));
+
+    // Encoding: Bits 0-9: overspeed margin (0.1 kt resolution, max 102.3 kt)
+    //           Bits 10-19: min speed margin (0.1 kt resolution, max 102.3 kt)
+    uint32_t overspeed_encoded = static_cast<uint32_t>(
+        std::clamp(margins.overspeed_margin.margin_to_soft * 10.0, 0.0, 1023.0));
+    uint32_t min_speed_encoded = static_cast<uint32_t>(
+        std::clamp(margins.min_speed_margin.margin_to_soft * 10.0, 0.0, 1023.0));
+
+    uint32_t data = overspeed_encoded | (min_speed_encoded << 10);
+    word.setData(data);
+
+    // Set SSM based on data validity
+    if (margins.data_valid) {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    } else {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+    }
+
+    word.calculateParity();
+    return word;
+}
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeFEPAoAMargins(const FEPAoAMargins& margins) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.fep_aoa_margins_label));
+
+    // Encoding: Bits 0-9: margin to stall (0.1 deg resolution, signed + 50 deg offset)
+    //           Bits 10-17: stick shaker proximity (0-255 = 0.0-1.0)
+    //           Bits 18-19: flags (approaching, at_limit)
+    double margin_deg = margins.aoa_margin.margin_to_soft;
+    uint32_t margin_encoded = static_cast<uint32_t>(
+        std::clamp((margin_deg + 50.0) * 10.0, 0.0, 1023.0));  // Offset for negative margins
+
+    uint32_t proximity_encoded = static_cast<uint32_t>(
+        std::clamp(margins.stick_shaker_proximity * 255.0, 0.0, 255.0));
+
+    uint32_t flags = 0;
+    if (margins.aoa_margin.approaching_limit) flags |= 0x01;
+    if (margins.aoa_margin.at_limit) flags |= 0x02;
+
+    uint32_t data = margin_encoded | (proximity_encoded << 10) | (flags << 18);
+    word.setData(data);
+
+    if (margins.data_valid) {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    } else {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+    }
+
+    word.calculateParity();
+    return word;
+}
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeFEPAttitudeMargins(const FEPAttitudeMargins& margins) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.fep_attitude_margins_label));
+
+    // Encoding: Bits 0-7: bank margin percentage (0-100%)
+    //           Bits 8-15: pitch up margin percentage (0-100%)
+    //           Bits 16-19: flags (bank approaching/exceeded, pitch approaching/exceeded)
+    uint32_t bank_pct = static_cast<uint32_t>(
+        std::clamp(margins.bank_margin.margin_percentage, 0.0, 100.0));
+    uint32_t pitch_pct = static_cast<uint32_t>(
+        std::clamp(margins.pitch_up_margin.margin_percentage, 0.0, 100.0));
+
+    uint32_t flags = 0;
+    if (margins.bank_margin.approaching_limit) flags |= 0x01;
+    if (margins.bank_margin.at_limit) flags |= 0x02;
+    if (margins.pitch_up_margin.approaching_limit) flags |= 0x04;
+    if (margins.pitch_up_margin.at_limit) flags |= 0x08;
+
+    uint32_t data = bank_pct | (pitch_pct << 8) | (flags << 16);
+    word.setData(data);
+
+    if (margins.data_valid) {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    } else {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+    }
+
+    word.calculateParity();
+    return word;
+}
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeFEPProtectionAuthority(const FEPProtectionAuthority& authority) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.fep_protection_authority_label));
+
+    // Encoding: Bits 0-7: overall FEP authority (0-255 = 0-100%)
+    //           Bits 8-10: pitch intervention level (0-4)
+    //           Bits 11-13: roll intervention level (0-4)
+    //           Bits 14-16: overall intervention level (0-4)
+    //           Bit 17: pilot override available
+    uint32_t auth_encoded = static_cast<uint32_t>(
+        std::clamp(authority.fep_authority_percentage * 2.55, 0.0, 255.0));
+
+    uint32_t pitch_level = static_cast<uint32_t>(authority.pitch_intervention_level);
+    uint32_t roll_level = static_cast<uint32_t>(authority.roll_intervention_level);
+    uint32_t overall_level = static_cast<uint32_t>(authority.overall_intervention_level);
+
+    uint32_t data = auth_encoded |
+                   ((pitch_level & 0x07) << 8) |
+                   ((roll_level & 0x07) << 11) |
+                   ((overall_level & 0x07) << 14) |
+                   (authority.pilot_override_available ? (1u << 17) : 0);
+
+    word.setData(data);
+
+    if (authority.data_valid) {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    } else {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+    }
+
+    word.calculateParity();
+    return word;
+}
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeFEPWarningIntensity(const FEPWarningIntensity& intensity) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.fep_warning_intensity_label));
+
+    // Encoding: Bits 0-7: overall intensity (0-255 = 0.0-1.0)
+    //           Bits 8-11: overspeed intensity (0-15)
+    //           Bits 12-15: stall intensity (0-15)
+    //           Bits 16-17: recommended color (0-2)
+    //           Bit 18: aural warning active
+    //           Bit 19: visual warning active
+    uint32_t overall = static_cast<uint32_t>(
+        std::clamp(intensity.overall_intensity * 255.0, 0.0, 255.0));
+    uint32_t overspeed = static_cast<uint32_t>(
+        std::clamp(intensity.overspeed_intensity * 15.0, 0.0, 15.0));
+    uint32_t stall = static_cast<uint32_t>(
+        std::clamp(intensity.stall_intensity * 15.0, 0.0, 15.0));
+
+    uint32_t data = overall |
+                   ((overspeed & 0x0F) << 8) |
+                   ((stall & 0x0F) << 12) |
+                   ((intensity.recommended_display_color & 0x03) << 16) |
+                   (intensity.aural_warning_active ? (1u << 18) : 0) |
+                   (intensity.visual_warning_active ? (1u << 19) : 0);
+
+    word.setData(data);
+
+    if (intensity.data_valid) {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    } else {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+    }
+
+    word.calculateParity();
+    return word;
+}
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeFEPDegradedStatus(const FEPDegradationStatus& status) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.fep_degraded_status_label));
+
+    // Encoding: Bits 0-2: severity level (0-4)
+    //           Bit 3: is_degraded
+    //           Bit 4: protection_available
+    //           Bit 5: airspeed degraded
+    //           Bit 6: aoa degraded
+    //           Bit 7: bank degraded
+    //           Bit 8: pitch degraded
+    //           Bit 9: load factor degraded
+    //           Bit 10: using backup airspeed
+    //           Bit 11: using backup aoa
+    //           Bit 12: using computed aoa
+    //           Bit 13: crew alert required
+    //           Bits 14-17: active airspeed sensor count
+    uint32_t severity = static_cast<uint32_t>(status.severity);
+
+    uint32_t data = (severity & 0x07) |
+                   (status.is_degraded ? (1u << 3) : 0) |
+                   (status.protection_available ? (1u << 4) : 0) |
+                   (status.airspeed_protection_degraded ? (1u << 5) : 0) |
+                   (status.aoa_protection_degraded ? (1u << 6) : 0) |
+                   (status.bank_protection_degraded ? (1u << 7) : 0) |
+                   (status.pitch_protection_degraded ? (1u << 8) : 0) |
+                   (status.load_factor_protection_degraded ? (1u << 9) : 0) |
+                   (status.using_backup_airspeed ? (1u << 10) : 0) |
+                   (status.using_backup_aoa ? (1u << 11) : 0) |
+                   (status.using_computed_aoa ? (1u << 12) : 0) |
+                   (status.crew_alert_required ? (1u << 13) : 0) |
+                   ((static_cast<uint32_t>(status.active_airspeed_sensors) & 0x0F) << 14);
+
+    word.setData(data);
+
+    if (status.data_valid) {
+        // Use FUNCTIONAL_TEST SSM if degraded but still operational
+        if (status.is_degraded && status.protection_available) {
+            word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::FUNCTIONAL_TEST));
+        } else if (!status.protection_available) {
+            word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::FAILURE_WARNING));
+        } else {
+            word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+        }
+    } else {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+    }
+
+    word.calculateParity();
+    return word;
+}
+
+avionics::ARINC429Word CockpitDisplayStatusInterface::encodeFEPLoadFactorMargins(const FEPLoadFactorMargins& margins) {
+    avionics::ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(config_.fep_load_factor_margin_label));
+
+    // Encoding: Bits 0-9: positive G margin (0.01 G resolution, max 10.23 G)
+    //           Bits 10-17: current load factor (0.1 G resolution, signed offset +5G)
+    //           Bits 18-19: flags (approaching, exceeded)
+    uint32_t pos_margin = static_cast<uint32_t>(
+        std::clamp(margins.positive_g_margin.margin_to_soft * 100.0, 0.0, 1023.0));
+
+    // Offset current load factor by 5G to handle negative values (range: -5G to +20.5G)
+    uint32_t load_factor = static_cast<uint32_t>(
+        std::clamp((margins.current_load_factor + 5.0) * 10.0, 0.0, 255.0));
+
+    uint32_t flags = 0;
+    if (margins.positive_g_margin.approaching_limit) flags |= 0x01;
+    if (margins.positive_g_margin.at_limit) flags |= 0x02;
+
+    uint32_t data = pos_margin | (load_factor << 10) | (flags << 18);
+    word.setData(data);
+
+    if (margins.data_valid) {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    } else {
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+    }
+
+    word.calculateParity();
+    return word;
 }
 
 std::unique_ptr<CockpitDisplayStatusInterface> createCockpitDisplayStatusInterface() {

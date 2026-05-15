@@ -4,6 +4,8 @@
 #include "ap_types.h"
 #include "arinc_429_interface.h"
 #include "mode_status_integrity_validator.h"
+#include "fep_intervention_logic.h"
+#include "fep_degraded_mode_controller.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -20,7 +22,8 @@ namespace ap {
  * @brief ARINC 429 labels for cockpit display status transmission
  *
  * Labels 280-299 are reserved for FCC-to-display status communication
- * per IR-FCC-04 requirements.
+ * per IR-FCC-04 requirements. Labels 292-299 added for FEP detailed status
+ * per IR-FEP-03 to provide pilots visibility into envelope protection state.
  */
 enum class DisplayStatusLabel : uint8_t {
     AP_ENGAGEMENT_STATUS = 280,   // Autopilot engagement and mode status
@@ -34,7 +37,16 @@ enum class DisplayStatusLabel : uint8_t {
     SYSTEM_STATUS_WORD = 288,     // System status discrete word
     DISPLAY_SYNC_WORD = 289,      // Display synchronization timestamp
     MODE_INTEGRITY_CRC_HIGH = 290, // Mode status integrity CRC high byte (SR-AFDM-05)
-    MODE_INTEGRITY_CRC_LOW = 291   // Mode status integrity CRC low byte (SR-AFDM-05)
+    MODE_INTEGRITY_CRC_LOW = 291,  // Mode status integrity CRC low byte (SR-AFDM-05)
+
+    // FEP detailed status labels (IR-FEP-03)
+    FEP_SPEED_MARGINS = 292,       // Speed margin to VMO/minimum speed
+    FEP_AOA_MARGINS = 293,         // AoA margin to max/stall limits
+    FEP_ATTITUDE_MARGINS = 294,    // Bank and pitch margins to limits
+    FEP_PROTECTION_AUTHORITY = 295, // Protection intervention authority percentages
+    FEP_WARNING_INTENSITY = 296,   // Graduated warning intensity levels
+    FEP_DEGRADED_STATUS = 297,     // Degradation mode and sensor status
+    FEP_LOAD_FACTOR_MARGIN = 298   // Load factor margin to limits
 };
 
 /**
@@ -100,6 +112,248 @@ struct FCCHealthStatus {
 };
 
 /**
+ * @brief Envelope margin data for a single limit parameter
+ *
+ * Provides current value, limit values, and calculated margins for
+ * cockpit display visualization per IR-FEP-03.
+ */
+struct EnvelopeMarginData {
+    double current_value = 0.0;       // Current parameter value
+    double soft_limit = 0.0;          // Warning threshold (soft limit)
+    double hard_limit = 0.0;          // Override threshold (hard limit)
+    double margin_to_soft = 0.0;      // Margin to soft limit (negative if exceeded)
+    double margin_to_hard = 0.0;      // Margin to hard limit (negative if exceeded)
+    double margin_percentage = 100.0; // Percentage of available margin remaining (0-100)
+    bool approaching_limit = false;   // Currently approaching soft limit
+    bool at_limit = false;            // At or beyond hard limit
+    bool data_valid = true;           // Data validity flag
+};
+
+/**
+ * @brief FEP speed margins for cockpit display
+ *
+ * Contains margins to both minimum and maximum speed limits per FR-FEP-01.
+ * Transmitted via FEP_SPEED_MARGINS label at 10 Hz.
+ */
+struct FEPSpeedMargins {
+    // Overspeed margins (VMO/MMO)
+    EnvelopeMarginData overspeed_margin;
+    double vmo_limit_kts = 0.0;       // Current VMO limit in knots
+    double mmo_equivalent_kts = 0.0;  // MMO expressed as equivalent airspeed
+
+    // Minimum speed margins (stall/minimum maneuvering)
+    EnvelopeMarginData min_speed_margin;
+    double stall_speed_kts = 0.0;     // Current stall speed for configuration
+    double min_maneuver_speed_kts = 0.0; // Minimum maneuvering speed
+
+    // Combined speed envelope display info
+    double speed_tape_min = 0.0;      // Recommended speed tape minimum
+    double speed_tape_max = 0.0;      // Recommended speed tape maximum
+    double safe_speed_band_low = 0.0; // Low end of safe operating band
+    double safe_speed_band_high = 0.0; // High end of safe operating band
+
+    bool data_valid = true;
+};
+
+/**
+ * @brief FEP angle of attack margins for cockpit display
+ *
+ * Contains AoA margin to stall limit per FR-FEP-02 for AoA indicator
+ * or flight path display integration.
+ */
+struct FEPAoAMargins {
+    EnvelopeMarginData aoa_margin;
+    double stall_aoa_deg = 0.0;       // AoA at stall for current configuration
+    double stick_shaker_aoa_deg = 0.0; // AoA threshold for stick shaker
+    double alpha_prot_deg = 0.0;      // Alpha protection engagement threshold
+    double alpha_floor_deg = 0.0;     // Alpha floor threshold (autothrust)
+
+    // Stick shaker proximity (for graduated shaker intensity display)
+    double stick_shaker_proximity = 0.0; // 0.0 = far from limit, 1.0 = at stick shaker
+
+    bool data_valid = true;
+};
+
+/**
+ * @brief FEP attitude margins for cockpit display
+ *
+ * Contains bank angle and pitch angle margins per FR-FEP-03 and FR-FEP-04.
+ */
+struct FEPAttitudeMargins {
+    // Bank angle margins
+    EnvelopeMarginData bank_margin;
+    double max_bank_limit_deg = 0.0;  // Current maximum bank angle limit
+    double current_bank_deg = 0.0;    // Current bank angle
+
+    // Pitch up margins
+    EnvelopeMarginData pitch_up_margin;
+    double max_pitch_up_deg = 0.0;    // Maximum pitch up limit
+
+    // Pitch down margins
+    EnvelopeMarginData pitch_down_margin;
+    double max_pitch_down_deg = 0.0;  // Maximum pitch down limit
+
+    double current_pitch_deg = 0.0;   // Current pitch angle
+
+    bool data_valid = true;
+};
+
+/**
+ * @brief FEP load factor margins for cockpit display
+ *
+ * Contains load factor (G) margins per FR-FEP-05 equivalent protection.
+ */
+struct FEPLoadFactorMargins {
+    EnvelopeMarginData positive_g_margin;
+    EnvelopeMarginData negative_g_margin;
+    double current_load_factor = 1.0;   // Current load factor (G)
+    double max_positive_g = 0.0;        // Maximum positive G limit
+    double max_negative_g = 0.0;        // Maximum negative G limit
+    double buffet_onset_g = 0.0;        // G at buffet onset for current conditions
+
+    bool data_valid = true;
+};
+
+/**
+ * @brief FEP protection authority status for cockpit display
+ *
+ * Indicates the current level of FEP intervention and pilot authority
+ * per FR-FEP-05 and FR-FEP-09 graduated response requirements.
+ */
+struct FEPProtectionAuthority {
+    // Overall protection authority (0.0 = no FEP intervention, 1.0 = full override)
+    double fep_authority_percentage = 0.0;
+    double pilot_authority_percentage = 100.0;
+
+    // Per-axis authority breakdown
+    double pitch_protection_authority = 0.0;   // 0.0-1.0
+    double roll_protection_authority = 0.0;    // 0.0-1.0
+    double yaw_protection_authority = 0.0;     // 0.0-1.0
+
+    // Current intervention level per axis
+    InterventionLevel pitch_intervention_level = InterventionLevel::NONE;
+    InterventionLevel roll_intervention_level = InterventionLevel::NONE;
+    InterventionLevel yaw_intervention_level = InterventionLevel::NONE;
+
+    // Overall intervention level (highest active)
+    InterventionLevel overall_intervention_level = InterventionLevel::NONE;
+
+    // Pilot override capability
+    bool pilot_override_available = true;       // Pilot can override current protection
+    double override_force_required = 0.0;       // Normalized force to override (0.0-1.0)
+
+    bool data_valid = true;
+};
+
+/**
+ * @brief FEP warning intensity levels for cockpit display
+ *
+ * Graduated warning intensity values per FR-FEP-07 through FR-FEP-09
+ * for proportional alerting based on proximity to limits.
+ */
+struct FEPWarningIntensity {
+    // Per-parameter warning intensity (0.0 = no warning, 1.0 = maximum intensity)
+    double overspeed_intensity = 0.0;
+    double stall_intensity = 0.0;
+    double bank_angle_intensity = 0.0;
+    double pitch_intensity = 0.0;
+    double load_factor_intensity = 0.0;
+
+    // Overall warning intensity (highest active)
+    double overall_intensity = 0.0;
+
+    // Stick shaker intensity (for haptic feedback display)
+    double stick_shaker_intensity = 0.0;
+
+    // Aural warning state
+    bool aural_warning_active = false;
+    uint8_t aural_warning_priority = 0;  // 0 = none, higher = more urgent
+
+    // Visual warning state
+    bool visual_caution_active = false;   // Amber caution
+    bool visual_warning_active = false;   // Red warning
+
+    // Recommended display color (encoded)
+    // 0 = normal (green/white), 1 = caution (amber), 2 = warning (red)
+    uint8_t recommended_display_color = 0;
+
+    bool data_valid = true;
+};
+
+/**
+ * @brief FEP degradation mode status for cockpit display
+ *
+ * Indicates sensor failures and protection degradation per SR-FEP-06
+ * to give pilots awareness of FEP capability reduction.
+ */
+struct FEPDegradationStatus {
+    // Overall degradation state
+    DegradedModeSeverity severity = DegradedModeSeverity::NORMAL;
+    bool is_degraded = false;
+    bool protection_available = true;
+
+    // Per-parameter degradation status
+    bool airspeed_protection_degraded = false;
+    bool aoa_protection_degraded = false;
+    bool bank_protection_degraded = false;
+    bool pitch_protection_degraded = false;
+    bool load_factor_protection_degraded = false;
+
+    // Sensor source status (for pilot awareness of backup sensor use)
+    bool using_backup_airspeed = false;
+    bool using_backup_aoa = false;
+    bool using_backup_attitude = false;
+    bool using_computed_aoa = false;   // Using computed vs direct AoA
+
+    // Confidence levels for each parameter (0.0-1.0)
+    double airspeed_confidence = 1.0;
+    double aoa_confidence = 1.0;
+    double attitude_confidence = 1.0;
+    double load_factor_confidence = 1.0;
+
+    // Active sensor count for redundancy indication
+    uint8_t active_airspeed_sensors = 0;
+    uint8_t active_aoa_sensors = 0;
+    uint8_t active_attitude_sensors = 0;
+
+    // Crew alert required
+    bool crew_alert_required = false;
+    std::string degradation_message;
+
+    bool data_valid = true;
+};
+
+/**
+ * @brief Complete FEP detailed display status
+ *
+ * Aggregates all FEP status information for cockpit display integration.
+ * Transmitted at 10 Hz per IR-FCC-04 alongside basic status data.
+ */
+struct FEPDetailedDisplayStatus {
+    // Envelope margins
+    FEPSpeedMargins speed_margins;
+    FEPAoAMargins aoa_margins;
+    FEPAttitudeMargins attitude_margins;
+    FEPLoadFactorMargins load_factor_margins;
+
+    // Protection status
+    FEPProtectionAuthority protection_authority;
+    FEPWarningIntensity warning_intensity;
+    FEPDegradationStatus degradation_status;
+
+    // Summary flags for quick status assessment
+    bool any_limit_approaching = false;
+    bool any_limit_exceeded = false;
+    bool any_protection_active = false;
+    bool system_healthy = true;
+
+    // Timestamp and validity
+    TimePoint timestamp = std::chrono::steady_clock::now();
+    uint32_t sequence_number = 0;
+    bool data_valid = false;
+};
+
+/**
  * @brief Display status data packet for transmission to cockpit displays
  *
  * This structure contains all status and health information that must be
@@ -129,10 +383,14 @@ struct DisplayStatusData {
     Feet altitude_error = 0.0;
     Degrees heading_error = 0.0;
 
-    // Protection status
+    // Protection status (basic boolean flags for legacy compatibility)
     bool envelope_protection_active = false;
     bool stall_warning_active = false;
     bool overspeed_warning_active = false;
+
+    // Detailed FEP status (IR-FEP-03: detailed envelope parameters)
+    // Provides margins, intensity values, authority percentages, and degradation status
+    FEPDetailedDisplayStatus fep_detailed_status;
 
     // Timestamp
     TimePoint timestamp = std::chrono::steady_clock::now();
@@ -182,6 +440,16 @@ struct DisplayStatusConfig {
     bool enable_mode_integrity_validation = true;  // Enable CRC for mode status
     DisplayStatusLabel mode_integrity_crc_high_label = DisplayStatusLabel::MODE_INTEGRITY_CRC_HIGH;
     DisplayStatusLabel mode_integrity_crc_low_label = DisplayStatusLabel::MODE_INTEGRITY_CRC_LOW;
+
+    // FEP detailed status configuration (IR-FEP-03)
+    bool enable_fep_detailed_status = true;        // Enable detailed FEP status transmission
+    DisplayStatusLabel fep_speed_margins_label = DisplayStatusLabel::FEP_SPEED_MARGINS;
+    DisplayStatusLabel fep_aoa_margins_label = DisplayStatusLabel::FEP_AOA_MARGINS;
+    DisplayStatusLabel fep_attitude_margins_label = DisplayStatusLabel::FEP_ATTITUDE_MARGINS;
+    DisplayStatusLabel fep_protection_authority_label = DisplayStatusLabel::FEP_PROTECTION_AUTHORITY;
+    DisplayStatusLabel fep_warning_intensity_label = DisplayStatusLabel::FEP_WARNING_INTENSITY;
+    DisplayStatusLabel fep_degraded_status_label = DisplayStatusLabel::FEP_DEGRADED_STATUS;
+    DisplayStatusLabel fep_load_factor_margin_label = DisplayStatusLabel::FEP_LOAD_FACTOR_MARGIN;
 };
 
 /**
@@ -213,6 +481,11 @@ struct DisplayStatusMetrics {
     std::atomic<uint64_t> mode_integrity_failures{0};
     std::atomic<bool> mode_integrity_compliant{true};
 
+    // FEP detailed status metrics (IR-FEP-03)
+    std::atomic<uint64_t> fep_status_transmissions{0};
+    std::atomic<uint64_t> fep_status_failures{0};
+    std::atomic<bool> fep_status_compliant{true};
+
     // Computed metrics
     double getUpdateRate() const;
     double getMissedUpdateRate() const;
@@ -241,6 +514,10 @@ struct DisplayStatusMetrics {
  * - SR-AFDM-05: Displayed mode matches active mode (integrity requirement)
  */
 class CockpitDisplayStatusInterface {
+    // Friend declarations for unit testing per DO-178C test coverage requirements
+    friend class FEPDisplayStatusIntegrationTest;
+    friend class CockpitDisplayStatusInterfaceTest;
+
 public:
     CockpitDisplayStatusInterface();
     virtual ~CockpitDisplayStatusInterface();
@@ -393,6 +670,41 @@ public:
      */
     ModeStatusMessage getLastModeStatusMessage() const;
 
+    /**
+     * @brief Update FEP detailed status for transmission (IR-FEP-03)
+     * @param fep_status Detailed FEP status data
+     * @return Status code indicating success or failure
+     *
+     * Updates the FEP detailed status including margins, intensity values,
+     * authority percentages, and degradation status. Should be called by
+     * the FEP system at 50 Hz; transmission occurs at 10 Hz.
+     */
+    StatusCode updateFEPDetailedStatus(const FEPDetailedDisplayStatus& fep_status);
+
+    /**
+     * @brief Get current FEP detailed status
+     * @return Current FEP detailed display status
+     */
+    FEPDetailedDisplayStatus getFEPDetailedStatus() const;
+
+    /**
+     * @brief Check if FEP detailed status transmission is enabled
+     * @return true if detailed FEP status transmission is enabled
+     */
+    bool isFEPDetailedStatusEnabled() const { return config_.enable_fep_detailed_status; }
+
+    /**
+     * @brief Check if FEP detailed status is compliant with IR-FEP-03
+     * @return true if FEP status transmission meets requirements
+     */
+    bool isFEPStatusCompliant() const;
+
+    /**
+     * @brief Generate FEP detailed status compliance report for certification
+     * @return Formatted compliance report string
+     */
+    std::string generateFEPStatusComplianceReport() const;
+
 private:
     /**
      * @brief Transmission thread function
@@ -487,6 +799,104 @@ private:
     uint16_t calculateModeIntegrityCode(const DisplayStatusData& status);
 
     /**
+     * @brief Transmit FEP detailed status words via ARINC 429 (IR-FEP-03)
+     * @param fep_status FEP detailed status to transmit
+     * @return Status code indicating success or failure
+     */
+    StatusCode transmitFEPStatusWords(const FEPDetailedDisplayStatus& fep_status);
+
+    /**
+     * @brief Encode FEP speed margins to ARINC 429 word
+     * @param margins Speed margins data
+     * @return ARINC 429 word
+     *
+     * Encoding: Bits 0-9: overspeed margin (0.1 kt resolution, max 102.3 kt)
+     *           Bits 10-19: min speed margin (0.1 kt resolution, max 102.3 kt)
+     */
+    avionics::ARINC429Word encodeFEPSpeedMargins(const FEPSpeedMargins& margins);
+
+    /**
+     * @brief Encode FEP AoA margins to ARINC 429 word
+     * @param margins AoA margins data
+     * @return ARINC 429 word
+     *
+     * Encoding: Bits 0-9: margin to stall (0.1 deg resolution)
+     *           Bits 10-17: stick shaker proximity (0-255 = 0.0-1.0)
+     *           Bits 18-19: flags (approaching, at_limit)
+     */
+    avionics::ARINC429Word encodeFEPAoAMargins(const FEPAoAMargins& margins);
+
+    /**
+     * @brief Encode FEP attitude margins to ARINC 429 word
+     * @param margins Attitude margins data
+     * @return ARINC 429 word
+     *
+     * Encoding: Bits 0-7: bank margin percentage (0-100%)
+     *           Bits 8-15: pitch up margin percentage (0-100%)
+     *           Bits 16-19: flags (bank approaching/exceeded, pitch approaching/exceeded)
+     */
+    avionics::ARINC429Word encodeFEPAttitudeMargins(const FEPAttitudeMargins& margins);
+
+    /**
+     * @brief Encode FEP protection authority to ARINC 429 word
+     * @param authority Protection authority data
+     * @return ARINC 429 word
+     *
+     * Encoding: Bits 0-7: overall FEP authority (0-255 = 0-100%)
+     *           Bits 8-10: pitch intervention level (0-4)
+     *           Bits 11-13: roll intervention level (0-4)
+     *           Bits 14-16: overall intervention level (0-4)
+     *           Bit 17: pilot override available
+     */
+    avionics::ARINC429Word encodeFEPProtectionAuthority(const FEPProtectionAuthority& authority);
+
+    /**
+     * @brief Encode FEP warning intensity to ARINC 429 word
+     * @param intensity Warning intensity data
+     * @return ARINC 429 word
+     *
+     * Encoding: Bits 0-7: overall intensity (0-255 = 0.0-1.0)
+     *           Bits 8-11: overspeed intensity (0-15)
+     *           Bits 12-15: stall intensity (0-15)
+     *           Bits 16-17: recommended color (0-2)
+     *           Bit 18: aural warning active
+     *           Bit 19: visual warning active
+     */
+    avionics::ARINC429Word encodeFEPWarningIntensity(const FEPWarningIntensity& intensity);
+
+    /**
+     * @brief Encode FEP degradation status to ARINC 429 word
+     * @param status Degradation status data
+     * @return ARINC 429 word
+     *
+     * Encoding: Bits 0-2: severity level (0-4)
+     *           Bit 3: is_degraded
+     *           Bit 4: protection_available
+     *           Bit 5: airspeed degraded
+     *           Bit 6: aoa degraded
+     *           Bit 7: bank degraded
+     *           Bit 8: pitch degraded
+     *           Bit 9: load factor degraded
+     *           Bit 10: using backup airspeed
+     *           Bit 11: using backup aoa
+     *           Bit 12: using computed aoa
+     *           Bit 13: crew alert required
+     *           Bits 14-17: active airspeed sensor count
+     */
+    avionics::ARINC429Word encodeFEPDegradedStatus(const FEPDegradationStatus& status);
+
+    /**
+     * @brief Encode FEP load factor margins to ARINC 429 word
+     * @param margins Load factor margins data
+     * @return ARINC 429 word
+     *
+     * Encoding: Bits 0-9: positive G margin (0.01 G resolution)
+     *           Bits 10-17: current load factor (0.1 G resolution, signed offset)
+     *           Bits 18-19: flags (approaching, exceeded)
+     */
+    avionics::ARINC429Word encodeFEPLoadFactorMargins(const FEPLoadFactorMargins& margins);
+
+    /**
      * @brief Update performance metrics after transmission
      * @param transmission_time Time taken for transmission
      * @param success Whether transmission was successful
@@ -533,6 +943,10 @@ private:
     std::shared_ptr<ModeStatusIntegrityValidator> mode_integrity_validator_;
     mutable std::mutex mode_status_mutex_;
     ModeStatusMessage last_mode_status_message_;
+
+    // FEP detailed status (IR-FEP-03)
+    mutable std::mutex fep_status_mutex_;
+    FEPDetailedDisplayStatus fep_detailed_status_;
 
     // Threading
     std::unique_ptr<std::thread> transmission_thread_;

@@ -130,3 +130,47 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         -ftest-coverage
     )
 endif()
+
+# FEP Display Status Integration Test (IR-FEP-03)
+add_executable(fep_display_status_integration_test
+    ${CMAKE_SOURCE_DIR}/test/fep_display_status_integration_test.cpp
+)
+
+target_include_directories(fep_display_status_integration_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include/hal
+    ${CMAKE_SOURCE_DIR}/src/pilot_interfaces
+    ${GTEST_INCLUDE_DIRS}
+)
+
+target_link_libraries(fep_display_status_integration_test
+    autopilot_system
+    flight_envelope_protection
+    pilot_interfaces
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    Threads::Threads
+)
+
+# Set C++ standard
+set_target_properties(fep_display_status_integration_test PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+# Add to CTest
+add_test(NAME FEPDisplayStatusIntegrationTest COMMAND fep_display_status_integration_test)
+
+# DO-178C coverage options
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_options(fep_display_status_integration_test PRIVATE
+        -fprofile-arcs
+        -ftest-coverage
+    )
+    target_link_options(fep_display_status_integration_test PRIVATE
+        -fprofile-arcs
+        -ftest-coverage
+    )
+endif()

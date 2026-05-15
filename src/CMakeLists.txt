@@ -58,6 +58,10 @@ add_library(autopilot_system STATIC
     flight_data_recorder_interface.cpp
     maintenance_computer_interface.cpp
     ground_support_equipment_interface.cpp
+    # Cockpit display status interface (IR-FCC-04, IR-FEP-03)
+    cockpit_display_status_interface.cpp
+    # FEP display status builder (IR-FEP-03)
+    fep_display_status_builder.cpp
     # Windshear escape guidance system
     windshear_escape_guidance.cpp
     windshear_escape_integration.cpp
