@@ -450,6 +450,8 @@ enum class StatusCode {
     // Additional status codes for reliability tracking and file I/O
     FILE_WRITE_ERROR,             // File write operation failed
     FILE_READ_ERROR,              // File read operation failed
+    FILE_NOT_FOUND,               // File not found at specified path
+    FILE_PARSE_ERROR,             // File parsing failed
     ALREADY_INITIALIZED,          // System already initialized
 
     // Aliases for reliability tracking compatibility
@@ -460,6 +462,7 @@ enum class StatusCode {
     // Additional status codes for MC/DC coverage reporting
     NULL_POINTER,                 // Null pointer passed to function
     CONFIGURATION_ERROR,          // Configuration error detected
+    INVALID_CONFIGURATION,        // Invalid configuration data
     NOT_ACTIVE,                   // Operation not active
     ALREADY_ACTIVE,               // Operation already active
     FILE_ERROR,                   // File I/O error

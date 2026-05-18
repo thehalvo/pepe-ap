@@ -283,14 +283,805 @@ double StickPusherForceCalibration::getMinimumEffectiveForce(
 }
 
 StatusCode StickPusherForceCalibration::loadCalibrationTables(const std::string& filename) {
+    AP_REQUIREMENT_TRACE("DR-SP-01", "Load calibration tables from configuration file");
+
     std::ifstream file(filename);
     if (!file.is_open()) {
         std::cerr << "Failed to open calibration file: " << filename << std::endl;
         return StatusCode::FILE_NOT_FOUND;
     }
 
-    // TODO: Implement file parsing for calibration tables
-    // For now, use default tables
+    std::string format = detectFileFormat(filename);
+    StatusCode result = StatusCode::FILE_PARSE_ERROR;
+
+    if (format == "csv") {
+        result = parseCSVCalibration(file);
+    } else if (format == "xml") {
+        result = parseXMLCalibration(file);
+    } else {
+        std::cerr << "Unknown calibration file format: " << filename << std::endl;
+        return StatusCode::FILE_PARSE_ERROR;
+    }
+
+    if (result == StatusCode::OK) {
+        calibration_loaded_from_file_ = true;
+        calibration_source_file_ = filename;
+
+        if (!validateLoadedCalibration()) {
+            std::cerr << "Loaded calibration failed validation, reverting to defaults" << std::endl;
+            initializeDefaultTables();
+            calibration_loaded_from_file_ = false;
+            return StatusCode::VALIDATION_FAILED;
+        }
+    }
+
+    return result;
+}
+
+std::string StickPusherForceCalibration::detectFileFormat(const std::string& filename) {
+    size_t dot_pos = filename.rfind('.');
+    if (dot_pos == std::string::npos) {
+        return "unknown";
+    }
+
+    std::string ext = filename.substr(dot_pos + 1);
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+
+    if (ext == "csv" || ext == "txt") {
+        return "csv";
+    } else if (ext == "xml") {
+        return "xml";
+    }
+
+    return "unknown";
+}
+
+std::vector<std::string> StickPusherForceCalibration::splitCSVLine(
+    const std::string& line, char delimiter, char quote) {
+
+    std::vector<std::string> fields;
+    std::string field;
+    bool in_quotes = false;
+
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+
+        if (c == quote) {
+            in_quotes = !in_quotes;
+        } else if (c == delimiter && !in_quotes) {
+            field.erase(0, field.find_first_not_of(" \t"));
+            if (!field.empty()) {
+                field.erase(field.find_last_not_of(" \t\r\n") + 1);
+            }
+            fields.push_back(field);
+            field.clear();
+        } else {
+            field += c;
+        }
+    }
+
+    field.erase(0, field.find_first_not_of(" \t"));
+    if (!field.empty()) {
+        field.erase(field.find_last_not_of(" \t\r\n") + 1);
+    }
+    fields.push_back(field);
+
+    return fields;
+}
+
+StatusCode StickPusherForceCalibration::parseCSVCalibration(std::ifstream& file) {
+    AP_REQUIREMENT_TRACE("DR-SP-01", "Parse CSV format calibration file");
+
+    std::string line;
+    std::string current_section;
+
+    calibration_tables_.config_forces.clear();
+    calibration_tables_.phase_schedules.clear();
+    calibration_tables_.altitude_temp_factors.clear();
+    calibration_tables_.weight_cg_factors.clear();
+
+    while (std::getline(file, line)) {
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+
+        line.erase(0, line.find_first_not_of(" \t"));
+        if (line.empty()) {
+            continue;
+        }
+
+        if (line[0] == '[' && line.back() == ']') {
+            current_section = line.substr(1, line.size() - 2);
+            std::transform(current_section.begin(), current_section.end(),
+                          current_section.begin(), ::tolower);
+            continue;
+        }
+
+        auto fields = splitCSVLine(line);
+        if (fields.empty()) {
+            continue;
+        }
+
+        if (current_section == "config_forces" || current_section == "configuration_forces") {
+            if (fields.size() >= 9) {
+                try {
+                    double flap_pos = std::stod(fields[0]);
+                    bool gear_ext = (fields[1] == "true" || fields[1] == "1" ||
+                                   fields[1] == "yes" || fields[1] == "down");
+
+                    ForceCalibrationPoint point;
+                    if (parseForceCalibrationPoint(fields, 2, point)) {
+                        calibration_tables_.config_forces[{flap_pos, gear_ext}] = point;
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << "Error parsing config_forces line: " << e.what() << std::endl;
+                }
+            }
+        } else if (current_section == "phase_schedules" || current_section == "flight_phase_schedules") {
+            if (fields.size() >= 8) {
+                try {
+                    ForceSchedulePhase phase = parseFlightPhase(fields[0]);
+                    ForceCalibrationPoint point;
+                    if (parseForceCalibrationPoint(fields, 1, point)) {
+                        calibration_tables_.phase_schedules[phase] = point;
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << "Error parsing phase_schedules line: " << e.what() << std::endl;
+                }
+            }
+        } else if (current_section == "asymmetric_factors") {
+            if (fields.size() >= 2) {
+                try {
+                    std::string key = fields[0];
+                    std::transform(key.begin(), key.end(), key.begin(), ::tolower);
+                    double value = std::stod(fields[1]);
+
+                    if (key == "engine_failure_mult" || key == "engine_failure") {
+                        calibration_tables_.asymmetric_factors.engine_failure_mult = value;
+                    } else if (key == "crosswind_gradient" || key == "crosswind") {
+                        calibration_tables_.asymmetric_factors.crosswind_gradient = value;
+                    } else if (key == "bank_angle_gradient" || key == "bank_angle") {
+                        calibration_tables_.asymmetric_factors.bank_angle_gradient = value;
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << "Error parsing asymmetric_factors: " << e.what() << std::endl;
+                }
+            }
+        } else if (current_section == "ice_factors" || current_section == "ice_contamination") {
+            if (fields.size() >= 2) {
+                try {
+                    std::string key = fields[0];
+                    std::transform(key.begin(), key.end(), key.begin(), ::tolower);
+                    double value = std::stod(fields[1]);
+
+                    if (key == "force_increase_gradient" || key == "force_increase") {
+                        calibration_tables_.ice_factors.force_increase_gradient = value;
+                    } else if (key == "initial_force_increase" || key == "initial_increase") {
+                        calibration_tables_.ice_factors.initial_force_increase = value;
+                    } else if (key == "modulation_amp_increase" || key == "modulation_increase") {
+                        calibration_tables_.ice_factors.modulation_amp_increase = value;
+                    } else if (key == "ramp_time_reduction") {
+                        calibration_tables_.ice_factors.ramp_time_reduction = value;
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << "Error parsing ice_factors: " << e.what() << std::endl;
+                }
+            }
+        } else if (current_section == "safety_limits" || current_section == "limits") {
+            if (fields.size() >= 2) {
+                try {
+                    std::string key = fields[0];
+                    std::transform(key.begin(), key.end(), key.begin(), ::tolower);
+                    double value = std::stod(fields[1]);
+
+                    if (key == "min_force") {
+                        calibration_tables_.safety_limits.min_force = value;
+                    } else if (key == "max_force") {
+                        calibration_tables_.safety_limits.max_force = value;
+                    } else if (key == "max_force_gradient" || key == "max_gradient") {
+                        calibration_tables_.safety_limits.max_force_gradient = value;
+                    } else if (key == "max_initial_force" || key == "max_initial") {
+                        calibration_tables_.safety_limits.max_initial_force = value;
+                    } else if (key == "min_ramp_time") {
+                        calibration_tables_.safety_limits.min_ramp_time = value;
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << "Error parsing safety_limits: " << e.what() << std::endl;
+                }
+            }
+        } else if (current_section == "altitude_temp_factors" || current_section == "altitude_temperature") {
+            if (fields.size() >= 3) {
+                try {
+                    double altitude = std::stod(fields[0]);
+                    double temp = std::stod(fields[1]);
+                    double factor = std::stod(fields[2]);
+                    calibration_tables_.altitude_temp_factors[altitude][temp] = factor;
+                } catch (const std::exception& e) {
+                    std::cerr << "Error parsing altitude_temp_factors: " << e.what() << std::endl;
+                }
+            }
+        } else if (current_section == "weight_cg_factors" || current_section == "weight_cg") {
+            if (fields.size() >= 3) {
+                try {
+                    double weight = std::stod(fields[0]);
+                    double cg = std::stod(fields[1]);
+                    double factor = std::stod(fields[2]);
+                    calibration_tables_.weight_cg_factors[weight][cg] = factor;
+                } catch (const std::exception& e) {
+                    std::cerr << "Error parsing weight_cg_factors: " << e.what() << std::endl;
+                }
+            }
+        }
+    }
+
+    if (calibration_tables_.config_forces.empty() &&
+        calibration_tables_.phase_schedules.empty()) {
+        std::cerr << "No calibration data found in CSV file" << std::endl;
+        initializeDefaultTables();
+        return StatusCode::FILE_PARSE_ERROR;
+    }
+
+    if (calibration_tables_.phase_schedules.empty()) {
+        calibration_tables_.phase_schedules = {
+            {ForceSchedulePhase::TAKEOFF,   {0.7, 0.1, 0.25, 2.0, 0.0, 0.0, 0.8}},
+            {ForceSchedulePhase::CLIMB,     {0.9, 0.12, 0.3, 1.5, 0.0, 0.0, 1.0}},
+            {ForceSchedulePhase::CRUISE,    {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
+            {ForceSchedulePhase::DESCENT,   {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
+            {ForceSchedulePhase::APPROACH,  {1.1, 0.15, 0.35, 1.2, 0.05, 8.0, 1.0}},
+            {ForceSchedulePhase::LANDING,   {1.15, 0.15, 0.4, 1.0, 0.08, 10.0, 1.0}},
+            {ForceSchedulePhase::GO_AROUND, {0.85, 0.12, 0.3, 1.3, 0.0, 0.0, 0.9}}
+        };
+    }
+
+    return StatusCode::OK;
+}
+
+bool StickPusherForceCalibration::parseForceCalibrationPoint(
+    const std::vector<std::string>& fields,
+    size_t start_index,
+    ForceCalibrationPoint& point) {
+
+    if (fields.size() < start_index + 7) {
+        return false;
+    }
+
+    try {
+        point.base_force = std::stod(fields[start_index]);
+        point.force_gradient = std::stod(fields[start_index + 1]);
+        point.initial_force_ratio = std::stod(fields[start_index + 2]);
+        point.ramp_time_sec = std::stod(fields[start_index + 3]);
+        point.modulation_amplitude = std::stod(fields[start_index + 4]);
+        point.modulation_frequency = std::stod(fields[start_index + 5]);
+        point.max_force_limit = std::stod(fields[start_index + 6]);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+ForceSchedulePhase StickPusherForceCalibration::parseFlightPhase(const std::string& phase_str) {
+    std::string phase = phase_str;
+    std::transform(phase.begin(), phase.end(), phase.begin(), ::tolower);
+
+    if (phase == "takeoff" || phase == "to") {
+        return ForceSchedulePhase::TAKEOFF;
+    } else if (phase == "climb" || phase == "clb") {
+        return ForceSchedulePhase::CLIMB;
+    } else if (phase == "cruise" || phase == "crz") {
+        return ForceSchedulePhase::CRUISE;
+    } else if (phase == "descent" || phase == "des") {
+        return ForceSchedulePhase::DESCENT;
+    } else if (phase == "approach" || phase == "app") {
+        return ForceSchedulePhase::APPROACH;
+    } else if (phase == "landing" || phase == "ldg") {
+        return ForceSchedulePhase::LANDING;
+    } else if (phase == "go_around" || phase == "goaround" || phase == "ga") {
+        return ForceSchedulePhase::GO_AROUND;
+    }
+
+    return ForceSchedulePhase::CRUISE;
+}
+
+std::string StickPusherForceCalibration::extractXMLElement(
+    const std::string& xml, const std::string& tag_name) {
+
+    std::string start_tag = "<" + tag_name + ">";
+    std::string end_tag = "</" + tag_name + ">";
+
+    size_t start_pos = xml.find(start_tag);
+    if (start_pos == std::string::npos) {
+        start_tag = "<" + tag_name + " ";
+        start_pos = xml.find(start_tag);
+        if (start_pos == std::string::npos) {
+            return "";
+        }
+        size_t close_bracket = xml.find(">", start_pos);
+        if (close_bracket == std::string::npos) {
+            return "";
+        }
+        start_pos = close_bracket;
+    } else {
+        start_pos += start_tag.length();
+    }
+
+    if (start_pos == std::string::npos) {
+        return "";
+    }
+
+    size_t end_pos = xml.find(end_tag, start_pos);
+    if (end_pos == std::string::npos) {
+        return "";
+    }
+
+    std::string content = xml.substr(start_pos, end_pos - start_pos);
+    content.erase(0, content.find_first_not_of(" \t\r\n"));
+    if (!content.empty()) {
+        content.erase(content.find_last_not_of(" \t\r\n") + 1);
+    }
+
+    return content;
+}
+
+std::vector<std::string> StickPusherForceCalibration::extractXMLElements(
+    const std::string& xml, const std::string& tag_name) {
+
+    std::vector<std::string> elements;
+    std::string start_tag = "<" + tag_name;
+    std::string end_tag = "</" + tag_name + ">";
+
+    size_t search_pos = 0;
+    while (true) {
+        size_t start_pos = xml.find(start_tag, search_pos);
+        if (start_pos == std::string::npos) {
+            break;
+        }
+
+        size_t end_pos = xml.find(end_tag, start_pos);
+        if (end_pos == std::string::npos) {
+            break;
+        }
+
+        end_pos += end_tag.length();
+        elements.push_back(xml.substr(start_pos, end_pos - start_pos));
+        search_pos = end_pos;
+    }
+
+    return elements;
+}
+
+std::string StickPusherForceCalibration::extractXMLAttribute(
+    const std::string& element, const std::string& attr_name) {
+
+    std::string search = attr_name + "=\"";
+    size_t start_pos = element.find(search);
+    if (start_pos == std::string::npos) {
+        search = attr_name + "='";
+        start_pos = element.find(search);
+        if (start_pos == std::string::npos) {
+            return "";
+        }
+    }
+
+    start_pos += search.length();
+    char quote_char = element[start_pos - 1];
+    size_t end_pos = element.find(quote_char, start_pos);
+    if (end_pos == std::string::npos) {
+        return "";
+    }
+
+    return element.substr(start_pos, end_pos - start_pos);
+}
+
+StatusCode StickPusherForceCalibration::parseXMLCalibration(std::ifstream& file) {
+    AP_REQUIREMENT_TRACE("DR-SP-01", "Parse XML format calibration file");
+
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    std::string xml_content = buffer.str();
+
+    calibration_tables_.config_forces.clear();
+    calibration_tables_.phase_schedules.clear();
+    calibration_tables_.altitude_temp_factors.clear();
+    calibration_tables_.weight_cg_factors.clear();
+
+    std::string calibration_section = extractXMLElement(xml_content, "StickPusherCalibration");
+    if (calibration_section.empty()) {
+        calibration_section = extractXMLElement(xml_content, "ForceCalibration");
+    }
+    if (calibration_section.empty()) {
+        calibration_section = xml_content;
+    }
+
+    auto config_force_elements = extractXMLElements(calibration_section, "ConfigForce");
+    for (const auto& elem : config_force_elements) {
+        try {
+            double flap_pos = std::stod(extractXMLAttribute(elem, "flap_position"));
+            std::string gear_str = extractXMLAttribute(elem, "gear_extended");
+            bool gear_ext = (gear_str == "true" || gear_str == "1" || gear_str == "yes");
+
+            ForceCalibrationPoint point;
+            point.base_force = std::stod(extractXMLElement(elem, "base_force"));
+            point.force_gradient = std::stod(extractXMLElement(elem, "force_gradient"));
+            point.initial_force_ratio = std::stod(extractXMLElement(elem, "initial_force_ratio"));
+            point.ramp_time_sec = std::stod(extractXMLElement(elem, "ramp_time_sec"));
+            point.modulation_amplitude = std::stod(extractXMLElement(elem, "modulation_amplitude"));
+            point.modulation_frequency = std::stod(extractXMLElement(elem, "modulation_frequency"));
+            point.max_force_limit = std::stod(extractXMLElement(elem, "max_force_limit"));
+
+            calibration_tables_.config_forces[{flap_pos, gear_ext}] = point;
+        } catch (const std::exception& e) {
+            std::cerr << "Error parsing ConfigForce XML element: " << e.what() << std::endl;
+        }
+    }
+
+    auto phase_elements = extractXMLElements(calibration_section, "PhaseSchedule");
+    for (const auto& elem : phase_elements) {
+        try {
+            std::string phase_name = extractXMLAttribute(elem, "phase");
+            ForceSchedulePhase phase = parseFlightPhase(phase_name);
+
+            ForceCalibrationPoint point;
+            point.base_force = std::stod(extractXMLElement(elem, "base_force"));
+            point.force_gradient = std::stod(extractXMLElement(elem, "force_gradient"));
+            point.initial_force_ratio = std::stod(extractXMLElement(elem, "initial_force_ratio"));
+            point.ramp_time_sec = std::stod(extractXMLElement(elem, "ramp_time_sec"));
+            point.modulation_amplitude = std::stod(extractXMLElement(elem, "modulation_amplitude"));
+            point.modulation_frequency = std::stod(extractXMLElement(elem, "modulation_frequency"));
+            point.max_force_limit = std::stod(extractXMLElement(elem, "max_force_limit"));
+
+            calibration_tables_.phase_schedules[phase] = point;
+        } catch (const std::exception& e) {
+            std::cerr << "Error parsing PhaseSchedule XML element: " << e.what() << std::endl;
+        }
+    }
+
+    std::string asymmetric_section = extractXMLElement(calibration_section, "AsymmetricFactors");
+    if (!asymmetric_section.empty()) {
+        try {
+            std::string val = extractXMLElement(asymmetric_section, "engine_failure_mult");
+            if (!val.empty()) {
+                calibration_tables_.asymmetric_factors.engine_failure_mult = std::stod(val);
+            }
+            val = extractXMLElement(asymmetric_section, "crosswind_gradient");
+            if (!val.empty()) {
+                calibration_tables_.asymmetric_factors.crosswind_gradient = std::stod(val);
+            }
+            val = extractXMLElement(asymmetric_section, "bank_angle_gradient");
+            if (!val.empty()) {
+                calibration_tables_.asymmetric_factors.bank_angle_gradient = std::stod(val);
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Error parsing AsymmetricFactors: " << e.what() << std::endl;
+        }
+    }
+
+    std::string ice_section = extractXMLElement(calibration_section, "IceFactors");
+    if (!ice_section.empty()) {
+        try {
+            std::string val = extractXMLElement(ice_section, "force_increase_gradient");
+            if (!val.empty()) {
+                calibration_tables_.ice_factors.force_increase_gradient = std::stod(val);
+            }
+            val = extractXMLElement(ice_section, "initial_force_increase");
+            if (!val.empty()) {
+                calibration_tables_.ice_factors.initial_force_increase = std::stod(val);
+            }
+            val = extractXMLElement(ice_section, "modulation_amp_increase");
+            if (!val.empty()) {
+                calibration_tables_.ice_factors.modulation_amp_increase = std::stod(val);
+            }
+            val = extractXMLElement(ice_section, "ramp_time_reduction");
+            if (!val.empty()) {
+                calibration_tables_.ice_factors.ramp_time_reduction = std::stod(val);
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Error parsing IceFactors: " << e.what() << std::endl;
+        }
+    }
+
+    std::string safety_section = extractXMLElement(calibration_section, "SafetyLimits");
+    if (!safety_section.empty()) {
+        try {
+            std::string val = extractXMLElement(safety_section, "min_force");
+            if (!val.empty()) {
+                calibration_tables_.safety_limits.min_force = std::stod(val);
+            }
+            val = extractXMLElement(safety_section, "max_force");
+            if (!val.empty()) {
+                calibration_tables_.safety_limits.max_force = std::stod(val);
+            }
+            val = extractXMLElement(safety_section, "max_force_gradient");
+            if (!val.empty()) {
+                calibration_tables_.safety_limits.max_force_gradient = std::stod(val);
+            }
+            val = extractXMLElement(safety_section, "max_initial_force");
+            if (!val.empty()) {
+                calibration_tables_.safety_limits.max_initial_force = std::stod(val);
+            }
+            val = extractXMLElement(safety_section, "min_ramp_time");
+            if (!val.empty()) {
+                calibration_tables_.safety_limits.min_ramp_time = std::stod(val);
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Error parsing SafetyLimits: " << e.what() << std::endl;
+        }
+    }
+
+    auto alt_temp_elements = extractXMLElements(calibration_section, "AltTempFactor");
+    for (const auto& elem : alt_temp_elements) {
+        try {
+            double altitude = std::stod(extractXMLAttribute(elem, "altitude"));
+            double temp = std::stod(extractXMLAttribute(elem, "temperature"));
+            double factor = std::stod(extractXMLElement(elem, "factor"));
+            calibration_tables_.altitude_temp_factors[altitude][temp] = factor;
+        } catch (const std::exception& e) {
+            std::cerr << "Error parsing AltTempFactor: " << e.what() << std::endl;
+        }
+    }
+
+    auto weight_cg_elements = extractXMLElements(calibration_section, "WeightCGFactor");
+    for (const auto& elem : weight_cg_elements) {
+        try {
+            double weight = std::stod(extractXMLAttribute(elem, "weight"));
+            double cg = std::stod(extractXMLAttribute(elem, "cg_position"));
+            double factor = std::stod(extractXMLElement(elem, "factor"));
+            calibration_tables_.weight_cg_factors[weight][cg] = factor;
+        } catch (const std::exception& e) {
+            std::cerr << "Error parsing WeightCGFactor: " << e.what() << std::endl;
+        }
+    }
+
+    if (calibration_tables_.config_forces.empty() &&
+        calibration_tables_.phase_schedules.empty()) {
+        std::cerr << "No calibration data found in XML file" << std::endl;
+        initializeDefaultTables();
+        return StatusCode::FILE_PARSE_ERROR;
+    }
+
+    if (calibration_tables_.phase_schedules.empty()) {
+        calibration_tables_.phase_schedules = {
+            {ForceSchedulePhase::TAKEOFF,   {0.7, 0.1, 0.25, 2.0, 0.0, 0.0, 0.8}},
+            {ForceSchedulePhase::CLIMB,     {0.9, 0.12, 0.3, 1.5, 0.0, 0.0, 1.0}},
+            {ForceSchedulePhase::CRUISE,    {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
+            {ForceSchedulePhase::DESCENT,   {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
+            {ForceSchedulePhase::APPROACH,  {1.1, 0.15, 0.35, 1.2, 0.05, 8.0, 1.0}},
+            {ForceSchedulePhase::LANDING,   {1.15, 0.15, 0.4, 1.0, 0.08, 10.0, 1.0}},
+            {ForceSchedulePhase::GO_AROUND, {0.85, 0.12, 0.3, 1.3, 0.0, 0.0, 0.9}}
+        };
+    }
+
+    return StatusCode::OK;
+}
+
+bool StickPusherForceCalibration::validateLoadedCalibration() const {
+    AP_REQUIREMENT_TRACE("DR-SP-01", "Validate loaded calibration data integrity");
+
+    for (const auto& [key, cal] : calibration_tables_.config_forces) {
+        if (!validateCalibration(cal)) {
+            std::cerr << "Invalid config force calibration for flap=" << key.first
+                      << " gear=" << (key.second ? "down" : "up") << std::endl;
+            return false;
+        }
+    }
+
+    for (const auto& [phase, cal] : calibration_tables_.phase_schedules) {
+        if (cal.base_force < 0.0 || cal.base_force > 2.0) {
+            std::cerr << "Invalid phase schedule base force for phase "
+                      << static_cast<int>(phase) << std::endl;
+            return false;
+        }
+        if (cal.ramp_time_sec < 0.1 || cal.ramp_time_sec > 10.0) {
+            std::cerr << "Invalid phase schedule ramp time for phase "
+                      << static_cast<int>(phase) << std::endl;
+            return false;
+        }
+    }
+
+    if (calibration_tables_.asymmetric_factors.engine_failure_mult < 1.0 ||
+        calibration_tables_.asymmetric_factors.engine_failure_mult > 3.0) {
+        std::cerr << "Invalid engine failure multiplier" << std::endl;
+        return false;
+    }
+
+    if (calibration_tables_.safety_limits.min_force < 0.0 ||
+        calibration_tables_.safety_limits.max_force <= calibration_tables_.safety_limits.min_force ||
+        calibration_tables_.safety_limits.min_ramp_time <= 0.0) {
+        std::cerr << "Invalid safety limits" << std::endl;
+        return false;
+    }
+
+    return true;
+}
+
+StatusCode StickPusherForceCalibration::saveCalibrationTables(
+    const std::string& filename, const std::string& format) const {
+
+    AP_REQUIREMENT_TRACE("DR-SP-03", "Save calibration tables to file for post flight analysis");
+
+    std::ofstream file(filename);
+    if (!file.is_open()) {
+        std::cerr << "Failed to open output file: " << filename << std::endl;
+        return StatusCode::FILE_WRITE_ERROR;
+    }
+
+    if (format == "csv") {
+        file << "# Stick Pusher Force Calibration Data\n";
+        file << "# Format: CSV\n";
+        file << "# Generated for certification compliance per DR-SP-01\n\n";
+
+        file << "[config_forces]\n";
+        file << "# flap_position, gear_extended, base_force, force_gradient, ";
+        file << "initial_force_ratio, ramp_time_sec, modulation_amplitude, ";
+        file << "modulation_frequency, max_force_limit\n";
+        for (const auto& [key, cal] : calibration_tables_.config_forces) {
+            file << key.first << ", " << (key.second ? "true" : "false") << ", "
+                 << cal.base_force << ", " << cal.force_gradient << ", "
+                 << cal.initial_force_ratio << ", " << cal.ramp_time_sec << ", "
+                 << cal.modulation_amplitude << ", " << cal.modulation_frequency << ", "
+                 << cal.max_force_limit << "\n";
+        }
+
+        file << "\n[phase_schedules]\n";
+        file << "# phase, base_force, force_gradient, initial_force_ratio, ";
+        file << "ramp_time_sec, modulation_amplitude, modulation_frequency, max_force_limit\n";
+
+        auto phase_to_string = [](ForceSchedulePhase phase) -> std::string {
+            switch (phase) {
+                case ForceSchedulePhase::TAKEOFF: return "takeoff";
+                case ForceSchedulePhase::CLIMB: return "climb";
+                case ForceSchedulePhase::CRUISE: return "cruise";
+                case ForceSchedulePhase::DESCENT: return "descent";
+                case ForceSchedulePhase::APPROACH: return "approach";
+                case ForceSchedulePhase::LANDING: return "landing";
+                case ForceSchedulePhase::GO_AROUND: return "go_around";
+                default: return "unknown";
+            }
+        };
+
+        for (const auto& [phase, cal] : calibration_tables_.phase_schedules) {
+            file << phase_to_string(phase) << ", "
+                 << cal.base_force << ", " << cal.force_gradient << ", "
+                 << cal.initial_force_ratio << ", " << cal.ramp_time_sec << ", "
+                 << cal.modulation_amplitude << ", " << cal.modulation_frequency << ", "
+                 << cal.max_force_limit << "\n";
+        }
+
+        file << "\n[asymmetric_factors]\n";
+        file << "engine_failure_mult, " << calibration_tables_.asymmetric_factors.engine_failure_mult << "\n";
+        file << "crosswind_gradient, " << calibration_tables_.asymmetric_factors.crosswind_gradient << "\n";
+        file << "bank_angle_gradient, " << calibration_tables_.asymmetric_factors.bank_angle_gradient << "\n";
+
+        file << "\n[ice_factors]\n";
+        file << "force_increase_gradient, " << calibration_tables_.ice_factors.force_increase_gradient << "\n";
+        file << "initial_force_increase, " << calibration_tables_.ice_factors.initial_force_increase << "\n";
+        file << "modulation_amp_increase, " << calibration_tables_.ice_factors.modulation_amp_increase << "\n";
+        file << "ramp_time_reduction, " << calibration_tables_.ice_factors.ramp_time_reduction << "\n";
+
+        file << "\n[safety_limits]\n";
+        file << "min_force, " << calibration_tables_.safety_limits.min_force << "\n";
+        file << "max_force, " << calibration_tables_.safety_limits.max_force << "\n";
+        file << "max_force_gradient, " << calibration_tables_.safety_limits.max_force_gradient << "\n";
+        file << "max_initial_force, " << calibration_tables_.safety_limits.max_initial_force << "\n";
+        file << "min_ramp_time, " << calibration_tables_.safety_limits.min_ramp_time << "\n";
+
+        if (!calibration_tables_.altitude_temp_factors.empty()) {
+            file << "\n[altitude_temp_factors]\n";
+            file << "# altitude_ft, temperature_c, factor\n";
+            for (const auto& [alt, temp_map] : calibration_tables_.altitude_temp_factors) {
+                for (const auto& [temp, factor] : temp_map) {
+                    file << alt << ", " << temp << ", " << factor << "\n";
+                }
+            }
+        }
+
+        if (!calibration_tables_.weight_cg_factors.empty()) {
+            file << "\n[weight_cg_factors]\n";
+            file << "# weight_lbs, cg_position_mac, factor\n";
+            for (const auto& [weight, cg_map] : calibration_tables_.weight_cg_factors) {
+                for (const auto& [cg, factor] : cg_map) {
+                    file << weight << ", " << cg << ", " << factor << "\n";
+                }
+            }
+        }
+    } else if (format == "xml") {
+        file << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        file << "<StickPusherCalibration>\n";
+        file << "  <!-- Generated for certification compliance per DR-SP-01 -->\n\n";
+
+        file << "  <ConfigurationForces>\n";
+        for (const auto& [key, cal] : calibration_tables_.config_forces) {
+            file << "    <ConfigForce flap_position=\"" << key.first
+                 << "\" gear_extended=\"" << (key.second ? "true" : "false") << "\">\n";
+            file << "      <base_force>" << cal.base_force << "</base_force>\n";
+            file << "      <force_gradient>" << cal.force_gradient << "</force_gradient>\n";
+            file << "      <initial_force_ratio>" << cal.initial_force_ratio << "</initial_force_ratio>\n";
+            file << "      <ramp_time_sec>" << cal.ramp_time_sec << "</ramp_time_sec>\n";
+            file << "      <modulation_amplitude>" << cal.modulation_amplitude << "</modulation_amplitude>\n";
+            file << "      <modulation_frequency>" << cal.modulation_frequency << "</modulation_frequency>\n";
+            file << "      <max_force_limit>" << cal.max_force_limit << "</max_force_limit>\n";
+            file << "    </ConfigForce>\n";
+        }
+        file << "  </ConfigurationForces>\n\n";
+
+        auto phase_to_string = [](ForceSchedulePhase phase) -> std::string {
+            switch (phase) {
+                case ForceSchedulePhase::TAKEOFF: return "takeoff";
+                case ForceSchedulePhase::CLIMB: return "climb";
+                case ForceSchedulePhase::CRUISE: return "cruise";
+                case ForceSchedulePhase::DESCENT: return "descent";
+                case ForceSchedulePhase::APPROACH: return "approach";
+                case ForceSchedulePhase::LANDING: return "landing";
+                case ForceSchedulePhase::GO_AROUND: return "go_around";
+                default: return "unknown";
+            }
+        };
+
+        file << "  <PhaseSchedules>\n";
+        for (const auto& [phase, cal] : calibration_tables_.phase_schedules) {
+            file << "    <PhaseSchedule phase=\"" << phase_to_string(phase) << "\">\n";
+            file << "      <base_force>" << cal.base_force << "</base_force>\n";
+            file << "      <force_gradient>" << cal.force_gradient << "</force_gradient>\n";
+            file << "      <initial_force_ratio>" << cal.initial_force_ratio << "</initial_force_ratio>\n";
+            file << "      <ramp_time_sec>" << cal.ramp_time_sec << "</ramp_time_sec>\n";
+            file << "      <modulation_amplitude>" << cal.modulation_amplitude << "</modulation_amplitude>\n";
+            file << "      <modulation_frequency>" << cal.modulation_frequency << "</modulation_frequency>\n";
+            file << "      <max_force_limit>" << cal.max_force_limit << "</max_force_limit>\n";
+            file << "    </PhaseSchedule>\n";
+        }
+        file << "  </PhaseSchedules>\n\n";
+
+        file << "  <AsymmetricFactors>\n";
+        file << "    <engine_failure_mult>" << calibration_tables_.asymmetric_factors.engine_failure_mult << "</engine_failure_mult>\n";
+        file << "    <crosswind_gradient>" << calibration_tables_.asymmetric_factors.crosswind_gradient << "</crosswind_gradient>\n";
+        file << "    <bank_angle_gradient>" << calibration_tables_.asymmetric_factors.bank_angle_gradient << "</bank_angle_gradient>\n";
+        file << "  </AsymmetricFactors>\n\n";
+
+        file << "  <IceFactors>\n";
+        file << "    <force_increase_gradient>" << calibration_tables_.ice_factors.force_increase_gradient << "</force_increase_gradient>\n";
+        file << "    <initial_force_increase>" << calibration_tables_.ice_factors.initial_force_increase << "</initial_force_increase>\n";
+        file << "    <modulation_amp_increase>" << calibration_tables_.ice_factors.modulation_amp_increase << "</modulation_amp_increase>\n";
+        file << "    <ramp_time_reduction>" << calibration_tables_.ice_factors.ramp_time_reduction << "</ramp_time_reduction>\n";
+        file << "  </IceFactors>\n\n";
+
+        file << "  <SafetyLimits>\n";
+        file << "    <min_force>" << calibration_tables_.safety_limits.min_force << "</min_force>\n";
+        file << "    <max_force>" << calibration_tables_.safety_limits.max_force << "</max_force>\n";
+        file << "    <max_force_gradient>" << calibration_tables_.safety_limits.max_force_gradient << "</max_force_gradient>\n";
+        file << "    <max_initial_force>" << calibration_tables_.safety_limits.max_initial_force << "</max_initial_force>\n";
+        file << "    <min_ramp_time>" << calibration_tables_.safety_limits.min_ramp_time << "</min_ramp_time>\n";
+        file << "  </SafetyLimits>\n\n";
+
+        if (!calibration_tables_.altitude_temp_factors.empty()) {
+            file << "  <AltTempFactors>\n";
+            for (const auto& [alt, temp_map] : calibration_tables_.altitude_temp_factors) {
+                for (const auto& [temp, factor] : temp_map) {
+                    file << "    <AltTempFactor altitude=\"" << alt
+                         << "\" temperature=\"" << temp << "\">\n";
+                    file << "      <factor>" << factor << "</factor>\n";
+                    file << "    </AltTempFactor>\n";
+                }
+            }
+            file << "  </AltTempFactors>\n\n";
+        }
+
+        if (!calibration_tables_.weight_cg_factors.empty()) {
+            file << "  <WeightCGFactors>\n";
+            for (const auto& [weight, cg_map] : calibration_tables_.weight_cg_factors) {
+                for (const auto& [cg, factor] : cg_map) {
+                    file << "    <WeightCGFactor weight=\"" << weight
+                         << "\" cg_position=\"" << cg << "\">\n";
+                    file << "      <factor>" << factor << "</factor>\n";
+                    file << "    </WeightCGFactor>\n";
+                }
+            }
+            file << "  </WeightCGFactors>\n\n";
+        }
+
+        file << "</StickPusherCalibration>\n";
+    } else {
+        std::cerr << "Unknown output format: " << format << std::endl;
+        return StatusCode::INVALID_PARAMETER;
+    }
 
     return StatusCode::OK;
 }

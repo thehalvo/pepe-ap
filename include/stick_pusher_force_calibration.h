@@ -169,10 +169,32 @@ public:
 
     /**
      * @brief Load calibration tables from configuration file
-     * @param filename Path to calibration data file
+     * @param filename Path to calibration data file (CSV or XML format)
      * @return Status code
      */
     StatusCode loadCalibrationTables(const std::string& filename);
+
+    /**
+     * @brief Save current calibration tables to file
+     * @param filename Path to output file
+     * @param format Output format ("csv" or "xml")
+     * @return Status code
+     */
+    StatusCode saveCalibrationTables(const std::string& filename,
+                                      const std::string& format = "csv") const;
+
+    /**
+     * @brief Validate loaded calibration data integrity
+     * @return true if all loaded data is valid
+     */
+    bool validateLoadedCalibration() const;
+
+    /**
+     * @brief Get calibration file format from filename extension
+     * @param filename Path to calibration file
+     * @return Format string ("csv", "xml", or "unknown")
+     */
+    static std::string detectFileFormat(const std::string& filename);
 
 private:
     // Aircraft configuration
@@ -251,6 +273,84 @@ private:
         const FlightConditionParameters& conditions,
         double flap_position_deg,
         bool gear_extended) const;
+
+    /**
+     * @brief Parse CSV format calibration file
+     */
+    StatusCode parseCSVCalibration(std::ifstream& file);
+
+    /**
+     * @brief Parse XML format calibration file
+     */
+    StatusCode parseXMLCalibration(std::ifstream& file);
+
+    /**
+     * @brief Parse a single CSV line into fields
+     */
+    static std::vector<std::string> splitCSVLine(const std::string& line,
+                                                  char delimiter = ',',
+                                                  char quote = '"');
+
+    /**
+     * @brief Parse configuration forces section from CSV
+     */
+    StatusCode parseConfigForcesCSV(std::ifstream& file);
+
+    /**
+     * @brief Parse phase schedules section from CSV
+     */
+    StatusCode parsePhaseSchedulesCSV(std::ifstream& file);
+
+    /**
+     * @brief Parse adjustment factors section from CSV
+     */
+    StatusCode parseAdjustmentFactorsCSV(std::ifstream& file);
+
+    /**
+     * @brief Parse 2D lookup table from CSV
+     */
+    StatusCode parse2DTableCSV(std::ifstream& file,
+                               std::map<double, std::map<double, double>>& table);
+
+    /**
+     * @brief Parse ForceCalibrationPoint from CSV fields
+     */
+    static bool parseForceCalibrationPoint(const std::vector<std::string>& fields,
+                                           size_t start_index,
+                                           ForceCalibrationPoint& point);
+
+    /**
+     * @brief Convert flight phase string to enum
+     */
+    static ForceSchedulePhase parseFlightPhase(const std::string& phase_str);
+
+    /**
+     * @brief Extract XML element content between tags
+     */
+    static std::string extractXMLElement(const std::string& xml,
+                                         const std::string& tag_name);
+
+    /**
+     * @brief Extract all XML elements with given tag name
+     */
+    static std::vector<std::string> extractXMLElements(const std::string& xml,
+                                                        const std::string& tag_name);
+
+    /**
+     * @brief Extract XML attribute value
+     */
+    static std::string extractXMLAttribute(const std::string& element,
+                                           const std::string& attr_name);
+
+    /**
+     * @brief Track whether calibration was loaded from file
+     */
+    bool calibration_loaded_from_file_ = false;
+
+    /**
+     * @brief Source file path for loaded calibration
+     */
+    std::string calibration_source_file_;
 };
 
 /**

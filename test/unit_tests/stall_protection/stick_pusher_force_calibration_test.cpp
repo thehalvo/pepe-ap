@@ -2,6 +2,8 @@
 #include "stick_pusher_force_calibration.h"
 #include "aircraft_configuration.h"
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 
 using namespace ap;
 
@@ -427,4 +429,341 @@ TEST_F(StickPusherForceCalibrationTest, PerformanceTest) {
 
     // Should complete 1000 calculations in less than 10ms
     EXPECT_LT(duration.count(), 10);
+}
+
+class StickPusherForceCalibrationFileParsingTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        config_.mtow_lbs = 180000.0;
+        config_.mzfw_lbs = 150000.0;
+        config_.mlw_lbs = 165000.0;
+        config_.mac_feet = 25.0;
+        config_.num_engines = 2;
+
+        config_.stall_params.base_stall_aoa_deg = 14.0;
+        config_.stall_params.warning_margin_deg = 3.0;
+        config_.stall_params.protection_margin_deg = 2.0;
+        config_.stall_params.pusher_margin_deg = 1.0;
+
+        test_dir_ = "/tmp/stick_pusher_calibration_test";
+        std::filesystem::create_directories(test_dir_);
+    }
+
+    void TearDown() override {
+        std::filesystem::remove_all(test_dir_);
+    }
+
+    std::string createTestCSVFile(const std::string& content) {
+        std::string filepath = test_dir_ + "/test_calibration.csv";
+        std::ofstream file(filepath);
+        file << content;
+        file.close();
+        return filepath;
+    }
+
+    std::string createTestXMLFile(const std::string& content) {
+        std::string filepath = test_dir_ + "/test_calibration.xml";
+        std::ofstream file(filepath);
+        file << content;
+        file.close();
+        return filepath;
+    }
+
+    AircraftConfiguration config_;
+    std::string test_dir_;
+};
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, LoadCSVCalibrationFile) {
+    std::string csv_content = R"(
+# Test calibration file
+[config_forces]
+# flap_position, gear_extended, base_force, force_gradient, initial_force_ratio, ramp_time_sec, modulation_amplitude, modulation_frequency, max_force_limit
+0.0, false, 0.5, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0
+15.0, false, 0.55, 0.12, 0.35, 1.3, 0.05, 8.0, 1.0
+30.0, true, 0.65, 0.15, 0.4, 1.1, 0.1, 10.0, 1.0
+
+[phase_schedules]
+takeoff, 0.7, 0.1, 0.25, 2.0, 0.0, 0.0, 0.8
+cruise, 1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0
+approach, 1.1, 0.15, 0.35, 1.2, 0.05, 8.0, 1.0
+
+[asymmetric_factors]
+engine_failure_mult, 1.3
+crosswind_gradient, 0.015
+bank_angle_gradient, 0.01
+
+[ice_factors]
+force_increase_gradient, 0.5
+initial_force_increase, 0.1
+modulation_amp_increase, 0.15
+ramp_time_reduction, 0.3
+
+[safety_limits]
+min_force, 0.2
+max_force, 1.0
+max_force_gradient, 0.3
+max_initial_force, 0.8
+min_ramp_time, 0.5
+)";
+
+    std::string filepath = createTestCSVFile(csv_content);
+
+    auto calibration = createForceCalibration(config_);
+    ASSERT_NE(calibration, nullptr);
+
+    StatusCode result = calibration->loadCalibrationTables(filepath);
+    EXPECT_EQ(result, StatusCode::OK);
+
+    auto clean_cal = calibration->calculateCalibratedForce(
+        1.5, FlightConditionParameters(), 0.0, false, ForceSchedulePhase::CRUISE
+    );
+    EXPECT_GT(clean_cal.base_force, 0.0);
+
+    auto landing_cal = calibration->calculateCalibratedForce(
+        1.5, FlightConditionParameters(), 30.0, true, ForceSchedulePhase::APPROACH
+    );
+    EXPECT_GT(landing_cal.base_force, clean_cal.base_force);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, LoadXMLCalibrationFile) {
+    std::string xml_content = R"(<?xml version="1.0" encoding="UTF-8"?>
+<StickPusherCalibration>
+  <ConfigurationForces>
+    <ConfigForce flap_position="0.0" gear_extended="false">
+      <base_force>0.5</base_force>
+      <force_gradient>0.1</force_gradient>
+      <initial_force_ratio>0.3</initial_force_ratio>
+      <ramp_time_sec>1.5</ramp_time_sec>
+      <modulation_amplitude>0.0</modulation_amplitude>
+      <modulation_frequency>0.0</modulation_frequency>
+      <max_force_limit>1.0</max_force_limit>
+    </ConfigForce>
+    <ConfigForce flap_position="30.0" gear_extended="true">
+      <base_force>0.65</base_force>
+      <force_gradient>0.15</force_gradient>
+      <initial_force_ratio>0.4</initial_force_ratio>
+      <ramp_time_sec>1.1</ramp_time_sec>
+      <modulation_amplitude>0.1</modulation_amplitude>
+      <modulation_frequency>10.0</modulation_frequency>
+      <max_force_limit>1.0</max_force_limit>
+    </ConfigForce>
+  </ConfigurationForces>
+
+  <PhaseSchedules>
+    <PhaseSchedule phase="cruise">
+      <base_force>1.0</base_force>
+      <force_gradient>0.1</force_gradient>
+      <initial_force_ratio>0.3</initial_force_ratio>
+      <ramp_time_sec>1.5</ramp_time_sec>
+      <modulation_amplitude>0.0</modulation_amplitude>
+      <modulation_frequency>0.0</modulation_frequency>
+      <max_force_limit>1.0</max_force_limit>
+    </PhaseSchedule>
+    <PhaseSchedule phase="approach">
+      <base_force>1.1</base_force>
+      <force_gradient>0.15</force_gradient>
+      <initial_force_ratio>0.35</initial_force_ratio>
+      <ramp_time_sec>1.2</ramp_time_sec>
+      <modulation_amplitude>0.05</modulation_amplitude>
+      <modulation_frequency>8.0</modulation_frequency>
+      <max_force_limit>1.0</max_force_limit>
+    </PhaseSchedule>
+  </PhaseSchedules>
+
+  <AsymmetricFactors>
+    <engine_failure_mult>1.3</engine_failure_mult>
+    <crosswind_gradient>0.015</crosswind_gradient>
+    <bank_angle_gradient>0.01</bank_angle_gradient>
+  </AsymmetricFactors>
+
+  <IceFactors>
+    <force_increase_gradient>0.5</force_increase_gradient>
+    <initial_force_increase>0.1</initial_force_increase>
+    <modulation_amp_increase>0.15</modulation_amp_increase>
+    <ramp_time_reduction>0.3</ramp_time_reduction>
+  </IceFactors>
+
+  <SafetyLimits>
+    <min_force>0.2</min_force>
+    <max_force>1.0</max_force>
+    <max_force_gradient>0.3</max_force_gradient>
+    <max_initial_force>0.8</max_initial_force>
+    <min_ramp_time>0.5</min_ramp_time>
+  </SafetyLimits>
+</StickPusherCalibration>
+)";
+
+    std::string filepath = createTestXMLFile(xml_content);
+
+    auto calibration = createForceCalibration(config_);
+    ASSERT_NE(calibration, nullptr);
+
+    StatusCode result = calibration->loadCalibrationTables(filepath);
+    EXPECT_EQ(result, StatusCode::OK);
+
+    auto approach_schedule = calibration->getPhaseSchedule(ForceSchedulePhase::APPROACH);
+    EXPECT_NEAR(approach_schedule.base_force, 1.1, 0.01);
+    EXPECT_NEAR(approach_schedule.ramp_time_sec, 1.2, 0.01);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, FileNotFoundError) {
+    auto calibration = createForceCalibration(config_);
+    ASSERT_NE(calibration, nullptr);
+
+    StatusCode result = calibration->loadCalibrationTables("/nonexistent/path/calibration.csv");
+    EXPECT_EQ(result, StatusCode::FILE_NOT_FOUND);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, EmptyFileError) {
+    std::string filepath = createTestCSVFile("");
+
+    auto calibration = createForceCalibration(config_);
+    StatusCode result = calibration->loadCalibrationTables(filepath);
+    EXPECT_EQ(result, StatusCode::FILE_PARSE_ERROR);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, SaveAndReloadCSV) {
+    auto calibration = createForceCalibration(config_);
+    ASSERT_NE(calibration, nullptr);
+    ASSERT_EQ(calibration->initialize(), StatusCode::OK);
+
+    std::string save_path = test_dir_ + "/saved_calibration.csv";
+    StatusCode save_result = calibration->saveCalibrationTables(save_path, "csv");
+    EXPECT_EQ(save_result, StatusCode::OK);
+
+    EXPECT_TRUE(std::filesystem::exists(save_path));
+
+    auto calibration2 = createForceCalibration(config_);
+    StatusCode load_result = calibration2->loadCalibrationTables(save_path);
+    EXPECT_EQ(load_result, StatusCode::OK);
+
+    auto original_schedule = calibration->getPhaseSchedule(ForceSchedulePhase::CRUISE);
+    auto loaded_schedule = calibration2->getPhaseSchedule(ForceSchedulePhase::CRUISE);
+
+    EXPECT_NEAR(original_schedule.base_force, loaded_schedule.base_force, 0.001);
+    EXPECT_NEAR(original_schedule.ramp_time_sec, loaded_schedule.ramp_time_sec, 0.001);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, SaveAndReloadXML) {
+    auto calibration = createForceCalibration(config_);
+    ASSERT_NE(calibration, nullptr);
+    ASSERT_EQ(calibration->initialize(), StatusCode::OK);
+
+    std::string save_path = test_dir_ + "/saved_calibration.xml";
+    StatusCode save_result = calibration->saveCalibrationTables(save_path, "xml");
+    EXPECT_EQ(save_result, StatusCode::OK);
+
+    EXPECT_TRUE(std::filesystem::exists(save_path));
+
+    auto calibration2 = createForceCalibration(config_);
+    StatusCode load_result = calibration2->loadCalibrationTables(save_path);
+    EXPECT_EQ(load_result, StatusCode::OK);
+
+    auto original_schedule = calibration->getPhaseSchedule(ForceSchedulePhase::APPROACH);
+    auto loaded_schedule = calibration2->getPhaseSchedule(ForceSchedulePhase::APPROACH);
+
+    EXPECT_NEAR(original_schedule.base_force, loaded_schedule.base_force, 0.001);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, InvalidCalibrationDataRejected) {
+    std::string csv_content = R"(
+[config_forces]
+0.0, false, 2.5, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0
+
+[safety_limits]
+min_force, 0.2
+max_force, 1.0
+max_force_gradient, 0.3
+max_initial_force, 0.8
+min_ramp_time, 0.5
+)";
+
+    std::string filepath = createTestCSVFile(csv_content);
+
+    auto calibration = createForceCalibration(config_);
+    StatusCode result = calibration->loadCalibrationTables(filepath);
+    EXPECT_EQ(result, StatusCode::VALIDATION_FAILED);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, DetectFileFormat) {
+    EXPECT_EQ(StickPusherForceCalibration::detectFileFormat("test.csv"), "csv");
+    EXPECT_EQ(StickPusherForceCalibration::detectFileFormat("test.CSV"), "csv");
+    EXPECT_EQ(StickPusherForceCalibration::detectFileFormat("test.txt"), "csv");
+    EXPECT_EQ(StickPusherForceCalibration::detectFileFormat("test.xml"), "xml");
+    EXPECT_EQ(StickPusherForceCalibration::detectFileFormat("test.XML"), "xml");
+    EXPECT_EQ(StickPusherForceCalibration::detectFileFormat("test.json"), "unknown");
+    EXPECT_EQ(StickPusherForceCalibration::detectFileFormat("noextension"), "unknown");
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, ParsePhaseAbbreviations) {
+    std::string csv_content = R"(
+[phase_schedules]
+to, 0.7, 0.1, 0.25, 2.0, 0.0, 0.0, 0.8
+clb, 0.9, 0.12, 0.3, 1.5, 0.0, 0.0, 1.0
+crz, 1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0
+des, 1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0
+app, 1.1, 0.15, 0.35, 1.2, 0.05, 8.0, 1.0
+ldg, 1.15, 0.15, 0.4, 1.0, 0.08, 10.0, 1.0
+ga, 0.85, 0.12, 0.3, 1.3, 0.0, 0.0, 0.9
+)";
+
+    std::string filepath = createTestCSVFile(csv_content);
+
+    auto calibration = createForceCalibration(config_);
+    StatusCode result = calibration->loadCalibrationTables(filepath);
+    EXPECT_EQ(result, StatusCode::OK);
+
+    auto takeoff = calibration->getPhaseSchedule(ForceSchedulePhase::TAKEOFF);
+    EXPECT_NEAR(takeoff.base_force, 0.7, 0.01);
+
+    auto go_around = calibration->getPhaseSchedule(ForceSchedulePhase::GO_AROUND);
+    EXPECT_NEAR(go_around.base_force, 0.85, 0.01);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, ParseAltitudeTempFactors) {
+    std::string csv_content = R"(
+[config_forces]
+0.0, false, 0.5, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0
+
+[altitude_temp_factors]
+0, 15, 1.0
+10000, 0, 1.1
+20000, -20, 1.2
+30000, -40, 1.35
+40000, -56, 1.5
+)";
+
+    std::string filepath = createTestCSVFile(csv_content);
+
+    auto calibration = createForceCalibration(config_);
+    StatusCode result = calibration->loadCalibrationTables(filepath);
+    EXPECT_EQ(result, StatusCode::OK);
+
+    double high_alt_factor = calibration->getAltitudeAdjustmentFactor(30000.0, -40.0);
+    EXPECT_GT(high_alt_factor, 1.2);
+}
+
+TEST_F(StickPusherForceCalibrationFileParsingTest, ParseWeightCGFactors) {
+    std::string csv_content = R"(
+[config_forces]
+0.0, false, 0.5, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0
+
+[weight_cg_factors]
+150000, 0.15, 1.2
+150000, 0.25, 1.0
+150000, 0.35, 0.85
+180000, 0.15, 1.3
+180000, 0.25, 1.1
+180000, 0.35, 0.9
+)";
+
+    std::string filepath = createTestCSVFile(csv_content);
+
+    auto calibration = createForceCalibration(config_);
+    StatusCode result = calibration->loadCalibrationTables(filepath);
+    EXPECT_EQ(result, StatusCode::OK);
+
+    double fwd_cg_factor = calibration->getWeightCGAdjustmentFactor(180000.0, 0.15);
+    double aft_cg_factor = calibration->getWeightCGAdjustmentFactor(180000.0, 0.35);
+    EXPECT_GT(fwd_cg_factor, aft_cg_factor);
 }
