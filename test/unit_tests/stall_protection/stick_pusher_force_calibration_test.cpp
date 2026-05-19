@@ -40,6 +40,16 @@ protected:
         default_conditions_.engine_failure = false;
         default_conditions_.crosswind_component_kt = 0.0;
         default_conditions_.ice_accretion_factor = 0.0;
+
+        // Phase detection parameters
+        default_conditions_.airspeed_kts = 250.0;
+        default_conditions_.vertical_speed_fpm = 0.0;
+        default_conditions_.thrust_setting_pct = 50.0;
+        default_conditions_.vref_kts = 0.0;
+        default_conditions_.stall_speed_kts = 120.0;
+        default_conditions_.radar_altitude_ft = 0.0;
+        default_conditions_.pitch_angle_deg = 0.0;
+        default_conditions_.on_ground = false;
     }
 
     AircraftConfiguration config_;
@@ -766,4 +776,182 @@ TEST_F(StickPusherForceCalibrationFileParsingTest, ParseWeightCGFactors) {
     double fwd_cg_factor = calibration->getWeightCGAdjustmentFactor(180000.0, 0.15);
     double aft_cg_factor = calibration->getWeightCGAdjustmentFactor(180000.0, 0.35);
     EXPECT_GT(fwd_cg_factor, aft_cg_factor);
+}
+
+class StickPusherPhaseDetectionTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        config_.mtow_lbs = 180000.0;
+        config_.mzfw_lbs = 150000.0;
+        config_.mlw_lbs = 165000.0;
+        config_.mac_feet = 25.0;
+        config_.num_engines = 2;
+        config_.stall_params.base_stall_aoa_deg = 14.0;
+
+        calibration_ = createForceCalibration(config_);
+        ASSERT_NE(calibration_, nullptr);
+        ASSERT_EQ(calibration_->initialize(), StatusCode::OK);
+
+        conditions_ = FlightConditionParameters();
+        conditions_.weight_lbs = 160000.0;
+        conditions_.stall_speed_kts = 120.0;
+    }
+
+    AircraftConfiguration config_;
+    std::unique_ptr<StickPusherForceCalibration> calibration_;
+    FlightConditionParameters conditions_;
+};
+
+TEST_F(StickPusherPhaseDetectionTest, DetectsCruisePhase) {
+    conditions_.altitude_ft = 35000.0;
+    conditions_.airspeed_kts = 280.0;
+    conditions_.vertical_speed_fpm = 0.0;
+    conditions_.on_ground = false;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 0.0, false);
+    EXPECT_EQ(phase, ForceSchedulePhase::CRUISE);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, DetectsClimbPhase) {
+    conditions_.altitude_ft = 8000.0;
+    conditions_.airspeed_kts = 250.0;
+    conditions_.vertical_speed_fpm = 1500.0;
+    conditions_.on_ground = false;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 0.0, false);
+    EXPECT_EQ(phase, ForceSchedulePhase::CLIMB);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, DetectsDescentPhase) {
+    conditions_.altitude_ft = 15000.0;
+    conditions_.airspeed_kts = 280.0;
+    conditions_.vertical_speed_fpm = -1500.0;
+    conditions_.on_ground = false;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 0.0, false);
+    EXPECT_EQ(phase, ForceSchedulePhase::DESCENT);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, DetectsApproachPhaseWithGearAndFlaps) {
+    conditions_.altitude_ft = 2500.0;
+    conditions_.airspeed_kts = 160.0;
+    conditions_.vertical_speed_fpm = -700.0;
+    conditions_.vref_kts = 140.0;
+    conditions_.on_ground = false;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 20.0, true);
+    EXPECT_EQ(phase, ForceSchedulePhase::APPROACH);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, DetectsLandingPhaseAtLowAltitude) {
+    conditions_.altitude_ft = 150.0;
+    conditions_.radar_altitude_ft = 150.0;
+    conditions_.airspeed_kts = 145.0;
+    conditions_.vertical_speed_fpm = -500.0;
+    conditions_.vref_kts = 140.0;
+    conditions_.on_ground = false;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 30.0, true);
+    EXPECT_EQ(phase, ForceSchedulePhase::LANDING);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, DetectsGoAroundWithHighThrust) {
+    conditions_.altitude_ft = 500.0;
+    conditions_.radar_altitude_ft = 500.0;
+    conditions_.airspeed_kts = 150.0;
+    conditions_.vertical_speed_fpm = 1500.0;
+    conditions_.thrust_setting_pct = 95.0;
+    conditions_.pitch_angle_deg = 12.0;
+    conditions_.on_ground = false;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 25.0, true);
+    EXPECT_EQ(phase, ForceSchedulePhase::GO_AROUND);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, DetectsTakeoffWithHighWeight) {
+    conditions_.altitude_ft = 800.0;
+    conditions_.radar_altitude_ft = 800.0;
+    conditions_.weight_lbs = 170000.0;
+    conditions_.airspeed_kts = 180.0;
+    conditions_.vertical_speed_fpm = 2000.0;
+    conditions_.thrust_setting_pct = 90.0;
+    conditions_.on_ground = false;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 10.0, false);
+    EXPECT_EQ(phase, ForceSchedulePhase::TAKEOFF);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, ApproachSpeedProfileDetection) {
+    conditions_.altitude_ft = 1500.0;
+    conditions_.radar_altitude_ft = 1500.0;
+    conditions_.airspeed_kts = 145.0;
+    conditions_.vertical_speed_fpm = -700.0;
+    conditions_.vref_kts = 140.0;
+    conditions_.on_ground = false;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 25.0, true);
+    EXPECT_TRUE(phase == ForceSchedulePhase::APPROACH || phase == ForceSchedulePhase::LANDING);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, GroundOperationsDetection) {
+    conditions_.altitude_ft = 100.0;
+    conditions_.airspeed_kts = 20.0;
+    conditions_.vertical_speed_fpm = 0.0;
+    conditions_.on_ground = true;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 10.0, false);
+    EXPECT_EQ(phase, ForceSchedulePhase::TAKEOFF);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, LandingRolloutDetection) {
+    conditions_.altitude_ft = 0.0;
+    conditions_.airspeed_kts = 80.0;
+    conditions_.vertical_speed_fpm = 0.0;
+    conditions_.on_ground = true;
+
+    auto phase = calibration_->detectFlightPhase(conditions_, 30.0, true);
+    EXPECT_EQ(phase, ForceSchedulePhase::LANDING);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, TransitionFromDescentToApproach) {
+    conditions_.altitude_ft = 4000.0;
+    conditions_.airspeed_kts = 200.0;
+    conditions_.vertical_speed_fpm = -800.0;
+    conditions_.on_ground = false;
+
+    auto phase_clean = calibration_->detectFlightPhase(conditions_, 0.0, false);
+    EXPECT_EQ(phase_clean, ForceSchedulePhase::DESCENT);
+
+    conditions_.altitude_ft = 2500.0;
+    auto phase_configured = calibration_->detectFlightPhase(conditions_, 20.0, true);
+    EXPECT_EQ(phase_configured, ForceSchedulePhase::APPROACH);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, FlapPositionAffectsPhaseDetection) {
+    conditions_.altitude_ft = 2000.0;
+    conditions_.airspeed_kts = 170.0;
+    conditions_.vertical_speed_fpm = -500.0;
+    conditions_.on_ground = false;
+
+    auto phase_clean = calibration_->detectFlightPhase(conditions_, 0.0, false);
+    auto phase_partial_flaps = calibration_->detectFlightPhase(conditions_, 15.0, false);
+    auto phase_full_flaps = calibration_->detectFlightPhase(conditions_, 30.0, true);
+
+    EXPECT_NE(phase_clean, phase_full_flaps);
+    EXPECT_EQ(phase_full_flaps, ForceSchedulePhase::APPROACH);
+}
+
+TEST_F(StickPusherPhaseDetectionTest, VrefSpeedInfluencesApproachDetection) {
+    conditions_.altitude_ft = 2000.0;
+    conditions_.vertical_speed_fpm = -600.0;
+    conditions_.vref_kts = 140.0;
+    conditions_.on_ground = false;
+
+    conditions_.airspeed_kts = 145.0;
+    auto phase_on_vref = calibration_->detectFlightPhase(conditions_, 25.0, true);
+    EXPECT_EQ(phase_on_vref, ForceSchedulePhase::APPROACH);
+
+    conditions_.airspeed_kts = 250.0;
+    auto phase_fast = calibration_->detectFlightPhase(conditions_, 0.0, false);
+    EXPECT_NE(phase_fast, ForceSchedulePhase::LANDING);
 }

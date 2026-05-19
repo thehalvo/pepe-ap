@@ -1230,24 +1230,177 @@ ForceSchedulePhase StickPusherForceCalibration::determineFlightPhase(
     double flap_position_deg,
     bool gear_extended) const {
 
-    // Simple phase determination logic
-    if (conditions.altitude_ft < 1000.0 && conditions.weight_lbs > aircraft_config_.mtow_lbs * 0.9) {
+    AP_REQUIREMENT_TRACE("DR-SP-01", "Stall warning thresholds configurable based on aircraft configuration");
+    AP_REQUIREMENT_TRACE("FR-SP-01", "Monitor angle of attack to identify approach to stall");
+    AP_REQUIREMENT_TRACE("FR-SP-02", "Monitor airspeed trends to identify approach to stall");
+
+    // Phase detection thresholds
+    constexpr double TAKEOFF_FLAP_MIN_DEG = 5.0;
+    constexpr double TAKEOFF_FLAP_MAX_DEG = 15.0;
+    constexpr double APPROACH_FLAP_MIN_DEG = 15.0;
+    constexpr double LANDING_FLAP_MIN_DEG = 25.0;
+    constexpr double CLIMB_VERTICAL_SPEED_THRESHOLD_FPM = 500.0;
+    constexpr double DESCENT_VERTICAL_SPEED_THRESHOLD_FPM = -300.0;
+    constexpr double LANDING_VERTICAL_SPEED_THRESHOLD_FPM = -200.0;
+    constexpr double GO_AROUND_THRUST_THRESHOLD_PCT = 85.0;
+    constexpr double GO_AROUND_PITCH_THRESHOLD_DEG = 10.0;
+    constexpr double INITIAL_CLIMB_ALT_FT = 1500.0;
+    constexpr double APPROACH_ALT_MAX_FT = 3000.0;
+    constexpr double LANDING_ALT_AGL_FT = 500.0;
+    constexpr double FINAL_APPROACH_ALT_AGL_FT = 200.0;
+    constexpr double CRUISE_ALT_MIN_FT = 5000.0;
+    constexpr double VREF_SPEED_MARGIN_FACTOR = 1.3;
+
+    // Ground operations detection
+    if (conditions.on_ground) {
+        if (conditions.airspeed_kts < 50.0) {
+            return ForceSchedulePhase::TAKEOFF;
+        }
+        if (conditions.vertical_speed_fpm < 50.0 && flap_position_deg > LANDING_FLAP_MIN_DEG) {
+            return ForceSchedulePhase::LANDING;
+        }
         return ForceSchedulePhase::TAKEOFF;
     }
 
-    if (gear_extended && flap_position_deg > 20.0) {
-        if (conditions.altitude_ft < 500.0) {
-            return ForceSchedulePhase::LANDING;
-        }
+    // Go around detection: high thrust, positive climb rate, gear/flaps in landing config
+    // This takes priority as it represents an immediate transition from approach/landing
+    bool high_thrust = conditions.thrust_setting_pct > GO_AROUND_THRUST_THRESHOLD_PCT;
+    bool climbing_from_approach = conditions.vertical_speed_fpm > CLIMB_VERTICAL_SPEED_THRESHOLD_FPM;
+    bool positive_pitch = conditions.pitch_angle_deg > GO_AROUND_PITCH_THRESHOLD_DEG;
+    bool in_landing_config = gear_extended && flap_position_deg > APPROACH_FLAP_MIN_DEG;
+    bool low_altitude = conditions.altitude_ft < APPROACH_ALT_MAX_FT;
+
+    if (high_thrust && climbing_from_approach && in_landing_config && low_altitude) {
+        return ForceSchedulePhase::GO_AROUND;
+    }
+    if (high_thrust && positive_pitch && in_landing_config &&
+        conditions.altitude_ft < INITIAL_CLIMB_ALT_FT) {
+        return ForceSchedulePhase::GO_AROUND;
+    }
+
+    // Takeoff phase detection
+    // Uses weight, altitude, flap configuration, and climb rate
+    double effective_altitude = conditions.radar_altitude_ft > 0 ?
+                                conditions.radar_altitude_ft : conditions.altitude_ft;
+    bool takeoff_weight = conditions.weight_lbs > aircraft_config_.mtow_lbs * 0.85;
+    bool takeoff_flaps = flap_position_deg >= TAKEOFF_FLAP_MIN_DEG &&
+                         flap_position_deg <= TAKEOFF_FLAP_MAX_DEG;
+    bool initial_climb_alt = effective_altitude < INITIAL_CLIMB_ALT_FT;
+    bool positive_climb = conditions.vertical_speed_fpm > 300.0;
+
+    if (takeoff_weight && takeoff_flaps && initial_climb_alt && positive_climb && !gear_extended) {
+        return ForceSchedulePhase::TAKEOFF;
+    }
+    if (effective_altitude < 500.0 && positive_climb &&
+        conditions.vertical_speed_fpm > CLIMB_VERTICAL_SPEED_THRESHOLD_FPM) {
+        return ForceSchedulePhase::TAKEOFF;
+    }
+
+    // Landing phase detection
+    // Considers altitude AGL, gear/flaps configuration, descent rate, and approach speed profile
+    bool landing_flaps = flap_position_deg >= LANDING_FLAP_MIN_DEG;
+    bool descending = conditions.vertical_speed_fpm < LANDING_VERTICAL_SPEED_THRESHOLD_FPM;
+    bool very_low_altitude = effective_altitude < LANDING_ALT_AGL_FT;
+    bool final_approach_altitude = effective_altitude < FINAL_APPROACH_ALT_AGL_FT;
+
+    // Approach speed profile check: airspeed should be near Vref
+    bool on_approach_speed = false;
+    if (conditions.vref_kts > 0) {
+        double vref_upper = conditions.vref_kts * VREF_SPEED_MARGIN_FACTOR;
+        double vref_lower = conditions.vref_kts * 0.95;
+        on_approach_speed = conditions.airspeed_kts >= vref_lower &&
+                           conditions.airspeed_kts <= vref_upper;
+    } else if (conditions.stall_speed_kts > 0) {
+        double estimated_vref = conditions.stall_speed_kts * VREF_SPEED_MARGIN_FACTOR;
+        double approach_upper = estimated_vref * 1.15;
+        double approach_lower = estimated_vref * 0.95;
+        on_approach_speed = conditions.airspeed_kts >= approach_lower &&
+                           conditions.airspeed_kts <= approach_upper;
+    }
+
+    // Landing phase: full landing configuration at low altitude
+    if (gear_extended && landing_flaps && final_approach_altitude) {
+        return ForceSchedulePhase::LANDING;
+    }
+    if (gear_extended && landing_flaps && very_low_altitude && descending) {
+        return ForceSchedulePhase::LANDING;
+    }
+    if (gear_extended && landing_flaps && very_low_altitude && on_approach_speed) {
+        return ForceSchedulePhase::LANDING;
+    }
+
+    // Approach phase detection
+    // Gear down with approach/landing flaps at moderate altitude
+    bool approach_flaps = flap_position_deg >= APPROACH_FLAP_MIN_DEG;
+    bool approach_altitude = conditions.altitude_ft < APPROACH_ALT_MAX_FT;
+    bool moderate_descent = conditions.vertical_speed_fpm < -100.0 &&
+                            conditions.vertical_speed_fpm > -1500.0;
+
+    if (gear_extended && approach_flaps && approach_altitude) {
+        return ForceSchedulePhase::APPROACH;
+    }
+    if (gear_extended && approach_flaps && moderate_descent && on_approach_speed) {
+        return ForceSchedulePhase::APPROACH;
+    }
+    // Approach without gear but with significant flaps and descent profile
+    if (!gear_extended && approach_flaps && approach_altitude && moderate_descent) {
         return ForceSchedulePhase::APPROACH;
     }
 
-    if (conditions.altitude_ft > 10000.0) {
+    // Climb phase detection
+    bool sustained_climb = conditions.vertical_speed_fpm > CLIMB_VERTICAL_SPEED_THRESHOLD_FPM;
+    bool clean_config = flap_position_deg < TAKEOFF_FLAP_MIN_DEG && !gear_extended;
+
+    if (sustained_climb && clean_config && conditions.altitude_ft < CRUISE_ALT_MIN_FT) {
+        return ForceSchedulePhase::CLIMB;
+    }
+    if (sustained_climb && conditions.altitude_ft > INITIAL_CLIMB_ALT_FT &&
+        conditions.altitude_ft < CRUISE_ALT_MIN_FT) {
+        return ForceSchedulePhase::CLIMB;
+    }
+
+    // Descent phase detection
+    bool sustained_descent = conditions.vertical_speed_fpm < DESCENT_VERTICAL_SPEED_THRESHOLD_FPM;
+    bool above_approach = conditions.altitude_ft > APPROACH_ALT_MAX_FT;
+
+    if (sustained_descent && clean_config && above_approach) {
+        return ForceSchedulePhase::DESCENT;
+    }
+    if (sustained_descent && conditions.altitude_ft > APPROACH_ALT_MAX_FT) {
+        return ForceSchedulePhase::DESCENT;
+    }
+
+    // Cruise phase detection
+    // Level flight at altitude with clean configuration
+    bool level_flight = std::abs(conditions.vertical_speed_fpm) < 200.0;
+    bool at_cruise_altitude = conditions.altitude_ft >= CRUISE_ALT_MIN_FT;
+
+    if (at_cruise_altitude && clean_config && level_flight) {
+        return ForceSchedulePhase::CRUISE;
+    }
+    if (at_cruise_altitude && level_flight) {
         return ForceSchedulePhase::CRUISE;
     }
 
-    // TODO: Add more sophisticated phase detection
+    // Transitional states default to the most conservative applicable phase
+    if (conditions.altitude_ft < APPROACH_ALT_MAX_FT && gear_extended) {
+        return ForceSchedulePhase::APPROACH;
+    }
+    if (conditions.altitude_ft < INITIAL_CLIMB_ALT_FT && positive_climb) {
+        return ForceSchedulePhase::CLIMB;
+    }
+    if (sustained_descent) {
+        return ForceSchedulePhase::DESCENT;
+    }
+
     return ForceSchedulePhase::CRUISE;
+}
+
+ForceSchedulePhase StickPusherForceCalibration::detectFlightPhase(
+    const FlightConditionParameters& conditions,
+    double flap_position_deg,
+    bool gear_extended) const {
+    return determineFlightPhase(conditions, flap_position_deg, gear_extended);
 }
 
 std::unique_ptr<StickPusherForceCalibration> createForceCalibration(

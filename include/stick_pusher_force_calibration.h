@@ -11,6 +11,10 @@ namespace ap {
 
 /**
  * @brief Flight condition parameters affecting stick pusher force calibration
+ *
+ * @requirement [DR-SP-01] Stall warning thresholds configurable based on aircraft configuration
+ * @requirement [FR-SP-01] Monitor angle of attack to identify approach to stall and stall events
+ * @requirement [FR-SP-02] Monitor airspeed trends to identify approach to stall and stall events
  */
 struct FlightConditionParameters {
     double altitude_ft;           // Pressure altitude in feet
@@ -23,6 +27,16 @@ struct FlightConditionParameters {
     double crosswind_component_kt; // Crosswind component in knots
     double ice_accretion_factor; // Ice contamination factor (0.0-1.0)
 
+    // Phase detection parameters for sophisticated flight phase determination
+    double airspeed_kts;          // Current indicated airspeed in knots
+    double vertical_speed_fpm;    // Vertical speed in feet per minute (positive = climbing)
+    double thrust_setting_pct;    // Engine thrust setting percentage (0 to 100)
+    double vref_kts;              // Reference landing speed (Vref) in knots
+    double stall_speed_kts;       // Current stall speed for configuration in knots
+    double radar_altitude_ft;     // Radar altitude in feet above ground level
+    double pitch_angle_deg;       // Current pitch angle in degrees
+    bool on_ground;               // Aircraft on ground indicator
+
     FlightConditionParameters()
         : altitude_ft(0.0),
           temperature_c(15.0),
@@ -32,7 +46,15 @@ struct FlightConditionParameters {
           load_factor_g(1.0),
           engine_failure(false),
           crosswind_component_kt(0.0),
-          ice_accretion_factor(0.0) {}
+          ice_accretion_factor(0.0),
+          airspeed_kts(0.0),
+          vertical_speed_fpm(0.0),
+          thrust_setting_pct(0.0),
+          vref_kts(0.0),
+          stall_speed_kts(0.0),
+          radar_altitude_ft(0.0),
+          pitch_angle_deg(0.0),
+          on_ground(false) {}
 };
 
 /**
@@ -195,6 +217,27 @@ public:
      * @return Format string ("csv", "xml", or "unknown")
      */
     static std::string detectFileFormat(const std::string& filename);
+
+    /**
+     * @brief Detect current flight phase based on conditions
+     *
+     * Provides sophisticated phase detection considering flap position,
+     * approach speed profiles, landing configuration, vertical speed,
+     * and thrust settings.
+     *
+     * @param conditions Current flight condition parameters
+     * @param flap_position_deg Current flap position in degrees
+     * @param gear_extended Whether landing gear is extended
+     * @return Detected flight phase
+     *
+     * @requirement [DR-SP-01] Stall warning thresholds configurable based on aircraft configuration
+     * @requirement [FR-SP-01] Monitor angle of attack to identify approach to stall
+     * @requirement [FR-SP-02] Monitor airspeed trends to identify approach to stall
+     */
+    ForceSchedulePhase detectFlightPhase(
+        const FlightConditionParameters& conditions,
+        double flap_position_deg,
+        bool gear_extended) const;
 
 private:
     // Aircraft configuration
