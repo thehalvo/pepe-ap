@@ -1375,10 +1375,8 @@ private:
         }
     } pitch_rate_trend_monitor_;
     
-    // Deep stall prevention for T-tail aircraft
+    // Deep stall prevention for T-tail aircraft per DR-SP-01
     bool is_t_tail_aircraft_;              // Whether aircraft has T-tail configuration
-    double deep_stall_pitch_threshold_;    // Pitch angle threshold for deep stall (legacy, use specification)
-    double deep_stall_recovery_pitch_rate_; // Required pitch rate for recovery (legacy, use specification)
     bool deep_stall_detected_;             // Current deep stall status
     std::unique_ptr<DeepStallThresholdSpecification> deep_stall_specification_;  // Configurable threshold specification
     mutable DeepStallDetectionResult last_deep_stall_result_;  // Latest detection result
