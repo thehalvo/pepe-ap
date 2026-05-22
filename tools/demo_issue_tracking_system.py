@@ -4,14 +4,20 @@ Demo Issue/Anomaly Tracking System for DO-178C Compliance
 
 This demonstration script shows the complete issue/anomaly tracking system
 in action, including:
-- Issue creation and lifecycle management
-- Compliance validation
-- Integration with certification framework
-- Report generation
-- Certification readiness assessment
+    Issue creation and lifecycle management
+    Compliance validation
+    Integration with certification framework
+    Live issue tracker integration (Jira, GitHub, Azure DevOps)
+    Report generation
+    Certification readiness assessment
+
+Requirements Addressed:
+    CR-DEL-04: Issue and Anomaly Log with no open catastrophic or hazardous defects at release
+    VR-FEP-06: No open critical anomalies of Category 1 or Category 2 at final release
 
 Usage:
     python3 demo_issue_tracking_system.py --output-dir demo_reports
+    python3 demo_issue_tracking_system.py --mode live-demo --tracker-type jira
 """
 
 import argparse
@@ -20,13 +26,23 @@ import os
 import sys
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import Dict, List
+from typing import Dict, List, Optional
 import uuid
 import random
 
-# Import the certification issue reporter
 sys.path.append(str(Path(__file__).parent))
-from certification_issue_reporter import CertificationIssueReporter
+from certification_issue_reporter import CertificationIssueReporter, LIVE_TRACKER_AVAILABLE
+
+if LIVE_TRACKER_AVAILABLE:
+    from live_issue_tracker_integration import (
+        LiveIssueTrackerManager,
+        JiraClient,
+        GitHubIssuesClient,
+        AzureDevOpsClient,
+        TrackerIssue,
+        IssueSeverity,
+        IssueStatus
+    )
 
 def generate_demo_issues() -> List[Dict]:
     """Generate realistic demo issues for the autopilot system"""
@@ -297,7 +313,7 @@ def run_demo_scenario():
 def create_sample_issue_file(output_file: str):
     """Create a sample issues file for testing"""
     demo_issues = generate_demo_issues()
-    
+
     sample_data = {
         "metadata": {
             "project_name": "Autopilot_System_Demo",
@@ -307,56 +323,344 @@ def create_sample_issue_file(output_file: str):
         },
         "issues": demo_issues
     }
-    
+
     with open(output_file, 'w') as f:
         json.dump(sample_data, f, indent=2)
-    
+
     print(f"Sample issues file created: {output_file}")
     print(f"Use this file with: python3 certification_issue_reporter.py --input-file {output_file}")
+
+
+def create_sample_tracker_config(output_file: str, tracker_type: str = "jira"):
+    """Create a sample tracker configuration file for live integration"""
+    if tracker_type == "jira":
+        config = {
+            "trackers": [
+                {
+                    "name": "jira_autopilot",
+                    "type": "jira",
+                    "base_url": "https://your-company.atlassian.net",
+                    "api_token": "YOUR_JIRA_API_TOKEN",
+                    "project_key": "AP",
+                    "user_email": "your.email@company.com",
+                    "custom_field_mappings": {
+                        "dal_level": "customfield_10001",
+                        "requirement_id": "customfield_10002",
+                        "verification_evidence": "customfield_10003",
+                        "root_cause_analysis": "customfield_10004",
+                        "affects_certification": "customfield_10005"
+                    }
+                }
+            ]
+        }
+    elif tracker_type == "github":
+        config = {
+            "trackers": [
+                {
+                    "name": "github_autopilot",
+                    "type": "github",
+                    "owner": "your-org",
+                    "repo": "autopilot-system",
+                    "api_token": "YOUR_GITHUB_TOKEN"
+                }
+            ]
+        }
+    elif tracker_type == "azure_devops":
+        config = {
+            "trackers": [
+                {
+                    "name": "azure_autopilot",
+                    "type": "azure_devops",
+                    "organization": "your-org",
+                    "project": "Autopilot",
+                    "api_token": "YOUR_AZURE_PAT"
+                }
+            ]
+        }
+    else:
+        config = {
+            "trackers": [
+                {
+                    "name": "jira_main",
+                    "type": "jira",
+                    "base_url": "https://company.atlassian.net",
+                    "api_token": "JIRA_TOKEN",
+                    "project_key": "AP",
+                    "user_email": "user@company.com"
+                },
+                {
+                    "name": "github_issues",
+                    "type": "github",
+                    "owner": "company",
+                    "repo": "autopilot",
+                    "api_token": "GITHUB_TOKEN"
+                }
+            ]
+        }
+
+    with open(output_file, 'w') as f:
+        json.dump(config, f, indent=2)
+
+    print(f"Sample tracker config created: {output_file}")
+    print(f"Edit the file with your actual credentials and run:")
+    print(f"  python3 certification_issue_reporter.py --tracker-config {output_file}")
+
+
+def demo_live_tracker_integration(tracker_type: str, output_dir: str):
+    """Demonstrate live issue tracker integration capabilities"""
+    if not LIVE_TRACKER_AVAILABLE:
+        print("Live tracker integration module not available.")
+        print("Ensure live_issue_tracker_integration.py is in the tools directory.")
+        return False
+
+    print("Live Issue Tracker Integration Demo")
+    print("=" * 60)
+    print()
+
+    print("1. Supported Issue Trackers:")
+    print("   a) Jira (Atlassian Cloud and Server)")
+    print("   b) GitHub Issues")
+    print("   c) Azure DevOps (Azure Boards)")
+    print()
+
+    print("2. Key Integration Features:")
+    print("   a) Real-time issue synchronization via REST APIs")
+    print("   b) DO-178C severity mapping from native tracker priorities")
+    print("   c) Automatic certification blocking issue detection")
+    print("   d) Bidirectional status synchronization")
+    print("   e) Audit trail generation for compliance evidence")
+    print()
+
+    print("3. DO-178C Severity Mapping:")
+    print("   Jira/Azure Priority    ->    DO-178C Severity")
+    print("   Blocker/Critical       ->    CATASTROPHIC")
+    print("   Highest/High           ->    HAZARDOUS")
+    print("   Major/Medium           ->    MAJOR")
+    print("   Minor/Low              ->    MINOR")
+    print("   Trivial/Lowest         ->    NO_EFFECT")
+    print()
+
+    print("4. Certification Blocking Detection:")
+    print("   The system automatically identifies issues that block certification:")
+    print("   a) Open CATASTROPHIC severity issues")
+    print("   b) Open HAZARDOUS severity issues")
+    print("   c) Issues with certification-blocker labels/tags")
+    print("   d) Issues affecting certification artifacts")
+    print()
+
+    print("5. Sample API Usage:")
+    print()
+    print("   # Jira Integration")
+    print("   from live_issue_tracker_integration import JiraClient")
+    print("   client = JiraClient(")
+    print("       base_url='https://company.atlassian.net',")
+    print("       api_token='your_token',")
+    print("       project_key='AP',")
+    print("       user_email='user@company.com'")
+    print("   )")
+    print("   success, msg = client.test_connection()")
+    print("   issues = client.fetch_issues()")
+    print("   blocking = client.get_certification_blocking_issues()")
+    print("   ready, details = client.check_certification_readiness()")
+    print()
+
+    print("   # GitHub Integration")
+    print("   from live_issue_tracker_integration import GitHubIssuesClient")
+    print("   client = GitHubIssuesClient(")
+    print("       owner='your-org',")
+    print("       repo='autopilot',")
+    print("       api_token='ghp_xxxx'")
+    print("   )")
+    print()
+
+    print("   # Azure DevOps Integration")
+    print("   from live_issue_tracker_integration import AzureDevOpsClient")
+    print("   client = AzureDevOpsClient(")
+    print("       organization='your-org',")
+    print("       project='Autopilot',")
+    print("       api_token='your_pat'")
+    print("   )")
+    print()
+
+    print("6. Multi-Tracker Manager:")
+    print("   from live_issue_tracker_integration import LiveIssueTrackerManager")
+    print("   manager = LiveIssueTrackerManager()")
+    print("   manager.register_client('jira', jira_client)")
+    print("   manager.register_client('github', github_client)")
+    print("   all_issues = manager.fetch_all_issues()")
+    print("   ready, details = manager.check_overall_certification_readiness()")
+    print()
+
+    config_file = os.path.join(output_dir, f"tracker_config_{tracker_type}.json")
+    os.makedirs(output_dir, exist_ok=True)
+    create_sample_tracker_config(config_file, tracker_type)
+
+    print(f"7. Generated sample configuration: {config_file}")
+    print()
+
+    print("8. CLI Usage with Live Tracker:")
+    print(f"   python3 certification_issue_reporter.py \\")
+    print(f"       --tracker-config {config_file} \\")
+    print(f"       --output-dir {output_dir} \\")
+    print(f"       --real-time-check")
+    print()
+
+    print("9. Integration with Certification Pipeline:")
+    print("   The live tracker integration can be used in CI/CD pipelines to:")
+    print("   a) Block certification builds if open critical issues exist")
+    print("   b) Generate real-time compliance reports")
+    print("   c) Sync issue status with certification artifacts")
+    print("   d) Provide audit evidence for DO-178C reviews")
+    print()
+
+    print("Demo completed successfully.")
+    return True
+
+
+def demo_certification_workflow(output_dir: str):
+    """Demonstrate full certification workflow with issue tracking"""
+    print("DO-178C Certification Workflow Demo")
+    print("=" * 60)
+    print()
+
+    print("1. Initializing Issue/Anomaly Tracking System...")
+    reporter = CertificationIssueReporter("Autopilot_System_Demo")
+
+    print("2. Loading demonstration issues...")
+    demo_issues = generate_demo_issues()
+    reporter.issues = demo_issues
+    print(f"   Loaded {len(demo_issues)} demonstration issues")
+
+    print("\n3. Calculating issue metrics...")
+    metrics = reporter.calculate_metrics()
+    print(f"   Total Issues: {metrics.total_issues}")
+    print(f"   Open Issues: {metrics.open_issues}")
+    print(f"   Closed Issues: {metrics.closed_issues}")
+    print(f"   Critical Issues: {metrics.catastrophic_issues + metrics.hazardous_issues}")
+    print(f"   Compliance Rate: {metrics.certification_compliance_rate:.1f}%")
+
+    print("\n4. Performing compliance validation...")
+    compliance_checks = reporter.perform_compliance_checks()
+    passed_checks = [c for c in compliance_checks if c.result == "PASS"]
+    failed_checks = [c for c in compliance_checks if c.result == "FAIL"]
+    warning_checks = [c for c in compliance_checks if c.result == "WARNING"]
+
+    print(f"   Passed: {len(passed_checks)}")
+    print(f"   Failed: {len(failed_checks)}")
+    print(f"   Warnings: {len(warning_checks)}")
+
+    overall_compliant = len(failed_checks) == 0
+    print(f"\n5. Certification Readiness: {'COMPLIANT' if overall_compliant else 'NON-COMPLIANT'}")
+
+    if failed_checks:
+        print("   Failed Compliance Checks:")
+        for check in failed_checks:
+            print(f"   - {check.check_name}: {check.details}")
+
+    print(f"\n6. Issue Analysis by Category:")
+    for category, count in sorted(metrics.issues_by_category.items()):
+        print(f"   {category}: {count}")
+
+    print(f"\n7. Issue Analysis by Component:")
+    for component, count in sorted(metrics.issues_by_component.items()):
+        print(f"   {component}: {count}")
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    print(f"\n8. Generating certification reports in '{output_dir}'...")
+    if reporter.generate_certification_package(output_dir):
+        print("   Certification package generated successfully")
+
+        report_files = []
+        for file_path in Path(output_dir).rglob("*"):
+            if file_path.is_file():
+                report_files.append(str(file_path))
+
+        print(f"   Generated {len(report_files)} report files:")
+        for file_path in sorted(report_files):
+            file_size = Path(file_path).stat().st_size
+            print(f"   {file_path} ({file_size:,} bytes)")
+
+    print(f"\n9. Certification Recommendations:")
+    if overall_compliant:
+        print("   System is ready for certification submission")
+        print("   All critical issues have been resolved")
+        print("   Issue tracking demonstrates effective quality assurance")
+    else:
+        print("   Address failed compliance checks before certification")
+        print("   Ensure all critical issues are properly resolved")
+        print("   Complete verification evidence for all resolved issues")
+
+    return overall_compliant
 
 def main():
     parser = argparse.ArgumentParser(
         description="Demo Issue/Anomaly Tracking System for DO-178C Compliance"
     )
-    
+
     parser.add_argument(
         "--mode",
-        choices=["demo", "sample"],
+        choices=["demo", "sample", "live-demo", "tracker-config", "workflow"],
         default="demo",
-        help="Run mode: demo (full demonstration) or sample (create sample file)"
+        help="Run mode: demo (full static demo), sample (create sample file), live-demo (show live tracker integration), tracker-config (generate tracker config), workflow (certification workflow demo)"
     )
-    
+
     parser.add_argument(
         "--output-dir",
         default="demo_reports",
         help="Output directory for demonstration reports"
     )
-    
+
     parser.add_argument(
         "--sample-file",
         default="sample_issues.json",
         help="Sample issues file name (for sample mode)"
     )
-    
+
+    parser.add_argument(
+        "--tracker-type",
+        choices=["jira", "github", "azure_devops", "multi"],
+        default="jira",
+        help="Tracker type for config generation or live demo"
+    )
+
     args = parser.parse_args()
-    
+
     if args.mode == "sample":
         create_sample_issue_file(args.sample_file)
         return 0
-    
-    # Run full demonstration
+
+    if args.mode == "tracker-config":
+        os.makedirs(args.output_dir, exist_ok=True)
+        config_file = os.path.join(args.output_dir, f"tracker_config_{args.tracker_type}.json")
+        create_sample_tracker_config(config_file, args.tracker_type)
+        return 0
+
+    if args.mode == "live-demo":
+        os.makedirs(args.output_dir, exist_ok=True)
+        success = demo_live_tracker_integration(args.tracker_type, args.output_dir)
+        return 0 if success else 1
+
+    if args.mode == "workflow":
+        os.makedirs(args.output_dir, exist_ok=True)
+        compliant = demo_certification_workflow(args.output_dir)
+        print(f"\nWorkflow demo completed.")
+        print(f"Reports generated in: {args.output_dir}")
+        print(f"Certification status: {'READY' if compliant else 'NEEDS_WORK'}")
+        return 0 if compliant else 1
+
     try:
         os.makedirs(args.output_dir, exist_ok=True)
         compliant = run_demo_scenario()
-        
-        print(f"\n🎯 Demo completed successfully!")
-        print(f"📁 Reports generated in: {args.output_dir}")
-        print(f"📊 Certification status: {'READY' if compliant else 'NEEDS_WORK'}")
-        
+
+        print(f"\nDemo completed successfully!")
+        print(f"Reports generated in: {args.output_dir}")
+        print(f"Certification status: {'READY' if compliant else 'NEEDS_WORK'}")
+
         return 0 if compliant else 1
-        
+
     except Exception as e:
-        print(f"❌ Demo failed: {e}")
+        print(f"Demo failed: {e}")
         import traceback
         traceback.print_exc()
         return 1

@@ -2,20 +2,28 @@
 """
 Certification Issue Reporter for DO-178C Compliance
 
-This tool generates comprehensive issue and anomaly reports for certification submission,
+This tool generates issue and anomaly reports for certification submission,
 ensuring compliance with DO-178C requirements for issue tracking and resolution.
 
 Key Features:
-- Comprehensive issue analysis and reporting
-- Certification compliance validation
-- Integration with existing certification tools
-- Multi-format output (JSON, CSV, XML, PDF)
-- Automated compliance checking
-- Issue metrics and trend analysis
+    Issue analysis and reporting
+    Certification compliance validation
+    Integration with existing certification tools
+    Live issue tracker integration (Jira, GitHub, Azure DevOps)
+    Multi-format output (JSON, CSV, XML, PDF)
+    Automated compliance checking
+    Issue metrics and trend analysis
+
+Requirements Addressed:
+    CR-DEL-04: Issue and Anomaly Log with no open catastrophic or hazardous defects at release
+    VR-FEP-06: No open critical anomalies of Category 1 or Category 2 at final release
 
 Usage:
     python3 certification_issue_reporter.py --input-file issues.json --output-dir reports --format pdf
-    
+
+Live Tracker Usage:
+    python3 certification_issue_reporter.py --tracker-config tracker_config.json --output-dir reports --format all
+
 Example:
     python3 tools/certification_issue_reporter.py --source-dir src --issues-file issues.json --output-dir certification_reports --project-name "Autopilot_System"
 """
@@ -33,6 +41,21 @@ from datetime import datetime, timedelta
 from collections import defaultdict, Counter
 import subprocess
 import tempfile
+
+try:
+    from live_issue_tracker_integration import (
+        LiveIssueTrackerManager,
+        JiraClient,
+        GitHubIssuesClient,
+        AzureDevOpsClient,
+        create_client_from_config,
+        TrackerIssue,
+        IssueSeverity as TrackerSeverity,
+        IssueStatus as TrackerStatus
+    )
+    LIVE_TRACKER_AVAILABLE = True
+except ImportError:
+    LIVE_TRACKER_AVAILABLE = False
 
 @dataclass
 class IssueMetrics:
@@ -124,7 +147,6 @@ class CertificationIssueReporter:
             with open(filepath, 'r', newline='') as csvfile:
                 reader = csv.DictReader(csvfile)
                 for row in reader:
-                    # Convert CSV row to issue format
                     issue = {
                         'issue_id': row.get('issue_id', ''),
                         'title': row.get('title', ''),
@@ -144,12 +166,159 @@ class CertificationIssueReporter:
                         'affects_certification_artifacts': row.get('affects_certification_artifacts', 'false').lower() == 'true'
                     }
                     issues.append(issue)
-            
+
             self.issues = issues
             return True
         except Exception as e:
             print(f"Error loading issues from CSV {filepath}: {e}")
             return False
+
+    def load_issues_from_live_tracker(self, tracker_config: Dict[str, Any]) -> bool:
+        """
+        Load issues from live issue tracker (Jira, GitHub, Azure DevOps)
+
+        Args:
+            tracker_config: Configuration dictionary containing tracker settings
+                For Jira: {type: 'jira', base_url, api_token, project_key, user_email}
+                For GitHub: {type: 'github', owner, repo, api_token}
+                For Azure DevOps: {type: 'azure_devops', organization, project, api_token}
+
+        Returns:
+            True if issues were loaded successfully, False otherwise
+        """
+        if not LIVE_TRACKER_AVAILABLE:
+            print("Error: Live tracker integration module not available")
+            print("Ensure live_issue_tracker_integration.py is in the same directory")
+            return False
+
+        try:
+            client = create_client_from_config(tracker_config)
+            if not client:
+                print(f"Error: Could not create client for tracker type: {tracker_config.get('type')}")
+                return False
+
+            success, message = client.test_connection()
+            if not success:
+                print(f"Error: Connection failed: {message}")
+                return False
+
+            print(f"Connected to tracker: {message}")
+
+            tracker_issues = client.fetch_issues()
+            print(f"Fetched {len(tracker_issues)} issues from live tracker")
+
+            self.issues = [issue.to_certification_format() for issue in tracker_issues]
+
+            self._live_tracker_client = client
+            self._live_tracker_config = tracker_config
+
+            return True
+
+        except Exception as e:
+            print(f"Error loading issues from live tracker: {e}")
+            return False
+
+    def load_issues_from_multiple_trackers(self, config_file: str) -> bool:
+        """
+        Load issues from multiple live issue trackers using a configuration file
+
+        Args:
+            config_file: Path to JSON configuration file with tracker definitions
+
+        Config file format:
+            {
+                "trackers": [
+                    {"name": "jira_main", "type": "jira", "base_url": "...", ...},
+                    {"name": "github_repo", "type": "github", "owner": "...", ...}
+                ]
+            }
+
+        Returns:
+            True if issues were loaded from at least one tracker
+        """
+        if not LIVE_TRACKER_AVAILABLE:
+            print("Error: Live tracker integration module not available")
+            return False
+
+        try:
+            with open(config_file, 'r') as f:
+                config = json.load(f)
+        except Exception as e:
+            print(f"Error loading tracker config: {e}")
+            return False
+
+        manager = LiveIssueTrackerManager()
+
+        for tracker_config in config.get('trackers', []):
+            name = tracker_config.get('name', tracker_config.get('type', 'unknown'))
+            client = create_client_from_config(tracker_config)
+            if client:
+                if manager.register_client(name, client):
+                    print(f"Registered tracker: {name}")
+                else:
+                    print(f"Warning: Could not connect to tracker: {name}")
+
+        if not manager.clients:
+            print("Error: No trackers connected")
+            return False
+
+        all_issues = manager.fetch_all_issues()
+        print(f"Fetched {len(all_issues)} total issues from {len(manager.clients)} trackers")
+
+        self.issues = [issue.to_certification_format() for issue in all_issues]
+
+        self._live_tracker_manager = manager
+
+        return True
+
+    def refresh_from_live_tracker(self) -> bool:
+        """
+        Refresh issues from the previously configured live tracker
+
+        Returns:
+            True if refresh was successful
+        """
+        if hasattr(self, '_live_tracker_manager') and self._live_tracker_manager:
+            all_issues = self._live_tracker_manager.fetch_all_issues()
+            self.issues = [issue.to_certification_format() for issue in all_issues]
+            print(f"Refreshed {len(self.issues)} issues from live trackers")
+            return True
+
+        if hasattr(self, '_live_tracker_client') and self._live_tracker_client:
+            tracker_issues = self._live_tracker_client.fetch_issues()
+            self.issues = [issue.to_certification_format() for issue in tracker_issues]
+            print(f"Refreshed {len(self.issues)} issues from live tracker")
+            return True
+
+        print("No live tracker configured. Use load_issues_from_live_tracker first.")
+        return False
+
+    def get_real_time_certification_status(self) -> Tuple[bool, str]:
+        """
+        Get real-time certification status by refreshing from live tracker
+
+        Returns:
+            Tuple of (is_ready, status_details)
+        """
+        if hasattr(self, '_live_tracker_manager') and self._live_tracker_manager:
+            return self._live_tracker_manager.check_overall_certification_readiness()
+
+        if hasattr(self, '_live_tracker_client') and self._live_tracker_client:
+            return self._live_tracker_client.check_certification_readiness()
+
+        self.refresh_from_live_tracker() if hasattr(self, '_live_tracker_client') else None
+
+        compliance_checks = self.perform_compliance_checks()
+        failed_checks = [c for c in compliance_checks if c.result == "FAIL"]
+
+        if not failed_checks:
+            return True, "Certification ready based on static issue data"
+
+        details = [f"Found {len(failed_checks)} compliance failures:"]
+        for check in failed_checks:
+            details.append(f"  {check.check_name}: {check.details}")
+
+        return False, "\n".join(details)
     
     def calculate_metrics(self) -> IssueMetrics:
         """Calculate comprehensive issue metrics"""
@@ -567,43 +736,51 @@ def main():
     parser = argparse.ArgumentParser(
         description="Generate DO-178C Issue/Anomaly Compliance Reports"
     )
-    
-    parser.add_argument(
+
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument(
         "--input-file",
-        required=True,
         help="Input file containing issues (JSON or CSV format)"
     )
-    
+    input_group.add_argument(
+        "--tracker-config",
+        help="JSON configuration file for live issue tracker integration"
+    )
+
     parser.add_argument(
         "--output-dir",
         default="certification_reports",
         help="Output directory for reports"
     )
-    
+
     parser.add_argument(
         "--project-name",
         default="Autopilot_System",
         help="Project name for reports"
     )
-    
+
     parser.add_argument(
         "--format",
         choices=["json", "csv", "txt", "all"],
         default="all",
         help="Output format"
     )
-    
+
     parser.add_argument(
         "--compliance-rules",
         help="JSON file containing custom compliance rules"
     )
-    
+
+    parser.add_argument(
+        "--real-time-check",
+        action="store_true",
+        help="Perform real-time certification readiness check (requires tracker-config)"
+    )
+
     args = parser.parse_args()
-    
-    # Initialize reporter
+
     reporter = CertificationIssueReporter(args.project_name)
-    
-    # Load custom compliance rules if provided
+
     if args.compliance_rules:
         try:
             with open(args.compliance_rules, 'r') as f:
@@ -611,24 +788,48 @@ def main():
                 reporter.compliance_rules.update(custom_rules)
         except Exception as e:
             print(f"Warning: Could not load compliance rules: {e}")
-    
-    # Load issues
-    input_file = Path(args.input_file)
-    if not input_file.exists():
-        print(f"Error: Input file {args.input_file} does not exist")
-        return 1
-    
-    if input_file.suffix.lower() == '.json':
-        if not reporter.load_issues_from_json(args.input_file):
-            print("Failed to load issues from JSON file")
+
+    if args.tracker_config:
+        if not LIVE_TRACKER_AVAILABLE:
+            print("Error: Live tracker integration module not available")
+            print("Ensure live_issue_tracker_integration.py is in the tools directory")
             return 1
-    elif input_file.suffix.lower() == '.csv':
-        if not reporter.load_issues_from_csv(args.input_file):
-            print("Failed to load issues from CSV file")
+
+        config_path = Path(args.tracker_config)
+        if not config_path.exists():
+            print(f"Error: Tracker config file {args.tracker_config} does not exist")
             return 1
-    else:
-        print("Error: Input file must be JSON or CSV format")
-        return 1
+
+        print(f"Loading issues from live tracker(s) using config: {args.tracker_config}")
+        if not reporter.load_issues_from_multiple_trackers(args.tracker_config):
+            print("Failed to load issues from live trackers")
+            return 1
+
+        if args.real_time_check:
+            print("\nPerforming real-time certification readiness check...")
+            ready, details = reporter.get_real_time_certification_status()
+            print(f"\nCertification Status: {'READY' if ready else 'NOT READY'}")
+            print(details)
+            if not ready:
+                return 1
+
+    elif args.input_file:
+        input_file = Path(args.input_file)
+        if not input_file.exists():
+            print(f"Error: Input file {args.input_file} does not exist")
+            return 1
+
+        if input_file.suffix.lower() == '.json':
+            if not reporter.load_issues_from_json(args.input_file):
+                print("Failed to load issues from JSON file")
+                return 1
+        elif input_file.suffix.lower() == '.csv':
+            if not reporter.load_issues_from_csv(args.input_file):
+                print("Failed to load issues from CSV file")
+                return 1
+        else:
+            print("Error: Input file must be JSON or CSV format")
+            return 1
     
     print(f"Loaded {len(reporter.issues)} issues for analysis")
     
