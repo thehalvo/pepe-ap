@@ -713,7 +713,185 @@ The following certification evidence is generated:
 
 ---
 
-## 14. Glossary
+## 14. Hardware Verification Test Execution and Evidence Aggregation
+
+### 14.1 Overview
+
+This section documents the implementation of hardware verification test execution with automated pass/fail evidence recording and certification evidence aggregation for DO-254 compliance.
+
+**Requirements Addressed:**
+- CR-HW-01: Custom hardware boards shall align with DO-254 guidelines for Level A/B
+- CR-HW-02: Hardware requirements shall be traceable to system requirements
+- CR-HW-03: Hardware design verification shall demonstrate compliance
+- CR-DEL-01: Requirements Traceability Matrix showing coverage
+- CR-DEL-04: Issue/Anomaly Log with no open catastrophic/hazardous defects
+- VR-FCC-01: Lab and HIL tests demonstrating functional modes under fault conditions
+- VR-FCC-03: Latency tests confirming 20 ms cycle time under worst case loads
+- VR-FCC-04: Fault injection tests demonstrating correct channel failover
+- VR-SIF-01: HIL testing injecting sensor drift, spikes, and dropouts
+
+### 14.2 Hardware Verification Test Executor
+
+The `HardwareVerificationTestExecutor` class provides automated execution of hardware verification tests with evidence generation:
+
+```cpp
+#include "hardware_verification_test_executor.h"
+
+// Create DAL A compliant test executor
+auto executor = HardwareVerificationTestExecutorFactory::createDALAExecutor(
+    "./certification/hardware_verification");
+
+// Register test procedure
+auto procedure = HardwareVerificationTestExecutorFactory::createARINC429TestProcedure(
+    "SIB-ARINC-001", 4);
+executor->registerTestProcedure(procedure);
+
+// Execute test
+auto result = executor->executeTest(
+    procedure.procedure_id,
+    "TEST-RUN-001",
+    TestEnvironment::HIL,
+    "Test Engineer");
+
+// Record step results
+HardwareTestStepResult step;
+step.step_id = "STEP-001";
+step.step_number = 1;
+step.status = HardwareTestStatus::PASSED;
+step.start_time = std::chrono::system_clock::now();
+step.end_time = std::chrono::system_clock::now();
+
+HardwareTestResultDetail measurement;
+measurement.measurement_name = "Bit Rate";
+measurement.measurement_unit = "kbps";
+measurement.measured_value = 100.0;
+measurement.expected_min = 99.0;
+measurement.expected_max = 101.0;
+measurement.within_limits = true;
+step.measurements.push_back(measurement);
+
+executor->recordStepResult("TEST-RUN-001", step);
+
+// Finalize and generate evidence
+auto final_result = executor->finalizeTest("TEST-RUN-001", "Witness Engineer");
+
+// Generate result files automatically
+// Output: test_results/TEST-RUN-001_result.json
+// Output: reports/TEST-RUN-001_report.html
+```
+
+Key features:
+- Test procedure registration and management
+- Step by step test execution tracking
+- Measurement recording with limit checking
+- Automatic JSON result file generation
+- HTML report generation for review
+- Requirements traceability linking
+- Witness signature tracking for DAL A
+
+### 14.3 Hardware Evidence Aggregator
+
+The `HardwareEvidenceAggregator` class collects all hardware verification evidence for certification submission:
+
+```cpp
+#include "hardware_evidence_aggregator.h"
+
+// Create integrated aggregator with compliance tracking
+auto aggregator = HardwareEvidenceAggregatorFactory::createIntegratedAggregator(
+    "./certification/evidence",
+    compliance_tracker,
+    evidence_database);
+
+// Collect test suite results
+auto pass_fail_records = aggregator->collectSuiteResults(suite_result);
+
+// Collect design artifacts
+aggregator->collectEvidenceFile(
+    "./schematics/SIB-001.json",
+    DO254EvidenceCategory::HARDWARE_DESIGN,
+    "Air Data Interface Schematic",
+    "Design Engineer");
+
+// Link evidence to requirements
+aggregator->linkEvidenceToRequirement(evidence_file_id, "IR-FCC-01");
+
+// Generate component evidence summary
+auto summary = aggregator->generateComponentSummary("COMPONENT-001");
+
+// Generate certification package
+auto package = aggregator->generateCertificationPackage(
+    "Autopilot Hardware Verification Evidence",
+    {"COMP-SIB-001", "COMP-FCC-001", "COMP-IMU-001"},
+    "Certification Engineer");
+
+// Export package for submission
+aggregator->exportEvidencePackage(package, "./certification_submission");
+```
+
+Key features:
+- Pass/fail record collection from test results
+- Evidence file collection with SHA-256 integrity verification
+- Requirements to evidence traceability
+- Component evidence summary generation
+- Certification package generation with compliance validation
+- HTML and JSON report generation
+- Evidence approval workflow support
+
+### 14.4 Generated Evidence Artifacts
+
+The following evidence artifacts are automatically generated:
+
+1. **Test Result Files (JSON)**
+   - Test identification and metadata
+   - Step by step execution results
+   - Measurement data with limit checking
+   - Requirements traceability links
+   - Approval signatures and timestamps
+
+2. **Pass/Fail Evidence Records**
+   - Test ID and execution details
+   - Overall pass/fail status
+   - Individual measurement results
+   - Anomaly references
+   - Witness signatures
+
+3. **HTML Reports**
+   - Summary dashboards with pass rates
+   - Detailed step results with status indicators
+   - Measurement tables with limit compliance
+   - Requirements coverage visualization
+
+4. **Certification Evidence Packages**
+   - Package manifest with file inventory
+   - JSON summary with statistics
+   - Component summaries with compliance status
+   - Requirements traceability matrices
+   - Evidence file copies with checksums
+
+### 14.5 Implementation Files
+
+| File | Description |
+|------|-------------|
+| `include/hardware_verification_test_executor.h` | Test execution framework header |
+| `src/hardware_verification_test_executor.cpp` | Test execution implementation |
+| `include/hardware_evidence_aggregator.h` | Evidence aggregation header |
+| `src/hardware_evidence_aggregator.cpp` | Evidence aggregation implementation |
+| `tests/test_hardware_verification_test_executor.cpp` | Unit tests for test executor and aggregator |
+
+### 14.6 Standard Test Procedures
+
+Factory methods provide standard test procedures for common hardware interfaces:
+
+| Procedure | Description | Requirements Verified |
+|-----------|-------------|----------------------|
+| `createARINC429TestProcedure()` | ARINC 429 interface verification | IR-FCC-01, IR-SIF-01, IR-SIF-02 |
+| `createSensorInterfaceTestProcedure()` | Sensor interface verification | FR-SIF-01, PR-SIF-01, SR-SIF-03 |
+| `createPOSTVerificationProcedure()` | Power on self test verification | SR-SIF-04, DR-FCC-06 |
+| `createSignalIntegrityProcedure()` | Signal integrity verification | CR-HW-03 |
+
+---
+
+## 15. Glossary
 
 | Term | Definition |
 |------|------------|
@@ -766,3 +944,4 @@ The following certification evidence is generated:
 |---------|------|-------------|--------|
 | 1.0 | 2025-01-11 | Initial Release | Systems Engineer |
 | 1.1 | 2026-02-02 | Added SR-SIF-02/SR-SIF-03 compliance implementation | Systems Engineer |
+| 1.2 | 2026-05-22 | Added hardware verification test executor and evidence aggregator for automated test execution, pass/fail evidence recording, and certification evidence package generation per CR-HW-01/CR-HW-02/CR-HW-03/CR-DEL-01/CR-DEL-04 | Systems Engineer |
