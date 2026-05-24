@@ -319,6 +319,21 @@ target_link_libraries(test_flight_test_file_parser
 
 add_test(NAME FlightTestFileParserTests COMMAND test_flight_test_file_parser)
 
+# Test executable for formal WCET analysis (CR-PT-05, DR-FCC-04)
+add_executable(test_formal_wcet_analysis
+    test_formal_wcet_analysis.cpp
+)
+
+target_link_libraries(test_formal_wcet_analysis
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME FormalWCETAnalysisTests COMMAND test_formal_wcet_analysis)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -341,6 +356,7 @@ set_tests_properties(
     HardwareDesignArtifactsGeneratorTests
     FlightTestDataCorrelationTests
     FlightTestFileParserTests
+    FormalWCETAnalysisTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"

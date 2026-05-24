@@ -53,6 +53,8 @@ add_library(autopilot_system STATIC
     # WCET analysis tools
     wcet_analysis_tools.cpp
     wcet_tool_integration.cpp
+    # Formal WCET analysis with ILP and SMT solvers (CR-PT-05, DR-FCC-04)
+    formal_wcet_analysis.cpp
     # External integration interfaces
     external_warning_interface.cpp
     flight_data_recorder_interface.cpp
