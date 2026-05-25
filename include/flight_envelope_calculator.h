@@ -22,6 +22,18 @@ struct FlapConfiguration {
 };
 
 /**
+ * @brief Temperature adjustment data for envelope limits
+ */
+struct TemperatureAdjustment {
+    double isa_deviation_c = 0.0;              // Temperature deviation from ISA in Celsius
+    double density_ratio_isa = 1.0;            // Density ratio at ISA temperature
+    double density_ratio_actual = 1.0;         // Density ratio at actual temperature
+    double stall_speed_factor = 1.0;           // Stall speed adjustment factor (>1 = higher stall speed)
+    double control_effectiveness_factor = 1.0; // Control effectiveness factor (<1 = reduced effectiveness)
+    bool temperature_data_valid = false;       // Temperature data validity flag
+};
+
+/**
  * @brief Dynamic envelope limits calculated based on aircraft state
  */
 struct DynamicEnvelopeLimits {
@@ -31,38 +43,41 @@ struct DynamicEnvelopeLimits {
     Knots vmo;                    // Maximum operating speed (IAS)
     double mmo;                   // Maximum operating Mach number
     Knots current_vmo_mmo;        // Current limit (lesser of VMO or MMO-based)
-    
+
     // Configuration-dependent speed limits
     Knots vfe;                    // Maximum flap extended speed for current config
     Knots vle;                    // Maximum landing gear extended speed
     Knots vlo_extend;             // Maximum landing gear operating speed (extension)
     Knots vlo_retract;            // Maximum landing gear operating speed (retraction)
-    
+
     // Stall speeds
     Knots vs;                     // Basic stall speed (clean configuration)
     Knots vs0;                    // Stall speed in landing configuration
     Knots vs1;                    // Stall speed in specified configuration
     Knots vstall_current;         // Current stall speed based on actual config/weight
-    
+
     // Maneuvering limits
     double max_load_factor;       // Maximum load factor (g)
     double min_load_factor;       // Minimum load factor (g)
     Degrees max_bank_angle;       // Maximum bank angle
     Knots corner_speed;           // Corner speed (max maneuvering)
-    
+
     // Angle of attack limits
     Degrees max_aoa;              // Maximum angle of attack
     Degrees min_aoa;              // Minimum angle of attack
     Degrees stick_shaker_aoa;     // Stick shaker activation AoA
     Degrees stick_pusher_aoa;     // Stick pusher activation AoA
-    
+
     // Pitch limits
     Degrees max_pitch_up;         // Maximum pitch up angle
     Degrees max_pitch_down;       // Maximum pitch down angle
-    
+
     // CG-based adjustments
     double cg_pitch_authority_factor;  // Pitch authority factor based on CG
     double cg_stability_margin;        // Stability margin based on CG
+
+    // Temperature-based adjustments per FR-FEP-01/FR-FEP-05
+    TemperatureAdjustment temperature_adjustment;
 };
 
 /**
@@ -114,6 +129,38 @@ public:
      */
     Knots calculateStallSpeed(double weight_kg, double flap_position_deg,
                              Degrees bank_angle_deg, double cg_percent) const;
+
+    /**
+     * @brief Calculate stall speed with temperature correction
+     * @param weight_kg Aircraft weight in kg
+     * @param flap_position_deg Flap position in degrees
+     * @param bank_angle_deg Bank angle in degrees
+     * @param cg_percent CG position as % MAC
+     * @param altitude_ft Altitude in feet
+     * @param temperature_c Outside air temperature in Celsius
+     * @return Stall speed in knots adjusted for temperature
+     */
+    Knots calculateStallSpeedWithTemperature(double weight_kg, double flap_position_deg,
+                                             Degrees bank_angle_deg, double cg_percent,
+                                             Feet altitude_ft, double temperature_c) const;
+
+    /**
+     * @brief Calculate temperature adjustment factors for envelope limits
+     * @param altitude_ft Altitude in feet
+     * @param temperature_c Outside air temperature in Celsius
+     * @return Temperature adjustment data
+     */
+    TemperatureAdjustment calculateTemperatureAdjustment(Feet altitude_ft,
+                                                         double temperature_c) const;
+
+    /**
+     * @brief Calculate control effectiveness factor based on temperature
+     * @param altitude_ft Altitude in feet
+     * @param temperature_c Outside air temperature in Celsius
+     * @return Control effectiveness factor (1.0 = nominal, <1.0 = reduced)
+     */
+    double calculateControlEffectivenessFactor(Feet altitude_ft,
+                                               double temperature_c) const;
     
     /**
      * @brief Calculate load factor limits based on current speed and weight
@@ -164,11 +211,27 @@ private:
     Knots machToIAS(double mach, Feet altitude_ft) const;
     
     /**
-     * @brief Calculate air density ratio for altitude
+     * @brief Calculate air density ratio for altitude (ISA standard atmosphere)
      * @param altitude_ft Altitude in feet
      * @return Density ratio (rho/rho0)
      */
     double calculateDensityRatio(Feet altitude_ft) const;
+
+    /**
+     * @brief Calculate air density ratio with temperature deviation from ISA
+     * @param altitude_ft Altitude in feet
+     * @param temperature_c Actual outside air temperature in Celsius
+     * @return Density ratio (rho/rho0) adjusted for temperature
+     */
+    double calculateDensityRatioWithTemperature(Feet altitude_ft,
+                                                 double temperature_c) const;
+
+    /**
+     * @brief Calculate ISA (International Standard Atmosphere) temperature at altitude
+     * @param altitude_ft Altitude in feet
+     * @return ISA temperature in Celsius
+     */
+    double calculateISATemperature(Feet altitude_ft) const;
     
     /**
      * @brief Calculate lift coefficient for configuration

@@ -157,6 +157,16 @@ DynamicMargins FEPDynamicMarginAdjuster::calculateDynamicMargins(
                 }
             }
 
+            // Temperature adjustment per FR-FEP-01/FR-FEP-05
+            if (adjustment_config_.enable_temperature_adjustment && flight_factors.temperature_valid) {
+                DynamicMargins temp_adj = calculateTemperatureAdjustment(flight_factors, margins);
+                adjustments.push_back(temp_adj);
+                if (std::abs(flight_factors.isa_deviation_c) > 10.0) {
+                    rationale << "Temp(ISA" << std::showpos << static_cast<int>(flight_factors.isa_deviation_c)
+                             << std::noshowpos << "C) ";
+                }
+            }
+
             // Combine all adjustments
             if (!adjustments.empty()) {
                 margins = combineAdjustments(adjustments);
@@ -444,6 +454,75 @@ DynamicMargins FEPDynamicMarginAdjuster::calculateSensorHealthAdjustment(
         adjusted.max_aoa_warning_margin_deg *= health_factor;
         adjusted.safety_factor *= health_factor;
     }
+
+    return adjusted;
+}
+
+DynamicMargins FEPDynamicMarginAdjuster::calculateTemperatureAdjustment(
+    const FlightConditionFactors& factors,
+    const DynamicMargins& baseline) {
+
+    DynamicMargins adjusted = baseline;
+
+    if (!factors.temperature_valid) {
+        return adjusted;
+    }
+
+    double isa_deviation = factors.isa_deviation_c;
+    double temp_factor = 1.0;
+
+    // Hot conditions: air density decreases, stall speeds increase, control effectiveness decreases
+    // This requires increased safety margins
+    if (isa_deviation >= adjustment_config_.extreme_hot_threshold_c) {
+        // Extreme hot day (ISA+25C or more)
+        temp_factor = adjustment_config_.extreme_hot_factor;
+        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                   "Extreme hot day detected (ISA+" + std::to_string(static_cast<int>(isa_deviation)) +
+                   "C), applying factor " + std::to_string(temp_factor));
+    } else if (isa_deviation >= adjustment_config_.hot_threshold_c) {
+        // Hot day (ISA+15C to ISA+25C), interpolate factor
+        double hot_ratio = (isa_deviation - adjustment_config_.hot_threshold_c) /
+                          (adjustment_config_.extreme_hot_threshold_c - adjustment_config_.hot_threshold_c);
+        temp_factor = adjustment_config_.hot_day_factor +
+                     hot_ratio * (adjustment_config_.extreme_hot_factor - adjustment_config_.hot_day_factor);
+    } else if (isa_deviation <= adjustment_config_.cold_threshold_c) {
+        // Cold day: air density increases, performance improves
+        // Can use slightly reduced margins but still be conservative
+        temp_factor = adjustment_config_.cold_day_factor;
+    }
+
+    // Apply temperature factor to speed margins (most affected by density changes)
+    // Hot = higher stall speeds, so increase minimum speed warning margin
+    adjusted.min_speed_warning_margin_kts *= temp_factor;
+
+    // Reduce max speed margin in hot conditions (reduced VMO/MMO margin at altitude)
+    if (temp_factor > 1.0) {
+        adjusted.max_speed_warning_margin_kts *= (2.0 - temp_factor);  // Inverse relationship
+        adjusted.max_speed_warning_margin_kts = std::max(3.0, adjusted.max_speed_warning_margin_kts);
+    }
+
+    // Apply to angle of attack margins
+    // Hot conditions affect the relationship between IAS and true airspeed
+    adjusted.max_aoa_warning_margin_deg *= temp_factor;
+    adjusted.min_aoa_warning_margin_deg *= temp_factor;
+
+    // Apply to bank angle margins (reduced control effectiveness in hot/thin air)
+    if (temp_factor > 1.0) {
+        adjusted.max_bank_warning_margin_deg *= temp_factor;
+    }
+
+    // Apply to pitch margins (control surface effectiveness reduced in hot conditions)
+    if (temp_factor > 1.0) {
+        adjusted.max_pitch_up_warning_margin_deg *= temp_factor;
+        adjusted.max_pitch_down_warning_margin_deg *= temp_factor;
+    }
+
+    // Apply to load factor margins (structural limits unchanged but approach different in thin air)
+    if (temp_factor > 1.0) {
+        adjusted.max_load_factor_warning_margin *= (1.0 + (temp_factor - 1.0) * 0.5);
+    }
+
+    adjusted.safety_factor = temp_factor;
 
     return adjusted;
 }

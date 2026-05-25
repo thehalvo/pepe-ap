@@ -546,6 +546,266 @@ TEST_F(FEPDynamicMarginAdjusterTest, CombinedExtremeConditions) {
     std::cout << "  Rationale: " << extreme_margins.adjustment_rationale << std::endl;
 }
 
+// Temperature effects on margin adjustment per FR-FEP-01/FR-FEP-05
+
+TEST_F(FEPDynamicMarginAdjusterTest, TemperatureAdjustmentEnabled) {
+    MarginAdjustmentConfig adj_config;
+    adj_config.strategy = MarginStrategy::ADAPTIVE;
+    adj_config.enable_temperature_adjustment = true;
+
+    FEPDynamicMarginAdjuster adjuster(config_, adj_config);
+    adjuster.initialize();
+
+    // Verify configuration setting
+    MarginAdjustmentConfig retrieved = adjuster.getConfiguration();
+    EXPECT_TRUE(retrieved.enable_temperature_adjustment);
+}
+
+TEST_F(FEPDynamicMarginAdjusterTest, HotDayMarginsIncrease) {
+    MarginAdjustmentConfig adj_config;
+    adj_config.strategy = MarginStrategy::ADAPTIVE;
+    adj_config.enable_temperature_adjustment = true;
+    adj_config.hot_threshold_c = 15.0;
+    adj_config.hot_day_factor = 1.15;
+
+    FEPDynamicMarginAdjuster adjuster(config_, adj_config);
+    adjuster.initialize();
+
+    // ISA conditions
+    FlightConditionFactors isa_factors;
+    isa_factors.phase = FlightPhase::CRUISE;
+    isa_factors.temperature_c = 15.0;
+    isa_factors.altitude_ft = 0.0;
+    isa_factors.isa_deviation_c = 0.0;
+    isa_factors.temperature_valid = true;
+
+    AircraftConfigFactors config_factors;
+    config_factors.weight_ratio = 0.8;
+
+    DynamicMargins isa_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, isa_factors, config_factors);
+
+    // Hot day (ISA+20)
+    FlightConditionFactors hot_factors = isa_factors;
+    hot_factors.temperature_c = 35.0;
+    hot_factors.isa_deviation_c = 20.0;
+
+    DynamicMargins hot_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, hot_factors, config_factors);
+
+    // Hot day should increase minimum speed margin
+    EXPECT_GT(hot_margins.min_speed_warning_margin_kts,
+              isa_margins.min_speed_warning_margin_kts);
+
+    // Hot day should increase AoA margin
+    EXPECT_GT(hot_margins.max_aoa_warning_margin_deg,
+              isa_margins.max_aoa_warning_margin_deg);
+}
+
+TEST_F(FEPDynamicMarginAdjusterTest, ExtremeHotDayMarginsIncreaseMore) {
+    MarginAdjustmentConfig adj_config;
+    adj_config.strategy = MarginStrategy::ADAPTIVE;
+    adj_config.enable_temperature_adjustment = true;
+    adj_config.hot_threshold_c = 15.0;
+    adj_config.extreme_hot_threshold_c = 25.0;
+    adj_config.hot_day_factor = 1.15;
+    adj_config.extreme_hot_factor = 1.25;
+
+    FEPDynamicMarginAdjuster adjuster(config_, adj_config);
+    adjuster.initialize();
+
+    FlightConditionFactors hot_factors;
+    hot_factors.phase = FlightPhase::CRUISE;
+    hot_factors.temperature_c = 35.0;
+    hot_factors.altitude_ft = 0.0;
+    hot_factors.isa_deviation_c = 20.0;
+    hot_factors.temperature_valid = true;
+
+    FlightConditionFactors extreme_hot_factors = hot_factors;
+    extreme_hot_factors.temperature_c = 50.0;
+    extreme_hot_factors.isa_deviation_c = 35.0;
+
+    AircraftConfigFactors config_factors;
+    config_factors.weight_ratio = 0.8;
+
+    DynamicMargins hot_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, hot_factors, config_factors);
+
+    DynamicMargins extreme_hot_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, extreme_hot_factors, config_factors);
+
+    // Extreme hot should have larger margins than just hot
+    EXPECT_GT(extreme_hot_margins.min_speed_warning_margin_kts,
+              hot_margins.min_speed_warning_margin_kts);
+}
+
+TEST_F(FEPDynamicMarginAdjusterTest, ColdDayMarginsDecrease) {
+    MarginAdjustmentConfig adj_config;
+    adj_config.strategy = MarginStrategy::ADAPTIVE;
+    adj_config.enable_temperature_adjustment = true;
+    adj_config.cold_threshold_c = -15.0;
+    adj_config.cold_day_factor = 0.95;
+
+    FEPDynamicMarginAdjuster adjuster(config_, adj_config);
+    adjuster.initialize();
+
+    // ISA conditions
+    FlightConditionFactors isa_factors;
+    isa_factors.phase = FlightPhase::CRUISE;
+    isa_factors.temperature_c = 15.0;
+    isa_factors.altitude_ft = 0.0;
+    isa_factors.isa_deviation_c = 0.0;
+    isa_factors.temperature_valid = true;
+
+    // Cold day (ISA-20)
+    FlightConditionFactors cold_factors = isa_factors;
+    cold_factors.temperature_c = -5.0;
+    cold_factors.isa_deviation_c = -20.0;
+
+    AircraftConfigFactors config_factors;
+    config_factors.weight_ratio = 0.8;
+
+    DynamicMargins isa_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, isa_factors, config_factors);
+
+    DynamicMargins cold_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, cold_factors, config_factors);
+
+    // Cold day allows slightly reduced margins (better performance)
+    EXPECT_LT(cold_margins.min_speed_warning_margin_kts,
+              isa_margins.min_speed_warning_margin_kts);
+}
+
+TEST_F(FEPDynamicMarginAdjusterTest, TemperatureAdjustmentDisabled) {
+    MarginAdjustmentConfig adj_config;
+    adj_config.strategy = MarginStrategy::ADAPTIVE;
+    adj_config.enable_temperature_adjustment = false;
+
+    FEPDynamicMarginAdjuster adjuster(config_, adj_config);
+    adjuster.initialize();
+
+    // Hot day factors
+    FlightConditionFactors hot_factors;
+    hot_factors.phase = FlightPhase::CRUISE;
+    hot_factors.temperature_c = 45.0;
+    hot_factors.altitude_ft = 0.0;
+    hot_factors.isa_deviation_c = 30.0;
+    hot_factors.temperature_valid = true;
+
+    // ISA conditions
+    FlightConditionFactors isa_factors = hot_factors;
+    isa_factors.temperature_c = 15.0;
+    isa_factors.isa_deviation_c = 0.0;
+
+    AircraftConfigFactors config_factors;
+    config_factors.weight_ratio = 0.8;
+
+    DynamicMargins hot_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, hot_factors, config_factors);
+
+    DynamicMargins isa_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, isa_factors, config_factors);
+
+    // With temperature adjustment disabled, margins should be the same
+    EXPECT_NEAR(hot_margins.min_speed_warning_margin_kts,
+                isa_margins.min_speed_warning_margin_kts, 0.5);
+}
+
+TEST_F(FEPDynamicMarginAdjusterTest, InvalidTemperatureDataIgnored) {
+    MarginAdjustmentConfig adj_config;
+    adj_config.strategy = MarginStrategy::ADAPTIVE;
+    adj_config.enable_temperature_adjustment = true;
+
+    FEPDynamicMarginAdjuster adjuster(config_, adj_config);
+    adjuster.initialize();
+
+    // Invalid temperature data
+    FlightConditionFactors invalid_factors;
+    invalid_factors.phase = FlightPhase::CRUISE;
+    invalid_factors.temperature_c = 45.0;
+    invalid_factors.isa_deviation_c = 30.0;
+    invalid_factors.temperature_valid = false;  // Invalid flag
+
+    // Valid temperature data
+    FlightConditionFactors valid_factors = invalid_factors;
+    valid_factors.temperature_valid = true;
+
+    AircraftConfigFactors config_factors;
+    config_factors.weight_ratio = 0.8;
+
+    DynamicMargins invalid_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, invalid_factors, config_factors);
+
+    DynamicMargins valid_margins = adjuster.calculateDynamicMargins(
+        nominal_state_, valid_factors, config_factors);
+
+    // Invalid temperature data should result in different margins
+    // because temperature adjustment is not applied
+    EXPECT_NE(invalid_margins.min_speed_warning_margin_kts,
+              valid_margins.min_speed_warning_margin_kts);
+}
+
+TEST_F(FEPDynamicMarginAdjusterTest, TemperatureRationaleIncluded) {
+    MarginAdjustmentConfig adj_config;
+    adj_config.strategy = MarginStrategy::ADAPTIVE;
+    adj_config.enable_temperature_adjustment = true;
+
+    FEPDynamicMarginAdjuster adjuster(config_, adj_config);
+    adjuster.initialize();
+
+    // Hot day with significant ISA deviation
+    FlightConditionFactors hot_factors;
+    hot_factors.phase = FlightPhase::CRUISE;
+    hot_factors.temperature_c = 40.0;
+    hot_factors.altitude_ft = 0.0;
+    hot_factors.isa_deviation_c = 25.0;  // Large deviation should appear in rationale
+    hot_factors.temperature_valid = true;
+
+    AircraftConfigFactors config_factors;
+    config_factors.weight_ratio = 0.8;
+
+    DynamicMargins margins = adjuster.calculateDynamicMargins(
+        nominal_state_, hot_factors, config_factors);
+
+    // Rationale should mention temperature
+    EXPECT_NE(margins.adjustment_rationale.find("Temp"), std::string::npos);
+}
+
+TEST_F(FEPDynamicMarginAdjusterTest, HighAltitudeHotDayCompound) {
+    MarginAdjustmentConfig adj_config;
+    adj_config.strategy = MarginStrategy::ADAPTIVE;
+    adj_config.enable_temperature_adjustment = true;
+
+    FEPDynamicMarginAdjuster adjuster(config_, adj_config);
+    adjuster.initialize();
+
+    // High altitude hot day (worst case for performance)
+    FlightConditionFactors factors;
+    factors.phase = FlightPhase::CRUISE;
+    factors.temperature_c = -30.0;   // At FL350, ISA is about -54 C, so this is ISA+24
+    factors.altitude_ft = 35000.0;
+    factors.isa_deviation_c = 24.0;
+    factors.temperature_valid = true;
+
+    AircraftConfigFactors config_factors;
+    config_factors.weight_ratio = 0.9;   // Heavy
+    config_factors.high_altitude = true;
+
+    DynamicMargins margins = adjuster.calculateDynamicMargins(
+        nominal_state_, factors, config_factors);
+
+    DynamicMargins baseline = adjuster.getBaselineMargins();
+
+    // Should have significantly increased margins for this challenging condition
+    EXPECT_GT(margins.min_speed_warning_margin_kts,
+              baseline.min_speed_warning_margin_kts * 1.1);
+
+    std::cout << "High altitude hot day margins:" << std::endl;
+    std::cout << "  Speed margin: " << margins.min_speed_warning_margin_kts << " kts" << std::endl;
+    std::cout << "  Baseline: " << baseline.min_speed_warning_margin_kts << " kts" << std::endl;
+    std::cout << "  Rationale: " << margins.adjustment_rationale << std::endl;
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

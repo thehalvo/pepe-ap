@@ -30,29 +30,44 @@ StatusCode FlightEnvelopeCalculator::initialize() {
 
 DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftState& state) const {
     DynamicEnvelopeLimits limits;
-    
+
     // Basic VMO/MMO calculation
     limits.vmo = aircraft_config_.envelope_limits.max_operating_speed;
     limits.mmo = 0.82;  // Typical MMO for commercial aircraft
     limits.current_vmo_mmo = calculateVmoMmoLimit(state.altitude, state.mach_number);
-    
+
     // Configuration-dependent speed limits
     auto flap_config = getFlapConfiguration(state.flap_position_deg);
     limits.vfe = flap_config.max_speed_knots;
-    
+
     // Landing gear limits (typical values)
     limits.vle = 280.0;  // Maximum gear extended speed
     limits.vlo_extend = 250.0;  // Maximum gear extension speed
     limits.vlo_retract = 235.0;  // Maximum gear retraction speed
-    
-    // Calculate stall speeds
+
+    // Calculate temperature adjustment factors per FR-FEP-01/FR-FEP-05
+    limits.temperature_adjustment = calculateTemperatureAdjustment(state.altitude, state.temperature_c);
+
+    // Calculate stall speeds with temperature correction
     double weight_kg = state.weight_kg > 0 ? state.weight_kg : aircraft_config_.mass_kg;
-    limits.vstall_current = calculateStallSpeed(weight_kg, state.flap_position_deg, 
-                                                state.attitude.roll, state.center_of_gravity_pct);
-    limits.vs = calculateStallSpeed(weight_kg, 0.0, 0.0, state.center_of_gravity_pct);  // Clean config
-    limits.vs0 = calculateStallSpeed(weight_kg, 30.0, 0.0, state.center_of_gravity_pct); // Landing config
-    limits.vs1 = calculateStallSpeed(weight_kg, 5.0, 0.0, state.center_of_gravity_pct);  // Approach config
-    
+    if (limits.temperature_adjustment.temperature_data_valid) {
+        limits.vstall_current = calculateStallSpeedWithTemperature(
+            weight_kg, state.flap_position_deg, state.attitude.roll,
+            state.center_of_gravity_pct, state.altitude, state.temperature_c);
+        limits.vs = calculateStallSpeedWithTemperature(
+            weight_kg, 0.0, 0.0, state.center_of_gravity_pct, state.altitude, state.temperature_c);
+        limits.vs0 = calculateStallSpeedWithTemperature(
+            weight_kg, 30.0, 0.0, state.center_of_gravity_pct, state.altitude, state.temperature_c);
+        limits.vs1 = calculateStallSpeedWithTemperature(
+            weight_kg, 5.0, 0.0, state.center_of_gravity_pct, state.altitude, state.temperature_c);
+    } else {
+        limits.vstall_current = calculateStallSpeed(weight_kg, state.flap_position_deg,
+                                                    state.attitude.roll, state.center_of_gravity_pct);
+        limits.vs = calculateStallSpeed(weight_kg, 0.0, 0.0, state.center_of_gravity_pct);
+        limits.vs0 = calculateStallSpeed(weight_kg, 30.0, 0.0, state.center_of_gravity_pct);
+        limits.vs1 = calculateStallSpeed(weight_kg, 5.0, 0.0, state.center_of_gravity_pct);
+    }
+
     // Minimum speed with margin
     limits.min_speed = limits.vstall_current * STALL_MARGIN_FACTOR;
     
@@ -70,13 +85,19 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     // Maneuvering speeds
     limits.corner_speed = calculateCornerSpeed(weight_kg, state.altitude);
     
-    // Bank angle limits (adjusted for configuration)
+    // Bank angle limits (adjusted for configuration and temperature effects on control effectiveness)
+    double control_factor = limits.temperature_adjustment.control_effectiveness_factor;
     if (state.flap_position_deg > 0) {
         limits.max_bank_angle = 25.0;  // Reduced bank limit with flaps
     } else {
         limits.max_bank_angle = aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit;
     }
-    
+    // Reduce bank angle limits when control effectiveness is degraded due to hot/thin air
+    if (control_factor < 1.0 && limits.temperature_adjustment.temperature_data_valid) {
+        limits.max_bank_angle *= control_factor;
+        limits.max_bank_angle = std::max(limits.max_bank_angle, 20.0);  // Floor at 20 degrees
+    }
+
     // Angle of attack limits
     double base_stall_aoa = aircraft_config_.stall_params.base_stall_aoa_deg;
     double flap_aoa_increase = state.flap_position_deg * 0.1;  // Flaps increase stall AoA
@@ -84,10 +105,17 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     limits.stick_shaker_aoa = limits.max_aoa - aircraft_config_.stall_params.warning_margin_deg;
     limits.stick_pusher_aoa = limits.max_aoa - aircraft_config_.stall_params.protection_margin_deg;
     limits.min_aoa = aircraft_config_.envelope_limits.min_aoa_deg.hard_limit;
-    
-    // Pitch limits (adjusted for CG)
+
+    // Pitch limits (adjusted for CG and temperature effects on control effectiveness)
     limits.max_pitch_up = aircraft_config_.envelope_limits.max_pitch_up_deg.hard_limit;
     limits.max_pitch_down = aircraft_config_.envelope_limits.max_pitch_down_deg.hard_limit;
+    // Reduce pitch authority when control effectiveness is degraded
+    if (control_factor < 1.0 && limits.temperature_adjustment.temperature_data_valid) {
+        limits.max_pitch_up *= control_factor;
+        limits.max_pitch_down *= control_factor;
+        limits.max_pitch_up = std::max(limits.max_pitch_up, 15.0);   // Floor at 15 degrees
+        limits.max_pitch_down = std::max(limits.max_pitch_down, 10.0); // Floor at 10 degrees
+    }
     
     // Adjust all limits for CG position
     limits = adjustForCG(limits, state.center_of_gravity_pct);
@@ -311,20 +339,176 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::adjustForCG(const DynamicEnvelop
 
 bool FlightEnvelopeCalculator::validateLimits(const DynamicEnvelopeLimits& limits) const {
     // Sanity checks on calculated limits
-    
+
     if (limits.min_speed < 50.0 || limits.min_speed > 300.0) return false;
     if (limits.max_speed < 150.0 || limits.max_speed > 500.0) return false;
     if (limits.min_speed >= limits.max_speed) return false;
-    
+
     if (limits.max_load_factor < 1.5 || limits.max_load_factor > 5.0) return false;
     if (limits.min_load_factor > -0.5 || limits.min_load_factor < -3.0) return false;
-    
+
     if (limits.max_aoa < 5.0 || limits.max_aoa > 25.0) return false;
     if (limits.max_bank_angle < 15.0 || limits.max_bank_angle > 70.0) return false;
-    
+
     if (limits.vstall_current < 50.0 || limits.vstall_current > 250.0) return false;
-    
+
     return true;
+}
+
+double FlightEnvelopeCalculator::calculateISATemperature(Feet altitude_ft) const {
+    double altitude_m = altitude_ft * FEET_TO_METERS;
+
+    // Standard atmosphere temperature model
+    // Below tropopause (11,000 m): T = T0 + L * h where L = -0.0065 K/m
+    // Above tropopause: T = constant at 216.65 K (-56.5 C)
+    const double TROPOPAUSE_ALT_M = 11000.0;
+    const double TROPOPAUSE_TEMP_K = 216.65;
+
+    double temp_k;
+    if (altitude_m <= TROPOPAUSE_ALT_M) {
+        temp_k = SEA_LEVEL_TEMP_K + TEMP_LAPSE_RATE_K_PER_M * altitude_m;
+    } else {
+        temp_k = TROPOPAUSE_TEMP_K;
+    }
+
+    return temp_k - 273.15;  // Convert to Celsius
+}
+
+double FlightEnvelopeCalculator::calculateDensityRatioWithTemperature(Feet altitude_ft,
+                                                                       double temperature_c) const {
+    double altitude_m = altitude_ft * FEET_TO_METERS;
+
+    // Calculate ISA temperature at this altitude
+    double isa_temp_c = calculateISATemperature(altitude_ft);
+    double isa_temp_k = isa_temp_c + 273.15;
+    double actual_temp_k = temperature_c + 273.15;
+
+    // Prevent division by zero or negative temperatures
+    if (actual_temp_k < 200.0) actual_temp_k = 200.0;
+    if (isa_temp_k < 200.0) isa_temp_k = 200.0;
+
+    // Calculate pressure ratio using ISA model (pressure not affected by local temperature)
+    double pressure_ratio;
+    const double TROPOPAUSE_ALT_M = 11000.0;
+
+    if (altitude_m <= TROPOPAUSE_ALT_M) {
+        double temp_ratio_isa = 1.0 + TEMP_LAPSE_RATE_K_PER_M * altitude_m / SEA_LEVEL_TEMP_K;
+        pressure_ratio = std::pow(temp_ratio_isa,
+                                  -GRAVITY_M_S2 / (TEMP_LAPSE_RATE_K_PER_M * GAS_CONSTANT_R));
+    } else {
+        // Above tropopause: pressure continues to decrease exponentially
+        double temp_ratio_tropo = 1.0 + TEMP_LAPSE_RATE_K_PER_M * TROPOPAUSE_ALT_M / SEA_LEVEL_TEMP_K;
+        double pressure_at_tropo = std::pow(temp_ratio_tropo,
+                                            -GRAVITY_M_S2 / (TEMP_LAPSE_RATE_K_PER_M * GAS_CONSTANT_R));
+        double altitude_above_tropo = altitude_m - TROPOPAUSE_ALT_M;
+        const double TROPOPAUSE_TEMP_K = 216.65;
+        pressure_ratio = pressure_at_tropo *
+                         std::exp(-GRAVITY_M_S2 * altitude_above_tropo / (GAS_CONSTANT_R * TROPOPAUSE_TEMP_K));
+    }
+
+    // Density ratio using ideal gas law: rho/rho0 = (p/p0) * (T0/T_actual)
+    // where T_actual is the actual temperature, not ISA
+    double density_ratio = pressure_ratio * (SEA_LEVEL_TEMP_K / actual_temp_k);
+
+    return density_ratio;
+}
+
+Knots FlightEnvelopeCalculator::calculateStallSpeedWithTemperature(
+    double weight_kg, double flap_position_deg, Degrees bank_angle_deg,
+    double cg_percent, Feet altitude_ft, double temperature_c) const {
+
+    // Get flap configuration
+    auto flap_config = getFlapConfiguration(flap_position_deg);
+
+    // Base CLmax for clean configuration
+    double cl_max_base = 1.5;
+    double cl_max = cl_max_base * flap_config.lift_coefficient_mult;
+
+    // Adjust for bank angle (load factor in turn)
+    double bank_rad = bank_angle_deg * M_PI / 180.0;
+    double load_factor = 1.0 / std::cos(bank_rad);
+    if (load_factor > 3.0) load_factor = 3.0;
+
+    // Calculate density ratio with actual temperature
+    double rho_ratio = calculateDensityRatioWithTemperature(altitude_ft, temperature_c);
+    const double rho0 = 1.225;  // Sea level density kg/m3
+    double rho = rho0 * rho_ratio;
+
+    // Stall speed formula: Vs = sqrt(2 * W * n / (rho * S * CLmax))
+    double vs_ms = std::sqrt(2.0 * weight_kg * GRAVITY_M_S2 * load_factor /
+                             (rho * aircraft_config_.wing_area_m2 * cl_max));
+
+    // Convert to equivalent airspeed (EAS) then to indicated airspeed
+    // For stall speed, we use CAS/IAS which requires density ratio sqrt correction
+    double vs_eas = vs_ms;
+    double vs_ias = vs_eas / std::sqrt(rho_ratio);
+
+    // Convert to knots
+    Knots vs_knots = vs_ias / KNOTS_TO_M_S;
+
+    // CG adjustment (aft CG reduces stall speed slightly)
+    double cg_factor = 1.0 - (cg_percent - 25.0) * 0.002;
+    vs_knots *= cg_factor;
+
+    return vs_knots;
+}
+
+TemperatureAdjustment FlightEnvelopeCalculator::calculateTemperatureAdjustment(
+    Feet altitude_ft, double temperature_c) const {
+
+    TemperatureAdjustment adjustment;
+
+    // Validate temperature is within reasonable range
+    // Atmospheric temperatures range from about -90C to +60C
+    if (temperature_c < -100.0 || temperature_c > 70.0) {
+        adjustment.temperature_data_valid = false;
+        return adjustment;
+    }
+
+    // Calculate ISA temperature at this altitude
+    double isa_temp_c = calculateISATemperature(altitude_ft);
+    adjustment.isa_deviation_c = temperature_c - isa_temp_c;
+
+    // Calculate density ratios
+    adjustment.density_ratio_isa = calculateDensityRatio(altitude_ft);
+    adjustment.density_ratio_actual = calculateDensityRatioWithTemperature(altitude_ft, temperature_c);
+
+    // Stall speed factor: Vs proportional to 1/sqrt(rho)
+    // Higher temperature = lower density = higher stall speed
+    if (adjustment.density_ratio_actual > 0.0 && adjustment.density_ratio_isa > 0.0) {
+        adjustment.stall_speed_factor = std::sqrt(adjustment.density_ratio_isa /
+                                                   adjustment.density_ratio_actual);
+    } else {
+        adjustment.stall_speed_factor = 1.0;
+    }
+
+    // Control effectiveness factor: proportional to dynamic pressure (rho * V^2)
+    // At constant IAS, dynamic pressure decreases with temperature increase
+    // This affects control surface effectiveness
+    if (adjustment.density_ratio_isa > 0.0) {
+        adjustment.control_effectiveness_factor = adjustment.density_ratio_actual /
+                                                   adjustment.density_ratio_isa;
+        // Clamp to reasonable range
+        adjustment.control_effectiveness_factor = std::max(0.7, std::min(1.3,
+            adjustment.control_effectiveness_factor));
+    } else {
+        adjustment.control_effectiveness_factor = 1.0;
+    }
+
+    adjustment.temperature_data_valid = true;
+    return adjustment;
+}
+
+double FlightEnvelopeCalculator::calculateControlEffectivenessFactor(
+    Feet altitude_ft, double temperature_c) const {
+
+    TemperatureAdjustment adjustment = calculateTemperatureAdjustment(altitude_ft, temperature_c);
+
+    if (!adjustment.temperature_data_valid) {
+        return 1.0;  // Default to nominal if temperature data invalid
+    }
+
+    return adjustment.control_effectiveness_factor;
 }
 
 } // namespace ap

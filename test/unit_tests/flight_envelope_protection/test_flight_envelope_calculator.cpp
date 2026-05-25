@@ -244,15 +244,215 @@ TEST_F(FlightEnvelopeCalculatorTest, CustomFlapConfigurations) {
 TEST_F(FlightEnvelopeCalculatorTest, PerformanceTiming) {
     const int iterations = 1000;
     auto start = std::chrono::steady_clock::now();
-    
+
     for (int i = 0; i < iterations; ++i) {
         auto limits = calculator_->calculateLimits(state_);
     }
-    
+
     auto end = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
     double avg_time_ms = duration.count() / 1000.0 / iterations;
-    
+
     // Should be fast enough for real-time operation
     EXPECT_LT(avg_time_ms, 1.0);  // Less than 1ms per calculation
+}
+
+// Temperature effects on envelope limits per FR-FEP-01/FR-FEP-05
+
+TEST_F(FlightEnvelopeCalculatorTest, ISATemperatureCalculation) {
+    // Sea level ISA temperature should be 15 C
+    double isa_sl = calculator_->calculateTemperatureAdjustment(0.0, 15.0).isa_deviation_c;
+    EXPECT_NEAR(0.0, isa_sl, 0.1);
+
+    // 10,000 ft ISA temperature should be approximately 15 - 0.002 * 10000 * 0.3048 = 15 - 6.1 = 8.9 C
+    // With temperature at 15 C, deviation should be +6.1 C
+    auto adj_10k = calculator_->calculateTemperatureAdjustment(10000.0, 15.0);
+    EXPECT_GT(adj_10k.isa_deviation_c, 5.0);
+
+    // At 35,000 ft ISA temperature is approximately -54 C (tropopause region)
+    auto adj_35k = calculator_->calculateTemperatureAdjustment(35000.0, -20.0);
+    EXPECT_TRUE(adj_35k.temperature_data_valid);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, TemperatureAdjustmentValidation) {
+    // Valid temperature range
+    auto valid = calculator_->calculateTemperatureAdjustment(10000.0, 25.0);
+    EXPECT_TRUE(valid.temperature_data_valid);
+
+    // Invalid temperature (too cold)
+    auto too_cold = calculator_->calculateTemperatureAdjustment(10000.0, -150.0);
+    EXPECT_FALSE(too_cold.temperature_data_valid);
+
+    // Invalid temperature (too hot)
+    auto too_hot = calculator_->calculateTemperatureAdjustment(10000.0, 80.0);
+    EXPECT_FALSE(too_hot.temperature_data_valid);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, HotDayStallSpeedIncrease) {
+    state_.altitude = 10000.0;
+    double weight = 65000.0;
+    double cg = 25.0;
+
+    // Calculate ISA temperature at 10,000 ft
+    double isa_temp = 15.0 - 0.00198 * 10000.0;  // Approximately 8.9 C
+
+    // Stall speed at ISA
+    state_.temperature_c = isa_temp;
+    auto limits_isa = calculator_->calculateLimits(state_);
+
+    // Hot day (ISA+20)
+    state_.temperature_c = isa_temp + 20.0;
+    auto limits_hot = calculator_->calculateLimits(state_);
+
+    // Hot day should have higher stall speed due to lower air density
+    EXPECT_GT(limits_hot.vstall_current, limits_isa.vstall_current);
+
+    // Minimum speed should also increase on hot day
+    EXPECT_GT(limits_hot.min_speed, limits_isa.min_speed);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, ColdDayStallSpeedDecrease) {
+    state_.altitude = 10000.0;
+
+    // Calculate ISA temperature at 10,000 ft
+    double isa_temp = 15.0 - 0.00198 * 10000.0;  // Approximately 8.9 C
+
+    // Stall speed at ISA
+    state_.temperature_c = isa_temp;
+    auto limits_isa = calculator_->calculateLimits(state_);
+
+    // Cold day (ISA-20)
+    state_.temperature_c = isa_temp - 20.0;
+    auto limits_cold = calculator_->calculateLimits(state_);
+
+    // Cold day should have lower stall speed due to higher air density
+    EXPECT_LT(limits_cold.vstall_current, limits_isa.vstall_current);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, ControlEffectivenessHotDay) {
+    state_.altitude = 35000.0;
+
+    // Calculate ISA temperature at 35,000 ft (approximately -54 C)
+    double isa_temp = -54.0;
+
+    // ISA conditions
+    state_.temperature_c = isa_temp;
+    auto limits_isa = calculator_->calculateLimits(state_);
+
+    // Hot stratosphere (ISA+10)
+    state_.temperature_c = isa_temp + 10.0;
+    auto limits_hot = calculator_->calculateLimits(state_);
+
+    // Control effectiveness should decrease in hot/thin air
+    EXPECT_LT(limits_hot.temperature_adjustment.control_effectiveness_factor,
+              limits_isa.temperature_adjustment.control_effectiveness_factor);
+
+    // Bank angle limit may be reduced due to degraded control effectiveness
+    EXPECT_LE(limits_hot.max_bank_angle, limits_isa.max_bank_angle);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, StallSpeedFactorCalculation) {
+    // At sea level ISA
+    auto adj_isa = calculator_->calculateTemperatureAdjustment(0.0, 15.0);
+    EXPECT_NEAR(1.0, adj_isa.stall_speed_factor, 0.01);
+
+    // Hot day at sea level (+25 C deviation)
+    auto adj_hot = calculator_->calculateTemperatureAdjustment(0.0, 40.0);
+    EXPECT_GT(adj_hot.stall_speed_factor, 1.0);  // Higher stall speed on hot day
+
+    // Cold day at sea level (-20 C deviation)
+    auto adj_cold = calculator_->calculateTemperatureAdjustment(0.0, -5.0);
+    EXPECT_LT(adj_cold.stall_speed_factor, 1.0);  // Lower stall speed on cold day
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, DensityRatioWithTemperature) {
+    // At sea level ISA, density ratio should be 1.0
+    double rho_isa = calculator_->calculateTemperatureAdjustment(0.0, 15.0).density_ratio_isa;
+    double rho_actual = calculator_->calculateTemperatureAdjustment(0.0, 15.0).density_ratio_actual;
+    EXPECT_NEAR(1.0, rho_isa, 0.05);
+    EXPECT_NEAR(rho_isa, rho_actual, 0.01);
+
+    // Hot day should have lower density
+    double rho_hot = calculator_->calculateTemperatureAdjustment(0.0, 40.0).density_ratio_actual;
+    EXPECT_LT(rho_hot, rho_actual);
+
+    // Cold day should have higher density
+    double rho_cold = calculator_->calculateTemperatureAdjustment(0.0, -10.0).density_ratio_actual;
+    EXPECT_GT(rho_cold, rho_actual);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, TemperatureAdjustmentDataPopulated) {
+    state_.temperature_c = 25.0;
+    state_.altitude = 10000.0;
+
+    auto limits = calculator_->calculateLimits(state_);
+
+    // Temperature adjustment data should be populated
+    EXPECT_TRUE(limits.temperature_adjustment.temperature_data_valid);
+    EXPECT_NE(0.0, limits.temperature_adjustment.isa_deviation_c);
+    EXPECT_GT(limits.temperature_adjustment.density_ratio_actual, 0.0);
+    EXPECT_GT(limits.temperature_adjustment.stall_speed_factor, 0.0);
+    EXPECT_GT(limits.temperature_adjustment.control_effectiveness_factor, 0.5);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, StallSpeedWithTemperatureMethod) {
+    double weight = 65000.0;
+    double flap = 0.0;
+    double bank = 0.0;
+    double cg = 25.0;
+    Feet altitude = 10000.0;
+
+    // Get ISA temperature
+    double isa_temp = 15.0 - 0.00198 * altitude;
+
+    // ISA stall speed
+    Knots vs_isa = calculator_->calculateStallSpeedWithTemperature(
+        weight, flap, bank, cg, altitude, isa_temp);
+
+    // Hot day stall speed
+    Knots vs_hot = calculator_->calculateStallSpeedWithTemperature(
+        weight, flap, bank, cg, altitude, isa_temp + 20.0);
+
+    // Hot day should increase stall speed
+    EXPECT_GT(vs_hot, vs_isa);
+
+    // The increase should be proportional to sqrt(T_hot/T_isa)
+    double expected_ratio = std::sqrt((isa_temp + 273.15 + 20.0) / (isa_temp + 273.15));
+    double actual_ratio = vs_hot / vs_isa;
+    EXPECT_NEAR(expected_ratio, actual_ratio, 0.05);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, ControlEffectivenessFactorRange) {
+    // Control effectiveness should be clamped to reasonable range (0.7 to 1.3)
+
+    // Extreme hot (should not go below 0.7)
+    double factor_extreme_hot = calculator_->calculateControlEffectivenessFactor(0.0, 60.0);
+    EXPECT_GE(factor_extreme_hot, 0.7);
+
+    // Extreme cold (should not go above 1.3)
+    double factor_extreme_cold = calculator_->calculateControlEffectivenessFactor(0.0, -50.0);
+    EXPECT_LE(factor_extreme_cold, 1.3);
+
+    // ISA conditions should be approximately 1.0
+    double factor_isa = calculator_->calculateControlEffectivenessFactor(0.0, 15.0);
+    EXPECT_NEAR(1.0, factor_isa, 0.05);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, HighAltitudeTemperatureEffects) {
+    state_.altitude = 40000.0;
+    state_.mach_number = 0.8;
+
+    // At FL400, ISA temp is in the tropopause (~-56.5 C)
+    state_.temperature_c = -56.5;
+    auto limits_isa = calculator_->calculateLimits(state_);
+
+    // Warm stratosphere
+    state_.temperature_c = -40.0;
+    auto limits_warm = calculator_->calculateLimits(state_);
+
+    // Warm stratosphere should still trigger valid temperature adjustment
+    EXPECT_TRUE(limits_warm.temperature_adjustment.temperature_data_valid);
+
+    // Higher temperature = lower density = higher stall speed
+    EXPECT_GT(limits_warm.vstall_current, limits_isa.vstall_current);
 }

@@ -29,9 +29,15 @@ struct FlightConditionFactors {
     bool icing_detected = false;
     bool windshear_detected = false;
     bool heavy_rain = false;
-    double gust_intensity = 0.0;        // 0.0-1.0 scale
+    double gust_intensity = 0.0;        // 0.0 to 1.0 scale
     double sensor_degradation = 0.0;    // 0.0 (perfect) to 1.0 (degraded)
     double system_health = 1.0;         // 1.0 (healthy) to 0.0 (degraded)
+
+    // Temperature effects per FR-FEP-01/FR-FEP-05
+    double temperature_c = 15.0;        // Outside air temperature in Celsius
+    double altitude_ft = 0.0;           // Altitude in feet for ISA calculations
+    double isa_deviation_c = 0.0;       // Temperature deviation from ISA
+    bool temperature_valid = false;     // Temperature data validity flag
 };
 
 /**
@@ -95,12 +101,21 @@ struct MarginAdjustmentConfig {
     double heavy_weight_factor = 1.1;       // Increase margins by 10% when heavy
     double degraded_sensor_factor = 1.25;   // Increase margins by 25% with sensor issues
 
+    // Temperature adjustment factors per FR-FEP-01/FR-FEP-05
+    double hot_day_factor = 1.15;           // Increase margins by 15% in hot conditions (ISA+20C)
+    double extreme_hot_factor = 1.25;       // Increase margins by 25% in extreme heat (ISA+30C)
+    double cold_day_factor = 0.95;          // Slightly reduce margins in cold (ISA-20C)
+    double hot_threshold_c = 15.0;          // ISA deviation above which hot adjustments apply
+    double extreme_hot_threshold_c = 25.0;  // ISA deviation above which extreme hot applies
+    double cold_threshold_c = -15.0;        // ISA deviation below which cold adjustments apply
+
     // Enable/disable specific adjustments
     bool enable_phase_adjustment = true;
     bool enable_weather_adjustment = true;
     bool enable_config_adjustment = true;
     bool enable_weight_adjustment = true;
     bool enable_sensor_health_adjustment = true;
+    bool enable_temperature_adjustment = true;  // Temperature effects per FR-FEP-01
 
     // Performance constraints
     bool enforce_200ms_timing = true;       // DO-178C Section 4.2 requirement
@@ -256,6 +271,16 @@ private:
      * @return Adjusted margins
      */
     DynamicMargins calculateSensorHealthAdjustment(
+        const FlightConditionFactors& factors,
+        const DynamicMargins& baseline);
+
+    /**
+     * @brief Calculate temperature-based margin adjustments per FR-FEP-01/FR-FEP-05
+     * @param factors Flight condition factors including temperature data
+     * @param baseline Baseline margins
+     * @return Adjusted margins accounting for temperature effects on stall and control
+     */
+    DynamicMargins calculateTemperatureAdjustment(
         const FlightConditionFactors& factors,
         const DynamicMargins& baseline);
 
