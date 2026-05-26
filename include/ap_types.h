@@ -250,6 +250,7 @@ struct AircraftState {
     double wind_crosswind_kt = 0.0;     // Crosswind component in knots
 
     // Environmental hazard detection flags
+    EnvironmentalCondition environmental_condition = EnvironmentalCondition::CALM;  // Current environmental condition for turbulence assessment
     bool icing_detected = false;        // Icing conditions detected
     bool windshear_detected = false;    // Windshear/microburst detected
     bool heavy_rain = false;            // Heavy precipitation detected

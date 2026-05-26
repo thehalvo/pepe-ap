@@ -151,6 +151,10 @@ add_library(autopilot_system STATIC
     # DO-254 Hardware Compliance for Sensor Interface Boards (SR-SIF-02/SR-SIF-03)
     sensor_interface_board_do254_compliance.cpp
     dal_a_sensor_correction_validator.cpp
+    # Centralized Calibration Module (SR-SIF-02, FR-FEP-01, FR-FEP-05, DR-SIF-01)
+    calibration/temperature_compensation.cpp
+    calibration/bias_correction.cpp
+    calibration/drift_compensation.cpp
     # DO-254 Hardware Design Artifacts Generation (CR-HW-01/CR-HW-02/CR-HW-03)
     hardware_design_artifacts_generator.cpp
     # DO-254 Hardware Design Review Records Automation (CR-HW-01/CR-HW-02/CR-HW-03)
