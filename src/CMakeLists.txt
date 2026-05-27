@@ -137,6 +137,8 @@ add_library(autopilot_system STATIC
     ssa_documentation_generator.cpp
     # Quantitative probabilistic safety analysis (ARP4761)
     quantitative_safety_analysis.cpp
+    # Formal Fault Tree Analysis Generator (CR-SYS-04, CR-SYS-03, CR-DEL-03)
+    fault_tree_analysis_generator.cpp
     # Certification package generator
     certification_package_generator.cpp
     # Certification dashboard
