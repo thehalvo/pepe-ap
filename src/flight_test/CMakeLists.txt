@@ -1,12 +1,14 @@
 # Flight Test subsystem sources
 # Provides flight test data acquisition and certification integration
 # for VR-FCC-01 through VR-FCC-05 verification requirements
+# CR-PT-03/CR-PT-04: Flight test timing procedures for real-time timing verification
 
 set(FLIGHT_TEST_SOURCES
     airborne_telemetry_acquisition.cpp
     flight_data_recorder_acquisition.cpp
     ../flight_test_data_correlation.cpp
     ../flight_test_file_parser.cpp
+    ../flight_test_timing_procedures.cpp
 )
 
 # Create flight test library

@@ -692,3 +692,32 @@ set_tests_properties(SystemSafetyAssessmentVisualizationTest PROPERTIES
     TIMEOUT 120
     LABELS "safety;visualization;fha;fta;svg;dot;arp4754a;arp4761;cr-sys-03;cr-sys-04;cr-del-03;do178c"
 )
+
+# Flight Test Timing Procedures Tests (CR-PT-03, CR-PT-04)
+# Tests for operational flight test procedures for real-time timing verification
+add_executable(flight_test_timing_procedures_test
+    flight_test_timing_procedures_test.cpp
+)
+
+target_include_directories(flight_test_timing_procedures_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(flight_test_timing_procedures_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    flight_test
+    autopilot_system
+)
+
+add_test(NAME FlightTestTimingProceduresTest COMMAND flight_test_timing_procedures_test)
+
+set_tests_properties(FlightTestTimingProceduresTest PROPERTIES
+    TIMEOUT 180
+    LABELS "flight-test;timing;cr-pt-03;cr-pt-04;do178c;certification"
+)
