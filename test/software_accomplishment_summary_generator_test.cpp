@@ -674,6 +674,465 @@ TEST_F(SoftwareAccomplishmentSummaryGeneratorTest, GenerateLifecycleDataIndex) {
     EXPECT_NE(content.find("SDP-001"), std::string::npos);
 }
 
+/**
+ * @brief Test fixture for SASFormatValidator
+ *
+ * Tests the DO-178C Table A-10 format compliance validator per CR-DEL-06.
+ */
+class SASFormatValidatorTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        validator_ = std::make_unique<SASFormatValidator>();
+        validator_->initialize(DesignAssuranceLevel::A);
+
+        generator_ = std::make_unique<SoftwareAccomplishmentSummaryGenerator>();
+
+        config_.project_name = "Test Autopilot System";
+        config_.project_version = "1.0.0";
+        config_.system_name = "Flight Control Computer";
+        config_.dal_level = DesignAssuranceLevel::A;
+        config_.certification_authority = "FAA";
+        config_.applicant_organization = "Test Aviation Inc.";
+
+        config_.software_id.software_name = "FCC Application Software";
+        config_.software_id.part_number = "PN-12345-001";
+        config_.software_id.version = "1.0.0";
+        config_.software_id.build_id = "BUILD-20250528";
+        config_.software_id.baseline_id = "BL-1.0.0";
+        config_.software_id.dal_level = DesignAssuranceLevel::A;
+        config_.software_id.aircraft_type = "Transport Category";
+        config_.software_id.ata_chapter = "22-34";
+        config_.software_id.function_description = "Primary Flight Control";
+
+        config_.certification_basis.certification_authority = "FAA";
+        config_.certification_basis.certification_type = "Type Certificate";
+        config_.certification_basis.certification_project = "TC-12345";
+        config_.certification_basis.regulation_reference = "14 CFR 25.1309";
+        config_.certification_basis.compliance_document = "DO-178C";
+        config_.certification_basis.psac_reference = "PSAC-FCC-001";
+
+        std::filesystem::create_directories(test_output_dir_);
+    }
+
+    void TearDown() override {
+        std::filesystem::remove_all(test_output_dir_);
+    }
+
+    std::unique_ptr<SASFormatValidator> validator_;
+    std::unique_ptr<SoftwareAccomplishmentSummaryGenerator> generator_;
+    SASGeneratorConfig config_;
+    std::string test_output_dir_ = "/tmp/sas_format_test";
+};
+
+/**
+ * @test Test format validator initialization
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, InitializeValidator) {
+    auto requirements = validator_->getSectionRequirements();
+    EXPECT_GT(requirements.size(), 0);
+
+    auto required_sections = validator_->getRequiredSectionsForDAL(DesignAssuranceLevel::A);
+    EXPECT_EQ(required_sections.size(), 12);
+}
+
+/**
+ * @test Test section name retrieval
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, GetSectionNames) {
+    std::string name = SASFormatValidator::getSectionName(SASRequiredSection::SYSTEM_OVERVIEW);
+    EXPECT_EQ(name, "System Overview");
+
+    name = SASFormatValidator::getSectionName(SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY);
+    EXPECT_EQ(name, "Software Verification Summary");
+
+    name = SASFormatValidator::getSectionName(SASRequiredSection::SOFTWARE_CM_SUMMARY);
+    EXPECT_EQ(name, "Software Configuration Management Summary");
+
+    name = SASFormatValidator::getSectionName(SASRequiredSection::SOFTWARE_QA_SUMMARY);
+    EXPECT_EQ(name, "Software Quality Assurance Summary");
+}
+
+/**
+ * @test Test section description retrieval
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, GetSectionDescriptions) {
+    std::string desc = SASFormatValidator::getSectionDescription(SASRequiredSection::COMPLIANCE_STATEMENT);
+    EXPECT_NE(desc.find("DO-178C"), std::string::npos);
+    EXPECT_NE(desc.find("DAL"), std::string::npos);
+}
+
+/**
+ * @test Test format validation with incomplete SAS
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, ValidateFormatIncomplete) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    auto result = validator_->validateFormat(*generator_);
+
+    EXPECT_FALSE(result.is_format_compliant || result.meets_table_a10_requirements);
+    EXPECT_FALSE(result.findings.empty());
+
+    bool found_compliance_finding = false;
+    for (const auto& finding : result.findings) {
+        if (finding.section == SASRequiredSection::COMPLIANCE_STATEMENT) {
+            found_compliance_finding = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_compliance_finding);
+}
+
+/**
+ * @test Test section completeness calculation
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, CheckSectionCompleteness) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    double sw_overview_completeness = validator_->checkSectionCompleteness(
+        *generator_, SASRequiredSection::SOFTWARE_OVERVIEW);
+    EXPECT_GE(sw_overview_completeness, 0.0);
+    EXPECT_LE(sw_overview_completeness, 1.0);
+
+    double sw_id_completeness = validator_->checkSectionCompleteness(
+        *generator_, SASRequiredSection::SOFTWARE_IDENTIFICATION);
+    EXPECT_EQ(sw_id_completeness, 1.0);
+}
+
+/**
+ * @test Test HTML structure validation
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, ValidateHTMLStructure) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    std::string output_path = test_output_dir_ + "/test_sas.html";
+    generator_->generateSAS(SASExportFormat::HTML, output_path);
+
+    std::ifstream file(output_path);
+    std::string html_content((std::istreambuf_iterator<char>(file)),
+                             std::istreambuf_iterator<char>());
+
+    auto result = validator_->validateHTMLStructure(html_content);
+
+    EXPECT_GE(result.overall_format_score, 0.0);
+    EXPECT_LE(result.overall_format_score, 1.0);
+}
+
+/**
+ * @test Test XML structure validation
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, ValidateXMLStructure) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    std::string output_path = test_output_dir_ + "/test_sas.xml";
+    generator_->generateSAS(SASExportFormat::XML, output_path);
+
+    std::ifstream file(output_path);
+    std::string xml_content((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+
+    auto result = validator_->validateXMLStructure(xml_content);
+
+    EXPECT_GE(result.overall_format_score, 0.0);
+    EXPECT_NE(result.validation_timestamp.empty(), true);
+}
+
+/**
+ * @test Test FAA specific format validation
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, ValidateFAASpecificFormat) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    auto result = validator_->validateAuthoritySpecificFormat(*generator_, "FAA");
+
+    EXPECT_FALSE(result.validation_timestamp.empty());
+
+    bool has_faa_finding = false;
+    for (const auto& finding : result.findings) {
+        if (finding.finding_id.find("FAA") != std::string::npos ||
+            finding.description.find("FAA") != std::string::npos) {
+            has_faa_finding = true;
+        }
+    }
+}
+
+/**
+ * @test Test format compliance report generation
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASFormatValidatorTest, GenerateFormatComplianceReport) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    auto result = validator_->validateFormat(*generator_);
+
+    std::string report_path = test_output_dir_ + "/format_compliance_report.html";
+    StatusCode status = validator_->generateFormatComplianceReport(result, report_path);
+
+    EXPECT_EQ(status, StatusCode::SUCCESS);
+    EXPECT_TRUE(std::filesystem::exists(report_path));
+
+    std::ifstream file(report_path);
+    std::string content((std::istreambuf_iterator<char>(file)),
+                        std::istreambuf_iterator<char>());
+
+    EXPECT_NE(content.find("Table A-10"), std::string::npos);
+    EXPECT_NE(content.find("DO-178C"), std::string::npos);
+    EXPECT_NE(content.find("Section Completeness"), std::string::npos);
+}
+
+/**
+ * @brief Test fixture for SASTableA10CompliantGenerator
+ *
+ * Tests the extended Table A-10 compliant SAS generator per CR-DEL-06.
+ */
+class SASTableA10CompliantGeneratorTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        generator_ = std::make_unique<SASTableA10CompliantGenerator>();
+
+        config_.project_name = "Autopilot Flight Control System";
+        config_.project_version = "2.0.0";
+        config_.system_name = "Primary Flight Control Computer";
+        config_.dal_level = DesignAssuranceLevel::A;
+        config_.certification_authority = "FAA";
+        config_.applicant_organization = "Aerospace Systems Inc.";
+        config_.document_number = "SAS-FCC-002";
+        config_.revision = "A";
+
+        config_.software_id.software_name = "FCC Control Laws";
+        config_.software_id.part_number = "PN-FCC-2.0";
+        config_.software_id.version = "2.0.0";
+        config_.software_id.build_id = "BUILD-20250528";
+        config_.software_id.baseline_id = "BL-2.0.0";
+        config_.software_id.dal_level = DesignAssuranceLevel::A;
+        config_.software_id.aircraft_type = "Transport Category";
+        config_.software_id.ata_chapter = "22-34";
+        config_.software_id.function_description = "Primary Flight Control Laws";
+
+        config_.certification_basis.certification_authority = "FAA";
+        config_.certification_basis.certification_type = "Type Certificate";
+        config_.certification_basis.certification_project = "TC-AIRCRAFT-001";
+        config_.certification_basis.regulation_reference = "14 CFR 25.1309";
+        config_.certification_basis.compliance_document = "DO-178C";
+        config_.certification_basis.psac_reference = "PSAC-FCC-002";
+
+        std::filesystem::create_directories(test_output_dir_);
+    }
+
+    void TearDown() override {
+        std::filesystem::remove_all(test_output_dir_);
+    }
+
+    std::unique_ptr<SASTableA10CompliantGenerator> generator_;
+    SASGeneratorConfig config_;
+    std::string test_output_dir_ = "/tmp/sas_table_a10_test";
+};
+
+/**
+ * @test Test Table A-10 compliant generator initialization
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, InitializeGenerator) {
+    StatusCode status = generator_->initialize(config_);
+    EXPECT_EQ(status, StatusCode::SUCCESS);
+}
+
+/**
+ * @test Test verification summary configuration
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, SetVerificationSummary) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    generator_->setVerificationSummary(
+        150,    // test procedures
+        5000,   // test cases executed
+        4998,   // test cases passed
+        450,    // requirements tested
+        "100% MC/DC coverage achieved for all DAL A components"
+    );
+
+    auto result = generator_->validateTableA10Compliance();
+    EXPECT_GT(result.section_completeness[SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY], 0.0);
+}
+
+/**
+ * @test Test CM summary configuration
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, SetCMSummary) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    generator_->setCMSummary(
+        "BL-2.0.0",     // baseline
+        1250,           // total CIs
+        1250,           // controlled CIs
+        "Git/GitLab",   // CM tool
+        "All configuration items baselined and under version control"
+    );
+
+    auto result = generator_->validateTableA10Compliance();
+    EXPECT_EQ(result.section_completeness[SASRequiredSection::SOFTWARE_CM_SUMMARY], 1.0);
+}
+
+/**
+ * @test Test QA summary configuration
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, SetQASummary) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    generator_->setQASummary(
+        25,     // audits conducted
+        25,     // audits passed
+        15,     // findings total
+        15,     // findings closed
+        "All QA audits completed with no outstanding findings"
+    );
+
+    auto result = generator_->validateTableA10Compliance();
+    double qa_completeness = result.section_completeness[SASRequiredSection::SOFTWARE_QA_SUMMARY];
+    EXPECT_GE(qa_completeness, 0.0);
+}
+
+/**
+ * @test Test system overview configuration
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, SetSystemOverview) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    std::vector<std::string> interfaces = {
+        "ARINC 429 sensor inputs",
+        "ARINC 429 actuator outputs",
+        "AFDX cross channel link",
+        "Discrete I/O to cockpit"
+    };
+
+    generator_->setSystemOverview(
+        "The Flight Control Computer provides primary flight control functions",
+        "Processes pilot inputs and sensor data to generate actuator commands",
+        "Catastrophic (DAL A)",
+        interfaces
+    );
+
+    auto result = generator_->validateTableA10Compliance();
+    EXPECT_GT(result.section_completeness[SASRequiredSection::SYSTEM_OVERVIEW], 0.0);
+}
+
+/**
+ * @test Test Table A-10 compliant HTML generation
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, GenerateTableA10CompliantHTML) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    generator_->setVerificationSummary(100, 3000, 3000, 300, "Full coverage achieved");
+    generator_->setCMSummary("BL-2.0.0", 1000, 1000, "Git", "All items controlled");
+    generator_->setQASummary(20, 20, 10, 10, "All audits passed");
+
+    std::string output_path = test_output_dir_ + "/table_a10_sas.html";
+    StatusCode status = generator_->generateTableA10CompliantSAS(
+        SASExportFormat::HTML, output_path, false);
+
+    EXPECT_EQ(status, StatusCode::SUCCESS);
+    EXPECT_TRUE(std::filesystem::exists(output_path));
+
+    std::ifstream file(output_path);
+    std::string content((std::istreambuf_iterator<char>(file)),
+                        std::istreambuf_iterator<char>());
+
+    EXPECT_NE(content.find("System Overview"), std::string::npos);
+    EXPECT_NE(content.find("Software Overview"), std::string::npos);
+    EXPECT_NE(content.find("Certification Considerations"), std::string::npos);
+    EXPECT_NE(content.find("Software Lifecycle Summary"), std::string::npos);
+    EXPECT_NE(content.find("Software Verification Summary"), std::string::npos);
+    EXPECT_NE(content.find("Software Configuration Management Summary"), std::string::npos);
+    EXPECT_NE(content.find("Software Quality Assurance Summary"), std::string::npos);
+    EXPECT_NE(content.find("Compliance Statement by DAL"), std::string::npos);
+    EXPECT_NE(content.find("Table A-10"), std::string::npos);
+}
+
+/**
+ * @test Test Table A-10 validation
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, ValidateTableA10Compliance) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    auto result = generator_->validateTableA10Compliance();
+
+    EXPECT_FALSE(result.validation_timestamp.empty());
+    EXPECT_EQ(result.validator_version, "1.0.0");
+
+    EXPECT_TRUE(result.section_present.find(SASRequiredSection::SOFTWARE_OVERVIEW) !=
+                result.section_present.end());
+    EXPECT_TRUE(result.section_present.find(SASRequiredSection::CERTIFICATION_CONSIDERATIONS) !=
+                result.section_present.end());
+}
+
+/**
+ * @test Test validator accessor
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, GetValidator) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    const auto& validator = generator_->getValidator();
+    auto requirements = validator.getSectionRequirements();
+    EXPECT_GT(requirements.size(), 0);
+}
+
+/**
+ * @test Test all Table A-10 required sections are defined
+ * @requirement CR-DEL-06
+ */
+TEST_F(SASTableA10CompliantGeneratorTest, AllRequiredSectionsDefined) {
+    ASSERT_EQ(generator_->initialize(config_), StatusCode::SUCCESS);
+
+    const auto& validator = generator_->getValidator();
+    auto requirements = validator.getSectionRequirements();
+
+    bool has_system_overview = false;
+    bool has_sw_overview = false;
+    bool has_cert_considerations = false;
+    bool has_lifecycle = false;
+    bool has_verification = false;
+    bool has_cm = false;
+    bool has_qa = false;
+    bool has_compliance = false;
+
+    for (const auto& req : requirements) {
+        switch (req.section) {
+            case SASRequiredSection::SYSTEM_OVERVIEW: has_system_overview = true; break;
+            case SASRequiredSection::SOFTWARE_OVERVIEW: has_sw_overview = true; break;
+            case SASRequiredSection::CERTIFICATION_CONSIDERATIONS: has_cert_considerations = true; break;
+            case SASRequiredSection::SOFTWARE_LIFECYCLE_SUMMARY: has_lifecycle = true; break;
+            case SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY: has_verification = true; break;
+            case SASRequiredSection::SOFTWARE_CM_SUMMARY: has_cm = true; break;
+            case SASRequiredSection::SOFTWARE_QA_SUMMARY: has_qa = true; break;
+            case SASRequiredSection::COMPLIANCE_STATEMENT: has_compliance = true; break;
+            default: break;
+        }
+    }
+
+    EXPECT_TRUE(has_system_overview) << "Missing System Overview requirement";
+    EXPECT_TRUE(has_sw_overview) << "Missing Software Overview requirement";
+    EXPECT_TRUE(has_cert_considerations) << "Missing Certification Considerations requirement";
+    EXPECT_TRUE(has_lifecycle) << "Missing Lifecycle Summary requirement";
+    EXPECT_TRUE(has_verification) << "Missing Verification Summary requirement";
+    EXPECT_TRUE(has_cm) << "Missing CM Summary requirement";
+    EXPECT_TRUE(has_qa) << "Missing QA Summary requirement";
+    EXPECT_TRUE(has_compliance) << "Missing Compliance Statement requirement";
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

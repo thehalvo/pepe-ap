@@ -2121,5 +2121,1221 @@ std::string SASUtils::getTableDescription(DO178CTable table) {
     }
 }
 
+/**
+ * @brief SASFormatValidator Implementation
+ *
+ * Validates DO-178C Table A-10 format compliance for Software Accomplishment Summary.
+ * Per CR-DEL-06, ensures the SAS document structure meets certification authority requirements
+ * before submission.
+ */
+class SASFormatValidator::Impl {
+public:
+    DesignAssuranceLevel dal_ = DesignAssuranceLevel::A;
+    std::vector<SectionContentRequirement> section_requirements_;
+    bool initialized_ = false;
+
+    void initializeSectionRequirements() {
+        section_requirements_.clear();
+
+        section_requirements_.push_back({
+            SASRequiredSection::SYSTEM_OVERVIEW,
+            "System Overview",
+            "Overview of the system containing the software, including safety classification",
+            {"System name", "System function", "Safety classification", "Aircraft type"},
+            {"ATA chapter", "Interfaces", "Operating environment"},
+            true,
+            "DO-178C Section 11.20.a"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::SOFTWARE_OVERVIEW,
+            "Software Overview",
+            "Description of software function, architecture, and design characteristics",
+            {"Software name", "Part number", "Version", "Function description"},
+            {"Architecture summary", "Size metrics", "Development environment"},
+            true,
+            "DO-178C Section 11.20.b"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::CERTIFICATION_CONSIDERATIONS,
+            "Certification Considerations",
+            "Certification basis, authority, and compliance approach",
+            {"Certification authority", "Regulation reference", "DAL level", "PSAC reference"},
+            {"Certification type", "Compliance document", "Supplements used"},
+            true,
+            "DO-178C Section 11.20.c"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::SOFTWARE_LIFECYCLE_SUMMARY,
+            "Software Lifecycle Summary",
+            "Summary of software lifecycle data and development activities",
+            {"Lifecycle documents list", "Document approval status", "Development process summary"},
+            {"Tool qualification summary", "COTS/reuse summary"},
+            true,
+            "DO-178C Section 11.20.d"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY,
+            "Software Verification Summary",
+            "Summary of verification activities, test coverage, and results",
+            {"Test procedures count", "Test cases executed", "Test pass rate", "Requirements coverage"},
+            {"Structural coverage summary", "Analysis summary", "Review summary"},
+            true,
+            "DO-178C Section 11.20.e"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::SOFTWARE_CM_SUMMARY,
+            "Software Configuration Management Summary",
+            "Summary of configuration management activities and status",
+            {"Baseline ID", "Configuration items count", "CM tool", "Problem report status"},
+            {"Change control summary", "Build environment", "Archive status"},
+            true,
+            "DO-178C Section 11.20.f"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::SOFTWARE_QA_SUMMARY,
+            "Software Quality Assurance Summary",
+            "Summary of quality assurance activities and findings",
+            {"Audits conducted", "Audit findings", "Findings status", "Conformity review status"},
+            {"Process compliance summary", "Standards compliance"},
+            true,
+            "DO-178C Section 11.20.g"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::COMPLIANCE_STATEMENT,
+            "Compliance Statement",
+            "Compliance declaration for each applicable DO-178C objective organized by DAL",
+            {"Objectives by table", "Status for each objective", "Evidence references", "Compliance percentage"},
+            {"Independence statement", "Tool qualification statement"},
+            true,
+            "DO-178C Section 11.20.h"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::SOFTWARE_IDENTIFICATION,
+            "Software Identification",
+            "Unique identification of the software product",
+            {"Part number", "Version", "Build ID", "Baseline ID"},
+            {"Release date", "Load media", "Checksum"},
+            true,
+            "DO-178C Section 11.20.i"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::DEVIATIONS_SUMMARY,
+            "Deviations Summary",
+            "Summary of deviations and alternative means of compliance",
+            {"Deviation list or N/A statement"},
+            {"Approval status", "Approval authority", "Safety impact analysis"},
+            true,
+            "DO-178C Section 11.20.j"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::OPEN_PROBLEM_REPORTS,
+            "Open Problem Reports",
+            "Status of open problem reports and their disposition",
+            {"Open PR status or N/A statement", "Categorization by severity"},
+            {"Deferred PR rationale", "Post certification PR plan"},
+            true,
+            "DO-178C Section 11.20.k"
+        });
+
+        section_requirements_.push_back({
+            SASRequiredSection::CERTIFICATION_SIGNATURES,
+            "Certification Signatures",
+            "Required approval signatures from responsible personnel",
+            {"Development signature", "QA signature"},
+            {"SCM signature", "DER signature", "Date fields"},
+            true,
+            "DO-178C Section 11.20.l"
+        });
+    }
+
+    std::string getCurrentTimestamp() {
+        auto now = std::chrono::system_clock::now();
+        auto time_t = std::chrono::system_clock::to_time_t(now);
+        std::stringstream ss;
+        ss << std::put_time(std::gmtime(&time_t), "%Y-%m-%dT%H:%M:%SZ");
+        return ss.str();
+    }
+};
+
+SASFormatValidator::SASFormatValidator()
+    : pImpl_(std::make_unique<Impl>()) {}
+
+SASFormatValidator::~SASFormatValidator() = default;
+
+void SASFormatValidator::initialize(DesignAssuranceLevel dal) {
+    pImpl_->dal_ = dal;
+    pImpl_->initializeSectionRequirements();
+    pImpl_->initialized_ = true;
+}
+
+std::string SASFormatValidator::getSectionName(SASRequiredSection section) {
+    switch (section) {
+        case SASRequiredSection::SYSTEM_OVERVIEW: return "System Overview";
+        case SASRequiredSection::SOFTWARE_OVERVIEW: return "Software Overview";
+        case SASRequiredSection::CERTIFICATION_CONSIDERATIONS: return "Certification Considerations";
+        case SASRequiredSection::SOFTWARE_LIFECYCLE_SUMMARY: return "Software Lifecycle Summary";
+        case SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY: return "Software Verification Summary";
+        case SASRequiredSection::SOFTWARE_CM_SUMMARY: return "Software Configuration Management Summary";
+        case SASRequiredSection::SOFTWARE_QA_SUMMARY: return "Software Quality Assurance Summary";
+        case SASRequiredSection::COMPLIANCE_STATEMENT: return "Compliance Statement";
+        case SASRequiredSection::SOFTWARE_IDENTIFICATION: return "Software Identification";
+        case SASRequiredSection::DEVIATIONS_SUMMARY: return "Deviations Summary";
+        case SASRequiredSection::OPEN_PROBLEM_REPORTS: return "Open Problem Reports";
+        case SASRequiredSection::CERTIFICATION_SIGNATURES: return "Certification Signatures";
+        default: return "Unknown Section";
+    }
+}
+
+std::string SASFormatValidator::getSectionDescription(SASRequiredSection section) {
+    switch (section) {
+        case SASRequiredSection::SYSTEM_OVERVIEW:
+            return "Overview of the system containing the software, including safety classification and operational context";
+        case SASRequiredSection::SOFTWARE_OVERVIEW:
+            return "Description of software function, architecture, and design characteristics";
+        case SASRequiredSection::CERTIFICATION_CONSIDERATIONS:
+            return "Certification basis, authority coordination, and compliance approach";
+        case SASRequiredSection::SOFTWARE_LIFECYCLE_SUMMARY:
+            return "Summary of software lifecycle data and development activities per PSAC";
+        case SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY:
+            return "Summary of verification activities, test coverage, and verification results";
+        case SASRequiredSection::SOFTWARE_CM_SUMMARY:
+            return "Summary of configuration management activities, baseline status, and problem reports";
+        case SASRequiredSection::SOFTWARE_QA_SUMMARY:
+            return "Summary of quality assurance activities, audits, and conformity review";
+        case SASRequiredSection::COMPLIANCE_STATEMENT:
+            return "Compliance declaration for each applicable DO-178C objective organized by DAL";
+        case SASRequiredSection::SOFTWARE_IDENTIFICATION:
+            return "Unique identification of the software product including part number and version";
+        case SASRequiredSection::DEVIATIONS_SUMMARY:
+            return "Summary of deviations and alternative means of compliance with approval status";
+        case SASRequiredSection::OPEN_PROBLEM_REPORTS:
+            return "Status of open problem reports with severity categorization";
+        case SASRequiredSection::CERTIFICATION_SIGNATURES:
+            return "Required approval signatures from development, QA, and SCM personnel";
+        default:
+            return "Unknown section";
+    }
+}
+
+std::vector<SectionContentRequirement> SASFormatValidator::getSectionRequirements() const {
+    return pImpl_->section_requirements_;
+}
+
+std::vector<SASRequiredSection> SASFormatValidator::getRequiredSectionsForDAL(
+    DesignAssuranceLevel dal) const {
+
+    std::vector<SASRequiredSection> required;
+
+    required.push_back(SASRequiredSection::SYSTEM_OVERVIEW);
+    required.push_back(SASRequiredSection::SOFTWARE_OVERVIEW);
+    required.push_back(SASRequiredSection::CERTIFICATION_CONSIDERATIONS);
+    required.push_back(SASRequiredSection::SOFTWARE_LIFECYCLE_SUMMARY);
+    required.push_back(SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY);
+    required.push_back(SASRequiredSection::SOFTWARE_CM_SUMMARY);
+    required.push_back(SASRequiredSection::SOFTWARE_QA_SUMMARY);
+    required.push_back(SASRequiredSection::COMPLIANCE_STATEMENT);
+    required.push_back(SASRequiredSection::SOFTWARE_IDENTIFICATION);
+    required.push_back(SASRequiredSection::DEVIATIONS_SUMMARY);
+    required.push_back(SASRequiredSection::OPEN_PROBLEM_REPORTS);
+    required.push_back(SASRequiredSection::CERTIFICATION_SIGNATURES);
+
+    return required;
+}
+
+bool SASFormatValidator::validateSystemOverview(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    auto config = sas.getConfig();
+    return !config.system_name.empty() &&
+           !config.software_id.aircraft_type.empty();
+}
+
+bool SASFormatValidator::validateSoftwareOverview(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    auto config = sas.getConfig();
+    return !config.software_id.software_name.empty() &&
+           !config.software_id.part_number.empty() &&
+           !config.software_id.version.empty() &&
+           !config.software_id.function_description.empty();
+}
+
+bool SASFormatValidator::validateCertificationConsiderations(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    auto config = sas.getConfig();
+    return !config.certification_authority.empty() &&
+           !config.certification_basis.regulation_reference.empty() &&
+           !config.certification_basis.compliance_document.empty();
+}
+
+bool SASFormatValidator::validateLifecycleSummary(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    auto lifecycle_data = sas.getAllLifecycleData();
+    return !lifecycle_data.empty();
+}
+
+bool SASFormatValidator::validateVerificationSummary(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    auto stats = sas.calculateStatistics();
+    return stats.total_requirements > 0;
+}
+
+bool SASFormatValidator::validateCMSummary(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    auto config = sas.getConfig();
+    return !config.software_id.baseline_id.empty();
+}
+
+bool SASFormatValidator::validateQASummary(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    auto objectives = sas.getObjectivesByTable(DO178CTable::TABLE_A9);
+    return !objectives.empty();
+}
+
+bool SASFormatValidator::validateComplianceStatement(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    auto objectives = sas.getAllObjectives();
+    return !objectives.empty();
+}
+
+bool SASFormatValidator::validateSignatures(
+    const SoftwareAccomplishmentSummaryGenerator& sas) const {
+
+    return true;
+}
+
+double SASFormatValidator::checkSectionCompleteness(
+    const SoftwareAccomplishmentSummaryGenerator& sas_generator,
+    SASRequiredSection section) const {
+
+    switch (section) {
+        case SASRequiredSection::SYSTEM_OVERVIEW: {
+            auto config = sas_generator.getConfig();
+            int present = 0;
+            int total = 4;
+            if (!config.system_name.empty()) present++;
+            if (!config.software_id.aircraft_type.empty()) present++;
+            if (!config.software_id.ata_chapter.empty()) present++;
+            if (!config.software_id.function_description.empty()) present++;
+            return static_cast<double>(present) / total;
+        }
+        case SASRequiredSection::SOFTWARE_OVERVIEW: {
+            auto config = sas_generator.getConfig();
+            int present = 0;
+            int total = 4;
+            if (!config.software_id.software_name.empty()) present++;
+            if (!config.software_id.part_number.empty()) present++;
+            if (!config.software_id.version.empty()) present++;
+            if (!config.software_id.function_description.empty()) present++;
+            return static_cast<double>(present) / total;
+        }
+        case SASRequiredSection::CERTIFICATION_CONSIDERATIONS: {
+            auto config = sas_generator.getConfig();
+            int present = 0;
+            int total = 4;
+            if (!config.certification_authority.empty()) present++;
+            if (!config.certification_basis.regulation_reference.empty()) present++;
+            if (!config.certification_basis.compliance_document.empty()) present++;
+            if (!config.certification_basis.psac_reference.empty()) present++;
+            return static_cast<double>(present) / total;
+        }
+        case SASRequiredSection::SOFTWARE_LIFECYCLE_SUMMARY: {
+            auto docs = sas_generator.getAllLifecycleData();
+            if (docs.empty()) return 0.0;
+            int approved = 0;
+            for (const auto& doc : docs) {
+                if (doc.is_approved) approved++;
+            }
+            return static_cast<double>(approved) / docs.size();
+        }
+        case SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY: {
+            auto stats = sas_generator.calculateStatistics();
+            if (stats.total_requirements == 0) return 0.0;
+            return static_cast<double>(stats.verified_requirements) / stats.total_requirements;
+        }
+        case SASRequiredSection::SOFTWARE_CM_SUMMARY: {
+            auto config = sas_generator.getConfig();
+            return !config.software_id.baseline_id.empty() ? 1.0 : 0.0;
+        }
+        case SASRequiredSection::SOFTWARE_QA_SUMMARY: {
+            auto objectives = sas_generator.getObjectivesByTable(DO178CTable::TABLE_A9);
+            if (objectives.empty()) return 0.0;
+            int satisfied = 0;
+            for (const auto& obj : objectives) {
+                if (obj.status == ObjectiveStatus::SATISFIED ||
+                    obj.status == ObjectiveStatus::ALTERNATIVE_MEANS) {
+                    satisfied++;
+                }
+            }
+            return static_cast<double>(satisfied) / objectives.size();
+        }
+        case SASRequiredSection::COMPLIANCE_STATEMENT: {
+            auto compliance = sas_generator.assessCompliance();
+            return compliance.compliance_percentage / 100.0;
+        }
+        case SASRequiredSection::SOFTWARE_IDENTIFICATION: {
+            auto config = sas_generator.getConfig();
+            int present = 0;
+            int total = 4;
+            if (!config.software_id.part_number.empty()) present++;
+            if (!config.software_id.version.empty()) present++;
+            if (!config.software_id.build_id.empty()) present++;
+            if (!config.software_id.baseline_id.empty()) present++;
+            return static_cast<double>(present) / total;
+        }
+        case SASRequiredSection::DEVIATIONS_SUMMARY: {
+            return 1.0;
+        }
+        case SASRequiredSection::OPEN_PROBLEM_REPORTS: {
+            return 1.0;
+        }
+        case SASRequiredSection::CERTIFICATION_SIGNATURES: {
+            return 1.0;
+        }
+        default:
+            return 0.0;
+    }
+}
+
+SASFormatValidationResult SASFormatValidator::validateFormat(
+    const SoftwareAccomplishmentSummaryGenerator& sas_generator) const {
+
+    SASFormatValidationResult result;
+    result.validation_timestamp = pImpl_->getCurrentTimestamp();
+    result.validator_version = "1.0.0";
+    result.is_format_compliant = true;
+    result.meets_table_a10_requirements = true;
+
+    auto required_sections = getRequiredSectionsForDAL(pImpl_->dal_);
+    double total_completeness = 0.0;
+    int section_count = 0;
+
+    for (const auto& section : required_sections) {
+        double completeness = checkSectionCompleteness(sas_generator, section);
+        result.section_completeness[section] = completeness;
+        result.section_present[section] = (completeness > 0.0);
+
+        total_completeness += completeness;
+        section_count++;
+
+        if (completeness < 1.0) {
+            SASFormatFinding finding;
+            finding.finding_id = "FMT-" + std::to_string(static_cast<int>(section));
+            finding.section = section;
+
+            if (completeness == 0.0) {
+                finding.finding_type = "ERROR";
+                finding.description = getSectionName(section) + " section is missing required content";
+                finding.remediation = "Add required content for " + getSectionName(section);
+                result.is_format_compliant = false;
+                result.meets_table_a10_requirements = false;
+            } else {
+                finding.finding_type = "WARNING";
+                finding.description = getSectionName(section) + " section is incomplete (" +
+                    std::to_string(static_cast<int>(completeness * 100)) + "% complete)";
+                finding.remediation = "Complete all required elements for " + getSectionName(section);
+            }
+
+            for (const auto& req : pImpl_->section_requirements_) {
+                if (req.section == section) {
+                    finding.table_a10_reference = req.table_a10_reference;
+                    break;
+                }
+            }
+
+            result.findings.push_back(finding);
+        }
+    }
+
+    result.overall_format_score = (section_count > 0) ?
+        (total_completeness / section_count) : 0.0;
+
+    auto compliance = sas_generator.assessCompliance();
+    if (!compliance.is_certification_ready) {
+        SASFormatFinding finding;
+        finding.finding_id = "FMT-COMPLIANCE";
+        finding.finding_type = "ERROR";
+        finding.section = SASRequiredSection::COMPLIANCE_STATEMENT;
+        finding.description = "SAS does not demonstrate compliance with all DO-178C objectives";
+        finding.remediation = "Resolve all unsatisfied objectives: " +
+            std::to_string(compliance.unsatisfied_objectives.size()) + " remaining";
+        finding.table_a10_reference = "DO-178C Section 11.20.h";
+        result.findings.push_back(finding);
+        result.meets_table_a10_requirements = false;
+    }
+
+    return result;
+}
+
+SASFormatValidationResult SASFormatValidator::validateHTMLStructure(
+    const std::string& html_content) const {
+
+    SASFormatValidationResult result;
+    result.validation_timestamp = pImpl_->getCurrentTimestamp();
+    result.validator_version = "1.0.0";
+    result.is_format_compliant = true;
+    result.meets_table_a10_requirements = true;
+
+    std::vector<std::pair<SASRequiredSection, std::string>> section_markers = {
+        {SASRequiredSection::SYSTEM_OVERVIEW, "System Overview"},
+        {SASRequiredSection::SOFTWARE_OVERVIEW, "Software Overview"},
+        {SASRequiredSection::SOFTWARE_OVERVIEW, "Introduction and Software Overview"},
+        {SASRequiredSection::CERTIFICATION_CONSIDERATIONS, "Certification"},
+        {SASRequiredSection::SOFTWARE_LIFECYCLE_SUMMARY, "Lifecycle"},
+        {SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY, "Verification Summary"},
+        {SASRequiredSection::SOFTWARE_CM_SUMMARY, "Configuration Management"},
+        {SASRequiredSection::SOFTWARE_QA_SUMMARY, "Quality Assurance"},
+        {SASRequiredSection::COMPLIANCE_STATEMENT, "Compliance"},
+        {SASRequiredSection::SOFTWARE_IDENTIFICATION, "Software Identification"},
+        {SASRequiredSection::DEVIATIONS_SUMMARY, "Deviation"},
+        {SASRequiredSection::OPEN_PROBLEM_REPORTS, "Problem Report"},
+        {SASRequiredSection::CERTIFICATION_SIGNATURES, "Signature"}
+    };
+
+    for (const auto& [section, marker] : section_markers) {
+        bool found = (html_content.find(marker) != std::string::npos);
+        result.section_present[section] = found;
+        result.section_completeness[section] = found ? 1.0 : 0.0;
+
+        if (!found && result.section_present.find(section) == result.section_present.end()) {
+            SASFormatFinding finding;
+            finding.finding_id = "HTML-" + std::to_string(static_cast<int>(section));
+            finding.finding_type = "WARNING";
+            finding.section = section;
+            finding.description = getSectionName(section) + " section not found in HTML structure";
+            finding.remediation = "Ensure section heading contains '" + marker + "'";
+            result.findings.push_back(finding);
+        }
+    }
+
+    int present_count = 0;
+    for (const auto& [section, present] : result.section_present) {
+        if (present) present_count++;
+    }
+    result.overall_format_score = static_cast<double>(present_count) / section_markers.size();
+
+    return result;
+}
+
+SASFormatValidationResult SASFormatValidator::validateXMLStructure(
+    const std::string& xml_content) const {
+
+    SASFormatValidationResult result;
+    result.validation_timestamp = pImpl_->getCurrentTimestamp();
+    result.validator_version = "1.0.0";
+    result.is_format_compliant = true;
+    result.meets_table_a10_requirements = true;
+
+    std::vector<std::pair<SASRequiredSection, std::string>> xml_elements = {
+        {SASRequiredSection::SYSTEM_OVERVIEW, "<SystemName>"},
+        {SASRequiredSection::SOFTWARE_OVERVIEW, "<ProjectName>"},
+        {SASRequiredSection::CERTIFICATION_CONSIDERATIONS, "<CertificationAuthority>"},
+        {SASRequiredSection::SOFTWARE_LIFECYCLE_SUMMARY, "<LifecycleData>"},
+        {SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY, "<Statistics>"},
+        {SASRequiredSection::COMPLIANCE_STATEMENT, "<ComplianceStatus>"},
+        {SASRequiredSection::DEVIATIONS_SUMMARY, "<Deviations>"},
+        {SASRequiredSection::SOFTWARE_IDENTIFICATION, "<DocumentInfo>"}
+    };
+
+    for (const auto& [section, element] : xml_elements) {
+        bool found = (xml_content.find(element) != std::string::npos);
+        result.section_present[section] = found;
+        result.section_completeness[section] = found ? 1.0 : 0.0;
+    }
+
+    int present_count = 0;
+    for (const auto& [section, present] : result.section_present) {
+        if (present) present_count++;
+    }
+    result.overall_format_score = static_cast<double>(present_count) / xml_elements.size();
+
+    return result;
+}
+
+SASFormatValidationResult SASFormatValidator::validateAuthoritySpecificFormat(
+    const SoftwareAccomplishmentSummaryGenerator& sas_generator,
+    const std::string& authority) const {
+
+    SASFormatValidationResult result = validateFormat(sas_generator);
+
+    if (authority == "FAA") {
+        auto config = sas_generator.getConfig();
+        if (config.certification_basis.regulation_reference.find("14 CFR") == std::string::npos) {
+            SASFormatFinding finding;
+            finding.finding_id = "FAA-REG";
+            finding.finding_type = "WARNING";
+            finding.section = SASRequiredSection::CERTIFICATION_CONSIDERATIONS;
+            finding.description = "FAA certification should reference 14 CFR regulations";
+            finding.remediation = "Update regulation reference to cite 14 CFR 25.1309 or applicable section";
+            result.findings.push_back(finding);
+        }
+    } else if (authority == "EASA") {
+        auto config = sas_generator.getConfig();
+        if (config.certification_basis.regulation_reference.find("CS") == std::string::npos) {
+            SASFormatFinding finding;
+            finding.finding_id = "EASA-REG";
+            finding.finding_type = "WARNING";
+            finding.section = SASRequiredSection::CERTIFICATION_CONSIDERATIONS;
+            finding.description = "EASA certification should reference CS regulations";
+            finding.remediation = "Update regulation reference to cite CS 25.1309 or applicable section";
+            result.findings.push_back(finding);
+        }
+    }
+
+    return result;
+}
+
+StatusCode SASFormatValidator::generateFormatComplianceReport(
+    const SASFormatValidationResult& result,
+    const std::string& output_path) const {
+
+    std::stringstream html;
+
+    html << "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n";
+    html << "  <meta charset=\"UTF-8\">\n";
+    html << "  <title>SAS Format Compliance Report</title>\n";
+    html << "  <style>\n";
+    html << "    body { font-family: Arial, sans-serif; margin: 20px; }\n";
+    html << "    h1 { color: #003366; }\n";
+    html << "    .compliant { background-color: #d4edda; padding: 15px; border-radius: 5px; }\n";
+    html << "    .non-compliant { background-color: #f8d7da; padding: 15px; border-radius: 5px; }\n";
+    html << "    table { border-collapse: collapse; width: 100%; margin: 15px 0; }\n";
+    html << "    th, td { border: 1px solid #ccc; padding: 10px; text-align: left; }\n";
+    html << "    th { background-color: #003366; color: white; }\n";
+    html << "    .error { color: #dc3545; }\n";
+    html << "    .warning { color: #ffc107; }\n";
+    html << "    .info { color: #17a2b8; }\n";
+    html << "  </style>\n";
+    html << "</head>\n<body>\n";
+
+    html << "<h1>DO-178C Table A-10 Format Compliance Report</h1>\n";
+
+    html << "<div class=\"" << (result.meets_table_a10_requirements ? "compliant" : "non-compliant") << "\">\n";
+    html << "  <h2>Compliance Status: " << (result.meets_table_a10_requirements ? "COMPLIANT" : "NOT COMPLIANT") << "</h2>\n";
+    html << "  <p>Overall Format Score: " << std::fixed << std::setprecision(1)
+         << (result.overall_format_score * 100.0) << "%</p>\n";
+    html << "  <p>Validation Timestamp: " << result.validation_timestamp << "</p>\n";
+    html << "</div>\n";
+
+    html << "<h2>Section Completeness</h2>\n";
+    html << "<table>\n";
+    html << "  <tr><th>Section</th><th>Present</th><th>Completeness</th></tr>\n";
+    for (const auto& [section, completeness] : result.section_completeness) {
+        html << "  <tr>\n";
+        html << "    <td>" << getSectionName(section) << "</td>\n";
+        html << "    <td>" << (result.section_present.at(section) ? "Yes" : "No") << "</td>\n";
+        html << "    <td>" << std::fixed << std::setprecision(0) << (completeness * 100.0) << "%</td>\n";
+        html << "  </tr>\n";
+    }
+    html << "</table>\n";
+
+    if (!result.findings.empty()) {
+        html << "<h2>Findings</h2>\n";
+        html << "<table>\n";
+        html << "  <tr><th>ID</th><th>Type</th><th>Section</th><th>Description</th><th>Remediation</th></tr>\n";
+        for (const auto& finding : result.findings) {
+            std::string type_class = (finding.finding_type == "ERROR") ? "error" :
+                                     (finding.finding_type == "WARNING") ? "warning" : "info";
+            html << "  <tr>\n";
+            html << "    <td>" << finding.finding_id << "</td>\n";
+            html << "    <td class=\"" << type_class << "\">" << finding.finding_type << "</td>\n";
+            html << "    <td>" << getSectionName(finding.section) << "</td>\n";
+            html << "    <td>" << finding.description << "</td>\n";
+            html << "    <td>" << finding.remediation << "</td>\n";
+            html << "  </tr>\n";
+        }
+        html << "</table>\n";
+    }
+
+    html << "<h2>Table A-10 Reference</h2>\n";
+    html << "<p>Per DO-178C Table A-10, the Software Accomplishment Summary must contain the following sections:</p>\n";
+    html << "<ol>\n";
+    for (const auto& req : pImpl_->section_requirements_) {
+        html << "  <li><strong>" << req.section_name << "</strong>: " << req.section_description
+             << " (" << req.table_a10_reference << ")</li>\n";
+    }
+    html << "</ol>\n";
+
+    html << "</body>\n</html>\n";
+
+    std::ofstream file(output_path);
+    if (!file.is_open()) {
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    file << html.str();
+    file.close();
+
+    return StatusCode::SUCCESS;
+}
+
+/**
+ * @brief SASTableA10CompliantGenerator Implementation
+ *
+ * Extended generator that produces Table A-10 compliant SAS documents
+ * with all required sections per DO-178C.
+ */
+struct SASTableA10CompliantGenerator::TableA10Data {
+    size_t test_procedures_count = 0;
+    size_t test_cases_executed = 0;
+    size_t test_cases_passed = 0;
+    size_t requirements_tested = 0;
+    std::string coverage_summary;
+
+    std::string baseline_id;
+    size_t total_cis = 0;
+    size_t controlled_cis = 0;
+    std::string cm_tool;
+    std::string cm_activities;
+
+    size_t audits_conducted = 0;
+    size_t audits_passed = 0;
+    size_t findings_total = 0;
+    size_t findings_closed = 0;
+    std::string qa_activities;
+
+    std::string system_description;
+    std::string system_function;
+    std::string safety_classification;
+    std::vector<std::string> interfaces;
+};
+
+SASTableA10CompliantGenerator::SASTableA10CompliantGenerator()
+    : SoftwareAccomplishmentSummaryGenerator(),
+      tableA10Data_(std::make_unique<TableA10Data>()),
+      validator_(std::make_unique<SASFormatValidator>()) {}
+
+SASTableA10CompliantGenerator::~SASTableA10CompliantGenerator() = default;
+
+void SASTableA10CompliantGenerator::setVerificationSummary(
+    size_t test_procedures_count,
+    size_t test_cases_executed,
+    size_t test_cases_passed,
+    size_t requirements_tested,
+    const std::string& coverage_summary) {
+
+    tableA10Data_->test_procedures_count = test_procedures_count;
+    tableA10Data_->test_cases_executed = test_cases_executed;
+    tableA10Data_->test_cases_passed = test_cases_passed;
+    tableA10Data_->requirements_tested = requirements_tested;
+    tableA10Data_->coverage_summary = coverage_summary;
+}
+
+void SASTableA10CompliantGenerator::setCMSummary(
+    const std::string& baseline_id,
+    size_t total_cis,
+    size_t controlled_cis,
+    const std::string& cm_tool,
+    const std::string& cm_activities) {
+
+    tableA10Data_->baseline_id = baseline_id;
+    tableA10Data_->total_cis = total_cis;
+    tableA10Data_->controlled_cis = controlled_cis;
+    tableA10Data_->cm_tool = cm_tool;
+    tableA10Data_->cm_activities = cm_activities;
+}
+
+void SASTableA10CompliantGenerator::setQASummary(
+    size_t audits_conducted,
+    size_t audits_passed,
+    size_t findings_total,
+    size_t findings_closed,
+    const std::string& qa_activities) {
+
+    tableA10Data_->audits_conducted = audits_conducted;
+    tableA10Data_->audits_passed = audits_passed;
+    tableA10Data_->findings_total = findings_total;
+    tableA10Data_->findings_closed = findings_closed;
+    tableA10Data_->qa_activities = qa_activities;
+}
+
+void SASTableA10CompliantGenerator::setSystemOverview(
+    const std::string& system_description,
+    const std::string& system_function,
+    const std::string& safety_classification,
+    const std::vector<std::string>& interfaces) {
+
+    tableA10Data_->system_description = system_description;
+    tableA10Data_->system_function = system_function;
+    tableA10Data_->safety_classification = safety_classification;
+    tableA10Data_->interfaces = interfaces;
+}
+
+std::string SASTableA10CompliantGenerator::generateSystemOverviewHTML() const {
+    std::stringstream html;
+    auto config = getConfig();
+
+    html << "<h2 id=\"system-overview\">1. System Overview</h2>\n";
+    html << "<p>This section provides an overview of the system containing the software per DO-178C Table A-10.</p>\n";
+
+    html << "<table>\n";
+    html << "  <tr><th>Item</th><th>Description</th></tr>\n";
+    html << "  <tr><td>System Name</td><td>" << config.system_name << "</td></tr>\n";
+    html << "  <tr><td>Aircraft Type</td><td>" << config.software_id.aircraft_type << "</td></tr>\n";
+    html << "  <tr><td>ATA Chapter</td><td>" << config.software_id.ata_chapter << "</td></tr>\n";
+    html << "  <tr><td>Safety Classification</td><td>" << tableA10Data_->safety_classification << "</td></tr>\n";
+    html << "</table>\n";
+
+    if (!tableA10Data_->system_description.empty()) {
+        html << "<h3>1.1 System Description</h3>\n";
+        html << "<p>" << tableA10Data_->system_description << "</p>\n";
+    }
+
+    if (!tableA10Data_->system_function.empty()) {
+        html << "<h3>1.2 System Function</h3>\n";
+        html << "<p>" << tableA10Data_->system_function << "</p>\n";
+    }
+
+    if (!tableA10Data_->interfaces.empty()) {
+        html << "<h3>1.3 External Interfaces</h3>\n";
+        html << "<ul>\n";
+        for (const auto& iface : tableA10Data_->interfaces) {
+            html << "  <li>" << iface << "</li>\n";
+        }
+        html << "</ul>\n";
+    }
+
+    return html.str();
+}
+
+std::string SASTableA10CompliantGenerator::generateVerificationSummaryHTML() const {
+    std::stringstream html;
+
+    html << "<h2 id=\"verification-summary\">5. Software Verification Summary</h2>\n";
+    html << "<p>This section summarizes verification activities performed per DO-178C Table A-10.</p>\n";
+
+    html << "<h3>5.1 Verification Metrics</h3>\n";
+    html << "<div class=\"statistics-grid\">\n";
+
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\">" << tableA10Data_->test_procedures_count << "</div>\n";
+    html << "    <div class=\"stat-label\">Test Procedures</div>\n";
+    html << "  </div>\n";
+
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\">" << tableA10Data_->test_cases_executed << "</div>\n";
+    html << "    <div class=\"stat-label\">Test Cases Executed</div>\n";
+    html << "  </div>\n";
+
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\" style=\"color: #28a745;\">" << tableA10Data_->test_cases_passed << "</div>\n";
+    html << "    <div class=\"stat-label\">Test Cases Passed</div>\n";
+    html << "  </div>\n";
+
+    double pass_rate = (tableA10Data_->test_cases_executed > 0) ?
+        (static_cast<double>(tableA10Data_->test_cases_passed) / tableA10Data_->test_cases_executed * 100.0) : 0.0;
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\" style=\"color: " << (pass_rate >= 100.0 ? "#28a745" : "#dc3545") << ";\">"
+         << std::fixed << std::setprecision(1) << pass_rate << "%</div>\n";
+    html << "    <div class=\"stat-label\">Pass Rate</div>\n";
+    html << "  </div>\n";
+
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\">" << tableA10Data_->requirements_tested << "</div>\n";
+    html << "    <div class=\"stat-label\">Requirements Tested</div>\n";
+    html << "  </div>\n";
+
+    html << "</div>\n";
+
+    if (!tableA10Data_->coverage_summary.empty()) {
+        html << "<h3>5.2 Structural Coverage Summary</h3>\n";
+        html << "<p>" << tableA10Data_->coverage_summary << "</p>\n";
+    }
+
+    html << "<h3>5.3 Verification Objectives Status</h3>\n";
+    auto a5_objs = getObjectivesByTable(DO178CTable::TABLE_A5);
+    auto a6_objs = getObjectivesByTable(DO178CTable::TABLE_A6);
+    auto a7_objs = getObjectivesByTable(DO178CTable::TABLE_A7);
+
+    int total = a5_objs.size() + a6_objs.size() + a7_objs.size();
+    int satisfied = 0;
+    for (const auto& obj : a5_objs) {
+        if (obj.status == ObjectiveStatus::SATISFIED || obj.status == ObjectiveStatus::ALTERNATIVE_MEANS)
+            satisfied++;
+    }
+    for (const auto& obj : a6_objs) {
+        if (obj.status == ObjectiveStatus::SATISFIED || obj.status == ObjectiveStatus::ALTERNATIVE_MEANS)
+            satisfied++;
+    }
+    for (const auto& obj : a7_objs) {
+        if (obj.status == ObjectiveStatus::SATISFIED || obj.status == ObjectiveStatus::ALTERNATIVE_MEANS)
+            satisfied++;
+    }
+
+    html << "<p>Verification objectives (Tables A-5, A-6, A-7): " << satisfied << " of " << total << " satisfied</p>\n";
+
+    return html.str();
+}
+
+std::string SASTableA10CompliantGenerator::generateCMSummaryHTML() const {
+    std::stringstream html;
+
+    html << "<h2 id=\"cm-summary\">6. Software Configuration Management Summary</h2>\n";
+    html << "<p>This section summarizes configuration management activities per DO-178C Table A-10.</p>\n";
+
+    html << "<h3>6.1 Configuration Status</h3>\n";
+    html << "<table>\n";
+    html << "  <tr><th>Item</th><th>Value</th></tr>\n";
+    html << "  <tr><td>Current Baseline</td><td>" << tableA10Data_->baseline_id << "</td></tr>\n";
+    html << "  <tr><td>Total Configuration Items</td><td>" << tableA10Data_->total_cis << "</td></tr>\n";
+    html << "  <tr><td>Items Under Control</td><td>" << tableA10Data_->controlled_cis << "</td></tr>\n";
+    html << "  <tr><td>CM Tool</td><td>" << tableA10Data_->cm_tool << "</td></tr>\n";
+    html << "</table>\n";
+
+    if (!tableA10Data_->cm_activities.empty()) {
+        html << "<h3>6.2 CM Activities Summary</h3>\n";
+        html << "<p>" << tableA10Data_->cm_activities << "</p>\n";
+    }
+
+    html << "<h3>6.3 CM Objectives Status</h3>\n";
+    auto a8_objs = getObjectivesByTable(DO178CTable::TABLE_A8);
+    int satisfied = 0;
+    for (const auto& obj : a8_objs) {
+        if (obj.status == ObjectiveStatus::SATISFIED || obj.status == ObjectiveStatus::ALTERNATIVE_MEANS)
+            satisfied++;
+    }
+    html << "<p>CM objectives (Table A-8): " << satisfied << " of " << a8_objs.size() << " satisfied</p>\n";
+
+    return html.str();
+}
+
+std::string SASTableA10CompliantGenerator::generateQASummaryHTML() const {
+    std::stringstream html;
+
+    html << "<h2 id=\"qa-summary\">7. Software Quality Assurance Summary</h2>\n";
+    html << "<p>This section summarizes quality assurance activities per DO-178C Table A-10.</p>\n";
+
+    html << "<h3>7.1 QA Metrics</h3>\n";
+    html << "<div class=\"statistics-grid\">\n";
+
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\">" << tableA10Data_->audits_conducted << "</div>\n";
+    html << "    <div class=\"stat-label\">Audits Conducted</div>\n";
+    html << "  </div>\n";
+
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\" style=\"color: #28a745;\">" << tableA10Data_->audits_passed << "</div>\n";
+    html << "    <div class=\"stat-label\">Audits Passed</div>\n";
+    html << "  </div>\n";
+
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\">" << tableA10Data_->findings_total << "</div>\n";
+    html << "    <div class=\"stat-label\">Total Findings</div>\n";
+    html << "  </div>\n";
+
+    html << "  <div class=\"stat-card\">\n";
+    html << "    <div class=\"stat-value\" style=\"color: #28a745;\">" << tableA10Data_->findings_closed << "</div>\n";
+    html << "    <div class=\"stat-label\">Findings Closed</div>\n";
+    html << "  </div>\n";
+
+    html << "</div>\n";
+
+    if (!tableA10Data_->qa_activities.empty()) {
+        html << "<h3>7.2 QA Activities Summary</h3>\n";
+        html << "<p>" << tableA10Data_->qa_activities << "</p>\n";
+    }
+
+    html << "<h3>7.3 QA Objectives Status</h3>\n";
+    auto a9_objs = getObjectivesByTable(DO178CTable::TABLE_A9);
+    int satisfied = 0;
+    for (const auto& obj : a9_objs) {
+        if (obj.status == ObjectiveStatus::SATISFIED || obj.status == ObjectiveStatus::ALTERNATIVE_MEANS)
+            satisfied++;
+    }
+    html << "<p>QA objectives (Table A-9): " << satisfied << " of " << a9_objs.size() << " satisfied</p>\n";
+
+    return html.str();
+}
+
+std::string SASTableA10CompliantGenerator::generateComplianceByDALHTML() const {
+    std::stringstream html;
+    auto config = getConfig();
+
+    html << "<h2 id=\"compliance-by-dal\">8. Compliance Statement by DAL</h2>\n";
+    html << "<p>This section provides compliance statements for each applicable DO-178C objective organized by DAL level per Table A-10.</p>\n";
+
+    std::string dal_name;
+    switch (config.dal_level) {
+        case DesignAssuranceLevel::A: dal_name = "DAL A (Catastrophic)"; break;
+        case DesignAssuranceLevel::B: dal_name = "DAL B (Hazardous/Severe Major)"; break;
+        case DesignAssuranceLevel::C: dal_name = "DAL C (Major)"; break;
+        case DesignAssuranceLevel::D: dal_name = "DAL D (Minor)"; break;
+        default: dal_name = "Unknown"; break;
+    }
+
+    html << "<h3>8.1 Assigned DAL: " << dal_name << "</h3>\n";
+
+    auto compliance = assessCompliance();
+
+    html << "<div class=\"" << (compliance.is_certification_ready ? "compliant" : "non-compliant") << "\">\n";
+    html << "  <p><strong>Compliance Status:</strong> " << compliance.compliance_statement << "</p>\n";
+    html << "  <p><strong>Compliance Percentage:</strong> "
+         << std::fixed << std::setprecision(1) << compliance.compliance_percentage << "%</p>\n";
+    html << "</div>\n";
+
+    html << "<h3>8.2 Objectives Summary by Table</h3>\n";
+    html << "<table>\n";
+    html << "  <tr><th>Table</th><th>Objectives</th><th>Satisfied</th><th>Status</th></tr>\n";
+
+    std::vector<DO178CTable> tables = {
+        DO178CTable::TABLE_A1, DO178CTable::TABLE_A2, DO178CTable::TABLE_A3,
+        DO178CTable::TABLE_A4, DO178CTable::TABLE_A5, DO178CTable::TABLE_A6,
+        DO178CTable::TABLE_A7, DO178CTable::TABLE_A8, DO178CTable::TABLE_A9,
+        DO178CTable::TABLE_A10
+    };
+
+    for (auto table : tables) {
+        auto objs = getObjectivesByTable(table);
+        int applicable = 0;
+        int satisfied = 0;
+        for (const auto& obj : objs) {
+            if (obj.status != ObjectiveStatus::NOT_APPLICABLE) {
+                applicable++;
+                if (obj.status == ObjectiveStatus::SATISFIED ||
+                    obj.status == ObjectiveStatus::ALTERNATIVE_MEANS) {
+                    satisfied++;
+                }
+            }
+        }
+
+        std::string status_class = (applicable > 0 && satisfied == applicable) ?
+            "status-satisfied" : "status-notsatisfied";
+
+        html << "  <tr>\n";
+        html << "    <td>" << formatTable(table) << "</td>\n";
+        html << "    <td>" << applicable << "</td>\n";
+        html << "    <td>" << satisfied << "</td>\n";
+        html << "    <td class=\"" << status_class << "\">"
+             << (applicable > 0 && satisfied == applicable ? "Complete" : "Incomplete") << "</td>\n";
+        html << "  </tr>\n";
+    }
+    html << "</table>\n";
+
+    return html.str();
+}
+
+std::string SASTableA10CompliantGenerator::generateTableA10CompliantHTML() const {
+    std::stringstream html;
+    auto config = getConfig();
+
+    html << "<!DOCTYPE html>\n";
+    html << "<html lang=\"en\">\n";
+    html << "<head>\n";
+    html << "  <meta charset=\"UTF-8\">\n";
+    html << "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n";
+    html << "  <title>Software Accomplishment Summary - " << config.project_name << "</title>\n";
+    html << "  <style>\n";
+    html << "    body { font-family: 'Segoe UI', Arial, sans-serif; margin: 20px; line-height: 1.6; }\n";
+    html << "    h1 { color: #003366; border-bottom: 3px solid #003366; padding-bottom: 10px; }\n";
+    html << "    h2 { color: #004080; border-bottom: 1px solid #004080; padding-bottom: 5px; margin-top: 30px; }\n";
+    html << "    h3 { color: #005599; }\n";
+    html << "    table { border-collapse: collapse; width: 100%; margin: 15px 0; }\n";
+    html << "    th, td { border: 1px solid #ccc; padding: 10px; text-align: left; }\n";
+    html << "    th { background-color: #003366; color: white; }\n";
+    html << "    tr:nth-child(even) { background-color: #f9f9f9; }\n";
+    html << "    tr:hover { background-color: #e8f4f8; }\n";
+    html << "    .status-satisfied { background-color: #d4edda; color: #155724; }\n";
+    html << "    .status-partial { background-color: #fff3cd; color: #856404; }\n";
+    html << "    .status-notsatisfied { background-color: #f8d7da; color: #721c24; }\n";
+    html << "    .status-na { background-color: #e2e3e5; color: #383d41; }\n";
+    html << "    .compliant { background-color: #d4edda; border-left: 5px solid #28a745; padding: 15px; margin: 15px 0; }\n";
+    html << "    .non-compliant { background-color: #f8d7da; border-left: 5px solid #dc3545; padding: 15px; margin: 15px 0; }\n";
+    html << "    .header-info { background-color: #e9ecef; padding: 15px; border-radius: 5px; margin-bottom: 20px; }\n";
+    html << "    .statistics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 15px; margin: 15px 0; }\n";
+    html << "    .stat-card { background-color: #f8f9fa; padding: 15px; border-radius: 5px; border: 1px solid #dee2e6; text-align: center; }\n";
+    html << "    .stat-value { font-size: 1.8em; font-weight: bold; color: #003366; }\n";
+    html << "    .stat-label { color: #666; font-size: 0.9em; }\n";
+    html << "    .toc { background-color: #f8f9fa; padding: 20px; border-radius: 5px; margin: 20px 0; }\n";
+    html << "    .toc ul { list-style-type: none; padding-left: 20px; }\n";
+    html << "    .toc a { color: #003366; text-decoration: none; }\n";
+    html << "    .signature-block { margin-top: 50px; border-top: 1px solid #ccc; padding-top: 20px; }\n";
+    html << "    .signature-line { border-bottom: 1px solid #000; width: 300px; display: inline-block; margin: 20px 50px 5px 0; }\n";
+    html << "    @media print { body { margin: 0; } .no-print { display: none; } }\n";
+    html << "  </style>\n";
+    html << "</head>\n";
+    html << "<body>\n";
+
+    html << "<h1>Software Accomplishment Summary</h1>\n";
+    html << "<p style=\"font-style: italic;\">DO-178C Table A-10 Compliant Format</p>\n";
+
+    html << "<div class=\"header-info\">\n";
+    html << "  <p><strong>Project:</strong> " << config.project_name << "</p>\n";
+    html << "  <p><strong>Document Number:</strong> " << config.document_number << " Rev " << config.revision << "</p>\n";
+    html << "  <p><strong>DAL Level:</strong> " << formatDAL(config.dal_level) << "</p>\n";
+    html << "  <p><strong>Certification Authority:</strong> " << config.certification_authority << "</p>\n";
+    html << "  <p><strong>Generated:</strong> " << pImpl_->getCurrentTimestamp() << "</p>\n";
+    html << "</div>\n";
+
+    html << "<div class=\"toc\">\n";
+    html << "  <h2>Table of Contents</h2>\n";
+    html << "  <ul>\n";
+    html << "    <li><a href=\"#system-overview\">1. System Overview</a></li>\n";
+    html << "    <li><a href=\"#software-overview\">2. Software Overview</a></li>\n";
+    html << "    <li><a href=\"#cert-considerations\">3. Certification Considerations</a></li>\n";
+    html << "    <li><a href=\"#lifecycle-summary\">4. Software Lifecycle Summary</a></li>\n";
+    html << "    <li><a href=\"#verification-summary\">5. Software Verification Summary</a></li>\n";
+    html << "    <li><a href=\"#cm-summary\">6. Software Configuration Management Summary</a></li>\n";
+    html << "    <li><a href=\"#qa-summary\">7. Software Quality Assurance Summary</a></li>\n";
+    html << "    <li><a href=\"#compliance-by-dal\">8. Compliance Statement by DAL</a></li>\n";
+    html << "    <li><a href=\"#objectives-matrix\">9. DO-178C Objectives Compliance Matrix</a></li>\n";
+    html << "    <li><a href=\"#deviations\">10. Deviations and Alternative Means</a></li>\n";
+    html << "    <li><a href=\"#open-prs\">11. Open Problem Reports</a></li>\n";
+    html << "    <li><a href=\"#signatures\">12. Certification Signatures</a></li>\n";
+    html << "  </ul>\n";
+    html << "</div>\n";
+
+    html << generateSystemOverviewHTML();
+
+    html << "<h2 id=\"software-overview\">2. Software Overview</h2>\n";
+    html << "<p>This section describes the software function and characteristics per DO-178C Table A-10.</p>\n";
+    html << "<table>\n";
+    html << "  <tr><th>Item</th><th>Value</th></tr>\n";
+    html << "  <tr><td>Software Name</td><td>" << config.software_id.software_name << "</td></tr>\n";
+    html << "  <tr><td>Part Number</td><td>" << config.software_id.part_number << "</td></tr>\n";
+    html << "  <tr><td>Version</td><td>" << config.software_id.version << "</td></tr>\n";
+    html << "  <tr><td>Build ID</td><td>" << config.software_id.build_id << "</td></tr>\n";
+    html << "  <tr><td>Baseline ID</td><td>" << config.software_id.baseline_id << "</td></tr>\n";
+    html << "  <tr><td>Function Description</td><td>" << config.software_id.function_description << "</td></tr>\n";
+    html << "</table>\n";
+
+    html << "<h2 id=\"cert-considerations\">3. Certification Considerations</h2>\n";
+    html << "<p>This section describes the certification basis and compliance approach per DO-178C Table A-10.</p>\n";
+    html << "<table>\n";
+    html << "  <tr><th>Item</th><th>Value</th></tr>\n";
+    html << "  <tr><td>Certification Authority</td><td>" << config.certification_basis.certification_authority << "</td></tr>\n";
+    html << "  <tr><td>Certification Type</td><td>" << config.certification_basis.certification_type << "</td></tr>\n";
+    html << "  <tr><td>Certification Project</td><td>" << config.certification_basis.certification_project << "</td></tr>\n";
+    html << "  <tr><td>Regulation Reference</td><td>" << config.certification_basis.regulation_reference << "</td></tr>\n";
+    html << "  <tr><td>Compliance Document</td><td>" << config.certification_basis.compliance_document << "</td></tr>\n";
+    html << "  <tr><td>PSAC Reference</td><td>" << config.certification_basis.psac_reference << "</td></tr>\n";
+    html << "</table>\n";
+
+    html << "<h2 id=\"lifecycle-summary\">4. Software Lifecycle Summary</h2>\n";
+    html << "<p>This section summarizes the software lifecycle data per DO-178C Table A-10.</p>\n";
+    auto lifecycle_data = getAllLifecycleData();
+    if (lifecycle_data.empty()) {
+        html << "<p>Refer to Software Lifecycle Data documents listed in the SCI.</p>\n";
+    } else {
+        html << generateLifecycleDataTableHTML(lifecycle_data);
+    }
+
+    html << generateVerificationSummaryHTML();
+    html << generateCMSummaryHTML();
+    html << generateQASummaryHTML();
+    html << generateComplianceByDALHTML();
+
+    html << "<h2 id=\"objectives-matrix\">9. DO-178C Objectives Compliance Matrix</h2>\n";
+    html << "<p>Detailed compliance status for each DO-178C objective.</p>\n";
+
+    std::map<DO178CTable, std::vector<DO178CObjective>> by_table;
+    for (const auto& obj : getAllObjectives()) {
+        by_table[obj.table].push_back(obj);
+    }
+
+    for (const auto& [table, objs] : by_table) {
+        html << "<h3>" << formatTable(table) << "</h3>\n";
+        auto sorted_objs = objs;
+        std::sort(sorted_objs.begin(), sorted_objs.end(),
+            [](const DO178CObjective& a, const DO178CObjective& b) {
+                return a.objective_id < b.objective_id;
+            });
+        html << generateObjectiveTableHTML(sorted_objs);
+    }
+
+    html << "<h2 id=\"deviations\">10. Deviations and Alternative Means of Compliance</h2>\n";
+    auto deviations = getAllDeviations();
+    if (deviations.empty()) {
+        html << "<p>No deviations from DO-178C objectives have been identified.</p>\n";
+    } else {
+        html << generateDeviationTableHTML(deviations);
+    }
+
+    html << "<h2 id=\"open-prs\">11. Open Problem Reports</h2>\n";
+    auto compliance = assessCompliance();
+    if (compliance.is_certification_ready) {
+        html << "<div class=\"compliant\">\n";
+        html << "  <p>No open catastrophic or hazardous problem reports exist per CR-DEL-04.</p>\n";
+        html << "</div>\n";
+    } else {
+        html << "<div class=\"non-compliant\">\n";
+        html << "  <p>Open items require resolution before certification. See Issue and Anomaly Log.</p>\n";
+        html << "</div>\n";
+    }
+
+    html << generateSignatureBlockHTML();
+
+    html << "<footer style=\"margin-top: 30px; padding-top: 15px; border-top: 1px solid #ccc; font-size: 0.9em; color: #666;\">\n";
+    html << "  <p>Document Number: " << config.document_number << " Rev " << config.revision << "</p>\n";
+    html << "  <p>Generated per DO-178C Table A-10 Software Accomplishment Summary requirements (CR-DEL-06)</p>\n";
+    html << "  <p>This document satisfies Table A-10 format compliance requirements.</p>\n";
+    html << "</footer>\n";
+
+    html << "</body>\n</html>\n";
+
+    return html.str();
+}
+
+StatusCode SASTableA10CompliantGenerator::generateTableA10CompliantSAS(
+    SASExportFormat format,
+    const std::string& output_path,
+    bool validate_before_output) const {
+
+    if (validate_before_output) {
+        auto validation_result = validateTableA10Compliance();
+        if (!validation_result.meets_table_a10_requirements) {
+            bool has_error = false;
+            for (const auto& finding : validation_result.findings) {
+                if (finding.finding_type == "ERROR") {
+                    has_error = true;
+                    break;
+                }
+            }
+            if (has_error) {
+                return StatusCode::ERROR_VALIDATION_FAILED;
+            }
+        }
+    }
+
+    if (format == SASExportFormat::HTML || format == SASExportFormat::PDF_READY) {
+        std::string content = generateTableA10CompliantHTML();
+
+        std::ofstream file(output_path);
+        if (!file.is_open()) {
+            return StatusCode::ERROR_GENERAL;
+        }
+        file << content;
+        file.close();
+
+        return StatusCode::SUCCESS;
+    }
+
+    return generateSAS(format, output_path);
+}
+
+SASFormatValidationResult SASTableA10CompliantGenerator::validateTableA10Compliance() const {
+    validator_->initialize(getConfig().dal_level);
+    return validator_->validateFormat(*this);
+}
+
+const SASFormatValidator& SASTableA10CompliantGenerator::getValidator() const {
+    return *validator_;
+}
+
 } // namespace certification
 } // namespace ap

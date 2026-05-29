@@ -749,6 +749,316 @@ std::string ObjectiveStatusToString(ObjectiveStatus status);
 ObjectiveStatus StringToObjectiveStatus(const std::string& str);
 std::string SASExportFormatToString(SASExportFormat format);
 
+/**
+ * @brief DO-178C Table A-10 required section identifier
+ *
+ * Per DO-178C Table A-10, the Software Accomplishment Summary must contain
+ * specific sections documenting compliance. These identifiers map to the
+ * required sections in the formal SAS document structure.
+ */
+enum class SASRequiredSection {
+    SYSTEM_OVERVIEW,                    ///< Overview of the system containing the software
+    SOFTWARE_OVERVIEW,                  ///< Description of software function and architecture
+    CERTIFICATION_CONSIDERATIONS,       ///< Certification basis and authority coordination
+    SOFTWARE_LIFECYCLE_SUMMARY,         ///< Summary of development and integral processes
+    SOFTWARE_VERIFICATION_SUMMARY,      ///< Summary of verification activities and results
+    SOFTWARE_CM_SUMMARY,                ///< Software configuration management summary
+    SOFTWARE_QA_SUMMARY,                ///< Software quality assurance summary
+    COMPLIANCE_STATEMENT,               ///< Compliance declaration by DAL
+    SOFTWARE_IDENTIFICATION,            ///< Software part number, version, and configuration
+    DEVIATIONS_SUMMARY,                 ///< Deviations and alternative means of compliance
+    OPEN_PROBLEM_REPORTS,               ///< Status of open problem reports
+    CERTIFICATION_SIGNATURES            ///< Required approval signatures
+};
+
+/**
+ * @brief Section content requirement for Table A-10 compliance
+ */
+struct SectionContentRequirement {
+    SASRequiredSection section;
+    std::string section_name;
+    std::string section_description;
+    std::vector<std::string> required_elements;     ///< Required content elements
+    std::vector<std::string> optional_elements;     ///< Optional but recommended elements
+    bool is_mandatory;                               ///< Whether section must be present
+    std::string table_a10_reference;                ///< DO-178C Table A-10 reference
+};
+
+/**
+ * @brief Validation finding from format compliance check
+ */
+struct SASFormatFinding {
+    std::string finding_id;
+    std::string finding_type;           ///< ERROR, WARNING, INFO
+    SASRequiredSection section;
+    std::string description;
+    std::string remediation;
+    std::string table_a10_reference;
+};
+
+/**
+ * @brief Result of DO-178C Table A-10 format validation
+ */
+struct SASFormatValidationResult {
+    bool is_format_compliant;
+    bool meets_table_a10_requirements;
+    std::vector<SASFormatFinding> findings;
+    std::map<SASRequiredSection, bool> section_present;
+    std::map<SASRequiredSection, double> section_completeness;
+    double overall_format_score;
+    std::string validation_timestamp;
+    std::string validator_version;
+};
+
+/**
+ * @brief DO-178C Table A-10 Format Compliance Validator
+ *
+ * Validates that generated Software Accomplishment Summary documents meet
+ * the format requirements specified in DO-178C Table A-10. This ensures
+ * the SAS structure matches certification authority expectations before
+ * submission.
+ *
+ * Per CR-DEL-06, the SAS must document compliance with all DO-178C objectives.
+ * This validator ensures the document format enables that compliance to be
+ * verified by the certification authority.
+ *
+ * Table A-10 Required Sections:
+ * 1. System Overview
+ * 2. Software Overview
+ * 3. Certification Considerations
+ * 4. Software Lifecycle Summary
+ * 5. Software Verification Summary
+ * 6. Software Configuration Management Summary
+ * 7. Software Quality Assurance Summary
+ * 8. Compliance Statement for each applicable objective organized by DAL
+ */
+class SASFormatValidator {
+public:
+    SASFormatValidator();
+    ~SASFormatValidator();
+
+    /**
+     * @brief Initialize validator with section requirements
+     * @param dal Design Assurance Level determines required sections
+     */
+    void initialize(DesignAssuranceLevel dal);
+
+    /**
+     * @brief Validate SAS document format against Table A-10 requirements
+     * @param sas_generator The SAS generator instance to validate
+     * @return SASFormatValidationResult with compliance status and findings
+     */
+    SASFormatValidationResult validateFormat(
+        const SoftwareAccomplishmentSummaryGenerator& sas_generator) const;
+
+    /**
+     * @brief Validate generated HTML document structure
+     * @param html_content The generated HTML SAS content
+     * @return SASFormatValidationResult with structure findings
+     */
+    SASFormatValidationResult validateHTMLStructure(
+        const std::string& html_content) const;
+
+    /**
+     * @brief Validate generated XML document structure
+     * @param xml_content The generated XML SAS content
+     * @return SASFormatValidationResult with structure findings
+     */
+    SASFormatValidationResult validateXMLStructure(
+        const std::string& xml_content) const;
+
+    /**
+     * @brief Get all Table A-10 section requirements
+     * @return Vector of section content requirements
+     */
+    std::vector<SectionContentRequirement> getSectionRequirements() const;
+
+    /**
+     * @brief Get required sections for a specific DAL
+     * @param dal Design Assurance Level
+     * @return Vector of required sections
+     */
+    std::vector<SASRequiredSection> getRequiredSectionsForDAL(
+        DesignAssuranceLevel dal) const;
+
+    /**
+     * @brief Check if a specific section is complete
+     * @param sas_generator The SAS generator instance
+     * @param section The section to check
+     * @return Completeness percentage (0.0 to 1.0)
+     */
+    double checkSectionCompleteness(
+        const SoftwareAccomplishmentSummaryGenerator& sas_generator,
+        SASRequiredSection section) const;
+
+    /**
+     * @brief Generate format compliance report
+     * @param result Validation result to report on
+     * @param output_path Output file path for HTML report
+     * @return StatusCode indicating success or failure
+     */
+    StatusCode generateFormatComplianceReport(
+        const SASFormatValidationResult& result,
+        const std::string& output_path) const;
+
+    /**
+     * @brief Validate certification authority specific requirements
+     * @param sas_generator The SAS generator instance
+     * @param authority Certification authority (FAA, EASA, TCCA)
+     * @return SASFormatValidationResult with authority specific findings
+     */
+    SASFormatValidationResult validateAuthoritySpecificFormat(
+        const SoftwareAccomplishmentSummaryGenerator& sas_generator,
+        const std::string& authority) const;
+
+    /**
+     * @brief Get section name string from enum
+     * @param section Section enum value
+     * @return Human readable section name
+     */
+    static std::string getSectionName(SASRequiredSection section);
+
+    /**
+     * @brief Get section description
+     * @param section Section enum value
+     * @return Section description per DO-178C
+     */
+    static std::string getSectionDescription(SASRequiredSection section);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> pImpl_;
+
+    // Validation helpers
+    bool validateSystemOverview(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+    bool validateSoftwareOverview(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+    bool validateCertificationConsiderations(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+    bool validateLifecycleSummary(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+    bool validateVerificationSummary(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+    bool validateCMSummary(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+    bool validateQASummary(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+    bool validateComplianceStatement(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+    bool validateSignatures(
+        const SoftwareAccomplishmentSummaryGenerator& sas) const;
+};
+
+/**
+ * @brief Extended SAS generator with Table A-10 format compliance
+ *
+ * This extended generator adds the missing Table A-10 required sections
+ * and includes format validation before final output.
+ */
+class SASTableA10CompliantGenerator : public SoftwareAccomplishmentSummaryGenerator {
+public:
+    SASTableA10CompliantGenerator();
+    ~SASTableA10CompliantGenerator();
+
+    /**
+     * @brief Set software verification summary data
+     * @param test_procedures_count Number of test procedures
+     * @param test_cases_executed Total test cases executed
+     * @param test_cases_passed Test cases passed
+     * @param requirements_tested Requirements with test coverage
+     * @param coverage_summary Structural coverage summary text
+     */
+    void setVerificationSummary(
+        size_t test_procedures_count,
+        size_t test_cases_executed,
+        size_t test_cases_passed,
+        size_t requirements_tested,
+        const std::string& coverage_summary);
+
+    /**
+     * @brief Set software configuration management summary
+     * @param baseline_id Current baseline identifier
+     * @param total_cis Total configuration items
+     * @param controlled_cis Configuration items under control
+     * @param cm_tool CM tool used (e.g., Git)
+     * @param cm_activities Summary of CM activities
+     */
+    void setCMSummary(
+        const std::string& baseline_id,
+        size_t total_cis,
+        size_t controlled_cis,
+        const std::string& cm_tool,
+        const std::string& cm_activities);
+
+    /**
+     * @brief Set software quality assurance summary
+     * @param audits_conducted Number of audits conducted
+     * @param audits_passed Audits with no findings
+     * @param findings_total Total findings identified
+     * @param findings_closed Findings resolved
+     * @param qa_activities Summary of QA activities
+     */
+    void setQASummary(
+        size_t audits_conducted,
+        size_t audits_passed,
+        size_t findings_total,
+        size_t findings_closed,
+        const std::string& qa_activities);
+
+    /**
+     * @brief Set system overview information
+     * @param system_description Description of the system
+     * @param system_function System function summary
+     * @param safety_classification Safety classification per SSA
+     * @param interfaces External interfaces list
+     */
+    void setSystemOverview(
+        const std::string& system_description,
+        const std::string& system_function,
+        const std::string& safety_classification,
+        const std::vector<std::string>& interfaces);
+
+    /**
+     * @brief Generate Table A-10 compliant SAS with all required sections
+     * @param format Export format
+     * @param output_path Output file path
+     * @param validate_before_output If true, validate format before writing
+     * @return StatusCode indicating success or failure
+     */
+    StatusCode generateTableA10CompliantSAS(
+        SASExportFormat format,
+        const std::string& output_path,
+        bool validate_before_output = true) const;
+
+    /**
+     * @brief Validate generated SAS meets Table A-10 format requirements
+     * @return SASFormatValidationResult with compliance status
+     */
+    SASFormatValidationResult validateTableA10Compliance() const;
+
+    /**
+     * @brief Get the format validator instance
+     * @return Reference to internal validator
+     */
+    const SASFormatValidator& getValidator() const;
+
+private:
+    struct TableA10Data;
+    std::unique_ptr<TableA10Data> tableA10Data_;
+    std::unique_ptr<SASFormatValidator> validator_;
+
+    // Generate extended sections
+    std::string generateVerificationSummaryHTML() const;
+    std::string generateCMSummaryHTML() const;
+    std::string generateQASummaryHTML() const;
+    std::string generateSystemOverviewHTML() const;
+    std::string generateComplianceByDALHTML() const;
+
+    // Generate complete Table A-10 compliant HTML
+    std::string generateTableA10CompliantHTML() const;
+};
+
 } // namespace certification
 } // namespace ap
 
