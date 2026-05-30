@@ -166,14 +166,47 @@ struct GoAroundCommand : public ModeCommandBase {
     uint32_t phase_timer_sec = 0;           // Phase duration
 };
 
+class ModeCommandEnvelopePrelimiter;
+struct AircraftConfiguration;
+
 /**
  * @brief Discrete mode command generator interface
  *
  * Generates specific, validated commands for each autopilot mode
- * ensuring compliance with DO-178C requirements for mode logic
+ * ensuring compliance with DO-178C requirements for mode logic.
+ *
+ * Includes PR-AFDM-06 compliant envelope pre-limiting for pitch, roll,
+ * and bank commands before they reach the Flight Envelope Protection system.
+ *
+ * Requirement: PR-AFDM-06 (Limit mode command outputs within safe envelope)
  */
 class DiscreteModeCommandGenerator {
 public:
+    /**
+     * @brief Initialize the envelope pre-limiter with aircraft configuration
+     * @param config Aircraft configuration for limit calculation
+     *
+     * Requirement: PR-AFDM-06 (Mode command envelope pre-limiting)
+     */
+    static void initializePrelimiter(const AircraftConfiguration& config);
+
+    /**
+     * @brief Enable or disable the envelope pre-limiter
+     * @param enabled True to enable pre-limiting, false to disable
+     */
+    static void setPrelimiterEnabled(bool enabled);
+
+    /**
+     * @brief Check if envelope pre-limiter is enabled
+     * @return True if pre-limiter is enabled
+     */
+    static bool isPrelimiterEnabled();
+
+    /**
+     * @brief Get the envelope pre-limiter instance
+     * @return Pointer to pre-limiter, or nullptr if not initialized
+     */
+    static ModeCommandEnvelopePrelimiter* getPrelimiter();
     /**
      * @brief Generate altitude hold mode commands
      * @param current_state Current aircraft state

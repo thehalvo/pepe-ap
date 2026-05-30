@@ -1,9 +1,46 @@
 #include "mode_command_structure.h"
 #include "flight_envelope_protection.h"
+#include "mode_command_envelope_prelimiter.h"
 #include <cmath>
 #include <algorithm>
 
 namespace ap {
+
+namespace {
+    std::unique_ptr<ModeCommandEnvelopePrelimiter> g_prelimiter = nullptr;
+    AircraftConfiguration g_default_config;
+    bool g_prelimiter_initialized = false;
+
+    ModeCommandEnvelopePrelimiter* getOrCreatePrelimiter() {
+        if (!g_prelimiter) {
+            g_prelimiter = std::make_unique<ModeCommandEnvelopePrelimiter>(g_default_config);
+            g_prelimiter->initialize();
+            g_prelimiter_initialized = true;
+        }
+        return g_prelimiter.get();
+    }
+}
+
+void DiscreteModeCommandGenerator::initializePrelimiter(const AircraftConfiguration& config) {
+    g_default_config = config;
+    g_prelimiter = std::make_unique<ModeCommandEnvelopePrelimiter>(config);
+    g_prelimiter->initialize();
+    g_prelimiter_initialized = true;
+}
+
+void DiscreteModeCommandGenerator::setPrelimiterEnabled(bool enabled) {
+    if (g_prelimiter) {
+        g_prelimiter->setEnabled(enabled);
+    }
+}
+
+bool DiscreteModeCommandGenerator::isPrelimiterEnabled() {
+    return g_prelimiter && g_prelimiter->isEnabled();
+}
+
+ModeCommandEnvelopePrelimiter* DiscreteModeCommandGenerator::getPrelimiter() {
+    return g_prelimiter.get();
+}
 
 VerticalModeCommand DiscreteModeCommandGenerator::generateAltitudeHoldCommand(
     const AircraftState& current_state,
@@ -53,6 +90,12 @@ VerticalModeCommand DiscreteModeCommandGenerator::generateAltitudeHoldCommand(
         command.validation_message = "Cannot descend below 200ft AGL";
     } else {
         command.validation_status = CommandValidationStatus::VALID;
+    }
+
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitVerticalCommand(command, current_state);
     }
 
     return command;
@@ -117,6 +160,12 @@ LateralModeCommand DiscreteModeCommandGenerator::generateHeadingHoldCommand(
         command.validation_message = "Pitch attitude exceeds limits for heading mode";
     } else {
         command.validation_status = CommandValidationStatus::VALID;
+    }
+
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitLateralCommand(command, current_state);
     }
 
     return command;
@@ -187,6 +236,12 @@ LateralModeCommand DiscreteModeCommandGenerator::generateLNAVCommand(
     // Validate command
     command.validation_status = CommandValidationStatus::VALID;
 
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitLateralCommand(command, current_state);
+    }
+
     return command;
 }
 
@@ -244,6 +299,12 @@ VerticalModeCommand DiscreteModeCommandGenerator::generateVNAVCommand(
     // Validate command
     command.validation_status = CommandValidationStatus::VALID;
 
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitVerticalCommand(command, current_state);
+    }
+
     return command;
 }
 
@@ -292,6 +353,12 @@ ApproachModeCommand DiscreteModeCommandGenerator::generateApproachCommand(
         command.validation_message = "Glideslope deviation exceeds limits";
     } else {
         command.validation_status = CommandValidationStatus::VALID;
+    }
+
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitApproachCommand(command, current_state);
     }
 
     return command;
@@ -346,6 +413,12 @@ GoAroundCommand DiscreteModeCommandGenerator::generateGoAroundCommand(
     command.validation_status = CommandValidationStatus::VALID;
     command.requires_pilot_confirmation = false; // GA is pilot initiated
 
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitGoAroundCommand(command, current_state);
+    }
+
     return command;
 }
 
@@ -394,6 +467,12 @@ VerticalModeCommand DiscreteModeCommandGenerator::generateVerticalSpeedCommand(
         command.validation_message = "Too low for descent";
     }
 
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitVerticalCommand(command, current_state);
+    }
+
     return command;
 }
 
@@ -432,6 +511,12 @@ VerticalModeCommand DiscreteModeCommandGenerator::generateFPACommand(
         command.target_flight_path_angle_deg = max_descent_fpa;
     } else {
         command.validation_status = CommandValidationStatus::VALID;
+    }
+
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitVerticalCommand(command, current_state);
     }
 
     return command;
@@ -489,6 +574,12 @@ SpeedModeCommand DiscreteModeCommandGenerator::generateSpeedCommand(
         command.validation_message = "Target speed above maximum safe speed";
     } else {
         command.validation_status = CommandValidationStatus::VALID;
+    }
+
+    auto* prelimiter = getOrCreatePrelimiter();
+    if (prelimiter && prelimiter->isEnabled()) {
+        prelimiter->update(current_state);
+        command = prelimiter->preLimitSpeedCommand(command, current_state);
     }
 
     return command;

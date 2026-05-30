@@ -169,3 +169,14 @@ target_link_libraries(afdm_sensor_input_validator_test PRIVATE
     autopilot_flight_director
 )
 add_test(NAME afdm_sensor_input_validator_test COMMAND afdm_sensor_input_validator_test)
+
+# Mode Command Envelope Pre-Limiter tests (PR-AFDM-06)
+# Tests mode command envelope pre-limiting for pitch, roll, and bank commands
+add_executable(mode_command_envelope_prelimiter_test mode_command_envelope_prelimiter_test.cpp)
+target_link_libraries(mode_command_envelope_prelimiter_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+    autopilot_system
+)
+add_test(NAME mode_command_envelope_prelimiter_test COMMAND mode_command_envelope_prelimiter_test)
