@@ -156,6 +156,14 @@ target_link_libraries(fep_warning_coordinator_test PRIVATE
     flight_envelope_protection
 )
 
+# FEP Configuration Change Interface unit tests (IR-FEP-05)
+add_executable(fep_configuration_change_interface_test fep_configuration_change_interface_test.cpp)
+target_link_libraries(fep_configuration_change_interface_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    flight_envelope_protection
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
@@ -176,3 +184,4 @@ add_test(NAME fep_pitch_coordinator_test COMMAND fep_pitch_coordinator_test)
 add_test(NAME fep_bank_angle_coordination_test COMMAND fep_bank_angle_coordination_test)
 add_test(NAME fep_conflict_resolution_specification_test COMMAND fep_conflict_resolution_specification_test)
 add_test(NAME fep_warning_coordinator_test COMMAND fep_warning_coordinator_test)
+add_test(NAME fep_configuration_change_interface_test COMMAND fep_configuration_change_interface_test)

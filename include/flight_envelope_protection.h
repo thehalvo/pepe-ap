@@ -7,13 +7,16 @@
 #include "fep_redundant_monitoring_channels.h"
 #include "fep_degraded_mode_controller.h"
 #include "pitch_authority_reserve_enforcer.h"
+#include <atomic>
 #include <chrono>
+#include <functional>
+#include <iomanip>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
-#include <vector>
-#include <functional>
 #include <unordered_map>
+#include <vector>
 
 // Forward declarations
 namespace ap {
@@ -34,6 +37,67 @@ struct ProtectionStates;
     struct FEPCautionLightState;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
 }
+
+/**
+ * @brief Aircraft configuration change data for IR-FEP-05 interface
+ *
+ * This structure represents real-time aircraft configuration changes that affect
+ * envelope protection limits. Instead of passive polling, systems use this to
+ * actively notify FEP of configuration changes.
+ *
+ * DAL: A (configuration affects protection limits)
+ * Requirement: IR-FEP-05
+ */
+struct AircraftConfigurationChangeData {
+    bool flaps_extended = false;
+    double flap_position_deg = 0.0;
+    int flap_detent = 0;
+
+    bool gear_extended = false;
+    bool gear_locked = false;
+    bool gear_in_transit = false;
+
+    bool slats_extended = false;
+    double slat_position_deg = 0.0;
+
+    bool speedbrakes_deployed = false;
+    double speedbrake_position_pct = 0.0;
+
+    double weight_kg = 0.0;
+    double cg_position_pct = 25.0;
+
+    std::chrono::steady_clock::time_point timestamp;
+    uint32_t sequence_number = 0;
+    bool valid = false;
+
+    AircraftConfigurationChangeData() : timestamp(std::chrono::steady_clock::now()) {}
+};
+
+/**
+ * @brief Configuration change type enumeration for IR-FEP-05
+ */
+enum class ConfigurationChangeType {
+    FLAP_POSITION,
+    GEAR_STATE,
+    SLAT_POSITION,
+    SPEEDBRAKE_STATE,
+    WEIGHT_CG,
+    MULTIPLE
+};
+
+/**
+ * @brief Configuration change event for callback notification
+ */
+struct ConfigurationChangeEvent {
+    ConfigurationChangeType change_type;
+    AircraftConfigurationChangeData previous_config;
+    AircraftConfigurationChangeData new_config;
+    std::chrono::steady_clock::time_point event_time;
+    std::string description;
+    bool requires_limit_recalculation = true;
+};
+
+using AircraftConfigurationChangeCallback = std::function<void(const ConfigurationChangeEvent&)>;
 
 namespace ap {
 
@@ -151,6 +215,50 @@ public:
      * @return Status code indicating success or failure
      */
     virtual StatusCode notifyProtectionStatus(const ProtectionStatus& status) = 0;
+
+    /**
+     * @brief Receive aircraft configuration change notification (IR-FEP-05)
+     *
+     * This method provides an explicit interface for receiving real-time
+     * aircraft configuration updates, replacing passive state polling.
+     * Configuration changes trigger immediate limit recalculation.
+     *
+     * @param config_data New aircraft configuration data
+     * @return Status code indicating success or failure
+     *
+     * Requirement: IR-FEP-05 (Aircraft Configuration Change Interface)
+     * Timing: Must process change within 100ms per FR-FEP-01
+     */
+    virtual StatusCode onAircraftConfigurationChange(
+        const AircraftConfigurationChangeData& config_data) = 0;
+
+    /**
+     * @brief Register callback for aircraft configuration change events (IR-FEP-05)
+     *
+     * Allows other systems to be notified when FEP receives configuration changes,
+     * enabling coordinated response across protection systems.
+     *
+     * @param callback Function to call when configuration changes
+     * @return Status code indicating success or failure
+     *
+     * Requirement: IR-FEP-05
+     */
+    virtual StatusCode registerConfigurationChangeCallback(
+        AircraftConfigurationChangeCallback callback) = 0;
+
+    /**
+     * @brief Get current aircraft configuration state (IR-FEP-05)
+     *
+     * @return Current configuration data as tracked by FEP
+     */
+    virtual AircraftConfigurationChangeData getCurrentConfiguration() const = 0;
+
+    /**
+     * @brief Check if configuration change interface is active (IR-FEP-05)
+     *
+     * @return True if configuration change interface is receiving updates
+     */
+    virtual bool isConfigurationChangeInterfaceActive() const = 0;
 };
 
 /**
@@ -235,7 +343,54 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode notifyProtectionStatus(const ProtectionStatus& status) override;
-    
+
+    /**
+     * @brief Receive aircraft configuration change notification (IR-FEP-05)
+     *
+     * This method provides an explicit interface for receiving real-time
+     * aircraft configuration updates, replacing passive state polling.
+     * Configuration changes trigger immediate limit recalculation.
+     *
+     * @param config_data New aircraft configuration data
+     * @return Status code indicating success or failure
+     *
+     * Requirement: IR-FEP-05 (Aircraft Configuration Change Interface)
+     */
+    StatusCode onAircraftConfigurationChange(
+        const AircraftConfigurationChangeData& config_data) override;
+
+    /**
+     * @brief Register callback for aircraft configuration change events (IR-FEP-05)
+     * @param callback Function to call when configuration changes
+     * @return Status code indicating success or failure
+     */
+    StatusCode registerConfigurationChangeCallback(
+        AircraftConfigurationChangeCallback callback) override;
+
+    /**
+     * @brief Get current aircraft configuration state (IR-FEP-05)
+     * @return Current configuration data as tracked by FEP
+     */
+    AircraftConfigurationChangeData getCurrentConfiguration() const override;
+
+    /**
+     * @brief Check if configuration change interface is active (IR-FEP-05)
+     * @return True if configuration change interface is receiving updates
+     */
+    bool isConfigurationChangeInterfaceActive() const override;
+
+    /**
+     * @brief Get configuration change statistics for certification (IR-FEP-05)
+     * @return Pair of (total changes received, changes processed within timing requirement)
+     */
+    std::pair<size_t, size_t> getConfigurationChangeStats() const;
+
+    /**
+     * @brief Generate IR-FEP-05 configuration interface compliance report
+     * @return DO-178C certification report for configuration change interface
+     */
+    std::string getConfigurationInterfaceComplianceReport() const;
+
     /**
      * @brief Set a specific envelope limit
      * @param type Limit type
@@ -617,6 +772,26 @@ private:
                                               const ControlCommands& pilot_commands,
                                               double blend_factor);
 
+    /**
+     * @brief Determine the type of configuration change between two states (IR-FEP-05)
+     * @param previous Previous configuration state
+     * @param current Current configuration state
+     * @return Type of configuration change detected
+     */
+    ConfigurationChangeType determineConfigurationChangeType(
+        const AircraftConfigurationChangeData& previous,
+        const AircraftConfigurationChangeData& current);
+
+    /**
+     * @brief Generate human readable description of configuration change (IR-FEP-05)
+     * @param previous Previous configuration state
+     * @param current Current configuration state
+     * @return Description string for logging and reporting
+     */
+    std::string generateConfigurationChangeDescription(
+        const AircraftConfigurationChangeData& previous,
+        const AircraftConfigurationChangeData& current);
+
     bool enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
@@ -670,6 +845,17 @@ private:
 
     // Dynamic margin adjustment state
     bool dynamic_margins_enabled_;
+
+    // IR-FEP-05: Aircraft Configuration Change Interface state
+    AircraftConfigurationChangeData current_configuration_;
+    AircraftConfigurationChangeData previous_configuration_;
+    std::vector<AircraftConfigurationChangeCallback> configuration_change_callbacks_;
+    std::chrono::steady_clock::time_point last_configuration_update_;
+    std::atomic<bool> configuration_interface_active_{false};
+    std::atomic<size_t> configuration_changes_received_{0};
+    std::atomic<size_t> configuration_changes_processed_in_time_{0};
+    uint32_t configuration_sequence_number_{0};
+    static constexpr uint32_t CONFIG_CHANGE_TIMING_REQUIREMENT_MS = 100;
 
     mutable std::mutex mutex_;
 };

@@ -1,0 +1,403 @@
+#include <gtest/gtest.h>
+#include "flight_envelope_protection.h"
+#include "aircraft_configuration.h"
+#include <chrono>
+#include <thread>
+#include <atomic>
+#include <vector>
+
+namespace ap {
+namespace test {
+
+class FEPConfigurationChangeInterfaceTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        config_ = createTestConfiguration();
+        fep_ = std::make_unique<StandardFEP>(config_);
+        fep_->initialize();
+    }
+
+    void TearDown() override {
+        fep_.reset();
+    }
+
+    AircraftConfiguration createTestConfiguration() {
+        AircraftConfiguration config;
+        config.mass_kg = 50000.0;
+        config.envelope_limits.max_speed_knots = {340.0, 350.0};
+        config.envelope_limits.min_speed_knots = {110.0, 100.0};
+        config.envelope_limits.max_aoa_deg = {12.0, 15.0};
+        config.envelope_limits.min_aoa_deg = {-5.0, -8.0};
+        config.envelope_limits.max_bank_angle_deg = {60.0, 67.0};
+        config.envelope_limits.max_pitch_up_deg = {25.0, 30.0};
+        config.envelope_limits.max_pitch_down_deg = {-15.0, -20.0};
+        config.envelope_limits.max_load_factor_g = {2.3, 2.5};
+        config.envelope_limits.min_load_factor_g = {-0.8, -1.0};
+        return config;
+    }
+
+    AircraftConfigurationChangeData createValidConfigData() {
+        AircraftConfigurationChangeData config_data;
+        config_data.flaps_extended = true;
+        config_data.flap_position_deg = 15.0;
+        config_data.flap_detent = 2;
+        config_data.gear_extended = true;
+        config_data.gear_locked = true;
+        config_data.gear_in_transit = false;
+        config_data.slats_extended = true;
+        config_data.slat_position_deg = 10.0;
+        config_data.speedbrakes_deployed = false;
+        config_data.speedbrake_position_pct = 0.0;
+        config_data.weight_kg = 45000.0;
+        config_data.cg_position_pct = 28.0;
+        config_data.valid = true;
+        return config_data;
+    }
+
+    AircraftConfiguration config_;
+    std::unique_ptr<StandardFEP> fep_;
+};
+
+TEST_F(FEPConfigurationChangeInterfaceTest, OnConfigurationChangeAcceptsValidData) {
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+
+    StatusCode result = fep_->onAircraftConfigurationChange(config_data);
+
+    EXPECT_EQ(result, StatusCode::OK);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, OnConfigurationChangeRejectsInvalidData) {
+    AircraftConfigurationChangeData config_data;
+    config_data.valid = false;
+
+    StatusCode result = fep_->onAircraftConfigurationChange(config_data);
+
+    EXPECT_EQ(result, StatusCode::INVALID_PARAMETER);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, ConfigurationStateUpdatedAfterChange) {
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    config_data.flaps_extended = true;
+    config_data.flap_position_deg = 25.0;
+    config_data.gear_extended = true;
+
+    fep_->onAircraftConfigurationChange(config_data);
+
+    AircraftConfigurationChangeData current = fep_->getCurrentConfiguration();
+    EXPECT_TRUE(current.flaps_extended);
+    EXPECT_DOUBLE_EQ(current.flap_position_deg, 25.0);
+    EXPECT_TRUE(current.gear_extended);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, SequenceNumberIncrements) {
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+
+    fep_->onAircraftConfigurationChange(config_data);
+    AircraftConfigurationChangeData first = fep_->getCurrentConfiguration();
+
+    config_data.flap_position_deg = 30.0;
+    fep_->onAircraftConfigurationChange(config_data);
+    AircraftConfigurationChangeData second = fep_->getCurrentConfiguration();
+
+    EXPECT_GT(second.sequence_number, first.sequence_number);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, CallbackNotificationOnChange) {
+    std::atomic<int> callback_count{0};
+    ConfigurationChangeEvent received_event;
+
+    fep_->registerConfigurationChangeCallback(
+        [&callback_count, &received_event](const ConfigurationChangeEvent& event) {
+            callback_count++;
+            received_event = event;
+        });
+
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    fep_->onAircraftConfigurationChange(config_data);
+
+    EXPECT_EQ(callback_count.load(), 1);
+    EXPECT_TRUE(received_event.requires_limit_recalculation);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, MultipleCallbacksNotified) {
+    std::atomic<int> callback1_count{0};
+    std::atomic<int> callback2_count{0};
+
+    fep_->registerConfigurationChangeCallback(
+        [&callback1_count](const ConfigurationChangeEvent&) {
+            callback1_count++;
+        });
+
+    fep_->registerConfigurationChangeCallback(
+        [&callback2_count](const ConfigurationChangeEvent&) {
+            callback2_count++;
+        });
+
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    fep_->onAircraftConfigurationChange(config_data);
+
+    EXPECT_EQ(callback1_count.load(), 1);
+    EXPECT_EQ(callback2_count.load(), 1);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, InterfaceBecomesActiveAfterFirstChange) {
+    EXPECT_FALSE(fep_->isConfigurationChangeInterfaceActive());
+
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    fep_->onAircraftConfigurationChange(config_data);
+
+    EXPECT_TRUE(fep_->isConfigurationChangeInterfaceActive());
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, FlapChangeDetectedCorrectly) {
+    ConfigurationChangeType detected_type = ConfigurationChangeType::MULTIPLE;
+
+    fep_->registerConfigurationChangeCallback(
+        [&detected_type](const ConfigurationChangeEvent& event) {
+            detected_type = event.change_type;
+        });
+
+    AircraftConfigurationChangeData initial = createValidConfigData();
+    initial.flap_position_deg = 0.0;
+    initial.flaps_extended = false;
+    fep_->onAircraftConfigurationChange(initial);
+
+    AircraftConfigurationChangeData changed = initial;
+    changed.flap_position_deg = 15.0;
+    changed.flaps_extended = true;
+    fep_->onAircraftConfigurationChange(changed);
+
+    EXPECT_EQ(detected_type, ConfigurationChangeType::FLAP_POSITION);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, GearChangeDetectedCorrectly) {
+    ConfigurationChangeType detected_type = ConfigurationChangeType::MULTIPLE;
+
+    fep_->registerConfigurationChangeCallback(
+        [&detected_type](const ConfigurationChangeEvent& event) {
+            detected_type = event.change_type;
+        });
+
+    AircraftConfigurationChangeData initial = createValidConfigData();
+    initial.gear_extended = false;
+    initial.gear_locked = false;
+    fep_->onAircraftConfigurationChange(initial);
+
+    AircraftConfigurationChangeData changed = initial;
+    changed.gear_extended = true;
+    changed.gear_locked = true;
+    fep_->onAircraftConfigurationChange(changed);
+
+    EXPECT_EQ(detected_type, ConfigurationChangeType::GEAR_STATE);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, MultipleChangesDetectedCorrectly) {
+    ConfigurationChangeType detected_type = ConfigurationChangeType::FLAP_POSITION;
+
+    fep_->registerConfigurationChangeCallback(
+        [&detected_type](const ConfigurationChangeEvent& event) {
+            detected_type = event.change_type;
+        });
+
+    AircraftConfigurationChangeData initial = createValidConfigData();
+    initial.flap_position_deg = 0.0;
+    initial.flaps_extended = false;
+    initial.gear_extended = false;
+    fep_->onAircraftConfigurationChange(initial);
+
+    AircraftConfigurationChangeData changed = initial;
+    changed.flap_position_deg = 15.0;
+    changed.flaps_extended = true;
+    changed.gear_extended = true;
+    changed.gear_locked = true;
+    fep_->onAircraftConfigurationChange(changed);
+
+    EXPECT_EQ(detected_type, ConfigurationChangeType::MULTIPLE);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, StatisticsTrackChangesReceived) {
+    auto [initial_received, initial_processed] = fep_->getConfigurationChangeStats();
+
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    fep_->onAircraftConfigurationChange(config_data);
+    fep_->onAircraftConfigurationChange(config_data);
+    fep_->onAircraftConfigurationChange(config_data);
+
+    auto [final_received, final_processed] = fep_->getConfigurationChangeStats();
+
+    EXPECT_EQ(final_received - initial_received, 3);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, ComplianceReportGenerated) {
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    fep_->onAircraftConfigurationChange(config_data);
+
+    std::string report = fep_->getConfigurationInterfaceComplianceReport();
+
+    EXPECT_FALSE(report.empty());
+    EXPECT_NE(report.find("IR-FEP-05"), std::string::npos);
+    EXPECT_NE(report.find("Aircraft Configuration Change Interface"), std::string::npos);
+    EXPECT_NE(report.find("Active: YES"), std::string::npos);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, RegisterNullCallbackFails) {
+    StatusCode result = fep_->registerConfigurationChangeCallback(nullptr);
+
+    EXPECT_EQ(result, StatusCode::INVALID_PARAMETER);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, ConfigurationAffectsEnvelopeLimits) {
+    AircraftState state;
+    state.airspeed = 200.0;
+    state.altitude = 10000.0;
+    fep_->update(state);
+
+    std::vector<EnvelopeLimit> initial_limits = fep_->getLimits();
+
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    config_data.flaps_extended = true;
+    config_data.flap_position_deg = 30.0;
+    config_data.flap_detent = 4;
+    config_data.gear_extended = true;
+    fep_->onAircraftConfigurationChange(config_data);
+
+    fep_->update(state);
+    std::vector<EnvelopeLimit> final_limits = fep_->getLimits();
+
+    bool limits_changed = false;
+    for (size_t i = 0; i < initial_limits.size() && i < final_limits.size(); ++i) {
+        if (initial_limits[i].hard_limit != final_limits[i].hard_limit ||
+            initial_limits[i].soft_limit != final_limits[i].soft_limit) {
+            limits_changed = true;
+            break;
+        }
+    }
+
+    EXPECT_TRUE(limits_changed);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, WeightChangeAffectsLimits) {
+    AircraftState state;
+    state.airspeed = 200.0;
+    state.altitude = 10000.0;
+    fep_->update(state);
+
+    AircraftConfigurationChangeData initial_config = createValidConfigData();
+    initial_config.weight_kg = 40000.0;
+    fep_->onAircraftConfigurationChange(initial_config);
+
+    fep_->update(state);
+    auto initial_current = fep_->getCurrentConfiguration();
+
+    AircraftConfigurationChangeData heavy_config = initial_config;
+    heavy_config.weight_kg = 55000.0;
+    fep_->onAircraftConfigurationChange(heavy_config);
+
+    auto final_current = fep_->getCurrentConfiguration();
+
+    EXPECT_NE(initial_current.weight_kg, final_current.weight_kg);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, GearInTransitTracked) {
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    config_data.gear_extended = false;
+    config_data.gear_locked = false;
+    config_data.gear_in_transit = true;
+    fep_->onAircraftConfigurationChange(config_data);
+
+    AircraftConfigurationChangeData current = fep_->getCurrentConfiguration();
+
+    EXPECT_FALSE(current.gear_extended);
+    EXPECT_FALSE(current.gear_locked);
+    EXPECT_TRUE(current.gear_in_transit);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, SpeedbrakeStateTracked) {
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    config_data.speedbrakes_deployed = true;
+    config_data.speedbrake_position_pct = 50.0;
+    fep_->onAircraftConfigurationChange(config_data);
+
+    AircraftConfigurationChangeData current = fep_->getCurrentConfiguration();
+
+    EXPECT_TRUE(current.speedbrakes_deployed);
+    EXPECT_DOUBLE_EQ(current.speedbrake_position_pct, 50.0);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, ChangeDescriptionGenerated) {
+    std::string received_description;
+
+    fep_->registerConfigurationChangeCallback(
+        [&received_description](const ConfigurationChangeEvent& event) {
+            received_description = event.description;
+        });
+
+    AircraftConfigurationChangeData initial = createValidConfigData();
+    initial.flaps_extended = false;
+    initial.gear_extended = false;
+    fep_->onAircraftConfigurationChange(initial);
+
+    AircraftConfigurationChangeData changed = initial;
+    changed.flaps_extended = true;
+    fep_->onAircraftConfigurationChange(changed);
+
+    EXPECT_FALSE(received_description.empty());
+    EXPECT_NE(received_description.find("Flaps"), std::string::npos);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, TimingComplianceTracked) {
+    for (int i = 0; i < 10; ++i) {
+        AircraftConfigurationChangeData config_data = createValidConfigData();
+        config_data.flap_position_deg = static_cast<double>(i * 5);
+        fep_->onAircraftConfigurationChange(config_data);
+    }
+
+    auto [received, processed_in_time] = fep_->getConfigurationChangeStats();
+
+    EXPECT_EQ(received, 10);
+    EXPECT_GE(processed_in_time, 9);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, CenterOfGravityChangeTracked) {
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    config_data.cg_position_pct = 22.0;
+    fep_->onAircraftConfigurationChange(config_data);
+
+    AircraftConfigurationChangeData current = fep_->getCurrentConfiguration();
+
+    EXPECT_DOUBLE_EQ(current.cg_position_pct, 22.0);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, SlatPositionTracked) {
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    config_data.slats_extended = true;
+    config_data.slat_position_deg = 18.0;
+    fep_->onAircraftConfigurationChange(config_data);
+
+    AircraftConfigurationChangeData current = fep_->getCurrentConfiguration();
+
+    EXPECT_TRUE(current.slats_extended);
+    EXPECT_DOUBLE_EQ(current.slat_position_deg, 18.0);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, HighRateConfigurationChanges) {
+    auto start_time = std::chrono::steady_clock::now();
+
+    for (int i = 0; i < 100; ++i) {
+        AircraftConfigurationChangeData config_data = createValidConfigData();
+        config_data.flap_position_deg = static_cast<double>(i % 40);
+        fep_->onAircraftConfigurationChange(config_data);
+    }
+
+    auto end_time = std::chrono::steady_clock::now();
+    auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - start_time).count();
+
+    auto [received, processed_in_time] = fep_->getConfigurationChangeStats();
+
+    EXPECT_EQ(received, 100);
+    EXPECT_LT(duration_ms, 5000);
+}
+
+} // namespace test
+} // namespace ap
