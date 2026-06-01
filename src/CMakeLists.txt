@@ -135,6 +135,10 @@ add_library(autopilot_system STATIC
     ssa_artifact_generator_complete.cpp
     # SSA documentation generator
     ssa_documentation_generator.cpp
+    # Interface Requirement Documentation (ARP4754A Section 5.4)
+    interface_requirement_documentation.cpp
+    # Interface Requirements Safety Linkage (CR-SYS-02: Interface requirements reflecting safety objectives)
+    interface_requirements_safety_linkage.cpp
     # Quantitative probabilistic safety analysis (ARP4761)
     quantitative_safety_analysis.cpp
     # Formal Fault Tree Analysis Generator (CR-SYS-04, CR-SYS-03, CR-DEL-03)
