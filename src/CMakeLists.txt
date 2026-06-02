@@ -196,6 +196,12 @@ add_library(autopilot_system STATIC
     datalink/acars_system.cpp
     datalink/adsb_system.cpp
     datalink/datalink_autopilot_integration.cpp
+    # ARINC 429/629 bus interfaces and integration (IR-FCC-01, IR-SIF-01, IR-SIF-02, IR-AFDM-04)
+    arinc_429_interface.cpp
+    arinc_629_interface.cpp
+    avionics_bus_integration.cpp
+    # ARINC 429 FCC Sensor Input Adapter (IR-FCC-01: ARINC 429 as Primary Sensor Bus at 50 Hz)
+    arinc429_sensor_input_adapter.cpp
 )
 
 # Find required external libraries for certification artifacts

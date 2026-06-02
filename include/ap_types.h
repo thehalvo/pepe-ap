@@ -25,6 +25,7 @@ using Feet = double;
 using MetersPerSecond = double;
 using DegreesPerSecond = double;
 using RadiansPerSecond = double;
+using FeetPerMinute = double;
 
 // Time point for scheduling and monitoring
 using TimePoint = std::chrono::steady_clock::time_point;

@@ -133,6 +133,21 @@ target_link_libraries(test_arinc_bus_interfaces
 
 add_test(NAME ARINCBusInterfaceTests COMMAND test_arinc_bus_interfaces)
 
+# Test executable for ARINC 429 Sensor Input Adapter (IR-FCC-01)
+add_executable(test_arinc429_sensor_input_adapter
+    test_arinc429_sensor_input_adapter.cpp
+)
+
+target_link_libraries(test_arinc429_sensor_input_adapter
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME ARINC429SensorInputAdapterTests COMMAND test_arinc429_sensor_input_adapter)
+
 # Test executable for jitter analysis
 add_executable(test_jitter_analysis
     test_jitter_analysis.cpp
@@ -346,6 +361,7 @@ set_tests_properties(
     AutolandSystemTests
     AuralAlertSystemTests
     ARINCBusInterfaceTests
+    ARINC429SensorInputAdapterTests
     JitterAnalysisTests
     WindCompensationTests
     VNAVPathFollowingTests
