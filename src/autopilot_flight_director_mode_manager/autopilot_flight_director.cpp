@@ -4,6 +4,7 @@
 #include "mode_transition_handler.h"
 #include "aural_alert_system.h"
 #include "smooth_control_law_handover_validator.h"
+#include "windshear_escape_guidance.h"
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -982,8 +983,10 @@ void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, Autopilot
         case AutopilotMode::GO_AROUND: old_mode_str = "GO AROUND"; break;
         case AutopilotMode::CLIMB: old_mode_str = "CLIMB"; break;
         case AutopilotMode::DESCENT: old_mode_str = "DESCENT"; break;
+        case AutopilotMode::WINDSHEAR_ESCAPE: old_mode_str = "WINDSHEAR ESCAPE"; break;
+        default: old_mode_str = "UNKNOWN"; break;
     }
-    
+
     switch (new_mode) {
         case AutopilotMode::NONE: new_mode_str = "NONE"; break;
         case AutopilotMode::ALTITUDE_HOLD: new_mode_str = "ALTITUDE HOLD"; break;
@@ -992,6 +995,8 @@ void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, Autopilot
         case AutopilotMode::GO_AROUND: new_mode_str = "GO AROUND"; break;
         case AutopilotMode::CLIMB: new_mode_str = "CLIMB"; break;
         case AutopilotMode::DESCENT: new_mode_str = "DESCENT"; break;
+        case AutopilotMode::WINDSHEAR_ESCAPE: new_mode_str = "WINDSHEAR ESCAPE"; break;
+        default: new_mode_str = "UNKNOWN"; break;
     }
     
     std::cout << "Mode change: " << old_mode_str << " -> " << new_mode_str << std::endl;
@@ -2073,13 +2078,78 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
                 commands.throttle = 1.0;    // Full power
                 commands.pitch = commands.pitch_angle_command;
                 commands.roll = commands.bank_angle_command;
-                
+
                 // Accelerate for climb
                 commands.speed_change_command = 3.0;
                 commands.valid = true;
                 break;
             }
-            
+
+            case AutopilotMode::WINDSHEAR_ESCAPE: {
+                // FR-AFDM-04: Windshear escape mode control law generation
+                // AP_REQUIREMENT_TRACE: FR-AFDM-04, FR-FCC-04, SR-FEP-01
+                // Windshear escape is a DAL A safety critical function per FAA AC 120-41
+                // The guidance decision logic in WindshearEscapeGuidance generates
+                // phase appropriate commands for escape maneuver execution
+
+                if (windshear_escape_guidance_ && windshear_escape_guidance_->isEscapeGuidanceActive()) {
+                    // Get escape status for phase specific command generation
+                    WindshearEscapeStatus escape_status = windshear_escape_guidance_->getEscapeStatus();
+
+                    // Get flight director guidance (pitch and roll targets)
+                    auto [fd_pitch, fd_roll] = windshear_escape_guidance_->getFlightDirectorGuidance();
+
+                    // Get thrust command (1.0 = max thrust during escape)
+                    double thrust_cmd = windshear_escape_guidance_->getEscapeThrustCommand();
+
+                    // Set pitch command for escape maneuver
+                    // Windshear escape requires aggressive pitch up to maximize climb rate
+                    commands.pitch_angle_command = fd_pitch;
+                    commands.pitch = fd_pitch;
+
+                    // Calculate pitch rate command for smooth but aggressive pitch change
+                    double pitch_error = fd_pitch - state.attitude.pitch;
+                    commands.pitch_rate_command = std::clamp(pitch_error * 2.5, -MAX_PITCH_RATE, MAX_PITCH_RATE);
+
+                    // Convert to elevator command (negative for pitch up)
+                    commands.elevator = std::clamp(-commands.pitch_rate_command * 0.12, -0.8, 0.8);
+
+                    // Set bank angle command (wings level during escape)
+                    commands.bank_angle_command = fd_roll;
+                    commands.roll = fd_roll;
+
+                    // Calculate roll rate to level wings
+                    double roll_error = fd_roll - state.attitude.roll;
+                    commands.roll_rate_command = std::clamp(roll_error * 2.0, -MAX_ROLL_RATE, MAX_ROLL_RATE);
+
+                    // Convert to aileron command
+                    commands.aileron = std::clamp(commands.roll_rate_command * 0.2, -0.5, 0.5);
+
+                    // Set thrust to maximum for escape
+                    commands.throttle = thrust_cmd;
+
+                    // Speed management during escape
+                    // Target speed is above stick shaker reference
+                    Knots target_speed = windshear_escape_guidance_->getEscapeTargetAirspeed();
+                    double speed_error = target_speed - state.airspeed;
+                    commands.speed_change_command = std::clamp(speed_error * 0.2, -MAX_SPEED_CHANGE, MAX_SPEED_CHANGE);
+
+                    commands.valid = true;
+                } else {
+                    // Windshear escape guidance not connected or not active
+                    // Return neutral commands but mark as invalid to indicate
+                    // the mode cannot function without guidance connection
+                    commands.pitch = 0.0;
+                    commands.roll = 0.0;
+                    commands.pitch_angle_command = 0.0;
+                    commands.bank_angle_command = 0.0;
+                    commands.pitch_rate_command = 0.0;
+                    commands.roll_rate_command = 0.0;
+                    commands.valid = false;
+                }
+                break;
+            }
+
             case AutopilotMode::NONE:
             default:
                 // FR-AFDM-07: When no autopilot mode is active, FD guidance cues
@@ -3102,6 +3172,15 @@ void AutopilotFlightDirector::registerSensorValidationCallback(
     if (sensor_input_validator_) {
         sensor_input_validator_->registerFailureCallback(callback);
     }
+}
+
+void AutopilotFlightDirector::setWindshearEscapeGuidance(
+    std::shared_ptr<WindshearEscapeGuidance> windshear_guidance) {
+    // AP_REQUIREMENT_TRACE: FR-AFDM-04, FR-FCC-04
+    // Connects windshear escape guidance system for WINDSHEAR_ESCAPE mode
+    // control law generation per FAA AC 120-41 and DO-178C DAL A requirements
+    std::lock_guard<std::mutex> lock(mutex_);
+    windshear_escape_guidance_ = windshear_guidance;
 }
 
 } // namespace ap

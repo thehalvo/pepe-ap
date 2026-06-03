@@ -43,10 +43,15 @@ public:
         try {
             // Connect windshear escape to flight control computer
             windshear_escape->setFlightControlComputer(fcc);
-            
-            // Connect windshear escape to autopilot
+
+            // Connect windshear escape to autopilot (bidirectional)
             windshear_escape->setAutopilotFlightDirector(afd);
-            
+
+            // FR-AFDM-04: Connect windshear escape guidance to AFD for mode command generation
+            // This enables the AFD generateAutopilotCommands() switch statement to
+            // generate valid control commands when WINDSHEAR_ESCAPE mode is active
+            afd->setWindshearEscapeGuidance(windshear_escape);
+
             // Register windshear escape mode handler with FCC
             fcc->registerModeHandler(AutopilotMode::WINDSHEAR_ESCAPE,
                 [windshear_escape](const AircraftState& state, double target_value) -> ControlCommands {
@@ -56,11 +61,11 @@ public:
                     current_commands.aileron = 0.0;
                     current_commands.rudder = 0.0;
                     current_commands.throttle = 0.0;
-                    
+
                     // Get windshear escape commands
                     return windshear_escape->getEscapeCommands(current_commands);
                 });
-            
+
             LOG_INFO("WindshearEscapeIntegration: Successfully integrated with FCC and AFD");
             return StatusCode::OK;
             

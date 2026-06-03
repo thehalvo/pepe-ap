@@ -448,20 +448,123 @@ TEST_F(WindshearEscapeGuidanceTest, IntegratedSystemTest) {
     StatusCode result = WindshearEscapeIntegration::initializeIntegration(
         windshear_escape_, afd_, fcc_);
     EXPECT_EQ(result, StatusCode::OK);
-    
+
     result = WindshearEscapeIntegration::connectEnvelopeProtection(
         windshear_escape_, fep_, sps_);
     EXPECT_EQ(result, StatusCode::OK);
-    
+
     // Perform integrated test
     bool test_passed = WindshearEscapeIntegration::performIntegratedTest(
         windshear_escape_, afd_, fcc_);
     EXPECT_TRUE(test_passed);
-    
+
     // Generate certification evidence
     auto evidence = WindshearEscapeIntegration::generateCertificationEvidence(
         windshear_escape_);
     EXPECT_EQ(evidence["integration_status"], "COMPLETE");
+}
+
+// Test 16: AFD WINDSHEAR_ESCAPE mode control law generation (FR-AFDM-04)
+TEST_F(WindshearEscapeGuidanceTest, AFDWindshearEscapeModeControlLaw) {
+    // FR-AFDM-04: Verify that when WINDSHEAR_ESCAPE mode is engaged,
+    // the autopilot control law switch statement generates valid control commands
+    // using the windshear escape guidance system
+
+    // Connect windshear escape guidance to AFD (bidirectional)
+    afd_->setWindshearEscapeGuidance(windshear_escape_);
+    EXPECT_TRUE(afd_->isWindshearEscapeGuidanceConnected());
+
+    // Trigger windshear escape
+    StatusCode result = windshear_escape_->forceActivationForTesting(WindshearSeverity::WARNING);
+    EXPECT_EQ(result, StatusCode::OK);
+
+    // Create aircraft state during windshear encounter
+    AircraftState state;
+    state.altitude = 1000.0;
+    state.altitude_agl = 1000.0;
+    state.airspeed = 150.0;
+    state.attitude.pitch = 5.0;
+    state.attitude.roll = 0.0;
+    state.heading = 90.0;
+    state.angle_of_attack = 8.0;
+    state.vertical_speed = -500.0;
+
+    // Update windshear escape with sensor data to activate guidance
+    SensorData sensor_data = createWindshearSensorData(WindshearSeverity::WARNING, 30.0);
+
+    // Run multiple updates to trigger escape activation
+    for (int i = 0; i < 10; ++i) {
+        windshear_escape_->update(state, sensor_data);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    // Verify escape guidance is active
+    EXPECT_TRUE(windshear_escape_->isEscapeGuidanceActive());
+
+    // Engage WINDSHEAR_ESCAPE mode on AFD
+    result = afd_->engageMode(AutopilotMode::WINDSHEAR_ESCAPE);
+    EXPECT_EQ(result, StatusCode::OK);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::WINDSHEAR_ESCAPE);
+
+    // Create pilot input (neutral)
+    ControlCommands pilot_input;
+    pilot_input.elevator = 0.0;
+    pilot_input.aileron = 0.0;
+    pilot_input.rudder = 0.0;
+    pilot_input.throttle = 0.0;
+
+    // Generate control commands from AFD
+    ControlCommands commands = afd_->generateControlCommands(state, pilot_input);
+
+    // Verify valid control commands are generated (not falling through to default case)
+    EXPECT_TRUE(commands.valid) << "WINDSHEAR_ESCAPE mode should generate valid commands";
+
+    // Verify escape maneuver commands
+    EXPECT_GT(commands.throttle, 0.9) << "Windshear escape requires max thrust";
+    EXPECT_GT(commands.pitch_angle_command, 0.0) << "Windshear escape requires pitch up";
+
+    // Verify wings level command
+    EXPECT_NEAR(commands.bank_angle_command, 0.0, 1.0) << "Windshear escape requires wings level";
+
+    // Verify elevator command for pitch up (negative for pitch up convention)
+    EXPECT_LT(commands.elevator, 0.0) << "Elevator should command pitch up";
+
+    // Reset for cleanup
+    windshear_escape_->reset();
+    afd_->disengageAll();
+}
+
+// Test 17: AFD WINDSHEAR_ESCAPE mode without guidance connection
+TEST_F(WindshearEscapeGuidanceTest, AFDWindshearEscapeModeNoGuidanceConnection) {
+    // Verify that when WINDSHEAR_ESCAPE mode is engaged but guidance is not connected,
+    // the AFD returns invalid commands (safety fallback)
+
+    // Do NOT connect windshear escape guidance to AFD
+    EXPECT_FALSE(afd_->isWindshearEscapeGuidanceConnected());
+
+    // Create aircraft state
+    AircraftState state;
+    state.altitude = 1000.0;
+    state.airspeed = 150.0;
+    state.attitude.pitch = 5.0;
+    state.attitude.roll = 0.0;
+
+    // Engage WINDSHEAR_ESCAPE mode (this should still allow mode engagement)
+    StatusCode result = afd_->engageMode(AutopilotMode::WINDSHEAR_ESCAPE);
+    EXPECT_EQ(result, StatusCode::OK);
+
+    // Create pilot input (neutral)
+    ControlCommands pilot_input;
+    pilot_input.elevator = 0.0;
+    pilot_input.aileron = 0.0;
+
+    // Generate control commands from AFD
+    ControlCommands commands = afd_->generateControlCommands(state, pilot_input);
+
+    // Without guidance connection, commands should be invalid
+    EXPECT_FALSE(commands.valid) << "Without guidance connection, commands should be invalid";
+
+    afd_->disengageAll();
 }
 
 } // namespace test
