@@ -404,38 +404,110 @@ SensorFallbackManager::FallbackStatistics SensorFallbackManager::getStatistics()
     return statistics_;
 }
 
-FailureMode SensorFallbackManager::detectFailureMode(const SensorData& sensor_data, 
+FailureMode SensorFallbackManager::detectFailureMode(const SensorData& sensor_data,
                                                     const std::string& sensor_id) {
-    // Basic failure detection logic
-    // In a real implementation, this would be more sophisticated
-    
-    // Check validity flags
-    bool has_valid_data = sensor_data.airspeed_valid || sensor_data.altitude_valid || 
+    AP_REQUIREMENT_TRACE("FR-SIF-06", "System shall flag invalid or spurious sensor data including frozen pitot tube conditions");
+
+    bool has_valid_data = sensor_data.airspeed_valid || sensor_data.altitude_valid ||
                          sensor_data.attitude_valid || sensor_data.aoa_valid;
-    
+
     if (!has_valid_data) {
         return FailureMode::TOTAL_FAILURE;
     }
-    
+
     // Check for range exceedances
     if (sensor_data.airspeed_valid) {
         if (sensor_data.state.airspeed < 0 || sensor_data.state.airspeed > 600) {
             return FailureMode::RANGE_EXCEEDANCE;
         }
     }
-    
+
     if (sensor_data.altitude_valid) {
         if (sensor_data.state.altitude < -2000 || sensor_data.state.altitude > 60000) {
             return FailureMode::RANGE_EXCEEDANCE;
         }
     }
-    
-    // TODO: Add more sophisticated failure detection:
-    // - Frozen value detection (compare with previous readings)
-    // - Rate exceedance detection
-    // - Cross-check with other sensors
-    // - Noise detection
-    
+
+    // Check for external frozen pitot notification (from FrozenPitotFallbackIntegration)
+    auto frozen_state_it = frozen_pitot_states_.find(sensor_id);
+    if (frozen_state_it != frozen_pitot_states_.end() && frozen_state_it->second.frozen_detected) {
+        auto time_since_detection = std::chrono::steady_clock::now() -
+                                    frozen_state_it->second.detection_time;
+        if (time_since_detection < std::chrono::seconds(30)) {
+            return FailureMode::FROZEN_VALUE;
+        }
+    }
+
+    // Frozen value detection: compare with previous readings
+    auto now = std::chrono::steady_clock::now();
+    double current_value = 0.0;
+    std::string value_key = sensor_id;
+
+    if (sensor_data.airspeed_valid) {
+        current_value = sensor_data.state.airspeed;
+        value_key = sensor_id + "_airspeed";
+    } else if (sensor_data.altitude_valid) {
+        current_value = sensor_data.state.altitude;
+        value_key = sensor_id + "_altitude";
+    }
+
+    auto prev_it = previous_sensor_values_.find(value_key);
+    if (prev_it != previous_sensor_values_.end()) {
+        double value_diff = std::abs(current_value - prev_it->second.value);
+
+        if (value_diff < FROZEN_VALUE_TOLERANCE) {
+            prev_it->second.frozen_sample_count++;
+
+            if (prev_it->second.frozen_sample_count >= FROZEN_SAMPLE_THRESHOLD) {
+                AP_LOG_WARNING(Subsystem::SENSOR_FUSION,
+                    "Frozen value detected for sensor: " + sensor_id +
+                    " (stuck at " + std::to_string(current_value) + " for " +
+                    std::to_string(prev_it->second.frozen_sample_count) + " samples)");
+                return FailureMode::FROZEN_VALUE;
+            }
+        } else {
+            prev_it->second.frozen_sample_count = 0;
+        }
+
+        prev_it->second.value = current_value;
+        prev_it->second.timestamp = now;
+    } else {
+        PreviousSensorValue new_value;
+        new_value.value = current_value;
+        new_value.timestamp = now;
+        new_value.frozen_sample_count = 0;
+        previous_sensor_values_[value_key] = new_value;
+    }
+
+    // Rate exceedance detection
+    auto rate_it = rate_of_change_states_.find(value_key);
+    if (rate_it != rate_of_change_states_.end()) {
+        auto time_diff = std::chrono::duration<double>(now - rate_it->second.last_time).count();
+
+        if (time_diff > 0.001) {
+            double rate = std::abs(current_value - rate_it->second.last_value) / time_diff;
+
+            double max_rate = sensor_data.airspeed_valid ? MAX_AIRSPEED_RATE_KTS_SEC : MAX_ALTITUDE_RATE_FT_SEC;
+
+            if (rate > max_rate) {
+                AP_LOG_WARNING(Subsystem::SENSOR_FUSION,
+                    "Rate exceedance detected for sensor: " + sensor_id +
+                    " (rate=" + std::to_string(rate) + ", max=" + std::to_string(max_rate) + ")");
+                return FailureMode::RATE_EXCEEDANCE;
+            }
+        }
+
+        rate_it->second.last_value = current_value;
+        rate_it->second.last_time = now;
+    } else {
+        RateOfChangeState new_state;
+        new_state.last_value = current_value;
+        new_state.last_time = now;
+        new_state.max_rate_per_second = sensor_data.airspeed_valid ?
+            MAX_AIRSPEED_RATE_KTS_SEC : MAX_ALTITUDE_RATE_FT_SEC;
+        rate_of_change_states_[value_key] = new_state;
+    }
+
     return FailureMode::NO_FAILURE;
 }
 
@@ -548,6 +620,66 @@ double SensorFallbackManager::calculateQualityFactor(DataSourceType source_type,
     }
     
     return base_quality;
+}
+
+void SensorFallbackManager::notifyFrozenPitotDetected(const std::string& sensor_id,
+                                                      double confidence,
+                                                      std::chrono::steady_clock::time_point timestamp) {
+    AP_REQUIREMENT_TRACE("FR-SIF-06", "System shall flag invalid sensor data including frozen pitot");
+    AP_REQUIREMENT_TRACE("FR-SIF-07", "System shall trigger fallback data sources when invalid sensor data detected");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    FrozenPitotState state;
+    state.frozen_detected = true;
+    state.detection_confidence = confidence;
+    state.detection_time = timestamp;
+    state.last_update = std::chrono::steady_clock::now();
+
+    frozen_pitot_states_[sensor_id] = state;
+
+    reportSensorFailure(sensor_id, FailureMode::FROZEN_VALUE, timestamp);
+
+    AP_LOG_WARNING(Subsystem::SENSOR_FUSION,
+        "Frozen pitot notification received for sensor: " + sensor_id +
+        " (confidence=" + std::to_string(confidence) + ")");
+
+    statistics_.failures_by_mode[FailureMode::FROZEN_VALUE]++;
+}
+
+void SensorFallbackManager::notifyFrozenPitotRecovered(const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto it = frozen_pitot_states_.find(sensor_id);
+    if (it != frozen_pitot_states_.end()) {
+        it->second.frozen_detected = false;
+        it->second.last_update = std::chrono::steady_clock::now();
+    }
+
+    auto prev_it = previous_sensor_values_.find(sensor_id + "_airspeed");
+    if (prev_it != previous_sensor_values_.end()) {
+        prev_it->second.frozen_sample_count = 0;
+    }
+
+    AP_LOG_INFO(Subsystem::SENSOR_FUSION,
+        "Frozen pitot recovery notification for sensor: " + sensor_id);
+}
+
+bool SensorFallbackManager::isFrozenPitotFallbackActive(const std::string& sensor_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto frozen_it = frozen_pitot_states_.find(sensor_id);
+    if (frozen_it != frozen_pitot_states_.end() && frozen_it->second.frozen_detected) {
+        return true;
+    }
+
+    auto health_it = sensor_health_.find(sensor_id);
+    if (health_it != sensor_health_.end() &&
+        health_it->second.current_failure_mode == FailureMode::FROZEN_VALUE) {
+        return true;
+    }
+
+    return false;
 }
 
 } // namespace ap

@@ -236,3 +236,21 @@ set_tests_properties(aging_degradation_models_test PROPERTIES
     TIMEOUT 120
     LABELS "sensor;degradation;weibull;aging;lifetime;sr-fcc-01;sr-fcc-02;sr-sif-04;sr-sif-05;dr-fcc-06;do178c"
 )
+
+# Frozen Pitot Fallback Integration tests (FR-SIF-06, FR-SIF-07)
+# Tests automatic airspeed source switching when frozen pitot status reaches CONFIRMED or CRITICAL
+add_executable(frozen_pitot_fallback_integration_test frozen_pitot_fallback_integration_test.cpp)
+target_link_libraries(frozen_pitot_fallback_integration_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    sensor_fusion
+    sensor_lib
+    data_fusion_lib
+)
+add_test(NAME frozen_pitot_fallback_integration_test COMMAND frozen_pitot_fallback_integration_test)
+
+set_tests_properties(frozen_pitot_fallback_integration_test PROPERTIES
+    TIMEOUT 120
+    LABELS "sensor;frozen-pitot;fallback;integration;airspeed;fr-sif-06;fr-sif-07;do178c;dal-a"
+)

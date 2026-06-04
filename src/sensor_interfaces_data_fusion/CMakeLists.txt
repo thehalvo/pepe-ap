@@ -29,6 +29,10 @@ add_library(sensor_fusion STATIC
     flight_phase_sensor_weighting_adapter.cpp
     rtk_ambiguity_resolution.cpp
     pitot_water_ingestion_detector.cpp
+    sensor_frozen_pitot_alert_handler.cpp
+    sensor_spurious_frozen_pitot_extension.cpp
+    frozen_pitot_cross_sensor_validator.cpp
+    frozen_pitot_fallback_integration.cpp
 )
 
 # Add include path for this component

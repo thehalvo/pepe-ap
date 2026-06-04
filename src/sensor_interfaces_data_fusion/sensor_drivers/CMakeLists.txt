@@ -7,4 +7,6 @@ target_sources(sensor_fusion
     gps_sensor_driver.cpp
     pitot_static_driver.cpp
     ins_sensor_driver.cpp
+    frozen_pitot_detector.cpp
+    frozen_pitot_physics_validator.cpp
 )

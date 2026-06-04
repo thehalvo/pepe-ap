@@ -206,7 +206,37 @@ public:
     };
     
     FallbackStatistics getStatistics() const;
-    
+
+    /**
+     * @brief Notify fallback manager of external frozen pitot detection
+     *
+     * Called by FrozenPitotFallbackIntegration when frozen pitot is detected.
+     * Triggers automatic airspeed source switching per FR-SIF-06/FR-SIF-07.
+     *
+     * @param sensor_id Sensor identifier of frozen pitot source
+     * @param confidence Frozen pitot detection confidence (0.0 to 1.0)
+     * @param timestamp Detection timestamp
+     */
+    void notifyFrozenPitotDetected(const std::string& sensor_id,
+                                   double confidence,
+                                   std::chrono::steady_clock::time_point timestamp = std::chrono::steady_clock::now());
+
+    /**
+     * @brief Notify fallback manager of frozen pitot recovery
+     *
+     * Called when frozen pitot condition clears and primary source can be restored.
+     *
+     * @param sensor_id Sensor identifier that recovered
+     */
+    void notifyFrozenPitotRecovered(const std::string& sensor_id);
+
+    /**
+     * @brief Check if frozen pitot fallback is currently active for a sensor
+     * @param sensor_id Sensor identifier
+     * @return True if frozen pitot fallback is active
+     */
+    bool isFrozenPitotFallbackActive(const std::string& sensor_id) const;
+
 private:
     /**
      * @brief Detect sensor failure mode
@@ -276,6 +306,37 @@ private:
     
     // Performance monitoring
     std::chrono::steady_clock::time_point last_update_time_;
+
+    // Frozen pitot detection state (FR-SIF-06/FR-SIF-07)
+    struct FrozenPitotState {
+        bool frozen_detected;
+        double detection_confidence;
+        std::chrono::steady_clock::time_point detection_time;
+        std::chrono::steady_clock::time_point last_update;
+    };
+    std::unordered_map<std::string, FrozenPitotState> frozen_pitot_states_;
+
+    // Previous sensor values for frozen value detection
+    struct PreviousSensorValue {
+        double value;
+        std::chrono::steady_clock::time_point timestamp;
+        uint32_t frozen_sample_count;
+    };
+    std::unordered_map<std::string, PreviousSensorValue> previous_sensor_values_;
+
+    // Rate of change tracking for rate exceedance detection
+    struct RateOfChangeState {
+        double last_value;
+        std::chrono::steady_clock::time_point last_time;
+        double max_rate_per_second;
+    };
+    std::unordered_map<std::string, RateOfChangeState> rate_of_change_states_;
+
+    // Frozen value detection thresholds
+    static constexpr double FROZEN_VALUE_TOLERANCE = 0.1;
+    static constexpr uint32_t FROZEN_SAMPLE_THRESHOLD = 25;
+    static constexpr double MAX_AIRSPEED_RATE_KTS_SEC = 50.0;
+    static constexpr double MAX_ALTITUDE_RATE_FT_SEC = 500.0;
 };
 
 } // namespace ap
