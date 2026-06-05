@@ -9,4 +9,5 @@ target_sources(sensor_fusion
     ins_sensor_driver.cpp
     frozen_pitot_detector.cpp
     frozen_pitot_physics_validator.cpp
+    radio_altimeter_driver.cpp
 )

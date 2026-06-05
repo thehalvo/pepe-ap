@@ -254,3 +254,21 @@ set_tests_properties(frozen_pitot_fallback_integration_test PROPERTIES
     TIMEOUT 120
     LABELS "sensor;frozen-pitot;fallback;integration;airspeed;fr-sif-06;fr-sif-07;do178c;dal-a"
 )
+
+# Radio Altimeter Driver tests (FR-SIF-04, FR-SIF-06, FR-SIF-07, IR-FCC-01, PR-SIF-01, SR-SIF-04, SR-SIF-06)
+# Production hardware driver for radio altimeter with dual redundancy, ARINC 429, and DAL A compliance
+add_executable(radio_altimeter_driver_test radio_altimeter_driver_test.cpp)
+target_link_libraries(radio_altimeter_driver_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    sensor_fusion
+    sensor_lib
+    hal
+)
+add_test(NAME radio_altimeter_driver_test COMMAND radio_altimeter_driver_test)
+
+set_tests_properties(radio_altimeter_driver_test PROPERTIES
+    TIMEOUT 120
+    LABELS "sensor;radio-altimeter;arinc429;redundancy;decision-height;ground-proximity;fr-sif-04;fr-sif-06;fr-sif-07;ir-fcc-01;pr-sif-01;sr-sif-04;sr-sif-06;do178c;dal-a"
+)
