@@ -721,3 +721,30 @@ set_tests_properties(FlightTestTimingProceduresTest PROPERTIES
     TIMEOUT 180
     LABELS "flight-test;timing;cr-pt-03;cr-pt-04;do178c;certification"
 )
+
+# Formal WCET Proof Generator Tests (PR-SIF-01, CR-PT-05)
+# Tests for Z3/Coq/Isabelle proof generation and 40Hz rate monitoring formal proofs
+add_executable(formal_wcet_proof_generator_test
+    ${PROJECT_SOURCE_DIR}/test/test_formal_wcet_proof_generator.cpp
+)
+
+target_include_directories(formal_wcet_proof_generator_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(formal_wcet_proof_generator_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+add_test(NAME FormalWCETProofGeneratorTest COMMAND formal_wcet_proof_generator_test)
+
+set_tests_properties(FormalWCETProofGeneratorTest PROPERTIES
+    TIMEOUT 300
+    LABELS "wcet;formal-proofs;z3;coq;isabelle;pr-sif-01;cr-pt-05;do178c;certification"
+)
