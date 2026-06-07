@@ -10,4 +10,5 @@ target_sources(sensor_fusion
     frozen_pitot_detector.cpp
     frozen_pitot_physics_validator.cpp
     radio_altimeter_driver.cpp
+    mems_ins_dal_qualification.cpp
 )

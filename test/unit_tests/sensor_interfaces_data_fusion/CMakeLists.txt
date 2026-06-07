@@ -272,3 +272,19 @@ set_tests_properties(radio_altimeter_driver_test PROPERTIES
     TIMEOUT 120
     LABELS "sensor;radio-altimeter;arinc429;redundancy;decision-height;ground-proximity;fr-sif-04;fr-sif-06;fr-sif-07;ir-fcc-01;pr-sif-01;sr-sif-04;sr-sif-06;do178c;dal-a"
 )
+
+# MEMS INS DAL Qualification Boundary tests (FR-SIF-04, SR-SIF-01, SR-SIF-02, SR-FCC-01, DR-FCC-01)
+# Enforces MEMS sensors are restricted to backup/non-critical roles and high grade INS for DAL A
+add_executable(mems_ins_dal_qualification_test mems_ins_dal_qualification_test.cpp)
+target_link_libraries(mems_ins_dal_qualification_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_fusion
+    sensor_lib
+)
+add_test(NAME mems_ins_dal_qualification_test COMMAND mems_ins_dal_qualification_test)
+
+set_tests_properties(mems_ins_dal_qualification_test PROPERTIES
+    TIMEOUT 120
+    LABELS "sensor;ins;mems;dal;qualification;rlg;fog;fr-sif-04;sr-sif-01;sr-sif-02;sr-fcc-01;dr-fcc-01;do178c;dal-a"
+)
