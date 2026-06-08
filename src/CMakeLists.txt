@@ -90,6 +90,8 @@ add_library(autopilot_system STATIC
     software_accomplishment_summary_generator.cpp
     # Object File Package Generator (DO-178C OFP deliverable)
     object_file_package_generator.cpp
+    # Source to Object Correspondence Analyzer (DO-178C CR-SW-07)
+    source_object_correspondence_analyzer.cpp
     # Source File Package Generator (DO-178C SFP deliverable)
     source_file_package_generator.cpp
     certification_integration.cpp

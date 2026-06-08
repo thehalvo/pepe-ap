@@ -40,6 +40,11 @@ add_executable(object_file_package_generator_test
     object_file_package_generator_test.cpp
 )
 
+# Create the source object correspondence analyzer test executable (DO-178C CR-SW-07)
+add_executable(source_object_correspondence_analyzer_test
+    source_object_correspondence_analyzer_test.cpp
+)
+
 # Create the source file package generator test executable (DO-178C SFP)
 add_executable(source_file_package_generator_test
     source_file_package_generator_test.cpp
@@ -116,6 +121,15 @@ target_link_libraries(object_file_package_generator_test
     pthread
 )
 
+# Link source object correspondence analyzer test (DO-178C CR-SW-07)
+target_link_libraries(source_object_correspondence_analyzer_test
+    PRIVATE
+    autopilot_system
+    gtest
+    gmock
+    pthread
+)
+
 # Link source file package generator test (DO-178C SFP)
 target_link_libraries(source_file_package_generator_test
     PRIVATE
@@ -142,6 +156,7 @@ add_test(NAME FormalVerificationIntegrationTest COMMAND formal_verification_inte
 add_test(NAME IssueAnomalyLogGeneratorTest COMMAND issue_anomaly_log_generator_test)
 add_test(NAME SoftwareConfigurationIndexGeneratorTest COMMAND software_configuration_index_generator_test)
 add_test(NAME ObjectFilePackageGeneratorTest COMMAND object_file_package_generator_test)
+add_test(NAME SourceObjectCorrespondenceAnalyzerTest COMMAND source_object_correspondence_analyzer_test)
 add_test(NAME SourceFilePackageGeneratorTest COMMAND source_file_package_generator_test)
 add_test(NAME InterfaceRequirementsSafetyLinkageTest COMMAND interface_requirements_safety_linkage_test)
 
