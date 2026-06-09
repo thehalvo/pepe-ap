@@ -33,6 +33,7 @@ add_library(sensor_fusion STATIC
     sensor_spurious_frozen_pitot_extension.cpp
     frozen_pitot_cross_sensor_validator.cpp
     frozen_pitot_fallback_integration.cpp
+    unified_sensor_accuracy_validator.cpp
 )
 
 # Add include path for this component

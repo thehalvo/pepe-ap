@@ -288,3 +288,20 @@ set_tests_properties(mems_ins_dal_qualification_test PROPERTIES
     TIMEOUT 120
     LABELS "sensor;ins;mems;dal;qualification;rlg;fog;fr-sif-04;sr-sif-01;sr-sif-02;sr-fcc-01;dr-fcc-01;do178c;dal-a"
 )
+
+# Unified Sensor Accuracy Validator tests (DR-SIF-01, PR-SIF-02, PR-SIF-03, PR-SIF-06, PR-SIF-07, PR-FCC-03, PR-FCC-04, PR-FEP-02, PR-SP-06)
+# Centralized sensor accuracy validation with consolidated compliance reporting
+add_executable(unified_sensor_accuracy_validator_test unified_sensor_accuracy_validator_test.cpp)
+target_link_libraries(unified_sensor_accuracy_validator_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    sensor_fusion
+    sensor_lib
+    data_fusion_lib
+)
+add_test(NAME unified_sensor_accuracy_validator_test COMMAND unified_sensor_accuracy_validator_test)
+
+set_tests_properties(unified_sensor_accuracy_validator_test PROPERTIES
+    TIMEOUT 120
+    LABELS "sensor;accuracy;validation;compliance;dr-sif-01;pr-sif-02;pr-sif-03;pr-sif-06;pr-sif-07;pr-fcc-03;pr-fcc-04;pr-fep-02;pr-sp-06;do178c;dal-b"
+)

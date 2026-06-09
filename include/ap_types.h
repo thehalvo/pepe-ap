@@ -111,6 +111,18 @@ struct Attitude {
     Degrees pitch = 0.0;    // Pitch angle in degrees
     Degrees roll = 0.0;     // Roll angle in degrees
     Degrees yaw = 0.0;      // Yaw angle in degrees
+    Degrees& yaw_deg = yaw; // Alias for consistency with sensor accuracy validation
+};
+
+/**
+ * @brief Wind conditions for tracking accuracy validation
+ */
+struct WindConditions {
+    Knots wind_speed = 0.0;          // Wind speed in knots
+    Degrees wind_direction = 0.0;    // Wind direction in degrees
+    Knots crosswind_component = 0.0; // Crosswind component in knots
+    Knots headwind_component = 0.0;  // Headwind/tailwind component in knots
+    double gust_factor = 0.0;        // Gust factor (1.0 = no gusts)
 };
 
 /**
@@ -394,6 +406,14 @@ struct SensorData {
     bool aoa_valid = false;
     bool rates_valid = false;
     bool gps_valid = false;
+
+    // Direct accessor fields for sensor accuracy validation (DR-SIF-01)
+    Knots airspeed_knots = 0.0;          // Airspeed in knots
+    Feet altitude_ft = 0.0;              // Altitude in feet
+    Attitude attitude;                   // Attitude (roll, pitch, yaw)
+    double gps_latitude_deg = 0.0;       // GPS latitude in degrees
+    double gps_longitude_deg = 0.0;      // GPS longitude in degrees
+    Degrees aoa_deg = 0.0;               // Angle of attack in degrees
     
     // New sensor data for weather radar, radio altimeter, and windshear detection
     WeatherRadarData weather_radar;
