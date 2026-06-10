@@ -34,6 +34,7 @@ add_library(sensor_fusion STATIC
     frozen_pitot_cross_sensor_validator.cpp
     frozen_pitot_fallback_integration.cpp
     unified_sensor_accuracy_validator.cpp
+    unified_temperature_envelope_validator.cpp
 )
 
 # Add include path for this component
