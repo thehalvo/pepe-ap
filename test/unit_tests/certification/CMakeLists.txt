@@ -45,6 +45,11 @@ add_executable(source_object_correspondence_analyzer_test
     source_object_correspondence_analyzer_test.cpp
 )
 
+# Create the change impact analysis tool test executable (DO-178C CR-PT-05)
+add_executable(change_impact_analysis_tool_test
+    change_impact_analysis_tool_test.cpp
+)
+
 # Create the source file package generator test executable (DO-178C SFP)
 add_executable(source_file_package_generator_test
     source_file_package_generator_test.cpp
@@ -130,6 +135,15 @@ target_link_libraries(source_object_correspondence_analyzer_test
     pthread
 )
 
+# Link change impact analysis tool test (DO-178C CR-PT-05)
+target_link_libraries(change_impact_analysis_tool_test
+    PRIVATE
+    autopilot_system
+    gtest
+    gtest_main
+    pthread
+)
+
 # Link source file package generator test (DO-178C SFP)
 target_link_libraries(source_file_package_generator_test
     PRIVATE
@@ -157,6 +171,7 @@ add_test(NAME IssueAnomalyLogGeneratorTest COMMAND issue_anomaly_log_generator_t
 add_test(NAME SoftwareConfigurationIndexGeneratorTest COMMAND software_configuration_index_generator_test)
 add_test(NAME ObjectFilePackageGeneratorTest COMMAND object_file_package_generator_test)
 add_test(NAME SourceObjectCorrespondenceAnalyzerTest COMMAND source_object_correspondence_analyzer_test)
+add_test(NAME ChangeImpactAnalysisToolTest COMMAND change_impact_analysis_tool_test)
 add_test(NAME SourceFilePackageGeneratorTest COMMAND source_file_package_generator_test)
 add_test(NAME InterfaceRequirementsSafetyLinkageTest COMMAND interface_requirements_safety_linkage_test)
 
@@ -197,13 +212,17 @@ set_tests_properties(SourceFilePackageGeneratorTest PROPERTIES
     LABELS "certification;source-file-package;SFP;DO-178C"
 )
 
+set_tests_properties(ChangeImpactAnalysisToolTest PROPERTIES
+    LABELS "certification;change-impact-analysis;CR-PT-05;DO-178C"
+)
+
 set_tests_properties(InterfaceRequirementsSafetyLinkageTest PROPERTIES
     LABELS "certification;interface-safety-linkage;CR-SYS-02;ARP4754A"
 )
 
 # Add custom target for certification tests
 add_custom_target(certification_tests
-    DEPENDS certification_framework_test comprehensive_certification_test certification_artifacts_complete_test formal_verification_evidence_generator_test formal_verification_integration_test issue_anomaly_log_generator_test software_configuration_index_generator_test object_file_package_generator_test source_file_package_generator_test interface_requirements_safety_linkage_test
+    DEPENDS certification_framework_test comprehensive_certification_test certification_artifacts_complete_test formal_verification_evidence_generator_test formal_verification_integration_test issue_anomaly_log_generator_test software_configuration_index_generator_test object_file_package_generator_test source_file_package_generator_test change_impact_analysis_tool_test interface_requirements_safety_linkage_test
     COMMAND certification_framework_test
     COMMAND comprehensive_certification_test
     COMMAND certification_artifacts_complete_test
@@ -213,6 +232,7 @@ add_custom_target(certification_tests
     COMMAND software_configuration_index_generator_test
     COMMAND object_file_package_generator_test
     COMMAND source_file_package_generator_test
+    COMMAND change_impact_analysis_tool_test
     COMMAND interface_requirements_safety_linkage_test
     COMMENT "Running all certification framework tests"
     VERBATIM
