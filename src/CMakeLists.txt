@@ -174,6 +174,12 @@ add_library(autopilot_system STATIC
     # DO-254 Hardware Verification Test Execution and Evidence Aggregation (CR-HW-01/CR-HW-02/CR-HW-03/CR-DEL-01/CR-DEL-04)
     hardware_verification_test_executor.cpp
     hardware_evidence_aggregator.cpp
+    # DO-254 Requirements Phase Evidence Collection (CR-HW-02)
+    do254_requirements_phase_evidence_collector.cpp
+    # DO-254 Detailed Design Phase Evidence Collection (CR-HW-01/CR-HW-03)
+    do254_detailed_design_phase_evidence_collector.cpp
+    # DO-254 Coverage Analysis Evidence Collection (CR-DEL-02/CR-HW-03)
+    do254_coverage_analysis_evidence_collector.cpp
     # RTOS Scheduling Framework (DR-AFDM-03, DR-AFDM-04, DR-FCC-04)
     # autopilot_rtos_scheduler.cpp replaces autopilot_rtos_scheduling.cpp with DR-AFDM-03 compliance
     rtos/autopilot_rtos_scheduler.cpp

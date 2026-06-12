@@ -298,6 +298,23 @@ target_link_libraries(test_hardware_verification_test_executor
 
 add_test(NAME HardwareVerificationTestExecutorTests COMMAND test_hardware_verification_test_executor)
 
+# Test executable for DO-254 evidence collectors (CR-HW-01/CR-HW-02/CR-HW-03/CR-DEL-02)
+add_executable(test_do254_evidence_collectors
+    test_do254_evidence_collectors.cpp
+)
+
+target_link_libraries(test_do254_evidence_collectors
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+    OpenSSL::SSL
+    OpenSSL::Crypto
+)
+
+add_test(NAME DO254EvidenceCollectorsTests COMMAND test_do254_evidence_collectors)
+
 # Test executable for flight test data correlation (VR-FCC-01, VR-FCC-03, VR-FCC-05)
 add_executable(test_flight_test_data_correlation
     test_flight_test_data_correlation.cpp
