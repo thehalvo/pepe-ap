@@ -2,6 +2,7 @@
 set(HAL_TEST_SOURCES
     test_hal_integration.cpp
     test_communication_protocols.cpp
+    test_canfd_hal_interface.cpp
 )
 
 # Create HAL test executable

@@ -61,6 +61,7 @@ enum class BusType {
     ARINC664,
     MIL_STD_1553,
     CAN_AEROSPACE,
+    CAN_FD,             // CAN Flexible Data rate (ISO 11898 Part 1:2015)
     DISCRETE_IO,
     ANALOG,
     SPI,
