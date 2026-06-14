@@ -92,3 +92,33 @@ set_tests_properties(GPIOControllerTest PROPERTIES
     TIMEOUT 120
     LABELS "hal;gpio;sr-sif-03;cr-hw-01;cr-hw-02;cr-hw-03;dr-fcc-06;do254"
 )
+
+# Weather Radar Hardware Driver Tests
+# Tests production hardware drivers for Collins WXR-2100, Honeywell RDR-4000
+add_executable(weather_radar_hal_driver_test
+    weather_radar_hal_driver_test.cpp
+)
+
+target_include_directories(weather_radar_hal_driver_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include/hal
+    ${CMAKE_SOURCE_DIR}/test
+)
+
+target_link_libraries(weather_radar_hal_driver_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    hal
+)
+
+# Add test to ctest
+add_test(NAME WeatherRadarHALDriverTest COMMAND weather_radar_hal_driver_test)
+
+# Set test properties for weather radar hardware driver tests
+set_tests_properties(WeatherRadarHALDriverTest PROPERTIES
+    TIMEOUT 120
+    LABELS "hal;weather-radar;fr-sif-01;sr-sif-01;sr-sif-04;pr-sif-01;pr-sif-04;vr-sif-01;do178c"
+)
