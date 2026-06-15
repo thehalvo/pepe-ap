@@ -334,6 +334,82 @@ TEST_F(ARINC664DisplayDriverTest, DoubleInitializationReturnsAlreadyInitialized)
 }
 
 /**
+ * @test Verify initialization rejects status_update_interval exceeding 100ms (IR-FCC-04)
+ * @requirement IR-FCC-04
+ *
+ * Per IR-FCC-04, status and health information shall be transmitted at a minimum
+ * rate of 10 Hz. An update interval of 500ms would result in only 2 Hz which
+ * violates the requirement. This validation must occur at initialization time,
+ * not deferred to runtime metric analysis.
+ */
+TEST_F(ARINC664DisplayDriverTest, InitializationRejectsInvalidStatusUpdateInterval) {
+    // Configure an invalid rate of 500ms (2 Hz) which violates 10 Hz minimum
+    config_.status_update_interval = std::chrono::milliseconds(500);
+
+    StatusCode result = driver_->initialize(config_, mock_hal_);
+    EXPECT_EQ(result, StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_FALSE(driver_->isInitialized());
+}
+
+/**
+ * @test Verify initialization accepts status_update_interval at exactly 100ms (IR-FCC-04)
+ * @requirement IR-FCC-04
+ *
+ * 100ms interval corresponds to exactly 10 Hz which meets the minimum requirement.
+ */
+TEST_F(ARINC664DisplayDriverTest, InitializationAcceptsValidStatusUpdateInterval) {
+    // Configure exactly 10 Hz (100ms interval)
+    config_.status_update_interval = std::chrono::milliseconds(100);
+
+    StatusCode result = driver_->initialize(config_, mock_hal_);
+    EXPECT_EQ(result, StatusCode::SUCCESS);
+    EXPECT_TRUE(driver_->isInitialized());
+}
+
+/**
+ * @test Verify initialization accepts faster than minimum status update rates (IR-FCC-04)
+ * @requirement IR-FCC-04
+ *
+ * Intervals faster than 100ms (rates above 10 Hz) should be accepted.
+ */
+TEST_F(ARINC664DisplayDriverTest, InitializationAcceptsFasterThanMinimumRate) {
+    // Configure 50 Hz (20ms interval) which exceeds 10 Hz minimum
+    config_.status_update_interval = std::chrono::milliseconds(20);
+
+    StatusCode result = driver_->initialize(config_, mock_hal_);
+    EXPECT_EQ(result, StatusCode::SUCCESS);
+    EXPECT_TRUE(driver_->isInitialized());
+}
+
+/**
+ * @test Verify initialization rejects zero status_update_interval
+ * @requirement IR-FCC-04
+ */
+TEST_F(ARINC664DisplayDriverTest, InitializationRejectsZeroStatusUpdateInterval) {
+    config_.status_update_interval = std::chrono::milliseconds(0);
+
+    StatusCode result = driver_->initialize(config_, mock_hal_);
+    EXPECT_EQ(result, StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_FALSE(driver_->isInitialized());
+}
+
+/**
+ * @test Verify initialization rejects status_update_interval just above 100ms threshold (IR-FCC-04)
+ * @requirement IR-FCC-04
+ *
+ * An interval of 101ms would result in a rate of approximately 9.9 Hz which is
+ * below the 10 Hz minimum requirement and must be rejected.
+ */
+TEST_F(ARINC664DisplayDriverTest, InitializationRejectsBoundaryViolation) {
+    // Configure 101ms which is just over the 100ms limit
+    config_.status_update_interval = std::chrono::milliseconds(101);
+
+    StatusCode result = driver_->initialize(config_, mock_hal_);
+    EXPECT_EQ(result, StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_FALSE(driver_->isInitialized());
+}
+
+/**
  * @test Verify driver can start and stop correctly
  */
 TEST_F(ARINC664DisplayDriverTest, StartStopCycle) {

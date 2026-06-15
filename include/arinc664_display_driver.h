@@ -551,6 +551,7 @@ private:
 
     // Constants
     static constexpr double MIN_REQUIRED_RATE_HZ = 10.0;
+    static constexpr std::chrono::milliseconds MAX_STATUS_UPDATE_INTERVAL{100};  // 10 Hz minimum per IR-FCC-04
     static constexpr std::chrono::milliseconds MAX_ANNUNCIATION_LATENCY{500};
     static constexpr uint16_t SOURCE_ID = 0x0001;  // FCC source identifier
     static constexpr uint8_t PROTOCOL_VERSION = 1;

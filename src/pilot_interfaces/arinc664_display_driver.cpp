@@ -77,6 +77,17 @@ StatusCode ARINC664DisplayDriver::initialize(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
+    // IR-FCC-04: Validate status_update_interval meets 10 Hz minimum rate requirement.
+    // An interval exceeding 100ms would result in an update rate below 10 Hz.
+    if (config.status_update_interval > MAX_STATUS_UPDATE_INTERVAL) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    // Reject zero or negative intervals as invalid
+    if (config.status_update_interval <= std::chrono::milliseconds(0)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
     config_ = config;
     afdx_hal_ = afdx_hal;
 
