@@ -164,6 +164,14 @@ target_link_libraries(fep_configuration_change_interface_test PRIVATE
     flight_envelope_protection
 )
 
+# FEP Recovery Timeout Enforcement unit tests (PR-FEP-06)
+add_executable(fep_recovery_timeout_test fep_recovery_timeout_test.cpp)
+target_link_libraries(fep_recovery_timeout_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    flight_envelope_protection
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
@@ -185,3 +193,4 @@ add_test(NAME fep_bank_angle_coordination_test COMMAND fep_bank_angle_coordinati
 add_test(NAME fep_conflict_resolution_specification_test COMMAND fep_conflict_resolution_specification_test)
 add_test(NAME fep_warning_coordinator_test COMMAND fep_warning_coordinator_test)
 add_test(NAME fep_configuration_change_interface_test COMMAND fep_configuration_change_interface_test)
+add_test(NAME fep_recovery_timeout_test COMMAND fep_recovery_timeout_test)

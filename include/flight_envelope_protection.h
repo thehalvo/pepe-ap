@@ -424,6 +424,42 @@ public:
     bool isRecoveryTrajectoryActive() const;
 
     /**
+     * @brief Check if recovery was terminated due to timeout (PR-FEP-06)
+     *
+     * Per PR-FEP-06, recovery must complete within 5 seconds. This method
+     * returns true if the last recovery was forcibly terminated due to
+     * exceeding the maximum recovery time.
+     *
+     * @return True if recovery timeout occurred
+     *
+     * Requirement: PR-FEP-06 (5 second recovery timing constraint)
+     */
+    bool wasRecoveryTimeoutTriggered() const;
+
+    /**
+     * @brief Get count of recovery timeout occurrences (PR-FEP-06)
+     *
+     * Returns the total number of times recovery was forcibly terminated
+     * due to exceeding the 5 second timeout. Used for certification
+     * evidence and safety analysis.
+     *
+     * @return Number of recovery timeout events
+     *
+     * Requirement: PR-FEP-06
+     */
+    size_t getRecoveryTimeoutCount() const;
+
+    /**
+     * @brief Get elapsed recovery time in seconds
+     *
+     * Returns the time elapsed since recovery mode was activated.
+     * Returns 0.0 if recovery is not active.
+     *
+     * @return Elapsed recovery time in seconds
+     */
+    double getRecoveryElapsedTime() const;
+
+    /**
      * @brief Enable or disable dynamic margin adjustment
      * @param enabled True to enable dynamic margins, false for fixed margins
      */
@@ -842,6 +878,12 @@ private:
     bool recovery_trajectory_active_;
     RecoveryTrajectory current_recovery_trajectory_;
     std::chrono::steady_clock::time_point recovery_start_time_;
+
+    // PR-FEP-06: Recovery runtime timeout enforcement
+    // Maximum recovery time in seconds before forced termination
+    static constexpr double MAX_RECOVERY_TIME_SEC = 5.0;
+    bool recovery_timeout_occurred_;
+    std::atomic<size_t> recovery_timeout_count_{0};
 
     // Dynamic margin adjustment state
     bool dynamic_margins_enabled_;
