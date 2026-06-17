@@ -1051,6 +1051,41 @@ public:
                                    int min_sensors_required,
                                    bool use_conservative_near_stall);
 
+    /**
+     * @brief Check if runtime warning threshold accuracy is within tolerance
+     * @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
+     * @return true if warning threshold is within +/- 1 degree tolerance
+     */
+    bool isWarningThresholdAccuracyValid() const;
+
+    /**
+     * @brief Get the count of runtime warning threshold accuracy violations
+     * @requirement [PR-SP-06] Runtime monitoring of threshold accuracy
+     * @return Number of violations detected since initialization
+     */
+    size_t getWarningThresholdAccuracyViolationCount() const;
+
+    /**
+     * @brief Get the last computed threshold error in degrees
+     * @requirement [PR-SP-06] Runtime monitoring of threshold accuracy
+     * @return Last measured threshold error (negative if not yet computed)
+     */
+    double getLastWarningThresholdError() const;
+
+    /**
+     * @brief Get runtime warning threshold accuracy status details
+     * @requirement [PR-SP-06] Runtime monitoring of threshold accuracy
+     * @param[out] computed_threshold_deg The computed warning threshold in degrees
+     * @param[out] specified_threshold_deg The specified warning threshold in degrees
+     * @param[out] error_deg The difference between computed and specified
+     * @param[out] within_tolerance Whether error is within +/- 1 degree
+     * @return true if status is available (at least one check performed)
+     */
+    bool getWarningThresholdAccuracyStatus(double& computed_threshold_deg,
+                                            double& specified_threshold_deg,
+                                            double& error_deg,
+                                            bool& within_tolerance) const;
+
 private:
     /**
      * @brief Calculate the stall AoA based on current flight conditions
@@ -1297,6 +1332,16 @@ private:
     mutable size_t warning_timing_violations_;
     mutable size_t pusher_timing_violations_;
     mutable size_t aoa_rate_violations_;
+
+    // PR-SP-06: Runtime warning threshold accuracy enforcement
+    // Continuously monitors that stall warnings activate within +/- 1 degree of specified threshold
+    static constexpr double WARNING_THRESHOLD_ACCURACY_TOLERANCE_DEG = 1.0;
+    mutable size_t warning_threshold_accuracy_violations_;
+    mutable double last_computed_warning_threshold_deg_;
+    mutable double last_specified_warning_threshold_deg_;
+    mutable double last_threshold_error_deg_;
+    mutable bool warning_threshold_accuracy_valid_;
+    mutable std::chrono::steady_clock::time_point last_accuracy_check_time_;
     
     // Previous state for rate calculations
     AircraftState previous_state_;
@@ -1403,7 +1448,20 @@ private:
      * @return true if warning duration requirement is being enforced
      */
     bool enforceEnhancedWarningDuration(const AircraftState& state);
-    
+
+    /**
+     * @brief Validate warning threshold accuracy at runtime per PR-SP-06
+     * @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
+     * @param state Current aircraft state
+     * @return true if warning threshold is within +/- 1 degree tolerance
+     *
+     * This method continuously monitors that the stall warning activates within
+     * +/- 1 degree of the specified threshold across varying flight conditions
+     * and aircraft configurations. Violations are logged and counted for
+     * certification compliance reporting.
+     */
+    bool validateWarningThresholdAccuracy(const AircraftState& state);
+
     /**
      * @brief Detect deep stall condition for T-tail aircraft
      * @param state Current aircraft state

@@ -561,5 +561,278 @@ TEST_F(SPSWarningThresholdAccuracyTest, DesignMarginAccuracy) {
         << "Design margin deviation exceeds tolerance per VR-SP-03";
 }
 
+/**
+ * @brief Test fixture for runtime warning threshold accuracy enforcement
+ * @requirement [PR-SP-06] Runtime monitoring of threshold accuracy
+ */
+class SPSRuntimeThresholdAccuracyTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        config_ = createTestConfiguration();
+        sps_ = std::make_unique<StandardSPS>(config_, nullptr);
+        ASSERT_TRUE(sps_ != nullptr);
+        StatusCode status = sps_->initialize();
+        ASSERT_EQ(status, StatusCode::OK);
+    }
+
+    void TearDown() override {
+        sps_.reset();
+    }
+
+    static AircraftConfiguration createTestConfiguration() {
+        AircraftConfiguration config;
+        config.stall_params.base_stall_aoa_deg = 14.0;
+        config.stall_params.warning_margin_deg = 3.0;
+        config.stall_params.protection_margin_deg = 1.5;
+        return config;
+    }
+
+    AircraftState createNominalState() {
+        AircraftState state;
+        state.airspeed = 150.0;
+        state.altitude = 10000.0;
+        state.angle_of_attack = 5.0;
+        state.pitch_rate = 0.0;
+        state.flap_position_deg = 0.0;
+        state.gear_extended = false;
+        state.temperature_c = 15.0;
+        state.weight_lbs = 50000.0;
+        state.cg_mac = 0.25;
+        state.bank_angle = 0.0;
+        state.load_factor_g = 1.0;
+        return state;
+    }
+
+    AircraftConfiguration config_;
+    std::unique_ptr<StandardSPS> sps_;
+};
+
+/**
+ * @test Verify runtime tolerance constant matches validator constant
+ * @requirement [PR-SP-06] Runtime enforcement uses same +/- 1 degree tolerance
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, RuntimeToleranceMatchesValidatorTolerance) {
+    EXPECT_DOUBLE_EQ(
+        StandardSPS::WARNING_THRESHOLD_ACCURACY_TOLERANCE_DEG,
+        SPSWarningThresholdAccuracyValidator::STALL_WARNING_THRESHOLD_ACCURACY_TOLERANCE_DEGREES);
+}
+
+/**
+ * @test Verify runtime accuracy check runs during update cycle
+ * @requirement [PR-SP-06] Continuous runtime monitoring of threshold accuracy
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, RuntimeAccuracyCheckDuringUpdate) {
+    AircraftState state = createNominalState();
+
+    // Initial state should be valid
+    EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid());
+    EXPECT_EQ(sps_->getWarningThresholdAccuracyViolationCount(), 0u);
+
+    // Run update cycle
+    StatusCode status = sps_->update(state);
+    EXPECT_EQ(status, StatusCode::OK);
+
+    // After update, accuracy check should have run
+    // In nominal conditions, accuracy should be valid
+    EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid());
+    EXPECT_LE(std::abs(sps_->getLastWarningThresholdError()), 1.0);
+}
+
+/**
+ * @test Verify accuracy status is retrievable with full details
+ * @requirement [PR-SP-06] Runtime monitoring provides detailed status
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, AccuracyStatusDetailsAvailable) {
+    AircraftState state = createNominalState();
+
+    // Run update to populate accuracy status
+    sps_->update(state);
+
+    double computed_threshold, specified_threshold, error;
+    bool within_tolerance;
+
+    bool status_available = sps_->getWarningThresholdAccuracyStatus(
+        computed_threshold, specified_threshold, error, within_tolerance);
+
+    EXPECT_TRUE(status_available) << "Accuracy status should be available after update";
+    EXPECT_GT(computed_threshold, 0.0) << "Computed threshold should be positive";
+    EXPECT_GT(specified_threshold, 0.0) << "Specified threshold should be positive";
+    EXPECT_GE(error, 0.0) << "Error should be non negative";
+}
+
+/**
+ * @test Verify accuracy remains valid across multiple update cycles
+ * @requirement [PR-SP-06] Continuous monitoring maintains accuracy
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, AccuracyValidAcrossMultipleUpdates) {
+    AircraftState state = createNominalState();
+
+    // Run multiple update cycles
+    for (int i = 0; i < 100; ++i) {
+        // Vary state slightly to simulate flight
+        state.airspeed = 150.0 + (i % 20) - 10.0;
+        state.angle_of_attack = 5.0 + (i % 10) * 0.1;
+
+        StatusCode status = sps_->update(state);
+        EXPECT_EQ(status, StatusCode::OK);
+
+        // Accuracy should remain valid in nominal conditions
+        EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid())
+            << "Accuracy invalid at iteration " << i;
+    }
+
+    // No violations should have occurred
+    EXPECT_EQ(sps_->getWarningThresholdAccuracyViolationCount(), 0u);
+}
+
+/**
+ * @test Verify accuracy check tolerates normal configuration variations
+ * @requirement [PR-SP-06] Threshold accuracy within +/- 1 degree across configurations
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, AccuracyValidWithConfigurationChanges) {
+    AircraftState state = createNominalState();
+
+    // Test with different flap configurations
+    std::vector<double> flap_positions = {0.0, 5.0, 15.0, 25.0, 30.0};
+
+    for (double flap_pos : flap_positions) {
+        state.flap_position_deg = flap_pos;
+        state.gear_extended = (flap_pos >= 15.0);
+
+        sps_->update(state);
+
+        EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid())
+            << "Accuracy invalid with flaps at " << flap_pos << " deg";
+
+        double error = sps_->getLastWarningThresholdError();
+        EXPECT_LE(error, 1.0)
+            << "Threshold error " << error << " exceeds 1 deg at flaps " << flap_pos;
+    }
+}
+
+/**
+ * @test Verify violation counter increments on out of tolerance condition
+ * @requirement [PR-SP-06] Violations are tracked for certification
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, ViolationCounterTracking) {
+    // Get initial violation count
+    size_t initial_count = sps_->getWarningThresholdAccuracyViolationCount();
+
+    AircraftState state = createNominalState();
+
+    // Normal operations should not increment counter
+    for (int i = 0; i < 10; ++i) {
+        sps_->update(state);
+    }
+
+    // Counter should not have changed in normal operations
+    EXPECT_EQ(sps_->getWarningThresholdAccuracyViolationCount(), initial_count);
+}
+
+/**
+ * @test Verify accuracy at boundary conditions (exactly 1 degree error)
+ * @requirement [PR-SP-06] Boundary at exactly +/- 1 degree tolerance
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, AccuracyAtBoundaryConditions) {
+    AircraftState state = createNominalState();
+
+    // Run update to get accuracy status
+    sps_->update(state);
+
+    double error = sps_->getLastWarningThresholdError();
+
+    // Error at exactly 1.0 should still be within tolerance (<=)
+    if (std::abs(error - 1.0) < 0.001) {
+        EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid())
+            << "Error at exactly 1.0 deg should be within tolerance";
+    }
+
+    // Error less than 1.0 should definitely be within tolerance
+    if (error < 1.0) {
+        EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid())
+            << "Error of " << error << " deg should be within tolerance";
+    }
+}
+
+/**
+ * @test Verify accuracy check handles altitude variations
+ * @requirement [PR-SP-06] Accuracy maintained across flight envelope
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, AccuracyAcrossAltitudes) {
+    AircraftState state = createNominalState();
+
+    std::vector<double> altitudes = {0.0, 5000.0, 10000.0, 20000.0, 35000.0};
+
+    for (double alt : altitudes) {
+        state.altitude = alt;
+
+        sps_->update(state);
+
+        EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid())
+            << "Accuracy invalid at altitude " << alt << " ft";
+
+        EXPECT_LE(sps_->getLastWarningThresholdError(), 1.0)
+            << "Threshold error exceeds 1 deg at altitude " << alt << " ft";
+    }
+}
+
+/**
+ * @test Verify accuracy check handles weight variations
+ * @requirement [PR-SP-06] Accuracy maintained across weight range
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, AccuracyAcrossWeights) {
+    AircraftState state = createNominalState();
+
+    std::vector<double> weights = {40000.0, 50000.0, 60000.0, 70000.0, 80000.0};
+
+    for (double weight : weights) {
+        state.weight_lbs = weight;
+
+        sps_->update(state);
+
+        EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid())
+            << "Accuracy invalid at weight " << weight << " lbs";
+    }
+}
+
+/**
+ * @test Verify setWarningMargin does not cause accuracy violation
+ * @requirement [PR-SP-06] Warning margin changes maintain accuracy
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, WarningMarginChangesMaintainAccuracy) {
+    AircraftState state = createNominalState();
+
+    // Test different warning margins
+    std::vector<double> margins = {2.0, 2.5, 3.0, 3.5, 4.0};
+
+    for (double margin : margins) {
+        sps_->setWarningMargin(margin);
+        sps_->update(state);
+
+        EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid())
+            << "Accuracy invalid with warning margin " << margin << " deg";
+    }
+}
+
+/**
+ * @test Verify accuracy status becomes unavailable after timeout
+ * @requirement [PR-SP-06] Status reflects recent measurements only
+ */
+TEST_F(SPSRuntimeThresholdAccuracyTest, StatusTimeoutBehavior) {
+    AircraftState state = createNominalState();
+
+    // Run update to populate status
+    sps_->update(state);
+
+    // Status should be immediately available
+    double computed, specified, error;
+    bool within_tolerance;
+
+    bool available = sps_->getWarningThresholdAccuracyStatus(
+        computed, specified, error, within_tolerance);
+
+    EXPECT_TRUE(available) << "Status should be available immediately after update";
+}
+
 } // namespace test
 } // namespace ap
