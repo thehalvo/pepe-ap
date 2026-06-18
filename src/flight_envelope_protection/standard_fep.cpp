@@ -11,6 +11,7 @@
 #include "fep_redundant_monitoring_channels.h"
 #include "fep_degraded_mode_controller.h"
 #include "pitch_authority_reserve_enforcer.h"
+#include "flight_phase_sensor_weighting_adapter.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -1866,7 +1867,7 @@ ControlCommands StandardFEP::processPilotOverrideCoordination(const ControlComma
     }
     
     // Update pilot override manager with current state
-    FlightPhase current_phase = FlightPhase::CRUISE;  // TODO: Get from actual flight phase detector
+    FlightPhase current_phase = detectFlightPhaseFromState(current_state_);
     pilot_override_manager_->processInputs(current_state_, pilot_inputs, 
                                           current_phase, AutopilotMode::FBW_NORMAL);
     

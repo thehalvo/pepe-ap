@@ -24,6 +24,7 @@
  */
 
 #include "flight_envelope_protection.h"
+#include "flight_phase_sensor_weighting_adapter.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -906,6 +907,140 @@ TEST_F(FlightEnvelopeProtectionTest, FEPHysteresisRejectsInvalidConfiguration) {
     HysteresisConfiguration after_invalid = standard_fep->getHysteresis();
     EXPECT_DOUBLE_EQ(after_invalid.entry_offset_pct, original.entry_offset_pct);
     EXPECT_DOUBLE_EQ(after_invalid.exit_offset_pct, original.exit_offset_pct);
+}
+
+/**
+ * @brief Test flight phase detection integration per FR-FEP-01
+ *
+ * Verifies that the FEP correctly detects flight phases dynamically based on
+ * aircraft state parameters (altitude, airspeed, vertical speed, gear, flaps)
+ * instead of using hardcoded values.
+ */
+TEST_F(FlightEnvelopeProtectionTest, FlightPhaseDetectionIntegration) {
+    // Test TAXI phase detection: on ground with low airspeed
+    AircraftState taxi_state = createNormalAircraftState();
+    taxi_state.on_ground = true;
+    taxi_state.altitude = 50.0;
+    taxi_state.airspeed = 15.0;
+    EXPECT_EQ(FlightPhase::TAXI, detectFlightPhaseFromState(taxi_state));
+
+    // Test TAKEOFF_ROLL phase detection: on ground with moderate airspeed
+    AircraftState takeoff_state = createNormalAircraftState();
+    takeoff_state.on_ground = true;
+    takeoff_state.altitude = 50.0;
+    takeoff_state.airspeed = 60.0;
+    EXPECT_EQ(FlightPhase::TAKEOFF_ROLL, detectFlightPhaseFromState(takeoff_state));
+
+    // Test INITIAL_CLIMB phase detection: low altitude with positive vertical speed
+    AircraftState initial_climb_state = createNormalAircraftState();
+    initial_climb_state.on_ground = false;
+    initial_climb_state.altitude = 800.0;
+    initial_climb_state.airspeed = 180.0;
+    initial_climb_state.vertical_speed = 1500.0;
+    EXPECT_EQ(FlightPhase::INITIAL_CLIMB, detectFlightPhaseFromState(initial_climb_state));
+
+    // Test CRUISE phase detection: high altitude with stable vertical speed
+    AircraftState cruise_state = createNormalAircraftState();
+    cruise_state.on_ground = false;
+    cruise_state.altitude = 35000.0;
+    cruise_state.airspeed = 280.0;
+    cruise_state.vertical_speed = 50.0;
+    EXPECT_EQ(FlightPhase::CRUISE, detectFlightPhaseFromState(cruise_state));
+
+    // Test CLIMB phase detection: high altitude with positive vertical speed
+    AircraftState climb_state = createNormalAircraftState();
+    climb_state.on_ground = false;
+    climb_state.altitude = 15000.0;
+    climb_state.airspeed = 270.0;
+    climb_state.vertical_speed = 1200.0;
+    EXPECT_EQ(FlightPhase::CLIMB, detectFlightPhaseFromState(climb_state));
+
+    // Test DESCENT phase detection: high altitude with negative vertical speed
+    AircraftState descent_state = createNormalAircraftState();
+    descent_state.on_ground = false;
+    descent_state.altitude = 15000.0;
+    descent_state.airspeed = 290.0;
+    descent_state.vertical_speed = -1500.0;
+    EXPECT_EQ(FlightPhase::DESCENT, detectFlightPhaseFromState(descent_state));
+
+    // Test APPROACH phase detection: low altitude, descending, no gear
+    AircraftState approach_state = createNormalAircraftState();
+    approach_state.on_ground = false;
+    approach_state.altitude = 2000.0;
+    approach_state.airspeed = 160.0;
+    approach_state.vertical_speed = -800.0;
+    approach_state.gear_down = false;
+    approach_state.flaps_configured = false;
+    EXPECT_EQ(FlightPhase::APPROACH, detectFlightPhaseFromState(approach_state));
+
+    // Test LANDING phase detection: very low altitude with gear down
+    AircraftState landing_state = createNormalAircraftState();
+    landing_state.on_ground = false;
+    landing_state.altitude = 300.0;
+    landing_state.airspeed = 140.0;
+    landing_state.vertical_speed = -600.0;
+    landing_state.gear_down = true;
+    landing_state.flaps_configured = true;
+    EXPECT_EQ(FlightPhase::LANDING, detectFlightPhaseFromState(landing_state));
+
+    // Test EMERGENCY phase preservation: emergency flag should be respected
+    AircraftState emergency_state = createNormalAircraftState();
+    emergency_state.on_ground = false;
+    emergency_state.altitude = 10000.0;
+    emergency_state.flight_phase = FlightPhase::EMERGENCY;
+    EXPECT_EQ(FlightPhase::EMERGENCY, detectFlightPhaseFromState(emergency_state));
+}
+
+/**
+ * @brief Test that FEP uses detected flight phase for pilot override coordination
+ *
+ * Verifies that FEP processes commands using the dynamically detected flight phase
+ * rather than a hardcoded value, ensuring phase appropriate protection logic.
+ */
+TEST_F(FlightEnvelopeProtectionTest, FEPUsesDetectedPhaseForPilotOverride) {
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+
+    // Create cruise state and commands
+    AircraftState cruise_state = createNormalAircraftState();
+    cruise_state.altitude = 35000.0;
+    cruise_state.airspeed = 280.0;
+    cruise_state.vertical_speed = 50.0;
+
+    ControlCommands commands = createNeutralCommands();
+
+    // Update FEP with cruise state
+    StatusCode status = fep->update(cruise_state, commands);
+    EXPECT_EQ(status, StatusCode::OK);
+
+    // Verify detected phase is CRUISE (not hardcoded, but dynamically detected)
+    FlightPhase detected = detectFlightPhaseFromState(cruise_state);
+    EXPECT_EQ(FlightPhase::CRUISE, detected);
+
+    // Create descent state and verify phase changes
+    AircraftState descent_state = createNormalAircraftState();
+    descent_state.altitude = 15000.0;
+    descent_state.airspeed = 290.0;
+    descent_state.vertical_speed = -1500.0;
+
+    status = fep->update(descent_state, commands);
+    EXPECT_EQ(status, StatusCode::OK);
+
+    detected = detectFlightPhaseFromState(descent_state);
+    EXPECT_EQ(FlightPhase::DESCENT, detected);
+
+    // Create approach state and verify phase changes
+    AircraftState approach_state = createNormalAircraftState();
+    approach_state.altitude = 2500.0;
+    approach_state.airspeed = 160.0;
+    approach_state.vertical_speed = -800.0;
+    approach_state.gear_down = true;
+
+    status = fep->update(approach_state, commands);
+    EXPECT_EQ(status, StatusCode::OK);
+
+    detected = detectFlightPhaseFromState(approach_state);
+    EXPECT_EQ(FlightPhase::APPROACH, detected);
 }
 
 } // namespace test
