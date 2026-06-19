@@ -165,6 +165,26 @@ public:
      */
     void setGlideSlope(Degrees glide_slope);
 
+    /**
+     * @brief Get the current estimated vertical speed
+     * @return Estimated vertical speed in feet per minute
+     *
+     * Per FR-SIF-08: Provides fused state estimates to the flight control system
+     */
+    double getEstimatedVerticalSpeed() const;
+
+    /**
+     * @brief Get the target vertical speed for climb/descent modes
+     * @return Target vertical speed in feet per minute
+     */
+    double getTargetVerticalSpeed() const;
+
+    /**
+     * @brief Check if the vertical speed estimator is initialized
+     * @return true if estimator has been initialized with valid data
+     */
+    bool isVerticalSpeedEstimatorInitialized() const;
+
 private:
     /**
      * @brief Get control gains for current flight phase
@@ -235,6 +255,9 @@ private:
     // Filtered values for noise reduction
     double filtered_altitude_error_;
     double filtered_vertical_speed_;
+
+    // Vertical speed estimator state tracking
+    bool vertical_speed_estimator_initialized_;
 };
 
 /**

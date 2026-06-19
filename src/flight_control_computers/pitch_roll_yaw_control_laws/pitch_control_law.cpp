@@ -13,7 +13,10 @@ PitchControlLaw::PitchControlLaw()
       target_vertical_speed_(0.0),
       previous_error_(0.0),
       error_integral_(0.0),
-      last_execution_time_(std::chrono::steady_clock::now()) {
+      last_execution_time_(std::chrono::steady_clock::now()),
+      previous_altitude_(0.0),
+      filtered_vertical_speed_(0.0),
+      vertical_speed_estimator_initialized_(false) {
 }
 
 ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMode mode) {
@@ -53,27 +56,61 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
             break;
             
         case AutopilotMode::CLIMB:
-        case AutopilotMode::DESCENT:
-            // For climb/descent, use vertical speed control
-            // TODO: Implement vertical speed estimator
-            double current_vertical_speed = 0.0; // This should be calculated from altitude change over time
-            
+        case AutopilotMode::DESCENT: {
+            // Estimate vertical speed from altitude change over time
+            // Per FR-FCC-02: Process validated sensor inputs including altitude
+            // Per PR-SIF-01: Process sensor data at minimum 40 Hz rate
+            double current_vertical_speed = 0.0;
+
+            if (vertical_speed_estimator_initialized_) {
+                // Calculate instantaneous vertical speed from altitude derivative
+                // Altitude is in feet, dt is in seconds, convert to feet per minute
+                double raw_vertical_speed = (state.altitude - previous_altitude_) / dt * 60.0;
+
+                // Apply first order low pass filter to reduce sensor noise
+                // Per DR-SIF-01: Implement input data validation including rate of change checks
+                // Filter coefficient of 0.2 provides ~5 sample smoothing at 50 Hz update rate
+                constexpr double FILTER_ALPHA = 0.2;
+                filtered_vertical_speed_ = FILTER_ALPHA * raw_vertical_speed +
+                                          (1.0 - FILTER_ALPHA) * filtered_vertical_speed_;
+
+                // Clamp filtered value to physically reasonable limits
+                // Maximum climb rate approximately 6000 fpm, descent 8000 fpm for transport aircraft
+                constexpr double MAX_CLIMB_RATE_FPM = 6000.0;
+                constexpr double MAX_DESCENT_RATE_FPM = -8000.0;
+                filtered_vertical_speed_ = std::max(MAX_DESCENT_RATE_FPM,
+                                                   std::min(MAX_CLIMB_RATE_FPM, filtered_vertical_speed_));
+
+                current_vertical_speed = filtered_vertical_speed_;
+            } else {
+                // First iteration: use state provided vertical speed if available, otherwise zero
+                // Per FR-SIF-08: Provide fused state estimates to flight control system
+                filtered_vertical_speed_ = state.vertical_speed;
+                current_vertical_speed = filtered_vertical_speed_;
+                vertical_speed_estimator_initialized_ = true;
+            }
+
+            // Store current altitude for next iteration
+            previous_altitude_ = state.altitude;
+
             // Calculate error from target vertical speed
             error = target_vertical_speed_ - current_vertical_speed;
-            
+
             // Convert vertical speed error to pitch command
-            target_pitch = 0.05 * error; // Simple proportional control
-            
-            // Limit target pitch to a reasonable range
+            // 1 degree pitch per 500 fpm error provides stable control response
+            target_pitch = 0.002 * error;
+
+            // Limit target pitch to safe values based on climb or descent
             if (mode == AutopilotMode::CLIMB) {
                 target_pitch = std::max(0.0, std::min(15.0, target_pitch)); // Climb: 0 to 15 degrees
             } else {
-                target_pitch = std::max(-10.0, std::min(0.0, target_pitch)); // Descent: -10 to 0 degrees
+                target_pitch = std::max(-10.0, std::min(0.0, target_pitch)); // Descent: negative 10 to 0 degrees
             }
-            
-            // Now calculate pitch error
+
+            // Calculate pitch error for inner loop control
             error = target_pitch - state.attitude.pitch;
             break;
+        }
             
         case AutopilotMode::APPROACH:
             // For approach, we use a fixed pitch or a glide slope
@@ -123,6 +160,9 @@ void PitchControlLaw::reset() {
     previous_error_ = 0.0;
     error_integral_ = 0.0;
     last_execution_time_ = std::chrono::steady_clock::now();
+    previous_altitude_ = 0.0;
+    filtered_vertical_speed_ = 0.0;
+    vertical_speed_estimator_initialized_ = false;
 }
 
 bool PitchControlLaw::isValid(const AircraftState& state) const {
@@ -155,6 +195,18 @@ void PitchControlLaw::setTargetAltitude(Feet altitude) {
 
 void PitchControlLaw::setTargetVerticalSpeed(double vertical_speed) {
     target_vertical_speed_ = vertical_speed;
+}
+
+double PitchControlLaw::getEstimatedVerticalSpeed() const {
+    return filtered_vertical_speed_;
+}
+
+double PitchControlLaw::getTargetVerticalSpeed() const {
+    return target_vertical_speed_;
+}
+
+bool PitchControlLaw::isVerticalSpeedEstimatorInitialized() const {
+    return vertical_speed_estimator_initialized_;
 }
 
 } // namespace ap

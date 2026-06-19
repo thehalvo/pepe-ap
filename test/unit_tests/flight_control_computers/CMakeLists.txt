@@ -172,6 +172,17 @@ target_link_libraries(channel_synchronization_timing_validation_test PRIVATE
     autopilot_system
 )
 
+# Vertical speed estimator tests [FR-FCC-02, PR-SIF-01, FR-SIF-08]
+add_executable(vertical_speed_estimator_test
+    vertical_speed_estimator_test.cpp
+)
+target_link_libraries(vertical_speed_estimator_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    fcc_lib
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -189,3 +200,4 @@ add_test(NAME fcc_sensor_reasonableness_test COMMAND fcc_sensor_reasonableness_t
 add_test(NAME fcc_wcet_analysis_test COMMAND fcc_wcet_analysis_test)
 add_test(NAME dual_redundant_fcc_architecture_test COMMAND dual_redundant_fcc_architecture_test)
 add_test(NAME channel_synchronization_timing_validation_test COMMAND channel_synchronization_timing_validation_test)
+add_test(NAME vertical_speed_estimator_test COMMAND vertical_speed_estimator_test)
