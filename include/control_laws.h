@@ -11,6 +11,7 @@ namespace ap {
 // Forward declarations
 class FlightEnvelopeProtection;
 class StallProtectionSystem;
+class WindCompensationSystem;
 
 /**
  * @brief Flight phase for control law adaptation
@@ -470,6 +471,39 @@ public:
      */
     void setTurnCoordination(bool enabled);
 
+    /**
+     * @brief Set wind compensation system for crosswind compensation
+     * @param wind_compensation Wind compensation system
+     *
+     * Per FR-FCC-01: Integrates wind compensation into yaw control law for
+     * real time control algorithm adjustment based on environmental conditions.
+     * Per PR-FCC-03 and PR-FCC-04: Supports heading hold accuracy within
+     * plus or minus 2 degrees by compensating for crosswind disturbances.
+     */
+    void setWindCompensationSystem(std::shared_ptr<WindCompensationSystem> wind_compensation);
+
+    /**
+     * @brief Set runway heading for crosswind calculations during approach and landing
+     * @param heading Runway heading in degrees
+     *
+     * Required for crosswind compensation during APPROACH and LANDING phases.
+     * The runway heading is used to calculate crosswind and headwind components
+     * from the current wind vector for feed forward compensation.
+     */
+    void setRunwayHeading(Degrees heading);
+
+    /**
+     * @brief Check if wind compensation is currently active
+     * @return true if wind compensation is active and providing compensation
+     */
+    bool isWindCompensationActive() const;
+
+    /**
+     * @brief Get the current wind compensation yaw component
+     * @return Wind compensation yaw command (0.0 if not active)
+     */
+    double getWindCompensationYawCommand() const;
+
 private:
     /**
      * @brief Get control gains for current flight phase
@@ -529,6 +563,12 @@ private:
     // Filtered values for noise reduction
     double filtered_sideslip_;
     double filtered_roll_rate_;
+
+    // Wind compensation integration
+    std::shared_ptr<WindCompensationSystem> wind_compensation_;
+    Degrees runway_heading_;
+    double current_wind_yaw_compensation_;
+    bool wind_compensation_active_;
 };
 
 /**

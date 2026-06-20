@@ -2,10 +2,13 @@
 #include <gmock/gmock.h>
 #include "wind_estimation.h"
 #include "wind_compensation.h"
+#include "control_laws.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include <chrono>
 #include <cmath>
+#include <thread>
+#include <atomic>
 
 namespace ap {
 namespace test {
@@ -494,25 +497,362 @@ TEST_F(WindCompensationTestSuite, DO178C_LatencyRequirement) {
 TEST_F(WindCompensationTestSuite, AccuracyRequirements) {
     // Test altitude hold accuracy: ±50 ft requirement
     // Test heading hold accuracy: ±2° requirement
-    
+
     AircraftState current_state = createTestAircraftState(120.0, 3000.0, 90.0);
     AircraftState target_state = current_state;
     target_state.altitude = 3050.0; // 50 ft error
     target_state.attitude.yaw = 92.0; // 2° error
-    
+
     WeatherData weather = createTestWeatherData(15.0, 270.0);
     wind_estimation_->updateEstimation(current_state, weather, 0.02);
-    
+
     WindCompensationOutput compensation = wind_compensation_->calculateCompensation(
         current_state, target_state, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
-    
+
     // Verify compensation is proportional to tracking errors
     EXPECT_GT(std::abs(compensation.vertical_compensation), 0.0); // Should compensate altitude error
     EXPECT_GT(std::abs(compensation.yaw_compensation), 0.0); // Should compensate heading error
-    
+
     // Compensation should be reasonable for required accuracy
     EXPECT_LT(std::abs(compensation.vertical_compensation), 0.5);
     EXPECT_LT(std::abs(compensation.yaw_compensation), 0.3);
+}
+
+// ============================================================================
+// YawControlLaw Wind Compensation Integration Tests
+// Per FR-FCC-01: Real time control algorithm adjustment based on sensor inputs
+// Per PR-FCC-04: Heading hold accuracy within plus or minus 2 degrees
+// ============================================================================
+
+class YawControlLawWindCompensationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Initialize aircraft configuration
+        aircraft_config_.stall_speed = 60.0;
+        aircraft_config_.max_speed = 250.0;
+        aircraft_config_.critical_aoa = 18.0;
+
+        // Initialize wind estimation configuration
+        wind_config_.kalman_process_noise = 0.1;
+        wind_config_.kalman_measurement_noise = 0.5;
+        wind_config_.estimation_window_seconds = 30.0;
+        wind_config_.min_ground_speed = 10.0;
+        wind_config_.max_wind_speed = 100.0;
+        wind_config_.gradient_threshold = 5.0;
+        wind_config_.enable_turbulence_detection = true;
+        wind_config_.enable_windshear_detection = true;
+
+        // Initialize wind compensation configuration
+        compensation_config_.max_compensation_angle = 15.0;
+        compensation_config_.max_compensation_rate = 5.0;
+        compensation_config_.min_wind_speed = 2.0;
+        compensation_config_.turbulence_threshold = 0.1;
+        compensation_config_.update_rate_hz = 50.0;
+        compensation_config_.enable_feed_forward = true;
+        compensation_config_.enable_feedback = true;
+        compensation_config_.enable_turbulence_attenuation = true;
+
+        // Create systems
+        yaw_control_law_ = std::make_unique<YawControlLaw>(aircraft_config_);
+        wind_estimation_ = std::make_shared<WindEstimationSystem>(wind_config_);
+        wind_compensation_ = std::make_shared<WindCompensationSystem>(compensation_config_);
+
+        // Initialize wind systems
+        ASSERT_EQ(StatusCode::SUCCESS, wind_estimation_->initialize());
+        ASSERT_EQ(StatusCode::SUCCESS, wind_compensation_->initialize(wind_estimation_));
+    }
+
+    void TearDown() override {
+        yaw_control_law_.reset();
+        wind_estimation_.reset();
+        wind_compensation_.reset();
+    }
+
+    AircraftState createTestAircraftState(double airspeed = 120.0, double altitude = 1000.0,
+                                         double heading = 90.0) {
+        AircraftState state;
+        state.airspeed = airspeed;
+        state.altitude = altitude;
+        state.attitude.yaw = heading;
+        state.attitude.pitch = 0.0;
+        state.attitude.roll = 0.0;
+        state.ground_speed = airspeed + 5.0;
+        state.angle_of_attack = 5.0;
+        state.vertical_speed = 0.0;
+        state.track = heading;
+        state.sideslip_angle = 0.0;
+        state.yaw_rate = 0.0;
+        state.roll_rate = 0.0;
+        return state;
+    }
+
+    WeatherData createCrosswindWeather(double wind_speed, double wind_dir) {
+        WeatherData weather;
+        weather.wind_speed = wind_speed;
+        weather.wind_direction = wind_dir;
+        weather.crosswind_component = wind_speed * std::sin((wind_dir - 90.0) * M_PI / 180.0);
+        weather.tailwind_component = wind_speed * std::cos((wind_dir - 90.0) * M_PI / 180.0);
+        weather.visibility = 10000.0;
+        weather.precipitation = false;
+        weather.icing_conditions = false;
+        weather.timestamp = std::chrono::steady_clock::now();
+        return weather;
+    }
+
+    AircraftConfiguration aircraft_config_;
+    WindEstimationConfig wind_config_;
+    WindCompensationConfig compensation_config_;
+    std::unique_ptr<YawControlLaw> yaw_control_law_;
+    std::shared_ptr<WindEstimationSystem> wind_estimation_;
+    std::shared_ptr<WindCompensationSystem> wind_compensation_;
+};
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationSystemIntegration) {
+    // Test that wind compensation system can be set on yaw control law
+    EXPECT_FALSE(yaw_control_law_->isWindCompensationActive());
+
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(90.0);
+
+    // Without executing, wind compensation should not be active
+    EXPECT_FALSE(yaw_control_law_->isWindCompensationActive());
+}
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationActiveDuringApproach) {
+    // Per FR-FCC-01: Real time adjustment based on environmental conditions
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(90.0);
+
+    AircraftState state = createTestAircraftState(100.0, 500.0, 90.0);
+    WeatherData weather = createCrosswindWeather(20.0, 180.0); // Strong crosswind from south
+
+    // Update wind estimation with crosswind
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, weather, 0.02);
+    }
+
+    // Execute yaw control law in APPROACH phase
+    ControlCommands commands = yaw_control_law_->execute(
+        state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+
+    // Wind compensation should be active during approach with crosswind
+    EXPECT_TRUE(yaw_control_law_->isWindCompensationActive());
+    EXPECT_NE(yaw_control_law_->getWindCompensationYawCommand(), 0.0);
+}
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationActiveDuringLanding) {
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(270.0);
+
+    AircraftState state = createTestAircraftState(90.0, 100.0, 270.0);
+    WeatherData weather = createCrosswindWeather(15.0, 360.0); // Crosswind from north
+
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, weather, 0.02);
+    }
+
+    // Execute yaw control law in LANDING phase
+    ControlCommands commands = yaw_control_law_->execute(
+        state, AutopilotMode::APPROACH, FlightPhase::LANDING, 0.02);
+
+    // Wind compensation should be active during landing
+    EXPECT_TRUE(yaw_control_law_->isWindCompensationActive());
+}
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationActiveDuringTakeoff) {
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(180.0);
+
+    AircraftState state = createTestAircraftState(80.0, 50.0, 180.0);
+    WeatherData weather = createCrosswindWeather(18.0, 270.0); // Crosswind from west
+
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, weather, 0.02);
+    }
+
+    // Execute yaw control law in TAKEOFF phase
+    ControlCommands commands = yaw_control_law_->execute(
+        state, AutopilotMode::NONE, FlightPhase::TAKEOFF, 0.02);
+
+    // Wind compensation should be active during takeoff
+    EXPECT_TRUE(yaw_control_law_->isWindCompensationActive());
+}
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationInactiveDuringCruise) {
+    // Wind compensation is specifically for approach/landing/takeoff phases
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(90.0);
+
+    AircraftState state = createTestAircraftState(150.0, 10000.0, 90.0);
+    WeatherData weather = createCrosswindWeather(15.0, 180.0);
+
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, weather, 0.02);
+    }
+
+    // Execute yaw control law in CRUISE phase
+    ControlCommands commands = yaw_control_law_->execute(
+        state, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+
+    // Wind compensation should NOT be active during cruise (handled at manager level)
+    EXPECT_FALSE(yaw_control_law_->isWindCompensationActive());
+}
+
+TEST_F(YawControlLawWindCompensationTest, RunwayHeadingNormalization) {
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+
+    // Test negative heading normalization
+    yaw_control_law_->setRunwayHeading(-90.0);
+    // Internal heading should be normalized to 270.0
+
+    // Test heading > 360 normalization
+    yaw_control_law_->setRunwayHeading(450.0);
+    // Internal heading should be normalized to 90.0
+
+    // Verify control law still functions correctly
+    AircraftState state = createTestAircraftState(100.0, 500.0, 90.0);
+    WeatherData weather = createCrosswindWeather(15.0, 180.0);
+
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, weather, 0.02);
+    }
+
+    ControlCommands commands = yaw_control_law_->execute(
+        state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+
+    EXPECT_TRUE(std::isfinite(commands.rudder));
+}
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationWithoutSystemSet) {
+    // Test that control law works correctly without wind compensation system
+    EXPECT_FALSE(yaw_control_law_->isWindCompensationActive());
+    EXPECT_EQ(yaw_control_law_->getWindCompensationYawCommand(), 0.0);
+
+    AircraftState state = createTestAircraftState(100.0, 500.0, 90.0);
+
+    // Execute without wind compensation system
+    ControlCommands commands = yaw_control_law_->execute(
+        state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+
+    // Should produce valid output
+    EXPECT_TRUE(std::isfinite(commands.rudder));
+    EXPECT_GE(commands.rudder, -1.0);
+    EXPECT_LE(commands.rudder, 1.0);
+
+    // Wind compensation should not be active
+    EXPECT_FALSE(yaw_control_law_->isWindCompensationActive());
+}
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationResetClearsState) {
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(90.0);
+
+    AircraftState state = createTestAircraftState(100.0, 500.0, 90.0);
+    WeatherData weather = createCrosswindWeather(20.0, 180.0);
+
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, weather, 0.02);
+    }
+
+    // Execute to activate wind compensation
+    yaw_control_law_->execute(state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+    EXPECT_TRUE(yaw_control_law_->isWindCompensationActive());
+
+    // Reset control law
+    yaw_control_law_->reset();
+
+    // Wind compensation state should be cleared
+    EXPECT_FALSE(yaw_control_law_->isWindCompensationActive());
+    EXPECT_EQ(yaw_control_law_->getWindCompensationYawCommand(), 0.0);
+}
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationProducesValidOutput) {
+    // Per PR-FCC-04: Heading hold accuracy within plus or minus 2 degrees
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(90.0);
+
+    AircraftState state = createTestAircraftState(100.0, 500.0, 90.0);
+    WeatherData weather = createCrosswindWeather(25.0, 180.0); // Strong crosswind
+
+    for (int i = 0; i < 30; ++i) {
+        wind_estimation_->updateEstimation(state, weather, 0.02);
+    }
+
+    // Execute multiple times to test stability
+    for (int i = 0; i < 50; ++i) {
+        ControlCommands commands = yaw_control_law_->execute(
+            state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+
+        // Output should always be valid
+        EXPECT_TRUE(std::isfinite(commands.rudder));
+        EXPECT_GE(commands.rudder, -1.0);
+        EXPECT_LE(commands.rudder, 1.0);
+    }
+
+    // Wind compensation should remain active with consistent crosswind
+    EXPECT_TRUE(yaw_control_law_->isWindCompensationActive());
+}
+
+TEST_F(YawControlLawWindCompensationTest, WindCompensationDisabledDoesNotAffectOutput) {
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(90.0);
+
+    AircraftState state = createTestAircraftState(100.0, 500.0, 90.0);
+    WeatherData weather = createCrosswindWeather(20.0, 180.0);
+
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, weather, 0.02);
+    }
+
+    // Execute with compensation enabled
+    ControlCommands commands_enabled = yaw_control_law_->execute(
+        state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+
+    // Disable wind compensation
+    wind_compensation_->setCompensationEnabled(false);
+    yaw_control_law_->reset();
+
+    // Execute with compensation disabled
+    ControlCommands commands_disabled = yaw_control_law_->execute(
+        state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+
+    // Wind compensation should not be active
+    EXPECT_FALSE(yaw_control_law_->isWindCompensationActive());
+
+    // Both outputs should be valid
+    EXPECT_TRUE(std::isfinite(commands_enabled.rudder));
+    EXPECT_TRUE(std::isfinite(commands_disabled.rudder));
+}
+
+TEST_F(YawControlLawWindCompensationTest, CrosswindCompensationMagnitudeProportionalToWind) {
+    yaw_control_law_->setWindCompensationSystem(wind_compensation_);
+    yaw_control_law_->setRunwayHeading(90.0);
+
+    AircraftState state = createTestAircraftState(100.0, 500.0, 90.0);
+
+    // Test with light crosswind
+    WeatherData light_wind = createCrosswindWeather(5.0, 180.0);
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, light_wind, 0.02);
+    }
+    yaw_control_law_->execute(state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+    double light_compensation = std::abs(yaw_control_law_->getWindCompensationYawCommand());
+
+    // Reset and test with strong crosswind
+    yaw_control_law_->reset();
+    wind_estimation_->reset();
+    wind_compensation_->reset();
+    ASSERT_EQ(StatusCode::SUCCESS, wind_compensation_->initialize(wind_estimation_));
+
+    WeatherData strong_wind = createCrosswindWeather(25.0, 180.0);
+    for (int i = 0; i < 20; ++i) {
+        wind_estimation_->updateEstimation(state, strong_wind, 0.02);
+    }
+    yaw_control_law_->execute(state, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+    double strong_compensation = std::abs(yaw_control_law_->getWindCompensationYawCommand());
+
+    // Stronger wind should produce larger compensation
+    EXPECT_GT(strong_compensation, light_compensation);
 }
 
 } // namespace test

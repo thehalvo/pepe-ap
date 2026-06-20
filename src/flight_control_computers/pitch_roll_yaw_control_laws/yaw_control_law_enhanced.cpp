@@ -1,4 +1,5 @@
 #include "control_laws.h"
+#include "wind_compensation.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "logger.h"
@@ -19,7 +20,10 @@ YawControlLaw::YawControlLaw(const AircraftConfiguration& config)
       previous_roll_rate_(0.0),
       last_execution_time_(std::chrono::steady_clock::now()),
       filtered_sideslip_(0.0),
-      filtered_roll_rate_(0.0) {
+      filtered_roll_rate_(0.0),
+      runway_heading_(0.0),
+      current_wind_yaw_compensation_(0.0),
+      wind_compensation_active_(false) {
     
     // Initialize control limits
     limits_.max_command = 1.0;
@@ -165,6 +169,8 @@ void YawControlLaw::reset() {
     filtered_sideslip_ = 0.0;
     filtered_roll_rate_ = 0.0;
     last_execution_time_ = std::chrono::steady_clock::now();
+    current_wind_yaw_compensation_ = 0.0;
+    wind_compensation_active_ = false;
 }
 
 bool YawControlLaw::isValid(const AircraftState& state) const {
@@ -289,22 +295,76 @@ double YawControlLaw::calculateSideslipCommand(const AircraftState& state,
     
     // Add yaw rate damping
     double yaw_rate_damping = -0.1 * state.yaw_rate;
-    
-    // Feed-forward term for crosswind compensation (if available)
+
+    // Feed forward term for crosswind compensation via WindCompensationSystem integration
+    // Per FR-FCC-01: Real time control algorithm adjustment based on environmental conditions
+    // Per PR-FCC-04: Maintains heading hold accuracy within plus or minus 2 degrees
     double ff_term = 0.0;
-    
-    // TODO: Integrate with WindCompensationSystem for enhanced crosswind compensation
-    // This placeholder will be replaced by the WindCompensatedControlLawManager
-    // which provides full wind estimation and compensation capabilities including:
-    // - Real-time wind vector estimation
-    // - Crosswind feed-forward compensation
-    // - Turbulence attenuation
-    // - Windshear protection
-    // - Phase-specific compensation gains
-    
+    wind_compensation_active_ = false;
+    current_wind_yaw_compensation_ = 0.0;
+
+    if (wind_compensation_ && wind_compensation_->isCompensationEnabled()) {
+        // Apply crosswind compensation during APPROACH and LANDING phases
+        // These phases require precise directional control for runway alignment
+        if (phase == FlightPhase::APPROACH || phase == FlightPhase::LANDING) {
+            WindCompensationOutput crosswind_comp = wind_compensation_->calculateCrosswindCompensation(
+                state, runway_heading_, phase);
+
+            if (crosswind_comp.compensation_active) {
+                // Apply feed forward gain from control law gains
+                // Scale the wind compensation yaw command by the control law feed forward gain
+                ff_term = crosswind_comp.yaw_compensation * gains.feed_forward;
+
+                // Store wind compensation state for external monitoring
+                current_wind_yaw_compensation_ = crosswind_comp.yaw_compensation;
+                wind_compensation_active_ = true;
+
+                AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                            "Yaw wind compensation active: yaw_comp=" +
+                            std::to_string(crosswind_comp.yaw_compensation) +
+                            " ff_term=" + std::to_string(ff_term) +
+                            " runway_hdg=" + std::to_string(runway_heading_));
+            }
+        } else if (phase == FlightPhase::TAKEOFF) {
+            // During takeoff, apply crosswind compensation for runway alignment
+            WindCompensationOutput crosswind_comp = wind_compensation_->calculateCrosswindCompensation(
+                state, runway_heading_, phase);
+
+            if (crosswind_comp.compensation_active) {
+                // Stronger compensation during takeoff for directional control
+                ff_term = crosswind_comp.yaw_compensation * gains.feed_forward * 1.2;
+                current_wind_yaw_compensation_ = crosswind_comp.yaw_compensation;
+                wind_compensation_active_ = true;
+            }
+        }
+    }
+
     previous_error_ = sideslip_error;
-    
+
     return p_term + i_term + d_term + yaw_rate_damping + ff_term;
+}
+
+void YawControlLaw::setWindCompensationSystem(std::shared_ptr<WindCompensationSystem> wind_compensation) {
+    wind_compensation_ = wind_compensation;
+    if (wind_compensation_) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                   "Wind compensation system integrated with yaw control law");
+    }
+}
+
+void YawControlLaw::setRunwayHeading(Degrees heading) {
+    // Normalize runway heading to 0 to 360 range
+    while (heading < 0.0) heading += 360.0;
+    while (heading >= 360.0) heading -= 360.0;
+    runway_heading_ = heading;
+}
+
+bool YawControlLaw::isWindCompensationActive() const {
+    return wind_compensation_active_;
+}
+
+double YawControlLaw::getWindCompensationYawCommand() const {
+    return current_wind_yaw_compensation_;
 }
 
 } // namespace ap
