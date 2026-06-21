@@ -8,6 +8,7 @@
 #include "fcc_memory_protection_controller.h"
 #include "fep_safety_allocation.h"  // For DevelopmentAssuranceLevel [DR-FCC-04, CR-PT-05]
 #include "jitter_analysis.h"
+#include "mode_transition_fdr_logger.h"  // For DR-AFDM-02 mode transition logging
 #include "sensor_reasonableness_bounds.h"
 #include "watchdog_monitor.h"
 #include "wcet_analysis_tools.h"
@@ -145,11 +146,50 @@ struct IntegratedControlOutput {
 };
 
 /**
+ * @brief Mode transition tracking state for FCC diagnostics and FDR logging
+ *
+ * Tracks mode transitions at the FCC level for engagement status reporting
+ * and flight data recorder logging per DR-AFDM-02 requirements.
+ */
+struct FCCModeTransitionState {
+    bool transition_active = false;              // True while mode transition is in progress
+    AutopilotMode from_mode = AutopilotMode::NONE;  // Mode being transitioned from
+    AutopilotMode to_mode = AutopilotMode::NONE;    // Mode being transitioned to
+    std::chrono::steady_clock::time_point start_time;  // When transition started
+    std::chrono::steady_clock::time_point complete_time;  // When transition completed
+    double duration_ms = 0.0;                    // Transition duration in milliseconds
+    uint64_t sequence_number = 0;                // Unique sequence number for this transition
+    bool timing_compliant = true;                // True if completed within 1 second (PR-AFDM-01)
+    FlightPhase flight_phase = FlightPhase::CRUISE;  // Flight phase at transition
+
+    void reset() {
+        transition_active = false;
+        from_mode = AutopilotMode::NONE;
+        to_mode = AutopilotMode::NONE;
+        duration_ms = 0.0;
+        timing_compliant = true;
+    }
+};
+
+/**
+ * @brief Mode transition tracking metrics for certification and diagnostics
+ */
+struct FCCModeTransitionMetrics {
+    uint64_t total_transitions = 0;              // Total number of mode transitions
+    uint64_t successful_transitions = 0;         // Transitions completed within timing
+    uint64_t timing_violations = 0;              // Transitions exceeding 1 second limit
+    double max_transition_duration_ms = 0.0;     // Maximum observed transition duration
+    double avg_transition_duration_ms = 0.0;     // Average transition duration
+    double total_transition_duration_ms = 0.0;   // Sum for calculating average
+    std::chrono::steady_clock::time_point last_transition_time;  // Time of last transition
+};
+
+/**
  * @brief Flight Control Computer (FCC) class
- * 
+ *
  * Implements the main real-time control loop for the autopilot system.
  * Meets requirements from section 1.1 to 1.4 of the specification.
- * 
+ *
  * DAL: A (catastrophic failure condition)
  */
 class FlightControlComputer {
@@ -399,6 +439,106 @@ public:
      * @return Map of synchronization metrics
      */
     std::map<std::string, double> getFlightPhaseSyncMetrics() const;
+
+    // =====================================================================
+    // Mode Transition Tracking for DR-AFDM-02 and Engagement Status
+    // =====================================================================
+
+    /**
+     * @brief Check if a mode transition is currently in progress
+     *
+     * Returns true if the FCC is currently transitioning between autopilot
+     * modes. This state is reported in the engagement status mode_transition bit.
+     *
+     * @return True if mode transition is active
+     *
+     * @requirement DR-AFDM-02 Log all mode transitions with timestamps
+     */
+    bool isModeTransitionActive() const;
+
+    /**
+     * @brief Get the current mode transition state
+     *
+     * Returns detailed state information about the current or most recent
+     * mode transition for diagnostics and FDR logging.
+     *
+     * @return Current mode transition state
+     *
+     * @requirement DR-AFDM-02 Log all mode transitions for post flight analysis
+     */
+    FCCModeTransitionState getModeTransitionState() const;
+
+    /**
+     * @brief Get mode transition metrics for certification
+     *
+     * Returns accumulated metrics about mode transitions including counts,
+     * timing statistics, and timing compliance status.
+     *
+     * @return Mode transition metrics
+     *
+     * @requirement DR-AFDM-02 Mode transition logging for certification
+     * @requirement PR-AFDM-01 Mode engagement within 1 second
+     */
+    FCCModeTransitionMetrics getModeTransitionMetrics() const;
+
+    /**
+     * @brief Get elapsed time of current transition in milliseconds
+     *
+     * Returns how long the current mode transition has been in progress.
+     * Returns 0 if no transition is active.
+     *
+     * @return Elapsed transition time in milliseconds
+     *
+     * @requirement PR-AFDM-01 Mode engagement within 1 second
+     */
+    double getModeTransitionElapsedTime() const;
+
+    /**
+     * @brief Set Flight Data Recorder interface for mode transition logging
+     *
+     * Configures the FDR interface for logging mode transition events
+     * per DR-AFDM-02 requirements. When set, all mode transitions are
+     * automatically logged to the FDR.
+     *
+     * @param fdr_interface Flight Data Recorder interface
+     *
+     * @requirement DR-AFDM-02 Log all mode transitions with timestamps
+     */
+    void setFlightDataRecorder(std::shared_ptr<FlightDataRecorderInterface> fdr_interface);
+
+    /**
+     * @brief Get Flight Data Recorder interface
+     * @return Shared pointer to FDR interface (nullptr if not configured)
+     */
+    std::shared_ptr<FlightDataRecorderInterface> getFlightDataRecorder() const;
+
+    /**
+     * @brief Get mode transition FDR logger
+     * @return Pointer to mode transition FDR logger (nullptr if not configured)
+     */
+    ModeTransitionFDRLogger* getModeTransitionFDRLogger() const;
+
+    /**
+     * @brief Generate mode transition compliance report for certification
+     *
+     * Generates a report containing mode transition statistics and
+     * timing compliance status for DR-AFDM-02 and PR-AFDM-01 certification.
+     *
+     * @return Formatted compliance report string
+     *
+     * @requirement DR-AFDM-02 Mode transition logging for certification
+     */
+    std::string generateModeTransitionComplianceReport() const;
+
+    /**
+     * @brief Mark current mode transition as complete
+     *
+     * Called when a mode transition has completed (control outputs stable).
+     * Records completion time and calculates transition duration.
+     *
+     * @requirement DR-AFDM-02 Log mode transition completion
+     */
+    void completeModeTransition();
 
     /**
      * @brief Get control surface mixer
@@ -1034,7 +1174,20 @@ private:
     // Current mode and state
     AutopilotMode current_mode_;
     AircraftState current_state_;
-    
+
+    // Mode transition tracking for DR-AFDM-02 and engagement status reporting
+    FCCModeTransitionState mode_transition_state_;
+    FCCModeTransitionMetrics mode_transition_metrics_;
+    std::atomic<uint64_t> mode_transition_sequence_{0};
+
+    // Mode transition timing constants (PR-AFDM-01)
+    static constexpr double MODE_TRANSITION_TIMEOUT_MS = 1000.0;  // 1 second max per PR-AFDM-01
+    static constexpr double MODE_TRANSITION_SETTLE_TIME_MS = 100.0;  // Settling time before complete
+
+    // FDR logging integration for mode transitions (DR-AFDM-02)
+    std::shared_ptr<FlightDataRecorderInterface> fdr_interface_;
+    std::unique_ptr<ModeTransitionFDRLogger> mode_transition_fdr_logger_;
+
     // Target values for control laws
     Feet target_altitude_;
     Degrees target_heading_;
@@ -1156,7 +1309,42 @@ private:
      * handles the 10 Hz transmission rate independently.
      */
     void updateCockpitDisplayStatus();
-    
+
+    /**
+     * @brief Start tracking a mode transition [DR-AFDM-02]
+     *
+     * Called internally when a mode change is detected. Records the
+     * transition start time and from/to modes for tracking and FDR logging.
+     *
+     * @param from_mode Mode being transitioned from
+     * @param to_mode Mode being transitioned to
+     *
+     * @requirement DR-AFDM-02 Log all mode transitions with timestamps
+     */
+    void startModeTransition(AutopilotMode from_mode, AutopilotMode to_mode);
+
+    /**
+     * @brief Check and update mode transition status [DR-AFDM-02]
+     *
+     * Called periodically from the control loop to check if the current
+     * mode transition should be marked complete based on timing or
+     * control output stability.
+     *
+     * @requirement DR-AFDM-02 Mode transition tracking
+     * @requirement PR-AFDM-01 Mode engagement within 1 second
+     */
+    void updateModeTransitionStatus();
+
+    /**
+     * @brief Internal mode transition completion (no lock) [DR-AFDM-02]
+     *
+     * Called internally when data_mutex_ is already held to complete
+     * the current mode transition and update metrics.
+     *
+     * @requirement DR-AFDM-02 Mode transition completion
+     */
+    void completeModeTransitionInternal();
+
     // Certification manager
     std::shared_ptr<class FCCCertificationManager> certification_manager_;
 
