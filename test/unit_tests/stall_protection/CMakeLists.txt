@@ -223,3 +223,16 @@ target_link_libraries(sps_deep_stall_threshold_specification_test PRIVATE
 
 # Register the test
 add_test(NAME sps_deep_stall_threshold_specification_test COMMAND sps_deep_stall_threshold_specification_test)
+
+# Bayesian Stall Confidence Model unit tests
+add_executable(bayesian_stall_confidence_model_test bayesian_stall_confidence_model_test.cpp)
+target_link_libraries(bayesian_stall_confidence_model_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stall_protection
+    sensor_fusion
+    certification_framework_lib
+)
+
+# Register the test
+add_test(NAME bayesian_stall_confidence_model_test COMMAND bayesian_stall_confidence_model_test)

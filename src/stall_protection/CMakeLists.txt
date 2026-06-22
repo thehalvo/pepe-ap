@@ -19,6 +19,7 @@ add_library(stall_protection STATIC
     sps_flight_condition_threshold_mapper.cpp
     sps_flight_data_recorder_integration.cpp
     sps_deep_stall_threshold_specification.cpp
+    bayesian_stall_confidence_model.cpp
 )
 
 # Add include path for this component

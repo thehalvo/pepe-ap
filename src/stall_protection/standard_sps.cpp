@@ -196,6 +196,10 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
 
     // Initialize AoA voting result
     aoa_voting_result_ = AoASensorVotingResult();
+
+    // Initialize Bayesian stall confidence model state
+    // Model is created but not initialized until explicit call to initializeBayesianModel()
+    bayesian_model_initialized_ = false;
 }
 
 StatusCode StandardSPS::initialize() {
@@ -639,6 +643,10 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         std::cerr << "CRITICAL: Stick pusher timing violation: " << pusherTimeMs
                   << "ms exceeds 1000ms requirement (Section 5.2)" << std::endl;
     }
+
+    // Update Bayesian/stochastic stall confidence model
+    // This provides probabilistic predictions with credible intervals
+    updateBayesianModel(state);
 
     // DR-SP-03: Record stall protection telemetry to FDR
     if (fdr_integration_ && fdr_integration_->isEnabled()) {
@@ -4438,6 +4446,231 @@ bool StandardSPS::getWarningThresholdAccuracyStatus(double& computed_threshold_d
     within_tolerance = warning_threshold_accuracy_valid_;
 
     return true;
+}
+
+// =============================================================================
+// Bayesian/Stochastic Predictive Stall Detection Confidence Modeling
+// =============================================================================
+
+StatusCode StandardSPS::initializeBayesianModel(const BayesianModelHyperparams& hyperparams) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (bayesian_model_initialized_) {
+        return StatusCode::ALREADY_INITIALIZED;
+    }
+
+    bayesian_model_ = std::make_unique<BayesianStallConfidenceModel>(aircraft_config_, hyperparams);
+
+    StatusCode result = bayesian_model_->initialize();
+    if (result != StatusCode::SUCCESS) {
+        bayesian_model_.reset();
+        return result;
+    }
+
+    bayesian_model_initialized_ = true;
+
+    AP_LOG_INFO(Subsystem::STALL_PROTECTION,
+                "Bayesian stall confidence model initialized with " +
+                std::to_string(hyperparams.num_particles) + " particles");
+
+    return StatusCode::SUCCESS;
+}
+
+void StandardSPS::updateBayesianModel(const AircraftState& state) {
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return;
+    }
+
+    SPSFusedSensorData fused_data;
+
+    if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
+        fused_data = sensor_fusion_interface_->getFusedData();
+    } else {
+        fused_data.aoa_deg = state.angle_of_attack;
+        fused_data.aoa_uncertainty_deg = 0.5;
+        fused_data.airspeed_kts = state.airspeed;
+        fused_data.airspeed_uncertainty_kts = 2.0;
+        fused_data.pitch_rate_deg_s = state.pitch_rate;
+        fused_data.pitch_rate_uncertainty_deg_s = 0.1;
+        fused_data.overall_confidence = aoa_voting_result_.confidence;
+        fused_data.valid_aoa_sensor_count = aoa_voting_result_.valid_sensor_count;
+        fused_data.degraded_mode = aoa_voting_result_.degraded_mode;
+        fused_data.flap_position_deg = state.flap_position;
+        fused_data.gear_down = state.gear_extended;
+        fused_data.weight_lbs = state.mass * 2.20462;
+        fused_data.cg_percent_mac = state.center_of_gravity_mac;
+        fused_data.altitude_ft = state.altitude;
+    }
+
+    FlightConditionPrior prior;
+    prior.turbulence_intensity = nuisance_prevention_.turbulence_level;
+    prior.turbulence_variance_factor = 1.0 + nuisance_prevention_.turbulence_level * 2.0;
+    prior.configuration_uncertainty = 0.5;
+    prior.icing_factor = ice_contamination_factor_;
+    prior.icing_aoa_reduction = ice_stall_aoa_reduction_;
+    prior.icing_speed_increase = ice_stall_speed_increase_;
+    prior.maneuver_intensity = nuisance_prevention_.activation_confidence < 0.8 ? 0.5 : 0.0;
+
+    bayesian_model_->updateFlightConditionPrior(prior);
+
+    bayesian_model_->update(state, fused_data);
+}
+
+StochasticStallPrediction StandardSPS::getStochasticStallPrediction() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return StochasticStallPrediction();
+    }
+
+    return bayesian_model_->getStochasticPrediction();
+}
+
+StochasticStallPrediction StandardSPS::getStochasticStallPrediction(double horizon_sec) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return StochasticStallPrediction();
+    }
+
+    return bayesian_model_->getStochasticPrediction(horizon_sec);
+}
+
+BayesianStallState StandardSPS::getBayesianStallState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return BayesianStallState();
+    }
+
+    return bayesian_model_->getBayesianState();
+}
+
+CredibleInterval StandardSPS::getTimeToStallCredibleInterval(double confidence_level) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return CredibleInterval();
+    }
+
+    return bayesian_model_->getTimeToStallInterval(confidence_level);
+}
+
+CredibleInterval StandardSPS::getStallMarginCredibleInterval(double confidence_level) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return CredibleInterval();
+    }
+
+    return bayesian_model_->getStallMarginInterval(confidence_level);
+}
+
+double StandardSPS::getBayesianStallProbability(double time_window_sec) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return 0.0;
+    }
+
+    return bayesian_model_->getStallProbability(time_window_sec);
+}
+
+double StandardSPS::getBayesianWarningProbability() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return 0.0;
+    }
+
+    return bayesian_model_->getWarningActivationProbability();
+}
+
+void StandardSPS::updateBayesianFlightConditionPrior(const FlightConditionPrior& prior) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (bayesian_model_initialized_ && bayesian_model_) {
+        bayesian_model_->updateFlightConditionPrior(prior);
+    }
+}
+
+void StandardSPS::recordStallEventForBayesianLearning(const HistoricalStallEvent& event) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (bayesian_model_initialized_ && bayesian_model_) {
+        bayesian_model_->updateWithStallEvent(event);
+    }
+}
+
+BayesianModelMetrics StandardSPS::getBayesianModelMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return BayesianModelMetrics();
+    }
+
+    return bayesian_model_->getMetrics();
+}
+
+bool StandardSPS::isBayesianModelInitialized() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return bayesian_model_initialized_;
+}
+
+std::string StandardSPS::generateBayesianCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return "Bayesian model not initialized";
+    }
+
+    return bayesian_model_->generateCertificationReport();
+}
+
+StatusCode StandardSPS::registerStochasticPredictionCallback(StochasticPredictionCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    return bayesian_model_->registerPredictionCallback(callback);
+}
+
+void StandardSPS::setBayesianHyperparameters(const BayesianModelHyperparams& hyperparams) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (bayesian_model_initialized_ && bayesian_model_) {
+        bayesian_model_->setHyperparameters(hyperparams);
+    }
+}
+
+BayesianModelHyperparams StandardSPS::getBayesianHyperparameters() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return BayesianModelHyperparams();
+    }
+
+    return bayesian_model_->getHyperparameters();
+}
+
+void StandardSPS::setBayesianLearningEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (bayesian_model_initialized_ && bayesian_model_) {
+        bayesian_model_->setLearningEnabled(enabled);
+    }
+}
+
+bool StandardSPS::isBayesianLearningEnabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!bayesian_model_initialized_ || !bayesian_model_) {
+        return false;
+    }
+
+    return bayesian_model_->isLearningEnabled();
 }
 
 } // namespace ap

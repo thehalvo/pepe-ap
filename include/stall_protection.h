@@ -11,6 +11,7 @@
 #include "sps_sensor_fusion_interface.h"
 #include "sps_flight_data_recorder_integration.h"
 #include "sps_deep_stall_threshold_specification.h"
+#include "bayesian_stall_confidence_model.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -1086,6 +1087,126 @@ public:
                                             double& error_deg,
                                             bool& within_tolerance) const;
 
+    // Bayesian/Stochastic Predictive Stall Detection Confidence Modeling
+
+    /**
+     * @brief Initialize the Bayesian stall confidence model
+     * @requirement [FR-SP-01] Monitor AoA with statistical confidence modeling
+     * @requirement [FR-SP-02] Monitor airspeed with uncertainty quantification
+     * @param hyperparams Optional hyperparameters for the Bayesian model
+     * @return Status code indicating success or failure
+     */
+    StatusCode initializeBayesianModel(
+        const BayesianModelHyperparams& hyperparams = BayesianModelHyperparams());
+
+    /**
+     * @brief Get stochastic stall prediction with credible intervals
+     * @requirement [PR-SP-06] Statistical confidence for threshold accuracy
+     * @return Stochastic prediction with full uncertainty quantification
+     */
+    StochasticStallPrediction getStochasticStallPrediction() const;
+
+    /**
+     * @brief Get stochastic prediction for specific time horizon
+     * @param horizon_sec Prediction horizon in seconds
+     * @return Stochastic prediction for specified horizon
+     */
+    StochasticStallPrediction getStochasticStallPrediction(double horizon_sec) const;
+
+    /**
+     * @brief Get current Bayesian state estimate with distributions
+     * @return Bayesian state with probability distributions
+     */
+    BayesianStallState getBayesianStallState() const;
+
+    /**
+     * @brief Get credible interval for time to stall
+     * @param confidence_level Confidence level (0.68, 0.95, or 0.99)
+     * @return Credible interval for time to stall
+     */
+    CredibleInterval getTimeToStallCredibleInterval(double confidence_level = 0.95) const;
+
+    /**
+     * @brief Get credible interval for stall margin
+     * @param confidence_level Confidence level
+     * @return Credible interval for margin to stall
+     */
+    CredibleInterval getStallMarginCredibleInterval(double confidence_level = 0.95) const;
+
+    /**
+     * @brief Get posterior probability of stall within time window
+     * @param time_window_sec Time window in seconds
+     * @return Probability of stall occurring within window
+     */
+    double getBayesianStallProbability(double time_window_sec = 5.0) const;
+
+    /**
+     * @brief Get posterior probability of warning activation
+     * @return Probability that warning should currently be active
+     */
+    double getBayesianWarningProbability() const;
+
+    /**
+     * @brief Update flight condition prior for Bayesian model
+     * @param prior Flight condition prior parameters
+     */
+    void updateBayesianFlightConditionPrior(const FlightConditionPrior& prior);
+
+    /**
+     * @brief Record actual stall event for Bayesian learning
+     * @param event Historical stall event data
+     */
+    void recordStallEventForBayesianLearning(const HistoricalStallEvent& event);
+
+    /**
+     * @brief Get Bayesian model performance metrics
+     * @return Model performance metrics for certification
+     */
+    BayesianModelMetrics getBayesianModelMetrics() const;
+
+    /**
+     * @brief Check if Bayesian model is initialized
+     * @return true if Bayesian model is ready
+     */
+    bool isBayesianModelInitialized() const;
+
+    /**
+     * @brief Get Bayesian model certification report
+     * @return Formatted certification compliance report
+     */
+    std::string generateBayesianCertificationReport() const;
+
+    /**
+     * @brief Register callback for stochastic predictions
+     * @param callback Function to call with predictions
+     * @return Status code indicating success or failure
+     */
+    StatusCode registerStochasticPredictionCallback(StochasticPredictionCallback callback);
+
+    /**
+     * @brief Set Bayesian model hyperparameters
+     * @param hyperparams New hyperparameters
+     */
+    void setBayesianHyperparameters(const BayesianModelHyperparams& hyperparams);
+
+    /**
+     * @brief Get Bayesian model hyperparameters
+     * @return Current hyperparameters
+     */
+    BayesianModelHyperparams getBayesianHyperparameters() const;
+
+    /**
+     * @brief Enable or disable Bayesian adaptive learning
+     * @param enabled Whether to enable learning
+     */
+    void setBayesianLearningEnabled(bool enabled);
+
+    /**
+     * @brief Check if Bayesian learning is enabled
+     * @return true if learning is enabled
+     */
+    bool isBayesianLearningEnabled() const;
+
 private:
     /**
      * @brief Calculate the stall AoA based on current flight conditions
@@ -1630,6 +1751,20 @@ private:
 
     // FDR integration for direct telemetry recording per DR-SP-03
     std::unique_ptr<SPSFlightDataRecorderIntegration> fdr_integration_;
+
+    // Bayesian/stochastic predictive stall detection confidence model
+    // Provides probabilistic confidence modeling with credible intervals
+    // @requirement [FR-SP-01] Monitor AoA with statistical confidence modeling
+    // @requirement [FR-SP-02] Monitor airspeed with uncertainty quantification
+    // @requirement [PR-SP-06] Statistical confidence for threshold accuracy
+    std::unique_ptr<BayesianStallConfidenceModel> bayesian_model_;
+    bool bayesian_model_initialized_;
+
+    /**
+     * @brief Update Bayesian model with current state
+     * @param state Current aircraft state
+     */
+    void updateBayesianModel(const AircraftState& state);
 
     // Configuration-specific stall characteristics
     struct ConfigurationStallData {
