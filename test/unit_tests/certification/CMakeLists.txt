@@ -314,3 +314,28 @@ set_tests_properties(AutomatedTestCaseGeneratorTest PROPERTIES
 
 # Add to certification tests target
 add_dependencies(certification_tests automated_test_case_generator_test)
+
+# Create the graph traceability database test executable (CR-DEL-01, CR-SW-05 through CR-SW-08, VR-FCC-05)
+add_executable(graph_traceability_database_test
+    test_graph_traceability_database.cpp
+)
+
+# Link graph traceability database test
+target_link_libraries(graph_traceability_database_test
+    PRIVATE
+    autopilot_system
+    gtest
+    gtest_main
+    pthread
+)
+
+# Add graph traceability database test to CTest
+add_test(NAME GraphTraceabilityDatabaseTest COMMAND graph_traceability_database_test)
+
+# Set test properties for graph traceability database
+set_tests_properties(GraphTraceabilityDatabaseTest PROPERTIES
+    LABELS "certification;traceability;graph;CR-DEL-01;CR-SW-05;CR-SW-06;CR-SW-07;CR-SW-08;VR-FCC-05"
+)
+
+# Add to certification tests target
+add_dependencies(certification_tests graph_traceability_database_test)

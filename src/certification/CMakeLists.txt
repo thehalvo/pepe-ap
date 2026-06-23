@@ -8,6 +8,7 @@ set(CERTIFICATION_SOURCES
     coverage_rtm_integration.cpp
     do178c_decision_coverage_tool.cpp
     environmental_qualification_testing.cpp
+    graph_traceability_database.cpp
     ivv_tracking_system.cpp
     mcdc_coverage_tool_adapter.cpp
     release_readiness_validator.cpp
