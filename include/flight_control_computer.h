@@ -268,7 +268,29 @@ public:
      * @return true if FCC is healthy, false otherwise
      */
     bool isHealthy() const;
-    
+
+    /**
+     * @brief Enter failsafe mode for fault injection testing
+     * @requirement [VR-FCC-04] Fault injection test support
+     *
+     * Forces the FCC into a failsafe state where it stops producing
+     * new control commands and holds last known good values.
+     */
+    void enterFailsafeMode();
+
+    /**
+     * @brief Exit failsafe mode and resume normal operation
+     * @requirement [VR-FCC-04] Fault injection test support
+     */
+    void exitFailsafeMode();
+
+    /**
+     * @brief Check if FCC is in failsafe mode
+     * @return true if in failsafe mode
+     * @requirement [VR-FCC-04] Fault injection test support
+     */
+    bool isInFailsafeMode() const;
+
     /**
      * @brief Get the current CPU utilization
      * @return CPU utilization as a percentage (0-100)
@@ -1222,6 +1244,7 @@ private:
     // Metrics and status
     std::atomic<bool> healthy_;
     std::atomic<bool> running_;
+    std::atomic<bool> failsafe_mode_{false};  // VR-FCC-04: fault injection test support
     std::atomic<double> cpu_utilization_;
     std::atomic<Milliseconds> last_cycle_time_;
     

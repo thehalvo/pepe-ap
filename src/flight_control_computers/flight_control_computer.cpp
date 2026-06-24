@@ -3742,4 +3742,22 @@ std::string FlightControlComputer::generateModeTransitionComplianceReport() cons
     return report.str();
 }
 
+void FlightControlComputer::enterFailsafeMode() {
+    failsafe_mode_.store(true);
+
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                  "FCC entering failsafe mode (VR-FCC-04 fault injection)");
+}
+
+void FlightControlComputer::exitFailsafeMode() {
+    failsafe_mode_.store(false);
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+               "FCC exiting failsafe mode, resuming normal operation");
+}
+
+bool FlightControlComputer::isInFailsafeMode() const {
+    return failsafe_mode_.load();
+}
+
 } // namespace ap

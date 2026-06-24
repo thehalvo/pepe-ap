@@ -214,3 +214,16 @@ add_test(NAME dual_redundant_fcc_architecture_test COMMAND dual_redundant_fcc_ar
 add_test(NAME channel_synchronization_timing_validation_test COMMAND channel_synchronization_timing_validation_test)
 add_test(NAME vertical_speed_estimator_test COMMAND vertical_speed_estimator_test)
 add_test(NAME fcc_mode_transition_tracking_test COMMAND fcc_mode_transition_tracking_test)
+
+# FCC channel failover test scenarios tests [VR-FCC-04, SR-FCC-05, SR-FCC-06, SR-FCC-07]
+add_executable(fcc_channel_failover_test_scenarios_test
+    fcc_channel_failover_test_scenarios_test.cpp
+)
+target_link_libraries(fcc_channel_failover_test_scenarios_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    fcc_lib
+    autopilot_system
+)
+add_test(NAME fcc_channel_failover_test_scenarios_test COMMAND fcc_channel_failover_test_scenarios_test)

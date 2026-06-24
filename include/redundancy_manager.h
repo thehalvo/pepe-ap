@@ -30,6 +30,28 @@ enum class ChannelStatus {
 };
 
 /**
+ * @brief Channel health status for fault injection testing
+ * Used by FCCChannelFailoverTestScenarios for VR-FCC-04 compliance
+ */
+enum class ChannelHealth {
+    HEALTHY,    // Channel operating normally
+    DEGRADED,   // Channel has reduced capability
+    FAILED,     // Channel has failed completely
+    RECOVERING  // Channel is recovering from failure
+};
+
+/**
+ * @brief System level health status
+ * Used by FCCChannelFailoverTestScenarios for VR-FCC-04 compliance
+ */
+enum class SystemHealth {
+    HEALTHY,    // All required channels operational
+    DEGRADED,   // Operating with reduced redundancy
+    CRITICAL,   // Minimum redundancy, immediate attention required
+    FAILED      // Insufficient channels for safe operation
+};
+
+/**
  * @brief Cross-channel comparison data for fault detection
  */
 struct CrossChannelData {
@@ -328,7 +350,44 @@ public:
      * @return true if healthy (sufficient active channels), false otherwise
      */
     bool isHealthy() const;
-    
+
+    /**
+     * @brief Get the ID of the currently active channel
+     * @return Active channel ID, or -1 if no channel is active
+     * @requirement [VR-FCC-04] For fault injection test monitoring
+     */
+    int getActiveChannel() const;
+
+    /**
+     * @brief Get the health status of a specific channel
+     * @param channel_id Channel to query
+     * @return Channel health status
+     * @requirement [VR-FCC-04] For fault injection test validation
+     */
+    ChannelHealth getChannelHealth(int channel_id) const;
+
+    /**
+     * @brief Get overall system health status
+     * @return System health status based on channel availability
+     * @requirement [VR-FCC-04] For fault injection test validation
+     */
+    SystemHealth getSystemHealth() const;
+
+    /**
+     * @brief Restore a channel after test injection
+     * @param channel_id Channel to restore
+     * @requirement [VR-FCC-04] For fault injection cleanup
+     */
+    void restoreChannel(int channel_id);
+
+    /**
+     * @brief Report a channel failure (for test injection)
+     * @param channel_id Channel that failed
+     * @param reason Description of failure
+     * @requirement [VR-FCC-04] For fault injection testing
+     */
+    void reportChannelFailure(int channel_id, const std::string& reason);
+
     /**
      * @brief Get fault detection timing monitor
      * @return Reference to timing monitor

@@ -1490,4 +1490,96 @@ bool RedundancyManager::generateTransientCertificationReport(const std::string& 
     return success;
 }
 
+int RedundancyManager::getActiveChannel() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_channel_id_;
+}
+
+ChannelHealth RedundancyManager::getChannelHealth(int channel_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (channel_id < 0 || channel_id >= num_channels_ ||
+        static_cast<size_t>(channel_id) >= channels_.size()) {
+        return ChannelHealth::FAILED;
+    }
+
+    auto status = channels_[channel_id]->getStatus();
+    switch (status) {
+        case ChannelStatus::ACTIVE:
+            return ChannelHealth::HEALTHY;
+        case ChannelStatus::STANDBY:
+            return ChannelHealth::HEALTHY;
+        case ChannelStatus::DEGRADED:
+            return ChannelHealth::DEGRADED;
+        case ChannelStatus::FAILED:
+            return ChannelHealth::FAILED;
+        default:
+            return ChannelHealth::FAILED;
+    }
+}
+
+SystemHealth RedundancyManager::getSystemHealth() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    int active_count = 0;
+    int degraded_count = 0;
+    int failed_count = 0;
+
+    for (const auto& channel : channels_) {
+        auto status = channel->getStatus();
+        if (status == ChannelStatus::ACTIVE || status == ChannelStatus::STANDBY) {
+            active_count++;
+        } else if (status == ChannelStatus::DEGRADED) {
+            degraded_count++;
+        } else {
+            failed_count++;
+        }
+    }
+
+    int operational = active_count + degraded_count;
+
+    if (operational >= num_channels_) {
+        return SystemHealth::HEALTHY;
+    } else if (operational >= 2) {
+        return SystemHealth::DEGRADED;
+    } else if (operational >= 1) {
+        return SystemHealth::CRITICAL;
+    }
+    return SystemHealth::FAILED;
+}
+
+void RedundancyManager::restoreChannel(int channel_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (channel_id < 0 || channel_id >= num_channels_ ||
+        static_cast<size_t>(channel_id) >= channels_.size()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Cannot restore invalid channel ID: " + std::to_string(channel_id));
+        return;
+    }
+
+    channels_[channel_id]->setStatus(ChannelStatus::STANDBY);
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+               "Channel " + std::to_string(channel_id) + " restored to STANDBY status");
+}
+
+void RedundancyManager::reportChannelFailure(int channel_id, const std::string& reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (channel_id < 0 || channel_id >= num_channels_ ||
+        static_cast<size_t>(channel_id) >= channels_.size()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Cannot report failure for invalid channel ID: " + std::to_string(channel_id));
+        return;
+    }
+
+    channels_[channel_id]->setStatus(ChannelStatus::FAILED);
+
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                  "Channel " + std::to_string(channel_id) + " reported FAILED: " + reason);
+
+    updateNormalOperationStatus();
+}
+
 } // namespace ap
