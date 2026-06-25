@@ -9,6 +9,8 @@ add_library(fcc STATIC
     fcc_structural_coverage_tools_integration.cpp
     fcc_channel_failover_test_scenarios.cpp
     fcc_safe_state.cpp
+    fcc_control_law_bit.cpp
+    actuator_deep_bit.cpp
 )
 
 # Add include path for this component

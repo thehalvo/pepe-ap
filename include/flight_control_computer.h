@@ -6,6 +6,8 @@
 #include "cockpit_display_status_interface.h"
 #include "control_laws.h"
 #include "fcc_memory_protection_controller.h"
+#include "fcc_control_law_bit.h"  // For DR-FCC-06 deep control law verification
+#include "actuator_deep_bit.h"  // For DR-FCC-06 deep actuator verification
 #include "fep_safety_allocation.h"  // For DevelopmentAssuranceLevel [DR-FCC-04, CR-PT-05]
 #include "jitter_analysis.h"
 #include "mode_transition_fdr_logger.h"  // For DR-AFDM-02 mode transition logging
@@ -1396,6 +1398,65 @@ private:
     mutable std::atomic<uint64_t> failed_reasonableness_checks_{0};
     mutable std::atomic<uint64_t> out_of_bounds_value_count_{0};
     mutable std::atomic<uint64_t> excessive_rate_count_{0};
+
+    // DR-FCC-06: Deep BIT systems for control law and actuator verification
+    std::unique_ptr<FCCControlLawBIT> control_law_bit_;
+    std::unique_ptr<ActuatorDeepBIT> actuator_bit_;
+    mutable ControlLawBITReport last_control_law_bit_report_;
+    mutable ActuatorBITReport last_actuator_bit_report_;
+
+public:
+    /**
+     * @brief Get control law deep BIT system [DR-FCC-06]
+     * @return Pointer to FCCControlLawBIT instance
+     *
+     * @requirement [DR-FCC-06] BIT capabilities for power up and continuous monitoring
+     */
+    FCCControlLawBIT* getControlLawBIT() const { return control_law_bit_.get(); }
+
+    /**
+     * @brief Get actuator deep BIT system [DR-FCC-06]
+     * @return Pointer to ActuatorDeepBIT instance
+     *
+     * @requirement [DR-FCC-06] BIT capabilities for power up and continuous monitoring
+     */
+    ActuatorDeepBIT* getActuatorDeepBIT() const { return actuator_bit_.get(); }
+
+    /**
+     * @brief Execute deep control law BIT [DR-FCC-06]
+     * @return Control law BIT report
+     *
+     * @requirement [DR-FCC-06] Deep control law verification
+     */
+    ControlLawBITReport executeControlLawDeepBIT();
+
+    /**
+     * @brief Execute deep actuator BIT [DR-FCC-06]
+     * @return Actuator BIT report
+     *
+     * @requirement [DR-FCC-06] Deep actuator verification
+     */
+    ActuatorBITReport executeActuatorDeepBIT();
+
+    /**
+     * @brief Get last control law BIT report [DR-FCC-06]
+     * @return Last control law BIT report
+     */
+    const ControlLawBITReport& getLastControlLawBITReport() const { return last_control_law_bit_report_; }
+
+    /**
+     * @brief Get last actuator BIT report [DR-FCC-06]
+     * @return Last actuator BIT report
+     */
+    const ActuatorBITReport& getLastActuatorBITReport() const { return last_actuator_bit_report_; }
+
+    /**
+     * @brief Generate DR-FCC-06 BIT compliance report
+     * @return Formatted compliance report combining all BIT results
+     *
+     * @requirement [DR-FCC-06] Certification evidence
+     */
+    std::string generateBITComplianceReport() const;
 
 public:
     /**

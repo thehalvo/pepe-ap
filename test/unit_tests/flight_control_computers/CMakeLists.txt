@@ -227,3 +227,16 @@ target_link_libraries(fcc_channel_failover_test_scenarios_test PRIVATE
     autopilot_system
 )
 add_test(NAME fcc_channel_failover_test_scenarios_test COMMAND fcc_channel_failover_test_scenarios_test)
+
+# FCC deep BIT tests [DR-FCC-06]
+add_executable(fcc_deep_bit_test
+    fcc_deep_bit_test.cpp
+)
+target_link_libraries(fcc_deep_bit_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    fcc_lib
+    autopilot_system
+)
+add_test(NAME fcc_deep_bit_test COMMAND fcc_deep_bit_test)

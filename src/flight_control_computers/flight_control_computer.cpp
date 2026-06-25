@@ -185,7 +185,34 @@ StatusCode FlightControlComputer::initialize() {
     
     // Enable continuous validation for certification
     certification_manager_->setContinuousValidation(true);
-    
+
+    // Initialize deep BIT systems for DR-FCC-06 compliance
+    // Control law deep BIT verifies gain tables, stability, rate limiting, etc.
+    control_law_bit_ = std::make_unique<FCCControlLawBIT>(ControlLawBITConfig::getDAL_A_Config());
+    status = control_law_bit_->initialize();
+    if (status != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "DR-FCC-06: Failed to initialize control law deep BIT");
+    } else {
+        control_law_bit_->setControlLawManager(
+            std::shared_ptr<ControlLawManager>(control_law_.get(), [](ControlLawManager*){}));
+        control_law_bit_->setAircraftConfiguration(aircraft_config_);
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Control law deep BIT initialized");
+    }
+
+    // Actuator deep BIT verifies position accuracy, slew rate, redundancy, etc.
+    actuator_bit_ = std::make_unique<ActuatorDeepBIT>(ActuatorBITConfig::getDAL_A_Config());
+    status = actuator_bit_->initialize();
+    if (status != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "DR-FCC-06: Failed to initialize actuator deep BIT");
+    } else {
+        actuator_bit_->setActuatorManager(
+            std::shared_ptr<ControlSurfaceActuatorManager>(
+                control_surface_actuator_manager_.get(), [](ControlSurfaceActuatorManager*){}));
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Actuator deep BIT initialized");
+    }
+
     // Reset the control laws
     control_law_->resetAll();
     
@@ -1465,34 +1492,61 @@ BITResult FlightControlComputer::executeBuiltInTests() {
         all_tests_passed = false;
     }
     
-    // 4. Control law integrity test
+    // 4. Control law integrity test (basic range check)
     if (!executeControlLawIntegrityTest()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Control law integrity BIT failed");
         all_tests_passed = false;
     }
-    
-    // 5. Redundancy system test
+
+    // 5. Deep control law BIT [DR-FCC-06]
+    // Verifies gain tables, stability, rate limiting, anti-windup, cross-coupling
+    if (control_law_bit_ && control_law_bit_->isInitialized()) {
+        ControlLawBITReport cl_report = control_law_bit_->executeContinuousBIT();
+        last_control_law_bit_report_ = cl_report;
+        if (cl_report.overall_status == ControlLawBITStatus::FAIL) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Control law deep BIT failed");
+            all_tests_passed = false;
+        } else if (cl_report.overall_status == ControlLawBITStatus::WARNING) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Control law deep BIT has warnings");
+        }
+    }
+
+    // 6. Deep actuator BIT [DR-FCC-06]
+    // Verifies position accuracy, slew rate, feedback sensors, communication
+    if (actuator_bit_ && actuator_bit_->isInitialized()) {
+        ActuatorBITReport act_report = actuator_bit_->executeContinuousBIT();
+        last_actuator_bit_report_ = act_report;
+        if (act_report.overall_status == ActuatorBITStatus::FAIL) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Actuator deep BIT failed");
+            all_tests_passed = false;
+        } else if (act_report.overall_status == ActuatorBITStatus::WARNING ||
+                   act_report.overall_status == ActuatorBITStatus::DEGRADED) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Actuator deep BIT has warnings");
+        }
+    }
+
+    // 7. Redundancy system test
     if (!redundancy_manager_->runBuiltInTest()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Redundancy system BIT failed");
         all_tests_passed = false;
     }
-    
+
     auto bit_duration = std::chrono::steady_clock::now() - bit_start;
     double bit_time_ms = std::chrono::duration<double, std::milli>(bit_duration).count();
-    
-    AP_RECORD_METRIC(MetricType::TEST_DURATION, bit_time_ms, 
+
+    AP_RECORD_METRIC(MetricType::TEST_DURATION, bit_time_ms,
                      MetricUnit::MILLISECONDS, "FlightControlComputer", "builtInTestDuration");
-    
+
     // Combine results from scheduler and local tests
     if (scheduler_result != BITResult::PASS) {
         all_tests_passed = false;
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "BIT scheduler tests failed");
     }
-    
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
-                "FCC BIT completed in " + std::to_string(bit_time_ms) + 
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "FCC BIT completed in " + std::to_string(bit_time_ms) +
                 " ms. Result: " + (all_tests_passed ? "PASS" : "FAIL"));
-    
+
     return all_tests_passed ? BITResult::PASS : BITResult::FAIL;
 }
 
@@ -3758,6 +3812,201 @@ void FlightControlComputer::exitFailsafeMode() {
 
 bool FlightControlComputer::isInFailsafeMode() const {
     return failsafe_mode_.load();
+}
+
+// DR-FCC-06: Execute deep control law BIT
+ControlLawBITReport FlightControlComputer::executeControlLawDeepBIT() {
+    AP_REQUIREMENT_TRACE("DR-FCC-06", "Execute deep control law BIT for power up verification");
+
+    if (!control_law_bit_ || !control_law_bit_->isInitialized()) {
+        ControlLawBITReport empty_report;
+        empty_report.overall_status = ControlLawBITStatus::INCONCLUSIVE;
+        empty_report.certification_summary = "Control law deep BIT not initialized";
+        return empty_report;
+    }
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Executing control law deep BIT");
+
+    ControlLawBITReport report = control_law_bit_->executeFullBIT();
+    last_control_law_bit_report_ = report;
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "DR-FCC-06: Control law deep BIT completed. Status: " +
+                std::string(report.overall_status == ControlLawBITStatus::PASS ? "PASS" : "FAIL") +
+                ", Tests: " + std::to_string(report.passed_tests) + "/" +
+                std::to_string(report.total_tests) + " passed");
+
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS,
+                     report.overall_status == ControlLawBITStatus::PASS ? 1.0 : 0.0,
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "controlLawDeepBITResult");
+
+    return report;
+}
+
+// DR-FCC-06: Execute deep actuator BIT
+ActuatorBITReport FlightControlComputer::executeActuatorDeepBIT() {
+    AP_REQUIREMENT_TRACE("DR-FCC-06", "Execute deep actuator BIT for power up verification");
+
+    if (!actuator_bit_ || !actuator_bit_->isInitialized()) {
+        ActuatorBITReport empty_report;
+        empty_report.overall_status = ActuatorBITStatus::INCONCLUSIVE;
+        empty_report.certification_summary = "Actuator deep BIT not initialized";
+        return empty_report;
+    }
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Executing actuator deep BIT");
+
+    ActuatorBITReport report = actuator_bit_->executeFullBIT();
+    last_actuator_bit_report_ = report;
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "DR-FCC-06: Actuator deep BIT completed. Status: " +
+                std::string(report.overall_status == ActuatorBITStatus::PASS ? "PASS" : "FAIL") +
+                ", Actuators: " + std::to_string(report.actuators_passed) + "/" +
+                std::to_string(report.actuators_tested) + " passed");
+
+    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS,
+                     report.overall_status == ActuatorBITStatus::PASS ? 1.0 : 0.0,
+                     MetricUnit::BOOLEAN, "FlightControlComputer", "actuatorDeepBITResult");
+
+    return report;
+}
+
+// DR-FCC-06: Generate BIT compliance report
+std::string FlightControlComputer::generateBITComplianceReport() const {
+    AP_REQUIREMENT_TRACE("DR-FCC-06", "Generate BIT compliance report for certification");
+
+    std::ostringstream report;
+
+    report << "=============================================================\n";
+    report << "          FCC BUILT IN TEST COMPLIANCE REPORT\n";
+    report << "                     [DR-FCC-06]\n";
+    report << "=============================================================\n\n";
+
+    report << "Report Generated: " << std::chrono::system_clock::to_time_t(
+        std::chrono::system_clock::now()) << "\n";
+    report << "FCC Status: " << (healthy_.load() ? "HEALTHY" : "UNHEALTHY") << "\n\n";
+
+    report << "1. CONTROL LAW DEEP BIT RESULTS\n";
+    report << "   ----------------------------\n";
+    if (last_control_law_bit_report_.total_tests > 0) {
+        report << "   Report ID: " << last_control_law_bit_report_.report_id << "\n";
+        report << "   Overall Status: ";
+        switch (last_control_law_bit_report_.overall_status) {
+            case ControlLawBITStatus::PASS: report << "PASS\n"; break;
+            case ControlLawBITStatus::FAIL: report << "FAIL\n"; break;
+            case ControlLawBITStatus::WARNING: report << "WARNING\n"; break;
+            default: report << "INCONCLUSIVE\n"; break;
+        }
+        report << "   Total Tests: " << last_control_law_bit_report_.total_tests << "\n";
+        report << "   Passed: " << last_control_law_bit_report_.passed_tests << "\n";
+        report << "   Failed: " << last_control_law_bit_report_.failed_tests << "\n";
+        report << "   Warnings: " << last_control_law_bit_report_.warning_tests << "\n";
+        report << "   Execution Time: " << std::fixed << std::setprecision(2)
+               << last_control_law_bit_report_.execution_time_ms << " ms\n";
+        report << "   DAL Requirements Met: "
+               << (last_control_law_bit_report_.meets_dal_requirements ? "YES" : "NO") << "\n";
+
+        if (!last_control_law_bit_report_.non_compliant_requirements.empty()) {
+            report << "   Non-Compliant Requirements:\n";
+            for (const auto& req : last_control_law_bit_report_.non_compliant_requirements) {
+                report << "     - " << req << "\n";
+            }
+        }
+    } else {
+        report << "   No control law BIT results available\n";
+    }
+    report << "\n";
+
+    report << "2. ACTUATOR DEEP BIT RESULTS\n";
+    report << "   -------------------------\n";
+    if (last_actuator_bit_report_.total_tests > 0) {
+        report << "   Report ID: " << last_actuator_bit_report_.report_id << "\n";
+        report << "   Overall Status: ";
+        switch (last_actuator_bit_report_.overall_status) {
+            case ActuatorBITStatus::PASS: report << "PASS\n"; break;
+            case ActuatorBITStatus::FAIL: report << "FAIL\n"; break;
+            case ActuatorBITStatus::WARNING: report << "WARNING\n"; break;
+            case ActuatorBITStatus::DEGRADED: report << "DEGRADED\n"; break;
+            default: report << "INCONCLUSIVE\n"; break;
+        }
+        report << "   Actuators Tested: " << last_actuator_bit_report_.actuators_tested << "\n";
+        report << "   Actuators Passed: " << last_actuator_bit_report_.actuators_passed << "\n";
+        report << "   Actuators Failed: " << last_actuator_bit_report_.actuators_failed << "\n";
+        report << "   Total Tests: " << last_actuator_bit_report_.total_tests << "\n";
+        report << "   Passed: " << last_actuator_bit_report_.passed_tests << "\n";
+        report << "   Failed: " << last_actuator_bit_report_.failed_tests << "\n";
+        report << "   Execution Time: " << std::fixed << std::setprecision(2)
+               << last_actuator_bit_report_.execution_time_ms << " ms\n";
+        report << "   DAL Requirements Met: "
+               << (last_actuator_bit_report_.meets_dal_requirements ? "YES" : "NO") << "\n";
+
+        if (!last_actuator_bit_report_.non_compliant_requirements.empty()) {
+            report << "   Non-Compliant Requirements:\n";
+            for (const auto& req : last_actuator_bit_report_.non_compliant_requirements) {
+                report << "     - " << req << "\n";
+            }
+        }
+    } else {
+        report << "   No actuator BIT results available\n";
+    }
+    report << "\n";
+
+    report << "3. BIT COVERAGE SUMMARY\n";
+    report << "   --------------------\n";
+    report << "   Control Law BIT Tests:\n";
+    report << "     - Gain Table Verification: " <<
+        (last_control_law_bit_report_.gain_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Stability Analysis: " <<
+        (last_control_law_bit_report_.stability_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Rate Limiting: " <<
+        (last_control_law_bit_report_.rate_limit_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Anti-Windup: " <<
+        (last_control_law_bit_report_.anti_windup_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Cross-Coupling: " <<
+        (last_control_law_bit_report_.cross_coupling_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Mode Transitions: " <<
+        (last_control_law_bit_report_.mode_transition_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Linearity: " <<
+        (last_control_law_bit_report_.linearity_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "\n";
+
+    report << "   Actuator BIT Tests:\n";
+    report << "     - Position Accuracy: " <<
+        (last_actuator_bit_report_.position_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Slew Rate: " <<
+        (last_actuator_bit_report_.slew_rate_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Force Limits: " <<
+        (last_actuator_bit_report_.force_limit_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Feedback Sensors: " <<
+        (last_actuator_bit_report_.feedback_sensor_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Communication Latency: " <<
+        (last_actuator_bit_report_.comm_latency_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Redundancy Switchover: " <<
+        (last_actuator_bit_report_.redundancy_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Failure Mode Detection: " <<
+        (last_actuator_bit_report_.failure_mode_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "     - Environmental Limits: " <<
+        (last_actuator_bit_report_.environmental_results.empty() ? "NOT RUN" : "COMPLETED") << "\n";
+    report << "\n";
+
+    report << "4. DR-FCC-06 COMPLIANCE STATUS\n";
+    report << "   ---------------------------\n";
+    bool control_law_pass = (last_control_law_bit_report_.overall_status == ControlLawBITStatus::PASS ||
+                             last_control_law_bit_report_.overall_status == ControlLawBITStatus::WARNING);
+    bool actuator_pass = (last_actuator_bit_report_.overall_status == ActuatorBITStatus::PASS ||
+                          last_actuator_bit_report_.overall_status == ActuatorBITStatus::WARNING);
+    bool overall_pass = control_law_pass && actuator_pass;
+
+    report << "   Control Law BIT: " << (control_law_pass ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
+    report << "   Actuator BIT: " << (actuator_pass ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
+    report << "   Overall DR-FCC-06: " << (overall_pass ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
+
+    report << "=============================================================\n";
+    report << "END OF BIT COMPLIANCE REPORT\n";
+    report << "=============================================================\n";
+
+    return report.str();
 }
 
 } // namespace ap
