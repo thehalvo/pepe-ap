@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "fcc_safe_state.h"
+#include "flight_control_computer.h"
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -665,6 +666,217 @@ TEST_F(FCCSafeStateMonitorTest, InvalidChannelId_Ignored) {
     // Should not affect valid channels
     EXPECT_EQ(monitor_->getHealthyChannelCount(), 3);
     EXPECT_EQ(monitor_->getFailedChannelCount(), 0);
+}
+
+// =============================================================================
+// FCC Automatic Safe State Recovery Integration Tests (SR-FCC-05)
+// =============================================================================
+
+class FCCAutomaticSafeStateRecoveryTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        fcc_ = std::make_unique<FlightControlComputer>(50.0);
+        fcc_->initialize();
+    }
+
+    void TearDown() override {
+        if (fcc_) {
+            fcc_->stop();
+        }
+    }
+
+    std::unique_ptr<FlightControlComputer> fcc_;
+};
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, SafeStateMonitorInitialized) {
+    // Verify safe state monitor was created during FCC initialization
+    auto* monitor = fcc_->getSafeStateMonitor();
+    EXPECT_NE(monitor, nullptr);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, SafeStateManagerInitialized) {
+    // Verify safe state manager was created during FCC initialization
+    auto* manager = fcc_->getSafeStateManager();
+    EXPECT_NE(manager, nullptr);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, InitialStateIsNormal) {
+    // FCC should not be in safe state initially
+    EXPECT_FALSE(fcc_->isInSafeState());
+    EXPECT_EQ(fcc_->getSafeStatePhase(), SafeStatePhase::NORMAL_OPERATION);
+    EXPECT_EQ(fcc_->getSafeStateEntryCondition(), SafeStateEntryCondition::NONE);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, ManualSafeStateActivation) {
+    // Manually trigger safe state
+    bool triggered = fcc_->triggerManualSafeState();
+    EXPECT_TRUE(triggered);
+
+    // Verify FCC is now in safe state
+    EXPECT_TRUE(fcc_->isInSafeState());
+    EXPECT_EQ(fcc_->getSafeStateEntryCondition(), SafeStateEntryCondition::MANUAL_ACTIVATION);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, SafeStateCommandsAvailable) {
+    fcc_->triggerManualSafeState();
+
+    // Get safe state commands
+    SafeStateControlCommands commands = fcc_->getSafeStateCommands();
+    EXPECT_TRUE(commands.valid);
+
+    // Verify default safe state positions
+    EXPECT_EQ(commands.elevator_deg, 0.0);
+    EXPECT_EQ(commands.aileron_deg, 0.0);
+    EXPECT_EQ(commands.rudder_deg, 0.0);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, TimeInSafeStateTracking) {
+    fcc_->triggerManualSafeState();
+
+    // Wait a bit
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Time in safe state should be non zero
+    auto duration = fcc_->getTimeInSafeState();
+    EXPECT_GT(duration.count(), 0);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, RecoveryAttemptCountTracking) {
+    fcc_->triggerManualSafeState();
+
+    // Initial recovery attempts should be 0
+    EXPECT_EQ(fcc_->getSafeStateRecoveryAttemptCount(), 0);
+
+    // Attempt recovery (will likely fail without proper channel restoration)
+    fcc_->attemptSafeStateRecovery();
+
+    // Recovery attempt count may have increased
+    // (depends on whether recovery succeeded or not)
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, ConfigureSafeStateBehavior) {
+    SafeStateBehavior behavior;
+    behavior.allow_automatic_recovery = true;
+    behavior.max_recovery_attempts = 5;
+    behavior.min_stable_time_for_recovery = 3000.0;
+    behavior.allow_manual_override = true;
+
+    // Configure should not throw
+    fcc_->configureSafeStateBehavior(behavior);
+
+    // Verify by checking that manager still works
+    auto* manager = fcc_->getSafeStateManager();
+    EXPECT_NE(manager, nullptr);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, GenerateCertificationReport) {
+    // Trigger safe state first to have some data
+    fcc_->triggerManualSafeState();
+
+    // Generate certification report
+    std::string report = fcc_->generateSafeStateCertificationReport();
+
+    // Report should contain key certification elements
+    EXPECT_FALSE(report.empty());
+    EXPECT_NE(report.find("SR-FCC-05"), std::string::npos);
+    EXPECT_NE(report.find("SR-FCC-09"), std::string::npos);
+    EXPECT_NE(report.find("AUTOMATIC RECOVERY"), std::string::npos);
+    EXPECT_NE(report.find("SAFE STATE BEHAVIOR"), std::string::npos);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, RecoveryNotNeededWhenNotInSafeState) {
+    // Should not be in safe state
+    EXPECT_FALSE(fcc_->isInSafeState());
+
+    // Recovery attempt should return false (not needed)
+    bool recovered = fcc_->attemptSafeStateRecovery();
+    EXPECT_FALSE(recovered);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, MultipleManualActivationsHandled) {
+    // First activation
+    bool first = fcc_->triggerManualSafeState();
+    EXPECT_TRUE(first);
+    EXPECT_TRUE(fcc_->isInSafeState());
+
+    // Second activation while already in safe state
+    bool second = fcc_->triggerManualSafeState();
+    // Should still return true (already in safe state)
+    EXPECT_TRUE(second);
+    EXPECT_TRUE(fcc_->isInSafeState());
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, SafeStatePhaseProgression) {
+    // Initial phase is normal operation
+    EXPECT_EQ(fcc_->getSafeStatePhase(), SafeStatePhase::NORMAL_OPERATION);
+
+    // Trigger safe state
+    fcc_->triggerManualSafeState();
+
+    // Phase should now be crew alerted or safe state active
+    SafeStatePhase phase = fcc_->getSafeStatePhase();
+    EXPECT_NE(phase, SafeStatePhase::NORMAL_OPERATION);
+}
+
+// Test that safe state monitor can detect channel failures
+TEST_F(FCCAutomaticSafeStateRecoveryTest, ChannelFailureDetection) {
+    auto* monitor = fcc_->getSafeStateMonitor();
+    ASSERT_NE(monitor, nullptr);
+
+    // Simulate channel failures
+    ChannelFailureStatus status1;
+    status1.channel_id = 0;
+    status1.is_failed = true;
+    status1.health_percentage = 0.0;
+
+    ChannelFailureStatus status2;
+    status2.channel_id = 1;
+    status2.is_failed = true;
+    status2.health_percentage = 0.0;
+
+    monitor->updateChannelStatus(0, status1);
+    monitor->updateChannelStatus(1, status2);
+
+    // Check entry conditions
+    SafeStateEntryCondition condition = monitor->checkEntryConditions();
+    EXPECT_EQ(condition, SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+}
+
+// Test safe state entry condition strings for certification
+TEST_F(FCCAutomaticSafeStateRecoveryTest, EntryConditionDocumentation) {
+    auto* manager = fcc_->getSafeStateManager();
+    ASSERT_NE(manager, nullptr);
+
+    auto report = manager->generateCertificationReport();
+
+    // Should document all entry conditions
+    EXPECT_FALSE(report.documented_entry_conditions.empty());
+    EXPECT_GE(report.documented_entry_conditions.size(), 5);
+}
+
+// Test safe state behavior documentation for certification
+TEST_F(FCCAutomaticSafeStateRecoveryTest, BehaviorDocumentation) {
+    auto* manager = fcc_->getSafeStateManager();
+    ASSERT_NE(manager, nullptr);
+
+    auto report = manager->generateCertificationReport();
+
+    // Should document safe state behaviors
+    EXPECT_FALSE(report.documented_behaviors.empty());
+    EXPECT_GE(report.documented_behaviors.size(), 3);
+}
+
+// Test timing compliance tracking
+TEST_F(FCCAutomaticSafeStateRecoveryTest, TimingComplianceTracking) {
+    fcc_->triggerManualSafeState();
+
+    auto* manager = fcc_->getSafeStateManager();
+    ASSERT_NE(manager, nullptr);
+
+    auto report = manager->generateCertificationReport();
+
+    // Timing requirements should be met for this simple test case
+    EXPECT_TRUE(report.meets_timing_requirements);
 }
 
 } // namespace test

@@ -8,6 +8,7 @@
 #include "fcc_memory_protection_controller.h"
 #include "fcc_control_law_bit.h"  // For DR-FCC-06 deep control law verification
 #include "actuator_deep_bit.h"  // For DR-FCC-06 deep actuator verification
+#include "fcc_safe_state.h"  // For SR-FCC-05 automatic safe state recovery
 #include "fep_safety_allocation.h"  // For DevelopmentAssuranceLevel [DR-FCC-04, CR-PT-05]
 #include "jitter_analysis.h"
 #include "mode_transition_fdr_logger.h"  // For DR-AFDM-02 mode transition logging
@@ -292,6 +293,102 @@ public:
      * @requirement [VR-FCC-04] Fault injection test support
      */
     bool isInFailsafeMode() const;
+
+    // =====================================================================
+    // SR-FCC-05: Automatic Safe State Recovery
+    // =====================================================================
+
+    /**
+     * @brief Check if FCC is currently in safe state
+     * @return true if in safe state
+     * @requirement [SR-FCC-05] Continue providing valid control commands from healthy channels
+     * @requirement [SR-FCC-09] Enter safe state upon multiple channel failures
+     */
+    bool isInSafeState() const;
+
+    /**
+     * @brief Attempt automatic recovery from safe state
+     *
+     * This method attempts to recover the FCC from safe state to normal
+     * operation. Recovery is only attempted when channel health has been
+     * restored and the system has been stable for the configured period.
+     *
+     * @return true if recovery was successful, false otherwise
+     *
+     * @requirement [SR-FCC-05] Continue operation without significant transient disruptions
+     */
+    bool attemptSafeStateRecovery();
+
+    /**
+     * @brief Get the current safe state phase
+     * @return Current safe state phase
+     * @requirement [SR-FCC-05] Safe state phase monitoring
+     */
+    SafeStatePhase getSafeStatePhase() const;
+
+    /**
+     * @brief Get the safe state entry condition that triggered the current safe state
+     * @return Safe state entry condition
+     * @requirement [SR-FCC-09] Safe state entry condition tracking
+     */
+    SafeStateEntryCondition getSafeStateEntryCondition() const;
+
+    /**
+     * @brief Get time spent in safe state
+     * @return Duration in safe state
+     * @requirement [SR-FCC-05] Safe state duration monitoring
+     */
+    std::chrono::steady_clock::duration getTimeInSafeState() const;
+
+    /**
+     * @brief Get the number of recovery attempts made
+     * @return Number of recovery attempts
+     * @requirement [SR-FCC-05] Recovery attempt tracking
+     */
+    int getSafeStateRecoveryAttemptCount() const;
+
+    /**
+     * @brief Get safe state monitor for direct access to monitoring functions
+     * @return Pointer to FCCSafeStateMonitor instance
+     * @requirement [SR-FCC-05] Safe state monitoring access
+     */
+    FCCSafeStateMonitor* getSafeStateMonitor() const;
+
+    /**
+     * @brief Get safe state manager for direct access to management functions
+     * @return Pointer to FCCSafeStateManager instance
+     * @requirement [SR-FCC-05] Safe state management access
+     */
+    FCCSafeStateManager* getSafeStateManager() const;
+
+    /**
+     * @brief Generate safe state certification report for SR-FCC-05 and SR-FCC-09
+     * @return Formatted certification report string
+     * @requirement [SR-FCC-05] Certification evidence
+     * @requirement [SR-FCC-09] Certification evidence
+     */
+    std::string generateSafeStateCertificationReport() const;
+
+    /**
+     * @brief Configure safe state behavior
+     * @param behavior Safe state behavior configuration
+     * @requirement [SR-FCC-05] Safe state behavior configuration
+     */
+    void configureSafeStateBehavior(const SafeStateBehavior& behavior);
+
+    /**
+     * @brief Manually trigger safe state entry (for testing or manual activation)
+     * @return true if safe state was entered
+     * @requirement [SR-FCC-09] Manual safe state activation support
+     */
+    bool triggerManualSafeState();
+
+    /**
+     * @brief Get the current safe state control commands
+     * @return Safe state control commands being applied
+     * @requirement [SR-FCC-05] Safe state command monitoring
+     */
+    SafeStateControlCommands getSafeStateCommands() const;
 
     /**
      * @brief Get the current CPU utilization
@@ -1370,6 +1467,60 @@ private:
      */
     void completeModeTransitionInternal();
 
+    /**
+     * @brief Check safe state entry conditions and enter if required [SR-FCC-05]
+     *
+     * Called each control loop iteration to check if any safe state entry
+     * conditions are met. If conditions are detected, automatically enters
+     * safe state and invokes appropriate callbacks.
+     *
+     * @requirement [SR-FCC-05] Automatic safe state entry on channel failure
+     * @requirement [SR-FCC-09] Enter safe state upon multiple channel failures
+     */
+    void checkAndEnterSafeState();
+
+    /**
+     * @brief Update safe state monitor with current channel status [SR-FCC-05]
+     *
+     * Synchronizes the safe state monitor with current channel health
+     * information from the redundancy manager.
+     *
+     * @requirement [SR-FCC-05] Safe state monitoring
+     */
+    void updateSafeStateMonitorFromChannels();
+
+    /**
+     * @brief Attempt automatic recovery when conditions allow [SR-FCC-05]
+     *
+     * Called periodically while in safe state to check if recovery
+     * conditions are met and attempt recovery if appropriate.
+     *
+     * @requirement [SR-FCC-05] Automatic safe state recovery
+     */
+    void attemptAutomaticSafeStateRecovery();
+
+    /**
+     * @brief Initialize safe state system callbacks [SR-FCC-05]
+     *
+     * Sets up the safe state manager callbacks for crew alerting,
+     * control commands, and recovery operations.
+     *
+     * @requirement [SR-FCC-05] Safe state callback initialization
+     */
+    void initializeSafeStateCallbacks();
+
+    /**
+     * @brief Safe state recovery callback implementation [SR-FCC-05]
+     *
+     * Called by FCCSafeStateManager when attempting recovery to verify
+     * that channels have been restored to healthy operation.
+     *
+     * @return true if system is ready for recovery
+     *
+     * @requirement [SR-FCC-05] Recovery verification
+     */
+    bool safeStateRecoveryCheck();
+
     // Certification manager
     std::shared_ptr<class FCCCertificationManager> certification_manager_;
 
@@ -1404,6 +1555,16 @@ private:
     std::unique_ptr<ActuatorDeepBIT> actuator_bit_;
     mutable ControlLawBITReport last_control_law_bit_report_;
     mutable ActuatorBITReport last_actuator_bit_report_;
+
+    // SR-FCC-05: Automatic safe state monitoring and recovery
+    std::unique_ptr<FCCSafeStateMonitor> safe_state_monitor_;
+    std::unique_ptr<FCCSafeStateManager> safe_state_manager_;
+    SafeStateBehavior safe_state_behavior_;
+    std::chrono::steady_clock::time_point last_safe_state_check_;
+    std::atomic<bool> safe_state_initialized_{false};
+    mutable std::atomic<uint64_t> safe_state_entry_count_{0};
+    mutable std::atomic<uint64_t> safe_state_recovery_count_{0};
+    static constexpr Milliseconds SAFE_STATE_CHECK_INTERVAL_MS = 20.0;  // Check every cycle
 
 public:
     /**

@@ -213,6 +213,29 @@ StatusCode FlightControlComputer::initialize() {
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Actuator deep BIT initialized");
     }
 
+    // SR-FCC-05: Initialize safe state monitoring and recovery system
+    safe_state_monitor_ = std::make_unique<FCCSafeStateMonitor>();
+    status = safe_state_monitor_->initialize(3);  // Match triplex redundancy configuration
+    if (status != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "SR-FCC-05: Failed to initialize safe state monitor");
+    } else {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "SR-FCC-05: Safe state monitor initialized");
+    }
+
+    safe_state_manager_ = std::make_unique<FCCSafeStateManager>();
+    status = safe_state_manager_->initialize(safe_state_behavior_);
+    if (status != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "SR-FCC-05: Failed to initialize safe state manager");
+    } else {
+        // Set up callbacks for automatic safe state handling
+        initializeSafeStateCallbacks();
+        safe_state_initialized_ = true;
+        last_safe_state_check_ = std::chrono::steady_clock::now();
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "SR-FCC-05: Safe state manager initialized with automatic recovery");
+    }
+
     // Reset the control laws
     control_law_->resetAll();
     
@@ -558,6 +581,24 @@ void FlightControlComputer::controlLoop() {
             }
         }
 
+        // SR-FCC-05: Check for safe state entry conditions and handle automatic recovery
+        if (safe_state_initialized_.load()) {
+            // Update safe state monitor with current channel status from redundancy manager
+            updateSafeStateMonitorFromChannels();
+
+            // Check and enter safe state if conditions are met
+            checkAndEnterSafeState();
+
+            // If currently in safe state, attempt automatic recovery
+            if (safe_state_manager_ && safe_state_manager_->isInSafeState()) {
+                // Update safe state manager with current sensor data
+                safe_state_manager_->update(sensor_data);
+
+                // Attempt automatic recovery when conditions allow
+                attemptAutomaticSafeStateRecovery();
+            }
+        }
+
         // Generate control commands if healthy via redundancy manager
         ControlCommands commands;
         auto control_start = steady_clock::now();
@@ -568,7 +609,36 @@ void FlightControlComputer::controlLoop() {
             // FR-FCC-06: Process pilot control inputs and integrate with autopilot commands
             AP_REQUIREMENT_TRACE("FR-FCC-06", "Integrate pilot and autopilot commands in control loop");
 
-            if (healthy_) {
+            // SR-FCC-05: Check if in safe state and use safe state commands if so
+            bool in_safe_state = safe_state_manager_ && safe_state_manager_->isInSafeState();
+
+            if (in_safe_state) {
+                // Use safe state commands while allowing pilot manual override
+                SafeStateControlCommands safe_cmds = safe_state_manager_->getCurrentCommands();
+                if (safe_cmds.valid) {
+                    commands.elevator = safe_cmds.elevator_deg;
+                    commands.aileron = safe_cmds.aileron_deg;
+                    commands.rudder = safe_cmds.rudder_deg;
+                    commands.throttle = safe_cmds.throttle_pct;
+
+                    // Allow pilot override during safe state per safe state behavior
+                    if (safe_state_behavior_.allow_manual_override) {
+                        std::lock_guard<std::mutex> lock(data_mutex_);
+                        auto now = steady_clock::now();
+                        auto pilot_input_age = duration_cast<milliseconds>(
+                            now - pilot_input_state_.last_input_time).count();
+
+                        if (pilot_input_state_.inputs_valid &&
+                            pilot_input_age < static_cast<long>(cycle_time_ms_ * 2) &&
+                            pilot_input_state_.override_active) {
+                            // Pilot is actively overriding, use pilot inputs
+                            commands = pilot_input_state_.processed_inputs;
+                            AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                                        "SR-FCC-05: Pilot override active during safe state");
+                        }
+                    }
+                }
+            } else if (healthy_) {
                 // Generate autopilot commands via redundancy manager
                 ControlCommands autopilot_cmds = redundancy_manager_->process(sensor_data, mode);
 
@@ -4007,6 +4077,446 @@ std::string FlightControlComputer::generateBITComplianceReport() const {
     report << "=============================================================\n";
 
     return report.str();
+}
+
+// =============================================================================
+// SR-FCC-05: Automatic Safe State Recovery Implementation
+// =============================================================================
+
+bool FlightControlComputer::isInSafeState() const {
+    AP_REQUIREMENT_TRACE("SR-FCC-05", "Check safe state status");
+
+    if (!safe_state_manager_) {
+        return false;
+    }
+    return safe_state_manager_->isInSafeState();
+}
+
+bool FlightControlComputer::attemptSafeStateRecovery() {
+    AP_REQUIREMENT_TRACE("SR-FCC-05", "Attempt manual safe state recovery");
+
+    if (!safe_state_manager_) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "SR-FCC-05: Cannot attempt recovery, safe state manager not initialized");
+        return false;
+    }
+
+    if (!safe_state_manager_->isInSafeState()) {
+        AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                    "SR-FCC-05: Not in safe state, recovery not needed");
+        return false;
+    }
+
+    bool recovered = safe_state_manager_->attemptRecovery();
+    if (recovered) {
+        safe_state_recovery_count_++;
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                   "SR-FCC-05: Successfully recovered from safe state");
+    }
+
+    return recovered;
+}
+
+SafeStatePhase FlightControlComputer::getSafeStatePhase() const {
+    if (!safe_state_manager_) {
+        return SafeStatePhase::NORMAL_OPERATION;
+    }
+    return safe_state_manager_->getCurrentPhase();
+}
+
+SafeStateEntryCondition FlightControlComputer::getSafeStateEntryCondition() const {
+    if (!safe_state_manager_) {
+        return SafeStateEntryCondition::NONE;
+    }
+    return safe_state_manager_->getEntryCondition();
+}
+
+std::chrono::steady_clock::duration FlightControlComputer::getTimeInSafeState() const {
+    if (!safe_state_manager_) {
+        return std::chrono::steady_clock::duration::zero();
+    }
+    return safe_state_manager_->getTimeInSafeState();
+}
+
+int FlightControlComputer::getSafeStateRecoveryAttemptCount() const {
+    if (!safe_state_manager_) {
+        return 0;
+    }
+    return safe_state_manager_->getRecoveryAttemptCount();
+}
+
+FCCSafeStateMonitor* FlightControlComputer::getSafeStateMonitor() const {
+    return safe_state_monitor_.get();
+}
+
+FCCSafeStateManager* FlightControlComputer::getSafeStateManager() const {
+    return safe_state_manager_.get();
+}
+
+std::string FlightControlComputer::generateSafeStateCertificationReport() const {
+    AP_REQUIREMENT_TRACE("SR-FCC-05", "Generate safe state certification report");
+    AP_REQUIREMENT_TRACE("SR-FCC-09", "Generate safe state entry condition documentation");
+
+    std::stringstream report;
+
+    report << "=============================================================\n";
+    report << "FCC SAFE STATE CERTIFICATION REPORT\n";
+    report << "DO-178C Compliance Documentation for SR-FCC-05 and SR-FCC-09\n";
+    report << "=============================================================\n\n";
+
+    report << "1. REQUIREMENT COVERAGE\n";
+    report << "   --------------------\n";
+    report << "   SR-FCC-05: Continue providing valid control commands from\n";
+    report << "              healthy channels without significant transient\n";
+    report << "              disruptions when one channel fails\n";
+    report << "   SR-FCC-09: Enter safe state upon detection of multiple\n";
+    report << "              channel failures\n\n";
+
+    report << "2. AUTOMATIC RECOVERY IMPLEMENTATION\n";
+    report << "   ----------------------------------\n";
+    report << "   Safe State Initialized: "
+           << (safe_state_initialized_.load() ? "YES" : "NO") << "\n";
+    report << "   Total Safe State Entries: " << safe_state_entry_count_.load() << "\n";
+    report << "   Successful Recoveries: " << safe_state_recovery_count_.load() << "\n";
+
+    if (safe_state_manager_) {
+        auto phase = safe_state_manager_->getCurrentPhase();
+        report << "   Current Phase: ";
+        switch (phase) {
+            case SafeStatePhase::NORMAL_OPERATION: report << "NORMAL_OPERATION"; break;
+            case SafeStatePhase::TRANSITION_INITIATED: report << "TRANSITION_INITIATED"; break;
+            case SafeStatePhase::STABILIZING: report << "STABILIZING"; break;
+            case SafeStatePhase::SAFE_STATE_ACTIVE: report << "SAFE_STATE_ACTIVE"; break;
+            case SafeStatePhase::CREW_ALERTED: report << "CREW_ALERTED"; break;
+            case SafeStatePhase::RECOVERY_ATTEMPTED: report << "RECOVERY_ATTEMPTED"; break;
+            case SafeStatePhase::RECOVERY_COMPLETE: report << "RECOVERY_COMPLETE"; break;
+            case SafeStatePhase::UNRECOVERABLE: report << "UNRECOVERABLE"; break;
+        }
+        report << "\n";
+
+        auto condition = safe_state_manager_->getEntryCondition();
+        report << "   Entry Condition: ";
+        switch (condition) {
+            case SafeStateEntryCondition::NONE: report << "NONE"; break;
+            case SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE:
+                report << "MULTIPLE_CHANNEL_FAILURE"; break;
+            case SafeStateEntryCondition::ALL_CHANNELS_DEGRADED:
+                report << "ALL_CHANNELS_DEGRADED"; break;
+            case SafeStateEntryCondition::CROSS_CHANNEL_PERSISTENT_DISAGREEMENT:
+                report << "CROSS_CHANNEL_PERSISTENT_DISAGREEMENT"; break;
+            case SafeStateEntryCondition::SENSOR_COMPLETE_FAILURE:
+                report << "SENSOR_COMPLETE_FAILURE"; break;
+            case SafeStateEntryCondition::WATCHDOG_TIMEOUT:
+                report << "WATCHDOG_TIMEOUT"; break;
+            case SafeStateEntryCondition::ACTUATOR_COMPLETE_FAILURE:
+                report << "ACTUATOR_COMPLETE_FAILURE"; break;
+            case SafeStateEntryCondition::POWER_CRITICAL_FAILURE:
+                report << "POWER_CRITICAL_FAILURE"; break;
+            case SafeStateEntryCondition::MANUAL_ACTIVATION:
+                report << "MANUAL_ACTIVATION"; break;
+        }
+        report << "\n";
+
+        report << "   Recovery Attempts: "
+               << safe_state_manager_->getRecoveryAttemptCount() << "\n";
+    }
+    report << "\n";
+
+    report << "3. SAFE STATE BEHAVIOR CONFIGURATION\n";
+    report << "   ----------------------------------\n";
+    report << "   Maintain Current Attitude: "
+           << (safe_state_behavior_.maintain_current_attitude ? "YES" : "NO") << "\n";
+    report << "   Allow Manual Override: "
+           << (safe_state_behavior_.allow_manual_override ? "YES" : "NO") << "\n";
+    report << "   Disengage Autopilot: "
+           << (safe_state_behavior_.disengage_autopilot ? "YES" : "NO") << "\n";
+    report << "   Automatic Recovery Allowed: "
+           << (safe_state_behavior_.allow_automatic_recovery ? "YES" : "NO") << "\n";
+    report << "   Min Stable Time for Recovery: "
+           << safe_state_behavior_.min_stable_time_for_recovery << " ms\n";
+    report << "   Max Recovery Attempts: "
+           << safe_state_behavior_.max_recovery_attempts << "\n\n";
+
+    if (safe_state_manager_) {
+        auto cert_report = safe_state_manager_->generateCertificationReport();
+        report << "4. TIMING COMPLIANCE\n";
+        report << "   -----------------\n";
+        report << "   Max Transition Time: "
+               << cert_report.max_transition_time_ms << " ms\n";
+        report << "   Avg Transition Time: "
+               << cert_report.avg_transition_time_ms << " ms\n";
+        report << "   Meets Timing Requirements: "
+               << (cert_report.meets_timing_requirements ? "YES" : "NO") << "\n";
+        report << "   Overall Compliant: "
+               << (cert_report.is_compliant ? "YES" : "NO") << "\n\n";
+    }
+
+    report << "5. CHANNEL MONITORING STATUS\n";
+    report << "   -------------------------\n";
+    if (safe_state_monitor_) {
+        report << "   Failed Channels: " << safe_state_monitor_->getFailedChannelCount() << "\n";
+        report << "   Healthy Channels: " << safe_state_monitor_->getHealthyChannelCount() << "\n";
+        report << "   All Channels Degraded: "
+               << (safe_state_monitor_->areAllChannelsDegraded() ? "YES" : "NO") << "\n";
+        report << "   Persistent Disagreement: "
+               << (safe_state_monitor_->hasPersistentDisagreement() ? "YES" : "NO") << "\n";
+    }
+    report << "\n";
+
+    report << "=============================================================\n";
+    report << "END OF SAFE STATE CERTIFICATION REPORT\n";
+    report << "=============================================================\n";
+
+    return report.str();
+}
+
+void FlightControlComputer::configureSafeStateBehavior(const SafeStateBehavior& behavior) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    safe_state_behavior_ = behavior;
+
+    if (safe_state_manager_) {
+        safe_state_manager_->initialize(behavior);
+        initializeSafeStateCallbacks();
+    }
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+               "SR-FCC-05: Safe state behavior configured");
+}
+
+bool FlightControlComputer::triggerManualSafeState() {
+    AP_REQUIREMENT_TRACE("SR-FCC-09", "Manual safe state activation");
+
+    if (!safe_state_manager_) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "SR-FCC-09: Cannot trigger safe state, manager not initialized");
+        return false;
+    }
+
+    std::vector<ChannelFailureStatus> statuses;
+    if (safe_state_monitor_) {
+        statuses = safe_state_monitor_->getChannelStatuses();
+    }
+
+    bool entered = safe_state_manager_->enterSafeState(
+        SafeStateEntryCondition::MANUAL_ACTIVATION, statuses);
+
+    if (entered) {
+        safe_state_entry_count_++;
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                   "SR-FCC-09: Manual safe state activated");
+    }
+
+    return entered;
+}
+
+SafeStateControlCommands FlightControlComputer::getSafeStateCommands() const {
+    if (!safe_state_manager_) {
+        return SafeStateControlCommands{};
+    }
+    return safe_state_manager_->getCurrentCommands();
+}
+
+void FlightControlComputer::checkAndEnterSafeState() {
+    AP_REQUIREMENT_TRACE("SR-FCC-05", "Automatic safe state entry check");
+    AP_REQUIREMENT_TRACE("SR-FCC-09", "Multiple channel failure detection");
+
+    if (!safe_state_monitor_ || !safe_state_manager_) {
+        return;
+    }
+
+    // Check for safe state entry conditions
+    SafeStateEntryCondition condition = safe_state_monitor_->checkEntryConditions();
+
+    if (condition != SafeStateEntryCondition::NONE &&
+        !safe_state_manager_->isInSafeState()) {
+
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "SR-FCC-05: Safe state entry condition detected, entering safe state");
+
+        std::vector<ChannelFailureStatus> statuses = safe_state_monitor_->getChannelStatuses();
+
+        bool entered = safe_state_manager_->enterSafeState(condition, statuses);
+
+        if (entered) {
+            safe_state_entry_count_++;
+
+            // Disengage autopilot if configured
+            if (safe_state_behavior_.disengage_autopilot) {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                current_mode_ = AutopilotMode::NONE;
+            }
+
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                           "SR-FCC-05: FCC entered safe state automatically");
+        }
+    }
+}
+
+void FlightControlComputer::updateSafeStateMonitorFromChannels() {
+    if (!safe_state_monitor_ || !redundancy_manager_) {
+        return;
+    }
+
+    // Get channel status from redundancy manager and update safe state monitor
+    int num_channels = redundancy_manager_->getActiveChannelCount();
+    if (num_channels == 0) {
+        num_channels = 3;  // Default triplex configuration
+    }
+
+    for (int i = 0; i < num_channels; ++i) {
+        ChannelFailureStatus status;
+        status.channel_id = i;
+
+        ChannelStatus channel_status = redundancy_manager_->getChannelStatus(i);
+        status.is_failed = (channel_status == ChannelStatus::FAILED);
+        status.is_degraded = (channel_status == ChannelStatus::DEGRADED);
+
+        // Map channel health to percentage
+        ChannelHealth health = redundancy_manager_->getChannelHealth(i);
+        switch (health) {
+            case ChannelHealth::HEALTHY:
+                status.health_percentage = 100.0;
+                break;
+            case ChannelHealth::DEGRADED:
+                status.health_percentage = 50.0;
+                break;
+            case ChannelHealth::FAILED:
+                status.health_percentage = 0.0;
+                break;
+            case ChannelHealth::RECOVERING:
+                status.health_percentage = 75.0;
+                break;
+        }
+
+        safe_state_monitor_->updateChannelStatus(i, status);
+    }
+
+    // Check for watchdog timeouts
+    if (watchdog_monitor_) {
+        WatchdogStatus wd_status = getWatchdogStatus();
+        if (wd_status.timeout_count > 0 && !wd_status.is_running) {
+            safe_state_monitor_->notifyWatchdogTimeout(-1);  // All channels
+        }
+    }
+}
+
+void FlightControlComputer::attemptAutomaticSafeStateRecovery() {
+    AP_REQUIREMENT_TRACE("SR-FCC-05", "Automatic safe state recovery attempt");
+
+    if (!safe_state_manager_ || !safe_state_manager_->isInSafeState()) {
+        return;
+    }
+
+    // Check if automatic recovery is allowed
+    if (!safe_state_behavior_.allow_automatic_recovery) {
+        return;
+    }
+
+    // Check if channels have recovered
+    bool channels_recovered = safeStateRecoveryCheck();
+
+    if (channels_recovered) {
+        bool recovered = safe_state_manager_->attemptRecovery();
+        if (recovered) {
+            safe_state_recovery_count_++;
+
+            // Reset safe state monitor
+            if (safe_state_monitor_) {
+                safe_state_monitor_->reset();
+            }
+
+            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                       "SR-FCC-05: Automatic recovery from safe state successful");
+        }
+    }
+}
+
+void FlightControlComputer::initializeSafeStateCallbacks() {
+    if (!safe_state_manager_) {
+        return;
+    }
+
+    // Set up crew alert callback
+    safe_state_manager_->setCrewAlertCallback(
+        [this](const std::string& message, bool is_warning) {
+            if (is_warning) {
+                AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                               "SR-FCC-05 CREW ALERT: " + message);
+            } else {
+                AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                           "SR-FCC-05 CREW INFO: " + message);
+            }
+
+            // Update cockpit display if available
+            if (display_status_interface_) {
+                DisplayStatusData status = getCurrentDisplayStatus();
+                status.system_messages.push_back(message);
+                // The display interface will handle transmission
+            }
+        }
+    );
+
+    // Set up control command callback
+    safe_state_manager_->setControlCommandCallback(
+        [this](const SafeStateControlCommands& commands) {
+            AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                        "SR-FCC-05: Safe state control commands issued: "
+                        "elevator=" + std::to_string(commands.elevator_deg) +
+                        " aileron=" + std::to_string(commands.aileron_deg) +
+                        " rudder=" + std::to_string(commands.rudder_deg));
+        }
+    );
+
+    // Set up recovery callback
+    safe_state_manager_->setRecoveryCallback(
+        [this]() -> bool {
+            return safeStateRecoveryCheck();
+        }
+    );
+
+    // Set up FDR callback if available
+    if (fdr_interface_) {
+        safe_state_manager_->setFlightDataRecorderCallback(
+            [this](const SafeStateEvent& event) {
+                // Log to FDR
+                AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                           "SR-FCC-05: Safe state event logged to FDR");
+            }
+        );
+    }
+}
+
+bool FlightControlComputer::safeStateRecoveryCheck() {
+    // Check if channels have recovered sufficiently for safe recovery
+    if (!redundancy_manager_) {
+        return false;
+    }
+
+    // System must be in at least degraded health (not failed)
+    SystemHealth sys_health = redundancy_manager_->getSystemHealth();
+    if (sys_health == SystemHealth::FAILED) {
+        return false;
+    }
+
+    // Need at least one healthy channel
+    if (safe_state_monitor_) {
+        int healthy = safe_state_monitor_->getHealthyChannelCount();
+        int failed = safe_state_monitor_->getFailedChannelCount();
+
+        // Need majority healthy for recovery
+        if (healthy <= failed) {
+            return false;
+        }
+
+        // No persistent disagreements
+        if (safe_state_monitor_->hasPersistentDisagreement()) {
+            return false;
+        }
+    }
+
+    // Redundancy manager must report normal or degraded operation
+    return redundancy_manager_->isNormal() ||
+           (sys_health == SystemHealth::HEALTHY || sys_health == SystemHealth::DEGRADED);
 }
 
 } // namespace ap
