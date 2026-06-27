@@ -4,6 +4,7 @@ set(ADVANCED_FAULT_HANDLING_SOURCES
     adaptive_reconfiguration_manager.cpp
     degraded_mode_operation.cpp
     arinc653_partition_manager.cpp
+    arinc653_health_monitor.cpp
     mpu_configuration.cpp
     time_partition_scheduler.cpp
     partition_integration_manager.cpp
@@ -14,6 +15,7 @@ set(ADVANCED_FAULT_HANDLING_HEADERS
     adaptive_reconfiguration_manager.h
     degraded_mode_operation.h
     arinc653_partition_manager.h
+    arinc653_health_monitor.h
     mpu_configuration.h
     time_partition_scheduler.h
     partition_integration_manager.h

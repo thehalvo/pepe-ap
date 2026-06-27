@@ -4,11 +4,12 @@ This module provides advanced fault handling capabilities for the autopilot syst
 
 ## Overview
 
-The Advanced Fault Handling module consists of three main components:
+The Advanced Fault Handling module consists of four main components:
 
 1. **Byzantine Fault Tolerant (BFT) Voter** - Provides consensus among redundant channels even in the presence of Byzantine faults
 2. **Adaptive Reconfiguration Manager** - Dynamically adjusts system configuration based on failures and resource constraints
 3. **Degraded Mode Operation Manager** - Manages graceful degradation of functionality when resources are limited
+4. **ARINC 653 Health Monitoring** - Active health monitoring with callback invocation, partition recovery, and watchdog support per DR-AFDM-03
 
 ## Key Features
 
@@ -46,6 +47,26 @@ The Advanced Fault Handling module consists of three main components:
 - Function prioritization and selective disabling
 - Resource-aware performance scaling
 - Pilot notifications and advisories
+
+### ARINC 653 Health Monitoring (DR-AFDM-03)
+- Active health monitoring thread that runs continuously at configurable intervals
+- Runtime health monitoring callbacks invoked when errors are detected:
+  - Deadline misses
+  - Budget overruns
+  - Watchdog timeouts
+  - Memory violations
+  - Application errors
+- Complete partition restart logic including:
+  - Stopping all running processes
+  - Clearing sampling and queuing port states
+  - Resetting execution metrics
+  - Re-initializing partition state to WARM_START or COLD_START
+  - Invoking registered restart callbacks
+- Watchdog monitoring with configurable timeout and missed kick thresholds
+- Configurable recovery actions per error type and level:
+  - IGNORE, CONFIRM, PARTITION_RESTART, WARM_RESTART, COLD_RESTART
+  - MODULE_RESTART, MODULE_SHUTDOWN for system-level errors
+- Integration with existing partition manager via IntegratedPartitionManager class
 
 ## Architecture
 
@@ -144,6 +165,92 @@ if (notification.has_value()) {
     // Display to pilot
     mgr.acknowledge_notification();
 }
+```
+
+### ARINC 653 Health Monitoring
+
+```cpp
+using namespace autopilot::arinc653;
+
+// Create integrated partition manager with health monitoring
+IntegratedPartitionManager manager;
+
+// Configure schedule
+PartitionSchedule schedule;
+schedule.major_frame_duration = std::chrono::milliseconds(100);
+schedule.schedule_windows = {
+    {0, std::chrono::milliseconds(0), std::chrono::milliseconds(25), true},
+    {1, std::chrono::milliseconds(25), std::chrono::milliseconds(25), true}
+};
+
+// Configure health monitoring
+IntegratedHealthMonitorConfig health_config;
+health_config.monitoring_period = std::chrono::milliseconds(10);
+health_config.watchdog_timeout = std::chrono::milliseconds(100);
+health_config.max_consecutive_deadline_misses = 3;
+health_config.enable_automatic_recovery = true;
+health_config.enable_watchdog = true;
+
+manager.initialize_with_health_monitoring(schedule, health_config);
+
+// Create partitions
+PartitionAttributes attrs;
+attrs.name = "FLIGHT_CONTROL";
+attrs.period = std::chrono::milliseconds(100);
+attrs.duration = std::chrono::milliseconds(20);
+
+MemoryRequirements mem_req;
+mem_req.code_size = 256 * 1024;
+mem_req.data_size = 128 * 1024;
+
+PartitionId partition_id;
+manager.create_partition(attrs, mem_req, partition_id);
+
+// Register health callback for runtime invocation
+manager.register_partition_health_callback(partition_id,
+    [](PartitionId pid, uint32_t error_code, const std::string& msg) {
+        // This callback is invoked by the health monitoring thread
+        std::cout << "Health error for partition " << pid 
+                  << ": " << msg << std::endl;
+    });
+
+// Register recovery callback
+manager.register_recovery_callback(partition_id,
+    [](PartitionId pid, uint32_t action) -> bool {
+        std::cout << "Recovery action " << action 
+                  << " for partition " << pid << std::endl;
+        return false;  // Return false to allow automatic recovery
+    });
+
+// Register watchdog
+manager.register_watchdog(partition_id, std::chrono::milliseconds(50));
+
+// Start health monitoring thread
+manager.start_health_monitoring();
+
+// During runtime, partitions should report heartbeats
+manager.kick_watchdog(partition_id);
+manager.report_partition_heartbeat(partition_id);
+
+// Update execution metrics from scheduler
+manager.update_partition_execution_metrics(partition_id,
+    std::chrono::milliseconds(5),  // execution time
+    true,                           // deadline met
+    false);                         // budget not exceeded
+
+// Query partition health
+auto health = manager.get_partition_health(partition_id);
+if (!health.is_healthy) {
+    std::cout << "Partition unhealthy: "
+              << health.consecutive_deadline_misses << " deadline misses"
+              << std::endl;
+}
+
+// Manual partition restart with full cleanup
+manager.warm_restart_partition(partition_id);
+
+// Stop health monitoring
+manager.stop_health_monitoring();
 ```
 
 ## Integration

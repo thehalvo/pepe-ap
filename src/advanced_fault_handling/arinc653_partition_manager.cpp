@@ -498,15 +498,49 @@ ErrorCode PartitionManager::restart_partition(PartitionId partition_id) {
     if (partition_id >= partitions_.size()) {
         return ErrorCode::INVALID_PARAM;
     }
-    
+
     auto& partition = partitions_[partition_id];
-    partition->attributes_.operating_mode = PartitionOperatingMode::WARM_START;
-    partition->attributes_.start_condition = PartitionStartCondition::PARTITION_RESTART;
-    
-    // Clear runtime state
-    partition->execution_time_used_ = 0;
-    partition->context_switches_ = 0;
-    
+
+    {
+        std::lock_guard<std::mutex> lock(partition->mutex_);
+
+        for (auto& process : partition->processes_) {
+            if (process) {
+                process->state = ProcessState::DORMANT;
+                process->suspended = false;
+            }
+        }
+
+        for (auto& port : partition->sampling_ports_) {
+            if (port) {
+                port->current_message.clear();
+                port->valid = false;
+            }
+        }
+
+        for (auto& port : partition->queuing_ports_) {
+            if (port) {
+                while (!port->message_queue.empty()) {
+                    port->message_queue.pop();
+                }
+            }
+        }
+
+        partition->execution_time_used_ = 0;
+        partition->context_switches_ = 0;
+        partition->deadline_misses_ = 0;
+        partition->budget_overruns_ = 0;
+
+        partition->attributes_.operating_mode = PartitionOperatingMode::WARM_START;
+        partition->attributes_.start_condition = PartitionStartCondition::PARTITION_RESTART;
+    }
+
+    partition->cv_.notify_all();
+
+    if (partition->health_monitor_callback_) {
+        partition->health_monitor_callback_(partition_id, 0);
+    }
+
     return ErrorCode::NO_ERROR;
 }
 
@@ -681,6 +715,399 @@ const PartitionSchedule& ConfigurationManager::get_partition_schedule() const {
 
 std::vector<PartitionAttributes> ConfigurationManager::get_partition_definitions() const {
     return partition_definitions_;
+}
+
+IntegratedPartitionManager::IntegratedPartitionManager()
+    : PartitionManager()
+    , health_monitoring_active_(false)
+    , shutdown_requested_(false) {
+}
+
+IntegratedPartitionManager::~IntegratedPartitionManager() {
+    stop_health_monitoring();
+}
+
+ErrorCode IntegratedPartitionManager::initialize_with_health_monitoring(
+    const PartitionSchedule& schedule,
+    const IntegratedHealthMonitorConfig& health_config) {
+
+    ErrorCode result = initialize(schedule);
+    if (result != ErrorCode::NO_ERROR) {
+        return result;
+    }
+
+    health_config_ = health_config;
+    return ErrorCode::NO_ERROR;
+}
+
+bool IntegratedPartitionManager::start_health_monitoring() {
+    if (health_monitoring_active_.load()) {
+        return true;
+    }
+
+    shutdown_requested_.store(false);
+    health_monitoring_active_.store(true);
+
+    health_monitoring_thread_ = std::thread(
+        &IntegratedPartitionManager::health_monitoring_thread_function, this);
+
+    return true;
+}
+
+bool IntegratedPartitionManager::stop_health_monitoring() {
+    if (!health_monitoring_active_.load()) {
+        return true;
+    }
+
+    shutdown_requested_.store(true);
+    health_cv_.notify_all();
+
+    if (health_monitoring_thread_.joinable()) {
+        health_monitoring_thread_.join();
+    }
+
+    health_monitoring_active_.store(false);
+    return true;
+}
+
+bool IntegratedPartitionManager::is_health_monitoring_active() const {
+    return health_monitoring_active_.load();
+}
+
+void IntegratedPartitionManager::register_partition_health_callback(
+    PartitionId partition_id, HealthCallback callback) {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+    health_callbacks_[partition_id] = std::move(callback);
+}
+
+void IntegratedPartitionManager::register_recovery_callback(
+    PartitionId partition_id, RecoveryCallback callback) {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+    recovery_callbacks_[partition_id] = std::move(callback);
+}
+
+ErrorCode IntegratedPartitionManager::restart_partition(PartitionId partition_id) {
+    return execute_partition_restart(partition_id, false) ?
+           ErrorCode::NO_ERROR : ErrorCode::NOT_AVAILABLE;
+}
+
+ErrorCode IntegratedPartitionManager::warm_restart_partition(PartitionId partition_id) {
+    return execute_partition_restart(partition_id, false) ?
+           ErrorCode::NO_ERROR : ErrorCode::NOT_AVAILABLE;
+}
+
+ErrorCode IntegratedPartitionManager::cold_restart_partition(PartitionId partition_id) {
+    return execute_partition_restart(partition_id, true) ?
+           ErrorCode::NO_ERROR : ErrorCode::NOT_AVAILABLE;
+}
+
+void IntegratedPartitionManager::report_partition_heartbeat(PartitionId partition_id) {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+
+    auto& state = partition_health_states_[partition_id];
+    state.last_heartbeat = std::chrono::steady_clock::now();
+    state.consecutive_deadline_misses = 0;
+}
+
+void IntegratedPartitionManager::update_partition_execution_metrics(
+    PartitionId partition_id,
+    SystemTime execution_time,
+    bool deadline_met,
+    bool budget_exceeded) {
+
+    std::lock_guard<std::mutex> lock(health_mutex_);
+
+    auto& state = partition_health_states_[partition_id];
+    state.last_heartbeat = std::chrono::steady_clock::now();
+    state.last_check = state.last_heartbeat;
+
+    if (!deadline_met) {
+        state.consecutive_deadline_misses++;
+        state.total_deadline_misses++;
+
+        if (state.consecutive_deadline_misses >= health_config_.max_consecutive_deadline_misses) {
+            state.is_healthy = false;
+
+            std::string msg = "Partition deadline miss threshold exceeded";
+            invoke_health_callbacks(partition_id, 1, msg);
+
+            if (health_config_.enable_automatic_recovery) {
+                auto it = recovery_callbacks_.find(partition_id);
+                bool handled = false;
+                if (it != recovery_callbacks_.end() && it->second) {
+                    handled = it->second(partition_id, 1);
+                }
+
+                if (!handled) {
+                    execute_partition_restart(partition_id, false);
+                }
+            }
+        }
+    } else {
+        state.consecutive_deadline_misses = 0;
+    }
+
+    if (budget_exceeded) {
+        state.budget_overruns++;
+
+        if (state.budget_overruns >= health_config_.max_budget_overruns_per_period) {
+            state.is_healthy = false;
+
+            std::string msg = "Partition budget overrun threshold exceeded";
+            invoke_health_callbacks(partition_id, 10, msg);
+        }
+    }
+}
+
+IntegratedPartitionManager::PartitionHealthSnapshot
+IntegratedPartitionManager::get_partition_health(PartitionId partition_id) const {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+
+    PartitionHealthSnapshot snapshot{};
+    snapshot.partition_id = partition_id;
+
+    auto it = partition_health_states_.find(partition_id);
+    if (it != partition_health_states_.end()) {
+        const auto& state = it->second;
+        snapshot.is_healthy = state.is_healthy;
+        snapshot.consecutive_deadline_misses = state.consecutive_deadline_misses;
+        snapshot.total_deadline_misses = state.total_deadline_misses;
+        snapshot.budget_overruns = state.budget_overruns;
+        snapshot.watchdog_timeouts = state.watchdog_timeouts;
+        snapshot.last_heartbeat = state.last_heartbeat;
+    } else {
+        snapshot.is_healthy = true;
+    }
+
+    return snapshot;
+}
+
+std::vector<IntegratedPartitionManager::PartitionHealthSnapshot>
+IntegratedPartitionManager::get_all_partition_health() const {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+
+    std::vector<PartitionHealthSnapshot> result;
+    result.reserve(partition_health_states_.size());
+
+    for (const auto& [id, state] : partition_health_states_) {
+        PartitionHealthSnapshot snapshot{};
+        snapshot.partition_id = id;
+        snapshot.is_healthy = state.is_healthy;
+        snapshot.consecutive_deadline_misses = state.consecutive_deadline_misses;
+        snapshot.total_deadline_misses = state.total_deadline_misses;
+        snapshot.budget_overruns = state.budget_overruns;
+        snapshot.watchdog_timeouts = state.watchdog_timeouts;
+        snapshot.last_heartbeat = state.last_heartbeat;
+        result.push_back(snapshot);
+    }
+
+    return result;
+}
+
+void IntegratedPartitionManager::register_watchdog(PartitionId partition_id,
+                                                  SystemTime timeout) {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+
+    auto& state = partition_health_states_[partition_id];
+    state.watchdog_enabled = true;
+    state.watchdog_timeout = timeout;
+    state.last_heartbeat = std::chrono::steady_clock::now();
+}
+
+void IntegratedPartitionManager::kick_watchdog(PartitionId partition_id) {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+
+    auto it = partition_health_states_.find(partition_id);
+    if (it != partition_health_states_.end()) {
+        it->second.last_heartbeat = std::chrono::steady_clock::now();
+    }
+}
+
+void IntegratedPartitionManager::health_monitoring_thread_function() {
+    while (!shutdown_requested_.load()) {
+        check_all_partition_health();
+        check_partition_watchdogs();
+
+        std::unique_lock<std::mutex> lock(health_mutex_);
+        health_cv_.wait_for(lock, health_config_.monitoring_period, [this] {
+            return shutdown_requested_.load();
+        });
+    }
+}
+
+void IntegratedPartitionManager::check_all_partition_health() {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+
+    auto now = std::chrono::steady_clock::now();
+
+    for (auto& [partition_id, state] : partition_health_states_) {
+        state.last_check = now;
+    }
+}
+
+void IntegratedPartitionManager::check_partition_watchdogs() {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+
+    auto now = std::chrono::steady_clock::now();
+
+    for (auto& [partition_id, state] : partition_health_states_) {
+        if (!state.watchdog_enabled) {
+            continue;
+        }
+
+        auto elapsed = std::chrono::duration_cast<SystemTime>(
+            now - state.last_heartbeat);
+
+        if (elapsed > state.watchdog_timeout) {
+            state.watchdog_timeouts++;
+            state.is_healthy = false;
+            state.last_heartbeat = now;
+
+            std::string msg = "Partition watchdog timeout";
+            invoke_health_callbacks(partition_id, 9, msg);
+
+            if (health_config_.enable_automatic_recovery) {
+                auto it = recovery_callbacks_.find(partition_id);
+                bool handled = false;
+                if (it != recovery_callbacks_.end() && it->second) {
+                    handled = it->second(partition_id, 9);
+                }
+
+                if (!handled) {
+                    execute_partition_restart(partition_id, false);
+                }
+            }
+        }
+    }
+}
+
+void IntegratedPartitionManager::invoke_health_callbacks(
+    PartitionId partition_id, uint32_t error_code, const std::string& message) {
+
+    auto it = health_callbacks_.find(partition_id);
+    if (it != health_callbacks_.end() && it->second) {
+        it->second(partition_id, error_code, message);
+    }
+}
+
+bool IntegratedPartitionManager::execute_partition_restart(PartitionId partition_id,
+                                                          bool cold_restart) {
+    if (partition_id >= partitions_.size()) {
+        return false;
+    }
+
+    if (!stop_all_processes(partition_id)) {
+        return false;
+    }
+
+    if (!clear_partition_ports(partition_id)) {
+        return false;
+    }
+
+    if (!reset_partition_metrics(partition_id)) {
+        return false;
+    }
+
+    if (!reinitialize_partition_state(partition_id, cold_restart)) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(health_mutex_);
+        auto it = partition_health_states_.find(partition_id);
+        if (it != partition_health_states_.end()) {
+            it->second.is_healthy = true;
+            it->second.consecutive_deadline_misses = 0;
+            it->second.budget_overruns = 0;
+            it->second.last_heartbeat = std::chrono::steady_clock::now();
+        }
+    }
+
+    return true;
+}
+
+bool IntegratedPartitionManager::stop_all_processes(PartitionId partition_id) {
+    if (partition_id >= partitions_.size()) {
+        return false;
+    }
+
+    auto& partition = partitions_[partition_id];
+    std::lock_guard<std::mutex> lock(partition->mutex_);
+
+    for (auto& process : partition->processes_) {
+        if (process) {
+            process->state = ProcessState::DORMANT;
+            process->suspended = false;
+        }
+    }
+
+    return true;
+}
+
+bool IntegratedPartitionManager::clear_partition_ports(PartitionId partition_id) {
+    if (partition_id >= partitions_.size()) {
+        return false;
+    }
+
+    auto& partition = partitions_[partition_id];
+    std::lock_guard<std::mutex> lock(partition->mutex_);
+
+    for (auto& port : partition->sampling_ports_) {
+        if (port) {
+            port->current_message.clear();
+            port->valid = false;
+        }
+    }
+
+    for (auto& port : partition->queuing_ports_) {
+        if (port) {
+            while (!port->message_queue.empty()) {
+                port->message_queue.pop();
+            }
+        }
+    }
+
+    return true;
+}
+
+bool IntegratedPartitionManager::reset_partition_metrics(PartitionId partition_id) {
+    if (partition_id >= partitions_.size()) {
+        return false;
+    }
+
+    auto& partition = partitions_[partition_id];
+    partition->execution_time_used_ = 0;
+    partition->context_switches_ = 0;
+    partition->deadline_misses_ = 0;
+    partition->budget_overruns_ = 0;
+
+    return true;
+}
+
+bool IntegratedPartitionManager::reinitialize_partition_state(PartitionId partition_id,
+                                                             bool cold) {
+    if (partition_id >= partitions_.size()) {
+        return false;
+    }
+
+    auto& partition = partitions_[partition_id];
+    std::lock_guard<std::mutex> lock(partition->mutex_);
+
+    if (cold) {
+        partition->attributes_.operating_mode = PartitionOperatingMode::COLD_START;
+        partition->attributes_.start_condition = PartitionStartCondition::HM_PARTITION_RESTART;
+    } else {
+        partition->attributes_.operating_mode = PartitionOperatingMode::WARM_START;
+        partition->attributes_.start_condition = PartitionStartCondition::PARTITION_RESTART;
+    }
+
+    partition->cv_.notify_all();
+
+    if (partition->health_monitor_callback_) {
+        partition->health_monitor_callback_(partition_id, 0);
+    }
+
+    return true;
 }
 
 }  // namespace arinc653

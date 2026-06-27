@@ -10,6 +10,7 @@ set(TEST_SOURCES
     test_adaptive_reconfiguration_manager.cpp
     test_degraded_mode_operation.cpp
     test_arinc653_partitioning.cpp
+    test_arinc653_health_monitoring.cpp
 )
 
 # Create test executable for each test file
