@@ -11,6 +11,7 @@ set(TEST_SOURCES
     test_degraded_mode_operation.cpp
     test_arinc653_partitioning.cpp
     test_arinc653_health_monitoring.cpp
+    test_partition_isolation_runtime_enforcer.cpp
 )
 
 # Create test executable for each test file

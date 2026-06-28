@@ -8,6 +8,7 @@ set(ADVANCED_FAULT_HANDLING_SOURCES
     mpu_configuration.cpp
     time_partition_scheduler.cpp
     partition_integration_manager.cpp
+    partition_isolation_runtime_enforcer.cpp
 )
 
 set(ADVANCED_FAULT_HANDLING_HEADERS
@@ -19,6 +20,7 @@ set(ADVANCED_FAULT_HANDLING_HEADERS
     mpu_configuration.h
     time_partition_scheduler.h
     partition_integration_manager.h
+    partition_isolation_runtime_enforcer.h
 )
 
 # Create the advanced fault handling library
