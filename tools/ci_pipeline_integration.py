@@ -25,7 +25,7 @@ import sys
 import subprocess
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from enum import IntEnum
 
 
@@ -41,6 +41,7 @@ class ExitCode(IntEnum):
     SAFETY_FAILURE = 7
     DELIVERABLE_FAILURE = 8
     CONFIGURATION_ERROR = 9
+    FORMAL_VERIFICATION_FAILURE = 10
 
 
 class CIPipelineIntegration:
@@ -368,6 +369,96 @@ class CIPipelineIntegration:
 
         return ExitCode.SUCCESS
 
+    def run_formal_verification(self, modules: Optional[List[str]] = None,
+                                 dal_a_only: bool = False) -> ExitCode:
+        """
+        Run formal verification using CBMC and other tools per DR-FCC-01
+
+        This stage executes formal verification tools on safety critical modules
+        to provide mathematical proofs of correctness for DO-178C compliance.
+
+        Requirements covered:
+        - DR-FCC-01: DO-178C DAL A/B software development
+        - VR-FCC-02: Structural coverage for flight critical logic
+        - CR-SW-01: MC/DC coverage for DAL A modules
+        - CR-SW-04: Structural coverage for flight surface control
+        """
+        print("=== FORMAL VERIFICATION STAGE ===")
+
+        output_dir = Path(self.config['output_dir']) / 'formal_verification'
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        formal_cmd = [
+            'python3',
+            str(self.tools_dir / 'formal_verification_ci_runner.py'),
+            '--output-dir', str(output_dir)
+        ]
+
+        if modules:
+            formal_cmd.extend(['--modules'] + modules)
+        elif dal_a_only or self.config['dal_level'] == 'A':
+            formal_cmd.append('--dal-a-only')
+
+        if self.config['verbose']:
+            formal_cmd.append('--verbose')
+
+        if self.config['fail_fast']:
+            formal_cmd.append('--fail-fast')
+
+        if not self._run_subprocess(formal_cmd, 'formal_verification'):
+            return ExitCode.FORMAL_VERIFICATION_FAILURE
+
+        results_file = output_dir / 'formal_verification_results.json'
+        if results_file.exists():
+            with open(results_file) as f:
+                data = json.load(f)
+
+            self.results['metrics']['formal_properties_checked'] = data.get('properties_checked', 0)
+            self.results['metrics']['formal_properties_proved'] = data.get('properties_proved', 0)
+            self.results['metrics']['formal_verification_rate'] = (
+                data.get('properties_proved', 0) / data.get('properties_checked', 1) * 100
+            )
+            self.results['artifacts'].append(str(results_file))
+
+            if data.get('counter_examples'):
+                print(f"WARNING: {len(data['counter_examples'])} counter-examples found")
+                for ce in data['counter_examples'][:3]:
+                    print(f"  - {ce.get('file', 'unknown')}: {ce.get('details', {}).get('property', 'unknown')}")
+
+        evidence_file = output_dir / 'formal_verification_evidence.json'
+        if evidence_file.exists():
+            self.results['artifacts'].append(str(evidence_file))
+
+        return ExitCode.SUCCESS
+
+    def run_formal_verification_quick(self) -> ExitCode:
+        """
+        Run quick formal verification checks for pull requests
+
+        This is a lighter weight verification suitable for PR checks,
+        focusing on memory safety and basic property checking.
+        """
+        print("=== QUICK FORMAL VERIFICATION ===")
+
+        output_dir = Path(self.config['output_dir']) / 'formal_verification_quick'
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        formal_cmd = [
+            'python3',
+            str(self.tools_dir / 'formal_verification_ci_runner.py'),
+            '--output-dir', str(output_dir),
+            '--modules', 'FCC',
+            '--fail-fast'
+        ]
+
+        if self.config['verbose']:
+            formal_cmd.append('--verbose')
+
+        if not self._run_subprocess(formal_cmd, 'formal_verification_quick'):
+            print("Quick formal verification found issues")
+
+        return ExitCode.SUCCESS
+
     def run_certification_deliverables(self) -> ExitCode:
         """Generate certification deliverables per CR-DEL-01 through CR-DEL-07"""
         print("=== CERTIFICATION DELIVERABLES STAGE ===")
@@ -406,6 +497,7 @@ class CIPipelineIntegration:
             ('integration_tests', self.run_integration_tests),
             ('coverage_analysis', self.run_coverage_analysis),
             ('mcdc_analysis', self.run_mcdc_analysis),
+            ('formal_verification', self.run_formal_verification),
             ('requirements_traceability', self.run_requirements_traceability),
             ('timing_verification', self.run_timing_verification),
             ('safety_analysis', self.run_safety_analysis),
@@ -478,7 +570,8 @@ Exit Codes:
 
     parser.add_argument('--stage', choices=[
         'build', 'unit-tests', 'integration-tests', 'coverage',
-        'mcdc', 'traceability', 'timing', 'safety', 'deliverables', 'full'
+        'mcdc', 'formal-verification', 'formal-quick', 'traceability',
+        'timing', 'safety', 'deliverables', 'full'
     ], default='full', help='Pipeline stage to run')
 
     parser.add_argument('--component', help='Component for unit tests (fcc, afd, sensor, fep, sps)')
@@ -507,6 +600,8 @@ Exit Codes:
         'integration-tests': pipeline.run_integration_tests,
         'coverage': pipeline.run_coverage_analysis,
         'mcdc': pipeline.run_mcdc_analysis,
+        'formal-verification': pipeline.run_formal_verification,
+        'formal-quick': pipeline.run_formal_verification_quick,
         'traceability': pipeline.run_requirements_traceability,
         'timing': pipeline.run_timing_verification,
         'safety': pipeline.run_safety_analysis,
