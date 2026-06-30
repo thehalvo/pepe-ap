@@ -11,28 +11,69 @@ namespace ap {
 // ARINC664DisplayMetrics implementation
 
 void ARINC664DisplayMetrics::reset() {
+    // Transmission metrics
     total_messages_sent = 0;
     total_bytes_sent = 0;
     failed_transmissions = 0;
     sequence_errors = 0;
     crc_errors = 0;
+
+    // Reception metrics (CR-HW-01)
+    total_messages_received = 0;
+    total_bytes_received = 0;
+    failed_receptions = 0;
+    receive_crc_errors = 0;
+    receive_sequence_errors = 0;
+    receive_parse_errors = 0;
+    receive_timeout_count = 0;
+    display_acks_received = 0;
+    pilot_inputs_received = 0;
+    mode_select_requests_received = 0;
+    warning_acks_received = 0;
+    display_status_reports_received = 0;
+
+    // Timing metrics
     average_transmission_time_us = 0.0;
     max_transmission_time_us = 0.0;
     average_jitter_us = 0.0;
     max_jitter_us = 0.0;
+    average_reception_time_us = 0.0;
+    max_reception_time_us = 0.0;
+    average_receive_latency_us = 0.0;
+    max_receive_latency_us = 0.0;
+
+    // Rate compliance
     actual_update_rate_hz = 0.0;
     rate_compliant = true;
     annunciations_within_limit = 0;
     annunciations_exceeded_limit = 0;
     annunciation_timing_compliant = true;
+
+    // Network health
     network_a_healthy = true;
     network_b_healthy = true;
     redundancy_switchovers = 0;
+
+    // Display connection
+    pfd_connected = false;
+    nd_connected = false;
+    pfd_heartbeats_received = 0;
+    nd_heartbeats_received = 0;
+    connection_timeouts = 0;
 }
 
 double ARINC664DisplayMetrics::getTransmissionSuccessRate() const {
     uint64_t total = total_messages_sent.load();
     uint64_t failed = failed_transmissions.load();
+    if (total == 0) {
+        return 1.0;
+    }
+    return static_cast<double>(total - failed) / static_cast<double>(total);
+}
+
+double ARINC664DisplayMetrics::getReceptionSuccessRate() const {
+    uint64_t total = total_messages_received.load();
+    uint64_t failed = failed_receptions.load();
     if (total == 0) {
         return 1.0;
     }
@@ -53,7 +94,9 @@ double ARINC664DisplayMetrics::getAnnunciationComplianceRate() const {
 
 ARINC664DisplayDriver::ARINC664DisplayDriver()
     : last_transmission_time_(std::chrono::steady_clock::now()),
-      last_heartbeat_time_(std::chrono::steady_clock::now()) {
+      last_heartbeat_time_(std::chrono::steady_clock::now()),
+      last_pfd_heartbeat_(std::chrono::steady_clock::now()),
+      last_nd_heartbeat_(std::chrono::steady_clock::now()) {
 }
 
 ARINC664DisplayDriver::~ARINC664DisplayDriver() {
@@ -723,6 +766,9 @@ std::string ARINC664DisplayDriver::generateComplianceReport() const {
     report << "  End System Name: " << config_.end_system_name << "\n";
     report << "  PFD Status VL ID: " << config_.vl_config.pfd_status_vl_id << "\n";
     report << "  ND Status VL ID: " << config_.vl_config.nd_status_vl_id << "\n";
+    report << "  PFD Response VL ID: " << config_.vl_config.pfd_response_vl_id << "\n";
+    report << "  ND Response VL ID: " << config_.vl_config.nd_response_vl_id << "\n";
+    report << "  MCP Input VL ID: " << config_.vl_config.mcp_input_vl_id << "\n";
     report << "  BAG Interval: " << config_.vl_config.bag_interval_us << " us\n";
     report << "  Redundancy: " << (config_.vl_config.redundancy_enabled ? "Enabled" : "Disabled") << "\n\n";
 
@@ -736,11 +782,33 @@ std::string ARINC664DisplayDriver::generateComplianceReport() const {
     report << "  Transmission Success Rate: "
            << (metrics_.getTransmissionSuccessRate() * 100.0) << "%\n\n";
 
+    report << "RECEPTION STATISTICS (CR-HW-01 Deserialization):\n";
+    report << "  Total Messages Received: " << metrics_.total_messages_received.load() << "\n";
+    report << "  Total Bytes Received: " << metrics_.total_bytes_received.load() << "\n";
+    report << "  Failed Receptions: " << metrics_.failed_receptions.load() << "\n";
+    report << "  Receive CRC Errors: " << metrics_.receive_crc_errors.load() << "\n";
+    report << "  Receive Sequence Errors: " << metrics_.receive_sequence_errors.load() << "\n";
+    report << "  Receive Parse Errors: " << metrics_.receive_parse_errors.load() << "\n";
+    report << "  Receive Timeouts: " << metrics_.receive_timeout_count.load() << "\n";
+    report << "  Reception Success Rate: "
+           << (metrics_.getReceptionSuccessRate() * 100.0) << "%\n\n";
+
+    report << "RECEIVED MESSAGE BREAKDOWN:\n";
+    report << "  Display Acknowledgments: " << metrics_.display_acks_received.load() << "\n";
+    report << "  Pilot Inputs: " << metrics_.pilot_inputs_received.load() << "\n";
+    report << "  Mode Select Requests: " << metrics_.mode_select_requests_received.load() << "\n";
+    report << "  Warning Acknowledgments: " << metrics_.warning_acks_received.load() << "\n";
+    report << "  Display Status Reports: " << metrics_.display_status_reports_received.load() << "\n\n";
+
     report << "TIMING COMPLIANCE:\n";
     report << "  Average Transmission Time: "
            << metrics_.average_transmission_time_us.load() << " us\n";
     report << "  Maximum Transmission Time: "
            << metrics_.max_transmission_time_us.load() << " us\n";
+    report << "  Average Reception Time: "
+           << metrics_.average_reception_time_us.load() << " us\n";
+    report << "  Maximum Reception Time: "
+           << metrics_.max_reception_time_us.load() << " us\n";
     report << "  Average Jitter: " << metrics_.average_jitter_us.load() << " us\n";
     report << "  Maximum Jitter: " << metrics_.max_jitter_us.load() << " us\n\n";
 
@@ -765,11 +833,20 @@ std::string ARINC664DisplayDriver::generateComplianceReport() const {
            << (metrics_.network_b_healthy.load() ? "Healthy" : "Degraded") << "\n";
     report << "  Redundancy Switchovers: " << metrics_.redundancy_switchovers.load() << "\n\n";
 
+    report << "DISPLAY CONNECTION STATUS:\n";
+    report << "  PFD Connected: " << (isPFDConnected() ? "Yes" : "No") << "\n";
+    report << "  PFD Heartbeats Received: " << metrics_.pfd_heartbeats_received.load() << "\n";
+    report << "  ND Connected: " << (isNDConnected() ? "Yes" : "No") << "\n";
+    report << "  ND Heartbeats Received: " << metrics_.nd_heartbeats_received.load() << "\n";
+    report << "  Connection Timeouts: " << metrics_.connection_timeouts.load() << "\n\n";
+
     report << "OVERALL COMPLIANCE STATUS:\n";
     bool overall_compliant = isRateCompliant() && isAnnunciationTimingCompliant() && isHealthy();
     report << "  IR-AFDM-03: " << (overall_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
     report << "  IR-FCC-04: " << (isRateCompliant() ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
     report << "  PR-AFDM-03: " << (isAnnunciationTimingCompliant() ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
+    report << "  CR-HW-01: " << (metrics_.total_messages_received.load() > 0 ||
+                                 receive_enabled_.load() ? "IMPLEMENTED" : "NOT TESTED") << "\n";
 
     report << "\nREQUIREMENTS TRACED:\n";
     report << "  IR-AFDM-03: Mode status to PFD/ND - ";
@@ -781,6 +858,11 @@ std::string ARINC664DisplayDriver::generateComplianceReport() const {
     report << "  SR-AFDM-04: Mode changes within 0.5s - ";
     report << (isAnnunciationTimingCompliant() ? "MET" : "NOT MET") << "\n";
     report << "  SR-AFDM-05: Mode integrity verification - IMPLEMENTED (CRC-16)\n";
+    report << "  CR-HW-01: Deserialization/reception capability - IMPLEMENTED\n";
+    report << "    Receive ports configured: 4 (PFD, ND, MCP, Status)\n";
+    report << "    Receive VLs configured: 4\n";
+    report << "    Message parsing: Header validation, CRC verification, payload decode\n";
+    report << "    Supported receive types: Ack, PilotInput, ModeSelect, WarningAck, Status\n";
 
     report << "\n================================================\n";
     report << "Report generated at: " << getCurrentTimeMs() << " ms\n";
@@ -907,6 +989,64 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
+    // Create receive Virtual Links (CR-HW-01 deserialization support)
+
+    // Create VL for PFD responses
+    autopilot::hal::VirtualLinkConfig pfd_rx_vl{};
+    pfd_rx_vl.vl_id = config_.vl_config.pfd_response_vl_id;
+    pfd_rx_vl.bag_usec = config_.vl_config.bag_interval_us;
+    pfd_rx_vl.max_frame_size = config_.vl_config.max_frame_size;
+    pfd_rx_vl.skew_max_usec = config_.vl_config.max_skew_us;
+    pfd_rx_vl.redundancy_enabled = config_.vl_config.redundancy_enabled;
+    pfd_rx_vl.priority = 5;
+
+    result = afdx_hal_->create_virtual_link(pfd_rx_vl);
+    if (result != autopilot::hal::HALStatus::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    // Create VL for ND responses
+    autopilot::hal::VirtualLinkConfig nd_rx_vl{};
+    nd_rx_vl.vl_id = config_.vl_config.nd_response_vl_id;
+    nd_rx_vl.bag_usec = config_.vl_config.bag_interval_us;
+    nd_rx_vl.max_frame_size = config_.vl_config.max_frame_size;
+    nd_rx_vl.skew_max_usec = config_.vl_config.max_skew_us;
+    nd_rx_vl.redundancy_enabled = config_.vl_config.redundancy_enabled;
+    nd_rx_vl.priority = 5;
+
+    result = afdx_hal_->create_virtual_link(nd_rx_vl);
+    if (result != autopilot::hal::HALStatus::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    // Create VL for MCP inputs (highest priority for pilot commands)
+    autopilot::hal::VirtualLinkConfig mcp_vl{};
+    mcp_vl.vl_id = config_.vl_config.mcp_input_vl_id;
+    mcp_vl.bag_usec = config_.vl_config.bag_interval_us / 2;
+    mcp_vl.max_frame_size = config_.vl_config.max_frame_size;
+    mcp_vl.skew_max_usec = config_.vl_config.max_skew_us;
+    mcp_vl.redundancy_enabled = config_.vl_config.redundancy_enabled;
+    mcp_vl.priority = 7;
+
+    result = afdx_hal_->create_virtual_link(mcp_vl);
+    if (result != autopilot::hal::HALStatus::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    // Create VL for display status reports
+    autopilot::hal::VirtualLinkConfig display_status_vl{};
+    display_status_vl.vl_id = config_.vl_config.display_status_vl_id;
+    display_status_vl.bag_usec = config_.vl_config.bag_interval_us;
+    display_status_vl.max_frame_size = config_.vl_config.max_frame_size;
+    display_status_vl.skew_max_usec = config_.vl_config.max_skew_us;
+    display_status_vl.redundancy_enabled = config_.vl_config.redundancy_enabled;
+    display_status_vl.priority = 4;
+
+    result = afdx_hal_->create_virtual_link(display_status_vl);
+    if (result != autopilot::hal::HALStatus::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
     return StatusCode::SUCCESS;
 }
 
@@ -985,8 +1125,77 @@ StatusCode ARINC664DisplayDriver::createPorts() {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
+    // Create receive ports (CR-HW-01 deserialization support)
+    StatusCode rx_result = createReceivePorts();
+    if (rx_result != StatusCode::SUCCESS) {
+        return rx_result;
+    }
+
     return StatusCode::SUCCESS;
 }
+
+StatusCode ARINC664DisplayDriver::createReceivePorts() {
+    if (!afdx_hal_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    // Create PFD receive port for acknowledgments and responses
+    autopilot::hal::AFDXPortConfig pfd_rx_port{};
+    pfd_rx_port.port_id = config_.port_config.pfd_rx_port;
+    pfd_rx_port.port_name = "PFD_RX";
+    pfd_rx_port.port_type = autopilot::hal::AFDXPortType::QUEUING;
+    pfd_rx_port.max_message_size = config_.vl_config.max_frame_size;
+    pfd_rx_port.queue_depth = config_.port_config.receive_queue_depth;
+    pfd_rx_port.vl_ids = {config_.vl_config.pfd_response_vl_id};
+
+    auto result = afdx_hal_->create_port(pfd_rx_port);
+    if (result != autopilot::hal::HALStatus::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    // Create ND receive port for acknowledgments and responses
+    autopilot::hal::AFDXPortConfig nd_rx_port{};
+    nd_rx_port.port_id = config_.port_config.nd_rx_port;
+    nd_rx_port.port_name = "ND_RX";
+    nd_rx_port.port_type = autopilot::hal::AFDXPortType::QUEUING;
+    nd_rx_port.max_message_size = config_.vl_config.max_frame_size;
+    nd_rx_port.queue_depth = config_.port_config.receive_queue_depth;
+    nd_rx_port.vl_ids = {config_.vl_config.nd_response_vl_id};
+
+    result = afdx_hal_->create_port(nd_rx_port);
+    if (result != autopilot::hal::HALStatus::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    // Create MCP receive port for mode selection requests
+    autopilot::hal::AFDXPortConfig mcp_rx_port{};
+    mcp_rx_port.port_id = config_.port_config.mcp_rx_port;
+    mcp_rx_port.port_name = "MCP_RX";
+    mcp_rx_port.port_type = autopilot::hal::AFDXPortType::QUEUING;
+    mcp_rx_port.max_message_size = config_.vl_config.max_frame_size;
+    mcp_rx_port.queue_depth = config_.port_config.receive_queue_depth;
+    mcp_rx_port.vl_ids = {config_.vl_config.mcp_input_vl_id};
+
+    result = afdx_hal_->create_port(mcp_rx_port);
+    if (result != autopilot::hal::HALStatus::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    // Create display status receive port
+    autopilot::hal::AFDXPortConfig status_rx_port{};
+    status_rx_port.port_id = config_.port_config.display_status_rx_port;
+    status_rx_port.port_name = "DISPLAY_STATUS_RX";
+    status_rx_port.port_type = autopilot::hal::AFDXPortType::SAMPLING;
+    status_rx_port.max_message_size = config_.vl_config.max_frame_size;
+    status_rx_port.refresh_period_usec = config_.port_config.refresh_period_us;
+    status_rx_port.vl_ids = {config_.vl_config.display_status_vl_id};
+
+    result = afdx_hal_->create_port(status_rx_port);
+    if (result != autopilot::hal::HALStatus::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    return StatusCode::SUCCESS;
 
 void ARINC664DisplayDriver::serviceLoop() {
     while (!shutdown_requested_.load()) {
@@ -1003,6 +1212,32 @@ void ARINC664DisplayDriver::serviceLoop() {
             DisplayStatusData status = status_interface_->getCurrentStatus();
             if (status.data_valid) {
                 transmitFCCStatus(status);
+            }
+        }
+
+        // Process incoming messages (CR-HW-01 deserialization)
+        if (receive_enabled_.load()) {
+            auto received = receiveMessages(std::chrono::milliseconds(0));
+            // Messages are already processed via callbacks in deserializeMessage()
+        }
+
+        // Check display connection timeouts
+        {
+            std::lock_guard<std::mutex> lock(connection_mutex_);
+            auto now = std::chrono::steady_clock::now();
+
+            auto pfd_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - last_pfd_heartbeat_);
+            if (pfd_elapsed >= DISPLAY_CONNECTION_TIMEOUT && metrics_.pfd_connected.load()) {
+                metrics_.pfd_connected = false;
+                metrics_.connection_timeouts++;
+            }
+
+            auto nd_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - last_nd_heartbeat_);
+            if (nd_elapsed >= DISPLAY_CONNECTION_TIMEOUT && metrics_.nd_connected.load()) {
+                metrics_.nd_connected = false;
+                metrics_.connection_timeouts++;
             }
         }
 
@@ -1199,6 +1434,470 @@ uint8_t ARINC664DisplayDriver::encodeMode(AutopilotMode mode) {
         case AutopilotMode::NAVIGATION:         return 19;
         default:                                return 0;
     }
+}
+
+// ===========================================================================
+// Receive/Deserialization Methods (CR-HW-01 Compliance)
+// ===========================================================================
+
+std::vector<ReceivedDisplayMessage> ARINC664DisplayDriver::receiveMessages(
+    std::chrono::milliseconds timeout) {
+
+    std::vector<ReceivedDisplayMessage> messages;
+
+    if (!running_.load() || !receive_enabled_.load()) {
+        return messages;
+    }
+
+    auto timeout_us = std::chrono::duration_cast<std::chrono::microseconds>(timeout);
+
+    // Poll all receive ports
+    std::vector<uint16_t> receive_ports = {
+        config_.port_config.pfd_rx_port,
+        config_.port_config.nd_rx_port,
+        config_.port_config.mcp_rx_port,
+        config_.port_config.display_status_rx_port
+    };
+
+    for (uint16_t port_id : receive_ports) {
+        auto msg = receiveMessage(port_id, std::chrono::milliseconds(0));
+        if (msg) {
+            messages.push_back(std::move(*msg));
+        }
+    }
+
+    return messages;
+}
+
+std::optional<ReceivedDisplayMessage> ARINC664DisplayDriver::receiveMessage(
+    uint16_t port_id,
+    std::chrono::milliseconds timeout) {
+
+    if (!running_.load() || !receive_enabled_.load()) {
+        return std::nullopt;
+    }
+
+    auto timeout_us = std::chrono::duration_cast<std::chrono::microseconds>(timeout);
+    auto raw_data = receiveRawMessage(port_id, timeout_us);
+
+    if (!raw_data) {
+        return std::nullopt;
+    }
+
+    return deserializeMessage(*raw_data);
+}
+
+std::optional<std::vector<uint8_t>> ARINC664DisplayDriver::receiveRawMessage(
+    uint16_t port_id,
+    std::chrono::microseconds timeout) {
+
+    if (!afdx_hal_) {
+        return std::nullopt;
+    }
+
+    std::lock_guard<std::mutex> lock(receive_mutex_);
+
+    auto port_config = afdx_hal_->get_port_config(port_id);
+    if (!port_config) {
+        return std::nullopt;
+    }
+
+    if (port_config->port_type == autopilot::hal::AFDXPortType::SAMPLING) {
+        return afdx_hal_->receive_sampling_message(port_id);
+    } else {
+        return afdx_hal_->receive_queuing_message(port_id, timeout);
+    }
+}
+
+ReceivedDisplayMessage ARINC664DisplayDriver::deserializeMessage(
+    const std::vector<uint8_t>& buffer) {
+
+    auto start_time = std::chrono::steady_clock::now();
+    ReceivedDisplayMessage result{};
+    result.reception_time = start_time;
+    result.crc_valid = false;
+    result.sequence_valid = false;
+    result.raw_payload = buffer;
+
+    // Parse header
+    if (!parseHeader(buffer, result.header)) {
+        metrics_.receive_parse_errors++;
+        metrics_.failed_receptions++;
+        return result;
+    }
+
+    result.type = static_cast<DisplayMessageType>(result.header.message_type);
+    result.source_display_id = result.header.source_id;
+
+    // Verify CRC
+    result.crc_valid = verifyCRC16(buffer);
+    if (!result.crc_valid) {
+        metrics_.receive_crc_errors++;
+        metrics_.failed_receptions++;
+        return result;
+    }
+
+    // Check sequence number
+    result.sequence_valid = checkSequenceNumber(
+        result.header.source_id, result.header.sequence_number);
+    if (!result.sequence_valid) {
+        metrics_.receive_sequence_errors++;
+    }
+
+    // Extract payload pointer and size
+    const uint8_t* payload_ptr = buffer.data() + DisplayMessageHeader::HEADER_SIZE;
+    size_t payload_size = result.header.payload_length;
+
+    if (DisplayMessageHeader::HEADER_SIZE + payload_size > buffer.size()) {
+        metrics_.receive_parse_errors++;
+        metrics_.failed_receptions++;
+        return result;
+    }
+
+    // Decode payload based on message type
+    bool decode_success = false;
+    switch (result.type) {
+        case DisplayMessageType::DISPLAY_ACK:
+            decode_success = decodeDisplayAck(payload_ptr, payload_size, result.payload.ack);
+            if (decode_success) {
+                metrics_.display_acks_received++;
+            }
+            break;
+
+        case DisplayMessageType::PILOT_INPUT:
+            decode_success = decodePilotInput(payload_ptr, payload_size, result.payload.pilot_input);
+            if (decode_success) {
+                metrics_.pilot_inputs_received++;
+            }
+            break;
+
+        case DisplayMessageType::MODE_SELECT_REQUEST:
+            decode_success = decodeModeSelectRequest(payload_ptr, payload_size, result.payload.mode_select);
+            if (decode_success) {
+                metrics_.mode_select_requests_received++;
+                processModeSelectRequest(result.payload.mode_select);
+            }
+            break;
+
+        case DisplayMessageType::WARNING_ACK:
+            decode_success = decodeWarningAck(payload_ptr, payload_size, result.payload.warning_ack);
+            if (decode_success) {
+                metrics_.warning_acks_received++;
+                processWarningAck(result.payload.warning_ack);
+            }
+            break;
+
+        case DisplayMessageType::DISPLAY_STATUS:
+            decode_success = decodeDisplayStatus(payload_ptr, payload_size, result.payload.display_status);
+            if (decode_success) {
+                metrics_.display_status_reports_received++;
+                // Store last status for the display
+                std::lock_guard<std::mutex> lock(display_status_mutex_);
+                if (result.payload.display_status.display_id == 0) {
+                    last_pfd_status_ = result.payload.display_status;
+                } else if (result.payload.display_status.display_id == 1) {
+                    last_nd_status_ = result.payload.display_status;
+                }
+            }
+            break;
+
+        case DisplayMessageType::BRIGHTNESS_CONTROL:
+            decode_success = decodeBrightnessControl(payload_ptr, payload_size, result.payload.brightness);
+            break;
+
+        case DisplayMessageType::RANGE_SELECT:
+            decode_success = decodeRangeSelect(payload_ptr, payload_size, result.payload.range_select);
+            break;
+
+        case DisplayMessageType::FORMAT_SELECT:
+            decode_success = decodeFormatSelect(payload_ptr, payload_size, result.payload.format_select);
+            break;
+
+        case DisplayMessageType::HEARTBEAT:
+            // Update connection status for heartbeats
+            updateDisplayConnectionStatus(result.source_display_id);
+            decode_success = true;
+            break;
+
+        default:
+            // Unknown message type - store raw payload but mark as parse error
+            metrics_.receive_parse_errors++;
+            decode_success = false;
+            break;
+    }
+
+    // Update metrics
+    auto end_time = std::chrono::steady_clock::now();
+    auto processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
+        end_time - start_time);
+
+    if (decode_success) {
+        metrics_.total_messages_received++;
+        metrics_.total_bytes_received += buffer.size();
+        updateReceiveMetrics(processing_time, true, result.type);
+
+        // Notify callbacks
+        notifyReceiveCallbacks(result);
+    } else {
+        updateReceiveMetrics(processing_time, false, result.type);
+    }
+
+    return result;
+}
+
+bool ARINC664DisplayDriver::parseHeader(const std::vector<uint8_t>& buffer,
+                                        DisplayMessageHeader& header) {
+    if (buffer.size() < DisplayMessageHeader::HEADER_SIZE) {
+        return false;
+    }
+
+    std::memcpy(&header, buffer.data(), DisplayMessageHeader::HEADER_SIZE);
+    return true;
+}
+
+bool ARINC664DisplayDriver::verifyCRC16(const std::vector<uint8_t>& buffer) {
+    if (buffer.size() < DisplayMessageHeader::HEADER_SIZE) {
+        return false;
+    }
+
+    // CRC is at offset 14-15 in header
+    uint16_t received_crc = static_cast<uint16_t>(buffer[14]) |
+                           (static_cast<uint16_t>(buffer[15]) << 8);
+
+    // Calculate CRC over header (minus CRC field) and payload
+    uint16_t calculated_crc = calculateCRC16(buffer.data(), 14);
+    if (buffer.size() > DisplayMessageHeader::HEADER_SIZE) {
+        calculated_crc = calculateCRC16(
+            buffer.data() + DisplayMessageHeader::HEADER_SIZE,
+            buffer.size() - DisplayMessageHeader::HEADER_SIZE);
+    }
+
+    return received_crc == calculated_crc;
+}
+
+bool ARINC664DisplayDriver::decodeDisplayAck(const uint8_t* buffer, size_t length,
+                                             DisplayAckPayload& payload) {
+    if (length < sizeof(DisplayAckPayload)) {
+        return false;
+    }
+    std::memcpy(&payload, buffer, sizeof(DisplayAckPayload));
+    return true;
+}
+
+bool ARINC664DisplayDriver::decodePilotInput(const uint8_t* buffer, size_t length,
+                                             PilotInputPayload& payload) {
+    if (length < sizeof(PilotInputPayload)) {
+        return false;
+    }
+    std::memcpy(&payload, buffer, sizeof(PilotInputPayload));
+    return true;
+}
+
+bool ARINC664DisplayDriver::decodeModeSelectRequest(const uint8_t* buffer, size_t length,
+                                                    ModeSelectRequestPayload& payload) {
+    if (length < sizeof(ModeSelectRequestPayload)) {
+        return false;
+    }
+    std::memcpy(&payload, buffer, sizeof(ModeSelectRequestPayload));
+    return true;
+}
+
+bool ARINC664DisplayDriver::decodeWarningAck(const uint8_t* buffer, size_t length,
+                                             WarningAckPayload& payload) {
+    if (length < sizeof(WarningAckPayload)) {
+        return false;
+    }
+    std::memcpy(&payload, buffer, sizeof(WarningAckPayload));
+    return true;
+}
+
+bool ARINC664DisplayDriver::decodeDisplayStatus(const uint8_t* buffer, size_t length,
+                                                DisplayStatusPayload& payload) {
+    if (length < sizeof(DisplayStatusPayload)) {
+        return false;
+    }
+    std::memcpy(&payload, buffer, sizeof(DisplayStatusPayload));
+    return true;
+}
+
+bool ARINC664DisplayDriver::decodeBrightnessControl(const uint8_t* buffer, size_t length,
+                                                    BrightnessControlPayload& payload) {
+    if (length < sizeof(BrightnessControlPayload)) {
+        return false;
+    }
+    std::memcpy(&payload, buffer, sizeof(BrightnessControlPayload));
+    return true;
+}
+
+bool ARINC664DisplayDriver::decodeRangeSelect(const uint8_t* buffer, size_t length,
+                                              RangeSelectPayload& payload) {
+    if (length < sizeof(RangeSelectPayload)) {
+        return false;
+    }
+    std::memcpy(&payload, buffer, sizeof(RangeSelectPayload));
+    return true;
+}
+
+bool ARINC664DisplayDriver::decodeFormatSelect(const uint8_t* buffer, size_t length,
+                                               FormatSelectPayload& payload) {
+    if (length < sizeof(FormatSelectPayload)) {
+        return false;
+    }
+    std::memcpy(&payload, buffer, sizeof(FormatSelectPayload));
+    return true;
+}
+
+bool ARINC664DisplayDriver::checkSequenceNumber(uint16_t source_id, uint32_t sequence_number) {
+    std::lock_guard<std::mutex> lock(sequence_mutex_);
+
+    auto it = last_sequence_numbers_.find(source_id);
+    if (it == last_sequence_numbers_.end()) {
+        // First message from this source
+        last_sequence_numbers_[source_id] = sequence_number;
+        return true;
+    }
+
+    uint32_t expected = it->second + 1;
+    uint32_t gap = (sequence_number > it->second) ?
+                   (sequence_number - it->second) :
+                   (sequence_number + (UINT32_MAX - it->second) + 1);
+
+    // Allow for sequence number wrap-around and small gaps
+    bool valid = (gap <= config_.vl_config.max_skew_us / 100 + 1);
+
+    it->second = sequence_number;
+    return valid;
+}
+
+void ARINC664DisplayDriver::updateDisplayConnectionStatus(uint8_t display_id) {
+    std::lock_guard<std::mutex> lock(connection_mutex_);
+    auto now = std::chrono::steady_clock::now();
+
+    if (display_id == 0) {
+        last_pfd_heartbeat_ = now;
+        metrics_.pfd_heartbeats_received++;
+        metrics_.pfd_connected = true;
+    } else if (display_id == 1) {
+        last_nd_heartbeat_ = now;
+        metrics_.nd_heartbeats_received++;
+        metrics_.nd_connected = true;
+    }
+}
+
+bool ARINC664DisplayDriver::isPFDConnected() const {
+    std::lock_guard<std::mutex> lock(connection_mutex_);
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - last_pfd_heartbeat_);
+    return elapsed < DISPLAY_CONNECTION_TIMEOUT;
+}
+
+bool ARINC664DisplayDriver::isNDConnected() const {
+    std::lock_guard<std::mutex> lock(connection_mutex_);
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - last_nd_heartbeat_);
+    return elapsed < DISPLAY_CONNECTION_TIMEOUT;
+}
+
+std::optional<DisplayStatusPayload> ARINC664DisplayDriver::getDisplayStatus(
+    uint8_t display_id) const {
+    std::lock_guard<std::mutex> lock(display_status_mutex_);
+    if (display_id == 0) {
+        return last_pfd_status_;
+    } else if (display_id == 1) {
+        return last_nd_status_;
+    }
+    return std::nullopt;
+}
+
+void ARINC664DisplayDriver::updateReceiveMetrics(
+    std::chrono::microseconds processing_time,
+    bool success,
+    DisplayMessageType msg_type) {
+
+    if (!success) {
+        return;
+    }
+
+    double processing_us = static_cast<double>(processing_time.count());
+
+    // Update average (exponential moving average)
+    double alpha = 0.1;
+    double prev_avg = metrics_.average_reception_time_us.load();
+    metrics_.average_reception_time_us = prev_avg * (1.0 - alpha) + processing_us * alpha;
+
+    // Update max
+    if (processing_us > metrics_.max_reception_time_us.load()) {
+        metrics_.max_reception_time_us = processing_us;
+    }
+}
+
+void ARINC664DisplayDriver::notifyReceiveCallbacks(const ReceivedDisplayMessage& message) {
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    for (const auto& [id, callback] : receive_callbacks_) {
+        callback(message);
+    }
+}
+
+void ARINC664DisplayDriver::processModeSelectRequest(const ModeSelectRequestPayload& request) {
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    for (const auto& [id, callback] : mode_select_callbacks_) {
+        callback(request);
+    }
+}
+
+void ARINC664DisplayDriver::processWarningAck(const WarningAckPayload& ack) {
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    for (const auto& [id, callback] : warning_ack_callbacks_) {
+        callback(ack);
+    }
+}
+
+int ARINC664DisplayDriver::registerReceiveCallback(
+    std::function<void(const ReceivedDisplayMessage&)> callback) {
+
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    int id = next_receive_callback_id_++;
+    receive_callbacks_[id] = std::move(callback);
+    return id;
+}
+
+bool ARINC664DisplayDriver::unregisterReceiveCallback(int callback_id) {
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    return receive_callbacks_.erase(callback_id) > 0;
+}
+
+int ARINC664DisplayDriver::registerModeSelectCallback(
+    std::function<void(const ModeSelectRequestPayload&)> callback) {
+
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    int id = next_receive_callback_id_++;
+    mode_select_callbacks_[id] = std::move(callback);
+    return id;
+}
+
+bool ARINC664DisplayDriver::unregisterModeSelectCallback(int callback_id) {
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    return mode_select_callbacks_.erase(callback_id) > 0;
+}
+
+int ARINC664DisplayDriver::registerWarningAckCallback(
+    std::function<void(const WarningAckPayload&)> callback) {
+
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    int id = next_receive_callback_id_++;
+    warning_ack_callbacks_[id] = std::move(callback);
+    return id;
+}
+
+bool ARINC664DisplayDriver::unregisterWarningAckCallback(int callback_id) {
+    std::lock_guard<std::mutex> lock(receive_callback_mutex_);
+    return warning_ack_callbacks_.erase(callback_id) > 0;
+}
+
+void ARINC664DisplayDriver::setReceiveEnabled(bool enable) {
+    receive_enabled_ = enable;
 }
 
 std::unique_ptr<ARINC664DisplayDriver> createARINC664DisplayDriver() {

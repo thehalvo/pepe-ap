@@ -19,8 +19,10 @@
 #include "cockpit_display_renderer.h"
 #include "hal/afdx_hal_interface.h"
 #include <chrono>
+#include <cstring>
 #include <thread>
 #include <memory>
+#include <queue>
 
 using namespace ap;
 using namespace autopilot::hal;
@@ -114,13 +116,27 @@ public:
         return HALStatus::SUCCESS;
     }
 
-    // Data reception
+    // Data reception (with injection support for CR-HW-01 testing)
     std::optional<std::vector<uint8_t>> receive_sampling_message(uint16_t port_id) override {
+        std::lock_guard<std::mutex> lock(receive_mutex_);
+        auto it = receive_queues_.find(port_id);
+        if (it != receive_queues_.end() && !it->second.empty()) {
+            auto msg = it->second.front();
+            it->second.pop();
+            return msg;
+        }
         return std::nullopt;
     }
 
     std::optional<std::vector<uint8_t>> receive_queuing_message(
         uint16_t port_id, std::chrono::microseconds timeout) override {
+        std::lock_guard<std::mutex> lock(receive_mutex_);
+        auto it = receive_queues_.find(port_id);
+        if (it != receive_queues_.end() && !it->second.empty()) {
+            auto msg = it->second.front();
+            it->second.pop();
+            return msg;
+        }
         return std::nullopt;
     }
 
@@ -260,6 +276,17 @@ public:
     size_t getVirtualLinkCount() const { return vl_configs_.size(); }
     size_t getPortCount() const { return port_configs_.size(); }
 
+    // Inject message for receive testing (CR-HW-01)
+    void injectReceivedMessage(uint16_t port_id, const std::vector<uint8_t>& data) {
+        std::lock_guard<std::mutex> lock(receive_mutex_);
+        receive_queues_[port_id].push(data);
+    }
+
+    void clearReceiveQueues() {
+        std::lock_guard<std::mutex> lock(receive_mutex_);
+        receive_queues_.clear();
+    }
+
 private:
     AFDXEndSystemConfig es_config_;
     std::unordered_map<uint16_t, VirtualLinkConfig> vl_configs_;
@@ -270,6 +297,10 @@ private:
     uint64_t messages_sent_ = 0;
     uint64_t bytes_sent_ = 0;
     std::vector<uint8_t> last_message_;
+
+    // Receive queue for injected messages (CR-HW-01 testing)
+    mutable std::mutex receive_mutex_;
+    std::unordered_map<uint16_t, std::queue<std::vector<uint8_t>>> receive_queues_;
 };
 
 /**
@@ -862,6 +893,418 @@ TEST_F(CockpitDisplayRendererTest, CurrentDisplayedModes) {
     // Initially should be NONE
     EXPECT_EQ(lateral, AutopilotMode::NONE);
     EXPECT_EQ(vertical, AutopilotMode::NONE);
+}
+
+// ===========================================================================
+// CR-HW-01 Deserialization Tests
+// ===========================================================================
+
+/**
+ * @brief Helper to create a valid message buffer with header and CRC
+ */
+static std::vector<uint8_t> createTestMessage(DisplayMessageType type,
+                                              const void* payload,
+                                              size_t payload_size,
+                                              uint32_t sequence = 1,
+                                              uint16_t source_id = 0) {
+    std::vector<uint8_t> buffer(DisplayMessageHeader::HEADER_SIZE + payload_size);
+
+    DisplayMessageHeader header{};
+    header.message_type = static_cast<uint8_t>(type);
+    header.message_version = 1;
+    header.payload_length = static_cast<uint16_t>(payload_size);
+    header.sequence_number = sequence;
+    header.timestamp_ms = 12345;
+    header.source_id = source_id;
+    header.crc16 = 0;
+
+    std::memcpy(buffer.data(), &header, DisplayMessageHeader::HEADER_SIZE);
+    if (payload && payload_size > 0) {
+        std::memcpy(buffer.data() + DisplayMessageHeader::HEADER_SIZE, payload, payload_size);
+    }
+
+    // Calculate and set CRC (simplified for test; mirrors driver calculation)
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < 14; ++i) {
+        crc ^= static_cast<uint16_t>(buffer[i]) << 8;
+        for (int j = 0; j < 8; ++j) {
+            if (crc & 0x8000) {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc = crc << 1;
+            }
+        }
+    }
+    for (size_t i = DisplayMessageHeader::HEADER_SIZE; i < buffer.size(); ++i) {
+        crc ^= static_cast<uint16_t>(buffer[i]) << 8;
+        for (int j = 0; j < 8; ++j) {
+            if (crc & 0x8000) {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc = crc << 1;
+            }
+        }
+    }
+    buffer[14] = static_cast<uint8_t>(crc & 0xFF);
+    buffer[15] = static_cast<uint8_t>((crc >> 8) & 0xFF);
+
+    return buffer;
+}
+
+/**
+ * @test Verify receive ports are created during initialization (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, InitializationCreatesReceivePorts) {
+    StatusCode result = driver_->initialize(config_, mock_hal_);
+    ASSERT_EQ(result, StatusCode::SUCCESS);
+
+    // Verify receive ports are created (4 receive ports)
+    EXPECT_GE(mock_hal_->getPortCount(), 9);  // 5 TX + 4 RX ports
+}
+
+/**
+ * @test Verify deserialization of display acknowledgment message (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, DeserializeDisplayAck) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    // Create a display ack payload
+    DisplayAckPayload ack{};
+    ack.ack_type = 1;
+    ack.acked_message_type = static_cast<uint8_t>(DisplayMessageType::PFD_AUTOPILOT_STATUS);
+    ack.acked_sequence_number = 42;
+    ack.ack_timestamp_ms = 12345;
+    ack.display_id = 0;  // PFD
+    ack.status = 0;  // Success
+
+    auto buffer = createTestMessage(DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack), 1, 0);
+
+    // Inject into mock HAL
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+
+    // Receive and deserialize
+    auto messages = driver_->receiveMessages(std::chrono::milliseconds(10));
+    ASSERT_EQ(messages.size(), 1);
+
+    EXPECT_EQ(messages[0].type, DisplayMessageType::DISPLAY_ACK);
+    EXPECT_TRUE(messages[0].crc_valid);
+    EXPECT_EQ(messages[0].payload.ack.acked_sequence_number, 42u);
+    EXPECT_EQ(messages[0].payload.ack.display_id, 0);
+}
+
+/**
+ * @test Verify deserialization of mode select request (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, DeserializeModeSelectRequest) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    // Create a mode select request
+    ModeSelectRequestPayload request{};
+    request.requested_mode = 1;  // ALTITUDE_HOLD
+    request.target_type = 1;     // Vertical
+    request.action = 0;          // Engage
+    request.target_altitude_ft = 35000;
+    request.timestamp_ms = 12345;
+
+    auto buffer = createTestMessage(DisplayMessageType::MODE_SELECT_REQUEST,
+                                   &request, sizeof(request), 1, 0);
+
+    mock_hal_->injectReceivedMessage(config_.port_config.mcp_rx_port, buffer);
+
+    auto messages = driver_->receiveMessages(std::chrono::milliseconds(10));
+    ASSERT_EQ(messages.size(), 1);
+
+    EXPECT_EQ(messages[0].type, DisplayMessageType::MODE_SELECT_REQUEST);
+    EXPECT_TRUE(messages[0].crc_valid);
+    EXPECT_EQ(messages[0].payload.mode_select.target_altitude_ft, 35000u);
+    EXPECT_EQ(messages[0].payload.mode_select.action, 0);
+}
+
+/**
+ * @test Verify mode select callback is invoked (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, ModeSelectCallbackInvoked) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    bool callback_invoked = false;
+    uint8_t received_mode = 255;
+
+    int callback_id = driver_->registerModeSelectCallback(
+        [&](const ModeSelectRequestPayload& req) {
+            callback_invoked = true;
+            received_mode = req.requested_mode;
+        });
+
+    EXPECT_GT(callback_id, 0);
+
+    ModeSelectRequestPayload request{};
+    request.requested_mode = 2;  // HEADING_HOLD
+
+    auto buffer = createTestMessage(DisplayMessageType::MODE_SELECT_REQUEST,
+                                   &request, sizeof(request), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.mcp_rx_port, buffer);
+
+    driver_->receiveMessages(std::chrono::milliseconds(10));
+
+    EXPECT_TRUE(callback_invoked);
+    EXPECT_EQ(received_mode, 2);
+
+    driver_->unregisterModeSelectCallback(callback_id);
+}
+
+/**
+ * @test Verify deserialization of warning acknowledgment (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, DeserializeWarningAck) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    WarningAckPayload ack{};
+    ack.warning_type = 1;
+    ack.ack_action = 0;  // Acknowledge
+    ack.warning_timestamp_ms = 10000;
+    ack.ack_timestamp_ms = 10500;
+    std::strncpy(ack.warning_text, "STALL", 15);
+    ack.pilot_id = 1;
+
+    auto buffer = createTestMessage(DisplayMessageType::WARNING_ACK,
+                                   &ack, sizeof(ack), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+
+    auto messages = driver_->receiveMessages(std::chrono::milliseconds(10));
+    ASSERT_EQ(messages.size(), 1);
+
+    EXPECT_EQ(messages[0].type, DisplayMessageType::WARNING_ACK);
+    EXPECT_TRUE(messages[0].crc_valid);
+    EXPECT_EQ(messages[0].payload.warning_ack.ack_action, 0);
+    EXPECT_EQ(std::string(messages[0].payload.warning_ack.warning_text), "STALL");
+}
+
+/**
+ * @test Verify deserialization of display status report (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, DeserializeDisplayStatus) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    DisplayStatusPayload status{};
+    status.display_id = 0;  // PFD
+    status.hardware_status = 1;
+    status.rendering_status = 1;
+    status.communication_status = 1;
+    status.temperature_c = 45.5f;
+    status.brightness_level = 80;
+    status.uptime_sec = 3600;
+    status.error_count = 0;
+
+    auto buffer = createTestMessage(DisplayMessageType::DISPLAY_STATUS,
+                                   &status, sizeof(status), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.display_status_rx_port, buffer);
+
+    auto messages = driver_->receiveMessages(std::chrono::milliseconds(10));
+    ASSERT_EQ(messages.size(), 1);
+
+    EXPECT_EQ(messages[0].type, DisplayMessageType::DISPLAY_STATUS);
+    EXPECT_TRUE(messages[0].crc_valid);
+    EXPECT_EQ(messages[0].payload.display_status.display_id, 0);
+    EXPECT_NEAR(messages[0].payload.display_status.temperature_c, 45.5f, 0.1f);
+    EXPECT_EQ(messages[0].payload.display_status.brightness_level, 80);
+
+    // Verify status is stored
+    auto stored_status = driver_->getDisplayStatus(0);
+    ASSERT_TRUE(stored_status.has_value());
+    EXPECT_EQ(stored_status->brightness_level, 80);
+}
+
+/**
+ * @test Verify receive callback is invoked for all messages (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, ReceiveCallbackInvoked) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    int messages_received = 0;
+    DisplayMessageType last_type = DisplayMessageType::HEARTBEAT;
+
+    int callback_id = driver_->registerReceiveCallback(
+        [&](const ReceivedDisplayMessage& msg) {
+            messages_received++;
+            last_type = msg.type;
+        });
+
+    DisplayAckPayload ack{};
+    ack.ack_type = 1;
+
+    auto buffer = createTestMessage(DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+
+    driver_->receiveMessages(std::chrono::milliseconds(10));
+
+    EXPECT_EQ(messages_received, 1);
+    EXPECT_EQ(last_type, DisplayMessageType::DISPLAY_ACK);
+
+    driver_->unregisterReceiveCallback(callback_id);
+}
+
+/**
+ * @test Verify receive can be disabled (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, ReceiveCanBeDisabled) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    // Disable receiving
+    driver_->setReceiveEnabled(false);
+    EXPECT_FALSE(driver_->isReceiveEnabled());
+
+    DisplayAckPayload ack{};
+    auto buffer = createTestMessage(DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+
+    auto messages = driver_->receiveMessages(std::chrono::milliseconds(10));
+    EXPECT_EQ(messages.size(), 0);
+
+    // Re-enable receiving
+    driver_->setReceiveEnabled(true);
+    EXPECT_TRUE(driver_->isReceiveEnabled());
+}
+
+/**
+ * @test Verify CRC validation rejects corrupted messages (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, CRCValidationRejectsCorruptedMessages) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    DisplayAckPayload ack{};
+    auto buffer = createTestMessage(DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack), 1, 0);
+
+    // Corrupt the CRC
+    buffer[14] ^= 0xFF;
+
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+
+    auto messages = driver_->receiveMessages(std::chrono::milliseconds(10));
+    ASSERT_EQ(messages.size(), 1);
+    EXPECT_FALSE(messages[0].crc_valid);
+
+    // Check metrics
+    auto metrics = driver_->getMetrics();
+    EXPECT_GT(metrics.receive_crc_errors.load(), 0);
+}
+
+/**
+ * @test Verify receive metrics tracking (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, ReceiveMetricsTracking) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    // Send multiple valid messages
+    for (int i = 0; i < 5; ++i) {
+        DisplayAckPayload ack{};
+        ack.acked_sequence_number = i;
+        auto buffer = createTestMessage(DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack), i, 0);
+        mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+    }
+
+    driver_->receiveMessages(std::chrono::milliseconds(10));
+
+    auto metrics = driver_->getMetrics();
+    EXPECT_GE(metrics.total_messages_received.load(), 5);
+    EXPECT_GE(metrics.display_acks_received.load(), 5);
+    EXPECT_GT(metrics.total_bytes_received.load(), 0);
+}
+
+/**
+ * @test Verify compliance report includes receive statistics (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, ComplianceReportIncludesReceiveStats) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    // Send a message to get some stats
+    DisplayAckPayload ack{};
+    auto buffer = createTestMessage(DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+    driver_->receiveMessages(std::chrono::milliseconds(10));
+
+    std::string report = driver_->generateComplianceReport();
+
+    EXPECT_NE(report.find("CR-HW-01"), std::string::npos);
+    EXPECT_NE(report.find("RECEPTION STATISTICS"), std::string::npos);
+    EXPECT_NE(report.find("Display Acknowledgments"), std::string::npos);
+    EXPECT_NE(report.find("Deserialization"), std::string::npos);
+}
+
+/**
+ * @test Verify PFD connection status tracking (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, PFDConnectionStatusTracking) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    // Initially not connected
+    EXPECT_FALSE(driver_->isPFDConnected());
+
+    // Send a heartbeat from PFD
+    std::vector<uint8_t> heartbeat_payload(12, 0);  // Simple heartbeat data
+    auto buffer = createTestMessage(DisplayMessageType::HEARTBEAT,
+                                   heartbeat_payload.data(), heartbeat_payload.size(), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+    driver_->receiveMessages(std::chrono::milliseconds(10));
+
+    // Now should be connected
+    EXPECT_TRUE(driver_->isPFDConnected());
+
+    auto metrics = driver_->getMetrics();
+    EXPECT_GT(metrics.pfd_heartbeats_received.load(), 0);
+}
+
+/**
+ * @test Verify pilot input deserialization (CR-HW-01)
+ * @requirement CR-HW-01
+ */
+TEST_F(ARINC664DisplayDriverTest, DeserializePilotInput) {
+    driver_->initialize(config_, mock_hal_);
+    driver_->start();
+
+    PilotInputPayload input{};
+    input.input_type = 2;      // Knob
+    input.input_source = 0;    // PFD
+    input.input_code = 100;    // Heading bug
+    input.input_value = 270;   // 270 degrees
+    input.timestamp_ms = 12345;
+
+    auto buffer = createTestMessage(DisplayMessageType::PILOT_INPUT,
+                                   &input, sizeof(input), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+
+    auto messages = driver_->receiveMessages(std::chrono::milliseconds(10));
+    ASSERT_EQ(messages.size(), 1);
+
+    EXPECT_EQ(messages[0].type, DisplayMessageType::PILOT_INPUT);
+    EXPECT_TRUE(messages[0].crc_valid);
+    EXPECT_EQ(messages[0].payload.pilot_input.input_type, 2);
+    EXPECT_EQ(messages[0].payload.pilot_input.input_value, 270);
+
+    auto metrics = driver_->getMetrics();
+    EXPECT_GE(metrics.pilot_inputs_received.load(), 1);
 }
 
 int main(int argc, char** argv) {

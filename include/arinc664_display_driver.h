@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -24,6 +25,7 @@ namespace ap {
  * for display data transmission with guaranteed bandwidth allocation.
  */
 struct DisplayVirtualLinkConfig {
+    // Transmit Virtual Links (FCC to displays)
     uint16_t pfd_status_vl_id = 1001;        // PFD status data Virtual Link
     uint16_t pfd_graphics_vl_id = 1002;      // PFD graphics commands Virtual Link
     uint16_t nd_status_vl_id = 1003;         // ND status data Virtual Link
@@ -31,6 +33,12 @@ struct DisplayVirtualLinkConfig {
     uint16_t mode_annunciation_vl_id = 1005; // Mode annunciation Virtual Link
     uint16_t warning_vl_id = 1006;           // Warning/caution Virtual Link
     uint16_t fcc_health_vl_id = 1007;        // FCC health status Virtual Link
+
+    // Receive Virtual Links (displays to FCC) per CR-HW-01
+    uint16_t pfd_response_vl_id = 1101;      // PFD response/ack Virtual Link
+    uint16_t nd_response_vl_id = 1102;       // ND response/ack Virtual Link
+    uint16_t mcp_input_vl_id = 1103;         // Mode Control Panel input Virtual Link
+    uint16_t display_status_vl_id = 1104;    // Display status report Virtual Link
 
     uint32_t bag_interval_us = 8000;         // Bandwidth Allocation Gap (8ms for 10Hz)
     uint16_t max_frame_size = 1471;          // Maximum UDP payload per ARINC 664
@@ -42,16 +50,23 @@ struct DisplayVirtualLinkConfig {
  * @brief ARINC 664 port identifiers for display communication
  */
 struct DisplayPortConfig {
+    // Transmit ports
     uint16_t pfd_tx_port = 5001;             // PFD transmit port
-    uint16_t pfd_rx_port = 5002;             // PFD receive port (acknowledgments)
     uint16_t nd_tx_port = 5003;              // ND transmit port
-    uint16_t nd_rx_port = 5004;              // ND receive port (acknowledgments)
     uint16_t annunciation_tx_port = 5005;    // Mode annunciation transmit port
     uint16_t warning_tx_port = 5006;         // Warning transmit port
     uint16_t health_tx_port = 5007;          // Health status transmit port
 
+    // Receive ports (CR-HW-01 deserialization support)
+    uint16_t pfd_rx_port = 5002;             // PFD receive port (acknowledgments, status)
+    uint16_t nd_rx_port = 5004;              // ND receive port (acknowledgments, status)
+    uint16_t mcp_rx_port = 5008;             // MCP mode selection receive port
+    uint16_t display_status_rx_port = 5009;  // Display health status receive port
+
     uint32_t refresh_period_us = 100000;     // 100ms (10Hz) refresh period
     uint16_t queue_depth = 4;                // Message queue depth for reliability
+    uint16_t receive_queue_depth = 8;        // Receive queue depth for buffering
+    std::chrono::microseconds receive_timeout{1000};  // Default receive timeout
 };
 
 /**
@@ -76,7 +91,17 @@ enum class DisplayMessageType : uint8_t {
     WARNING_ALERT = 0x30,              // Warning/caution alerts
     SYSTEM_HEALTH = 0x40,              // FCC health status
     DISPLAY_SYNC = 0xF0,               // Display synchronization
-    HEARTBEAT = 0xFF                   // Heartbeat for connection monitoring
+    HEARTBEAT = 0xFF,                  // Heartbeat for connection monitoring
+
+    // Receive message types (from display units to FCC)
+    DISPLAY_ACK = 0x80,                // Acknowledgment from display
+    PILOT_INPUT = 0x81,                // Pilot control inputs via display
+    MODE_SELECT_REQUEST = 0x82,        // Mode selection request from MCP
+    WARNING_ACK = 0x83,                // Warning acknowledgment from crew
+    DISPLAY_STATUS = 0x84,             // Display unit status report
+    BRIGHTNESS_CONTROL = 0x85,         // Display brightness setting
+    RANGE_SELECT = 0x86,               // ND range selection
+    FORMAT_SELECT = 0x87               // ND format/mode selection
 };
 
 /**
@@ -182,6 +207,135 @@ struct ModeAnnunciationPayload {
 };
 
 /**
+ * @brief Display acknowledgment payload (received from display units)
+ */
+struct DisplayAckPayload {
+    uint8_t ack_type;                  // Type of acknowledgment
+    uint8_t acked_message_type;        // Type of message being acknowledged
+    uint32_t acked_sequence_number;    // Sequence number being acknowledged
+    uint32_t ack_timestamp_ms;         // When acknowledgment was generated
+    uint8_t display_id;                // Which display sent the ack (0=PFD, 1=ND)
+    uint8_t status;                    // 0=success, other=error code
+    uint8_t reserved[2];
+};
+
+/**
+ * @brief Pilot input payload (received via display touch or controls)
+ */
+struct PilotInputPayload {
+    uint8_t input_type;                // Type of input (touch, knob, button)
+    uint8_t input_source;              // Which display or control panel
+    uint16_t input_code;               // Input identifier
+    int32_t input_value;               // Input value (knob position, selection, etc.)
+    uint32_t timestamp_ms;             // When input occurred
+    uint8_t modifier_flags;            // Shift/alt/etc modifier state
+    uint8_t reserved[3];
+};
+
+/**
+ * @brief Mode selection request payload (from Mode Control Panel)
+ */
+struct ModeSelectRequestPayload {
+    uint8_t requested_mode;            // Requested autopilot mode
+    uint8_t target_type;               // 0=lateral, 1=vertical, 2=both
+    uint8_t action;                    // 0=engage, 1=disengage, 2=arm, 3=disarm
+    uint8_t priority;                  // Request priority
+    uint32_t target_altitude_ft;       // For altitude modes
+    uint16_t target_heading_deg;       // For heading modes
+    int16_t target_vs_fpm;             // For vertical speed modes
+    uint16_t target_speed_kts;         // For speed modes
+    uint32_t timestamp_ms;             // Request timestamp
+    uint8_t reserved[2];
+};
+
+/**
+ * @brief Warning acknowledgment payload (from crew)
+ */
+struct WarningAckPayload {
+    uint8_t warning_type;              // Type of warning being acknowledged
+    uint8_t ack_action;                // 0=acknowledge, 1=inhibit, 2=cancel
+    uint32_t warning_timestamp_ms;     // Original warning timestamp
+    uint32_t ack_timestamp_ms;         // When acknowledgment occurred
+    char warning_text[16];             // Warning text being acknowledged
+    uint8_t pilot_id;                  // Which crew member acknowledged
+    uint8_t reserved[3];
+};
+
+/**
+ * @brief Display unit status payload (display health report)
+ */
+struct DisplayStatusPayload {
+    uint8_t display_id;                // Display identifier (0=PFD, 1=ND, etc.)
+    uint8_t hardware_status;           // Hardware health status
+    uint8_t rendering_status;          // Rendering pipeline status
+    uint8_t communication_status;      // Communication link status
+    float temperature_c;               // Display temperature in Celsius
+    uint8_t brightness_level;          // Current brightness (0 to 100)
+    uint8_t active_format;             // Currently active display format
+    uint32_t uptime_sec;               // Display uptime in seconds
+    uint32_t error_count;              // Accumulated error count
+    uint16_t last_error_code;          // Most recent error code
+    uint8_t reserved[2];
+};
+
+/**
+ * @brief Brightness control payload
+ */
+struct BrightnessControlPayload {
+    uint8_t display_id;                // Target display
+    uint8_t brightness_level;          // Requested brightness (0 to 100)
+    uint8_t auto_adjust_enabled;       // Automatic brightness adjustment
+    uint8_t reserved;
+    uint32_t timestamp_ms;
+};
+
+/**
+ * @brief ND range selection payload
+ */
+struct RangeSelectPayload {
+    uint8_t display_id;                // Target display
+    uint8_t range_setting;             // Range enum value
+    uint16_t range_nm;                 // Range in nautical miles
+    uint32_t timestamp_ms;
+};
+
+/**
+ * @brief ND format selection payload
+ */
+struct FormatSelectPayload {
+    uint8_t display_id;                // Target display
+    uint8_t format;                    // Format enum (ARC, ROSE, MAP, PLAN)
+    uint8_t overlay_flags;             // Weather, terrain, traffic overlays
+    uint8_t reserved;
+    uint32_t timestamp_ms;
+};
+
+/**
+ * @brief Received message container with parsed data
+ */
+struct ReceivedDisplayMessage {
+    DisplayMessageHeader header;
+    DisplayMessageType type;
+    TimePoint reception_time;
+    bool crc_valid;
+    bool sequence_valid;
+    uint16_t source_display_id;
+
+    union {
+        DisplayAckPayload ack;
+        PilotInputPayload pilot_input;
+        ModeSelectRequestPayload mode_select;
+        WarningAckPayload warning_ack;
+        DisplayStatusPayload display_status;
+        BrightnessControlPayload brightness;
+        RangeSelectPayload range_select;
+        FormatSelectPayload format_select;
+    } payload;
+
+    std::vector<uint8_t> raw_payload;
+};
+
+/**
  * @brief Display driver configuration
  */
 struct ARINC664DisplayConfig {
@@ -221,11 +375,33 @@ struct ARINC664DisplayMetrics {
     std::atomic<uint64_t> sequence_errors{0};
     std::atomic<uint64_t> crc_errors{0};
 
+    // Reception statistics (CR-HW-01 deserialization metrics)
+    std::atomic<uint64_t> total_messages_received{0};
+    std::atomic<uint64_t> total_bytes_received{0};
+    std::atomic<uint64_t> failed_receptions{0};
+    std::atomic<uint64_t> receive_crc_errors{0};
+    std::atomic<uint64_t> receive_sequence_errors{0};
+    std::atomic<uint64_t> receive_parse_errors{0};
+    std::atomic<uint64_t> receive_timeout_count{0};
+
+    // Per message type receive counters
+    std::atomic<uint64_t> display_acks_received{0};
+    std::atomic<uint64_t> pilot_inputs_received{0};
+    std::atomic<uint64_t> mode_select_requests_received{0};
+    std::atomic<uint64_t> warning_acks_received{0};
+    std::atomic<uint64_t> display_status_reports_received{0};
+
     // Timing statistics
     std::atomic<double> average_transmission_time_us{0.0};
     std::atomic<double> max_transmission_time_us{0.0};
     std::atomic<double> average_jitter_us{0.0};
     std::atomic<double> max_jitter_us{0.0};
+
+    // Reception timing statistics
+    std::atomic<double> average_reception_time_us{0.0};
+    std::atomic<double> max_reception_time_us{0.0};
+    std::atomic<double> average_receive_latency_us{0.0};
+    std::atomic<double> max_receive_latency_us{0.0};
 
     // Rate compliance (IR-FCC-04)
     std::atomic<double> actual_update_rate_hz{0.0};
@@ -241,8 +417,16 @@ struct ARINC664DisplayMetrics {
     std::atomic<bool> network_b_healthy{true};
     std::atomic<uint64_t> redundancy_switchovers{0};
 
+    // Display connection status
+    std::atomic<bool> pfd_connected{false};
+    std::atomic<bool> nd_connected{false};
+    std::atomic<uint64_t> pfd_heartbeats_received{0};
+    std::atomic<uint64_t> nd_heartbeats_received{0};
+    std::atomic<uint64_t> connection_timeouts{0};
+
     void reset();
     double getTransmissionSuccessRate() const;
+    double getReceptionSuccessRate() const;
     double getAnnunciationComplianceRate() const;
 };
 
@@ -370,6 +554,114 @@ public:
      */
     StatusCode sendHeartbeat();
 
+    // =========================================================================
+    // Receive/Deserialization Methods (CR-HW-01 Compliance)
+    // =========================================================================
+
+    /**
+     * @brief Poll for incoming messages on all receive ports
+     * @param timeout Maximum time to wait for messages
+     * @return Vector of received and parsed messages
+     *
+     * Polls PFD and ND receive ports for incoming data. Validates CRC,
+     * checks sequence numbers, and parses payloads into structured data.
+     */
+    std::vector<ReceivedDisplayMessage> receiveMessages(
+        std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
+
+    /**
+     * @brief Receive and parse a single message from a specific port
+     * @param port_id Port to receive from
+     * @param timeout Maximum time to wait
+     * @return Parsed message if available, nullopt otherwise
+     */
+    std::optional<ReceivedDisplayMessage> receiveMessage(
+        uint16_t port_id,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
+
+    /**
+     * @brief Process a raw message buffer and deserialize into structured data
+     * @param buffer Raw message bytes
+     * @return Parsed message structure with validity flags
+     */
+    ReceivedDisplayMessage deserializeMessage(const std::vector<uint8_t>& buffer);
+
+    /**
+     * @brief Check if PFD display connection is active
+     * @return true if receiving heartbeats from PFD
+     */
+    bool isPFDConnected() const;
+
+    /**
+     * @brief Check if ND display connection is active
+     * @return true if receiving heartbeats from ND
+     */
+    bool isNDConnected() const;
+
+    /**
+     * @brief Get the last received display status for a display
+     * @param display_id Display identifier (0=PFD, 1=ND)
+     * @return Last received status, nullopt if none received
+     */
+    std::optional<DisplayStatusPayload> getDisplayStatus(uint8_t display_id) const;
+
+    /**
+     * @brief Register callback for received messages
+     * @param callback Function to call when message is received
+     * @return Callback ID for later removal
+     */
+    int registerReceiveCallback(
+        std::function<void(const ReceivedDisplayMessage&)> callback);
+
+    /**
+     * @brief Unregister a receive callback
+     * @param callback_id Callback ID
+     * @return true if removed
+     */
+    bool unregisterReceiveCallback(int callback_id);
+
+    /**
+     * @brief Register callback for mode select requests from MCP
+     * @param callback Function to call when mode request is received
+     * @return Callback ID for later removal
+     */
+    int registerModeSelectCallback(
+        std::function<void(const ModeSelectRequestPayload&)> callback);
+
+    /**
+     * @brief Unregister a mode select callback
+     * @param callback_id Callback ID
+     * @return true if removed
+     */
+    bool unregisterModeSelectCallback(int callback_id);
+
+    /**
+     * @brief Register callback for warning acknowledgments
+     * @param callback Function to call when warning ack is received
+     * @return Callback ID for later removal
+     */
+    int registerWarningAckCallback(
+        std::function<void(const WarningAckPayload&)> callback);
+
+    /**
+     * @brief Unregister a warning ack callback
+     * @param callback_id Callback ID
+     * @return true if removed
+     */
+    bool unregisterWarningAckCallback(int callback_id);
+
+    /**
+     * @brief Enable or disable receive processing
+     * @param enable true to enable receiving, false to disable
+     */
+    void setReceiveEnabled(bool enable);
+
+    /**
+     * @brief Check if receive processing is enabled
+     * @return true if receiving is enabled
+     */
+    bool isReceiveEnabled() const { return receive_enabled_.load(); }
+
     /**
      * @brief Get performance metrics
      * @return Current metrics structure
@@ -475,12 +767,158 @@ private:
                                const std::vector<uint8_t>& buffer);
 
     /**
+     * @brief Receive raw message from AFDX port
+     * @param port_id Port to receive from
+     * @param timeout Timeout duration
+     * @return Raw message bytes or nullopt if no message
+     */
+    std::optional<std::vector<uint8_t>> receiveRawMessage(
+        uint16_t port_id,
+        std::chrono::microseconds timeout);
+
+    /**
      * @brief Calculate CRC-16 for message integrity
      * @param data Data buffer
      * @param length Data length
      * @return CRC-16 value
      */
     static uint16_t calculateCRC16(const uint8_t* data, size_t length);
+
+    /**
+     * @brief Verify CRC-16 of received message
+     * @param buffer Complete message buffer including header
+     * @return true if CRC is valid
+     */
+    static bool verifyCRC16(const std::vector<uint8_t>& buffer);
+
+    /**
+     * @brief Parse message header from buffer
+     * @param buffer Raw message buffer
+     * @param header Output header structure
+     * @return true if header parsed successfully
+     */
+    static bool parseHeader(const std::vector<uint8_t>& buffer,
+                           DisplayMessageHeader& header);
+
+    /**
+     * @brief Decode display acknowledgment payload
+     * @param buffer Payload buffer (after header)
+     * @param payload Output payload structure
+     * @return true if parsed successfully
+     */
+    static bool decodeDisplayAck(const uint8_t* buffer, size_t length,
+                                DisplayAckPayload& payload);
+
+    /**
+     * @brief Decode pilot input payload
+     * @param buffer Payload buffer
+     * @param payload Output payload structure
+     * @return true if parsed successfully
+     */
+    static bool decodePilotInput(const uint8_t* buffer, size_t length,
+                                PilotInputPayload& payload);
+
+    /**
+     * @brief Decode mode select request payload
+     * @param buffer Payload buffer
+     * @param payload Output payload structure
+     * @return true if parsed successfully
+     */
+    static bool decodeModeSelectRequest(const uint8_t* buffer, size_t length,
+                                       ModeSelectRequestPayload& payload);
+
+    /**
+     * @brief Decode warning acknowledgment payload
+     * @param buffer Payload buffer
+     * @param payload Output payload structure
+     * @return true if parsed successfully
+     */
+    static bool decodeWarningAck(const uint8_t* buffer, size_t length,
+                                WarningAckPayload& payload);
+
+    /**
+     * @brief Decode display status payload
+     * @param buffer Payload buffer
+     * @param payload Output payload structure
+     * @return true if parsed successfully
+     */
+    static bool decodeDisplayStatus(const uint8_t* buffer, size_t length,
+                                   DisplayStatusPayload& payload);
+
+    /**
+     * @brief Decode brightness control payload
+     * @param buffer Payload buffer
+     * @param payload Output payload structure
+     * @return true if parsed successfully
+     */
+    static bool decodeBrightnessControl(const uint8_t* buffer, size_t length,
+                                       BrightnessControlPayload& payload);
+
+    /**
+     * @brief Decode range select payload
+     * @param buffer Payload buffer
+     * @param payload Output payload structure
+     * @return true if parsed successfully
+     */
+    static bool decodeRangeSelect(const uint8_t* buffer, size_t length,
+                                 RangeSelectPayload& payload);
+
+    /**
+     * @brief Decode format select payload
+     * @param buffer Payload buffer
+     * @param payload Output payload structure
+     * @return true if parsed successfully
+     */
+    static bool decodeFormatSelect(const uint8_t* buffer, size_t length,
+                                  FormatSelectPayload& payload);
+
+    /**
+     * @brief Update receive metrics after message processing
+     * @param processing_time Time to process message
+     * @param success Whether reception and parsing succeeded
+     * @param msg_type Type of message received
+     */
+    void updateReceiveMetrics(std::chrono::microseconds processing_time,
+                             bool success,
+                             DisplayMessageType msg_type);
+
+    /**
+     * @brief Check sequence number continuity
+     * @param source_id Source identifier
+     * @param sequence_number Received sequence number
+     * @return true if sequence is valid
+     */
+    bool checkSequenceNumber(uint16_t source_id, uint32_t sequence_number);
+
+    /**
+     * @brief Update display connection status based on received messages
+     * @param display_id Display that sent the message
+     */
+    void updateDisplayConnectionStatus(uint8_t display_id);
+
+    /**
+     * @brief Notify receive callbacks
+     * @param message Received and parsed message
+     */
+    void notifyReceiveCallbacks(const ReceivedDisplayMessage& message);
+
+    /**
+     * @brief Process mode select request and notify callbacks
+     * @param request Mode select request payload
+     */
+    void processModeSelectRequest(const ModeSelectRequestPayload& request);
+
+    /**
+     * @brief Process warning acknowledgment and notify callbacks
+     * @param ack Warning acknowledgment payload
+     */
+    void processWarningAck(const WarningAckPayload& ack);
+
+    /**
+     * @brief Create receive ports for display communication
+     * @return Status code
+     */
+    StatusCode createReceivePorts();
 
     /**
      * @brief Update performance metrics after transmission
@@ -535,10 +973,36 @@ private:
     TimePoint last_transmission_time_;
     TimePoint last_heartbeat_time_;
 
-    // Callbacks
+    // Transmit callbacks
     mutable std::mutex callback_mutex_;
     std::unordered_map<int, std::function<void(DisplayMessageType, bool)>> callbacks_;
     int next_callback_id_ = 1;
+
+    // Receive callbacks
+    mutable std::mutex receive_callback_mutex_;
+    std::unordered_map<int, std::function<void(const ReceivedDisplayMessage&)>> receive_callbacks_;
+    std::unordered_map<int, std::function<void(const ModeSelectRequestPayload&)>> mode_select_callbacks_;
+    std::unordered_map<int, std::function<void(const WarningAckPayload&)>> warning_ack_callbacks_;
+    int next_receive_callback_id_ = 1;
+
+    // Receive state
+    std::atomic<bool> receive_enabled_{true};
+    mutable std::mutex receive_mutex_;
+
+    // Sequence number tracking for receive
+    std::unordered_map<uint16_t, uint32_t> last_sequence_numbers_;
+    mutable std::mutex sequence_mutex_;
+
+    // Display connection tracking
+    TimePoint last_pfd_heartbeat_;
+    TimePoint last_nd_heartbeat_;
+    mutable std::mutex connection_mutex_;
+    static constexpr std::chrono::milliseconds DISPLAY_CONNECTION_TIMEOUT{3000};
+
+    // Last received display status
+    std::optional<DisplayStatusPayload> last_pfd_status_;
+    std::optional<DisplayStatusPayload> last_nd_status_;
+    mutable std::mutex display_status_mutex_;
 
     // Annunciation timing tracking
     struct PendingAnnunciation {
