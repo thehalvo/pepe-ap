@@ -8,6 +8,7 @@ add_library(hal STATIC
     arinc629_hardware_drivers.cpp
     milstd1553_hal_interface.cpp
     afdx_hal_interface.cpp
+    afdx_hardware_drivers.cpp
     can_hal_interface.cpp
     canfd_hal_interface.cpp
     adc_driver.cpp

@@ -1,4 +1,5 @@
 #include "hal/afdx_hal_interface.h"
+#include "hal/afdx_hardware_drivers.h"
 #include <algorithm>
 #include <cstring>
 #include <iomanip>
@@ -832,8 +833,60 @@ private:
 
 // Factory function implementation
 std::unique_ptr<AFDXHAL> create_afdx_hal(const std::string& device_path) {
-    // For now, always return simulation HAL
-    // In production, check device_path and instantiate appropriate driver
+    // Check if we should use production hardware drivers
+    // Device paths indicating real hardware: /dev/afdx*, /dev/alta*, /dev/techsat*, /dev/condor*
+    if (!device_path.empty()) {
+        // Check for Alta ANET hardware
+        if (device_path.find("/dev/alta") != std::string::npos ||
+            device_path.find("/dev/anet") != std::string::npos) {
+            AFDXHardwareConfig config;
+            config.device_path = device_path;
+            config.use_dma = true;
+            config.use_interrupts = true;
+            return std::make_unique<AltaANETDriver>(config);
+        }
+
+        // Check for Techsat hardware
+        if (device_path.find("/dev/techsat") != std::string::npos) {
+            AFDXHardwareConfig config;
+            config.device_path = device_path;
+            return std::make_unique<TechsatAFDXDriver>(config);
+        }
+
+        // Check for Condor CEI hardware
+        if (device_path.find("/dev/condor") != std::string::npos ||
+            device_path.find("/dev/cei") != std::string::npos) {
+            AFDXHardwareConfig config;
+            config.device_path = device_path;
+            return std::make_unique<CondorCEIDriver>(config);
+        }
+
+        // Check for memory mapped hardware base address (hex format)
+        if (device_path.find("0x") == 0 || device_path.find("0X") == 0) {
+            uintptr_t base_address = std::strtoul(device_path.c_str(), nullptr, 16);
+            if (base_address != 0) {
+                AFDXHardwareConfig config;
+                config.base_address = base_address;
+                config.use_dma = true;
+                config.use_interrupts = true;
+
+                // Detect hardware type from base address
+                auto hw_type = ProductionAFDXHALFactory::detect_hardware(base_address);
+                switch (hw_type) {
+                    case AFDXHardwareType::ALTA_ANET:
+                        return std::make_unique<AltaANETDriver>(config);
+                    case AFDXHardwareType::TECHSAT:
+                        return std::make_unique<TechsatAFDXDriver>(config);
+                    case AFDXHardwareType::CONDOR_CEI:
+                        return std::make_unique<CondorCEIDriver>(config);
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+
+    // Default to simulation HAL for testing and development
     return std::make_unique<AFDXSimulationHAL>();
 }
 

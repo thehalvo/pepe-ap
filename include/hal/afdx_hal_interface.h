@@ -13,6 +13,58 @@
 namespace autopilot {
 namespace hal {
 
+// AFDX HAL Status Codes for operation results
+enum class HALStatusCode {
+    SUCCESS = 0,
+    NOT_INITIALIZED = 1,
+    INVALID_PARAMETER = 2,
+    NOT_FOUND = 3,
+    INVALID_STATE = 4,
+    NOT_READY = 5,
+    RESOURCE_BUSY = 6,
+    TIMEOUT = 7,
+    VERIFICATION_FAILED = 8,
+    SELF_TEST_FAILED = 9,
+    HARDWARE_FAULT = 10,
+    COMMUNICATION_ERROR = 11,
+    DMA_ERROR = 12,
+    INTERRUPT_ERROR = 13,
+    MEMORY_ERROR = 14,
+    CONFIGURATION_ERROR = 15,
+    NETWORK_ERROR = 16,
+    REDUNDANCY_ERROR = 17,
+    INTEGRITY_ERROR = 18,
+    BAG_VIOLATION = 19,
+    SEQUENCE_ERROR = 20,
+    BUFFER_OVERFLOW = 21,
+    DEVICE_NOT_FOUND = 22,
+    PERMISSION_DENIED = 23,
+    NOT_SUPPORTED = 24
+};
+
+// AFDX HAL Status structure with code and descriptive message
+// Named AFDXHALStatus to avoid conflict with HALStatus alias in hal_types.h
+struct AFDXHALStatus {
+    HALStatusCode code{HALStatusCode::SUCCESS};
+    std::string message{""};
+
+    AFDXHALStatus() = default;
+    AFDXHALStatus(HALStatusCode c, const std::string& msg) : code(c), message(msg) {}
+
+    bool operator==(HALStatusCode c) const { return code == c; }
+    bool operator!=(HALStatusCode c) const { return code != c; }
+
+    explicit operator bool() const { return code == HALStatusCode::SUCCESS; }
+
+    static AFDXHALStatus success(const std::string& msg = "Success") {
+        return AFDXHALStatus{HALStatusCode::SUCCESS, msg};
+    }
+
+    static AFDXHALStatus error(HALStatusCode c, const std::string& msg) {
+        return AFDXHALStatus{c, msg};
+    }
+};
+
 // AFDX Virtual Link parameters per ARINC 664 Part 7
 struct VirtualLinkConfig {
     uint16_t vl_id{0};                    // Virtual Link ID (0-65535)
@@ -78,10 +130,28 @@ struct AFDXEndSystemConfig {
     uint32_t max_memory_blocks{1024};          // Memory pool size
 };
 
-class AFDXHAL : public HALBase {
+class AFDXHAL {
 public:
-    AFDXHAL() : HALBase(HardwareType::COMMUNICATION_INTERFACE) {}
+    // Use AFDX specific status type
+    using HALStatus = AFDXHALStatus;
+
+    AFDXHAL() : hardware_type_(HardwareType::COMMUNICATION_INTERFACE) {}
     virtual ~AFDXHAL() = default;
+
+    AFDXHAL(const AFDXHAL&) = delete;
+    AFDXHAL& operator=(const AFDXHAL&) = delete;
+
+    // Hardware type accessor
+    HardwareType get_hardware_type() const { return hardware_type_; }
+
+    // Lifecycle methods
+    virtual HALStatus initialize() = 0;
+    virtual HALStatus deinitialize() = 0;
+    virtual HALStatus run_self_test() = 0;
+
+    // Initialization state helpers
+    bool is_initialized() const { return initialized_; }
+    bool is_simulated() const { return simulated_; }
 
     // End System configuration
     virtual HALStatus configure_end_system(const AFDXEndSystemConfig& config) = 0;
@@ -164,6 +234,15 @@ public:
     virtual HALStatus inject_sequence_error(uint16_t vl_id, bool enable) = 0;
     virtual HALStatus inject_bag_violation(uint16_t vl_id, bool enable) = 0;
     virtual HALStatus inject_integrity_error(uint16_t vl_id, bool enable) = 0;
+
+protected:
+    void set_initialized(bool init) { initialized_ = init; }
+    void set_simulated(bool sim) { simulated_ = sim; }
+
+private:
+    HardwareType hardware_type_;
+    bool initialized_{false};
+    bool simulated_{false};
 };
 
 // Factory function
