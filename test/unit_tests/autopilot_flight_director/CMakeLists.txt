@@ -180,3 +180,13 @@ target_link_libraries(mode_command_envelope_prelimiter_test PRIVATE
     autopilot_system
 )
 add_test(NAME mode_command_envelope_prelimiter_test COMMAND mode_command_envelope_prelimiter_test)
+
+# Mode Engagement Interlock tests (SR-AFDM-06)
+# Tests explicit interlocks preventing dangerous mode combinations at engagement level
+add_executable(mode_engagement_interlock_test mode_engagement_interlock_test.cpp)
+target_link_libraries(mode_engagement_interlock_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_flight_director
+)
+add_test(NAME mode_engagement_interlock_test COMMAND mode_engagement_interlock_test)

@@ -3,6 +3,7 @@ add_library(autopilot_flight_director STATIC
     autopilot_flight_director.cpp
     autopilot_flight_director_fms_integration.cpp
     autopilot_mode_conflict_detector.cpp
+    mode_engagement_interlock.cpp
     afdm_sensor_input_validator.cpp
     mode_annunciation_manager.cpp
     mode_reversion_manager.cpp
@@ -88,6 +89,7 @@ target_compile_definitions(autopilot_flight_director PRIVATE
     AFD_MODE_STATUS_INTEGRITY_ENABLED
     AFD_MODE_WCET_BOUNDS_ENABLED
     AFD_SENSOR_INPUT_VALIDATION_ENABLED
+    AFD_MODE_ENGAGEMENT_INTERLOCK_ENABLED
 )
 
 target_compile_definitions(enhanced_afd_with_fep_integration PRIVATE

@@ -9,6 +9,7 @@
 #include "fms_autopilot_integration.h"
 #include "autopilot_mode_conflict_detector.h"
 #include "afdm_sensor_input_validator.h"
+#include "mode_engagement_interlock.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -865,6 +866,75 @@ public:
      * @param callback Function to call when mode conflict is detected
      */
     void registerConflictCallback(AutopilotModeConflictDetector::ConflictCallback callback);
+
+    // =====================================================================
+    // SR-AFDM-06: Mode Engagement Interlock Methods
+    // =====================================================================
+
+    /**
+     * @brief Evaluate all engagement interlocks before mode engagement attempt
+     *
+     * This method implements SR-AFDM-06 by providing explicit interlocks that
+     * prevent dangerous mode combinations at the engagement level BEFORE any
+     * mode transition logic executes.
+     *
+     * @param requested_mode Mode being requested for engagement
+     * @param aircraft_state Current aircraft state for precondition validation
+     * @return InterlockResult containing complete evaluation status
+     *
+     * @requirement SR-AFDM-06 Mode engagement interlocks preventing dangerous combinations
+     * @requirement SR-AFDM-03 Prevent simultaneous engagement of conflicting modes
+     */
+    InterlockResult evaluateEngagementInterlocks(AutopilotMode requested_mode,
+                                                  const AircraftState& aircraft_state);
+
+    /**
+     * @brief Check if a specific mode combination is dangerous
+     *
+     * @param mode_a First mode
+     * @param mode_b Second mode
+     * @return True if combination is dangerous and prohibited
+     *
+     * @requirement SR-AFDM-06 Explicit dangerous combination detection
+     */
+    bool isDangerousModeComination(AutopilotMode mode_a, AutopilotMode mode_b) const;
+
+    /**
+     * @brief Get the mode engagement interlock system
+     *
+     * @return Pointer to the interlock system (nullptr if not initialized)
+     *
+     * @requirement SR-AFDM-06 Access to interlock subsystem
+     */
+    ModeEngagementInterlock* getModeEngagementInterlock();
+
+    /**
+     * @brief Get the mode engagement interlock system (const version)
+     *
+     * @return Const pointer to the interlock system
+     */
+    const ModeEngagementInterlock* getModeEngagementInterlock() const;
+
+    /**
+     * @brief Generate mode engagement interlock compliance report
+     *
+     * @return Formatted compliance report for SR-AFDM-06
+     */
+    std::string generateInterlockComplianceReport() const;
+
+    /**
+     * @brief Register callback for interlock violation notifications
+     *
+     * @param callback Function to call when interlock blocks engagement
+     */
+    void registerInterlockViolationCallback(ModeEngagementInterlock::InterlockViolationCallback callback);
+
+    /**
+     * @brief Get interlock system statistics for certification
+     *
+     * @return Interlock statistics structure
+     */
+    InterlockStatistics getInterlockStatistics() const;
 
     /**
      * @brief Disengage all autopilot modes
@@ -2045,6 +2115,11 @@ private:
 
     // Mode Conflict Detector (SR-AFDM-03)
     std::unique_ptr<AutopilotModeConflictDetector> mode_conflict_detector_;
+
+    // Mode Engagement Interlock System (SR-AFDM-06)
+    // Provides explicit interlocks preventing dangerous mode combinations
+    // at the engagement level before any mode transition attempt
+    std::unique_ptr<ModeEngagementInterlock> mode_engagement_interlock_;
 
     // Independent Sensor Input Validator (IR-AFDM-06)
     // Provides independent cross-check and reasonableness validation of sensor inputs

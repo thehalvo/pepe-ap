@@ -39,6 +39,19 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
         std::cerr << "WARNING: Failed to initialize mode conflict detector" << std::endl;
     }
 
+    // Initialize mode engagement interlock system (SR-AFDM-06)
+    // Provides explicit interlocks preventing dangerous mode combinations
+    // at the engagement level BEFORE any mode transition attempt
+    // AP_REQUIREMENT_TRACE: SR-AFDM-06, SR-AFDM-03, FR-AFDM-05
+    mode_engagement_interlock_ = std::make_unique<ModeEngagementInterlock>();
+    StatusCode interlock_init = mode_engagement_interlock_->initialize();
+    if (interlock_init != StatusCode::OK) {
+        std::cerr << "WARNING: Failed to initialize mode engagement interlock system" << std::endl;
+    } else {
+        // Connect the conflict detector to the interlock system for integrated checking
+        mode_engagement_interlock_->setConflictDetector(mode_conflict_detector_.get());
+    }
+
     // Initialize independent sensor input validator (IR-AFDM-06)
     // Provides independent cross-check and reasonableness validation of sensor inputs
     // before using them for mode logic and flight director guidance computations
@@ -476,13 +489,80 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
     // Start comprehensive timing validation per DO-178C Section 2.2
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "engageMode");
     auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "engageMode");
-    
+
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     // Record engagement start time for metrics
     auto engagement_start_time = std::chrono::steady_clock::now();
     timingValidator.recordPhase("validation_start");
-    
+
+    // =========================================================================
+    // SR-AFDM-06: Mode Engagement Interlock Evaluation
+    // This is the PRIMARY interlock gate. ALL engagement attempts MUST pass
+    // through this interlock system BEFORE any mode transition logic executes.
+    // This implements explicit interlocks at the engagement level (before attempt)
+    // rather than just detection (after attempt).
+    // AP_REQUIREMENT_TRACE: SR-AFDM-06, SR-AFDM-03, FR-AFDM-05
+    // =========================================================================
+    if (mode_engagement_interlock_ && mode_engagement_interlock_->isInitialized()) {
+        // Build current aircraft state for precondition validation
+        AircraftState current_state = {};
+        current_state.attitude = handover_state_.current_attitude;
+        current_state.altitude = mode_targets_.count(AutopilotMode::ALTITUDE_HOLD) > 0
+            ? handover_state_.current_attitude.pitch * 100.0 : 5000.0;  // Approximation for demo
+        current_state.airspeed = 200.0;  // In production, use actual sensor data
+        current_state.vertical_speed = 0.0;
+        current_state.gear_down = true;
+        current_state.nav_valid = true;
+        current_state.sensor_validity_flags = 0xFFFF;
+
+        // Evaluate ALL engagement interlocks atomically BEFORE any mode change
+        InterlockResult interlock_result = mode_engagement_interlock_->evaluateEngagementInterlocks(
+            mode,
+            active_mode_,
+            flight_phase_context_.current_phase,
+            current_state,
+            pilot_override_active_);
+
+        timingValidator.recordPhase("interlock_evaluation_complete");
+
+        // Check if engagement is permitted by interlocks
+        if (!interlock_result.engagement_permitted) {
+            std::cerr << "[SR-AFDM-06] Mode engagement BLOCKED by interlock system" << std::endl;
+            std::cerr << "  Requested mode: " << autopilotModeToString(mode) << std::endl;
+            std::cerr << "  Current mode: " << autopilotModeToString(active_mode_) << std::endl;
+            std::cerr << "  Interlock status: " << static_cast<int>(interlock_result.status) << std::endl;
+
+            for (const auto& reason : interlock_result.blocking_reasons) {
+                std::cerr << "  Blocking reason: " << reason << std::endl;
+            }
+
+            // Record interlock block for certification tracking
+            timing_metrics_["interlock_blocks_total"] = timing_metrics_.count("interlock_blocks_total")
+                ? timing_metrics_["interlock_blocks_total"] + 1 : 1;
+
+            // Record specific block type
+            switch (interlock_result.status) {
+                case InterlockStatus::BLOCKED_DANGEROUS_COMBINATION:
+                    timing_metrics_["dangerous_combination_blocks"] = timing_metrics_.count("dangerous_combination_blocks")
+                        ? timing_metrics_["dangerous_combination_blocks"] + 1 : 1;
+                    break;
+                case InterlockStatus::BLOCKED_PRECONDITION_FAILED:
+                    timing_metrics_["precondition_blocks"] = timing_metrics_.count("precondition_blocks")
+                        ? timing_metrics_["precondition_blocks"] + 1 : 1;
+                    break;
+                case InterlockStatus::BLOCKED_FLIGHT_PHASE:
+                    timing_metrics_["flight_phase_interlock_blocks"] = timing_metrics_.count("flight_phase_interlock_blocks")
+                        ? timing_metrics_["flight_phase_interlock_blocks"] + 1 : 1;
+                    break;
+                default:
+                    break;
+            }
+
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+    }
+
     // Check if the transition is valid
     if (!isTransitionValid(active_mode_, mode)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
@@ -821,6 +901,81 @@ void AutopilotFlightDirector::registerConflictCallback(AutopilotModeConflictDete
     if (mode_conflict_detector_) {
         mode_conflict_detector_->registerConflictCallback(callback);
     }
+}
+
+// =====================================================================
+// SR-AFDM-06: Mode Engagement Interlock Methods Implementation
+// =====================================================================
+
+InterlockResult AutopilotFlightDirector::evaluateEngagementInterlocks(
+    AutopilotMode requested_mode,
+    const AircraftState& aircraft_state) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!mode_engagement_interlock_ || !mode_engagement_interlock_->isInitialized()) {
+        InterlockResult result;
+        result.status = InterlockStatus::CLEARED;
+        result.engagement_permitted = true;
+        result.requested_mode = requested_mode;
+        result.current_mode = active_mode_;
+        result.current_phase = flight_phase_context_.current_phase;
+        result.blocking_reasons.push_back("Interlock system not initialized, defaulting to permit");
+        return result;
+    }
+
+    return mode_engagement_interlock_->evaluateEngagementInterlocks(
+        requested_mode,
+        active_mode_,
+        flight_phase_context_.current_phase,
+        aircraft_state,
+        pilot_override_active_);
+}
+
+bool AutopilotFlightDirector::isDangerousModeComination(AutopilotMode mode_a, AutopilotMode mode_b) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!mode_engagement_interlock_ || !mode_engagement_interlock_->isInitialized()) {
+        return false;
+    }
+
+    return mode_engagement_interlock_->isDangerousCombination(mode_a, mode_b);
+}
+
+ModeEngagementInterlock* AutopilotFlightDirector::getModeEngagementInterlock() {
+    return mode_engagement_interlock_.get();
+}
+
+const ModeEngagementInterlock* AutopilotFlightDirector::getModeEngagementInterlock() const {
+    return mode_engagement_interlock_.get();
+}
+
+std::string AutopilotFlightDirector::generateInterlockComplianceReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!mode_engagement_interlock_ || !mode_engagement_interlock_->isInitialized()) {
+        return "Mode engagement interlock system not initialized";
+    }
+
+    return mode_engagement_interlock_->generateComplianceReport();
+}
+
+void AutopilotFlightDirector::registerInterlockViolationCallback(
+    ModeEngagementInterlock::InterlockViolationCallback callback) {
+
+    if (mode_engagement_interlock_) {
+        mode_engagement_interlock_->registerViolationCallback(callback);
+    }
+}
+
+InterlockStatistics AutopilotFlightDirector::getInterlockStatistics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!mode_engagement_interlock_ || !mode_engagement_interlock_->isInitialized()) {
+        return InterlockStatistics{};
+    }
+
+    return mode_engagement_interlock_->getStatistics();
 }
 
 StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {

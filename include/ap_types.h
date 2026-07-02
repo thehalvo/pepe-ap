@@ -289,6 +289,17 @@ struct AircraftState {
     // Sensor status for fallback mechanism activation
     // @requirement [DR-SP-04] AoA based stall warning with airspeed backup
     SensorStatus sensor_status;
+
+    // Mode engagement interlock precondition fields (SR-AFDM-06)
+    // These fields support the mode engagement interlock system's precondition validation
+    bool nav_valid = false;                     // Navigation source valid (FMS guidance available)
+    bool localizer_captured = false;            // ILS localizer signal captured
+    bool glideslope_captured = false;           // ILS glideslope signal captured
+    bool approach_captured = false;             // Approach guidance captured
+    bool engine_operating = true;               // At least one engine operating normally
+    bool envelope_protection_active = false;    // Flight envelope protection currently active
+    uint32_t sensor_validity_flags = 0xFFFF;    // Bitfield of valid sensors
+    Feet radio_altitude = 0.0;                  // Radio altimeter reading in feet AGL
 };
 
 /**
