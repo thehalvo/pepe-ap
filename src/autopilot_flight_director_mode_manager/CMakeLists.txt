@@ -29,6 +29,7 @@ add_library(autopilot_flight_director STATIC
     mode_status_integrity_validator.cpp
     automatic_go_around_trigger.cpp
     mode_wcet_bounds.cpp
+    flight_phase_state_machine.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library
@@ -90,6 +91,7 @@ target_compile_definitions(autopilot_flight_director PRIVATE
     AFD_MODE_WCET_BOUNDS_ENABLED
     AFD_SENSOR_INPUT_VALIDATION_ENABLED
     AFD_MODE_ENGAGEMENT_INTERLOCK_ENABLED
+    AFD_FORMAL_STATE_MACHINE_ENABLED
 )
 
 target_compile_definitions(enhanced_afd_with_fep_integration PRIVATE

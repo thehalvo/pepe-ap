@@ -10,6 +10,7 @@
 #include "autopilot_mode_conflict_detector.h"
 #include "afdm_sensor_input_validator.h"
 #include "mode_engagement_interlock.h"
+#include "flight_phase_state_machine.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -1143,6 +1144,81 @@ public:
     uint64_t getFlightPhaseTransitionCount() const;
 
     // =====================================================================
+    // DR-AFDM-01: Formal State Machine Framework
+    // =====================================================================
+
+    /**
+     * @brief Enable the formal state machine framework for flight phase management
+     *
+     * When enabled, the formal state machine replaces manual state tracking
+     * with a formally verifiable event driven architecture providing:
+     *   1. Compile time transition verification
+     *   2. Guard conditions for all transitions
+     *   3. Entry and exit actions for states
+     *   4. Complete certification evidence trail
+     *
+     * @param enable True to enable formal state machine, false for legacy mode
+     * @return StatusCode indicating success or failure
+     *
+     * @requirement DR-AFDM-01 State machine architecture for mode management
+     */
+    StatusCode enableFormalStateMachine(bool enable = true);
+
+    /**
+     * @brief Check if formal state machine is enabled
+     * @return True if formal state machine is active
+     */
+    bool isFormalStateMachineEnabled() const;
+
+    /**
+     * @brief Get the formal state machine for direct access
+     * @return Pointer to formal state machine (nullptr if not initialized)
+     *
+     * @requirement DR-AFDM-01 Access to formal state machine subsystem
+     */
+    FlightPhaseStateMachine* getFormalStateMachine();
+
+    /**
+     * @brief Get the formal state machine (const version)
+     * @return Const pointer to formal state machine
+     */
+    const FlightPhaseStateMachine* getFormalStateMachine() const;
+
+    /**
+     * @brief Process a flight phase event through the formal state machine
+     *
+     * Processes the given event and triggers state transitions if guards pass.
+     * This is the primary interface for driving the formal state machine.
+     *
+     * @param event Event to process
+     * @param state Current aircraft state for guard evaluation
+     * @return TransitionResult indicating outcome
+     *
+     * @requirement DR-AFDM-01 Event driven state machine
+     * @requirement FR-AFDM-04 Explicit transition rules
+     */
+    TransitionResult processFlightPhaseEvent(FlightPhaseEvent event, const AircraftState& state);
+
+    /**
+     * @brief Generate formal state machine certification report
+     *
+     * Produces a complete certification report for DO-178C compliance
+     * including transition statistics, state coverage, and evidence trail.
+     *
+     * @return Formatted certification report string
+     *
+     * @requirement DR-AFDM-01 Certification evidence generation
+     * @requirement VR-AFDM-01 DO-178C verification artifacts
+     */
+    std::string generateFormalStateMachineReport() const;
+
+    /**
+     * @brief Get certification evidence from formal state machine
+     * @return State machine certification evidence structure
+     */
+    StateMachineCertificationEvidence getFormalStateMachineEvidence() const;
+
+    // =====================================================================
     // FR-AFDM-04: Automatic Mode Transition Getters
     // =====================================================================
 
@@ -2051,6 +2127,14 @@ private:
     FlightPhaseContext flight_phase_context_;
     std::vector<FlightPhaseTransition> valid_flight_phase_transitions_;
     std::map<FlightPhase, std::vector<AutopilotMode>> phase_mode_matrix_;
+
+    // DR-AFDM-01: Formal State Machine Framework
+    // Replaces manual state tracking with a formally verifiable state machine
+    // providing compile time transition verification, guards, and certification evidence
+    // AP_REQUIREMENT_TRACE: DR-AFDM-01, DR-AFDM-02, FR-AFDM-04
+    std::unique_ptr<FlightPhaseStateMachine> formal_state_machine_;
+    bool use_formal_state_machine_{false};
+    AircraftState previous_aircraft_state_{};  // For event detection
 
     // Automatic mode transition state for FR-AFDM-04
     AltitudeCaptureConfig altitude_capture_config_;     // Configuration for altitude capture
