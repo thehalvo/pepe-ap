@@ -14,16 +14,21 @@ class StallProtectionSystem;
 class WindCompensationSystem;
 
 /**
- * @brief Flight phase for control law adaptation
+ * @brief Control law specific flight phase for gain adaptation
+ *
+ * This enum defines flight phases specifically for control law gain scheduling
+ * and is distinct from the operational FlightPhase in ap_types.h. The control
+ * law phases focus on control response characteristics rather than operational
+ * state.
  */
-enum class FlightPhase {
-    TAKEOFF,        // Takeoff phase
-    CLIMB,          // Climb phase  
-    CRUISE,         // Cruise phase
-    DESCENT,        // Descent phase
-    APPROACH,       // Approach phase
-    LANDING,        // Landing phase
-    GO_AROUND       // Go-around phase
+enum class ControlLawFlightPhase {
+    TAKEOFF,        // Takeoff phase: aggressive response for runway control
+    CLIMB,          // Climb phase: moderate response for sustained climb
+    CRUISE,         // Cruise phase: gentle response for efficiency and comfort
+    DESCENT,        // Descent phase: moderate response for controlled descent
+    APPROACH,       // Approach phase: precise response for localizer and glideslope tracking
+    LANDING,        // Landing phase: very precise response for flare and touchdown
+    GO_AROUND       // Go around phase: aggressive response for missed approach
 };
 
 /**
@@ -64,7 +69,7 @@ public:
      * @return Control commands
      */
     virtual ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
-                                   FlightPhase phase, double dt) = 0;
+                                   ControlLawFlightPhase phase, double dt) = 0;
     
     /**
      * @brief Reset the control law's internal state
@@ -116,7 +121,7 @@ public:
      * @return Control commands (only elevator is set)
      */
     ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
-                           FlightPhase phase, double dt) override;
+                           ControlLawFlightPhase phase, double dt) override;
     
     /**
      * @brief Reset the pitch control law's internal state
@@ -192,7 +197,7 @@ private:
      * @param phase Current flight phase
      * @return Control gains
      */
-    ControlGains getGainsForPhase(FlightPhase phase) const;
+    ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
     
     /**
      * @brief Apply rate limiting to control command
@@ -209,7 +214,7 @@ private:
      * @param dt Time delta
      * @return Pitch command
      */
-    double calculateAltitudeHoldCommand(const AircraftState& state, FlightPhase phase, double dt);
+    double calculateAltitudeHoldCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
     
     /**
      * @brief Calculate vertical speed hold pitch command
@@ -218,7 +223,7 @@ private:
      * @param dt Time delta
      * @return Pitch command
      */
-    double calculateVerticalSpeedCommand(const AircraftState& state, FlightPhase phase, double dt);
+    double calculateVerticalSpeedCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
     
     /**
      * @brief Calculate pitch attitude hold command
@@ -227,7 +232,7 @@ private:
      * @param dt Time delta
      * @return Pitch command
      */
-    double calculatePitchAttitudeCommand(const AircraftState& state, FlightPhase phase, double dt);
+    double calculatePitchAttitudeCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
 
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
@@ -286,7 +291,7 @@ public:
      * @return Control commands (only aileron is set)
      */
     ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
-                           FlightPhase phase, double dt) override;
+                           ControlLawFlightPhase phase, double dt) override;
     
     /**
      * @brief Reset the roll control law's internal state
@@ -342,7 +347,7 @@ private:
      * @param phase Current flight phase
      * @return Control gains
      */
-    ControlGains getGainsForPhase(FlightPhase phase) const;
+    ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
     
     /**
      * @brief Apply rate limiting to control command
@@ -359,7 +364,7 @@ private:
      * @param dt Time delta
      * @return Bank command
      */
-    double calculateHeadingHoldCommand(const AircraftState& state, FlightPhase phase, double dt);
+    double calculateHeadingHoldCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
     
     /**
      * @brief Calculate bank attitude hold command
@@ -368,7 +373,7 @@ private:
      * @param dt Time delta
      * @return Bank command
      */
-    double calculateBankAttitudeCommand(const AircraftState& state, FlightPhase phase, double dt);
+    double calculateBankAttitudeCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
     
     /**
      * @brief Calculate approach localizer command
@@ -377,7 +382,7 @@ private:
      * @param dt Time delta
      * @return Bank command
      */
-    double calculateLocalizerCommand(const AircraftState& state, FlightPhase phase, double dt);
+    double calculateLocalizerCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
 
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
@@ -433,7 +438,7 @@ public:
      * @return Control commands (only rudder is set)
      */
     ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
-                           FlightPhase phase, double dt) override;
+                           ControlLawFlightPhase phase, double dt) override;
     
     /**
      * @brief Reset the yaw control law's internal state
@@ -510,7 +515,7 @@ private:
      * @param phase Current flight phase
      * @return Control gains
      */
-    ControlGains getGainsForPhase(FlightPhase phase) const;
+    ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
     
     /**
      * @brief Apply rate limiting to control command
@@ -527,7 +532,7 @@ private:
      * @param dt Time delta
      * @return Rudder command for turn coordination
      */
-    double calculateTurnCoordinationCommand(const AircraftState& state, FlightPhase phase, double dt);
+    double calculateTurnCoordinationCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
     
     /**
      * @brief Calculate sideslip control command
@@ -536,7 +541,7 @@ private:
      * @param dt Time delta
      * @return Rudder command for sideslip control
      */
-    double calculateSideslipCommand(const AircraftState& state, FlightPhase phase, double dt);
+    double calculateSideslipCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
 
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
@@ -596,7 +601,7 @@ public:
      * @return Combined control commands
      */
     ControlCommands executeAll(const AircraftState& state, AutopilotMode mode, 
-                              FlightPhase phase, double dt);
+                              ControlLawFlightPhase phase, double dt);
     
     /**
      * @brief Reset all control laws
@@ -619,21 +624,21 @@ public:
      * @brief Set current flight phase
      * @param phase Current flight phase
      */
-    void setFlightPhase(FlightPhase phase);
+    void setFlightPhase(ControlLawFlightPhase phase);
     
     /**
      * @brief Get current flight phase
      * @return Current flight phase
      */
-    FlightPhase getFlightPhase() const;
-    
+    ControlLawFlightPhase getFlightPhase() const;
+
     /**
      * @brief Automatically determine flight phase from aircraft state
      * @param state Current aircraft state
      * @param mode Current autopilot mode
      * @return Determined flight phase
      */
-    FlightPhase determineFlightPhase(const AircraftState& state, AutopilotMode mode) const;
+    ControlLawFlightPhase determineFlightPhase(const AircraftState& state, AutopilotMode mode) const;
     
     /**
      * @brief Get the pitch control law
@@ -668,7 +673,7 @@ private:
      * @param state Current aircraft state
      * @param phase Current flight phase
      */
-    void applyCrossChannelCoordination(ControlCommands& commands, const AircraftState& state, FlightPhase phase);
+    void applyCrossChannelCoordination(ControlCommands& commands, const AircraftState& state, ControlLawFlightPhase phase);
     
     /**
      * @brief Check for control surface saturation
@@ -690,7 +695,7 @@ private:
     std::shared_ptr<StallProtectionSystem> sps_;
     
     // Current flight phase
-    FlightPhase current_phase_;
+    ControlLawFlightPhase current_phase_;
     
     // Previous commands for rate limiting
     ControlCommands previous_commands_;

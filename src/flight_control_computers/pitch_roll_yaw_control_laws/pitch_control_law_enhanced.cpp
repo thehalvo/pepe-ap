@@ -1,4 +1,5 @@
 #include "control_laws.h"
+#include "control_law_wcet_instrumentation.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "logger.h"
@@ -32,130 +33,180 @@ PitchControlLaw::PitchControlLaw(const AircraftConfiguration& config)
     
     // Initialize phase-specific gains
     // TAKEOFF: Aggressive response for quick attitude control
-    phase_gains_[static_cast<size_t>(FlightPhase::TAKEOFF)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {
         .proportional = 2.5, .integral = 0.2, .derivative = 0.8, .feed_forward = 0.1
     };
     
     // CLIMB: Moderate response for sustained climb
-    phase_gains_[static_cast<size_t>(FlightPhase::CLIMB)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {
         .proportional = 2.0, .integral = 0.15, .derivative = 0.6, .feed_forward = 0.05
     };
     
     // CRUISE: Gentle response for comfort and efficiency
-    phase_gains_[static_cast<size_t>(FlightPhase::CRUISE)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {
         .proportional = 1.5, .integral = 0.1, .derivative = 0.5, .feed_forward = 0.02
     };
     
     // DESCENT: Moderate response for controlled descent
-    phase_gains_[static_cast<size_t>(FlightPhase::DESCENT)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {
         .proportional = 1.8, .integral = 0.12, .derivative = 0.55, .feed_forward = 0.03
     };
     
     // APPROACH: Precise response for accurate tracking
-    phase_gains_[static_cast<size_t>(FlightPhase::APPROACH)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {
         .proportional = 2.2, .integral = 0.18, .derivative = 0.7, .feed_forward = 0.08
     };
     
     // LANDING: Very precise response for final approach
-    phase_gains_[static_cast<size_t>(FlightPhase::LANDING)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {
         .proportional = 2.8, .integral = 0.25, .derivative = 0.9, .feed_forward = 0.12
     };
     
     // GO_AROUND: Aggressive response for emergency climb
-    phase_gains_[static_cast<size_t>(FlightPhase::GO_AROUND)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {
         .proportional = 3.0, .integral = 0.3, .derivative = 1.0, .feed_forward = 0.15
     };
 }
 
-ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMode mode, 
-                                        FlightPhase phase, double dt) {
+ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMode mode,
+                                        ControlLawFlightPhase phase, double dt) {
+    // DR-FCC-04: WCET instrumentation for pitch control law execution
+    // Per CR-PT-05: Worst case execution time analysis for time critical functions
+    CONTROL_LAW_WCET_PITCH(mode, phase);
+
     // Validate inputs
-    if (dt <= 0.0 || dt > 0.1) {
-        dt = 0.02; // Default to 50Hz if invalid
+    bool dt_invalid = (dt <= 0.0 || dt > 0.1);
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "dt_validation", dt_invalid,
+                            "dt <= 0.0 || dt > 0.1");
+    if (dt_invalid) {
+        dt = 0.02;
     }
-    
+
     ControlCommands commands;
-    
+
     // Check if the control law is valid for current state
-    if (!isValid(state)) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+    bool state_invalid = !isValid(state);
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "state_validation", state_invalid,
+                            "!isValid(state)");
+    if (state_invalid) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                       "Pitch control law invalid for current state - returning neutral command");
         commands.elevator = 0.0;
         return commands;
     }
-    
-    // Get gains for current flight phase
-    ControlGains gains = getGainsForPhase(phase);
-    
-    double elevator_command = 0.0;
-    
-    // Calculate control command based on autopilot mode
-    switch (mode) {
-        case AutopilotMode::ALTITUDE_HOLD:
-            elevator_command = calculateAltitudeHoldCommand(state, phase, dt);
-            break;
-            
-        case AutopilotMode::CLIMB:
-        case AutopilotMode::DESCENT:
-            elevator_command = calculateVerticalSpeedCommand(state, phase, dt);
-            break;
-            
-        case AutopilotMode::APPROACH:
-            // Use glide slope tracking for approach
-            elevator_command = calculateAltitudeHoldCommand(state, phase, dt);
-            // Add glide slope component if available
-            if (std::abs(glide_slope_) > 0.1) {
-                double glide_slope_command = calculatePitchAttitudeCommand(state, phase, dt);
-                elevator_command = 0.7 * elevator_command + 0.3 * glide_slope_command;
-            }
-            break;
-            
-        case AutopilotMode::GO_AROUND:
-            // Use aggressive pitch up for go-around
-            setTargetPitch(10.0); // 10 degrees nose up
-            elevator_command = calculatePitchAttitudeCommand(state, phase, dt);
-            break;
-            
-        case AutopilotMode::HEADING_HOLD:
-            // Maintain level flight while heading hold is active
-            setTargetPitch(0.0);
-            elevator_command = calculatePitchAttitudeCommand(state, phase, dt);
-            break;
-            
-        case AutopilotMode::NONE:
-        default:
-            // No autopilot - maintain current attitude
-            setTargetPitch(state.attitude.pitch);
-            elevator_command = calculatePitchAttitudeCommand(state, phase, dt);
-            break;
+
+    // Get gains for current flight phase with timing instrumentation
+    ControlGains gains;
+    {
+        auto gain_scope = ControlLawWCETInstrumentation::getInstance()
+            .startGainLookupScope("PitchControlLaw", mode, phase);
+        gains = getGainsForPhase(phase);
     }
-    
-    // Apply rate limiting for smooth control
-    elevator_command = applyRateLimiting(elevator_command, dt);
-    
+
+    double elevator_command = 0.0;
+
+    // Calculate control command based on autopilot mode
+    // Branch tracking for MC/DC coverage per CR-SW-01
+    bool is_altitude_hold = (mode == AutopilotMode::ALTITUDE_HOLD);
+    bool is_climb_descent = (mode == AutopilotMode::CLIMB || mode == AutopilotMode::DESCENT);
+    bool is_approach = (mode == AutopilotMode::APPROACH);
+    bool is_go_around = (mode == AutopilotMode::GO_AROUND);
+    bool is_heading_hold = (mode == AutopilotMode::HEADING_HOLD);
+
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "mode_altitude_hold", is_altitude_hold,
+                            "mode == ALTITUDE_HOLD");
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "mode_climb_descent", is_climb_descent,
+                            "mode == CLIMB || mode == DESCENT");
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "mode_approach", is_approach,
+                            "mode == APPROACH");
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "mode_go_around", is_go_around,
+                            "mode == GO_AROUND");
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "mode_heading_hold", is_heading_hold,
+                            "mode == HEADING_HOLD");
+
+    // PID computation with timing instrumentation
+    {
+        auto pid_scope = ControlLawWCETInstrumentation::getInstance()
+            .startPIDComputationScope("PitchControlLaw", mode, phase);
+
+        switch (mode) {
+            case AutopilotMode::ALTITUDE_HOLD:
+                elevator_command = calculateAltitudeHoldCommand(state, phase, dt);
+                break;
+
+            case AutopilotMode::CLIMB:
+            case AutopilotMode::DESCENT:
+                elevator_command = calculateVerticalSpeedCommand(state, phase, dt);
+                break;
+
+            case AutopilotMode::APPROACH: {
+                elevator_command = calculateAltitudeHoldCommand(state, phase, dt);
+                bool has_glide_slope = std::abs(glide_slope_) > 0.1;
+                CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "glide_slope_active",
+                                        has_glide_slope, "abs(glide_slope_) > 0.1");
+                if (has_glide_slope) {
+                    double glide_slope_command = calculatePitchAttitudeCommand(state, phase, dt);
+                    elevator_command = 0.7 * elevator_command + 0.3 * glide_slope_command;
+                }
+                break;
+            }
+
+            case AutopilotMode::GO_AROUND:
+                setTargetPitch(10.0);
+                elevator_command = calculatePitchAttitudeCommand(state, phase, dt);
+                break;
+
+            case AutopilotMode::HEADING_HOLD:
+                setTargetPitch(0.0);
+                elevator_command = calculatePitchAttitudeCommand(state, phase, dt);
+                break;
+
+            case AutopilotMode::NONE:
+            default:
+                setTargetPitch(state.attitude.pitch);
+                elevator_command = calculatePitchAttitudeCommand(state, phase, dt);
+                break;
+        }
+    }
+
+    // Apply rate limiting for smooth control with timing instrumentation
+    {
+        auto rate_scope = ControlLawWCETInstrumentation::getInstance()
+            .startRateLimitingScope("PitchControlLaw", mode, phase);
+        elevator_command = applyRateLimiting(elevator_command, dt);
+    }
+
     // Apply safety limits
-    elevator_command = std::max(limits_.min_command, 
+    elevator_command = std::max(limits_.min_command,
                                std::min(limits_.max_command, elevator_command));
-    
-    // Apply flight envelope protection if available
-    if (fep_) {
+
+    // Apply flight envelope protection if available with timing instrumentation
+    bool has_fep = (fep_ != nullptr);
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "fep_available", has_fep, "fep_ != nullptr");
+    if (has_fep) {
+        auto fep_scope = ControlLawWCETInstrumentation::getInstance()
+            .startFEPCoordinationScope(mode, phase);
         ControlCommands temp_commands;
         temp_commands.elevator = elevator_command;
         temp_commands = fep_->protectCommands(temp_commands);
         elevator_command = temp_commands.elevator;
     }
-    
-    // Apply stall protection if available
-    if (sps_) {
+
+    // Apply stall protection if available with timing instrumentation
+    bool has_sps = (sps_ != nullptr);
+    CONTROL_LAW_BRANCH_EXPR("PitchControlLaw::execute", "sps_available", has_sps, "sps_ != nullptr");
+    if (has_sps) {
+        auto sps_scope = ControlLawWCETInstrumentation::getInstance()
+            .startSPSCoordinationScope(mode, phase);
         ControlCommands temp_commands;
         temp_commands.elevator = elevator_command;
         temp_commands = sps_->protectCommands(temp_commands);
         elevator_command = temp_commands.elevator;
     }
-    
+
     // Store for next iteration
     previous_command_ = elevator_command;
-    
+
     commands.elevator = elevator_command;
     return commands;
 }
@@ -227,11 +278,11 @@ void PitchControlLaw::setGlideSlope(Degrees glide_slope) {
     glide_slope_ = std::max(-10.0, std::min(0.0, glide_slope));
 }
 
-ControlGains PitchControlLaw::getGainsForPhase(FlightPhase phase) const {
+ControlGains PitchControlLaw::getGainsForPhase(ControlLawFlightPhase phase) const {
     size_t phase_index = static_cast<size_t>(phase);
     if (phase_index >= phase_gains_.size()) {
         // Default to cruise gains if invalid phase
-        return phase_gains_[static_cast<size_t>(FlightPhase::CRUISE)];
+        return phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)];
     }
     return phase_gains_[phase_index];
 }
@@ -250,7 +301,7 @@ double PitchControlLaw::applyRateLimiting(double command, double dt) {
 }
 
 double PitchControlLaw::calculateAltitudeHoldCommand(const AircraftState& state, 
-                                                    FlightPhase phase, double dt) {
+                                                    ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getGainsForPhase(phase);
     
     // Calculate altitude error
@@ -294,7 +345,7 @@ double PitchControlLaw::calculateAltitudeHoldCommand(const AircraftState& state,
 }
 
 double PitchControlLaw::calculateVerticalSpeedCommand(const AircraftState& state,
-                                                     FlightPhase phase, double dt) {
+                                                     ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getGainsForPhase(phase);
 
     // Estimate vertical speed from altitude change over time
@@ -359,7 +410,7 @@ double PitchControlLaw::calculateVerticalSpeedCommand(const AircraftState& state
 }
 
 double PitchControlLaw::calculatePitchAttitudeCommand(const AircraftState& state, 
-                                                     FlightPhase phase, double dt) {
+                                                     ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getGainsForPhase(phase);
     
     // Direct pitch attitude control

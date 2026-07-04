@@ -1,4 +1,5 @@
 #include "control_laws.h"
+#include "control_law_wcet_instrumentation.h"
 #include "wind_compensation.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
@@ -33,130 +34,179 @@ YawControlLaw::YawControlLaw(const AircraftConfiguration& config)
     
     // Initialize phase-specific gains
     // TAKEOFF: Strong response for directional control on runway
-    phase_gains_[static_cast<size_t>(FlightPhase::TAKEOFF)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {
         .proportional = 1.5, .integral = 0.1, .derivative = 0.4, .feed_forward = 0.05
     };
     
     // CLIMB: Moderate response for turn coordination
-    phase_gains_[static_cast<size_t>(FlightPhase::CLIMB)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {
         .proportional = 1.2, .integral = 0.08, .derivative = 0.3, .feed_forward = 0.03
     };
     
     // CRUISE: Gentle response for passenger comfort
-    phase_gains_[static_cast<size_t>(FlightPhase::CRUISE)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {
         .proportional = 1.0, .integral = 0.05, .derivative = 0.25, .feed_forward = 0.02
     };
     
     // DESCENT: Moderate response for coordinated turns
-    phase_gains_[static_cast<size_t>(FlightPhase::DESCENT)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {
         .proportional = 1.1, .integral = 0.06, .derivative = 0.28, .feed_forward = 0.025
     };
     
     // APPROACH: Precise response for final approach coordination
-    phase_gains_[static_cast<size_t>(FlightPhase::APPROACH)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {
         .proportional = 1.4, .integral = 0.12, .derivative = 0.5, .feed_forward = 0.08
     };
     
     // LANDING: Very precise response for landing coordination
-    phase_gains_[static_cast<size_t>(FlightPhase::LANDING)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {
         .proportional = 1.6, .integral = 0.15, .derivative = 0.6, .feed_forward = 0.1
     };
     
     // GO_AROUND: Strong response for go-around maneuver
-    phase_gains_[static_cast<size_t>(FlightPhase::GO_AROUND)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {
         .proportional = 1.8, .integral = 0.18, .derivative = 0.7, .feed_forward = 0.12
     };
 }
 
-ControlCommands YawControlLaw::execute(const AircraftState& state, AutopilotMode mode, 
-                                      FlightPhase phase, double dt) {
+ControlCommands YawControlLaw::execute(const AircraftState& state, AutopilotMode mode,
+                                      ControlLawFlightPhase phase, double dt) {
+    // DR-FCC-04: WCET instrumentation for yaw control law execution
+    // Per CR-PT-05: Worst case execution time analysis for time critical functions
+    CONTROL_LAW_WCET_YAW(mode, phase);
+
     // Validate inputs
-    if (dt <= 0.0 || dt > 0.1) {
-        dt = 0.02; // Default to 50Hz if invalid
+    bool dt_invalid = (dt <= 0.0 || dt > 0.1);
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "dt_validation", dt_invalid,
+                            "dt <= 0.0 || dt > 0.1");
+    if (dt_invalid) {
+        dt = 0.02;
     }
-    
+
     ControlCommands commands;
-    
+
     // Check if the control law is valid for current state
-    if (!isValid(state)) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+    bool state_invalid = !isValid(state);
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "state_validation", state_invalid,
+                            "!isValid(state)");
+    if (state_invalid) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                       "Yaw control law invalid for current state - returning neutral command");
         commands.rudder = 0.0;
         return commands;
     }
-    
+
     double rudder_command = 0.0;
-    
-    // Primary function: sideslip control and turn coordination
-    double sideslip_command = calculateSideslipCommand(state, phase, dt);
+
+    // Primary function: sideslip control and turn coordination with timing instrumentation
+    double sideslip_command = 0.0;
     double coordination_command = 0.0;
-    
-    if (turn_coordination_enabled_) {
-        coordination_command = calculateTurnCoordinationCommand(state, phase, dt);
+
+    {
+        auto pid_scope = ControlLawWCETInstrumentation::getInstance()
+            .startPIDComputationScope("YawControlLaw", mode, phase);
+
+        sideslip_command = calculateSideslipCommand(state, phase, dt);
+
+        bool turn_coord_active = turn_coordination_enabled_;
+        CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "turn_coordination_enabled",
+                                turn_coord_active, "turn_coordination_enabled_");
+        if (turn_coord_active) {
+            coordination_command = calculateTurnCoordinationCommand(state, phase, dt);
+        }
     }
-    
+
     // Combine commands based on flight phase and mode
+    // Branch tracking for MC/DC coverage per CR-SW-01
+    bool is_standard_mode = (mode == AutopilotMode::HEADING_HOLD ||
+                            mode == AutopilotMode::ALTITUDE_HOLD ||
+                            mode == AutopilotMode::CLIMB ||
+                            mode == AutopilotMode::DESCENT);
+    bool is_approach = (mode == AutopilotMode::APPROACH);
+    bool is_go_around = (mode == AutopilotMode::GO_AROUND);
+
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "mode_standard", is_standard_mode,
+                            "mode in [HDG_HOLD, ALT_HOLD, CLIMB, DESCENT]");
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "mode_approach", is_approach,
+                            "mode == APPROACH");
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "mode_go_around", is_go_around,
+                            "mode == GO_AROUND");
+
     switch (mode) {
         case AutopilotMode::HEADING_HOLD:
         case AutopilotMode::ALTITUDE_HOLD:
         case AutopilotMode::CLIMB:
         case AutopilotMode::DESCENT:
-            // Emphasize turn coordination during turns
             rudder_command = 0.3 * sideslip_command + 0.7 * coordination_command;
             break;
-            
+
         case AutopilotMode::APPROACH:
-            // Balance between sideslip control and coordination for precision
             rudder_command = 0.6 * sideslip_command + 0.4 * coordination_command;
             break;
-            
+
         case AutopilotMode::GO_AROUND:
-            // Strong directional control for go-around
             rudder_command = 0.8 * sideslip_command + 0.2 * coordination_command;
             break;
-            
+
         case AutopilotMode::NONE:
         default:
-            // Pure sideslip control when autopilot is off
             rudder_command = sideslip_command;
             break;
     }
-    
+
     // Additional considerations for specific flight phases
-    if (phase == FlightPhase::TAKEOFF) {
-        // Emphasize directional control during takeoff
+    bool is_takeoff = (phase == ControlLawFlightPhase::TAKEOFF);
+    bool is_landing = (phase == ControlLawFlightPhase::LANDING);
+
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "phase_takeoff", is_takeoff,
+                            "phase == TAKEOFF");
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "phase_landing", is_landing,
+                            "phase == LANDING");
+
+    if (is_takeoff) {
         rudder_command = 0.9 * sideslip_command + 0.1 * coordination_command;
-    } else if (phase == FlightPhase::LANDING) {
-        // Precise control for landing
+    } else if (is_landing) {
         rudder_command = 0.7 * sideslip_command + 0.3 * coordination_command;
     }
-    
-    // Apply rate limiting for smooth control
-    rudder_command = applyRateLimiting(rudder_command, dt);
-    
+
+    // Apply rate limiting for smooth control with timing instrumentation
+    {
+        auto rate_scope = ControlLawWCETInstrumentation::getInstance()
+            .startRateLimitingScope("YawControlLaw", mode, phase);
+        rudder_command = applyRateLimiting(rudder_command, dt);
+    }
+
     // Apply safety limits
-    rudder_command = std::max(limits_.min_command, 
+    rudder_command = std::max(limits_.min_command,
                              std::min(limits_.max_command, rudder_command));
-    
-    // Apply flight envelope protection if available
-    if (fep_) {
+
+    // Apply flight envelope protection if available with timing instrumentation
+    bool has_fep = (fep_ != nullptr);
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "fep_available", has_fep, "fep_ != nullptr");
+    if (has_fep) {
+        auto fep_scope = ControlLawWCETInstrumentation::getInstance()
+            .startFEPCoordinationScope(mode, phase);
         ControlCommands temp_commands;
         temp_commands.rudder = rudder_command;
         temp_commands = fep_->protectCommands(temp_commands);
         rudder_command = temp_commands.rudder;
     }
-    
-    // Apply stall protection if available
-    if (sps_) {
+
+    // Apply stall protection if available with timing instrumentation
+    bool has_sps = (sps_ != nullptr);
+    CONTROL_LAW_BRANCH_EXPR("YawControlLaw::execute", "sps_available", has_sps, "sps_ != nullptr");
+    if (has_sps) {
+        auto sps_scope = ControlLawWCETInstrumentation::getInstance()
+            .startSPSCoordinationScope(mode, phase);
         ControlCommands temp_commands;
         temp_commands.rudder = rudder_command;
         temp_commands = sps_->protectCommands(temp_commands);
         rudder_command = temp_commands.rudder;
     }
-    
+
     // Store for next iteration
     previous_command_ = rudder_command;
-    
+
     commands.rudder = rudder_command;
     return commands;
 }
@@ -213,10 +263,10 @@ void YawControlLaw::setTurnCoordination(bool enabled) {
     turn_coordination_enabled_ = enabled;
 }
 
-ControlGains YawControlLaw::getGainsForPhase(FlightPhase phase) const {
+ControlGains YawControlLaw::getGainsForPhase(ControlLawFlightPhase phase) const {
     size_t phase_index = static_cast<size_t>(phase);
     if (phase_index >= phase_gains_.size()) {
-        return phase_gains_[static_cast<size_t>(FlightPhase::CRUISE)];
+        return phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)];
     }
     return phase_gains_[phase_index];
 }
@@ -235,7 +285,7 @@ double YawControlLaw::applyRateLimiting(double command, double dt) {
 }
 
 double YawControlLaw::calculateTurnCoordinationCommand(const AircraftState& state, 
-                                                      FlightPhase phase, double dt) {
+                                                      ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getGainsForPhase(phase);
     
     // Apply filtering to roll rate
@@ -252,7 +302,7 @@ double YawControlLaw::calculateTurnCoordinationCommand(const AircraftState& stat
     coordination_factor *= airspeed_factor;
     
     // Reduce coordination in approach phases for precision
-    if (phase == FlightPhase::APPROACH || phase == FlightPhase::LANDING) {
+    if (phase == ControlLawFlightPhase::APPROACH || phase == ControlLawFlightPhase::LANDING) {
         coordination_factor *= 0.8;
     }
     
@@ -269,7 +319,7 @@ double YawControlLaw::calculateTurnCoordinationCommand(const AircraftState& stat
 }
 
 double YawControlLaw::calculateSideslipCommand(const AircraftState& state, 
-                                              FlightPhase phase, double dt) {
+                                              ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getGainsForPhase(phase);
     
     // Apply filtering to sideslip angle
@@ -306,7 +356,7 @@ double YawControlLaw::calculateSideslipCommand(const AircraftState& state,
     if (wind_compensation_ && wind_compensation_->isCompensationEnabled()) {
         // Apply crosswind compensation during APPROACH and LANDING phases
         // These phases require precise directional control for runway alignment
-        if (phase == FlightPhase::APPROACH || phase == FlightPhase::LANDING) {
+        if (phase == ControlLawFlightPhase::APPROACH || phase == ControlLawFlightPhase::LANDING) {
             WindCompensationOutput crosswind_comp = wind_compensation_->calculateCrosswindCompensation(
                 state, runway_heading_, phase);
 
@@ -325,7 +375,7 @@ double YawControlLaw::calculateSideslipCommand(const AircraftState& state,
                             " ff_term=" + std::to_string(ff_term) +
                             " runway_hdg=" + std::to_string(runway_heading_));
             }
-        } else if (phase == FlightPhase::TAKEOFF) {
+        } else if (phase == ControlLawFlightPhase::TAKEOFF) {
             // During takeoff, apply crosswind compensation for runway alignment
             WindCompensationOutput crosswind_comp = wind_compensation_->calculateCrosswindCompensation(
                 state, runway_heading_, phase);

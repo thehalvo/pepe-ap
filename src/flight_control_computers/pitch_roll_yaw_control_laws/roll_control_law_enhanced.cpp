@@ -1,4 +1,5 @@
 #include "control_laws.h"
+#include "control_law_wcet_instrumentation.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "logger.h"
@@ -31,133 +32,184 @@ RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
     
     // Initialize phase-specific gains
     // TAKEOFF: Moderate response to maintain runway heading
-    phase_gains_[static_cast<size_t>(FlightPhase::TAKEOFF)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {
         .proportional = 1.8, .integral = 0.12, .derivative = 0.6, .feed_forward = 0.05
     };
     
     // CLIMB: Gentle response for efficient climb
-    phase_gains_[static_cast<size_t>(FlightPhase::CLIMB)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {
         .proportional = 1.5, .integral = 0.08, .derivative = 0.4, .feed_forward = 0.02
     };
     
     // CRUISE: Smooth response for passenger comfort
-    phase_gains_[static_cast<size_t>(FlightPhase::CRUISE)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {
         .proportional = 1.2, .integral = 0.06, .derivative = 0.3, .feed_forward = 0.01
     };
     
     // DESCENT: Moderate response for controlled turns
-    phase_gains_[static_cast<size_t>(FlightPhase::DESCENT)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {
         .proportional = 1.4, .integral = 0.07, .derivative = 0.35, .feed_forward = 0.015
     };
     
     // APPROACH: Precise response for localizer tracking
-    phase_gains_[static_cast<size_t>(FlightPhase::APPROACH)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {
         .proportional = 2.2, .integral = 0.15, .derivative = 0.8, .feed_forward = 0.08
     };
     
     // LANDING: Very precise response for final approach
-    phase_gains_[static_cast<size_t>(FlightPhase::LANDING)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {
         .proportional = 2.8, .integral = 0.2, .derivative = 1.0, .feed_forward = 0.12
     };
     
     // GO_AROUND: Quick response for go-around maneuver
-    phase_gains_[static_cast<size_t>(FlightPhase::GO_AROUND)] = {
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {
         .proportional = 2.5, .integral = 0.18, .derivative = 0.9, .feed_forward = 0.1
     };
 }
 
-ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode, 
-                                       FlightPhase phase, double dt) {
+ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode,
+                                       ControlLawFlightPhase phase, double dt) {
+    // DR-FCC-04: WCET instrumentation for roll control law execution
+    // Per CR-PT-05: Worst case execution time analysis for time critical functions
+    CONTROL_LAW_WCET_ROLL(mode, phase);
+
     // Validate inputs
-    if (dt <= 0.0 || dt > 0.1) {
-        dt = 0.02; // Default to 50Hz if invalid
+    bool dt_invalid = (dt <= 0.0 || dt > 0.1);
+    CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "dt_validation", dt_invalid,
+                            "dt <= 0.0 || dt > 0.1");
+    if (dt_invalid) {
+        dt = 0.02;
     }
-    
+
     ControlCommands commands;
-    
+
     // Check if the control law is valid for current state
-    if (!isValid(state)) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
+    bool state_invalid = !isValid(state);
+    CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "state_validation", state_invalid,
+                            "!isValid(state)");
+    if (state_invalid) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                       "Roll control law invalid for current state - returning neutral command");
         commands.aileron = 0.0;
         return commands;
     }
-    
+
     double aileron_command = 0.0;
-    
+
     // Calculate control command based on autopilot mode
-    switch (mode) {
-        case AutopilotMode::HEADING_HOLD:
-            aileron_command = calculateHeadingHoldCommand(state, phase, dt);
-            break;
-            
-        case AutopilotMode::APPROACH:
-            // Use localizer tracking for approach if available
-            if (std::abs(localizer_deviation_) > 0.01) {
-                aileron_command = calculateLocalizerCommand(state, phase, dt);
-            } else {
-                // Fall back to heading hold
+    // Branch tracking for MC/DC coverage per CR-SW-01
+    bool is_heading_hold = (mode == AutopilotMode::HEADING_HOLD);
+    bool is_approach = (mode == AutopilotMode::APPROACH);
+    bool is_go_around = (mode == AutopilotMode::GO_AROUND);
+    bool is_altitude_mode = (mode == AutopilotMode::ALTITUDE_HOLD ||
+                            mode == AutopilotMode::CLIMB ||
+                            mode == AutopilotMode::DESCENT);
+
+    CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "mode_heading_hold", is_heading_hold,
+                            "mode == HEADING_HOLD");
+    CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "mode_approach", is_approach,
+                            "mode == APPROACH");
+    CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "mode_go_around", is_go_around,
+                            "mode == GO_AROUND");
+    CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "mode_altitude", is_altitude_mode,
+                            "mode == ALTITUDE_HOLD || CLIMB || DESCENT");
+
+    // PID computation with timing instrumentation
+    {
+        auto pid_scope = ControlLawWCETInstrumentation::getInstance()
+            .startPIDComputationScope("RollControlLaw", mode, phase);
+
+        switch (mode) {
+            case AutopilotMode::HEADING_HOLD:
                 aileron_command = calculateHeadingHoldCommand(state, phase, dt);
+                break;
+
+            case AutopilotMode::APPROACH: {
+                bool has_localizer = std::abs(localizer_deviation_) > 0.01;
+                CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "localizer_available",
+                                        has_localizer, "abs(localizer_deviation_) > 0.01");
+                if (has_localizer) {
+                    aileron_command = calculateLocalizerCommand(state, phase, dt);
+                } else {
+                    aileron_command = calculateHeadingHoldCommand(state, phase, dt);
+                }
+                break;
             }
-            break;
-            
-        case AutopilotMode::GO_AROUND:
-            // Initially wings level, then heading hold
-            if (std::abs(state.attitude.roll) > 5.0) {
-                setTargetBankAngle(0.0);
-                aileron_command = calculateBankAttitudeCommand(state, phase, dt);
-            } else {
-                aileron_command = calculateHeadingHoldCommand(state, phase, dt);
+
+            case AutopilotMode::GO_AROUND: {
+                bool excessive_roll = std::abs(state.attitude.roll) > 5.0;
+                CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "go_around_roll_check",
+                                        excessive_roll, "abs(roll) > 5.0");
+                if (excessive_roll) {
+                    setTargetBankAngle(0.0);
+                    aileron_command = calculateBankAttitudeCommand(state, phase, dt);
+                } else {
+                    aileron_command = calculateHeadingHoldCommand(state, phase, dt);
+                }
+                break;
             }
-            break;
-            
-        case AutopilotMode::ALTITUDE_HOLD:
-        case AutopilotMode::CLIMB:
-        case AutopilotMode::DESCENT:
-            // Use target bank angle if set, otherwise maintain wings level
-            if (std::abs(target_bank_angle_) > 0.5) {
-                aileron_command = calculateBankAttitudeCommand(state, phase, dt);
-            } else {
-                // Wings level for altitude-based modes
-                setTargetBankAngle(0.0);
-                aileron_command = calculateBankAttitudeCommand(state, phase, dt);
+
+            case AutopilotMode::ALTITUDE_HOLD:
+            case AutopilotMode::CLIMB:
+            case AutopilotMode::DESCENT: {
+                bool has_target_bank = std::abs(target_bank_angle_) > 0.5;
+                CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "target_bank_check",
+                                        has_target_bank, "abs(target_bank_angle_) > 0.5");
+                if (has_target_bank) {
+                    aileron_command = calculateBankAttitudeCommand(state, phase, dt);
+                } else {
+                    setTargetBankAngle(0.0);
+                    aileron_command = calculateBankAttitudeCommand(state, phase, dt);
+                }
+                break;
             }
-            break;
-            
-        case AutopilotMode::NONE:
-        default:
-            // Maintain current bank angle
-            setTargetBankAngle(state.attitude.roll);
-            aileron_command = calculateBankAttitudeCommand(state, phase, dt);
-            break;
+
+            case AutopilotMode::NONE:
+            default:
+                setTargetBankAngle(state.attitude.roll);
+                aileron_command = calculateBankAttitudeCommand(state, phase, dt);
+                break;
+        }
     }
-    
-    // Apply rate limiting for smooth control
-    aileron_command = applyRateLimiting(aileron_command, dt);
-    
+
+    // Apply rate limiting for smooth control with timing instrumentation
+    {
+        auto rate_scope = ControlLawWCETInstrumentation::getInstance()
+            .startRateLimitingScope("RollControlLaw", mode, phase);
+        aileron_command = applyRateLimiting(aileron_command, dt);
+    }
+
     // Apply safety limits
-    aileron_command = std::max(limits_.min_command, 
+    aileron_command = std::max(limits_.min_command,
                               std::min(limits_.max_command, aileron_command));
-    
-    // Apply flight envelope protection if available
-    if (fep_) {
+
+    // Apply flight envelope protection if available with timing instrumentation
+    bool has_fep = (fep_ != nullptr);
+    CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "fep_available", has_fep, "fep_ != nullptr");
+    if (has_fep) {
+        auto fep_scope = ControlLawWCETInstrumentation::getInstance()
+            .startFEPCoordinationScope(mode, phase);
         ControlCommands temp_commands;
         temp_commands.aileron = aileron_command;
         temp_commands = fep_->protectCommands(temp_commands);
         aileron_command = temp_commands.aileron;
     }
-    
-    // Apply stall protection if available
-    if (sps_) {
+
+    // Apply stall protection if available with timing instrumentation
+    bool has_sps = (sps_ != nullptr);
+    CONTROL_LAW_BRANCH_EXPR("RollControlLaw::execute", "sps_available", has_sps, "sps_ != nullptr");
+    if (has_sps) {
+        auto sps_scope = ControlLawWCETInstrumentation::getInstance()
+            .startSPSCoordinationScope(mode, phase);
         ControlCommands temp_commands;
         temp_commands.aileron = aileron_command;
         temp_commands = sps_->protectCommands(temp_commands);
         aileron_command = temp_commands.aileron;
     }
-    
+
     // Store for next iteration
     previous_command_ = aileron_command;
-    
+
     commands.aileron = aileron_command;
     return commands;
 }
@@ -242,10 +294,10 @@ void RollControlLaw::setLocalizerDeviation(Degrees deviation) {
     localizer_deviation_ = std::max(-10.0, std::min(10.0, deviation));
 }
 
-ControlGains RollControlLaw::getGainsForPhase(FlightPhase phase) const {
+ControlGains RollControlLaw::getGainsForPhase(ControlLawFlightPhase phase) const {
     size_t phase_index = static_cast<size_t>(phase);
     if (phase_index >= phase_gains_.size()) {
-        return phase_gains_[static_cast<size_t>(FlightPhase::CRUISE)];
+        return phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)];
     }
     return phase_gains_[phase_index];
 }
@@ -264,7 +316,7 @@ double RollControlLaw::applyRateLimiting(double command, double dt) {
 }
 
 double RollControlLaw::calculateHeadingHoldCommand(const AircraftState& state, 
-                                                  FlightPhase phase, double dt) {
+                                                  ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getGainsForPhase(phase);
     
     // Calculate heading error with proper wrap-around handling
@@ -287,9 +339,9 @@ double RollControlLaw::calculateHeadingHoldCommand(const AircraftState& state,
     
     // Limit bank angle based on flight phase
     double max_bank = 25.0; // Default
-    if (phase == FlightPhase::APPROACH || phase == FlightPhase::LANDING) {
+    if (phase == ControlLawFlightPhase::APPROACH || phase == ControlLawFlightPhase::LANDING) {
         max_bank = 15.0; // More conservative for approach
-    } else if (phase == FlightPhase::TAKEOFF) {
+    } else if (phase == ControlLawFlightPhase::TAKEOFF) {
         max_bank = 10.0; // Very conservative for takeoff
     }
     
@@ -323,7 +375,7 @@ double RollControlLaw::calculateHeadingHoldCommand(const AircraftState& state,
 }
 
 double RollControlLaw::calculateBankAttitudeCommand(const AircraftState& state, 
-                                                   FlightPhase phase, double dt) {
+                                                   ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getGainsForPhase(phase);
     
     // Direct bank attitude control
@@ -354,7 +406,7 @@ double RollControlLaw::calculateBankAttitudeCommand(const AircraftState& state,
 }
 
 double RollControlLaw::calculateLocalizerCommand(const AircraftState& state, 
-                                                FlightPhase phase, double dt) {
+                                                ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getGainsForPhase(phase);
     
     // Scale gains for localizer tracking (more sensitive)

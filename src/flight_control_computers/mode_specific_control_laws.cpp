@@ -605,7 +605,7 @@ void AdvancedControlLawManager::initializeModeControlLaws() {
 
 ControlCommands AdvancedControlLawManager::executeAll(const AircraftState& state,
                                                      AutopilotMode mode,
-                                                     FlightPhase phase,
+                                                     ControlLawFlightPhase phase,
                                                      double dt) {
     // Update control modes based on autopilot mode
     updateControlModes(mode, state);
@@ -810,42 +810,42 @@ std::string AdvancedControlLawManager::getModeStatus() const {
     return ss.str();
 }
 
-ControlGains AdvancedControlLawManager::getPhaseGains(FlightPhase phase, bool vertical) const {
+ControlGains AdvancedControlLawManager::getPhaseGains(ControlLawFlightPhase phase, bool vertical) const {
     // Return phase-specific gains
     ControlGains gains;
 
     switch (phase) {
-        case FlightPhase::TAKEOFF:
+        case ControlLawFlightPhase::TAKEOFF:
             gains = vertical ? ControlGains{1.8, 0.02, 1.0, 0.1, 40.0} :
                               ControlGains{0.9, 0.01, 0.5, 0.0, 25.0};
             break;
 
-        case FlightPhase::CLIMB:
+        case ControlLawFlightPhase::CLIMB:
             gains = vertical ? ControlGains{1.5, 0.015, 0.8, 0.0, 50.0} :
                               ControlGains{0.8, 0.008, 0.4, 0.0, 30.0};
             break;
 
-        case FlightPhase::CRUISE:
+        case ControlLawFlightPhase::CRUISE:
             gains = vertical ? ControlGains{1.2, 0.01, 0.6, 0.0, 60.0} :
                               ControlGains{0.7, 0.005, 0.3, 0.0, 35.0};
             break;
 
-        case FlightPhase::DESCENT:
+        case ControlLawFlightPhase::DESCENT:
             gains = vertical ? ControlGains{1.3, 0.012, 0.7, 0.0, 55.0} :
                               ControlGains{0.7, 0.006, 0.35, 0.0, 30.0};
             break;
 
-        case FlightPhase::APPROACH:
+        case ControlLawFlightPhase::APPROACH:
             gains = vertical ? ControlGains{1.6, 0.018, 0.9, 0.05, 45.0} :
                               ControlGains{1.0, 0.012, 0.6, 0.0, 20.0};
             break;
 
-        case FlightPhase::LANDING:
+        case ControlLawFlightPhase::LANDING:
             gains = vertical ? ControlGains{2.0, 0.025, 1.2, 0.1, 30.0} :
                               ControlGains{1.2, 0.015, 0.7, 0.0, 15.0};
             break;
 
-        case FlightPhase::GO_AROUND:
+        case ControlLawFlightPhase::GO_AROUND:
             gains = vertical ? ControlGains{2.2, 0.03, 1.5, 0.2, 35.0} :
                               ControlGains{1.0, 0.01, 0.6, 0.0, 25.0};
             break;
