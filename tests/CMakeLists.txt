@@ -148,6 +148,21 @@ target_link_libraries(test_arinc429_sensor_input_adapter
 
 add_test(NAME ARINC429SensorInputAdapterTests COMMAND test_arinc429_sensor_input_adapter)
 
+# Test executable for ARINC 429 INS/GPS Labels (IR-SIF-02)
+add_executable(test_arinc429_ins_gps_labels
+    test_arinc429_ins_gps_labels.cpp
+)
+
+target_link_libraries(test_arinc429_ins_gps_labels
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME ARINC429INSGPSLabelsTests COMMAND test_arinc429_ins_gps_labels)
+
 # Test executable for jitter analysis
 add_executable(test_jitter_analysis
     test_jitter_analysis.cpp

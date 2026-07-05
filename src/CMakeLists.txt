@@ -214,6 +214,8 @@ add_library(autopilot_system STATIC
     avionics_bus_integration.cpp
     # ARINC 429 FCC Sensor Input Adapter (IR-FCC-01: ARINC 429 as Primary Sensor Bus at 50 Hz)
     arinc429_sensor_input_adapter.cpp
+    # ARINC 429 INS/GPS Label Definitions (IR-SIF-02: INS/GPS via ARINC 429)
+    arinc429_ins_gps_labels.cpp
 )
 
 # Find required external libraries for certification artifacts
