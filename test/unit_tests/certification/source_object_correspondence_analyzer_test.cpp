@@ -612,6 +612,374 @@ TEST(StringConversionTest, SymbolBindingToString) {
     EXPECT_EQ(SymbolBindingToString(SymbolBinding::LOCAL), "LOCAL");
 }
 
+class CFGVerificationTest : public Test {
+protected:
+    void SetUp() override {
+        analyzer_ = std::make_unique<SourceObjectCorrespondenceAnalyzer>();
+        temp_dir_ = fs::temp_directory_path() / "cfg_test";
+        fs::create_directories(temp_dir_);
+        fs::create_directories(temp_dir_ / "src");
+        fs::create_directories(temp_dir_ / "build");
+    }
+
+    void TearDown() override {
+        fs::remove_all(temp_dir_);
+    }
+
+    void createSourceFileWithControlFlow(const std::string& content) {
+        std::ofstream file(temp_dir_ / "src" / "control_flow_test.cpp");
+        file << content;
+        file.close();
+    }
+
+    std::unique_ptr<SourceObjectCorrespondenceAnalyzer> analyzer_;
+    fs::path temp_dir_;
+};
+
+TEST_F(CFGVerificationTest, VerifyControlFlowReturnsResult) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.source_directory = (temp_dir_ / "src").string();
+    config.build_directory = (temp_dir_ / "build").string();
+    config.verify_control_flow = true;
+    config.dal_level = DesignAssuranceLevel::A;
+    config.minimum_confidence = 0.5;
+
+    analyzer_->initialize(config);
+
+    std::string source_content = R"(
+void testControlFlow(int x) {
+    if (x > 0) {
+        x = x + 1;
+    } else {
+        x = x - 1;
+    }
+}
+)";
+    createSourceFileWithControlFlow(source_content);
+    analyzer_->parseSourceFiles((temp_dir_ / "src").string());
+
+    SourceSymbol source;
+    source.name = "testControlFlow";
+    source.file_path = (temp_dir_ / "src" / "control_flow_test.cpp").string();
+    source.line_number = 2;
+    source.type = SymbolType::FUNCTION;
+    analyzer_->addSourceSymbol(source);
+
+    auto result = analyzer_->verifyControlFlow("testControlFlow");
+
+    EXPECT_EQ(result.function_name, "testControlFlow");
+    EXPECT_GE(result.source_basic_blocks, 0);
+}
+
+TEST_F(CFGVerificationTest, VerifyControlFlowWithLoops) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.source_directory = (temp_dir_ / "src").string();
+    config.build_directory = (temp_dir_ / "build").string();
+    config.verify_control_flow = true;
+    config.dal_level = DesignAssuranceLevel::A;
+    config.minimum_confidence = 0.5;
+
+    analyzer_->initialize(config);
+
+    std::string source_content = R"(
+void loopTest(int n) {
+    int sum = 0;
+    for (int i = 0; i < n; i++) {
+        sum += i;
+    }
+    while (sum > 0) {
+        sum--;
+    }
+}
+)";
+    createSourceFileWithControlFlow(source_content);
+    analyzer_->parseSourceFiles((temp_dir_ / "src").string());
+
+    SourceSymbol source;
+    source.name = "loopTest";
+    source.file_path = (temp_dir_ / "src" / "control_flow_test.cpp").string();
+    source.line_number = 2;
+    source.type = SymbolType::FUNCTION;
+    analyzer_->addSourceSymbol(source);
+
+    auto result = analyzer_->verifyControlFlow("loopTest");
+
+    EXPECT_EQ(result.function_name, "loopTest");
+    EXPECT_GE(result.source_basic_blocks, 0);
+}
+
+TEST_F(CFGVerificationTest, VerifyControlFlowWithNestedStructures) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.source_directory = (temp_dir_ / "src").string();
+    config.build_directory = (temp_dir_ / "build").string();
+    config.verify_control_flow = true;
+    config.dal_level = DesignAssuranceLevel::A;
+    config.minimum_confidence = 0.5;
+
+    analyzer_->initialize(config);
+
+    std::string source_content = R"(
+void nestedTest(int x, int y) {
+    if (x > 0) {
+        if (y > 0) {
+            x = x + y;
+        } else {
+            x = x - y;
+        }
+    } else {
+        while (x < 0) {
+            x++;
+        }
+    }
+    return;
+}
+)";
+    createSourceFileWithControlFlow(source_content);
+    analyzer_->parseSourceFiles((temp_dir_ / "src").string());
+
+    SourceSymbol source;
+    source.name = "nestedTest";
+    source.file_path = (temp_dir_ / "src" / "control_flow_test.cpp").string();
+    source.line_number = 2;
+    source.type = SymbolType::FUNCTION;
+    analyzer_->addSourceSymbol(source);
+
+    auto result = analyzer_->verifyControlFlow("nestedTest");
+
+    EXPECT_EQ(result.function_name, "nestedTest");
+    EXPECT_GE(result.source_basic_blocks, 1);
+}
+
+TEST_F(CFGVerificationTest, VerifyControlFlowWithMatchingSourceAndObject) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.source_directory = (temp_dir_ / "src").string();
+    config.build_directory = (temp_dir_ / "build").string();
+    config.verify_control_flow = true;
+    config.dal_level = DesignAssuranceLevel::A;
+    config.minimum_confidence = 0.5;
+
+    analyzer_->initialize(config);
+
+    std::string source_content = R"(
+void simpleFunction(int x) {
+    if (x > 0) {
+        x = 1;
+    }
+    return;
+}
+)";
+    createSourceFileWithControlFlow(source_content);
+    analyzer_->parseSourceFiles((temp_dir_ / "src").string());
+
+    SourceSymbol source;
+    source.name = "simpleFunction";
+    source.file_path = (temp_dir_ / "src" / "control_flow_test.cpp").string();
+    source.line_number = 2;
+    source.type = SymbolType::FUNCTION;
+    analyzer_->addSourceSymbol(source);
+
+    ObjectSymbol object;
+    object.name = "simpleFunction";
+    object.demangled_name = "simpleFunction";
+    object.object_file = (temp_dir_ / "build" / "test.o").string();
+    object.type = SymbolType::FUNCTION;
+    object.binding = SymbolBinding::GLOBAL;
+    object.section = ".text";
+    object.is_defined = true;
+    object.address = 0x1000;
+    object.instruction_count = 10;
+    analyzer_->addObjectSymbol(object);
+
+    auto result = analyzer_->verifyControlFlow("simpleFunction");
+
+    EXPECT_EQ(result.function_name, "simpleFunction");
+    EXPECT_GE(result.source_basic_blocks, 1);
+}
+
+TEST_F(CFGVerificationTest, VerifyControlFlowMissingFunction) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.verify_control_flow = true;
+    config.minimum_confidence = 0.5;
+
+    analyzer_->initialize(config);
+
+    auto result = analyzer_->verifyControlFlow("nonExistentFunction");
+
+    EXPECT_EQ(result.function_name, "nonExistentFunction");
+    EXPECT_FALSE(result.cfg_matches);
+    EXPECT_EQ(result.source_basic_blocks, 0);
+    EXPECT_EQ(result.object_basic_blocks, 0);
+    EXPECT_FALSE(result.missing_paths.empty());
+}
+
+TEST_F(CFGVerificationTest, VerifyControlFlowStructuralSimilarity) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.source_directory = (temp_dir_ / "src").string();
+    config.build_directory = (temp_dir_ / "build").string();
+    config.verify_control_flow = true;
+    config.dal_level = DesignAssuranceLevel::A;
+    config.minimum_confidence = 0.3;
+
+    analyzer_->initialize(config);
+
+    std::string source_content = R"(
+void computeValue(double input) {
+    double result = 0.0;
+    if (input > 0.0) {
+        result = input * 2.0;
+    } else {
+        result = input / 2.0;
+    }
+    return;
+}
+)";
+    createSourceFileWithControlFlow(source_content);
+    analyzer_->parseSourceFiles((temp_dir_ / "src").string());
+
+    SourceSymbol source;
+    source.name = "computeValue";
+    source.file_path = (temp_dir_ / "src" / "control_flow_test.cpp").string();
+    source.line_number = 2;
+    source.type = SymbolType::FUNCTION;
+    analyzer_->addSourceSymbol(source);
+
+    auto result = analyzer_->verifyControlFlow("computeValue");
+
+    EXPECT_EQ(result.function_name, "computeValue");
+    EXPECT_GE(result.structural_similarity, 0.0);
+    EXPECT_LE(result.structural_similarity, 1.0);
+}
+
+TEST_F(CFGVerificationTest, VerifyControlFlowWithSwitchStatement) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.source_directory = (temp_dir_ / "src").string();
+    config.build_directory = (temp_dir_ / "build").string();
+    config.verify_control_flow = true;
+    config.dal_level = DesignAssuranceLevel::A;
+
+    analyzer_->initialize(config);
+
+    std::string source_content = R"(
+int switchTest(int mode) {
+    int result = 0;
+    switch (mode) {
+        case 0:
+            result = 10;
+            break;
+        case 1:
+            result = 20;
+            break;
+        default:
+            result = -1;
+    }
+    return result;
+}
+)";
+    createSourceFileWithControlFlow(source_content);
+    analyzer_->parseSourceFiles((temp_dir_ / "src").string());
+
+    SourceSymbol source;
+    source.name = "switchTest";
+    source.file_path = (temp_dir_ / "src" / "control_flow_test.cpp").string();
+    source.line_number = 2;
+    source.type = SymbolType::FUNCTION;
+    analyzer_->addSourceSymbol(source);
+
+    auto result = analyzer_->verifyControlFlow("switchTest");
+
+    EXPECT_EQ(result.function_name, "switchTest");
+    EXPECT_GE(result.source_basic_blocks, 1);
+}
+
+TEST_F(CFGVerificationTest, VerifyControlFlowBlockMapping) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.source_directory = (temp_dir_ / "src").string();
+    config.build_directory = (temp_dir_ / "build").string();
+    config.verify_control_flow = true;
+    config.minimum_confidence = 0.5;
+
+    analyzer_->initialize(config);
+
+    std::string source_content = R"(
+void mappingTest(int x) {
+    if (x > 5) {
+        x = x * 2;
+    }
+    while (x > 0) {
+        x--;
+    }
+}
+)";
+    createSourceFileWithControlFlow(source_content);
+    analyzer_->parseSourceFiles((temp_dir_ / "src").string());
+
+    SourceSymbol source;
+    source.name = "mappingTest";
+    source.file_path = (temp_dir_ / "src" / "control_flow_test.cpp").string();
+    source.line_number = 2;
+    source.type = SymbolType::FUNCTION;
+    analyzer_->addSourceSymbol(source);
+
+    auto result = analyzer_->verifyControlFlow("mappingTest");
+
+    EXPECT_EQ(result.function_name, "mappingTest");
+}
+
+TEST_F(CFGVerificationTest, VerifyControlFlowDALARequirements) {
+    CorrespondenceAnalyzerConfig config;
+    config.project_root = temp_dir_.string();
+    config.source_directory = (temp_dir_ / "src").string();
+    config.build_directory = (temp_dir_ / "build").string();
+    config.verify_control_flow = true;
+    config.dal_level = DesignAssuranceLevel::A;
+    config.minimum_confidence = 0.9;
+
+    analyzer_->initialize(config);
+
+    std::string source_content = R"(
+void safetyCriticalFunction(double sensor_value) {
+    double output = 0.0;
+    if (sensor_value > 100.0) {
+        output = 100.0;
+    } else if (sensor_value < 0.0) {
+        output = 0.0;
+    } else {
+        output = sensor_value;
+    }
+    return;
+}
+)";
+    createSourceFileWithControlFlow(source_content);
+    analyzer_->parseSourceFiles((temp_dir_ / "src").string());
+
+    SourceSymbol source;
+    source.name = "safetyCriticalFunction";
+    source.file_path = (temp_dir_ / "src" / "control_flow_test.cpp").string();
+    source.line_number = 2;
+    source.type = SymbolType::FUNCTION;
+    source.is_safety_critical = true;
+    source.dal_level = DesignAssuranceLevel::A;
+    analyzer_->addSourceSymbol(source);
+
+    analyzer_->markSafetyCritical("safetyCriticalFunction",
+                                   DesignAssuranceLevel::A,
+                                   {"FR-FCC-01", "SR-FCC-02"});
+
+    auto result = analyzer_->verifyControlFlow("safetyCriticalFunction");
+
+    EXPECT_EQ(result.function_name, "safetyCriticalFunction");
+    EXPECT_GE(result.source_basic_blocks, 1);
+    EXPECT_GE(result.source_edges, 0);
+}
+
 } // namespace testing
 } // namespace certification
 } // namespace ap

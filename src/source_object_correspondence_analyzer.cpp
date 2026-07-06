@@ -68,6 +68,39 @@ std::string SymbolBindingToString(SymbolBinding binding) {
 }
 
 /**
+ * Basic block representation for CFG analysis
+ */
+struct CFGBasicBlock {
+    std::string id;
+    size_t start_line;
+    size_t end_line;
+    uint64_t start_address;
+    uint64_t end_address;
+    std::vector<std::string> successors;
+    std::vector<std::string> predecessors;
+    bool is_entry;
+    bool is_exit;
+    bool is_loop_header;
+    std::string block_type;
+    std::vector<std::string> statements;
+    size_t instruction_count;
+};
+
+/**
+ * Control Flow Graph representation
+ */
+struct ControlFlowGraphData {
+    std::string function_name;
+    std::map<std::string, CFGBasicBlock> blocks;
+    std::string entry_block_id;
+    std::vector<std::string> exit_block_ids;
+    std::vector<std::pair<std::string, std::string>> edges;
+    size_t total_blocks;
+    size_t total_edges;
+    std::map<std::string, int> loop_headers;
+};
+
+/**
  * Implementation class for SourceObjectCorrespondenceAnalyzer
  */
 class SourceObjectCorrespondenceAnalyzer::Impl {
@@ -87,6 +120,9 @@ public:
     bool initialized_ = false;
     CorrespondenceMetrics cached_metrics_;
     bool metrics_valid_ = false;
+
+    std::map<std::string, ControlFlowGraphData> source_cfgs_;
+    std::map<std::string, ControlFlowGraphData> object_cfgs_;
 
     std::string getCurrentTimestamp() {
         auto now = std::chrono::system_clock::now();
@@ -680,7 +716,7 @@ CorrespondenceMetrics SourceObjectCorrespondenceAnalyzer::analyzeCorrespondence(
         }
 
         if (corr.status == CorrespondenceStatus::VERIFIED &&
-            best_confidence >= pImpl_->config_.minimum_confidence) {
+            corr.confidence_score >= pImpl_->config_.minimum_confidence) {
             corr.requires_manual_review = false;
         } else {
             corr.requires_manual_review = true;
@@ -1121,13 +1157,732 @@ ControlFlowCorrespondence SourceObjectCorrespondenceAnalyzer::verifyControlFlow(
     result.function_name = function_name;
     result.cfg_matches = false;
     result.structural_similarity = 0.0;
-
-    // This would require CFG construction from source and object
-    // For now, return placeholder
     result.source_basic_blocks = 0;
     result.object_basic_blocks = 0;
+    result.source_edges = 0;
+    result.object_edges = 0;
+
+    buildSourceCFG(function_name);
+    buildObjectCFG(function_name);
+
+    auto source_it = pImpl_->source_cfgs_.find(function_name);
+    auto object_it = pImpl_->object_cfgs_.find(function_name);
+
+    if (source_it == pImpl_->source_cfgs_.end()) {
+        result.missing_paths.push_back("Source CFG not available for " + function_name);
+        return result;
+    }
+
+    if (object_it == pImpl_->object_cfgs_.end()) {
+        result.missing_paths.push_back("Object CFG not available for " + function_name);
+        return result;
+    }
+
+    const auto& source_cfg = source_it->second;
+    const auto& object_cfg = object_it->second;
+
+    result.source_basic_blocks = source_cfg.total_blocks;
+    result.object_basic_blocks = object_cfg.total_blocks;
+    result.source_edges = source_cfg.total_edges;
+    result.object_edges = object_cfg.total_edges;
+
+    result.structural_similarity = computeCFGSimilarity(function_name);
+
+    auto missing = findMissingPaths(function_name);
+    result.missing_paths = missing;
+
+    for (const auto& [src_id, src_block] : source_cfg.blocks) {
+        for (const auto& [obj_id, obj_block] : object_cfg.blocks) {
+            if (src_block.block_type == obj_block.block_type) {
+                result.block_mapping[src_id] = obj_id;
+                break;
+            }
+        }
+    }
+
+    double block_ratio = 0.0;
+    if (source_cfg.total_blocks > 0) {
+        block_ratio = static_cast<double>(object_cfg.total_blocks) /
+                      static_cast<double>(source_cfg.total_blocks);
+    }
+
+    double edge_ratio = 0.0;
+    if (source_cfg.total_edges > 0) {
+        edge_ratio = static_cast<double>(object_cfg.total_edges) /
+                     static_cast<double>(source_cfg.total_edges);
+    }
+
+    bool block_count_acceptable = (block_ratio >= 0.7 && block_ratio <= 1.5) ||
+                                   (source_cfg.total_blocks == 0 && object_cfg.total_blocks == 0);
+    bool edge_count_acceptable = (edge_ratio >= 0.7 && edge_ratio <= 1.5) ||
+                                  (source_cfg.total_edges == 0 && object_cfg.total_edges == 0);
+
+    result.cfg_matches = block_count_acceptable && edge_count_acceptable &&
+                         result.structural_similarity >= pImpl_->config_.minimum_confidence &&
+                         result.missing_paths.empty();
+
+    pImpl_->control_flow_results_[function_name] = result;
 
     return result;
+}
+
+void SourceObjectCorrespondenceAnalyzer::buildSourceCFG(const std::string& function_name) {
+    ControlFlowGraphData cfg;
+    cfg.function_name = function_name;
+    cfg.total_blocks = 0;
+    cfg.total_edges = 0;
+
+    const SourceSymbol* source = nullptr;
+    for (const auto& [id, symbol] : pImpl_->source_symbols_) {
+        if (symbol.name == function_name ||
+            symbol.demangled_name == function_name) {
+            source = &symbol;
+            break;
+        }
+    }
+
+    if (!source) {
+        return;
+    }
+
+    std::ifstream file(source->file_path);
+    if (!file.is_open()) {
+        pImpl_->source_cfgs_[function_name] = cfg;
+        return;
+    }
+
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    std::string content = buffer.str();
+
+    size_t func_start = content.find(function_name);
+    if (func_start == std::string::npos) {
+        pImpl_->source_cfgs_[function_name] = cfg;
+        return;
+    }
+
+    size_t brace_start = content.find('{', func_start);
+    if (brace_start == std::string::npos) {
+        pImpl_->source_cfgs_[function_name] = cfg;
+        return;
+    }
+
+    int brace_count = 1;
+    size_t pos = brace_start + 1;
+    size_t func_end = std::string::npos;
+    while (pos < content.size() && brace_count > 0) {
+        if (content[pos] == '{') brace_count++;
+        else if (content[pos] == '}') brace_count--;
+        if (brace_count == 0) {
+            func_end = pos;
+        }
+        pos++;
+    }
+
+    if (func_end == std::string::npos) {
+        pImpl_->source_cfgs_[function_name] = cfg;
+        return;
+    }
+
+    std::string func_body = content.substr(brace_start, func_end - brace_start + 1);
+
+    CFGBasicBlock entry_block;
+    entry_block.id = "BB_entry";
+    entry_block.is_entry = true;
+    entry_block.is_exit = false;
+    entry_block.is_loop_header = false;
+    entry_block.block_type = "ENTRY";
+    entry_block.start_line = source->line_number;
+    entry_block.instruction_count = 0;
+    cfg.blocks[entry_block.id] = entry_block;
+    cfg.entry_block_id = entry_block.id;
+
+    int block_counter = 0;
+    std::string current_block_id = "BB_entry";
+    std::vector<std::string> pending_edges;
+
+    std::regex if_regex(R"(\bif\s*\()");
+    std::regex else_regex(R"(\belse\b)");
+    std::regex while_regex(R"(\bwhile\s*\()");
+    std::regex for_regex(R"(\bfor\s*\()");
+    std::regex do_regex(R"(\bdo\s*\{)");
+    std::regex switch_regex(R"(\bswitch\s*\()");
+    std::regex case_regex(R"(\bcase\s+)");
+    std::regex return_regex(R"(\breturn\b)");
+    std::regex break_regex(R"(\bbreak\b)");
+    std::regex continue_regex(R"(\bcontinue\b)");
+    std::regex goto_regex(R"(\bgoto\s+\w+)");
+
+    std::sregex_iterator iter_end;
+    size_t line_num = source->line_number;
+
+    std::sregex_iterator if_iter(func_body.begin(), func_body.end(), if_regex);
+    while (if_iter != iter_end) {
+        block_counter++;
+        CFGBasicBlock block;
+        block.id = "BB_if_" + std::to_string(block_counter);
+        block.is_entry = false;
+        block.is_exit = false;
+        block.is_loop_header = false;
+        block.block_type = "CONDITIONAL";
+        block.start_line = line_num + std::count(func_body.begin(),
+                                                   func_body.begin() + if_iter->position(), '\n');
+        block.instruction_count = 1;
+        cfg.blocks[block.id] = block;
+
+        cfg.edges.push_back({current_block_id, block.id});
+        cfg.blocks[current_block_id].successors.push_back(block.id);
+        cfg.blocks[block.id].predecessors.push_back(current_block_id);
+
+        block_counter++;
+        CFGBasicBlock then_block;
+        then_block.id = "BB_then_" + std::to_string(block_counter);
+        then_block.is_entry = false;
+        then_block.is_exit = false;
+        then_block.is_loop_header = false;
+        then_block.block_type = "THEN";
+        then_block.instruction_count = 1;
+        cfg.blocks[then_block.id] = then_block;
+        cfg.edges.push_back({block.id, then_block.id});
+        cfg.blocks[block.id].successors.push_back(then_block.id);
+        cfg.blocks[then_block.id].predecessors.push_back(block.id);
+
+        block_counter++;
+        CFGBasicBlock else_block;
+        else_block.id = "BB_else_" + std::to_string(block_counter);
+        else_block.is_entry = false;
+        else_block.is_exit = false;
+        else_block.is_loop_header = false;
+        else_block.block_type = "ELSE";
+        else_block.instruction_count = 1;
+        cfg.blocks[else_block.id] = else_block;
+        cfg.edges.push_back({block.id, else_block.id});
+        cfg.blocks[block.id].successors.push_back(else_block.id);
+        cfg.blocks[else_block.id].predecessors.push_back(block.id);
+
+        ++if_iter;
+    }
+
+    std::sregex_iterator while_iter(func_body.begin(), func_body.end(), while_regex);
+    while (while_iter != iter_end) {
+        block_counter++;
+        CFGBasicBlock block;
+        block.id = "BB_while_" + std::to_string(block_counter);
+        block.is_entry = false;
+        block.is_exit = false;
+        block.is_loop_header = true;
+        block.block_type = "LOOP_HEADER";
+        block.start_line = line_num + std::count(func_body.begin(),
+                                                   func_body.begin() + while_iter->position(), '\n');
+        block.instruction_count = 1;
+        cfg.blocks[block.id] = block;
+        cfg.loop_headers[block.id] = block_counter;
+
+        block_counter++;
+        CFGBasicBlock body_block;
+        body_block.id = "BB_loop_body_" + std::to_string(block_counter);
+        body_block.is_entry = false;
+        body_block.is_exit = false;
+        body_block.is_loop_header = false;
+        body_block.block_type = "LOOP_BODY";
+        body_block.instruction_count = 1;
+        cfg.blocks[body_block.id] = body_block;
+        cfg.edges.push_back({block.id, body_block.id});
+        cfg.blocks[block.id].successors.push_back(body_block.id);
+        cfg.blocks[body_block.id].predecessors.push_back(block.id);
+
+        cfg.edges.push_back({body_block.id, block.id});
+        cfg.blocks[body_block.id].successors.push_back(block.id);
+        cfg.blocks[block.id].predecessors.push_back(body_block.id);
+
+        ++while_iter;
+    }
+
+    std::sregex_iterator for_iter(func_body.begin(), func_body.end(), for_regex);
+    while (for_iter != iter_end) {
+        block_counter++;
+        CFGBasicBlock block;
+        block.id = "BB_for_" + std::to_string(block_counter);
+        block.is_entry = false;
+        block.is_exit = false;
+        block.is_loop_header = true;
+        block.block_type = "LOOP_HEADER";
+        block.start_line = line_num + std::count(func_body.begin(),
+                                                   func_body.begin() + for_iter->position(), '\n');
+        block.instruction_count = 1;
+        cfg.blocks[block.id] = block;
+        cfg.loop_headers[block.id] = block_counter;
+
+        block_counter++;
+        CFGBasicBlock body_block;
+        body_block.id = "BB_for_body_" + std::to_string(block_counter);
+        body_block.is_entry = false;
+        body_block.is_exit = false;
+        body_block.is_loop_header = false;
+        body_block.block_type = "LOOP_BODY";
+        body_block.instruction_count = 1;
+        cfg.blocks[body_block.id] = body_block;
+        cfg.edges.push_back({block.id, body_block.id});
+        cfg.blocks[block.id].successors.push_back(body_block.id);
+        cfg.blocks[body_block.id].predecessors.push_back(block.id);
+
+        cfg.edges.push_back({body_block.id, block.id});
+        cfg.blocks[body_block.id].successors.push_back(block.id);
+        cfg.blocks[block.id].predecessors.push_back(body_block.id);
+
+        ++for_iter;
+    }
+
+    std::sregex_iterator switch_iter(func_body.begin(), func_body.end(), switch_regex);
+    while (switch_iter != iter_end) {
+        block_counter++;
+        CFGBasicBlock block;
+        block.id = "BB_switch_" + std::to_string(block_counter);
+        block.is_entry = false;
+        block.is_exit = false;
+        block.is_loop_header = false;
+        block.block_type = "SWITCH";
+        block.start_line = line_num + std::count(func_body.begin(),
+                                                   func_body.begin() + switch_iter->position(), '\n');
+        block.instruction_count = 1;
+        cfg.blocks[block.id] = block;
+        ++switch_iter;
+    }
+
+    std::sregex_iterator return_iter(func_body.begin(), func_body.end(), return_regex);
+    std::vector<std::string> exit_blocks;
+    while (return_iter != iter_end) {
+        block_counter++;
+        CFGBasicBlock block;
+        block.id = "BB_return_" + std::to_string(block_counter);
+        block.is_entry = false;
+        block.is_exit = true;
+        block.is_loop_header = false;
+        block.block_type = "RETURN";
+        block.start_line = line_num + std::count(func_body.begin(),
+                                                   func_body.begin() + return_iter->position(), '\n');
+        block.instruction_count = 1;
+        cfg.blocks[block.id] = block;
+        exit_blocks.push_back(block.id);
+        ++return_iter;
+    }
+
+    if (exit_blocks.empty()) {
+        block_counter++;
+        CFGBasicBlock exit_block;
+        exit_block.id = "BB_exit";
+        exit_block.is_entry = false;
+        exit_block.is_exit = true;
+        exit_block.is_loop_header = false;
+        exit_block.block_type = "EXIT";
+        exit_block.instruction_count = 0;
+        cfg.blocks[exit_block.id] = exit_block;
+        exit_blocks.push_back(exit_block.id);
+    }
+
+    cfg.exit_block_ids = exit_blocks;
+    cfg.total_blocks = cfg.blocks.size();
+    cfg.total_edges = cfg.edges.size();
+
+    pImpl_->source_cfgs_[function_name] = cfg;
+}
+
+void SourceObjectCorrespondenceAnalyzer::buildObjectCFG(const std::string& function_name) {
+    ControlFlowGraphData cfg;
+    cfg.function_name = function_name;
+    cfg.total_blocks = 0;
+    cfg.total_edges = 0;
+
+    const ObjectSymbol* object = nullptr;
+    std::string object_file;
+    for (const auto& [id, symbol] : pImpl_->object_symbols_) {
+        if (symbol.type == SymbolType::FUNCTION && symbol.is_defined) {
+            if (symbol.name == function_name ||
+                symbol.demangled_name == function_name ||
+                symbol.demangled_name.find(function_name) != std::string::npos) {
+                object = &symbol;
+                object_file = symbol.object_file;
+                break;
+            }
+        }
+    }
+
+    if (!object || object_file.empty()) {
+        pImpl_->object_cfgs_[function_name] = cfg;
+        return;
+    }
+
+    std::string disasm = getDisassembly(object_file, function_name);
+    if (disasm.empty()) {
+        pImpl_->object_cfgs_[function_name] = cfg;
+        return;
+    }
+
+    CFGBasicBlock entry_block;
+    entry_block.id = "OBJ_BB_entry";
+    entry_block.is_entry = true;
+    entry_block.is_exit = false;
+    entry_block.is_loop_header = false;
+    entry_block.block_type = "ENTRY";
+    entry_block.start_address = object->address;
+    entry_block.instruction_count = 0;
+    cfg.blocks[entry_block.id] = entry_block;
+    cfg.entry_block_id = entry_block.id;
+
+    int block_counter = 0;
+    std::string current_block_id = entry_block.id;
+    uint64_t current_address = object->address;
+
+    std::istringstream stream(disasm);
+    std::string line;
+
+    std::regex addr_regex(R"(^\s*([0-9a-fA-F]+):)");
+    std::regex jmp_regex(R"(\b(jmp|je|jne|jz|jnz|jg|jge|jl|jle|ja|jae|jb|jbe|jc|jnc|jo|jno|js|jns|jp|jnp|jcxz|jecxz|jrcxz|loop|loope|loopne|loopnz|loopz)\b)", std::regex::icase);
+    std::regex call_regex(R"(\bcall\b)", std::regex::icase);
+    std::regex ret_regex(R"(\b(ret|retn|retf)\b)", std::regex::icase);
+    std::regex branch_regex(R"(\bb\b|\bbl\b|\bbeq\b|\bbne\b|\bbgt\b|\bblt\b|\bble\b|\bbge\b|\bcbz\b|\bcbnz\b)", std::regex::icase);
+
+    std::vector<std::string> exit_blocks;
+    bool in_function = false;
+
+    while (std::getline(stream, line)) {
+        if (line.find("<" + function_name + ">:") != std::string::npos ||
+            line.find("<" + object->demangled_name + ">:") != std::string::npos) {
+            in_function = true;
+            continue;
+        }
+
+        if (!in_function) continue;
+
+        if (line.empty() || (line.find("<") != std::string::npos &&
+            line.find(">:") != std::string::npos &&
+            line.find(function_name) == std::string::npos)) {
+            break;
+        }
+
+        std::smatch addr_match;
+        if (std::regex_search(line, addr_match, addr_regex)) {
+            try {
+                current_address = std::stoull(addr_match[1].str(), nullptr, 16);
+            } catch (...) {
+            }
+        }
+
+        cfg.blocks[current_block_id].instruction_count++;
+
+        std::smatch jmp_match;
+        if (std::regex_search(line, jmp_match, jmp_regex)) {
+            block_counter++;
+            std::string jump_type = jmp_match[1].str();
+            std::transform(jump_type.begin(), jump_type.end(), jump_type.begin(), ::tolower);
+
+            bool is_conditional = (jump_type != "jmp");
+            bool is_loop = (jump_type.substr(0, 4) == "loop");
+
+            CFGBasicBlock branch_block;
+            branch_block.id = "OBJ_BB_" + std::to_string(block_counter);
+            branch_block.is_entry = false;
+            branch_block.is_exit = false;
+            branch_block.is_loop_header = is_loop;
+            branch_block.block_type = is_conditional ? "CONDITIONAL" : "UNCONDITIONAL";
+            branch_block.start_address = current_address;
+            branch_block.instruction_count = 1;
+            cfg.blocks[branch_block.id] = branch_block;
+
+            cfg.edges.push_back({current_block_id, branch_block.id});
+            cfg.blocks[current_block_id].successors.push_back(branch_block.id);
+            cfg.blocks[branch_block.id].predecessors.push_back(current_block_id);
+
+            if (is_conditional) {
+                block_counter++;
+                CFGBasicBlock target_block;
+                target_block.id = "OBJ_BB_target_" + std::to_string(block_counter);
+                target_block.is_entry = false;
+                target_block.is_exit = false;
+                target_block.is_loop_header = false;
+                target_block.block_type = "TARGET";
+                target_block.instruction_count = 0;
+                cfg.blocks[target_block.id] = target_block;
+                cfg.edges.push_back({branch_block.id, target_block.id});
+                cfg.blocks[branch_block.id].successors.push_back(target_block.id);
+                cfg.blocks[target_block.id].predecessors.push_back(branch_block.id);
+
+                block_counter++;
+                CFGBasicBlock fallthrough_block;
+                fallthrough_block.id = "OBJ_BB_fall_" + std::to_string(block_counter);
+                fallthrough_block.is_entry = false;
+                fallthrough_block.is_exit = false;
+                fallthrough_block.is_loop_header = false;
+                fallthrough_block.block_type = "FALLTHROUGH";
+                fallthrough_block.instruction_count = 0;
+                cfg.blocks[fallthrough_block.id] = fallthrough_block;
+                cfg.edges.push_back({branch_block.id, fallthrough_block.id});
+                cfg.blocks[branch_block.id].successors.push_back(fallthrough_block.id);
+                cfg.blocks[fallthrough_block.id].predecessors.push_back(branch_block.id);
+
+                current_block_id = fallthrough_block.id;
+            } else {
+                current_block_id = branch_block.id;
+            }
+
+            if (is_loop) {
+                cfg.loop_headers[branch_block.id] = block_counter;
+            }
+        }
+
+        std::smatch branch_match;
+        if (std::regex_search(line, branch_match, branch_regex)) {
+            block_counter++;
+            CFGBasicBlock branch_block;
+            branch_block.id = "OBJ_BB_arm_" + std::to_string(block_counter);
+            branch_block.is_entry = false;
+            branch_block.is_exit = false;
+            branch_block.is_loop_header = false;
+            branch_block.block_type = "CONDITIONAL";
+            branch_block.start_address = current_address;
+            branch_block.instruction_count = 1;
+            cfg.blocks[branch_block.id] = branch_block;
+
+            cfg.edges.push_back({current_block_id, branch_block.id});
+            cfg.blocks[current_block_id].successors.push_back(branch_block.id);
+            cfg.blocks[branch_block.id].predecessors.push_back(current_block_id);
+
+            current_block_id = branch_block.id;
+        }
+
+        std::smatch ret_match;
+        if (std::regex_search(line, ret_match, ret_regex)) {
+            block_counter++;
+            CFGBasicBlock ret_block;
+            ret_block.id = "OBJ_BB_ret_" + std::to_string(block_counter);
+            ret_block.is_entry = false;
+            ret_block.is_exit = true;
+            ret_block.is_loop_header = false;
+            ret_block.block_type = "RETURN";
+            ret_block.start_address = current_address;
+            ret_block.instruction_count = 1;
+            cfg.blocks[ret_block.id] = ret_block;
+
+            cfg.edges.push_back({current_block_id, ret_block.id});
+            cfg.blocks[current_block_id].successors.push_back(ret_block.id);
+            cfg.blocks[ret_block.id].predecessors.push_back(current_block_id);
+
+            exit_blocks.push_back(ret_block.id);
+            current_block_id = ret_block.id;
+        }
+
+        std::smatch call_match;
+        if (std::regex_search(line, call_match, call_regex)) {
+            block_counter++;
+            CFGBasicBlock call_block;
+            call_block.id = "OBJ_BB_call_" + std::to_string(block_counter);
+            call_block.is_entry = false;
+            call_block.is_exit = false;
+            call_block.is_loop_header = false;
+            call_block.block_type = "CALL";
+            call_block.start_address = current_address;
+            call_block.instruction_count = 1;
+            cfg.blocks[call_block.id] = call_block;
+
+            cfg.edges.push_back({current_block_id, call_block.id});
+            cfg.blocks[current_block_id].successors.push_back(call_block.id);
+            cfg.blocks[call_block.id].predecessors.push_back(current_block_id);
+
+            current_block_id = call_block.id;
+        }
+    }
+
+    if (exit_blocks.empty()) {
+        block_counter++;
+        CFGBasicBlock exit_block;
+        exit_block.id = "OBJ_BB_exit";
+        exit_block.is_entry = false;
+        exit_block.is_exit = true;
+        exit_block.is_loop_header = false;
+        exit_block.block_type = "EXIT";
+        exit_block.instruction_count = 0;
+        cfg.blocks[exit_block.id] = exit_block;
+
+        cfg.edges.push_back({current_block_id, exit_block.id});
+        exit_blocks.push_back(exit_block.id);
+    }
+
+    cfg.exit_block_ids = exit_blocks;
+    cfg.total_blocks = cfg.blocks.size();
+    cfg.total_edges = cfg.edges.size();
+
+    pImpl_->object_cfgs_[function_name] = cfg;
+}
+
+double SourceObjectCorrespondenceAnalyzer::computeCFGSimilarity(
+    const std::string& function_name) {
+
+    auto source_it = pImpl_->source_cfgs_.find(function_name);
+    auto object_it = pImpl_->object_cfgs_.find(function_name);
+
+    if (source_it == pImpl_->source_cfgs_.end() ||
+        object_it == pImpl_->object_cfgs_.end()) {
+        return 0.0;
+    }
+
+    const auto& source_cfg = source_it->second;
+    const auto& object_cfg = object_it->second;
+
+    if (source_cfg.total_blocks == 0 && object_cfg.total_blocks == 0) {
+        return 1.0;
+    }
+
+    if (source_cfg.total_blocks == 0 || object_cfg.total_blocks == 0) {
+        return 0.0;
+    }
+
+    double block_similarity = 0.0;
+    size_t max_blocks = std::max(source_cfg.total_blocks, object_cfg.total_blocks);
+    size_t min_blocks = std::min(source_cfg.total_blocks, object_cfg.total_blocks);
+    block_similarity = static_cast<double>(min_blocks) / static_cast<double>(max_blocks);
+
+    double edge_similarity = 0.0;
+    size_t max_edges = std::max(source_cfg.total_edges, object_cfg.total_edges);
+    size_t min_edges = std::min(source_cfg.total_edges, object_cfg.total_edges);
+    if (max_edges > 0) {
+        edge_similarity = static_cast<double>(min_edges) / static_cast<double>(max_edges);
+    } else {
+        edge_similarity = 1.0;
+    }
+
+    size_t source_conditionals = 0;
+    size_t source_loops = 0;
+    size_t source_returns = 0;
+    for (const auto& [id, block] : source_cfg.blocks) {
+        if (block.block_type == "CONDITIONAL") source_conditionals++;
+        if (block.block_type == "LOOP_HEADER") source_loops++;
+        if (block.block_type == "RETURN") source_returns++;
+    }
+
+    size_t object_conditionals = 0;
+    size_t object_loops = 0;
+    size_t object_returns = 0;
+    for (const auto& [id, block] : object_cfg.blocks) {
+        if (block.block_type == "CONDITIONAL") object_conditionals++;
+        if (block.block_type == "LOOP_HEADER") object_loops++;
+        if (block.block_type == "RETURN") object_returns++;
+    }
+
+    double conditional_similarity = 0.0;
+    if (source_conditionals + object_conditionals > 0) {
+        size_t max_cond = std::max(source_conditionals, object_conditionals);
+        size_t min_cond = std::min(source_conditionals, object_conditionals);
+        conditional_similarity = static_cast<double>(min_cond) / static_cast<double>(max_cond);
+    } else {
+        conditional_similarity = 1.0;
+    }
+
+    double loop_similarity = 0.0;
+    if (source_loops + object_loops > 0) {
+        size_t max_loop = std::max(source_loops, object_loops);
+        size_t min_loop = std::min(source_loops, object_loops);
+        loop_similarity = static_cast<double>(min_loop) / static_cast<double>(max_loop);
+    } else {
+        loop_similarity = 1.0;
+    }
+
+    double return_similarity = 0.0;
+    if (source_returns + object_returns > 0) {
+        size_t max_ret = std::max(source_returns, object_returns);
+        size_t min_ret = std::min(source_returns, object_returns);
+        return_similarity = static_cast<double>(min_ret) / static_cast<double>(max_ret);
+    } else {
+        return_similarity = 1.0;
+    }
+
+    double structural_similarity = (block_similarity * 0.25) +
+                                    (edge_similarity * 0.25) +
+                                    (conditional_similarity * 0.20) +
+                                    (loop_similarity * 0.20) +
+                                    (return_similarity * 0.10);
+
+    return std::min(1.0, std::max(0.0, structural_similarity));
+}
+
+std::vector<std::string> SourceObjectCorrespondenceAnalyzer::findMissingPaths(
+    const std::string& function_name) {
+
+    std::vector<std::string> missing_paths;
+
+    auto source_it = pImpl_->source_cfgs_.find(function_name);
+    auto object_it = pImpl_->object_cfgs_.find(function_name);
+
+    if (source_it == pImpl_->source_cfgs_.end()) {
+        missing_paths.push_back("Source CFG unavailable");
+        return missing_paths;
+    }
+
+    if (object_it == pImpl_->object_cfgs_.end()) {
+        missing_paths.push_back("Object CFG unavailable");
+        return missing_paths;
+    }
+
+    const auto& source_cfg = source_it->second;
+    const auto& object_cfg = object_it->second;
+
+    size_t source_conditionals = 0;
+    size_t object_conditionals = 0;
+
+    for (const auto& [id, block] : source_cfg.blocks) {
+        if (block.block_type == "CONDITIONAL") {
+            source_conditionals++;
+        }
+    }
+
+    for (const auto& [id, block] : object_cfg.blocks) {
+        if (block.block_type == "CONDITIONAL") {
+            object_conditionals++;
+        }
+    }
+
+    if (source_conditionals > object_conditionals) {
+        size_t diff = source_conditionals - object_conditionals;
+        missing_paths.push_back("Potential missing conditional branches: " +
+                                std::to_string(diff) +
+                                " source conditionals not found in object code");
+    }
+
+    size_t source_loops = source_cfg.loop_headers.size();
+    size_t object_loops = object_cfg.loop_headers.size();
+
+    if (source_loops > object_loops) {
+        size_t diff = source_loops - object_loops;
+        missing_paths.push_back("Potential missing loop structures: " +
+                                std::to_string(diff) +
+                                " source loops not found in object code");
+    }
+
+    if (source_cfg.exit_block_ids.size() > object_cfg.exit_block_ids.size()) {
+        missing_paths.push_back("Potential missing return paths: " +
+                                std::to_string(source_cfg.exit_block_ids.size()) +
+                                " source returns vs " +
+                                std::to_string(object_cfg.exit_block_ids.size()) +
+                                " object returns");
+    }
+
+    for (const auto& [id, block] : source_cfg.blocks) {
+        if (block.successors.size() >= 2 && block.block_type == "CONDITIONAL") {
+            bool found_matching = false;
+            for (const auto& [obj_id, obj_block] : object_cfg.blocks) {
+                if (obj_block.block_type == "CONDITIONAL" &&
+                    obj_block.successors.size() >= 2) {
+                    found_matching = true;
+                    break;
+                }
+            }
+            if (!found_matching && missing_paths.size() < 10) {
+                missing_paths.push_back("Source decision point " + id +
+                                        " may not have corresponding object code branch");
+            }
+        }
+    }
+
+    return missing_paths;
 }
 
 StatusCode SourceObjectCorrespondenceAnalyzer::generateReport(
