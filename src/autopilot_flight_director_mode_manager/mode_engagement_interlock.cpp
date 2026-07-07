@@ -1,4 +1,5 @@
 #include "mode_engagement_interlock.h"
+#include "certification.h"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -58,6 +59,8 @@ StatusCode ModeEngagementInterlock::initialize() {
 }
 
 void ModeEngagementInterlock::initializeDangerousCombinations() {
+    AP_REQUIREMENT_TRACE("SR-AFDM-02", "Dangerous combination definitions implement logical partitioning between conflicting autopilot modes preventing unauthorized interference");
+
     // Define all dangerous mode combinations that must NEVER be permitted
     // These are hard interlocks that cannot be overridden
 
@@ -490,6 +493,8 @@ InterlockResult ModeEngagementInterlock::evaluateEngagementInterlocks(
     FlightPhase current_phase,
     const AircraftState& aircraft_state,
     bool pilot_override_active) {
+
+    AP_REQUIREMENT_TRACE("SR-AFDM-02", "Interlock evaluation prevents conflicting mode engagement providing logical isolation between autopilot functions per DO-178C");
 
     auto start_time = std::chrono::steady_clock::now();
 

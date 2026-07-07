@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "autopilot_mode_conflict_detector.h"
+#include "certification.h"
 #include <chrono>
 #include <functional>
 #include <map>
@@ -407,5 +408,8 @@ private:
 };
 
 } // namespace ap
+
+// DO-178C requirement traceability annotations for SR-AFDM-02
+AP_REQUIREMENT_TRACE("SR-AFDM-02", "Mode engagement interlocks prevent unauthorized interference from conflicting modes through explicit dangerous combination blocking and flight phase restrictions");
 
 #endif // MODE_ENGAGEMENT_INTERLOCK_H

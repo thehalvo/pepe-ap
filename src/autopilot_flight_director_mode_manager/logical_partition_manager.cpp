@@ -1,4 +1,5 @@
 #include "autopilot_flight_director.h"
+#include "certification.h"
 #include <iostream>
 #include <iomanip>
 #include <sstream>
@@ -23,8 +24,10 @@ LogicalPartitionManager::~LogicalPartitionManager() {
 }
 
 StatusCode LogicalPartitionManager::initialize() {
+    AP_REQUIREMENT_TRACE("SR-AFDM-02", "Partition initialization creates DAL based criticality partitions to prevent unauthorized interference from lower criticality functions");
+
     std::lock_guard<std::mutex> lock(partition_mutex_);
-    
+
     // Initialize memory protection
     initializeMemoryProtection();
     
@@ -559,6 +562,8 @@ PartitionContext* LogicalPartitionManager::getCurrentPartitionContext() {
 bool LogicalPartitionManager::validatePrivilegeEscalation(uint32_t partition_id,
                                                           PartitionPrivilege requested_privilege,
                                                           const std::string& justification) {
+    AP_REQUIREMENT_TRACE("SR-AFDM-02", "Privilege escalation validation prevents lower criticality partitions from accessing higher criticality resources");
+
     std::lock_guard<std::mutex> lock(partition_mutex_);
     
     auto it = partitions_.find(partition_id);

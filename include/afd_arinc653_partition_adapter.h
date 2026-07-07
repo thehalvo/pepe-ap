@@ -5,6 +5,7 @@
 #include "autopilot_flight_director.h"
 #include "arinc653_partition_manager.h"
 #include "partition_integration_manager.h"
+#include "certification.h"
 #include <memory>
 #include <map>
 #include <mutex>
@@ -489,5 +490,8 @@ private:
 };
 
 } // namespace ap
+
+// DO-178C requirement traceability annotations for SR-AFDM-02
+AP_REQUIREMENT_TRACE("SR-AFDM-02", "ARINC 653 partition adapter implements spatial and temporal partitioning to prevent unauthorized interference from lower criticality functions per DO-178C when hosted on IMA platforms");
 
 #endif // AFD_ARINC653_PARTITION_ADAPTER_H

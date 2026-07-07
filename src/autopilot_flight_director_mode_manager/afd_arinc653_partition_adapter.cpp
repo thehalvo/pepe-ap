@@ -1,4 +1,5 @@
 #include "afd_arinc653_partition_adapter.h"
+#include "certification.h"
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -36,6 +37,8 @@ AFD_ARINC653_PartitionAdapter::~AFD_ARINC653_PartitionAdapter() {
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::initialize(const Configuration& config) {
+    AP_REQUIREMENT_TRACE("SR-AFDM-02", "ARINC 653 partition adapter initialization implements spatial and temporal partitioning per DO-178C to prevent unauthorized interference from lower criticality functions");
+
     std::lock_guard<std::mutex> lock(adapter_mutex_);
 
     if (initialized_) {
@@ -45,8 +48,8 @@ StatusCode AFD_ARINC653_PartitionAdapter::initialize(const Configuration& config
     config_ = config;
 
     if (!config_.enable_arinc653_mode) {
-        // ARINC 653 mode disabled - operate in standalone mode
-        std::cout << "AFD ARINC 653 mode disabled - using standalone partitioning" << std::endl;
+        // ARINC 653 mode disabled, operate in standalone mode
+        std::cout << "AFD ARINC 653 mode disabled, using standalone partitioning" << std::endl;
         initialized_ = true;
         return StatusCode::OK;
     }
@@ -138,6 +141,8 @@ bool AFD_ARINC653_PartitionAdapter::isARINC653ModeEnabled() const {
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::createPartitions() {
+    AP_REQUIREMENT_TRACE("SR-AFDM-02", "Partition creation establishes DAL based isolation boundaries with defined memory sizes and timing budgets per DO-178C partitioning requirements");
+
     // Define AFD partition configurations
     struct PartitionDef {
         AFDPartitionType type;
@@ -365,8 +370,10 @@ StatusCode AFD_ARINC653_PartitionAdapter::startPartitions() {
 // Partition-Aware Execution APIs
 
 StatusCode AFD_ARINC653_PartitionAdapter::executeModeEngagementPartitioned(AutopilotMode mode) {
+    AP_REQUIREMENT_TRACE("SR-AFDM-02", "Partitioned mode engagement executes within ARINC 653 partition context with temporal and spatial isolation per DO-178C");
+
     if (!isARINC653ModeEnabled()) {
-        // Fall back to non-partitioned execution
+        // Fall back to non partitioned execution
         return afd_.engageMode(mode);
     }
 

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <map>
+#include "certification.h"
 
 namespace flight_control {
 
@@ -135,5 +136,8 @@ protected:
 };
 
 } // namespace flight_control
+
+// DO-178C requirement traceability annotations for SR-AFDM-02
+AP_REQUIREMENT_TRACE("SR-AFDM-02", "Logical partition manager implements DAL based criticality isolation mapping partition types to DO-178C development assurance levels to prevent interference from lower criticality functions");
 
 #endif // LOGICAL_PARTITION_MANAGER_H
