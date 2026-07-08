@@ -1,5 +1,6 @@
 #include "formal_verification_integration.h"
 #include "certification_package_generator.h"
+#include "stall_protection.h"
 #include <fstream>
 #include <sstream>
 #include <algorithm>
@@ -2833,12 +2834,19 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     properties.push_back(aoa_reduction);
 
     // PR-SP-05: No nuisance activations
+    // Uses NUISANCE_AOA_MARGIN_DEG constant from stall_protection.h for traceability
+    // to TLA+ specification (StallProtection.tla NUISANCE_THRESHOLD_AOA) and
+    // PRISM model (stall_protection_reliability.pm NUISANCE_THRESHOLD)
     FormalSpecification no_nuisance;
     no_nuisance.spec_id = "SP_NO_NUISANCE_001";
-    no_nuisance.description = "No stick pusher activation more than 5 degrees below stall AoA";
+    no_nuisance.description = "No stick pusher activation more than " +
+        std::to_string(static_cast<int>(StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG)) +
+        " degrees below stall AoA";
     no_nuisance.property_type = PropertyType::INVARIANT;
     no_nuisance.formal_notation = "LTL";
-    no_nuisance.property_formula = "G ((stall_aoa - current_aoa > 5) -> !pusher_active)";
+    no_nuisance.property_formula = "G ((stall_aoa - current_aoa > " +
+        std::to_string(static_cast<int>(StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG)) +
+        ") -> !pusher_active)";
     no_nuisance.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
     no_nuisance.requirement_id = "PR-SP-05";
     no_nuisance.certification_objective = "6.3.3.e";

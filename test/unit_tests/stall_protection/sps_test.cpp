@@ -597,6 +597,82 @@ TEST_F(StallProtectionTest, StickPusherTiming) {
     }
 }
 
+/**
+ * @test Verify PR-SP-05 nuisance activation margin constant
+ * @requirement [PR-SP-05] System shall not activate stick pusher nuisance activations more
+ *              than 5 degrees angle of attack below actual stall angle of attack
+ * @requirement [VR-SP-02] Tests shall confirm no nuisance activations occur with pusher
+ *              deploying far from stall conditions
+ *
+ * This test verifies that the NUISANCE_AOA_MARGIN_DEG constant is correctly defined
+ * and matches the formal verification specifications in TLA+ (NUISANCE_THRESHOLD_AOA)
+ * and PRISM (NUISANCE_THRESHOLD) models.
+ */
+TEST_F(StallProtectionTest, NuisanceAoAMarginConstantPRSP05) {
+    // Verify constant is defined with correct value per PR-SP-05 requirement
+    EXPECT_DOUBLE_EQ(StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG, 5.0)
+        << "NUISANCE_AOA_MARGIN_DEG must equal 5.0 degrees per PR-SP-05 requirement";
+
+    // Verify constant is distinct from rate threshold (which is in deg/sec)
+    EXPECT_DOUBLE_EQ(StallProtectionSystem::NUISANCE_AOA_RATE_THRESHOLD, 5.0)
+        << "NUISANCE_AOA_RATE_THRESHOLD should be 5.0 deg/sec";
+
+    // These constants serve different purposes:
+    // NUISANCE_AOA_MARGIN_DEG: AoA margin below stall (degrees)
+    // NUISANCE_AOA_RATE_THRESHOLD: AoA change rate threshold (deg/sec)
+
+    // Verify that stick pusher does not activate when AoA is more than
+    // NUISANCE_AOA_MARGIN_DEG below stall AoA
+    auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(std_sps, nullptr);
+
+    // Set stall AoA to 15 degrees
+    const double stall_aoa = 15.0;
+    std_sps->setStallAoA(stall_aoa);
+
+    // Calculate nuisance threshold: if AoA is below this, pusher should never activate
+    const double nuisance_aoa_threshold = stall_aoa - StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG;
+
+    // Test at an AoA just below the nuisance threshold (should not trigger pusher)
+    AircraftState safe_state = createHighAoAState(nuisance_aoa_threshold - 1.0);  // 9.0 degrees
+    EXPECT_EQ(sps->update(safe_state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active)
+        << "Stick pusher must not activate when AoA is more than "
+        << StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG
+        << " degrees below stall AoA (PR-SP-05 compliance)";
+}
+
+/**
+ * @test Verify nuisance prevention logic uses NUISANCE_AOA_MARGIN_DEG correctly
+ * @requirement [PR-SP-05] No nuisance activations more than 5 degrees AoA below actual stall
+ *
+ * This test verifies that the nuisance detection logic correctly uses the
+ * NUISANCE_AOA_MARGIN_DEG constant to prevent false stick pusher activations.
+ */
+TEST_F(StallProtectionTest, NuisancePreventionLogicPRSP05) {
+    auto* std_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(std_sps, nullptr);
+
+    const double stall_aoa = 15.0;
+    std_sps->setStallAoA(stall_aoa);
+
+    // Sweep through AoA values below stall to verify nuisance prevention
+    // At each point more than NUISANCE_AOA_MARGIN_DEG below stall,
+    // the pusher must remain inactive
+    const double nuisance_margin = StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG;
+
+    for (double aoa = 0.0; aoa < (stall_aoa - nuisance_margin - 0.1); aoa += 1.0) {
+        AircraftState state = createHighAoAState(aoa);
+        EXPECT_EQ(sps->update(state), StatusCode::OK);
+
+        // Pusher must never activate this far from stall
+        EXPECT_FALSE(sps->getStickPusherStatus().active)
+            << "Stick pusher nuisance activation at AoA=" << aoa
+            << " deg (margin=" << (stall_aoa - aoa) << " deg > "
+            << nuisance_margin << " deg) violates PR-SP-05";
+    }
+}
+
 } // namespace test
 } // namespace ap
 

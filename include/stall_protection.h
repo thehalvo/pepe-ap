@@ -1447,6 +1447,15 @@ private:
     static constexpr double NUISANCE_FILTER_TIME_CONSTANT = 2.0;  // seconds
     static constexpr double NUISANCE_AOA_RATE_THRESHOLD = 5.0;    // deg/sec
     static constexpr double NUISANCE_TURBULENCE_THRESHOLD = 0.3;  // g-force variation
+
+    // PR-SP-05: Nuisance activation AoA margin
+    // Defines the minimum AoA margin below stall AoA at which stick pusher activation
+    // is considered a nuisance activation. The stick pusher shall not activate more
+    // than this margin below the actual stall AoA.
+    // Corresponds to NUISANCE_THRESHOLD_AOA in TLA+ specification (StallProtection.tla)
+    // and NUISANCE_THRESHOLD in PRISM model (stall_protection_reliability.pm).
+    // @requirement [PR-SP-05] No nuisance activations more than 5 degrees AoA below actual stall
+    static constexpr double NUISANCE_AOA_MARGIN_DEG = 5.0;  // degrees below stall AoA
     
     // Enforcement violation tracking
     mutable size_t margin_violations_;

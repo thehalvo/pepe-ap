@@ -1,4 +1,5 @@
 #include "stall_protection_metrics.h"
+#include "stall_protection.h"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -334,8 +335,8 @@ MarginValidationEvent FormalMarginValidator::validateStallMargin(
         event.enforcement_action = "Margin validated: " + std::to_string(event.actual_margin_knots) + " knots";
     }
     
-    // Cross-check with AoA margin
-    if (aoa_margin < 5.0 && event.actual_margin_knots > 10.0) {
+    // Cross-check with AoA margin per PR-SP-05 nuisance prevention requirement
+    if (aoa_margin < StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG && event.actual_margin_knots > 10.0) {
         event.enforcement_action += " [INCONSISTENCY: High speed margin but low AoA margin]";
     }
     
