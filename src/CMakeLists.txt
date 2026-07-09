@@ -92,6 +92,8 @@ add_library(autopilot_system STATIC
     object_file_package_generator.cpp
     # Source to Object Correspondence Analyzer (DO-178C CR-SW-07)
     source_object_correspondence_analyzer.cpp
+    # Deactivated Code Analyzer (DO-178C Section 6.4.4.3)
+    deactivated_code_analyzer.cpp
     # Change Impact Analysis Tool (DO-178C CR-PT-05)
     change_impact_analysis_tool.cpp
     # Source File Package Generator (DO-178C SFP deliverable)
