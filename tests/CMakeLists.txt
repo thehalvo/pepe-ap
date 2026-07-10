@@ -163,6 +163,84 @@ target_link_libraries(test_arinc429_ins_gps_labels
 
 add_test(NAME ARINC429INSGPSLabelsTests COMMAND test_arinc429_ins_gps_labels)
 
+# ARINC 629 Application Level Test Suite
+# These tests provide equivalent coverage to ARINC 429 application level tests
+
+# Test executable for ARINC 629 Message Types (IR-FCC-01, FR-FCC-02, PR-FCC-06)
+add_executable(test_arinc629_message_types
+    test_arinc629_message_types.cpp
+)
+
+target_link_libraries(test_arinc629_message_types
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME ARINC629MessageTypesTests COMMAND test_arinc629_message_types)
+
+# Test executable for ARINC 629 FCC Integration (IR-FCC-01 through IR-FCC-06, PR-FCC-01, PR-FCC-02)
+add_executable(test_arinc629_fcc_integration
+    test_arinc629_fcc_integration.cpp
+)
+
+target_link_libraries(test_arinc629_fcc_integration
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME ARINC629FCCIntegrationTests COMMAND test_arinc629_fcc_integration)
+
+# Test executable for ARINC 629 Stall Protection Integration (FR-SP-01 through FR-SP-08, PR-SP-01 through PR-SP-06, SR-SP-06)
+add_executable(test_arinc629_stall_protection_integration
+    test_arinc629_stall_protection_integration.cpp
+)
+
+target_link_libraries(test_arinc629_stall_protection_integration
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME ARINC629StallProtectionIntegrationTests COMMAND test_arinc629_stall_protection_integration)
+
+# Test executable for ARINC 629 Failure Modes (SR-FCC-03 through SR-FCC-08, SR-SP-06, SR-SIF-07)
+add_executable(test_arinc629_failure_modes
+    test_arinc629_failure_modes.cpp
+)
+
+target_link_libraries(test_arinc629_failure_modes
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME ARINC629FailureModesTests COMMAND test_arinc629_failure_modes)
+
+# Test executable for ARINC 629 Autopilot and FMS Integration (FR-AFDM-01 through FR-AFDM-08, IR-FCC-06)
+add_executable(test_arinc629_autopilot_fms_integration
+    test_arinc629_autopilot_fms_integration.cpp
+)
+
+target_link_libraries(test_arinc629_autopilot_fms_integration
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME ARINC629AutopilotFMSIntegrationTests COMMAND test_arinc629_autopilot_fms_integration)
+
 # Test executable for jitter analysis
 add_executable(test_jitter_analysis
     test_jitter_analysis.cpp
@@ -394,6 +472,12 @@ set_tests_properties(
     AuralAlertSystemTests
     ARINCBusInterfaceTests
     ARINC429SensorInputAdapterTests
+    ARINC429INSGPSLabelsTests
+    ARINC629MessageTypesTests
+    ARINC629FCCIntegrationTests
+    ARINC629StallProtectionIntegrationTests
+    ARINC629FailureModesTests
+    ARINC629AutopilotFMSIntegrationTests
     JitterAnalysisTests
     WindCompensationTests
     VNAVPathFollowingTests
