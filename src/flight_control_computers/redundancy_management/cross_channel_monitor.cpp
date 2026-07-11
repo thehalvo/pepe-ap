@@ -12,20 +12,30 @@ CrossChannelMonitor::CrossChannelMonitor()
     : monitoring_enabled_(true),
       comparison_interval_ms_(10.0),  // 10ms comparison interval
       last_comparison_time_(std::chrono::steady_clock::now()) {
-    
+
     // Initialize comparison thresholds with DO-178C compliant values
     thresholds_.control_command = 0.02;        // 2% for critical control commands
-    thresholds_.error_signal = 0.05;           // 5% for error signals  
+    thresholds_.error_signal = 0.05;           // 5% for error signals
     thresholds_.integrator_state = 0.10;       // 10% for integrator states
     thresholds_.sensor_value = 0.03;           // 3% for sensor values
     thresholds_.computation_time = 2.0;        // 2ms for timing differences
     thresholds_.cpu_load = 5.0;                // 5% for CPU load differences
-    
+
+    // Initialize mode command thresholds
+    // Requirement: SR-FCC-02 Cross-check mode commands between channels
+    thresholds_.heading_target = 0.5;          // 0.5 degrees heading tolerance
+    thresholds_.altitude_target = 10.0;        // 10 feet altitude tolerance
+    thresholds_.speed_target = 1.0;            // 1 knot speed tolerance
+    thresholds_.mach_target = 0.005;           // 0.005 Mach tolerance
+    thresholds_.vertical_speed = 50.0;         // 50 fpm vertical speed tolerance
+    thresholds_.flight_path_angle = 0.1;       // 0.1 degrees FPA tolerance
+    thresholds_.bank_angle = 0.5;              // 0.5 degrees bank angle tolerance
+
     // Initialize critical parameters list
     initializeCriticalParameters();
-    
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
-                "Cross-Channel Monitor initialized with enhanced comparison logic");
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Cross-Channel Monitor initialized with mode command comparison");
 }
 
 StatusCode CrossChannelMonitor::initialize() {
@@ -204,7 +214,7 @@ ParameterComparison CrossChannelMonitor::compareParameter(
 double CrossChannelMonitor::extractParameterValue(
     const CriticalParameter& param,
     const CrossChannelData& data) {
-    
+
     // Extract value based on parameter ID
     switch (param.id) {
         // Control commands
@@ -216,7 +226,7 @@ double CrossChannelMonitor::extractParameterValue(
             return data.commands.rudder;
         case PARAM_THROTTLE_CMD:
             return data.commands.throttle;
-            
+
         // Error signals
         case PARAM_PITCH_ERROR:
             return data.pitch_error;
@@ -228,7 +238,7 @@ double CrossChannelMonitor::extractParameterValue(
             return data.altitude_error;
         case PARAM_AIRSPEED_ERROR:
             return data.airspeed_error;
-            
+
         // Integrator states
         case PARAM_PITCH_INTEGRATOR:
             return data.integrator_pitch;
@@ -236,13 +246,52 @@ double CrossChannelMonitor::extractParameterValue(
             return data.integrator_roll;
         case PARAM_ALTITUDE_INTEGRATOR:
             return data.integrator_altitude;
-            
+
         // Performance metrics
         case PARAM_COMPUTATION_TIME:
             return data.computation_time;
         case PARAM_CPU_LOAD:
             return data.cpu_load;
-            
+
+        // Mode command parameters
+        // Requirement: SR-FCC-02 Cross-check mode commands between channels
+        case PARAM_ACTIVE_MODE:
+            return static_cast<double>(data.mode_commands.active_mode);
+        case PARAM_TARGET_HEADING:
+            return data.mode_commands.target_heading_deg;
+        case PARAM_TARGET_TRACK:
+            return data.mode_commands.target_track_deg;
+        case PARAM_TARGET_BANK_ANGLE:
+            return data.mode_commands.target_bank_angle_deg;
+        case PARAM_TARGET_ALTITUDE:
+            return data.mode_commands.target_altitude_ft;
+        case PARAM_TARGET_VERTICAL_SPEED:
+            return data.mode_commands.target_vertical_speed_fpm;
+        case PARAM_TARGET_FPA:
+            return data.mode_commands.target_flight_path_angle_deg;
+        case PARAM_TARGET_AIRSPEED:
+            return data.mode_commands.target_airspeed_kts;
+        case PARAM_TARGET_MACH:
+            return data.mode_commands.target_mach_number;
+
+        // Armed mode states (convert boolean to double)
+        case PARAM_ALTITUDE_CAPTURE_ARMED:
+            return data.mode_commands.altitude_capture_armed ? 1.0 : 0.0;
+        case PARAM_APPROACH_ARMED:
+            return data.mode_commands.approach_armed ? 1.0 : 0.0;
+        case PARAM_GLIDESLOPE_ARMED:
+            return data.mode_commands.glideslope_armed ? 1.0 : 0.0;
+        case PARAM_LOCALIZER_ARMED:
+            return data.mode_commands.localizer_armed ? 1.0 : 0.0;
+        case PARAM_VNAV_ARMED:
+            return data.mode_commands.vnav_armed ? 1.0 : 0.0;
+        case PARAM_LNAV_ARMED:
+            return data.mode_commands.lnav_armed ? 1.0 : 0.0;
+        case PARAM_MODE_TRANSITION:
+            return data.mode_commands.mode_transition_in_progress ? 1.0 : 0.0;
+        case PARAM_MODE_SEQUENCE:
+            return static_cast<double>(data.mode_commands.mode_command_sequence);
+
         default:
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                         "Unknown parameter ID: %d", param.id);
@@ -267,6 +316,16 @@ double CrossChannelMonitor::getThresholdForParameter(const CriticalParameter& pa
             return thresholds_.cpu_load;
         case ParameterType::ANGLE:
             return param.tolerance;  // Use specific tolerance for angles
+
+        // Mode command parameter types
+        // Requirement: SR-FCC-02 Cross-check mode commands between channels
+        case ParameterType::MODE_SELECTION:
+            return 0.0;  // Mode selections must match exactly (discrete comparison)
+        case ParameterType::ARMED_STATE:
+            return 0.0;  // Armed states must match exactly (boolean comparison)
+        case ParameterType::MODE_TARGET:
+            return param.tolerance;  // Use parameter specific tolerance
+
         default:
             return param.tolerance;
     }
@@ -395,69 +454,155 @@ void CrossChannelMonitor::setComparisonThresholds(const ComparisonThresholds& th
 
 void CrossChannelMonitor::initializeCriticalParameters() {
     // Define all critical parameters to monitor
-    
+
     // Control commands (highest priority)
     critical_parameters_.push_back({
-        PARAM_ELEVATOR_CMD, "elevator_command", 
+        PARAM_ELEVATOR_CMD, "elevator_command",
         ParameterType::CONTROL_COMMAND, 1.0, 0.02, true
     });
     critical_parameters_.push_back({
-        PARAM_AILERON_CMD, "aileron_command", 
+        PARAM_AILERON_CMD, "aileron_command",
         ParameterType::CONTROL_COMMAND, 1.0, 0.03, true
     });
     critical_parameters_.push_back({
-        PARAM_RUDDER_CMD, "rudder_command", 
+        PARAM_RUDDER_CMD, "rudder_command",
         ParameterType::CONTROL_COMMAND, 1.0, 0.05, true
     });
     critical_parameters_.push_back({
-        PARAM_THROTTLE_CMD, "throttle_command", 
+        PARAM_THROTTLE_CMD, "throttle_command",
         ParameterType::CONTROL_COMMAND, 1.0, 0.04, true
     });
-    
+
     // Error signals
     critical_parameters_.push_back({
-        PARAM_PITCH_ERROR, "pitch_error", 
+        PARAM_PITCH_ERROR, "pitch_error",
         ParameterType::ERROR_SIGNAL, 10.0, 0.5, true
     });
     critical_parameters_.push_back({
-        PARAM_ROLL_ERROR, "roll_error", 
+        PARAM_ROLL_ERROR, "roll_error",
         ParameterType::ERROR_SIGNAL, 10.0, 0.5, true
     });
     critical_parameters_.push_back({
-        PARAM_YAW_ERROR, "yaw_error", 
+        PARAM_YAW_ERROR, "yaw_error",
         ParameterType::ERROR_SIGNAL, 10.0, 1.0, false
     });
     critical_parameters_.push_back({
-        PARAM_ALTITUDE_ERROR, "altitude_error", 
+        PARAM_ALTITUDE_ERROR, "altitude_error",
         ParameterType::ERROR_SIGNAL, 100.0, 5.0, true
     });
     critical_parameters_.push_back({
-        PARAM_AIRSPEED_ERROR, "airspeed_error", 
+        PARAM_AIRSPEED_ERROR, "airspeed_error",
         ParameterType::ERROR_SIGNAL, 20.0, 2.0, true
     });
-    
+
     // Integrator states
     critical_parameters_.push_back({
-        PARAM_PITCH_INTEGRATOR, "pitch_integrator", 
+        PARAM_PITCH_INTEGRATOR, "pitch_integrator",
         ParameterType::INTEGRATOR_STATE, 5.0, 0.5, false
     });
     critical_parameters_.push_back({
-        PARAM_ROLL_INTEGRATOR, "roll_integrator", 
+        PARAM_ROLL_INTEGRATOR, "roll_integrator",
         ParameterType::INTEGRATOR_STATE, 5.0, 0.5, false
     });
     critical_parameters_.push_back({
-        PARAM_ALTITUDE_INTEGRATOR, "altitude_integrator", 
+        PARAM_ALTITUDE_INTEGRATOR, "altitude_integrator",
         ParameterType::INTEGRATOR_STATE, 10.0, 1.0, false
     });
-    
+
     // Performance metrics
     critical_parameters_.push_back({
-        PARAM_COMPUTATION_TIME, "computation_time", 
+        PARAM_COMPUTATION_TIME, "computation_time",
         ParameterType::TIMING, 20.0, 2.0, false
     });
     critical_parameters_.push_back({
-        PARAM_CPU_LOAD, "cpu_load", 
+        PARAM_CPU_LOAD, "cpu_load",
         ParameterType::PERCENTAGE, 70.0, 5.0, false
+    });
+
+    // Mode command parameters (safety critical for detecting mode discrepancies)
+    // Requirement: SR-FCC-02 Cross-check logic comparing critical parameters
+    // Requirement: IR-FCC-05 Cross-channel communication for redundancy voting
+
+    // Active mode selection (discrete comparison, must match exactly)
+    critical_parameters_.push_back({
+        PARAM_ACTIVE_MODE, "active_mode",
+        ParameterType::MODE_SELECTION, 0.0, 0.0, true  // Zero tolerance for mode mismatch
+    });
+
+    // Lateral mode command targets
+    critical_parameters_.push_back({
+        PARAM_TARGET_HEADING, "target_heading",
+        ParameterType::ANGLE, 360.0, 0.5, true  // 0.5 degrees tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_TARGET_TRACK, "target_track",
+        ParameterType::ANGLE, 360.0, 0.5, true  // 0.5 degrees tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_TARGET_BANK_ANGLE, "target_bank_angle",
+        ParameterType::MODE_TARGET, 45.0, 0.5, true  // 0.5 degrees tolerance
+    });
+
+    // Vertical mode command targets
+    critical_parameters_.push_back({
+        PARAM_TARGET_ALTITUDE, "target_altitude",
+        ParameterType::MODE_TARGET, 45000.0, 10.0, true  // 10 feet tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_TARGET_VERTICAL_SPEED, "target_vertical_speed",
+        ParameterType::MODE_TARGET, 6000.0, 50.0, true  // 50 fpm tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_TARGET_FPA, "target_flight_path_angle",
+        ParameterType::MODE_TARGET, 15.0, 0.1, true  // 0.1 degrees tolerance
+    });
+
+    // Speed mode command targets
+    critical_parameters_.push_back({
+        PARAM_TARGET_AIRSPEED, "target_airspeed",
+        ParameterType::MODE_TARGET, 500.0, 1.0, true  // 1 knot tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_TARGET_MACH, "target_mach",
+        ParameterType::MODE_TARGET, 1.0, 0.005, true  // 0.005 Mach tolerance
+    });
+
+    // Armed mode states (boolean comparison, must match exactly)
+    critical_parameters_.push_back({
+        PARAM_ALTITUDE_CAPTURE_ARMED, "altitude_capture_armed",
+        ParameterType::ARMED_STATE, 1.0, 0.0, true  // Zero tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_APPROACH_ARMED, "approach_armed",
+        ParameterType::ARMED_STATE, 1.0, 0.0, true  // Zero tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_GLIDESLOPE_ARMED, "glideslope_armed",
+        ParameterType::ARMED_STATE, 1.0, 0.0, true  // Zero tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_LOCALIZER_ARMED, "localizer_armed",
+        ParameterType::ARMED_STATE, 1.0, 0.0, true  // Zero tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_VNAV_ARMED, "vnav_armed",
+        ParameterType::ARMED_STATE, 1.0, 0.0, true  // Zero tolerance
+    });
+    critical_parameters_.push_back({
+        PARAM_LNAV_ARMED, "lnav_armed",
+        ParameterType::ARMED_STATE, 1.0, 0.0, true  // Zero tolerance
+    });
+
+    // Mode transition state
+    critical_parameters_.push_back({
+        PARAM_MODE_TRANSITION, "mode_transition_in_progress",
+        ParameterType::ARMED_STATE, 1.0, 0.0, true  // Zero tolerance
+    });
+
+    // Mode command sequence (detect missed mode updates)
+    critical_parameters_.push_back({
+        PARAM_MODE_SEQUENCE, "mode_command_sequence",
+        ParameterType::MODE_SELECTION, 0.0, 1.0, false  // Allow 1 sequence difference
     });
 }
 

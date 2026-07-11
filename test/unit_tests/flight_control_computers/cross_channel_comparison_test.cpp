@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include "redundancy_manager.h"
+#include "cross_channel_monitor.h"
 #include "certification.h"
 #include <thread>
 #include <chrono>
+#include <algorithm>
+#include <numeric>
 
 using namespace ap;
 using namespace testing;
@@ -488,4 +491,487 @@ TEST_F(CrossChannelComparisonTest, TestDualRedundantPreciseThresholds) {
     EXPECT_TRUE(std::abs(result2.aileron) <= 1.0);
     EXPECT_TRUE(std::abs(result2.rudder) <= 1.0);
     EXPECT_TRUE(result2.throttle >= 0.0 && result2.throttle <= 1.0);
+}
+
+/**
+ * @brief Test fixture for mode command cross-channel comparison
+ *
+ * Tests the mode command comparison functionality added to CrossChannelMonitor
+ * for detecting mode discrepancies between FCC channels.
+ *
+ * Requirement: SR-FCC-02 Cross-check logic comparing critical parameters
+ * Requirement: IR-FCC-05 Cross-channel communication for redundancy voting
+ */
+class ModeCommandCrossChannelTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        cross_channel_monitor_ = std::make_unique<CrossChannelMonitor>();
+        ASSERT_EQ(StatusCode::OK, cross_channel_monitor_->initialize());
+    }
+
+    void TearDown() override {
+        cross_channel_monitor_.reset();
+    }
+
+    CrossChannelData createTestCrossChannelDataWithMode(
+        AutopilotMode mode,
+        double target_altitude = 10000.0,
+        double target_heading = 180.0,
+        double target_airspeed = 250.0,
+        bool altitude_capture_armed = false,
+        bool approach_armed = false) {
+
+        CrossChannelData data;
+
+        // Control commands
+        data.commands.elevator = 0.1;
+        data.commands.aileron = 0.05;
+        data.commands.rudder = 0.02;
+        data.commands.throttle = 0.8;
+
+        // Error signals
+        data.pitch_error = 0.5;
+        data.roll_error = 0.3;
+        data.yaw_error = 0.1;
+        data.altitude_error = 10.0;
+        data.airspeed_error = 2.0;
+
+        // Integrator states
+        data.integrator_pitch = 1.0;
+        data.integrator_roll = 0.5;
+        data.integrator_altitude = 2.0;
+
+        // Mode commands
+        data.mode_commands.active_mode = mode;
+        data.mode_commands.target_altitude_ft = target_altitude;
+        data.mode_commands.target_heading_deg = target_heading;
+        data.mode_commands.target_airspeed_kts = target_airspeed;
+        data.mode_commands.target_vertical_speed_fpm = 1500.0;
+        data.mode_commands.target_mach_number = 0.78;
+        data.mode_commands.target_track_deg = target_heading;
+        data.mode_commands.target_bank_angle_deg = 25.0;
+        data.mode_commands.target_flight_path_angle_deg = 3.0;
+
+        // Armed states
+        data.mode_commands.altitude_capture_armed = altitude_capture_armed;
+        data.mode_commands.approach_armed = approach_armed;
+        data.mode_commands.glideslope_armed = false;
+        data.mode_commands.localizer_armed = false;
+        data.mode_commands.vnav_armed = false;
+        data.mode_commands.lnav_armed = false;
+
+        // Mode transition state
+        data.mode_commands.mode_transition_in_progress = false;
+        data.mode_commands.mode_command_sequence = 100;
+        data.mode_commands.mode_data_valid = true;
+
+        // Processing metrics
+        data.computation_time = 15;
+        data.cpu_load = 75.0;
+
+        data.timestamp = std::chrono::steady_clock::now();
+        data.valid = true;
+
+        return data;
+    }
+
+    std::unique_ptr<CrossChannelMonitor> cross_channel_monitor_;
+};
+
+/**
+ * @brief Test mode command comparison with matching modes
+ *
+ * Requirement: SR-FCC-02 Cross-check mode commands between channels
+ */
+TEST_F(ModeCommandCrossChannelTest, TestMatchingModeCommands) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Cross-check mode commands between channels");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1, 2};
+
+    // All channels have the same mode and targets
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0));
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    EXPECT_TRUE(result.all_channels_agree) << "Channels with matching modes should agree";
+    EXPECT_EQ(3, result.channels_compared);
+    EXPECT_EQ(0.0, result.max_deviation) << "No deviation expected for matching mode commands";
+}
+
+/**
+ * @brief Test mode selection discrepancy detection
+ *
+ * Requirement: SR-FCC-02 Detect mode selection discrepancies between channels
+ * Requirement: IR-FCC-05 Cross-channel communication for mode voting
+ */
+TEST_F(ModeCommandCrossChannelTest, TestModeSelectionDiscrepancy) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect mode selection discrepancies");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1, 2};
+
+    // Channel 0 and 1 have ALTITUDE_HOLD, Channel 2 has HEADING_HOLD (discrepancy)
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::HEADING_HOLD));
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    EXPECT_FALSE(result.all_channels_agree) << "Mode discrepancy should be detected";
+
+    // Check that active_mode is in mismatched parameters
+    bool mode_mismatch_found = false;
+    for (const auto& pair_result : result.pair_results) {
+        for (const auto& mismatch : pair_result.mismatched_parameters) {
+            if (mismatch == "active_mode") {
+                mode_mismatch_found = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(mode_mismatch_found) << "active_mode should be in mismatched parameters";
+}
+
+/**
+ * @brief Test lateral mode target discrepancy detection (heading)
+ *
+ * Requirement: SR-FCC-02 Detect lateral mode target discrepancies
+ */
+TEST_F(ModeCommandCrossChannelTest, TestLateralTargetDiscrepancy) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect lateral mode target discrepancies");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1};
+
+    // Channel 0 has heading 180, Channel 1 has heading 185 (5 degree difference)
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::HEADING_HOLD, 10000.0, 180.0, 250.0));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::HEADING_HOLD, 10000.0, 185.0, 250.0));
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    EXPECT_FALSE(result.all_channels_agree) << "Heading target discrepancy should be detected";
+
+    // Check that target_heading is in mismatched parameters
+    bool heading_mismatch_found = false;
+    for (const auto& pair_result : result.pair_results) {
+        for (const auto& mismatch : pair_result.mismatched_parameters) {
+            if (mismatch == "target_heading") {
+                heading_mismatch_found = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(heading_mismatch_found) << "target_heading should be in mismatched parameters";
+}
+
+/**
+ * @brief Test vertical mode target discrepancy detection (altitude)
+ *
+ * Requirement: SR-FCC-02 Detect vertical mode target discrepancies
+ */
+TEST_F(ModeCommandCrossChannelTest, TestVerticalTargetDiscrepancy) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect vertical mode target discrepancies");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1};
+
+    // Channel 0 has altitude 10000, Channel 1 has altitude 10050 (50 feet difference)
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10050.0, 180.0, 250.0));
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    EXPECT_FALSE(result.all_channels_agree) << "Altitude target discrepancy should be detected";
+
+    // Check that target_altitude is in mismatched parameters
+    bool altitude_mismatch_found = false;
+    for (const auto& pair_result : result.pair_results) {
+        for (const auto& mismatch : pair_result.mismatched_parameters) {
+            if (mismatch == "target_altitude") {
+                altitude_mismatch_found = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(altitude_mismatch_found) << "target_altitude should be in mismatched parameters";
+}
+
+/**
+ * @brief Test speed mode target discrepancy detection
+ *
+ * Requirement: SR-FCC-02 Detect speed mode target discrepancies
+ */
+TEST_F(ModeCommandCrossChannelTest, TestSpeedTargetDiscrepancy) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect speed mode target discrepancies");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1};
+
+    // Channel 0 has airspeed 250, Channel 1 has airspeed 255 (5 knots difference)
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 255.0));
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    EXPECT_FALSE(result.all_channels_agree) << "Airspeed target discrepancy should be detected";
+
+    // Check that target_airspeed is in mismatched parameters
+    bool airspeed_mismatch_found = false;
+    for (const auto& pair_result : result.pair_results) {
+        for (const auto& mismatch : pair_result.mismatched_parameters) {
+            if (mismatch == "target_airspeed") {
+                airspeed_mismatch_found = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(airspeed_mismatch_found) << "target_airspeed should be in mismatched parameters";
+}
+
+/**
+ * @brief Test armed mode state discrepancy detection
+ *
+ * Requirement: SR-FCC-02 Detect armed mode state discrepancies
+ * Requirement: IR-FCC-05 Cross-channel communication for armed mode voting
+ */
+TEST_F(ModeCommandCrossChannelTest, TestArmedStateDiscrepancy) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect armed mode state discrepancies");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1, 2};
+
+    // Channel 0 has altitude capture armed, others do not
+    channel_data.push_back(createTestCrossChannelDataWithMode(
+        AutopilotMode::CLIMB, 35000.0, 180.0, 250.0, true, false));  // altitude_capture_armed = true
+    channel_data.push_back(createTestCrossChannelDataWithMode(
+        AutopilotMode::CLIMB, 35000.0, 180.0, 250.0, false, false)); // altitude_capture_armed = false
+    channel_data.push_back(createTestCrossChannelDataWithMode(
+        AutopilotMode::CLIMB, 35000.0, 180.0, 250.0, false, false)); // altitude_capture_armed = false
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    EXPECT_FALSE(result.all_channels_agree) << "Armed state discrepancy should be detected";
+
+    // Check that altitude_capture_armed is in mismatched parameters
+    bool armed_mismatch_found = false;
+    for (const auto& pair_result : result.pair_results) {
+        for (const auto& mismatch : pair_result.mismatched_parameters) {
+            if (mismatch == "altitude_capture_armed") {
+                armed_mismatch_found = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(armed_mismatch_found) << "altitude_capture_armed should be in mismatched parameters";
+}
+
+/**
+ * @brief Test approach armed state discrepancy detection
+ *
+ * Requirement: SR-FCC-02 Detect approach armed discrepancies
+ */
+TEST_F(ModeCommandCrossChannelTest, TestApproachArmedDiscrepancy) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect approach armed discrepancies");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1};
+
+    // Channel 0 has approach armed, Channel 1 does not
+    channel_data.push_back(createTestCrossChannelDataWithMode(
+        AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0, false, true));  // approach_armed = true
+    channel_data.push_back(createTestCrossChannelDataWithMode(
+        AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0, false, false)); // approach_armed = false
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    EXPECT_FALSE(result.all_channels_agree) << "Approach armed discrepancy should be detected";
+
+    // Check that approach_armed is in mismatched parameters
+    bool approach_mismatch_found = false;
+    for (const auto& pair_result : result.pair_results) {
+        for (const auto& mismatch : pair_result.mismatched_parameters) {
+            if (mismatch == "approach_armed") {
+                approach_mismatch_found = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(approach_mismatch_found) << "approach_armed should be in mismatched parameters";
+}
+
+/**
+ * @brief Test mode targets within tolerance are not flagged
+ *
+ * Requirement: SR-FCC-02 Allow small deviations within tolerance
+ */
+TEST_F(ModeCommandCrossChannelTest, TestTargetsWithinTolerance) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Allow small deviations within tolerance");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1};
+
+    // Small differences within tolerance
+    // Heading: 180.0 vs 180.4 (0.4 degrees, within 0.5 tolerance)
+    // Altitude: 10000 vs 10005 (5 feet, within 10 feet tolerance)
+    // Airspeed: 250 vs 250.5 (0.5 knots, within 1 knot tolerance)
+    auto data1 = createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0);
+    auto data2 = createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10005.0, 180.4, 250.5);
+
+    channel_data.push_back(data1);
+    channel_data.push_back(data2);
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    // Mode targets within tolerance should not cause disagreement
+    // Check specific mode parameters are not in mismatched list
+    bool mode_target_mismatch = false;
+    for (const auto& pair_result : result.pair_results) {
+        for (const auto& mismatch : pair_result.mismatched_parameters) {
+            if (mismatch == "target_heading" || mismatch == "target_altitude" || mismatch == "target_airspeed") {
+                mode_target_mismatch = true;
+            }
+        }
+    }
+    EXPECT_FALSE(mode_target_mismatch) << "Mode targets within tolerance should not be flagged";
+}
+
+/**
+ * @brief Test mode command comparison timing meets 100ms requirement
+ *
+ * Requirement: SR-FCC-03 Detect discrepancies within 100ms
+ */
+TEST_F(ModeCommandCrossChannelTest, TestModeComparisonTiming) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-03", "Detect mode discrepancies within 100ms");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1, 2};
+
+    // Create data with mode discrepancy
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::HEADING_HOLD));
+    channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD));
+
+    auto start_time = std::chrono::steady_clock::now();
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    auto end_time = std::chrono::steady_clock::now();
+    auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+
+    EXPECT_LE(duration_ms, 100) << "Mode comparison should complete within 100ms";
+    EXPECT_FALSE(result.all_channels_agree) << "Mode discrepancy should be detected";
+}
+
+/**
+ * @brief Test multiple mode discrepancies are all detected
+ *
+ * Requirement: SR-FCC-02 Detect all mode discrepancies between channels
+ */
+TEST_F(ModeCommandCrossChannelTest, TestMultipleDiscrepancies) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect multiple mode discrepancies");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1};
+
+    // Create data with multiple discrepancies
+    auto data1 = createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD, 10000.0, 180.0, 250.0);
+    data1.mode_commands.altitude_capture_armed = true;
+    data1.mode_commands.approach_armed = false;
+
+    auto data2 = createTestCrossChannelDataWithMode(AutopilotMode::HEADING_HOLD, 15000.0, 270.0, 300.0);
+    data2.mode_commands.altitude_capture_armed = false;
+    data2.mode_commands.approach_armed = true;
+
+    channel_data.push_back(data1);
+    channel_data.push_back(data2);
+
+    auto result = cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+
+    EXPECT_FALSE(result.all_channels_agree);
+    EXPECT_GT(result.pair_results[0].mismatched_parameters.size(), 1)
+        << "Multiple discrepancies should be detected";
+
+    // Verify specific mismatches are present
+    auto& mismatches = result.pair_results[0].mismatched_parameters;
+    EXPECT_TRUE(std::find(mismatches.begin(), mismatches.end(), "active_mode") != mismatches.end());
+    EXPECT_TRUE(std::find(mismatches.begin(), mismatches.end(), "target_altitude") != mismatches.end());
+    EXPECT_TRUE(std::find(mismatches.begin(), mismatches.end(), "target_heading") != mismatches.end());
+}
+
+/**
+ * @brief Test mode command statistics tracking
+ *
+ * Requirement: SR-FCC-02 Track mode discrepancy statistics
+ */
+TEST_F(ModeCommandCrossChannelTest, TestModeStatisticsTracking) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Track mode discrepancy statistics");
+
+    std::vector<CrossChannelData> channel_data;
+    std::vector<int> channel_ids = {0, 1};
+
+    // Process multiple comparisons
+    for (int i = 0; i < 10; i++) {
+        channel_data.clear();
+
+        if (i % 3 == 0) {
+            // Create mode discrepancy
+            channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD));
+            channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::HEADING_HOLD));
+        } else {
+            // Matching modes
+            channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD));
+            channel_data.push_back(createTestCrossChannelDataWithMode(AutopilotMode::ALTITUDE_HOLD));
+        }
+
+        cross_channel_monitor_->compareChannels(channel_data, channel_ids);
+    }
+
+    auto stats = cross_channel_monitor_->getStatistics();
+    EXPECT_GT(stats.total_comparisons, 0) << "Statistics should track comparisons";
+
+    // Check mode parameter statistics
+    bool mode_stats_found = false;
+    for (const auto& param_summary : stats.parameter_summaries) {
+        if (param_summary.parameter_name == "active_mode") {
+            mode_stats_found = true;
+            EXPECT_GT(param_summary.violation_rate, 0.0)
+                << "Mode parameter should have violations recorded";
+            break;
+        }
+    }
+    EXPECT_TRUE(mode_stats_found) << "Statistics should include active_mode parameter";
+}
+
+/**
+ * @brief Test mode command thresholds configuration
+ *
+ * Requirement: SR-FCC-02 Configurable mode comparison thresholds
+ */
+TEST_F(ModeCommandCrossChannelTest, TestModeThresholdConfiguration) {
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Configurable mode comparison thresholds");
+
+    // Get current thresholds
+    auto thresholds = cross_channel_monitor_->getComparisonThresholds();
+
+    // Verify mode thresholds have sensible values
+    EXPECT_GT(thresholds.heading_target, 0.0) << "Heading threshold should be positive";
+    EXPECT_GT(thresholds.altitude_target, 0.0) << "Altitude threshold should be positive";
+    EXPECT_GT(thresholds.speed_target, 0.0) << "Speed threshold should be positive";
+    EXPECT_GT(thresholds.mach_target, 0.0) << "Mach threshold should be positive";
+    EXPECT_GT(thresholds.vertical_speed, 0.0) << "Vertical speed threshold should be positive";
+    EXPECT_GT(thresholds.flight_path_angle, 0.0) << "FPA threshold should be positive";
+    EXPECT_GT(thresholds.bank_angle, 0.0) << "Bank angle threshold should be positive";
+
+    // Modify thresholds
+    thresholds.heading_target = 1.0;  // Increase heading tolerance
+    thresholds.altitude_target = 50.0; // Increase altitude tolerance
+    cross_channel_monitor_->setComparisonThresholds(thresholds);
+
+    // Verify thresholds were updated
+    auto updated_thresholds = cross_channel_monitor_->getComparisonThresholds();
+    EXPECT_EQ(1.0, updated_thresholds.heading_target);
+    EXPECT_EQ(50.0, updated_thresholds.altitude_target);
 }

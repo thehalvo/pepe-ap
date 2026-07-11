@@ -20,9 +20,12 @@ enum class ParameterType {
     ERROR_SIGNAL,       // Control loop error signals
     INTEGRATOR_STATE,   // Integrator states
     SENSOR_VALUE,       // Raw sensor values
-    TIMING,            // Timing-related parameters
+    TIMING,            // Timing related parameters
     PERCENTAGE,        // Percentage values (e.g., CPU load)
-    ANGLE              // Angular values requiring special handling
+    ANGLE,             // Angular values requiring special handling
+    MODE_SELECTION,    // Autopilot mode selections (discrete comparison)
+    MODE_TARGET,       // Mode command targets (altitude, heading, speed)
+    ARMED_STATE        // Armed mode states (boolean comparison)
 };
 
 /**
@@ -140,6 +143,16 @@ struct ComparisonThresholds {
     double sensor_value;         // Threshold for sensor values
     double computation_time;     // Threshold for timing (ms)
     double cpu_load;            // Threshold for CPU load (%)
+
+    // Mode command thresholds
+    // Requirement: SR-FCC-02 Cross-check logic for mode selections
+    double heading_target;       // Threshold for heading targets (degrees)
+    double altitude_target;      // Threshold for altitude targets (feet)
+    double speed_target;         // Threshold for speed targets (knots)
+    double mach_target;          // Threshold for Mach targets
+    double vertical_speed;       // Threshold for vertical speed targets (fpm)
+    double flight_path_angle;    // Threshold for FPA targets (degrees)
+    double bank_angle;           // Threshold for bank angle targets (degrees)
 };
 
 /**
@@ -308,6 +321,27 @@ private:
     static constexpr int PARAM_ALTITUDE_INTEGRATOR = 22;
     static constexpr int PARAM_COMPUTATION_TIME = 30;
     static constexpr int PARAM_CPU_LOAD = 31;
+
+    // Mode command parameter IDs
+    // Requirement: SR-FCC-02 Cross-check mode commands between channels
+    // Requirement: IR-FCC-05 Cross-channel communication for mode voting
+    static constexpr int PARAM_ACTIVE_MODE = 40;           // AutopilotMode selection
+    static constexpr int PARAM_TARGET_HEADING = 41;        // Lateral mode heading target
+    static constexpr int PARAM_TARGET_TRACK = 42;          // Lateral mode track target
+    static constexpr int PARAM_TARGET_BANK_ANGLE = 43;     // Lateral mode bank target
+    static constexpr int PARAM_TARGET_ALTITUDE = 44;       // Vertical mode altitude target
+    static constexpr int PARAM_TARGET_VERTICAL_SPEED = 45; // Vertical mode VS target
+    static constexpr int PARAM_TARGET_FPA = 46;            // Vertical mode FPA target
+    static constexpr int PARAM_TARGET_AIRSPEED = 47;       // Speed mode IAS target
+    static constexpr int PARAM_TARGET_MACH = 48;           // Speed mode Mach target
+    static constexpr int PARAM_ALTITUDE_CAPTURE_ARMED = 50; // Altitude capture armed state
+    static constexpr int PARAM_APPROACH_ARMED = 51;        // Approach armed state
+    static constexpr int PARAM_GLIDESLOPE_ARMED = 52;      // Glideslope armed state
+    static constexpr int PARAM_LOCALIZER_ARMED = 53;       // Localizer armed state
+    static constexpr int PARAM_VNAV_ARMED = 54;            // VNAV armed state
+    static constexpr int PARAM_LNAV_ARMED = 55;            // LNAV armed state
+    static constexpr int PARAM_MODE_TRANSITION = 56;       // Mode transition state
+    static constexpr int PARAM_MODE_SEQUENCE = 57;         // Mode command sequence
     
     // Configuration
     std::atomic<bool> monitoring_enabled_;

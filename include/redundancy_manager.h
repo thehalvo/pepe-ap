@@ -52,31 +52,87 @@ enum class SystemHealth {
 };
 
 /**
+ * @brief Mode command data for cross-channel comparison
+ *
+ * Contains all mode selection and command target data that must be compared
+ * between redundant FCC channels to detect mode discrepancies.
+ *
+ * Requirement: SR-FCC-02 Cross-check logic comparing critical parameters between channels
+ * Requirement: SR-FCC-03 Detect input data discrepancies within 100ms
+ * Requirement: IR-FCC-05 Cross-channel communication for redundancy voting
+ *
+ * DAL: A (catastrophic failure condition if mode discrepancies go undetected)
+ */
+struct ModeCommandData {
+    // Active autopilot mode selection
+    AutopilotMode active_mode = AutopilotMode::NONE;
+
+    // Lateral mode command targets
+    Degrees target_heading_deg = 0.0;          // Heading hold target
+    Degrees target_track_deg = 0.0;            // Track angle target (FMS)
+    Degrees target_bank_angle_deg = 0.0;       // Commanded bank angle
+
+    // Vertical mode command targets
+    Feet target_altitude_ft = 0.0;             // Altitude hold/capture target
+    double target_vertical_speed_fpm = 0.0;    // Vertical speed target
+    Degrees target_flight_path_angle_deg = 0.0; // Flight path angle target
+
+    // Speed mode command targets
+    Knots target_airspeed_kts = 0.0;           // Speed hold target
+    double target_mach_number = 0.0;           // Mach hold target
+
+    // Armed mode states (modes waiting to capture)
+    bool altitude_capture_armed = false;       // Altitude capture armed
+    bool approach_armed = false;               // Approach mode armed
+    bool glideslope_armed = false;             // Glideslope capture armed
+    bool localizer_armed = false;              // Localizer capture armed
+    bool vnav_armed = false;                   // VNAV path capture armed
+    bool lnav_armed = false;                   // LNAV capture armed
+
+    // Mode transition state
+    bool mode_transition_in_progress = false;  // True during mode transitions
+    AutopilotMode previous_mode = AutopilotMode::NONE;  // Previous mode for transition tracking
+
+    // Mode command sequence for detecting missed updates
+    uint32_t mode_command_sequence = 0;
+
+    // Mode data validity
+    bool mode_data_valid = true;
+};
+
+/**
  * @brief Cross-channel comparison data for fault detection
+ *
+ * Requirement: SR-FCC-02 Cross-check logic comparing critical parameters
+ * Requirement: IR-FCC-05 Cross-channel communication between FCC channels
  */
 struct CrossChannelData {
     // Control command outputs
     ControlCommands commands;
-    
+
     // Intermediate computation results
     double pitch_error;
     double roll_error;
     double yaw_error;
     double altitude_error;
     double airspeed_error;
-    
+
     // Internal state variables
     double integrator_pitch;
     double integrator_roll;
     double integrator_altitude;
-    
+
+    // Mode command data for cross-channel mode comparison
+    // Requirement: IR-FCC-05 Cross-channel redundancy voting
+    ModeCommandData mode_commands;
+
     // Processing metrics
     Milliseconds computation_time;
     double cpu_load;
-    
+
     // Timestamp for comparison timing
     std::chrono::steady_clock::time_point timestamp;
-    
+
     // Validity flags
     bool valid = true;
 };
