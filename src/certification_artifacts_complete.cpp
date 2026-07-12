@@ -275,8 +275,10 @@ std::future<FormalMethodsEvidence> FormalMethodsVerification::runVerification(
 class ProblemReportTracker::Impl {
 public:
     std::unordered_map<std::string, ProblemReport> reports_;
+    std::map<std::string, std::vector<std::string>> change_request_links_;
+    std::map<std::string, std::vector<std::string>> test_case_links_;
     mutable std::mutex mutex_;
-    
+
     bool isValidTransition(const std::string& current_status, const std::string& new_status) {
         static const std::map<std::string, std::set<std::string>> transitions = {
             {"Open", {"In Progress", "Deferred"}},
@@ -286,14 +288,14 @@ public:
             {"Deferred", {"Open"}},
             {"Closed", {}}
         };
-        
+
         auto it = transitions.find(current_status);
         if (it != transitions.end()) {
             return it->second.find(new_status) != it->second.end();
         }
         return false;
     }
-    
+
     ProblemReportCategory categorizeReport(const ProblemReport& report) {
         if (report.details.safety_impact) {
             return ProblemReportCategory::CATEGORY_1;
@@ -302,6 +304,58 @@ public:
         } else {
             return ProblemReportCategory::CATEGORY_3;
         }
+    }
+
+    std::string getCurrentTimestamp() {
+        auto now = std::chrono::system_clock::now();
+        auto time_t = std::chrono::system_clock::to_time_t(now);
+        std::stringstream ss;
+        ss << std::put_time(std::gmtime(&time_t), "%Y-%m-%dT%H:%M:%SZ");
+        return ss.str();
+    }
+
+    std::string formatDate(const std::chrono::system_clock::time_point& time) {
+        auto time_t = std::chrono::system_clock::to_time_t(time);
+        std::stringstream ss;
+        ss << std::put_time(std::gmtime(&time_t), "%Y-%m-%d");
+        return ss.str();
+    }
+
+    double calculateSimilarityScore(const ProblemReport& a, const ProblemReport& b) {
+        double score = 0.0;
+
+        if (a.details.affected_component == b.details.affected_component) {
+            score += 0.3;
+        }
+
+        if (a.category == b.category) {
+            score += 0.2;
+        }
+
+        if (a.severity == b.severity) {
+            score += 0.1;
+        }
+
+        std::set<std::string> a_reqs(a.details.affected_requirements.begin(),
+                                      a.details.affected_requirements.end());
+        std::set<std::string> b_reqs(b.details.affected_requirements.begin(),
+                                      b.details.affected_requirements.end());
+        std::vector<std::string> common_reqs;
+        std::set_intersection(a_reqs.begin(), a_reqs.end(),
+                              b_reqs.begin(), b_reqs.end(),
+                              std::back_inserter(common_reqs));
+        if (!common_reqs.empty()) {
+            score += 0.2;
+        }
+
+        if (!a.analysis.root_cause.empty() && !b.analysis.root_cause.empty()) {
+            if (a.analysis.root_cause.find(b.analysis.root_cause.substr(0, 20)) != std::string::npos ||
+                b.analysis.root_cause.find(a.analysis.root_cause.substr(0, 20)) != std::string::npos) {
+                score += 0.2;
+            }
+        }
+
+        return score;
     }
 };
 
@@ -420,8 +474,515 @@ ProblemReportTracker::ProblemReportMetrics ProblemReportTracker::getMetrics() co
     if (resolved_count > 0) {
         metrics.average_resolution_time_days = total_resolution_time / resolved_count;
     }
-    
+
     return metrics;
+}
+
+StatusCode ProblemReportTracker::updateProblemReport(const std::string& problem_id,
+                                                      const ProblemReport& report) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it == pImpl->reports_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    ProblemReport updated_report = report;
+    updated_report.problem_id = problem_id;
+
+    ProblemReport::AuditEntry entry;
+    entry.timestamp = std::chrono::system_clock::now();
+    entry.user = "System";
+    entry.action = "Updated";
+    entry.old_value = "Previous state";
+    entry.new_value = "Updated state";
+    updated_report.audit_trail.push_back(entry);
+
+    it->second = updated_report;
+    return StatusCode::SUCCESS;
+}
+
+std::optional<ProblemReport> ProblemReportTracker::getProblemReport(
+    const std::string& problem_id) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it != pImpl->reports_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> ProblemReportTracker::listProblemReports(
+    ProblemReportCategory category) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    std::vector<std::string> result;
+    for (const auto& [id, report] : pImpl->reports_) {
+        if (category == ProblemReportCategory::TBD || report.category == category) {
+            result.push_back(id);
+        }
+    }
+
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+StatusCode ProblemReportTracker::assignProblem(const std::string& problem_id,
+                                                const std::string& assignee) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it == pImpl->reports_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    std::string old_assignee = it->second.resolution.assigned_to;
+    it->second.resolution.assigned_to = assignee;
+
+    ProblemReport::AuditEntry entry;
+    entry.timestamp = std::chrono::system_clock::now();
+    entry.user = "System";
+    entry.action = "Assignment";
+    entry.old_value = old_assignee;
+    entry.new_value = assignee;
+    it->second.audit_trail.push_back(entry);
+
+    return StatusCode::SUCCESS;
+}
+
+StatusCode ProblemReportTracker::addResolution(const std::string& problem_id,
+                                                const ProblemReport::Resolution& resolution) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it == pImpl->reports_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    std::string current_status = it->second.resolution.status;
+    if (current_status == "Closed" || current_status == "Verified") {
+        return StatusCode::INVALID_STATE;
+    }
+
+    it->second.resolution.resolution_description = resolution.resolution_description;
+    it->second.resolution.changed_artifacts = resolution.changed_artifacts;
+    it->second.resolution.resolution_date = resolution.resolution_date;
+    if (!resolution.assigned_to.empty()) {
+        it->second.resolution.assigned_to = resolution.assigned_to;
+    }
+
+    ProblemReport::AuditEntry entry;
+    entry.timestamp = std::chrono::system_clock::now();
+    entry.user = "System";
+    entry.action = "Resolution Added";
+    entry.new_value = resolution.resolution_description;
+    it->second.audit_trail.push_back(entry);
+
+    return StatusCode::SUCCESS;
+}
+
+StatusCode ProblemReportTracker::addRootCauseAnalysis(
+    const std::string& problem_id,
+    const ProblemReport::RootCauseAnalysis& rca) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it == pImpl->reports_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    it->second.analysis = rca;
+
+    if (rca.safety_impact && it->second.category != ProblemReportCategory::CATEGORY_1) {
+        it->second.category = ProblemReportCategory::CATEGORY_1;
+    }
+
+    ProblemReport::AuditEntry entry;
+    entry.timestamp = std::chrono::system_clock::now();
+    entry.user = "System";
+    entry.action = "Root Cause Analysis Added";
+    entry.new_value = rca.root_cause;
+    it->second.audit_trail.push_back(entry);
+
+    return StatusCode::SUCCESS;
+}
+
+std::vector<std::string> ProblemReportTracker::getSimilarProblems(
+    const std::string& problem_id) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it == pImpl->reports_.end()) {
+        return {};
+    }
+
+    const auto& target_report = it->second;
+    std::vector<std::pair<std::string, double>> scored_reports;
+
+    for (const auto& [id, report] : pImpl->reports_) {
+        if (id == problem_id) continue;
+
+        double score = pImpl->calculateSimilarityScore(target_report, report);
+        if (score > 0.3) {
+            scored_reports.push_back({id, score});
+        }
+    }
+
+    std::sort(scored_reports.begin(), scored_reports.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+
+    std::vector<std::string> result;
+    for (size_t i = 0; i < std::min(scored_reports.size(), size_t(10)); ++i) {
+        result.push_back(scored_reports[i].first);
+    }
+
+    return result;
+}
+
+StatusCode ProblemReportTracker::verifyResolution(const std::string& problem_id,
+                                                   const std::string& verifier,
+                                                   const std::string& method) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it == pImpl->reports_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    if (it->second.resolution.status != "Resolved") {
+        return StatusCode::INVALID_STATE;
+    }
+
+    it->second.resolution.verified_by = verifier;
+    it->second.resolution.verification_date = std::chrono::system_clock::now();
+    it->second.resolution.verification_method = method;
+
+    ProblemReport::AuditEntry entry;
+    entry.timestamp = std::chrono::system_clock::now();
+    entry.user = verifier;
+    entry.action = "Resolution Verified";
+    entry.new_value = "Verified using: " + method;
+    it->second.audit_trail.push_back(entry);
+
+    return StatusCode::SUCCESS;
+}
+
+std::vector<std::string> ProblemReportTracker::getPendingVerifications() const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    std::vector<std::string> result;
+    for (const auto& [id, report] : pImpl->reports_) {
+        if (report.resolution.status == "Resolved" &&
+            report.resolution.verified_by.empty()) {
+            result.push_back(id);
+        }
+    }
+
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+StatusCode ProblemReportTracker::generateProblemReportSummary(
+    const std::string& output_path) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    std::stringstream html;
+    html << "<!DOCTYPE html>\n<html>\n<head>\n";
+    html << "<title>Problem Report Summary</title>\n";
+    html << "<style>\n";
+    html << "body { font-family: 'Segoe UI', Arial, sans-serif; margin: 20px; line-height: 1.6; }\n";
+    html << "h1 { color: #003366; border-bottom: 3px solid #003366; padding-bottom: 10px; }\n";
+    html << "h2 { color: #004080; border-bottom: 1px solid #004080; padding-bottom: 5px; margin-top: 30px; }\n";
+    html << "table { border-collapse: collapse; width: 100%; margin: 15px 0; }\n";
+    html << "th, td { border: 1px solid #ccc; padding: 10px; text-align: left; }\n";
+    html << "th { background-color: #003366; color: white; }\n";
+    html << "tr:nth-child(even) { background-color: #f9f9f9; }\n";
+    html << ".category-1 { background-color: #f8d7da; font-weight: bold; }\n";
+    html << ".category-2 { background-color: #fff3cd; }\n";
+    html << ".category-3 { background-color: #d4edda; }\n";
+    html << ".status-open { color: #dc3545; font-weight: bold; }\n";
+    html << ".status-closed { color: #28a745; }\n";
+    html << ".compliant { background-color: #d4edda; border-left: 5px solid #28a745; padding: 15px; margin: 15px 0; }\n";
+    html << ".non-compliant { background-color: #f8d7da; border-left: 5px solid #dc3545; padding: 15px; margin: 15px 0; }\n";
+    html << ".statistics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin: 15px 0; }\n";
+    html << ".stat-card { background-color: #f8f9fa; padding: 15px; border-radius: 5px; border: 1px solid #dee2e6; text-align: center; }\n";
+    html << ".stat-value { font-size: 2em; font-weight: bold; color: #003366; }\n";
+    html << ".stat-label { color: #666; font-size: 0.9em; }\n";
+    html << "</style>\n";
+    html << "</head>\n<body>\n";
+
+    html << "<h1>Problem Report Summary</h1>\n";
+    html << "<p><strong>Generated:</strong> " << pImpl->getCurrentTimestamp() << "</p>\n";
+
+    auto metrics = getMetrics();
+    bool cat1_closed = checkCategory1Closure();
+
+    html << "<h2>1. Certification Compliance Status</h2>\n";
+    if (cat1_closed && metrics.category_1_open == 0 && metrics.category_2_open == 0) {
+        html << "<div class=\"compliant\">\n";
+        html << "<h3>COMPLIANT: Ready for Certification</h3>\n";
+        html << "<p>All Category 1 and Category 2 problem reports have been closed. ";
+        html << "Per CR-DEL-04, no open catastrophic or hazardous defects exist.</p>\n";
+        html << "</div>\n";
+    } else {
+        html << "<div class=\"non-compliant\">\n";
+        html << "<h3>NON-COMPLIANT: Blocking Issues Exist</h3>\n";
+        html << "<p>The following issues must be resolved before certification:</p>\n";
+        html << "<ul>\n";
+        if (metrics.category_1_open > 0) {
+            html << "<li><strong>Category 1 (Safety Critical):</strong> "
+                 << metrics.category_1_open << " open reports</li>\n";
+        }
+        if (metrics.category_2_open > 0) {
+            html << "<li><strong>Category 2 (Major):</strong> "
+                 << metrics.category_2_open << " open reports</li>\n";
+        }
+        html << "</ul>\n";
+        html << "</div>\n";
+    }
+
+    html << "<h2>2. Summary Statistics</h2>\n";
+    html << "<div class=\"statistics-grid\">\n";
+
+    html << "<div class=\"stat-card\">\n";
+    html << "<div class=\"stat-value\">" << metrics.total_reports << "</div>\n";
+    html << "<div class=\"stat-label\">Total Reports</div>\n";
+    html << "</div>\n";
+
+    html << "<div class=\"stat-card\">\n";
+    html << "<div class=\"stat-value\" style=\"color: "
+         << (metrics.open_reports > 0 ? "#dc3545" : "#28a745") << ";\">"
+         << metrics.open_reports << "</div>\n";
+    html << "<div class=\"stat-label\">Open</div>\n";
+    html << "</div>\n";
+
+    html << "<div class=\"stat-card\">\n";
+    html << "<div class=\"stat-value\" style=\"color: "
+         << (metrics.category_1_open > 0 ? "#dc3545" : "#28a745") << ";\">"
+         << metrics.category_1_open << "</div>\n";
+    html << "<div class=\"stat-label\">Category 1 Open</div>\n";
+    html << "</div>\n";
+
+    html << "<div class=\"stat-card\">\n";
+    html << "<div class=\"stat-value\" style=\"color: "
+         << (metrics.category_2_open > 0 ? "#ffc107" : "#28a745") << ";\">"
+         << metrics.category_2_open << "</div>\n";
+    html << "<div class=\"stat-label\">Category 2 Open</div>\n";
+    html << "</div>\n";
+
+    html << "<div class=\"stat-card\">\n";
+    html << "<div class=\"stat-value\">" << std::fixed << std::setprecision(1)
+         << metrics.average_resolution_time_days << "</div>\n";
+    html << "<div class=\"stat-label\">Avg Resolution (days)</div>\n";
+    html << "</div>\n";
+
+    html << "</div>\n";
+
+    html << "<h2>3. Problem Report Details</h2>\n";
+
+    auto formatCategory = [](ProblemReportCategory cat) -> std::string {
+        switch (cat) {
+            case ProblemReportCategory::CATEGORY_1: return "Category 1";
+            case ProblemReportCategory::CATEGORY_2: return "Category 2";
+            case ProblemReportCategory::CATEGORY_3: return "Category 3";
+            case ProblemReportCategory::TBD: return "TBD";
+            default: return "Unknown";
+        }
+    };
+
+    auto getCategoryClass = [](ProblemReportCategory cat) -> std::string {
+        switch (cat) {
+            case ProblemReportCategory::CATEGORY_1: return "category-1";
+            case ProblemReportCategory::CATEGORY_2: return "category-2";
+            case ProblemReportCategory::CATEGORY_3: return "category-3";
+            default: return "";
+        }
+    };
+
+    std::vector<std::pair<std::string, ProblemReport>> sorted_reports(
+        pImpl->reports_.begin(), pImpl->reports_.end());
+    std::sort(sorted_reports.begin(), sorted_reports.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.second.category != b.second.category) {
+                      return static_cast<int>(a.second.category) < static_cast<int>(b.second.category);
+                  }
+                  return a.first < b.first;
+              });
+
+    html << "<table>\n";
+    html << "<tr>\n";
+    html << "<th>Problem ID</th>\n";
+    html << "<th>Title</th>\n";
+    html << "<th>Category</th>\n";
+    html << "<th>Severity</th>\n";
+    html << "<th>Status</th>\n";
+    html << "<th>Component</th>\n";
+    html << "<th>Resolution</th>\n";
+    html << "</tr>\n";
+
+    for (const auto& [id, report] : sorted_reports) {
+        std::string row_class = getCategoryClass(report.category);
+        std::string status_class = (report.resolution.status == "Closed" ||
+                                    report.resolution.status == "Verified")
+                                       ? "status-closed" : "status-open";
+
+        html << "<tr class=\"" << row_class << "\">\n";
+        html << "<td>" << report.problem_id << "</td>\n";
+        html << "<td>" << report.title << "</td>\n";
+        html << "<td>" << formatCategory(report.category) << "</td>\n";
+        html << "<td>" << report.severity << "</td>\n";
+        html << "<td class=\"" << status_class << "\">" << report.resolution.status << "</td>\n";
+        html << "<td>" << report.details.affected_component << "</td>\n";
+        html << "<td>" << report.resolution.resolution_description << "</td>\n";
+        html << "</tr>\n";
+    }
+    html << "</table>\n";
+
+    html << "<h2>4. Category 1 Problem Report Details</h2>\n";
+    bool has_cat1 = false;
+    for (const auto& [id, report] : sorted_reports) {
+        if (report.category == ProblemReportCategory::CATEGORY_1) {
+            has_cat1 = true;
+            html << "<div style=\"border: 1px solid #dc3545; padding: 15px; margin: 15px 0; border-radius: 5px;\">\n";
+            html << "<h3>" << report.problem_id << ": " << report.title << "</h3>\n";
+            html << "<p><strong>Status:</strong> " << report.resolution.status << "</p>\n";
+            html << "<p><strong>Severity:</strong> " << report.severity << "</p>\n";
+            html << "<p><strong>Component:</strong> " << report.details.affected_component << "</p>\n";
+            html << "<p><strong>Description:</strong> " << report.description << "</p>\n";
+
+            if (!report.analysis.root_cause.empty()) {
+                html << "<p><strong>Root Cause:</strong> " << report.analysis.root_cause << "</p>\n";
+            }
+            if (!report.analysis.safety_assessment.empty()) {
+                html << "<p><strong>Safety Assessment:</strong> " << report.analysis.safety_assessment << "</p>\n";
+            }
+            if (!report.resolution.resolution_description.empty()) {
+                html << "<p><strong>Resolution:</strong> " << report.resolution.resolution_description << "</p>\n";
+            }
+            if (!report.resolution.verified_by.empty()) {
+                html << "<p><strong>Verified By:</strong> " << report.resolution.verified_by
+                     << " (" << report.resolution.verification_method << ")</p>\n";
+            }
+
+            auto cr_it = pImpl->change_request_links_.find(id);
+            if (cr_it != pImpl->change_request_links_.end() && !cr_it->second.empty()) {
+                html << "<p><strong>Linked Change Requests:</strong> ";
+                for (size_t i = 0; i < cr_it->second.size(); ++i) {
+                    if (i > 0) html << ", ";
+                    html << cr_it->second[i];
+                }
+                html << "</p>\n";
+            }
+
+            auto tc_it = pImpl->test_case_links_.find(id);
+            if (tc_it != pImpl->test_case_links_.end() && !tc_it->second.empty()) {
+                html << "<p><strong>Linked Test Cases:</strong> ";
+                for (size_t i = 0; i < tc_it->second.size(); ++i) {
+                    if (i > 0) html << ", ";
+                    html << tc_it->second[i];
+                }
+                html << "</p>\n";
+            }
+
+            html << "</div>\n";
+        }
+    }
+    if (!has_cat1) {
+        html << "<p>No Category 1 problem reports.</p>\n";
+    }
+
+    html << "<h2>5. Requirements Traceability</h2>\n";
+    html << "<p>This Problem Report Summary satisfies the following certification requirements:</p>\n";
+    html << "<ul>\n";
+    html << "<li><strong>CR-DEL-04:</strong> Issue and Anomaly Log shall be produced with no open ";
+    html << "catastrophic or hazardous defects at release</li>\n";
+    html << "<li><strong>VR-FEP-06:</strong> No open critical anomalies of Category 1 or Category 2 ";
+    html << "shall exist in hazard detection or override logic at final release</li>\n";
+    html << "</ul>\n";
+
+    html << "<h2>6. Certification Statement</h2>\n";
+    if (cat1_closed && metrics.category_1_open == 0) {
+        html << "<div class=\"compliant\">\n";
+        html << "<p>All Category 1 (safety critical) problem reports have been resolved, verified, ";
+        html << "and closed. The software meets the requirements of DO-178C for problem report ";
+        html << "closure prior to certification.</p>\n";
+        html << "</div>\n";
+    } else {
+        html << "<div class=\"non-compliant\">\n";
+        html << "<p><strong>WARNING:</strong> Open Category 1 problem reports exist. ";
+        html << "Certification cannot proceed until all safety critical issues are resolved.</p>\n";
+        html << "</div>\n";
+    }
+
+    html << "<footer style=\"margin-top: 30px; padding-top: 15px; border-top: 1px solid #ccc; font-size: 0.9em; color: #666;\">\n";
+    html << "<p>Generated per DO-178C Problem Reporting requirements</p>\n";
+    html << "</footer>\n";
+    html << "</body>\n</html>\n";
+
+    std::ofstream file(output_path);
+    if (!file.is_open()) {
+        return StatusCode::FILE_ERROR;
+    }
+
+    file << html.str();
+    file.close();
+
+    return StatusCode::SUCCESS;
+}
+
+StatusCode ProblemReportTracker::linkToChangeRequest(const std::string& problem_id,
+                                                      const std::string& cr_id) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it == pImpl->reports_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    auto& cr_links = pImpl->change_request_links_[problem_id];
+    if (std::find(cr_links.begin(), cr_links.end(), cr_id) == cr_links.end()) {
+        cr_links.push_back(cr_id);
+    }
+
+    if (std::find(it->second.related_change_requests.begin(),
+                  it->second.related_change_requests.end(),
+                  cr_id) == it->second.related_change_requests.end()) {
+        it->second.related_change_requests.push_back(cr_id);
+    }
+
+    ProblemReport::AuditEntry entry;
+    entry.timestamp = std::chrono::system_clock::now();
+    entry.user = "System";
+    entry.action = "Linked to Change Request";
+    entry.new_value = cr_id;
+    it->second.audit_trail.push_back(entry);
+
+    return StatusCode::SUCCESS;
+}
+
+StatusCode ProblemReportTracker::linkToTestCase(const std::string& problem_id,
+                                                 const std::string& test_id) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->reports_.find(problem_id);
+    if (it == pImpl->reports_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    auto& tc_links = pImpl->test_case_links_[problem_id];
+    if (std::find(tc_links.begin(), tc_links.end(), test_id) == tc_links.end()) {
+        tc_links.push_back(test_id);
+    }
+
+    ProblemReport::AuditEntry entry;
+    entry.timestamp = std::chrono::system_clock::now();
+    entry.user = "System";
+    entry.action = "Linked to Test Case";
+    entry.new_value = test_id;
+    it->second.audit_trail.push_back(entry);
+
+    return StatusCode::SUCCESS;
 }
 
 /**
@@ -558,17 +1119,397 @@ double ConfigurationIndexManager::getReviewCoverage() const {
 
 double ConfigurationIndexManager::getApprovalCoverage() const {
     std::lock_guard<std::mutex> lock(pImpl->mutex_);
-    
+
     if (pImpl->items_.empty()) return 0.0;
-    
+
     uint32_t approved_count = 0;
     for (const auto& [id, item] : pImpl->items_) {
         if (item.certification.approved) {
             approved_count++;
         }
     }
-    
+
     return (static_cast<double>(approved_count) / pImpl->items_.size()) * 100.0;
+}
+
+StatusCode ConfigurationIndexManager::updateConfigurationItem(const std::string& item_id,
+                                                               const ConfigurationIndexEntry& item) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it == pImpl->items_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    ConfigurationIndexEntry updated_item = item;
+    updated_item.item_id = item_id;
+    updated_item.details.sha256_hash = pImpl->calculateHash(item.details.file_path);
+
+    std::string change_entry = "Updated at " +
+        std::to_string(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+    updated_item.change_history.push_back(change_entry);
+
+    it->second = updated_item;
+    return StatusCode::SUCCESS;
+}
+
+std::optional<ConfigurationIndexEntry> ConfigurationIndexManager::getConfigurationItem(
+    const std::string& item_id) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it != pImpl->items_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> ConfigurationIndexManager::listConfigurationItems(
+    ConfigurationItemType type) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    std::vector<std::string> result;
+    for (const auto& [id, item] : pImpl->items_) {
+        if (item.type == type) {
+            result.push_back(id);
+        }
+    }
+
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+StatusCode ConfigurationIndexManager::tagBaseline(const std::string& baseline_id,
+                                                   const std::string& tag) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->baselines_.find(baseline_id);
+    if (it == pImpl->baselines_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    pImpl->baselines_[baseline_id + "_" + tag] = it->second;
+    return StatusCode::SUCCESS;
+}
+
+std::vector<std::string> ConfigurationIndexManager::getBaselineItems(
+    const std::string& baseline_id) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->baselines_.find(baseline_id);
+    if (it != pImpl->baselines_.end()) {
+        return std::vector<std::string>(it->second.begin(), it->second.end());
+    }
+    return {};
+}
+
+StatusCode ConfigurationIndexManager::addDependency(const std::string& item_id,
+                                                     const std::string& depends_on_id) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it == pImpl->items_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    auto dep_it = pImpl->items_.find(depends_on_id);
+    if (dep_it == pImpl->items_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    if (std::find(it->second.depends_on.begin(), it->second.depends_on.end(), depends_on_id) ==
+        it->second.depends_on.end()) {
+        it->second.depends_on.push_back(depends_on_id);
+    }
+
+    if (std::find(dep_it->second.required_by.begin(), dep_it->second.required_by.end(), item_id) ==
+        dep_it->second.required_by.end()) {
+        dep_it->second.required_by.push_back(item_id);
+    }
+
+    return StatusCode::SUCCESS;
+}
+
+std::vector<std::string> ConfigurationIndexManager::getDependencies(
+    const std::string& item_id) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it != pImpl->items_.end()) {
+        return it->second.depends_on;
+    }
+    return {};
+}
+
+std::vector<std::string> ConfigurationIndexManager::getDependents(
+    const std::string& item_id) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it != pImpl->items_.end()) {
+        return it->second.required_by;
+    }
+    return {};
+}
+
+StatusCode ConfigurationIndexManager::placeUnderChangeControl(const std::string& item_id,
+                                                               const std::string& ccb) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it == pImpl->items_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    it->second.under_change_control = true;
+    it->second.change_control_board = ccb;
+
+    std::string change_entry = "Placed under change control by " + ccb;
+    it->second.change_history.push_back(change_entry);
+
+    return StatusCode::SUCCESS;
+}
+
+StatusCode ConfigurationIndexManager::releaseFromChangeControl(const std::string& item_id) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it == pImpl->items_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    it->second.under_change_control = false;
+
+    std::string change_entry = "Released from change control";
+    it->second.change_history.push_back(change_entry);
+
+    return StatusCode::SUCCESS;
+}
+
+std::vector<std::string> ConfigurationIndexManager::getItemsUnderChangeControl() const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    std::vector<std::string> result;
+    for (const auto& [id, item] : pImpl->items_) {
+        if (item.under_change_control) {
+            result.push_back(id);
+        }
+    }
+
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+StatusCode ConfigurationIndexManager::verifyItemIntegrity(const std::string& item_id) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it == pImpl->items_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    std::string current_hash = pImpl->calculateHash(it->second.details.file_path);
+    if (current_hash.empty()) {
+        return StatusCode::FILE_ERROR;
+    }
+
+    if (current_hash != it->second.details.sha256_hash) {
+        return StatusCode::VALIDATION_FAILED;
+    }
+
+    return StatusCode::SUCCESS;
+}
+
+std::vector<std::string> ConfigurationIndexManager::verifyBaselineIntegrity(
+    const std::string& baseline_id) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    std::vector<std::string> failed_items;
+
+    auto baseline_it = pImpl->baselines_.find(baseline_id);
+    if (baseline_it == pImpl->baselines_.end()) {
+        return {"Baseline not found: " + baseline_id};
+    }
+
+    for (const auto& item_id : baseline_it->second) {
+        auto item_it = pImpl->items_.find(item_id);
+        if (item_it == pImpl->items_.end()) {
+            failed_items.push_back(item_id + ": Item not found");
+            continue;
+        }
+
+        std::string current_hash = pImpl->calculateHash(item_it->second.details.file_path);
+        if (current_hash.empty()) {
+            failed_items.push_back(item_id + ": File not accessible");
+        } else if (current_hash != item_it->second.details.sha256_hash) {
+            failed_items.push_back(item_id + ": Hash mismatch");
+        }
+    }
+
+    return failed_items;
+}
+
+StatusCode ConfigurationIndexManager::markAsReviewed(
+    const std::string& item_id,
+    const std::string& reviewer,
+    const std::chrono::system_clock::time_point& date) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it == pImpl->items_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    it->second.certification.reviewed = true;
+    it->second.certification.reviewer = reviewer;
+    it->second.certification.review_date = date;
+
+    std::string change_entry = "Reviewed by " + reviewer;
+    it->second.change_history.push_back(change_entry);
+
+    return StatusCode::SUCCESS;
+}
+
+StatusCode ConfigurationIndexManager::markAsApproved(
+    const std::string& item_id,
+    const std::string& approver,
+    const std::chrono::system_clock::time_point& date) {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto it = pImpl->items_.find(item_id);
+    if (it == pImpl->items_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    if (!it->second.certification.reviewed) {
+        return StatusCode::INVALID_STATE;
+    }
+
+    it->second.certification.approved = true;
+    it->second.certification.approver = approver;
+    it->second.certification.approval_date = date;
+
+    std::string change_entry = "Approved by " + approver;
+    it->second.change_history.push_back(change_entry);
+
+    return StatusCode::SUCCESS;
+}
+
+StatusCode ConfigurationIndexManager::exportConfigurationIndex(
+    const std::string& output_path) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    std::stringstream xml;
+    xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    xml << "<ConfigurationIndex>\n";
+    xml << "  <GeneratedDate>" << std::time(nullptr) << "</GeneratedDate>\n";
+    xml << "  <TotalItems>" << pImpl->items_.size() << "</TotalItems>\n";
+    xml << "  <Items>\n";
+
+    for (const auto& [id, item] : pImpl->items_) {
+        xml << "    <Item>\n";
+        xml << "      <ItemId>" << item.item_id << "</ItemId>\n";
+        xml << "      <ItemName>" << item.item_name << "</ItemName>\n";
+        xml << "      <Type>" << static_cast<int>(item.type) << "</Type>\n";
+        xml << "      <Version>" << item.version << "</Version>\n";
+        xml << "      <BaselineId>" << item.baseline_id << "</BaselineId>\n";
+        xml << "      <FilePath>" << item.details.file_path << "</FilePath>\n";
+        xml << "      <SHA256>" << item.details.sha256_hash << "</SHA256>\n";
+        xml << "      <SizeBytes>" << item.details.size_bytes << "</SizeBytes>\n";
+        xml << "      <Author>" << item.details.author << "</Author>\n";
+        xml << "      <DALLevel>" << item.certification.dal_level << "</DALLevel>\n";
+        xml << "      <Reviewed>" << (item.certification.reviewed ? "true" : "false") << "</Reviewed>\n";
+        xml << "      <Reviewer>" << item.certification.reviewer << "</Reviewer>\n";
+        xml << "      <Approved>" << (item.certification.approved ? "true" : "false") << "</Approved>\n";
+        xml << "      <Approver>" << item.certification.approver << "</Approver>\n";
+        xml << "      <UnderChangeControl>" << (item.under_change_control ? "true" : "false") << "</UnderChangeControl>\n";
+
+        if (!item.depends_on.empty()) {
+            xml << "      <Dependencies>\n";
+            for (const auto& dep : item.depends_on) {
+                xml << "        <Dependency>" << dep << "</Dependency>\n";
+            }
+            xml << "      </Dependencies>\n";
+        }
+
+        xml << "    </Item>\n";
+    }
+
+    xml << "  </Items>\n";
+
+    xml << "  <Baselines>\n";
+    for (const auto& [baseline_id, items] : pImpl->baselines_) {
+        xml << "    <Baseline>\n";
+        xml << "      <BaselineId>" << baseline_id << "</BaselineId>\n";
+        xml << "      <ItemCount>" << items.size() << "</ItemCount>\n";
+        xml << "      <Items>\n";
+        for (const auto& item_id : items) {
+            xml << "        <ItemRef>" << item_id << "</ItemRef>\n";
+        }
+        xml << "      </Items>\n";
+        xml << "    </Baseline>\n";
+    }
+    xml << "  </Baselines>\n";
+
+    xml << "</ConfigurationIndex>\n";
+
+    std::ofstream file(output_path);
+    if (!file.is_open()) {
+        return StatusCode::FILE_ERROR;
+    }
+
+    file << xml.str();
+    file.close();
+
+    return StatusCode::SUCCESS;
+}
+
+StatusCode ConfigurationIndexManager::exportBaseline(const std::string& baseline_id,
+                                                      const std::string& output_path) const {
+    std::lock_guard<std::mutex> lock(pImpl->mutex_);
+
+    auto baseline_it = pImpl->baselines_.find(baseline_id);
+    if (baseline_it == pImpl->baselines_.end()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    std::stringstream xml;
+    xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    xml << "<Baseline>\n";
+    xml << "  <BaselineId>" << baseline_id << "</BaselineId>\n";
+    xml << "  <GeneratedDate>" << std::time(nullptr) << "</GeneratedDate>\n";
+    xml << "  <ItemCount>" << baseline_it->second.size() << "</ItemCount>\n";
+    xml << "  <Items>\n";
+
+    for (const auto& item_id : baseline_it->second) {
+        auto item_it = pImpl->items_.find(item_id);
+        if (item_it != pImpl->items_.end()) {
+            const auto& item = item_it->second;
+            xml << "    <Item>\n";
+            xml << "      <ItemId>" << item.item_id << "</ItemId>\n";
+            xml << "      <ItemName>" << item.item_name << "</ItemName>\n";
+            xml << "      <Version>" << item.version << "</Version>\n";
+            xml << "      <FilePath>" << item.details.file_path << "</FilePath>\n";
+            xml << "      <SHA256>" << item.details.sha256_hash << "</SHA256>\n";
+            xml << "      <DALLevel>" << item.certification.dal_level << "</DALLevel>\n";
+            xml << "      <Reviewed>" << (item.certification.reviewed ? "true" : "false") << "</Reviewed>\n";
+            xml << "      <Approved>" << (item.certification.approved ? "true" : "false") << "</Approved>\n";
+            xml << "    </Item>\n";
+        }
+    }
+
+    xml << "  </Items>\n";
+    xml << "</Baseline>\n";
+
+    std::ofstream file(output_path);
+    if (!file.is_open()) {
+        return StatusCode::FILE_ERROR;
+    }
+
+    file << xml.str();
+    file.close();
+
+    return StatusCode::SUCCESS;
 }
 
 /**

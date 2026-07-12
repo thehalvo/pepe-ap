@@ -738,7 +738,7 @@ public:
     ~SoftwareAccomplishmentSummaryGenerator();
     
     // SAS data management
-    StatusCode setSysinfo  SystemOverview(const SoftwareAccomplishmentSummaryData::SystemOverview& overview);
+    StatusCode setSystemOverview(const SoftwareAccomplishmentSummaryData::SystemOverview& overview);
     StatusCode setSoftwareOverview(const SoftwareAccomplishmentSummaryData::SoftwareOverview& overview);
     StatusCode setComplianceMatrix(const SoftwareAccomplishmentSummaryData::ComplianceMatrix& matrix);
     StatusCode setLifeCycleData(const SoftwareAccomplishmentSummaryData::LifeCycleData& data);

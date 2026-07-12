@@ -224,6 +224,200 @@ TEST_F(CertificationArtifactsTest, TestProblemReportTracker) {
 }
 
 /**
+ * @brief Test ProblemReportTracker root cause analysis and linking
+ */
+TEST_F(CertificationArtifactsTest, TestProblemReportRootCauseAndLinks) {
+    auto& tracker = manager_->getProblemReportTracker();
+
+    ProblemReport report;
+    report.problem_id = "PR-RCA-001";
+    report.title = "Timing violation in sensor processing";
+    report.description = "Sensor data processing exceeds latency requirements";
+    report.category = ProblemReportCategory::CATEGORY_1;
+    report.severity = "Critical";
+    report.priority = "High";
+    report.details.affected_component = "SensorInterface";
+    report.details.detection_method = "Testing";
+    report.resolution.status = "Open";
+
+    EXPECT_EQ(tracker.createProblemReport(report), StatusCode::SUCCESS);
+
+    ProblemReport::RootCauseAnalysis rca;
+    rca.root_cause = "Inefficient data buffering in sensor driver";
+    rca.contributing_factors = "Legacy code, insufficient profiling";
+    rca.impact_analysis = "May cause delayed control response";
+    rca.safety_impact = true;
+    rca.safety_assessment = "Could affect flight control timing";
+
+    EXPECT_EQ(tracker.addRootCauseAnalysis("PR-RCA-001", rca), StatusCode::SUCCESS);
+
+    EXPECT_EQ(tracker.linkToChangeRequest("PR-RCA-001", "CR-001"), StatusCode::SUCCESS);
+    EXPECT_EQ(tracker.linkToChangeRequest("PR-RCA-001", "CR-002"), StatusCode::SUCCESS);
+    EXPECT_EQ(tracker.linkToTestCase("PR-RCA-001", "TC-SENSOR-001"), StatusCode::SUCCESS);
+    EXPECT_EQ(tracker.linkToTestCase("PR-RCA-001", "TC-SENSOR-002"), StatusCode::SUCCESS);
+
+    auto retrieved = tracker.getProblemReport("PR-RCA-001");
+    ASSERT_TRUE(retrieved.has_value());
+    EXPECT_EQ(retrieved->analysis.root_cause, "Inefficient data buffering in sensor driver");
+    EXPECT_TRUE(retrieved->analysis.safety_impact);
+    EXPECT_EQ(retrieved->related_change_requests.size(), 2);
+}
+
+/**
+ * @brief Test ProblemReportTracker pending verifications
+ */
+TEST_F(CertificationArtifactsTest, TestProblemReportPendingVerifications) {
+    auto& tracker = manager_->getProblemReportTracker();
+
+    for (int i = 1; i <= 3; ++i) {
+        ProblemReport report;
+        report.problem_id = "PR-PEND-00" + std::to_string(i);
+        report.title = "Test issue " + std::to_string(i);
+        report.category = ProblemReportCategory::CATEGORY_2;
+        report.severity = "Major";
+        report.resolution.status = "Open";
+        tracker.createProblemReport(report);
+    }
+
+    tracker.updateStatus("PR-PEND-001", "In Progress");
+    tracker.updateStatus("PR-PEND-002", "In Progress");
+    tracker.updateStatus("PR-PEND-003", "In Progress");
+
+    ProblemReport::Resolution res;
+    res.resolution_description = "Fixed";
+    res.resolution_date = std::chrono::system_clock::now();
+
+    tracker.addResolution("PR-PEND-001", res);
+    tracker.updateStatus("PR-PEND-001", "Resolved");
+
+    tracker.addResolution("PR-PEND-002", res);
+    tracker.updateStatus("PR-PEND-002", "Resolved");
+
+    auto pending = tracker.getPendingVerifications();
+    EXPECT_EQ(pending.size(), 2);
+
+    EXPECT_EQ(tracker.verifyResolution("PR-PEND-001", "Verifier1", "Unit Test"),
+              StatusCode::SUCCESS);
+
+    pending = tracker.getPendingVerifications();
+    EXPECT_EQ(pending.size(), 1);
+}
+
+/**
+ * @brief Test ProblemReportTracker similar problems detection
+ */
+TEST_F(CertificationArtifactsTest, TestProblemReportSimilarProblems) {
+    auto& tracker = manager_->getProblemReportTracker();
+
+    ProblemReport report1;
+    report1.problem_id = "PR-SIM-001";
+    report1.title = "Memory leak in FCC module";
+    report1.category = ProblemReportCategory::CATEGORY_2;
+    report1.severity = "Major";
+    report1.details.affected_component = "FCC";
+    report1.details.affected_requirements = {"REQ-FCC-001", "REQ-FCC-002"};
+    report1.analysis.root_cause = "Buffer not freed after use";
+    report1.resolution.status = "Open";
+    tracker.createProblemReport(report1);
+
+    ProblemReport report2;
+    report2.problem_id = "PR-SIM-002";
+    report2.title = "Memory corruption in FCC module";
+    report2.category = ProblemReportCategory::CATEGORY_2;
+    report2.severity = "Major";
+    report2.details.affected_component = "FCC";
+    report2.details.affected_requirements = {"REQ-FCC-001", "REQ-FCC-003"};
+    report2.analysis.root_cause = "Buffer overflow";
+    report2.resolution.status = "Open";
+    tracker.createProblemReport(report2);
+
+    ProblemReport report3;
+    report3.problem_id = "PR-SIM-003";
+    report3.title = "Display glitch";
+    report3.category = ProblemReportCategory::CATEGORY_3;
+    report3.severity = "Minor";
+    report3.details.affected_component = "Display";
+    report3.details.affected_requirements = {"REQ-DISP-001"};
+    report3.resolution.status = "Open";
+    tracker.createProblemReport(report3);
+
+    auto similar = tracker.getSimilarProblems("PR-SIM-001");
+    EXPECT_GE(similar.size(), 1);
+
+    bool found_sim_002 = std::find(similar.begin(), similar.end(), "PR-SIM-002") != similar.end();
+    EXPECT_TRUE(found_sim_002);
+}
+
+/**
+ * @brief Test ProblemReportTracker summary generation
+ */
+TEST_F(CertificationArtifactsTest, TestProblemReportSummaryGeneration) {
+    auto& tracker = manager_->getProblemReportTracker();
+
+    ProblemReport report;
+    report.problem_id = "PR-SUM-001";
+    report.title = "Summary test issue";
+    report.description = "Testing summary generation";
+    report.category = ProblemReportCategory::CATEGORY_1;
+    report.severity = "Critical";
+    report.details.affected_component = "TestComponent";
+    report.resolution.status = "Open";
+    tracker.createProblemReport(report);
+
+    std::string summary_path = "test_problem_report_summary.html";
+    EXPECT_EQ(tracker.generateProblemReportSummary(summary_path), StatusCode::SUCCESS);
+
+    std::ifstream file(summary_path);
+    EXPECT_TRUE(file.good());
+
+    std::string content((std::istreambuf_iterator<char>(file)),
+                         std::istreambuf_iterator<char>());
+    file.close();
+
+    EXPECT_TRUE(content.find("Problem Report Summary") != std::string::npos);
+    EXPECT_TRUE(content.find("PR-SUM-001") != std::string::npos);
+    EXPECT_TRUE(content.find("Category 1") != std::string::npos);
+    EXPECT_TRUE(content.find("CR-DEL-04") != std::string::npos);
+
+    std::remove(summary_path.c_str());
+}
+
+/**
+ * @brief Test ProblemReportTracker list filtering
+ */
+TEST_F(CertificationArtifactsTest, TestProblemReportListFiltering) {
+    auto& tracker = manager_->getProblemReportTracker();
+
+    ProblemReport cat1;
+    cat1.problem_id = "PR-LIST-CAT1";
+    cat1.title = "Category 1 issue";
+    cat1.category = ProblemReportCategory::CATEGORY_1;
+    cat1.resolution.status = "Open";
+    tracker.createProblemReport(cat1);
+
+    ProblemReport cat2;
+    cat2.problem_id = "PR-LIST-CAT2";
+    cat2.title = "Category 2 issue";
+    cat2.category = ProblemReportCategory::CATEGORY_2;
+    cat2.resolution.status = "Open";
+    tracker.createProblemReport(cat2);
+
+    ProblemReport cat3;
+    cat3.problem_id = "PR-LIST-CAT3";
+    cat3.title = "Category 3 issue";
+    cat3.category = ProblemReportCategory::CATEGORY_3;
+    cat3.resolution.status = "Open";
+    tracker.createProblemReport(cat3);
+
+    auto cat1_list = tracker.listProblemReports(ProblemReportCategory::CATEGORY_1);
+    EXPECT_GE(cat1_list.size(), 1);
+    EXPECT_TRUE(std::find(cat1_list.begin(), cat1_list.end(), "PR-LIST-CAT1") != cat1_list.end());
+
+    auto all_list = tracker.listProblemReports(ProblemReportCategory::TBD);
+    EXPECT_GE(all_list.size(), 3);
+}
+
+/**
  * @brief Test Configuration Index Manager
  */
 TEST_F(CertificationArtifactsTest, TestConfigurationIndexManager) {
