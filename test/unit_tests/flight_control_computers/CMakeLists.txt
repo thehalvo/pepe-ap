@@ -195,6 +195,16 @@ target_link_libraries(fcc_mode_transition_tracking_test PRIVATE
     autopilot_system
 )
 
+# Channel isolation timing monitor tests [SR-FCC-06]
+add_executable(channel_isolation_timing_monitor_test
+    channel_isolation_timing_monitor_test.cpp
+)
+target_link_libraries(channel_isolation_timing_monitor_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+)
+
 # Register the tests
 add_test(NAME fcc_test COMMAND fcc_test)
 add_test(NAME advanced_sensor_fault_detection_test COMMAND advanced_sensor_fault_detection_test)
@@ -214,6 +224,7 @@ add_test(NAME dual_redundant_fcc_architecture_test COMMAND dual_redundant_fcc_ar
 add_test(NAME channel_synchronization_timing_validation_test COMMAND channel_synchronization_timing_validation_test)
 add_test(NAME vertical_speed_estimator_test COMMAND vertical_speed_estimator_test)
 add_test(NAME fcc_mode_transition_tracking_test COMMAND fcc_mode_transition_tracking_test)
+add_test(NAME channel_isolation_timing_monitor_test COMMAND channel_isolation_timing_monitor_test)
 
 # FCC channel failover test scenarios tests [VR-FCC-04, SR-FCC-05, SR-FCC-06, SR-FCC-07]
 add_executable(fcc_channel_failover_test_scenarios_test

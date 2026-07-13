@@ -1028,54 +1028,71 @@ TransientDisruptionMetrics RedundancyManager::getTransientDisruptionMetrics() co
 
 bool RedundancyManager::forceChannelFailover(int from_channel, int to_channel) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     AP_REQUIREMENT_VERIFY("FCC-1.3.4", "Force channel failover for testing");
-    
+
     // Validate channel IDs
     if (from_channel < 0 || from_channel >= num_channels_ ||
         to_channel < 0 || to_channel >= num_channels_) {
         AP_FCC_ERROR(FCCErrors::CHANNEL_ID_OUT_OF_RANGE,
-                    "Invalid channel IDs for forced failover: from=" + 
+                    "Invalid channel IDs for forced failover: from=" +
                     std::to_string(from_channel) + ", to=" + std::to_string(to_channel));
         return false;
     }
-    
+
     // Check that target channel is available
     if (channels_[to_channel]->getStatus() != ChannelStatus::ACTIVE &&
         channels_[to_channel]->getStatus() != ChannelStatus::DEGRADED) {
         AP_FCC_ERROR(FCCErrors::CHANNEL_NOT_AVAILABLE_FOR_FAILOVER,
-                    "Target channel " + std::to_string(to_channel) + 
+                    "Target channel " + std::to_string(to_channel) +
                     " is not available for failover");
         return false;
     }
-    
+
     auto failover_start = std::chrono::steady_clock::now();
-    
+
+    // Start SR-FCC-06 isolation timing for manual/test failover
+    uint64_t isolation_timing_handle = isolation_timing_monitor_.startIsolationTiming(
+        from_channel, IsolationEventType::MANUAL_ISOLATION,
+        "Manual failover command from channel " + std::to_string(from_channel));
+
     // Synchronize integrator states before failover
     synchronizeChannelStates(from_channel, to_channel);
-    
+
     // Perform the failover
     int old_active = failover_state_.active_channel_id;
+    (void)old_active;  // Used for potential rollback logging
     failover_state_.active_channel_id = to_channel;
     failover_state_.backup_channel_id = from_channel;
     failover_state_.last_failover_time = failover_start;
     failover_state_.failover_in_progress = true;
     failover_state_.failover_count++;
-    
+
     active_channel_id_ = to_channel;
-    
+
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                "Forced channel failover: " + std::to_string(from_channel) + 
+                "Forced channel failover: " + std::to_string(from_channel) +
                 " -> " + std::to_string(to_channel));
-    
+
     // Validate failover timing
     bool timing_ok = validateFailoverTiming(failover_start);
     failover_state_.failover_in_progress = false;
-    failover_state_.failover_duration_ms = 
+    failover_state_.failover_duration_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - failover_start).count();
-    
-    return timing_ok;
+
+    // End SR-FCC-06 isolation timing
+    Milliseconds isolation_duration = isolation_timing_monitor_.endIsolationTiming(
+        isolation_timing_handle, to_channel);
+
+    bool isolation_timing_ok = isolation_timing_monitor_.isTimingRequirementMet();
+    if (!isolation_timing_ok) {
+        AP_FCC_WARNING(FCCErrors::FAILOVER_TIMING_VIOLATION,
+                      "SR-FCC-06: Forced failover isolation exceeded 200ms: " +
+                      std::to_string(isolation_duration) + "ms");
+    }
+
+    return timing_ok && isolation_timing_ok;
 }
 
 bool RedundancyManager::detectAndHandleFailover(
@@ -1122,12 +1139,37 @@ bool RedundancyManager::detectAndHandleFailover(
     return false;
 }
 
-bool RedundancyManager::performChannelFailover(int from_channel, int to_channel, 
+bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
                                               const std::vector<ControlCommands>& commands) {
     auto failover_start = std::chrono::steady_clock::now();
-    
+
+    // Determine isolation event type based on channel status
+    IsolationEventType isolation_type = IsolationEventType::CHANNEL_HEALTH_DEGRADED;
+    std::string failure_description;
+
+    if (from_channel >= 0 && from_channel < static_cast<int>(channels_.size())) {
+        auto channel_status = channels_[from_channel]->getStatus();
+        double channel_health = channels_[from_channel]->getHealth();
+
+        if (channel_status == ChannelStatus::FAILED) {
+            isolation_type = IsolationEventType::CHANNEL_FAILURE_DETECTED;
+            failure_description = "Channel " + std::to_string(from_channel) + " failed";
+        } else if (channel_health < 10.0) {
+            isolation_type = IsolationEventType::CHANNEL_FAILURE_DETECTED;
+            failure_description = "Channel " + std::to_string(from_channel) +
+                                 " critically degraded (health: " + std::to_string(channel_health) + "%)";
+        } else {
+            failure_description = "Channel " + std::to_string(from_channel) +
+                                 " health degraded (health: " + std::to_string(channel_health) + "%)";
+        }
+    }
+
+    // Start SR-FCC-06 isolation timing monitoring
+    uint64_t isolation_timing_handle = isolation_timing_monitor_.startIsolationTiming(
+        from_channel, isolation_type, failure_description);
+
     AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                  "Performing automatic channel failover: " + 
+                  "Performing automatic channel failover: " +
                   std::to_string(from_channel) + " -> " + std::to_string(to_channel));
     
     // Find commands for both channels
@@ -1291,17 +1333,36 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
     // Validate failover timing
     bool timing_ok = validateFailoverTiming(failover_start);
     failover_state_.failover_in_progress = false;
-    failover_state_.failover_duration_ms = 
+    failover_state_.failover_duration_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - failover_start).count();
-    
+
+    // End SR-FCC-06 isolation timing and validate 200ms requirement
+    Milliseconds isolation_duration = isolation_timing_monitor_.endIsolationTiming(
+        isolation_timing_handle, to_channel);
+
+    bool isolation_timing_ok = isolation_timing_monitor_.isTimingRequirementMet();
+    if (!isolation_timing_ok) {
+        AP_FCC_ERROR(FCCErrors::FAILOVER_TIMING_VIOLATION,
+                    "SR-FCC-06 VIOLATION: Channel isolation exceeded 200ms requirement: " +
+                    std::to_string(isolation_duration) + "ms");
+    }
+
+    // Log periodic isolation timing reports
+    auto isolation_metrics = isolation_timing_monitor_.getMetrics();
+    if (isolation_metrics.total_isolations % 10 == 0) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                   "Channel Isolation Timing Report (SR-FCC-06):\n" +
+                   isolation_timing_monitor_.generateTimingReport());
+    }
+
     if (!timing_ok) {
         AP_FCC_WARNING(FCCErrors::FAILOVER_TIMING_VIOLATION,
-                      "Channel failover exceeded timing requirement: " + 
+                      "Channel failover exceeded timing requirement: " +
                       std::to_string(failover_state_.failover_duration_ms) + "ms");
     }
-    
-    return timing_ok;
+
+    return timing_ok && isolation_timing_ok;
 }
 
 ControlCommands RedundancyManager::performBumplessTransfer(

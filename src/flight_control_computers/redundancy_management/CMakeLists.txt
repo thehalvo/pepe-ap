@@ -5,6 +5,7 @@ target_sources(fcc
     fcc_channel.cpp
     redundancy_manager_bit.cpp
     fault_detection_timing_monitor.cpp
+    channel_isolation_timing_monitor.cpp
     channel_failover_transient_analyzer.cpp
     dual_redundant_fcc_architecture.cpp
     cross_channel_monitor.cpp

@@ -5,6 +5,7 @@
 #include "control_laws.h"
 #include "certification.h"
 #include "fault_detection_timing_monitor.h"
+#include "channel_isolation_timing_monitor.h"
 #include "channel_failover_transient_analyzer.h"
 #include "transient_disruption_validator.h"
 #include "failover_transient_metrics_collector.h"
@@ -449,7 +450,13 @@ public:
      * @return Reference to timing monitor
      */
     const FaultDetectionTimingMonitor& getTimingMonitor() const { return timing_monitor_; }
-    
+
+    /**
+     * @brief Get channel isolation timing monitor for SR-FCC-06 compliance
+     * @return Reference to isolation timing monitor
+     */
+    const ChannelIsolationTimingMonitor& getIsolationTimingMonitor() const { return isolation_timing_monitor_; }
+
     /**
      * @brief Get channel failover transient analyzer
      * @return Reference to transient analyzer
@@ -696,6 +703,7 @@ private:
     
     // Enhanced monitoring components
     FaultDetectionTimingMonitor timing_monitor_;
+    ChannelIsolationTimingMonitor isolation_timing_monitor_;
     ChannelFailoverTransientAnalyzer transient_analyzer_;
     TransientDisruptionValidator transient_validator_;
     FailoverTransientMetricsCollector metrics_collector_;
