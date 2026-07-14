@@ -294,47 +294,47 @@ TEST_F(FCCChannelFailoverTransientValidatorTest, PitchExcursionViolation) {
     EXPECT_FALSE(report.overall_pass);
 }
 
-// Requirement: FCC-1.3.6 - Control surface deflection change limits
+// Requirement: FCC-1.3.6 and SR-FCC-07 - Control surface deflection change limits (max 2 degrees)
 TEST_F(FCCChannelFailoverTransientValidatorTest, DeflectionChangeCompliance) {
     auto detection_time = std::chrono::steady_clock::now();
     validator_->startFailoverValidation(0, 1, initial_commands_, detection_time);
 
     ControlCommands final_commands = initial_commands_;
-    final_commands.elevator_deflection = 2.5;  // 2.5° change (within 3° limit)
+    final_commands.elevator_deflection = 1.5;  // 1.5 degree change (within 2 degree SR-FCC-07 limit)
     AttitudeData final_attitude = initial_attitude_;
 
     auto report = validator_->endFailoverValidation(final_commands, final_attitude);
 
-    // Check elevator deflection change
+    // Check elevator deflection change per SR-FCC-07 (max 2 degrees uncommanded movement)
     bool found = false;
     for (const auto& result : report.criterion_results) {
         if (result.criterion_name == "elevator_deflection_change") {
             found = true;
             EXPECT_TRUE(result.passed) << "Deflection change should be within limit";
-            EXPECT_LE(result.measured_value, 3.0);
+            EXPECT_LE(result.measured_value, 2.0);
         }
     }
 
     EXPECT_TRUE(found);
 }
 
-// Requirement: FCC-1.3.6 - Deflection change violation
+// Requirement: FCC-1.3.6 and SR-FCC-07 - Deflection change violation (exceeds 2 degree limit)
 TEST_F(FCCChannelFailoverTransientValidatorTest, DeflectionChangeViolation) {
     auto detection_time = std::chrono::steady_clock::now();
     validator_->startFailoverValidation(0, 1, initial_commands_, detection_time);
 
     ControlCommands final_commands = initial_commands_;
-    final_commands.elevator_deflection = 5.0;  // 5° change (exceeds 3° limit)
+    final_commands.elevator_deflection = 3.0;  // 3 degree change (exceeds SR-FCC-07 2 degree limit)
     AttitudeData final_attitude = initial_attitude_;
 
     auto report = validator_->endFailoverValidation(final_commands, final_attitude);
 
-    // Should have deflection change violation
+    // Should have deflection change violation per SR-FCC-07
     bool has_violation = false;
     for (const auto& result : report.criterion_results) {
         if (result.criterion_name == "elevator_deflection_change" && !result.passed) {
             has_violation = true;
-            EXPECT_GT(result.measured_value, 3.0);
+            EXPECT_GT(result.measured_value, 2.0);
         }
     }
 

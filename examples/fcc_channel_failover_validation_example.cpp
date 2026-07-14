@@ -42,9 +42,10 @@ void demonstrateChannelFailoverValidation() {
     criteria.max_rudder_rate_deg_per_sec = 8.0;
     criteria.max_throttle_rate_percent_per_sec = 20.0;
 
-    criteria.max_elevator_deflection_change_deg = 3.0;
-    criteria.max_aileron_deflection_change_deg = 5.0;
-    criteria.max_rudder_deflection_change_deg = 4.0;
+    // SR-FCC-07: Max 2 degrees uncommanded movement during channel failover
+    criteria.max_elevator_deflection_change_deg = 2.0;
+    criteria.max_aileron_deflection_change_deg = 2.0;
+    criteria.max_rudder_deflection_change_deg = 2.0;
     criteria.max_throttle_change_percent = 10.0;
 
     criteria.max_transient_duration_ms = 100.0;  // FCC-1.3.3

@@ -40,10 +40,10 @@ struct FCCFailoverTransientCriteria {
     double max_rudder_rate_deg_per_sec = 8.0;
     double max_throttle_rate_percent_per_sec = 20.0;
 
-    // Control surface deflection change limits
-    double max_elevator_deflection_change_deg = 3.0;
-    double max_aileron_deflection_change_deg = 5.0;
-    double max_rudder_deflection_change_deg = 4.0;
+    // Control surface deflection change limits per SR-FCC-07: max 2 degrees uncommanded movement
+    double max_elevator_deflection_change_deg = 2.0;
+    double max_aileron_deflection_change_deg = 2.0;
+    double max_rudder_deflection_change_deg = 2.0;
     double max_throttle_change_percent = 10.0;
 
     // Timing requirements
