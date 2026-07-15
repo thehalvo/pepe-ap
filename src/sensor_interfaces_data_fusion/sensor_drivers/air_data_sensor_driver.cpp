@@ -1,11 +1,14 @@
 #include "../../../include/sensor_interface.h"
 #include "../../../include/sensors/pitot_static_interface.h"
+#include "../../../include/sensors/aoa_voltage_calibration.h"
 #include "../../../include/hal/sensor_hal_interface.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
 #include <array>
 #include <mutex>
+#include <memory>
+#include <limits>
 
 namespace ap {
 
@@ -87,6 +90,22 @@ private:
         bool is_valid = false;
     };
     std::array<ProbeCalibration, 4> probe_calibrations_;
+
+    // AoA voltage to angle converters per vane sensor
+    std::array<std::unique_ptr<sensors::AoAVoltageConverter>, 4> aoa_converters_;
+
+    // AoA calibration data loaded from production calibration
+    std::array<sensors::AoAVoltageCalibration, 4> aoa_calibration_data_;
+
+    // Raw voltage buffer for AoA sensor readings
+    struct AoARawData {
+        float voltage_v = 2.5f;           // Raw sensor voltage
+        float temperature_c = 20.0f;      // Vane sensor temperature
+        float sideslip_voltage_v = 2.5f;  // Sideslip sensor voltage
+        uint32_t timestamp_us = 0;        // Acquisition timestamp
+        bool valid = false;               // Validity flag
+    };
+    std::array<AoARawData, 4> aoa_raw_data_;
 
     // Position error correction table
     struct PositionErrorCorrection {
@@ -781,16 +800,24 @@ private:
         float pitot_pressure_pa = extractPitotPressure(raw_data);
         float static_pressure_pa = extractStaticPressure(raw_data);
         float total_temperature_c = extractTotalTemperature(raw_data);
-        float aoa_raw_deg = extractAngleOfAttack(raw_data);
+        float aoa_raw_deg = extractAngleOfAttack(raw_data, probe_id);
         float sideslip_raw_deg = extractSideslipAngle(raw_data);
 
-        // Apply calibration corrections
+        // Check for invalid AoA reading (calibration failure)
+        if (std::isnan(aoa_raw_deg)) {
+            // AoA sensor fault detected, mark probe as degraded
+            probe_status_[probe_id].fault_flags |= 0x10;
+            aoa_raw_deg = 0.0f;  // Use neutral value for fault condition
+        }
+
+        // Apply pressure and temperature calibration corrections
+        // Note: AoA calibration is already applied in extractAngleOfAttack
         if (probe_calibrations_[probe_id].is_valid) {
             pitot_pressure_pa -= probe_calibrations_[probe_id].pressure_offset_pa;
             pitot_pressure_pa *= probe_calibrations_[probe_id].pressure_scale_factor;
             total_temperature_c -= probe_calibrations_[probe_id].temperature_offset_c;
-            aoa_raw_deg = (aoa_raw_deg - probe_calibrations_[probe_id].aoa_offset_deg) *
-                          probe_calibrations_[probe_id].aoa_scale_factor;
+            // AoA calibration applied via AoAVoltageConverter, skip legacy calibration
+            // Only apply sideslip legacy calibration
             sideslip_raw_deg = (sideslip_raw_deg - probe_calibrations_[probe_id].sideslip_offset_deg) *
                                probe_calibrations_[probe_id].sideslip_scale_factor;
         }
@@ -1499,6 +1526,10 @@ private:
 
     /**
      * @brief Load default calibration values
+     *
+     * Loads production AoA calibration data per FR-SIF-03 and PR-SIF-06.
+     * Uses factory loaded calibration curves derived from wind tunnel
+     * and flight test campaigns.
      */
     bool loadDefaultCalibration() {
         // Position error correction table (typical values)
@@ -1510,7 +1541,7 @@ private:
         position_error_table_.altitude_breakpoints_ft = {0, 10000, 20000, 40000};
         position_error_table_.altitude_corrections_ft = {0, 0, -10, -20};
 
-        // Default probe calibrations
+        // Default probe calibrations for pressure sensors
         for (auto& cal : probe_calibrations_) {
             cal.pressure_offset_pa = 0.0f;
             cal.pressure_scale_factor = 1.0f;
@@ -1523,7 +1554,45 @@ private:
             cal.is_valid = true;
         }
 
-        return true;
+        // Load production AoA voltage to angle calibration data
+        // Primary vane uses RVDT sensor (higher accuracy)
+        aoa_calibration_data_[0] = sensors::AoACalibrationFactory::loadRVDTVaneCalibration(0);
+
+        // Secondary vane uses RVDT sensor (backup)
+        aoa_calibration_data_[1] = sensors::AoACalibrationFactory::loadRVDTVaneCalibration(1);
+
+        // Tertiary uses potentiometer type (legacy backup)
+        if (config_.num_aoa_vanes > 2) {
+            aoa_calibration_data_[2] = sensors::AoACalibrationFactory::loadPotentiometerVaneCalibration(2);
+        }
+
+        // Fourth vane if present uses smart probe
+        if (config_.num_aoa_vanes > 3) {
+            aoa_calibration_data_[3] = sensors::AoACalibrationFactory::loadSmartProbeCalibration(3);
+        }
+
+        // Validate all loaded calibrations and create converters
+        bool all_valid = true;
+        for (uint8_t i = 0; i < config_.num_aoa_vanes; i++) {
+            if (!sensors::AoACalibrationFactory::validateCalibration(aoa_calibration_data_[i])) {
+                // Calibration invalid, load failsafe defaults
+                aoa_calibration_data_[i] = sensors::AoACalibrationFactory::getDefaultFailsafeCalibration();
+                aoa_calibration_data_[i].sensor_id = i;
+                all_valid = false;
+            }
+
+            // Create voltage converter with validated calibration
+            aoa_converters_[i] = std::make_unique<sensors::AoAVoltageConverter>(
+                aoa_calibration_data_[i]);
+
+            // Initialize raw data buffer
+            aoa_raw_data_[i].voltage_v = (aoa_calibration_data_[i].min_voltage_v +
+                                          aoa_calibration_data_[i].max_voltage_v) / 2.0f;
+            aoa_raw_data_[i].temperature_c = 20.0f;
+            aoa_raw_data_[i].valid = false;
+        }
+
+        return all_valid;
     }
 
     /**
@@ -1785,8 +1854,183 @@ private:
         return 15.0f;  // Placeholder
     }
 
+    /**
+     * @brief Extract and calibrate angle of attack from sensor data
+     *
+     * Converts raw AoA sensor voltage to calibrated angle using production
+     * calibration curves per FR-SIF-03 and PR-SIF-06 requirements.
+     *
+     * @param data Raw sensor data from HAL
+     * @param probe_id Probe identifier for calibration selection
+     * @return Calibrated angle of attack in degrees
+     */
+    float extractAngleOfAttack(const autopilot::SensorData& data, uint8_t probe_id = 0) {
+        // Extract raw voltage from sensor data packet
+        // The raw voltage is encoded in the sensor state structure
+        float raw_voltage = extractAoARawVoltage(data, probe_id);
+        float sensor_temperature = extractAoASensorTemperature(data, probe_id);
+
+        // Store raw data for diagnostics and fault detection
+        if (probe_id < aoa_raw_data_.size()) {
+            aoa_raw_data_[probe_id].voltage_v = raw_voltage;
+            aoa_raw_data_[probe_id].temperature_c = sensor_temperature;
+            aoa_raw_data_[probe_id].timestamp_us = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            aoa_raw_data_[probe_id].valid = true;
+        }
+
+        // Apply voltage to angle calibration using production calibration data
+        if (probe_id < aoa_converters_.size() && aoa_converters_[probe_id]) {
+            // Validate raw voltage within sensor range per DR-SIF-01
+            if (!aoa_converters_[probe_id]->validateVoltage(raw_voltage)) {
+                // Out of range voltage indicates sensor fault
+                aoa_raw_data_[probe_id].valid = false;
+                return std::numeric_limits<float>::quiet_NaN();
+            }
+
+            // Convert voltage to angle using calibration polynomial or lookup table
+            float calibrated_angle = aoa_converters_[probe_id]->convertVoltageToAngle(
+                raw_voltage, sensor_temperature);
+
+            // Validate converted angle within physical limits
+            if (!aoa_converters_[probe_id]->validateAngle(calibrated_angle)) {
+                aoa_raw_data_[probe_id].valid = false;
+                return std::numeric_limits<float>::quiet_NaN();
+            }
+
+            // Apply installation corrections (upwash, mounting offset)
+            float sideslip = extractSideslipAngle(data);
+            calibrated_angle = aoa_converters_[probe_id]->applyInstallationCorrection(
+                calibrated_angle, sideslip);
+
+            return calibrated_angle;
+        }
+
+        // Fallback: use legacy linear calibration if converter not available
+        float fallback_angle = applyLegacyAoACalibration(raw_voltage, probe_id);
+        return fallback_angle;
+    }
+
+    /**
+     * @brief Extract raw AoA sensor voltage from HAL data packet
+     *
+     * Parses the raw voltage value from the sensor data structure.
+     * The voltage encoding depends on the HAL implementation and
+     * sensor type (ARINC 429 label format or direct ADC value).
+     *
+     * @param data Raw sensor data from HAL
+     * @param probe_id Probe identifier
+     * @return Raw voltage in volts
+     */
+    float extractAoARawVoltage(const autopilot::SensorData& data, uint8_t probe_id) {
+        // The HAL provides the AoA reading in the state structure
+        // For voltage based sensors, this is scaled to the excitation voltage
+        // For direct angle sensors, this is the indicated angle
+
+        float aoa_value = static_cast<float>(data.state.angle_of_attack);
+
+        // If the value appears to be a direct angle reading (typical range -30 to +50 deg)
+        // convert it to equivalent voltage for calibration processing
+        if (probe_id < aoa_calibration_data_.size() && aoa_calibration_data_[probe_id].calibration_valid) {
+            const auto& cal = aoa_calibration_data_[probe_id];
+
+            // Check if value is in angle range or voltage range
+            bool in_angle_range = (aoa_value >= cal.min_angle_deg - 10.0f &&
+                                   aoa_value <= cal.max_angle_deg + 10.0f);
+            bool in_voltage_range = (aoa_value >= cal.min_voltage_v - 0.5f &&
+                                     aoa_value <= cal.max_voltage_v + 0.5f);
+
+            if (in_angle_range && !in_voltage_range) {
+                // Value is already in angle format from sensor, convert to voltage
+                // using inverse calibration for consistent processing pipeline
+                if (aoa_converters_[probe_id]) {
+                    float temperature = aoa_raw_data_[probe_id].temperature_c;
+                    return aoa_converters_[probe_id]->convertAngleToVoltage(aoa_value, temperature);
+                }
+            }
+        }
+
+        // Value appears to be raw voltage, normalize to 5V excitation
+        if (aoa_value >= 0.0f && aoa_value <= 5.0f) {
+            return aoa_value;
+        }
+
+        // Handle scaled ADC values (0-4095 for 12 bit ADC)
+        if (aoa_value >= 0.0f && aoa_value <= 4095.0f) {
+            return (aoa_value / 4095.0f) * 5.0f;
+        }
+
+        // Default: assume mid range voltage (approximately zero AoA)
+        return 2.5f;
+    }
+
+    /**
+     * @brief Extract AoA sensor temperature for compensation
+     *
+     * @param data Raw sensor data from HAL
+     * @param probe_id Probe identifier
+     * @return Sensor temperature in degrees Celsius
+     */
+    float extractAoASensorTemperature(const autopilot::SensorData& data, uint8_t probe_id) {
+        // Temperature may be provided in state or from dedicated sensor
+        if (data.temperature_valid) {
+            // Use outside air temperature from state
+            float temp = static_cast<float>(data.state.temperature_c);
+            if (temp > -60.0f && temp < 100.0f) {
+                return temp;
+            }
+        }
+
+        // Use probe status temperature if available
+        if (probe_id < probe_status_.size() && probe_status_[probe_id].probe_temperature_c > -60.0f) {
+            return probe_status_[probe_id].probe_temperature_c;
+        }
+
+        // Default to reference temperature (no compensation)
+        if (probe_id < aoa_calibration_data_.size()) {
+            return aoa_calibration_data_[probe_id].reference_temperature_c;
+        }
+
+        return 20.0f;
+    }
+
+    /**
+     * @brief Apply legacy linear AoA calibration as fallback
+     *
+     * Used when production calibration data is unavailable.
+     * Provides basic voltage to angle conversion with probe offset.
+     *
+     * @param voltage_v Raw sensor voltage
+     * @param probe_id Probe identifier
+     * @return Angle of attack in degrees
+     */
+    float applyLegacyAoACalibration(float voltage_v, uint8_t probe_id) {
+        // Legacy linear calibration: -30 deg at 0.5V to +50 deg at 4.5V
+        constexpr float MIN_VOLTAGE = 0.5f;
+        constexpr float MAX_VOLTAGE = 4.5f;
+        constexpr float MIN_ANGLE = -30.0f;
+        constexpr float MAX_ANGLE = 50.0f;
+
+        // Clamp voltage to valid range
+        float clamped_v = std::max(MIN_VOLTAGE, std::min(MAX_VOLTAGE, voltage_v));
+
+        // Linear interpolation
+        float ratio = (clamped_v - MIN_VOLTAGE) / (MAX_VOLTAGE - MIN_VOLTAGE);
+        float angle = MIN_ANGLE + ratio * (MAX_ANGLE - MIN_ANGLE);
+
+        // Apply probe specific offset from basic calibration
+        if (probe_id < probe_calibrations_.size() && probe_calibrations_[probe_id].is_valid) {
+            angle = (angle - probe_calibrations_[probe_id].aoa_offset_deg) *
+                    probe_calibrations_[probe_id].aoa_scale_factor;
+        }
+
+        return angle;
+    }
+
+    // Legacy single parameter version for backward compatibility
     float extractAngleOfAttack(const autopilot::SensorData& data) {
-        return 2.0f;  // Placeholder
+        return extractAngleOfAttack(data, 0);
     }
 
     float extractSideslipAngle(const autopilot::SensorData& data) {
