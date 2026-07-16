@@ -748,3 +748,30 @@ set_tests_properties(FormalWCETProofGeneratorTest PROPERTIES
     TIMEOUT 300
     LABELS "wcet;formal-proofs;z3;coq;isabelle;pr-sif-01;cr-pt-05;do178c;certification"
 )
+
+# DO-330 Qualified WCET Tool Integration Tests (CR-PT-05, DR-FCC-04)
+# Tests for integration with aiT, RapiTime, Bound-T, OTAWA qualified WCET tools
+add_executable(qualified_wcet_tool_integration_test
+    ${PROJECT_SOURCE_DIR}/test/test_qualified_wcet_tool_integration.cpp
+)
+
+target_include_directories(qualified_wcet_tool_integration_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(qualified_wcet_tool_integration_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+add_test(NAME QualifiedWCETToolIntegrationTest COMMAND qualified_wcet_tool_integration_test)
+
+set_tests_properties(QualifiedWCETToolIntegrationTest PROPERTIES
+    TIMEOUT 300
+    LABELS "wcet;do330;qualified-tools;ait;rapitime;boundt;otawa;cr-pt-05;dr-fcc-04;do178c;certification"
+)

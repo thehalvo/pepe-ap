@@ -57,6 +57,9 @@ add_library(autopilot_system STATIC
     formal_wcet_analysis.cpp
     # Formal WCET proof generator with Z3/Coq/Isabelle integration (PR-SIF-01, CR-PT-05)
     formal_wcet_proof_generator.cpp
+    # DO-330 Qualified WCET Tool Integration (CR-PT-05, DR-FCC-04)
+    # Provides integration with aiT (AbsInt), RapiTime (Rapita), Bound-T, OTAWA
+    qualified_wcet_tool_integration.cpp
     # External integration interfaces
     external_warning_interface.cpp
     flight_data_recorder_interface.cpp
