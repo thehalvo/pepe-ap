@@ -11,6 +11,8 @@ add_library(fcc STATIC
     fcc_safe_state.cpp
     fcc_control_law_bit.cpp
     actuator_deep_bit.cpp
+    multi_fcc_hardware_architecture.cpp
+    physical_channel_separation.cpp
 )
 
 # Add include path for this component

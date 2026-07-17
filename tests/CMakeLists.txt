@@ -459,6 +459,22 @@ target_link_libraries(test_formal_wcet_analysis
 
 add_test(NAME FormalWCETAnalysisTests COMMAND test_formal_wcet_analysis)
 
+# Test executable for physical channel separation (SR-FCC-01, CR-SYS-05)
+add_executable(test_physical_channel_separation
+    test_physical_channel_separation.cpp
+)
+
+target_link_libraries(test_physical_channel_separation
+    PRIVATE
+    autopilot_system
+    fcc
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME PhysicalChannelSeparationTests COMMAND test_physical_channel_separation)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -489,6 +505,7 @@ set_tests_properties(
     FlightTestDataCorrelationTests
     FlightTestFileParserTests
     FormalWCETAnalysisTests
+    PhysicalChannelSeparationTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"
