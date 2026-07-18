@@ -20,6 +20,8 @@ add_library(stall_protection STATIC
     sps_flight_data_recorder_integration.cpp
     sps_deep_stall_threshold_specification.cpp
     bayesian_stall_confidence_model.cpp
+    stick_shaker_hardware_interface.cpp
+    stick_shaker_hardware_interface_production.cpp
 )
 
 # Add include path for this component

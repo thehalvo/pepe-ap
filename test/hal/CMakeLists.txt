@@ -3,6 +3,7 @@ set(HAL_TEST_SOURCES
     test_hal_integration.cpp
     test_communication_protocols.cpp
     test_canfd_hal_interface.cpp
+    test_stick_shaker_motor_hal.cpp
 )
 
 # Create HAL test executable
@@ -13,6 +14,7 @@ target_link_libraries(test_hal
     PRIVATE
     hal
     sensor_fusion
+    stall_protection
     GTest::GTest
     GTest::Main
     pthread

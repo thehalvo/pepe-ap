@@ -18,6 +18,7 @@ add_library(hal STATIC
     avionics_target_bsp.cpp
     hardware_board_compliance_verification.cpp
     weather_radar_hal_driver.cpp
+    stick_shaker_motor_hal.cpp
     # Platform implementations
     platform/simulation_hal.cpp
     platform/cortex_m7_arinc429.cpp

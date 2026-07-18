@@ -390,6 +390,23 @@ public:
      */
     static std::unique_ptr<StickShakerInterface> createStickShaker(
         const ActuatorConfig& config);
+
+    /**
+     * @brief Create a production stick shaker interface with real hardware
+     *
+     * This factory method creates a stick shaker interface that uses
+     * actual hardware drivers via the Motor HAL instead of simulation.
+     * Includes direct register access to motor controllers, ADC based
+     * vibration feedback, current and temperature monitoring, and
+     * safety interlocks.
+     *
+     * @param config Actuator configuration
+     * @return Unique pointer to production stick shaker interface
+     *
+     * @requirement [IR-SP-03] Interface with the stick shaker mechanism
+     */
+    static std::unique_ptr<StickShakerInterface> createStickShakerProduction(
+        const ActuatorConfig& config);
 };
 
 } // namespace ap
