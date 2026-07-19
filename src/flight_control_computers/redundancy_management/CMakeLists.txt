@@ -13,4 +13,5 @@ target_sources(fcc
     input_data_mismatch_detector.cpp
     enhanced_channel_voting_mechanism.cpp
     transient_disruption_validator.cpp
+    channel_synchronization.cpp
 )

@@ -479,4 +479,20 @@ private:
 } // namespace certification
 } // namespace ap
 
+/**
+ * @brief File scope compatible requirement traceability marker
+ *
+ * This macro can be used at file/namespace scope in header files
+ * to document requirement traceability without generating code.
+ * The tracing is purely documentary for certification evidence.
+ *
+ * @param req_id Requirement ID (e.g., "FCC-1.3.21")
+ * @param description Brief description of requirement implementation
+ */
+#ifdef AP_REQUIREMENT_TRACE
+#undef AP_REQUIREMENT_TRACE
+#endif
+#define AP_REQUIREMENT_TRACE(req_id, description) \
+    static_assert(true, "Requirement trace: " req_id)
+
 #endif // CERTIFICATION_H

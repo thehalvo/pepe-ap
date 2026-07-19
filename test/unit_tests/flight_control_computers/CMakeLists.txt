@@ -251,3 +251,15 @@ target_link_libraries(fcc_deep_bit_test PRIVATE
     autopilot_system
 )
 add_test(NAME fcc_deep_bit_test COMMAND fcc_deep_bit_test)
+
+# Channel synchronization unit tests [SR-FCC-01, SR-FCC-02, SR-FCC-03, IR-FCC-05]
+add_executable(test_channel_synchronization
+    test_channel_synchronization.cpp
+)
+target_link_libraries(test_channel_synchronization PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+    autopilot_system
+)
+add_test(NAME test_channel_synchronization COMMAND test_channel_synchronization)
