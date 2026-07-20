@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <chrono>
 #include <functional>
+#include <array>
 
 namespace autopilot {
 namespace hal {
@@ -194,6 +196,128 @@ using DMACompleteCallback = std::function<void(HALResult)>;
 using TimerCallback = std::function<void()>;
 
 constexpr std::chrono::microseconds HAL_DEFAULT_TIMEOUT{1000};
+
+// Raw sensor data container for hardware abstraction layer
+// Supports multiple data sources: ADC, ARINC 429, digital buses, and discrete I/O
+// Per IR-SIF-01, IR-SIF-02, IR-SIF-03 sensor interface requirements
+struct RawSensorData {
+    // ADC channel data for analog sensors (pressure, temperature, current)
+    static constexpr size_t MAX_ADC_CHANNELS = 16;
+    struct ADCChannelData {
+        uint8_t channel_id{0};
+        uint32_t raw_count{0};
+        float voltage_v{0.0f};
+        bool valid{false};
+        bool overrange{false};
+        bool underrange{false};
+    };
+    std::array<ADCChannelData, MAX_ADC_CHANNELS> adc_channels{};
+    uint8_t num_adc_channels{0};
+
+    // ARINC 429 word buffer for bus based sensor data
+    static constexpr size_t MAX_ARINC_WORDS = 32;
+    struct ARINC429WordData {
+        uint8_t label{0};
+        uint8_t sdi{0};
+        uint32_t data{0};
+        uint8_t ssm{0};
+        uint32_t raw_word{0};
+        bool parity_valid{false};
+        bool data_valid{false};
+        std::chrono::steady_clock::time_point timestamp{};
+    };
+    std::array<ARINC429WordData, MAX_ARINC_WORDS> arinc_words{};
+    uint8_t num_arinc_words{0};
+
+    // Named field data for structured sensor packets (GPS, INS)
+    static constexpr size_t MAX_FIELDS = 64;
+    struct FieldData {
+        char name[32]{};
+        union {
+            double double_value;
+            float float_value;
+            int32_t int_value;
+            bool bool_value;
+            uint8_t bytes[8];
+        } value{};
+        enum class Type : uint8_t { NONE, DOUBLE, FLOAT, INT, BOOL, BYTES } type{Type::NONE};
+        bool valid{false};
+    };
+    std::array<FieldData, MAX_FIELDS> fields{};
+    uint8_t num_fields{0};
+
+    // Discrete input states for digital sensor signals
+    uint32_t discrete_inputs{0};
+    uint32_t discrete_input_mask{0};
+
+    // Timing and validity
+    std::chrono::steady_clock::time_point timestamp{};
+    uint32_t sequence_number{0};
+    bool data_valid{false};
+
+    // Source identification
+    enum class DataSource : uint8_t {
+        UNKNOWN = 0,
+        ADC = 1,
+        ARINC_429 = 2,
+        ARINC_629 = 3,
+        CAN = 4,
+        MIL_STD_1553 = 5,
+        DISCRETE_IO = 6,
+        SERIAL = 7,
+        MIXED = 8
+    };
+    DataSource source{DataSource::UNKNOWN};
+    uint8_t channel_id{0};
+
+    // Helper methods for accessing data
+    bool hasADCChannel(uint8_t channel) const {
+        for (uint8_t i = 0; i < num_adc_channels; ++i) {
+            if (adc_channels[i].channel_id == channel) return true;
+        }
+        return false;
+    }
+
+    const ADCChannelData* getADCChannel(uint8_t channel) const {
+        for (uint8_t i = 0; i < num_adc_channels; ++i) {
+            if (adc_channels[i].channel_id == channel) return &adc_channels[i];
+        }
+        return nullptr;
+    }
+
+    bool hasARINCLabel(uint8_t label) const {
+        for (uint8_t i = 0; i < num_arinc_words; ++i) {
+            if (arinc_words[i].label == label && arinc_words[i].data_valid) return true;
+        }
+        return false;
+    }
+
+    const ARINC429WordData* getARINCWord(uint8_t label, uint8_t sdi = 0xFF) const {
+        for (uint8_t i = 0; i < num_arinc_words; ++i) {
+            if (arinc_words[i].label == label && arinc_words[i].data_valid) {
+                if (sdi == 0xFF || arinc_words[i].sdi == sdi) {
+                    return &arinc_words[i];
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    const FieldData* getField(const char* name) const {
+        for (uint8_t i = 0; i < num_fields; ++i) {
+            if (std::strcmp(fields[i].name, name) == 0 && fields[i].valid) {
+                return &fields[i];
+            }
+        }
+        return nullptr;
+    }
+
+    bool getDiscreteInput(uint8_t bit_position) const {
+        if (bit_position >= 32) return false;
+        uint32_t mask = 1U << bit_position;
+        return (discrete_input_mask & mask) && (discrete_inputs & mask);
+    }
+};
 constexpr uint32_t HAL_MAX_RETRY_COUNT = 3;
 constexpr uint32_t HAL_WATCHDOG_TIMEOUT_MS = 100;
 

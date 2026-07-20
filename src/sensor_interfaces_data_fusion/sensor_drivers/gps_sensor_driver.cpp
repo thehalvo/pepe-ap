@@ -1,8 +1,10 @@
 #include "../../../include/sensors/gps_sensor_interface.h"
 #include "../../../include/hal/sensor_hal_interface.h"
+#include "../../../include/hal/hal_types.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
+#include <cstring>
 
 namespace autopilot {
 namespace sensors {
@@ -563,21 +565,202 @@ private:
         status.dgps_age_ms = extractInt(raw_data, "DGPS_AGE");
     }
     
-    // Helper functions for data extraction
+    // Helper functions for data extraction from HAL RawSensorData
+    // Per IR-SIF-02 INS/GPS data via ARINC 429 or equivalent high speed data bus
+    // Supports both named field access and ARINC 429 label decoding
+
     double extractDouble(const hal::RawSensorData& data, const std::string& field) {
-        // Implementation would extract double from raw data
+        // Priority 1: Check named fields from GPS receiver protocol
+        const auto* field_data = data.getField(field.c_str());
+        if (field_data && field_data->valid) {
+            if (field_data->type == hal::RawSensorData::FieldData::Type::DOUBLE) {
+                return field_data->value.double_value;
+            }
+            if (field_data->type == hal::RawSensorData::FieldData::Type::FLOAT) {
+                return static_cast<double>(field_data->value.float_value);
+            }
+            if (field_data->type == hal::RawSensorData::FieldData::Type::INT) {
+                return static_cast<double>(field_data->value.int_value);
+            }
+        }
+
+        // Priority 2: Check for ARINC 429 GPS labels per ARINC 743A
+        // Map common field names to ARINC 429 label numbers
+        uint8_t arinc_label = 0;
+        double scale_factor = 1.0;
+
+        if (field == "LAT") {
+            arinc_label = 0110;
+            scale_factor = 180.0 / 8388608.0;
+        } else if (field == "LON") {
+            arinc_label = 0112;
+            scale_factor = 180.0 / 8388608.0;
+        } else if (field == "ALT_MSL") {
+            arinc_label = 0370;
+            scale_factor = 0.125;
+        } else if (field == "VEL_N" || field == "VEL_E" || field == "VEL_D") {
+            arinc_label = (field == "VEL_N") ? 0174 : ((field == "VEL_E") ? 0175 : 0176);
+            scale_factor = 0.0078125;
+        } else if (field == "HACC" || field == "VACC") {
+            arinc_label = (field == "HACC") ? 0101 : 0247;
+            scale_factor = 0.01;
+        }
+
+        if (arinc_label != 0) {
+            const auto* arinc_word = data.getARINCWord(arinc_label);
+            if (arinc_word && arinc_word->data_valid) {
+                // BNR format: sign bit + 18 bits data
+                int32_t signed_data = static_cast<int32_t>(arinc_word->data);
+                if (signed_data & 0x40000) {
+                    signed_data |= 0xFFF80000;
+                }
+                return static_cast<double>(signed_data) * scale_factor;
+            }
+        }
+
         return 0.0;
     }
-    
+
     float extractFloat(const hal::RawSensorData& data, const std::string& field) {
+        // Check named fields first
+        const auto* field_data = data.getField(field.c_str());
+        if (field_data && field_data->valid) {
+            if (field_data->type == hal::RawSensorData::FieldData::Type::FLOAT) {
+                return field_data->value.float_value;
+            }
+            if (field_data->type == hal::RawSensorData::FieldData::Type::DOUBLE) {
+                return static_cast<float>(field_data->value.double_value);
+            }
+            if (field_data->type == hal::RawSensorData::FieldData::Type::INT) {
+                return static_cast<float>(field_data->value.int_value);
+            }
+        }
+
+        // Map DOP fields to ARINC 429 labels per ARINC 743A
+        uint8_t arinc_label = 0;
+        float scale_factor = 1.0f;
+
+        if (field == "HDOP") {
+            arinc_label = 0377;
+            scale_factor = 0.01f;
+        } else if (field == "VDOP") {
+            arinc_label = 0374;
+            scale_factor = 0.01f;
+        } else if (field == "PDOP") {
+            arinc_label = 0375;
+            scale_factor = 0.01f;
+        } else if (field == "SACC") {
+            arinc_label = 0247;
+            scale_factor = 0.01f;
+        }
+
+        if (arinc_label != 0) {
+            const auto* arinc_word = data.getARINCWord(arinc_label);
+            if (arinc_word && arinc_word->data_valid) {
+                uint32_t unsigned_data = arinc_word->data & 0x7FFFF;
+                return static_cast<float>(unsigned_data) * scale_factor;
+            }
+        }
+
         return 0.0f;
     }
-    
+
     int extractInt(const hal::RawSensorData& data, const std::string& field) {
+        // Check named fields first
+        const auto* field_data = data.getField(field.c_str());
+        if (field_data && field_data->valid) {
+            if (field_data->type == hal::RawSensorData::FieldData::Type::INT) {
+                return field_data->value.int_value;
+            }
+            if (field_data->type == hal::RawSensorData::FieldData::Type::FLOAT) {
+                return static_cast<int>(field_data->value.float_value);
+            }
+            if (field_data->type == hal::RawSensorData::FieldData::Type::DOUBLE) {
+                return static_cast<int>(field_data->value.double_value);
+            }
+        }
+
+        // Map status and count fields to ARINC 429 labels
+        uint8_t arinc_label = 0;
+
+        if (field == "FIX_TYPE") {
+            arinc_label = 0272;
+        } else if (field == "QUALITY") {
+            arinc_label = 0270;
+        } else if (field == "SAT_VIS" || field == "SAT_USED") {
+            arinc_label = (field == "SAT_VIS") ? 0273 : 0274;
+        } else if (field == "GPS_WEEK") {
+            arinc_label = 0260;
+        } else if (field == "UTC_OFFSET") {
+            arinc_label = 0266;
+        } else if (field == "DGPS_ID") {
+            arinc_label = 0352;
+        } else if (field == "DGPS_AGE") {
+            arinc_label = 0353;
+        }
+
+        if (arinc_label != 0) {
+            const auto* arinc_word = data.getARINCWord(arinc_label);
+            if (arinc_word && arinc_word->data_valid) {
+                return static_cast<int>(arinc_word->data & 0x7FFFF);
+            }
+        }
+
         return 0;
     }
-    
+
     bool extractBool(const hal::RawSensorData& data, const std::string& field) {
+        // Check named fields first
+        const auto* field_data = data.getField(field.c_str());
+        if (field_data && field_data->valid) {
+            if (field_data->type == hal::RawSensorData::FieldData::Type::BOOL) {
+                return field_data->value.bool_value;
+            }
+            if (field_data->type == hal::RawSensorData::FieldData::Type::INT) {
+                return field_data->value.int_value != 0;
+            }
+        }
+
+        // Map boolean flags to ARINC 429 discrete bits
+        // Status labels typically use bits within the data field
+        uint8_t arinc_label = 0;
+        uint8_t bit_position = 0;
+
+        if (field == "ANT_OK") {
+            arinc_label = 0271;
+            bit_position = 0;
+        } else if (field == "FIX_VALID") {
+            arinc_label = 0271;
+            bit_position = 1;
+        } else if (field == "DIFF_VALID") {
+            arinc_label = 0271;
+            bit_position = 2;
+        } else if (field == "LEAP_VALID") {
+            arinc_label = 0271;
+            bit_position = 3;
+        } else if (field == "RAIM_OK") {
+            arinc_label = 0275;
+            bit_position = 0;
+        } else if (field == "DGPS_AVAIL") {
+            arinc_label = 0354;
+            bit_position = 0;
+        } else if (field == "VOLT_WARN") {
+            arinc_label = 0271;
+            bit_position = 8;
+        }
+
+        if (arinc_label != 0) {
+            const auto* arinc_word = data.getARINCWord(arinc_label);
+            if (arinc_word && arinc_word->data_valid) {
+                return (arinc_word->data & (1U << bit_position)) != 0;
+            }
+        }
+
+        // Check discrete inputs for hardware status flags
+        if (field == "ANT_OK" || field == "FIX_VALID") {
+            return data.getDiscreteInput(0);
+        }
+
         return false;
     }
 };

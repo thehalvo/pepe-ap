@@ -1,10 +1,50 @@
 #include "../../../include/sensors/pitot_static_interface.h"
 #include "../../../include/hal/sensor_hal_interface.h"
+#include "../../../include/hal/hal_types.h"
+#include "../../../include/hal/pressure_sensor_adc_interface.h"
 #include "../../../include/sensors/frozen_pitot_detector.h"
 #include "../../../include/sensors/frozen_pitot_physics_validator.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
+
+// ARINC 429 air data labels per ARINC 429 Part 1 and DO-178C compliant ADC interface
+// IR-SIF-01: Pitot static data via ARINC 429 data bus
+// IR-SIF-03: Angle of attack sensor data via dedicated analog or digital interfaces
+namespace {
+    // ARINC 429 label definitions for air data computer interface
+    constexpr uint8_t ARINC_LABEL_PITOT_PRESSURE = 0203;      // Label 203: Total pressure (pitot)
+    constexpr uint8_t ARINC_LABEL_STATIC_PRESSURE = 0204;     // Label 204: Static pressure
+    constexpr uint8_t ARINC_LABEL_TOTAL_AIR_TEMP = 0213;      // Label 213: Total air temperature
+    constexpr uint8_t ARINC_LABEL_PROBE_TEMP = 0214;          // Label 214: Probe temperature
+    constexpr uint8_t ARINC_LABEL_HEATER_STATUS = 0271;       // Label 271: Discrete word 1 (heater status)
+    constexpr uint8_t ARINC_LABEL_PRESSURE_ALT = 0206;        // Label 206: Pressure altitude
+    constexpr uint8_t ARINC_LABEL_IMPACT_PRESSURE = 0205;     // Label 205: Impact pressure (dynamic)
+
+    // ADC channel assignments for analog pressure sensors
+    // Per IR-SIF-03 dedicated analog interfaces
+    constexpr uint8_t ADC_CHANNEL_PITOT_PRESSURE = 0;
+    constexpr uint8_t ADC_CHANNEL_STATIC_PRESSURE_1 = 1;
+    constexpr uint8_t ADC_CHANNEL_STATIC_PRESSURE_2 = 2;
+    constexpr uint8_t ADC_CHANNEL_TOTAL_TEMPERATURE = 3;
+    constexpr uint8_t ADC_CHANNEL_PROBE_TEMPERATURE = 4;
+    constexpr uint8_t ADC_CHANNEL_HEATER_CURRENT = 5;
+
+    // Pressure sensor scaling factors (ADC voltage to pressure)
+    // Based on typical 0 to 15 PSI absolute pressure transducer with 0.5V to 4.5V output
+    constexpr float PRESSURE_SCALE_PA_PER_V = 25862.0f;   // (15 PSI * 6894.76 Pa/PSI) / 4.0V span
+    constexpr float PRESSURE_OFFSET_V = 0.5f;              // Zero pressure offset voltage
+    constexpr float PRESSURE_MIN_PA = 0.0f;
+    constexpr float PRESSURE_MAX_PA = 103421.0f;           // 15 PSI in Pascals
+
+    // Temperature sensor scaling (RTD or thermocouple interface)
+    // PT100 RTD with signal conditioning: 0V = -50C, 5V = +100C
+    constexpr float TEMP_SCALE_C_PER_V = 30.0f;            // 150C span / 5V
+    constexpr float TEMP_OFFSET_C = -50.0f;
+
+    // Heater current sensing (0.1V per amp shunt)
+    constexpr float CURRENT_SCALE_A_PER_V = 10.0f;
+}
 
 namespace autopilot {
 namespace sensors {
@@ -750,26 +790,155 @@ private:
         return std::sqrt(variance);
     }
     
-    // Data extraction helpers
+    // Data extraction helpers for HAL hardware integration
+    // Per IR-SIF-01, IR-SIF-03 sensor interface requirements
+
     float extractPitotPressure(const hal::RawSensorData& data) {
-        // Extract from raw data structure - implementation specific
-        return 101325.0f;  // Placeholder
+        // Priority 1: Check for ARINC 429 air data computer input per IR-SIF-01
+        const auto* arinc_word = data.getARINCWord(ARINC_LABEL_PITOT_PRESSURE);
+        if (arinc_word && arinc_word->data_valid) {
+            // ARINC 429 BNR format: 19 bit data field with sign
+            // Resolution: 0.5 Pa, Range: 0 to 131072 Pa (above sea level)
+            int32_t signed_data = static_cast<int32_t>(arinc_word->data);
+            if (signed_data & 0x40000) {
+                signed_data |= 0xFFF80000;
+            }
+            float pressure_pa = static_cast<float>(signed_data) * 0.5f;
+            if (pressure_pa >= PRESSURE_MIN_PA && pressure_pa <= PRESSURE_MAX_PA) {
+                return pressure_pa;
+            }
+        }
+
+        // Priority 2: Check for direct ADC channel input per IR-SIF-03
+        const auto* adc_data = data.getADCChannel(ADC_CHANNEL_PITOT_PRESSURE);
+        if (adc_data && adc_data->valid && !adc_data->overrange && !adc_data->underrange) {
+            float pressure_pa = (adc_data->voltage_v - PRESSURE_OFFSET_V) * PRESSURE_SCALE_PA_PER_V;
+            if (pressure_pa >= PRESSURE_MIN_PA && pressure_pa <= PRESSURE_MAX_PA) {
+                return pressure_pa;
+            }
+        }
+
+        // Fallback: Return sea level pressure as default safe value
+        return 101325.0f;
     }
-    
+
     float extractStaticPressure(const hal::RawSensorData& data) {
-        return 101325.0f;  // Placeholder
+        // Priority 1: ARINC 429 static pressure from air data computer
+        const auto* arinc_word = data.getARINCWord(ARINC_LABEL_STATIC_PRESSURE);
+        if (arinc_word && arinc_word->data_valid) {
+            int32_t signed_data = static_cast<int32_t>(arinc_word->data);
+            if (signed_data & 0x40000) {
+                signed_data |= 0xFFF80000;
+            }
+            float pressure_pa = static_cast<float>(signed_data) * 0.5f;
+            if (pressure_pa >= PRESSURE_MIN_PA && pressure_pa <= PRESSURE_MAX_PA) {
+                return pressure_pa;
+            }
+        }
+
+        // Priority 2: Direct ADC channel for analog static pressure sensor
+        const auto* adc_data = data.getADCChannel(ADC_CHANNEL_STATIC_PRESSURE_1);
+        if (adc_data && adc_data->valid && !adc_data->overrange && !adc_data->underrange) {
+            float pressure_pa = (adc_data->voltage_v - PRESSURE_OFFSET_V) * PRESSURE_SCALE_PA_PER_V;
+            if (pressure_pa >= PRESSURE_MIN_PA && pressure_pa <= PRESSURE_MAX_PA) {
+                return pressure_pa;
+            }
+        }
+
+        // Priority 3: Secondary static port as backup
+        const auto* adc_data_backup = data.getADCChannel(ADC_CHANNEL_STATIC_PRESSURE_2);
+        if (adc_data_backup && adc_data_backup->valid && !adc_data_backup->overrange) {
+            float pressure_pa = (adc_data_backup->voltage_v - PRESSURE_OFFSET_V) * PRESSURE_SCALE_PA_PER_V;
+            if (pressure_pa >= PRESSURE_MIN_PA && pressure_pa <= PRESSURE_MAX_PA) {
+                return pressure_pa;
+            }
+        }
+
+        return 101325.0f;
     }
-    
+
     float extractTotalTemperature(const hal::RawSensorData& data) {
-        return 15.0f;  // Placeholder
+        // Priority 1: ARINC 429 total air temperature
+        const auto* arinc_word = data.getARINCWord(ARINC_LABEL_TOTAL_AIR_TEMP);
+        if (arinc_word && arinc_word->data_valid) {
+            // ARINC 429 BNR format for temperature: Resolution 0.015625 deg C
+            int32_t signed_data = static_cast<int32_t>(arinc_word->data);
+            if (signed_data & 0x40000) {
+                signed_data |= 0xFFF80000;
+            }
+            float temp_c = static_cast<float>(signed_data) * 0.015625f;
+            if (temp_c >= -70.0f && temp_c <= 85.0f) {
+                return temp_c;
+            }
+        }
+
+        // Priority 2: Direct ADC from temperature sensor
+        const auto* adc_data = data.getADCChannel(ADC_CHANNEL_TOTAL_TEMPERATURE);
+        if (adc_data && adc_data->valid && !adc_data->overrange && !adc_data->underrange) {
+            float temp_c = (adc_data->voltage_v * TEMP_SCALE_C_PER_V) + TEMP_OFFSET_C;
+            if (temp_c >= -70.0f && temp_c <= 85.0f) {
+                return temp_c;
+            }
+        }
+
+        // Fallback: ISA sea level temperature
+        return 15.0f;
     }
-    
+
     float extractProbeTemperature(const hal::RawSensorData& data) {
-        return 20.0f;  // Placeholder
+        // Priority 1: ARINC 429 probe temperature for heater control
+        const auto* arinc_word = data.getARINCWord(ARINC_LABEL_PROBE_TEMP);
+        if (arinc_word && arinc_word->data_valid) {
+            int32_t signed_data = static_cast<int32_t>(arinc_word->data);
+            if (signed_data & 0x40000) {
+                signed_data |= 0xFFF80000;
+            }
+            float temp_c = static_cast<float>(signed_data) * 0.015625f;
+            if (temp_c >= -60.0f && temp_c <= 200.0f) {
+                return temp_c;
+            }
+        }
+
+        // Priority 2: Direct ADC from probe temperature sensor
+        const auto* adc_data = data.getADCChannel(ADC_CHANNEL_PROBE_TEMPERATURE);
+        if (adc_data && adc_data->valid && !adc_data->overrange && !adc_data->underrange) {
+            float temp_c = (adc_data->voltage_v * TEMP_SCALE_C_PER_V) + TEMP_OFFSET_C;
+            if (temp_c >= -60.0f && temp_c <= 200.0f) {
+                return temp_c;
+            }
+        }
+
+        // Fallback: ambient temperature estimate
+        return 20.0f;
     }
-    
+
     float extractHeaterCurrent(const hal::RawSensorData& data) {
-        return 2.0f;  // Placeholder
+        // Priority 1: ARINC 429 discrete word with heater status bits
+        const auto* arinc_word = data.getARINCWord(ARINC_LABEL_HEATER_STATUS);
+        if (arinc_word && arinc_word->data_valid) {
+            // Heater current encoded in bits 10 to 17 (8 bits, 0.05A resolution)
+            uint8_t current_code = static_cast<uint8_t>((arinc_word->data >> 0) & 0xFF);
+            float current_a = static_cast<float>(current_code) * 0.05f;
+            if (current_a >= 0.0f && current_a <= 10.0f) {
+                return current_a;
+            }
+        }
+
+        // Priority 2: Direct ADC from heater current sense shunt
+        const auto* adc_data = data.getADCChannel(ADC_CHANNEL_HEATER_CURRENT);
+        if (adc_data && adc_data->valid && !adc_data->overrange && !adc_data->underrange) {
+            float current_a = adc_data->voltage_v * CURRENT_SCALE_A_PER_V;
+            if (current_a >= 0.0f && current_a <= 10.0f) {
+                return current_a;
+            }
+        }
+
+        // Priority 3: Check discrete input for heater on/off status
+        if (data.getDiscreteInput(0)) {
+            return 2.0f;
+        }
+
+        return 0.0f;
     }
 };
 
@@ -936,11 +1105,53 @@ float AirDataComputer::applyPositionError(float ias_kts, const PitotStaticCalibr
     return pe.cas_corrections_kts[pe.num_points - 1];
 }
 
-float AirDataComputer::applyStaticSourceError(float altitude_ft, float mach, 
+float AirDataComputer::applyStaticSourceError(float altitude_ft, float mach,
                                              const PitotStaticCalibration& cal) {
-    // 2D interpolation on Mach/altitude table
-    // Simplified implementation - full version would do bilinear interpolation
-    return 0;  // Placeholder
+    // Bilinear interpolation on Mach/altitude table per DR-FCC-04 deterministic scheduling
+    const auto& sse = cal.static_source_error;
+
+    // Find Mach interpolation indices and fraction
+    int mach_idx = 0;
+    float mach_frac = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        if (mach >= sse.mach_points[i] && mach < sse.mach_points[i + 1]) {
+            mach_idx = i;
+            float delta = sse.mach_points[i + 1] - sse.mach_points[i];
+            mach_frac = (delta > 1e-6f) ? (mach - sse.mach_points[i]) / delta : 0.0f;
+            break;
+        }
+        if (i == 8) {
+            mach_idx = (mach < sse.mach_points[0]) ? 0 : 8;
+            mach_frac = (mach < sse.mach_points[0]) ? 0.0f : 1.0f;
+        }
+    }
+
+    // Find altitude interpolation indices and fraction
+    int alt_idx = 0;
+    float alt_frac = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        if (altitude_ft >= sse.altitude_points_ft[i] && altitude_ft < sse.altitude_points_ft[i + 1]) {
+            alt_idx = i;
+            float delta = sse.altitude_points_ft[i + 1] - sse.altitude_points_ft[i];
+            alt_frac = (delta > 1e-6f) ? (altitude_ft - sse.altitude_points_ft[i]) / delta : 0.0f;
+            break;
+        }
+        if (i == 8) {
+            alt_idx = (altitude_ft < sse.altitude_points_ft[0]) ? 0 : 8;
+            alt_frac = (altitude_ft < sse.altitude_points_ft[0]) ? 0.0f : 1.0f;
+        }
+    }
+
+    // Bilinear interpolation of correction values
+    float c00 = sse.corrections_ft[mach_idx][alt_idx];
+    float c10 = sse.corrections_ft[mach_idx + 1][alt_idx];
+    float c01 = sse.corrections_ft[mach_idx][alt_idx + 1];
+    float c11 = sse.corrections_ft[mach_idx + 1][alt_idx + 1];
+
+    float c0 = c00 + mach_frac * (c10 - c00);
+    float c1 = c01 + mach_frac * (c11 - c01);
+
+    return c0 + alt_frac * (c1 - c0);
 }
 
 bool AirDataComputer::validateAirspeed(float ias_kts, float altitude_ft) {

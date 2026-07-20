@@ -49,9 +49,24 @@ public:
     virtual HALResult start_data_acquisition() = 0;
     virtual HALResult stop_data_acquisition() = 0;
     virtual bool is_acquiring_data() const = 0;
-    
+
     virtual HALResult read_sensor_data(SensorData& data) = 0;
     virtual HALResult read_raw_data(uint8_t* buffer, size_t size, size_t& bytes_read) = 0;
+
+    // Read structured raw sensor data for hardware integration per IR-SIF-01, IR-SIF-02, IR-SIF-03
+    // Returns data from ADC channels, ARINC 429 words, or named fields depending on sensor type
+    virtual bool readSensor(RawSensorData& raw_data) {
+        // Default implementation populates RawSensorData from raw byte buffer
+        uint8_t buffer[256];
+        size_t bytes_read = 0;
+        if (read_raw_data(buffer, sizeof(buffer), bytes_read) != HALResult::SUCCESS) {
+            return false;
+        }
+
+        raw_data.timestamp = std::chrono::steady_clock::now();
+        raw_data.data_valid = bytes_read > 0;
+        return raw_data.data_valid;
+    }
     
     virtual HALResult apply_calibration(const SensorCalibrationData& calibration) = 0;
     virtual SensorCalibrationData get_calibration() const = 0;
