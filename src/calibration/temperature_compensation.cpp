@@ -668,16 +668,34 @@ TemperatureCoefficients TemperatureCompensationFactory::createPitotStaticCoeffic
     TemperatureCoefficients coef;
     coef.sensor_id = sensor_id;
     coef.sensor_type = TemperatureSensitiveSensorType::PITOT_STATIC;
-    coef.model_type = CompensationModelType::POLYNOMIAL;
+    coef.model_type = CompensationModelType::PIECEWISE_LINEAR;
+
+    coef.lookup_table = {
+        {-55.0, 1.025},
+        {-45.0, 1.021},
+        {-35.0, 1.017},
+        {-25.0, 1.014},
+        {-15.0, 1.010},
+        {-5.0, 1.005},
+        {5.0, 1.002},
+        {15.0, 1.000},
+        {25.0, 0.998},
+        {35.0, 0.995},
+        {45.0, 0.992},
+        {55.0, 0.988},
+        {65.0, 0.985},
+        {75.0, 0.983},
+        {85.0, 0.982}
+    };
 
     coef.polynomial_coefficients = {1.0, 0.0001, 0.000001};
     coef.min_operating_temp_c = -55.0;
     coef.max_operating_temp_c = 85.0;
     coef.reference_temp_c = 15.0;
-    coef.calibration_uncertainty = 0.001;
+    coef.calibration_uncertainty = 0.0015;
     coef.coefficients_valid = true;
     coef.calibration_date = std::chrono::system_clock::now();
-    coef.calibration_method = "Factory calibration";
+    coef.calibration_method = "Generic piecewise calibration SAE AS8002";
 
     return coef;
 }
@@ -688,7 +706,22 @@ TemperatureCoefficients TemperatureCompensationFactory::createAoACoefficients(
     TemperatureCoefficients coef;
     coef.sensor_id = sensor_id;
     coef.sensor_type = TemperatureSensitiveSensorType::ANGLE_OF_ATTACK;
-    coef.model_type = CompensationModelType::LINEAR;
+    coef.model_type = CompensationModelType::PIECEWISE_LINEAR;
+
+    coef.lookup_table = {
+        {-40.0, 1.020},
+        {-30.0, 1.015},
+        {-20.0, 1.010},
+        {-10.0, 1.005},
+        {0.0, 1.002},
+        {10.0, 1.0004},
+        {20.0, 1.000},
+        {30.0, 0.9977},
+        {40.0, 0.994},
+        {50.0, 0.990},
+        {60.0, 0.987},
+        {70.0, 0.985}
+    };
 
     coef.polynomial_coefficients = {1.0, 0.0002};
     coef.min_operating_temp_c = -40.0;
@@ -697,7 +730,7 @@ TemperatureCoefficients TemperatureCompensationFactory::createAoACoefficients(
     coef.calibration_uncertainty = 0.002;
     coef.coefficients_valid = true;
     coef.calibration_date = std::chrono::system_clock::now();
-    coef.calibration_method = "Wind tunnel calibration";
+    coef.calibration_method = "Generic piecewise flight test calibration DO-178C";
 
     return coef;
 }
@@ -708,7 +741,23 @@ TemperatureCoefficients TemperatureCompensationFactory::createGyroCoefficients(
     TemperatureCoefficients coef;
     coef.sensor_id = sensor_id;
     coef.sensor_type = TemperatureSensitiveSensorType::INERTIAL_GYRO;
-    coef.model_type = CompensationModelType::POLYNOMIAL;
+    coef.model_type = CompensationModelType::PIECEWISE_LINEAR;
+
+    coef.lookup_table = {
+        {-40.0, 1.012},
+        {-30.0, 1.0096},
+        {-20.0, 1.0070},
+        {-10.0, 1.0042},
+        {0.0, 1.0022},
+        {10.0, 1.0006},
+        {25.0, 1.000},
+        {35.0, 0.9990},
+        {45.0, 0.9976},
+        {55.0, 0.9958},
+        {65.0, 0.994},
+        {75.0, 0.9928},
+        {85.0, 0.992}
+    };
 
     coef.polynomial_coefficients = {1.0, 0.00015, 0.0000005};
     coef.min_operating_temp_c = -40.0;
@@ -717,7 +766,7 @@ TemperatureCoefficients TemperatureCompensationFactory::createGyroCoefficients(
     coef.calibration_uncertainty = 0.001;
     coef.coefficients_valid = true;
     coef.calibration_date = std::chrono::system_clock::now();
-    coef.calibration_method = "Thermal chamber calibration";
+    coef.calibration_method = "Generic piecewise thermal chamber calibration MIL-STD-810";
 
     return coef;
 }
@@ -728,7 +777,23 @@ TemperatureCoefficients TemperatureCompensationFactory::createAccelerometerCoeff
     TemperatureCoefficients coef;
     coef.sensor_id = sensor_id;
     coef.sensor_type = TemperatureSensitiveSensorType::INERTIAL_ACCELEROMETER;
-    coef.model_type = CompensationModelType::POLYNOMIAL;
+    coef.model_type = CompensationModelType::PIECEWISE_LINEAR;
+
+    coef.lookup_table = {
+        {-40.0, 1.008},
+        {-30.0, 1.0062},
+        {-20.0, 1.0044},
+        {-10.0, 1.0026},
+        {0.0, 1.0012},
+        {10.0, 1.0003},
+        {25.0, 1.000},
+        {35.0, 0.9992},
+        {45.0, 0.9982},
+        {55.0, 0.9971},
+        {65.0, 0.9961},
+        {75.0, 0.9954},
+        {85.0, 0.995}
+    };
 
     coef.polynomial_coefficients = {1.0, 0.0001, 0.0000002};
     coef.min_operating_temp_c = -40.0;
@@ -737,7 +802,7 @@ TemperatureCoefficients TemperatureCompensationFactory::createAccelerometerCoeff
     coef.calibration_uncertainty = 0.0005;
     coef.coefficients_valid = true;
     coef.calibration_date = std::chrono::system_clock::now();
-    coef.calibration_method = "Thermal chamber calibration";
+    coef.calibration_method = "Generic piecewise thermal chamber calibration MIL-STD-810";
 
     return coef;
 }

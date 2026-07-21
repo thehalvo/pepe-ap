@@ -305,3 +305,19 @@ set_tests_properties(unified_sensor_accuracy_validator_test PROPERTIES
     TIMEOUT 120
     LABELS "sensor;accuracy;validation;compliance;dr-sif-01;pr-sif-02;pr-sif-03;pr-sif-06;pr-sif-07;pr-fcc-03;pr-fcc-04;pr-fep-02;pr-sp-06;do178c;dal-b"
 )
+
+# Aircraft Temperature Calibration tests (SR-SIF-02, FR-SIF-01, FR-SIF-02, FR-SIF-03, DR-SIF-01)
+# Aircraft specific temperature calibration lookup tables for sensor compensation
+add_executable(aircraft_temperature_calibration_test ${PROJECT_SOURCE_DIR}/test/test_aircraft_temperature_calibration.cpp)
+target_link_libraries(aircraft_temperature_calibration_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    autopilot_lib
+    sensor_fusion
+)
+add_test(NAME aircraft_temperature_calibration_test COMMAND aircraft_temperature_calibration_test)
+
+set_tests_properties(aircraft_temperature_calibration_test PROPERTIES
+    TIMEOUT 120
+    LABELS "calibration;temperature;sensor;aircraft-specific;sr-sif-02;fr-sif-01;fr-sif-02;fr-sif-03;dr-sif-01;do178c;dal-a"
+)

@@ -404,6 +404,13 @@ private:
 
 /**
  * @brief Factory for creating standard temperature compensation configurations
+ *
+ * Provides factory methods for creating temperature compensation coefficients
+ * for various sensor types. Supports both generic fallback coefficients and
+ * aircraft specific calibration data through optional AircraftType parameter.
+ *
+ * @requirement SR-SIF-02 DAL A advanced sensor corrections
+ * @requirement DR-SIF-01 Input data validation
  */
 class TemperatureCompensationFactory {
 public:
@@ -416,7 +423,10 @@ public:
     /**
      * @brief Create standard coefficients for pitot static system
      * @param sensor_id Sensor identifier
-     * @return Pre configured coefficients
+     * @return Pre configured coefficients with generic fallback values
+     *
+     * @note Use createPitotStaticCoefficients with AircraftType for
+     *       aircraft specific calibration data per SR-SIF-02
      */
     static TemperatureCoefficients createPitotStaticCoefficients(
         const std::string& sensor_id);
@@ -424,7 +434,10 @@ public:
     /**
      * @brief Create standard coefficients for AoA sensor
      * @param sensor_id Sensor identifier
-     * @return Pre configured coefficients
+     * @return Pre configured coefficients with generic fallback values
+     *
+     * @note Use createAoACoefficients with AircraftType for
+     *       aircraft specific calibration data per FR-SIF-03
      */
     static TemperatureCoefficients createAoACoefficients(
         const std::string& sensor_id);
@@ -432,7 +445,10 @@ public:
     /**
      * @brief Create standard coefficients for gyroscope
      * @param sensor_id Sensor identifier
-     * @return Pre configured coefficients
+     * @return Pre configured coefficients with generic fallback values
+     *
+     * @note Use createGyroCoefficients with AircraftType for
+     *       aircraft specific calibration data per FR-SIF-02
      */
     static TemperatureCoefficients createGyroCoefficients(
         const std::string& sensor_id);
@@ -440,7 +456,10 @@ public:
     /**
      * @brief Create standard coefficients for accelerometer
      * @param sensor_id Sensor identifier
-     * @return Pre configured coefficients
+     * @return Pre configured coefficients with generic fallback values
+     *
+     * @note Use createAccelerometerCoefficients with AircraftType for
+     *       aircraft specific calibration data per FR-SIF-02
      */
     static TemperatureCoefficients createAccelerometerCoefficients(
         const std::string& sensor_id);
