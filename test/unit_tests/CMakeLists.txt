@@ -610,6 +610,33 @@ set_tests_properties(FaultTreeAnalysisGeneratorTest PROPERTIES
     LABELS "safety;fta;arp4761;cut-sets;mocus;importance;cr-sys-04;cr-sys-03;cr-del-03;arp4754a"
 )
 
+# FMEA/FMECA Analysis Generator Tests (CR-SYS-03, CR-SYS-04, CR-DEL-03)
+add_executable(fmea_analysis_generator_test
+    fmea_analysis_generator_test.cpp
+)
+
+target_include_directories(fmea_analysis_generator_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(fmea_analysis_generator_test
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+)
+
+add_test(NAME FMEAAnalysisGeneratorTest COMMAND fmea_analysis_generator_test)
+
+set_tests_properties(FMEAAnalysisGeneratorTest PROPERTIES
+    TIMEOUT 300
+    LABELS "safety;fmea;fmeca;arp4761;rpn;criticality;mil-std-1629a;cr-sys-03;cr-sys-04;cr-del-03;arp4754a"
+)
+
 # ADS-B System Tests (IR-FCC-01, FR-SIF-08, SR-SIF-06, DR-FCC-01)
 add_executable(adsb_system_test
     adsb_system_test.cpp
