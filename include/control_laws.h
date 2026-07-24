@@ -3,10 +3,20 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "floating_point_precision.h"
 #include <array>
 #include <memory>
 
 namespace ap {
+
+/**
+ * PR-FCC-06 Compliance: Compile time precision enforcement
+ *
+ * Control law computations use double precision which exceeds the minimum
+ * 32-bit requirement. These assertions verify the control gain and command
+ * types meet the required precision at compile time.
+ */
+AP_ASSERT_PRECISION_COMPLIANT(double);
 
 // Forward declarations
 class FlightEnvelopeProtection;

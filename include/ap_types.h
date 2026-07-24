@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "floating_point_precision.h"
+
 namespace ap {
 
 /**

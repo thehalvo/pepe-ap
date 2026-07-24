@@ -475,6 +475,21 @@ target_link_libraries(test_physical_channel_separation
 
 add_test(NAME PhysicalChannelSeparationTests COMMAND test_physical_channel_separation)
 
+# Test executable for floating point precision enforcement (PR-FCC-06, PR-FCC-07)
+add_executable(test_floating_point_precision
+    test_floating_point_precision.cpp
+)
+
+target_link_libraries(test_floating_point_precision
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME FloatingPointPrecisionTests COMMAND test_floating_point_precision)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -506,6 +521,7 @@ set_tests_properties(
     FlightTestFileParserTests
     FormalWCETAnalysisTests
     PhysicalChannelSeparationTests
+    FloatingPointPrecisionTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"
