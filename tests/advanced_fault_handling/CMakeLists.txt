@@ -12,6 +12,7 @@ set(TEST_SOURCES
     test_arinc653_partitioning.cpp
     test_arinc653_health_monitoring.cpp
     test_partition_isolation_runtime_enforcer.cpp
+    test_fep_arinc653_partition_adapter.cpp
 )
 
 # Create test executable for each test file

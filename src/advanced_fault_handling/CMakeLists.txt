@@ -9,6 +9,7 @@ set(ADVANCED_FAULT_HANDLING_SOURCES
     time_partition_scheduler.cpp
     partition_integration_manager.cpp
     partition_isolation_runtime_enforcer.cpp
+    fep_arinc653_partition_adapter.cpp
 )
 
 set(ADVANCED_FAULT_HANDLING_HEADERS
@@ -32,6 +33,7 @@ add_library(advanced_fault_handling STATIC
 target_include_directories(advanced_fault_handling PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
 )
 
 # Link dependencies
