@@ -802,3 +802,29 @@ set_tests_properties(QualifiedWCETToolIntegrationTest PROPERTIES
     TIMEOUT 300
     LABELS "wcet;do330;qualified-tools;ait;rapitime;boundt;otawa;cr-pt-05;dr-fcc-04;do178c;certification"
 )
+# CM Tool Adapters Tests (CR-DEL-01, VR-FCC-05)
+# Tests for DOORS, Polarion, Jama, Codebeamer, ReqIF, OSLC integration
+add_executable(cm_tool_adapters_test
+    cm_tool_adapters_test.cpp
+)
+
+target_include_directories(cm_tool_adapters_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(cm_tool_adapters_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+)
+
+add_test(NAME CMToolAdaptersTest COMMAND cm_tool_adapters_test)
+
+set_tests_properties(CMToolAdaptersTest PROPERTIES
+    TIMEOUT 120
+    LABELS "cm-tools;doors;polarion;jama;codebeamer;reqif;oslc;cr-del-01;vr-fcc-05;do178c;certification"
+)

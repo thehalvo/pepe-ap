@@ -140,6 +140,8 @@ add_library(autopilot_system STATIC
     unified_certification_automation_pipeline.cpp
     # Requirements traceability matrix (if not already included)
     requirements_traceability_matrix.cpp
+    # CM Tool Adapters for DOORS, Polarion, Jama, ReqIF, OSLC (CR-DEL-01)
+    cm_tool_adapters.cpp
     # Structural coverage analyzer (if not already included)
     structural_coverage_analyzer.cpp
     # SSA artifact generator complete (if not already included)
