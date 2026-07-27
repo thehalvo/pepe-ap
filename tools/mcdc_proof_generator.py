@@ -4,14 +4,37 @@ MC/DC Coverage Proof Generator for DO-178C DAL A Certification
 
 This tool generates formal proofs of MC/DC coverage by analyzing test execution
 paths and verifying that all conditions independently affect decision outcomes.
-It produces certification-ready evidence for DO-178C compliance.
+It produces certification ready evidence for DO-178C compliance.
 
 Features:
-- Formal proof generation for MC/DC coverage
-- Test vector analysis and validation
-- Independence verification for all conditions
-- Truth table generation for complex decisions
-- Certification evidence package creation
+    Formal proof generation for MC/DC coverage
+    Test vector analysis and validation
+    Independence verification for all conditions
+    Truth table generation for complex decisions
+    Certification evidence package creation
+
+DO-330 Tool Qualification:
+    Tool ID: MCDC-PG-001
+    TQL Level: TQL-2 (Verification tool that could fail to detect errors)
+    TOR Document: TOR-MCDC-PG (see include/do330_tool_qualification.h)
+    TQP Document: TQP-MCDC-PG
+    TQD Package: TQD-MCDC-PG
+    Qualification Status: In Progress
+    Certification Dependencies: CR-SW-01, VR-FCC-02
+
+Per DO-178C Section 12.2, this tool requires DO-330 qualification because its
+output (MC/DC coverage proofs) is used for certification credit without
+independent verification. The DO330ToolQualificationManager class provides
+the framework for generating and managing the Tool Qualification Data (TQD)
+package for this tool.
+
+Applicable DO-330 Objectives:
+    TQP-1, TQP-2: Tool qualification planning
+    TOR-1, TOR-2, TOR-3, TOR-4: Tool operational requirements
+    TVE-1, TVE-2, TVE-3, TVE-4, TVE-5: Tool verification
+    TCM-1, TCM-2, TCM-3, TCM-4: Configuration management
+    TQA-1, TQA-2, TQA-3: Quality assurance
+    TAS-1, TAS-2, TAS-3: Accomplishment summary
 """
 
 import argparse

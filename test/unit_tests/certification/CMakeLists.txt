@@ -65,6 +65,11 @@ add_executable(interface_requirements_safety_linkage_test
     ${PROJECT_SOURCE_DIR}/test/test_interface_requirements_safety_linkage.cpp
 )
 
+# Create the DO-330 tool qualification test executable (DO-178C Section 12.2)
+add_executable(do330_tool_qualification_test
+    ${PROJECT_SOURCE_DIR}/test/test_do330_tool_qualification.cpp
+)
+
 # Link against the autopilot system library and GTest
 target_link_libraries(certification_framework_test
     PRIVATE
@@ -175,6 +180,14 @@ target_link_libraries(interface_requirements_safety_linkage_test
     pthread
 )
 
+# Link DO-330 tool qualification test (DO-178C Section 12.2)
+target_link_libraries(do330_tool_qualification_test
+    PRIVATE
+    autopilot_system
+    gtest
+    pthread
+)
+
 # Add the tests to CTest
 add_test(NAME CertificationFrameworkTest COMMAND certification_framework_test)
 add_test(NAME ComprehensiveCertificationTest COMMAND comprehensive_certification_test)
@@ -189,6 +202,7 @@ add_test(NAME DeactivatedCodeAnalyzerTest COMMAND deactivated_code_analyzer_test
 add_test(NAME ChangeImpactAnalysisToolTest COMMAND change_impact_analysis_tool_test)
 add_test(NAME SourceFilePackageGeneratorTest COMMAND source_file_package_generator_test)
 add_test(NAME InterfaceRequirementsSafetyLinkageTest COMMAND interface_requirements_safety_linkage_test)
+add_test(NAME DO330ToolQualificationTest COMMAND do330_tool_qualification_test)
 
 # Set test properties
 set_tests_properties(CertificationFrameworkTest PROPERTIES
@@ -239,9 +253,13 @@ set_tests_properties(InterfaceRequirementsSafetyLinkageTest PROPERTIES
     LABELS "certification;interface-safety-linkage;CR-SYS-02;ARP4754A"
 )
 
+set_tests_properties(DO330ToolQualificationTest PROPERTIES
+    LABELS "certification;tool-qualification;DO-330;TQD;TOR;TQL"
+)
+
 # Add custom target for certification tests
 add_custom_target(certification_tests
-    DEPENDS certification_framework_test comprehensive_certification_test certification_artifacts_complete_test formal_verification_evidence_generator_test formal_verification_integration_test issue_anomaly_log_generator_test software_configuration_index_generator_test object_file_package_generator_test source_file_package_generator_test deactivated_code_analyzer_test change_impact_analysis_tool_test interface_requirements_safety_linkage_test
+    DEPENDS certification_framework_test comprehensive_certification_test certification_artifacts_complete_test formal_verification_evidence_generator_test formal_verification_integration_test issue_anomaly_log_generator_test software_configuration_index_generator_test object_file_package_generator_test source_file_package_generator_test deactivated_code_analyzer_test change_impact_analysis_tool_test interface_requirements_safety_linkage_test do330_tool_qualification_test
     COMMAND certification_framework_test
     COMMAND comprehensive_certification_test
     COMMAND certification_artifacts_complete_test
@@ -254,6 +272,7 @@ add_custom_target(certification_tests
     COMMAND deactivated_code_analyzer_test
     COMMAND change_impact_analysis_tool_test
     COMMAND interface_requirements_safety_linkage_test
+    COMMAND do330_tool_qualification_test
     COMMENT "Running all certification framework tests"
     VERBATIM
 )

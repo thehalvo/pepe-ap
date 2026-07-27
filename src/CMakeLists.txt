@@ -60,6 +60,10 @@ add_library(autopilot_system STATIC
     # DO-330 Qualified WCET Tool Integration (CR-PT-05, DR-FCC-04)
     # Provides integration with aiT (AbsInt), RapiTime (Rapita), Bound-T, OTAWA
     qualified_wcet_tool_integration.cpp
+    # DO-330 Tool Qualification Documentation Framework
+    # Provides TQD packages, TOR documents, TQP documents, and qualification test suites
+    # for Python certification tools per DO-178C Section 12.2
+    do330_tool_qualification.cpp
     # External integration interfaces
     external_warning_interface.cpp
     flight_data_recorder_interface.cpp

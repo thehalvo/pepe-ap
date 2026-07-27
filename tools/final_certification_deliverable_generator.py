@@ -1682,13 +1682,114 @@ class FinalCertificationDeliverableGenerator:
             },
             'tool_qualification': {
                 'approach': 'DO-330 compliant tool qualification',
-                'tools': [
-                    {'name': 'GCC Compiler', 'tql': 'TQL1', 'status': 'Qualified'},
-                    {'name': 'GCov Coverage Tool', 'tql': 'TQL2', 'status': 'Qualified'},
-                    {'name': 'CTest Test Runner', 'tql': 'TQL4', 'status': 'No qualification required'},
-                    {'name': 'Static Analyzer', 'tql': 'TQL3', 'status': 'Qualified'},
-                    {'name': 'MC/DC Analyzer', 'tql': 'TQL2', 'status': 'Qualified'}
-                ]
+                'do330_framework_reference': 'include/do330_tool_qualification.h',
+                'tqd_manager_implementation': 'src/do330_tool_qualification.cpp',
+                'qualification_test_suite': 'test/test_do330_tool_qualification.cpp',
+                'external_tools': [
+                    {
+                        'name': 'GCC Compiler',
+                        'tql': 'TQL1',
+                        'status': 'Vendor Qualified',
+                        'qualification_evidence': 'GCC vendor qualification kit per DO-330',
+                        'version_constraint': 'GCC 11.0 or later with DO-178C certification kit'
+                    },
+                    {
+                        'name': 'GCov Coverage Tool',
+                        'tql': 'TQL2',
+                        'status': 'Vendor Qualified',
+                        'qualification_evidence': 'GCC vendor qualification kit includes gcov qualification',
+                        'version_constraint': 'Same version as GCC compiler'
+                    },
+                    {
+                        'name': 'CTest Test Runner',
+                        'tql': 'TQL4',
+                        'status': 'No qualification required',
+                        'qualification_evidence': 'Output verified by qualified tools'
+                    },
+                    {
+                        'name': 'Static Analyzer',
+                        'tql': 'TQL3',
+                        'status': 'Vendor Qualified',
+                        'qualification_evidence': 'Commercial static analyzer vendor qualification'
+                    }
+                ],
+                'internal_certification_tools': [
+                    {
+                        'name': 'mcdc_proof_generator.py',
+                        'tool_id': 'MCDC-PG-001',
+                        'tql': 'TQL2',
+                        'status': 'TQD Package In Progress',
+                        'tor_document': 'TOR-MCDC-PG',
+                        'tqp_document': 'TQP-MCDC-PG',
+                        'tqd_package': 'TQD-MCDC-PG',
+                        'qualification_objectives_applicable': 19,
+                        'certification_dependencies': ['CR-SW-01', 'VR-FCC-02']
+                    },
+                    {
+                        'name': 'mcdc_analysis_tool.py',
+                        'tool_id': 'MCDC-AT-001',
+                        'tql': 'TQL2',
+                        'status': 'TQD Package In Progress',
+                        'tor_document': 'TOR-MCDC-AT',
+                        'tqp_document': 'TQP-MCDC-AT',
+                        'tqd_package': 'TQD-MCDC-AT',
+                        'qualification_objectives_applicable': 19,
+                        'certification_dependencies': ['CR-SW-01', 'CR-SW-02']
+                    },
+                    {
+                        'name': 'requirements_traceability_tool.py',
+                        'tool_id': 'RTM-VT-001',
+                        'tql': 'TQL3',
+                        'status': 'TQD Package In Progress',
+                        'tor_document': 'TOR-RTM',
+                        'tqp_document': 'TQP-RTM',
+                        'tqd_package': 'TQD-RTM',
+                        'qualification_objectives_applicable': 13,
+                        'certification_dependencies': ['CR-DEL-01', 'VR-FCC-05']
+                    },
+                    {
+                        'name': 'automated_rtm_generator.py',
+                        'tool_id': 'RTM-AG-001',
+                        'tql': 'TQL3',
+                        'status': 'TQD Package In Progress',
+                        'tor_document': 'TOR-ARTM',
+                        'tqp_document': 'TQP-ARTM',
+                        'tqd_package': 'TQD-ARTM',
+                        'qualification_objectives_applicable': 13,
+                        'certification_dependencies': ['CR-DEL-01', 'CR-SW-05']
+                    },
+                    {
+                        'name': 'structural_coverage_analyzer.py',
+                        'tool_id': 'SCA-001',
+                        'tql': 'TQL2',
+                        'status': 'TQD Package In Progress',
+                        'tor_document': 'TOR-SCA',
+                        'tqp_document': 'TQP-SCA',
+                        'tqd_package': 'TQD-SCA',
+                        'qualification_objectives_applicable': 19,
+                        'certification_dependencies': ['CR-DEL-02', 'CR-SW-01', 'CR-SW-02']
+                    },
+                    {
+                        'name': 'comprehensive_certification_report_generator.py',
+                        'tool_id': 'CRG-001',
+                        'tql': 'TQL5',
+                        'status': 'No qualification required',
+                        'tor_document': 'TOR-CRG',
+                        'qualification_objectives_applicable': 0,
+                        'certification_dependencies': ['CR-DEL-06'],
+                        'independent_verification_available': True
+                    }
+                ],
+                'qualification_artifact_types': {
+                    'TOR': 'Tool Operational Requirements document specifying intended function and operational environment',
+                    'TQP': 'Tool Qualification Plan detailing qualification approach and activities',
+                    'TQD': 'Tool Qualification Data package containing all qualification evidence',
+                    'TVR': 'Tool Verification Results demonstrating correct tool output',
+                    'TAS': 'Tool Accomplishment Summary documenting qualification completion'
+                },
+                'do330_compliance_note': 'Per DO-178C Section 12.2, tools whose output is used without independent '
+                                         'verification require qualification per DO-330. TQD packages are generated '
+                                         'using the DO330ToolQualificationManager class.'
             },
             'configuration_management': {
                 'version_control': 'Git',
