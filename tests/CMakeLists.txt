@@ -163,6 +163,21 @@ target_link_libraries(test_arinc429_ins_gps_labels
 
 add_test(NAME ARINC429INSGPSLabelsTests COMMAND test_arinc429_ins_gps_labels)
 
+# Test executable for ARINC 429 Air Data Labels (IR-SIF-01)
+add_executable(test_arinc429_air_data_labels
+    test_arinc429_air_data_labels.cpp
+)
+
+target_link_libraries(test_arinc429_air_data_labels
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME ARINC429AirDataLabelsTests COMMAND test_arinc429_air_data_labels)
+
 # ARINC 629 Application Level Test Suite
 # These tests provide equivalent coverage to ARINC 429 application level tests
 

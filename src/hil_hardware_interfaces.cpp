@@ -1,4 +1,5 @@
 #include "hil_hardware_interfaces.h"
+#include "arinc429_air_data_labels.h"
 #include <iostream>
 #include <sstream>
 #include <fstream>
@@ -302,14 +303,16 @@ private:
         
         if (data.type == SensorType::AIR_DATA) {
             const AirData* air_data = static_cast<const AirData*>(&data);
-            
-            // Transmit airspeed (label 206 octal)
+
+            // Transmit airspeed using centralized label per IR-SIF-01
             uint32_t airspeed_data = static_cast<uint32_t>(air_data->indicated_airspeed * 128);
-            injectARINC429Word(channel.config.channel_number, 0206, airspeed_data);
-            
-            // Transmit altitude (label 203 octal)
+            injectARINC429Word(channel.config.channel_number,
+                               arinc429_air_data_labels::LABEL_COMPUTED_AIRSPEED, airspeed_data);
+
+            // Transmit altitude using centralized label per IR-SIF-01
             uint32_t altitude_data = static_cast<uint32_t>((air_data->pressure_altitude + 1000) * 16);
-            injectARINC429Word(channel.config.channel_number, 0203, altitude_data);
+            injectARINC429Word(channel.config.channel_number,
+                               arinc429_air_data_labels::LABEL_BARO_CORRECTED_ALTITUDE, altitude_data);
         }
     }
     

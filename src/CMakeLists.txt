@@ -226,6 +226,8 @@ add_library(autopilot_system STATIC
     arinc429_sensor_input_adapter.cpp
     # ARINC 429 INS/GPS Label Definitions (IR-SIF-02: INS/GPS via ARINC 429)
     arinc429_ins_gps_labels.cpp
+    # ARINC 429 Air Data Label Definitions (IR-SIF-01: Pitot Static via ARINC 429)
+    arinc429_air_data_labels.cpp
 )
 
 # Find required external libraries for certification artifacts

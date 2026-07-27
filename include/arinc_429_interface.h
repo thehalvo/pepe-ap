@@ -62,8 +62,14 @@ enum class ARINC429SSM : uint8_t {
     NORMAL_OPERATION = 0b11
 };
 
+// NOTE: This enum uses DECIMAL values for simplified indexing within this interface.
+// For proper ARINC 429 label definitions per ARINC 429 Parts 1/2 specification,
+// use the centralized octal label definitions in arinc429_air_data_labels.h (IR-SIF-01)
+// and arinc429_ins_gps_labels.h (IR-SIF-02). Those headers provide proper octal
+// notation (e.g., 0203 for barometric altitude) as required by ARINC 429 specification.
 enum class ARINC429Label : uint8_t {
-    // Air Data Labels (200-219)
+    // Air Data Labels (SIMPLIFIED DECIMAL VALUES FOR INTERNAL INDEXING)
+    // For proper ARINC 429 labels in octal, see arinc429_air_data_labels.h
     COMPUTED_AIRSPEED = 200,
     TRUE_AIRSPEED = 201,
     BAROMETRIC_ALTITUDE = 202,

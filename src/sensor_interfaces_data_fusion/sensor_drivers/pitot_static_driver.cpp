@@ -4,22 +4,26 @@
 #include "../../../include/hal/pressure_sensor_adc_interface.h"
 #include "../../../include/sensors/frozen_pitot_detector.h"
 #include "../../../include/sensors/frozen_pitot_physics_validator.h"
+#include "../../../include/arinc429_air_data_labels.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
 
-// ARINC 429 air data labels per ARINC 429 Part 1 and DO-178C compliant ADC interface
+// ARINC 429 air data labels now defined in arinc429_air_data_labels.h per IR-SIF-01 compliance
 // IR-SIF-01: Pitot static data via ARINC 429 data bus
 // IR-SIF-03: Angle of attack sensor data via dedicated analog or digital interfaces
 namespace {
-    // ARINC 429 label definitions for air data computer interface
-    constexpr uint8_t ARINC_LABEL_PITOT_PRESSURE = 0203;      // Label 203: Total pressure (pitot)
-    constexpr uint8_t ARINC_LABEL_STATIC_PRESSURE = 0204;     // Label 204: Static pressure
-    constexpr uint8_t ARINC_LABEL_TOTAL_AIR_TEMP = 0213;      // Label 213: Total air temperature
-    constexpr uint8_t ARINC_LABEL_PROBE_TEMP = 0214;          // Label 214: Probe temperature
-    constexpr uint8_t ARINC_LABEL_HEATER_STATUS = 0271;       // Label 271: Discrete word 1 (heater status)
-    constexpr uint8_t ARINC_LABEL_PRESSURE_ALT = 0206;        // Label 206: Pressure altitude
-    constexpr uint8_t ARINC_LABEL_IMPACT_PRESSURE = 0205;     // Label 205: Impact pressure (dynamic)
+    // ARINC 429 label aliases for backward compatibility
+    // Centralized definitions are in ap::arinc429_air_data_labels namespace
+    // These aliases preserve the original label assignments used by the pitot static driver
+    using namespace ap::arinc429_air_data_labels;
+    constexpr uint8_t ARINC_LABEL_PITOT_PRESSURE = LABEL_BARO_CORRECTED_ALTITUDE;  // Label 203 octal
+    constexpr uint8_t ARINC_LABEL_STATIC_PRESSURE = LABEL_PRESSURE_ALTITUDE;       // Label 204 octal
+    constexpr uint8_t ARINC_LABEL_TOTAL_AIR_TEMP = LABEL_TOTAL_AIR_TEMPERATURE;    // Label 213 octal
+    constexpr uint8_t ARINC_LABEL_PROBE_TEMP = LABEL_STATIC_AIR_TEMPERATURE;       // Label 214 octal
+    constexpr uint8_t ARINC_LABEL_HEATER_STATUS = LABEL_ADC_DISCRETE_1;            // Label 271 octal
+    constexpr uint8_t ARINC_LABEL_PRESSURE_ALT = LABEL_COMPUTED_AIRSPEED;          // Label 206 octal
+    constexpr uint8_t ARINC_LABEL_IMPACT_PRESSURE = LABEL_MACH_NUMBER;
 
     // ADC channel assignments for analog pressure sensors
     // Per IR-SIF-03 dedicated analog interfaces
