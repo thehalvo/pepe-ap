@@ -167,19 +167,21 @@ SchematicDesign HardwareDesignArtifactsGenerator::generateAirDataInterfaceSchema
         main_sheet.components.push_back(adc2);
     }
 
-    // Add AOA sensor interface
+    // Add AOA sensor interface per IR-SIF-03 dedicated analog interface requirement
+    // HAL implementation: include/hal/aoa_sensor_adc_interface.h, src/hal/aoa_sensor_adc_interface.cpp
+    // ADC channels: ADC_CHANNEL_AOA_VANE_1 (6), ADC_CHANNEL_AOA_VANE_2 (7), ADC_CHANNEL_AOA_VANE_3 (8)
     SchematicComponent aoa_interface;
     aoa_interface.component_id = generateUniqueId("COMP");
     aoa_interface.reference_designator = "U4";
     aoa_interface.part_number = "AD7794";
-    aoa_interface.description = "AOA sensor signal conditioning ADC per FR-SIF-03";
+    aoa_interface.description = "AOA sensor signal conditioning ADC per FR-SIF-03 and IR-SIF-03";
     aoa_interface.symbol_name = "ADC_AD7794";
     aoa_interface.footprint = "TSSOP24";
     aoa_interface.package = ComponentPackage::TSSOP_28;
     aoa_interface.position_x = 50.0;
     aoa_interface.position_y = 50.0;
     aoa_interface.rotation = 0.0;
-    aoa_interface.linked_requirement_id = "FR-SIF-03";
+    aoa_interface.linked_requirement_id = "IR-SIF-03";
     main_sheet.components.push_back(aoa_interface);
 
     // Add power supply regulator
