@@ -263,3 +263,15 @@ target_link_libraries(test_channel_synchronization PRIVATE
     autopilot_system
 )
 add_test(NAME test_channel_synchronization COMMAND test_channel_synchronization)
+
+# Failover deadline enforcer tests [SR-FCC-06: Real time 200ms deadline enforcement]
+add_executable(failover_deadline_enforcer_test
+    failover_deadline_enforcer_test.cpp
+)
+target_link_libraries(failover_deadline_enforcer_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    fcc_lib
+    autopilot_system
+)
+add_test(NAME failover_deadline_enforcer_test COMMAND failover_deadline_enforcer_test)

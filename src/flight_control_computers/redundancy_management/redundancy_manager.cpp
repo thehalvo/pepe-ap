@@ -3,6 +3,7 @@
 #include "subsystem_errors.h"
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <numeric>
 #include <thread>
 
@@ -12,14 +13,15 @@ RedundancyManager::RedundancyManager()
     : active_channel_id_(0),
       last_switch_time_(std::chrono::steady_clock::now()),
       num_channels_(0),
-      normal_operation_(true) {
-    
+      normal_operation_(true),
+      rtos_timer_interface_(nullptr) {
+
     // Initialize failover state
     failover_state_.active_channel_id = -1;
     failover_state_.backup_channel_id = -1;
     failover_state_.failover_in_progress = false;
     failover_state_.failover_count = 0;
-    
+
     // Initialize disruption metrics
     disruption_metrics_.max_elevator_transient = 0.0;
     disruption_metrics_.max_aileron_transient = 0.0;
@@ -28,7 +30,7 @@ RedundancyManager::RedundancyManager()
     disruption_metrics_.max_disruption_duration = 0.0;
     disruption_metrics_.disruption_events_count = 0;
     disruption_metrics_.avg_disruption_magnitude = 0.0;
-    
+
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Redundancy Manager created with failover capabilities");
 }
 
@@ -112,9 +114,40 @@ StatusCode RedundancyManager::initialize(int num_channels) {
             }
         });
 
+    // Initialize SR-FCC-06 deadline enforcer
+    DeadlineEnforcementConfig deadline_config;
+    deadline_config.hard_deadline_ms = 200.0;
+    deadline_config.warning_threshold_ms = 160.0;
+    deadline_config.emergency_threshold_ms = 180.0;
+    deadline_config.minimum_loop_interval_ms = 5.0;
+    deadline_config.enable_rtos_timer = (rtos_timer_interface_ != nullptr);
+    deadline_config.enable_emergency_completion = true;
+    deadline_config.enable_abort_on_exceed = true;
+
+    deadline_enforcer_.setConfig(deadline_config);
+    StatusCode deadline_status = deadline_enforcer_.initialize(rtos_timer_interface_);
+    if (deadline_status != StatusCode::OK) {
+        AP_FCC_ERROR(FCCErrors::MONITORING_INITIALIZATION_FAILED,
+                    "Failed to initialize deadline enforcer for SR-FCC-06");
+        return deadline_status;
+    }
+
+    // Set up emergency completion callback
+    deadline_enforcer_.setEmergencyCallback([this]() {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+            "SR-FCC-06: Emergency completion triggered at 180ms threshold");
+    });
+
+    // Set up hard deadline callback for RTOS timer
+    deadline_enforcer_.setHardDeadlineCallback([this]() {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+            "SR-FCC-06 VIOLATION: Hard deadline exceeded. System entering safe state.");
+    });
+
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                "Redundancy Manager initialized successfully with " +
-               std::to_string(num_channels) + " channels and enhanced transient monitoring");
+               std::to_string(num_channels) + " channels, enhanced transient monitoring, " +
+               "and SR-FCC-06 real time deadline enforcement");
     return StatusCode::OK;
 }
 
@@ -1226,28 +1259,61 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
     // Perform bumpless transfer if commands are too different
     ControlCommands final_commands = to_commands;
     if (found_from && failover_state_.command_deviation_at_failover > TRANSIENT_DISRUPTION_THRESHOLD) {
-        // Perform smooth transition with transient monitoring
+        // Perform smooth transition with transient monitoring and deadline enforcement
         auto transition_start = std::chrono::steady_clock::now();
         ControlCommands current_commands = from_commands;
-        
-        // Smooth transition loop
+
+        // Create deadline enforcement guard for SR-FCC-06 compliance
+        DeadlineEnforcementGuard deadline_guard(deadline_enforcer_, from_channel, to_channel,
+            "Bumpless transfer " + std::to_string(from_channel) + " -> " + std::to_string(to_channel));
+
+        bool emergency_completed = false;
+
+        // Smooth transition loop with real time deadline enforcement
         while (true) {
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - transition_start).count();
-            
-            if (elapsed >= BUMPLESS_TRANSFER_TIME_MS) {
+
+            // SR-FCC-06: Check deadline before continuing loop iteration
+            auto deadline_result = deadline_guard.check();
+
+            if (deadline_result.action == DeadlineAction::ABORT_AND_ESCALATE) {
+                // Deadline exceeded: perform immediate switch and log violation
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "SR-FCC-06 VIOLATION: Bumpless transfer aborted at " +
+                    std::to_string(deadline_result.elapsed_ms) + "ms. Immediate switch.");
                 current_commands = to_commands;
                 transient_analyzer_.updateTransientRecording(current_commands);
                 break;
             }
-            
+
+            if (deadline_result.action == DeadlineAction::EMERGENCY_COMPLETE) {
+                // Emergency threshold (180ms): bypass remaining bumpless transfer
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                    "SR-FCC-06: Emergency completion at " +
+                    std::to_string(deadline_result.elapsed_ms) + "ms. " +
+                    "Remaining: " + std::to_string(deadline_result.remaining_ms) + "ms");
+                current_commands = performEmergencyChannelSwitch(
+                    from_channel, to_channel, current_commands, to_commands);
+                transient_analyzer_.updateTransientRecording(current_commands);
+                emergency_completed = true;
+                break;
+            }
+
+            if (elapsed >= BUMPLESS_TRANSFER_TIME_MS) {
+                current_commands = to_commands;
+                transient_analyzer_.updateTransientRecording(current_commands);
+                deadline_guard.markSuccess();
+                break;
+            }
+
             // Calculate interpolated commands
             current_commands = performBumplessTransfer(from_commands, to_commands, transition_start);
 
             // Update all monitoring components
             transient_analyzer_.updateTransientRecording(current_commands);
 
-            // Perform real-time validation
+            // Perform real time validation
             auto validation_results = transient_validator_.validateTransient(current_commands, elapsed);
             if (!transient_validator_.isTransientCompliant()) {
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
@@ -1257,11 +1323,25 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
             // Collect metrics sample
             metrics_collector_.collectSample(current_commands);
 
-            // Small delay to avoid busy loop (would be replaced by actual control loop timing)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            // Adaptive sleep based on deadline proximity
+            // Sleep less when deadline is approaching to improve responsiveness
+            Milliseconds remaining = deadline_guard.remainingMs();
+            Milliseconds sleep_interval = 10.0;
+            if (remaining < 50.0) {
+                sleep_interval = 2.0;
+            } else if (remaining < 100.0) {
+                sleep_interval = 5.0;
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(
+                static_cast<int>(sleep_interval)));
         }
-        
+
         final_commands = current_commands;
+
+        if (!emergency_completed) {
+            deadline_guard.markSuccess();
+        }
         
         // Update transient disruption metrics
         updateTransientDisruptionMetrics(from_commands, final_commands, 
@@ -1641,6 +1721,184 @@ void RedundancyManager::reportChannelFailure(int channel_id, const std::string& 
                   "Channel " + std::to_string(channel_id) + " reported FAILED: " + reason);
 
     updateNormalOperationStatus();
+}
+
+StatusCode RedundancyManager::initializeRTOSTimerSupport(RTOSTimerInterface* timer_interface) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (timer_interface == nullptr) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+            "RTOS timer interface is null. Hardware deadline enforcement disabled.");
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    rtos_timer_interface_ = timer_interface;
+
+    // Reinitialize deadline enforcer with RTOS timer support
+    DeadlineEnforcementConfig config = deadline_enforcer_.getConfig();
+    config.enable_rtos_timer = true;
+
+    deadline_enforcer_.setConfig(config);
+    StatusCode status = deadline_enforcer_.initialize(rtos_timer_interface_);
+
+    if (status == StatusCode::OK) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+            "RTOS timer support enabled for SR-FCC-06 deadline enforcement");
+    } else {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+            "Failed to initialize RTOS timer for deadline enforcement");
+    }
+
+    return status;
+}
+
+bool RedundancyManager::generateDeadlineEnforcementReport(const std::string& output_path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+        "Generating SR-FCC-06 deadline enforcement report at: " + output_path);
+
+    std::string report = deadline_enforcer_.generateComplianceReport();
+
+    std::ofstream file(output_path);
+    if (!file.is_open()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+            "Failed to open file for deadline enforcement report: " + output_path);
+        return false;
+    }
+
+    file << report;
+    file.close();
+
+    auto stats = deadline_enforcer_.getStatistics();
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+        "Deadline enforcement report generated. " +
+        std::to_string(stats.total_failovers) + " failovers, " +
+        std::to_string(stats.deadline_violations) + " violations, " +
+        "Success rate: " + std::to_string(stats.getSuccessRate() * 100.0) + "%");
+
+    return true;
+}
+
+ControlCommands RedundancyManager::performEmergencyChannelSwitch(
+    int from_channel, int to_channel,
+    const ControlCommands& current_commands,
+    const ControlCommands& target_commands) {
+
+    AP_REQUIREMENT_VERIFY("SR-FCC-06",
+        "Emergency channel switch when 200ms deadline is imminent");
+
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+        "Performing emergency channel switch: " + std::to_string(from_channel) +
+        " -> " + std::to_string(to_channel));
+
+    // Calculate the deviation between current and target
+    double elevator_dev = std::abs(target_commands.elevator - current_commands.elevator);
+    double aileron_dev = std::abs(target_commands.aileron - current_commands.aileron);
+    double rudder_dev = std::abs(target_commands.rudder - current_commands.rudder);
+    double throttle_dev = std::abs(target_commands.throttle - current_commands.throttle);
+
+    ControlCommands emergency_commands;
+
+    // If deviation is small enough, switch immediately to target
+    const double IMMEDIATE_SWITCH_THRESHOLD = 1.0;  // 1 degree or 1%
+    if (elevator_dev <= IMMEDIATE_SWITCH_THRESHOLD &&
+        aileron_dev <= IMMEDIATE_SWITCH_THRESHOLD &&
+        rudder_dev <= IMMEDIATE_SWITCH_THRESHOLD &&
+        throttle_dev <= IMMEDIATE_SWITCH_THRESHOLD) {
+
+        emergency_commands = target_commands;
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+            "Emergency switch: Deviation within threshold, immediate switch to target");
+    } else {
+        // Apply rate limiting to prevent SR-FCC-07 violation (2 degree max transient)
+        const double MAX_EMERGENCY_RATE = 2.0;  // 2 degrees maximum
+
+        emergency_commands.elevator = current_commands.elevator;
+        if (elevator_dev > MAX_EMERGENCY_RATE) {
+            double sign = (target_commands.elevator > current_commands.elevator) ? 1.0 : -1.0;
+            emergency_commands.elevator += sign * MAX_EMERGENCY_RATE;
+        } else {
+            emergency_commands.elevator = target_commands.elevator;
+        }
+
+        emergency_commands.aileron = current_commands.aileron;
+        if (aileron_dev > MAX_EMERGENCY_RATE) {
+            double sign = (target_commands.aileron > current_commands.aileron) ? 1.0 : -1.0;
+            emergency_commands.aileron += sign * MAX_EMERGENCY_RATE;
+        } else {
+            emergency_commands.aileron = target_commands.aileron;
+        }
+
+        emergency_commands.rudder = current_commands.rudder;
+        if (rudder_dev > MAX_EMERGENCY_RATE) {
+            double sign = (target_commands.rudder > current_commands.rudder) ? 1.0 : -1.0;
+            emergency_commands.rudder += sign * MAX_EMERGENCY_RATE;
+        } else {
+            emergency_commands.rudder = target_commands.rudder;
+        }
+
+        emergency_commands.throttle = current_commands.throttle;
+        if (throttle_dev > MAX_EMERGENCY_RATE) {
+            double sign = (target_commands.throttle > current_commands.throttle) ? 1.0 : -1.0;
+            emergency_commands.throttle += sign * MAX_EMERGENCY_RATE;
+        } else {
+            emergency_commands.throttle = target_commands.throttle;
+        }
+
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+            "Emergency switch: Rate limited to " + std::to_string(MAX_EMERGENCY_RATE) +
+            " degrees to prevent SR-FCC-07 violation");
+    }
+
+    // Log the emergency completion details
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+        "Emergency switch completed. Commands: E=" +
+        std::to_string(emergency_commands.elevator) + ", A=" +
+        std::to_string(emergency_commands.aileron) + ", R=" +
+        std::to_string(emergency_commands.rudder) + ", T=" +
+        std::to_string(emergency_commands.throttle));
+
+    return emergency_commands;
+}
+
+bool RedundancyManager::checkAndEnforceDeadline(
+    DeadlineEnforcementGuard& deadline_guard,
+    const std::chrono::steady_clock::time_point& transition_start,
+    const ControlCommands& from_commands,
+    const ControlCommands& to_commands,
+    ControlCommands& current_commands) {
+
+    auto result = deadline_guard.check();
+
+    switch (result.action) {
+        case DeadlineAction::CONTINUE:
+            return true;
+
+        case DeadlineAction::WARN_APPROACHING:
+            AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                "Deadline warning: " + std::to_string(result.elapsed_ms) +
+                "ms elapsed, " + std::to_string(result.remaining_ms) + "ms remaining");
+            return true;
+
+        case DeadlineAction::EMERGENCY_COMPLETE:
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                "Emergency completion triggered at " + std::to_string(result.elapsed_ms) + "ms");
+            current_commands = performEmergencyChannelSwitch(
+                failover_state_.active_channel_id,
+                failover_state_.backup_channel_id,
+                current_commands, to_commands);
+            return false;
+
+        case DeadlineAction::ABORT_AND_ESCALATE:
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                "Deadline exceeded at " + std::to_string(result.elapsed_ms) +
+                "ms. Aborting bumpless transfer.");
+            current_commands = to_commands;
+            return false;
+    }
+
+    return true;
 }
 
 } // namespace ap

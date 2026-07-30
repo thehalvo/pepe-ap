@@ -10,6 +10,7 @@
 #include "transient_disruption_validator.h"
 #include "failover_transient_metrics_collector.h"
 #include "transient_disruption_certification_reporter.h"
+#include "failover_deadline_enforcer.h"
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -482,11 +483,32 @@ public:
     const TransientDisruptionCertificationReporter& getCertificationReporter() const { return certification_reporter_; }
 
     /**
+     * @brief Get failover deadline enforcer for SR-FCC-06 compliance
+     * @return Reference to deadline enforcer
+     */
+    const FailoverDeadlineEnforcer& getDeadlineEnforcer() const { return deadline_enforcer_; }
+
+    /**
+     * @brief Initialize RTOS timer support for deadline enforcement
+     * @param timer_interface RTOS timer interface for hardware deadline enforcement
+     * @return StatusCode indicating success or failure
+     * @requirement [SR-FCC-06] Real time 200ms deadline enforcement
+     */
+    StatusCode initializeRTOSTimerSupport(RTOSTimerInterface* timer_interface);
+
+    /**
      * @brief Generate transient disruption certification report
      * @param output_path Path to save the report
      * @return true if report generated successfully
      */
     bool generateTransientCertificationReport(const std::string& output_path);
+
+    /**
+     * @brief Generate deadline enforcement compliance report for SR-FCC-06
+     * @param output_path Path to save the report
+     * @return true if report generated successfully
+     */
+    bool generateDeadlineEnforcementReport(const std::string& output_path);
 
 private:
     /**
@@ -708,6 +730,44 @@ private:
     TransientDisruptionValidator transient_validator_;
     FailoverTransientMetricsCollector metrics_collector_;
     TransientDisruptionCertificationReporter certification_reporter_;
+
+    // SR-FCC-06 Real time deadline enforcement
+    FailoverDeadlineEnforcer deadline_enforcer_;
+    RTOSTimerInterface* rtos_timer_interface_;
+
+    /**
+     * @brief Perform emergency channel switchover when deadline is imminent
+     *
+     * Called by the deadline enforcer when the 180ms emergency threshold
+     * is reached. Bypasses bumpless transfer and performs immediate switch.
+     *
+     * @param from_channel Source channel
+     * @param to_channel Target channel
+     * @param current_commands Current interpolated commands
+     * @param target_commands Target channel commands
+     * @return Final control commands after emergency completion
+     * @requirement [SR-FCC-06] 200ms deadline enforcement
+     */
+    ControlCommands performEmergencyChannelSwitch(
+        int from_channel, int to_channel,
+        const ControlCommands& current_commands,
+        const ControlCommands& target_commands);
+
+    /**
+     * @brief Check and enforce deadline within bumpless transfer loop
+     * @param deadline_guard RAII guard for deadline enforcement
+     * @param transition_start Start time of the bumpless transfer
+     * @param from_commands Source channel commands
+     * @param to_commands Target channel commands
+     * @param current_commands Current interpolated commands (output)
+     * @return True if should continue loop, false if emergency completed
+     */
+    bool checkAndEnforceDeadline(
+        DeadlineEnforcementGuard& deadline_guard,
+        const std::chrono::steady_clock::time_point& transition_start,
+        const ControlCommands& from_commands,
+        const ControlCommands& to_commands,
+        ControlCommands& current_commands);
 
     // Synchronization
     mutable std::mutex mutex_;

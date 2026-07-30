@@ -14,4 +14,6 @@ target_sources(fcc
     enhanced_channel_voting_mechanism.cpp
     transient_disruption_validator.cpp
     channel_synchronization.cpp
+    # SR-FCC-06 Real time 200ms failover deadline enforcement
+    failover_deadline_enforcer.cpp
 )
