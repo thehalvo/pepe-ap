@@ -11,6 +11,7 @@
 #include "failover_transient_metrics_collector.h"
 #include "transient_disruption_certification_reporter.h"
 #include "failover_deadline_enforcer.h"
+#include "common_cause_failure_runtime_detector.h"
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -510,6 +511,45 @@ public:
      */
     bool generateDeadlineEnforcementReport(const std::string& output_path);
 
+    /**
+     * @brief Get the common cause failure runtime detector
+     * @return Reference to the common cause detector
+     * @requirement [CR-SYS-05] Common cause failure analysis for redundant systems
+     */
+    CommonCauseFailureRuntimeDetector& getCommonCauseDetector() { return common_cause_detector_; }
+    const CommonCauseFailureRuntimeDetector& getCommonCauseDetector() const { return common_cause_detector_; }
+
+    /**
+     * @brief Check if common cause failure is suspected based on recent failures
+     * @return true if common cause failure suspected
+     * @requirement [CR-SYS-05] Runtime common cause detection
+     */
+    bool isCommonCauseFailureSuspected() const;
+
+    /**
+     * @brief Update environmental conditions for common cause correlation
+     * @param environmental_data Current environmental sensor data
+     * @param environmental_health Current environmental health status
+     * @requirement [CR-SYS-05] Correlation with environmental factors
+     */
+    void updateEnvironmentalConditionsForCommonCause(
+        const std::vector<EnvironmentalSensorData>& environmental_data,
+        const std::vector<EnvironmentalHealth>& environmental_health);
+
+    /**
+     * @brief Analyze common cause failures and get detected events
+     * @return Vector of detected common cause failure events
+     * @requirement [CR-SYS-05] Real time common cause detection
+     */
+    std::vector<CommonCauseFailureEvent> analyzeCommonCauseFailures();
+
+    /**
+     * @brief Generate common cause failure certification report for CR-SYS-05
+     * @param output_path Path to save the report
+     * @return true if report generated successfully
+     */
+    bool generateCommonCauseCertificationReport(const std::string& output_path);
+
 private:
     /**
      * @brief Cross-check control commands from different channels
@@ -734,6 +774,9 @@ private:
     // SR-FCC-06 Real time deadline enforcement
     FailoverDeadlineEnforcer deadline_enforcer_;
     RTOSTimerInterface* rtos_timer_interface_;
+
+    // CR-SYS-05 Common cause failure runtime detection
+    CommonCauseFailureRuntimeDetector common_cause_detector_;
 
     /**
      * @brief Perform emergency channel switchover when deadline is imminent

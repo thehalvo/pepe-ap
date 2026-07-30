@@ -128,6 +128,10 @@ namespace FCCErrors {
     constexpr ErrorCode SAFE_STATE_RECOVERY_SUCCESS = static_cast<ErrorCode>(3077);
     constexpr ErrorCode SAFE_STATE_UNRECOVERABLE = static_cast<ErrorCode>(3078);
     constexpr ErrorCode SAFE_STATE_CREW_NOTIFICATION_FAILED = static_cast<ErrorCode>(3079);
+    // CR-SYS-05 Common cause failure detection error codes
+    constexpr ErrorCode COMMON_CAUSE_FAILURE_DETECTED = static_cast<ErrorCode>(3080);
+    constexpr ErrorCode COMMON_CAUSE_ANALYSIS_FAILED = static_cast<ErrorCode>(3081);
+    constexpr ErrorCode ENVIRONMENTAL_CORRELATION_DETECTED = static_cast<ErrorCode>(3082);
 }
 
 /**

@@ -14,7 +14,8 @@ RedundancyManager::RedundancyManager()
       last_switch_time_(std::chrono::steady_clock::now()),
       num_channels_(0),
       normal_operation_(true),
-      rtos_timer_interface_(nullptr) {
+      rtos_timer_interface_(nullptr),
+      common_cause_detector_(CommonCauseDetectorFactory::createForDualRedundantFCC()->getConfig()) {
 
     // Initialize failover state
     failover_state_.active_channel_id = -1;
@@ -144,10 +145,47 @@ StatusCode RedundancyManager::initialize(int num_channels) {
             "SR-FCC-06 VIOLATION: Hard deadline exceeded. System entering safe state.");
     });
 
+    // Initialize CR-SYS-05 common cause failure detector
+    if (num_channels >= 3) {
+        // Use triple redundant configuration for triplex systems
+        CommonCauseDetectorConfig triple_config =
+            CommonCauseDetectorFactory::createForTripleRedundantFCC()->getConfig();
+        common_cause_detector_.setConfig(triple_config);
+    }
+
+    StatusCode common_cause_status = common_cause_detector_.initialize();
+    if (common_cause_status != StatusCode::OK && common_cause_status != StatusCode::SUCCESS) {
+        AP_FCC_ERROR(FCCErrors::MONITORING_INITIALIZATION_FAILED,
+                    "Failed to initialize common cause failure detector for CR-SYS-05");
+        return common_cause_status;
+    }
+
+    // Register common cause event callback for alerting
+    common_cause_detector_.registerEventCallback(
+        [this](const CommonCauseFailureEvent& event) {
+            if (event.severity >= CommonCauseSeverity::WARNING) {
+                AP_FCC_WARNING(FCCErrors::COMMON_CAUSE_FAILURE_DETECTED,
+                             "Common cause failure detected: " + event.event_id +
+                             " affecting " + std::to_string(event.channel_failures.size()) +
+                             " channels");
+            }
+        });
+
+    common_cause_detector_.registerAlertCallback(
+        [this](CommonCauseSeverity severity, const std::string& message,
+               const CommonCauseFailureEvent& event) {
+            if (severity >= CommonCauseSeverity::CRITICAL) {
+                AP_FCC_CRITICAL(FCCErrors::COMMON_CAUSE_FAILURE_DETECTED,
+                               "CRITICAL common cause failure: " + message);
+            } else if (severity >= CommonCauseSeverity::WARNING) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, message);
+            }
+        });
+
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                "Redundancy Manager initialized successfully with " +
                std::to_string(num_channels) + " channels, enhanced transient monitoring, " +
-               "and SR-FCC-06 real time deadline enforcement");
+               "SR-FCC-06 real time deadline enforcement, and CR-SYS-05 common cause detection");
     return StatusCode::OK;
 }
 
@@ -1720,6 +1758,10 @@ void RedundancyManager::reportChannelFailure(int channel_id, const std::string& 
     AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                   "Channel " + std::to_string(channel_id) + " reported FAILED: " + reason);
 
+    // CR-SYS-05: Report to common cause failure detector
+    std::vector<std::string> affected_params = {"all_parameters"};
+    common_cause_detector_.reportChannelFailure(channel_id, reason, 1.0, affected_params);
+
     updateNormalOperationStatus();
 }
 
@@ -1899,6 +1941,119 @@ bool RedundancyManager::checkAndEnforceDeadline(
     }
 
     return true;
+}
+
+bool RedundancyManager::isCommonCauseFailureSuspected() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return common_cause_detector_.isCommonCauseSuspected();
+}
+
+void RedundancyManager::updateEnvironmentalConditionsForCommonCause(
+    const std::vector<EnvironmentalSensorData>& environmental_data,
+    const std::vector<EnvironmentalHealth>& environmental_health) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AP_REQUIREMENT_VERIFY("CR-SYS-05",
+        "Update environmental conditions for common cause correlation");
+
+    common_cause_detector_.updateEnvironmentalConditions(
+        environmental_data, environmental_health);
+}
+
+std::vector<CommonCauseFailureEvent> RedundancyManager::analyzeCommonCauseFailures() {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AP_REQUIREMENT_VERIFY("CR-SYS-05",
+        "Analyze common cause failures in redundant channels");
+
+    auto events = common_cause_detector_.analyzeCommonCauseFailures();
+
+    // Log significant events
+    for (const auto& event : events) {
+        if (event.severity >= CommonCauseSeverity::WARNING) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                "Common cause failure event: " + event.event_id +
+                " Type: " + std::to_string(static_cast<int>(event.event_type)) +
+                " Channels affected: " + std::to_string(event.channel_failures.size()) +
+                " Recommendation: " + event.recommended_action);
+        }
+    }
+
+    return events;
+}
+
+bool RedundancyManager::generateCommonCauseCertificationReport(const std::string& output_path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+        "Generating CR-SYS-05 common cause failure certification report at: " + output_path);
+
+    std::string report = common_cause_detector_.generateCertificationReport();
+
+    std::ofstream file(output_path);
+    if (!file.is_open()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+            "Failed to open file for common cause certification report: " + output_path);
+        return false;
+    }
+
+    file << report;
+    file.close();
+
+    auto stats = common_cause_detector_.getStatistics();
+    bool compliant = common_cause_detector_.verifyCRSYS05Compliance();
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+        "Common cause certification report generated. " +
+        std::to_string(stats.common_cause_events_detected) + " events detected, " +
+        "CR-SYS-05 Compliance: " + (compliant ? "PASS" : "FAIL"));
+
+    return true;
+}
+
+bool RedundancyManager::runBuiltInTest() {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+        "Running redundancy manager built in test");
+
+    bool all_pass = true;
+
+    // Test all channels
+    for (size_t i = 0; i < channels_.size(); i++) {
+        auto status = channels_[i]->getStatus();
+        if (status == ChannelStatus::FAILED) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                "Channel " + std::to_string(i) + " is in FAILED state");
+        }
+    }
+
+    // Test common cause detector
+    if (!common_cause_detector_.performBuiltInTest()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+            "Common cause failure detector BIT failed");
+        all_pass = false;
+    }
+
+    // Test CR-SYS-05 compliance
+    if (!common_cause_detector_.verifyCRSYS05Compliance()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+            "CR-SYS-05 compliance verification failed");
+        all_pass = false;
+    }
+
+    // Test transient validator
+    if (!transient_validator_.performBuiltInTest()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+            "Transient validator BIT failed");
+        all_pass = false;
+    }
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+        "Redundancy manager BIT " + std::string(all_pass ? "PASSED" : "FAILED"));
+
+    return all_pass;
 }
 
 } // namespace ap

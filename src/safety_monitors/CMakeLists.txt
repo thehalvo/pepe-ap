@@ -9,6 +9,7 @@ add_library(safety_monitors STATIC
     safety_monitor_coordinator.cpp
     runaway_control_analyzer.cpp
     runaway_mitigation_controller.cpp
+    common_cause_failure_runtime_detector.cpp
 )
 
 # Include directories

@@ -505,6 +505,23 @@ target_link_libraries(test_floating_point_precision
 
 add_test(NAME FloatingPointPrecisionTests COMMAND test_floating_point_precision)
 
+# Test executable for common cause failure runtime detector (CR-SYS-05)
+add_executable(test_common_cause_failure_runtime_detector
+    test_common_cause_failure_runtime_detector.cpp
+)
+
+target_link_libraries(test_common_cause_failure_runtime_detector
+    PRIVATE
+    autopilot_system
+    safety_monitors
+    fcc
+    GTest::gtest_main
+    GTest::gmock
+    pthread
+)
+
+add_test(NAME CommonCauseFailureRuntimeDetectorTests COMMAND test_common_cause_failure_runtime_detector)
+
 # Add HAL tests subdirectory
 add_subdirectory(hal)
 
@@ -537,6 +554,7 @@ set_tests_properties(
     FormalWCETAnalysisTests
     PhysicalChannelSeparationTests
     FloatingPointPrecisionTests
+    CommonCauseFailureRuntimeDetectorTests
     PROPERTIES
     TIMEOUT 30
     LABELS "unit"
