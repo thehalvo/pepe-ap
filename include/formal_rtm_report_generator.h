@@ -32,6 +32,11 @@
 namespace autopilot {
 namespace certification {
 
+using ap::certification::RequirementType;
+using ap::certification::RequirementsTraceabilityMatrix;
+using ap::certification::RequirementRecord;
+using Requirement = ap::certification::RequirementRecord;
+
 /**
  * @enum RTMReportFormat
  * @brief Supported output formats for RTM reports

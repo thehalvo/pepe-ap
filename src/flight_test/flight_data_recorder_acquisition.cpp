@@ -796,7 +796,7 @@ FlightDataRecorderAcquisition::validateDataIntegrity() {
 StatusCode FlightDataRecorderAcquisition::generateQualityReport(const std::string& filepath) {
     std::ofstream file(filepath);
     if (!file.is_open()) {
-        return StatusCode::IO_ERROR;
+        return StatusCode::FILE_ERROR;
     }
 
     auto session = getSessionMetadata();
@@ -873,7 +873,7 @@ StatusCode FlightDataRecorderAcquisition::exportData(const std::string& filepath
 
     std::ofstream file(filepath);
     if (!file.is_open()) {
-        return StatusCode::IO_ERROR;
+        return StatusCode::FILE_ERROR;
     }
 
     if (format == "csv") {
@@ -1050,7 +1050,7 @@ StatusCode FlightDataRecorderAcquisition::detectDataFormat(FDRDataFormat& format
         size_t copy_size = std::min(header.size(), data_buffer_.size());
         std::copy(data_buffer_.begin(), data_buffer_.begin() + copy_size, header.begin());
     } else {
-        return StatusCode::NO_DATA;
+        return StatusCode::ERROR_NOT_FOUND;
     }
 
     // Check for ARINC 717 sync patterns

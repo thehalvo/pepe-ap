@@ -21,8 +21,7 @@ public:
         nav_solution_ = {};
         nav_solution_.integration_state = GPSINSIntegrationState::UNINITIALIZED;
         
-        // Reserve space for IMU buffer
-        imu_buffer_.reserve(imu_buffer_size_);
+        // IMU buffer initialized (std::deque manages its own memory)
     }
     
     bool initialize(const Eigen::Vector3d& initial_position_ecef,

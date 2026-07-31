@@ -40,7 +40,7 @@ public:
                    const Eigen::Vector3d& initial_velocity_ecef,
                    const Eigen::Quaterniond& initial_attitude) {
 
-        AP_LOG_INFO("GPS/INS Validated", "Initializing with position validation and latency tracking");
+        AP_LOG_INFO(ap::Subsystem::SENSOR_INTERFACE, "Initializing with position validation and latency tracking");
 
         // Initialize base integration
         if (!base_integration_.initialize(initial_position_ecef, initial_velocity_ecef, initial_attitude)) {
@@ -223,7 +223,7 @@ public:
         if (performance_monitor_.isPerformanceDegrading()) {
             auto trend = performance_monitor_.getPerformanceTrend();
             if (trend.trending_to_violation) {
-                AP_LOG_WARNING("GPS/INS Validated",
+                AP_LOG_WARNING(ap::Subsystem::SENSOR_INTERFACE,
                     "Performance degrading, estimated time to violation: " +
                     std::to_string(trend.estimated_time_to_violation_s) + "s");
             }
@@ -314,11 +314,11 @@ public:
     }
 
     bool performSelfTest() {
-        AP_LOG_INFO("GPS/INS Validated", "Performing self-test");
+        AP_LOG_INFO(ap::Subsystem::SENSOR_INTERFACE, "Performing self-test");
 
         // Test position validator
         if (!position_validator_.perform_self_test()) {
-            AP_LOG_ERROR("GPS/INS Validated", "Position validator self-test failed");
+            AP_LOG_ERROR(ap::Subsystem::SENSOR_INTERFACE, "Position validator self-test failed");
             return false;
         }
 
@@ -330,11 +330,11 @@ public:
             test_token, "SELF_TEST", ap::SensorPipelineLatency::MeasurementPoint::TOTAL_END_TO_END);
 
         if (test_latency < 9.0 || test_latency > 11.0) {
-            AP_LOG_ERROR("GPS/INS Validated", "Latency tracker self-test failed");
+            AP_LOG_ERROR(ap::Subsystem::SENSOR_INTERFACE, "Latency tracker self-test failed");
             return false;
         }
 
-        AP_LOG_INFO("GPS/INS Validated", "Self-test passed");
+        AP_LOG_INFO(ap::Subsystem::SENSOR_INTERFACE, "Self-test passed");
         return true;
     }
 
@@ -428,16 +428,16 @@ private:
     void setupViolationCallbacks() {
         // Position violation callback
         position_validator_.register_tolerance_violation_callback(
-            [this](const GPSPositionValidationSample& sample) {
-                AP_LOG_WARNING("GPS/INS Validated",
+            [](const GPSPositionValidationSample& sample) {
+                AP_LOG_WARNING(ap::Subsystem::SENSOR_INTERFACE,
                     "Position tolerance violation: " +
                     std::to_string(sample.horizontal_error_m) + "m");
             });
 
         // Latency violation callback
         latency_tracker_.setViolationCallback(
-            [this](const ap::SensorPipelineLatency::LatencyViolation& violation) {
-                AP_LOG_WARNING("GPS/INS Validated",
+            [](const ap::SensorPipelineLatency::LatencyViolation& violation) {
+                AP_LOG_WARNING(ap::Subsystem::SENSOR_INTERFACE,
                     "Latency violation at " + violation.sensor_id + ": " +
                     std::to_string(violation.measured_latency_ms) + "ms");
             });
@@ -485,7 +485,7 @@ private:
         current_metrics_.system_degraded = true;
         current_metrics_.degradation_reason = reason;
 
-        AP_LOG_ERROR("GPS/INS Validated", "System degraded: " + reason);
+        AP_LOG_ERROR(ap::Subsystem::SENSOR_INTERFACE, "System degraded: " + reason);
 
         // Could implement specific degradation handling:
         // - Increase measurement uncertainties

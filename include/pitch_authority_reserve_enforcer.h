@@ -3,7 +3,6 @@
 
 #include "ap_types.h"
 #include "control_laws.h"
-#include "flight_envelope_protection.h"
 #include <chrono>
 #include <deque>
 #include <map>

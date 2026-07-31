@@ -31,7 +31,7 @@ enum class CertificationStandard {
 };
 
 // Development Assurance Level
-enum class DevelopmentAssuranceLevel {
+enum class DesignAssuranceLevel {
     DAL_A,     // Catastrophic - 1e-9 per flight hour
     DAL_B,     // Hazardous - 1e-7 per flight hour
     DAL_C,     // Major - 1e-5 per flight hour
@@ -44,7 +44,7 @@ struct ComplianceRequirement {
     std::string requirement_id;              // E.g., "DO-178C-A-3.1"
     std::string requirement_text;
     CertificationStandard standard;
-    DevelopmentAssuranceLevel dal;
+    DesignAssuranceLevel dal;
 
     // Quantitative limits (if applicable)
     std::optional<double> max_failure_rate_per_million_hours;
@@ -66,7 +66,7 @@ struct ComplianceRequirement {
     // Constructor
     ComplianceRequirement()
         : standard(CertificationStandard::DO_178C),
-          dal(DevelopmentAssuranceLevel::DAL_A),
+          dal(DesignAssuranceLevel::DAL_A),
           requires_mtbf_validation(false),
           requires_weibull_analysis(false),
           requires_trend_analysis(false),
@@ -91,7 +91,7 @@ struct RequirementValidationResult {
 // Component-level compliance assessment
 struct ComponentComplianceAssessment {
     std::string component_type;
-    DevelopmentAssuranceLevel assigned_dal;
+    DesignAssuranceLevel assigned_dal;
 
     // Operational hours validation
     uint64_t accumulated_operational_hours_ms;
@@ -130,7 +130,7 @@ struct ComponentComplianceAssessment {
 
     // Constructor
     ComponentComplianceAssessment()
-        : assigned_dal(DevelopmentAssuranceLevel::DAL_A),
+        : assigned_dal(DesignAssuranceLevel::DAL_A),
           accumulated_operational_hours_ms(0),
           minimum_required_hours_ms(0),
           sufficient_operational_hours(false),
@@ -204,8 +204,8 @@ struct SystemComplianceReport {
           ready_for_production_approval(false) {}
 };
 
-// Certification evidence package
-struct CertificationEvidencePackage {
+// Reliability certification evidence package
+struct ReliabilityCertificationEvidencePackage {
     std::string package_id;
     std::chrono::system_clock::time_point generation_date;
 
@@ -261,10 +261,10 @@ public:
     // Component DAL assignment
     StatusCode assignComponentDAL(
         const std::string& component_type,
-        DevelopmentAssuranceLevel dal
+        DesignAssuranceLevel dal
     );
 
-    DevelopmentAssuranceLevel getComponentDAL(
+    DesignAssuranceLevel getComponentDAL(
         const std::string& component_type
     ) const;
 
@@ -343,7 +343,7 @@ public:
     ) const;
 
     // Certification evidence generation
-    CertificationEvidencePackage generateEvidencePackage(
+    ReliabilityCertificationEvidencePackage generateEvidencePackage(
         const std::string& package_id
     ) const;
 
@@ -393,7 +393,7 @@ private:
     std::map<std::string, std::vector<std::string>> evidence_links_;
 
     // Component DAL assignments
-    std::map<std::string, DevelopmentAssuranceLevel> component_dal_assignments_;
+    std::map<std::string, DesignAssuranceLevel> component_dal_assignments_;
 
     // State
     bool initialized_;
@@ -402,21 +402,21 @@ private:
     std::optional<std::function<void(const std::string&)>> compliance_alert_callback_;
 
     // Helper methods
-    double getMaxFailureRateForDAL(DevelopmentAssuranceLevel dal) const;
+    double getMaxFailureRateForDAL(DesignAssuranceLevel dal) const;
 
-    uint64_t getMinimumHoursForDAL(DevelopmentAssuranceLevel dal) const;
+    uint64_t getMinimumHoursForDAL(DesignAssuranceLevel dal) const;
 
-    double getMinimumMTBFForDAL(DevelopmentAssuranceLevel dal) const;
+    double getMinimumMTBFForDAL(DesignAssuranceLevel dal) const;
 
-    double getMinimumReliabilityForDAL(DevelopmentAssuranceLevel dal) const;
+    double getMinimumReliabilityForDAL(DesignAssuranceLevel dal) const;
 
-    std::string dalToString(DevelopmentAssuranceLevel dal) const;
+    std::string dalToString(DesignAssuranceLevel dal) const;
 
     std::string standardToString(CertificationStandard standard) const;
 
     bool validateAgainstDAL(
         const std::string& component_type,
-        DevelopmentAssuranceLevel dal
+        DesignAssuranceLevel dal
     ) const;
 
     RequirementValidationResult createValidationResult(
@@ -430,7 +430,7 @@ private:
 
 // Utility functions
 std::string certificationStandardToString(CertificationStandard standard);
-std::string developmentAssuranceLevelToString(DevelopmentAssuranceLevel dal);
+std::string developmentAssuranceLevelToString(DesignAssuranceLevel dal);
 
 }  // namespace ap
 

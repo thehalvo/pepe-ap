@@ -8,6 +8,7 @@
 #include <ctime>
 #include <filesystem>
 #include <random>
+#include <openssl/sha.h>
 
 namespace ap {
 namespace hardware {

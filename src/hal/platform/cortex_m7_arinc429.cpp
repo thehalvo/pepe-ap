@@ -675,6 +675,12 @@ private:
     uint32_t channel_id_;
 };
 
+} // namespace cortex_m7
+} // namespace platform
+
+using namespace platform::cortex_m7;
+using namespace platform;
+
 // ============================================================================
 // ARINC 429 Platform Configuration Factory Implementation
 // ============================================================================
@@ -1008,7 +1014,5 @@ std::string ARINC429PlatformConfigFactory::generate_compliance_report(
     return ss.str();
 }
 
-} // namespace cortex_m7
-} // namespace platform
 } // namespace hal
 } // namespace autopilot

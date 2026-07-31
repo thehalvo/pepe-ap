@@ -4,8 +4,24 @@
 #include <sstream>
 #include <iomanip>
 #include <cmath>
+#include <cstring>
 
 namespace ap {
+
+namespace {
+std::string toString(StatusCode code) {
+    switch (code) {
+        case StatusCode::SUCCESS: return "SUCCESS";
+        case StatusCode::ERROR_GENERAL: return "ERROR_GENERAL";
+        case StatusCode::ERROR_TIMEOUT: return "ERROR_TIMEOUT";
+        case StatusCode::NOT_INITIALIZED: return "NOT_INITIALIZED";
+        case StatusCode::FAILURE: return "FAILURE";
+        case StatusCode::FILE_WRITE_ERROR: return "FILE_WRITE_ERROR";
+        case StatusCode::FILE_READ_ERROR: return "FILE_READ_ERROR";
+        default: return "UNKNOWN_STATUS_" + std::to_string(static_cast<int>(code));
+    }
+}
+} // anonymous namespace
 
 // Standard FDR parameter definitions
 namespace FDRStandardParameters {
@@ -93,7 +109,7 @@ StatusCode StandardFlightDataRecorderInterface::initialize(const FDRInterfaceCon
     std::lock_guard<std::mutex> lock(frame_mutex_);
     
     if (initialized_) {
-        LOG_WARNING("FDR interface already initialized");
+        Logger::warning("FDR interface already initialized");
         return StatusCode::ALREADY_INITIALIZED;
     }
     
@@ -111,13 +127,13 @@ StatusCode StandardFlightDataRecorderInterface::initialize(const FDRInterfaceCon
         
         arinc629_ = avionics::createARINC629Interface(arinc629_config);
         if (!arinc629_) {
-            LOG_ERROR("Failed to create ARINC 629 interface");
-            return StatusCode::INITIALIZATION_FAILED;
+            Logger::error("Failed to create ARINC 629 interface");
+            return StatusCode::NOT_INITIALIZED;
         }
         
         StatusCode status = arinc629_->initialize();
         if (status != StatusCode::SUCCESS) {
-            LOG_ERROR("Failed to initialize ARINC 629 interface: " + toString(status));
+            Logger::error("Failed to initialize ARINC 629 interface: " + toString(status));
             return status;
         }
     } else {
@@ -130,13 +146,13 @@ StatusCode StandardFlightDataRecorderInterface::initialize(const FDRInterfaceCon
         
         arinc429_ = avionics::createARINC429Interface(arinc429_config);
         if (!arinc429_) {
-            LOG_ERROR("Failed to create ARINC 429 interface");
-            return StatusCode::INITIALIZATION_FAILED;
+            Logger::error("Failed to create ARINC 429 interface");
+            return StatusCode::NOT_INITIALIZED;
         }
         
         StatusCode status = arinc429_->initialize();
         if (status != StatusCode::SUCCESS) {
-            LOG_ERROR("Failed to initialize ARINC 429 interface: " + toString(status));
+            Logger::error("Failed to initialize ARINC 429 interface: " + toString(status));
             return status;
         }
     }
@@ -179,7 +195,7 @@ StatusCode StandardFlightDataRecorderInterface::initialize(const FDRInterfaceCon
     recording_ = true;
     healthy_ = true;
     
-    LOG_INFO("FDR interface initialized successfully with " + config.fdr_bus_type);
+    Logger::info("FDR interface initialized successfully with " + config.fdr_bus_type);
     return StatusCode::SUCCESS;
 }
 
@@ -215,7 +231,7 @@ StatusCode StandardFlightDataRecorderInterface::shutdown() {
     
     initialized_ = false;
     
-    LOG_INFO("FDR interface shut down");
+    Logger::info("FDR interface shut down");
     return StatusCode::SUCCESS;
 }
 
@@ -228,24 +244,24 @@ StatusCode StandardFlightDataRecorderInterface::registerParameter(const FDRParam
     
     // Validate parameter
     if (parameter.parameter_id == 0) {
-        LOG_ERROR("Invalid parameter ID: 0");
+        Logger::error("Invalid parameter ID: 0");
         return StatusCode::INVALID_PARAMETER;
     }
     
     if (parameter.bits > 32) {
-        LOG_ERROR("Parameter bits exceeds 32: " + parameter.name);
+        Logger::error("Parameter bits exceeds 32: " + parameter.name);
         return StatusCode::INVALID_PARAMETER;
     }
     
     // Check for duplicate
     if (registered_params_.find(parameter.parameter_id) != registered_params_.end()) {
-        LOG_WARNING("Parameter already registered: " + std::to_string(parameter.parameter_id));
+        Logger::warning("Parameter already registered: " + std::to_string(parameter.parameter_id));
         return StatusCode::ALREADY_EXISTS;
     }
     
     registered_params_[parameter.parameter_id] = parameter;
     
-    LOG_INFO("Registered FDR parameter: " + parameter.name + 
+    Logger::info("Registered FDR parameter: " + parameter.name + 
              " (ID: " + std::to_string(parameter.parameter_id) + ")");
     
     return StatusCode::SUCCESS;
@@ -268,7 +284,7 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
     // Find parameter definition
     auto param_it = registered_params_.find(parameter_id);
     if (param_it == registered_params_.end()) {
-        LOG_ERROR("Unregistered parameter ID: " + std::to_string(parameter_id));
+        Logger::error("Unregistered parameter ID: " + std::to_string(parameter_id));
         return StatusCode::INVALID_PARAMETER;
     }
     
@@ -276,7 +292,7 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
     
     // Validate value range
     if (value < param.min_value || value > param.max_value) {
-        LOG_WARNING("Parameter value out of range: " + param.name + 
+        Logger::warning("Parameter value out of range: " + param.name + 
                    " = " + std::to_string(value));
         // Clamp to valid range
         value = std::clamp(value, static_cast<double>(param.min_value), 
@@ -320,7 +336,7 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
         uint32_t encoded_value;
         StatusCode status = encodeParameter(param, value, encoded_value);
         if (status != StatusCode::SUCCESS) {
-            LOG_ERROR("Failed to encode parameter: " + param.name);
+            Logger::error("Failed to encode parameter: " + param.name);
             return status;
         }
         
@@ -331,7 +347,7 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
             // Frame full, transmit and start new one
             status = transmitFrame();
             if (status != StatusCode::SUCCESS) {
-                LOG_ERROR("Failed to transmit full frame");
+                Logger::error("Failed to transmit full frame");
                 return status;
             }
             
@@ -361,7 +377,7 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
         
         if (latency > config_.max_latency) {
             metrics_.timing_compliant = false;
-            LOG_WARNING("FDR recording latency exceeded maximum: " + 
+            Logger::warning("FDR recording latency exceeded maximum: " + 
                        std::to_string(latency.count()) + "us");
         }
     }
@@ -387,7 +403,7 @@ StatusCode StandardFlightDataRecorderInterface::recordParameters(
         // Find parameter definition
         auto param_it = registered_params_.find(param_id);
         if (param_it == registered_params_.end()) {
-            LOG_WARNING("Skipping unregistered parameter: " + std::to_string(param_id));
+            Logger::warning("Skipping unregistered parameter: " + std::to_string(param_id));
             continue;
         }
         
@@ -435,7 +451,7 @@ StatusCode StandardFlightDataRecorderInterface::recordCertificationData(
                 {{"test_id", cert_data.test_id},
                  {"dal_level", cert_data.certification_level}});
     
-    LOG_INFO("Recorded certification data: " + cert_data.test_id);
+    Logger::info("Recorded certification data: " + cert_data.test_id);
     return StatusCode::SUCCESS;
 }
 
@@ -480,7 +496,7 @@ StatusCode StandardFlightDataRecorderInterface::recordEvent(
         transmitFrame();
     }
     
-    LOG_INFO("Recorded FDR event: " + event_msg.str());
+    Logger::info("Recorded FDR event: " + event_msg.str());
     return StatusCode::SUCCESS;
 }
 
@@ -501,7 +517,7 @@ StatusCode StandardFlightDataRecorderInterface::transmitFrame() {
     
     // Validate frame before transmission
     if (!validateFrame(current_frame_)) {
-        LOG_ERROR("Frame validation failed before transmission");
+        Logger::error("Frame validation failed before transmission");
         {
             std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
             metrics_.transmission_errors++;
@@ -514,13 +530,16 @@ StatusCode StandardFlightDataRecorderInterface::transmitFrame() {
     auto start_time = std::chrono::steady_clock::now();
     
     if (arinc629_) {
-        // Transmit via ARINC 629 (high-speed)
-        avionics::ARINC629Frame frame;
-        frame.data.resize(FDRFrame::FRAME_SIZE);
-        std::copy(current_frame_.data.begin(), current_frame_.data.end(), 
-                 frame.data.begin());
-        
-        status = arinc629_->transmitFrame(frame);
+        // Transmit via ARINC 629 using message interface
+        avionics::ARINC629Message message;
+        message.header.message_id = static_cast<uint16_t>(avionics::ARINC629MessageID::FCC_STATUS);
+        message.header.data_length = static_cast<uint8_t>(std::min(
+            static_cast<size_t>(current_word_ * sizeof(uint32_t)),
+            static_cast<size_t>(avionics::ARINC629Message::MAX_DATA_LENGTH)));
+        std::memcpy(message.data.data(), current_frame_.data.data(),
+                   message.header.data_length);
+
+        status = arinc629_->transmitMessage(message);
     } else if (arinc429_) {
         // Transmit via ARINC 429 (word by word)
         for (size_t i = 0; i < current_word_; ++i) {
@@ -538,7 +557,7 @@ StatusCode StandardFlightDataRecorderInterface::transmitFrame() {
     auto end_time = std::chrono::steady_clock::now();
     
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to transmit FDR frame: " + toString(status));
+        Logger::error("Failed to transmit FDR frame: " + toString(status));
         {
             std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
             metrics_.transmission_errors++;
@@ -582,7 +601,7 @@ StatusCode StandardFlightDataRecorderInterface::performBuiltInTest() {
         return StatusCode::NOT_INITIALIZED;
     }
     
-    LOG_INFO("Starting FDR interface built-in test");
+    Logger::info("Starting FDR interface built-in test");
     
     // Test bus interface
     StatusCode status = StatusCode::SUCCESS;
@@ -593,28 +612,28 @@ StatusCode StandardFlightDataRecorderInterface::performBuiltInTest() {
     }
     
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Bus interface BIT failed: " + toString(status));
+        Logger::error("Bus interface BIT failed: " + toString(status));
         return status;
     }
     
     // Test parameter recording
     status = recordParameter(FDRStandardParameters::ALTITUDE.parameter_id, 5000.0);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Parameter recording test failed: " + toString(status));
+        Logger::error("Parameter recording test failed: " + toString(status));
         return status;
     }
     
     // Test event recording
     status = recordEvent("BIT_TEST", "Built-in test event", 1);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Event recording test failed: " + toString(status));
+        Logger::error("Event recording test failed: " + toString(status));
         return status;
     }
     
     // Test frame transmission
     status = transmitFrame();
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Frame transmission test failed: " + toString(status));
+        Logger::error("Frame transmission test failed: " + toString(status));
         return status;
     }
     
@@ -622,12 +641,12 @@ StatusCode StandardFlightDataRecorderInterface::performBuiltInTest() {
     {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         if (metrics_.transmission_errors > 0) {
-            LOG_ERROR("Transmission errors detected during BIT");
+            Logger::error("Transmission errors detected during BIT");
             return StatusCode::SELF_TEST_FAILED;
         }
     }
     
-    LOG_INFO("FDR interface built-in test passed");
+    Logger::info("FDR interface built-in test passed");
     return StatusCode::SUCCESS;
 }
 
@@ -671,17 +690,19 @@ bool StandardFlightDataRecorderInterface::isHealthy() const {
     return healthy_.load();
 }
 
-StandardFlightDataRecorderInterface::PerformanceMetrics 
+StandardFlightDataRecorderInterface::PerformanceMetrics
 StandardFlightDataRecorderInterface::getPerformanceMetrics() const {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
-    
+
+    PerformanceMetrics result = metrics_;
+
     // Calculate data loss rate
-    if (metrics_.frames_transmitted > 0) {
-        metrics_.data_loss_rate = static_cast<double>(metrics_.transmission_errors) / 
-                                static_cast<double>(metrics_.frames_transmitted);
+    if (result.frames_transmitted > 0) {
+        result.data_loss_rate = static_cast<double>(result.transmission_errors) /
+                                static_cast<double>(result.frames_transmitted);
     }
-    
-    return metrics_;
+
+    return result;
 }
 
 StatusCode StandardFlightDataRecorderInterface::generateComplianceReport(
@@ -689,8 +710,8 @@ StatusCode StandardFlightDataRecorderInterface::generateComplianceReport(
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open compliance report file: " + filepath);
-        return StatusCode::FILE_IO_ERROR;
+        Logger::error("Failed to open compliance report file: " + filepath);
+        return StatusCode::IO_ERROR;
     }
     
     report << "Flight Data Recorder DO-178C Compliance Report\n";
@@ -781,7 +802,7 @@ StatusCode StandardFlightDataRecorderInterface::generateComplianceReport(
     }
     
     report.close();
-    LOG_INFO("Generated FDR compliance report: " + filepath);
+    Logger::info("Generated FDR compliance report: " + filepath);
     return StatusCode::SUCCESS;
 }
 
@@ -831,7 +852,7 @@ StatusCode StandardFlightDataRecorderInterface::buildFrame() {
         // Encode event as series of words
         // Simple encoding: length + ASCII characters packed into words
         uint32_t length = static_cast<uint32_t>(message.length());
-        current_frame_.data[current_word_++] = 0xEVENT000 | (length & 0xFFF);
+        current_frame_.data[current_word_++] = 0xEE000000 | (length & 0xFFF);
         
         // Pack message characters into words (4 chars per word)
         for (size_t i = 0; i < message.length(); i += 4) {
@@ -867,20 +888,20 @@ uint32_t StandardFlightDataRecorderInterface::calculateChecksum(const FDRFrame& 
 bool StandardFlightDataRecorderInterface::validateFrame(const FDRFrame& frame) const {
     // Check sync word
     if (frame.data[0] != 0x5A5A5A5A) {
-        LOG_ERROR("Invalid sync word in FDR frame");
+        Logger::error("Invalid sync word in FDR frame");
         return false;
     }
     
     // Verify frame counter matches
     if (frame.data[1] != frame.frame_counter) {
-        LOG_ERROR("Frame counter mismatch");
+        Logger::error("Frame counter mismatch");
         return false;
     }
     
     // Validate checksum
     uint32_t calculated_checksum = calculateChecksum(frame);
     if (calculated_checksum != frame.checksum) {
-        LOG_ERROR("Frame checksum validation failed");
+        Logger::error("Frame checksum validation failed");
         return false;
     }
     
@@ -895,17 +916,17 @@ void StandardFlightDataRecorderInterface::monitorPerformance() {
     if (elapsed.count() >= 60) { // Check every minute
         // Get bus performance metrics
         if (arinc629_) {
-            auto bus_metrics = arinc629_->getPerformanceMetrics();
+            const auto& bus_metrics = arinc629_->getPerformanceMetrics();
             if (bus_metrics.getErrorRate() > config_.max_data_loss_rate) {
-                LOG_WARNING("ARINC 629 error rate exceeds threshold");
+                Logger::warning("ARINC 629 error rate exceeds threshold");
                 healthy_ = false;
             }
         }
-        
+
         if (arinc429_) {
-            auto bus_metrics = arinc429_->getPerformanceMetrics();
+            const auto& bus_metrics = arinc429_->getPerformanceMetrics();
             if (bus_metrics.getErrorRate() > config_.max_data_loss_rate) {
-                LOG_WARNING("ARINC 429 error rate exceeds threshold");
+                Logger::warning("ARINC 429 error rate exceeds threshold");
                 healthy_ = false;
             }
         }
@@ -921,7 +942,7 @@ void StandardFlightDataRecorderInterface::monitorPerformance() {
                 double actual_frames = static_cast<double>(metrics_.frames_transmitted);
                 
                 if (actual_frames < expected_frames * 0.95) { // 5% tolerance
-                    LOG_WARNING("FDR frame rate below expected");
+                    Logger::warning("FDR frame rate below expected");
                     metrics_.do178c_compliant = false;
                 }
             }

@@ -64,11 +64,11 @@ StatusCode FormalInterferencePreventionFramework::initialize(
     sigemptyset(&sa.sa_mask);
 
     if (sigaction(SIGSEGV, &sa, nullptr) != 0) {
-        return StatusCode::SYSTEM_ERROR;
+        return StatusCode::SYSTEM_FAULT;
     }
 
     if (sigaction(SIGBUS, &sa, nullptr) != 0) {
-        return StatusCode::SYSTEM_ERROR;
+        return StatusCode::SYSTEM_FAULT;
     }
 
     // Register standard tests

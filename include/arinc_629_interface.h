@@ -18,6 +18,17 @@
 
 namespace avionics {
 
+using ap::StatusCode;
+using ap::Feet;
+using ap::Degrees;
+using ap::Knots;
+using ap::AircraftState;
+using ap::SensorData;
+
+struct AutopilotCommands;
+struct SystemStatus;
+struct WarningData;
+
 struct ARINC629Message {
     static constexpr uint16_t MAX_DATA_LENGTH = 256;
     static constexpr uint16_t MIN_DATA_LENGTH = 1;
@@ -130,11 +141,13 @@ enum class ARINC629Priority : uint8_t {
 
 struct ARINC629MessageHandler {
     std::function<void(const ARINC629Message&)> handler;
-    ARINC629Priority priority;
+    ARINC629Priority priority{ARINC629Priority::NORMAL};
     std::chrono::milliseconds max_age{1000};
     std::chrono::steady_clock::time_point last_received;
     bool is_critical{false};
-    
+
+    ARINC629MessageHandler() = default;
+
     ARINC629MessageHandler(std::function<void(const ARINC629Message&)> h,
                           ARINC629Priority prio = ARINC629Priority::NORMAL,
                           std::chrono::milliseconds age = std::chrono::milliseconds{1000},
@@ -229,9 +242,9 @@ public:
                                  std::chrono::microseconds new_period);
     
     // High-level data transmission methods
-    StatusCode transmitFlightControlData(const AircraftState& state);
+    StatusCode transmitFlightControlData(const ap::AircraftState& state);
     StatusCode transmitAutopilotCommands(const AutopilotCommands& commands);
-    StatusCode transmitSensorData(const SensorData& sensor_data);
+    StatusCode transmitSensorData(const ap::SensorData& sensor_data);
     StatusCode transmitSystemStatus(const SystemStatus& status);
     StatusCode transmitWarningData(const WarningData& warnings);
     
@@ -364,7 +377,7 @@ public:
     
 private:
     ARINC629Interface::Config config_;
-    std::mutex bus_mutex_;
+    mutable std::mutex bus_mutex_;
     std::chrono::steady_clock::time_point last_transmission_;
     std::chrono::microseconds total_transmission_time_{0};
     std::chrono::steady_clock::time_point cycle_start_;
@@ -398,15 +411,15 @@ std::unique_ptr<ARINC629Interface> createARINC629Interface(const ARINC629Interfa
 
 // Utility functions for common message types
 namespace arinc629_utils {
-    ARINC629Message createFlightControlMessage(const AircraftState& state);
+    ARINC629Message createFlightControlMessage(const ap::AircraftState& state);
     ARINC629Message createAutopilotMessage(const AutopilotCommands& commands);
-    ARINC629Message createSensorDataMessage(const SensorData& sensor_data);
+    ARINC629Message createSensorDataMessage(const ap::SensorData& sensor_data);
     ARINC629Message createSystemStatusMessage(const SystemStatus& status);
     ARINC629Message createWarningMessage(const WarningData& warnings);
     
-    AircraftState parseFlightControlMessage(const ARINC629Message& message);
+    ap::AircraftState parseFlightControlMessage(const ARINC629Message& message);
     AutopilotCommands parseAutopilotMessage(const ARINC629Message& message);
-    SensorData parseSensorDataMessage(const ARINC629Message& message);
+    ap::SensorData parseSensorDataMessage(const ARINC629Message& message);
     SystemStatus parseSystemStatusMessage(const ARINC629Message& message);
     WarningData parseWarningMessage(const ARINC629Message& message);
     

@@ -21,10 +21,10 @@ DO178CDecisionCoverageTool* DO178CDecisionCoverageTool::instance_ = nullptr;
 DO178CDecisionCoverageTool::DO178CDecisionCoverageTool()
     : collection_active_(false) {
     // Set default DAL thresholds for decision coverage
-    dal_thresholds_[DesignAssuranceLevel::A] = 100.0;  // DAL A requires 100% decision coverage
-    dal_thresholds_[DesignAssuranceLevel::B] = 100.0;  // DAL B requires 100% decision coverage
-    dal_thresholds_[DesignAssuranceLevel::C] = 100.0;  // DAL C requires 100% statement coverage
-    dal_thresholds_[DesignAssuranceLevel::D] = 0.0;    // DAL D has no coverage requirements
+    dal_thresholds_[DesignAssuranceLevel::DAL_A] = 100.0;  // DAL A requires 100% decision coverage
+    dal_thresholds_[DesignAssuranceLevel::DAL_B] = 100.0;  // DAL B requires 100% decision coverage
+    dal_thresholds_[DesignAssuranceLevel::DAL_C] = 100.0;  // DAL C requires 100% statement coverage
+    dal_thresholds_[DesignAssuranceLevel::DAL_D] = 0.0;    // DAL D has no coverage requirements
 
     instance_ = this;
 }
@@ -178,7 +178,7 @@ DecisionPoint DO178CDecisionCoverageTool::extractDecisionPoint(const std::string
     }
 
     // Default DAL level (would be set based on component mapping)
-    dp.dal_level = DesignAssuranceLevel::B;
+    dp.dal_level = DesignAssuranceLevel::DAL_B;
 
     return dp;
 }
@@ -311,15 +311,15 @@ void DO178CDecisionCoverageTool::analyzeConditionCoverage(DecisionCoverageMetric
 void DO178CDecisionCoverageTool::analyzeDALCompliance(DecisionCoverageMetrics& metrics) const {
     // Check DAL A compliance (requires 100% decision coverage)
     metrics.meets_dal_a_decision_requirements =
-        metrics.decision_coverage_percent >= dal_thresholds_[DesignAssuranceLevel::A];
+        metrics.decision_coverage_percent >= dal_thresholds_[DesignAssuranceLevel::DAL_A];
 
     // Check DAL B compliance (requires 100% decision coverage)
     metrics.meets_dal_b_decision_requirements =
-        metrics.decision_coverage_percent >= dal_thresholds_[DesignAssuranceLevel::B];
+        metrics.decision_coverage_percent >= dal_thresholds_[DesignAssuranceLevel::DAL_B];
 
     // Check DAL C compliance (requires statement coverage, but we check decision)
     metrics.meets_dal_c_decision_requirements =
-        metrics.decision_coverage_percent >= dal_thresholds_[DesignAssuranceLevel::C];
+        metrics.decision_coverage_percent >= dal_thresholds_[DesignAssuranceLevel::DAL_C];
 }
 
 double DO178CDecisionCoverageTool::calculateCoveragePercent(size_t covered, size_t total) const {

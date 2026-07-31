@@ -1,62 +1,41 @@
 #include "control_laws.h"
 #include <iostream>
 #include <limits>
+#include <cmath>
 
 namespace ap {
 
-ControlLawManager::ControlLawManager()
-    : pitch_control_law_(std::make_unique<PitchControlLaw>()),
-      roll_control_law_(std::make_unique<RollControlLaw>()),
-      yaw_control_law_(std::make_unique<YawControlLaw>()) {
+ControlLawManager::ControlLawManager(const AircraftConfiguration& config)
+    : aircraft_config_(config)
+    , pitch_control_law_(std::make_unique<PitchControlLaw>(config))
+    , roll_control_law_(std::make_unique<RollControlLaw>(config))
+    , yaw_control_law_(std::make_unique<YawControlLaw>(config))
+    , current_phase_(ControlLawFlightPhase::CRUISE)
+    , last_execution_time_(std::chrono::steady_clock::now()) {
 }
 
-ControlCommands ControlLawManager::executeAll(const AircraftState& state, AutopilotMode mode) {
-    // Check validity of the aircraft state
-    bool pitch_valid = pitch_control_law_->isValid(state);
-    bool roll_valid = roll_control_law_->isValid(state);
-    bool yaw_valid = yaw_control_law_->isValid(state);
-    
-    // Execute each control law to get individual commands
-    ControlCommands pitch_commands;
-    ControlCommands roll_commands;
-    ControlCommands yaw_commands;
-    
-    // Reset commands
+ControlCommands ControlLawManager::executeAll(const AircraftState& state, AutopilotMode mode,
+                                               ControlLawFlightPhase phase, double dt) {
+    current_phase_ = phase;
+
     ControlCommands combined_commands;
-    
-    // Execute pitch control law if valid
-    if (pitch_valid) {
-        pitch_commands = pitch_control_law_->execute(state, mode);
-        combined_commands.elevator = pitch_commands.elevator;
-    } else {
-        // Log warning about invalid pitch control law
-        std::cerr << "Warning: Pitch control law invalid for current state\n";
-        combined_commands.elevator = 0.0; // Neutral elevator
-    }
-    
-    // Execute roll control law if valid
-    if (roll_valid) {
-        roll_commands = roll_control_law_->execute(state, mode);
-        combined_commands.aileron = roll_commands.aileron;
-    } else {
-        // Log warning about invalid roll control law
-        std::cerr << "Warning: Roll control law invalid for current state\n";
-        combined_commands.aileron = 0.0; // Neutral aileron
-    }
-    
-    // Execute yaw control law if valid
-    if (yaw_valid) {
-        yaw_commands = yaw_control_law_->execute(state, mode);
-        combined_commands.rudder = yaw_commands.rudder;
-    } else {
-        // Log warning about invalid yaw control law
-        std::cerr << "Warning: Yaw control law invalid for current state\n";
-        combined_commands.rudder = 0.0; // Neutral rudder
-    }
-    
-    // For now, throttle is not controlled by the autopilot
-    combined_commands.throttle = 0.0;
-    
+
+    ControlCommands pitch_commands = pitch_control_law_->execute(state, mode, phase, dt);
+    combined_commands.elevator = pitch_commands.elevator;
+
+    ControlCommands roll_commands = roll_control_law_->execute(state, mode, phase, dt);
+    combined_commands.aileron = roll_commands.aileron;
+
+    ControlCommands yaw_commands = yaw_control_law_->execute(state, mode, phase, dt);
+    combined_commands.rudder = yaw_commands.rudder;
+
+    applyCrossChannelCoordination(combined_commands, state, phase);
+
+    combined_commands = validateCommands(combined_commands, state);
+
+    previous_commands_ = combined_commands;
+    last_execution_time_ = std::chrono::steady_clock::now();
+
     return combined_commands;
 }
 
@@ -64,6 +43,58 @@ void ControlLawManager::resetAll() {
     pitch_control_law_->reset();
     roll_control_law_->reset();
     yaw_control_law_->reset();
+    previous_commands_ = ControlCommands{};
+}
+
+void ControlLawManager::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) {
+    fep_ = fep;
+}
+
+void ControlLawManager::setSPS(std::shared_ptr<StallProtectionSystem> sps) {
+    sps_ = sps;
+}
+
+void ControlLawManager::setFlightPhase(ControlLawFlightPhase phase) {
+    current_phase_ = phase;
+}
+
+ControlLawFlightPhase ControlLawManager::getFlightPhase() const {
+    return current_phase_;
+}
+
+ControlLawFlightPhase ControlLawManager::determineFlightPhase(const AircraftState& state, AutopilotMode mode) const {
+    if (state.altitude < 100.0 && state.airspeed < 80.0) {
+        return ControlLawFlightPhase::TAKEOFF;
+    }
+
+    if (state.altitude < 1500.0 && state.vertical_speed > 500.0) {
+        return ControlLawFlightPhase::CLIMB;
+    }
+
+    if (state.vertical_speed > 100.0) {
+        return ControlLawFlightPhase::CLIMB;
+    }
+
+    if (state.vertical_speed < -100.0) {
+        return ControlLawFlightPhase::DESCENT;
+    }
+
+    if (mode == AutopilotMode::APPROACH || mode == AutopilotMode::APPROACH_LNAV || mode == AutopilotMode::APPROACH_VNAV) {
+        return ControlLawFlightPhase::APPROACH;
+    }
+
+    if (mode == AutopilotMode::AUTOLAND) {
+        if (state.altitude < 50.0) {
+            return ControlLawFlightPhase::LANDING;
+        }
+        return ControlLawFlightPhase::APPROACH;
+    }
+
+    if (mode == AutopilotMode::GO_AROUND) {
+        return ControlLawFlightPhase::GO_AROUND;
+    }
+
+    return ControlLawFlightPhase::CRUISE;
 }
 
 PitchControlLaw& ControlLawManager::getPitchControlLaw() {
@@ -76,6 +107,67 @@ RollControlLaw& ControlLawManager::getRollControlLaw() {
 
 YawControlLaw& ControlLawManager::getYawControlLaw() {
     return *yaw_control_law_;
+}
+
+ControlCommands ControlLawManager::validateCommands(const ControlCommands& commands, const AircraftState& state) {
+    ControlCommands validated = commands;
+
+    validated.elevator = std::clamp(validated.elevator, -1.0, 1.0);
+    validated.aileron = std::clamp(validated.aileron, -1.0, 1.0);
+    validated.rudder = std::clamp(validated.rudder, -1.0, 1.0);
+    validated.throttle = std::clamp(validated.throttle, 0.0, 1.0);
+
+    if (fep_) {
+        double max_pitch_cmd = 1.0;
+        double min_pitch_cmd = -1.0;
+
+        if (state.angle_of_attack > 12.0) {
+            max_pitch_cmd = std::max(0.0, 1.0 - (state.angle_of_attack - 12.0) / 5.0);
+        }
+
+        validated.elevator = std::clamp(validated.elevator, min_pitch_cmd, max_pitch_cmd);
+    }
+
+    if (checkSaturation(validated)) {
+        double scale = 0.95;
+        if (std::abs(validated.elevator) > 0.95) {
+            validated.elevator *= scale;
+        }
+        if (std::abs(validated.aileron) > 0.95) {
+            validated.aileron *= scale;
+        }
+        if (std::abs(validated.rudder) > 0.95) {
+            validated.rudder *= scale;
+        }
+    }
+
+    return validated;
+}
+
+void ControlLawManager::applyCrossChannelCoordination(ControlCommands& commands, const AircraftState& state, ControlLawFlightPhase phase) {
+    const double turn_coordination_gain = 0.3;
+
+    if (std::abs(commands.aileron) > 0.1 && std::abs(state.attitude.roll) > 5.0) {
+        double coordinated_rudder = turn_coordination_gain * commands.aileron;
+        commands.rudder += coordinated_rudder;
+        commands.rudder = std::clamp(commands.rudder, -1.0, 1.0);
+    }
+
+    if (phase == ControlLawFlightPhase::TAKEOFF || phase == ControlLawFlightPhase::LANDING) {
+        if (std::abs(state.attitude.roll) > 3.0) {
+            double roll_correction = -0.1 * state.attitude.roll / 3.0;
+            commands.aileron += roll_correction;
+            commands.aileron = std::clamp(commands.aileron, -1.0, 1.0);
+        }
+    }
+}
+
+bool ControlLawManager::checkSaturation(const ControlCommands& commands) const {
+    const double saturation_threshold = 0.95;
+
+    return std::abs(commands.elevator) >= saturation_threshold ||
+           std::abs(commands.aileron) >= saturation_threshold ||
+           std::abs(commands.rudder) >= saturation_threshold;
 }
 
 } // namespace ap

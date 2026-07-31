@@ -104,7 +104,7 @@ struct FallbackProcedure {
     std::string rationale;                     // Why this procedure is appropriate
     double max_execution_time_ms;              // Maximum time for procedure execution
     bool requires_pilot_notification;          // Whether crew alert is mandatory
-    DevelopmentAssuranceLevel dal_level;       // DAL for this procedure
+    DesignAssuranceLevel dal_level;       // DAL for this procedure
 
     // Constraints
     double min_confidence_threshold;           // Minimum confidence for fallback data

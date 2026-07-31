@@ -667,7 +667,7 @@ public:
      */
     std::vector<std::string> validateDALCompliance(
         const std::string& component_id,
-        HardwareDAL dal);
+        HardwareDAL dal) const;
 
     /**
      * @brief Get required coverage for DAL

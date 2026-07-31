@@ -163,12 +163,13 @@ struct MonteCarloResults {
     std::vector<std::pair<double, double>> exceedance_curve; // Exceedance probability
     
     // Component-level results
-    std::map<std::string, struct ComponentStats {
-        double mean_time_ms;
-        double max_time_ms;
-        double contribution_percent;
-        uint64_t critical_path_count;
-    }> component_statistics;
+    struct ComponentStats {
+        double mean_time_ms = 0.0;
+        double max_time_ms = 0.0;
+        double contribution_percent = 0.0;
+        uint64_t critical_path_count = 0;
+    };
+    std::map<std::string, ComponentStats> component_statistics;
     
     // Critical path analysis
     struct CriticalPath {
@@ -419,7 +420,7 @@ public:
      */
     static bool runCertificationAnalysis(
         const std::string& component,
-        DevelopmentAssuranceLevel dal,
+        DesignAssuranceLevel dal,
         const std::string& report_dir);
 };
 

@@ -1,32 +1,32 @@
 # Flight Envelope Protection unit tests
 add_executable(fep_test fep_test.cpp)
 target_link_libraries(fep_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     fep_lib
 )
 
 # FEP Safety Allocation unit tests
 add_executable(fep_safety_allocation_test fep_safety_allocation_test.cpp)
 target_link_libraries(fep_safety_allocation_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     fep_lib
 )
 
 # FEP Performance Metrics unit tests
 add_executable(fep_performance_metrics_test fep_performance_metrics_test.cpp)
 target_link_libraries(fep_performance_metrics_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     fep_lib
 )
 
 # FEP Warning Integration unit tests
 add_executable(fep_warning_integration_test fep_warning_integration_test.cpp)
 target_link_libraries(fep_warning_integration_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     fep_lib
     warning_system_lib
 )
@@ -34,32 +34,32 @@ target_link_libraries(fep_warning_integration_test PRIVATE
 # Flight Envelope Calculator unit tests
 add_executable(test_flight_envelope_calculator test_flight_envelope_calculator.cpp)
 target_link_libraries(test_flight_envelope_calculator PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Dynamic Timing Compliance tests (DO-178C)
 add_executable(test_fep_dynamic_timing test_fep_dynamic_timing.cpp)
 target_link_libraries(test_fep_dynamic_timing PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Intervention Logic unit tests
 add_executable(test_fep_intervention_logic test_fep_intervention_logic.cpp)
 target_link_libraries(test_fep_intervention_logic PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Complete System Integration tests
 add_executable(test_fep_complete_system test_fep_complete_system.cpp)
 target_link_libraries(test_fep_complete_system PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
     warning_system
     stall_protection
@@ -68,24 +68,24 @@ target_link_libraries(test_fep_complete_system PRIVATE
 # FEP Recovery Trajectory Optimizer unit tests
 add_executable(test_fep_recovery_trajectory_optimizer test_fep_recovery_trajectory_optimizer.cpp)
 target_link_libraries(test_fep_recovery_trajectory_optimizer PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Dynamic Margin Adjuster unit tests
 add_executable(test_fep_dynamic_margin_adjuster test_fep_dynamic_margin_adjuster.cpp)
 target_link_libraries(test_fep_dynamic_margin_adjuster PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Redundant Monitoring Channels unit tests (SR-FEP-04)
 add_executable(fep_redundant_monitoring_channels_test fep_redundant_monitoring_channels_test.cpp)
 target_link_libraries(fep_redundant_monitoring_channels_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
     sensor_fusion
 )
@@ -93,8 +93,8 @@ target_link_libraries(fep_redundant_monitoring_channels_test PRIVATE
 # FEP Degraded Mode Controller unit tests (SR-FEP-06)
 add_executable(fep_degraded_mode_test fep_degraded_mode_test.cpp)
 target_link_libraries(fep_degraded_mode_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
     sensor_fusion
 )
@@ -102,81 +102,81 @@ target_link_libraries(fep_degraded_mode_test PRIVATE
 # FEP Flight Data Logger unit tests (DR-FEP-03)
 add_executable(fep_flight_data_logger_test fep_flight_data_logger_test.cpp)
 target_link_libraries(fep_flight_data_logger_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     flight_envelope_protection
 )
 
 # Pitch Authority Reserve Enforcer unit tests (FR-FCC-07, DR-FEP-02)
 add_executable(pitch_authority_reserve_enforcer_test pitch_authority_reserve_enforcer_test.cpp)
 target_link_libraries(pitch_authority_reserve_enforcer_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Load Factor Coordinator unit tests (FR-FEP-05, FR-FEP-06, DR-FEP-02)
 add_executable(fep_load_factor_coordinator_test fep_load_factor_coordinator_test.cpp)
 target_link_libraries(fep_load_factor_coordinator_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Pitch Coordinator unit tests (FR-FEP-05, FR-FEP-06, FR-FEP-09, DR-FEP-02)
 add_executable(fep_pitch_coordinator_test fep_pitch_coordinator_test.cpp)
 target_link_libraries(fep_pitch_coordinator_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Bank Angle Coordination unit tests
 add_executable(fep_bank_angle_coordination_test fep_bank_angle_coordination_test.cpp)
 target_link_libraries(fep_bank_angle_coordination_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Bank Angle Accuracy Validator unit tests (PR-FEP-04)
 add_executable(fep_bank_angle_accuracy_validator_test fep_bank_angle_accuracy_validator_test.cpp)
 target_link_libraries(fep_bank_angle_accuracy_validator_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Conflict Resolution Specification unit tests
 add_executable(fep_conflict_resolution_specification_test fep_conflict_resolution_specification_test.cpp)
 target_link_libraries(fep_conflict_resolution_specification_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Warning Coordinator unit tests
 add_executable(fep_warning_coordinator_test fep_warning_coordinator_test.cpp)
 target_link_libraries(fep_warning_coordinator_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Configuration Change Interface unit tests (IR-FEP-05)
 add_executable(fep_configuration_change_interface_test fep_configuration_change_interface_test.cpp)
 target_link_libraries(fep_configuration_change_interface_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 
 # FEP Recovery Timeout Enforcement unit tests (PR-FEP-06)
 add_executable(fep_recovery_timeout_test fep_recovery_timeout_test.cpp)
 target_link_libraries(fep_recovery_timeout_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     flight_envelope_protection
 )
 

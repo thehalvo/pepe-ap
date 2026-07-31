@@ -4,7 +4,7 @@
 #include "ap_types.h"
 #include "stall_protection.h"
 #include "aircraft_configuration.h"
-#include "atmospheric_conditions.h"
+#include "wind_estimation.h"
 #include "stall_protection_metrics.h"
 #include "issue_anomaly_tracker.h"
 #include <vector>

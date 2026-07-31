@@ -3,6 +3,7 @@
 #include "aural_alert_system.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
+#include "logger.h"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -25,7 +26,6 @@ CoupledGoAroundSystem::CoupledGoAroundSystem()
     current_control_commands_ = {};
     current_fadec_command_ = {};
     
-    cert_manager_ = std::make_shared<CertificationManager>("CoupledGoAroundSystem", DAL::A);
 }
 
 CoupledGoAroundSystem::~CoupledGoAroundSystem() = default;
@@ -116,8 +116,7 @@ StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const Senso
     
     // Validate timing requirements
     if (!validateTimingRequirements()) {
-        cert_manager_->recordAnomaly("Timing requirement violation", 
-                                    CertificationManager::AnomalyCategory::TIMING);
+        Logger::warning("Timing requirement violation detected");
     }
     
     return StatusCode::SUCCESS;
@@ -161,11 +160,11 @@ StatusCode CoupledGoAroundSystem::activateGoAround(bool pilot_initiated) {
     
     // Record activation
     metrics_.total_activations++;
-    cert_manager_->logEvent("Go-around activated", pilot_initiated ? "Pilot" : "Automatic");
+    Logger::info(std::string("Go-around activated: ") + (pilot_initiated ? "Pilot" : "Automatic"));
     
     // Trigger aural alert if available
     if (aural_alerts_) {
-        aural_alerts_->triggerAlert(AuralAlertType::GO_AROUND);
+        aural_alerts_->triggerCustomAlert("GO_AROUND", AuralAlertPriority::CRITICAL, "GO AROUND");
     }
     
     return StatusCode::SUCCESS;
@@ -186,7 +185,7 @@ StatusCode CoupledGoAroundSystem::deactivateGoAround() {
     transitionToPhase(CoupledGoAroundPhase::INACTIVE);
     
     metrics_.pilot_interventions++;
-    cert_manager_->logEvent("Go-around deactivated", "Pilot intervention");
+    Logger::info("Go-around deactivated: Pilot intervention");
     
     return StatusCode::SUCCESS;
 }
@@ -335,7 +334,7 @@ void CoupledGoAroundSystem::transitionToPhase(CoupledGoAroundPhase new_phase) {
             break;
     }
     
-    cert_manager_->logEvent("Phase transition", status_.status_message);
+    Logger::info("Phase transition: " + status_.status_message);
 }
 
 bool CoupledGoAroundSystem::canTransitionToPhase(CoupledGoAroundPhase new_phase) const {
@@ -401,8 +400,7 @@ void CoupledGoAroundSystem::updateThrustAdvancePhase(const AircraftState& state)
     
     // Timeout check
     if (getPhaseElapsedTime() > config_.max_thrust_response_ms) {
-        cert_manager_->recordAnomaly("Thrust response timeout", 
-                                    CertificationManager::AnomalyCategory::PERFORMANCE);
+        Logger::warning("Thrust response timeout");
     }
 }
 
@@ -588,7 +586,7 @@ void CoupledGoAroundSystem::handleEngineFailure(const AircraftState& state) {
     // Adjust target speed
     status_.target_airspeed_kts = state.airspeed_reference + 10.0; // Less speed increment
     
-    cert_manager_->logEvent("Engine failure detected", "Single engine go-around mode");
+    Logger::info("Engine failure detected: Single engine go-around mode");
 }
 
 void CoupledGoAroundSystem::manageConfiguration(const AircraftState& state) {
@@ -601,17 +599,17 @@ void CoupledGoAroundSystem::manageConfiguration(const AircraftState& state) {
         status_.gear_retraction_commanded = true;
         // Command gear retraction through autopilot interface
         if (autopilot_) {
-            cert_manager_->logEvent("Gear retraction", "Commanded");
+            Logger::info("Gear retraction: Commanded");
         }
     }
-    
+
     // Flap retraction
     if (!status_.flap_retraction_initiated && shouldRetractFlaps(state)) {
         status_.flap_retraction_initiated = true;
         status_.current_flap_position_deg = state.flap_position_deg;
         // Command flap retraction through autopilot interface
         if (autopilot_) {
-            cert_manager_->logEvent("Flap retraction", "Initiated");
+            Logger::info("Flap retraction: Initiated");
         }
     }
 }

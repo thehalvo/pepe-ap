@@ -1,5 +1,5 @@
 #include "hal/hardware_board_compliance_verification.h"
-#include "logging.h"
+#include "logger.h"
 #include "certification.h"
 #include <algorithm>
 #include <fstream>
@@ -999,7 +999,9 @@ HALResult HardwareBoardComplianceVerification::generateComplianceEvidence(
         report << "DO-254 Hardware Board Compliance Verification Report\n";
         report << "====================================================\n\n";
 
-        report << "Verification Date: " << std::chrono::system_clock::now() << "\n";
+        auto now = std::chrono::system_clock::now();
+        auto time_t_now = std::chrono::system_clock::to_time_t(now);
+        report << "Verification Date: " << std::ctime(&time_t_now);
         report << "Total Duration: " << current_report_.total_duration.count() << " ms\n";
         report << "Overall Health Score: " << current_report_.overall_health_score << "%\n";
         report << "DO-254 Compliance Status: " <<

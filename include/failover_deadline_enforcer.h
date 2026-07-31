@@ -2,6 +2,7 @@
 #define FAILOVER_DEADLINE_ENFORCER_H
 
 #include "ap_types.h"
+#include "certification.h"
 #include "rtos_integration_specification.h"
 #include <atomic>
 #include <chrono>

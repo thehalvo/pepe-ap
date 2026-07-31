@@ -222,6 +222,22 @@ namespace HardwareErrors {
 /**
  * @brief Configuration system specific error codes
  */
+/**
+ * @brief RTOS specific error codes
+ */
+namespace RTOSErrors {
+    constexpr ErrorCode RTOS_DEADLINE_MISS = static_cast<ErrorCode>(10000);
+    constexpr ErrorCode RTOS_TASK_BLOCKED = static_cast<ErrorCode>(10001);
+    constexpr ErrorCode RTOS_STACK_OVERFLOW = static_cast<ErrorCode>(10002);
+    constexpr ErrorCode RTOS_SCHEDULING_ERROR = static_cast<ErrorCode>(10003);
+    constexpr ErrorCode RTOS_MEMORY_ALLOCATION_FAILED = static_cast<ErrorCode>(10004);
+    constexpr ErrorCode RTOS_TASK_CREATION_FAILED = static_cast<ErrorCode>(10005);
+    constexpr ErrorCode RTOS_INITIALIZATION_FAILED = static_cast<ErrorCode>(10006);
+    constexpr ErrorCode RTOS_QUEUE_FULL = static_cast<ErrorCode>(10007);
+    constexpr ErrorCode RTOS_SEMAPHORE_TIMEOUT = static_cast<ErrorCode>(10008);
+    constexpr ErrorCode RTOS_MUTEX_DEADLOCK = static_cast<ErrorCode>(10009);
+}
+
 namespace ConfigErrors {
     constexpr ErrorCode CONFIG_LOAD_FAILED = static_cast<ErrorCode>(9000);
     constexpr ErrorCode PARAMETER_OUT_OF_RANGE = static_cast<ErrorCode>(9001);

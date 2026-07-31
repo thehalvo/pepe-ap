@@ -23,13 +23,42 @@
 #include <optional>
 
 #include "taws_integration.h"
-#include "terrain_database.h"
-#include "certification_manager.h"
+#include "navigation_database.h"
+#include "certification.h"
 #include "sensor_interface.h"
-#include "flight_path_predictor.h"
 
 namespace autopilot {
 namespace gpws {
+
+using ap::StatusCode;
+using ap::certification::CertificationManager;
+using ap::NavigationDatabaseManager;
+
+struct CertificationEvent {
+    std::string event_type;
+    std::string description;
+    std::chrono::steady_clock::time_point timestamp;
+};
+
+struct CertificationStatus {
+    bool certified = false;
+    std::string certification_level;
+    std::chrono::steady_clock::time_point last_verification;
+};
+
+struct AircraftPerformanceData {
+    double max_climb_rate_fpm = 3000.0;
+    double max_descent_rate_fpm = 3000.0;
+    double max_bank_angle_deg = 30.0;
+};
+
+struct WindData {
+    double wind_speed_kts = 0.0;
+    double wind_direction_deg = 0.0;
+};
+
+class TerrainDatabase;
+class FlightPathPredictor;
 
 /**
  * @brief TAWS operating modes
@@ -216,9 +245,6 @@ private:
     // Core components
     std::shared_ptr<NavigationDatabaseManager> nav_database_;
     std::shared_ptr<GPWSSystem> gpws_system_;
-    std::unique_ptr<TerrainDatabase> terrain_database_;
-    std::unique_ptr<FlightPathPredictor> flight_path_predictor_;
-    std::unique_ptr<CertificationManager> certification_manager_;
     
     // Current state
     AircraftState current_state_;

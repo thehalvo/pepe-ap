@@ -5,6 +5,8 @@
 #include <deque>
 #include <numeric>
 #include <iomanip>
+#include <iostream>
+#include <algorithm>
 
 namespace ap {
 
@@ -23,8 +25,8 @@ public:
           cumulative_response_time_ms_(0.0),
           tolerance_spec_(CertificationLevel::DAL_A) {
 
-        // Pre-allocate timing history
-        timing_history_.reserve(TIMING_HISTORY_SIZE);
+        // Clear timing history (deque does not support reserve)
+        timing_history_.clear();
 
         // Initialize real-time performance counters
         last_timing_report_ = std::chrono::steady_clock::now();
@@ -122,7 +124,7 @@ public:
                 stats.std_deviation_ms = std::sqrt(variance);
                 
                 // Calculate percentiles
-                std::vector<double> sorted_history = timing_history_;
+                std::vector<double> sorted_history(timing_history_.begin(), timing_history_.end());
                 std::sort(sorted_history.begin(), sorted_history.end());
                 
                 size_t idx_95 = static_cast<size_t>(0.95 * sorted_history.size());

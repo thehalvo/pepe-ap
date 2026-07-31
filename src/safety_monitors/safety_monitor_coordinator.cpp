@@ -53,7 +53,7 @@ void SafetyMonitorCoordinator::setMaintenanceComputer(
     maintenance_computer_ = maint;
 }
 
-void SafetyMonitorCoordinator::update(double dt) {
+void SafetyMonitorCoordinator::update([[maybe_unused]] double dt) {
     auto now = std::chrono::steady_clock::now();
     
     // Check all monitors
@@ -85,12 +85,15 @@ void SafetyMonitorCoordinator::update(double dt) {
         
         // Send to maintenance computer if enabled
         if (config_.enable_maintenance_interface && maintenance_computer_) {
-            MaintenanceAlert maint_alert;
-            maint_alert.system = "SAFETY_MONITOR";
-            maint_alert.severity = (current_status_ == SystemSafetyStatus::NORMAL) ? 
-                                  MaintenanceSeverity::INFO : MaintenanceSeverity::WARNING;
-            maint_alert.message = "System health report generated";
-            maintenance_computer_->reportAlert(maint_alert);
+            MaintenanceMessage maint_msg;
+            maint_msg.message_id = "SAFETY_MONITOR_HEALTH";
+            maint_msg.type = MaintenanceMessageType::SYSTEM_STATUS;
+            maint_msg.priority = (current_status_ == SystemSafetyStatus::NORMAL) ?
+                                 MaintenancePriority::ROUTINE : MaintenancePriority::ADVISORY;
+            maint_msg.description = "System health report generated";
+            maint_msg.ata_chapter = "22";
+            maint_msg.active = true;
+            maintenance_computer_->reportFault(maint_msg);
         }
     }
     
@@ -156,7 +159,7 @@ SystemHealthReport SafetyMonitorCoordinator::getHealthReport() const {
         
         // Collect maintenance items
         auto maint_required = actuator_monitor_->getMaintenanceRequired();
-        for (const auto& actuator : maint_required) {
+        for ([[maybe_unused]] const auto& actuator : maint_required) {
             report.maintenance_items.push_back("Actuator maintenance required");
         }
     }
@@ -323,7 +326,7 @@ std::vector<std::string> SafetyMonitorCoordinator::getMaintenanceRequirements() 
     
     if (actuator_monitor_) {
         auto actuator_maint = actuator_monitor_->getMaintenanceRequired();
-        for (const auto& actuator : actuator_maint) {
+        for ([[maybe_unused]] const auto& actuator : actuator_maint) {
             requirements.push_back("Actuator maintenance required");
         }
     }
@@ -641,17 +644,14 @@ void SafetyMonitorCoordinator::deduplicateAlerts() {
     }
 }
 
-void SafetyMonitorCoordinator::logSafetyEvent(const std::string& event, 
-                                              const std::string& severity) {
-    // In real implementation, log to appropriate systems
+void SafetyMonitorCoordinator::logSafetyEvent([[maybe_unused]] const std::string& event,
+                                              [[maybe_unused]] const std::string& severity) {
 }
 
-void SafetyMonitorCoordinator::sendCrewAlert(const SafetyAlert& alert) {
-    // In real implementation, interface with crew alerting system
-    // This would trigger appropriate visual/aural alerts in cockpit
+void SafetyMonitorCoordinator::sendCrewAlert([[maybe_unused]] const SafetyAlert& alert) {
 }
 
-void SafetyMonitorCoordinator::recordAlert(const SafetyAlert& alert) {
+void SafetyMonitorCoordinator::recordAlert([[maybe_unused]] const SafetyAlert& alert) {
     if (fdr_) {
         // Format alert for flight data recorder
         // In real implementation, this would follow specific FDR format

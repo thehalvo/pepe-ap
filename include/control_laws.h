@@ -49,6 +49,7 @@ struct ControlGains {
     double integral = 0.1;
     double derivative = 0.5;
     double feed_forward = 0.0;
+    double max_integral = 10.0;
 };
 
 /**

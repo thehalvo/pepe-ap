@@ -428,8 +428,9 @@ std::chrono::system_clock::time_point QuickAccessRecorderSimDriver::getLastOfflo
 bool QuickAccessRecorderSimDriver::exportMaintenanceReport(const std::string& flight_number,
                                                           QARDataFormat format,
                                                           std::function<void(const uint8_t*, size_t)> data_callback) {
+    (void)format;
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     // Find the flight
     auto it = std::find_if(stored_flights_.begin(), stored_flights_.end(),
                           [&](const SimulatedFlight& f) { return f.flight_number == flight_number; });
@@ -480,8 +481,9 @@ bool QuickAccessRecorderSimDriver::exportMaintenanceReport(const std::string& fl
 
 bool QuickAccessRecorderSimDriver::exportExceedanceReport(const QARQueryParams& params,
                                                          std::function<void(const uint8_t*, size_t)> data_callback) {
+    (void)params;
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     std::stringstream report;
     report << "Exceedance Report\n";
     report << "=================\n\n";
@@ -557,8 +559,9 @@ bool QuickAccessRecorderSimDriver::purgeOldData(std::chrono::system_clock::time_
 }
 
 bool QuickAccessRecorderSimDriver::backupToExternalStorage(const std::string& backup_path) {
+    (void)backup_path;
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     // Simulate backup operation
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     

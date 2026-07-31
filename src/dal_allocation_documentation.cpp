@@ -84,8 +84,8 @@ DesignAssuranceLevel DALAllocationDocumentation::deriveDALFromFailureConditions(
         return getHighestDALFromFailureConditions(element_fc_ids);
 
     } catch (const std::exception& e) {
-        Logger::warn("Could not derive DAL for element " + element_id + ": " + e.what());
-        return DesignAssuranceLevel::E; // Default to lowest if not found
+        Logger::warning("Could not derive DAL for element " + element_id + ": " + e.what());
+        return DesignAssuranceLevel::DAL_E; // Default to lowest if not found
     }
 }
 
@@ -107,7 +107,7 @@ bool DALAllocationDocumentation::validateDALAllocation(const std::string& elemen
 
         // Check if allocated DAL is at least as stringent as derived DAL
         if (element.allocated_dal > derived_dal) {
-            Logger::warn("Element " + element_id + " has insufficient DAL allocation");
+            Logger::warning("Element " + element_id + " has insufficient DAL allocation");
             return false;
         }
 
@@ -115,7 +115,7 @@ bool DALAllocationDocumentation::validateDALAllocation(const std::string& elemen
         if (require_justification_) {
             auto it = justifications_.find(element_id);
             if (it == justifications_.end()) {
-                Logger::warn("Element " + element_id + " lacks DAL justification");
+                Logger::warning("Element " + element_id + " lacks DAL justification");
                 return false;
             }
         }
@@ -310,7 +310,7 @@ std::vector<DALObjectiveMapping> DALAllocationDocumentation::getApplicableObject
         return getObjectivesForDAL(element.allocated_dal, standard);
 
     } catch (const std::exception& e) {
-        Logger::warn("Could not get objectives for element " + element_id + ": " + e.what());
+        Logger::warning("Could not get objectives for element " + element_id + ": " + e.what());
         return std::vector<DALObjectiveMapping>();
     }
 }
@@ -803,8 +803,8 @@ bool DALAllocationDocumentation::generateDO178CComplianceMatrix(const std::strin
     file << "Generated: " << generateTimestamp() << "\n\n";
 
     // Generate matrix for each DAL
-    for (auto dal : {DesignAssuranceLevel::A, DesignAssuranceLevel::B,
-                     DesignAssuranceLevel::C, DesignAssuranceLevel::D}) {
+    for (auto dal : {DesignAssuranceLevel::DAL_A, DesignAssuranceLevel::DAL_B,
+                     DesignAssuranceLevel::DAL_C, DesignAssuranceLevel::DAL_D}) {
 
         file << "\nDAL " << dalToString(dal) << " OBJECTIVES\n";
         file << std::string(20 + dalToString(dal).length(), '-') << "\n\n";
@@ -858,8 +858,8 @@ bool DALAllocationDocumentation::generateDO178CComplianceMatrix(const std::strin
     file << "---------|-----|-------------------|------------------\n";
 
     for (auto standard : {"DO-178C", "DO-254"}) {
-        for (auto dal : {DesignAssuranceLevel::A, DesignAssuranceLevel::B,
-                         DesignAssuranceLevel::C, DesignAssuranceLevel::D}) {
+        for (auto dal : {DesignAssuranceLevel::DAL_A, DesignAssuranceLevel::DAL_B,
+                         DesignAssuranceLevel::DAL_C, DesignAssuranceLevel::DAL_D}) {
 
             auto objectives = getObjectivesForDAL(dal, standard);
             int with_independence = 0;
@@ -1157,7 +1157,7 @@ bool DALAllocationDocumentation::validateDALCompleteness() const {
         auto elements = integration_->getSystemArchitecture();
         for (const auto& element : elements) {
             if (justifications_.find(element.element_id) == justifications_.end()) {
-                Logger::warn("Element " + element.element_id + " lacks DAL justification");
+                Logger::warning("Element " + element.element_id + " lacks DAL justification");
                 return false;
             }
         }
@@ -1166,7 +1166,7 @@ bool DALAllocationDocumentation::validateDALCompleteness() const {
     // Check all elements are verified
     auto unverified = getUnverifiedElements();
     if (!unverified.empty()) {
-        Logger::warn(std::to_string(unverified.size()) + " elements are unverified");
+        Logger::warning(std::to_string(unverified.size()) + " elements are unverified");
         return false;
     }
 
@@ -1186,11 +1186,11 @@ std::string DALAllocationDocumentation::generateTimestamp() const {
 
 std::string DALAllocationDocumentation::dalToString(DesignAssuranceLevel dal) const {
     switch (dal) {
-        case DesignAssuranceLevel::A: return "A";
-        case DesignAssuranceLevel::B: return "B";
-        case DesignAssuranceLevel::C: return "C";
-        case DesignAssuranceLevel::D: return "D";
-        case DesignAssuranceLevel::E: return "E";
+        case DesignAssuranceLevel::DAL_A: return "A";
+        case DesignAssuranceLevel::DAL_B: return "B";
+        case DesignAssuranceLevel::DAL_C: return "C";
+        case DesignAssuranceLevel::DAL_D: return "D";
+        case DesignAssuranceLevel::DAL_E: return "E";
         default: return "Unknown";
     }
 }
@@ -1198,7 +1198,7 @@ std::string DALAllocationDocumentation::dalToString(DesignAssuranceLevel dal) co
 DesignAssuranceLevel DALAllocationDocumentation::getHighestDALFromFailureConditions(
     const std::vector<std::string>& fc_ids) const {
 
-    DesignAssuranceLevel highest_dal = DesignAssuranceLevel::E;
+    DesignAssuranceLevel highest_dal = DesignAssuranceLevel::DAL_E;
     auto all_fc = ssa_->getFailureConditions();
 
     for (const auto& fc_id : fc_ids) {
@@ -1208,19 +1208,19 @@ DesignAssuranceLevel DALAllocationDocumentation::getHighestDALFromFailureConditi
 
                 switch (fc.category) {
                     case safety::FailureConditionCategory::CATASTROPHIC:
-                        required_dal = DesignAssuranceLevel::A;
+                        required_dal = DesignAssuranceLevel::DAL_A;
                         break;
                     case safety::FailureConditionCategory::HAZARDOUS:
-                        required_dal = DesignAssuranceLevel::B;
+                        required_dal = DesignAssuranceLevel::DAL_B;
                         break;
                     case safety::FailureConditionCategory::MAJOR:
-                        required_dal = DesignAssuranceLevel::C;
+                        required_dal = DesignAssuranceLevel::DAL_C;
                         break;
                     case safety::FailureConditionCategory::MINOR:
-                        required_dal = DesignAssuranceLevel::D;
+                        required_dal = DesignAssuranceLevel::DAL_D;
                         break;
                     case safety::FailureConditionCategory::NO_SAFETY_EFFECT:
-                        required_dal = DesignAssuranceLevel::E;
+                        required_dal = DesignAssuranceLevel::DAL_E;
                         break;
                 }
 
@@ -1291,19 +1291,19 @@ bool DALAllocationDocumentation::checkDALConsistencyWithInterfaces(const std::st
 
                 switch (req.impact_if_failed) {
                     case safety::FailureConditionCategory::CATASTROPHIC:
-                        required_dal = DesignAssuranceLevel::A;
+                        required_dal = DesignAssuranceLevel::DAL_A;
                         break;
                     case safety::FailureConditionCategory::HAZARDOUS:
-                        required_dal = DesignAssuranceLevel::B;
+                        required_dal = DesignAssuranceLevel::DAL_B;
                         break;
                     case safety::FailureConditionCategory::MAJOR:
-                        required_dal = DesignAssuranceLevel::C;
+                        required_dal = DesignAssuranceLevel::DAL_C;
                         break;
                     case safety::FailureConditionCategory::MINOR:
-                        required_dal = DesignAssuranceLevel::D;
+                        required_dal = DesignAssuranceLevel::DAL_D;
                         break;
                     case safety::FailureConditionCategory::NO_SAFETY_EFFECT:
-                        required_dal = DesignAssuranceLevel::E;
+                        required_dal = DesignAssuranceLevel::DAL_E;
                         break;
                 }
 
@@ -1351,7 +1351,7 @@ void DALAllocationDocumentation::initializeStandardObjectives() {
 
     // DAL A objectives
     objective_mappings_.push_back({
-        DesignAssuranceLevel::A,
+        DesignAssuranceLevel::DAL_A,
         "DO-178C",
         "A-1",
         "Software requirements are accurate and complete",
@@ -1361,7 +1361,7 @@ void DALAllocationDocumentation::initializeStandardObjectives() {
     });
 
     objective_mappings_.push_back({
-        DesignAssuranceLevel::A,
+        DesignAssuranceLevel::DAL_A,
         "DO-178C",
         "A-7",
         "Source code complies with software architecture",
@@ -1372,7 +1372,7 @@ void DALAllocationDocumentation::initializeStandardObjectives() {
 
     // DAL B objectives
     objective_mappings_.push_back({
-        DesignAssuranceLevel::B,
+        DesignAssuranceLevel::DAL_B,
         "DO-178C",
         "A-1",
         "Software requirements are accurate and complete",
@@ -1383,7 +1383,7 @@ void DALAllocationDocumentation::initializeStandardObjectives() {
 
     // DO-254 objectives
     objective_mappings_.push_back({
-        DesignAssuranceLevel::A,
+        DesignAssuranceLevel::DAL_A,
         "DO-254",
         "1",
         "Hardware requirements capture system requirements",
@@ -1416,8 +1416,8 @@ void DALAllocationFactory::addStandardJustifications(DALAllocationDocumentation&
         "JUST-001",
         "FCC-A",
         "Flight Control Computer Channel A",
-        DesignAssuranceLevel::A,
-        DesignAssuranceLevel::A,
+        DesignAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FCC controls primary flight surfaces; loss could be catastrophic",
         {"FCC-FC-001", "FCC-FC-002"},
         {"Dual redundant channels", "Cross-channel monitoring"},
@@ -1436,8 +1436,8 @@ void DALAllocationFactory::addStandardInheritanceRules(DALAllocationDocumentatio
         "INH-001",
         "FCC-A",
         "SENSOR-IF",
-        DesignAssuranceLevel::A,
-        DesignAssuranceLevel::B,
+        DesignAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_B,
         "derived",
         "Sensor interface has lower criticality due to voting logic",
         true
@@ -1503,11 +1503,11 @@ std::map<std::string, double> DALAllocationAnalyzer::analyzeCostImpact(
 
     // Simplified cost model (relative units)
     std::map<DesignAssuranceLevel, double> dal_cost_factor = {
-        {DesignAssuranceLevel::A, 1.0},
-        {DesignAssuranceLevel::B, 0.8},
-        {DesignAssuranceLevel::C, 0.6},
-        {DesignAssuranceLevel::D, 0.4},
-        {DesignAssuranceLevel::E, 0.2}
+        {DesignAssuranceLevel::DAL_A, 1.0},
+        {DesignAssuranceLevel::DAL_B, 0.8},
+        {DesignAssuranceLevel::DAL_C, 0.6},
+        {DesignAssuranceLevel::DAL_D, 0.4},
+        {DesignAssuranceLevel::DAL_E, 0.2}
     };
 
     double total_cost = 0.0;

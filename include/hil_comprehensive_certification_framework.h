@@ -93,7 +93,7 @@ public:
 
         // Certification objectives
         std::vector<std::string> do178c_objectives;
-        DevelopmentAssuranceLevel dal_level = DevelopmentAssuranceLevel::A;
+        DesignAssuranceLevel dal_level = DesignAssuranceLevel::A;
     };
 
 public:
@@ -118,7 +118,7 @@ public:
     /**
      * @brief Run complete DO-178C certification test suite
      */
-    ComprehensiveTestResults runDO178CCertificationSuite(DevelopmentAssuranceLevel dal_level);
+    ComprehensiveTestResults runDO178CCertificationSuite(DesignAssuranceLevel dal_level);
 
     /**
      * @brief Specific certification test suites
@@ -143,7 +143,7 @@ public:
      * @brief Validate results against DO-178C requirements
      */
     bool validateDO178CCompliance(const ComprehensiveTestResults& results,
-                                  DevelopmentAssuranceLevel dal_level);
+                                  DesignAssuranceLevel dal_level);
 
     /**
      * @brief Get fault injection controller for custom scenarios

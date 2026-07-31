@@ -154,7 +154,7 @@ public:
         std::string function_name;           // Function name
         std::string component_name;          // Component name
         double max_allowed_time_ns;          // Maximum allowed execution time in nanoseconds
-        DevelopmentAssuranceLevel dal;       // Development assurance level
+        DesignAssuranceLevel dal;       // Development assurance level
         std::string description;             // Requirement description
         bool enabled;                        // Whether requirement is enabled
     };
@@ -410,7 +410,7 @@ private:
     std::unique_ptr<WCETAnalyzerInterface> createAnalyzer(AnalysisMethod method);
     
     // Internal helper methods
-    double computeSafetyMargin(const std::string& function_name, DevelopmentAssuranceLevel dal) const;
+    double computeSafetyMargin(const std::string& function_name, DesignAssuranceLevel dal) const;
     void analyzeLoopBounds(CodeStructureModel& model);
     void resolveInfeasiblePaths(CodeStructureModel& model);
     void applyUserAnnotations(CodeStructureModel& model);

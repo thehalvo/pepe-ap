@@ -3,9 +3,17 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <cstring>
 #include <sstream>
 #include <iomanip>
+
+namespace {
+bool ends_with(const std::string& str, const std::string& suffix) {
+    if (suffix.size() > str.size()) return false;
+    return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+}
 
 namespace ap {
 
@@ -19,7 +27,8 @@ void PerformanceDashboard::runHTTPServer() {
         ErrorManager::getInstance().reportError(
             ErrorCode::NETWORK_ERROR,
             ErrorSeverity::ERROR,
-            "PerformanceDashboard",
+            Subsystem::MONITORING,
+            ErrorCategory::COMMUNICATION,
             "Failed to create HTTP socket"
         );
         return;
@@ -42,7 +51,8 @@ void PerformanceDashboard::runHTTPServer() {
         ErrorManager::getInstance().reportError(
             ErrorCode::NETWORK_ERROR,
             ErrorSeverity::ERROR,
-            "PerformanceDashboard",
+            Subsystem::MONITORING,
+            ErrorCategory::COMMUNICATION,
             "Failed to bind HTTP socket to port " + std::to_string(config_.http_port)
         );
         close(server_fd);
@@ -142,19 +152,19 @@ void PerformanceDashboard::runHTTPServer() {
 }
 
 std::string PerformanceDashboard::getMimeType(const std::string& path) {
-    if (path.ends_with(".html") || path == "/") {
+    if (ends_with(path, ".html") || path == "/") {
         return "text/html";
-    } else if (path.ends_with(".css")) {
+    } else if (ends_with(path, ".css")) {
         return "text/css";
-    } else if (path.ends_with(".js")) {
+    } else if (ends_with(path, ".js")) {
         return "application/javascript";
-    } else if (path.ends_with(".json")) {
+    } else if (ends_with(path, ".json")) {
         return "application/json";
-    } else if (path.ends_with(".png")) {
+    } else if (ends_with(path, ".png")) {
         return "image/png";
-    } else if (path.ends_with(".jpg") || path.ends_with(".jpeg")) {
+    } else if (ends_with(path, ".jpg") || ends_with(path, ".jpeg")) {
         return "image/jpeg";
-    } else if (path.ends_with(".svg")) {
+    } else if (ends_with(path, ".svg")) {
         return "image/svg+xml";
     }
     return "text/plain";

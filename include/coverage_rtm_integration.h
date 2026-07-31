@@ -28,16 +28,18 @@
 #include <memory>
 #include <set>
 #include <chrono>
+#include "automated_coverage_report_generator.h"
 #include "ap_types.h"
 #include "certification.h"
 #include "requirements_traceability_matrix.h"
 #include "mcdc_coverage_tool_adapter.h"
 #include "do178c_decision_coverage_tool.h"
 #include "structural_coverage_analyzer.h"
-#include "automated_coverage_report_generator.h"
 
 namespace ap {
 namespace certification {
+
+class AutomatedCoverageReportGenerator;
 
 /**
  * @brief Coverage status for a requirement

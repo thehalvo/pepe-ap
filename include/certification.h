@@ -8,6 +8,7 @@
 #include <chrono>
 #include <memory>
 #include "ap_types.h"
+#include "reliability_compliance_validator.h"
 
 /**
  * @file certification.h
@@ -24,6 +25,18 @@
  */
 
 namespace ap {
+
+/**
+ * @brief Certification Level for DO-178C compliance
+ */
+enum class CertificationLevel {
+    DAL_A,      // Catastrophic failure condition
+    DAL_B,      // Hazardous failure condition
+    DAL_C,      // Major failure condition
+    DAL_D,      // Minor failure condition
+    DAL_E       // No safety effect
+};
+
 namespace certification {
 
 // Import DesignAssuranceLevel from parent namespace
@@ -88,6 +101,21 @@ struct SafetyRequirement {
 };
 
 /**
+ * @brief Certification evidence item
+ */
+struct CertificationEvidence {
+    std::string evidence_id;
+    std::string evidence_type;
+    std::string description;
+    std::string file_path;
+    std::string referenced_requirement;
+    std::string referenced_objective;
+    TimePoint creation_date;
+    std::string author;
+    bool approved = false;
+};
+
+/**
  * @brief Requirements traceability link between implementation and requirement
  */
 struct RequirementTrace {
@@ -101,12 +129,12 @@ struct RequirementTrace {
 };
 
 /**
- * @brief Requirements traceability manager for code-to-requirement mapping
+ * @brief Basic requirements traceability manager for code-to-requirement mapping
  */
-class RequirementsTraceabilityMatrix {
+class BasicRequirementsTraceabilityMatrix {
 public:
-    RequirementsTraceabilityMatrix();
-    ~RequirementsTraceabilityMatrix();
+    BasicRequirementsTraceabilityMatrix();
+    ~BasicRequirementsTraceabilityMatrix();
     
     /**
      * @brief Add a requirement traceability link
@@ -368,7 +396,7 @@ public:
      * @brief Get the requirements traceability matrix
      * @return Reference to the traceability matrix
      */
-    RequirementsTraceabilityMatrix& getTraceabilityMatrix();
+    BasicRequirementsTraceabilityMatrix& getTraceabilityMatrix();
     
     /**
      * @brief Create a timing verifier
@@ -413,7 +441,7 @@ private:
     CertificationManager& operator=(const CertificationManager&) = delete;
     
     CertificationVerifier m_verifier;
-    RequirementsTraceabilityMatrix m_traceability_matrix;
+    BasicRequirementsTraceabilityMatrix m_traceability_matrix;
     std::map<std::string, std::shared_ptr<CoverageMonitor>> m_coverage_monitors;
 };
 
@@ -475,6 +503,57 @@ private:
     ap::certification::CertificationManager::getInstance() \
         .getTraceabilityMatrix().updateVerificationStatus( \
             req_id, __FILE__, __LINE__, status, evidence)
+
+class CertificationTracker {
+public:
+    CertificationTracker() = default;
+    ~CertificationTracker() = default;
+
+    void initialize(const std::string& component_name, DAL dal) {
+        component_name_ = component_name;
+        dal_level_ = dal;
+        initialized_ = true;
+    }
+
+    void recordEvent(const std::string& category, const std::string& event_description) {
+        events_.push_back({category, event_description, std::chrono::steady_clock::now()});
+    }
+
+    std::map<std::string, std::string> generateEvidence() const {
+        std::map<std::string, std::string> evidence;
+        evidence["component"] = component_name_;
+        evidence["dal_level"] = dalToString(dal_level_);
+        evidence["event_count"] = std::to_string(events_.size());
+        return evidence;
+    }
+
+    bool isInitialized() const { return initialized_; }
+    const std::string& getComponentName() const { return component_name_; }
+    DAL getDAL() const { return dal_level_; }
+
+private:
+    static std::string dalToString(DAL dal) {
+        switch (dal) {
+            case DAL::A: return "A";
+            case DAL::B: return "B";
+            case DAL::C: return "C";
+            case DAL::D: return "D";
+            case DAL::E: return "E";
+            default: return "UNKNOWN";
+        }
+    }
+
+    struct Event {
+        std::string category;
+        std::string description;
+        std::chrono::steady_clock::time_point timestamp;
+    };
+
+    std::string component_name_;
+    DAL dal_level_ = DAL::E;
+    bool initialized_ = false;
+    std::vector<Event> events_;
+};
 
 } // namespace certification
 } // namespace ap

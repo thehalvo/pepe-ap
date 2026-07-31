@@ -365,7 +365,9 @@ StatusCode SPSMCDCCoverageReporter::generateDO178CReport(const std::string& outp
     report << "========================================================\n\n";
 
     report << "Test Suite: " << current_test_suite_ << "\n";
-    report << "Date: " << getCurrentDateTimeString() << "\n";
+    auto now = std::chrono::system_clock::now();
+    std::time_t now_time = std::chrono::system_clock::to_time_t(now);
+    report << "Date: " << std::ctime(&now_time);
     report << "DAL: A (Catastrophic Failure Condition)\n\n";
 
     report << "Overall Statistics:\n";

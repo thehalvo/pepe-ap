@@ -10,6 +10,8 @@
 namespace autopilot {
 namespace hal {
 
+using avionics::ARINC629Message;
+
 class ARINC429HAL {
 public:
     struct HardwareConfig {

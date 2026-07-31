@@ -46,7 +46,7 @@ StatusCode FCCChannelFailoverTestScenarios::initialize(
     std::shared_ptr<ChannelFailoverTransientAnalyzer> transient_analyzer) {
 
     if (!redundancy_mgr || !transient_analyzer) {
-        return StatusCode::INVALID_ARGUMENT;
+        return StatusCode::INVALID_PARAMETER;
     }
 
     redundancy_manager_ = redundancy_mgr;
@@ -156,7 +156,7 @@ FailoverTestResults FCCChannelFailoverTestScenarios::runSingleFailoverTest(
     // Record pre-failover state
     ControlCommands pre_failover_commands;
     if (fcc_channels_.count(source_channel) > 0) {
-        pre_failover_commands = fcc_channels_[source_channel]->getCurrentControlCommands();
+        pre_failover_commands = fcc_channels_[source_channel]->getControlCommands();
     }
 
     // Start transient recording
@@ -181,7 +181,7 @@ FailoverTestResults FCCChannelFailoverTestScenarios::runSingleFailoverTest(
 
         // Update transient recording
         if (fcc_channels_.count(active_channel) > 0) {
-            auto current_commands = fcc_channels_[active_channel]->getCurrentControlCommands();
+            auto current_commands = fcc_channels_[active_channel]->getControlCommands();
             transient_analyzer_->updateTransientRecording(current_commands);
         }
 
@@ -195,7 +195,7 @@ FailoverTestResults FCCChannelFailoverTestScenarios::runSingleFailoverTest(
     // End transient recording
     ControlCommands post_failover_commands;
     if (fcc_channels_.count(target_channel) > 0) {
-        post_failover_commands = fcc_channels_[target_channel]->getCurrentControlCommands();
+        post_failover_commands = fcc_channels_[target_channel]->getControlCommands();
     }
     auto transient_result = transient_analyzer_->endTransientRecording(post_failover_commands);
 

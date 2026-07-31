@@ -28,7 +28,7 @@ target_link_libraries(safety_monitors
 
 # DO-178C DAL A compliance
 set_target_properties(safety_monitors PROPERTIES
-    CXX_STANDARD 14
+    CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
     COMPILE_FLAGS "-Wall -Wextra -Werror"
 )

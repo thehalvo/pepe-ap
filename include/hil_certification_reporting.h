@@ -71,7 +71,7 @@ struct CertificationRequirement {
 /**
  * @brief Test case result for certification
  */
-struct CertificationTestResult {
+struct HILCertificationTestResult {
     std::string test_case_id;
     std::string test_name;
     std::string requirement_id;
@@ -120,7 +120,7 @@ public:
     std::vector<CertificationRequirement> getRequirements(const std::string& standard = "") const;
     
     // Test results management
-    void addTestResult(const CertificationTestResult& result);
+    void addTestResult(const HILCertificationTestResult& result);
     void addHILTestResults(const HILTestResults& hil_results, const std::string& test_case_id);
     void addPerformanceMetrics(const HILPerformanceMetrics::ComplianceMetrics& metrics);
     
@@ -227,7 +227,7 @@ private:
     
     // Requirements database
     std::map<std::string, CertificationRequirement> requirements_;
-    std::vector<CertificationTestResult> test_results_;
+    std::vector<HILCertificationTestResult> test_results_;
     
     // Evidence collection
     std::map<std::string, std::vector<std::string>> test_evidence_;
@@ -251,7 +251,7 @@ private:
     void writeHTMLHeader(std::ofstream& file, const std::string& title);
     void writeHTMLFooter(std::ofstream& file);
     void writeRequirementTable(std::ofstream& file, const std::vector<CertificationRequirement>& requirements);
-    void writeTestResultTable(std::ofstream& file, const std::vector<CertificationTestResult>& results);
+    void writeTestResultTable(std::ofstream& file, const std::vector<HILCertificationTestResult>& results);
     void writeComplianceMatrix(std::ofstream& file);
     void writeCoverageMatrix(std::ofstream& file);
     void writeTimingAnalysis(std::ofstream& file);
@@ -260,11 +260,11 @@ private:
     
     // CSV export helpers
     void writeCSVRequirements(std::ofstream& file, const std::vector<CertificationRequirement>& requirements);
-    void writeCSVTestResults(std::ofstream& file, const std::vector<CertificationTestResult>& results);
+    void writeCSVTestResults(std::ofstream& file, const std::vector<HILCertificationTestResult>& results);
     
     // Analysis helpers
     bool isRequirementVerified(const std::string& requirement_id) const;
-    std::vector<CertificationTestResult> getTestResultsForRequirement(const std::string& requirement_id) const;
+    std::vector<HILCertificationTestResult> getTestResultsForRequirement(const std::string& requirement_id) const;
     double calculateCompliancePercentage() const;
     std::string getDALString(DO178C_DAL dal) const;
     std::string getSafetyLevelString(ARP4754A_Level level) const;

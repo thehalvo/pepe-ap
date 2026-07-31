@@ -521,6 +521,15 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> pImpl_;
+
+    bool testMotorControlRegisters();
+    bool testVibrationSensor();
+    bool testCurrentSensor();
+    bool testTemperatureSensor();
+    bool testInterlockCircuit();
+    bool testMotorResponseBrief();
+    bool testRedundantDriver();
+    void checkForFaults();
 };
 
 /**

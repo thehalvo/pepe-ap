@@ -863,9 +863,9 @@ QualifiedWCETToolIntegration::integrateWithFormalProof(
 
     if (qualified_result.qualification_level == DO330ToolQualificationLevel::TQL_1 ||
         qualified_result.qualification_level == DO330ToolQualificationLevel::TQL_2) {
-        proof.dal_level = DevelopmentAssuranceLevel::DAL_A;
+        proof.dal_level = DesignAssuranceLevel::DAL_A;
     } else {
-        proof.dal_level = DevelopmentAssuranceLevel::DAL_B;
+        proof.dal_level = DesignAssuranceLevel::DAL_B;
     }
 
     proof.primary_prover = FormalWCETProofGenerator::ProverBackend::INTERNAL;
@@ -1124,7 +1124,7 @@ bool QualifiedWCETToolIntegration::executeToolCommand(
 }
 
 std::string QualifiedWCETToolIntegration::generateToolQualificationXML(
-    const ToolQualificationEvidence& evidence) {
+    const ToolQualificationEvidence& evidence) const {
 
     std::ostringstream xml;
 
@@ -1141,7 +1141,7 @@ std::string QualifiedWCETToolIntegration::generateToolQualificationXML(
 }
 
 std::string QualifiedWCETToolIntegration::generateToolQualificationHTML(
-    const ToolQualificationEvidence& evidence) {
+    const ToolQualificationEvidence& evidence) const {
 
     std::ostringstream html;
 
@@ -1581,7 +1581,7 @@ QualifiedToolFormalProofBridge::generateCombinedEvidence(
     package.package_id = "combined_" + system_name + "_" +
                          std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
     package.system_name = system_name;
-    package.dal_level = DevelopmentAssuranceLevel::DAL_A;
+    package.dal_level = DesignAssuranceLevel::DAL_A;
     package.generation_time = std::chrono::system_clock::now();
 
     package.wcet_proofs = formal_proofs;

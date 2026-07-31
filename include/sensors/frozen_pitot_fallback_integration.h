@@ -132,7 +132,7 @@ public:
     bool processFrozenPitotDetection(
         const FrozenPitotDetector::DetectionResult& detection_result,
         const AirDataMeasurements& air_data,
-        const AircraftState& aircraft_state);
+        const ap::AircraftState& aircraft_state);
 
     /**
      * @brief Process system-wide frozen pitot detection and trigger fallback
@@ -144,7 +144,7 @@ public:
     bool processSystemFrozenPitotDetection(
         const SystemFrozenPitotDetector::SystemDetectionResult& system_result,
         const AirDataMeasurements& air_data,
-        const AircraftState& aircraft_state);
+        const ap::AircraftState& aircraft_state);
 
     /**
      * @brief Check if fallback is currently active due to frozen pitot

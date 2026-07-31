@@ -1056,21 +1056,21 @@ SensorVotingAlgorithms::VotingResult
 SpecializedSensorVoting::airDataVoting(const std::vector<SensorMeasurement>& airspeed_measurements,
                                       const std::vector<SensorMeasurement>& altitude_measurements) {
     SensorVotingAlgorithms voter;
-    VotingConfiguration config;
+    SensorVotingAlgorithms::VotingConfiguration config;
     config.threshold_percent = 3.0; // Tighter threshold for air data
     voter.initialize(config);
-    
+
     // Vote on airspeed
     auto airspeed_result = voter.majorityVoting(airspeed_measurements);
-    
+
     // Vote on altitude
     auto altitude_result = voter.majorityVoting(altitude_measurements);
-    
+
     // Cross-check using atmospheric model
     // At higher altitudes, airspeed indicators read lower
-    // This is simplified - real implementation would use full atmospheric model
-    
-    VotingResult combined_result;
+    // This is simplified, real implementation would use full atmospheric model
+
+    SensorVotingAlgorithms::VotingResult combined_result;
     combined_result.voted_value = airspeed_result.voted_value;
     combined_result.confidence = std::min(airspeed_result.confidence, altitude_result.confidence);
     combined_result.valid_sensors = airspeed_result.valid_sensors;
@@ -1083,12 +1083,12 @@ SensorVotingAlgorithms::VotingResult
 SpecializedSensorVoting::aoaVoting(const std::vector<SensorMeasurement>& aoa_measurements,
                                   bool near_stall_condition) {
     SensorVotingAlgorithms voter;
-    VotingConfiguration config;
+    SensorVotingAlgorithms::VotingConfiguration config;
     config.threshold_percent = 2.0; // Very tight threshold for AoA
     config.min_valid_sensors = 2;   // Require at least 2 sensors
     voter.initialize(config);
-    
-    VotingResult result;
+
+    SensorVotingAlgorithms::VotingResult result;
     
     if (near_stall_condition) {
         // Use most conservative (highest) AoA value for safety

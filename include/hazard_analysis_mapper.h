@@ -7,9 +7,13 @@
 #include <memory>
 #include <chrono>
 #include <functional>
+#include <thread>
+#include <mutex>
+#include <atomic>
 #include "system_safety_assessment.h"
 #include "issue_anomaly_tracker.h"
 #include "certification_integration.h"
+#include "fault_tree_analysis_generator.h"
 
 namespace autopilot {
 namespace safety {
@@ -50,16 +54,20 @@ public:
     double coverage_percentage;
     std::chrono::system_clock::time_point last_reviewed;
     
-    HazardTrackingStatus(const std::string& id) 
+    HazardTrackingStatus()
+        : hazard_id(""), state(UNTRACKED), coverage_percentage(0.0),
+          last_reviewed(std::chrono::system_clock::now()) {}
+
+    HazardTrackingStatus(const std::string& id)
         : hazard_id(id), state(UNTRACKED), coverage_percentage(0.0),
           last_reviewed(std::chrono::system_clock::now()) {}
 };
 
 class HazardAnalysisMapper {
 public:
-    HazardAnalysisMapper(std::shared_ptr<SystemSafetyAssessment> ssa,
-                        std::shared_ptr<IssueAnomalyTracker> tracker,
-                        std::shared_ptr<CertificationIntegration> cert_integration);
+    HazardAnalysisMapper(std::shared_ptr<ap::safety::SystemSafetyAssessment> ssa,
+                        std::shared_ptr<ap::certification::IssueAnomalyTracker> tracker,
+                        std::shared_ptr<ap::certification::CertificationIntegration> cert_integration);
     
     bool mapHazardToDefect(const std::string& hazard_id, 
                           const std::string& defect_id,
@@ -125,9 +133,9 @@ public:
     bool prioritizeDefectsByHazardSeverity();
 
 private:
-    std::shared_ptr<SystemSafetyAssessment> ssa_;
-    std::shared_ptr<IssueAnomalyTracker> defect_tracker_;
-    std::shared_ptr<CertificationIntegration> cert_integration_;
+    std::shared_ptr<ap::safety::SystemSafetyAssessment> ssa_;
+    std::shared_ptr<ap::certification::IssueAnomalyTracker> defect_tracker_;
+    std::shared_ptr<ap::certification::CertificationIntegration> cert_integration_;
     
     std::map<std::string, std::vector<HazardDefectMapping>> hazard_to_defects_;
     std::map<std::string, std::vector<std::string>> defect_to_hazards_;
@@ -154,7 +162,7 @@ public:
         std::string hazard_id;
         std::string hazard_description;
         std::string alert_reason;
-        SystemSafetyAssessment::SeverityCategory severity;
+        fta::SeverityCategory severity;
         std::vector<std::string> affected_systems;
         std::chrono::system_clock::time_point alert_time;
         bool acknowledged;

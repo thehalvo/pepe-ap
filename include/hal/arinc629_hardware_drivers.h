@@ -474,7 +474,7 @@ public:
     HALResult receive_message(avionics::ARINC629Message& message) override;
     bool is_message_available() const override;
 
-    HALResult configure_schedule(const std::vector<avionics::ARINC629Schedule>& schedules) override;
+    HALResult configure_schedule(const std::vector<ARINC629Schedule>& schedules) override;
     HALResult enable_periodic_transmission() override;
     HALResult disable_periodic_transmission() override;
 
@@ -575,7 +575,7 @@ public:
     HALResult receive_message(avionics::ARINC629Message& message) override;
     bool is_message_available() const override;
 
-    HALResult configure_schedule(const std::vector<avionics::ARINC629Schedule>& schedules) override;
+    HALResult configure_schedule(const std::vector<ARINC629Schedule>& schedules) override;
     HALResult enable_periodic_transmission() override;
     HALResult disable_periodic_transmission() override;
 

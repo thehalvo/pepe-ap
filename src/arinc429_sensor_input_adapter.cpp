@@ -13,6 +13,12 @@ using ap::FlightControlComputer;
 
 namespace avionics {
 
+ARINC429SensorInputAdapter::ARINC429SensorInputAdapter()
+    : config_() {
+    current_sensor_data_.mapping_timestamp = std::chrono::steady_clock::now();
+    last_fcc_update_ = std::chrono::steady_clock::now();
+}
+
 ARINC429SensorInputAdapter::ARINC429SensorInputAdapter(const Config& config)
     : config_(config) {
     current_sensor_data_.mapping_timestamp = std::chrono::steady_clock::now();
@@ -88,7 +94,7 @@ StatusCode ARINC429SensorInputAdapter::connectARINC429Interface(
     std::lock_guard<std::mutex> lock(interfaces_mutex_);
 
     if (interfaces_.size() >= MAX_ARINC429_INTERFACES) {
-        return StatusCode::RESOURCE_LIMIT_EXCEEDED;
+        return StatusCode::ERROR_GENERAL;
     }
 
     registerLabelHandlers(interface.get(), name);
@@ -144,7 +150,7 @@ StatusCode ARINC429SensorInputAdapter::startReception() {
     {
         std::lock_guard<std::mutex> lock(interfaces_mutex_);
         if (interfaces_.empty()) {
-            return StatusCode::NOT_CONFIGURED;
+            return StatusCode::NOT_INITIALIZED;
         }
     }
 

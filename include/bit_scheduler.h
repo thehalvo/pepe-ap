@@ -36,7 +36,14 @@ public:
         bool enabled;
         int priority;  // 1 = highest, 10 = lowest
         std::string description;
-        
+
+        BITScheduleConfig()
+            : type(BITScheduleType::PERIODIC_CONTINUOUS)
+            , interval(std::chrono::milliseconds(0))
+            , enabled(false)
+            , priority(10)
+            , description() {}
+
         BITScheduleConfig(BITScheduleType t, std::chrono::milliseconds i, bool en, int pri, const std::string& desc)
             : type(t), interval(i), enabled(en), priority(pri), description(desc) {}
     };
@@ -54,14 +61,26 @@ public:
     };
 
     /**
-     * @brief Constructor
+     * @brief Get singleton instance
+     * @return Reference to the BITScheduler instance
      */
-    BITScheduler();
-    
+    static BITScheduler& getInstance() {
+        static BITScheduler instance;
+        return instance;
+    }
+
     /**
      * @brief Destructor
      */
     ~BITScheduler();
+
+private:
+    /**
+     * @brief Constructor (private for singleton)
+     */
+    BITScheduler();
+
+public:
     
     /**
      * @brief Initialize the BIT scheduler

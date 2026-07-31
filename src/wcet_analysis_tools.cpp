@@ -505,21 +505,21 @@ WCETAnalysisTools::createAnalyzer(AnalysisMethod method) {
 
 // Compute safety margin based on function criticality and DAL
 double WCETAnalysisTools::computeSafetyMargin(const std::string& function_name, 
-                                          DevelopmentAssuranceLevel dal) const {
+                                          DesignAssuranceLevel dal) const {
     // Base safety margin from options
     double base_margin = options_.safety_margin;
     
     // Adjust based on DAL
     switch (dal) {
-        case DevelopmentAssuranceLevel::DAL_A:
+        case DesignAssuranceLevel::DAL_A:
             return base_margin + 0.30; // Additional 30%
-        case DevelopmentAssuranceLevel::DAL_B:
+        case DesignAssuranceLevel::DAL_B:
             return base_margin + 0.20; // Additional 20%
-        case DevelopmentAssuranceLevel::DAL_C:
+        case DesignAssuranceLevel::DAL_C:
             return base_margin + 0.10; // Additional 10%
-        case DevelopmentAssuranceLevel::DAL_D:
+        case DesignAssuranceLevel::DAL_D:
             return base_margin;
-        case DevelopmentAssuranceLevel::DAL_E:
+        case DesignAssuranceLevel::DAL_E:
             return base_margin - 0.10; // Reduce by 10%
         default:
             return base_margin;
@@ -734,7 +734,7 @@ std::vector<std::string> WCETAnalysisTools::generateOptimizationRecommendations(
 // Check if system meets DO-178C timing requirements
 bool WCETAnalysisTools::checkDO178CCompliance() {
     // Group requirements by DAL
-    std::map<DevelopmentAssuranceLevel, std::vector<WCETRequirement>> dal_requirements;
+    std::map<DesignAssuranceLevel, std::vector<WCETRequirement>> dal_requirements;
     
     for (const auto& req_pair : requirements_) {
         dal_requirements[req_pair.second.dal].push_back(req_pair.second);
@@ -744,19 +744,19 @@ bool WCETAnalysisTools::checkDO178CCompliance() {
     bool all_compliant = true;
     
     for (const auto& dal_pair : dal_requirements) {
-        DevelopmentAssuranceLevel dal = dal_pair.first;
+        DesignAssuranceLevel dal = dal_pair.first;
         const auto& reqs = dal_pair.second;
         
         // Use appropriate analysis options for this DAL
         AnalysisOptions dal_options;
         switch (dal) {
-            case DevelopmentAssuranceLevel::DAL_A:
+            case DesignAssuranceLevel::DAL_A:
                 dal_options = getDAL_A_Options();
                 break;
-            case DevelopmentAssuranceLevel::DAL_B:
+            case DesignAssuranceLevel::DAL_B:
                 dal_options = getDAL_B_Options();
                 break;
-            case DevelopmentAssuranceLevel::DAL_C:
+            case DesignAssuranceLevel::DAL_C:
                 dal_options = getDAL_C_Options();
                 break;
             default:
@@ -861,10 +861,8 @@ WCETAnalysisTools::WCETAnalysisReport WCETAnalysisTools::analyzeAutopilotSystem(
     // Generate summary
     std::stringstream ss;
     ss << "WCET Analysis Report for Autopilot System" << std::endl;
-    ss << "Date: " << std::put_time(
-        std::localtime(&std::chrono::system_clock::to_time_t(report.timestamp)),
-        "%Y-%m-%d %H:%M:%S"
-    ) << std::endl;
+    auto report_time = std::chrono::system_clock::to_time_t(report.timestamp);
+    ss << "Date: " << std::put_time(std::localtime(&report_time), "%Y-%m-%d %H:%M:%S") << std::endl;
     ss << "Overall compliance: " << (overall_compliance ? "PASS" : "FAIL") << std::endl;
     ss << "Total functions analyzed: " << all_results.size() << std::endl;
     
@@ -893,10 +891,8 @@ void WCETAnalysisTools::generateWCETReport(const std::string& filename) {
     
     file << "# WCET Analysis Report for Autopilot System" << std::endl;
     file << "Report ID: " << report.report_id << std::endl;
-    file << "Date: " << std::put_time(
-        std::localtime(&std::chrono::system_clock::to_time_t(report.timestamp)),
-        "%Y-%m-%d %H:%M:%S"
-    ) << std::endl;
+    auto time_val = std::chrono::system_clock::to_time_t(report.timestamp);
+    file << "Date: " << std::put_time(std::localtime(&time_val), "%Y-%m-%d %H:%M:%S") << std::endl;
     file << "Overall compliance: " << (report.overall_compliance ? "PASS" : "FAIL") << std::endl;
     file << std::endl;
     
@@ -1028,10 +1024,8 @@ void WCETAnalysisTools::generateDO178CComplianceReport(const std::string& filena
     
     file << "# DO-178C Timing Compliance Report" << std::endl;
     file << "Report ID: " << report.report_id << std::endl;
-    file << "Date: " << std::put_time(
-        std::localtime(&std::chrono::system_clock::to_time_t(report.timestamp)),
-        "%Y-%m-%d %H:%M:%S"
-    ) << std::endl;
+    auto time_val = std::chrono::system_clock::to_time_t(report.timestamp);
+    file << "Date: " << std::put_time(std::localtime(&time_val), "%Y-%m-%d %H:%M:%S") << std::endl;
     file << std::endl;
     
     file << "## Executive Summary" << std::endl;
@@ -1039,9 +1033,9 @@ void WCETAnalysisTools::generateDO178CComplianceReport(const std::string& filena
     file << std::endl;
     
     // Group results by DAL
-    std::map<DevelopmentAssuranceLevel, std::vector<WCETResult>> dal_results;
-    std::map<DevelopmentAssuranceLevel, size_t> dal_passes;
-    std::map<DevelopmentAssuranceLevel, size_t> dal_failures;
+    std::map<DesignAssuranceLevel, std::vector<WCETResult>> dal_results;
+    std::map<DesignAssuranceLevel, size_t> dal_passes;
+    std::map<DesignAssuranceLevel, size_t> dal_failures;
     
     for (const auto& result : report.results) {
         const auto& req_id = result.requirement_id;
@@ -1050,7 +1044,7 @@ void WCETAnalysisTools::generateDO178CComplianceReport(const std::string& filena
         auto req_it = report.requirements.find(req_id);
         if (req_it == report.requirements.end()) continue;
         
-        DevelopmentAssuranceLevel dal = req_it->second.dal;
+        DesignAssuranceLevel dal = req_it->second.dal;
         dal_results[dal].push_back(result);
         
         if (result.passes_requirement) {
@@ -1064,7 +1058,7 @@ void WCETAnalysisTools::generateDO178CComplianceReport(const std::string& filena
     file << "## Compliance by Development Assurance Level" << std::endl;
     
     for (const auto& dal_pair : dal_results) {
-        DevelopmentAssuranceLevel dal = dal_pair.first;
+        DesignAssuranceLevel dal = dal_pair.first;
         const auto& results = dal_pair.second;
         
         file << "### DAL " << static_cast<char>('A' + static_cast<int>(dal) - 1) << std::endl;
@@ -2626,7 +2620,7 @@ void AutopilotWCETAnalysis::registerFCCRequirements(WCETAnalysisTools& wcet_tool
         "FlightControlComputer::controlLoop",
         "FlightControlComputer",
         20.0 * 1e6, // 20ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FCC control loop cycle time requirement (DAL A)",
         true
     });
@@ -2637,7 +2631,7 @@ void AutopilotWCETAnalysis::registerFCCRequirements(WCETAnalysisTools& wcet_tool
         "FlightControlComputer::processSensorData",
         "FlightControlComputer",
         10.0 * 1e6, // 10ms in nanoseconds (part of the 40ms end-to-end)
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FCC sensor data processing time requirement (DAL A)",
         true
     });
@@ -2647,7 +2641,7 @@ void AutopilotWCETAnalysis::registerFCCRequirements(WCETAnalysisTools& wcet_tool
         "FlightControlComputer::generateControlCommands",
         "FlightControlComputer",
         10.0 * 1e6, // 10ms in nanoseconds (part of the 40ms end-to-end)
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FCC control command generation time requirement (DAL A)",
         true
     });
@@ -2658,7 +2652,7 @@ void AutopilotWCETAnalysis::registerFCCRequirements(WCETAnalysisTools& wcet_tool
         "FlightControlComputer::performComprehensiveFaultDetection",
         "FlightControlComputer",
         5.0 * 1e6, // 5ms in nanoseconds (part of each cycle)
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FCC fault detection time requirement (DAL A)",
         true
     });
@@ -2669,7 +2663,7 @@ void AutopilotWCETAnalysis::registerFCCRequirements(WCETAnalysisTools& wcet_tool
         "FlightControlComputer::performHealthCheck",
         "FlightControlComputer",
         2.0 * 1e6, // 2ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FCC health check time requirement (DAL A)",
         true
     });
@@ -2683,7 +2677,7 @@ void AutopilotWCETAnalysis::registerAFDRequirements(WCETAnalysisTools& wcet_tool
         "AutopilotFlightDirector::updateModeAnnunciations",
         "AutopilotFlightDirector",
         500.0 * 1e6, // 500ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "AFD mode annunciation update time requirement (DAL B)",
         true
     });
@@ -2694,7 +2688,7 @@ void AutopilotWCETAnalysis::registerAFDRequirements(WCETAnalysisTools& wcet_tool
         "AutopilotFlightDirector::engageMode",
         "AutopilotFlightDirector",
         1000.0 * 1e6, // 1000ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "AFD mode engagement time requirement (DAL B)",
         true
     });
@@ -2705,7 +2699,7 @@ void AutopilotWCETAnalysis::registerAFDRequirements(WCETAnalysisTools& wcet_tool
         "AutopilotFlightDirector::processPilotInput",
         "AutopilotFlightDirector",
         100.0 * 1e6, // 100ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "AFD pilot override recognition time requirement (DAL B)",
         true
     });
@@ -2733,7 +2727,7 @@ void AutopilotWCETAnalysis::registerSensorRequirements(WCETAnalysisTools& wcet_t
         "SensorInterface::processSensorData",
         "SensorInterface",
         25.0 * 1e6, // 25ms in nanoseconds (1000ms / 40Hz)
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "Sensor data processing time requirement (DAL B)",
         true
     });
@@ -2744,7 +2738,7 @@ void AutopilotWCETAnalysis::registerSensorRequirements(WCETAnalysisTools& wcet_t
         "SensorInterface::validateAndFuseSensorData",
         "SensorInterface",
         20.0 * 1e6, // 20ms in nanoseconds (part of the 50ms pipeline)
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "Sensor data validation and fusion time requirement (DAL B)",
         true
     });
@@ -2755,7 +2749,7 @@ void AutopilotWCETAnalysis::registerSensorRequirements(WCETAnalysisTools& wcet_t
         "SensorInterface::detectInvalidData",
         "SensorInterface",
         10.0 * 1e6, // 10ms in nanoseconds (part of each processing cycle)
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "Invalid sensor data detection time requirement (DAL B)",
         true
     });
@@ -2769,7 +2763,7 @@ void AutopilotWCETAnalysis::registerFEPRequirements(WCETAnalysisTools& wcet_tool
         "FlightEnvelopeProtection::detectAndOverride",
         "FlightEnvelopeProtection",
         200.0 * 1e6, // 200ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FEP detection and override time requirement (DAL A)",
         true
     });
@@ -2780,7 +2774,7 @@ void AutopilotWCETAnalysis::registerFEPRequirements(WCETAnalysisTools& wcet_tool
         "FlightEnvelopeProtection::monitorEnvelopeParameters",
         "FlightEnvelopeProtection",
         10.0 * 1e6, // 10ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FEP envelope monitoring time requirement (DAL A)",
         true
     });
@@ -2791,7 +2785,7 @@ void AutopilotWCETAnalysis::registerFEPRequirements(WCETAnalysisTools& wcet_tool
         "FlightEnvelopeProtection::computeEnvelopeLimits",
         "FlightEnvelopeProtection",
         5.0 * 1e6, // 5ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FEP envelope limit computation time requirement (DAL A)",
         true
     });
@@ -2805,7 +2799,7 @@ void AutopilotWCETAnalysis::registerStallProtectionRequirements(WCETAnalysisTool
         "StallProtectionSystem::activateStickPusher",
         "StallProtectionSystem",
         50.0 * 1e6, // 50ms in nanoseconds (part of the 1 second requirement)
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "Stall protection stick pusher activation time requirement (DAL A)",
         true
     });
@@ -2816,7 +2810,7 @@ void AutopilotWCETAnalysis::registerStallProtectionRequirements(WCETAnalysisTool
         "StallProtectionSystem::computeStallWarning",
         "StallProtectionSystem",
         10.0 * 1e6, // 10ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "Stall warning computation time requirement (DAL A)",
         true
     });
@@ -2827,7 +2821,7 @@ void AutopilotWCETAnalysis::registerStallProtectionRequirements(WCETAnalysisTool
         "StallProtectionSystem::monitorAngleOfAttack",
         "StallProtectionSystem",
         5.0 * 1e6, // 5ms in nanoseconds
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "AoA monitoring time requirement (DAL A)",
         true
     });
@@ -2843,31 +2837,10 @@ void AutopilotWCETAnalysis::runWCETAnalysisTestSuite(const std::string& report_f
     // Generate DO-178C compliance report
     std::string compliance_file = report_file + ".compliance.md";
     wcet_tools.generateDO178CComplianceReport(compliance_file);
-    
+
     // Export data to CSV
     std::string csv_file = report_file + ".csv";
     wcet_tools.exportWCETDataToCSV(csv_file);
-}
-
-// WCETProfiler implementation
-
-WCETProfiler::WCETProfiler(const std::string& function_name)
-    : function_name_(function_name),
-      start_time_(std::chrono::high_resolution_clock::now()),
-      memory_reads_(0),
-      memory_writes_(0),
-      cache_hits_(0),
-      cache_misses_(0) {
-    current_path_ = function_name + "::entry->";
-}
-
-WCETProfiler::~WCETProfiler() {
-    auto end_time = std::chrono::high_resolution_clock::now();
-    auto duration_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        end_time - start_time_).count();
-    
-    WCETAnalysisTools::getInstance().recordExecutionTime(
-        function_name_, static_cast<double>(duration_ns), current_path_);
 }
 
 } // namespace ap

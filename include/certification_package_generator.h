@@ -58,9 +58,9 @@ struct CertificationDeliverable {
 };
 
 /**
- * @brief Certification package configuration
+ * @brief Package generator configuration
  */
-struct CertificationPackageConfig {
+struct PackageGeneratorConfig {
     std::string project_name;
     std::string project_version;
     std::string aircraft_type;
@@ -116,7 +116,7 @@ public:
      * @param config Package configuration
      * @return Status code
      */
-    StatusCode initialize(const CertificationPackageConfig& config);
+    StatusCode initialize(const PackageGeneratorConfig& config);
     
     /**
      * @brief Register certification deliverable
@@ -282,7 +282,7 @@ public:
 
 private:
     // Configuration
-    CertificationPackageConfig config_;
+    PackageGeneratorConfig config_;
     std::chrono::system_clock::time_point package_generation_date_;
     
     // Deliverables
@@ -370,7 +370,7 @@ public:
      * @return Summary content
      */
     static std::string createAccomplishmentSummary(
-        const CertificationPackageConfig& config,
+        const PackageGeneratorConfig& config,
         const CertificationReadinessStatus& status);
 };
 

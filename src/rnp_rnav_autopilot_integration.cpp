@@ -52,7 +52,7 @@ StatusCode RNPRNAVAutopilotIntegration::processIntegration(const AircraftState& 
     
     // Check system health
     if (integration_status_ == RNPIntegrationStatus::FAILED) {
-        return StatusCode::ERROR_SYSTEM_FAULT;
+        return StatusCode::SYSTEM_FAULT;
     }
     
     // Update RNP system guidance
@@ -96,15 +96,15 @@ StatusCode RNPRNAVAutopilotIntegration::processIntegration(const AircraftState& 
                 }
                 
                 // Send commands to autopilot if coupled
-                if (autopilot_->getCurrentMode() == AutopilotMode::APPROACH_LNAV ||
-                    autopilot_->getCurrentMode() == AutopilotMode::APPROACH_VNAV) {
-                    
-                    autopilot_->setTarget(AutopilotMode::HEADING_HOLD, 
-                                         new_guidance.heading_command);
-                    
+                if (autopilot_->getActiveMode() == AutopilotMode::APPROACH_LNAV ||
+                    autopilot_->getActiveMode() == AutopilotMode::APPROACH_VNAV) {
+
+                    autopilot_->setModeTarget(AutopilotMode::HEADING_HOLD,
+                                              new_guidance.heading_command);
+
                     if (new_guidance.vertical_valid) {
-                        autopilot_->setTarget(AutopilotMode::ALTITUDE_HOLD,
-                                            new_guidance.altitude_command);
+                        autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD,
+                                                  new_guidance.altitude_command);
                     }
                 }
             }
@@ -167,7 +167,7 @@ StatusCode RNPRNAVAutopilotIntegration::activateRNPApproach() {
     // Couple to autopilot
     auto couple_result = rnp_system_->coupleToAutopilot(*autopilot_);
     if (couple_result != StatusCode::SUCCESS) {
-        rnp_system_->deactivateRNPApproach();
+        rnp_system_->decoupleFromAutopilot();
         return couple_result;
     }
     
@@ -253,7 +253,7 @@ StatusCode RNPRNAVAutopilotIntegration::handlePilotOverride() {
 }
 
 StatusCode RNPRNAVAutopilotIntegration::getDisplayData(
-    PrimaryFlightDisplay::ApproachData& display_data) const {
+    ApproachDisplayData& display_data) const {
     
     if (!rnp_mode_active_) {
         return StatusCode::ERROR_INVALID_MODE;
@@ -297,7 +297,7 @@ StatusCode RNPRNAVAutopilotIntegration::performSelfTest() {
     }
     
     // Test autopilot interface
-    if (!autopilot_->isOperational()) {
+    if (!autopilot_->isSystemHealthy()) {
         logIntegrationEvent("Autopilot not operational", "ERROR");
         return StatusCode::ERROR_SELF_TEST_FAILURE;
     }
@@ -514,8 +514,8 @@ bool RNPRNAVAutopilotIntegration::checkReversionConditions(const AircraftState& 
     }
     
     // Check autopilot mode consistency
-    auto ap_mode = autopilot_->getCurrentMode();
-    if (ap_mode != AutopilotMode::APPROACH_LNAV && 
+    auto ap_mode = autopilot_->getActiveMode();
+    if (ap_mode != AutopilotMode::APPROACH_LNAV &&
         ap_mode != AutopilotMode::APPROACH_VNAV &&
         ap_mode != AutopilotMode::APPROACH) {
         return true;
@@ -714,7 +714,7 @@ StatusCode RNPProcedureLoader::convertProcedure(
             current_segment.segment_name = "FINAL";
             current_segment.required_rnp = determineSegmentRNP("FINAL", rnp_proc.approach_type);
             
-            rnp_proc.final_approach_point = Position{
+            rnp_proc.final_approach_point = GeoPosition{
                 waypoint.position.latitude_degrees,
                 waypoint.position.longitude_degrees,
                 waypoint.position.altitude_msl
@@ -722,7 +722,7 @@ StatusCode RNPProcedureLoader::convertProcedure(
         }
         
         if (waypoint.identifier.find("MAP") != std::string::npos) {
-            rnp_proc.missed_approach_point = Position{
+            rnp_proc.missed_approach_point = GeoPosition{
                 waypoint.position.latitude_degrees,
                 waypoint.position.longitude_degrees,
                 waypoint.position.altitude_msl

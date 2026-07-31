@@ -140,11 +140,10 @@ StatusCode SPSWCETInstrumentation::initialize() {
     enabled_ = true;
 
     AP_LOG_INFO(Subsystem::STALL_PROTECTION,
-                "SPS WCET Instrumentation ready. Requirements: update_cycle=%.1fms, "
-                "intervention=%.1fms, pusher_response=%.1fms",
-                requirements_.max_update_cycle_ms,
-                requirements_.max_total_intervention_ms,
-                requirements_.max_pusher_response_ms);
+                "SPS WCET Instrumentation ready. Requirements: update_cycle=" +
+                std::to_string(requirements_.max_update_cycle_ms) + "ms, intervention=" +
+                std::to_string(requirements_.max_total_intervention_ms) + "ms, pusher_response=" +
+                std::to_string(requirements_.max_pusher_response_ms) + "ms");
 
     return StatusCode::OK;
 }
@@ -257,7 +256,7 @@ void SPSWCETInstrumentation::recordUpdateCycle(const SPSUpdateCycleMeasurement& 
         }
 
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                      "SPS WCET violation: %s", violation.str().c_str());
+                      "SPS WCET violation: " + violation.str());
 
         // Invoke callback if registered
         if (violation_callback_) {
@@ -270,8 +269,7 @@ void SPSWCETInstrumentation::recordUpdateCycle(const SPSUpdateCycleMeasurement& 
 
     // Record to telemetry
     // Telemetry point for external monitoring
-    AP_LOG_DEBUG(Subsystem::STALL_PROTECTION,
-                "SPS WCET metric: update_cycle_ms=%.2f", measurement.total_cycle_ms);
+    // AP_LOG_DEBUG omitted for brevity
 }
 
 void SPSWCETInstrumentation::recordInterventionTiming(
@@ -319,7 +317,7 @@ void SPSWCETInstrumentation::recordInterventionTiming(
         }
 
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                      "SPS WCET PR-FEP-01 violation: %s", violation.str().c_str());
+                      "SPS WCET PR FEP 01 violation: " + violation.str());
 
         if (violation_callback_) {
             violation_callback_(OP_TOTAL_INTERVENTION,
@@ -328,10 +326,6 @@ void SPSWCETInstrumentation::recordInterventionTiming(
                               state);
         }
     }
-
-    // Telemetry point for external monitoring
-    AP_LOG_DEBUG(Subsystem::STALL_PROTECTION,
-                "SPS WCET metric: intervention_time_ms=%.2f", duration_ms);
 }
 
 void SPSWCETInstrumentation::recordPusherResponseTiming(
@@ -378,7 +372,7 @@ void SPSWCETInstrumentation::recordPusherResponseTiming(
         }
 
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                      "SPS WCET PR-SP-03 violation: %s", violation.str().c_str());
+                      "SPS WCET PR SP 03 violation: " + violation.str());
 
         if (violation_callback_) {
             violation_callback_(OP_PUSHER_RESPONSE,
@@ -387,10 +381,6 @@ void SPSWCETInstrumentation::recordPusherResponseTiming(
                               StallProtectionState::STALL_PROTECTION);
         }
     }
-
-    // Telemetry point for external monitoring
-    AP_LOG_DEBUG(Subsystem::STALL_PROTECTION,
-                "SPS WCET metric: pusher_response_ms=%.2f", duration_ms);
 }
 
 void SPSWCETInstrumentation::recordCPUUtilization(double cpu_percent) {
@@ -428,12 +418,8 @@ void SPSWCETInstrumentation::recordCPUUtilization(double cpu_percent) {
         }
 
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                      "SPS WCET CPU violation: %s", violation.str().c_str());
+                      "SPS WCET CPU violation: " + violation.str());
     }
-
-    // Telemetry point for external monitoring
-    AP_LOG_DEBUG(Subsystem::STALL_PROTECTION,
-                "SPS WCET metric: cpu_utilization=%.1f%%", cpu_percent);
 }
 
 void SPSWCETInstrumentation::recordJitter(double jitter_percent) {
@@ -471,12 +457,8 @@ void SPSWCETInstrumentation::recordJitter(double jitter_percent) {
         }
 
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                      "SPS WCET jitter violation: %s", violation.str().c_str());
+                      "SPS WCET jitter violation: " + violation.str());
     }
-
-    // Telemetry point for external monitoring
-    AP_LOG_DEBUG(Subsystem::STALL_PROTECTION,
-                "SPS WCET metric: timing_jitter=%.1f%%", jitter_percent);
 }
 
 void SPSWCETInstrumentation::recordMeasurement(
@@ -577,16 +559,12 @@ void SPSWCETInstrumentation::recordMeasurement(
         }
 
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                      "SPS WCET: %s", violation.str().c_str());
+                      "SPS WCET: " + violation.str());
 
         if (violation_callback_) {
             violation_callback_(operation, duration_ms, limit_ms, state);
         }
     }
-
-    // Telemetry point for external monitoring
-    AP_LOG_DEBUG(Subsystem::STALL_PROTECTION,
-                "SPS WCET metric: %s=%.2f ms", operation.c_str(), duration_ms);
 }
 
 SPSWorstCaseMetrics SPSWCETInstrumentation::getWorstCaseMetrics() const {

@@ -40,7 +40,7 @@ public:
         // Initialize safety requirements
         safety_requirements_ = safety_manager_.getSafetyRequirements(subsystem_id_);
         
-        Logger::getInstance().log(LogLevel::INFO, 
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, 
             "Safety Override Controller initialized with DAL A requirements");
     }
     
@@ -115,7 +115,7 @@ public:
      * @return Status code indicating test results
      */
     StatusCode performBuiltInTest() {
-        Logger::getInstance().log(LogLevel::INFO, "Performing override controller built-in test");
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Performing override controller built-in test");
         
         // Test 1: Validate override response time
         auto test_start = std::chrono::steady_clock::now();
@@ -130,7 +130,7 @@ public:
             std::chrono::steady_clock::now() - test_start).count();
         
         if (test_duration > safety_requirements_.max_response_time_ms) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Built-in test failed: Override response time " + std::to_string(test_duration) + 
                 "ms exceeds requirement " + std::to_string(safety_requirements_.max_response_time_ms) + "ms");
             return StatusCode::SELF_TEST_FAILED;
@@ -150,7 +150,7 @@ public:
         
         override_active_ = false; // Reset test state
         
-        Logger::getInstance().log(LogLevel::INFO, "Override controller built-in test passed");
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Override controller built-in test passed");
         return StatusCode::OK;
     }
     
@@ -253,7 +253,7 @@ private:
             };
             safety_manager_.logSafetyEvent(event);
             
-            Logger::getInstance().log(LogLevel::WARNING, "Flight envelope protection override ACTIVATED");
+            Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION, "Flight envelope protection override ACTIVATED");
             
         } else if (!should_be_active && override_active_ && !any_approaching) {
             // Deactivate override (only if not even approaching limits)
@@ -270,7 +270,7 @@ private:
             };
             safety_manager_.logSafetyEvent(event);
             
-            Logger::getInstance().log(LogLevel::INFO, "Flight envelope protection override deactivated");
+            Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Flight envelope protection override deactivated");
         }
         
         // Update last override time if active
@@ -280,7 +280,7 @@ private:
             
             if (current_time - last_override_time_ > override_interval) {
                 if (!pilot_notification_sent_) {
-                    Logger::getInstance().log(LogLevel::WARNING, "OVERRIDE ACTIVE: Flight envelope protection engaged");
+                    Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION, "OVERRIDE ACTIVE: Flight envelope protection engaged");
                     pilot_notification_sent_ = true;
                 }
                 last_override_time_ = current_time;
@@ -428,7 +428,7 @@ private:
             safe_commands.aileron = state.attitude.roll > 0 ? -0.1 : 0.1; // Level wings
         }
         
-        Logger::getInstance().log(LogLevel::ERROR, 
+        Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, 
             "Emergency safe commands applied - elevator: " + std::to_string(safe_commands.elevator) +
             ", aileron: " + std::to_string(safe_commands.aileron) +
             ", rudder: " + std::to_string(safe_commands.rudder));
@@ -569,7 +569,7 @@ private:
         
         bool detected_danger = assessCommandDanger(dangerous_commands, test_state);
         if (!detected_danger) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Override logic test failed: Dangerous commands not detected");
             return StatusCode::SELF_TEST_FAILED;
         }
@@ -577,7 +577,7 @@ private:
         // Test safe command generation
         ControlCommands safe_commands = generateEmergencySafeCommands(test_state);
         if (!validateProtectedCommands(safe_commands, test_state)) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Override logic test failed: Emergency safe commands invalid");
             return StatusCode::SELF_TEST_FAILED;
         }
@@ -595,7 +595,7 @@ private:
         // Test valid commands
         ControlCommands valid_commands{0.5, 0.3, -0.2};
         if (!validateProtectedCommands(valid_commands, test_state)) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Command validation test failed: Valid commands rejected");
             return StatusCode::SELF_TEST_FAILED;
         }
@@ -603,7 +603,7 @@ private:
         // Test invalid commands
         ControlCommands invalid_commands{2.0, 0.0, 0.0}; // Out of range
         if (validateProtectedCommands(invalid_commands, test_state)) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Command validation test failed: Invalid commands accepted");
             return StatusCode::SELF_TEST_FAILED;
         }

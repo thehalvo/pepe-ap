@@ -579,7 +579,7 @@ void GPWSSystemImpl::cleanupExpiredAlerts() {
 
 bool GPWSSystemImpl::validateAircraftState(const AircraftState& state) const {
     // Validate position
-    if (!state.position.isValid()) {
+    if (!state.position.position_valid) {
         return false;
     }
     

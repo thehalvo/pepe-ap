@@ -240,11 +240,11 @@ StatusCode WindAwareFlightEnvelopeProtection::initializeWithWindSystems(
         wind_estimation_ = wind_estimation;
         wind_systems_available_ = true;
         
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, 
                    "Wind-aware FEP initialized with wind systems");
     } else {
         wind_systems_available_ = false;
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, 
                       "Wind systems not available, using standard FEP");
     }
     
@@ -269,12 +269,12 @@ StatusCode WindAwareFlightEnvelopeProtection::initialize() {
         
         initialized_ = true;
         
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, 
                    "Wind-aware Flight Envelope Protection initialized");
         return StatusCode::SUCCESS;
         
     } catch (const std::exception& e) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, 
                     "Failed to initialize wind-aware FEP: " + std::string(e.what()));
         return StatusCode::FAILURE;
     }
@@ -358,7 +358,7 @@ StatusCode WindAwareFlightEnvelopeProtection::update(const AircraftState& state)
         return StatusCode::SUCCESS;
         
     } catch (const std::exception& e) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, 
                     "Wind-aware FEP update failed: " + std::string(e.what()));
         return StatusCode::FAILURE;
     }
@@ -444,7 +444,7 @@ ControlCommands WindAwareFlightEnvelopeProtection::protectCommands(const Control
         return protected_commands;
         
     } catch (const std::exception& e) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, 
                     "Command protection failed: " + std::string(e.what()));
         return commands; // Return original commands on error
     }
@@ -669,7 +669,7 @@ void WindAwareFlightEnvelopeProtection::logWindEnvelopeEvent(
     const std::string& event,
     const AircraftState& state) const {
     
-    AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, 
                   "Wind-aware FEP: " + event + 
                   " (AS=" + std::to_string(state.airspeed) + 
                   ", AoA=" + std::to_string(state.angle_of_attack) + ")");

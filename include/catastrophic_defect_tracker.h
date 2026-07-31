@@ -24,7 +24,7 @@ public:
         std::string defect_id;
         std::string title;
         std::string description;
-        IssueAnomalyTracker::Severity severity;
+        ap::certification::IssueSeverity severity;
         std::vector<std::string> linked_hazard_ids;
         std::vector<std::string> affected_dal_a_components;
         std::vector<std::string> affected_dal_b_components;
@@ -56,8 +56,8 @@ public:
             std::vector<std::string> verification_evidence;
         } verification;
         
-        IssueAnomalyTracker::Status current_status;
-        IssueAnomalyTracker::Priority priority;
+        ap::certification::IssueStatus current_status;
+        ap::certification::IssuePriority priority;
         std::chrono::system_clock::time_point created_date;
         std::chrono::system_clock::time_point last_updated;
         std::chrono::system_clock::time_point sla_deadline;
@@ -79,10 +79,10 @@ public:
     };
     
     CatastrophicDefectTracker(
-        std::shared_ptr<IssueAnomalyTracker> base_tracker,
+        std::shared_ptr<ap::certification::IssueAnomalyTracker> base_tracker,
         std::shared_ptr<HazardAnalysisMapper> hazard_mapper,
-        std::shared_ptr<SystemSafetyAssessment> ssa,
-        std::shared_ptr<CertificationIntegration> cert_integration);
+        std::shared_ptr<ap::safety::SystemSafetyAssessment> ssa,
+        std::shared_ptr<ap::certification::CertificationIntegration> cert_integration);
     
     bool registerCatastrophicDefect(
         const std::string& defect_id,
@@ -151,10 +151,10 @@ public:
     bool importFromJSON(const std::string& input_path);
 
 private:
-    std::shared_ptr<IssueAnomalyTracker> base_tracker_;
+    std::shared_ptr<ap::certification::IssueAnomalyTracker> base_tracker_;
     std::shared_ptr<HazardAnalysisMapper> hazard_mapper_;
-    std::shared_ptr<SystemSafetyAssessment> ssa_;
-    std::shared_ptr<CertificationIntegration> cert_integration_;
+    std::shared_ptr<ap::safety::SystemSafetyAssessment> ssa_;
+    std::shared_ptr<ap::certification::CertificationIntegration> cert_integration_;
     
     std::map<std::string, CatastrophicDefect> catastrophic_defects_;
     mutable std::mutex defects_mutex_;
@@ -175,14 +175,14 @@ private:
     void notifyStakeholders(const CatastrophicDefect& defect, const std::string& event);
     bool isDefectResolved(const CatastrophicDefect& defect) const;
     std::chrono::system_clock::time_point calculateSLADeadline(
-        IssueAnomalyTracker::Severity severity) const;
+        ap::certification::IssueSeverity severity) const;
 };
 
 class CatastrophicDefectAnalyzer {
 public:
     CatastrophicDefectAnalyzer(
         std::shared_ptr<CatastrophicDefectTracker> tracker,
-        std::shared_ptr<SystemSafetyAssessment> ssa);
+        std::shared_ptr<ap::safety::SystemSafetyAssessment> ssa);
     
     struct TrendAnalysis {
         double defect_introduction_rate;  
@@ -227,8 +227,8 @@ public:
 
 private:
     std::shared_ptr<CatastrophicDefectTracker> tracker_;
-    std::shared_ptr<SystemSafetyAssessment> ssa_;
-    
+    std::shared_ptr<ap::safety::SystemSafetyAssessment> ssa_;
+
     std::map<std::string, std::vector<std::string>> component_dependencies_;
     
     void buildComponentDependencyMap();

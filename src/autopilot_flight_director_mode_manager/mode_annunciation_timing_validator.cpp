@@ -393,7 +393,7 @@ StatusCode ModeAnnunciationTimingValidator::exportTimingData(const std::string& 
 
     std::ofstream file(filename);
     if (!file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
 
     // Write CSV header
@@ -477,9 +477,10 @@ std::string ModeAnnunciationTimingValidator::performTrendAnalysis() const {
     // Analyze by time of day patterns
     std::map<int, std::pair<double, size_t>> hourly_stats;
     for (const auto& event : completed_events_) {
+        auto steady_duration = event.display_time - std::chrono::steady_clock::now();
+        auto system_duration = std::chrono::duration_cast<std::chrono::system_clock::duration>(steady_duration);
         auto time_t = std::chrono::system_clock::to_time_t(
-            std::chrono::system_clock::now() +
-            (event.display_time - std::chrono::steady_clock::now()));
+            std::chrono::system_clock::now() + system_duration);
         struct tm* tm_info = localtime(&time_t);
         int hour = tm_info->tm_hour;
 

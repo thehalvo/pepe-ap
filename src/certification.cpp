@@ -6,9 +6,20 @@
 #include <sstream>
 #include <iomanip>
 #include <ctime>
+#include <numeric>
 
 namespace ap {
 namespace certification {
+
+namespace {
+std::string getCurrentDateTime() {
+    auto now = std::chrono::system_clock::now();
+    auto time = std::chrono::system_clock::to_time_t(now);
+    std::stringstream ss;
+    ss << std::put_time(std::localtime(&time), "%Y-%m-%d %H:%M:%S");
+    return ss.str();
+}
+}
 
 // Static members initialization
 std::vector<TimingRequirement> TimingVerifier::s_requirements;
@@ -37,26 +48,27 @@ void TimingVerifier::start() {
 
 bool TimingVerifier::end() {
     if (!m_started) {
-        Logger::error("TimingVerifier::end called without start for " + m_component + ":" + m_operation);
+        Logger::getInstance().log(LogLevel::ERROR, Subsystem::CERTIFICATION,
+            "TimingVerifier::end called without start for " + m_component + ":" + m_operation);
         return false;
     }
-    
+
     auto end_time = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - m_start_time);
     m_elapsed_ms = duration.count() / 1000.0;
     m_completed = true;
-    
+
     // Record measurement
     std::string key = m_component + ":" + m_operation;
     s_measurements[key].push_back(m_elapsed_ms);
-    
+
     // Verify against requirements
     bool result = verifyTiming();
     if (!result) {
-        Logger::warning("Timing requirement exceeded for " + key + 
-                       ": " + std::to_string(m_elapsed_ms) + " ms");
+        Logger::getInstance().log(LogLevel::WARNING, Subsystem::CERTIFICATION,
+            "Timing requirement exceeded for " + key + ": " + std::to_string(m_elapsed_ms) + " ms");
     }
-    
+
     return result;
 }
 
@@ -134,11 +146,11 @@ std::string TimingVerifier::generateReport() {
         
         std::string dal_string;
         switch (req.dal) {
-            case DesignAssuranceLevel::A: dal_string = "A"; break;
-            case DesignAssuranceLevel::B: dal_string = "B"; break;
-            case DesignAssuranceLevel::C: dal_string = "C"; break;
-            case DesignAssuranceLevel::D: dal_string = "D"; break;
-            case DesignAssuranceLevel::E: dal_string = "E"; break;
+            case DesignAssuranceLevel::DAL_A: dal_string = "A"; break;
+            case DesignAssuranceLevel::DAL_B: dal_string = "B"; break;
+            case DesignAssuranceLevel::DAL_C: dal_string = "C"; break;
+            case DesignAssuranceLevel::DAL_D: dal_string = "D"; break;
+            case DesignAssuranceLevel::DAL_E: dal_string = "E"; break;
             default: dal_string = "Unknown"; break;
         }
         
@@ -255,11 +267,11 @@ std::string CertificationVerifier::generateComplianceReport() const {
         
         std::string dal_string;
         switch (req.dal) {
-            case DesignAssuranceLevel::A: dal_string = "A"; break;
-            case DesignAssuranceLevel::B: dal_string = "B"; break;
-            case DesignAssuranceLevel::C: dal_string = "C"; break;
-            case DesignAssuranceLevel::D: dal_string = "D"; break;
-            case DesignAssuranceLevel::E: dal_string = "E"; break;
+            case DesignAssuranceLevel::DAL_A: dal_string = "A"; break;
+            case DesignAssuranceLevel::DAL_B: dal_string = "B"; break;
+            case DesignAssuranceLevel::DAL_C: dal_string = "C"; break;
+            case DesignAssuranceLevel::DAL_D: dal_string = "D"; break;
+            case DesignAssuranceLevel::DAL_E: dal_string = "E"; break;
             default: dal_string = "Unknown"; break;
         }
         
@@ -306,11 +318,11 @@ std::string CertificationVerifier::generateComplianceReport() const {
         
         std::string dal_string;
         switch (req.dal) {
-            case DesignAssuranceLevel::A: dal_string = "A"; break;
-            case DesignAssuranceLevel::B: dal_string = "B"; break;
-            case DesignAssuranceLevel::C: dal_string = "C"; break;
-            case DesignAssuranceLevel::D: dal_string = "D"; break;
-            case DesignAssuranceLevel::E: dal_string = "E"; break;
+            case DesignAssuranceLevel::DAL_A: dal_string = "A"; break;
+            case DesignAssuranceLevel::DAL_B: dal_string = "B"; break;
+            case DesignAssuranceLevel::DAL_C: dal_string = "C"; break;
+            case DesignAssuranceLevel::DAL_D: dal_string = "D"; break;
+            case DesignAssuranceLevel::DAL_E: dal_string = "E"; break;
             default: dal_string = "Unknown"; break;
         }
         
@@ -357,11 +369,11 @@ std::string CertificationVerifier::generateComplianceReport() const {
         
         std::string dal_string;
         switch (req.dal) {
-            case DesignAssuranceLevel::A: dal_string = "A"; break;
-            case DesignAssuranceLevel::B: dal_string = "B"; break;
-            case DesignAssuranceLevel::C: dal_string = "C"; break;
-            case DesignAssuranceLevel::D: dal_string = "D"; break;
-            case DesignAssuranceLevel::E: dal_string = "E"; break;
+            case DesignAssuranceLevel::DAL_A: dal_string = "A"; break;
+            case DesignAssuranceLevel::DAL_B: dal_string = "B"; break;
+            case DesignAssuranceLevel::DAL_C: dal_string = "C"; break;
+            case DesignAssuranceLevel::DAL_D: dal_string = "D"; break;
+            case DesignAssuranceLevel::DAL_E: dal_string = "E"; break;
             default: dal_string = "Unknown"; break;
         }
         
@@ -516,8 +528,9 @@ void CoverageMonitor::registerRequirement(const CoverageRequirement& requirement
     if (requirement.component == m_component) {
         m_requirements.push_back(requirement);
     } else {
-        Logger::warning("Attempt to register coverage requirement for " + 
-                       requirement.component + " with monitor for " + m_component);
+        Logger::getInstance().log(LogLevel::WARNING, Subsystem::CERTIFICATION,
+            "Attempt to register coverage requirement for " +
+            requirement.component + " with monitor for " + m_component);
     }
 }
 
@@ -585,11 +598,11 @@ std::string CoverageMonitor::generateReport() const {
         
         std::string dal_string;
         switch (req.dal) {
-            case DesignAssuranceLevel::A: dal_string = "A"; break;
-            case DesignAssuranceLevel::B: dal_string = "B"; break;
-            case DesignAssuranceLevel::C: dal_string = "C"; break;
-            case DesignAssuranceLevel::D: dal_string = "D"; break;
-            case DesignAssuranceLevel::E: dal_string = "E"; break;
+            case DesignAssuranceLevel::DAL_A: dal_string = "A"; break;
+            case DesignAssuranceLevel::DAL_B: dal_string = "B"; break;
+            case DesignAssuranceLevel::DAL_C: dal_string = "C"; break;
+            case DesignAssuranceLevel::DAL_D: dal_string = "D"; break;
+            case DesignAssuranceLevel::DAL_E: dal_string = "E"; break;
             default: dal_string = "Unknown"; break;
         }
         
@@ -621,7 +634,7 @@ CertificationVerifier& CertificationManager::getVerifier() {
     return m_verifier;
 }
 
-RequirementsTraceabilityMatrix& CertificationManager::getTraceabilityMatrix() {
+BasicRequirementsTraceabilityMatrix& CertificationManager::getTraceabilityMatrix() {
     return m_traceability_matrix;
 }
 
@@ -680,48 +693,48 @@ void CertificationManager::initialize() {
     
     // FCC timing requirements
     TimingRequirement fcc_cycle_req = {
-        "FCC", "cycle", 20, DesignAssuranceLevel::A, "FCC-2.1"
+        "FCC", "cycle", 20, DesignAssuranceLevel::DAL_A, "FCC-2.1"
     };
     TimingRequirement fcc_io_req = {
-        "FCC", "io_latency", 40, DesignAssuranceLevel::A, "FCC-2.2"
+        "FCC", "io_latency", 40, DesignAssuranceLevel::DAL_A, "FCC-2.2"
     };
     TimingRequirement fcc_fault_req = {
-        "FCC", "fault_detection", 100, DesignAssuranceLevel::A, "FCC-3.2"
+        "FCC", "fault_detection", 100, DesignAssuranceLevel::DAL_A, "FCC-3.2"
     };
     
     // AFD timing requirements
     TimingRequirement afd_mode_req = {
-        "AFD", "mode_transition", 1000, DesignAssuranceLevel::B, "AFD-2.1"
+        "AFD", "mode_transition", 1000, DesignAssuranceLevel::DAL_B, "AFD-2.1"
     };
     TimingRequirement afd_override_req = {
-        "AFD", "pilot_override", 100, DesignAssuranceLevel::B, "AFD-1.3"
+        "AFD", "pilot_override", 100, DesignAssuranceLevel::DAL_B, "AFD-1.3"
     };
     TimingRequirement afd_annunciation_req = {
-        "AFD", "mode_annunciation", 500, DesignAssuranceLevel::B, "AFD-2.3"
+        "AFD", "mode_annunciation", 500, DesignAssuranceLevel::DAL_B, "AFD-2.3"
     };
     
     // Sensor timing requirements
     TimingRequirement sensor_update_req = {
-        "SENSOR", "update_rate", 25, DesignAssuranceLevel::B, "SENSOR-2.1"
+        "SENSOR", "update_rate", 25, DesignAssuranceLevel::DAL_B, "SENSOR-2.1"
     };
     TimingRequirement sensor_validation_req = {
-        "SENSOR", "validation", 200, DesignAssuranceLevel::B, "SENSOR-1.2"
+        "SENSOR", "validation", 200, DesignAssuranceLevel::DAL_B, "SENSOR-1.2"
     };
     TimingRequirement sensor_pipeline_req = {
-        "SENSOR", "pipeline_latency", 50, DesignAssuranceLevel::B, "SENSOR-2.3"
+        "SENSOR", "pipeline_latency", 50, DesignAssuranceLevel::DAL_B, "SENSOR-2.3"
     };
     
     // FEP timing requirements
     TimingRequirement fep_intervention_req = {
-        "FEP", "intervention", 200, DesignAssuranceLevel::A, "FEP-2.1"
+        "FEP", "intervention", 200, DesignAssuranceLevel::DAL_A, "FEP-2.1"
     };
     
     // Stall protection timing requirements
     TimingRequirement stall_warning_req = {
-        "STALL", "warning", 3000, DesignAssuranceLevel::A, "STALL-2.1"
+        "STALL", "warning", 3000, DesignAssuranceLevel::DAL_A, "STALL-2.1"
     };
     TimingRequirement stall_pusher_req = {
-        "STALL", "pusher", 1000, DesignAssuranceLevel::A, "STALL-2.2"
+        "STALL", "pusher", 1000, DesignAssuranceLevel::DAL_A, "STALL-2.2"
     };
     
     // Register timing requirements
@@ -740,27 +753,27 @@ void CertificationManager::initialize() {
     
     // FCC coverage requirements
     CoverageRequirement fcc_dal_a_req = {
-        "FCC", DesignAssuranceLevel::A, true, true, true, 100.0, "FCC-3.4"
+        "FCC", DesignAssuranceLevel::DAL_A, true, true, true, 100.0, "FCC-3.4"
     };
     
     // AFD coverage requirements
     CoverageRequirement afd_dal_b_req = {
-        "AFD", DesignAssuranceLevel::B, false, true, true, 100.0, "AFD-3.1"
+        "AFD", DesignAssuranceLevel::DAL_B, false, true, true, 100.0, "AFD-3.1"
     };
     
     // Sensor coverage requirements
     CoverageRequirement sensor_dal_b_req = {
-        "SENSOR", DesignAssuranceLevel::B, false, true, true, 100.0, "SENSOR-3.1"
+        "SENSOR", DesignAssuranceLevel::DAL_B, false, true, true, 100.0, "SENSOR-3.1"
     };
     
     // FEP coverage requirements
     CoverageRequirement fep_dal_a_req = {
-        "FEP", DesignAssuranceLevel::A, true, true, true, 100.0, "FEP-3.1"
+        "FEP", DesignAssuranceLevel::DAL_A, true, true, true, 100.0, "FEP-3.1"
     };
     
     // Stall protection coverage requirements
     CoverageRequirement stall_dal_a_req = {
-        "STALL", DesignAssuranceLevel::A, true, true, true, 100.0, "STALL-3.1"
+        "STALL", DesignAssuranceLevel::DAL_A, true, true, true, 100.0, "STALL-3.1"
     };
     
     // Register coverage requirements
@@ -772,46 +785,46 @@ void CertificationManager::initialize() {
     
     // FCC safety requirements
     SafetyRequirement fcc_control_loss_req = {
-        "FCC", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::A,
+        "FCC", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::DAL_A,
         "Redundant channel architecture with cross-check logic",
         "FCC-3.1"
     };
     
     SafetyRequirement fcc_fault_detection_req = {
-        "FCC", HazardClassification::HAZARDOUS, DesignAssuranceLevel::A,
+        "FCC", HazardClassification::HAZARDOUS, DesignAssuranceLevel::DAL_A,
         "Fault detection and isolation within 100ms",
         "FCC-3.2"
     };
     
     // AFD safety requirements
     SafetyRequirement afd_mode_confusion_req = {
-        "AFD", HazardClassification::MAJOR, DesignAssuranceLevel::B,
+        "AFD", HazardClassification::MAJOR, DesignAssuranceLevel::DAL_B,
         "Clear mode annunciation and transition logic",
         "AFD-3.1"
     };
     
     SafetyRequirement afd_pilot_override_req = {
-        "AFD", HazardClassification::HAZARDOUS, DesignAssuranceLevel::A,
+        "AFD", HazardClassification::HAZARDOUS, DesignAssuranceLevel::DAL_A,
         "Immediate pilot override recognition and mode disengagement",
         "AFD-1.3"
     };
     
     // FEP safety requirements
     SafetyRequirement fep_envelope_exceedance_req = {
-        "FEP", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::A,
+        "FEP", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::DAL_A,
         "Continuous monitoring and intervention for envelope exceedances",
         "FEP-3.2"
     };
     
     // Stall protection safety requirements
     SafetyRequirement stall_detection_req = {
-        "STALL", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::A,
+        "STALL", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::DAL_A,
         "Reliable stall detection with at least 5 knots margin",
         "STALL-3.1"
     };
     
     SafetyRequirement stall_intervention_req = {
-        "STALL", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::A,
+        "STALL", HazardClassification::CATASTROPHIC, DesignAssuranceLevel::DAL_A,
         "Automatic intervention if pilot does not correct approach-to-stall",
         "STALL-3.2"
     };
@@ -839,11 +852,13 @@ void CertificationManager::initialize() {
     m_coverage_monitors["FEP"]->registerRequirement(fep_dal_a_req);
     m_coverage_monitors["STALL"]->registerRequirement(stall_dal_a_req);
     
-    Logger::info("CertificationManager initialized with default requirements.");
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::CERTIFICATION,
+        "CertificationManager initialized with default requirements.");
 }
 
 bool CertificationManager::loadRequirementsFromConfig(const std::string& config_file) {
-    Logger::info("Loading certification requirements from " + config_file);
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::CERTIFICATION,
+        "Loading certification requirements from " + config_file);
     // TODO: Implement loading from configuration file
     return true;
 }
@@ -851,7 +866,8 @@ bool CertificationManager::loadRequirementsFromConfig(const std::string& config_
 bool CertificationManager::generateCertificationReport(const std::string& output_file) const {
     std::ofstream report_file(output_file);
     if (!report_file.is_open()) {
-        Logger::error("Failed to open output file for certification report: " + output_file);
+        Logger::getInstance().log(LogLevel::ERROR, Subsystem::CERTIFICATION,
+            "Failed to open output file for certification report: " + output_file);
         return false;
     }
     
@@ -871,18 +887,19 @@ bool CertificationManager::generateCertificationReport(const std::string& output
     }
     
     report_file.close();
-    Logger::info("Certification report generated: " + output_file);
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::CERTIFICATION,
+        "Certification report generated: " + output_file);
     return true;
 }
 
-// RequirementsTraceabilityMatrix implementation
-RequirementsTraceabilityMatrix::RequirementsTraceabilityMatrix() {
+// BasicRequirementsTraceabilityMatrix implementation
+BasicRequirementsTraceabilityMatrix::BasicRequirementsTraceabilityMatrix() {
 }
 
-RequirementsTraceabilityMatrix::~RequirementsTraceabilityMatrix() {
+BasicRequirementsTraceabilityMatrix::~BasicRequirementsTraceabilityMatrix() {
 }
 
-void RequirementsTraceabilityMatrix::addTrace(const RequirementTrace& trace) {
+void BasicRequirementsTraceabilityMatrix::addTrace(const RequirementTrace& trace) {
     // Check if trace already exists
     auto it = std::find_if(m_traces.begin(), m_traces.end(),
                           [&](const RequirementTrace& existing) {
@@ -900,13 +917,13 @@ void RequirementsTraceabilityMatrix::addTrace(const RequirementTrace& trace) {
     }
 }
 
-void RequirementsTraceabilityMatrix::addTraces(const std::vector<RequirementTrace>& traces) {
+void BasicRequirementsTraceabilityMatrix::addTraces(const std::vector<RequirementTrace>& traces) {
     for (const auto& trace : traces) {
         addTrace(trace);
     }
 }
 
-std::vector<RequirementTrace> RequirementsTraceabilityMatrix::getTracesForRequirement(const std::string& requirement_id) const {
+std::vector<RequirementTrace> BasicRequirementsTraceabilityMatrix::getTracesForRequirement(const std::string& requirement_id) const {
     std::vector<RequirementTrace> traces;
     for (const auto& trace : m_traces) {
         if (trace.requirement_id == requirement_id) {
@@ -916,7 +933,7 @@ std::vector<RequirementTrace> RequirementsTraceabilityMatrix::getTracesForRequir
     return traces;
 }
 
-std::vector<RequirementTrace> RequirementsTraceabilityMatrix::getTracesInFile(const std::string& source_file) const {
+std::vector<RequirementTrace> BasicRequirementsTraceabilityMatrix::getTracesInFile(const std::string& source_file) const {
     std::vector<RequirementTrace> traces;
     for (const auto& trace : m_traces) {
         if (trace.source_file == source_file) {
@@ -926,7 +943,7 @@ std::vector<RequirementTrace> RequirementsTraceabilityMatrix::getTracesInFile(co
     return traces;
 }
 
-std::vector<std::string> RequirementsTraceabilityMatrix::getUntracedRequirements() const {
+std::vector<std::string> BasicRequirementsTraceabilityMatrix::getUntracedRequirements() const {
     std::vector<std::string> untraced;
     
     for (const auto& req_id : m_expected_requirements) {
@@ -945,7 +962,7 @@ std::vector<std::string> RequirementsTraceabilityMatrix::getUntracedRequirements
     return untraced;
 }
 
-std::vector<std::string> RequirementsTraceabilityMatrix::getOrphanedImplementations() const {
+std::vector<std::string> BasicRequirementsTraceabilityMatrix::getOrphanedImplementations() const {
     std::vector<std::string> orphaned;
     
     for (const auto& trace : m_traces) {
@@ -959,11 +976,11 @@ std::vector<std::string> RequirementsTraceabilityMatrix::getOrphanedImplementati
     return orphaned;
 }
 
-bool RequirementsTraceabilityMatrix::verifyTraceabilityCoverage() const {
+bool BasicRequirementsTraceabilityMatrix::verifyTraceabilityCoverage() const {
     return getUntracedRequirements().empty();
 }
 
-std::string RequirementsTraceabilityMatrix::generateTraceabilityReport() const {
+std::string BasicRequirementsTraceabilityMatrix::generateTraceabilityReport() const {
     std::stringstream ss;
     ss << "Requirements Traceability Matrix Report\n";
     ss << "======================================\n\n";
@@ -1039,7 +1056,7 @@ std::string RequirementsTraceabilityMatrix::generateTraceabilityReport() const {
     return ss.str();
 }
 
-std::string RequirementsTraceabilityMatrix::generateGapAnalysisReport() const {
+std::string BasicRequirementsTraceabilityMatrix::generateGapAnalysisReport() const {
     std::stringstream ss;
     ss << "Requirements Traceability Gap Analysis\n";
     ss << "=====================================\n\n";
@@ -1103,11 +1120,11 @@ std::string RequirementsTraceabilityMatrix::generateGapAnalysisReport() const {
     return ss.str();
 }
 
-void RequirementsTraceabilityMatrix::setExpectedRequirements(const std::vector<std::string>& requirement_ids) {
+void BasicRequirementsTraceabilityMatrix::setExpectedRequirements(const std::vector<std::string>& requirement_ids) {
     m_expected_requirements = requirement_ids;
 }
 
-void RequirementsTraceabilityMatrix::updateVerificationStatus(const std::string& requirement_id,
+void BasicRequirementsTraceabilityMatrix::updateVerificationStatus(const std::string& requirement_id,
                                                              const std::string& source_file,
                                                              int source_line,
                                                              VerificationStatus status,

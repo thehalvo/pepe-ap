@@ -62,18 +62,18 @@ void TransientDisruptionValidator::loadDO178CConstraints() {
     });
 
     // Attitude change constraint
-    constraints_.push_back({
-        "FCC-1.3.5.7",
-        TransientConstraint::MAGNITUDE_CONSTRAINT,
-        DO178C_MAX_ATTITUDE_CHANGE,
-        true,
-        [](const ControlCommands& initial, const ControlCommands& current, Milliseconds elapsed) {
-            // Simplified attitude change estimation
-            double pitch_change = std::abs(current.elevator_deflection - initial.elevator_deflection) * 0.5;
-            double roll_change = std::abs(current.aileron_deflection - initial.aileron_deflection) * 0.7;
-            return std::sqrt(pitch_change * pitch_change + roll_change * roll_change);
-        }
-    });
+    TransientConstraint attitude_constraint;
+    attitude_constraint.name = "FCC-1.3.5.7";
+    attitude_constraint.type = TransientConstraint::MAGNITUDE_CONSTRAINT;
+    attitude_constraint.limit_value = DO178C_MAX_ATTITUDE_CHANGE;
+    attitude_constraint.is_critical = true;
+    attitude_constraint.evaluator = [](const ControlCommands& initial, const ControlCommands& current, Milliseconds elapsed) {
+        // Simplified attitude change estimation
+        double pitch_change = std::abs(current.elevator - initial.elevator) * 0.5;
+        double roll_change = std::abs(current.aileron - initial.aileron) * 0.7;
+        return std::sqrt(pitch_change * pitch_change + roll_change * roll_change);
+    };
+    constraints_.push_back(attitude_constraint);
 }
 
 TransientConstraint TransientDisruptionValidator::createRateConstraint(
@@ -245,10 +245,10 @@ TransientValidationReport TransientDisruptionValidator::endValidation(
         report.validation_end - validation_start_time_).count();
 
     // Check settling time constraint
-    bool settled = (std::abs(final_commands.elevator_deflection - initial_commands_.elevator_deflection) < SETTLING_THRESHOLD_DEG) &&
-                   (std::abs(final_commands.aileron_deflection - initial_commands_.aileron_deflection) < SETTLING_THRESHOLD_DEG) &&
-                   (std::abs(final_commands.rudder_deflection - initial_commands_.rudder_deflection) < SETTLING_THRESHOLD_DEG) &&
-                   (std::abs(final_commands.throttle_percent - initial_commands_.throttle_percent) < SETTLING_THRESHOLD_PERCENT);
+    bool settled = (std::abs(final_commands.elevator - initial_commands_.elevator) < SETTLING_THRESHOLD_DEG) &&
+                   (std::abs(final_commands.aileron - initial_commands_.aileron) < SETTLING_THRESHOLD_DEG) &&
+                   (std::abs(final_commands.rudder - initial_commands_.rudder) < SETTLING_THRESHOLD_DEG) &&
+                   (std::abs(final_commands.throttle - initial_commands_.throttle) < SETTLING_THRESHOLD_PERCENT);
 
     if (!settled || elapsed > DO178C_MAX_SETTLING_TIME) {
         ConstraintViolation violation;
@@ -457,10 +457,10 @@ TransientDisruptionValidator::SurfaceRates TransientDisruptionValidator::calcula
     double dt_sec = dt / 1000.0;
 
     return {
-        (curr.elevator_deflection - prev.elevator_deflection) / dt_sec,
-        (curr.aileron_deflection - prev.aileron_deflection) / dt_sec,
-        (curr.rudder_deflection - prev.rudder_deflection) / dt_sec,
-        (curr.throttle_percent - prev.throttle_percent) / dt_sec
+        (curr.elevator - prev.elevator) / dt_sec,
+        (curr.aileron - prev.aileron) / dt_sec,
+        (curr.rudder - prev.rudder) / dt_sec,
+        (curr.throttle - prev.throttle) / dt_sec
     };
 }
 

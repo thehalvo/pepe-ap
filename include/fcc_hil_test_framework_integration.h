@@ -18,6 +18,7 @@
 #include "fcc_performance_requirements_monitor.h"
 #include "redundancy_manager.h"
 #include "channel_failover_transient_analyzer.h"
+#include "reliability_compliance_validator.h"
 
 namespace ap {
 namespace fcc {
@@ -41,7 +42,7 @@ struct FCCHILTestConfig : public ap::test::HILTestConfig {
 
     // Structural coverage parameters
     bool enable_coverage_tracking = true;
-    ap::certification::DesignAssuranceLevel target_dal = ap::certification::DesignAssuranceLevel::DAL_A;
+    ap::DesignAssuranceLevel target_dal = ap::DesignAssuranceLevel::DAL_A;
     double required_mcdc_coverage_percent = 100.0;
     double required_decision_coverage_percent = 100.0;
 

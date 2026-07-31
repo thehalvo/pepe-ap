@@ -991,7 +991,7 @@ std::map<std::string, std::string> NavigationDatabaseManager::generateCertificat
 
 void NavigationDatabaseManager::logDatabaseOperation(const std::string& operation,
                                                     StatusCode result,
-                                                    const std::string& additional_data) {
+                                                    const std::string& additional_data) const {
     std::ostringstream log_entry;
     log_entry << std::fixed << std::setprecision(3);
     

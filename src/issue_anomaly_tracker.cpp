@@ -554,7 +554,7 @@ void IssueAnomalyTracker::integrateCertificationFramework(CertificationVerifier*
     m_certification_verifier = verifier;
 }
 
-void IssueAnomalyTracker::synchronizeWithTraceabilityMatrix(RequirementsTraceabilityMatrix* matrix) {
+void IssueAnomalyTracker::synchronizeWithTraceabilityMatrix(certification::BasicRequirementsTraceabilityMatrix* matrix) {
     m_traceability_matrix = matrix;
 }
 

@@ -56,8 +56,8 @@ StatusCode FEPMonitoringChannel::initialize() {
     health_.health_percentage = 100.0;
     health_.last_valid_reading = std::chrono::steady_clock::now();
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "FEP Monitoring Channel " << channel_id_ << " initialized successfully");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "FEP Monitoring Channel " + std::to_string(channel_id_) + " initialized successfully");
 
     return StatusCode::OK;
 }
@@ -87,8 +87,8 @@ StatusCode FEPMonitoringChannel::update(const AircraftState& state) {
 
         if (!valid) {
             any_failure = true;
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                          "Channel " << channel_id_ << " airspeed validation failed: " << airspeed << " kts");
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                          "Channel " + std::to_string(channel_id_) + " airspeed validation failed: " + std::to_string(airspeed) + " kts");
         }
 
         previous_values_[EnvelopeParameterType::AIRSPEED] = airspeed;
@@ -110,8 +110,8 @@ StatusCode FEPMonitoringChannel::update(const AircraftState& state) {
 
         if (!valid) {
             any_failure = true;
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                          "Channel " << channel_id_ << " AOA validation failed: " << aoa << " deg");
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                          "Channel " + std::to_string(channel_id_) + " AOA validation failed: " + std::to_string(aoa) + " deg");
         }
 
         previous_values_[EnvelopeParameterType::AOA] = aoa;
@@ -133,8 +133,8 @@ StatusCode FEPMonitoringChannel::update(const AircraftState& state) {
 
         if (!valid) {
             any_failure = true;
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                          "Channel " << channel_id_ << " bank angle validation failed: " << bank << " deg");
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                          "Channel " + std::to_string(channel_id_) + " bank angle validation failed: " + std::to_string(bank) + " deg");
         }
 
         previous_values_[EnvelopeParameterType::BANK_ANGLE] = bank;
@@ -267,8 +267,8 @@ void FEPMonitoringChannel::markFailed(const std::string& reason) {
     health_.last_failure_time = std::chrono::steady_clock::now();
     health_.health_percentage = 0.0;
 
-    AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                "Channel " << channel_id_ << " marked as failed: " << reason);
+    AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                "Channel " + std::to_string(channel_id_) + " marked as failed: " + reason);
 }
 
 StatusCode FEPMonitoringChannel::attemptRecovery() {
@@ -290,8 +290,8 @@ StatusCode FEPMonitoringChannel::attemptRecovery() {
     health_.consecutive_failures = 0;
     health_.failure_reason.clear();
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "Channel " << channel_id_ << " recovery initiated, now in degraded mode");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "Channel " + std::to_string(channel_id_) + " recovery initiated, now in degraded mode");
 
     return StatusCode::OK;
 }
@@ -462,23 +462,23 @@ StatusCode FEPRedundantMonitoringChannels::initialize() {
             successful_channels++;
         } else {
             overall_status = status;
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                        "Failed to initialize FEP monitoring channel " << channel->getChannelId());
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                        "Failed to initialize FEP monitoring channel " + std::to_string(channel->getChannelId()));
         }
     }
 
     // Check if minimum channels are available
     if (successful_channels < monitoring_config_.min_channels_for_protection) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                    "Insufficient monitoring channels initialized: " << successful_channels
-                    << " of " << monitoring_config_.min_channels_for_protection << " required");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                    "Insufficient monitoring channels initialized: " + std::to_string(successful_channels)
+                    + " of " + std::to_string(monitoring_config_.min_channels_for_protection) + " required");
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "FEP Redundant Monitoring Channels initialized: " << successful_channels
-               << " of " << monitoring_config_.num_channels << " channels active"
-               << " (SR-FEP-04 compliance)");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "FEP Redundant Monitoring Channels initialized: " + std::to_string(successful_channels)
+               + " of " + std::to_string(monitoring_config_.num_channels) + " channels active"
+               + " (SR FEP 04 compliance)");
 
     return overall_status;
 }
@@ -572,9 +572,9 @@ VotedMeasurement FEPRedundantMonitoringChannels::getVotedMeasurement(EnvelopePar
     // Check timing compliance
     if (voting_duration > monitoring_config_.max_voting_latency) {
         timing_violations_++;
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                      "Voting timing violation: " << voting_duration.count()
-                      << " us > " << monitoring_config_.max_voting_latency.count() * 1000 << " us");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                      "Voting timing violation: " + std::to_string(voting_duration.count())
+                      + " us > " + std::to_string(monitoring_config_.max_voting_latency.count() * 1000) + " us");
     }
 
     // Detect discrepancies between channels
@@ -697,9 +697,9 @@ StatusCode FEPRedundantMonitoringChannels::runSelfTest() {
         return StatusCode::ERROR_SELF_TEST_FAILURE;
     }
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "FEP Redundant Monitoring self-test passed: " << passed
-               << " of " << monitoring_config_.num_channels << " channels");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "FEP Redundant Monitoring self test passed: " + std::to_string(passed)
+               + " of " + std::to_string(monitoring_config_.num_channels) + " channels");
 
     return StatusCode::OK;
 }
@@ -797,8 +797,8 @@ void FEPRedundantMonitoringChannels::forceChannelFailure(int channel_id, const s
     if (channel_id >= 0 && channel_id < static_cast<int>(channels_.size())) {
         channels_[channel_id]->markFailed(reason);
 
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                      "Channel " << channel_id << " forced to fail: " << reason);
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                      "Channel " + std::to_string(channel_id) + " forced to fail: " + reason);
     }
 }
 
@@ -927,11 +927,11 @@ void FEPRedundantMonitoringChannels::detectDiscrepancies(
                 }
 
                 if (monitoring_config_.log_all_discrepancies) {
-                    AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                                  "Channel discrepancy detected: type=" << static_cast<int>(type)
-                                  << " ch" << measurements[i].channel_id << "=" << measurements[i].value
-                                  << " ch" << measurements[j].channel_id << "=" << measurements[j].value
-                                  << " diff=" << diff);
+                    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                                  "Channel discrepancy detected: type=" + std::to_string(static_cast<int>(type))
+                                  + " ch" + std::to_string(measurements[i].channel_id) + "=" + std::to_string(measurements[i].value)
+                                  + " ch" + std::to_string(measurements[j].channel_id) + "=" + std::to_string(measurements[j].value)
+                                  + " diff=" + std::to_string(diff));
                 }
             }
         }

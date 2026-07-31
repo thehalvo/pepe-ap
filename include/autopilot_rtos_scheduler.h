@@ -359,7 +359,7 @@ RTOSDelegationVerification verifyRTOSDelegation(RTOSSystemInterface* rtos_interf
  * @param required_dal Required development assurance level
  * @return true if RTOS certification meets or exceeds requirement
  */
-bool checkRTOSCertification(RTOSSystemInterface* rtos_interface, DevelopmentAssuranceLevel required_dal);
+bool checkRTOSCertification(RTOSSystemInterface* rtos_interface, DesignAssuranceLevel required_dal);
 
 } // namespace ap
 

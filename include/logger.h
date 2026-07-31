@@ -5,6 +5,7 @@
 #include "error_management.h"
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -189,11 +190,35 @@ public:
     
     /**
      * @brief Flush log buffers
-     * 
+     *
      * Ensures all pending log messages are written to their destinations
      */
     void flush();
-    
+
+    static void trace(const std::string& message) {
+        getInstance().log(LogLevel::TRACE, Subsystem::GENERAL, message);
+    }
+
+    static void debug(const std::string& message) {
+        getInstance().log(LogLevel::DEBUG, Subsystem::GENERAL, message);
+    }
+
+    static void info(const std::string& message) {
+        getInstance().log(LogLevel::INFO, Subsystem::GENERAL, message);
+    }
+
+    static void warning(const std::string& message) {
+        getInstance().log(LogLevel::WARNING, Subsystem::GENERAL, message);
+    }
+
+    static void error(const std::string& message) {
+        getInstance().log(LogLevel::ERROR, Subsystem::GENERAL, message);
+    }
+
+    static void critical(const std::string& message) {
+        getInstance().log(LogLevel::CRITICAL, Subsystem::GENERAL, message);
+    }
+
 private:
     // Private constructor for singleton
     Logger();
@@ -311,6 +336,26 @@ extern thread_local std::unordered_map<std::string, std::string> g_log_context;
 
 #define AP_LOG_EMERGENCY(source, message) \
     AP_LOG(ap::LogLevel::EMERGENCY, source, message)
+
+// Formatted logging macros (printf style)
+#define AP_LOG_FMT(level, source, fmt, ...) \
+    do { \
+        char _ap_log_buf[1024]; \
+        std::snprintf(_ap_log_buf, sizeof(_ap_log_buf), fmt, ##__VA_ARGS__); \
+        ap::Logger::getInstance().log(level, source, _ap_log_buf, __FILE__, __LINE__, __func__); \
+    } while(0)
+
+#define AP_LOG_CRITICAL_FMT(source, fmt, ...) \
+    AP_LOG_FMT(ap::LogLevel::CRITICAL, source, fmt, ##__VA_ARGS__)
+
+#define AP_LOG_ERROR_FMT(source, fmt, ...) \
+    AP_LOG_FMT(ap::LogLevel::ERROR, source, fmt, ##__VA_ARGS__)
+
+#define AP_LOG_WARNING_FMT(source, fmt, ...) \
+    AP_LOG_FMT(ap::LogLevel::WARNING, source, fmt, ##__VA_ARGS__)
+
+#define AP_LOG_INFO_FMT(source, fmt, ...) \
+    AP_LOG_FMT(ap::LogLevel::INFO, source, fmt, ##__VA_ARGS__)
 
 // Context handling macros
 #define AP_LOG_WITH_CONTEXT(key, value) \

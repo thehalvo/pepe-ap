@@ -27,7 +27,7 @@ struct SimulatedFlight {
     std::string flight_number;
     std::chrono::system_clock::time_point start_time;
     std::chrono::system_clock::time_point end_time;
-    std::vector<std::pair<FlightSegment, std::chrono::system_clock::time_point>> segments;
+    std::vector<std::pair<interfaces::FlightSegment, std::chrono::system_clock::time_point>> segments;
     std::vector<std::pair<std::string, std::map<std::string, std::string>>> events;
     std::unordered_map<std::string, std::vector<float>> parameter_data;
     uint64_t data_size;

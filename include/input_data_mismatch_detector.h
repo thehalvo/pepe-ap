@@ -2,7 +2,7 @@
 #define INPUT_DATA_MISMATCH_DETECTOR_H
 
 #include "ap_types.h"
-#include "sensor_data.h"
+#include "reference_instrumentation_comparison_framework.h"
 #include <chrono>
 #include <vector>
 #include <unordered_map>
@@ -179,7 +179,7 @@ public:
      * @param environmental_conditions Environmental conditions
      */
     void updateAdaptiveThresholds(FlightPhase flight_phase,
-                                 const EnvironmentalConditions& environmental_conditions);
+                                 const sensors::validation::EnvironmentalConditions& environmental_conditions);
 
     /**
      * @brief Get mismatch detection statistics

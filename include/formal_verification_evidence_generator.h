@@ -31,7 +31,7 @@ struct EvidenceGenerationConfig {
     std::string output_directory;
     std::string project_name;
     std::string project_version;
-    DevelopmentAssuranceLevel dal_level;
+    DesignAssuranceLevel dal_level;
     
     // Evidence types to generate
     bool generate_verification_reports = true;
@@ -179,7 +179,7 @@ struct ToolQualificationEvidence {
     // Usage constraints
     std::vector<std::string> approved_use_cases;
     std::vector<std::string> prohibited_use_cases;
-    DevelopmentAssuranceLevel max_dal_level;
+    DesignAssuranceLevel max_dal_level;
 };
 
 /**
@@ -249,7 +249,7 @@ public:
     
     bool isToolQualifiedForDAL(
         const std::string& tool_name,
-        DevelopmentAssuranceLevel dal) const;
+        DesignAssuranceLevel dal) const;
     
     // Validation and compliance checking
     std::vector<std::string> validateEvidenceCompleteness() const;
@@ -305,7 +305,7 @@ public:
     // Document structure
     void setTitle(const std::string& title);
     void setProjectInfo(const std::string& name, const std::string& version);
-    void setDALLevel(DevelopmentAssuranceLevel dal);
+    void setDALLevel(DesignAssuranceLevel dal);
     void addAuthor(const std::string& name, const std::string& role);
     void setDate(const std::chrono::system_clock::time_point& date);
     
@@ -363,7 +363,7 @@ public:
     // DO-178C compliance checks
     static std::vector<std::string> checkDO178CCompliance(
         const FormalVerificationArtifact& artifact,
-        DevelopmentAssuranceLevel dal);
+        DesignAssuranceLevel dal);
     
     static std::vector<std::string> checkDO333Compliance(
         const std::vector<PropertyDocumentation>& properties);
@@ -372,7 +372,7 @@ public:
     static bool verifyIndependence(
         const std::string& developer,
         const std::string& verifier,
-        DevelopmentAssuranceLevel dal);
+        DesignAssuranceLevel dal);
 };
 
 /**

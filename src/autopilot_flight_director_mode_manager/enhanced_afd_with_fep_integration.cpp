@@ -1,6 +1,7 @@
 #include "autopilot_flight_director.h"
 #include "fep_afd_coordination.h"
 #include "logger.h"
+#include "error_management.h"
 #include <memory>
 
 namespace ap {
@@ -32,68 +33,44 @@ public:
         setupCoordinationCallbacks();
     }
     
-    ~EnhancedAFDWithFEPIntegration() override = default;
-    
-    /**
-     * @brief Initialize the enhanced AFD with FEP integration
-     * @return Status code indicating success or failure
-     */
-    StatusCode initialize() override {
-        // Initialize base AFD
+    ~EnhancedAFDWithFEPIntegration() = default;
+
+    StatusCode initialize() {
         StatusCode status = AutopilotFlightDirector::initialize();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Failed to initialize base AFD");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::AUTOPILOT_DIRECTOR, "Failed to initialize base AFD");
             return status;
         }
-        
-        // Initialize FEP coordinator
+
         status = fep_coordinator_->initialize();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Failed to initialize FEP coordinator");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::AUTOPILOT_DIRECTOR, "Failed to initialize FEP coordinator");
             return status;
         }
-        
-        Logger::getInstance().log(LogLevel::INFO, "Enhanced AFD with FEP integration initialized successfully");
+
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::AUTOPILOT_DIRECTOR, "Enhanced AFD with FEP integration initialized successfully");
         return StatusCode::OK;
     }
     
-    /**
-     * @brief Process inputs with FEP coordination
-     * @param state Current aircraft state
-     * @param pilot_input Current pilot control inputs
-     * @return Status code indicating success or failure
-     */
-    StatusCode processInputs(const AircraftState& state, const ControlCommands& pilot_input) override {
-        // Process base AFD inputs first
+    StatusCode processInputs(const AircraftState& state, const ControlCommands& pilot_input) {
         StatusCode status = AutopilotFlightDirector::processInputs(state, pilot_input);
         if (status != StatusCode::OK) {
             return status;
         }
-        
-        // Update FEP coordinator with current state
+
         status = fep_coordinator_->update(state);
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::WARNING, "FEP coordinator update failed");
+            Logger::getInstance().log(LogLevel::WARNING, Subsystem::AUTOPILOT_DIRECTOR, "FEP coordinator update failed");
         }
-        
-        // Check for mode transitions needed due to FEP interventions
+
         processCoordinatedModeTransitions(state, pilot_input);
-        
+
         return StatusCode::OK;
     }
     
-    /**
-     * @brief Generate control commands with FEP coordination
-     * @param state Current aircraft state
-     * @param pilot_input Current pilot inputs
-     * @return Coordinated control commands
-     */
-    ControlCommands generateControlCommands(const AircraftState& state, 
-                                          const ControlCommands& pilot_input) override {
-        // Get base autopilot commands
+    ControlCommands generateControlCommands(const AircraftState& state,
+                                          const ControlCommands& pilot_input) {
         ControlCommands autopilot_commands = AutopilotFlightDirector::generateControlCommands(state, pilot_input);
-        
-        // Apply coordinated FEP protection
         return fep_coordinator_->applyCoordinatedProtection(autopilot_commands, getActiveMode(), pilot_input);
     }
     
@@ -102,26 +79,22 @@ public:
      * @param mode Mode to engage
      * @return Status code indicating success or failure
      */
-    StatusCode engageMode(AutopilotMode mode) override {
-        // Check if mode is compatible with current FEP state
+    StatusCode engageMode(AutopilotMode mode) {
         if (fep_coordinator_->isFEPInterventionActive()) {
             FEPInterventionEvent current_intervention = fep_coordinator_->getCurrentIntervention();
-            
-            // Determine if mode engagement is safe during intervention
+
             if (!isModeEngagementSafeDuringIntervention(mode, current_intervention)) {
-                Logger::getInstance().log(LogLevel::WARNING,
+                Logger::getInstance().log(LogLevel::WARNING, Subsystem::AUTOPILOT_DIRECTOR,
                     "Mode engagement blocked due to active FEP intervention");
                 return StatusCode::ERROR_INVALID_STATE;
             }
         }
-        
-        // Check if mode transition requires FEP coordination
+
         AutopilotMode current_mode = getActiveMode();
         if (requiresFEPCoordination(current_mode, mode)) {
             return performCoordinatedModeTransition(mode);
         }
-        
-        // Perform normal mode engagement
+
         return AutopilotFlightDirector::engageMode(mode);
     }
     
@@ -225,37 +198,33 @@ public:
      * @return Status code indicating test results
      */
     StatusCode performIntegrationSelfTest() {
-        Logger::getInstance().log(LogLevel::INFO, "Performing comprehensive AFD-FEP integration self-test");
-        
-        // Test 1: Verify base AFD functionality
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::AUTOPILOT_DIRECTOR, "Performing comprehensive AFD FEP integration self test");
+
         StatusCode status = testBasicAFDFunctions();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Basic AFD function test failed");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::AUTOPILOT_DIRECTOR, "Basic AFD function test failed");
             return status;
         }
-        
-        // Test 2: Verify FEP coordinator functionality
+
         status = testFEPCoordinatorFunctions();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "FEP coordinator test failed");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::AUTOPILOT_DIRECTOR, "FEP coordinator test failed");
             return status;
         }
-        
-        // Test 3: Verify mode transition coordination
+
         status = testCoordinatedModeTransitions();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Coordinated mode transition test failed");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::AUTOPILOT_DIRECTOR, "Coordinated mode transition test failed");
             return status;
         }
-        
-        // Test 4: Verify timing compliance
+
         status = testTimingCompliance();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Timing compliance test failed");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::AUTOPILOT_DIRECTOR, "Timing compliance test failed");
             return status;
         }
-        
-        Logger::getInstance().log(LogLevel::INFO, "Integration self-test passed successfully");
+
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::AUTOPILOT_DIRECTOR, "Integration self test passed successfully");
         return StatusCode::OK;
     }
 
@@ -280,32 +249,26 @@ private:
      * @param event FEP intervention event
      */
     void handleFEPIntervention(const FEPInterventionEvent& event) {
-        Logger::getInstance().log(LogLevel::WARNING,
+        Logger::getInstance().log(LogLevel::WARNING, Subsystem::AUTOPILOT_DIRECTOR,
             "Handling FEP intervention: " + event.description +
             " affecting mode " + std::to_string(static_cast<int>(event.affected_mode)));
-        
-        // Update internal state
+
         last_fep_intervention_time_ = std::chrono::steady_clock::now();
-        
-        // Trigger mode-specific response if needed
+
         switch (event.intervention_level) {
             case FEPInterventionLevel::OVERRIDE:
-                // Full override may require immediate mode change
                 if (event.affected_mode == AutopilotMode::APPROACH) {
-                    // Approach override typically means go-around
-                    Logger::getInstance().log(LogLevel::CRITICAL, "Approach FEP override - executing go-around");
+                    Logger::getInstance().log(LogLevel::CRITICAL, Subsystem::AUTOPILOT_DIRECTOR, "Approach FEP override executing go around");
                     engageMode(AutopilotMode::GO_AROUND);
                 }
                 break;
-                
+
             case FEPInterventionLevel::LIMITING:
-                // Limiting intervention may require mode degradation
                 degraded_mode_active_ = true;
                 degraded_mode_reason_ = "FEP limiting intervention: " + event.description;
                 break;
-                
+
             default:
-                // Warning and advisory levels don't require immediate action
                 break;
         }
     }
@@ -372,7 +335,7 @@ private:
                     // Clear degraded mode after 5 seconds of normal operation
                     degraded_mode_active_ = false;
                     degraded_mode_reason_.clear();
-                    Logger::getInstance().log(LogLevel::INFO, "Degraded mode cleared - normal operation restored");
+                    Logger::getInstance().log(LogLevel::INFO, Subsystem::AUTOPILOT_DIRECTOR, "Degraded mode cleared normal operation restored");
                 }
             }
         }
@@ -444,7 +407,7 @@ private:
     StatusCode performCoordinatedModeTransition(AutopilotMode mode) {
         auto start_time = std::chrono::steady_clock::now();
         
-        Logger::getInstance().log(LogLevel::INFO,
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::AUTOPILOT_DIRECTOR,
             "Performing coordinated mode transition to mode " + std::to_string(static_cast<int>(mode)));
         
         // Pre-transition coordination
@@ -454,7 +417,7 @@ private:
             
             // Verify the transition is compatible with coordination response
             if (response == AFDCoordinationResponse::DISENGAGE && mode != AutopilotMode::NONE) {
-                Logger::getInstance().log(LogLevel::WARNING, "Mode transition blocked by coordination response");
+                Logger::getInstance().log(LogLevel::WARNING, Subsystem::AUTOPILOT_DIRECTOR, "Mode transition blocked by coordination response");
                 return StatusCode::ERROR_INVALID_STATE;
             }
         }
@@ -481,7 +444,7 @@ private:
         auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
         
         if (duration_ms > 1000) {
-            Logger::getInstance().log(LogLevel::WARNING,
+            Logger::getInstance().log(LogLevel::WARNING, Subsystem::AUTOPILOT_DIRECTOR,
                 "Coordinated mode transition timing violation: " + std::to_string(duration_ms) + "ms");
         }
         

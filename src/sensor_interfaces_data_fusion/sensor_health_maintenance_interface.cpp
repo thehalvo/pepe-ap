@@ -13,30 +13,17 @@
  */
 
 #include "sensor_health_maintenance_interface.h"
+#include "logger.h"
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
 #include <ctime>
 
+using ap::Logger;
+
 namespace autopilot {
 
 namespace {
-    // Logging helper (would be replaced with actual logging system)
-    void LOG_INFO(const std::string& msg) {
-        // Placeholder for production logging
-        (void)msg;
-    }
-
-    void LOG_WARNING(const std::string& msg) {
-        // Placeholder for production logging
-        (void)msg;
-    }
-
-    void LOG_ERROR(const std::string& msg) {
-        // Placeholder for production logging
-        (void)msg;
-    }
-
     // Generate timestamp string for message IDs
     std::string getTimestampString() {
         auto now = std::chrono::system_clock::now();
@@ -64,7 +51,7 @@ SensorHealthMaintenanceInterface::SensorHealthMaintenanceInterface()
     : last_health_update_(std::chrono::steady_clock::now())
     , last_fault_check_(std::chrono::steady_clock::now())
     , last_rul_update_(std::chrono::steady_clock::now()) {
-    LOG_INFO("SensorHealthMaintenanceInterface: Created");
+    Logger::info("SensorHealthMaintenanceInterface: Created");
 }
 
 SensorHealthMaintenanceInterface::~SensorHealthMaintenanceInterface() {
@@ -77,7 +64,7 @@ ap::StatusCode SensorHealthMaintenanceInterface::initialize(
     const SensorHealthMaintenanceConfig& config) {
 
     if (initialized_) {
-        LOG_WARNING("SensorHealthMaintenanceInterface: Already initialized");
+        Logger::warning("SensorHealthMaintenanceInterface: Already initialized");
         return ap::StatusCode::ALREADY_INITIALIZED;
     }
 
@@ -99,7 +86,7 @@ ap::StatusCode SensorHealthMaintenanceInterface::initialize(
     initialized_ = true;
     healthy_ = true;
 
-    LOG_INFO("SensorHealthMaintenanceInterface: Initialized with system_id=" +
+    Logger::info("SensorHealthMaintenanceInterface: Initialized with system_id=" +
              config_.system_id);
 
     return ap::StatusCode::SUCCESS;
@@ -126,7 +113,7 @@ ap::StatusCode SensorHealthMaintenanceInterface::shutdown() {
     initialized_ = false;
     healthy_ = false;
 
-    LOG_INFO("SensorHealthMaintenanceInterface: Shutdown complete");
+    Logger::info("SensorHealthMaintenanceInterface: Shutdown complete");
 
     return ap::StatusCode::SUCCESS;
 }
@@ -135,12 +122,12 @@ ap::StatusCode SensorHealthMaintenanceInterface::setSensorHealthSystem(
     std::shared_ptr<SensorHealthPredictionSystem> health_system) {
 
     if (!health_system) {
-        LOG_ERROR("SensorHealthMaintenanceInterface: Null health system provided");
+        Logger::error("SensorHealthMaintenanceInterface: Null health system provided");
         return ap::StatusCode::INVALID_PARAMETER;
     }
 
     health_system_ = health_system;
-    LOG_INFO("SensorHealthMaintenanceInterface: Sensor health system connected");
+    Logger::info("SensorHealthMaintenanceInterface: Sensor health system connected");
 
     return ap::StatusCode::SUCCESS;
 }
@@ -149,12 +136,12 @@ ap::StatusCode SensorHealthMaintenanceInterface::setMaintenanceInterface(
     std::shared_ptr<ap::MaintenanceComputerInterface> maintenance_interface) {
 
     if (!maintenance_interface) {
-        LOG_ERROR("SensorHealthMaintenanceInterface: Null maintenance interface provided");
+        Logger::error("SensorHealthMaintenanceInterface: Null maintenance interface provided");
         return ap::StatusCode::INVALID_PARAMETER;
     }
 
     maintenance_interface_ = maintenance_interface;
-    LOG_INFO("SensorHealthMaintenanceInterface: Maintenance interface connected");
+    Logger::info("SensorHealthMaintenanceInterface: Maintenance interface connected");
 
     return ap::StatusCode::SUCCESS;
 }
@@ -168,7 +155,7 @@ ap::StatusCode SensorHealthMaintenanceInterface::processHealthReport(
     }
 
     if (!maintenance_interface_) {
-        LOG_ERROR("SensorHealthMaintenanceInterface: Maintenance interface not set");
+        Logger::error("SensorHealthMaintenanceInterface: Maintenance interface not set");
         return ap::StatusCode::ERROR_NOT_INITIALIZED;
     }
 
@@ -687,18 +674,18 @@ ap::StatusCode SensorHealthMaintenanceInterface::performBuiltInTest() {
 
     // Test 1: Check health system connection
     if (!health_system_) {
-        LOG_WARNING("BIT: Sensor health system not connected");
+        Logger::warning("BIT: Sensor health system not connected");
         all_passed = false;
     }
 
     // Test 2: Check maintenance interface connection
     if (!maintenance_interface_) {
-        LOG_WARNING("BIT: Maintenance interface not connected");
+        Logger::warning("BIT: Maintenance interface not connected");
         all_passed = false;
     } else {
         // Test 3: Check maintenance interface health
         if (!maintenance_interface_->isHealthy()) {
-            LOG_WARNING("BIT: Maintenance interface not healthy");
+            Logger::warning("BIT: Maintenance interface not healthy");
             all_passed = false;
         }
     }
@@ -725,7 +712,7 @@ SensorHealthMaintenanceMetrics SensorHealthMaintenanceInterface::getMetrics() co
 
 void SensorHealthMaintenanceInterface::updateConfig(const SensorHealthMaintenanceConfig& config) {
     config_ = config;
-    LOG_INFO("SensorHealthMaintenanceInterface: Configuration updated");
+    Logger::info("SensorHealthMaintenanceInterface: Configuration updated");
 }
 
 std::string SensorHealthMaintenanceInterface::generateComplianceReport() const {
@@ -1085,7 +1072,7 @@ void SensorHealthMaintenanceInterface::dispatchCallbacks(
         try {
             pair.second(sensor_name, message);
         } catch (const std::exception& e) {
-            LOG_ERROR("Callback exception: " + std::string(e.what()));
+            Logger::error("Callback exception: " + std::string(e.what()));
         }
     }
 }

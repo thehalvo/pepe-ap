@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "certification.h"
+#include "flight_control_computer.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -481,8 +482,8 @@ private:
     std::atomic<bool> initialized_;
     std::atomic<bool> automatic_trigger_enabled_;
 
-    // Certification
-    std::shared_ptr<CertificationManager> cert_manager_;
+    // Certification (use singleton reference, not shared_ptr)
+    certification::CertificationManager* cert_manager_;
 };
 
 } // namespace ap

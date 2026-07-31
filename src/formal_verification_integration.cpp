@@ -842,7 +842,7 @@ private:
         }
 
         // Orange checks require review
-        if (metrics.orange_count > 0 && spec.dal_level <= DevelopmentAssuranceLevel::LEVEL_B) {
+        if (metrics.orange_count > 0 && spec.dal_level <= DesignAssuranceLevel::DAL_B) {
             result.certification_acceptable = false;
             result.verification_log = "DAL " + dalToString(spec.dal_level) +
                 " requires resolution of " + std::to_string(metrics.orange_count) +
@@ -897,7 +897,7 @@ private:
         if (eva_results.alarms > 0) {
             result.verification_log += "\nEVA found " +
                 std::to_string(eva_results.alarms) + " potential alarms";
-            if (spec.dal_level == DevelopmentAssuranceLevel::LEVEL_A) {
+            if (spec.dal_level == DesignAssuranceLevel::DAL_A) {
                 result.certification_acceptable = false;
             }
         }
@@ -1343,7 +1343,7 @@ private:
         config << "    <TargetPlatform>arm-cortex-m4</TargetPlatform>\n";
         config << "    <Precision>high</Precision>\n";
 
-        if (spec.dal_level <= DevelopmentAssuranceLevel::LEVEL_B) {
+        if (spec.dal_level <= DesignAssuranceLevel::DAL_B) {
             config << "    <CheckLevel>exhaustive</CheckLevel>\n";
         } else {
             config << "    <CheckLevel>default</CheckLevel>\n";
@@ -1682,23 +1682,23 @@ private:
         }
     }
     
-    std::string dalToString(DevelopmentAssuranceLevel dal) {
+    std::string dalToString(DesignAssuranceLevel dal) {
         switch (dal) {
-            case DevelopmentAssuranceLevel::LEVEL_A: return "A";
-            case DevelopmentAssuranceLevel::LEVEL_B: return "B";
-            case DevelopmentAssuranceLevel::LEVEL_C: return "C";
-            case DevelopmentAssuranceLevel::LEVEL_D: return "D";
-            case DevelopmentAssuranceLevel::LEVEL_E: return "E";
+            case DesignAssuranceLevel::DAL_A: return "A";
+            case DesignAssuranceLevel::DAL_B: return "B";
+            case DesignAssuranceLevel::DAL_C: return "C";
+            case DesignAssuranceLevel::DAL_D: return "D";
+            case DesignAssuranceLevel::DAL_E: return "E";
             default: return "Unknown";
         }
     }
     
-    double getRequiredCoverage(DevelopmentAssuranceLevel dal) {
+    double getRequiredCoverage(DesignAssuranceLevel dal) {
         switch (dal) {
-            case DevelopmentAssuranceLevel::LEVEL_A: return 100.0;
-            case DevelopmentAssuranceLevel::LEVEL_B: return 100.0;
-            case DevelopmentAssuranceLevel::LEVEL_C: return 95.0;
-            case DevelopmentAssuranceLevel::LEVEL_D: return 80.0;
+            case DesignAssuranceLevel::DAL_A: return 100.0;
+            case DesignAssuranceLevel::DAL_B: return 100.0;
+            case DesignAssuranceLevel::DAL_C: return 95.0;
+            case DesignAssuranceLevel::DAL_D: return 80.0;
             default: return 0.0;
         }
     }
@@ -2078,7 +2078,7 @@ private:
 
     ModuleStateSpaceConfig generateRecommendedBoundsImpl(
         const FormalModel& model,
-        DevelopmentAssuranceLevel dal_level) {
+        DesignAssuranceLevel dal_level) {
 
         ModuleStateSpaceConfig config;
         config.module_name = model.model_name;
@@ -2088,7 +2088,7 @@ private:
                            (model.variables.size() + 1);
 
         switch (dal_level) {
-            case DevelopmentAssuranceLevel::LEVEL_A:
+            case DesignAssuranceLevel::DAL_A:
                 config.unwind_bound = std::max(20u, static_cast<uint32_t>(complexity / 10));
                 config.depth_limit = std::max(3000u, static_cast<uint32_t>(complexity * 2));
                 config.max_state_space_size = 15000000;
@@ -2096,7 +2096,7 @@ private:
                 config.rationale = "DAL A requires exhaustive verification per DR-FCC-01/SR-FEP-01";
                 break;
 
-            case DevelopmentAssuranceLevel::LEVEL_B:
+            case DesignAssuranceLevel::DAL_B:
                 config.unwind_bound = std::max(15u, static_cast<uint32_t>(complexity / 15));
                 config.depth_limit = std::max(2000u, static_cast<uint32_t>(complexity));
                 config.max_state_space_size = 10000000;
@@ -2104,7 +2104,7 @@ private:
                 config.rationale = "DAL B requires thorough verification per DR-AFDM-01/SR-SIF-01";
                 break;
 
-            case DevelopmentAssuranceLevel::LEVEL_C:
+            case DesignAssuranceLevel::DAL_C:
                 config.unwind_bound = std::max(10u, static_cast<uint32_t>(complexity / 20));
                 config.depth_limit = std::max(1000u, static_cast<uint32_t>(complexity / 2));
                 config.max_state_space_size = 5000000;
@@ -2275,7 +2275,7 @@ StateSpaceBoundsValidation FormalVerificationIntegration::validateStateSpaceBoun
 
 ModuleStateSpaceConfig FormalVerificationIntegration::generateRecommendedBounds(
     const FormalModel& model,
-    DevelopmentAssuranceLevel dal_level) {
+    DesignAssuranceLevel dal_level) {
     return impl_->generateRecommendedBoundsImpl(model, dal_level);
 }
 
@@ -2298,7 +2298,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateFCCPropertie
     fcc_timing.formal_notation = "TCTL";
     fcc_timing.property_formula = "AG (fcc_start -> AF<=20 fcc_complete)";
     fcc_timing.timing.deadline_ms = 20.0;
-    fcc_timing.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    fcc_timing.dal_level = DesignAssuranceLevel::DAL_A;
     fcc_timing.requirement_id = "REQ-FCC-001";
     fcc_timing.certification_objective = "6.3.4.a";
     properties.push_back(fcc_timing);
@@ -2310,7 +2310,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateFCCPropertie
     sensor_valid.property_type = PropertyType::SAFETY;
     sensor_valid.formal_notation = "LTL";
     sensor_valid.property_formula = "G (sensor_read -> X sensor_validated)";
-    sensor_valid.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    sensor_valid.dal_level = DesignAssuranceLevel::DAL_A;
     sensor_valid.requirement_id = "REQ-FCC-002";
     properties.push_back(sensor_valid);
     
@@ -2321,7 +2321,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateFCCPropertie
     actuator_safety.property_type = PropertyType::SAFETY;
     actuator_safety.formal_notation = "LTL";
     actuator_safety.property_formula = "G (actuator_command -> control_computed)";
-    actuator_safety.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    actuator_safety.dal_level = DesignAssuranceLevel::DAL_A;
     actuator_safety.requirement_id = "REQ-FCC-003";
     properties.push_back(actuator_safety);
     
@@ -2339,7 +2339,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateEnvelopeProt
     fep_timing.formal_notation = "TCTL";
     fep_timing.property_formula = "AG (envelope_exceeded -> AF<=200 fep_intervention)";
     fep_timing.timing.response_time_ms = 200.0;
-    fep_timing.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    fep_timing.dal_level = DesignAssuranceLevel::DAL_A;
     fep_timing.requirement_id = "REQ-FEP-001";
     properties.push_back(fep_timing);
     
@@ -2350,7 +2350,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateEnvelopeProt
     aoa_safety.property_type = PropertyType::INVARIANT;
     aoa_safety.formal_notation = "LTL";
     aoa_safety.property_formula = "G (aoa < aoa_critical)";
-    aoa_safety.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    aoa_safety.dal_level = DesignAssuranceLevel::DAL_A;
     aoa_safety.requirement_id = "REQ-FEP-002";
     properties.push_back(aoa_safety);
     
@@ -2367,7 +2367,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateModeLogicPro
     mode_cmd.property_type = PropertyType::SAFETY;
     mode_cmd.formal_notation = "LTL";
     mode_cmd.property_formula = "G (mode_command_issued -> preconditions_met)";
-    mode_cmd.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    mode_cmd.dal_level = DesignAssuranceLevel::DAL_B;
     mode_cmd.requirement_id = "FR-AFDM-03";
     mode_cmd.certification_objective = "6.4.2.a";
     properties.push_back(mode_cmd);
@@ -2379,7 +2379,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateModeLogicPro
     no_conflict.property_type = PropertyType::INVARIANT;
     no_conflict.formal_notation = "LTL";
     no_conflict.property_formula = "G (!(alt_hold_active && vs_mode_active) && !(hdg_hold_active && lnav_active))";
-    no_conflict.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    no_conflict.dal_level = DesignAssuranceLevel::DAL_A;
     no_conflict.requirement_id = "SR-AFDM-03";
     no_conflict.certification_objective = "6.4.4.a";
     properties.push_back(no_conflict);
@@ -2391,7 +2391,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateModeLogicPro
     mode_trans.property_type = PropertyType::SAFETY;
     mode_trans.formal_notation = "LTL";
     mode_trans.property_formula = "G (mode_transition -> valid_transition)";
-    mode_trans.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    mode_trans.dal_level = DesignAssuranceLevel::DAL_B;
     mode_trans.requirement_id = "FR-AFDM-04";
     mode_trans.certification_objective = "6.4.2.b";
     properties.push_back(mode_trans);
@@ -2404,7 +2404,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateModeLogicPro
     mode_timing.formal_notation = "TCTL";
     mode_timing.property_formula = "AG (pilot_mode_selection -> AF<=1000 mode_engaged)";
     mode_timing.timing.response_time_ms = 1000.0;
-    mode_timing.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    mode_timing.dal_level = DesignAssuranceLevel::DAL_B;
     mode_timing.requirement_id = "PR-AFDM-01";
     mode_timing.certification_objective = "6.4.3.a";
     properties.push_back(mode_timing);
@@ -2417,7 +2417,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateModeLogicPro
     annunciate.formal_notation = "TCTL";
     annunciate.property_formula = "AG (mode_change -> AF<=500 annunciation_complete)";
     annunciate.timing.response_time_ms = 500.0;
-    annunciate.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    annunciate.dal_level = DesignAssuranceLevel::DAL_B;
     annunciate.requirement_id = "SR-AFDM-04";
     annunciate.certification_objective = "6.4.4.b";
     properties.push_back(annunciate);
@@ -2429,7 +2429,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateModeLogicPro
     smooth_trans.property_type = PropertyType::SAFETY;
     smooth_trans.formal_notation = "LTL";
     smooth_trans.property_formula = "G (mode_transition -> (pitch_rate < 5 && roll_rate < 5))";
-    smooth_trans.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    smooth_trans.dal_level = DesignAssuranceLevel::DAL_A;
     smooth_trans.requirement_id = "FR-AFDM-05";
     smooth_trans.certification_objective = "6.4.2.c";
     properties.push_back(smooth_trans);
@@ -2441,7 +2441,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateModeLogicPro
     pilot_override.property_type = PropertyType::LIVENESS;
     pilot_override.formal_notation = "LTL";
     pilot_override.property_formula = "G (pilot_override_input -> F mode_disengaged)";
-    pilot_override.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    pilot_override.dal_level = DesignAssuranceLevel::DAL_A;
     pilot_override.requirement_id = "FR-AFDM-06";
     pilot_override.certification_objective = "6.4.2.d";
     properties.push_back(pilot_override);
@@ -2453,7 +2453,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateModeLogicPro
     state_machine.property_type = PropertyType::SAFETY;
     state_machine.formal_notation = "LTL";
     state_machine.property_formula = "G (state_transition -> unique_next_state)";
-    state_machine.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    state_machine.dal_level = DesignAssuranceLevel::DAL_B;
     state_machine.requirement_id = "DR-AFDM-01";
     state_machine.certification_objective = "6.5.1.a";
     properties.push_back(state_machine);
@@ -2471,7 +2471,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     dual_redundant.property_type = PropertyType::INVARIANT;
     dual_redundant.formal_notation = "LTL";
     dual_redundant.property_formula = "G (system_active -> (primary_active || secondary_active))";
-    dual_redundant.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    dual_redundant.dal_level = DesignAssuranceLevel::DAL_A;
     dual_redundant.requirement_id = "SR-FCC-01";
     dual_redundant.certification_objective = "6.4.4.a";
     properties.push_back(dual_redundant);
@@ -2483,7 +2483,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     cross_check.property_type = PropertyType::SAFETY;
     cross_check.formal_notation = "LTL";
     cross_check.property_formula = "G (control_output -> cross_check_performed)";
-    cross_check.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    cross_check.dal_level = DesignAssuranceLevel::DAL_A;
     cross_check.requirement_id = "SR-FCC-02";
     cross_check.certification_objective = "6.4.4.b";
     properties.push_back(cross_check);
@@ -2496,7 +2496,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     discrepancy_detect.formal_notation = "TCTL";
     discrepancy_detect.property_formula = "AG (sensor_mismatch -> AF<=100 discrepancy_flagged)";
     discrepancy_detect.timing.response_time_ms = 100.0;
-    discrepancy_detect.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    discrepancy_detect.dal_level = DesignAssuranceLevel::DAL_A;
     discrepancy_detect.requirement_id = "SR-FCC-03";
     discrepancy_detect.certification_objective = "6.4.4.c";
     properties.push_back(discrepancy_detect);
@@ -2508,7 +2508,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     channel_failover.property_type = PropertyType::SAFETY;
     channel_failover.formal_notation = "LTL";
     channel_failover.property_formula = "G (channel_failure && healthy_channel_exists -> valid_control_output)";
-    channel_failover.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    channel_failover.dal_level = DesignAssuranceLevel::DAL_A;
     channel_failover.requirement_id = "SR-FCC-05";
     channel_failover.certification_objective = "6.4.4.d";
     properties.push_back(channel_failover);
@@ -2521,7 +2521,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     isolation_timing.formal_notation = "TCTL";
     isolation_timing.property_formula = "AG (channel_failure_detected -> AF<=200 channel_isolated)";
     isolation_timing.timing.response_time_ms = 200.0;
-    isolation_timing.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    isolation_timing.dal_level = DesignAssuranceLevel::DAL_A;
     isolation_timing.requirement_id = "SR-FCC-06";
     isolation_timing.certification_objective = "6.4.4.e";
     properties.push_back(isolation_timing);
@@ -2533,7 +2533,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     failover_safety.property_type = PropertyType::SAFETY;
     failover_safety.formal_notation = "LTL";
     failover_safety.property_formula = "G (failover_in_progress -> (surface_movement < 2))";
-    failover_safety.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    failover_safety.dal_level = DesignAssuranceLevel::DAL_A;
     failover_safety.requirement_id = "SR-FCC-07";
     failover_safety.certification_objective = "6.4.4.f";
     properties.push_back(failover_safety);
@@ -2546,7 +2546,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     watchdog.formal_notation = "TCTL";
     watchdog.property_formula = "AG (software_lockup -> AF<=50 watchdog_triggered)";
     watchdog.timing.response_time_ms = 50.0;
-    watchdog.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    watchdog.dal_level = DesignAssuranceLevel::DAL_A;
     watchdog.requirement_id = "SR-FCC-08";
     watchdog.certification_objective = "6.4.4.g";
     properties.push_back(watchdog);
@@ -2558,7 +2558,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     multi_failure.property_type = PropertyType::SAFETY;
     multi_failure.formal_notation = "LTL";
     multi_failure.property_formula = "G (multiple_channel_failure -> F safe_state_entered)";
-    multi_failure.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    multi_failure.dal_level = DesignAssuranceLevel::DAL_A;
     multi_failure.requirement_id = "SR-FCC-09";
     multi_failure.certification_objective = "6.4.4.h";
     properties.push_back(multi_failure);
@@ -2570,7 +2570,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateRedundancyPr
     cross_comm.property_type = PropertyType::DATA_INTEGRITY;
     cross_comm.formal_notation = "LTL";
     cross_comm.property_formula = "G (voting_required -> data_exchange_complete)";
-    cross_comm.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    cross_comm.dal_level = DesignAssuranceLevel::DAL_A;
     cross_comm.requirement_id = "IR-FCC-05";
     cross_comm.certification_objective = "6.3.3.a";
     properties.push_back(cross_comm);
@@ -2588,7 +2588,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     redundant_sensors.property_type = PropertyType::INVARIANT;
     redundant_sensors.formal_notation = "LTL";
     redundant_sensors.property_formula = "G (sensor_data_used -> redundant_sources_available)";
-    redundant_sensors.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    redundant_sensors.dal_level = DesignAssuranceLevel::DAL_A;
     redundant_sensors.requirement_id = "FR-SIF-04";
     redundant_sensors.certification_objective = "6.3.2.a";
     properties.push_back(redundant_sensors);
@@ -2600,7 +2600,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     kalman_fusion.property_type = PropertyType::DATA_INTEGRITY;
     kalman_fusion.formal_notation = "LTL";
     kalman_fusion.property_formula = "G (sensor_discrepancy -> fusion_algorithm_applied)";
-    kalman_fusion.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    kalman_fusion.dal_level = DesignAssuranceLevel::DAL_B;
     kalman_fusion.requirement_id = "FR-SIF-05";
     kalman_fusion.certification_objective = "6.3.2.b";
     properties.push_back(kalman_fusion);
@@ -2612,7 +2612,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     invalid_flag.property_type = PropertyType::SAFETY;
     invalid_flag.formal_notation = "LTL";
     invalid_flag.property_formula = "G (invalid_sensor_data -> data_flagged_invalid)";
-    invalid_flag.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    invalid_flag.dal_level = DesignAssuranceLevel::DAL_A;
     invalid_flag.requirement_id = "FR-SIF-06";
     invalid_flag.certification_objective = "6.3.2.c";
     properties.push_back(invalid_flag);
@@ -2624,7 +2624,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     fallback.property_type = PropertyType::LIVENESS;
     fallback.formal_notation = "LTL";
     fallback.property_formula = "G (data_flagged_invalid -> F (fallback_active || pilot_alerted))";
-    fallback.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    fallback.dal_level = DesignAssuranceLevel::DAL_A;
     fallback.requirement_id = "FR-SIF-07";
     fallback.certification_objective = "6.3.2.d";
     properties.push_back(fallback);
@@ -2637,7 +2637,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     sensor_rate.formal_notation = "TCTL";
     sensor_rate.property_formula = "AG (sensor_sample -> AF<=25 sample_processed)";
     sensor_rate.timing.period_ms = 25.0; // 40Hz = 25ms period
-    sensor_rate.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    sensor_rate.dal_level = DesignAssuranceLevel::DAL_B;
     sensor_rate.requirement_id = "PR-SIF-01";
     sensor_rate.certification_objective = "6.3.3.a";
     properties.push_back(sensor_rate);
@@ -2650,7 +2650,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     pipeline_latency.formal_notation = "TCTL";
     pipeline_latency.property_formula = "AG (raw_sensor_read -> AF<=50 fused_state_available)";
     pipeline_latency.timing.deadline_ms = 50.0;
-    pipeline_latency.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    pipeline_latency.dal_level = DesignAssuranceLevel::DAL_B;
     pipeline_latency.requirement_id = "PR-SIF-04";
     pipeline_latency.certification_objective = "6.3.3.b";
     properties.push_back(pipeline_latency);
@@ -2663,7 +2663,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     invalid_timing.formal_notation = "TCTL";
     invalid_timing.property_formula = "AG (sensor_anomaly_occurs -> AF<=200 anomaly_flagged)";
     invalid_timing.timing.response_time_ms = 200.0;
-    invalid_timing.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    invalid_timing.dal_level = DesignAssuranceLevel::DAL_A;
     invalid_timing.requirement_id = "PR-SIF-05";
     invalid_timing.certification_objective = "6.3.3.c";
     properties.push_back(invalid_timing);
@@ -2675,7 +2675,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     bit_periodic.property_type = PropertyType::LIVENESS;
     bit_periodic.formal_notation = "LTL";
     bit_periodic.property_formula = "G F bit_executed";
-    bit_periodic.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    bit_periodic.dal_level = DesignAssuranceLevel::DAL_B;
     bit_periodic.requirement_id = "SR-SIF-05";
     bit_periodic.certification_objective = "6.4.4.a";
     properties.push_back(bit_periodic);
@@ -2687,7 +2687,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     voting.property_type = PropertyType::SAFETY;
     voting.formal_notation = "LTL";
     voting.property_formula = "G (redundant_sensors_available -> voting_applied)";
-    voting.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    voting.dal_level = DesignAssuranceLevel::DAL_A;
     voting.requirement_id = "SR-SIF-06";
     voting.certification_objective = "6.4.4.b";
     properties.push_back(voting);
@@ -2700,7 +2700,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     failure_annunciate.formal_notation = "TCTL";
     failure_annunciate.property_formula = "AG (sensor_failure -> AF<=500 crew_alerted)";
     failure_annunciate.timing.response_time_ms = 500.0;
-    failure_annunciate.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    failure_annunciate.dal_level = DesignAssuranceLevel::DAL_A;
     failure_annunciate.requirement_id = "SR-SIF-07";
     failure_annunciate.certification_objective = "6.4.4.c";
     properties.push_back(failure_annunciate);
@@ -2712,7 +2712,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     input_validation.property_type = PropertyType::DATA_INTEGRITY;
     input_validation.formal_notation = "LTL";
     input_validation.property_formula = "G (sensor_input -> (range_check_passed && rate_check_passed))";
-    input_validation.dal_level = DevelopmentAssuranceLevel::LEVEL_B;
+    input_validation.dal_level = DesignAssuranceLevel::DAL_B;
     input_validation.requirement_id = "DR-SIF-01";
     input_validation.certification_objective = "6.5.1.a";
     properties.push_back(input_validation);
@@ -2724,7 +2724,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateSensorFusion
     separate_paths.property_type = PropertyType::SAFETY;
     separate_paths.formal_notation = "LTL";
     separate_paths.property_formula = "G (redundant_channels -> independent_processing)";
-    separate_paths.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    separate_paths.dal_level = DesignAssuranceLevel::DAL_A;
     separate_paths.requirement_id = "DR-SIF-02";
     separate_paths.certification_objective = "6.5.1.b";
     properties.push_back(separate_paths);
@@ -2742,7 +2742,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     aoa_monitor.property_type = PropertyType::SAFETY;
     aoa_monitor.formal_notation = "LTL";
     aoa_monitor.property_formula = "G (flight_active -> aoa_monitored)";
-    aoa_monitor.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    aoa_monitor.dal_level = DesignAssuranceLevel::DAL_A;
     aoa_monitor.requirement_id = "FR-SP-01";
     aoa_monitor.certification_objective = "6.3.2.a";
     properties.push_back(aoa_monitor);
@@ -2754,7 +2754,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     stick_shaker.property_type = PropertyType::SAFETY;
     stick_shaker.formal_notation = "LTL";
     stick_shaker.property_formula = "G (approach_to_stall -> stick_shaker_active)";
-    stick_shaker.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    stick_shaker.dal_level = DesignAssuranceLevel::DAL_A;
     stick_shaker.requirement_id = "FR-SP-04";
     stick_shaker.certification_objective = "6.3.2.b";
     properties.push_back(stick_shaker);
@@ -2766,7 +2766,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     stick_pusher.property_type = PropertyType::SAFETY;
     stick_pusher.formal_notation = "LTL";
     stick_pusher.property_formula = "G (stall_detected -> F pitch_down_command)";
-    stick_pusher.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    stick_pusher.dal_level = DesignAssuranceLevel::DAL_A;
     stick_pusher.requirement_id = "FR-SP-05";
     stick_pusher.certification_objective = "6.3.2.c";
     properties.push_back(stick_pusher);
@@ -2778,7 +2778,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     ap_override.property_type = PropertyType::SAFETY;
     ap_override.formal_notation = "LTL";
     ap_override.property_formula = "G (stall_protection_active && autopilot_active -> sp_has_pitch_authority)";
-    ap_override.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    ap_override.dal_level = DesignAssuranceLevel::DAL_A;
     ap_override.requirement_id = "FR-SP-06";
     ap_override.certification_objective = "6.3.2.d";
     properties.push_back(ap_override);
@@ -2790,7 +2790,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     warning_margin.property_type = PropertyType::INVARIANT;
     warning_margin.formal_notation = "LTL";
     warning_margin.property_formula = "G (stick_shaker_active -> (airspeed - stall_speed >= 5))";
-    warning_margin.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    warning_margin.dal_level = DesignAssuranceLevel::DAL_A;
     warning_margin.requirement_id = "PR-SP-01";
     warning_margin.certification_objective = "6.3.3.a";
     properties.push_back(warning_margin);
@@ -2803,7 +2803,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     warning_time.formal_notation = "TCTL";
     warning_time.property_formula = "AG (stick_shaker_activated -> !stall_entered[<=3000])";
     warning_time.timing.response_time_ms = 3000.0;
-    warning_time.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    warning_time.dal_level = DesignAssuranceLevel::DAL_A;
     warning_time.requirement_id = "PR-SP-02";
     warning_time.certification_objective = "6.3.3.b";
     properties.push_back(warning_time);
@@ -2816,7 +2816,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     pusher_timing.formal_notation = "TCTL";
     pusher_timing.property_formula = "AG (critical_aoa_exceeded && !pilot_correction -> AF<=1000 pusher_active)";
     pusher_timing.timing.response_time_ms = 1000.0;
-    pusher_timing.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    pusher_timing.dal_level = DesignAssuranceLevel::DAL_A;
     pusher_timing.requirement_id = "PR-SP-03";
     pusher_timing.certification_objective = "6.3.3.c";
     properties.push_back(pusher_timing);
@@ -2828,7 +2828,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     aoa_reduction.property_type = PropertyType::SAFETY;
     aoa_reduction.formal_notation = "LTL";
     aoa_reduction.property_formula = "G (pusher_active -> aoa_rate <= -2)";
-    aoa_reduction.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    aoa_reduction.dal_level = DesignAssuranceLevel::DAL_A;
     aoa_reduction.requirement_id = "PR-SP-04";
     aoa_reduction.certification_objective = "6.3.3.d";
     properties.push_back(aoa_reduction);
@@ -2847,7 +2847,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     no_nuisance.property_formula = "G ((stall_aoa - current_aoa > " +
         std::to_string(static_cast<int>(StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG)) +
         ") -> !pusher_active)";
-    no_nuisance.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    no_nuisance.dal_level = DesignAssuranceLevel::DAL_A;
     no_nuisance.requirement_id = "PR-SP-05";
     no_nuisance.certification_objective = "6.3.3.e";
     properties.push_back(no_nuisance);
@@ -2859,7 +2859,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     redundant_aoa.property_type = PropertyType::INVARIANT;
     redundant_aoa.formal_notation = "LTL";
     redundant_aoa.property_formula = "G (stall_detection_active -> redundant_aoa_available)";
-    redundant_aoa.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    redundant_aoa.dal_level = DesignAssuranceLevel::DAL_A;
     redundant_aoa.requirement_id = "SR-SP-05";
     redundant_aoa.certification_objective = "6.4.4.a";
     properties.push_back(redundant_aoa);
@@ -2871,7 +2871,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     sp_failure.property_type = PropertyType::LIVENESS;
     sp_failure.formal_notation = "LTL";
     sp_failure.property_formula = "G (sp_system_failure -> F crew_alerted)";
-    sp_failure.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    sp_failure.dal_level = DesignAssuranceLevel::DAL_A;
     sp_failure.requirement_id = "SR-SP-06";
     sp_failure.certification_objective = "6.4.4.b";
     properties.push_back(sp_failure);
@@ -2883,7 +2883,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     safe_pusher.property_type = PropertyType::SAFETY;
     safe_pusher.formal_notation = "LTL";
     safe_pusher.property_formula = "G (pusher_active -> (valid_aoa_data && aoa_above_threshold))";
-    safe_pusher.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    safe_pusher.dal_level = DesignAssuranceLevel::DAL_A;
     safe_pusher.requirement_id = "SR-SP-07";
     safe_pusher.certification_objective = "6.4.4.c";
     properties.push_back(safe_pusher);
@@ -2895,7 +2895,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     override_force.property_type = PropertyType::SAFETY;
     override_force.formal_notation = "LTL";
     override_force.property_formula = "G (pusher_active -> pusher_force <= max_override_force)";
-    override_force.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    override_force.dal_level = DesignAssuranceLevel::DAL_A;
     override_force.requirement_id = "DR-SP-02";
     override_force.certification_objective = "6.5.1.a";
     properties.push_back(override_force);
@@ -2907,7 +2907,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     visual_annunciate.property_type = PropertyType::LIVENESS;
     visual_annunciate.formal_notation = "LTL";
     visual_annunciate.property_formula = "G (stall_warning_active -> visual_warning_displayed)";
-    visual_annunciate.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    visual_annunciate.dal_level = DesignAssuranceLevel::DAL_A;
     visual_annunciate.requirement_id = "FR-SP-07";
     visual_annunciate.certification_objective = "6.3.2.e";
     properties.push_back(visual_annunciate);
@@ -2919,7 +2919,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
     aural_annunciate.property_type = PropertyType::LIVENESS;
     aural_annunciate.formal_notation = "LTL";
     aural_annunciate.property_formula = "G (stall_warning_active -> aural_warning_sounding)";
-    aural_annunciate.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+    aural_annunciate.dal_level = DesignAssuranceLevel::DAL_A;
     aural_annunciate.requirement_id = "FR-SP-08";
     aural_annunciate.certification_objective = "6.3.2.f";
     properties.push_back(aural_annunciate);
@@ -2928,7 +2928,7 @@ std::vector<FormalSpecification> AutopilotFormalProperties::generateStallProtect
 }
 
 std::vector<FormalSpecification> AutopilotFormalProperties::createDO178CPropertySet(
-    DevelopmentAssuranceLevel dal) {
+    DesignAssuranceLevel dal) {
 
     std::vector<FormalSpecification> all_properties;
 
@@ -2953,8 +2953,8 @@ std::vector<FormalSpecification> AutopilotFormalProperties::createDO178CProperty
     all_properties.insert(all_properties.end(), sensor_props.begin(), sensor_props.end());
 
     // Add redundancy properties for DAL A/B
-    if (dal == DevelopmentAssuranceLevel::LEVEL_A ||
-        dal == DevelopmentAssuranceLevel::LEVEL_B) {
+    if (dal == DesignAssuranceLevel::DAL_A ||
+        dal == DesignAssuranceLevel::DAL_B) {
         auto redundancy_props = generateRedundancyProperties();
         all_properties.insert(all_properties.end(),
                             redundancy_props.begin(), redundancy_props.end());

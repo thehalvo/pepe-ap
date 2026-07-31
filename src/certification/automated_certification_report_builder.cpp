@@ -4,6 +4,8 @@
  */
 
 #include "automated_certification_report_builder.h"
+#include "coverage_rtm_integration.h"
+#include "automated_coverage_report_generator.h"
 #include <fstream>
 #include <sstream>
 #include <algorithm>
@@ -74,7 +76,7 @@ CertificationPackageBuildResult AutomatedCertificationReportBuilder::buildCertif
     const std::string& output_dir) {
 
     CertificationPackageBuildResult result;
-    result.build_timestamp = std::chrono::system_clock::now();
+    result.build_timestamp = std::chrono::steady_clock::now();
     result.success = false;
 
     if (build_in_progress_) {
@@ -183,7 +185,7 @@ CertificationPackageBuildResult AutomatedCertificationReportBuilder::buildCertif
                     break;
             }
 
-            current_progress_ += progress_per_doc;
+            current_progress_.store(current_progress_.load() + progress_per_doc);
         }
 
         current_progress_ = 80.0;
@@ -282,9 +284,9 @@ bool AutomatedCertificationReportBuilder::generateSAS(const std::string& output_
     summary << "with DO-178C objectives for Design Assurance Level ";
 
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A: summary << "A"; break;
-        case DesignAssuranceLevel::B: summary << "B"; break;
-        case DesignAssuranceLevel::C: summary << "C"; break;
+        case DesignAssuranceLevel::DAL_A: summary << "A"; break;
+        case DesignAssuranceLevel::DAL_B: summary << "B"; break;
+        case DesignAssuranceLevel::DAL_C: summary << "C"; break;
         default: summary << "D"; break;
     }
     summary << ".</p>\n";
@@ -554,9 +556,9 @@ bool AutomatedCertificationReportBuilder::generatePSAC(const std::string& output
     cert_content << "<p>The software is assigned Design Assurance Level (DAL) ";
 
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A: cert_content << "A"; break;
-        case DesignAssuranceLevel::B: cert_content << "B"; break;
-        case DesignAssuranceLevel::C: cert_content << "C"; break;
+        case DesignAssuranceLevel::DAL_A: cert_content << "A"; break;
+        case DesignAssuranceLevel::DAL_B: cert_content << "B"; break;
+        case DesignAssuranceLevel::DAL_C: cert_content << "C"; break;
         default: cert_content << "D"; break;
     }
 
@@ -733,9 +735,9 @@ bool AutomatedCertificationReportBuilder::generatePSAC(const std::string& output
     liaison_content << "<tr><th>Document</th><th>DO-178C Reference</th><th>DAL ";
 
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A: liaison_content << "A"; break;
-        case DesignAssuranceLevel::B: liaison_content << "B"; break;
-        case DesignAssuranceLevel::C: liaison_content << "C"; break;
+        case DesignAssuranceLevel::DAL_A: liaison_content << "A"; break;
+        case DesignAssuranceLevel::DAL_B: liaison_content << "B"; break;
+        case DesignAssuranceLevel::DAL_C: liaison_content << "C"; break;
         default: liaison_content << "D"; break;
     }
 
@@ -775,9 +777,9 @@ bool AutomatedCertificationReportBuilder::generatePSAC(const std::string& output
     obj_content << "<p>The following DO-178C objectives are applicable based on DAL ";
 
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A: obj_content << "A"; break;
-        case DesignAssuranceLevel::B: obj_content << "B"; break;
-        case DesignAssuranceLevel::C: obj_content << "C"; break;
+        case DesignAssuranceLevel::DAL_A: obj_content << "A"; break;
+        case DesignAssuranceLevel::DAL_B: obj_content << "B"; break;
+        case DesignAssuranceLevel::DAL_C: obj_content << "C"; break;
         default: obj_content << "D"; break;
     }
 
@@ -799,7 +801,7 @@ bool AutomatedCertificationReportBuilder::generatePSAC(const std::string& output
     obj_content << "<p>Based on DAL ";
 
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A:
+        case DesignAssuranceLevel::DAL_A:
             obj_content << "A, the following structural coverage is required:</p>\n";
             obj_content << "<ul>\n";
             obj_content << "<li>Statement Coverage: 100%</li>\n";
@@ -807,14 +809,14 @@ bool AutomatedCertificationReportBuilder::generatePSAC(const std::string& output
             obj_content << "<li>Modified Condition/Decision Coverage (MC/DC): 100%</li>\n";
             obj_content << "</ul>\n";
             break;
-        case DesignAssuranceLevel::B:
+        case DesignAssuranceLevel::DAL_B:
             obj_content << "B, the following structural coverage is required:</p>\n";
             obj_content << "<ul>\n";
             obj_content << "<li>Statement Coverage: 100%</li>\n";
             obj_content << "<li>Decision Coverage: 100%</li>\n";
             obj_content << "</ul>\n";
             break;
-        case DesignAssuranceLevel::C:
+        case DesignAssuranceLevel::DAL_C:
             obj_content << "C, the following structural coverage is required:</p>\n";
             obj_content << "<ul>\n";
             obj_content << "<li>Statement Coverage: 100%</li>\n";
@@ -829,7 +831,7 @@ bool AutomatedCertificationReportBuilder::generatePSAC(const std::string& output
     obj_content << "<p>For DAL ";
 
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A:
+        case DesignAssuranceLevel::DAL_A:
             obj_content << "A, independence is required for:</p>\n";
             obj_content << "<ul>\n";
             obj_content << "<li>Verification of high-level requirements</li>\n";
@@ -839,7 +841,7 @@ bool AutomatedCertificationReportBuilder::generatePSAC(const std::string& output
             obj_content << "<li>Verification of test cases, procedures, and results</li>\n";
             obj_content << "</ul>\n";
             break;
-        case DesignAssuranceLevel::B:
+        case DesignAssuranceLevel::DAL_B:
             obj_content << "B, independence is required for verification activities.</p>\n";
             break;
         default:
@@ -1017,9 +1019,9 @@ std::string AutomatedCertificationReportBuilder::formatPSACDocument(
     doc << "<tr style='background: none;'><td style='border: none;'>DAL Level:</td><td style='border: none;'>";
 
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A: doc << "A"; break;
-        case DesignAssuranceLevel::B: doc << "B"; break;
-        case DesignAssuranceLevel::C: doc << "C"; break;
+        case DesignAssuranceLevel::DAL_A: doc << "A"; break;
+        case DesignAssuranceLevel::DAL_B: doc << "B"; break;
+        case DesignAssuranceLevel::DAL_C: doc << "C"; break;
         default: doc << "D"; break;
     }
 
@@ -1127,18 +1129,18 @@ void AutomatedCertificationReportBuilder::collectCoverageData(
         content << "<tr><td>Decision Coverage</td><td>"
                 << std::fixed << std::setprecision(2)
                 << coverage_data.decision_metrics.decision_coverage_percent << "%</td>";
-        content << "<td>" << (config_.dal_level <= DesignAssuranceLevel::B ? "100%" : "N/A") << "</td><td>"
+        content << "<td>" << (config_.dal_level <= DesignAssuranceLevel::DAL_B ? "100%" : "N/A") << "</td><td>"
                 << (coverage_data.decision_metrics.decision_coverage_percent >= 100.0 ||
-                    config_.dal_level > DesignAssuranceLevel::B ? "PASS" : "FAIL")
+                    config_.dal_level > DesignAssuranceLevel::DAL_B ? "PASS" : "FAIL")
                 << "</td></tr>\n";
 
         // MC/DC coverage
         content << "<tr><td>MC/DC Coverage</td><td>"
                 << std::fixed << std::setprecision(2)
                 << coverage_data.overall_mcdc_coverage << "%</td>";
-        content << "<td>" << (config_.dal_level == DesignAssuranceLevel::A ? "100%" : "N/A") << "</td><td>"
+        content << "<td>" << (config_.dal_level == DesignAssuranceLevel::DAL_A ? "100%" : "N/A") << "</td><td>"
                 << (coverage_data.overall_mcdc_coverage >= 100.0 ||
-                    config_.dal_level > DesignAssuranceLevel::A ? "PASS" : "FAIL")
+                    config_.dal_level > DesignAssuranceLevel::DAL_A ? "PASS" : "FAIL")
                 << "</td></tr>\n";
 
         content << "</table>\n";
@@ -1189,14 +1191,14 @@ std::vector<std::string> AutomatedCertificationReportBuilder::checkCoverageCompl
     }
 
     // Check decision coverage for DAL A/B
-    if (config_.dal_level <= DesignAssuranceLevel::B &&
+    if (config_.dal_level <= DesignAssuranceLevel::DAL_B &&
         coverage_data.decision_metrics.decision_coverage_percent < 100.0) {
         issues.push_back("Decision coverage below 100% (" +
             std::to_string(coverage_data.decision_metrics.decision_coverage_percent) + "%)");
     }
 
     // Check MC/DC for DAL A
-    if (config_.dal_level == DesignAssuranceLevel::A &&
+    if (config_.dal_level == DesignAssuranceLevel::DAL_A &&
         coverage_data.overall_mcdc_coverage < 100.0) {
         issues.push_back("MC/DC coverage below 100% (" +
             std::to_string(coverage_data.overall_mcdc_coverage) + "%)");
@@ -1209,17 +1211,17 @@ std::vector<std::string> AutomatedCertificationReportBuilder::checkOpenIssues() 
     std::vector<std::string> issues;
 
     if (issue_tracker_) {
-        auto open_anomalies = issue_tracker_->getOpenAnomalies();
+        auto open_issues = issue_tracker_->getOpenCriticalIssues();
 
-        for (const auto& anomaly : open_anomalies) {
-            if (anomaly.category == AnomalyCategory::CATEGORY_1) {
-                issues.push_back("Open Category 1 anomaly: " + anomaly.anomaly_id +
-                               " - " + anomaly.title);
+        for (const auto& issue : open_issues) {
+            if (issue.category == IssueCategory::SAFETY_CONCERN) {
+                issues.push_back("Open Critical Issue: " + issue.issue_id +
+                               " - " + issue.title);
             }
         }
 
-        if (open_anomalies.size() > 0) {
-            issues.push_back(std::to_string(open_anomalies.size()) +
+        if (open_issues.size() > 0) {
+            issues.push_back(std::to_string(open_issues.size()) +
                            " total open anomalies require resolution");
         }
     }
@@ -1250,9 +1252,9 @@ bool AutomatedCertificationReportBuilder::generateCertificationChecklist(
     file << "<p>Project: " << config_.project_name << " v" << config_.project_version << "</p>\n";
     file << "<p>DAL Level: ";
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A: file << "A"; break;
-        case DesignAssuranceLevel::B: file << "B"; break;
-        case DesignAssuranceLevel::C: file << "C"; break;
+        case DesignAssuranceLevel::DAL_A: file << "A"; break;
+        case DesignAssuranceLevel::DAL_B: file << "B"; break;
+        case DesignAssuranceLevel::DAL_C: file << "C"; break;
         default: file << "D"; break;
     }
     file << "</p>\n";
@@ -1384,9 +1386,9 @@ std::string AutomatedCertificationReportBuilder::formatDocument(
     doc << "<p>DAL Level: ";
 
     switch (config_.dal_level) {
-        case DesignAssuranceLevel::A: doc << "A"; break;
-        case DesignAssuranceLevel::B: doc << "B"; break;
-        case DesignAssuranceLevel::C: doc << "C"; break;
+        case DesignAssuranceLevel::DAL_A: doc << "A"; break;
+        case DesignAssuranceLevel::DAL_B: doc << "B"; break;
+        case DesignAssuranceLevel::DAL_C: doc << "C"; break;
         default: doc << "D"; break;
     }
 
@@ -1595,7 +1597,9 @@ std::string CertificationPackageArchiver::generatePackageManifest(const std::str
 
     manifest << "Certification Package Manifest\n";
     manifest << "============================\n\n";
-    manifest << "Generated: " << std::chrono::system_clock::now() << "\n\n";
+    auto now = std::chrono::system_clock::now();
+    auto time_t_now = std::chrono::system_clock::to_time_t(now);
+    manifest << "Generated: " << std::put_time(std::localtime(&time_t_now), "%Y-%m-%d %H:%M:%S") << "\n\n";
 
     manifest << "Contents:\n";
 

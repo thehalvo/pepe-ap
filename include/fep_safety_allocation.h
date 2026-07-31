@@ -13,21 +13,10 @@
 namespace ap {
 
 /**
- * @brief Development Assurance Level (DAL) classifications per DO-178C
- */
-enum class DevelopmentAssuranceLevel {
-    DAL_A = 1,  // Catastrophic failure condition
-    DAL_B = 2,  // Hazardous failure condition  
-    DAL_C = 3,  // Major failure condition
-    DAL_D = 4,  // Minor failure condition
-    DAL_E = 5   // No safety effect
-};
-
-/**
  * @brief Safety requirements for FEP subsystems per DO-178C DAL A
  */
 struct SafetyRequirements {
-    DevelopmentAssuranceLevel dal_level;
+    DAL dal_level;
     uint32_t max_response_time_ms;        // Maximum response time (200ms for FEP)
     double max_false_positive_rate;       // Maximum false positive rate
     double max_false_negative_rate;       // Maximum false negative rate  
@@ -254,7 +243,14 @@ public:
     bool isEnabled() const override;
     bool isProtectionActive() const override;
     std::vector<EnvelopeLimit> getLimits() const override;
-    
+    ProtectionStatus getProtectionStatus(LimitType type) const override;
+    StatusCode registerCoordinationCallback(ProtectionCoordinationCallback callback) override;
+    StatusCode notifyProtectionStatus(const ProtectionStatus& status) override;
+    StatusCode onAircraftConfigurationChange(const AircraftConfigurationChangeData& config_data) override;
+    StatusCode registerConfigurationChangeCallback(AircraftConfigurationChangeCallback callback) override;
+    AircraftConfigurationChangeData getCurrentConfiguration() const override;
+    bool isConfigurationChangeInterfaceActive() const override;
+
     /**
      * @brief Get safety allocation manager
      * @return Reference to safety allocation manager

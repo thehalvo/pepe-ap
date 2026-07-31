@@ -48,7 +48,7 @@ StatusCode StandardSpeedInterventionSystem::initialize() {
     
     last_update_time_ = std::chrono::steady_clock::now();
     
-    LOG_INFO("Speed Intervention System initialized - DAL A");
+    Logger::info("Speed Intervention System initialized - DAL A");
     
     return StatusCode::OK;
 }
@@ -121,17 +121,17 @@ StatusCode StandardSpeedInterventionSystem::setMode(SpeedInterventionMode mode, 
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (!enabled_ && mode != SpeedInterventionMode::INACTIVE) {
-        LOG_WARNING("Cannot set speed mode when system is disabled");
-        return StatusCode::ERROR;
+        Logger::warning("Cannot set speed mode when system is disabled");
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Validate mode transition
-    AircraftState dummy_state{}; // Would use actual state in production
+    AircraftState dummy_state{};
     if (!validateModeTransition(current_mode_, mode, dummy_state)) {
-        LOG_WARNING("Invalid speed mode transition from " << 
-                   static_cast<int>(current_mode_) << " to " << 
-                   static_cast<int>(mode));
-        return StatusCode::ERROR;
+        Logger::warning("Invalid speed mode transition from " +
+                   std::to_string(static_cast<int>(current_mode_)) + " to " +
+                   std::to_string(static_cast<int>(mode)));
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Determine target source based on mode
@@ -304,9 +304,9 @@ StatusCode StandardSpeedInterventionSystem::executeModeTransition(const SpeedMod
     
     mode_transitions_++;
     
-    LOG_INFO("Speed intervention mode transition: " << 
-             static_cast<int>(request.from_mode) << " -> " << 
-             static_cast<int>(request.to_mode));
+    Logger::info("Speed intervention mode transition: " +
+             std::to_string(static_cast<int>(request.from_mode)) + " -> " +
+             std::to_string(static_cast<int>(request.to_mode)));
     
     return StatusCode::OK;
 }
@@ -494,10 +494,10 @@ void StandardSpeedInterventionSystem::updatePerformanceMetrics(const AircraftSta
     update_count++;
     
     if (update_count % 100 == 0) {
-        // Log performance metrics periodically
-        LOG_DEBUG("Speed Intervention Performance - Updates: " << total_updates_ <<
-                 ", Mode transitions: " << mode_transitions_ <<
-                 ", Protection activations: " << protection_activations_);
+        Logger::debug("Speed Intervention Performance: Updates=" +
+                 std::to_string(total_updates_.load()) +
+                 ", Mode transitions=" + std::to_string(mode_transitions_.load()) +
+                 ", Protection activations=" + std::to_string(protection_activations_.load()));
     }
 }
 

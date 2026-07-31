@@ -1,5 +1,6 @@
 #include "fep_afd_coordination.h"
 #include "logger.h"
+#include "error_management.h"
 #include <algorithm>
 #include <iomanip>
 #include <sstream>
@@ -46,16 +47,16 @@ FEPAFDCoordinator::FEPAFDCoordinator(std::shared_ptr<FlightEnvelopeProtection> f
 StatusCode FEPAFDCoordinator::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    Logger::getInstance().log(LogLevel::INFO, "Initializing FEP-AFD Coordinator");
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Initializing FEP-AFD Coordinator");
     
     // Verify that both FEP and AFD are properly initialized
     if (!fep_) {
-        Logger::getInstance().log(LogLevel::ERROR, "FEP instance is null");
+        Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "FEP instance is null");
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
     if (!afd_) {
-        Logger::getInstance().log(LogLevel::ERROR, "AFD instance is null");
+        Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "AFD instance is null");
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
@@ -63,7 +64,7 @@ StatusCode FEPAFDCoordinator::initialize() {
     AutopilotMode current_mode = afd_->getActiveMode();
     applyModeSpecificLimits(current_mode);
     
-    Logger::getInstance().log(LogLevel::INFO, "FEP-AFD Coordinator initialized successfully");
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "FEP-AFD Coordinator initialized successfully");
     return StatusCode::OK;
 }
 
@@ -79,7 +80,7 @@ StatusCode FEPAFDCoordinator::update(const AircraftState& state) {
     // Update FEP with current state
     StatusCode fep_status = fep_->update(state);
     if (fep_status != StatusCode::OK) {
-        Logger::getInstance().log(LogLevel::WARNING, "FEP update failed");
+        Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION, "FEP update failed");
         return fep_status;
     }
     
@@ -222,8 +223,8 @@ ControlCommands FEPAFDCoordinator::applyCoordinatedProtection(const ControlComma
     
     if (duration_ms > 200) {
         coordination_metrics_["timing_violations"]++;
-        Logger::getInstance().log(LogLevel::WARNING,
-            "FEP-AFD coordination timing violation: " + std::to_string(duration_ms) + "ms (req: 200ms)");
+        Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
+            "FEP AFD coordination timing violation: " + std::to_string(duration_ms) + "ms (req: 200ms)");
     }
     
     return protected_commands;
@@ -234,8 +235,8 @@ StatusCode FEPAFDCoordinator::configureModeSpecificFEP(const std::vector<ModeSpe
     
     for (const auto& config : configs) {
         mode_configs_[config.mode] = config;
-        Logger::getInstance().log(LogLevel::INFO, 
-            "Configured mode-specific FEP for mode " + std::to_string(static_cast<int>(config.mode)));
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
+            "Configured mode specific FEP for mode " + std::to_string(static_cast<int>(config.mode)));
     }
     
     return StatusCode::OK;
@@ -269,9 +270,9 @@ std::vector<FEPInterventionEvent> FEPAFDCoordinator::getAllInterventions() const
 StatusCode FEPAFDCoordinator::executeModeDegradation(const AFDModeDegradation& degradation) {
     // Note: No mutex lock here as this is called from methods that already have the lock
     
-    Logger::getInstance().log(LogLevel::INFO, 
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
         "Executing AFD mode degradation: " + std::to_string(static_cast<int>(degradation.current_mode)) +
-        " -> " + std::to_string(static_cast<int>(degradation.fallback_mode)));
+        " to " + std::to_string(static_cast<int>(degradation.fallback_mode)));
     
     // Set new mode target if applicable
     if (degradation.fallback_mode != AutopilotMode::NONE) {
@@ -288,9 +289,9 @@ StatusCode FEPAFDCoordinator::executeModeDegradation(const AFDModeDegradation& d
     
     if (result == StatusCode::OK) {
         coordination_metrics_["mode_degradations"]++;
-        Logger::getInstance().log(LogLevel::INFO, "Mode degradation executed successfully");
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Mode degradation executed successfully");
     } else {
-        Logger::getInstance().log(LogLevel::ERROR, "Mode degradation failed");
+        Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "Mode degradation failed");
     }
     
     return result;
@@ -455,8 +456,8 @@ void FEPAFDCoordinator::setCoordinationEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     coordination_enabled_ = enabled;
     
-    Logger::getInstance().log(LogLevel::INFO, 
-        "FEP-AFD coordination " + std::string(enabled ? "enabled" : "disabled"));
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
+        "FEP AFD coordination " + std::string(enabled ? "enabled" : "disabled"));
 }
 
 bool FEPAFDCoordinator::isCoordinationEnabled() const {
@@ -471,9 +472,9 @@ StatusCode FEPAFDCoordinator::notifyModeTransition(AutopilotMode from_mode, Auto
         return StatusCode::OK; // No transition needed for same mode
     }
     
-    Logger::getInstance().log(LogLevel::INFO, 
-                              "Mode transition: " + std::to_string(static_cast<int>(from_mode)) + 
-                              " -> " + std::to_string(static_cast<int>(to_mode)) + 
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
+                              "Mode transition: " + std::to_string(static_cast<int>(from_mode)) +
+                              " to " + std::to_string(static_cast<int>(to_mode)) +
                               " (" + reason + ")");
     
     // Update transition state
@@ -550,9 +551,9 @@ StatusCode FEPAFDCoordinator::completeModeTransition() {
     // Apply the final mode's limits
     applyModeSpecificLimits(current_transition_.to_mode);
     
-    Logger::getInstance().log(LogLevel::INFO, 
-        "Mode transition completed: " + std::to_string(static_cast<int>(current_transition_.from_mode)) + 
-        " -> " + std::to_string(static_cast<int>(current_transition_.to_mode)) + 
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
+        "Mode transition completed: " + std::to_string(static_cast<int>(current_transition_.from_mode)) +
+        " to " + std::to_string(static_cast<int>(current_transition_.to_mode)) +
         " (duration: " + std::to_string(duration_ms) + "ms)");
     
     return StatusCode::OK;
@@ -694,7 +695,7 @@ StatusCode FEPAFDCoordinator::startIntervention(const FEPInterventionEvent& inte
         fep_intervention_callback_(intervention);
     }
     
-    Logger::getInstance().log(LogLevel::WARNING,
+    Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
         "FEP intervention started: " + intervention.description +
         " (Event ID: " + std::to_string(intervention.event_id) + ")");
     
@@ -736,8 +737,8 @@ StatusCode FEPAFDCoordinator::endIntervention(uint64_t intervention_id) {
     current_intervention_.event_id = 0;
     current_intervention_.is_active = false;
     
-    Logger::getInstance().log(LogLevel::INFO,
-        "FEP intervention ended (ID: " + std::to_string(intervention_id) + 
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
+        "FEP intervention ended (ID: " + std::to_string(intervention_id) +
         ", Duration: " + std::to_string(duration_ms) + "ms)");
     
     return StatusCode::OK;
@@ -863,7 +864,7 @@ void FEPAFDCoordinator::handleModeTransition(const AircraftState& state, const M
         current_time - current_transition.transition_start_time).count();
     
     if (elapsed_ms > 1000 && !current_transition.transition_complete) {
-        Logger::getInstance().log(LogLevel::WARNING, 
+        Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
             "Mode transition taking longer than expected: " + std::to_string(elapsed_ms) + "ms");
     }
     

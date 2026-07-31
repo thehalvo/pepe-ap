@@ -1,4 +1,5 @@
 #include "sensor_power_on_self_test.h"
+#include "sensor_interface.h"
 #include <iostream>
 #include <sstream>
 #include <iomanip>

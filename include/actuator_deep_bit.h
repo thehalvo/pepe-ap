@@ -199,7 +199,7 @@ struct EnvironmentalLimitsResult {
 struct ActuatorBITReport {
     std::chrono::system_clock::time_point report_timestamp;
     std::string report_id;
-    DevelopmentAssuranceLevel dal = DevelopmentAssuranceLevel::DAL_A;
+    DesignAssuranceLevel dal = DesignAssuranceLevel::DAL_A;
 
     // Overall status
     ActuatorBITStatus overall_status = ActuatorBITStatus::NOT_EXECUTED;

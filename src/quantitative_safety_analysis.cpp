@@ -948,7 +948,7 @@ MonteCarloFailureResults MonteCarloFailureSimulator::simulateWithMission(
 
     for (uint32_t t = 0; t < num_threads; ++t) {
         threads.emplace_back([this, t, sims_per_thread, mission_duration_hours,
-                             &thread_results, num_sims]() {
+                             &thread_results, num_sims, num_threads]() {
             ThreadResults& tr = thread_results[t];
 
             for (uint64_t i = 0; i < sims_per_thread; ++i) {

@@ -70,11 +70,11 @@ public:
 
     bool isObjectiveApplicable(const DO178CObjective& obj, DesignAssuranceLevel dal) const {
         switch (dal) {
-            case DesignAssuranceLevel::A: return obj.applicability.dal_a;
-            case DesignAssuranceLevel::B: return obj.applicability.dal_b;
-            case DesignAssuranceLevel::C: return obj.applicability.dal_c;
-            case DesignAssuranceLevel::D: return obj.applicability.dal_d;
-            case DesignAssuranceLevel::E: return false;
+            case DesignAssuranceLevel::DAL_A: return obj.applicability.dal_a;
+            case DesignAssuranceLevel::DAL_B: return obj.applicability.dal_b;
+            case DesignAssuranceLevel::DAL_C: return obj.applicability.dal_c;
+            case DesignAssuranceLevel::DAL_D: return obj.applicability.dal_d;
+            case DesignAssuranceLevel::DAL_E: return false;
             default: return false;
         }
     }
@@ -876,11 +876,11 @@ std::string SoftwareAccomplishmentSummaryGenerator::formatObjectiveStatus(Object
 
 std::string SoftwareAccomplishmentSummaryGenerator::formatDAL(DesignAssuranceLevel dal) const {
     switch (dal) {
-        case DesignAssuranceLevel::A: return "DAL A";
-        case DesignAssuranceLevel::B: return "DAL B";
-        case DesignAssuranceLevel::C: return "DAL C";
-        case DesignAssuranceLevel::D: return "DAL D";
-        case DesignAssuranceLevel::E: return "DAL E";
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
         default: return "Unknown";
     }
 }
@@ -2130,7 +2130,7 @@ std::string SASUtils::getTableDescription(DO178CTable table) {
  */
 class SASFormatValidator::Impl {
 public:
-    DesignAssuranceLevel dal_ = DesignAssuranceLevel::A;
+    DesignAssuranceLevel dal_ = DesignAssuranceLevel::DAL_A;
     std::vector<SectionContentRequirement> section_requirements_;
     bool initialized_ = false;
 
@@ -3072,10 +3072,10 @@ std::string SASTableA10CompliantGenerator::generateComplianceByDALHTML() const {
 
     std::string dal_name;
     switch (config.dal_level) {
-        case DesignAssuranceLevel::A: dal_name = "DAL A (Catastrophic)"; break;
-        case DesignAssuranceLevel::B: dal_name = "DAL B (Hazardous/Severe Major)"; break;
-        case DesignAssuranceLevel::C: dal_name = "DAL C (Major)"; break;
-        case DesignAssuranceLevel::D: dal_name = "DAL D (Minor)"; break;
+        case DesignAssuranceLevel::DAL_A: dal_name = "DAL A (Catastrophic)"; break;
+        case DesignAssuranceLevel::DAL_B: dal_name = "DAL B (Hazardous/Severe Major)"; break;
+        case DesignAssuranceLevel::DAL_C: dal_name = "DAL C (Major)"; break;
+        case DesignAssuranceLevel::DAL_D: dal_name = "DAL D (Minor)"; break;
         default: dal_name = "Unknown"; break;
     }
 
@@ -3307,7 +3307,7 @@ StatusCode SASTableA10CompliantGenerator::generateTableA10CompliantSAS(
                 }
             }
             if (has_error) {
-                return StatusCode::ERROR_VALIDATION_FAILED;
+                return StatusCode::VALIDATION_FAILED;
             }
         }
     }

@@ -46,7 +46,7 @@ StatusCode RunawayMitigationController::initialize() {
     last_update_time_ = std::chrono::steady_clock::now();
     initialized_ = true;
 
-    LOG_INFO("RunawayMitigationController initialized");
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "RunawayMitigationController initialized");
     return StatusCode::OK;
 }
 
@@ -64,7 +64,7 @@ void RunawayMitigationController::setRunawayAnalyzer(
     }
 }
 
-void RunawayMitigationController::update(double dt) {
+void RunawayMitigationController::update(double /* dt */) {
     if (!initialized_) {
         return;
     }
@@ -377,7 +377,7 @@ bool RunawayMitigationController::requestTrimCutout(
 
         std::string surface_name = (trim_surface == ControlSurfaceType::ELEVATOR_TRIM) ?
                                    "Elevator" : "Rudder";
-        LOG_WARNING("TRIM CUTOUT ACTIVATED: " << surface_name << " trim");
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "TRIM CUTOUT ACTIVATED: " + surface_name + " trim");
     }
 
     return success;
@@ -433,7 +433,7 @@ bool RunawayMitigationController::requestServoDisconnect(
 
         logMitigation(record);
 
-        LOG_WARNING("SERVO DISCONNECT ACTIVATED for surface " << static_cast<int>(surface));
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "SERVO DISCONNECT ACTIVATED for surface " + std::to_string(static_cast<int>(surface)));
     }
 
     return success;
@@ -473,7 +473,7 @@ bool RunawayMitigationController::requestAutopilotDisconnect(bool automatic) {
 
         logMitigation(record);
 
-        LOG_WARNING("AUTOPILOT DISCONNECT ACTIVATED");
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "AUTOPILOT DISCONNECT ACTIVATED");
     }
 
     return success;
@@ -521,7 +521,7 @@ bool RunawayMitigationController::requestControlLawReversion(
 
         logMitigation(record);
 
-        LOG_WARNING("CONTROL LAW REVERSION: " << axis << " -> " << target_law);
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "CONTROL LAW REVERSION: " + axis + " -> " + target_law);
     }
 
     return success;
@@ -563,7 +563,7 @@ bool RunawayMitigationController::requestGainReduction(
 
         logMitigation(record);
 
-        LOG_INFO("GAIN REDUCTION: " << axis << " -> " << (factor * 100.0) << "%");
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "GAIN REDUCTION: " + axis + " -> " + std::to_string(factor * 100.0) + "%");
     }
 
     return success;
@@ -606,7 +606,7 @@ void RunawayMitigationController::issueCrewAlert(
         default: priority_str = "INFO"; break;
     }
 
-    LOG_WARNING("CREW ALERT [" << priority_str << "]: " << message);
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "CREW ALERT [" + priority_str + "]: " + message);
 }
 
 void RunawayMitigationController::acknowledgeAlert(const std::string& alert_id) {
@@ -658,7 +658,7 @@ void RunawayMitigationController::resetTrimCutout(ControlSurfaceType trim_surfac
             }),
         active_mitigations_.end());
 
-    LOG_INFO("Trim cutout reset for surface " << static_cast<int>(trim_surface));
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Trim cutout reset for surface " + std::to_string(static_cast<int>(trim_surface)));
 }
 
 void RunawayMitigationController::resetServo(ControlSurfaceType surface) {
@@ -687,7 +687,7 @@ void RunawayMitigationController::resetServo(ControlSurfaceType surface) {
             }),
         active_mitigations_.end());
 
-    LOG_INFO("Servo reset for surface " << static_cast<int>(surface));
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Servo reset for surface " + std::to_string(static_cast<int>(surface)));
 }
 
 void RunawayMitigationController::resetAllMitigations() {
@@ -723,7 +723,7 @@ void RunawayMitigationController::resetAllMitigations() {
         }
     }
 
-    LOG_INFO("All mitigations reset");
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "All mitigations reset");
 }
 
 std::vector<MitigationRecord> RunawayMitigationController::getActiveMitigations() const {
@@ -866,7 +866,7 @@ void RunawayMitigationController::logMitigation(const MitigationRecord& record) 
         default: action_str = "UNKNOWN"; break;
     }
 
-    LOG_INFO("Mitigation executed: " << action_str << " - " << record.description);
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Mitigation executed: " + action_str + " - " + record.description);
 }
 
 std::string RunawayMitigationController::generateAlertId() {
@@ -904,7 +904,7 @@ bool RunawayMitigationController::performBuiltInTest() {
     // Test 3: Verify callbacks are registered (at least crew alert)
     // This is a warning, not a failure
     if (crew_alert_callbacks_.empty()) {
-        LOG_WARNING("BIT: No crew alert callbacks registered");
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "BIT: No crew alert callbacks registered");
     }
 
     return passed;
@@ -913,7 +913,7 @@ bool RunawayMitigationController::performBuiltInTest() {
 bool RunawayMitigationController::generateMitigationReport(const std::string& filepath) {
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open mitigation report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Failed to open mitigation report file: " + filepath);
         return false;
     }
 
@@ -996,7 +996,7 @@ bool RunawayMitigationController::generateMitigationReport(const std::string& fi
     report << "===============================================================\n";
 
     report.close();
-    LOG_INFO("Mitigation report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Mitigation report generated: " + filepath);
 
     return true;
 }

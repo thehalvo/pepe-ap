@@ -6,6 +6,11 @@ add_library(autopilot_flight_director STATIC
     mode_engagement_interlock.cpp
     afdm_sensor_input_validator.cpp
     mode_annunciation_manager.cpp
+    mode_annunciation_timing_validator.cpp
+    aural_alert_system.cpp
+    aural_alert_timing_validator.cpp
+    # aural_alert_integration.cpp  # Temporarily disabled due to duplicate symbols
+    aural_alert_certification_evidence.cpp
     mode_reversion_manager.cpp
     certification_test_mode_manager.cpp
     fms_autopilot_integration.cpp
@@ -23,7 +28,7 @@ add_library(autopilot_flight_director STATIC
     vnav_energy_management.cpp
     fms_procedure_transitions.cpp
     smooth_control_law_handover_validator.cpp
-    handover_validation_integration.cpp
+    # handover_validation_integration.cpp  # Temporarily disabled due to duplicate symbols
     afd_arinc653_partition_adapter.cpp
     flight_director_cue_consistency_validator.cpp
     mode_status_integrity_validator.cpp
@@ -42,9 +47,6 @@ target_link_libraries(autopilot_flight_director
     fms_interface
     navigation_database
     tcas_interface
-    timing_requirements_verification
-    certification_evidence_database
-    logger
     advanced_fault_handling
 )
 
@@ -53,7 +55,6 @@ target_link_libraries(enhanced_afd_with_fep_integration
     autopilot_flight_director
     fep_afd_coordination
     enhanced_fep_with_metrics
-    logger
 )
 
 # Add include paths for AFD components

@@ -82,7 +82,7 @@ public:
         EnergyState energy;
 
         // Assume standard weight for simplicity (would use actual weight in production)
-        double weight_lbs = aircraft_config_.max_takeoff_weight * 0.8;
+        double weight_lbs = aircraft_config_.mtow_lbs * 0.8;
 
         // Kinetic energy: KE = 0.5 * m * v^2
         // Convert to specific energy (energy per unit weight)

@@ -83,7 +83,7 @@ void FCCChannelFailoverTransientValidator::startFailoverValidation(
 std::vector<FCCFailoverCriterionResult>
 FCCChannelFailoverTransientValidator::validateFailoverTransient(
     const ControlCommands& current_commands,
-    const AttitudeData& current_attitude) {
+    const ap::Attitude& current_attitude) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -193,7 +193,7 @@ FCCChannelFailoverTransientValidator::validateFailoverTransient(
 FCCFailoverTransientValidationReport
 FCCChannelFailoverTransientValidator::endFailoverValidation(
     const ControlCommands& final_commands,
-    const AttitudeData& final_attitude) {
+    const ap::Attitude& final_attitude) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -713,8 +713,8 @@ FCCChannelFailoverTransientValidator::calculateRates(
 
 FCCChannelFailoverTransientValidator::AttitudeExcursions
 FCCChannelFailoverTransientValidator::calculateAttitudeExcursions(
-    const AttitudeData& initial_attitude,
-    const AttitudeData& current_attitude) const {
+    const ap::Attitude& initial_attitude,
+    const ap::Attitude& current_attitude) const {
 
     return {
         current_attitude.pitch - initial_attitude.pitch,

@@ -1,103 +1,74 @@
-#include "flight_envelope_protection.h"
-#include "fep_performance_metrics.h"
-#include "fep_safety_allocation.h"
-#include "fep_flight_data_logger.h"
+#include "enhanced_fep_with_metrics.h"
 #include "timing_validation.h"
 #include "logger.h"
 #include "certification.h"
-#include "warning_system.h"
-#include <memory>
-#include <unordered_map>
+#include "error_management.h"
+#include <fstream>
+#include <sstream>
 
 namespace ap {
 
-/**
- * @brief Enhanced Flight Envelope Protection with integrated performance metrics
- * 
- * This class demonstrates how to integrate the performance metrics system
- * with the existing FEP implementation to meet DO-178C DAL A requirements.
- * 
- * DAL: A (catastrophic failure condition)
- */
-class EnhancedFEPWithMetrics : public FlightEnvelopeProtection {
-public:
-    /**
-     * @brief Constructor
-     * @param config Aircraft configuration
-     * @param warning_system Optional pointer to warning system for envelope violation alerts
-     */
-    explicit EnhancedFEPWithMetrics(const AircraftConfiguration& config,
-                                  WarningSystem* warning_system = nullptr)
-        : aircraft_config_(config), warning_system_(warning_system) {
-        
-        // Create the base FEP with safety allocation
-        base_fep_ = createSafetyAllocatedFEP(config);
-        
-        // Create performance metrics system
-        metrics_collector_ = createFEPPerformanceCollector();
-        performance_monitor_ = createFEPPerformanceMonitor(metrics_collector_);
-        
-        // Create our own warning system if none provided
-        if (!warning_system_) {
-            owned_warning_system_ = createWarningSystem();
-            warning_system_ = owned_warning_system_.get();
-        }
+EnhancedFEPWithMetrics::EnhancedFEPWithMetrics(const AircraftConfiguration& config,
+                                               WarningSystem* warning_system)
+    : aircraft_config_(config), warning_system_(warning_system) {
+
+    // Create the base FEP with safety allocation
+    base_fep_ = createSafetyAllocatedFEP(config);
+
+    // Create performance metrics system
+    metrics_collector_ = createFEPPerformanceCollector();
+    performance_monitor_ = createFEPPerformanceMonitor(metrics_collector_);
+
+    // Create our own warning system if none provided
+    if (!warning_system_) {
+        owned_warning_system_ = createWarningSystem();
+        warning_system_ = owned_warning_system_.get();
     }
-    
-    ~EnhancedFEPWithMetrics() override = default;
-    
-    /**
-     * @brief Initialize the enhanced FEP system
-     * @return Status code indicating success or failure
-     */
-    StatusCode initialize() override {
+}
+
+StatusCode EnhancedFEPWithMetrics::initialize() {
         AP_REQUIREMENT_TRACE("FEP-1.1", "Initialize continuous monitoring of speed, AoA, bank, and pitch angles");
         AP_REQUIREMENT_TRACE("FEP-3.1", "Initialize DAL A software for envelope protection with MC/DC coverage");
         
         // Initialize base FEP
         StatusCode status = base_fep_->initialize();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Failed to initialize base FEP");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "Failed to initialize base FEP");
             return status;
         }
         
         // Initialize performance metrics
         status = metrics_collector_->initialize();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Failed to initialize metrics collector");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "Failed to initialize metrics collector");
             return status;
         }
         
         status = performance_monitor_->initialize();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Failed to initialize performance monitor");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "Failed to initialize performance monitor");
             return status;
         }
         
         // Initialize warning system
         status = warning_system_->initialize();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Failed to initialize warning system");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "Failed to initialize warning system");
             return status;
         }
         
         // Register envelope violation warnings
         status = registerEnvelopeViolationWarnings();
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR, "Failed to register envelope violation warnings");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "Failed to register envelope violation warnings");
             return status;
         }
         
-        Logger::getInstance().log(LogLevel::INFO, "Enhanced FEP with metrics and warnings initialized successfully");
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Enhanced FEP with metrics and warnings initialized successfully");
         return StatusCode::OK;
     }
     
-    /**
-     * @brief Update the FEP with current aircraft state
-     * @param state Current aircraft state
-     * @return Status code indicating success or failure
-     */
-    StatusCode update(const AircraftState& state) override {
+StatusCode EnhancedFEPWithMetrics::update(const AircraftState& state) {
         current_state_ = state;
         
         // Check for approaching limits and start monitoring if needed
@@ -118,12 +89,7 @@ public:
         return status;
     }
     
-    /**
-     * @brief Apply FEP to control commands with performance monitoring
-     * @param commands Original control commands
-     * @return Protected control commands
-     */
-    ControlCommands protectCommands(const ControlCommands& commands) override {
+ControlCommands EnhancedFEPWithMetrics::protectCommands(const ControlCommands& commands) {
         AP_REQUIREMENT_TRACE("FEP-2.1", "Detect envelope exceedance and override within 200ms");
         AP_REQUIREMENT_TRACE("FEP-1.2", "Override or limit autopilot control inputs for envelope protection");
         AP_REQUIREMENT_TRACE("FEP-2.2", "Limit pitch-up commands to maintain AoA below threshold with ±0.5° accuracy");
@@ -149,7 +115,7 @@ public:
         ControlCommands protected_commands = base_fep_->protectCommands(commands);
         
         // Apply VMO-5 knots overspeed prevention logic
-        double vmo = aircraft_config_.max_operating_speed; // VMO from aircraft configuration
+        double vmo = aircraft_config_.envelope_limits.max_operating_speed; // VMO from aircraft configuration
         protected_commands = applyVMOOverspeedPrevention(protected_commands, current_state_.airspeed, vmo);
         
         // Validate AoA accuracy for any AoA-related protections
@@ -225,7 +191,7 @@ public:
         }
 
         if (totalResponseTimeMs > 200.0) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "CRITICAL: FEP intervention timing violation: " + std::to_string(totalResponseTimeMs) +
                 "ms exceeds 200ms requirement (Section 4.2)");
 
@@ -235,7 +201,7 @@ public:
         }
 
         if (detectionTimeMs > 50.0) {
-            Logger::getInstance().log(LogLevel::WARNING,
+            Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
                 "FEP detection timing concern: " + std::to_string(detectionTimeMs) +
                 "ms may be too slow for timely intervention");
         }
@@ -246,11 +212,7 @@ public:
         return protected_commands;
     }
     
-    /**
-     * @brief Enable or disable the FEP
-     * @param enabled true to enable, false to disable
-     */
-    void setEnabled(bool enabled) override {
+void EnhancedFEPWithMetrics::setEnabled(bool enabled) {
         base_fep_->setEnabled(enabled);
         
         if (!enabled && performance_monitor_->isMonitoringActive()) {
@@ -259,56 +221,59 @@ public:
         }
     }
     
-    /**
-     * @brief Check if the FEP is enabled
-     * @return true if enabled, false if disabled
-     */
-    bool isEnabled() const override {
+bool EnhancedFEPWithMetrics::isEnabled() const {
         return base_fep_->isEnabled();
     }
     
-    /**
-     * @brief Check if any protection is active
-     * @return true if any protection is active, false otherwise
-     */
-    bool isProtectionActive() const override {
+bool EnhancedFEPWithMetrics::isProtectionActive() const {
         return base_fep_->isProtectionActive() || performance_monitor_->isMonitoringActive();
     }
     
-    /**
-     * @brief Get all current envelope limits
-     * @return Vector of envelope limits
-     */
-    std::vector<EnvelopeLimit> getLimits() const override {
+std::vector<EnvelopeLimit> EnhancedFEPWithMetrics::getLimits() const {
         return base_fep_->getLimits();
     }
-    
-    /**
-     * @brief Get performance metrics collector
-     * @return Shared pointer to metrics collector
-     */
-    std::shared_ptr<FEPPerformanceMetricsCollector> getMetricsCollector() const {
+
+ProtectionStatus EnhancedFEPWithMetrics::getProtectionStatus(LimitType type) const {
+        return base_fep_->getProtectionStatus(type);
+    }
+
+StatusCode EnhancedFEPWithMetrics::registerCoordinationCallback(ProtectionCoordinationCallback callback) {
+        return base_fep_->registerCoordinationCallback(callback);
+    }
+
+StatusCode EnhancedFEPWithMetrics::notifyProtectionStatus(const ProtectionStatus& status) {
+        return base_fep_->notifyProtectionStatus(status);
+    }
+
+AircraftConfigurationChangeData EnhancedFEPWithMetrics::getCurrentConfiguration() const {
+        return base_fep_->getCurrentConfiguration();
+    }
+
+bool EnhancedFEPWithMetrics::isConfigurationChangeInterfaceActive() const {
+        return base_fep_->isConfigurationChangeInterfaceActive();
+    }
+
+StatusCode EnhancedFEPWithMetrics::onAircraftConfigurationChange(const AircraftConfigurationChangeData& config_data) {
+        return base_fep_->onAircraftConfigurationChange(config_data);
+    }
+
+StatusCode EnhancedFEPWithMetrics::registerConfigurationChangeCallback(AircraftConfigurationChangeCallback callback) {
+        return base_fep_->registerConfigurationChangeCallback(callback);
+    }
+
+std::shared_ptr<FEPPerformanceMetricsCollector> EnhancedFEPWithMetrics::getMetricsCollector() const {
         return metrics_collector_;
     }
     
-    /**
-     * @brief Get performance monitor
-     * @return Reference to performance monitor
-     */
-    const FEPPerformanceMonitor& getPerformanceMonitor() const {
+const FEPPerformanceMonitor& EnhancedFEPWithMetrics::getPerformanceMonitor() const {
         return *performance_monitor_;
     }
 
-    /**
-     * @brief Set Flight Data Recorder interface for persistent logging per DR-FEP-03
-     * @param fdr_interface Shared pointer to Flight Data Recorder interface
-     * @return Status code indicating success or failure
-     */
-    StatusCode setFlightDataRecorder(std::shared_ptr<FlightDataRecorderInterface> fdr_interface) {
+StatusCode EnhancedFEPWithMetrics::setFlightDataRecorder(std::shared_ptr<FlightDataRecorderInterface> fdr_interface) {
         AP_REQUIREMENT_TRACE("DR-FEP-03", "Log all protection activations with timestamps and aircraft state");
 
         if (!fdr_interface) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "DR-FEP-03: Cannot set null FDR interface");
             return StatusCode::INVALID_PARAMETER;
         }
@@ -316,7 +281,7 @@ public:
         // Create FDR logger with provided interface
         fdr_logger_ = createFEPFlightDataLogger(fdr_interface);
         if (!fdr_logger_) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "DR-FEP-03: Failed to create FEP Flight Data Logger");
             return StatusCode::INITIALIZATION_FAILED;
         }
@@ -331,52 +296,36 @@ public:
 
         StatusCode status = fdr_logger_->initialize(fdr_config);
         if (status != StatusCode::OK) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "DR-FEP-03: Failed to initialize FEP Flight Data Logger");
             fdr_logger_.reset();
             return status;
         }
 
-        Logger::getInstance().log(LogLevel::INFO,
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
             "DR-FEP-03: FEP Flight Data Logger initialized for persistent activation logging");
 
         return StatusCode::OK;
     }
 
-    /**
-     * @brief Check if FDR logger is available and healthy
-     * @return true if FDR logger is available and recording
-     */
-    bool isFDRLoggingEnabled() const {
+bool EnhancedFEPWithMetrics::isFDRLoggingEnabled() const {
         return fdr_logger_ && fdr_logger_->isHealthy();
     }
 
-    /**
-     * @brief Get FDR logging compliance report per DR-FEP-03
-     * @return Compliance report string
-     */
-    std::string getFDRComplianceReport() const {
+std::string EnhancedFEPWithMetrics::getFDRComplianceReport() const {
         if (!fdr_logger_) {
             return "FDR logging not configured";
         }
         return fdr_logger_->generateComplianceReport();
     }
 
-    /**
-     * @brief Check if system meets all performance requirements
-     * @return true if all requirements are met, false otherwise
-     */
-    bool meetsPerformanceRequirements() const {
+bool EnhancedFEPWithMetrics::meetsPerformanceRequirements() const {
         return metrics_collector_->meetsPerformanceRequirements() &&
                performance_monitor_->checkComplianceStatus() &&
                isCertificationCompliant();
     }
     
-    /**
-     * @brief Generate comprehensive performance and compliance report
-     * @return String containing detailed report
-     */
-    std::string generateComprehensiveReport() const {
+std::string EnhancedFEPWithMetrics::generateComprehensiveReport() const {
         std::ostringstream report;
         
         report << "========== ENHANCED FEP COMPREHENSIVE REPORT ==========\n\n";
@@ -403,18 +352,13 @@ public:
         return report.str();
     }
     
-    /**
-     * @brief Export certification data for regulatory submission
-     * @param filename Output filename for certification data
-     * @return Status code indicating success or failure
-     */
-    StatusCode exportCertificationData(const std::string& filename) const {
+StatusCode EnhancedFEPWithMetrics::exportCertificationData(const std::string& filename) const {
         std::lock_guard<std::mutex> lock(certification_mutex_);
         
         try {
             std::ofstream cert_file(filename);
             if (!cert_file.is_open()) {
-                Logger::getInstance().log(LogLevel::ERROR, 
+                Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                     "Failed to open certification export file: " + filename);
                 return StatusCode::FILE_ERROR;
             }
@@ -439,29 +383,25 @@ public:
             
             cert_file.close();
             
-            Logger::getInstance().log(LogLevel::INFO, 
+            Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
                 "Certification data exported to: " + filename);
             return StatusCode::OK;
             
         } catch (const std::exception& e) {
-            Logger::getInstance().log(LogLevel::ERROR, 
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Exception during certification export: " + std::string(e.what()));
-            return StatusCode::INTERNAL_ERROR;
+            return StatusCode::FAILURE;
         }
     }
     
-    /**
-     * @brief Perform comprehensive system self-test
-     * @return Status code indicating test results
-     */
-    StatusCode performComprehensiveSelfTest() {
-        Logger::getInstance().log(LogLevel::INFO, "Performing comprehensive FEP self-test");
+StatusCode EnhancedFEPWithMetrics::performComprehensiveSelfTest() {
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Performing comprehensive FEP self-test");
         
         // Test base FEP
         if (auto safety_fep = std::dynamic_pointer_cast<SafetyAllocatedFEP>(base_fep_)) {
             StatusCode status = safety_fep->performSafetyTest();
             if (status != StatusCode::OK) {
-                Logger::getInstance().log(LogLevel::ERROR, "Base FEP safety test failed");
+                Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "Base FEP safety test failed");
                 return status;
             }
         }
@@ -494,7 +434,7 @@ public:
         auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
         
         if (duration_ms > 200) {
-            Logger::getInstance().log(LogLevel::ERROR, 
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Self-test timing violation: " + std::to_string(duration_ms) + "ms");
             return StatusCode::SELF_TEST_FAILED;
         }
@@ -502,26 +442,21 @@ public:
         // Verify metrics were properly recorded
         FEPEngagementEvent test_event_data = metrics_collector_->getEngagementEvent(test_event);
         if (!test_event_data.engagement_successful) {
-            Logger::getInstance().log(LogLevel::ERROR, "Self-test engagement not recorded as successful");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "Self-test engagement not recorded as successful");
             return StatusCode::SELF_TEST_FAILED;
         }
         
         // Check compliance status
         if (!meetsPerformanceRequirements()) {
-            Logger::getInstance().log(LogLevel::ERROR, "System does not meet performance requirements");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, "System does not meet performance requirements");
             return StatusCode::SELF_TEST_FAILED;
         }
         
-        Logger::getInstance().log(LogLevel::INFO, "Comprehensive FEP self-test passed");
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Comprehensive FEP self-test passed");
         return StatusCode::OK;
     }
 
-private:
-    /**
-     * @brief Check for aircraft approaching envelope limits
-     * @param state Current aircraft state
-     */
-    void checkForLimitApproach(const AircraftState& state) {
+void EnhancedFEPWithMetrics::checkForLimitApproach(const AircraftState& state) {
         auto limits = base_fep_->getLimits();
         
         for (const auto& limit : limits) {
@@ -537,11 +472,7 @@ private:
         }
     }
     
-    /**
-     * @brief Record any limit violations detected
-     * @param state Current aircraft state
-     */
-    void recordLimitViolations(const AircraftState& state) {
+void EnhancedFEPWithMetrics::recordLimitViolations(const AircraftState& state) {
         if (!performance_monitor_->isMonitoringActive()) {
             return;
         }
@@ -565,35 +496,23 @@ private:
         }
     }
     
-    /**
-     * @brief Check if protection was applied to control commands
-     * @param original Original commands
-     * @param protected Protected commands
-     * @return true if protection was applied, false otherwise
-     */
-    bool isProtectionApplied(const ControlCommands& original, const ControlCommands& protected) const {
+bool EnhancedFEPWithMetrics::isProtectionApplied(const ControlCommands& original, const ControlCommands& protected_cmds) const {
         const double threshold = 0.001; // Small threshold for floating point comparison
-        
-        return (std::abs(original.elevator - protected.elevator) > threshold) ||
-               (std::abs(original.aileron - protected.aileron) > threshold) ||
-               (std::abs(original.rudder - protected.rudder) > threshold);
+
+        return (std::abs(original.elevator - protected_cmds.elevator) > threshold) ||
+               (std::abs(original.aileron - protected_cmds.aileron) > threshold) ||
+               (std::abs(original.rudder - protected_cmds.rudder) > threshold);
     }
-    
-    /**
-     * @brief Determine the type of FEP engagement based on control changes
-     * @param original Original commands
-     * @param protected Protected commands
-     * @return FEP engagement type
-     */
-    FEPEngagementType determineEngagementType(const ControlCommands& original, const ControlCommands& protected) const {
+
+FEPEngagementType EnhancedFEPWithMetrics::determineEngagementType(const ControlCommands& original, const ControlCommands& protected_cmds) const {
         // Determine based on which control surface had the largest change
-        double elevator_change = std::abs(original.elevator - protected.elevator);
-        double aileron_change = std::abs(original.aileron - protected.aileron);
-        double rudder_change = std::abs(original.rudder - protected.rudder);
-        
+        double elevator_change = std::abs(original.elevator - protected_cmds.elevator);
+        double aileron_change = std::abs(original.aileron - protected_cmds.aileron);
+        double rudder_change = std::abs(original.rudder - protected_cmds.rudder);
+
         if (elevator_change > aileron_change && elevator_change > rudder_change) {
             // Elevator change suggests pitch or AoA protection
-            if (protected.elevator < original.elevator) {
+            if (protected_cmds.elevator < original.elevator) {
                 return FEPEngagementType::AOA_PROTECTION; // Nose down for AoA protection
             } else {
                 return FEPEngagementType::AIRSPEED_PROTECTION; // Nose up for speed protection
@@ -605,12 +524,7 @@ private:
         }
     }
     
-    /**
-     * @brief Map limit type to engagement type
-     * @param limit_type Envelope limit type
-     * @return Corresponding engagement type
-     */
-    FEPEngagementType mapLimitToEngagementType(LimitType limit_type) const {
+FEPEngagementType EnhancedFEPWithMetrics::mapLimitToEngagementType(LimitType limit_type) const {
         switch (limit_type) {
             case LimitType::MIN_SPEED:
             case LimitType::MAX_SPEED:
@@ -631,11 +545,7 @@ private:
         }
     }
     
-    /**
-     * @brief Register all envelope violation warnings with the warning system
-     * @return Status code indicating success or failure
-     */
-    StatusCode registerEnvelopeViolationWarnings() {
+StatusCode EnhancedFEPWithMetrics::registerEnvelopeViolationWarnings() {
         AP_REQUIREMENT_TRACE("FEP-4.1", "Provide alerts via visual or aural warnings for envelope violations");
         
         // Define warning configurations for each limit type
@@ -655,7 +565,7 @@ private:
         for (const auto& [limit_type, warning_config] : warning_configs) {
             StatusCode status = warning_system_->registerWarning(warning_config);
             if (status != StatusCode::OK) {
-                Logger::getInstance().log(LogLevel::ERROR, 
+                Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                     "Failed to register warning for limit type: " + std::to_string(static_cast<int>(limit_type)));
                 return status;
             }
@@ -664,21 +574,14 @@ private:
             limit_warning_ids_[limit_type] = warning_config.id;
             warning_active_state_[limit_type] = false;
             
-            Logger::getInstance().log(LogLevel::INFO, 
+            Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
                 "Registered envelope violation warning: " + warning_config.id);
         }
         
         return StatusCode::OK;
     }
     
-    /**
-     * @brief Create speed violation warning configuration
-     * @param id Warning identifier
-     * @param message Warning message
-     * @param color Visual color
-     * @return Warning configuration
-     */
-    WarningConfig createSpeedWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
+WarningConfig EnhancedFEPWithMetrics::createSpeedWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
         WarningConfig config;
         config.id = id;
         config.message = message;
@@ -694,20 +597,13 @@ private:
         config.aural_intensity = 0.8;
         config.visual_color = color;
         config.aural_frequency_hz = (color == "red") ? 1000 : 800;  // Higher frequency for critical
-        config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+        config.source = Subsystem::ENVELOPE_PROTECTION;
         config.coordination = WarningCoordination::INDEPENDENT;
         config.dal_b_required = true;  // FEP is DAL A, warnings are DAL B
         return config;
     }
     
-    /**
-     * @brief Create angle of attack violation warning configuration
-     * @param id Warning identifier
-     * @param message Warning message
-     * @param color Visual color
-     * @return Warning configuration
-     */
-    WarningConfig createAoAWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
+WarningConfig EnhancedFEPWithMetrics::createAoAWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
         WarningConfig config;
         config.id = id;
         config.message = message;
@@ -723,20 +619,13 @@ private:
         config.aural_intensity = 1.0;  // Maximum intensity for AoA warnings
         config.visual_color = color;
         config.aural_frequency_hz = 1200;  // High frequency for urgency
-        config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+        config.source = Subsystem::ENVELOPE_PROTECTION;
         config.coordination = WarningCoordination::MASTER;  // AoA warnings take precedence
         config.dal_b_required = true;
         return config;
     }
     
-    /**
-     * @brief Create bank angle violation warning configuration
-     * @param id Warning identifier
-     * @param message Warning message
-     * @param color Visual color
-     * @return Warning configuration
-     */
-    WarningConfig createBankWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
+WarningConfig EnhancedFEPWithMetrics::createBankWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
         WarningConfig config;
         config.id = id;
         config.message = message;
@@ -752,21 +641,14 @@ private:
         config.aural_intensity = 0.6;
         config.visual_color = color;
         config.aural_frequency_hz = 600;  // Lower frequency for bank warnings
-        config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+        config.source = Subsystem::ENVELOPE_PROTECTION;
         config.coordination = WarningCoordination::SLAVE;  // Defers to AoA warnings
         config.coordinates_with = {"FEP_MAX_AOA", "FEP_MIN_AOA"};
         config.dal_b_required = true;
         return config;
     }
     
-    /**
-     * @brief Create pitch angle violation warning configuration
-     * @param id Warning identifier
-     * @param message Warning message
-     * @param color Visual color
-     * @return Warning configuration
-     */
-    WarningConfig createPitchWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
+WarningConfig EnhancedFEPWithMetrics::createPitchWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
         WarningConfig config;
         config.id = id;
         config.message = message;
@@ -782,21 +664,14 @@ private:
         config.aural_intensity = 0.7;
         config.visual_color = color;
         config.aural_frequency_hz = 700;  // Medium frequency for pitch warnings
-        config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+        config.source = Subsystem::ENVELOPE_PROTECTION;
         config.coordination = WarningCoordination::SLAVE;  // Defers to AoA warnings
         config.coordinates_with = {"FEP_MAX_AOA", "FEP_MIN_AOA"};
         config.dal_b_required = true;
         return config;
     }
     
-    /**
-     * @brief Create load factor violation warning configuration
-     * @param id Warning identifier
-     * @param message Warning message
-     * @param color Visual color
-     * @return Warning configuration
-     */
-    WarningConfig createLoadFactorWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
+WarningConfig EnhancedFEPWithMetrics::createLoadFactorWarningConfig(const std::string& id, const std::string& message, const std::string& color) {
         WarningConfig config;
         config.id = id;
         config.message = message;
@@ -812,17 +687,13 @@ private:
         config.aural_intensity = (color == "red") ? 1.0 : 0.8;
         config.visual_color = color;
         config.aural_frequency_hz = (color == "red") ? 1100 : 650;  // Higher frequency for high G
-        config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+        config.source = Subsystem::ENVELOPE_PROTECTION;
         config.coordination = WarningCoordination::INDEPENDENT;
         config.dal_b_required = true;
         return config;
     }
     
-    /**
-     * @brief Check current aircraft state and activate/deactivate envelope warnings
-     * @param state Current aircraft state
-     */
-    void checkAndActivateEnvelopeWarnings(const AircraftState& state) {
+void EnhancedFEPWithMetrics::checkAndActivateEnvelopeWarnings(const AircraftState& state) {
         AP_REQUIREMENT_TRACE("FEP-2.1", "Detect envelope exceedance and activate warnings within 200ms");
         
         auto start_time = std::chrono::steady_clock::now();
@@ -857,9 +728,9 @@ private:
                 if (status == StatusCode::OK) {
                     warning_active_state_[limit.type] = true;
                     
-                    Logger::getInstance().log(LogLevel::WARNING,
-                        "Envelope violation warning activated: " + warning_id + 
-                        " (Current: " + std::to_string(limit.current_value) + 
+                    Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
+                        "Envelope violation warning activated: " + warning_id +
+                        " (Current: " + std::to_string(limit.current_value) +
                         ", Limit: " + std::to_string(limit.exceeding ? limit.hard_limit : limit.soft_limit) + ")");
                 }
             } else if (!should_activate && currently_active) {
@@ -868,7 +739,7 @@ private:
                 if (status == StatusCode::OK) {
                     warning_active_state_[limit.type] = false;
 
-                    Logger::getInstance().log(LogLevel::INFO,
+                    Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
                         "Envelope violation warning deactivated: " + warning_id +
                         " (Current: " + std::to_string(limit.current_value) + ")");
 
@@ -919,18 +790,13 @@ private:
         double totalWarningTimeMs = std::chrono::duration<double, std::milli>(total_time).count();
         
         if (totalWarningTimeMs > 200.0) {
-            Logger::getInstance().log(LogLevel::ERROR,
-                "CRITICAL: Envelope warning timing violation: " + std::to_string(totalWarningTimeMs) + 
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
+                "CRITICAL: Envelope warning timing violation: " + std::to_string(totalWarningTimeMs) +
                 "ms exceeds 200ms requirement (Section 4.2)");
         }
     }
     
-    /**
-     * @brief Detect if envelope is being exceeded based on current state
-     * @param state Current aircraft state
-     * @return true if envelope is exceeded, false otherwise
-     */
-    bool detectEnvelopeExceedance(const AircraftState& state) const {
+bool EnhancedFEPWithMetrics::detectEnvelopeExceedance(const AircraftState& state) const {
         auto limits = base_fep_->getLimits();
         
         for (const auto& limit : limits) {
@@ -942,12 +808,7 @@ private:
         return false;
     }
     
-    /**
-     * @brief Determine which envelope parameter is being violated
-     * @param state Current aircraft state
-     * @return String description of the violated parameter
-     */
-    std::string determineEnvelopeParameter(const AircraftState& state) const {
+std::string EnhancedFEPWithMetrics::determineEnvelopeParameter(const AircraftState& state) const {
         auto limits = base_fep_->getLimits();
         
         for (const auto& limit : limits) {
@@ -966,13 +827,7 @@ private:
         return "none";
     }
     
-    /**
-     * @brief Validate AoA accuracy according to DO-178C Section 4.2 (±0.5° requirement)
-     * @param measured_aoa Measured angle of attack in degrees
-     * @param reference_aoa Reference angle of attack in degrees
-     * @return true if within accuracy tolerance, false otherwise
-     */
-    bool validateAoAAccuracy(double measured_aoa, double reference_aoa) const {
+bool EnhancedFEPWithMetrics::validateAoAAccuracy(double measured_aoa, double reference_aoa) const {
         AP_REQUIREMENT_TRACE("FEP-2.2", "Limit pitch-up commands to maintain AoA below threshold with ±0.5° accuracy");
         
         const double AOA_ACCURACY_TOLERANCE = 0.5; // ±0.5° per Section 4.2
@@ -981,22 +836,16 @@ private:
         bool accuracy_met = aoa_error <= AOA_ACCURACY_TOLERANCE;
         
         if (!accuracy_met) {
-            Logger::getInstance().log(LogLevel::ERROR,
-                "CRITICAL: AoA accuracy violation: " + std::to_string(aoa_error) + 
-                "° exceeds ±0.5° requirement (Section 4.2). Measured: " + 
-                std::to_string(measured_aoa) + "°, Reference: " + std::to_string(reference_aoa) + "°");
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
+                "CRITICAL: AoA accuracy violation: " + std::to_string(aoa_error) +
+                " degrees exceeds 0.5 degree requirement (Section 4.2). Measured: " +
+                std::to_string(measured_aoa) + " degrees, Reference: " + std::to_string(reference_aoa) + " degrees");
         }
         
         return accuracy_met;
     }
     
-    /**
-     * @brief Check VMO-5 knots overspeed prevention per DO-178C Section 4.2
-     * @param current_airspeed Current airspeed in knots
-     * @param vmo Maximum operating speed in knots
-     * @return true if overspeed prevention should activate, false otherwise
-     */
-    bool checkVMOOverspeedPrevention(double current_airspeed, double vmo) const {
+bool EnhancedFEPWithMetrics::checkVMOOverspeedPrevention(double current_airspeed, double vmo) const {
         AP_REQUIREMENT_TRACE("FEP-2.3", "Initiate nose-up pitch or limiting action when speed approaches 5 knots below VMO");
         
         const double VMO_PREVENTION_MARGIN = 5.0; // 5 knots below VMO per Section 4.2
@@ -1005,23 +854,16 @@ private:
         bool prevention_needed = current_airspeed >= speed_threshold;
         
         if (prevention_needed) {
-            Logger::getInstance().log(LogLevel::WARNING,
-                "VMO overspeed prevention activated: Current speed " + std::to_string(current_airspeed) + 
-                " knots >= threshold " + std::to_string(speed_threshold) + " knots (VMO-5)");
+            Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
+                "VMO overspeed prevention activated: Current speed " + std::to_string(current_airspeed) +
+                " knots >= threshold " + std::to_string(speed_threshold) + " knots (VMO 5)");
         }
         
         return prevention_needed;
     }
     
-    /**
-     * @brief Apply VMO overspeed prevention control commands
-     * @param commands Original control commands
-     * @param current_airspeed Current airspeed in knots
-     * @param vmo Maximum operating speed in knots
-     * @return Modified control commands with overspeed prevention
-     */
-    ControlCommands applyVMOOverspeedPrevention(const ControlCommands& commands, 
-                                               double current_airspeed, double vmo) {
+ControlCommands EnhancedFEPWithMetrics::applyVMOOverspeedPrevention(const ControlCommands& commands,
+                                                                    double current_airspeed, double vmo) {
         ControlCommands protected_commands = commands;
         
         if (!checkVMOOverspeedPrevention(current_airspeed, vmo)) {
@@ -1044,19 +886,16 @@ private:
         if (prevention_elevator < protected_commands.elevator) {
             protected_commands.elevator = prevention_elevator;
             
-            Logger::getInstance().log(LogLevel::INFO,
-                "VMO overspeed prevention applied: Elevator command limited to " + 
-                std::to_string(prevention_elevator) + " (speed excess: " + 
+            Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
+                "VMO overspeed prevention applied: Elevator command limited to " +
+                std::to_string(prevention_elevator) + " (speed excess: " +
                 std::to_string(speed_excess) + " knots)");
         }
         
         return protected_commands;
     }
     
-    /**
-     * @brief Record accuracy metrics for current engagement with formal validation
-     */
-    void recordAccuracyMetrics() {
+void EnhancedFEPWithMetrics::recordAccuracyMetrics() {
         if (!performance_monitor_->isMonitoringActive()) {
             return;
         }
@@ -1085,8 +924,8 @@ private:
         // Calculate other accuracy errors
         accuracy_metrics.airspeed_accuracy_error_knots = std::abs(current_state_.airspeed - reference_airspeed);
         accuracy_metrics.bank_angle_accuracy_error_degrees = std::abs(current_state_.bank_angle);
-        accuracy_metrics.pitch_angle_accuracy_error_degrees = std::abs(current_state_.pitch_angle);
-        accuracy_metrics.load_factor_accuracy_error_g = std::abs(current_state_.load_factor - 1.0);
+        accuracy_metrics.pitch_angle_accuracy_error_degrees = std::abs(current_state_.attitude.pitch);
+        accuracy_metrics.load_factor_accuracy_error_g = std::abs(current_state_.load_factor_g - 1.0);
         
         // Record maximum errors observed (would be tracked over time in real implementation)
         accuracy_metrics.max_aoa_error = accuracy_metrics.aoa_accuracy_error_degrees;
@@ -1097,7 +936,7 @@ private:
         
         // Check if AoA accuracy requirement is violated
         if (!aoa_accuracy_valid) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "AoA accuracy requirement violation detected during engagement");
         }
         
@@ -1107,15 +946,8 @@ private:
         }
     }
     
-    /**
-     * @brief Validate formal certification timing requirements
-     * @param detection_time_ms Detection time in milliseconds
-     * @param intervention_time_ms Intervention time in milliseconds 
-     * @param total_time_ms Total response time in milliseconds
-     * @param envelope_param Envelope parameter being protected
-     */
-    void validateCertificationTiming(double detection_time_ms, double intervention_time_ms, 
-                                   double total_time_ms, const std::string& envelope_param) {
+void EnhancedFEPWithMetrics::validateCertificationTiming(double detection_time_ms, double intervention_time_ms,
+                                                          double total_time_ms, const std::string& envelope_param) {
         AP_REQUIREMENT_TRACE("FEP-1.2", "Formal certification validation of 200ms intervention timing");
         
         // Create formal timing record for certification
@@ -1128,7 +960,7 @@ private:
             total_time_ms,
             200.0,  // Required maximum time
             total_time_ms <= 200.0,
-            DevelopmentAssuranceLevel::DAL_A,
+            DesignAssuranceLevel::DAL_A,
             "Flight Envelope Protection intervention timing validation"
         };
         
@@ -1146,17 +978,17 @@ private:
         // Calculate current compliance rate
         double compliance_rate = static_cast<double>(compliant_timing_validations_) / total_timing_validations_;
         
-        // DAL A requires 100% compliance - any violation is critical
+        // DAL A requires 100% compliance, any violation is critical
         if (!timing_record.compliant) {
-            Logger::getInstance().log(LogLevel::ERROR,
-                "CERTIFICATION FAILURE: FEP-1.2 timing requirement violated. " +
-                "DAL A systems require 100% compliance. Current rate: " + 
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
+                std::string("CERTIFICATION FAILURE: FEP 1.2 timing requirement violated. ") +
+                "DAL A systems require 100% compliance. Current rate: " +
                 std::to_string(compliance_rate * 100.0) + "%");
         }
         
         // Log compliance status for certification evidence
-        Logger::getInstance().log(LogLevel::INFO,
-            "FEP Timing Validation: " + envelope_param + 
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
+            "FEP Timing Validation: " + envelope_param +
             " Detection: " + std::to_string(detection_time_ms) + "ms, " +
             "Intervention: " + std::to_string(intervention_time_ms) + "ms, " +
             "Total: " + std::to_string(total_time_ms) + "ms, " +
@@ -1164,18 +996,10 @@ private:
             " (Rate: " + std::to_string(compliance_rate * 100.0) + "%)");
     }
     
-    /**
-     * @brief Record formal certification violation
-     * @param requirement_id Requirement identifier
-     * @param requirement_desc Requirement description
-     * @param measured_value Measured value
-     * @param required_value Required value
-     * @param context Additional context
-     */
-    void recordCertificationViolation(const std::string& requirement_id,
-                                     const std::string& requirement_desc,
-                                     double measured_value, double required_value,
-                                     const std::string& context) {
+void EnhancedFEPWithMetrics::recordCertificationViolation(const std::string& requirement_id,
+                                                           const std::string& requirement_desc,
+                                                           double measured_value, double required_value,
+                                                           const std::string& context) {
         CertificationViolation violation = {
             std::chrono::system_clock::now(),
             requirement_id,
@@ -1184,29 +1008,23 @@ private:
             required_value,
             measured_value - required_value,
             context,
-            DevelopmentAssuranceLevel::DAL_A,
+            DesignAssuranceLevel::DAL_A,
             true  // All DAL A violations are critical
         };
         
         certification_violations_.push_back(violation);
         
-        Logger::getInstance().log(LogLevel::ERROR,
-            "CERTIFICATION VIOLATION RECORDED: " + requirement_id + 
-            " - " + requirement_desc + 
-            " (Measured: " + std::to_string(measured_value) + 
-            ", Required: " + std::to_string(required_value) + 
+        Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
+            "CERTIFICATION VIOLATION RECORDED: " + requirement_id +
+            " " + requirement_desc +
+            " (Measured: " + std::to_string(measured_value) +
+            ", Required: " + std::to_string(required_value) +
             ", Context: " + context + ")");
     }
     
-    /**
-     * @brief Update certification timing statistics
-     * @param detection_time_ms Detection time in milliseconds
-     * @param intervention_time_ms Intervention time in milliseconds
-     * @param total_time_ms Total response time in milliseconds
-     */
-    void updateCertificationTimingStatistics(double detection_time_ms, 
-                                            double intervention_time_ms,
-                                            double total_time_ms) {
+void EnhancedFEPWithMetrics::updateCertificationTimingStatistics(double detection_time_ms,
+                                                                  double intervention_time_ms,
+                                                                  double total_time_ms) {
         // Update running statistics for certification reporting
         timing_stats_.total_measurements++;
         
@@ -1254,11 +1072,7 @@ private:
         timing_stats_.last_update = std::chrono::system_clock::now();
     }
     
-    /**
-     * @brief Generate formal certification timing report
-     * @return String containing comprehensive timing certification report
-     */
-    std::string generateCertificationTimingReport() const {
+std::string EnhancedFEPWithMetrics::generateCertificationTimingReport() const {
         std::ostringstream report;
         
         report << "========== FEP CERTIFICATION TIMING REPORT ==========\n\n";
@@ -1323,120 +1137,38 @@ private:
         return report.str();
     }
     
-    /**
-     * @brief Get current certification compliance status
-     * @return true if all timing requirements are met, false otherwise
-     */
-    bool isCertificationCompliant() const {
-        return timing_stats_.compliance_rate == 1.0 && certification_violations_.empty();
-    }
-    
-    /**
-     * @brief Validate AoA limit protection with ±0.5° accuracy requirement
-     * @param protected_commands Control commands after protection is applied
-     */
-    void validateAoALimitProtection(const ControlCommands& protected_commands) {
-        auto limits = base_fep_->getLimits();
-        
-        for (const auto& limit : limits) {
-            if ((limit.type == LimitType::MAX_AOA || limit.type == LimitType::MIN_AOA) && 
-                (limit.approaching || limit.exceeding)) {
-                
-                // Calculate expected AoA after protection command is applied
-                // This is a simplified calculation - in practice would use flight dynamics model
-                double expected_aoa_change = -protected_commands.elevator * 5.0; // Approx 5°/unit elevator
-                double expected_aoa = current_state_.angle_of_attack + expected_aoa_change;
-                
-                // Validate that protected AoA will be within ±0.5° of the target
-                double target_aoa = (limit.type == LimitType::MAX_AOA) ? 
-                    limit.hard_limit - 1.0 : limit.hard_limit + 1.0; // 1° margin from limit
-                
-                bool accuracy_valid = validateAoAAccuracy(expected_aoa, target_aoa);
-                
-                if (!accuracy_valid) {
-                    Logger::getInstance().log(LogLevel::WARNING,
-                        "AoA protection accuracy concern: Expected AoA " + std::to_string(expected_aoa) + 
-                        "° may not meet ±0.5° accuracy requirement (target: " + std::to_string(target_aoa) + "°)");
-                }
-                
-                break; // Only validate the first AoA limit found
+bool EnhancedFEPWithMetrics::isCertificationCompliant() const {
+    return timing_stats_.compliance_rate == 1.0 && certification_violations_.empty();
+}
+
+void EnhancedFEPWithMetrics::validateAoALimitProtection(const ControlCommands& protected_commands) {
+    auto limits = base_fep_->getLimits();
+
+    for (const auto& limit : limits) {
+        if ((limit.type == LimitType::MAX_AOA || limit.type == LimitType::MIN_AOA) &&
+            (limit.approaching || limit.exceeding)) {
+
+            double expected_aoa_change = -protected_commands.elevator * 5.0;
+            double expected_aoa = current_state_.angle_of_attack + expected_aoa_change;
+
+            double target_aoa = (limit.type == LimitType::MAX_AOA) ?
+                limit.hard_limit - 1.0 : limit.hard_limit + 1.0;
+
+            bool accuracy_valid = validateAoAAccuracy(expected_aoa, target_aoa);
+
+            if (!accuracy_valid) {
+                Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
+                    "AoA protection accuracy concern: Expected AoA " + std::to_string(expected_aoa) +
+                    " degrees may not meet 0.5 degree accuracy requirement (target: " + std::to_string(target_aoa) + " degrees)");
             }
+
+            break;
         }
     }
-    
-    AircraftConfiguration aircraft_config_;
-    std::shared_ptr<FlightEnvelopeProtection> base_fep_;
-    std::shared_ptr<FEPPerformanceMetricsCollector> metrics_collector_;
-    std::unique_ptr<FEPPerformanceMonitor> performance_monitor_;
-    std::unique_ptr<FEPFlightDataLogger> fdr_logger_;  // DR-FEP-03: Persistent activation logging
-    AircraftState current_state_;
-    WarningSystem* warning_system_;  // Pointer to warning system (may be external)
-    std::unique_ptr<WarningSystem> owned_warning_system_;  // Owned warning system if none provided
-    std::unordered_map<LimitType, std::string> limit_warning_ids_;  // Map limit types to warning IDs
-    std::unordered_map<LimitType, bool> warning_active_state_;  // Track active warning states
-    
-    // Certification timing validation structures
-    struct CertificationTimingRecord {
-        std::chrono::system_clock::time_point timestamp;
-        std::string requirement_id;
-        std::string envelope_parameter;
-        double detection_time_ms;
-        double intervention_time_ms;
-        double total_time_ms;
-        double required_max_time_ms;
-        bool compliant;
-        DevelopmentAssuranceLevel dal;
-        std::string description;
-    };
-    
-    struct CertificationViolation {
-        std::chrono::system_clock::time_point timestamp;
-        std::string requirement_id;
-        std::string description;
-        double measured_value;
-        double required_value;
-        double excess_value;
-        std::string context;
-        DevelopmentAssuranceLevel dal;
-        bool critical;
-    };
-    
-    struct CertificationTimingStatistics {
-        size_t total_measurements = 0;
-        double min_detection_time = 0.0;
-        double max_detection_time = 0.0;
-        double avg_detection_time = 0.0;
-        double min_intervention_time = 0.0;
-        double max_intervention_time = 0.0;
-        double avg_intervention_time = 0.0;
-        double min_total_time = 0.0;
-        double max_total_time = 0.0;
-        double avg_total_time = 0.0;
-        double compliance_rate = 1.0;
-        std::chrono::system_clock::time_point last_update;
-    };
-    
-    // Certification validation data
-    std::vector<CertificationTimingRecord> certification_timing_log_;
-    std::vector<CertificationViolation> certification_violations_;
-    CertificationTimingStatistics timing_stats_;
-    
-    // Certification compliance counters
-    std::atomic<size_t> total_timing_validations_{0};
-    std::atomic<size_t> compliant_timing_validations_{0};
-    std::atomic<size_t> non_compliant_timing_validations_{0};
-    
-    mutable std::mutex certification_mutex_;  // Protect certification data
-};
+}
 
-/**
- * @brief Factory function to create enhanced FEP with metrics
- * @param config Aircraft configuration
- * @param warning_system Optional pointer to warning system for envelope violation alerts
- * @return Unique pointer to enhanced FEP instance
- */
 std::unique_ptr<EnhancedFEPWithMetrics> createEnhancedFEPWithMetrics(
-    const AircraftConfiguration& config, WarningSystem* warning_system = nullptr) {
+    const AircraftConfiguration& config, WarningSystem* warning_system) {
     return std::make_unique<EnhancedFEPWithMetrics>(config, warning_system);
 }
 

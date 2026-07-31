@@ -1,3 +1,6 @@
+# Find Eigen for Bayesian model matrix operations
+find_package(Eigen3 REQUIRED)
+
 # Create the Stall Protection library
 add_library(stall_protection STATIC
     standard_sps.cpp
@@ -22,6 +25,7 @@ add_library(stall_protection STATIC
     bayesian_stall_confidence_model.cpp
     stick_shaker_hardware_interface.cpp
     stick_shaker_hardware_interface_production.cpp
+    # enhanced_predictive_stall_detector.cpp  # Temporarily disabled due to missing machine_learning.h
 )
 
 # Add include path for this component
@@ -29,6 +33,12 @@ target_include_directories(stall_protection
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/include
+)
+
+# Link Eigen for Bayesian model matrix operations
+target_link_libraries(stall_protection
+    PUBLIC
+    Eigen3::Eigen
 )
 
 # Add subdirectories for subcomponents

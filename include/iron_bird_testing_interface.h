@@ -354,7 +354,7 @@ public:
     bool performRedundancyTest();
     
     // Certification Tests
-    bool performDO178CComplianceTest(DevelopmentAssuranceLevel dal);
+    bool performDO178CComplianceTest(DesignAssuranceLevel dal);
     bool performARP4754ASystemTest();
     bool performDO160EnvironmentalTest();
     bool performDO254HardwareTest();

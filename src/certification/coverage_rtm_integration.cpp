@@ -149,10 +149,10 @@ void CoverageRTMIntegration::updateRequirementCoverage(const std::string& requir
         if (status.statement_coverage < 100.0) {
             status.coverage_gaps.push_back("Statement coverage below 100%");
         }
-        if (status.dal_level <= DesignAssuranceLevel::B && status.decision_coverage < 100.0) {
+        if (status.dal_level <= DesignAssuranceLevel::DAL_B && status.decision_coverage < 100.0) {
             status.coverage_gaps.push_back("Decision coverage below 100% (required for DAL A/B)");
         }
-        if (status.dal_level == DesignAssuranceLevel::A && status.mcdc_coverage < 100.0) {
+        if (status.dal_level == DesignAssuranceLevel::DAL_A && status.mcdc_coverage < 100.0) {
             status.coverage_gaps.push_back("MC/DC coverage below 100% (required for DAL A)");
         }
     }
@@ -166,19 +166,19 @@ bool CoverageRTMIntegration::meetsDALCoverageRequirements(
     DesignAssuranceLevel dal) const {
 
     switch (dal) {
-        case DesignAssuranceLevel::A:
+        case DesignAssuranceLevel::DAL_A:
             return status.statement_coverage >= 100.0 &&
                    status.decision_coverage >= 100.0 &&
                    status.mcdc_coverage >= 100.0;
 
-        case DesignAssuranceLevel::B:
+        case DesignAssuranceLevel::DAL_B:
             return status.statement_coverage >= 100.0 &&
                    status.decision_coverage >= 100.0;
 
-        case DesignAssuranceLevel::C:
+        case DesignAssuranceLevel::DAL_C:
             return status.statement_coverage >= 100.0;
 
-        case DesignAssuranceLevel::D:
+        case DesignAssuranceLevel::DAL_D:
             return true;  // No specific coverage requirements
 
         default:
@@ -393,9 +393,9 @@ std::string CoverageRTMIntegration::generateHTMLIntegratedReport(
     for (const auto& [dal, coverage] : analysis.coverage_by_dal) {
         std::string dal_str = "DAL ";
         switch (dal) {
-            case DesignAssuranceLevel::A: dal_str += "A"; break;
-            case DesignAssuranceLevel::B: dal_str += "B"; break;
-            case DesignAssuranceLevel::C: dal_str += "C"; break;
+            case DesignAssuranceLevel::DAL_A: dal_str += "A"; break;
+            case DesignAssuranceLevel::DAL_B: dal_str += "B"; break;
+            case DesignAssuranceLevel::DAL_C: dal_str += "C"; break;
             default: dal_str += "D"; break;
         }
         html << "<tr><td>" << dal_str << "</td><td>"
@@ -476,9 +476,9 @@ bool CoverageRTMIntegration::generateRequirementCoverageMatrix(const std::string
         // DAL
         file << "<td>DAL ";
         switch (status.dal_level) {
-            case DesignAssuranceLevel::A: file << "A"; break;
-            case DesignAssuranceLevel::B: file << "B"; break;
-            case DesignAssuranceLevel::C: file << "C"; break;
+            case DesignAssuranceLevel::DAL_A: file << "A"; break;
+            case DesignAssuranceLevel::DAL_B: file << "B"; break;
+            case DesignAssuranceLevel::DAL_C: file << "C"; break;
             default: file << "D"; break;
         }
         file << "</td>";
@@ -573,18 +573,18 @@ RequirementCoverageGapAnalyzer::analyzeGaps(const CoverageRTMIntegration& integr
 
         // Check for partial coverage
         if (status.statement_coverage < 100.0 ||
-            (dal_level <= DesignAssuranceLevel::B && status.decision_coverage < 100.0)) {
+            (dal_level <= DesignAssuranceLevel::DAL_B && status.decision_coverage < 100.0)) {
             report.partially_covered_requirements.push_back(req_id);
             gaps_found++;
         }
 
         // Check MC/DC for DAL A
-        if (dal_level == DesignAssuranceLevel::A && status.mcdc_coverage < 100.0) {
+        if (dal_level == DesignAssuranceLevel::DAL_A && status.mcdc_coverage < 100.0) {
             report.missing_mcdc_requirements.push_back(req_id);
         }
 
         // Check decision coverage for DAL A/B
-        if (dal_level <= DesignAssuranceLevel::B && status.decision_coverage < 100.0) {
+        if (dal_level <= DesignAssuranceLevel::DAL_B && status.decision_coverage < 100.0) {
             report.missing_decision_requirements.push_back(req_id);
         }
     }
@@ -642,7 +642,7 @@ std::vector<std::string> RequirementCoverageValidator::validateDO178CCompliance(
 
         // Check Table A-7 objectives
         switch (dal_level) {
-            case DesignAssuranceLevel::A:
+            case DesignAssuranceLevel::DAL_A:
                 if (status.mcdc_coverage < 100.0) {
                     violations.push_back("Requirement " + req_id +
                         " fails DO-178C Table A-7.3 (MC/DC required for DAL A)");
@@ -650,7 +650,7 @@ std::vector<std::string> RequirementCoverageValidator::validateDO178CCompliance(
                 // Fall through to check decision coverage
                 [[fallthrough]];
 
-            case DesignAssuranceLevel::B:
+            case DesignAssuranceLevel::DAL_B:
                 if (status.decision_coverage < 100.0) {
                     violations.push_back("Requirement " + req_id +
                         " fails DO-178C Table A-7.2 (Decision coverage required for DAL A/B)");
@@ -658,7 +658,7 @@ std::vector<std::string> RequirementCoverageValidator::validateDO178CCompliance(
                 // Fall through to check statement coverage
                 [[fallthrough]];
 
-            case DesignAssuranceLevel::C:
+            case DesignAssuranceLevel::DAL_C:
                 if (status.statement_coverage < 100.0) {
                     violations.push_back("Requirement " + req_id +
                         " fails DO-178C Table A-7.1 (Statement coverage required)");

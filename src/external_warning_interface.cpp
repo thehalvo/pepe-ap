@@ -5,6 +5,23 @@
 
 namespace ap {
 
+namespace {
+std::string toString(StatusCode code) {
+    switch (code) {
+        case StatusCode::SUCCESS: return "SUCCESS";
+        case StatusCode::ERROR_GENERAL: return "ERROR_GENERAL";
+        case StatusCode::ERROR_TIMEOUT: return "ERROR_TIMEOUT";
+        case StatusCode::ERROR_INVALID_PARAMETER: return "ERROR_INVALID_PARAMETER";
+        case StatusCode::ERROR_NOT_INITIALIZED: return "ERROR_NOT_INITIALIZED";
+        case StatusCode::ERROR_INVALID_STATE: return "ERROR_INVALID_STATE";
+        case StatusCode::NOT_INITIALIZED: return "NOT_INITIALIZED";
+        case StatusCode::FAILURE: return "FAILURE";
+        case StatusCode::INVALID_DATA: return "INVALID_DATA";
+        default: return "UNKNOWN_STATUS_" + std::to_string(static_cast<int>(code));
+    }
+}
+} // anonymous namespace
+
 StandardExternalWarningInterface::StandardExternalWarningInterface() 
     : last_performance_check_(std::chrono::steady_clock::now()) {
 }
@@ -19,7 +36,7 @@ StatusCode StandardExternalWarningInterface::initialize(const ExternalWarningCon
     std::lock_guard<std::mutex> lock(warnings_mutex_);
     
     if (initialized_) {
-        LOG_WARNING("External warning interface already initialized");
+        Logger::warning("External warning interface already initialized");
         return StatusCode::ALREADY_INITIALIZED;
     }
     
@@ -35,13 +52,13 @@ StatusCode StandardExternalWarningInterface::initialize(const ExternalWarningCon
     
     arinc429_ = avionics::createARINC429Interface(arinc_config);
     if (!arinc429_) {
-        LOG_ERROR("Failed to create ARINC 429 interface");
-        return StatusCode::INITIALIZATION_FAILED;
+        Logger::error("Failed to create ARINC 429 interface");
+        return StatusCode::NOT_INITIALIZED;
     }
     
     StatusCode status = arinc429_->initialize();
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to initialize ARINC 429 interface: " + toString(status));
+        Logger::error("Failed to initialize ARINC 429 interface: " + toString(status));
         return status;
     }
     
@@ -60,7 +77,7 @@ StatusCode StandardExternalWarningInterface::initialize(const ExternalWarningCon
     );
     
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to register acknowledgment handler: " + toString(status));
+        Logger::error("Failed to register acknowledgment handler: " + toString(status));
         return status;
     }
     
@@ -74,7 +91,7 @@ StatusCode StandardExternalWarningInterface::initialize(const ExternalWarningCon
     initialized_ = true;
     healthy_ = true;
     
-    LOG_INFO("External warning interface initialized successfully");
+    Logger::info("External warning interface initialized successfully");
     return StatusCode::SUCCESS;
 }
 
@@ -100,7 +117,7 @@ StatusCode StandardExternalWarningInterface::shutdown() {
     
     initialized_ = false;
     
-    LOG_INFO("External warning interface shut down");
+    Logger::info("External warning interface shut down");
     return StatusCode::SUCCESS;
 }
 
@@ -120,11 +137,11 @@ StatusCode StandardExternalWarningInterface::registerWarning(
     event.priority = priority;
     event.message = message;
     event.system_id = "AUTOPILOT";
-    event.source_subsystem = Subsystem::AUTOPILOT;
+    event.source_subsystem = Subsystem::AUTOPILOT_DIRECTOR;
     
     registered_warnings_[warning_id] = event;
     
-    LOG_INFO("Registered external warning: " + warning_id + " - " + message);
+    Logger::info("Registered external warning: " + warning_id + " - " + message);
     return StatusCode::SUCCESS;
 }
 
@@ -140,7 +157,7 @@ StatusCode StandardExternalWarningInterface::activateWarning(
     
     auto reg_it = registered_warnings_.find(warning_id);
     if (reg_it == registered_warnings_.end()) {
-        LOG_ERROR("Attempting to activate unregistered warning: " + warning_id);
+        Logger::error("Attempting to activate unregistered warning: " + warning_id);
         return StatusCode::INVALID_PARAMETER;
     }
     
@@ -190,14 +207,14 @@ StatusCode StandardExternalWarningInterface::activateWarning(
     // Transmit warning status
     StatusCode status = transmitWarningStatus(event);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to transmit warning status: " + toString(status));
+        Logger::error("Failed to transmit warning status: " + toString(status));
         healthy_ = false;
     }
     
     // Update master lights
     status = updateMasterLights();
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to update master lights: " + toString(status));
+        Logger::error("Failed to update master lights: " + toString(status));
     }
     
     // Update metrics
@@ -215,7 +232,7 @@ StatusCode StandardExternalWarningInterface::activateWarning(
         }
     }
     
-    LOG_WARNING("Activated external warning: " + warning_id + " - " + event.message);
+    Logger::warning("Activated external warning: " + warning_id + " - " + event.message);
     return StatusCode::SUCCESS;
 }
 
@@ -228,8 +245,8 @@ StatusCode StandardExternalWarningInterface::deactivateWarning(const std::string
     
     auto it = active_warnings_.find(warning_id);
     if (it == active_warnings_.end()) {
-        LOG_WARNING("Attempting to deactivate inactive warning: " + warning_id);
-        return StatusCode::INVALID_STATE;
+        Logger::warning("Attempting to deactivate inactive warning: " + warning_id);
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // Mark as inactive
@@ -279,7 +296,7 @@ StatusCode StandardExternalWarningInterface::deactivateWarning(const std::string
     // Transmit updated status
     StatusCode status = updateMasterLights();
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to update master lights after deactivation: " + toString(status));
+        Logger::error("Failed to update master lights after deactivation: " + toString(status));
     }
     
     // Notify callbacks
@@ -291,7 +308,7 @@ StatusCode StandardExternalWarningInterface::deactivateWarning(const std::string
         }
     }
     
-    LOG_INFO("Deactivated external warning: " + warning_id);
+    Logger::info("Deactivated external warning: " + warning_id);
     return StatusCode::SUCCESS;
 }
 
@@ -304,8 +321,8 @@ StatusCode StandardExternalWarningInterface::acknowledgeWarning(const std::strin
     
     auto it = active_warnings_.find(warning_id);
     if (it == active_warnings_.end()) {
-        LOG_WARNING("Attempting to acknowledge inactive warning: " + warning_id);
-        return StatusCode::INVALID_STATE;
+        Logger::warning("Attempting to acknowledge inactive warning: " + warning_id);
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // Calculate response time
@@ -322,11 +339,11 @@ StatusCode StandardExternalWarningInterface::acknowledgeWarning(const std::strin
     
     // Check timing compliance
     if (it->second.response_time > config_.max_acknowledgment_time) {
-        LOG_WARNING("Warning acknowledgment exceeded maximum time: " + 
+        Logger::warning("Warning acknowledgment exceeded maximum time: " + 
                    std::to_string(it->second.response_time.count()) + "ms");
     }
     
-    LOG_INFO("Acknowledged external warning: " + warning_id + 
+    Logger::info("Acknowledged external warning: " + warning_id + 
              " (response time: " + std::to_string(it->second.response_time.count()) + "ms)");
     
     return StatusCode::SUCCESS;
@@ -376,7 +393,7 @@ StatusCode StandardExternalWarningInterface::updateDiscreteWord(const MasterCaut
     auto end_time = std::chrono::steady_clock::now();
     
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to transmit discrete word: " + toString(status));
+        Logger::error("Failed to transmit discrete word: " + toString(status));
         {
             std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
             metrics_.transmission_errors++;
@@ -387,7 +404,7 @@ StatusCode StandardExternalWarningInterface::updateDiscreteWord(const MasterCaut
     // Check timing compliance
     auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
     if (latency > config_.max_propagation_delay) {
-        LOG_WARNING("Discrete word transmission exceeded maximum delay: " + 
+        Logger::warning("Discrete word transmission exceeded maximum delay: " + 
                    std::to_string(latency.count()) + "ms");
         {
             std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
@@ -445,19 +462,19 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
         return StatusCode::NOT_INITIALIZED;
     }
     
-    LOG_INFO("Starting external warning interface built-in test");
+    Logger::info("Starting external warning interface built-in test");
     test_mode_ = true;
     
     // Test ARINC 429 interface
     if (!arinc429_->isHealthy()) {
-        LOG_ERROR("ARINC 429 interface health check failed");
+        Logger::error("ARINC 429 interface health check failed");
         test_mode_ = false;
         return StatusCode::SELF_TEST_FAILED;
     }
     
     StatusCode status = arinc429_->runBuiltInTest();
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("ARINC 429 built-in test failed: " + toString(status));
+        Logger::error("ARINC 429 built-in test failed: " + toString(status));
         test_mode_ = false;
         return status;
     }
@@ -466,7 +483,7 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
     std::string test_id = "BIT_TEST_WARNING";
     status = registerWarning(test_id, MasterCautionPriority::CAUTION, "Built-in test warning");
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to register test warning: " + toString(status));
+        Logger::error("Failed to register test warning: " + toString(status));
         test_mode_ = false;
         return status;
     }
@@ -474,7 +491,7 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
     // Activate test warning
     status = activateWarning(test_id);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to activate test warning: " + toString(status));
+        Logger::error("Failed to activate test warning: " + toString(status));
         test_mode_ = false;
         return status;
     }
@@ -484,7 +501,7 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
         std::lock_guard<std::mutex> lock(discrete_mutex_);
         if (!current_discrete_.discrete.bits.master_caution || 
             !current_discrete_.discrete.bits.autopilot_caution) {
-            LOG_ERROR("Discrete bits not properly set during test");
+            Logger::error("Discrete bits not properly set during test");
             test_mode_ = false;
             return StatusCode::SELF_TEST_FAILED;
         }
@@ -493,7 +510,7 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
     // Deactivate test warning
     status = deactivateWarning(test_id);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to deactivate test warning: " + toString(status));
+        Logger::error("Failed to deactivate test warning: " + toString(status));
         test_mode_ = false;
         return status;
     }
@@ -503,7 +520,7 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
         std::lock_guard<std::mutex> lock(discrete_mutex_);
         if (current_discrete_.discrete.bits.master_caution || 
             current_discrete_.discrete.bits.autopilot_caution) {
-            LOG_ERROR("Discrete bits not properly cleared during test");
+            Logger::error("Discrete bits not properly cleared during test");
             test_mode_ = false;
             return StatusCode::SELF_TEST_FAILED;
         }
@@ -516,7 +533,7 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
     }
     
     test_mode_ = false;
-    LOG_INFO("External warning interface built-in test passed");
+    Logger::info("External warning interface built-in test passed");
     return StatusCode::SUCCESS;
 }
 
@@ -609,7 +626,7 @@ StatusCode StandardExternalWarningInterface::transmitWarningStatus(const MasterW
     auto end_time = std::chrono::steady_clock::now();
     
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to transmit warning status: " + toString(status));
+        Logger::error("Failed to transmit warning status: " + toString(status));
         return status;
     }
     
@@ -623,7 +640,7 @@ StatusCode StandardExternalWarningInterface::transmitWarningStatus(const MasterW
         
         if (latency_ms > config_.max_propagation_delay.count()) {
             metrics_.timing_compliant = false;
-            LOG_WARNING("Warning transmission exceeded maximum propagation delay: " + 
+            Logger::warning("Warning transmission exceeded maximum propagation delay: " + 
                        std::to_string(latency_ms) + "ms");
         }
     }
@@ -633,7 +650,7 @@ StatusCode StandardExternalWarningInterface::transmitWarningStatus(const MasterW
         word.setSDI(1); // Mark as redundant copy
         status = arinc429_->transmitWord(word);
         if (status != StatusCode::SUCCESS) {
-            LOG_WARNING("Failed to transmit redundant warning status: " + toString(status));
+            Logger::warning("Failed to transmit redundant warning status: " + toString(status));
             // Don't fail the overall operation for redundant transmission failure
         }
     }
@@ -670,7 +687,7 @@ void StandardExternalWarningInterface::processAcknowledgment(
                 acknowledgeWarning(id);
             }
         }
-        LOG_INFO("Acknowledged all active warnings via crew input");
+        Logger::info("Acknowledged all active warnings via crew input");
     } else {
         // Find warning by hash
         for (auto& [id, warning] : active_warnings_) {
@@ -681,7 +698,7 @@ void StandardExternalWarningInterface::processAcknowledgment(
             
             if (warning_hash == id_hash && warning.active) {
                 acknowledgeWarning(id);
-                LOG_INFO("Acknowledged warning via crew input: " + id);
+                Logger::info("Acknowledged warning via crew input: " + id);
                 break;
             }
         }
@@ -695,11 +712,11 @@ void StandardExternalWarningInterface::monitorPerformance() {
     
     if (elapsed.count() >= 60) { // Check every minute
         // Get ARINC 429 performance metrics
-        auto arinc_metrics = arinc429_->getPerformanceMetrics();
-        
+        const auto& arinc_metrics = arinc429_->getPerformanceMetrics();
+
         // Check for degraded performance
         if (arinc_metrics.getErrorRate() > config_.max_missed_update_rate) {
-            LOG_WARNING("ARINC 429 error rate exceeds threshold: " + 
+            Logger::warning("ARINC 429 error rate exceeds threshold: " + 
                        std::to_string(arinc_metrics.getErrorRate() * 100) + "%");
             healthy_ = false;
         }
@@ -708,7 +725,7 @@ void StandardExternalWarningInterface::monitorPerformance() {
         {
             std::lock_guard<std::mutex> lock(metrics_mutex_);
             if (metrics_.max_latency_ms > config_.max_latency_ms) {
-                LOG_WARNING("Maximum latency exceeds configured limit: " + 
+                Logger::warning("Maximum latency exceeds configured limit: " + 
                            std::to_string(metrics_.max_latency_ms) + "ms");
                 metrics_.timing_compliant = false;
             }

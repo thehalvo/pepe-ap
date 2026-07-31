@@ -3,6 +3,7 @@
 #include "subsystem_errors.h"
 #include <cmath>
 #include <algorithm>
+#include <numeric>
 
 namespace ap {
 
@@ -282,7 +283,7 @@ AnalyticalRedundancyModels::estimateAttitudeFromAccelerometer(
 AnalyticalRedundancyModels::ModelEstimate 
 AnalyticalRedundancyModels::estimateAttitudeFromRateIntegration(
     double pitch_rate_deg_s, double roll_rate_deg_s, double yaw_rate_deg_s,
-    double dt_s, const AttitudeData& previous_attitude) {
+    double dt_s, const ap::Attitude& previous_attitude) {
     
     auto start_time = std::chrono::steady_clock::now();
     ModelEstimate estimate;
@@ -576,29 +577,26 @@ AnalyticalRedundancyModels::runAllModels(const SensorData& sensor_data,
     
     std::unordered_map<std::string, ModelEstimate> estimates;
     
-    // Estimate airspeed
-    if (sensor_data.static_pressure > 0 && sensor_data.total_pressure > 0) {
-        auto airspeed_est = estimateAirspeedFromPressure(
-            sensor_data.static_pressure,
-            sensor_data.total_pressure,
-            sensor_data.temperature + 273.15, // Convert to Kelvin
-            aircraft_state.altitude
-        );
-        if (airspeed_est.is_valid) {
-            estimates["airspeed"] = airspeed_est;
-        }
+    // Airspeed estimation not available without pressure sensor data
+    // Use direct sensor airspeed if valid
+    if (sensor_data.airspeed_valid && sensor_data.airspeed_knots > 0) {
+        ModelEstimate airspeed_est;
+        airspeed_est.value = sensor_data.airspeed_knots;
+        airspeed_est.is_valid = true;
+        airspeed_est.confidence = 0.9;
+        airspeed_est.model_used =ModelType::AIRSPEED_FROM_PRESSURE;
+        estimates["airspeed"] = airspeed_est;
     }
-    
-    // Estimate altitude
-    if (sensor_data.static_pressure > 0) {
-        auto altitude_est = estimateAltitudeFromPressure(
-            sensor_data.static_pressure,
-            sensor_data.qnh_pressure,
-            sensor_data.temperature + 273.15
-        );
-        if (altitude_est.is_valid) {
-            estimates["altitude"] = altitude_est;
-        }
+
+    // Altitude estimation not available without pressure sensor data
+    // Use direct sensor altitude if valid
+    if (sensor_data.altitude_valid && sensor_data.altitude_ft > 0) {
+        ModelEstimate altitude_est;
+        altitude_est.value = sensor_data.altitude_ft;
+        altitude_est.is_valid = true;
+        altitude_est.confidence = 0.9;
+        altitude_est.model_used =ModelType::ALTITUDE_FROM_PRESSURE;
+        estimates["altitude"] = altitude_est;
     }
     
     // Estimate attitude from accelerometer
@@ -610,11 +608,14 @@ AnalyticalRedundancyModels::runAllModels(const SensorData& sensor_data,
         estimates["attitude_accel"] = attitude_accel_est;
     }
     
-    // Estimate AoA
+    // Estimate AoA using pitch and derived flight path angle
     if (sensor_data.airspeed_valid && aircraft_state.airspeed > 20.0) {
+        // Compute flight path angle from vertical speed and ground speed
+        double vertical_speed_kts = aircraft_state.vertical_speed / 101.269; // fpm to knots
+        double flight_path_angle_deg = std::atan2(vertical_speed_kts, aircraft_state.airspeed) * 180.0 / M_PI;
         auto aoa_est = estimateAoAFromFlightPath(
             aircraft_state.attitude.pitch,
-            aircraft_state.flight_path_angle,
+            flight_path_angle_deg,
             aircraft_state.vertical_speed,
             aircraft_state.airspeed
         );

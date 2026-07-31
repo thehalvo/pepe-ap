@@ -96,8 +96,11 @@ public:
      * @param config Configuration
      */
     CoordinationHealthMonitor(
+        std::shared_ptr<CrossSystemCoordinationFramework> framework);
+
+    CoordinationHealthMonitor(
         std::shared_ptr<CrossSystemCoordinationFramework> framework,
-        const Configuration& config = Configuration{});
+        const Configuration& config);
 
     ~CoordinationHealthMonitor();
 

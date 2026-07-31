@@ -145,7 +145,7 @@ struct ConsolidatedComplianceReport {
     std::vector<std::string> certification_gaps;
 
     // DO-178C traceability
-    std::map<std::string, std::string> requirement_to_test_trace;
+    std::map<std::string, std::vector<std::string>> requirement_to_test_trace;
     std::vector<std::string> verification_artifacts;
 };
 
@@ -291,7 +291,7 @@ public:
     AccuracyValidationResult validateAltitudeHoldAccuracy(
         Feet target_altitude,
         Feet actual_altitude,
-        FlightPhase flight_phase = FlightPhase::Cruise
+        FlightPhase flight_phase = FlightPhase::CRUISE
     );
 
     /**
@@ -304,7 +304,7 @@ public:
     AccuracyValidationResult validateHeadingHoldAccuracy(
         Degrees target_heading,
         Degrees actual_heading,
-        FlightPhase flight_phase = FlightPhase::Cruise
+        FlightPhase flight_phase = FlightPhase::CRUISE
     );
 
     /**

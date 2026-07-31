@@ -29,7 +29,7 @@ FormalWCETProofGenerator::FormalWCETProofGenerator() {
     config_.z3_executable_path = "z3";
     config_.coq_executable_path = "coqc";
     config_.isabelle_executable_path = "isabelle";
-    config_.target_dal = DevelopmentAssuranceLevel::DAL_A;
+    config_.target_dal = DesignAssuranceLevel::DAL_A;
 }
 
 void FormalWCETProofGenerator::configure(const ProofGeneratorConfig& config) {
@@ -716,7 +716,7 @@ FormalWCETProofGenerator::MachineVerifiableProof FormalWCETProofGenerator::gener
     }
 
     proof.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
-    if (config_.target_dal == DevelopmentAssuranceLevel::DAL_A) {
+    if (config_.target_dal == DesignAssuranceLevel::DAL_A) {
         proof.certified_requirements.push_back("CR-SW-01");
     }
 
@@ -737,7 +737,7 @@ FormalWCETProofGenerator::MachineVerifiableProof FormalWCETProofGenerator::gener
     sig << "Function: " << function_name << "\n";
     sig << "Bound: " << std::fixed << std::setprecision(3)
         << (timing_bound.wcet_bound_ns / 1e6) << " ms\n";
-    sig << "DAL: " << (config_.target_dal == DevelopmentAssuranceLevel::DAL_A ? "A" : "B") << "\n";
+    sig << "DAL: " << (config_.target_dal == DesignAssuranceLevel::DAL_A ? "A" : "B") << "\n";
     sig << "Generated: " << std::chrono::system_clock::to_time_t(proof.generation_time) << "\n";
     proof.certifier_signature = sig.str();
 
@@ -1070,7 +1070,7 @@ bool FormalWCETProofGenerator::validateCertificationPackage(
     }
 
     std::vector<std::string> required_requirements = {"CR-PT-05"};
-    if (package.dal_level == DevelopmentAssuranceLevel::DAL_A) {
+    if (package.dal_level == DesignAssuranceLevel::DAL_A) {
         required_requirements.push_back("CR-SW-01");
     }
 
@@ -1167,7 +1167,7 @@ std::string FormalWCETProofGenerator::generateCRPT05ComplianceReport(
     report << "===================================\n\n";
 
     report << "System: " << package.system_name << "\n";
-    report << "DAL Level: " << (package.dal_level == DevelopmentAssuranceLevel::DAL_A ? "A" : "B") << "\n";
+    report << "DAL Level: " << (package.dal_level == DesignAssuranceLevel::DAL_A ? "A" : "B") << "\n";
     report << "Generated: " << std::ctime(&now_time_t);
     report << "\n";
 
@@ -1260,7 +1260,7 @@ std::string FormalWCETProofGenerator::generateXMLManifest(
     xml << "<CertificationEvidencePackage>\n";
     xml << "  <PackageID>" << package.package_id << "</PackageID>\n";
     xml << "  <SystemName>" << package.system_name << "</SystemName>\n";
-    xml << "  <DALLevel>" << (package.dal_level == DevelopmentAssuranceLevel::DAL_A ? "A" : "B")
+    xml << "  <DALLevel>" << (package.dal_level == DesignAssuranceLevel::DAL_A ? "A" : "B")
         << "</DALLevel>\n";
     xml << "  <GenerationTime>" << std::ctime(&now_time_t) << "</GenerationTime>\n";
     xml << "  <Standard>DO-178C</Standard>\n";
@@ -1370,7 +1370,7 @@ std::string FormalWCETProofGenerator::generateHTMLReport(
     html << "  <div class=\"summary-box\">\n";
     html << "    <p><strong>System:</strong> " << package.system_name << "</p>\n";
     html << "    <p><strong>DAL Level:</strong> "
-         << (package.dal_level == DevelopmentAssuranceLevel::DAL_A ? "A" : "B") << "</p>\n";
+         << (package.dal_level == DesignAssuranceLevel::DAL_A ? "A" : "B") << "</p>\n";
     html << "    <p><strong>Generated:</strong> " << std::ctime(&now_time_t) << "</p>\n";
     html << "    <p><strong>Standard:</strong> DO-178C CR-PT-05</p>\n";
     html << "    <p><strong>Overall Status:</strong> "
@@ -1554,7 +1554,7 @@ FormalWCETProofGenerator::ProofGeneratorConfig AutopilotWCETProofFactory::create
     config.include_pipeline_model = true;
     config.cross_validate_proofs = true;
     config.output_directory = "./wcet_proofs_dal_a";
-    config.target_dal = DevelopmentAssuranceLevel::DAL_A;
+    config.target_dal = DesignAssuranceLevel::DAL_A;
     return config;
 }
 
@@ -1572,7 +1572,7 @@ FormalWCETProofGenerator::ProofGeneratorConfig AutopilotWCETProofFactory::create
     config.include_pipeline_model = false;
     config.cross_validate_proofs = false;
     config.output_directory = "./wcet_proofs_dal_b";
-    config.target_dal = DevelopmentAssuranceLevel::DAL_B;
+    config.target_dal = DesignAssuranceLevel::DAL_B;
     return config;
 }
 
@@ -1591,7 +1591,7 @@ FormalWCETProofGenerator::ProofGeneratorConfig AutopilotWCETProofFactory::create
     config.include_pipeline_model = true;
     config.cross_validate_proofs = true;
     config.output_directory = "./wcet_proofs_full";
-    config.target_dal = DevelopmentAssuranceLevel::DAL_A;
+    config.target_dal = DesignAssuranceLevel::DAL_A;
     return config;
 }
 

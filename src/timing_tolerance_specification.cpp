@@ -1,5 +1,6 @@
 #include "timing_tolerance_specification.h"
-#include "logging.h"
+#include "logger.h"
+#include "certification.h"
 #include <sstream>
 #include <fstream>
 #include <iomanip>

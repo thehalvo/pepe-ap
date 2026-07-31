@@ -20,12 +20,40 @@
 #include <map>
 #include <optional>
 
-#include "avionics_types.h"
+#include "avionics_bus_manager.h"
 #include "sensor_interface.h"
-#include "certification_manager.h"
+#include "certification.h"
+#include "ap_types.h"
 
 namespace autopilot {
 namespace datalink {
+
+using ap::Feet;
+using ap::Degrees;
+using ap::Knots;
+using ap::StatusCode;
+using ap::SensorInterface;
+using ap::AircraftState;
+using avionics::AvionicsBusManager;
+using avionics::AutopilotCommands;
+
+struct Position {
+    double latitude{0.0};
+    double longitude{0.0};
+    double altitude_ft{0.0};
+};
+
+enum class HealthStatus : uint8_t {
+    HEALTHY = 0,
+    DEGRADED = 1,
+    FAILED = 2
+};
+
+enum class SensorType : uint8_t {
+    CPDLC_DATALINK = 100
+};
+
+using AutopilotCommand = AutopilotCommands;
 
 /**
  * @brief CPDLC message types
@@ -331,11 +359,11 @@ public:
         const std::chrono::system_clock::time_point& eta
     ) = 0;
     
-    // SensorInterface implementation
-    StatusCode performSelfTest() override = 0;
-    StatusCode getHealthStatus(HealthStatus& status) const override = 0;
-    SensorType getSensorType() const override {
-        return SensorType::DATALINK;
+    // Self test and health status
+    virtual StatusCode performSelfTest() = 0;
+    virtual StatusCode getHealthStatus(HealthStatus& status) const = 0;
+    virtual SensorType getSensorType() const {
+        return SensorType::CPDLC_DATALINK;
     }
 };
 

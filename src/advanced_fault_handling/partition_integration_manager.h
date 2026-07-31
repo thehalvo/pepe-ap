@@ -61,7 +61,7 @@ public:
     
     // Statistics and monitoring
     struct IntegratedStatistics {
-        flight_control::LogicalPartitionManager::Statistics logical_stats;
+        flight_control::Statistics logical_stats;
         scheduler::TimePartitionScheduler::PartitionStatistics timing_stats;
         mpu::MPUConfiguration::MPUStatistics mpu_stats;
         arinc653::PartitionMetrics partition_metrics;

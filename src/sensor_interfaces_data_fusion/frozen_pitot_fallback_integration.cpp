@@ -93,7 +93,7 @@ void FrozenPitotFallbackIntegration::configureFallbackPriorities(
 bool FrozenPitotFallbackIntegration::processFrozenPitotDetection(
     const FrozenPitotDetector::DetectionResult& detection_result,
     const AirDataMeasurements& air_data,
-    const AircraftState& aircraft_state) {
+    const ap::AircraftState& aircraft_state) {
 
     std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -179,7 +179,7 @@ bool FrozenPitotFallbackIntegration::processFrozenPitotDetection(
 bool FrozenPitotFallbackIntegration::processSystemFrozenPitotDetection(
     const SystemFrozenPitotDetector::SystemDetectionResult& system_result,
     const AirDataMeasurements& air_data,
-    const AircraftState& aircraft_state) {
+    const ap::AircraftState& aircraft_state) {
 
     if (!system_result.system_wide_frozen && system_result.num_affected_probes == 0) {
         FrozenPitotDetector::DetectionResult normal_result;

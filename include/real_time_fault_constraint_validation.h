@@ -54,7 +54,7 @@ public:
         double maxTimeMs;           // Maximum allowed time during fault condition
         double normalMaxTimeMs;     // Normal operation max time for comparison
         double degradationFactor;   // Acceptable timing degradation (1.0 = no degradation)
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         std::string description;
         bool enabled;
         
@@ -96,7 +96,7 @@ public:
         double normalRequiredTimeMs;
         double excessTimeMs;
         double degradationFactor;
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         std::string description;
         bool critical;              // Critical timing violation
         bool cascadingFailure;      // Led to cascading system failures
@@ -218,6 +218,9 @@ public:
     // System requirements initialization
     static void initializeAllFaultRequirements(RealTimeFaultConstraintValidation& validator);
 
+    // Fault condition utilities (public for use by related classes)
+    std::string faultConditionToString(FaultCondition fault) const;
+
 private:
     RealTimeFaultConstraintValidation();
     ~RealTimeFaultConstraintValidation() = default;
@@ -228,9 +231,7 @@ private:
     void updateFaultStatistics(const FaultTimingMeasurement& measurement);
     void reportFaultViolation(const FaultTimingViolation& violation);
     void cleanupOldFaultMeasurements();
-    
-    // Fault condition utilities
-    std::string faultConditionToString(FaultCondition fault) const;
+
     double calculateExpectedDegradation(FaultCondition fault) const;
     bool isCriticalFaultCombination(const std::vector<FaultCondition>& faults) const;
 
@@ -255,6 +256,8 @@ private:
 // =============================================================================
 // SPECIFIC FAULT CONSTRAINT VALIDATORS
 // =============================================================================
+
+using FaultCondition = RealTimeFaultConstraintValidation::FaultCondition;
 
 /**
  * @brief FCC fault timing validation - 20ms cycle + 40ms loop under faults

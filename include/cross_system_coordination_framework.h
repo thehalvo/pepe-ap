@@ -14,8 +14,8 @@
 #include "flight_control_computer.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
-#include "autopilot_flight_director_mode_manager.h"
-#include "sensor_fusion_interface.h"
+#include "autopilot_flight_director.h"
+#include "sps_sensor_fusion_interface.h"
 #include "certification.h"
 
 namespace ap {
@@ -610,18 +610,25 @@ public:
      * @brief Configuration for the coordination framework
      */
     struct Configuration {
-        std::chrono::milliseconds max_coordination_latency{40}; // DO-178C requirement
-        bool enable_predictive_coordination{true};
-        bool enable_timing_validation{true};
-        bool enable_certification_tracking{true};
-        double min_authority_threshold{0.1}; // Minimum 10% authority
+        std::chrono::milliseconds max_coordination_latency;
+        bool enable_predictive_coordination;
+        bool enable_timing_validation;
+        bool enable_certification_tracking;
+        double min_authority_threshold;
+
+        Configuration()
+            : max_coordination_latency(40)
+            , enable_predictive_coordination(true)
+            , enable_timing_validation(true)
+            , enable_certification_tracking(true)
+            , min_authority_threshold(0.1) {}
     };
 
     /**
      * @brief Constructor
      * @param config Framework configuration
      */
-    explicit CrossSystemCoordinationFramework(const Configuration& config = Configuration{});
+    explicit CrossSystemCoordinationFramework(const Configuration& config = Configuration());
 
     ~CrossSystemCoordinationFramework() = default;
 

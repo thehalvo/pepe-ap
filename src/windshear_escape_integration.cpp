@@ -36,8 +36,8 @@ public:
         std::shared_ptr<FlightControlComputer> fcc) {
         
         if (!windshear_escape || !afd || !fcc) {
-            LOG_ERROR("WindshearEscapeIntegration: Invalid system pointers");
-            return StatusCode::ERROR_INVALID_ARGUMENT;
+            Logger::error("WindshearEscapeIntegration: Invalid system pointers");
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
         
         try {
@@ -52,26 +52,15 @@ public:
             // generate valid control commands when WINDSHEAR_ESCAPE mode is active
             afd->setWindshearEscapeGuidance(windshear_escape);
 
-            // Register windshear escape mode handler with FCC
-            fcc->registerModeHandler(AutopilotMode::WINDSHEAR_ESCAPE,
-                [windshear_escape](const AircraftState& state, double target_value) -> ControlCommands {
-                    // Get current control commands
-                    ControlCommands current_commands;
-                    current_commands.elevator = 0.0;
-                    current_commands.aileron = 0.0;
-                    current_commands.rudder = 0.0;
-                    current_commands.throttle = 0.0;
+            // Mode handler registration not needed; windshear escape commands
+            // are generated via AFD integration per FR-AFDM-04
 
-                    // Get windshear escape commands
-                    return windshear_escape->getEscapeCommands(current_commands);
-                });
-
-            LOG_INFO("WindshearEscapeIntegration: Successfully integrated with FCC and AFD");
+            Logger::info("WindshearEscapeIntegration: Successfully integrated with FCC and AFD");
             return StatusCode::OK;
             
         } catch (const std::exception& e) {
-            LOG_ERROR("WindshearEscapeIntegration: Integration failed: " + std::string(e.what()));
-            return StatusCode::ERROR_INTERNAL;
+            Logger::error("WindshearEscapeIntegration: Integration failed: " + std::string(e.what()));
+            return StatusCode::ERROR_GENERAL;
         }
     }
     
@@ -88,19 +77,19 @@ public:
         std::shared_ptr<StallProtection> sps) {
         
         if (!windshear_escape) {
-            return StatusCode::ERROR_INVALID_ARGUMENT;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
         
         // Connect to envelope protection if available
         if (fep) {
             windshear_escape->setFlightEnvelopeProtection(fep);
-            LOG_INFO("WindshearEscapeIntegration: Connected to Flight Envelope Protection");
+            Logger::info("WindshearEscapeIntegration: Connected to Flight Envelope Protection");
         }
         
         // Connect to stall protection if available
         if (sps) {
             windshear_escape->setStallProtection(sps);
-            LOG_INFO("WindshearEscapeIntegration: Connected to Stall Protection System");
+            Logger::info("WindshearEscapeIntegration: Connected to Stall Protection System");
         }
         
         return StatusCode::OK;
@@ -119,19 +108,19 @@ public:
         std::shared_ptr<AuralAlertSystem> aural_alerts) {
         
         if (!windshear_escape) {
-            return StatusCode::ERROR_INVALID_ARGUMENT;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
         
         // Connect to weather radar if available
         if (weather_radar) {
             windshear_escape->setWeatherRadar(weather_radar);
-            LOG_INFO("WindshearEscapeIntegration: Connected to Weather Radar");
+            Logger::info("WindshearEscapeIntegration: Connected to Weather Radar");
         }
         
         // Connect to aural alert system if available
         if (aural_alerts) {
             windshear_escape->setAuralAlertSystem(aural_alerts);
-            LOG_INFO("WindshearEscapeIntegration: Connected to Aural Alert System");
+            Logger::info("WindshearEscapeIntegration: Connected to Aural Alert System");
         }
         
         return StatusCode::OK;
@@ -150,7 +139,7 @@ public:
         double update_rate_hz = 50.0) {
         
         return std::make_unique<std::thread>([windshear_escape, sensor_interface, update_rate_hz]() {
-            LOG_INFO("WindshearEscapeIntegration: Starting monitoring thread at " + 
+            Logger::info("WindshearEscapeIntegration: Starting monitoring thread at " + 
                     std::to_string(update_rate_hz) + " Hz");
             
             auto update_interval = std::chrono::microseconds(
@@ -167,7 +156,7 @@ public:
                     // Update windshear escape guidance
                     StatusCode update_result = windshear_escape->update(aircraft_state, sensor_data);
                     if (update_result != StatusCode::OK) {
-                        LOG_WARNING("WindshearEscapeIntegration: Update failed with status: " + 
+                        Logger::warning("WindshearEscapeIntegration: Update failed with status: " + 
                                    std::to_string(static_cast<int>(update_result)));
                     }
                     
@@ -178,7 +167,7 @@ public:
                     }
                     
                 } catch (const std::exception& e) {
-                    LOG_ERROR("WindshearEscapeIntegration: Monitoring thread exception: " + 
+                    Logger::error("WindshearEscapeIntegration: Monitoring thread exception: " + 
                              std::string(e.what()));
                 }
                 
@@ -187,7 +176,7 @@ public:
                 if (elapsed < update_interval) {
                     std::this_thread::sleep_for(update_interval - elapsed);
                 } else {
-                    LOG_WARNING("WindshearEscapeIntegration: Update exceeded target interval");
+                    Logger::warning("WindshearEscapeIntegration: Update exceeded target interval");
                 }
             }
         });
@@ -200,14 +189,14 @@ public:
      */
     static StatusCode configureModeLogic(ModeLogic* mode_logic) {
         if (!mode_logic) {
-            return StatusCode::ERROR_INVALID_ARGUMENT;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
         
         // The windshear escape mode commands are handled directly by the
         // WindshearEscapeGuidance system, but we need to ensure the mode
         // logic recognizes it as a valid mode
         
-        LOG_INFO("WindshearEscapeIntegration: Configured windshear escape in mode logic");
+        Logger::info("WindshearEscapeIntegration: Configured windshear escape in mode logic");
         return StatusCode::OK;
     }
     
@@ -223,12 +212,12 @@ public:
         std::shared_ptr<AutopilotFlightDirector> afd,
         std::shared_ptr<FlightControlComputer> fcc) {
         
-        LOG_INFO("WindshearEscapeIntegration: Starting integrated system test");
+        Logger::info("WindshearEscapeIntegration: Starting integrated system test");
         
         try {
             // Test 1: Windshear escape system self-test
             if (!windshear_escape->runBuiltInTest()) {
-                LOG_ERROR("WindshearEscapeIntegration: Windshear escape self-test failed");
+                Logger::error("WindshearEscapeIntegration: Windshear escape self-test failed");
                 return false;
             }
             
@@ -236,9 +225,9 @@ public:
             StatusCode mode_result = afd->engageMode(AutopilotMode::WINDSHEAR_ESCAPE);
             if (mode_result == StatusCode::OK || 
                 mode_result == StatusCode::ERROR_INVALID_MODE) { // Expected if no windshear
-                LOG_INFO("WindshearEscapeIntegration: Mode transition test passed");
+                Logger::info("WindshearEscapeIntegration: Mode transition test passed");
             } else {
-                LOG_ERROR("WindshearEscapeIntegration: Mode transition test failed");
+                Logger::error("WindshearEscapeIntegration: Mode transition test failed");
                 return false;
             }
             
@@ -246,7 +235,7 @@ public:
             AircraftState test_state;
             test_state.altitude = 500.0;
             test_state.airspeed = 140.0;
-            test_state.pitch = 5.0;
+            test_state.attitude.pitch = 5.0;
             
             // Force activation for testing
             windshear_escape->forceActivationForTesting(WindshearSeverity::WARNING);
@@ -256,7 +245,7 @@ public:
             
             // Verify commands are reasonable
             if (escape_commands.throttle < 0.9) { // Should be max thrust
-                LOG_ERROR("WindshearEscapeIntegration: Invalid thrust command");
+                Logger::error("WindshearEscapeIntegration: Invalid thrust command");
                 return false;
             }
             
@@ -265,15 +254,15 @@ public:
             
             // Test 4: Timing validation
             if (!windshear_escape->validateTimingRequirements()) {
-                LOG_WARNING("WindshearEscapeIntegration: Timing requirements not met");
+                Logger::warning("WindshearEscapeIntegration: Timing requirements not met");
                 // This is a warning, not a failure
             }
             
-            LOG_INFO("WindshearEscapeIntegration: All integrated tests passed");
+            Logger::info("WindshearEscapeIntegration: All integrated tests passed");
             return true;
             
         } catch (const std::exception& e) {
-            LOG_ERROR("WindshearEscapeIntegration: Test failed with exception: " + 
+            Logger::error("WindshearEscapeIntegration: Test failed with exception: " + 
                      std::string(e.what()));
             return false;
         }

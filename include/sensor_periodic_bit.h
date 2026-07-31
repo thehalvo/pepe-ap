@@ -2,7 +2,6 @@
 #define SENSOR_PERIODIC_BIT_H
 
 #include "ap_types.h"
-#include "sensor_interface.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -14,6 +13,8 @@
 #include <functional>
 
 namespace ap {
+
+class SensorInterface;
 
 /**
  * @brief Periodic Built-In Test (BIT) manager for sensors

@@ -5,9 +5,9 @@ add_executable(fcc_test
     performance_metrics_test.cpp
 )
 target_link_libraries(fcc_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
-    fcc_lib
+    gtest 
+    gtest_main
+    fcc
 )
 
 # Advanced sensor fault detection tests
@@ -15,9 +15,9 @@ add_executable(advanced_sensor_fault_detection_test
     advanced_sensor_fault_detection_test.cpp
 )
 target_link_libraries(advanced_sensor_fault_detection_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
-    fcc_lib
+    gtest 
+    gtest_main
+    fcc
     Eigen3::Eigen
 )
 
@@ -26,9 +26,9 @@ add_executable(cross_channel_comparison_test
     cross_channel_comparison_test.cpp
 )
 target_link_libraries(cross_channel_comparison_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
-    fcc_lib
+    gtest 
+    gtest_main
+    fcc
 )
 
 # Enhanced FCC tests
@@ -36,9 +36,9 @@ add_executable(fcc_enhanced_test
     fcc_enhanced_test.cpp
 )
 target_link_libraries(fcc_enhanced_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
-    fcc_lib
+    gtest 
+    gtest_main
+    fcc
 )
 
 # Enhanced control laws tests
@@ -46,9 +46,9 @@ add_executable(enhanced_control_laws_test
     enhanced_control_laws_test.cpp
 )
 target_link_libraries(enhanced_control_laws_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
-    fcc_lib
+    gtest 
+    gtest_main
+    fcc
 )
 
 # FCC performance validation tests
@@ -56,9 +56,9 @@ add_executable(fcc_performance_validation_test
     fcc_performance_validation_test.cpp
 )
 target_link_libraries(fcc_performance_validation_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
-    fcc_lib
+    gtest 
+    gtest_main
+    fcc
 )
 
 # FCC safety and redundancy tests
@@ -66,9 +66,9 @@ add_executable(fcc_safety_redundancy_test
     fcc_safety_redundancy_test.cpp
 )
 target_link_libraries(fcc_safety_redundancy_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
 )
 
 # FCC watchdog monitor tests [SR-FCC-08]
@@ -76,9 +76,9 @@ add_executable(fcc_watchdog_monitor_test
     fcc_watchdog_monitor_test.cpp
 )
 target_link_libraries(fcc_watchdog_monitor_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
     autopilot_system
 )
 
@@ -87,9 +87,9 @@ add_executable(fcc_safe_state_test
     test_fcc_safe_state.cpp
 )
 target_link_libraries(fcc_safe_state_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
     autopilot_system
 )
 
@@ -98,9 +98,9 @@ add_executable(actuator_command_resolution_test
     actuator_command_resolution_test.cpp
 )
 target_link_libraries(actuator_command_resolution_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
 )
 
 # Control surface deflection tests
@@ -108,9 +108,9 @@ add_executable(control_surface_deflection_test
     control_surface_deflection_test.cpp
 )
 target_link_libraries(control_surface_deflection_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
 )
 
 # FCC pilot input integration tests [FR-FCC-06]
@@ -118,9 +118,9 @@ add_executable(fcc_pilot_input_integration_test
     fcc_pilot_input_integration_test.cpp
 )
 target_link_libraries(fcc_pilot_input_integration_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
     autopilot_system
 )
 
@@ -129,10 +129,10 @@ add_executable(fcc_sensor_reasonableness_test
     fcc_sensor_reasonableness_test.cpp
 )
 target_link_libraries(fcc_sensor_reasonableness_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
-    fcc_lib
+    gtest
+    gtest_main
+    gmock
+    fcc
     sensor_lib
     autopilot_system
 )
@@ -142,9 +142,9 @@ add_executable(fcc_wcet_analysis_test
     fcc_wcet_analysis_test.cpp
 )
 target_link_libraries(fcc_wcet_analysis_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
     autopilot_system
 )
 
@@ -153,10 +153,10 @@ add_executable(dual_redundant_fcc_architecture_test
     dual_redundant_fcc_architecture_test.cpp
 )
 target_link_libraries(dual_redundant_fcc_architecture_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
-    fcc_lib
+    gtest
+    gtest_main
+    gmock
+    fcc
     autopilot_system
 )
 
@@ -165,10 +165,10 @@ add_executable(channel_synchronization_timing_validation_test
     channel_synchronization_timing_validation_test.cpp
 )
 target_link_libraries(channel_synchronization_timing_validation_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
-    fcc_lib
+    gtest
+    gtest_main
+    gmock
+    fcc
     autopilot_system
 )
 
@@ -177,10 +177,10 @@ add_executable(vertical_speed_estimator_test
     vertical_speed_estimator_test.cpp
 )
 target_link_libraries(vertical_speed_estimator_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
-    fcc_lib
+    gtest
+    gtest_main
+    gmock
+    fcc
 )
 
 # FCC mode transition tracking tests [DR-AFDM-02, PR-AFDM-01]
@@ -188,10 +188,10 @@ add_executable(fcc_mode_transition_tracking_test
     fcc_mode_transition_tracking_test.cpp
 )
 target_link_libraries(fcc_mode_transition_tracking_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
-    fcc_lib
+    gtest
+    gtest_main
+    gmock
+    fcc
     autopilot_system
 )
 
@@ -200,9 +200,9 @@ add_executable(channel_isolation_timing_monitor_test
     channel_isolation_timing_monitor_test.cpp
 )
 target_link_libraries(channel_isolation_timing_monitor_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
 )
 
 # Register the tests
@@ -231,10 +231,10 @@ add_executable(fcc_channel_failover_test_scenarios_test
     fcc_channel_failover_test_scenarios_test.cpp
 )
 target_link_libraries(fcc_channel_failover_test_scenarios_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
-    fcc_lib
+    gtest
+    gtest_main
+    gmock
+    fcc
     autopilot_system
 )
 add_test(NAME fcc_channel_failover_test_scenarios_test COMMAND fcc_channel_failover_test_scenarios_test)
@@ -244,10 +244,10 @@ add_executable(fcc_deep_bit_test
     fcc_deep_bit_test.cpp
 )
 target_link_libraries(fcc_deep_bit_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
-    fcc_lib
+    gtest
+    gtest_main
+    gmock
+    fcc
     autopilot_system
 )
 add_test(NAME fcc_deep_bit_test COMMAND fcc_deep_bit_test)
@@ -257,9 +257,9 @@ add_executable(test_channel_synchronization
     test_channel_synchronization.cpp
 )
 target_link_libraries(test_channel_synchronization PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
     autopilot_system
 )
 add_test(NAME test_channel_synchronization COMMAND test_channel_synchronization)
@@ -269,9 +269,9 @@ add_executable(failover_deadline_enforcer_test
     failover_deadline_enforcer_test.cpp
 )
 target_link_libraries(failover_deadline_enforcer_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    fcc_lib
+    gtest
+    gtest_main
+    fcc
     autopilot_system
 )
 add_test(NAME failover_deadline_enforcer_test COMMAND failover_deadline_enforcer_test)

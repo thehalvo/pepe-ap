@@ -217,7 +217,7 @@ bool InterfaceRequirementDocumentation::checkCompatibility(const std::string& so
         auto target = getInterfaceRequirement(target_id);
         return areInterfacesCompatible(source, target);
     } catch (const std::exception& e) {
-        Logger::warn("Could not check compatibility: " + std::string(e.what()));
+        Logger::warning("Could not check compatibility: " + std::string(e.what()));
         return false;
     }
 }
@@ -939,12 +939,13 @@ void InterfaceRequirementFactory::addDataInterfaces(InterfaceRequirementDocument
         {},      // no timing specs
         {},
         {},
-        {},      // custom specs
-        {"ARINC 429", "DO-178C"}
+        {},      // accuracy_ppm
+        {},      // custom_specs
+        {"ARINC 429", "DO-178C"}  // standards_compliance
     };
 
     fcc_sensor_data.criticality = InterfaceCriticality::SAFETY_CRITICAL;
-    fcc_sensor_data.interface_dal = DesignAssuranceLevel::A;
+    fcc_sensor_data.interface_dal = DesignAssuranceLevel::DAL_A;
 
     doc.defineInterfaceRequirement(fcc_sensor_data);
 }

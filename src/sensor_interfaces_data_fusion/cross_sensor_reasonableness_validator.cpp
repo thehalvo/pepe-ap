@@ -33,6 +33,10 @@ namespace {
     }
 }
 
+CrossSensorReasonablenessValidator::CrossSensorReasonablenessValidator()
+    : CrossSensorReasonablenessValidator(Config{}) {
+}
+
 CrossSensorReasonablenessValidator::CrossSensorReasonablenessValidator(const Config& config)
     : config_(config) {
     initializePhysicsValidators();

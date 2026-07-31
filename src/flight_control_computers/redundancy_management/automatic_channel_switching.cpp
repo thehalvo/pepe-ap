@@ -53,7 +53,7 @@ StatusCode AutomaticChannelSwitching::initialize(int num_channels) {
     last_switch_time_ = std::chrono::steady_clock::now();
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                "Automatic Channel Switching initialized with %d channels", num_channels);
+                "Automatic Channel Switching initialized with " + std::to_string(num_channels) + " channels");
     return StatusCode::OK;
 }
 
@@ -102,8 +102,7 @@ ChannelSwitchDecision AutomaticChannelSwitching::evaluateChannelSwitch(
                 // Too soon to switch again
                 decision.reason = "Switch rate limited - too soon after previous switch";
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                              "Channel switch needed but rate limited (%ldms since last switch)",
-                              time_since_last_switch);
+                              "Channel switch needed but rate limited (" + std::to_string(time_since_last_switch) + "ms since last switch)");
             }
         } else {
             decision.reason = "No healthy replacement channel available";
@@ -120,8 +119,7 @@ ChannelSwitchDecision AutomaticChannelSwitching::evaluateChannelSwitch(
     // Verify we met the 100ms requirement
     if (decision.evaluation_time_ms > 100.0) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "Channel switch evaluation exceeded 100ms: %.1fms",
-                      decision.evaluation_time_ms);
+                      "Channel switch evaluation exceeded 100ms: " + std::to_string(decision.evaluation_time_ms) + "ms");
     }
     
     return decision;
@@ -176,23 +174,24 @@ StatusCode AutomaticChannelSwitching::executeChannelSwitch(
         }
         
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                   "Channel switch completed: %d -> %d in %.1fms",
-                   event.from_channel, event.to_channel, event.switch_duration_ms);
+                   "Channel switch completed: " + std::to_string(event.from_channel) + " -> " +
+                   std::to_string(event.to_channel) + " in " + std::to_string(event.switch_duration_ms) + "ms");
     } else {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                    "Channel switch failed: %d -> %d",
-                    event.from_channel, event.to_channel);
+                    "Channel switch failed: " + std::to_string(event.from_channel) + " -> " +
+                    std::to_string(event.to_channel));
     }
-    
+
     // Verify total operation completed within 100ms
     double total_time_ms = decision.evaluation_time_ms + event.switch_duration_ms;
     if (total_time_ms > 100.0) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "Total channel switch time exceeded 100ms: %.1fms (eval: %.1fms, switch: %.1fms)",
-                      total_time_ms, decision.evaluation_time_ms, event.switch_duration_ms);
+                      "Total channel switch time exceeded 100ms: " + std::to_string(total_time_ms) +
+                      "ms (eval: " + std::to_string(decision.evaluation_time_ms) + "ms, switch: " +
+                      std::to_string(event.switch_duration_ms) + "ms)");
     }
-    
-    return switch_success ? StatusCode::OK : StatusCode::ERROR_CHANNEL_FAILURE;
+
+    return switch_success ? StatusCode::OK : StatusCode::ERROR_HARDWARE_FAILURE;
 }
 
 void AutomaticChannelSwitching::recordChannelFault(
@@ -254,9 +253,10 @@ void AutomaticChannelSwitching::recordChannelFault(
     channel_health_[channel_id] = std::max(0.0, channel_health_[channel_id] - health_penalty);
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-               "Channel %d fault recorded: %s (severity: %d, consecutive: %d, health: %.1f%%)",
-               channel_id, fault_description.c_str(), static_cast<int>(severity),
-               history.consecutive_faults, channel_health_[channel_id]);
+               "Channel " + std::to_string(channel_id) + " fault recorded: " + fault_description +
+               " (severity: " + std::to_string(static_cast<int>(severity)) +
+               ", consecutive: " + std::to_string(history.consecutive_faults) +
+               ", health: " + std::to_string(channel_health_[channel_id]) + "%)");
 }
 
 ChannelSwitchStatistics AutomaticChannelSwitching::getStatistics() const {

@@ -1025,6 +1025,9 @@ public:
 
 // ARINC429INSGPSAdapter public interface implementation
 
+ARINC429INSGPSAdapter::ARINC429INSGPSAdapter()
+    : pImpl_(std::make_unique<Implementation>(Config{})) {}
+
 ARINC429INSGPSAdapter::ARINC429INSGPSAdapter(const Config& config)
     : pImpl_(std::make_unique<Implementation>(config)) {}
 

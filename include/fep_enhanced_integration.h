@@ -3,6 +3,8 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "stall_protection.h"
+#include "hazard_analysis_mapper.h"
 #include <memory>
 #include <vector>
 #include <chrono>
@@ -16,7 +18,6 @@ class FEPAoAAccuracyValidator;
 class FEPVMOMarginVerifier;
 class FEPOverspeedPitchCalculator;
 class FEPHazardMapper;
-class HazardAnalysisMapper;
 class FEP_ARP4754A_Mapping;
 
 namespace safety {
@@ -70,7 +71,7 @@ public:
      */
     FEPEnhancedIntegration(
         std::shared_ptr<FlightEnvelopeProtection> fep,
-        std::shared_ptr<HazardAnalysisMapper> hazard_mapper,
+        std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper,
         std::shared_ptr<safety::SystemSafetyAssessment> ssa,
         const AircraftConfiguration& config);
     
@@ -109,7 +110,7 @@ private:
      */
     bool isProtectionApplied(
         const ControlCommands& original,
-        const ControlCommands& protected);
+        const ControlCommands& protected_cmds);
     
     /**
      * @brief Verify hazard mitigation effectiveness
@@ -139,7 +140,7 @@ private:
     std::string getCurrentTimestamp();
     
     std::shared_ptr<FlightEnvelopeProtection> fep_;
-    std::shared_ptr<HazardAnalysisMapper> hazard_mapper_;
+    std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper_;
     std::shared_ptr<safety::SystemSafetyAssessment> ssa_;
     AircraftConfiguration aircraft_config_;
     
@@ -147,7 +148,7 @@ private:
     std::unique_ptr<FEPAoAAccuracyValidator> aoa_validator_;
     std::unique_ptr<FEPVMOMarginVerifier> vmo_verifier_;
     std::unique_ptr<FEPOverspeedPitchCalculator> pitch_calculator_;
-    std::unique_ptr<FEPHazardMapper> fep_hazard_mapper_;
+    std::shared_ptr<FEPHazardMapper> fep_hazard_mapper_;
     std::unique_ptr<FEP_ARP4754A_Mapping> arp4754a_mapper_;
 
     bool integration_active_;

@@ -77,7 +77,7 @@ struct TestConfiguration {
 /**
  * @brief Comprehensive test result with certification evidence
  */
-struct CertificationTestResult {
+struct FrameworkCertificationTestResult {
     std::string test_id;
     std::string component;
     TestCategory category;
@@ -213,7 +213,7 @@ public:
                     TestCategory category);
     
     void recordTestResult(const std::string& test_id, 
-                         const CertificationTestResult& result);
+                         const FrameworkCertificationTestResult& result);
     
     std::string generateTraceabilityMatrix() const;
     std::string generateCoverageReport() const;
@@ -240,7 +240,7 @@ private:
     
     std::map<std::string, Requirement> m_requirements;
     std::map<std::string, TestCase> m_test_cases;
-    std::map<std::string, CertificationTestResult> m_test_results;
+    std::map<std::string, FrameworkCertificationTestResult> m_test_results;
 };
 
 /**
@@ -253,15 +253,15 @@ public:
     
     void addTestConfiguration(const TestConfiguration& config);
     void setTestExecutor(const std::string& test_id, 
-                        std::function<CertificationTestResult(const TestConfiguration&, TestExecutionContext&)> executor);
+                        std::function<FrameworkCertificationTestResult(const TestConfiguration&, TestExecutionContext&)> executor);
     
     void runAllTests();
     void runTestsByCategory(TestCategory category);
     void runTestsByComponent(const std::string& component);
     void runTestsByDAL(DesignAssuranceLevel dal);
     
-    std::vector<CertificationTestResult> getTestResults() const;
-    std::vector<CertificationTestResult> getFailedTests() const;
+    std::vector<FrameworkCertificationTestResult> getTestResults() const;
+    std::vector<FrameworkCertificationTestResult> getFailedTests() const;
     std::string generateTestReport() const;
     
     bool allTestsPassed() const;
@@ -269,10 +269,10 @@ public:
     
 private:
     std::map<std::string, TestConfiguration> m_test_configs;
-    std::map<std::string, std::function<CertificationTestResult(const TestConfiguration&, TestExecutionContext&)>> m_test_executors;
-    std::vector<CertificationTestResult> m_test_results;
+    std::map<std::string, std::function<FrameworkCertificationTestResult(const TestConfiguration&, TestExecutionContext&)>> m_test_executors;
+    std::vector<FrameworkCertificationTestResult> m_test_results;
     
-    CertificationTestResult executeTest(const std::string& test_id);
+    FrameworkCertificationTestResult executeTest(const std::string& test_id);
 };
 
 /**
@@ -296,13 +296,13 @@ public:
                                   const std::string& requirement_id);
     
     template<typename Func>
-    CertificationTestResult measureTiming(const std::string& component,
+    FrameworkCertificationTestResult measureTiming(const std::string& component,
                                          const std::string& operation,
                                          const std::string& requirement_id,
                                          Func operation_func);
     
     template<typename Func>
-    CertificationTestResult measurePerformance(const std::string& component,
+    FrameworkCertificationTestResult measurePerformance(const std::string& component,
                                               const std::string& metric,
                                               const std::string& requirement_id,
                                               Func measurement_func);
@@ -330,8 +330,8 @@ private:
     
     std::vector<TimingRequirement> m_timing_requirements;
     std::vector<PerformanceRequirement> m_performance_requirements;
-    std::vector<CertificationTestResult> m_timing_results;
-    std::vector<CertificationTestResult> m_performance_results;
+    std::vector<FrameworkCertificationTestResult> m_timing_results;
+    std::vector<FrameworkCertificationTestResult> m_performance_results;
 };
 
 /**
@@ -381,12 +381,12 @@ private:
     void setupDefaultTestConfigurations();
     
     // Component-specific test implementations
-    CertificationTestResult executeFCCCycleTest(const TestConfiguration& config, TestExecutionContext& context);
-    CertificationTestResult executeFCCFaultDetectionTest(const TestConfiguration& config, TestExecutionContext& context);
-    CertificationTestResult executeAFDModeTransitionTest(const TestConfiguration& config, TestExecutionContext& context);
-    CertificationTestResult executeSensorValidationTest(const TestConfiguration& config, TestExecutionContext& context);
-    CertificationTestResult executeFEPInterventionTest(const TestConfiguration& config, TestExecutionContext& context);
-    CertificationTestResult executeStallDetectionTest(const TestConfiguration& config, TestExecutionContext& context);
+    FrameworkCertificationTestResult executeFCCCycleTest(const TestConfiguration& config, TestExecutionContext& context);
+    FrameworkCertificationTestResult executeFCCFaultDetectionTest(const TestConfiguration& config, TestExecutionContext& context);
+    FrameworkCertificationTestResult executeAFDModeTransitionTest(const TestConfiguration& config, TestExecutionContext& context);
+    FrameworkCertificationTestResult executeSensorValidationTest(const TestConfiguration& config, TestExecutionContext& context);
+    FrameworkCertificationTestResult executeFEPInterventionTest(const TestConfiguration& config, TestExecutionContext& context);
+    FrameworkCertificationTestResult executeStallDetectionTest(const TestConfiguration& config, TestExecutionContext& context);
     
     std::string getCurrentDateTime() const;
 };
@@ -394,13 +394,13 @@ private:
 // Template implementations
 
 template<typename Func>
-CertificationTestResult PerformanceVerificationFramework::measureTiming(
+FrameworkCertificationTestResult PerformanceVerificationFramework::measureTiming(
     const std::string& component,
     const std::string& operation,
     const std::string& requirement_id,
     Func operation_func) {
     
-    CertificationTestResult result;
+    FrameworkCertificationTestResult result;
     result.test_id = component + "_" + operation + "_timing";
     result.component = component;
     result.category = TestCategory::PERFORMANCE_TEST;
@@ -450,13 +450,13 @@ CertificationTestResult PerformanceVerificationFramework::measureTiming(
 }
 
 template<typename Func>
-CertificationTestResult PerformanceVerificationFramework::measurePerformance(
+FrameworkCertificationTestResult PerformanceVerificationFramework::measurePerformance(
     const std::string& component,
     const std::string& metric,
     const std::string& requirement_id,
     Func measurement_func) {
     
-    CertificationTestResult result;
+    FrameworkCertificationTestResult result;
     result.test_id = component + "_" + metric + "_performance";
     result.component = component;
     result.category = TestCategory::PERFORMANCE_TEST;

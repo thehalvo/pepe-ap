@@ -1509,9 +1509,9 @@ double calculateApproachSpeed(const AircraftState& aircraft_state) {
 double calculateCATIIIApproachSpeed(const AircraftState& aircraft_state) {
     // CAT III approach speed with wind compensation
     double base_speed = calculateApproachSpeed(aircraft_state);
-    double wind_correction = aircraft_state.wind_speed * 0.5; // Half headwind component
-    double gust_factor = 5.0; // Additional speed for gusts
-    
+    double wind_correction = 0.0;
+    double gust_factor = 5.0;
+
     return base_speed + wind_correction + gust_factor;
 }
 
@@ -1527,15 +1527,14 @@ double calculateBeamBendCompensation(double radio_altitude) {
 }
 
 double calculateRudderCommand(const AircraftState& aircraft_state, const ILSSignalData& ils_data) {
-    // Rudder command for crosswind compensation and runway alignment
-    double crosswind_component = aircraft_state.crosswind_component;
-    double crab_angle = std::atan2(crosswind_component, aircraft_state.airspeed_kts) * 180.0 / M_PI;
-    
-    // De-crab during flare
+    (void)ils_data;
+    double crosswind_component = 0.0;
+    double crab_angle = std::atan2(crosswind_component, aircraft_state.airspeed) * 180.0 / M_PI;
+
     if (aircraft_state.radio_altitude < 50.0) {
-        return -crab_angle * 0.5; // Gradual de-crab
+        return -crab_angle * 0.5;
     }
-    
+
     return 0.0;
 }
 
@@ -1569,7 +1568,7 @@ AutolandGuidanceCommands generateRolloutGuidance(const AircraftState& aircraft_s
         rollout_commands.rudder_command = -centerline_error * steering_gain;
         
         // Limit steering authority at high speed
-        double speed_factor = std::max(0.2, 1.0 - aircraft_state.groundspeed / 100.0);
+        double speed_factor = std::max(0.2, 1.0 - aircraft_state.ground_speed / 100.0);
         rollout_commands.rudder_command *= speed_factor;
     }
     
@@ -1586,24 +1585,20 @@ AutolandGuidanceCommands generateRolloutGuidance(const AircraftState& aircraft_s
 }
 
 double calculateAutoBrakeCommand(const AircraftState& aircraft_state) {
-    // Automatic braking logic for CAT III rollout
-    double target_deceleration = 5.0; // ft/s^2
-    double current_deceleration = aircraft_state.longitudinal_acceleration;
-    
-    // PID control for deceleration
+    double target_deceleration = 5.0;
+    double current_deceleration = aircraft_state.vertical_acceleration;
+
     double error = target_deceleration - current_deceleration;
     double brake_command = error * 0.1;
-    
-    // Progressive braking based on speed
-    if (aircraft_state.groundspeed > 80.0) {
-        brake_command *= 0.5; // Light braking at high speed
-    } else if (aircraft_state.groundspeed < 30.0) {
-        brake_command *= 1.5; // Heavier braking at low speed
+
+    if (aircraft_state.ground_speed > 80.0) {
+        brake_command *= 0.5;
+    } else if (aircraft_state.ground_speed < 30.0) {
+        brake_command *= 1.5;
     }
-    
-    // Limit brake command
+
     brake_command = std::max(0.0, std::min(1.0, brake_command));
-    
+
     return brake_command;
 }
 

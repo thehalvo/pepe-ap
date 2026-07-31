@@ -238,6 +238,8 @@ private:
  * @brief Certification evidence database manager
  */
 class CertificationEvidenceDatabase {
+    friend class EvidenceCollector;
+
 public:
     CertificationEvidenceDatabase();
     ~CertificationEvidenceDatabase();

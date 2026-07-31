@@ -27,18 +27,18 @@ StatusCode FMSAutopilotIntegration::processLateralGuidance(
     // Get current flight plan
     auto flight_plan = getCurrentFlightPlan();
     if (!flight_plan.has_value() || !flight_plan->is_valid) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Get active waypoint
     if (flight_plan->active_waypoint_index >= flight_plan->waypoints.size()) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     const Waypoint& active_wpt = flight_plan->waypoints[flight_plan->active_waypoint_index];
 
     // Calculate aircraft position relative to flight plan leg
-    Position aircraft_pos{state.latitude, state.longitude, state.altitude, true};
+    Position aircraft_pos{state.position.latitude, state.position.longitude, state.altitude, true};
 
     // Compute cross-track error and desired track
     double cross_track_error = 0.0;
@@ -137,12 +137,12 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidance(
 
     auto flight_plan = getCurrentFlightPlan();
     if (!flight_plan.has_value() || !flight_plan->is_valid) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Get active waypoint with altitude constraint
     if (flight_plan->active_waypoint_index >= flight_plan->waypoints.size()) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     const Waypoint& active_wpt = flight_plan->waypoints[flight_plan->active_waypoint_index];
@@ -269,7 +269,7 @@ StatusCode FMSAutopilotIntegration::updateGuidance(
     // Check FMS data validity
     if (!checkFMSDataValidity()) {
         fms_validity_ = FMSDataValidity::INVALID;
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Update navigation metrics
@@ -294,7 +294,7 @@ StatusCode FMSAutopilotIntegration::updateGuidance(
     last_update_time_ = std::chrono::steady_clock::now();
 
     return (lateral_status == StatusCode::OK && vertical_status == StatusCode::OK) ?
-           StatusCode::OK : StatusCode::PARTIAL_SUCCESS;
+           StatusCode::OK : StatusCode::WARNING;
 }
 
 void FMSAutopilotIntegration::updateNavigationMetrics(const AircraftState& state) {

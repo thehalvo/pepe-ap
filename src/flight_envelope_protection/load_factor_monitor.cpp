@@ -4,24 +4,25 @@
 #include <deque>
 #include <algorithm>
 #include <iomanip>
+#include <iostream>
 
 namespace ap {
 
 // Real-time Load Factor Monitor with performance tracking
-class LoadFactorMonitor : public VMOPreventionValidator {
+class LoadFactorMonitor : public StandardFEP {
 public:
     LoadFactorMonitor(const AircraftConfiguration& config, WarningSystem* warning_system)
-        : VMOPreventionValidator(config, warning_system),
+        : StandardFEP(config, warning_system),
           total_exceedances_(0),
           current_exceedance_active_(false),
           max_positive_g_exceedance_(0.0),
           max_negative_g_exceedance_(0.0),
           total_exceedance_duration_ms_(0.0),
           load_factor_samples_(0) {
-        
-        // Initialize load factor tracking
-        load_factor_history_.reserve(LOAD_FACTOR_HISTORY_SIZE);
-        rate_of_change_history_.reserve(RATE_HISTORY_SIZE);
+
+        // Initialize load factor tracking (deque does not support reserve)
+        load_factor_history_.clear();
+        rate_of_change_history_.clear();
         
         // Set up real-time monitoring parameters
         last_load_factor_update_ = std::chrono::steady_clock::now();
@@ -31,9 +32,9 @@ public:
     // Override update to add load factor monitoring
     StatusCode update(const AircraftState& state) override {
         AP_REQUIREMENT_TRACE("FEP-4.2", "Load factor envelope monitoring implementation");
-        
+
         // Call parent update
-        StatusCode status = VMOPreventionValidator::update(state);
+        StatusCode status = StandardFEP::update(state);
         
         // Perform load factor monitoring
         monitorLoadFactor(state);

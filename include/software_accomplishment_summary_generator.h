@@ -565,7 +565,7 @@ public:
      */
     StatusCode saveToFile(const std::string& file_path) const;
 
-private:
+protected:
     class Impl;
     std::unique_ptr<Impl> pImpl_;
 
@@ -588,6 +588,8 @@ private:
     std::string formatTable(DO178CTable table) const;
     std::string formatObjectiveStatus(ObjectiveStatus status) const;
     std::string formatDAL(DesignAssuranceLevel dal) const;
+
+private:
 
     // Initialization helpers
     void initializeTableA1Objectives();  // Planning process

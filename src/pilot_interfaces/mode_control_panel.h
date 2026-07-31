@@ -1,8 +1,7 @@
 #ifndef MODE_CONTROL_PANEL_H
 #define MODE_CONTROL_PANEL_H
 
-#include "../autopilot_flight_director_mode_manager/autopilot_flight_director.h"
-#include "../autopilot_flight_director_mode_manager/mode_annunciation_manager.h"
+#include "autopilot_flight_director.h"
 #include "mcp_fault_handler.h"
 #include "mcp_lamp_driver.h"
 #include <cstdint>
@@ -14,7 +13,17 @@
 #include <string>
 #include <vector>
 
+namespace ap {
+    class ModeAnnunciationManager;
+}
+
 namespace pilot_interfaces {
+
+using ap::AutopilotFlightDirector;
+using ap::AutopilotMode;
+using ap::ModeAnnunciationManager;
+using ap::AnnunciationType;
+using ap::AnnunciationPriority;
 
 enum class MCPButton {
     // Autopilot engagement

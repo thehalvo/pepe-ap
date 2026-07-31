@@ -83,7 +83,7 @@ public:
         bool is_maskable;                // Can be masked
         std::set<std::string> shared_resources; // Shared resources accessed
         std::string source_file;         // ISR implementation file
-        DevelopmentAssuranceLevel dal;   // DAL level
+        DesignAssuranceLevel dal;   // DAL level
     };
 
     /**
@@ -112,7 +112,7 @@ public:
         double min_interarrival_ns;      // Minimum interarrival time
         PriorityLevel required_priority; // Required priority level
         std::string rationale;           // Requirement rationale
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
     };
 
     /**

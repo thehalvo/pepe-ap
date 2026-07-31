@@ -344,18 +344,18 @@ private:
         
         SignalIntegrity get_signal_integrity() const override {
             uint32_t status = base_addr_[REG_STATUS];
-            
+
             if (status & STATUS_NO_SIGNAL) {
-                return SignalIntegrity::FAILED;
+                return SignalIntegrity{0.0, 0.0, 1.0, false, SignalIntegrityLevel::FAILED};
             } else if (status & STATUS_PARITY_ERROR) {
-                return SignalIntegrity::POOR;
+                return SignalIntegrity{0.3, 10.0, 1e-3, true, SignalIntegrityLevel::POOR};
             } else if (status & STATUS_FRAME_ERROR) {
-                return SignalIntegrity::MARGINAL;
+                return SignalIntegrity{0.5, 20.0, 1e-6, true, SignalIntegrityLevel::MARGINAL};
             } else if (status & STATUS_SIGNAL_WEAK) {
-                return SignalIntegrity::GOOD;
+                return SignalIntegrity{0.7, 40.0, 1e-9, true, SignalIntegrityLevel::GOOD};
             }
-            
-            return SignalIntegrity::EXCELLENT;
+
+            return SignalIntegrity{1.0, 60.0, 1e-12, true, SignalIntegrityLevel::EXCELLENT};
         }
         
         bool is_connected() const override {
@@ -1002,7 +1002,12 @@ private:
         std::chrono::system_clock::time_point start_time;
         std::chrono::system_clock::time_point end_time;
         std::map<std::string, bool> tests;
-        bool passed;
+        bool passed{false};
+
+        void clear() {
+            tests.clear();
+            passed = false;
+        }
     } post_results_;
     
     struct CbitResults {
@@ -1012,30 +1017,8 @@ private:
     } cbit_results_;
 };
 
-// Factory method additions
-std::unique_ptr<BoardSupportPackage> BSPFactory::create_bsp(BoardType board_type) {
-    switch (board_type) {
-        case BoardType::SIMULATION_BOARD:
-            return std::make_unique<SimulationBSP>();
-            
-        case BoardType::AVIONICS_FCC:
-            return std::make_unique<CollinsFccBSP>();
-            
-        default:
-            throw std::runtime_error("Unsupported board type");
-    }
-}
-
-bool BSPFactory::is_board_supported(BoardType board_type) {
-    return board_type == BoardType::SIMULATION_BOARD ||
-           board_type == BoardType::AVIONICS_FCC;
-}
-
-std::vector<BoardType> BSPFactory::get_available_boards() {
-    return { 
-        BoardType::SIMULATION_BOARD,
-        BoardType::AVIONICS_FCC
-    };
+std::unique_ptr<BoardSupportPackage> createCollinsFccBSP() {
+    return std::make_unique<CollinsFccBSP>();
 }
 
 } // namespace hal

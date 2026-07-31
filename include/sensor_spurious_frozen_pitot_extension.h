@@ -40,7 +40,7 @@ public:
     static std::optional<FrozenPitotEvent> process_frozen_pitot(
         SpuriousDataDetector& detector,
         const AirDataMeasurements& air_data,
-        const AircraftState& aircraft_state,
+        const ap::AircraftState& aircraft_state,
         std::chrono::steady_clock::time_point timestamp
     );
 
@@ -48,7 +48,7 @@ public:
      * @brief Register frozen pitot detection rules with correlator
      */
     static void register_frozen_pitot_rules(
-        MultiSensorCorrelator& correlator
+        MultiSensorCorrelationFramework& correlator
     );
 
 private:
@@ -85,7 +85,7 @@ public:
      */
     std::optional<SpuriousDataEvent> process_air_data(
         const AirDataMeasurements& air_data,
-        const AircraftState& aircraft_state,
+        const ap::AircraftState& aircraft_state,
         std::chrono::steady_clock::time_point timestamp
     );
 
@@ -98,7 +98,7 @@ public:
 
 private:
     std::unique_ptr<FrozenPitotDetector> frozen_pitot_detector_;
-    std::deque<std::pair<AirDataMeasurements, AircraftState>> history_;
+    std::deque<std::pair<AirDataMeasurements, ap::AircraftState>> history_;
     static constexpr size_t HISTORY_SIZE = 10; // 200ms at 50Hz
 };
 

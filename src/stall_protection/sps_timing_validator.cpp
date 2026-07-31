@@ -1,7 +1,6 @@
 #include "timing_validation.h"
 #include "stall_protection.h"
 #include "logger.h"
-#include "ap_telemetry.h"
 #include "certification_test_framework.h"
 #include <chrono>
 #include <algorithm>
@@ -152,22 +151,11 @@ public:
 
         // Log violations
         if (!measurement.requirement_met) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::STALL_PROTECTION,
                 "SPS timing violation: " + operation + " took " +
                 std::to_string(duration.count()) + " μs (limit: " +
                 std::to_string(max_duration_.count()) + " μs)");
-
-            // Record in telemetry
-            APTelemetry::getInstance().recordEvent("sps_timing_violation", {
-                {"operation", operation},
-                {"duration_us", static_cast<double>(duration.count())},
-                {"limit_us", static_cast<double>(max_duration_.count())}
-            });
         }
-
-        // Update real-time metrics
-        APTelemetry::getInstance().recordValue("sps_coordination_time_us",
-            static_cast<double>(duration.count()));
     }
 
     /**

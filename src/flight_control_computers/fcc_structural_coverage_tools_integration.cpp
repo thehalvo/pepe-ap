@@ -77,7 +77,7 @@ StatusCode FCCStructuralCoverageToolsIntegration::initialize(
             status = initializeCustom();
             break;
         default:
-            return StatusCode::INVALID_ARGUMENT;
+            return StatusCode::INVALID_PARAMETER;
     }
 
     if (status != StatusCode::SUCCESS) {
@@ -417,7 +417,7 @@ void FCCStructuralCoverageToolsIntegration::enableRealTimeMonitoring(bool enable
 StatusCode FCCStructuralCoverageToolsIntegration::initializeGCov() {
     // Check if gcov is available
     if (std::system("which gcov > /dev/null 2>&1") != 0) {
-        return StatusCode::TOOL_NOT_FOUND;
+        return StatusCode::NOT_FOUND;
     }
 
     // Set up gcov environment
@@ -433,14 +433,14 @@ StatusCode FCCStructuralCoverageToolsIntegration::initializeGCov() {
 StatusCode FCCStructuralCoverageToolsIntegration::initializeLCov() {
     // Check if lcov is available
     if (std::system("which lcov > /dev/null 2>&1") != 0) {
-        return StatusCode::TOOL_NOT_FOUND;
+        return StatusCode::NOT_FOUND;
     }
 
     // Initialize coverage counters
     std::string cmd = "lcov --directory " + config_.source_root_directory +
                      " --zerocounters";
     if (std::system(cmd.c_str()) != 0) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 
     return StatusCode::SUCCESS;

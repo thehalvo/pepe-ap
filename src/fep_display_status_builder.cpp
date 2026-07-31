@@ -157,7 +157,7 @@ FEPAttitudeMargins FEPDisplayStatusBuilder::buildAttitudeMargins(
         margins.max_pitch_down_deg = max_pitch_down->hard_limit;
     }
 
-    margins.current_pitch_deg = state.attitude.pitch_deg;
+    margins.current_pitch_deg = state.attitude.pitch;
     margins.data_valid = (max_bank != nullptr || max_pitch_up != nullptr);
     return margins;
 }

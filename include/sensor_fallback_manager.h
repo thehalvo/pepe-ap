@@ -2,7 +2,6 @@
 #define SENSOR_FALLBACK_MANAGER_H
 
 #include "ap_types.h"
-#include "sensor_interface.h"
 #include <chrono>
 #include <memory>
 #include <mutex>

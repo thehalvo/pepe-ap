@@ -1,6 +1,6 @@
 #include "degraded_mode_operation.h"
 #include "adaptive_reconfiguration_manager.h"
-#include "../logger.h"
+#include "logger.h"
 #include <algorithm>
 #include <numeric>
 
@@ -126,7 +126,7 @@ bool DegradedModeOperationManager::transition_to_degraded_mode(
     std::lock_guard<std::mutex> lock(state_mutex_);
     
     if (!validate_mode_transition(current_mode_, target_mode)) {
-        Logger::log(LogLevel::WARNING, 
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                    "Invalid degraded mode transition from " + 
                    std::to_string(static_cast<int>(current_mode_)) + 
                    " to " + std::to_string(static_cast<int>(target_mode)));
@@ -135,7 +135,7 @@ bool DegradedModeOperationManager::transition_to_degraded_mode(
     
     auto start_time = std::chrono::steady_clock::now();
     
-    Logger::log(LogLevel::INFO, 
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                "Transitioning to degraded mode: " + 
                mode_definitions_[target_mode].description + 
                " - Reason: " + reason);
@@ -164,7 +164,7 @@ bool DegradedModeOperationManager::transition_to_degraded_mode(
     
     auto transition_time = std::chrono::steady_clock::now() - start_time;
     if (transition_time > config_.mode_transition_timeout) {
-        Logger::log(LogLevel::WARNING, 
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                    "Degraded mode transition took " + 
                    std::to_string(transition_time.count()) + "ms");
     }
@@ -203,7 +203,7 @@ void DegradedModeOperationManager::register_function(const FunctionDefinition& f
     function_health_scores_[function.name] = 1.0f;   // Healthy by default
     function_resource_allocations_[function.name] = function.resource_usage;
     
-    Logger::log(LogLevel::DEBUG, 
+    AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL, 
                "Registered function: " + function.name + 
                " (Priority: " + std::to_string(function.priority) + ")");
 }
@@ -220,7 +220,7 @@ void DegradedModeOperationManager::update_function_health(
         function_enabled_states_[function_name] = false;
         metrics_.function_disable_counts[function_name]++;
         
-        Logger::log(LogLevel::WARNING, 
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                    "Disabled unhealthy function: " + function_name);
         
         // Check if we need to degrade further
@@ -565,7 +565,7 @@ void DegradedModeOperationManager::disable_functions_by_priority(
         reduced += function_resource_allocations_[name];
         release_resources(name);
         
-        Logger::log(LogLevel::INFO, 
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                    "Disabled function " + name + " to reduce resource usage");
     }
 }
@@ -683,20 +683,22 @@ void DegradedModeOperationManager::generate_pilot_notification(
     pending_notification_ = notification;
 }
 
-DegradedModeOperationManager::DegradedModeMetrics 
+DegradedModeOperationManager::DegradedModeMetrics
 DegradedModeOperationManager::get_metrics() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    
+
+    DegradedModeMetrics result = metrics_;
+
     // Calculate average performance factor
     if (!current_scaling_factors_.empty()) {
         float total_factor = 0.0f;
         for (const auto& [name, factor] : current_scaling_factors_) {
             total_factor += factor;
         }
-        metrics_.average_performance_factor = total_factor / current_scaling_factors_.size();
+        result.average_performance_factor = total_factor / current_scaling_factors_.size();
     }
-    
-    return metrics_;
+
+    return result;
 }
 
 // AutopilotDegradedModeManager implementation
@@ -807,7 +809,7 @@ bool AutopilotDegradedModeManager::handle_approach_degradation() {
     if (get_current_mode() == DegradedMode::ESSENTIAL_FUNCTIONS_ONLY ||
         get_current_mode() == DegradedMode::EMERGENCY_RETURN) {
         
-        Logger::log(LogLevel::WARNING, 
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                    "Approach mode unavailable in degraded state - manual approach required");
         
         // Maintain current altitude and heading only
@@ -825,7 +827,7 @@ bool AutopilotDegradedModeManager::handle_approach_degradation() {
 bool AutopilotDegradedModeManager::handle_autoland_degradation() {
     // Autoland only available in normal operation
     if (get_current_mode() != DegradedMode::NORMAL_OPERATION) {
-        Logger::log(LogLevel::WARNING, 
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                    "Autoland unavailable in degraded mode - manual landing required");
         return false;
     }

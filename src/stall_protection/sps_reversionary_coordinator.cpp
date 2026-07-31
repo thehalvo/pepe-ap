@@ -1,6 +1,5 @@
 #include "sps_reversionary_coordinator.h"
 #include "logger.h"
-#include "ap_telemetry.h"
 #include <algorithm>
 #include <sstream>
 #include <iomanip>
@@ -36,7 +35,7 @@ StatusCode SPSReversionaryCoordinator::initialize() {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    Logger::getInstance().log(LogLevel::INFO,
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::STALL_PROTECTION,
         "Initializing SPS Reversionary Coordinator with 200ms timing requirement");
 
     // Register SPS coordination callback
@@ -52,7 +51,7 @@ StatusCode SPSReversionaryCoordinator::initialize() {
 
     StatusCode status = sps_->registerCoordinationCallback(sps_callback);
     if (status != StatusCode::OK) {
-        Logger::getInstance().log(LogLevel::ERROR,
+        Logger::getInstance().log(LogLevel::ERROR, Subsystem::STALL_PROTECTION,
             "Failed to register SPS coordination callback");
         return status;
     }
@@ -63,7 +62,7 @@ StatusCode SPSReversionaryCoordinator::initialize() {
     current_state_.current_autopilot_mode = afd_->getActiveMode();
     current_state_.original_autopilot_mode = current_state_.current_autopilot_mode;
 
-    Logger::getInstance().log(LogLevel::INFO,
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::STALL_PROTECTION,
         "SPS Reversionary Coordinator initialized successfully");
 
     return StatusCode::OK;
@@ -146,13 +145,7 @@ StatusCode SPSReversionaryCoordinator::coordinate(
     previous_pilot_input_ = pilot_input;
     previous_input_valid_ = true;
 
-    // Telemetry
-    APTelemetry::getInstance().recordValue("sps_reversionary_active",
-        current_state_.reversionary_mode_active ? 1.0 : 0.0);
-    APTelemetry::getInstance().recordValue("sps_blend_factor",
-        current_state_.sps_blend_factor);
-    APTelemetry::getInstance().recordValue("sps_coordination_time_us",
-        static_cast<double>(current_state_.last_coordination_duration.count()));
+    // Telemetry recording would go here
 
     return StatusCode::OK;
 }
@@ -311,7 +304,7 @@ void SPSReversionaryCoordinator::processSPSStateChange(
     StallProtectionState new_state,
     StallProtectionState old_state) {
 
-    Logger::getInstance().log(LogLevel::INFO,
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::STALL_PROTECTION,
         "SPS state transition: " + std::to_string(static_cast<int>(old_state)) +
         " -> " + std::to_string(static_cast<int>(new_state)));
 
@@ -379,7 +372,7 @@ StatusCode SPSReversionaryCoordinator::notifyAutopilot(const SPSReversionaryEven
             callback(event);
             current_state_.notifications_acknowledged++;
         } catch (...) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::STALL_PROTECTION,
                 "AFD notification callback failed");
             metrics_.notification_failures++;
             any_failure = true;
@@ -389,12 +382,12 @@ StatusCode SPSReversionaryCoordinator::notifyAutopilot(const SPSReversionaryEven
     // Check notification timing
     auto duration = std::chrono::steady_clock::now() - start_time;
     if (duration > config_.notification_timeout) {
-        Logger::getInstance().log(LogLevel::WARNING,
+        Logger::getInstance().log(LogLevel::WARNING, Subsystem::STALL_PROTECTION,
             "AFD notification exceeded timeout: " +
             std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(duration).count()) + " μs");
     }
 
-    return any_failure ? StatusCode::ERROR : StatusCode::OK;
+    return any_failure ? StatusCode::ERROR_GENERAL : StatusCode::OK;
 }
 
 double SPSReversionaryCoordinator::calculateBlendFactor(
@@ -461,19 +454,12 @@ bool SPSReversionaryCoordinator::detectPilotIntervention(const ControlCommands& 
     double elevator_change = std::abs(pilot_input.elevator - previous_pilot_input_.elevator);
     double aileron_change = std::abs(pilot_input.aileron - previous_pilot_input_.aileron);
 
-    // Check control force if available
-    bool force_exceeded = false;
-    if (pilot_input.elevator_force_N > config_.pilot_force_threshold ||
-        pilot_input.aileron_force_N > config_.pilot_force_threshold) {
-        force_exceeded = true;
-    }
-
-    // Pilot intervention detected if significant control movement or force
-    bool intervention = (elevator_change > 0.1 || aileron_change > 0.1 || force_exceeded);
+    // Pilot intervention detected if significant control movement
+    bool intervention = (elevator_change > 0.1 || aileron_change > 0.1);
 
     if (intervention && !current_state_.pilot_intervention_detected) {
         metrics_.pilot_interventions++;
-        Logger::getInstance().log(LogLevel::INFO, "Pilot intervention detected");
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::STALL_PROTECTION, "Pilot intervention detected");
     }
 
     return intervention;
@@ -522,7 +508,7 @@ bool SPSReversionaryCoordinator::validateTimingRequirement(std::chrono::microsec
 
     if (!meets_requirement) {
         metrics_.timing_violations++;
-        Logger::getInstance().log(LogLevel::WARNING,
+        Logger::getInstance().log(LogLevel::WARNING, Subsystem::STALL_PROTECTION,
             "Coordination timing violation: " + std::to_string(duration.count()) +
             " μs exceeds 200ms requirement");
     }

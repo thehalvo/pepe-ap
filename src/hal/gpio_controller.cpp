@@ -80,9 +80,7 @@ public:
         }
 
         // Disable all interrupts
-        for (auto& callbacks : interrupt_callbacks_) {
-            callbacks.clear();
-        }
+        interrupt_callbacks_.clear();
 
         initialized_ = false;
         log_gpio_event("SimulationGPIOController", "Shutdown complete");

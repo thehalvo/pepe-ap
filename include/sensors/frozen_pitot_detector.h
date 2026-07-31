@@ -47,23 +47,28 @@ public:
     };
 
     struct Configuration {
-        // Detection thresholds
-        float correlation_threshold = -0.7f;           // Negative correlation indicates frozen
-        float ias_altitude_sensitivity = 0.5f;        // knots per 100ft expected change
-        float temperature_threshold_c = 10.0f;         // Below this temp, icing possible
-        float confidence_threshold = 0.75f;            // Minimum confidence to confirm
+        float correlation_threshold;
+        float ias_altitude_sensitivity;
+        float temperature_threshold_c;
+        float confidence_threshold;
+        uint32_t max_detection_time_ms;
+        uint32_t confirmation_samples;
+        float max_ias_tas_deviation_percent;
+        float max_lift_equation_error;
+        float max_groundspeed_deviation_kts;
+        float max_inertial_deviation_kts;
 
-        // Timing requirements (DO-178C)
-        uint32_t max_detection_time_ms = 200;         // Must detect within 200ms
-        uint32_t confirmation_samples = 5;             // Samples needed to confirm
-
-        // Physics thresholds
-        float max_ias_tas_deviation_percent = 20.0f;  // Maximum normal IAS/TAS deviation
-        float max_lift_equation_error = 0.15f;        // Maximum lift equation error
-
-        // Cross-sensor thresholds
-        float max_groundspeed_deviation_kts = 30.0f;  // vs GPS groundspeed
-        float max_inertial_deviation_kts = 20.0f;     // vs INS velocity
+        Configuration()
+            : correlation_threshold(-0.7f)
+            , ias_altitude_sensitivity(0.5f)
+            , temperature_threshold_c(10.0f)
+            , confidence_threshold(0.75f)
+            , max_detection_time_ms(200)
+            , confirmation_samples(5)
+            , max_ias_tas_deviation_percent(20.0f)
+            , max_lift_equation_error(0.15f)
+            , max_groundspeed_deviation_kts(30.0f)
+            , max_inertial_deviation_kts(20.0f) {}
     };
 
     FrozenPitotDetector(const Configuration& config = Configuration());
@@ -77,7 +82,7 @@ public:
      * @return DetectionResult with status and diagnostic information
      */
     DetectionResult detect(const AirDataMeasurements& air_data,
-                          const AircraftState& aircraft_state,
+                          const ap::AircraftState& aircraft_state,
                           const std::vector<PitotProbeStatus>& probe_status);
 
     /**
@@ -159,12 +164,12 @@ private:
      * @brief Cross-check with GPS/INS data
      */
     bool performCrossSensorValidation(const AirDataMeasurements& air_data,
-                                     const AircraftState& aircraft_state);
+                                     const ap::AircraftState& aircraft_state);
 
     /**
      * @brief Check physics-based constraints (lift equation)
      */
-    bool checkPhysicsConstraints(const AircraftState& aircraft_state,
+    bool checkPhysicsConstraints(const ap::AircraftState& aircraft_state,
                                 float indicated_airspeed_kts);
 
     /**
@@ -223,7 +228,7 @@ public:
      */
     SystemDetectionResult detectSystemWide(
         const std::vector<AirDataMeasurements>& probe_measurements,
-        const AircraftState& aircraft_state,
+        const ap::AircraftState& aircraft_state,
         const std::vector<PitotProbeStatus>& probe_status);
 
     /**

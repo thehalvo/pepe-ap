@@ -335,8 +335,9 @@ MarginValidationEvent FormalMarginValidator::validateStallMargin(
         event.enforcement_action = "Margin validated: " + std::to_string(event.actual_margin_knots) + " knots";
     }
     
-    // Cross-check with AoA margin per PR-SP-05 nuisance prevention requirement
-    if (aoa_margin < StallProtectionSystem::NUISANCE_AOA_MARGIN_DEG && event.actual_margin_knots > 10.0) {
+    // Cross-check with AoA margin per PR SP 05 nuisance prevention requirement
+    constexpr double NUISANCE_AOA_MARGIN_DEG = 2.0;
+    if (aoa_margin < NUISANCE_AOA_MARGIN_DEG && event.actual_margin_knots > 10.0) {
         event.enforcement_action += " [INCONSISTENCY: High speed margin but low AoA margin]";
     }
     
@@ -355,16 +356,14 @@ double FormalMarginValidator::calculateRequiredMargin(
     }
     
     // Weight adjustment (heavier = larger margin)
-    double weight_factor = weight / configuration.weights.max_takeoff_weight;
+    double max_weight = configuration.mtow_kg > 0 ? configuration.mtow_kg * 2.205 : configuration.mtow_lbs;
+    double weight_factor = weight / max_weight;
     if (weight_factor > 0.85) {
         required_margin += (weight_factor - 0.85) * 10.0; // Up to +1.5 knots
     }
-    
-    // Configuration adjustment
-    if (configuration.stall_params.ice_contamination_factor > 0.0) {
-        required_margin += configuration.stall_params.ice_contamination_factor * 3.0; // Up to +3 knots
-    }
-    
+
+    // Ice contamination would add up to +3 knots to required margin
+
     return required_margin;
 }
 

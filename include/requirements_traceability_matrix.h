@@ -15,6 +15,8 @@
 namespace ap {
 namespace certification {
 
+class IssueAnomalyTracker;
+
 /**
  * @brief Requirement type classification
  */
@@ -104,25 +106,25 @@ struct TraceabilityLink {
  * @brief RTM coverage statistics
  */
 struct RTMCoverageStatistics {
-    size_t total_requirements;                         // Total requirements count
-    size_t implemented_requirements;                   // Implemented count
-    size_t verified_requirements;                      // Verified count
-    size_t untraced_requirements;                      // Requirements without traces
-    size_t orphaned_implementations;                   // Code without requirements
-    double implementation_coverage;                    // % implemented
-    double verification_coverage;                      // % verified
-    double bidirectional_coverage;                     // % with bidirectional traces
-    
-    // Per-type statistics
+    size_t total_requirements = 0;
+    size_t implemented_requirements = 0;
+    size_t verified_requirements = 0;
+    size_t untraced_requirements = 0;
+    size_t orphaned_implementations = 0;
+    double implementation_coverage = 0.0;
+    double verification_coverage = 0.0;
+    double bidirectional_coverage = 0.0;
+    double implementation_percentage = 0.0;
+    double verification_percentage = 0.0;
+
     std::map<RequirementType, size_t> requirements_by_type;
     std::map<RequirementStatus, size_t> requirements_by_status;
     std::map<DesignAssuranceLevel, size_t> requirements_by_dal;
-    
-    // Compliance metrics
-    size_t mandatory_requirements;
-    size_t mandatory_verified;
-    size_t safety_requirements;
-    size_t safety_verified;
+
+    size_t mandatory_requirements = 0;
+    size_t mandatory_verified = 0;
+    size_t safety_requirements = 0;
+    size_t safety_verified = 0;
 };
 
 /**
@@ -135,6 +137,32 @@ class RequirementsTraceabilityMatrix {
 public:
     RequirementsTraceabilityMatrix();
     ~RequirementsTraceabilityMatrix();
+
+    /**
+     * @brief Configure RTM with initial capacity
+     * @param estimated_requirements Estimated number of requirements
+     * @param estimated_code_files Estimated number of code files
+     */
+    void configure(size_t estimated_requirements, size_t estimated_code_files);
+
+    /**
+     * @brief Scan a source code file for requirement traces
+     * @param file_path Path to the source file
+     * @return Number of traces found
+     */
+    size_t scanCodeFile(const std::string& file_path);
+
+    /**
+     * @brief Scan a test file for requirement traces
+     * @param file_path Path to the test file
+     * @return Number of traces found
+     */
+    size_t scanTestFile(const std::string& file_path);
+
+    /**
+     * @brief Generate RTM statistics (alias for calculateCoverageStatistics)
+     */
+    RTMCoverageStatistics generateStatistics() const;
     
     /**
      * @brief Initialize RTM with project configuration
@@ -232,11 +260,27 @@ public:
     std::vector<RequirementRecord> getRequirementsByDAL(DesignAssuranceLevel dal) const;
     std::vector<RequirementRecord> getSafetyRequirements() const;
     std::vector<RequirementRecord> getMandatoryRequirements() const;
-    
+
+    /**
+     * @brief Get all requirements
+     * @return All requirement records
+     */
+    std::vector<RequirementRecord> getAllRequirements() const;
+
     /**
      * @brief Get traceability information
      */
     std::vector<std::string> getImplementingFiles(const std::string& req_id) const;
+
+    /**
+     * @brief Get code references for a requirement (alias for getImplementingFiles)
+     */
+    std::vector<std::string> getCodeReferences(const std::string& req_id) const;
+
+    /**
+     * @brief Get test references for a requirement (alias for getVerifyingTests)
+     */
+    std::vector<std::string> getTestReferences(const std::string& req_id) const;
     std::vector<std::string> getVerifyingTests(const std::string& req_id) const;
     std::vector<std::string> getChildRequirements(const std::string& req_id) const;
     std::vector<std::string> getParentRequirements(const std::string& req_id) const;

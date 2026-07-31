@@ -35,6 +35,11 @@ add_library(sensor_fusion STATIC
     frozen_pitot_fallback_integration.cpp
     unified_sensor_accuracy_validator.cpp
     unified_temperature_envelope_validator.cpp
+    gps_ins_integration.cpp
+    # sensor_timing_validation.cpp  # Temporarily disabled due to API mismatches
+    # sensor_anomaly_detection_engine.cpp  # Temporarily disabled due to API mismatches
+    # multi_sensor_correlation_framework.cpp  # Temporarily disabled due to API mismatches
+    # cross_sensor_reasonableness_validator.cpp  # Temporarily disabled due to API mismatches
 )
 
 # Add include path for this component

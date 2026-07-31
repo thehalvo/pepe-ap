@@ -5,6 +5,8 @@
 #include <sstream>
 #include <algorithm>
 
+namespace ap {
+
 AutopilotPerformanceMetrics::AutopilotPerformanceMetrics()
     : measuring_(false)
     , realTimeAlertsEnabled_(false)
@@ -12,17 +14,17 @@ AutopilotPerformanceMetrics::AutopilotPerformanceMetrics()
     
     // Register all autopilot components with performance measurement tools
     perfTools_.registerComponent(PerformanceMeasurementTools::ComponentType::FCC, 
-                                "Flight Control Computer", DevelopmentAssuranceLevel::A);
+                                "Flight Control Computer", DesignAssuranceLevel::DAL_A);
     perfTools_.registerComponent(PerformanceMeasurementTools::ComponentType::AFD_MODE_MANAGER,
-                                "Autopilot Flight Director", DevelopmentAssuranceLevel::B);
+                                "Autopilot Flight Director", DesignAssuranceLevel::DAL_B);
     perfTools_.registerComponent(PerformanceMeasurementTools::ComponentType::SENSOR_INTERFACE,
-                                "Sensor Interface", DevelopmentAssuranceLevel::A);
+                                "Sensor Interface", DesignAssuranceLevel::DAL_A);
     perfTools_.registerComponent(PerformanceMeasurementTools::ComponentType::DATA_FUSION,
-                                "Data Fusion", DevelopmentAssuranceLevel::A);
+                                "Data Fusion", DesignAssuranceLevel::DAL_A);
     perfTools_.registerComponent(PerformanceMeasurementTools::ComponentType::FEP,
-                                "Flight Envelope Protection", DevelopmentAssuranceLevel::A);
+                                "Flight Envelope Protection", DesignAssuranceLevel::DAL_A);
     perfTools_.registerComponent(PerformanceMeasurementTools::ComponentType::STALL_PROTECTION,
-                                "Stall Protection System", DevelopmentAssuranceLevel::A);
+                                "Stall Protection System", DesignAssuranceLevel::DAL_A);
     
     // Register DO-178C performance requirements
     auto fccReqs = DO178CPerformanceRequirements::getFCCRequirements();
@@ -93,7 +95,7 @@ void AutopilotPerformanceMetrics::startMeasurement() {
     perfTools_.startCPUProfiling();
     perfTools_.startMemoryProfiling();
     
-    LOG_INFO("Performance measurement started");
+    Logger::info("Performance measurement started");
 }
 
 void AutopilotPerformanceMetrics::stopMeasurement() {
@@ -102,7 +104,7 @@ void AutopilotPerformanceMetrics::stopMeasurement() {
     perfTools_.stopCPUProfiling();
     perfTools_.stopMemoryProfiling();
     
-    LOG_INFO("Performance measurement stopped");
+    Logger::info("Performance measurement stopped");
 }
 
 void AutopilotPerformanceMetrics::recordCycle() {
@@ -425,7 +427,7 @@ bool AutopilotPerformanceMetrics::verifyStallProtectionRequirements() const {
 void AutopilotPerformanceMetrics::generatePerformanceReport(const std::string& filename) const {
     std::ofstream report(filename);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open performance report file: " + filename);
+        Logger::error("Failed to open performance report file: " + filename);
         return;
     }
     
@@ -507,13 +509,13 @@ void AutopilotPerformanceMetrics::generatePerformanceReport(const std::string& f
     }
     
     report.close();
-    LOG_INFO("Performance report generated: " + filename);
+    Logger::info("Performance report generated: " + filename);
 }
 
 void AutopilotPerformanceMetrics::generateComplianceMatrix(const std::string& filename) const {
     std::ofstream matrix(filename);
     if (!matrix.is_open()) {
-        LOG_ERROR("Failed to open compliance matrix file: " + filename);
+        Logger::error("Failed to open compliance matrix file: " + filename);
         return;
     }
     
@@ -546,7 +548,7 @@ void AutopilotPerformanceMetrics::generateComplianceMatrix(const std::string& fi
     // Continue for all requirements...
     
     matrix.close();
-    LOG_INFO("Compliance matrix generated: " + filename);
+    Logger::info("Compliance matrix generated: " + filename);
 }
 
 void AutopilotPerformanceMetrics::exportDetailedMetrics(const std::string& filename) const {
@@ -576,7 +578,7 @@ AutopilotPerformanceTestScenarios::getFCCTestScenarios() {
         []() { /* execute FCC cycle */ },
         []() { /* teardown */ },
         {{"execution_time_ms", 20.0}},
-        DevelopmentAssuranceLevel::A
+        DesignAssuranceLevel::DAL_A
     });
     
     // FCC High Load Test
@@ -586,7 +588,7 @@ AutopilotPerformanceTestScenarios::getFCCTestScenarios() {
         []() { /* execute FCC cycle with multiple control laws active */ },
         []() { /* teardown */ },
         {{"execution_time_ms", 20.0}, {"cpu_utilization", 70.0}},
-        DevelopmentAssuranceLevel::A
+        DesignAssuranceLevel::DAL_A
     });
     
     return scenarios;
@@ -603,7 +605,7 @@ AutopilotPerformanceTestScenarios::getAFDTestScenarios() {
         []() { /* execute mode transition */ },
         []() { /* teardown */ },
         {{"transition_time_ms", 1000.0}},
-        DevelopmentAssuranceLevel::B
+        DesignAssuranceLevel::DAL_B
     });
     
     // Pilot Override Test
@@ -613,7 +615,7 @@ AutopilotPerformanceTestScenarios::getAFDTestScenarios() {
         []() { /* simulate pilot override */ },
         []() { /* teardown */ },
         {{"response_time_ms", 100.0}},
-        DevelopmentAssuranceLevel::A
+        DesignAssuranceLevel::DAL_A
     });
     
     return scenarios;
@@ -628,7 +630,7 @@ AutopilotPerformanceTestScenarios::getSensorTestScenarios() {
             []() { /* measure sensor update rate */ },
             []() { /* teardown */ },
             {{"update_rate_hz", 40.0}},
-            DevelopmentAssuranceLevel::A
+            DesignAssuranceLevel::DAL_A
         },
         {
             "Sensor_InvalidDataDetection",
@@ -636,7 +638,7 @@ AutopilotPerformanceTestScenarios::getSensorTestScenarios() {
             []() { /* measure detection time */ },
             []() { /* teardown */ },
             {{"detection_time_ms", 200.0}},
-            DevelopmentAssuranceLevel::A
+            DesignAssuranceLevel::DAL_A
         }
     };
 }
@@ -650,7 +652,7 @@ AutopilotPerformanceTestScenarios::getFEPTestScenarios() {
             []() { /* measure intervention response */ },
             []() { /* teardown */ },
             {{"intervention_time_ms", 200.0}},
-            DevelopmentAssuranceLevel::A
+            DesignAssuranceLevel::DAL_A
         }
     };
 }
@@ -664,7 +666,7 @@ AutopilotPerformanceTestScenarios::getStallProtectionTestScenarios() {
             []() { /* measure warning activation */ },
             []() { /* teardown */ },
             {{"warning_margin_kts", 5.0}},
-            DevelopmentAssuranceLevel::A
+            DesignAssuranceLevel::DAL_A
         },
         {
             "StallProtection_PusherResponse",
@@ -672,7 +674,7 @@ AutopilotPerformanceTestScenarios::getStallProtectionTestScenarios() {
             []() { /* measure pusher response */ },
             []() { /* teardown */ },
             {{"pusher_response_ms", 1000.0}},
-            DevelopmentAssuranceLevel::A
+            DesignAssuranceLevel::DAL_A
         }
     };
 }
@@ -686,7 +688,7 @@ AutopilotPerformanceTestScenarios::getEndToEndTestScenarios() {
             []() { /* measure full chain latency */ },
             []() { /* teardown */ },
             {{"total_latency_ms", 120.0}},
-            DevelopmentAssuranceLevel::A
+            DesignAssuranceLevel::DAL_A
         },
         {
             "EndToEnd_SensorToProtection",
@@ -694,7 +696,9 @@ AutopilotPerformanceTestScenarios::getEndToEndTestScenarios() {
             []() { /* measure sensor to protection chain */ },
             []() { /* teardown */ },
             {{"total_latency_ms", 250.0}},
-            DevelopmentAssuranceLevel::A
+            DesignAssuranceLevel::DAL_A
         }
     };
 }
+
+} // namespace ap

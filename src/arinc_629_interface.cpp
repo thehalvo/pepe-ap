@@ -179,13 +179,13 @@ public:
     StatusCode initialize(const ARINC629Interface::Config& config) override {
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = true;
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
     StatusCode shutdown() override {
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = false;
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
     StatusCode transmitMessage(const ARINC629Message& message) override {
@@ -193,7 +193,7 @@ public:
         
         std::lock_guard<std::mutex> lock(mock_mutex_);
         mock_rx_buffer_.push(message);
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
     StatusCode receiveMessage(ARINC629Message& message, 
@@ -202,16 +202,16 @@ public:
         
         std::lock_guard<std::mutex> lock(mock_mutex_);
         if (mock_rx_buffer_.empty()) {
-            return StatusCode::TIMEOUT;
+            return StatusCode::ERROR_TIMEOUT;
         }
         
         message = mock_rx_buffer_.front();
         mock_rx_buffer_.pop();
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
     StatusCode runBuiltInTest() override {
-        return initialized_ ? StatusCode::OK : StatusCode::NOT_INITIALIZED;
+        return initialized_ ? StatusCode::SUCCESS : StatusCode::NOT_INITIALIZED;
     }
     
     bool isHealthy() const override {
@@ -274,21 +274,21 @@ private:
     static StatusCode statusCodeFromHal(autopilot::hal::HALResult result) {
         switch (result) {
             case autopilot::hal::HALResult::SUCCESS:
-                return StatusCode::OK;
+                return StatusCode::SUCCESS;
             case autopilot::hal::HALResult::ERROR_TIMEOUT:
-                return StatusCode::TIMEOUT;
+                return StatusCode::ERROR_TIMEOUT;
             case autopilot::hal::HALResult::ERROR_NOT_INITIALIZED:
                 return StatusCode::NOT_INITIALIZED;
             case autopilot::hal::HALResult::ERROR_INVALID_PARAMETER:
                 return StatusCode::INVALID_PARAMETER;
             case autopilot::hal::HALResult::ERROR_BUSY:
-                return StatusCode::BUFFER_FULL;
+                return StatusCode::ERROR_GENERAL;
             case autopilot::hal::HALResult::ERROR_SELF_TEST_FAILED:
-                return StatusCode::FAULT_DETECTED;
+                return StatusCode::WARNING;
             case autopilot::hal::HALResult::ERROR_NO_DATA:
-                return StatusCode::TIMEOUT;
+                return StatusCode::ERROR_TIMEOUT;
             default:
-                return StatusCode::INTERNAL_ERROR;
+                return StatusCode::ERROR_GENERAL;
         }
     }
 
@@ -320,7 +320,7 @@ public:
         hal_driver_ = autopilot::hal::ProductionARINC629HALFactory::create_production_arinc629_hal(
             hal_config_);
         if (!hal_driver_) {
-            return StatusCode::INTERNAL_ERROR;
+            return StatusCode::ERROR_GENERAL;
         }
 
         // Initialize the HAL driver
@@ -345,7 +345,7 @@ public:
         }
 
         initialized_ = true;
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
 
     StatusCode shutdown() override {
@@ -362,7 +362,7 @@ public:
         }
 
         initialized_ = false;
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
 
     StatusCode transmitMessage(const ARINC629Message& message) override {
@@ -390,7 +390,7 @@ public:
                 if (hal_driver_->is_message_available()) {
                     auto result = hal_driver_->receive_message(message);
                     if (result == autopilot::hal::HALResult::SUCCESS) {
-                        return StatusCode::OK;
+                        return StatusCode::SUCCESS;
                     }
                     return statusCodeFromHal(result);
                 }
@@ -398,7 +398,7 @@ public:
 
             auto elapsed = std::chrono::steady_clock::now() - start;
             if (elapsed >= timeout) {
-                return StatusCode::TIMEOUT;
+                return StatusCode::ERROR_TIMEOUT;
             }
 
             std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -618,7 +618,7 @@ StatusCode ARINC629Interface::initialize() {
     }
     
     StatusCode status = hardware_->initialize(config_);
-    if (status != StatusCode::OK) {
+    if (status != StatusCode::SUCCESS) {
         return status;
     }
     
@@ -631,13 +631,13 @@ StatusCode ARINC629Interface::initialize() {
         monitor_thread_ = std::thread(&ARINC629Interface::monitorThreadFunction, this);
     } catch (const std::exception& e) {
         hardware_->shutdown();
-        return StatusCode::INTERNAL_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     initialized_.store(true);
     logComplianceEvent("ARINC 629 interface initialized - DO-178C DAL B compliance active");
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::shutdown() {
@@ -661,7 +661,7 @@ StatusCode ARINC629Interface::shutdown() {
     
     logComplianceEvent("ARINC 629 interface shutdown");
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::transmitMessage(const ARINC629Message& message) {
@@ -676,14 +676,14 @@ StatusCode ARINC629Interface::transmitMessage(const ARINC629Message& message) {
     
     std::unique_lock<std::mutex> lock(tx_mutex_);
     if (tx_buffer_.size() >= config_.tx_buffer_size) {
-        return StatusCode::BUFFER_FULL;
+        return StatusCode::ERROR_GENERAL;
     }
     
     tx_buffer_.push(message);
     lock.unlock();
     
     tx_cv_.notify_one();
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::receiveMessage(ARINC629Message& message, 
@@ -699,11 +699,11 @@ StatusCode ARINC629Interface::receiveMessage(ARINC629Message& message,
             return !rx_buffer_.empty() || shutdown_requested_.load(); 
         })) {
             if (shutdown_requested_.load()) {
-                return StatusCode::SHUTDOWN_REQUESTED;
+                return StatusCode::SUCCESS;
             }
         } else {
             updatePerformanceMetrics(false, "timeout");
-            return StatusCode::TIMEOUT;
+            return StatusCode::ERROR_TIMEOUT;
         }
     }
     
@@ -711,7 +711,7 @@ StatusCode ARINC629Interface::receiveMessage(ARINC629Message& message,
     rx_buffer_.pop();
     
     updatePerformanceMetrics(true);
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::registerMessageHandler(ARINC629MessageID message_id, 
@@ -721,7 +721,7 @@ StatusCode ARINC629Interface::registerMessageHandler(ARINC629MessageID message_i
     
     logComplianceEvent("Message handler registered for ID " + 
                       std::to_string(static_cast<uint16_t>(message_id)));
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::unregisterMessageHandler(ARINC629MessageID message_id) {
@@ -731,7 +731,7 @@ StatusCode ARINC629Interface::unregisterMessageHandler(ARINC629MessageID message
         message_handlers_.erase(it);
         logComplianceEvent("Message handler unregistered for ID " + 
                           std::to_string(static_cast<uint16_t>(message_id)));
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     return StatusCode::NOT_FOUND;
 }
@@ -751,21 +751,21 @@ StatusCode ARINC629Interface::addScheduledMessage(const ARINC629ScheduleEntry& e
     message_scheduler_->addScheduledMessage(entry);
     logComplianceEvent("Scheduled message added for ID " + 
                       std::to_string(static_cast<uint16_t>(entry.message_id)));
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::removeScheduledMessage(ARINC629MessageID message_id) {
     message_scheduler_->removeScheduledMessage(message_id);
     logComplianceEvent("Scheduled message removed for ID " + 
                       std::to_string(static_cast<uint16_t>(message_id)));
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::enableScheduledMessage(ARINC629MessageID message_id, bool enable) {
     message_scheduler_->enableMessage(message_id, enable);
     logComplianceEvent("Scheduled message " + std::string(enable ? "enabled" : "disabled") + 
                       " for ID " + std::to_string(static_cast<uint16_t>(message_id)));
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::updateMessagePeriod(ARINC629MessageID message_id, 
@@ -773,7 +773,7 @@ StatusCode ARINC629Interface::updateMessagePeriod(ARINC629MessageID message_id,
     message_scheduler_->updateMessagePeriod(message_id, new_period);
     logComplianceEvent("Message period updated for ID " + 
                       std::to_string(static_cast<uint16_t>(message_id)));
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::transmitFlightControlData(const AircraftState& state) {
@@ -828,13 +828,13 @@ StatusCode ARINC629Interface::runBuiltInTest() {
     }
     
     StatusCode status = hardware_->runBuiltInTest();
-    if (status != StatusCode::OK) {
+    if (status != StatusCode::SUCCESS) {
         std::lock_guard<std::mutex> lock(fault_mutex_);
         active_faults_.push_back("Built-in test failed");
     }
     
-    logComplianceEvent("Built-in test executed - Status: " + 
-                      (status == StatusCode::OK ? "PASS" : "FAIL"));
+    logComplianceEvent(std::string("Built-in test executed - Status: ") +
+                      (status == StatusCode::SUCCESS ? "PASS" : "FAIL"));
     
     return status;
 }
@@ -848,11 +848,11 @@ StatusCode ARINC629Interface::runCollisionDetectionTest() {
     if (collision_detected) {
         std::lock_guard<std::mutex> lock(fault_mutex_);
         active_faults_.push_back("Collision detection test failed");
-        return StatusCode::INTERNAL_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     logComplianceEvent("Collision detection test passed");
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC629Interface::runTimingValidationTest() {
@@ -864,11 +864,11 @@ StatusCode ARINC629Interface::runTimingValidationTest() {
     if (!timing_valid) {
         std::lock_guard<std::mutex> lock(fault_mutex_);
         active_faults_.push_back("Timing validation test failed");
-        return StatusCode::INTERNAL_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     logComplianceEvent("Timing validation test passed");
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 bool ARINC629Interface::isHealthy() const {
@@ -899,7 +899,7 @@ StatusCode ARINC629Interface::detectFaults() {
         active_faults_.push_back("Redundancy check failed");
     }
     
-    return active_faults_.empty() ? StatusCode::OK : StatusCode::FAULT_DETECTED;
+    return active_faults_.empty() ? StatusCode::SUCCESS : StatusCode::WARNING;
 }
 
 std::vector<std::string> ARINC629Interface::getActiveFaults() const {
@@ -944,10 +944,10 @@ StatusCode ARINC629Interface::generateComplianceReport() const {
     if (report_file.is_open()) {
         report_file << report.str();
         report_file.close();
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
-    return StatusCode::INTERNAL_ERROR;
+    return StatusCode::ERROR_GENERAL;
 }
 
 void ARINC629Interface::receiveThreadFunction() {
@@ -955,9 +955,9 @@ void ARINC629Interface::receiveThreadFunction() {
         ARINC629Message message;
         StatusCode status = hardware_->receiveMessage(message, config_.message_timeout);
         
-        if (status == StatusCode::OK) {
+        if (status == StatusCode::SUCCESS) {
             processReceivedMessage(message);
-        } else if (status == StatusCode::TIMEOUT) {
+        } else if (status == StatusCode::ERROR_TIMEOUT) {
             continue;
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
@@ -986,7 +986,7 @@ void ARINC629Interface::transmitThreadFunction() {
                 transmission_time)) {
                 
                 StatusCode status = hardware_->transmitMessage(message);
-                updatePerformanceMetrics(status == StatusCode::OK);
+                updatePerformanceMetrics(status == StatusCode::SUCCESS);
                 updateBusUtilization(message);
                 
                 bus_arbitrator_->releaseBusAccess();

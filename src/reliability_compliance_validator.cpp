@@ -106,13 +106,13 @@ std::vector<ComplianceRequirement> ReliabilityComplianceValidator::getRequiremen
 // Component DAL assignment
 StatusCode ReliabilityComplianceValidator::assignComponentDAL(
     const std::string& component_type,
-    DevelopmentAssuranceLevel dal) {
+    DesignAssuranceLevel dal) {
 
     component_dal_assignments_[component_type] = dal;
     return StatusCode::SUCCESS;
 }
 
-DevelopmentAssuranceLevel ReliabilityComplianceValidator::getComponentDAL(
+DesignAssuranceLevel ReliabilityComplianceValidator::getComponentDAL(
     const std::string& component_type) const {
 
     auto it = component_dal_assignments_.find(component_type);
@@ -120,7 +120,7 @@ DevelopmentAssuranceLevel ReliabilityComplianceValidator::getComponentDAL(
         return it->second;
     }
 
-    return DevelopmentAssuranceLevel::DAL_A;  // Default to most stringent
+    return DesignAssuranceLevel::DAL_A;  // Default to most stringent
 }
 
 // Compliance validation
@@ -854,16 +854,16 @@ void ReliabilityComplianceValidator::setComplianceAlertCallback(
 
 // Private helper methods
 double ReliabilityComplianceValidator::getMaxFailureRateForDAL(
-    DevelopmentAssuranceLevel dal) const {
+    DesignAssuranceLevel dal) const {
 
     switch (dal) {
-        case DevelopmentAssuranceLevel::DAL_A:
+        case DesignAssuranceLevel::DAL_A:
             return 1.0;      // 1 failure per million hours (catastrophic)
-        case DevelopmentAssuranceLevel::DAL_B:
+        case DesignAssuranceLevel::DAL_B:
             return 100.0;    // 100 failures per million hours (hazardous)
-        case DevelopmentAssuranceLevel::DAL_C:
+        case DesignAssuranceLevel::DAL_C:
             return 10000.0;  // 10,000 failures per million hours (major)
-        case DevelopmentAssuranceLevel::DAL_D:
+        case DesignAssuranceLevel::DAL_D:
             return 1000000.0;
         default:
             return 1.0;
@@ -871,16 +871,16 @@ double ReliabilityComplianceValidator::getMaxFailureRateForDAL(
 }
 
 uint64_t ReliabilityComplianceValidator::getMinimumHoursForDAL(
-    DevelopmentAssuranceLevel dal) const {
+    DesignAssuranceLevel dal) const {
 
     switch (dal) {
-        case DevelopmentAssuranceLevel::DAL_A:
+        case DesignAssuranceLevel::DAL_A:
             return hoursToMilliseconds(10000.0);  // 10,000 hours for DAL A
-        case DevelopmentAssuranceLevel::DAL_B:
+        case DesignAssuranceLevel::DAL_B:
             return hoursToMilliseconds(5000.0);   // 5,000 hours for DAL B
-        case DevelopmentAssuranceLevel::DAL_C:
+        case DesignAssuranceLevel::DAL_C:
             return hoursToMilliseconds(2000.0);   // 2,000 hours for DAL C
-        case DevelopmentAssuranceLevel::DAL_D:
+        case DesignAssuranceLevel::DAL_D:
             return hoursToMilliseconds(1000.0);
         default:
             return hoursToMilliseconds(10000.0);
@@ -888,14 +888,14 @@ uint64_t ReliabilityComplianceValidator::getMinimumHoursForDAL(
 }
 
 double ReliabilityComplianceValidator::getMinimumMTBFForDAL(
-    DevelopmentAssuranceLevel dal) const {
+    DesignAssuranceLevel dal) const {
 
     switch (dal) {
-        case DevelopmentAssuranceLevel::DAL_A:
+        case DesignAssuranceLevel::DAL_A:
             return 1000000.0;  // 1 million hours MTBF
-        case DevelopmentAssuranceLevel::DAL_B:
+        case DesignAssuranceLevel::DAL_B:
             return 10000.0;
-        case DevelopmentAssuranceLevel::DAL_C:
+        case DesignAssuranceLevel::DAL_C:
             return 1000.0;
         default:
             return 1000000.0;
@@ -903,14 +903,14 @@ double ReliabilityComplianceValidator::getMinimumMTBFForDAL(
 }
 
 double ReliabilityComplianceValidator::getMinimumReliabilityForDAL(
-    DevelopmentAssuranceLevel dal) const {
+    DesignAssuranceLevel dal) const {
 
     switch (dal) {
-        case DevelopmentAssuranceLevel::DAL_A:
+        case DesignAssuranceLevel::DAL_A:
             return 0.99999;  // 99.999% reliability
-        case DevelopmentAssuranceLevel::DAL_B:
+        case DesignAssuranceLevel::DAL_B:
             return 0.9999;   // 99.99% reliability
-        case DevelopmentAssuranceLevel::DAL_C:
+        case DesignAssuranceLevel::DAL_C:
             return 0.999;    // 99.9% reliability
         default:
             return 0.99999;
@@ -918,7 +918,7 @@ double ReliabilityComplianceValidator::getMinimumReliabilityForDAL(
 }
 
 std::string ReliabilityComplianceValidator::dalToString(
-    DevelopmentAssuranceLevel dal) const {
+    DesignAssuranceLevel dal) const {
 
     return developmentAssuranceLevelToString(dal);
 }
@@ -931,7 +931,7 @@ std::string ReliabilityComplianceValidator::standardToString(
 
 bool ReliabilityComplianceValidator::validateAgainstDAL(
     const std::string& component_type,
-    DevelopmentAssuranceLevel dal) const {
+    DesignAssuranceLevel dal) const {
 
     ComponentComplianceAssessment assessment = assessComponentCompliance(component_type);
     return assessment.all_requirements_met;
@@ -975,13 +975,13 @@ std::string certificationStandardToString(CertificationStandard standard) {
     }
 }
 
-std::string developmentAssuranceLevelToString(DevelopmentAssuranceLevel dal) {
+std::string developmentAssuranceLevelToString(DesignAssuranceLevel dal) {
     switch (dal) {
-        case DevelopmentAssuranceLevel::DAL_A: return "DAL A";
-        case DevelopmentAssuranceLevel::DAL_B: return "DAL B";
-        case DevelopmentAssuranceLevel::DAL_C: return "DAL C";
-        case DevelopmentAssuranceLevel::DAL_D: return "DAL D";
-        case DevelopmentAssuranceLevel::DAL_E: return "DAL E";
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
         default: return "UNKNOWN";
     }
 }

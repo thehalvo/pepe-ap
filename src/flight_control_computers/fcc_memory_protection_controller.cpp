@@ -52,7 +52,7 @@ StatusCode FCCMemoryProtectionController::initialize(
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "DR-FCC-05: MPU initialization failed with result: " +
                      std::to_string(static_cast<int>(result)));
-        return StatusCode::HARDWARE_ERROR;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     // Clear any existing regions
@@ -95,14 +95,14 @@ StatusCode FCCMemoryProtectionController::enable() {
         if (result != autopilot::hal::HALResult::SUCCESS) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "DR-FCC-05: Failed to configure region: " + region.name);
-            return StatusCode::HARDWARE_ERROR;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         result = mpu_->enable_region(region.region_number);
         if (result != autopilot::hal::HALResult::SUCCESS) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "DR-FCC-05: Failed to enable region: " + region.name);
-            return StatusCode::HARDWARE_ERROR;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
     }
 
@@ -111,7 +111,7 @@ StatusCode FCCMemoryProtectionController::enable() {
     if (result != autopilot::hal::HALResult::SUCCESS) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "DR-FCC-05: Failed to enable MPU");
-        return StatusCode::HARDWARE_ERROR;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     protection_enabled_ = true;
@@ -188,14 +188,14 @@ StatusCode FCCMemoryProtectionController::configureRegion(
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "DR-FCC-05: Failed to configure region: " + config.name);
             regions_.pop_back();
-            return StatusCode::HARDWARE_ERROR;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         result = mpu_->enable_region(config.region_number);
         if (result != autopilot::hal::HALResult::SUCCESS) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "DR-FCC-05: Failed to enable region: " + config.name);
-            return StatusCode::HARDWARE_ERROR;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
     }
 

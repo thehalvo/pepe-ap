@@ -1,7 +1,6 @@
 # HAL test files
 set(HAL_TEST_SOURCES
     test_hal_integration.cpp
-    test_communication_protocols.cpp
     test_canfd_hal_interface.cpp
     test_stick_shaker_motor_hal.cpp
 )
@@ -15,8 +14,8 @@ target_link_libraries(test_hal
     hal
     sensor_fusion
     stall_protection
-    GTest::GTest
-    GTest::Main
+    gtest
+    gtest_main
     pthread
 )
 

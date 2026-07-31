@@ -1,6 +1,7 @@
 #include "timing_requirements_verification.h"
-#include "logging.h"
-#include "performance_metrics_manager.h"
+#include "logger.h"
+#include "certification.h"
+#include "performance_metrics.h"
 #include "certification_test_framework.h"
 #include <iostream>
 #include <fstream>
@@ -19,7 +20,7 @@ TimingRequirementsVerification::TimingRequirementsVerification()
       mode_monitoring_enabled_(true),
       override_monitoring_enabled_(true) {
 
-    evidence_collector_ = std::make_unique<TimingCertificationEvidence>(CertificationLevel::DAL_A);
+    evidence_collector_ = std::make_shared<TimingCertificationEvidence>(CertificationLevel::DAL_A);
     realtime_monitor_ = std::make_unique<RealTimeTimingMonitor>(evidence_collector_);
 
     // Register critical timing constraints
@@ -407,7 +408,7 @@ void TimingRequirementsVerification::recordModeRequest(AutopilotMode mode,
 
     realtime_monitor_->recordEvent("MODE_REQUEST_" + std::to_string(static_cast<int>(mode)), timestamp);
 
-    ModeEngagementRequest request = {
+    TimingModeEngagementRequest request = {
         mode,
         timestamp,
         timestamp + std::chrono::seconds(1), // 1 second deadline
@@ -492,9 +493,9 @@ TimingMeasurementResult TimingRequirementsVerification::getModeEngagementTiming(
     };
 }
 
-std::vector<ModeEngagementRequest> TimingRequirementsVerification::getModeQueue() const {
+std::vector<TimingModeEngagementRequest> TimingRequirementsVerification::getModeQueue() const {
     std::lock_guard<std::mutex> lock(measurement_mutex_);
-    return std::vector<ModeEngagementRequest>(mode_queue_.begin(), mode_queue_.end());
+    return std::vector<TimingModeEngagementRequest>(mode_queue_.begin(), mode_queue_.end());
 }
 
 // Pilot Override Detection

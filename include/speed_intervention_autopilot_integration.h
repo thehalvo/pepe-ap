@@ -104,11 +104,7 @@ public:
      */
     StatusCode setFMSSpeed(Knots speed);
     
-    /**
-     * @brief Get integration status
-     * @return Integration status structure
-     */
-    struct IntegrationStatus {
+    struct IntegrationStatusData {
         bool active;
         SpeedAutopilotMode speed_mode;
         AutopilotMode base_mode;
@@ -117,7 +113,13 @@ public:
         double blend_factor;
         bool protection_override;
         std::chrono::steady_clock::time_point last_update;
-    } getStatus() const;
+    };
+
+    /**
+     * @brief Get integration status
+     * @return Integration status structure
+     */
+    IntegrationStatusData getStatus() const;
 
 private:
     /**

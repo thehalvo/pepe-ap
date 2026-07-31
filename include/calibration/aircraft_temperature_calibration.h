@@ -229,6 +229,15 @@ public:
      */
     StatusCode validateCalibrationIntegrity();
 
+    static std::vector<TemperatureCoefficients::LookupPoint>
+        createPitotStaticLookupTable(AircraftType type, SensorInstallationPosition pos);
+    static std::vector<TemperatureCoefficients::LookupPoint>
+        createAoALookupTable(AircraftType type);
+    static std::vector<TemperatureCoefficients::LookupPoint>
+        createGyroLookupTable(AircraftType type);
+    static std::vector<TemperatureCoefficients::LookupPoint>
+        createAccelerometerLookupTable(AircraftType type);
+
 private:
     AircraftType current_aircraft_type_;
     AircraftCalibrationDataSet calibration_data_;
@@ -239,15 +248,6 @@ private:
     void loadDefaultRegionalJetCalibration();
     void loadDefaultBusinessJetCalibration();
     void loadDefaultCommuterCalibration();
-
-    static std::vector<TemperatureCoefficients::LookupPoint>
-        createPitotStaticLookupTable(AircraftType type, SensorInstallationPosition pos);
-    static std::vector<TemperatureCoefficients::LookupPoint>
-        createAoALookupTable(AircraftType type);
-    static std::vector<TemperatureCoefficients::LookupPoint>
-        createGyroLookupTable(AircraftType type);
-    static std::vector<TemperatureCoefficients::LookupPoint>
-        createAccelerometerLookupTable(AircraftType type);
 };
 
 /**

@@ -634,7 +634,7 @@ void CascadingSensorFailureProcedures::registerAltitudeFailureProcedures() {
         "Last known good as final fallback for short duration.";
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.6;
     proc.max_time_on_analytical_ms = 60000.0;
     proc.allow_last_known_good = true;
@@ -689,7 +689,7 @@ void CascadingSensorFailureProcedures::registerAttitudeFailureProcedures() {
         "for degraded attitude estimation. Cross channel as backup.";
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.7;  // Higher threshold for attitude
     proc.max_time_on_analytical_ms = 30000.0;  // Shorter time limit for attitude
     proc.allow_last_known_good = false;  // Do not use frozen attitude data
@@ -863,7 +863,7 @@ bool CascadingSensorFailureProcedures::getAnalyticalEstimate(
         case CriticalSensorType::AOA: {
             // Estimate AoA from flight path
             auto result = analytical_models_->estimateAoAFromFlightPath(
-                state.pitch,
+                state.attitude.pitch,
                 std::atan2(state.vertical_speed, state.airspeed * 0.514444) * 57.2958,
                 state.vertical_speed,
                 state.airspeed * 0.514444
@@ -879,10 +879,10 @@ bool CascadingSensorFailureProcedures::getAnalyticalEstimate(
 
         case CriticalSensorType::AIRSPEED: {
             auto result = analytical_models_->estimateAirspeedFromPressure(
-                sensor_data.altitude * 100.0 + 101325.0,  // Approximate static pressure
-                sensor_data.altitude * 100.0 + 101325.0 + 500.0,  // Approximate total
-                288.15 - 0.0065 * sensor_data.altitude,
-                sensor_data.altitude
+                sensor_data.altitude_ft * 100.0 + 101325.0,  // Approximate static pressure
+                sensor_data.altitude_ft * 100.0 + 101325.0 + 500.0,  // Approximate total
+                288.15 - 0.0065 * sensor_data.altitude_ft,
+                sensor_data.altitude_ft
             );
             if (result.is_valid) {
                 estimate = result.value;
@@ -895,9 +895,9 @@ bool CascadingSensorFailureProcedures::getAnalyticalEstimate(
 
         case CriticalSensorType::ALTITUDE: {
             auto result = analytical_models_->estimateAltitudeFromPressure(
-                101325.0 * std::pow(1.0 - 0.0065 * sensor_data.altitude / 288.15, 5.256),
+                101325.0 * std::pow(1.0 - 0.0065 * sensor_data.altitude_ft / 288.15, 5.256),
                 101325.0,
-                288.15 - 0.0065 * sensor_data.altitude
+                288.15 - 0.0065 * sensor_data.altitude_ft
             );
             if (result.is_valid) {
                 estimate = result.value;
@@ -1036,7 +1036,7 @@ FallbackProcedure AoACascadingFailureProcedureBuilder::buildPrimarySecondaryFail
 
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.6;
     proc.max_time_on_analytical_ms = 60000.0;
     proc.allow_last_known_good = true;
@@ -1071,7 +1071,7 @@ FallbackProcedure AoACascadingFailureProcedureBuilder::buildPrimaryTertiaryFailu
 
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.6;
     proc.max_time_on_analytical_ms = 60000.0;
     proc.allow_last_known_good = true;
@@ -1106,7 +1106,7 @@ FallbackProcedure AoACascadingFailureProcedureBuilder::buildSecondaryTertiaryFai
 
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.6;
     proc.max_time_on_analytical_ms = 60000.0;
     proc.allow_last_known_good = true;
@@ -1147,7 +1147,7 @@ FallbackProcedure AoACascadingFailureProcedureBuilder::buildAllSensorsFailure() 
 
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.4;  // Lower threshold for emergency
     proc.max_time_on_analytical_ms = 120000.0;  // Longer allowed time in emergency
     proc.allow_last_known_good = true;
@@ -1182,7 +1182,7 @@ FallbackProcedure AoACascadingFailureProcedureBuilder::buildPrimaryFailedSeconda
 
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.5;
     proc.max_time_on_analytical_ms = 60000.0;
     proc.allow_last_known_good = true;
@@ -1221,7 +1221,7 @@ FallbackProcedure AirspeedCascadingFailureProcedureBuilder::buildDualPitotFailur
 
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.6;
     proc.max_time_on_analytical_ms = 60000.0;
     proc.allow_last_known_good = true;
@@ -1260,7 +1260,7 @@ FallbackProcedure AirspeedCascadingFailureProcedureBuilder::buildCompletePitotSt
 
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.4;
     proc.max_time_on_analytical_ms = 180000.0;  // 3 minutes for airspeed
     proc.allow_last_known_good = true;
@@ -1297,7 +1297,7 @@ FallbackProcedure AirspeedCascadingFailureProcedureBuilder::buildFrozenPitotCond
 
     proc.max_execution_time_ms = 200.0;
     proc.requires_pilot_notification = true;
-    proc.dal_level = DevelopmentAssuranceLevel::A;
+    proc.dal_level = DesignAssuranceLevel::DAL_A;
     proc.min_confidence_threshold = 0.5;
     proc.max_time_on_analytical_ms = 120000.0;
     proc.allow_last_known_good = false;  // Do not use last known good for frozen pitot

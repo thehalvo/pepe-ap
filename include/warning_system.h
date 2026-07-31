@@ -3,7 +3,6 @@
 
 #include "ap_types.h"
 #include "error_management.h"
-#include "visualization.h"
 #include <chrono>
 #include <memory>
 #include <string>
@@ -13,6 +12,8 @@
 #include <functional>
 
 namespace ap {
+
+class VisualizationManager;
 
 /**
  * @brief Warning priority levels
@@ -424,6 +425,9 @@ private:
  * @return Unique pointer to a warning system instance
  */
 std::unique_ptr<WarningSystem> createWarningSystem();
+
+std::string warningPriorityToString(WarningPriority priority);
+std::string warningTypeToString(WarningType type);
 
 } // namespace ap
 

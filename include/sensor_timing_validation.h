@@ -3,7 +3,6 @@
 
 #include "ap_types.h"
 #include "timing_validation.h"
-#include "sensor_interface.h"
 #include <chrono>
 #include <memory>
 #include <mutex>

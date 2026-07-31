@@ -150,7 +150,7 @@ public:
                                                       double roll_rate_deg_s,
                                                       double yaw_rate_deg_s,
                                                       double dt_s,
-                                                      const AttitudeData& previous_attitude);
+                                                      const ap::Attitude& previous_attitude);
     
     /**
      * @brief Estimate angle of attack from flight dynamics

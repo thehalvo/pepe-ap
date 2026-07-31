@@ -68,31 +68,31 @@ StatusCode WindshearEscapeGuidance::initialize() {
         
         // Verify system integration
         if (!fcc_) {
-            LOG_WARNING(name_ + ": No Flight Control Computer connected");
+            Logger::warning(name_ + ": No Flight Control Computer connected");
         }
         if (!afd_) {
-            LOG_WARNING(name_ + ": No Autopilot Flight Director connected");
+            Logger::warning(name_ + ": No Autopilot Flight Director connected");
         }
         if (!fep_) {
-            LOG_WARNING(name_ + ": No Flight Envelope Protection connected");
+            Logger::warning(name_ + ": No Flight Envelope Protection connected");
         }
         if (!sps_) {
-            LOG_WARNING(name_ + ": No Stall Protection System connected");
+            Logger::warning(name_ + ": No Stall Protection System connected");
         }
         
         initialized_ = true;
-        LOG_INFO(name_ + ": Initialization complete");
+        Logger::info(name_ + ": Initialization complete");
         
         // Run initial self-test
         if (!runBuiltInTest()) {
-            LOG_WARNING(name_ + ": Built-in test failed during initialization");
+            Logger::warning(name_ + ": Built-in test failed during initialization");
         }
         
         return StatusCode::OK;
         
     } catch (const std::exception& e) {
-        LOG_ERROR(name_ + ": Initialization failed: " + std::string(e.what()));
-        return StatusCode::ERROR_INTERNAL;
+        Logger::error(name_ + ": Initialization failed: " + std::string(e.what()));
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -141,7 +141,7 @@ StatusCode WindshearEscapeGuidance::update(const AircraftState& aircraft_state,
         auto update_duration = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - start_time);
         if (update_duration.count() > (1000000.0 / config_.max_guidance_update_rate_hz)) {
-            LOG_WARNING(name_ + ": Update exceeded timing requirement: " + 
+            Logger::warning(name_ + ": Update exceeded timing requirement: " + 
                        std::to_string(update_duration.count()) + " us");
             performance_metrics_.timing_requirements_met = false;
         }
@@ -149,8 +149,8 @@ StatusCode WindshearEscapeGuidance::update(const AircraftState& aircraft_state,
         return StatusCode::OK;
         
     } catch (const std::exception& e) {
-        LOG_ERROR(name_ + ": Update failed: " + std::string(e.what()));
-        return StatusCode::ERROR_INTERNAL;
+        Logger::error(name_ + ": Update failed: " + std::string(e.what()));
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -244,8 +244,9 @@ void WindshearEscapeGuidance::setAutomaticAutopilotEngagement(bool enabled) {
 
 WindshearEscapePerformanceMetrics WindshearEscapeGuidance::getPerformanceMetrics() const {
     std::lock_guard<std::mutex> lock(status_mutex_);
-    performance_metrics_.last_update = std::chrono::steady_clock::now();
-    return performance_metrics_;
+    auto metrics = performance_metrics_;
+    metrics.last_update = std::chrono::steady_clock::now();
+    return metrics;
 }
 
 bool WindshearEscapeGuidance::validateTimingRequirements() const {
@@ -278,7 +279,7 @@ bool WindshearEscapeGuidance::validateTimingRequirements() const {
 }
 
 bool WindshearEscapeGuidance::runBuiltInTest() {
-    LOG_INFO(name_ + ": Running built-in test");
+    Logger::info(name_ + ": Running built-in test");
     
     try {
         // Test detection logic with simulated windshear
@@ -289,7 +290,7 @@ bool WindshearEscapeGuidance::runBuiltInTest() {
         
         WindshearSeverity detected = processWindshearDetection(test_data);
         if (detected != WindshearSeverity::WARNING) {
-            LOG_ERROR(name_ + ": BIT failed - detection logic error");
+            Logger::error(name_ + ": BIT failed - detection logic error");
             return false;
         }
         
@@ -301,20 +302,20 @@ bool WindshearEscapeGuidance::runBuiltInTest() {
         
         ControlCommands test_commands = calculateEscapeCommands(test_state);
         if (test_commands.elevator >= 0.0) { // Should command pitch up
-            LOG_ERROR(name_ + ": BIT failed - command generation error");
+            Logger::error(name_ + ": BIT failed - command generation error");
             return false;
         }
         
         // Test timing validation
         if (!validateTimingRequirements()) {
-            LOG_WARNING(name_ + ": BIT warning - timing requirements not met");
+            Logger::warning(name_ + ": BIT warning - timing requirements not met");
         }
         
-        LOG_INFO(name_ + ": Built-in test passed");
+        Logger::info(name_ + ": Built-in test passed");
         return true;
         
     } catch (const std::exception& e) {
-        LOG_ERROR(name_ + ": BIT failed with exception: " + std::string(e.what()));
+        Logger::error(name_ + ": BIT failed with exception: " + std::string(e.what()));
         return false;
     }
 }
@@ -360,7 +361,7 @@ StatusCode WindshearEscapeGuidance::forceActivationForTesting(WindshearSeverity 
     
     std::lock_guard<std::mutex> lock(status_mutex_);
     
-    LOG_WARNING(name_ + ": Forcing windshear escape activation for testing");
+    Logger::warning(name_ + ": Forcing windshear escape activation for testing");
     test_mode_active_ = true;
     current_severity_ = severity;
     
@@ -375,7 +376,7 @@ StatusCode WindshearEscapeGuidance::forceActivationForTesting(WindshearSeverity 
 StatusCode WindshearEscapeGuidance::reset() {
     std::lock_guard<std::mutex> lock(status_mutex_);
     
-    LOG_INFO(name_ + ": Resetting windshear escape guidance");
+    Logger::info(name_ + ": Resetting windshear escape guidance");
     
     // Reset escape status
     escape_status_.current_phase = WindshearEscapePhase::INACTIVE;
@@ -406,7 +407,7 @@ StatusCode WindshearEscapeGuidance::reset() {
 
 WindshearSeverity WindshearEscapeGuidance::processWindshearDetection(const SensorData& sensor_data) {
     // Primary detection from windshear sensors
-    WindshearSeverity primary_severity = sensor_data.windshear_detection.severity;
+    WindshearSeverity primary_severity = static_cast<WindshearSeverity>(sensor_data.windshear_detection.severity);
     
     // Secondary detection from weather radar if available
     WindshearSeverity radar_severity = WindshearSeverity::NO_WINDSHEAR;
@@ -447,7 +448,7 @@ bool WindshearEscapeGuidance::evaluateEscapeInitiation(WindshearSeverity severit
     // - Takeoff (below 1500 ft AGL)
     // - Approach/Landing (below 1500 ft AGL)
     // - Low altitude flight
-    if (aircraft_state.altitude_agl > 1500.0) {
+    if (aircraft_state.altitude > 1500.0) {
         // Less critical at higher altitudes but still important
         if (severity < WindshearSeverity::CRITICAL) {
             return false;
@@ -655,7 +656,7 @@ ControlCommands WindshearEscapeGuidance::calculateEscapeCommands(const AircraftS
     return commands;
 }
 
-ControlCommands WindshearEscapeGuidance::executeDetectionPhase(const AircraftState& aircraft_state) {
+ControlCommands WindshearEscapeGuidance::executeDetectionPhase(const AircraftState& aircraft_state) const {
     ControlCommands commands;
     
     // Maintain current flight path during detection
@@ -667,7 +668,7 @@ ControlCommands WindshearEscapeGuidance::executeDetectionPhase(const AircraftSta
     return commands;
 }
 
-ControlCommands WindshearEscapeGuidance::executeInitialRecoveryPhase(const AircraftState& aircraft_state) {
+ControlCommands WindshearEscapeGuidance::executeInitialRecoveryPhase(const AircraftState& aircraft_state) const {
     ControlCommands commands;
     
     // Maximum thrust
@@ -675,14 +676,14 @@ ControlCommands WindshearEscapeGuidance::executeInitialRecoveryPhase(const Aircr
     
     // Aggressive pitch up to maximize climb
     double target_pitch = std::min(config_.max_pitch_angle_deg, 
-                                  aircraft_state.pitch + config_.target_pitch_rate_dps * 0.02); // 50Hz update
+                                  aircraft_state.attitude.pitch + config_.target_pitch_rate_dps * 0.02); // 50Hz update
     
     // Calculate elevator command for target pitch
-    double pitch_error = target_pitch - aircraft_state.pitch;
+    double pitch_error = target_pitch - aircraft_state.attitude.pitch;
     commands.elevator = -0.8 * (pitch_error / 10.0); // Negative for pitch up, scaled command
     
     // Wings level
-    commands.aileron = -0.5 * (aircraft_state.roll / 30.0); // Correct any bank
+    commands.aileron = -0.5 * (aircraft_state.attitude.roll / 30.0); // Correct any bank
     commands.rudder = 0.0; // Coordinated with aileron
     
     // Update status
@@ -695,18 +696,18 @@ ControlCommands WindshearEscapeGuidance::executeInitialRecoveryPhase(const Aircr
     return validateEscapeCommands(commands, aircraft_state);
 }
 
-ControlCommands WindshearEscapeGuidance::executeSustainedEscapePhase(const AircraftState& aircraft_state) {
+ControlCommands WindshearEscapeGuidance::executeSustainedEscapePhase(const AircraftState& aircraft_state) const {
     ControlCommands commands;
     
     // Continue maximum thrust
     commands.throttle = 1.0;
     
     // Maintain target pitch angle
-    double pitch_error = escape_status_.target_pitch_deg - aircraft_state.pitch;
+    double pitch_error = escape_status_.target_pitch_deg - aircraft_state.attitude.pitch;
     commands.elevator = -0.6 * (pitch_error / 10.0); // Slightly less aggressive than initial
     
     // Maintain wings level
-    commands.aileron = -0.5 * (aircraft_state.roll / 30.0);
+    commands.aileron = -0.5 * (aircraft_state.attitude.roll / 30.0);
     commands.rudder = 0.0;
     
     // Coordinate with stall protection if available
@@ -715,7 +716,7 @@ ControlCommands WindshearEscapeGuidance::executeSustainedEscapePhase(const Aircr
         if (adjusted_pitch < escape_status_.target_pitch_deg) {
             // Stall protection is limiting pitch
             const_cast<WindshearEscapeGuidance*>(this)->escape_status_.target_pitch_deg = adjusted_pitch;
-            LOG_WARNING(name_ + ": Pitch limited by stall protection to " + 
+            Logger::warning(name_ + ": Pitch limited by stall protection to " + 
                        std::to_string(adjusted_pitch) + " degrees");
         }
     }
@@ -723,7 +724,7 @@ ControlCommands WindshearEscapeGuidance::executeSustainedEscapePhase(const Aircr
     return validateEscapeCommands(commands, aircraft_state);
 }
 
-ControlCommands WindshearEscapeGuidance::executeAltitudeRecoveryPhase(const AircraftState& aircraft_state) {
+ControlCommands WindshearEscapeGuidance::executeAltitudeRecoveryPhase(const AircraftState& aircraft_state) const {
     ControlCommands commands;
     
     // Reduce to climb thrust
@@ -731,11 +732,11 @@ ControlCommands WindshearEscapeGuidance::executeAltitudeRecoveryPhase(const Airc
     
     // Reduce pitch angle gradually
     double target_pitch = 10.0; // Normal climb pitch
-    double pitch_error = target_pitch - aircraft_state.pitch;
+    double pitch_error = target_pitch - aircraft_state.attitude.pitch;
     commands.elevator = -0.4 * (pitch_error / 10.0);
     
     // Maintain wings level
-    commands.aileron = -0.5 * (aircraft_state.roll / 30.0);
+    commands.aileron = -0.5 * (aircraft_state.attitude.roll / 30.0);
     commands.rudder = 0.0;
     
     const_cast<WindshearEscapeGuidance*>(this)->escape_status_.target_pitch_deg = target_pitch;
@@ -743,7 +744,7 @@ ControlCommands WindshearEscapeGuidance::executeAltitudeRecoveryPhase(const Airc
     return commands;
 }
 
-ControlCommands WindshearEscapeGuidance::executeMonitoringPhase(const AircraftState& aircraft_state) {
+ControlCommands WindshearEscapeGuidance::executeMonitoringPhase(const AircraftState& aircraft_state) const {
     ControlCommands commands;
     
     // Normal climb configuration
@@ -751,7 +752,7 @@ ControlCommands WindshearEscapeGuidance::executeMonitoringPhase(const AircraftSt
     
     // Maintain moderate climb
     double target_pitch = 7.5;
-    double pitch_error = target_pitch - aircraft_state.pitch;
+    double pitch_error = target_pitch - aircraft_state.attitude.pitch;
     commands.elevator = -0.3 * (pitch_error / 10.0);
     
     // Allow normal maneuvering
@@ -772,19 +773,19 @@ void WindshearEscapeGuidance::monitorEscapePerformance(const AircraftState& airc
     escape_status_.minimum_altitude_ft = minimum_altitude_reached_;
     
     // Track maximum pitch angle
-    if (std::abs(aircraft_state.pitch) > performance_metrics_.maximum_pitch_angle_deg) {
-        performance_metrics_.maximum_pitch_angle_deg = std::abs(aircraft_state.pitch);
+    if (std::abs(aircraft_state.attitude.pitch) > performance_metrics_.maximum_pitch_angle_deg) {
+        performance_metrics_.maximum_pitch_angle_deg = std::abs(aircraft_state.attitude.pitch);
     }
     
     // Track maximum bank angle
-    if (std::abs(aircraft_state.roll) > performance_metrics_.maximum_bank_angle_deg) {
-        performance_metrics_.maximum_bank_angle_deg = std::abs(aircraft_state.roll);
+    if (std::abs(aircraft_state.attitude.roll) > performance_metrics_.maximum_bank_angle_deg) {
+        performance_metrics_.maximum_bank_angle_deg = std::abs(aircraft_state.attitude.roll);
     }
     
     // Check performance limits
-    if (aircraft_state.altitude_agl < config_.minimum_escape_altitude_agl) {
-        LOG_CRITICAL(name_ + ": Altitude below minimum escape altitude: " + 
-                    std::to_string(aircraft_state.altitude_agl) + " ft AGL");
+    if (aircraft_state.altitude < config_.minimum_escape_altitude_agl) {
+        Logger::critical(name_ + ": Altitude below minimum escape altitude: " +
+                    std::to_string(aircraft_state.altitude) + " ft AGL");
         performance_metrics_.performance_requirements_met = false;
     }
 }
@@ -793,20 +794,20 @@ void WindshearEscapeGuidance::generateAuralAlerts(WindshearSeverity severity) {
     if (!aural_alerts_ || !config_.enable_automatic_callouts) {
         return;
     }
-    
+
     switch (severity) {
         case WindshearSeverity::CAUTION:
-            aural_alerts_->triggerAlert("WINDSHEAR CAUTION", AlertPriority::CAUTION);
+            aural_alerts_->triggerCustomAlert("WINDSHEAR_CAUTION", AuralAlertPriority::CAUTION, "WINDSHEAR CAUTION");
             break;
-            
+
         case WindshearSeverity::WARNING:
-            aural_alerts_->triggerAlert("WINDSHEAR WINDSHEAR", AlertPriority::WARNING);
+            aural_alerts_->triggerCustomAlert("WINDSHEAR_WARNING", AuralAlertPriority::WARNING, "WINDSHEAR WINDSHEAR");
             break;
-            
+
         case WindshearSeverity::CRITICAL:
-            aural_alerts_->triggerAlert("WINDSHEAR ESCAPE ESCAPE", AlertPriority::CRITICAL);
+            aural_alerts_->triggerCustomAlert("WINDSHEAR_CRITICAL", AuralAlertPriority::CRITICAL, "WINDSHEAR ESCAPE ESCAPE");
             break;
-            
+
         default:
             break;
     }
@@ -867,10 +868,10 @@ void WindshearEscapeGuidance::logEscapeEvent(const std::string& event, Windshear
             break;
     }
     
-    LOG_INFO(name_ + ": " + event + " [Severity: " + severity_str + "]");
+    Logger::info(name_ + ": " + event + " [Severity: " + severity_str + "]");
     
     // Update certification tracker
-    const_cast<CertificationTracker&>(cert_tracker_).recordEvent(
+    const_cast<certification::CertificationTracker&>(cert_tracker_).recordEvent(
         "WindshearEscape", event + " [" + severity_str + "]");
 }
 

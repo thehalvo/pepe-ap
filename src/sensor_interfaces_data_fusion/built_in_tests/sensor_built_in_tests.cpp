@@ -114,7 +114,7 @@ public:
         auto total_duration = std::chrono::steady_clock::now() - start_time;
         double total_duration_ms = std::chrono::duration<double, std::milli>(total_duration).count();
         
-        AP_RECORD_METRIC(MetricType::TEST_DURATION, total_duration_ms, 
+        AP_RECORD_METRIC(MetricType::EXECUTION_TIME, total_duration_ms,
                          MetricUnit::MILLISECONDS, "SensorBIT", "powerOnSelfTest");
         
         // Log summary
@@ -222,20 +222,20 @@ public:
             
             // Check time synchronization if enabled
             auto sync_metrics = sensor_interface.getTimeSyncMetrics();
-            if (sync_metrics.total_sensors_registered > 0) {
-                bool sync_healthy = (sync_metrics.synchronization_errors == 0) && 
-                                   (sync_metrics.max_skew_us < 1000); // 1ms max skew
-                
+            if (sync_metrics.total_sync_operations > 0) {
+                bool sync_healthy = (sync_metrics.failed_sync_operations == 0) &&
+                                   (sync_metrics.max_sync_latency_ms < 1.0);
+
                 if (!sync_healthy) {
                     test_result.result = BITResult::FAIL;
                     test_result.error_message = "Time synchronization issues detected";
                     AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE, test_result.error_message);
                 }
-                
+
                 // Record sync metrics
-                AP_RECORD_METRIC(MetricType::COUNT, sync_metrics.synchronization_errors, 
+                AP_RECORD_METRIC(MetricType::COUNT, static_cast<double>(sync_metrics.failed_sync_operations),
                                  MetricUnit::COUNT, "SensorBIT", "syncErrors");
-                AP_RECORD_METRIC(MetricType::LATENCY, sync_metrics.max_skew_us / 1000.0, 
+                AP_RECORD_METRIC(MetricType::LATENCY, sync_metrics.max_sync_latency_ms,
                                  MetricUnit::MILLISECONDS, "SensorBIT", "maxTimeSkew");
             }
             
@@ -268,7 +268,7 @@ public:
             }
             
             // Record enhanced performance metrics
-            AP_RECORD_METRIC(MetricType::FREQUENCY, perf_metrics.current_update_rate_hz, 
+            AP_RECORD_METRIC(MetricType::THROUGHPUT, perf_metrics.current_update_rate_hz,
                              MetricUnit::HERTZ, "SensorBIT", "currentUpdateRate");
             AP_RECORD_METRIC(MetricType::LATENCY, perf_metrics.max_pipeline_latency_ms, 
                              MetricUnit::MILLISECONDS, "SensorBIT", "maxPipelineLatency");

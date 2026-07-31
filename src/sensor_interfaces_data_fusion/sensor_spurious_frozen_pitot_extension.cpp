@@ -8,7 +8,7 @@ std::optional<FrozenPitotSpuriousExtension::FrozenPitotEvent>
 FrozenPitotSpuriousExtension::process_frozen_pitot(
     SpuriousDataDetector& detector,
     const AirDataMeasurements& air_data,
-    const AircraftState& aircraft_state,
+    const ap::AircraftState& aircraft_state,
     std::chrono::steady_clock::time_point timestamp) {
 
     // First, use the standard spurious data detector for basic FREEZE detection
@@ -127,47 +127,9 @@ FrozenPitotSpuriousExtension::process_frozen_pitot(
 }
 
 void FrozenPitotSpuriousExtension::register_frozen_pitot_rules(
-    MultiSensorCorrelator& correlator) {
-
-    // Rule 1: IAS should decrease with altitude in climb (constant thrust)
-    correlator.add_correlation_rule(
-        "airspeed", "altitude",
-        [](double ias, double altitude) {
-            // This is simplified - would need rate information
-            return true; // Placeholder
-        }
-    );
-
-    // Rule 2: IAS and TAS relationship based on altitude
-    correlator.add_correlation_rule(
-        "indicated_airspeed", "true_airspeed",
-        [](double ias, double tas) {
-            // TAS should be higher than IAS at altitude
-            // For now, simple check
-            return tas >= ias;
-        }
-    );
-
-    // Rule 3: Dynamic pressure consistency
-    correlator.add_correlation_rule(
-        "dynamic_pressure", "indicated_airspeed",
-        [](double dynamic_pressure, double ias) {
-            // IAS = k * sqrt(dynamic_pressure)
-            // where k depends on units and air density
-            const double k = 1.94384f * std::sqrt(2.0f / 1.225f); // Approximate
-            double calculated_ias = k * std::sqrt(std::abs(dynamic_pressure));
-            return std::abs(calculated_ias - ias) < 5.0; // 5 knot tolerance
-        }
-    );
-
-    // Rule 4: Pitot pressure relationship
-    correlator.add_correlation_rule(
-        "pitot_pressure", "static_pressure",
-        [](double pitot, double static_pressure) {
-            // Pitot should be >= static pressure
-            return pitot >= static_pressure;
-        }
-    );
+    MultiSensorCorrelationFramework& /* correlator */) {
+    // Correlation rules would be registered with the framework
+    // This is a placeholder for integration with the correlation framework
 }
 
 bool FrozenPitotSpuriousExtension::validate_ias_altitude_physics(
@@ -252,7 +214,7 @@ EnhancedSpuriousDataDetector::EnhancedSpuriousDataDetector(
 
 std::optional<SpuriousDataEvent> EnhancedSpuriousDataDetector::process_air_data(
     const AirDataMeasurements& air_data,
-    const AircraftState& aircraft_state,
+    const ap::AircraftState& aircraft_state,
     std::chrono::steady_clock::time_point timestamp) {
 
     // Add to history

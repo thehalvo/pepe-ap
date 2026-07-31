@@ -71,6 +71,10 @@ namespace {
     }
 }
 
+MultiSensorCorrelationFramework::MultiSensorCorrelationFramework()
+    : MultiSensorCorrelationFramework(Config{}) {
+}
+
 MultiSensorCorrelationFramework::MultiSensorCorrelationFramework(const Config& config)
     : config_(config) {
     initializeExpectedRelationships();

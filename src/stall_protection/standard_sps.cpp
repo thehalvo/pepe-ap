@@ -9,6 +9,7 @@
 #include "stick_pusher_force_calibration.h"
 #include "sensor_voting_algorithms.h"
 #include "sensor_redundancy.h"
+#include "logger.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -611,7 +612,13 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     auto warning_time = std::chrono::steady_clock::now() - warning_start;
     double warningTimeMs = std::chrono::duration<double, std::milli>(warning_time).count();
     
-    auto pusher_start = std::chrono::steady_clock::now();\n    \n    // Validate stick pusher timing requirement before update\n    bool pusher_timing_valid = validateStickPusherTiming(state);\n    if (!pusher_timing_valid) {\n        std::cout << \"WARNING: Stick pusher timing requirement validation failed\" << std::endl;\n    }
+    auto pusher_start = std::chrono::steady_clock::now();
+
+    // Validate stick pusher timing requirement before update
+    bool pusher_timing_valid = validateStickPusherTiming(state);
+    if (!pusher_timing_valid) {
+        std::cout << "WARNING: Stick pusher timing requirement validation failed" << std::endl;
+    }
     updateStickPusher(state);
     auto pusher_time = std::chrono::steady_clock::now() - pusher_start;
     double pusherTimeMs = std::chrono::duration<double, std::milli>(pusher_time).count();
@@ -1145,7 +1152,99 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
     stick_shaker->update();
 }
 
-bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.1\", \"Validate stick shaker 5-knot margin requirement per Section 5.2\");\n    \n    // Calculate speed margin\n    double speed_margin = airspeed - stall_speed;\n    \n    // Check if margin meets the 5-knot requirement\n    bool meets_requirement = (speed_margin >= 5.0);\n    \n    if (!meets_requirement) {\n        std::cout << \"CERTIFICATION VIOLATION: Stick shaker margin validation failed - \" \n                  << \"Speed margin: \" << speed_margin << \" knots, Required: 5.0 knots\" << std::endl;\n        \n        // Log certification evidence\n        std::cout << \"  Airspeed: \" << airspeed << \" knots\" << std::endl;\n        std::cout << \"  Estimated stall speed: \" << stall_speed << \" knots\" << std::endl;\n        std::cout << \"  Margin deficit: \" << (5.0 - speed_margin) << \" knots\" << std::endl;\n    }\n    \n    return meets_requirement;\n}\n\nbool StandardSPS::validateWarningDuration(const AircraftState& state) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.2\", \"Validate 3-second warning duration requirement before stall\");\n    \n    // Check if we're currently in a warning state\n    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING || \n                             state_ == StallProtectionState::APPROACHING_STALL);\n    \n    if (in_warning_state) {\n        // Start tracking warning duration if not already tracking\n        if (!warning_duration_tracked_) {\n            warning_start_time_ = std::chrono::steady_clock::now();\n            warning_duration_tracked_ = true;\n        }\n        \n        // Calculate how long warning has been active\n        auto current_time = std::chrono::steady_clock::now();\n        double warning_duration_sec = std::chrono::duration<double>(current_time - warning_start_time_).count();\n        \n        // Estimate time to stall based on current trend\n        double estimated_time_to_stall = std::numeric_limits<double>::max();\n        \n        if (predicted_stall_ && predicted_time_to_stall_sec_ < std::numeric_limits<double>::max()) {\n            estimated_time_to_stall = predicted_time_to_stall_sec_;\n        } else if (filtered_aoa_margin_ > 0.0) {\n            // Simple estimation based on AoA trend (if we can calculate it)\n            // For now, use a conservative estimate\n            estimated_time_to_stall = filtered_aoa_margin_ * 2.0; // Rough approximation\n        }\n        \n        // Check if we have at least 3 seconds of warning before estimated stall\n        double remaining_warning_time = estimated_time_to_stall - warning_duration_sec;\n        bool meets_requirement = (remaining_warning_time >= 3.0) || (warning_duration_sec >= 3.0);\n        \n        if (!meets_requirement && estimated_time_to_stall < std::numeric_limits<double>::max()) {\n            std::cout << \"CERTIFICATION WARNING: 3-second warning duration requirement may not be met - \" \n                      << \"Warning duration: \" << warning_duration_sec << \" seconds, \" \n                      << \"Estimated time to stall: \" << estimated_time_to_stall << \" seconds\" << std::endl;\n        }\n        \n        return meets_requirement;\n    } else {\n        // Reset tracking when not in warning state\n        warning_duration_tracked_ = false;\n        return true; // Requirement is met when not in warning state\n    }\n}\n\nbool StandardSPS::validateStickPusherTiming(const AircraftState& state) const {\n    AP_REQUIREMENT_TRACE(\"STALL-2.2\", \"Validate stick pusher 1-second activation timing requirement\");\n    \n    // Check if we're in a critical AoA exceedance condition\n    bool critical_aoa_exceeded = (filtered_aoa_margin_ < protection_margin_);\n    \n    if (critical_aoa_exceeded) {\n        // Start tracking critical AoA exceedance if not already tracking\n        if (!critical_aoa_tracked_) {\n            critical_aoa_start_time_ = std::chrono::steady_clock::now();\n            critical_aoa_tracked_ = true;\n        }\n        \n        // Calculate how long critical AoA has been exceeded\n        auto current_time = std::chrono::steady_clock::now();\n        double exceedance_duration_sec = std::chrono::duration<double>(current_time - critical_aoa_start_time_).count();\n        \n        // Check if stick pusher should be active by now (1-second requirement)\n        bool should_be_active = (exceedance_duration_sec >= 1.0);\n        bool is_active = stick_pusher_.active;\n        \n        // Validate timing requirement\n        bool meets_requirement = true;\n        if (should_be_active && !is_active) {\n            std::cout << \"CERTIFICATION VIOLATION: Stick pusher timing requirement failed - \" \n                      << \"Critical AoA exceeded for \" << exceedance_duration_sec \n                      << \" seconds but pusher not activated (requirement: 1.0 second)\" << std::endl;\n            meets_requirement = false;\n        } else if (is_active && exceedance_duration_sec > 1.5) {\n            // Log if activation took too long (warning, not violation)\n            std::cout << \"CERTIFICATION WARNING: Stick pusher activation delay - \" \n                      << \"Activated after \" << exceedance_duration_sec \n                      << \" seconds (requirement: 1.0 second)\" << std::endl;\n        }\n        \n        return meets_requirement;\n    } else {\n        // Reset tracking when not in critical state\n        critical_aoa_tracked_ = false;\n        return true; // Requirement is met when not in critical state\n    }\n}\n\nvoid StandardSPS::updateStickPusher(const AircraftState& state) {
+bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed) const {
+    AP_REQUIREMENT_TRACE("STALL-2.1", "Validate stick shaker 5 knot margin requirement per Section 5.2");
+
+    double speed_margin = airspeed - stall_speed;
+    bool meets_requirement = (speed_margin >= 5.0);
+
+    if (!meets_requirement) {
+        std::cout << "CERTIFICATION VIOLATION: Stick shaker margin validation failed"
+                  << " Speed margin: " << speed_margin << " knots, Required: 5.0 knots" << std::endl;
+        std::cout << "  Airspeed: " << airspeed << " knots" << std::endl;
+        std::cout << "  Estimated stall speed: " << stall_speed << " knots" << std::endl;
+        std::cout << "  Margin deficit: " << (5.0 - speed_margin) << " knots" << std::endl;
+    }
+
+    return meets_requirement;
+}
+
+bool StandardSPS::validateWarningDuration(const AircraftState& state) const {
+    AP_REQUIREMENT_TRACE("STALL-2.2", "Validate 3 second warning duration requirement before stall");
+
+    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING ||
+                             state_ == StallProtectionState::APPROACHING_STALL);
+
+    if (in_warning_state) {
+        if (!warning_duration_tracked_) {
+            warning_start_time_ = std::chrono::steady_clock::now();
+            warning_duration_tracked_ = true;
+        }
+
+        auto current_time = std::chrono::steady_clock::now();
+        double warning_duration_sec = std::chrono::duration<double>(current_time - warning_start_time_).count();
+
+        double estimated_time_to_stall = std::numeric_limits<double>::max();
+
+        if (predicted_stall_ && predicted_time_to_stall_sec_ < std::numeric_limits<double>::max()) {
+            estimated_time_to_stall = predicted_time_to_stall_sec_;
+        } else if (filtered_aoa_margin_ > 0.0) {
+            estimated_time_to_stall = filtered_aoa_margin_ * 2.0;
+        }
+
+        double remaining_warning_time = estimated_time_to_stall - warning_duration_sec;
+        bool meets_requirement = (remaining_warning_time >= 3.0) || (warning_duration_sec >= 3.0);
+
+        if (!meets_requirement && estimated_time_to_stall < std::numeric_limits<double>::max()) {
+            std::cout << "CERTIFICATION WARNING: 3 second warning duration requirement may not be met"
+                      << " Warning duration: " << warning_duration_sec << " seconds,"
+                      << " Estimated time to stall: " << estimated_time_to_stall << " seconds" << std::endl;
+        }
+
+        return meets_requirement;
+    } else {
+        warning_duration_tracked_ = false;
+        return true;
+    }
+}
+
+bool StandardSPS::validateStickPusherTiming(const AircraftState& state) const {
+    AP_REQUIREMENT_TRACE("STALL-2.2", "Validate stick pusher 1 second activation timing requirement");
+
+    bool critical_aoa_exceeded = (filtered_aoa_margin_ < protection_margin_);
+
+    if (critical_aoa_exceeded) {
+        if (!critical_aoa_tracked_) {
+            critical_aoa_start_time_ = std::chrono::steady_clock::now();
+            critical_aoa_tracked_ = true;
+        }
+
+        auto current_time = std::chrono::steady_clock::now();
+        double exceedance_duration_sec = std::chrono::duration<double>(current_time - critical_aoa_start_time_).count();
+
+        bool should_be_active = (exceedance_duration_sec >= 1.0);
+        bool is_active = stick_pusher_.active;
+
+        bool meets_requirement = true;
+        if (should_be_active && !is_active) {
+            std::cout << "CERTIFICATION VIOLATION: Stick pusher timing requirement failed"
+                      << " Critical AoA exceeded for " << exceedance_duration_sec
+                      << " seconds but pusher not activated (requirement: 1.0 second)" << std::endl;
+            meets_requirement = false;
+        } else if (is_active && exceedance_duration_sec > 1.5) {
+            std::cout << "CERTIFICATION WARNING: Stick pusher activation delay"
+                      << " Activated after " << exceedance_duration_sec
+                      << " seconds (requirement: 1.0 second)" << std::endl;
+        }
+
+        return meets_requirement;
+    } else {
+        critical_aoa_tracked_ = false;
+        return true;
+    }
+}
+
+void StandardSPS::updateStickPusher(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Stick pusher activation with 1-second timing and 2°/second AoA reduction rate enforcement");
     
     // Enforce timing requirements before updating pusher status
@@ -4163,24 +4262,24 @@ StatusCode StandardSPS::initializeFDRIntegration(FlightDataRecorderInterface* fd
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (fdr_integration_) {
-        LOG_WARNING("SPS FDR integration already initialized");
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,"SPS FDR integration already initialized");
         return StatusCode::ALREADY_INITIALIZED;
     }
 
     fdr_integration_ = createSPSFlightDataRecorderIntegration();
     if (!fdr_integration_) {
-        LOG_ERROR("Failed to create SPS FDR integration");
-        return StatusCode::MEMORY_ALLOCATION_FAILED;
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION,"Failed to create SPS FDR integration");
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
     }
 
     StatusCode status = fdr_integration_->initialize(fdr_interface, config);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to initialize SPS FDR integration");
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION,"Failed to initialize SPS FDR integration");
         fdr_integration_.reset();
         return status;
     }
 
-    LOG_INFO("SPS FDR integration initialized successfully");
+    AP_LOG_INFO(Subsystem::STALL_PROTECTION, "SPS FDR integration initialized successfully");
     return StatusCode::SUCCESS;
 }
 
@@ -4212,11 +4311,11 @@ StatusCode StandardSPS::recordToFDR(const AircraftState& state) {
     StatusCode status = fdr_integration_->recordTelemetry(this, state);
 
     if (stick_shaker_.active) {
-        double speed_margin = state.getIndicatedAirspeed() - estimateStallSpeedFromConfiguration(state);
+        double speed_margin = state.airspeed - estimateStallSpeedFromConfiguration(state);
         fdr_integration_->recordStickShakerActivation(
             stick_shaker_.intensity,
             aoa_margin_,
-            state.getIndicatedAirspeed());
+            state.airspeed);
     }
 
     if (stick_pusher_.active) {
@@ -4495,10 +4594,10 @@ void StandardSPS::updateBayesianModel(const AircraftState& state) {
         fused_data.overall_confidence = aoa_voting_result_.confidence;
         fused_data.valid_aoa_sensor_count = aoa_voting_result_.valid_sensor_count;
         fused_data.degraded_mode = aoa_voting_result_.degraded_mode;
-        fused_data.flap_position_deg = state.flap_position;
+        fused_data.flap_position_deg = state.flap_position_deg;
         fused_data.gear_down = state.gear_extended;
-        fused_data.weight_lbs = state.mass * 2.20462;
-        fused_data.cg_percent_mac = state.center_of_gravity_mac;
+        fused_data.weight_lbs = state.weight_kg * 2.20462;
+        fused_data.cg_percent_mac = state.center_of_gravity_pct;
         fused_data.altitude_ft = state.altitude;
     }
 

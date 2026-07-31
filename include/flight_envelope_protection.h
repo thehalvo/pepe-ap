@@ -6,7 +6,8 @@
 #include "flight_envelope_calculator.h"
 #include "fep_redundant_monitoring_channels.h"
 #include "fep_degraded_mode_controller.h"
-#include "pitch_authority_reserve_enforcer.h"
+#include "stall_protection.h"
+#include "fep_recovery_trajectory_optimizer.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -32,7 +33,9 @@ class FEPOverspeedPitchCalculator;
 class FEPRecoveryTrajectoryOptimizer;
 class FEPDynamicMarginAdjuster;
 class FEPWarningCoordinator;
+class PitchAuthorityReserveEnforcer;
 struct ProtectionStates;
+struct HysteresisConfiguration;
     struct ProtectionStatus;
     struct FEPCautionLightState;
     using ProtectionCoordinationCallback = std::function<void(const ProtectionStatus&)>;
@@ -276,7 +279,7 @@ public:
     explicit StandardFEP(const AircraftConfiguration& config, 
                         WarningSystem* warning_system = nullptr);
     
-    ~StandardFEP() override = default;
+    ~StandardFEP() override;
     
     /**
      * @brief Initialize the FEP
@@ -667,19 +670,11 @@ protected:
 
 private:
     /**
-     * @brief Check if protection was applied to control commands
-     * @param original Original commands
-     * @param protected Protected commands
-     * @return true if protection was applied, false otherwise
-     */
-    bool isProtectionApplied(const ControlCommands& original, const ControlCommands& protected) const;
-    
-    /**
-     * @brief Validate AoA control accuracy according to DO-178C Section 4.2 (±0.5° requirement)
+     * @brief Validate AoA control accuracy according to DO-178C Section 4.2 (+/- 0.5 degree requirement)
      * @param original Original commands
      * @param protected Protected commands
      */
-    void validateAoAControlAccuracy(const ControlCommands& original, const ControlCommands& protected);
+    void validateAoAControlAccuracy(const ControlCommands& original, const ControlCommands& protected_cmds);
     
     /**
      * @brief Apply configurable VMO overspeed prevention
@@ -828,10 +823,15 @@ private:
         const AircraftConfigurationChangeData& previous,
         const AircraftConfigurationChangeData& current);
 
+protected:
     bool enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
     AircraftConfiguration aircraft_config_;
+
+    bool isProtectionApplied(const ControlCommands& original, const ControlCommands& protected_cmds) const;
+
+private:
     WarningSystem* warning_system_;  // Warning system for coordinated alerts
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
     std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator

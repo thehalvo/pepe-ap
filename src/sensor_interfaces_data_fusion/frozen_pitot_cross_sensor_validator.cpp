@@ -1,4 +1,5 @@
 #include "../../include/frozen_pitot_cross_sensor_validator.h"
+#include "../../include/sensor_spurious_frozen_pitot_extension.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -17,7 +18,7 @@ void FrozenPitotCrossSensorValidator::registerFrozenPitotRules(
 FrozenPitotCrossSensorValidator::FrozenPitotValidationResult
 FrozenPitotCrossSensorValidator::validateForFrozenPitot(
     const AirDataMeasurements& airData,
-    const AircraftState& state,
+    const ap::AircraftState& state,
     const GPSData& gpsData,
     const EngineData& engineData) {
 
@@ -129,7 +130,7 @@ FrozenPitotCrossSensorValidator::validateForFrozenPitot(
 bool FrozenPitotCrossSensorValidator::checkRule(
     FrozenPitotRule rule,
     const AirDataMeasurements& airData,
-    const AircraftState& state,
+    const ap::AircraftState& state,
     float& confidence) {
 
     switch (rule) {
@@ -151,7 +152,7 @@ bool FrozenPitotCrossSensorValidator::checkRule(
 
 bool FrozenPitotCrossSensorValidator::checkIasAltitudeCorrelation(
     const AirDataMeasurements& airData,
-    const AircraftState& state,
+    const ap::AircraftState& state,
     float& confidence) {
 
     // Build IAS and altitude vectors from history
@@ -169,7 +170,7 @@ bool FrozenPitotCrossSensorValidator::checkIasAltitudeCorrelation(
     // Frozen pitot signature: positive correlation during climb/descent
     // Normal behavior: negative or near-zero correlation
 
-    bool isClimbing = std::abs(state.vertical_speed_ft_min) > 200.0f;
+    bool isClimbing = std::abs(state.vertical_speed) > 200.0f;
 
     if (isClimbing && correlation > 0.5f) {
         // Strong positive correlation during altitude change - suspicious
@@ -204,20 +205,19 @@ bool FrozenPitotCrossSensorValidator::checkIasGpsGroundspeedMismatch(
 
 bool FrozenPitotCrossSensorValidator::checkIasInsVelocityMismatch(
     const AirDataMeasurements& airData,
-    const AircraftState& state,
+    const ap::AircraftState& state,
     float& confidence) {
-
-    if (!state.has_ins_data) {
-        confidence = 0.0f;
-        return false;
-    }
 
     // Calculate total velocity from INS
     float insVelocity = std::sqrt(
-        state.velocity_n_ms * state.velocity_n_ms +
-        state.velocity_e_ms * state.velocity_e_ms +
-        state.velocity_d_ms * state.velocity_d_ms
+        state.velocity_x * state.velocity_x +
+        state.velocity_y * state.velocity_y +
+        state.velocity_z * state.velocity_z
     );
+    if (insVelocity < 0.001) {
+        confidence = 0.0f;
+        return false;
+    }
     float insVelocityKts = insVelocity * 1.94384f;
 
     // Compare with TAS (more appropriate than IAS for INS comparison)
@@ -238,7 +238,7 @@ bool FrozenPitotCrossSensorValidator::checkIasInsVelocityMismatch(
 
 bool FrozenPitotCrossSensorValidator::checkIasAoaLiftInconsistency(
     const AirDataMeasurements& airData,
-    const AircraftState& state,
+    const ap::AircraftState& state,
     float& confidence) {
 
     // Simple lift equation check
@@ -249,22 +249,19 @@ bool FrozenPitotCrossSensorValidator::checkIasAoaLiftInconsistency(
 
     // For frozen pitot, the indicated airspeed won't match the lift requirements
 
-    if (!state.has_aoa_data || std::abs(state.bank_angle_deg) > 10.0f) {
+    if (std::abs(state.attitude.roll) > 10.0f) {
         confidence = 0.0f;
-        return false; // Can't validate in turn or without AOA
+        return false;
     }
 
-    // Very simplified check - in production would use aircraft-specific data
-    float expectedMinSpeed = 100.0f + state.altitude_ft / 1000.0f * 2.0f; // Simplified
+    float expectedMinSpeed = 100.0f + state.altitude / 1000.0f * 2.0f;
 
-    if (state.angle_of_attack_deg > 10.0f && airData.indicated_airspeed_kts > expectedMinSpeed + 50.0f) {
-        // High AOA but high indicated speed - suspicious
+    if (state.angle_of_attack > 10.0f && airData.indicated_airspeed_kts > expectedMinSpeed + 50.0f) {
         confidence = 0.7f;
         return true;
     }
 
-    if (state.angle_of_attack_deg < 2.0f && airData.indicated_airspeed_kts < expectedMinSpeed) {
-        // Low AOA but low indicated speed - suspicious
+    if (state.angle_of_attack < 2.0f && airData.indicated_airspeed_kts < expectedMinSpeed) {
         confidence = 0.7f;
         return true;
     }
@@ -276,11 +273,11 @@ bool FrozenPitotCrossSensorValidator::checkIasAoaLiftInconsistency(
 bool FrozenPitotCrossSensorValidator::checkIasPowerSettingMismatch(
     const AirDataMeasurements& airData,
     const EngineData& engineData,
-    const AircraftState& state,
+    const ap::AircraftState& state,
     float& confidence) {
 
     // Check if airspeed matches power setting
-    float expectedIas = calculateExpectedIas(engineData, state.altitude_ft, state.weight_kg);
+    float expectedIas = calculateExpectedIas(engineData, state.altitude, state.weight_kg);
 
     float iasDifference = std::abs(airData.indicated_airspeed_kts - expectedIas);
 
@@ -329,7 +326,7 @@ bool FrozenPitotCrossSensorValidator::checkPitotStaticPressureAnomaly(
 
 bool FrozenPitotCrossSensorValidator::checkIasVsEnergyImbalance(
     const AirDataMeasurements& airData,
-    const AircraftState& state,
+    const ap::AircraftState& state,
     float& confidence) {
 
     if (history_.airDataHistory.size() < 2) {
@@ -353,7 +350,7 @@ bool FrozenPitotCrossSensorValidator::checkIasVsEnergyImbalance(
     float energyRate = (currentEnergy - prevEnergy) / 0.02f; // Assuming 50Hz
 
     // Check if energy rate matches vertical speed
-    float expectedEnergyRate = state.vertical_speed_ft_min * 0.00508f; // ft/min to m/s
+    float expectedEnergyRate = state.vertical_speed * 0.00508f; // ft/min to m/s
 
     float energyError = std::abs(energyRate - expectedEnergyRate);
 
@@ -505,13 +502,13 @@ float FrozenPitotCrossSensorValidator::calculateExpectedIas(
 float FrozenPitotCrossSensorValidator::calculateWindComponent(
     const AirDataMeasurements& airData,
     const GPSData& gpsData,
-    const AircraftState& state) {
+    const ap::AircraftState& state) {
 
     // Simple wind triangle calculation
     // Wind = TAS - GS (vector)
 
     // This is simplified - in production would account for heading, track, etc.
-    float windSpeed = airData.true_airspeed_kts - gpsData.ground_speed_kts;
+    float windSpeed = airData.true_airspeed_kts - gpsData.ground_speed_ms;
 
     return windSpeed;
 }
@@ -531,11 +528,11 @@ FrozenPitotValidationIntegrator::createFrozenPitotPhysicsValidator() {
         std::shared_ptr<Sensor> temperatureSensor;
 
         for (const auto& sensor : sensors) {
-            if (sensor->getType() == SensorType::AIR_DATA) {
-                airspeedSensor = sensor;
-            } else if (sensor->getType() == SensorType::ALTITUDE) {
-                altitudeSensor = sensor;
-            } else if (sensor->getType() == SensorType::TEMPERATURE) {
+            auto sensorType = sensor->getType();
+            if (sensorType == "AIR_DATA" || sensorType == "PITOT_STATIC") {
+                if (!airspeedSensor) airspeedSensor = sensor;
+                else if (!altitudeSensor) altitudeSensor = sensor;
+            } else if (sensorType == "TEMPERATURE") {
                 temperatureSensor = sensor;
             }
         }
@@ -546,10 +543,9 @@ FrozenPitotValidationIntegrator::createFrozenPitotPhysicsValidator() {
         }
 
         // Perform frozen pitot physics check
-        // This is simplified - would integrate with full frozen pitot detector
-        SensorData airspeedData, altitudeData;
-        airspeedSensor->read(airspeedData);
-        altitudeSensor->read(altitudeData);
+        // Read sensor data
+        airspeedSensor->read();
+        altitudeSensor->read();
 
         // Check for characteristic frozen pitot behavior
         // Would need historical data for proper correlation analysis
@@ -571,10 +567,10 @@ FrozenPitotValidationIntegrator::createIasAltitudeCorrelationValidator() {
     };
 }
 
-std::function<bool(const AircraftState&, const AirDataMeasurements&)>
+std::function<bool(const ap::AircraftState&, const AirDataMeasurements&)>
 FrozenPitotValidationIntegrator::createEnergyBalanceValidator() {
 
-    return [](const AircraftState& state, const AirDataMeasurements& airData) {
+    return [](const ap::AircraftState& state, const AirDataMeasurements& airData) {
         // Check energy balance
         // Specific energy should be conserved (with thrust/drag considered)
         return true;
@@ -583,7 +579,7 @@ FrozenPitotValidationIntegrator::createEnergyBalanceValidator() {
 
 void FrozenPitotValidationIntegrator::integrateAllRules(
     CrossSensorReasonablenessValidator& mainValidator,
-    MultiSensorCorrelator& correlator) {
+    MultiSensorCorrelationFramework& correlator) {
 
     // Register frozen pitot specific rules with the main validator
     FrozenPitotCrossSensorValidator::registerFrozenPitotRules(mainValidator);

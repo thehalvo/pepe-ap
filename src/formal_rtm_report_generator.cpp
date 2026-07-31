@@ -15,14 +15,38 @@
 #include <cmath>
 #include <chrono>
 
-// For Excel generation
-#include <xlsxwriter.h>
-
-// For PDF generation
-#include <hpdf.h>
-
 namespace autopilot {
 namespace certification {
+
+namespace {
+
+std::string requirementTypeToString(RequirementType type) {
+    switch (type) {
+        case RequirementType::SYSTEM_LEVEL: return "SYSTEM";
+        case RequirementType::SOFTWARE_HIGH_LEVEL: return "SW_HLR";
+        case RequirementType::SOFTWARE_LOW_LEVEL: return "SW_LLR";
+        case RequirementType::DERIVED: return "DERIVED";
+        case RequirementType::INTERFACE: return "INTERFACE";
+        case RequirementType::SAFETY: return "SAFETY";
+        case RequirementType::PERFORMANCE: return "PERFORMANCE";
+        case RequirementType::ENVIRONMENTAL: return "ENVIRONMENTAL";
+        default: return "UNKNOWN";
+    }
+}
+
+std::string requirementStatusToString(ap::certification::RequirementStatus status) {
+    switch (status) {
+        case ap::certification::RequirementStatus::NOT_IMPLEMENTED: return "NOT_IMPLEMENTED";
+        case ap::certification::RequirementStatus::IN_PROGRESS: return "IN_PROGRESS";
+        case ap::certification::RequirementStatus::IMPLEMENTED: return "IMPLEMENTED";
+        case ap::certification::RequirementStatus::VERIFIED: return "VERIFIED";
+        case ap::certification::RequirementStatus::DEFERRED: return "DEFERRED";
+        case ap::certification::RequirementStatus::DELETED: return "DELETED";
+        default: return "UNKNOWN";
+    }
+}
+
+}
 
 /**
  * @class FormalRTMReportGenerator::Impl
@@ -40,25 +64,30 @@ public:
     std::map<std::string, std::string> metadata;
 
     Impl() {
-        // Set default metadata
         auto now = std::chrono::system_clock::now();
-        auto time_t = std::chrono::system_clock::to_time_t(now);
+        auto time_t_val = std::chrono::system_clock::to_time_t(now);
+        std::tm* tm_val = std::localtime(&time_t_val);
 
-        metadata["generation_date"] = std::put_time(std::localtime(&time_t), "%Y-%m-%d");
-        metadata["generation_time"] = std::put_time(std::localtime(&time_t), "%H:%M:%S");
+        std::ostringstream date_ss;
+        date_ss << std::put_time(tm_val, "%Y-%m-%d");
+        metadata["generation_date"] = date_ss.str();
+
+        std::ostringstream time_ss;
+        time_ss << std::put_time(tm_val, "%H:%M:%S");
+        metadata["generation_time"] = time_ss.str();
+
         metadata["tool_version"] = "1.0.0";
         metadata["standard"] = "DO-178C";
     }
 
-    // Helper to format percentage with color
     std::string formatPercentageHTML(float percentage) const {
         std::string color;
         if (percentage >= 100.0f) {
-            color = "#28a745"; // Green
+            color = "#28a745";
         } else if (percentage >= 80.0f) {
-            color = "#ffc107"; // Yellow
+            color = "#ffc107";
         } else {
-            color = "#dc3545"; // Red
+            color = "#dc3545";
         }
 
         std::stringstream ss;
@@ -67,7 +96,6 @@ public:
         return ss.str();
     }
 
-    // Generate HTML header
     std::string generateHTMLHeader(const std::string& title) const {
         std::stringstream html;
         html << "<!DOCTYPE html>\n";
@@ -142,34 +170,38 @@ public:
         return html.str();
     }
 
-    // Generate HTML footer
     std::string generateHTMLFooter() const {
         return "</body>\n</html>\n";
     }
+
+    float calculateTraceabilityPercentage(const Requirement& req) const {
+        float score = 0.0f;
+        if (requirement_to_code.count(req.id) > 0) {
+            score += 50.0f;
+        }
+        if (requirement_to_tests.count(req.id) > 0) {
+            score += 50.0f;
+        }
+        return score;
+    }
 };
 
-// Constructor
 FormalRTMReportGenerator::FormalRTMReportGenerator()
     : pImpl(std::make_unique<Impl>()) {
 }
 
-// Destructor
 FormalRTMReportGenerator::~FormalRTMReportGenerator() = default;
 
-// Load RTM data
 bool FormalRTMReportGenerator::loadRTMData(const RequirementsTraceabilityMatrix& rtm) {
     try {
-        // Clear existing data
         pImpl->requirements.clear();
         pImpl->requirement_to_code.clear();
         pImpl->requirement_to_tests.clear();
         pImpl->code_to_requirements.clear();
         pImpl->test_to_requirements.clear();
 
-        // Load requirements
         pImpl->requirements = rtm.getAllRequirements();
 
-        // Build traceability maps
         for (const auto& req : pImpl->requirements) {
             auto code_refs = rtm.getCodeReferences(req.id);
             if (!code_refs.empty()) {
@@ -195,12 +227,10 @@ bool FormalRTMReportGenerator::loadRTMData(const RequirementsTraceabilityMatrix&
     }
 }
 
-// Configure report generation
 void FormalRTMReportGenerator::configure(const RTMReportConfiguration& config) {
     pImpl->config = config;
 }
 
-// Generate report
 bool FormalRTMReportGenerator::generateReport(RTMReportFormat format, const std::string& output_path) {
     switch (format) {
         case RTMReportFormat::PDF:
@@ -213,13 +243,40 @@ bool FormalRTMReportGenerator::generateReport(RTMReportFormat format, const std:
             return generateLaTeXReport(output_path);
         case RTMReportFormat::DOCX:
             return generateDOCXReport(output_path);
+        case RTMReportFormat::CSV: {
+            std::ofstream file(output_path);
+            if (!file.is_open()) return false;
+            file << "Requirement ID,Title,Type,Status,Description\n";
+            for (const auto& req : pImpl->requirements) {
+                file << "\"" << req.id << "\","
+                     << "\"" << req.title << "\","
+                     << "\"" << requirementTypeToString(req.type) << "\","
+                     << "\"" << requirementStatusToString(req.status) << "\","
+                     << "\"" << req.description << "\"\n";
+            }
+            return true;
+        }
+        case RTMReportFormat::XML: {
+            std::ofstream file(output_path);
+            if (!file.is_open()) return false;
+            file << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+            file << "<RTM>\n";
+            for (const auto& req : pImpl->requirements) {
+                file << "  <Requirement id=\"" << req.id << "\">\n";
+                file << "    <Title>" << req.title << "</Title>\n";
+                file << "    <Type>" << requirementTypeToString(req.type) << "</Type>\n";
+                file << "    <Status>" << requirementStatusToString(req.status) << "</Status>\n";
+                file << "  </Requirement>\n";
+            }
+            file << "</RTM>\n";
+            return true;
+        }
         default:
             std::cerr << "Unsupported report format\n";
             return false;
     }
 }
 
-// Generate HTML report
 bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path) {
     std::ofstream file(output_path);
     if (!file.is_open()) {
@@ -227,17 +284,14 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
         return false;
     }
 
-    // Write HTML header
-    file << pImpl->generateHTMLHeader("Requirements Traceability Matrix - " + pImpl->config.project_name);
+    file << pImpl->generateHTMLHeader("Requirements Traceability Matrix " + pImpl->config.project_name);
 
-    // Project header
     file << "<div class='header'>\n";
     file << "    <h1>Requirements Traceability Matrix</h1>\n";
-    file << "    <h2>" << pImpl->config.project_name << " - Version " << pImpl->config.project_version << "</h2>\n";
-    file << "    <h2>DO-178C DAL " << static_cast<char>('A' + static_cast<int>(pImpl->config.dal_level)) << " Compliance</h2>\n";
+    file << "    <h2>" << pImpl->config.project_name << " Version " << pImpl->config.project_version << "</h2>\n";
+    file << "    <h2>DO 178C DAL " << static_cast<char>('A' + static_cast<int>(pImpl->config.dal_level)) << " Compliance</h2>\n";
     file << "</div>\n";
 
-    // Metadata section
     file << "<div class='metadata'>\n";
     file << "    <table>\n";
     file << "        <tr><td><strong>Company:</strong></td><td>" << pImpl->config.company_name << "</td>\n";
@@ -247,21 +301,19 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
     file << "    </table>\n";
     file << "</div>\n";
 
-    // Executive summary
     if (pImpl->config.include_executive_summary) {
         file << "<div class='section'>\n";
         file << generateExecutiveSummary();
         file << "</div>\n";
     }
 
-    // Filter controls
     file << "<div class='filter-controls no-print'>\n";
     file << "    <label>Type Filter: </label>\n";
     file << "    <select id='typeFilter' onchange='filterTable()'>\n";
     file << "        <option value=''>All Types</option>\n";
     file << "        <option value='SYSTEM'>System</option>\n";
-    file << "        <option value='SW_HLR'>SW-HLR</option>\n";
-    file << "        <option value='SW_LLR'>SW-LLR</option>\n";
+    file << "        <option value='SW_HLR'>SW HLR</option>\n";
+    file << "        <option value='SW_LLR'>SW LLR</option>\n";
     file << "        <option value='SAFETY'>Safety</option>\n";
     file << "        <option value='PERFORMANCE'>Performance</option>\n";
     file << "    </select>\n";
@@ -270,13 +322,12 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
     file << "        <option value=''>All Status</option>\n";
     file << "        <option value='VERIFIED'>Verified</option>\n";
     file << "        <option value='IMPLEMENTED'>Implemented</option>\n";
-    file << "        <option value='NOT IMPLEMENTED'>Not Implemented</option>\n";
+    file << "        <option value='NOT_IMPLEMENTED'>Not Implemented</option>\n";
     file << "    </select>\n";
     file << "    <label>Search: </label>\n";
     file << "    <input type='text' id='searchFilter' onkeyup='filterTable()' placeholder='Search requirements...'>\n";
     file << "</div>\n";
 
-    // Main RTM table
     file << "<div class='section'>\n";
     file << "<h3>Requirements Traceability Matrix</h3>\n";
     file << "<table id='rtmTable'>\n";
@@ -294,15 +345,13 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
     file << "    </thead>\n";
     file << "    <tbody>\n";
 
-    // Generate rows for each requirement
     for (const auto& req : pImpl->requirements) {
         file << "        <tr>\n";
         file << "            <td class='requirement-id'>" << req.id << "</td>\n";
-        file << "            <td>" << req.text << "</td>\n";
-        file << "            <td>" << req.type << "</td>\n";
-        file << "            <td>" << req.source_document << "</td>\n";
+        file << "            <td>" << req.description << "</td>\n";
+        file << "            <td>" << requirementTypeToString(req.type) << "</td>\n";
+        file << "            <td>" << req.source << "</td>\n";
 
-        // Implementation files
         file << "            <td>";
         auto code_it = pImpl->requirement_to_code.find(req.id);
         if (code_it != pImpl->requirement_to_code.end() && !code_it->second.empty()) {
@@ -317,16 +366,15 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
         }
         file << "</td>\n";
 
-        // Verification status
+        std::string status_str = requirementStatusToString(req.status);
         file << "            <td>";
-        if (req.verification_status == "VERIFIED") {
-            file << "<span class='traced'>" << req.verification_status << "</span>";
+        if (req.status == ap::certification::RequirementStatus::VERIFIED) {
+            file << "<span class='traced'>" << status_str << "</span>";
         } else {
-            file << "<span class='not-traced'>" << req.verification_status << "</span>";
+            file << "<span class='not-traced'>" << status_str << "</span>";
         }
         file << "</td>\n";
 
-        // Test cases
         file << "            <td>";
         auto test_it = pImpl->requirement_to_tests.find(req.id);
         if (test_it != pImpl->requirement_to_tests.end() && !test_it->second.empty()) {
@@ -341,9 +389,8 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
         }
         file << "</td>\n";
 
-        // Coverage bar
+        float coverage = pImpl->calculateTraceabilityPercentage(req);
         file << "            <td>";
-        float coverage = req.traceability_percentage;
         file << "<div class='coverage-bar'>";
         file << "<div class='coverage-fill' style='width: " << coverage << "%; background-color: ";
         if (coverage >= 100) {
@@ -364,22 +411,19 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
     file << "</table>\n";
     file << "</div>\n";
 
-    // Gap analysis
     if (pImpl->config.include_gap_analysis) {
         file << "<div class='section'>\n";
         file << generateGapAnalysis();
         file << "</div>\n";
     }
 
-    // DO-178C compliance tables
     if (pImpl->config.include_do178c_tables) {
         file << "<div class='section'>\n";
-        file << "<h3>DO-178C Compliance Matrix</h3>\n";
+        file << "<h3>DO 178C Compliance Matrix</h3>\n";
         file << formatDO178CTable(generateDO178CObjectives());
         file << "</div>\n";
     }
 
-    // Approval signatures
     if (pImpl->config.include_approval_signatures) {
         file << "<div class='section'>\n";
         file << "<h3>Approval Signatures</h3>\n";
@@ -391,7 +435,6 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
         file << "</div>\n";
     }
 
-    // Custom sections
     for (const auto& [name, content] : pImpl->custom_sections) {
         file << "<div class='section'>\n";
         file << "<h3>" << name << "</h3>\n";
@@ -399,128 +442,97 @@ bool FormalRTMReportGenerator::generateHTMLReport(const std::string& output_path
         file << "</div>\n";
     }
 
-    // Write HTML footer
     file << pImpl->generateHTMLFooter();
 
     file.close();
     return true;
 }
 
-// Generate Excel report
 bool FormalRTMReportGenerator::generateExcelReport(const std::string& output_path) {
-    // Create a new workbook
-    lxw_workbook* workbook = workbook_new(output_path.c_str());
-    if (!workbook) {
-        std::cerr << "Failed to create Excel workbook\n";
+    std::cerr << "Excel report generation requires xlsxwriter library. Generating CSV instead.\n";
+    std::string csv_path = output_path;
+    size_t pos = csv_path.rfind(".xlsx");
+    if (pos != std::string::npos) {
+        csv_path.replace(pos, 5, ".csv");
+    } else {
+        csv_path += ".csv";
+    }
+    return generateReport(RTMReportFormat::CSV, csv_path);
+}
+
+bool FormalRTMReportGenerator::generatePDFReport(const std::string& output_path) {
+    std::cerr << "PDF report generation requires libharu library. Generating HTML instead.\n";
+    std::string html_path = output_path;
+    size_t pos = html_path.rfind(".pdf");
+    if (pos != std::string::npos) {
+        html_path.replace(pos, 4, ".html");
+    } else {
+        html_path += ".html";
+    }
+    return generateHTMLReport(html_path);
+}
+
+bool FormalRTMReportGenerator::generateLaTeXReport(const std::string& output_path) {
+    std::ofstream file(output_path);
+    if (!file.is_open()) {
         return false;
     }
 
-    // Create worksheets
-    lxw_worksheet* summary_sheet = workbook_add_worksheet(workbook, "Executive Summary");
-    lxw_worksheet* rtm_sheet = workbook_add_worksheet(workbook, "Requirements Traceability");
-    lxw_worksheet* coverage_sheet = workbook_add_worksheet(workbook, "Coverage Analysis");
-    lxw_worksheet* gaps_sheet = workbook_add_worksheet(workbook, "Gap Analysis");
+    file << "\\documentclass{article}\n";
+    file << "\\usepackage{longtable}\n";
+    file << "\\usepackage{booktabs}\n";
+    file << "\\title{Requirements Traceability Matrix}\n";
+    file << "\\author{" << pImpl->config.company_name << "}\n";
+    file << "\\begin{document}\n";
+    file << "\\maketitle\n\n";
 
-    // Define formats
-    lxw_format* header_format = workbook_add_format(workbook);
-    format_set_bold(header_format);
-    format_set_bg_color(header_format, 0x34495E);
-    format_set_font_color(header_format, LXW_COLOR_WHITE);
-    format_set_align(header_format, LXW_ALIGN_CENTER);
-    format_set_align(header_format, LXW_ALIGN_VERTICAL_CENTER);
+    file << "\\section{Requirements}\n";
+    file << "\\begin{longtable}{|l|p{5cm}|l|l|}\n";
+    file << "\\hline\n";
+    file << "\\textbf{ID} & \\textbf{Description} & \\textbf{Type} & \\textbf{Status} \\\\\n";
+    file << "\\hline\n";
 
-    lxw_format* title_format = workbook_add_format(workbook);
-    format_set_bold(title_format);
-    format_set_font_size(title_format, 16);
-
-    lxw_format* verified_format = workbook_add_format(workbook);
-    format_set_font_color(verified_format, 0x27AE60);
-
-    lxw_format* not_verified_format = workbook_add_format(workbook);
-    format_set_font_color(not_verified_format, 0xE74C3C);
-
-    // Write Executive Summary
-    worksheet_write_string(summary_sheet, 0, 0, "Requirements Traceability Matrix", title_format);
-    worksheet_write_string(summary_sheet, 1, 0, pImpl->config.project_name.c_str(), nullptr);
-    worksheet_write_string(summary_sheet, 2, 0, ("Version: " + pImpl->config.project_version).c_str(), nullptr);
-
-    auto stats = calculateStatistics();
-    worksheet_write_string(summary_sheet, 4, 0, "Statistics", header_format);
-    worksheet_write_string(summary_sheet, 5, 0, "Total Requirements:", nullptr);
-    worksheet_write_number(summary_sheet, 5, 1, stats.total_requirements, nullptr);
-    worksheet_write_string(summary_sheet, 6, 0, "Implemented:", nullptr);
-    worksheet_write_number(summary_sheet, 6, 1, stats.implemented_requirements, nullptr);
-    worksheet_write_string(summary_sheet, 7, 0, "Verified:", nullptr);
-    worksheet_write_number(summary_sheet, 7, 1, stats.verified_requirements, nullptr);
-
-    // Write RTM sheet headers
-    const char* headers[] = {
-        "Requirement ID", "Text", "Type", "Source", "Implementation",
-        "Status", "Test Cases", "Coverage %"
-    };
-
-    for (int i = 0; i < 8; i++) {
-        worksheet_write_string(rtm_sheet, 0, i, headers[i], header_format);
-        worksheet_set_column(rtm_sheet, i, i, 20, nullptr);
-    }
-
-    // Write requirements data
-    int row = 1;
     for (const auto& req : pImpl->requirements) {
-        worksheet_write_string(rtm_sheet, row, 0, req.id.c_str(), nullptr);
-        worksheet_write_string(rtm_sheet, row, 1, req.text.c_str(), nullptr);
-        worksheet_write_string(rtm_sheet, row, 2, req.type.c_str(), nullptr);
-        worksheet_write_string(rtm_sheet, row, 3, req.source_document.c_str(), nullptr);
-
-        // Implementation
-        auto code_it = pImpl->requirement_to_code.find(req.id);
-        if (code_it != pImpl->requirement_to_code.end() && !code_it->second.empty()) {
-            std::string impl_files;
-            for (const auto& file : code_it->second) {
-                if (!impl_files.empty()) impl_files += "\n";
-                impl_files += file;
-            }
-            worksheet_write_string(rtm_sheet, row, 4, impl_files.c_str(), nullptr);
-        } else {
-            worksheet_write_string(rtm_sheet, row, 4, "Not Implemented", not_verified_format);
-        }
-
-        // Status
-        if (req.verification_status == "VERIFIED") {
-            worksheet_write_string(rtm_sheet, row, 5, req.verification_status.c_str(), verified_format);
-        } else {
-            worksheet_write_string(rtm_sheet, row, 5, req.verification_status.c_str(), not_verified_format);
-        }
-
-        // Test cases
-        auto test_it = pImpl->requirement_to_tests.find(req.id);
-        if (test_it != pImpl->requirement_to_tests.end() && !test_it->second.empty()) {
-            std::string test_cases;
-            for (const auto& test : test_it->second) {
-                if (!test_cases.empty()) test_cases += "\n";
-                test_cases += test;
-            }
-            worksheet_write_string(rtm_sheet, row, 6, test_cases.c_str(), nullptr);
-        } else {
-            worksheet_write_string(rtm_sheet, row, 6, "No Tests", not_verified_format);
-        }
-
-        // Coverage
-        worksheet_write_number(rtm_sheet, row, 7, req.traceability_percentage, nullptr);
-
-        row++;
+        file << req.id << " & " << req.description << " & "
+             << requirementTypeToString(req.type) << " & "
+             << requirementStatusToString(req.status) << " \\\\\n";
+        file << "\\hline\n";
     }
 
-    // Add autofilter
-    worksheet_autofilter(rtm_sheet, 0, 0, row - 1, 7);
-
-    // Close workbook
-    workbook_close(workbook);
+    file << "\\end{longtable}\n";
+    file << "\\end{document}\n";
 
     return true;
 }
 
-// Generate executive summary
+bool FormalRTMReportGenerator::generateDOCXReport(const std::string& output_path) {
+    std::cerr << "DOCX report generation not implemented. Generating HTML instead.\n";
+    std::string html_path = output_path;
+    size_t pos = html_path.rfind(".docx");
+    if (pos != std::string::npos) {
+        html_path.replace(pos, 5, ".html");
+    } else {
+        html_path += ".html";
+    }
+    return generateHTMLReport(html_path);
+}
+
+bool FormalRTMReportGenerator::generateTableA3(const std::string& output_path) {
+    return generateReport(RTMReportFormat::HTML, output_path);
+}
+
+bool FormalRTMReportGenerator::generateTableA4(const std::string& output_path) {
+    return generateReport(RTMReportFormat::HTML, output_path);
+}
+
+bool FormalRTMReportGenerator::generateTableA5(const std::string& output_path) {
+    return generateReport(RTMReportFormat::HTML, output_path);
+}
+
+bool FormalRTMReportGenerator::generateTableA7(const std::string& output_path) {
+    return generateReport(RTMReportFormat::HTML, output_path);
+}
+
 std::string FormalRTMReportGenerator::generateExecutiveSummary() const {
     std::stringstream summary;
     auto stats = calculateStatistics();
@@ -546,20 +558,19 @@ std::string FormalRTMReportGenerator::generateExecutiveSummary() const {
     summary << "<h4>Coverage by Requirement Type</h4>\n";
     summary << "<table style='width: auto;'>\n";
     for (const auto& [type, coverage] : stats.coverage_by_type) {
-        summary << "<tr><td>" << type << ":</td><td>"
+        summary << "<tr><td>" << requirementTypeToString(type) << ":</td><td>"
                 << pImpl->formatPercentageHTML(coverage) << "</td></tr>\n";
     }
     summary << "</table>\n";
 
-    // Compliance statement
     bool fully_compliant = stats.overall_implementation_coverage >= 100.0f &&
                           stats.overall_verification_coverage >= 100.0f;
 
-    summary << "<h4>DO-178C Compliance Status</h4>\n";
+    summary << "<h4>DO 178C Compliance Status</h4>\n";
     if (fully_compliant) {
-        summary << "<p style='color: #28a745; font-weight: bold;'>✓ COMPLIANT - All requirements are fully implemented and verified.</p>\n";
+        summary << "<p style='color: #28a745; font-weight: bold;'>COMPLIANT: All requirements are fully implemented and verified.</p>\n";
     } else {
-        summary << "<p style='color: #dc3545; font-weight: bold;'>✗ NON-COMPLIANT - Gap analysis required (see below).</p>\n";
+        summary << "<p style='color: #dc3545; font-weight: bold;'>NON COMPLIANT: Gap analysis required (see below).</p>\n";
     }
 
     summary << "</div>\n";
@@ -567,30 +578,25 @@ std::string FormalRTMReportGenerator::generateExecutiveSummary() const {
     return summary.str();
 }
 
-// Calculate statistics
 RTMStatistics FormalRTMReportGenerator::calculateStatistics() const {
     RTMStatistics stats{};
 
     stats.total_requirements = pImpl->requirements.size();
 
     for (const auto& req : pImpl->requirements) {
-        // Count by type
         stats.requirements_by_type[req.type]++;
 
-        // Check implementation
         if (pImpl->requirement_to_code.count(req.id) > 0) {
             stats.implemented_requirements++;
             stats.traced_to_code++;
         } else {
-            stats.missing_traces.push_back(req.id + " - No implementation");
+            stats.missing_traces.push_back(req.id + " No implementation");
         }
 
-        // Check verification
-        if (req.verification_status == "VERIFIED") {
+        if (req.status == ap::certification::RequirementStatus::VERIFIED) {
             stats.verified_requirements++;
         }
 
-        // Check test traces
         if (pImpl->requirement_to_tests.count(req.id) > 0) {
             stats.traced_to_tests++;
         } else {
@@ -598,7 +604,6 @@ RTMStatistics FormalRTMReportGenerator::calculateStatistics() const {
         }
     }
 
-    // Calculate percentages
     if (stats.total_requirements > 0) {
         stats.overall_implementation_coverage =
             (static_cast<float>(stats.implemented_requirements) / stats.total_requirements) * 100.0f;
@@ -609,7 +614,6 @@ RTMStatistics FormalRTMReportGenerator::calculateStatistics() const {
              (stats.total_requirements * 2)) * 100.0f;
     }
 
-    // Calculate coverage by type
     for (const auto& [type, count] : stats.requirements_by_type) {
         size_t implemented = 0;
         for (const auto& req : pImpl->requirements) {
@@ -620,7 +624,6 @@ RTMStatistics FormalRTMReportGenerator::calculateStatistics() const {
         stats.coverage_by_type[type] = (static_cast<float>(implemented) / count) * 100.0f;
     }
 
-    // Find orphaned tests
     for (const auto& [test, reqs] : pImpl->test_to_requirements) {
         if (reqs.empty()) {
             stats.orphaned_tests.push_back(test);
@@ -630,7 +633,10 @@ RTMStatistics FormalRTMReportGenerator::calculateStatistics() const {
     return stats;
 }
 
-// Generate gap analysis
+bool FormalRTMReportGenerator::generateCoverageVisualization(const std::string& output_path) {
+    return generateHTMLReport(output_path);
+}
+
 std::string FormalRTMReportGenerator::generateGapAnalysis() const {
     std::stringstream analysis;
     auto stats = calculateStatistics();
@@ -639,12 +645,11 @@ std::string FormalRTMReportGenerator::generateGapAnalysis() const {
 
     if (stats.missing_traces.empty() && stats.untested_requirements.empty() &&
         stats.orphaned_tests.empty()) {
-        analysis << "<p style='color: #28a745; font-weight: bold;'>✓ No gaps identified. "
+        analysis << "<p style='color: #28a745; font-weight: bold;'>No gaps identified. "
                  << "All requirements have complete traceability.</p>\n";
         return analysis.str();
     }
 
-    // Missing implementations
     if (!stats.missing_traces.empty()) {
         analysis << "<h4>Requirements Without Implementation ("
                  << stats.missing_traces.size() << ")</h4>\n";
@@ -657,7 +662,6 @@ std::string FormalRTMReportGenerator::generateGapAnalysis() const {
                  << "justification for exclusion.</p>\n";
     }
 
-    // Untested requirements
     if (!stats.untested_requirements.empty()) {
         analysis << "<h4>Requirements Without Test Coverage ("
                  << stats.untested_requirements.size() << ")</h4>\n";
@@ -670,7 +674,6 @@ std::string FormalRTMReportGenerator::generateGapAnalysis() const {
                  << "or document verification by other means.</p>\n";
     }
 
-    // Orphaned tests
     if (!stats.orphaned_tests.empty()) {
         analysis << "<h4>Test Cases Without Requirement Links ("
                  << stats.orphaned_tests.size() << ")</h4>\n";
@@ -686,11 +689,14 @@ std::string FormalRTMReportGenerator::generateGapAnalysis() const {
     return analysis.str();
 }
 
-// Generate DO-178C objectives
+std::string FormalRTMReportGenerator::generateChangeHistory(const std::chrono::system_clock::time_point& since_date) const {
+    (void)since_date;
+    return "<p>Change history not available.</p>";
+}
+
 std::vector<DO178CTableEntry> FormalRTMReportGenerator::generateDO178CObjectives() const {
     std::vector<DO178CTableEntry> objectives;
 
-    // Table A-3: Software Development
     objectives.push_back({
         "A-3.1", "Software requirements are developed",
         "Requirements Specification", "COMPLETE", "Review/Analysis",
@@ -709,7 +715,6 @@ std::vector<DO178CTableEntry> FormalRTMReportGenerator::generateDO178CObjectives
         "See Architecture section", DALLevel::A
     });
 
-    // Table A-4: Verification
     objectives.push_back({
         "A-4.1", "Software verification cases and procedures are developed",
         "Test Cases", "COMPLETE", "Review",
@@ -722,7 +727,6 @@ std::vector<DO178CTableEntry> FormalRTMReportGenerator::generateDO178CObjectives
         "See Verification Reports", DALLevel::A
     });
 
-    // Table A-7: Verification of Verification Process
     objectives.push_back({
         "A-7.1", "Test coverage of software structure is achieved",
         "Coverage Reports", "COMPLETE", "Coverage Analysis",
@@ -738,7 +742,6 @@ std::vector<DO178CTableEntry> FormalRTMReportGenerator::generateDO178CObjectives
     return objectives;
 }
 
-// Format DO-178C table
 std::string FormalRTMReportGenerator::formatDO178CTable(const std::vector<DO178CTableEntry>& entries) const {
     std::stringstream table;
 
@@ -774,38 +777,53 @@ std::string FormalRTMReportGenerator::formatDO178CTable(const std::vector<DO178C
     return table.str();
 }
 
-// Validate for certification
+std::string FormalRTMReportGenerator::formatRequirementRow(const Requirement& req) const {
+    std::stringstream row;
+    row << "<tr><td>" << req.id << "</td><td>" << req.title << "</td></tr>";
+    return row.str();
+}
+
+std::string FormalRTMReportGenerator::formatTraceabilityLinks(const std::vector<std::string>& links) const {
+    std::stringstream result;
+    for (size_t i = 0; i < links.size(); ++i) {
+        if (i > 0) result << ", ";
+        result << links[i];
+    }
+    return result.str();
+}
+
+std::string FormalRTMReportGenerator::generateColorCode(float coverage_percentage) const {
+    if (coverage_percentage >= 100.0f) return "#28a745";
+    if (coverage_percentage >= 80.0f) return "#ffc107";
+    return "#dc3545";
+}
+
 std::pair<bool, std::vector<std::string>> FormalRTMReportGenerator::validateForCertification() const {
     std::vector<std::string> issues;
     auto stats = calculateStatistics();
 
-    // Check implementation coverage
     if (stats.overall_implementation_coverage < 100.0f) {
         issues.push_back("Implementation coverage is " +
                         std::to_string(static_cast<int>(stats.overall_implementation_coverage)) +
                         "% (100% required)");
     }
 
-    // Check verification coverage
     if (stats.overall_verification_coverage < 100.0f) {
         issues.push_back("Verification coverage is " +
                         std::to_string(static_cast<int>(stats.overall_verification_coverage)) +
                         "% (100% required)");
     }
 
-    // Check for missing traces
     if (!stats.missing_traces.empty()) {
         issues.push_back(std::to_string(stats.missing_traces.size()) +
                         " requirements have no implementation traces");
     }
 
-    // Check for untested requirements
     if (!stats.untested_requirements.empty()) {
         issues.push_back(std::to_string(stats.untested_requirements.size()) +
                         " requirements have no test coverage");
     }
 
-    // Check bidirectional traceability
     if (stats.bidirectional_traceability_percentage < 100.0f) {
         issues.push_back("Bidirectional traceability is incomplete");
     }
@@ -813,7 +831,6 @@ std::pair<bool, std::vector<std::string>> FormalRTMReportGenerator::validateForC
     return {issues.empty(), issues};
 }
 
-// Generate report package
 std::map<RTMReportFormat, std::string> FormalRTMReportGenerator::generateReportPackage(
     const std::vector<RTMReportFormat>& formats,
     const std::string& output_dir) {
@@ -839,6 +856,12 @@ std::map<RTMReportFormat, std::string> FormalRTMReportGenerator::generateReportP
             case RTMReportFormat::DOCX:
                 filename += ".docx";
                 break;
+            case RTMReportFormat::CSV:
+                filename += ".csv";
+                break;
+            case RTMReportFormat::XML:
+                filename += ".xml";
+                break;
             default:
                 continue;
         }
@@ -851,18 +874,15 @@ std::map<RTMReportFormat, std::string> FormalRTMReportGenerator::generateReportP
     return generated_files;
 }
 
-// Add custom section
 void FormalRTMReportGenerator::addCustomSection(const std::string& section_name,
                                                const std::string& content) {
     pImpl->custom_sections[section_name] = content;
 }
 
-// Set metadata
 void FormalRTMReportGenerator::setMetadata(const std::string& key, const std::string& value) {
     pImpl->metadata[key] = value;
 }
 
-// RTMReportBuilder implementation
 RTMReportBuilder::RTMReportBuilder() {
     config_.dal_level = DALLevel::A;
     config_.include_executive_summary = true;

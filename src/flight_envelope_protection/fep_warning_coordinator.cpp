@@ -46,14 +46,14 @@ StatusCode FEPWarningCoordinator::initialize() {
     // Register FEP-specific warning configurations
     StatusCode status = registerWarningConfigurations();
     if (status != StatusCode::OK) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Failed to register FEP warning configurations");
         return status;
     }
 
     initialized_ = true;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "FEP Warning Coordinator initialized");
 
     return StatusCode::OK;
@@ -84,7 +84,7 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
             // Activate warning
             StatusCode status = activateAuralWarning(warning_type, limit);
             if (status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                              "Failed to activate FEP warning: " + getWarningId(warning_type));
             }
 
@@ -92,7 +92,7 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
             // Deactivate warning
             StatusCode status = deactivateAuralWarning(warning_type);
             if (status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                              "Failed to deactivate FEP warning: " + getWarningId(warning_type));
             }
         }
@@ -101,14 +101,14 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
     // Coordinate stick shaker activation
     StatusCode shaker_status = coordinateStickShaker(limits, state);
     if (shaker_status != StatusCode::OK) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                      "Stick shaker coordination issue");
     }
 
     // Update caution lights
     StatusCode lights_status = updateCautionLights(limits);
     if (lights_status != StatusCode::OK) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                      "Caution light update issue");
     }
 
@@ -152,7 +152,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
 
                 case LimitType::MAX_SPEED:
                     // Overspeed with potential stall risk during recovery
-                    if (state.angle_of_attack > state.stall_aoa * 0.7) {
+                    if (state.angle_of_attack > 14.0 * 0.7) {
                         reason = StickShakerReason::OVERSPEED_STALL_RISK;
                         contributing_reasons.push_back(reason);
                         if (primary_reason == StickShakerReason::NONE) {
@@ -163,7 +163,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
 
                 case LimitType::MAX_BANK_ANGLE:
                     // High bank angle with elevated AoA
-                    if (state.angle_of_attack > state.stall_aoa * 0.6) {
+                    if (state.angle_of_attack > 14.0 * 0.6) {
                         reason = StickShakerReason::HIGH_AOA_BANK_ANGLE;
                         contributing_reasons.push_back(reason);
                         if (primary_reason == StickShakerReason::NONE) {
@@ -174,7 +174,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
 
                 case LimitType::MAX_LOAD_FACTOR:
                     // High load factor with stall risk
-                    if (state.angle_of_attack > state.stall_aoa * 0.7) {
+                    if (state.angle_of_attack > 14.0 * 0.7) {
                         reason = StickShakerReason::LOAD_FACTOR_STALL_RISK;
                         contributing_reasons.push_back(reason);
                         if (primary_reason == StickShakerReason::NONE) {
@@ -193,7 +193,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
     size_t critical_limits = std::count_if(limits.begin(), limits.end(),
                                           [](const EnvelopeLimit& l) { return l.exceeding; });
 
-    if (critical_limits >= 2 && state.angle_of_attack > state.stall_aoa * 0.6) {
+    if (critical_limits >= 2 && state.angle_of_attack > 14.0 * 0.6) {
         should_activate = true;
         if (primary_reason == StickShakerReason::NONE) {
             primary_reason = StickShakerReason::MULTIPLE_ENVELOPE_LIMITS;
@@ -213,10 +213,10 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
     if (should_activate && !was_active) {
         // Activate stick shaker
         StatusCode status = stick_shaker_->activate(intensity,
-                                                   state.indicated_airspeed,
-                                                   state.stall_speed);
+                                                   state.airspeed,
+                                                   100.0);
         if (status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to activate stick shaker");
             return status;
         }
@@ -244,7 +244,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
                                 stick_shaker_state_.response_time.count(),
                                 MAX_INTERVENTION_TIME_MS);
 
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "CRITICAL: Stick shaker activation exceeded 200ms timing requirement: " +
                         std::to_string(stick_shaker_state_.response_time.count()) + "ms");
         }
@@ -274,10 +274,10 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
         }
         ss << ", Intensity: " << intensity
            << ", AoA: " << state.angle_of_attack << "°"
-           << ", Speed: " << state.indicated_airspeed << " kts"
+           << ", Speed: " << state.airspeed << " kts"
            << ", Response time: " << stick_shaker_state_.response_time.count() << "ms";
 
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION, ss.str());
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, ss.str());
 
         // Activate stall warning light
         if (external_warning_) {
@@ -295,7 +295,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
         stick_shaker_state_.contributing_reasons.clear();
         stick_shaker_state_.intensity = 0.0;
 
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "Stick shaker deactivated");
 
         // Deactivate stall warning light if no other stall warnings
@@ -308,8 +308,8 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
         // Update intensity if already active
         if (std::abs(stick_shaker_state_.intensity - intensity) > 0.1) {
             StatusCode status = stick_shaker_->activate(intensity,
-                                                       state.indicated_airspeed,
-                                                       state.stall_speed);
+                                                       state.airspeed,
+                                                       100.0);
             if (status == StatusCode::OK) {
                 stick_shaker_state_.intensity = intensity;
             }
@@ -456,7 +456,7 @@ StatusCode FEPWarningCoordinator::updateCautionLights(const std::vector<Envelope
 
     if (!caution_light_state_.timing_compliant) {
         timing_violations_++;
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Caution light update exceeded 500ms timing requirement: " +
                     std::to_string(caution_light_state_.update_latency.count()) + "ms");
     }
@@ -720,7 +720,7 @@ bool FEPWarningCoordinator::shouldActivateStickShaker(const EnvelopeLimit& limit
     }
 
     // Secondary activation: High AoA during other envelope exceedances
-    bool high_aoa = (state.angle_of_attack > state.stall_aoa * 0.6);
+    bool high_aoa = (state.angle_of_attack > 14.0 * 0.6);
 
     if (high_aoa) {
         // During overspeed with potential stall risk in recovery
@@ -764,7 +764,7 @@ StickShakerReason FEPWarningCoordinator::determineStickShakerReason(
     }
 
     for (const auto& limit : limits) {
-        if (limit.exceeding && state.angle_of_attack > state.stall_aoa * 0.6) {
+        if (limit.exceeding && state.angle_of_attack > 14.0 * 0.6) {
             switch (limit.type) {
                 case LimitType::MAX_SPEED:
                     return StickShakerReason::OVERSPEED_STALL_RISK;
@@ -914,13 +914,13 @@ StatusCode FEPWarningCoordinator::registerWarningConfigurations() {
         config.visual_color = (priority == WarningPriority::HIGH) ? "red" : "amber";
         config.aural_intensity = (priority == WarningPriority::HIGH) ? 1.0 : 0.7;
         config.aural_frequency_hz = (priority == WarningPriority::HIGH) ? 1000 : 600;
-        config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+        config.source = Subsystem::ENVELOPE_PROTECTION;
         config.coordination = WarningCoordination::COORDINATED;
         config.dal_b_required = false;  // FEP is DAL A, not B
 
         StatusCode status = warning_system_->registerWarning(config);
         if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to register FEP warning: " + config.id);
             return status;
         }
@@ -940,7 +940,7 @@ StatusCode FEPWarningCoordinator::registerWarningConfigurations() {
     for (const auto& [id, priority, message] : external_warnings) {
         StatusCode status = external_warning_->registerWarning(id, priority, message);
         if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to register external warning: " + id);
             return status;
         }

@@ -370,22 +370,22 @@ DesignAssuranceLevel SourceFilePackageGenerator::determineDAL(const std::string&
         lower_path.find("fcc") != std::string::npos ||
         lower_path.find("envelope_protection") != std::string::npos ||
         lower_path.find("stall_protection") != std::string::npos) {
-        return DesignAssuranceLevel::A;
+        return DesignAssuranceLevel::DAL_A;
     }
 
     if (lower_path.find("autopilot") != std::string::npos ||
         lower_path.find("mode_manager") != std::string::npos ||
         lower_path.find("sensor") != std::string::npos) {
-        return DesignAssuranceLevel::B;
+        return DesignAssuranceLevel::DAL_B;
     }
 
     if (lower_path.find("display") != std::string::npos ||
         lower_path.find("navigation") != std::string::npos) {
-        return DesignAssuranceLevel::C;
+        return DesignAssuranceLevel::DAL_C;
     }
 
     if (lower_path.find("test") != std::string::npos) {
-        return DesignAssuranceLevel::E;
+        return DesignAssuranceLevel::DAL_E;
     }
 
     return pImpl_->config_.dal_level;
@@ -1198,11 +1198,11 @@ std::string SourceFilePackageGenerator::formatStandardsStatus(CodingStandardsSta
 
 std::string SourceFilePackageGenerator::formatDAL(DesignAssuranceLevel dal) const {
     switch (dal) {
-        case DesignAssuranceLevel::A: return "DAL A";
-        case DesignAssuranceLevel::B: return "DAL B";
-        case DesignAssuranceLevel::C: return "DAL C";
-        case DesignAssuranceLevel::D: return "DAL D";
-        case DesignAssuranceLevel::E: return "DAL E";
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
         default: return "Unknown";
     }
 }

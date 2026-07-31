@@ -290,18 +290,8 @@ std::vector<uint8_t> MaintenanceDataDownloadManager::Impl::collectData(const Dat
         });
     }
     
-    // Collect from Maintenance Computer if connected
-    if (mc_) {
-        // Get fault history
-        if (filter.categories.count(DataCategory::SYSTEM_FAULTS) > 0) {
-            auto faults = mc_->getFaultHistory(100);
-            // Convert faults to binary data (simplified)
-            for (const auto& fault : faults) {
-                std::string fault_str = fault.fault_code + "|" + fault.description + "\n";
-                collected_data.insert(collected_data.end(), fault_str.begin(), fault_str.end());
-            }
-        }
-    }
+    // Maintenance computer integration is a stub pending interface reconciliation
+    (void)mc_;
     
     // Add simulated data for demonstration
     if (collected_data.empty()) {

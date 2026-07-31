@@ -151,21 +151,36 @@ public:
      * @brief Configuration for FMS interface
      */
     struct Config {
-        std::chrono::milliseconds max_data_age{500};           // Max age before data is stale
-        std::chrono::milliseconds guidance_update_timeout{200}; // Expected guidance update interval
-        double max_cross_track_error_nm{2.0};                   // Max XTE before alert
-        double max_vertical_deviation_ft{500.0};                // Max VDEV before alert
-        bool enable_arinc429_interface{true};                   // Use ARINC 429 for data
-        bool enable_validation{true};                           // Enable data validation
-        bool enable_logging{true};                              // Enable operation logging
-        uint32_t max_waypoints_cached{20};                      // Max waypoints to cache
+        std::chrono::milliseconds max_data_age;
+        std::chrono::milliseconds guidance_update_timeout;
+        double max_cross_track_error_nm;
+        double max_vertical_deviation_ft;
+        bool enable_arinc429_interface;
+        bool enable_validation;
+        bool enable_logging;
+        uint32_t max_waypoints_cached;
+
+        Config()
+            : max_data_age(500)
+            , guidance_update_timeout(200)
+            , max_cross_track_error_nm(2.0)
+            , max_vertical_deviation_ft(500.0)
+            , enable_arinc429_interface(true)
+            , enable_validation(true)
+            , enable_logging(true)
+            , max_waypoints_cached(20) {}
     };
+
+    /**
+     * @brief Default constructor
+     */
+    FCCFMSNavigationInterface();
 
     /**
      * @brief Constructor
      * @param config Interface configuration
      */
-    explicit FCCFMSNavigationInterface(const Config& config = Config{});
+    explicit FCCFMSNavigationInterface(const Config& config);
 
     /**
      * @brief Destructor

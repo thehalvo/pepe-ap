@@ -4,8 +4,23 @@
 #include <algorithm>
 #include <sstream>
 #include <iomanip>
+#include <cstring>
 
 namespace ap {
+
+namespace {
+std::string toString(StatusCode code) {
+    switch (code) {
+        case StatusCode::SUCCESS: return "SUCCESS";
+        case StatusCode::ERROR_GENERAL: return "ERROR_GENERAL";
+        case StatusCode::ERROR_TIMEOUT: return "ERROR_TIMEOUT";
+        case StatusCode::NOT_INITIALIZED: return "NOT_INITIALIZED";
+        case StatusCode::FAILURE: return "FAILURE";
+        case StatusCode::IO_ERROR: return "IO_ERROR";
+        default: return "UNKNOWN_STATUS_" + std::to_string(static_cast<int>(code));
+    }
+}
+} // anonymous namespace
 
 StandardMaintenanceComputerInterface::StandardMaintenanceComputerInterface()
     : last_status_update_(std::chrono::steady_clock::now()),
@@ -23,7 +38,7 @@ StatusCode StandardMaintenanceComputerInterface::initialize(const MaintenanceCom
     std::lock_guard<std::mutex> lock(faults_mutex_);
     
     if (initialized_) {
-        LOG_WARNING("Maintenance computer interface already initialized");
+        Logger::warning("Maintenance computer interface already initialized");
         return StatusCode::ALREADY_INITIALIZED;
     }
     
@@ -38,13 +53,13 @@ StatusCode StandardMaintenanceComputerInterface::initialize(const MaintenanceCom
         
         arinc629_ = avionics::createARINC629Interface(arinc629_config);
         if (!arinc629_) {
-            LOG_ERROR("Failed to create ARINC 629 interface");
-            return StatusCode::INITIALIZATION_FAILED;
+            Logger::error("Failed to create ARINC 629 interface");
+            return StatusCode::NOT_INITIALIZED;
         }
         
         StatusCode status = arinc629_->initialize();
         if (status != StatusCode::SUCCESS) {
-            LOG_ERROR("Failed to initialize ARINC 629 interface: " + toString(status));
+            Logger::error("Failed to initialize ARINC 629 interface: " + toString(status));
             return status;
         }
     } else {
@@ -55,13 +70,13 @@ StatusCode StandardMaintenanceComputerInterface::initialize(const MaintenanceCom
         
         arinc429_ = avionics::createARINC429Interface(arinc429_config);
         if (!arinc429_) {
-            LOG_ERROR("Failed to create ARINC 429 interface");
-            return StatusCode::INITIALIZATION_FAILED;
+            Logger::error("Failed to create ARINC 429 interface");
+            return StatusCode::NOT_INITIALIZED;
         }
         
         StatusCode status = arinc429_->initialize();
         if (status != StatusCode::SUCCESS) {
-            LOG_ERROR("Failed to initialize ARINC 429 interface: " + toString(status));
+            Logger::error("Failed to initialize ARINC 429 interface: " + toString(status));
             return status;
         }
         
@@ -104,7 +119,7 @@ StatusCode StandardMaintenanceComputerInterface::initialize(const MaintenanceCom
     healthy_ = true;
     communication_active_ = true;
     
-    LOG_INFO("Maintenance computer interface initialized successfully");
+    Logger::info("Maintenance computer interface initialized successfully");
     return StatusCode::SUCCESS;
 }
 
@@ -136,7 +151,7 @@ StatusCode StandardMaintenanceComputerInterface::shutdown() {
     
     initialized_ = false;
     
-    LOG_INFO("Maintenance computer interface shut down");
+    Logger::info("Maintenance computer interface shut down");
     return StatusCode::SUCCESS;
 }
 
@@ -203,7 +218,7 @@ StatusCode StandardMaintenanceComputerInterface::reportFault(const MaintenanceMe
         transmitMessage(reported_fault);
     }
     
-    LOG_WARNING("Reported maintenance fault: " + fault.fault_code + " - " + fault.description);
+    Logger::warning("Reported maintenance fault: " + fault.fault_code + " - " + fault.description);
     return StatusCode::SUCCESS;
 }
 
@@ -216,7 +231,7 @@ StatusCode StandardMaintenanceComputerInterface::clearFault(const std::string& f
     
     auto it = active_faults_.find(fault_code);
     if (it == active_faults_.end()) {
-        LOG_WARNING("Attempting to clear non-existent fault: " + fault_code);
+        Logger::warning("Attempting to clear non-existent fault: " + fault_code);
         return StatusCode::NOT_FOUND;
     }
     
@@ -239,7 +254,7 @@ StatusCode StandardMaintenanceComputerInterface::clearFault(const std::string& f
         metrics_.faults_cleared++;
     }
     
-    LOG_INFO("Cleared maintenance fault: " + fault_code);
+    Logger::info("Cleared maintenance fault: " + fault_code);
     return StatusCode::SUCCESS;
 }
 
@@ -351,13 +366,13 @@ StatusCode StandardMaintenanceComputerInterface::registerDiagnosticTest(const Di
     std::lock_guard<std::mutex> lock(diagnostic_mutex_);
     
     if (diagnostic_tests_.find(test.test_id) != diagnostic_tests_.end()) {
-        LOG_WARNING("Diagnostic test already registered: " + test.test_id);
+        Logger::warning("Diagnostic test already registered: " + test.test_id);
         return StatusCode::ALREADY_EXISTS;
     }
     
     diagnostic_tests_[test.test_id] = test;
     
-    LOG_INFO("Registered diagnostic test: " + test.test_name);
+    Logger::info("Registered diagnostic test: " + test.test_name);
     return StatusCode::SUCCESS;
 }
 
@@ -373,21 +388,21 @@ StatusCode StandardMaintenanceComputerInterface::runDiagnosticTest(
     
     auto it = diagnostic_tests_.find(test_id);
     if (it == diagnostic_tests_.end()) {
-        LOG_ERROR("Diagnostic test not found: " + test_id);
+        Logger::error("Diagnostic test not found: " + test_id);
         return StatusCode::NOT_FOUND;
     }
     
     const DiagnosticTest& test = it->second;
     
-    LOG_INFO("Running diagnostic test: " + test.test_name);
+    Logger::info("Running diagnostic test: " + test.test_name);
     
     // Check prerequisites
     for (const auto& prereq : test.prerequisites) {
         if (diagnostic_results_.find(prereq) == diagnostic_results_.end() ||
             diagnostic_results_[prereq]["result"] != "PASS") {
-            LOG_ERROR("Prerequisite test not passed: " + prereq);
+            Logger::error("Prerequisite test not passed: " + prereq);
             results["error"] = "Prerequisite not met: " + prereq;
-            return StatusCode::PRECONDITION_FAILED;
+            return StatusCode::ERROR_INVALID_STATE;
         }
     }
     
@@ -432,7 +447,7 @@ StatusCode StandardMaintenanceComputerInterface::runDiagnosticTest(
     lock.unlock();
     transmitMessage(diag_msg);
     
-    LOG_INFO("Diagnostic test completed: " + test_id + " - " + results["result"]);
+    Logger::info("Diagnostic test completed: " + test_id + " - " + results["result"]);
     return StatusCode::SUCCESS;
 }
 
@@ -496,8 +511,8 @@ StatusCode StandardMaintenanceComputerInterface::generateMaintenanceReport(
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open maintenance report file: " + filepath);
-        return StatusCode::FILE_IO_ERROR;
+        Logger::error("Failed to open maintenance report file: " + filepath);
+        return StatusCode::IO_ERROR;
     }
     
     report << "Aircraft Maintenance Computer Report\n";
@@ -591,7 +606,7 @@ StatusCode StandardMaintenanceComputerInterface::generateMaintenanceReport(
     }
     
     report.close();
-    LOG_INFO("Generated maintenance report: " + filepath);
+    Logger::info("Generated maintenance report: " + filepath);
     return StatusCode::SUCCESS;
 }
 
@@ -615,7 +630,7 @@ StatusCode StandardMaintenanceComputerInterface::performBuiltInTest() {
         return StatusCode::NOT_INITIALIZED;
     }
     
-    LOG_INFO("Starting maintenance computer interface built-in test");
+    Logger::info("Starting maintenance computer interface built-in test");
     
     // Test bus interface
     StatusCode status = StatusCode::SUCCESS;
@@ -626,7 +641,7 @@ StatusCode StandardMaintenanceComputerInterface::performBuiltInTest() {
     }
     
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Bus interface BIT failed: " + toString(status));
+        Logger::error("Bus interface BIT failed: " + toString(status));
         return status;
     }
     
@@ -642,14 +657,14 @@ StatusCode StandardMaintenanceComputerInterface::performBuiltInTest() {
     
     status = reportFault(test_fault);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Fault reporting test failed: " + toString(status));
+        Logger::error("Fault reporting test failed: " + toString(status));
         return status;
     }
     
     // Clear test fault
     status = clearFault("BIT-TEST");
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Fault clearing test failed: " + toString(status));
+        Logger::error("Fault clearing test failed: " + toString(status));
         return status;
     }
     
@@ -657,7 +672,7 @@ StatusCode StandardMaintenanceComputerInterface::performBuiltInTest() {
     std::map<std::string, std::string> test_results;
     status = runDiagnosticTest("power_on_self_test", test_results);
     if (status != StatusCode::SUCCESS && status != StatusCode::NOT_FOUND) {
-        LOG_ERROR("Diagnostic test execution failed: " + toString(status));
+        Logger::error("Diagnostic test execution failed: " + toString(status));
         return status;
     }
     
@@ -665,12 +680,12 @@ StatusCode StandardMaintenanceComputerInterface::performBuiltInTest() {
     {
         std::lock_guard<std::mutex> lock(metrics_mutex_);
         if (metrics_.transmission_errors > 0) {
-            LOG_ERROR("Transmission errors detected during BIT");
+            Logger::error("Transmission errors detected during BIT");
             return StatusCode::SELF_TEST_FAILED;
         }
     }
     
-    LOG_INFO("Maintenance computer interface built-in test passed");
+    Logger::info("Maintenance computer interface built-in test passed");
     return StatusCode::SUCCESS;
 }
 
@@ -722,7 +737,7 @@ StatusCode StandardMaintenanceComputerInterface::transmitMessage(const Maintenan
     std::vector<uint32_t> encoded_data;
     StatusCode status = encodeMaintenanceMessage(message, encoded_data);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to encode maintenance message: " + toString(status));
+        Logger::error("Failed to encode maintenance message: " + toString(status));
         return status;
     }
     
@@ -730,9 +745,13 @@ StatusCode StandardMaintenanceComputerInterface::transmitMessage(const Maintenan
     auto start_time = std::chrono::steady_clock::now();
     
     if (arinc629_) {
-        avionics::ARINC629Frame frame;
-        frame.data = encoded_data;
-        status = arinc629_->transmitFrame(frame);
+        avionics::ARINC629Message message;
+        message.header.message_id = static_cast<uint16_t>(avionics::ARINC629MessageID::FCC_STATUS);
+        message.header.data_length = static_cast<uint8_t>(std::min(
+            encoded_data.size(),
+            static_cast<size_t>(avionics::ARINC629Message::MAX_DATA_LENGTH)));
+        std::memcpy(message.data.data(), encoded_data.data(), message.header.data_length);
+        status = arinc629_->transmitMessage(message);
     } else if (arinc429_) {
         // Transmit message as series of ARINC 429 words
         for (const auto& word_data : encoded_data) {
@@ -750,7 +769,7 @@ StatusCode StandardMaintenanceComputerInterface::transmitMessage(const Maintenan
     auto end_time = std::chrono::steady_clock::now();
     
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to transmit maintenance message: " + toString(status));
+        Logger::error("Failed to transmit maintenance message: " + toString(status));
         {
             std::lock_guard<std::mutex> lock(metrics_mutex_);
             metrics_.transmission_errors++;
@@ -1017,7 +1036,7 @@ void StandardMaintenanceComputerInterface::registerStandardDiagnostics() {
         {},    // No prerequisites
         [this]() {
             // Simulate POST
-            LOG_INFO("Running power-on self test");
+            Logger::info("Running power-on self test");
             return performBuiltInTest();
         }
     };
@@ -1035,10 +1054,10 @@ void StandardMaintenanceComputerInterface::registerStandardDiagnostics() {
         [this]() {
             // Test communication
             if (arinc629_ && !arinc629_->isHealthy()) {
-                return StatusCode::COMMUNICATION_FAILED;
+                return StatusCode::ERROR_TIMEOUT;
             }
             if (arinc429_ && !arinc429_->isHealthy()) {
-                return StatusCode::COMMUNICATION_FAILED;
+                return StatusCode::ERROR_TIMEOUT;
             }
             return StatusCode::SUCCESS;
         }
@@ -1056,7 +1075,7 @@ void StandardMaintenanceComputerInterface::registerStandardDiagnostics() {
         {"power_on_self_test"}, // Requires POST first
         [this]() {
             // Simulate memory test
-            LOG_INFO("Running memory integrity test");
+            Logger::info("Running memory integrity test");
             // Would implement actual memory test
             return StatusCode::SUCCESS;
         }

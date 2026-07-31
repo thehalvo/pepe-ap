@@ -175,7 +175,7 @@ private:
         }
         
         SignalIntegrity get_signal_integrity() const override {
-            return SignalIntegrity::EXCELLENT;
+            return SignalIntegrity{1.0, 60.0, 1e-12, true, SignalIntegrityLevel::EXCELLENT};
         }
         
         bool is_connected() const override {
@@ -314,18 +314,22 @@ std::unique_ptr<BoardSupportPackage> BSPFactory::create_bsp(BoardType board_type
     switch (board_type) {
         case BoardType::SIMULATION_BOARD:
             return std::make_unique<SimulationBSP>();
-            
+
+        case BoardType::AVIONICS_FCC:
+            return createCollinsFccBSP();
+
         default:
             throw std::runtime_error("Unsupported board type");
     }
 }
 
 bool BSPFactory::is_board_supported(BoardType board_type) {
-    return board_type == BoardType::SIMULATION_BOARD;
+    return board_type == BoardType::SIMULATION_BOARD ||
+           board_type == BoardType::AVIONICS_FCC;
 }
 
 std::vector<BoardType> BSPFactory::get_available_boards() {
-    return { BoardType::SIMULATION_BOARD };
+    return { BoardType::SIMULATION_BOARD, BoardType::AVIONICS_FCC };
 }
 
 } // namespace hal

@@ -9,6 +9,25 @@
 
 namespace ap {
 
+namespace {
+
+::flight_control::PartitionType mapToFlightControlPartitionType(AFDPartitionType type) {
+    switch (type) {
+        case AFDPartitionType::MODE_MANAGEMENT:
+        case AFDPartitionType::FMS_INTERFACE:
+            return ::flight_control::PartitionType::MODE_MANAGEMENT;
+        case AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE:
+        case AFDPartitionType::PILOT_INPUT:
+            return ::flight_control::PartitionType::FLIGHT_CRITICAL_CONTROL;
+        case AFDPartitionType::ANNUNCIATION:
+            return ::flight_control::PartitionType::ANNUNCIATION;
+        default:
+            return ::flight_control::PartitionType::MODE_MANAGEMENT;
+    }
+}
+
+} // anonymous namespace
+
 AFD_ARINC653_PartitionAdapter::AFD_ARINC653_PartitionAdapter(AutopilotFlightDirector& afd)
     : afd_(afd)
     , initialized_(false)
@@ -71,7 +90,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::initialize(const Configuration& config
 
     if (!partition_integration_->initialize(int_config)) {
         std::cerr << "Failed to initialize partition integration manager" << std::endl;
-        return StatusCode::ERROR_INIT_FAILED;
+        return StatusCode::NOT_INITIALIZED;
     }
 
     // Create AFD-specific partitions
@@ -146,7 +165,6 @@ StatusCode AFD_ARINC653_PartitionAdapter::createPartitions() {
     // Define AFD partition configurations
     struct PartitionDef {
         AFDPartitionType type;
-        autopilot::flight_control::PartitionType logical_type;
         std::string name;
         autopilot::arinc653::SystemTime period;
         autopilot::arinc653::SystemTime duration;
@@ -155,35 +173,30 @@ StatusCode AFD_ARINC653_PartitionAdapter::createPartitions() {
 
     std::vector<PartitionDef> partitions = {
         {AFDPartitionType::MODE_MANAGEMENT,
-         autopilot::flight_control::PartitionType::MODE_MANAGEMENT,
          "AFD_MODE_MGMT",
          std::chrono::milliseconds(50),
          config_.mode_management_budget,
          256 * 1024},
 
         {AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE,
-         autopilot::flight_control::PartitionType::FLIGHT_CRITICAL_CONTROL,
          "AFD_FD_GUIDANCE",
          std::chrono::milliseconds(20),
          config_.flight_director_budget,
          256 * 1024},
 
         {AFDPartitionType::ANNUNCIATION,
-         autopilot::flight_control::PartitionType::ANNUNCIATION,
          "AFD_ANNUNCIATION",
          std::chrono::milliseconds(100),
          config_.annunciation_budget,
          128 * 1024},
 
         {AFDPartitionType::FMS_INTERFACE,
-         autopilot::flight_control::PartitionType::MODE_MANAGEMENT,
          "AFD_FMS_IFACE",
          std::chrono::milliseconds(100),
          std::chrono::milliseconds(15),
          128 * 1024},
 
         {AFDPartitionType::PILOT_INPUT,
-         autopilot::flight_control::PartitionType::FLIGHT_CRITICAL_CONTROL,
          "AFD_PILOT_INPUT",
          std::chrono::milliseconds(20),
          std::chrono::milliseconds(5),
@@ -219,9 +232,9 @@ StatusCode AFD_ARINC653_PartitionAdapter::createPartitions() {
 
         // Create integrated partition
         if (!partition_integration_->create_integrated_partition(
-                def.logical_type, attrs, memory_map)) {
+                mapToFlightControlPartitionType(def.type), attrs, memory_map)) {
             std::cerr << "Failed to create partition: " << def.name << std::endl;
-            return StatusCode::ERROR_INIT_FAILED;
+            return StatusCode::NOT_INITIALIZED;
         }
 
         // Store partition mapping
@@ -265,13 +278,13 @@ StatusCode AFD_ARINC653_PartitionAdapter::createCommunicationPorts() {
     auto result = apex->CREATE_QUEUING_PORT(qport_attrs, mode_mgmt_ports.mode_command_port);
     if (result != autopilot::arinc653::ErrorCode::NO_ERROR) {
         std::cerr << "Failed to create mode command queuing port" << std::endl;
-        return StatusCode::ERROR_INIT_FAILED;
+        return StatusCode::NOT_INITIALIZED;
     }
 
     // Create sampling port for mode status (broadcast)
     autopilot::arinc653::SamplingPortAttributes sport_attrs;
     sport_attrs.name = "MODE_STATUS_PORT";
-    sport_attrs.max_message_size = sizeof(ModeStatusMessage);
+    sport_attrs.max_message_size = sizeof(AFDModeStatusMessage);
     sport_attrs.direction = autopilot::arinc653::PortDirection::SOURCE;
     sport_attrs.refresh_period = std::chrono::milliseconds(50);
     sport_attrs.validity_duration = std::chrono::milliseconds(config_.message_validity_ms);
@@ -279,7 +292,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::createCommunicationPorts() {
     result = apex->CREATE_SAMPLING_PORT(sport_attrs, mode_mgmt_ports.mode_status_port);
     if (result != autopilot::arinc653::ErrorCode::NO_ERROR) {
         std::cerr << "Failed to create mode status sampling port" << std::endl;
-        return StatusCode::ERROR_INIT_FAILED;
+        return StatusCode::NOT_INITIALIZED;
     }
 
     port_handles_[AFDPartitionType::MODE_MANAGEMENT] = mode_mgmt_ports;
@@ -298,7 +311,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::createCommunicationPorts() {
         result = fd_apex->CREATE_SAMPLING_PORT(sport_attrs, fd_ports.aircraft_state_port);
         if (result != autopilot::arinc653::ErrorCode::NO_ERROR) {
             std::cerr << "Failed to create aircraft state sampling port" << std::endl;
-            return StatusCode::ERROR_INIT_FAILED;
+            return StatusCode::NOT_INITIALIZED;
         }
 
         // Create sampling port for guidance commands output
@@ -311,7 +324,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::createCommunicationPorts() {
         result = fd_apex->CREATE_SAMPLING_PORT(sport_attrs, fd_ports.guidance_command_port);
         if (result != autopilot::arinc653::ErrorCode::NO_ERROR) {
             std::cerr << "Failed to create guidance command sampling port" << std::endl;
-            return StatusCode::ERROR_INIT_FAILED;
+            return StatusCode::NOT_INITIALIZED;
         }
 
         port_handles_[AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE] = fd_ports;
@@ -334,28 +347,13 @@ StatusCode AFD_ARINC653_PartitionAdapter::setupPartitionSchedule() {
 StatusCode AFD_ARINC653_PartitionAdapter::startPartitions() {
     // Start all AFD partitions
     for (const auto& [type, arinc_id] : partition_map_) {
-        autopilot::flight_control::PartitionType logical_type;
+        auto logical_type = mapToFlightControlPartitionType(type);
 
-        switch (type) {
-            case AFDPartitionType::MODE_MANAGEMENT:
-            case AFDPartitionType::FMS_INTERFACE:
-                logical_type = autopilot::flight_control::PartitionType::MODE_MANAGEMENT;
-                break;
-            case AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE:
-            case AFDPartitionType::PILOT_INPUT:
-                logical_type = autopilot::flight_control::PartitionType::FLIGHT_CRITICAL_CONTROL;
-                break;
-            case AFDPartitionType::ANNUNCIATION:
-                logical_type = autopilot::flight_control::PartitionType::ANNUNCIATION;
-                break;
-            default:
-                continue;
-        }
-
+        // Start partition using logical type
         if (!partition_integration_->start_partition(logical_type)) {
             std::cerr << "Failed to start partition type: "
                       << static_cast<uint32_t>(type) << std::endl;
-            return StatusCode::ERROR_INIT_FAILED;
+            return StatusCode::NOT_INITIALIZED;
         }
 
         // Set partition to NORMAL mode
@@ -444,7 +442,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::executeModeTransitionPartitioned(
 
     // Broadcast mode status update via sampling port
     if (result == StatusCode::OK) {
-        ModeStatusMessage status_msg;
+        AFDModeStatusMessage status_msg;
         status_msg.current_mode = to_mode;
         status_msg.armed_mode = AutopilotMode::NONE;
         status_msg.current_phase = afd_.getCurrentFlightPhase();
@@ -640,7 +638,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::sendModeCommand(
         return StatusCode::OK;
     }
 
-    return StatusCode::ERROR_COMM_FAILURE;
+    return StatusCode::ERROR_GENERAL;
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::receiveModeCommand(
@@ -687,10 +685,10 @@ StatusCode AFD_ARINC653_PartitionAdapter::receiveModeCommand(
         return StatusCode::ERROR_TIMEOUT;
     }
 
-    return StatusCode::ERROR_COMM_FAILURE;
+    return StatusCode::ERROR_GENERAL;
 }
 
-StatusCode AFD_ARINC653_PartitionAdapter::writeModeStatus(const ModeStatusMessage& status) {
+StatusCode AFD_ARINC653_PartitionAdapter::writeModeStatus(const AFDModeStatusMessage& status) {
     if (!isARINC653ModeEnabled()) {
         return StatusCode::OK;
     }
@@ -708,7 +706,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::writeModeStatus(const ModeStatusMessag
     auto result = apex->WRITE_SAMPLING_MESSAGE(
         it->second.mode_status_port,
         &status,
-        sizeof(ModeStatusMessage));
+        sizeof(AFDModeStatusMessage));
 
     if (result == autopilot::arinc653::ErrorCode::NO_ERROR) {
         std::lock_guard<std::mutex> cert_lock(certification_mutex_);
@@ -716,10 +714,10 @@ StatusCode AFD_ARINC653_PartitionAdapter::writeModeStatus(const ModeStatusMessag
         return StatusCode::OK;
     }
 
-    return StatusCode::ERROR_COMM_FAILURE;
+    return StatusCode::ERROR_GENERAL;
 }
 
-StatusCode AFD_ARINC653_PartitionAdapter::readModeStatus(ModeStatusMessage& status, bool& validity) {
+StatusCode AFD_ARINC653_PartitionAdapter::readModeStatus(AFDModeStatusMessage& status, bool& validity) {
     if (!isARINC653ModeEnabled()) {
         validity = false;
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -737,7 +735,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::readModeStatus(ModeStatusMessage& stat
         return StatusCode::ERROR_NOT_FOUND;
     }
 
-    size_t length = sizeof(ModeStatusMessage);
+    size_t length = sizeof(AFDModeStatusMessage);
     auto result = apex->READ_SAMPLING_MESSAGE(
         it->second.mode_status_port,
         &status,
@@ -750,7 +748,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::readModeStatus(ModeStatusMessage& stat
         return StatusCode::OK;
     }
 
-    return validity ? StatusCode::OK : StatusCode::ERROR_INVALID_DATA;
+    return validity ? StatusCode::OK : StatusCode::INVALID_DATA;
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::writeAircraftState(const AircraftStateMessage& state) {
@@ -774,7 +772,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::writeAircraftState(const AircraftState
         sizeof(AircraftStateMessage));
 
     return (result == autopilot::arinc653::ErrorCode::NO_ERROR) ?
-           StatusCode::OK : StatusCode::ERROR_COMM_FAILURE;
+           StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::readAircraftState(AircraftStateMessage& state, bool& validity) {
@@ -803,7 +801,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::readAircraftState(AircraftStateMessage
         validity);
 
     return (result == autopilot::arinc653::ErrorCode::NO_ERROR) ?
-           StatusCode::OK : StatusCode::ERROR_COMM_FAILURE;
+           StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
 
 // ARINC 653 Timing APIs
@@ -875,7 +873,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::replenishBudget(autopilot::arinc653::S
 
     auto result = apex->REPLENISH(budget_time);
     return (result == autopilot::arinc653::ErrorCode::NO_ERROR) ?
-           StatusCode::OK : StatusCode::ERROR_INVALID_PARAM;
+           StatusCode::OK : StatusCode::ERROR_INVALID_PARAMETER;
 }
 
 // Health Monitoring APIs
@@ -935,7 +933,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::reportApplicationError(
     logCertificationEvent("Application error reported: " + message);
 
     return (result == autopilot::arinc653::ErrorCode::NO_ERROR) ?
-           StatusCode::OK : StatusCode::ERROR_INTERNAL;
+           StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
 
 // Partition Mode Control
@@ -1066,7 +1064,7 @@ bool AFD_ARINC653_PartitionAdapter::performCertificationTests() {
 
     // Test 2: Inter-partition communication
     if (isARINC653ModeEnabled()) {
-        ModeStatusMessage test_status;
+        AFDModeStatusMessage test_status;
         test_status.current_mode = AutopilotMode::ALTITUDE_HOLD;
         test_status.sequence_number = message_sequence_counter_++;
         test_status.checksum = calculateMessageChecksum(&test_status, sizeof(test_status) - sizeof(uint32_t));
@@ -1105,25 +1103,12 @@ autopilot::arinc653::APEX_Interface* AFD_ARINC653_PartitionAdapter::getAPEXInter
         return nullptr;
     }
 
-    autopilot::flight_control::PartitionType logical_type;
-
-    switch (partition_type) {
-        case AFDPartitionType::MODE_MANAGEMENT:
-        case AFDPartitionType::FMS_INTERFACE:
-            logical_type = autopilot::flight_control::PartitionType::MODE_MANAGEMENT;
-            break;
-        case AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE:
-        case AFDPartitionType::PILOT_INPUT:
-            logical_type = autopilot::flight_control::PartitionType::FLIGHT_CRITICAL_CONTROL;
-            break;
-        case AFDPartitionType::ANNUNCIATION:
-            logical_type = autopilot::flight_control::PartitionType::ANNUNCIATION;
-            break;
-        default:
-            return nullptr;
+    auto it = partition_map_.find(partition_type);
+    if (it == partition_map_.end()) {
+        return nullptr;
     }
 
-    return partition_integration_->get_apex_interface(logical_type);
+    return partition_integration_->get_apex_interface(mapToFlightControlPartitionType(partition_type));
 }
 
 uint32_t AFD_ARINC653_PartitionAdapter::calculateMessageChecksum(const void* data, size_t size) const {
@@ -1152,9 +1137,9 @@ void AFD_ARINC653_PartitionAdapter::updatePartitionHealth(AFDPartitionType parti
 
     // Get metrics from ARINC 653 partition
     auto arinc_id = mapAFDToARINCPartition(partition_type);
-    if (partition_integration_) {
+    if (partition_integration_ && arinc_id != 0) {
         auto stats = partition_integration_->get_partition_statistics(
-            autopilot::flight_control::PartitionType::MODE_MANAGEMENT);
+            mapToFlightControlPartitionType(partition_type));
         health.metrics = stats.partition_metrics;
     }
 

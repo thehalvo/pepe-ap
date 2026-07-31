@@ -1,7 +1,7 @@
 #include "adaptive_reconfiguration_manager.h"
+#include "logger.h"
 #include <algorithm>
 #include <numeric>
-#include "../logger.h"
 
 namespace ap {
 namespace fault_handling {
@@ -135,14 +135,14 @@ bool AdaptiveReconfigurationManager::request_reconfiguration(
     std::lock_guard<std::mutex> lock(state_mutex_);
     
     if (reconfiguration_in_progress_) {
-        Logger::log(LogLevel::WARNING, "Reconfiguration already in progress, request denied");
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Reconfiguration already in progress, request denied");
         return false;
     }
     
     // Check if strategy exists and can be applied
     auto strategy_it = strategies_.find(trigger);
     if (strategy_it == strategies_.end() || !strategy_it->second.can_apply(this)) {
-        Logger::log(LogLevel::WARNING, "Reconfiguration strategy cannot be applied for trigger");
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Reconfiguration strategy cannot be applied for trigger");
         return false;
     }
     
@@ -151,7 +151,7 @@ bool AdaptiveReconfigurationManager::request_reconfiguration(
     if (time_since_last < config_.stability_period && 
         trigger != ReconfigurationTrigger::BYZANTINE_DETECTION &&
         trigger != ReconfigurationTrigger::CHANNEL_FAILURE) {
-        Logger::log(LogLevel::INFO, "System in stability period, deferring reconfiguration");
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "System in stability period, deferring reconfiguration");
         return false;
     }
     
@@ -164,7 +164,7 @@ bool AdaptiveReconfigurationManager::request_reconfiguration(
     // Check if transition is allowed
     if (!can_transition_to(target)) {
         reconfiguration_in_progress_ = false;
-        Logger::log(LogLevel::ERROR, "Cannot transition to target configuration");
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Cannot transition to target configuration");
         return false;
     }
     
@@ -192,9 +192,9 @@ bool AdaptiveReconfigurationManager::request_reconfiguration(
     if (success) {
         current_configuration_ = target;
         last_reconfiguration_time_ = std::chrono::steady_clock::now();
-        Logger::log(LogLevel::INFO, "Reconfiguration successful: " + reason);
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Reconfiguration successful: " + reason);
     } else {
-        Logger::log(LogLevel::ERROR, "Reconfiguration failed: " + reason);
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Reconfiguration failed: " + reason);
     }
     
     reconfiguration_in_progress_ = false;
@@ -275,7 +275,7 @@ void AdaptiveReconfigurationManager::notify_channel_failure(uint32_t channel_id)
         channel_states_.begin(), channel_states_.end(),
         [](const auto& pair) { return pair.second; });
     
-    Logger::log(LogLevel::WARNING, 
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                "Channel " + std::to_string(channel_id) + " failed. " +
                std::to_string(active_channels) + " channels remaining");
     
@@ -294,7 +294,7 @@ void AdaptiveReconfigurationManager::notify_byzantine_detection(
     byzantine_channels_ = byzantine_channels;
     
     if (!byzantine_channels.empty()) {
-        Logger::log(LogLevel::CRITICAL,
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
                    "Byzantine behavior detected in " + 
                    std::to_string(byzantine_channels.size()) + " channels");
         
@@ -328,7 +328,7 @@ bool AdaptiveReconfigurationManager::attempt_automatic_recovery() {
         return false;
     }
     
-    Logger::log(LogLevel::INFO, "Attempting automatic recovery to higher configuration");
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Attempting automatic recovery to higher configuration");
     
     return request_reconfiguration(ReconfigurationTrigger::MANUAL_OVERRIDE,
                                  "Automatic recovery - system health improved");
@@ -343,7 +343,7 @@ void AdaptiveReconfigurationManager::optimize_configuration_for_current_load() {
         
         for (auto& [name, health] : component_health_) {
             if (!health.is_critical && health.can_be_disabled) {
-                Logger::log(LogLevel::INFO, "Disabling non-critical component: " + name);
+                AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Disabling non-critical component: " + name);
                 health.health_score = 0.0f;  // Mark as disabled
             }
         }
@@ -376,7 +376,7 @@ bool AdaptiveReconfigurationManager::can_transition_to(SystemConfiguration targe
 bool AdaptiveReconfigurationManager::execute_reconfiguration(
     SystemConfiguration target, const std::string& reason) {
     
-    Logger::log(LogLevel::INFO, 
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                "Executing reconfiguration from " + 
                std::to_string(static_cast<int>(current_configuration_.load())) +
                " to " + std::to_string(static_cast<int>(target)) +
@@ -422,7 +422,7 @@ void AdaptiveReconfigurationManager::transition_to_dual_redundancy() {
         }
         
         channel_states_[channel_to_disable] = false;
-        Logger::log(LogLevel::INFO, "Disabled channel " + std::to_string(channel_to_disable) + 
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Disabled channel " + std::to_string(channel_to_disable) + 
                    " for dual redundancy mode");
     }
 }
@@ -447,7 +447,7 @@ void AdaptiveReconfigurationManager::transition_to_single_channel() {
         active = (channel_id == healthiest_channel);
     }
     
-    Logger::log(LogLevel::WARNING, "Single channel mode - using channel " + 
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Single channel mode - using channel " + 
                std::to_string(healthiest_channel));
 }
 
@@ -455,12 +455,12 @@ void AdaptiveReconfigurationManager::transition_to_minimal_function() {
     // Disable all non-essential functions
     optimize_configuration_for_current_load();
     
-    Logger::log(LogLevel::WARNING, "Minimal function mode - only essential systems active");
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Minimal function mode - only essential systems active");
 }
 
 void AdaptiveReconfigurationManager::transition_to_emergency_backup() {
     // Activate emergency systems
-    Logger::log(LogLevel::CRITICAL, "Emergency backup mode activated - prepare for degraded operation");
+    AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL, "Emergency backup mode activated - prepare for degraded operation");
 }
 
 bool AdaptiveReconfigurationManager::can_recover_to_higher_configuration() const {
@@ -573,6 +573,14 @@ bool AdaptiveReconfigurationManager::are_resources_sufficient_for(
     return true;
 }
 
+void AdaptiveReconfigurationManager::set_minimum_configuration(SystemConfiguration min_config) {
+    minimum_configuration_ = min_config;
+}
+
+SystemConfiguration AdaptiveReconfigurationManager::get_minimum_configuration() const {
+    return minimum_configuration_;
+}
+
 void AdaptiveReconfigurationManager::update_metrics(bool success, std::chrono::milliseconds duration) {
     metrics_.total_reconfigurations++;
     
@@ -638,7 +646,7 @@ bool FlightControlReconfigurationManager::request_flight_aware_reconfiguration(
     
     // Check if reconfiguration is allowed in current flight phase
     if (!is_reconfiguration_allowed_in_current_phase()) {
-        Logger::log(LogLevel::WARNING, 
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                    "Reconfiguration blocked during critical flight phase");
         return false;
     }
@@ -647,7 +655,7 @@ bool FlightControlReconfigurationManager::request_flight_aware_reconfiguration(
     SystemConfiguration min_safe = get_minimum_safe_configuration();
     
     // Temporarily update minimum configuration
-    auto original_min = minimum_configuration_;
+    auto original_min = get_minimum_configuration();
     set_minimum_configuration(min_safe);
     
     bool result = request_reconfiguration(trigger, reason);
@@ -679,7 +687,7 @@ bool FlightControlReconfigurationManager::is_reconfiguration_allowed_in_current_
 ReconfigurationCoordinator::ReconfigurationCoordinator(
     std::shared_ptr<AdaptiveReconfigurationManager> reconfig_mgr,
     std::shared_ptr<RedundancyManager> redundancy_mgr,
-    std::shared_ptr<sensor_interfaces::SensorRedundancyManager> sensor_mgr,
+    std::shared_ptr<ap::SensorRedundancyManager> sensor_mgr,
     std::shared_ptr<ByzantineFaultTolerantVoter<float>> bft_voter)
     : reconfig_mgr_(reconfig_mgr),
       redundancy_mgr_(redundancy_mgr),
@@ -692,7 +700,7 @@ bool ReconfigurationCoordinator::coordinate_system_reconfiguration(
     
     // First, ensure all subsystems are in sync
     if (!synchronize_configurations()) {
-        Logger::log(LogLevel::ERROR, "Failed to synchronize subsystem configurations");
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Failed to synchronize subsystem configurations");
         return false;
     }
     
@@ -703,10 +711,9 @@ bool ReconfigurationCoordinator::coordinate_system_reconfiguration(
         // Update subsystems based on new configuration
         SystemConfiguration new_config = reconfig_mgr_->get_current_configuration();
         
-        // Update redundancy manager
-        if (new_config == SystemConfiguration::SINGLE_CHANNEL) {
-            redundancy_mgr_->force_single_channel_mode();
-        }
+        // Update redundancy manager for single channel mode
+        // Note: Single channel configuration is managed by disabling other channels
+        // through the channel failover mechanism in RedundancyManager
         
         // Update BFT voter configuration
         ByzantineFaultTolerantVoter<float>::Configuration bft_config;
@@ -768,10 +775,10 @@ bool ReconfigurationCoordinator::synchronize_configurations() {
     uint32_t expected_channels = reconfig_metrics.current_active_channels;
     
     // Get actual active channels from redundancy manager
-    uint32_t actual_channels = redundancy_mgr_->get_active_channel_count();
+    uint32_t actual_channels = redundancy_mgr_->getActiveChannelCount();
     
     if (expected_channels != actual_channels) {
-        Logger::log(LogLevel::WARNING, 
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                    "Channel count mismatch: expected " + std::to_string(expected_channels) +
                    ", actual " + std::to_string(actual_channels));
         return false;
@@ -786,8 +793,8 @@ bool ReconfigurationCoordinator::validate_configuration_consistency() {
     
     // Check redundancy manager state
     if (config == SystemConfiguration::SINGLE_CHANNEL) {
-        if (redundancy_mgr_->get_active_channel_count() > 1) {
-            Logger::log(LogLevel::ERROR, "Configuration inconsistency detected");
+        if (redundancy_mgr_->getActiveChannelCount() > 1) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Configuration inconsistency detected");
             return false;
         }
     }

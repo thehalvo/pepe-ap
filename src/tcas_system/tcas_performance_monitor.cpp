@@ -695,34 +695,42 @@ StatusCode TCASPerformanceMonitor::calculateStatistics() {
         
         // Calculate processing time statistics
         if (!processing_times_.empty()) {
-            performance_stats_.avg_processing_time_ms = 
-                calculateMovingAverage(processing_times_);
-            
-            auto max_time = *std::max_element(
-                std::queue<std::chrono::milliseconds>(processing_times_).container.begin(),
-                std::queue<std::chrono::milliseconds>(processing_times_).container.end());
+            performance_stats_.avg_processing_time_ms =
+                calculateMovingAverageMs(processing_times_);
+
+            // Find max/min by iterating through a copy of the queue
+            auto times_copy = processing_times_;
+            auto max_time = std::chrono::milliseconds(0);
+            auto min_time = std::chrono::milliseconds::max();
+            while (!times_copy.empty()) {
+                auto t = times_copy.front();
+                times_copy.pop();
+                if (t > max_time) max_time = t;
+                if (t < min_time) min_time = t;
+            }
             performance_stats_.max_processing_time_ms = max_time.count();
-            
-            auto min_time = *std::min_element(
-                std::queue<std::chrono::milliseconds>(processing_times_).container.begin(),
-                std::queue<std::chrono::milliseconds>(processing_times_).container.end());
             performance_stats_.min_processing_time_ms = min_time.count();
         }
         
         // Calculate memory statistics
         if (!memory_usage_history_.empty()) {
             performance_stats_.avg_memory_usage_mb = 
-                calculateMovingAverage(memory_usage_history_);
+                calculateMovingAverageDouble(memory_usage_history_);
         }
         
         // Calculate latency statistics
         if (!latency_history_.empty()) {
-            performance_stats_.avg_latency_ms = 
-                calculateMovingAverage(latency_history_);
-            
-            auto max_latency = *std::max_element(
-                std::queue<double>(latency_history_).container.begin(),
-                std::queue<double>(latency_history_).container.end());
+            performance_stats_.avg_latency_ms =
+                calculateMovingAverageDouble(latency_history_);
+
+            // Find max latency by iterating through a copy of the queue
+            auto latency_copy = latency_history_;
+            double max_latency = 0.0;
+            while (!latency_copy.empty()) {
+                auto l = latency_copy.front();
+                latency_copy.pop();
+                if (l > max_latency) max_latency = l;
+            }
             performance_stats_.max_latency_ms = max_latency;
         }
         
@@ -852,20 +860,35 @@ void TCASPerformanceMonitor::updatePerformanceHistory(
     }
 }
 
-template<typename T>
-double TCASPerformanceMonitor::calculateMovingAverage(const std::queue<T>& queue) const {
+double TCASPerformanceMonitor::calculateMovingAverageMs(const std::queue<std::chrono::milliseconds>& queue) const {
     if (queue.empty()) {
         return 0.0;
     }
-    
+
     double sum = 0.0;
     auto temp_queue = queue;
-    
+
     while (!temp_queue.empty()) {
         sum += static_cast<double>(temp_queue.front().count());
         temp_queue.pop();
     }
-    
+
+    return sum / queue.size();
+}
+
+double TCASPerformanceMonitor::calculateMovingAverageDouble(const std::queue<double>& queue) const {
+    if (queue.empty()) {
+        return 0.0;
+    }
+
+    double sum = 0.0;
+    auto temp_queue = queue;
+
+    while (!temp_queue.empty()) {
+        sum += temp_queue.front();
+        temp_queue.pop();
+    }
+
     return sum / queue.size();
 }
 

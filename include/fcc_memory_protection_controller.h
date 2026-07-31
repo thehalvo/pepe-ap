@@ -346,6 +346,11 @@ public:
      */
     bool performSelfTest();
 
+    /**
+     * @brief Convert region type to string
+     */
+    static std::string regionTypeToString(FCCMemoryRegionType type);
+
 private:
     /**
      * @brief HAL MPU interface
@@ -446,11 +451,6 @@ private:
      */
     autopilot::hal::MemoryProtectionUnit::RegionConfig toHALConfig(
         const FCCMemoryRegionConfig& config) const;
-
-    /**
-     * @brief Get region type name as string
-     */
-    static std::string regionTypeToString(FCCMemoryRegionType type);
 
     /**
      * @brief Get severity name as string

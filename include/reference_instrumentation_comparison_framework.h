@@ -32,6 +32,18 @@ namespace sensors {
 namespace validation {
 
 /**
+ * @brief Environmental conditions during testing
+ */
+struct EnvironmentalConditions {
+    double temperature_c{15.0};
+    double pressure_hpa{1013.25};
+    double humidity_percent{50.0};
+    double wind_speed_mps{0.0};
+    double wind_direction_deg{0.0};
+    double turbulence_intensity{0.0};
+};
+
+/**
  * @brief Types of reference instrumentation
  */
 enum class ReferenceInstrumentType {
@@ -192,10 +204,7 @@ public:
      */
     virtual bool isCalibrationValid() const = 0;
 
-    /**
-     * @brief Get instrument specifications
-     */
-    virtual struct InstrumentSpecs {
+    struct InstrumentSpecs {
         ReferenceInstrumentType type;
         double accuracy;              // Absolute accuracy
         double resolution;            // Measurement resolution
@@ -204,7 +213,12 @@ public:
         double measurement_range_max;
         std::string model;
         std::string serial_number;
-    } getSpecs() const = 0;
+    };
+
+    /**
+     * @brief Get instrument specifications
+     */
+    virtual InstrumentSpecs getSpecs() const = 0;
 };
 
 /**

@@ -11,12 +11,34 @@
 #include <algorithm>
 #include <numeric>
 
-#include "sensor_interface.h"
+#include "ap_types.h"
 #include "sensor_validation_manager.h"
 #include "analytical_redundancy_models.h"
 #include "sensor_reasonableness_bounds.h"
 
+namespace ap {
+class Sensor;
+}
+
 namespace autopilot {
+
+using Sensor = ap::Sensor;
+using FlightPhase = ap::FlightPhase;
+
+/**
+ * @brief Simplified sensor data for cross validation frameworks
+ *
+ * Provides a common interface for sensor data used by cross sensor
+ * validation, correlation analysis, and anomaly detection components.
+ */
+struct SensorData {
+    std::chrono::steady_clock::time_point timestamp;
+    bool valid{false};
+    double value{0.0};
+    double signalQuality{0.0};
+    double noiseLevel{0.0};
+    double updateRate{0.0};
+};
 
 /**
  * @brief Advanced cross-sensor reasonableness validation framework
@@ -41,6 +63,9 @@ public:
         std::string failureReason;
         std::vector<std::string> warnings;
         std::chrono::steady_clock::time_point timestamp;
+
+        // Expected value from cross sensor validation
+        double expectedValue{0.0};
 
         // Detailed metrics
         std::unordered_map<std::string, double> correlationScores;
@@ -136,7 +161,8 @@ public:
         KALMAN_INNOVATION            // Kalman filter innovation monitoring
     };
 
-    CrossSensorReasonablenessValidator(const Config& config = Config());
+    CrossSensorReasonablenessValidator();
+    explicit CrossSensorReasonablenessValidator(const Config& config);
     ~CrossSensorReasonablenessValidator() = default;
 
     /**

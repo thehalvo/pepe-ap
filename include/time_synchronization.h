@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <vector>
@@ -174,8 +175,8 @@ private:
      * @param target_time Target synchronization time
      * @return Iterator to closest data or end if not found
      */
-    std::queue<TimestampedSensorData>::iterator findClosestData(
-        SensorTimingInfo& sensor_info, 
+    std::optional<TimestampedSensorData> findClosestData(
+        SensorTimingInfo& sensor_info,
         std::chrono::steady_clock::time_point target_time);
     
     /**

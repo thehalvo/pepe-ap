@@ -198,7 +198,7 @@ struct ComponentEvidenceSummary {
 /**
  * @brief Certification evidence package
  */
-struct CertificationEvidencePackage {
+struct HardwareCertificationEvidencePackage {
     std::string package_id;
     std::string package_name;
     std::string version;
@@ -238,6 +238,8 @@ struct CertificationEvidencePackage {
     std::chrono::system_clock::time_point approval_date;
     std::string approval_comments;
 };
+
+using CertificationEvidencePackage = HardwareCertificationEvidencePackage;
 
 /**
  * @brief Aggregator configuration

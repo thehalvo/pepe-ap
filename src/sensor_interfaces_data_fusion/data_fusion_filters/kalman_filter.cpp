@@ -256,7 +256,9 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
     
     // Requirement verification for timing constraints
     AP_REQUIREMENT_TRACE("SENSOR-3.2", "End-to-end sensor pipeline latency verification (<50ms)");
-    AP_REQUIREMENT_VERIFY(latency < 50.0, "Sensor pipeline latency within 50ms requirement");
+    AP_REQUIREMENT_VERIFY("SENSOR-3.2",
+        latency < 50.0 ? ap::certification::VerificationStatus::VERIFIED : ap::certification::VerificationStatus::NON_COMPLIANT,
+        "Sensor pipeline latency within 50ms requirement");
     
     updatePerformanceMetrics(latency);
     
@@ -1082,8 +1084,6 @@ EnvironmentalCondition KalmanFilter::detectEnvironmentalCondition(const SensorDa
     // Check for icing conditions using actual temperature per DR-SIF-01
     // Icing typically occurs at temperatures between -10C and +2C with visible moisture
     double temperature_c = sensor_data.state.temperature_c;
-    bool temperature_in_icing_range = (temperature_c >= dynamic_config_.icing_min_temp_c &&
-                                       temperature_c <= dynamic_config_.icing_max_temp_c);
 
     // Check for moisture indicators (precipitation, high humidity, or explicit icing flag)
     bool moisture_present = sensor_data.state.icing_detected ||
@@ -1125,6 +1125,7 @@ EnvironmentalCondition KalmanFilter::detectEnvironmentalCondition(const SensorDa
 }
 
 double KalmanFilter::calculateTurbulenceLevel(const SensorData& sensor_data) {
+    (void)sensor_data;
     if (acceleration_history_.size() < 10) {
         return 0.0;  // Not enough data
     }

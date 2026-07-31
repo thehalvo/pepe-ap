@@ -760,7 +760,7 @@ std::map<std::string, double> ModeControlPanel::getLampTimingStatistics() const 
     }
 
     if (lamp_driver_) {
-        MCPLampDriverMetrics metrics = lamp_driver_->getMetrics();
+        const MCPLampDriverMetrics& metrics = lamp_driver_->getMetrics();
         stats["lamp_total_updates"] = static_cast<double>(metrics.total_updates.load());
         stats["lamp_successful_updates"] = static_cast<double>(metrics.successful_updates.load());
         stats["lamp_failed_updates"] = static_cast<double>(metrics.failed_updates.load());

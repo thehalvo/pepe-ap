@@ -359,8 +359,8 @@ public:
      */
     ControlCommands executeAll(const AircraftState& state,
                               AutopilotMode mode,
-                              FlightPhase phase,
-                              double dt) override;
+                              ControlLawFlightPhase phase,
+                              double dt);
 
     /**
      * @brief Set mode control parameters
@@ -423,7 +423,7 @@ private:
      * @param vertical For vertical (true) or lateral (false) axis
      * @return Control gains
      */
-    ControlGains getPhaseGains(FlightPhase phase, bool vertical) const;
+    ControlGains getPhaseGains(ControlLawFlightPhase phase, bool vertical) const;
 
     // Mode control parameters
     ModeControlParameters mode_params_;

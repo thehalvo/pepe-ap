@@ -1464,7 +1464,7 @@ void SystemSafetyPlanFactory::addStandardIndependenceRequirements(SystemSafetyPl
     IndependenceRequirement dal_a_review;
     dal_a_review.requirement_id = "IND-001";
     dal_a_review.activity_type = "DAL A Software Review";
-    dal_a_review.applicable_dal = certification::DesignAssuranceLevel::A;
+    dal_a_review.applicable_dal = certification::DesignAssuranceLevel::DAL_A;
     dal_a_review.independence_level = "separation";
     dal_a_review.justification = "DO-178C requires independent review for DAL A software";
     dal_a_review.verification_method = "Organizational chart showing separation";
@@ -1474,7 +1474,7 @@ void SystemSafetyPlanFactory::addStandardIndependenceRequirements(SystemSafetyPl
     IndependenceRequirement dal_a_testing;
     dal_a_testing.requirement_id = "IND-002";
     dal_a_testing.activity_type = "DAL A Software Testing";
-    dal_a_testing.applicable_dal = certification::DesignAssuranceLevel::A;
+    dal_a_testing.applicable_dal = certification::DesignAssuranceLevel::DAL_A;
     dal_a_testing.independence_level = "separation";
     dal_a_testing.justification = "DO-178C requires independent testing for DAL A software";
     dal_a_testing.verification_method = "Test team organizational separation";
@@ -1484,7 +1484,7 @@ void SystemSafetyPlanFactory::addStandardIndependenceRequirements(SystemSafetyPl
     IndependenceRequirement safety_analysis_review;
     safety_analysis_review.requirement_id = "IND-003";
     safety_analysis_review.activity_type = "Safety Analysis Review";
-    safety_analysis_review.applicable_dal = certification::DesignAssuranceLevel::A;
+    safety_analysis_review.applicable_dal = certification::DesignAssuranceLevel::DAL_A;
     safety_analysis_review.independence_level = "oversight";
     safety_analysis_review.justification = "ARP4754A requires independent review of safety analyses";
     safety_analysis_review.verification_method = "Independent reviewer assignment";

@@ -9,8 +9,13 @@
 #include <chrono>
 #include <memory>
 #include <functional>
+#include <thread>
+#include <atomic>
+#include <mutex>
 
 namespace ap {
+
+using days = std::chrono::duration<int64_t, std::ratio<86400>>;
 
 /**
  * @brief DO-254 Design Assurance Level
@@ -141,8 +146,8 @@ struct DO254ComplianceConfig {
     size_t min_analysis_evidence_per_component = 1;
     
     // Timing requirements
-    std::chrono::days certification_validity_period{365};
-    std::chrono::days evidence_retention_period{3650};  // 10 years
+    days certification_validity_period{365};
+    days evidence_retention_period{3650};  // 10 years
 };
 
 /**

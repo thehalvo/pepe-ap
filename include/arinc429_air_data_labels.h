@@ -65,7 +65,7 @@ namespace arinc429_air_data_labels {
     // Pressure labels
     constexpr uint8_t LABEL_TOTAL_PRESSURE = 0203;                // Label 203: Total (Pitot) Pressure
     constexpr uint8_t LABEL_PITOT_PRESSURE = 0203;                // Alias: Pitot Pressure
-    constexpr uint8_t LABEL_STATIC_PRESSURE = 0204;               // Label 204: Static Pressure
+    constexpr uint8_t LABEL_STATIC_PRESSURE = 0174;               // Label 174: Static Pressure
     constexpr uint8_t LABEL_IMPACT_PRESSURE = 0211;               // Label 211: Impact Pressure (Qc)
     constexpr uint8_t LABEL_DYNAMIC_PRESSURE = 0211;              // Alias: Dynamic Pressure
     constexpr uint8_t LABEL_CORRECTED_STATIC_PRESSURE = 0173;     // Label 173: Corrected Static Pressure (Ps)
@@ -397,7 +397,8 @@ public:
         std::string compliance_details;
     };
 
-    explicit ARINC429AirDataAdapter(const Config& config = Config{});
+    ARINC429AirDataAdapter();
+    explicit ARINC429AirDataAdapter(const Config& config);
     ~ARINC429AirDataAdapter();
 
     // Initialization

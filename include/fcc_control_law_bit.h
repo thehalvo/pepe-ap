@@ -141,7 +141,7 @@ struct LinearityTestResult {
 struct ControlLawBITReport {
     std::chrono::system_clock::time_point report_timestamp;
     std::string report_id;
-    DevelopmentAssuranceLevel dal = DevelopmentAssuranceLevel::DAL_A;
+    DAL dal = DAL::A;
 
     // Overall status
     ControlLawBITStatus overall_status = ControlLawBITStatus::NOT_EXECUTED;
@@ -202,13 +202,13 @@ struct ControlLawBITConfig {
 
     // Flight conditions for testing
     std::vector<FlightPhase> test_phases = {
-        FlightPhase::TAKEOFF,
+        FlightPhase::TAKEOFF_ROLL,
         FlightPhase::CLIMB,
         FlightPhase::CRUISE,
         FlightPhase::DESCENT,
         FlightPhase::APPROACH,
         FlightPhase::LANDING,
-        FlightPhase::GO_AROUND
+        FlightPhase::EMERGENCY
     };
 
     std::vector<AutopilotMode> test_modes = {

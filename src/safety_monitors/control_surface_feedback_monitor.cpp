@@ -218,8 +218,8 @@ ControlSurfaceFault ControlSurfaceFeedbackMonitor::checkPositionMismatch(
 }
 
 ControlSurfaceFault ControlSurfaceFeedbackMonitor::checkStuckSurface(
-    SurfaceMonitorState& state, double current_position, double dt) {
-    
+    SurfaceMonitorState& state, double current_position, [[maybe_unused]] double dt) {
+
     double movement = std::abs(current_position - state.last_position);
     double movement_deg = movement * 30.0; // Convert to degrees
     
@@ -413,10 +413,10 @@ double ControlSurfaceFeedbackMonitor::getMaxRate(ControlSurfaceType type) const 
 }
 
 void ControlSurfaceFeedbackMonitor::logFault(
-    ControlSurfaceType type, ControlSurfaceFault fault, const std::string& details) {
-    
-    // In real implementation, this would log to flight data recorder
-    // and maintenance systems
+    [[maybe_unused]] ControlSurfaceType type,
+    [[maybe_unused]] ControlSurfaceFault fault,
+    [[maybe_unused]] const std::string& details) {
+
     total_fault_count_++;
 }
 

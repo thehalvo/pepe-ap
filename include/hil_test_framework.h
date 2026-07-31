@@ -13,7 +13,6 @@
 #include <map>
 
 #include "ap_types.h"
-#include "mock_hardware_interfaces.h"
 #include "aircraft_dynamics_model.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
@@ -150,12 +149,12 @@ public:
     bool initialize();
     void logData(
         double timestamp_sec,
-        const AirData& air_data,
-        const InertialData& inertial_data,
+        const ap::test::AirData& air_data,
+        const ap::test::InertialData& inertial_data,
         const ControlCommands& control_commands,
-        const AutopilotCommands& autopilot_commands,
-        const FlightEnvelopeProtectionStatus& fep_status,
-        const StallProtectionStatus& sps_status);
+        const avionics::AutopilotCommands& autopilot_commands,
+        const ProtectionStatus& fep_status,
+        const ProtectionStatus& sps_status);
     
     void logEvent(const std::string& event_type, const std::string& description);
     void logTiming(const std::string& component, double execution_time_ms);
@@ -244,6 +243,9 @@ public:
     // Shut down the framework
     void shutdown();
 
+    // Execute a single system cycle (used by external test executors)
+    void executeSystemCycle();
+
 private:
     // Configuration
     HILTestConfig config_;
@@ -267,16 +269,16 @@ private:
     std::atomic<bool> running_;
     std::atomic<bool> test_active_;
     std::thread execution_thread_;
-    std::mutex state_mutex_;
+    mutable std::mutex state_mutex_;
     
     // Current system state
     AircraftState current_aircraft_state_;
-    AirData current_air_data_;
-    InertialData current_inertial_data_;
+    ap::test::AirData current_air_data_;
+    ap::test::InertialData current_inertial_data_;
     ControlCommands current_control_commands_;
-    AutopilotCommands current_autopilot_commands_;
-    FlightEnvelopeProtectionStatus current_fep_status_;
-    StallProtectionStatus current_sps_status_;
+    avionics::AutopilotCommands current_autopilot_commands_;
+    ProtectionStatus current_fep_status_;
+    ProtectionStatus current_sps_status_;
     
     // Timing measurements
     std::vector<double> loop_latency_history_;
@@ -303,7 +305,6 @@ private:
     
     // Internal methods
     void executionLoop();
-    void executeSystemCycle();
     void updateAircraftDynamics(double dt_seconds);
     void updateSensorData();
     void processAutopilotLogic();

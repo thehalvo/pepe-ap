@@ -1,7 +1,7 @@
 #include "stall_protection.h"
 #include "logger.h"
-#include "ap_telemetry.h"
 #include <chrono>
+#include <future>
 
 namespace ap {
 
@@ -51,7 +51,7 @@ public:
 
         auto transition_time = std::chrono::steady_clock::now();
 
-        Logger::getInstance().log(LogLevel::INFO,
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::STALL_PROTECTION,
             "SPS state transition: " + getStateName(old_state) + " -> " + getStateName(new_state));
 
         // Create protection status for notification
@@ -74,11 +74,11 @@ public:
 
                 // Wait for 50ms max per notification
                 if (future.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout) {
-                    Logger::getInstance().log(LogLevel::WARNING,
+                    Logger::getInstance().log(LogLevel::WARNING, Subsystem::STALL_PROTECTION,
                         "Coordination callback timeout during SPS notification");
                 }
             } catch (const std::exception& e) {
-                Logger::getInstance().log(LogLevel::ERROR,
+                Logger::getInstance().log(LogLevel::ERROR, Subsystem::STALL_PROTECTION,
                     "Exception in SPS coordination callback: " + std::string(e.what()));
             }
         }
@@ -87,11 +87,8 @@ public:
         auto duration_us = std::chrono::duration_cast<std::chrono::microseconds>(notification_duration).count();
 
         // Log timing for certification
-        APTelemetry::getInstance().recordValue("sps_notification_time_us",
-            static_cast<double>(duration_us));
-
         if (duration_us > 100000) { // 100ms warning threshold
-            Logger::getInstance().log(LogLevel::WARNING,
+            Logger::getInstance().log(LogLevel::WARNING, Subsystem::STALL_PROTECTION,
                 "SPS notification time exceeded threshold: " + std::to_string(duration_us) + " μs");
         }
     }
@@ -271,7 +268,7 @@ StatusCode integrateEnhancedNotifications(StandardSPS* sps) {
     // In actual implementation, this would modify StandardSPS internals
     // to call EnhancedSPSNotification methods at appropriate points
 
-    Logger::getInstance().log(LogLevel::INFO,
+    Logger::getInstance().log(LogLevel::INFO, Subsystem::STALL_PROTECTION,
         "Enhanced SPS notifications integrated for autopilot coordination");
 
     return StatusCode::OK;

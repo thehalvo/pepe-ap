@@ -297,20 +297,17 @@ private:
     }
     
     void transmitARINC429Data(SensorChannel& channel, const SensorData& data) {
-        // Convert sensor data to ARINC 429 words
-        // This is a simplified example - actual implementation would depend on
-        // specific label assignments and data formats
-        
-        if (data.type == SensorType::AIR_DATA) {
-            const AirData* air_data = static_cast<const AirData*>(&data);
+        // Convert sensor data to ARINC 429 words based on channel configuration
+        // This is a simplified example that uses the channel sensor type
 
+        if (channel.config.sensor_type == SensorType::AIR_DATA) {
             // Transmit airspeed using centralized label per IR-SIF-01
-            uint32_t airspeed_data = static_cast<uint32_t>(air_data->indicated_airspeed * 128);
+            uint32_t airspeed_data = static_cast<uint32_t>(data.airspeed_knots * 128);
             injectARINC429Word(channel.config.channel_number,
                                arinc429_air_data_labels::LABEL_COMPUTED_AIRSPEED, airspeed_data);
 
             // Transmit altitude using centralized label per IR-SIF-01
-            uint32_t altitude_data = static_cast<uint32_t>((air_data->pressure_altitude + 1000) * 16);
+            uint32_t altitude_data = static_cast<uint32_t>((data.altitude_ft + 1000) * 16);
             injectARINC429Word(channel.config.channel_number,
                                arinc429_air_data_labels::LABEL_BARO_CORRECTED_ALTITUDE, altitude_data);
         }
@@ -339,32 +336,35 @@ private:
     void applyFault(SensorData& data, SensorFaultType fault_type, double magnitude) {
         switch (fault_type) {
             case SensorFaultType::SIGNAL_LOSS:
-                // Set all values to zero or invalid
-                data.validity = false;
+                // Set all values to invalid
+                data.airspeed_valid = false;
+                data.altitude_valid = false;
+                data.attitude_valid = false;
+                data.aoa_valid = false;
+                data.rates_valid = false;
+                data.gps_valid = false;
                 break;
-                
+
             case SensorFaultType::DATA_FREEZE:
                 // Data remains unchanged (handled by not updating)
                 break;
-                
+
             case SensorFaultType::DATA_DRIFT:
                 // Add drift to sensor values
-                if (data.type == SensorType::AIR_DATA) {
-                    AirData* air_data = static_cast<AirData*>(&data);
-                    air_data->indicated_airspeed += magnitude;
-                    air_data->pressure_altitude += magnitude * 10;
-                }
+                data.airspeed_knots += magnitude;
+                data.altitude_ft += magnitude * 10;
                 break;
-                
+
             case SensorFaultType::NOISE_INCREASE:
                 // Add random noise (implementation would add actual noise)
                 break;
-                
+
             case SensorFaultType::INVALID_DATA:
-                // Set validity flag to false
-                data.validity = false;
+                // Set validity flags to false
+                data.airspeed_valid = false;
+                data.altitude_valid = false;
                 break;
-                
+
             default:
                 break;
         }
@@ -438,19 +438,39 @@ bool HILSensorInterface::injectSensorData(const std::string& sensor_id,
     return impl_->injectSensorData(sensor_id, data);
 }
 
-bool HILSensorInterface::injectAirData(const std::string& sensor_id, 
+bool HILSensorInterface::injectAirData(const std::string& sensor_id,
                                       const AirData& data) {
-    return impl_->injectSensorData(sensor_id, data);
+    SensorData sensor_data;
+    sensor_data.airspeed_knots = data.indicated_airspeed;
+    sensor_data.altitude_ft = data.pressure_altitude;
+    sensor_data.aoa_deg = data.angle_of_attack;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.aoa_valid = true;
+    return impl_->injectSensorData(sensor_id, sensor_data);
 }
 
 bool HILSensorInterface::injectInertialData(const std::string& sensor_id,
                                            const InertialData& data) {
-    return impl_->injectSensorData(sensor_id, data);
+    SensorData sensor_data;
+    sensor_data.attitude.pitch = data.pitch_deg;
+    sensor_data.attitude.roll = data.roll_deg;
+    sensor_data.attitude.yaw = data.heading_deg;
+    sensor_data.state.pitch_rate = data.pitch_rate_dps;
+    sensor_data.state.roll_rate = data.roll_rate_dps;
+    sensor_data.state.yaw_rate = data.yaw_rate_dps;
+    sensor_data.attitude_valid = true;
+    sensor_data.rates_valid = true;
+    return impl_->injectSensorData(sensor_id, sensor_data);
 }
 
 bool HILSensorInterface::injectGPSData(const std::string& sensor_id,
                                       const GPSData& data) {
-    return impl_->injectSensorData(sensor_id, data);
+    SensorData sensor_data;
+    sensor_data.gps_latitude_deg = data.latitude_deg;
+    sensor_data.gps_longitude_deg = data.longitude_deg;
+    sensor_data.gps_valid = data.position_valid;
+    return impl_->injectSensorData(sensor_id, sensor_data);
 }
 
 void HILSensorInterface::beginSensorUpdate() {
@@ -521,12 +541,12 @@ public:
         
         // Initialize actuator state
         channel.current_position = 0.0;
-        channel.current_status.position = 0.0;
-        channel.current_status.rate = 0.0;
-        channel.current_status.load = 0.0;
-        channel.current_status.temperature = 25.0;
-        channel.current_status.valid = true;
-        channel.current_status.fault_flags = 0;
+        channel.current_status.actual_position = 0.0;
+        channel.current_status.actual_rate = 0.0;
+        channel.current_status.actual_force = 0.0;
+        channel.current_status.temperature_celsius = 25.0;
+        channel.current_status.position_valid = true;
+        channel.current_status.fault_code = 0;
         
         actuator_channels_[config.actuator_id] = channel;
         
@@ -574,8 +594,8 @@ public:
         
         auto& channel = it->second;
         channel.current_position = position;
-        channel.current_status.position = position;
-        
+        channel.current_status.actual_position = position;
+
         return true;
     }
     
@@ -798,8 +818,8 @@ private:
                 break;
                 
             case ActuatorFaultType::COMMUNICATION_LOSS:
-                // Mark command as invalid
-                command.valid = false;
+                // Disengage actuator on communication loss
+                command.engage = false;
                 break;
                 
             default:
@@ -1008,25 +1028,47 @@ public:
     
     void recordComplianceViolation(const std::string& violation) {
         compliance_status_.compliance_violations.push_back(violation);
-        
+
         // Check specific violation types
         if (violation.find("timing") != std::string::npos) {
             compliance_status_.timing_requirements_met = false;
         }
     }
-    
+
+    void setInitialized(bool value) { initialized_ = value; }
+    bool isInitialized() const { return initialized_; }
+
+    void incrementResetCount() { reset_count_++; }
+    uint32_t getResetCount() const { return reset_count_; }
+
+    void setWatchdogEnabled(bool enabled) { watchdog_enabled_ = enabled; }
+    bool isWatchdogEnabled() const { return watchdog_enabled_; }
+
+    void setWatchdogTimeout(uint32_t timeout_ms) { watchdog_timeout_ms_ = timeout_ms; }
+    uint32_t getWatchdogTimeout() const { return watchdog_timeout_ms_; }
+
+    void kickWatchdog() { last_watchdog_kick_ = std::chrono::steady_clock::now(); }
+    std::chrono::steady_clock::time_point getLastWatchdogKick() const { return last_watchdog_kick_; }
+
+    std::chrono::steady_clock::time_point getStartTime() const { return start_time_; }
+
+    BoardConfiguration& getBoardConfig() { return board_config_; }
+    const BoardConfiguration& getBoardConfig() const { return board_config_; }
+
+    HILTargetBSP::ComplianceStatus& getComplianceStatusRef() { return compliance_status_; }
+
 private:
     HILHardwareConfig hw_config_;
     BoardConfiguration board_config_;
     HILTargetBSP::ComplianceStatus compliance_status_;
-    
+
     bool initialized_{false};
     uint32_t reset_count_{0};
     bool watchdog_enabled_{false};
     uint32_t watchdog_timeout_ms_{0};
     std::chrono::steady_clock::time_point last_watchdog_kick_;
     std::chrono::steady_clock::time_point start_time_{std::chrono::steady_clock::now()};
-    
+
     // Hardware emulation settings
     bool hardware_emulation_enabled_{true};
     std::chrono::microseconds timing_accuracy_{100};
@@ -1039,55 +1081,55 @@ HILTargetBSP::HILTargetBSP(const HILHardwareConfig& config)
 HILTargetBSP::~HILTargetBSP() = default;
 
 HALResult HILTargetBSP::initialize() {
-    impl_->initialized_ = true;
+    impl_->setInitialized(true);
     return HALResult::SUCCESS;
 }
 
 HALResult HILTargetBSP::shutdown() {
-    impl_->initialized_ = false;
+    impl_->setInitialized(false);
     return HALResult::SUCCESS;
 }
 
 HALResult HILTargetBSP::reset() {
-    impl_->reset_count_++;
+    impl_->incrementResetCount();
     return HALResult::SUCCESS;
 }
 
-BoardConfiguration HILTargetBSP::get_configuration() const {
-    return impl_->board_config_;
+BoardSupportPackage::BoardConfiguration HILTargetBSP::get_configuration() const {
+    return impl_->getBoardConfig();
 }
 
 HALResult HILTargetBSP::perform_power_on_self_test() {
     // Simulate comprehensive POST
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    impl_->compliance_status_.certification_test_count++;
+    impl_->getComplianceStatusRef().certification_test_count++;
     return HALResult::SUCCESS;
 }
 
 HALResult HILTargetBSP::perform_continuous_built_in_test() {
     // Simulate CBIT
-    impl_->compliance_status_.certification_test_count++;
+    impl_->getComplianceStatusRef().certification_test_count++;
     return HALResult::SUCCESS;
 }
 
 HALResult HILTargetBSP::enable_hardware_watchdog(uint32_t timeout_ms) {
-    impl_->watchdog_enabled_ = true;
-    impl_->watchdog_timeout_ms_ = timeout_ms;
-    impl_->last_watchdog_kick_ = std::chrono::steady_clock::now();
+    impl_->setWatchdogEnabled(true);
+    impl_->setWatchdogTimeout(timeout_ms);
+    impl_->kickWatchdog();
     return HALResult::SUCCESS;
 }
 
 HALResult HILTargetBSP::kick_hardware_watchdog() {
-    if (!impl_->watchdog_enabled_) {
+    if (!impl_->isWatchdogEnabled()) {
         return HALResult::ERROR_INVALID_MODE;
     }
-    
-    impl_->last_watchdog_kick_ = std::chrono::steady_clock::now();
+
+    impl_->kickWatchdog();
     return HALResult::SUCCESS;
 }
 
 HALResult HILTargetBSP::disable_hardware_watchdog() {
-    impl_->watchdog_enabled_ = false;
+    impl_->setWatchdogEnabled(false);
     return HALResult::SUCCESS;
 }
 
@@ -1137,13 +1179,13 @@ HALResult HILTargetBSP::get_boot_reason() const {
 }
 
 uint32_t HILTargetBSP::get_reset_count() const {
-    return impl_->reset_count_;
+    return impl_->getResetCount();
 }
 
 uint32_t HILTargetBSP::get_operating_hours() const {
     auto now = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::hours>(
-        now - impl_->start_time_);
+        now - impl_->getStartTime());
     return static_cast<uint32_t>(duration.count());
 }
 

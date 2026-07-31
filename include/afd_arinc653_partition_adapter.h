@@ -4,7 +4,7 @@
 #include "ap_types.h"
 #include "autopilot_flight_director.h"
 #include "arinc653_partition_manager.h"
-#include "partition_integration_manager.h"
+#include "advanced_fault_handling/partition_integration_manager.h"
 #include "certification.h"
 #include <memory>
 #include <map>
@@ -63,7 +63,7 @@ struct ModeCommandMessage {
  *
  * Used to broadcast current mode status via ARINC 653 sampling ports
  */
-struct ModeStatusMessage {
+struct AFDModeStatusMessage {
     AutopilotMode current_mode;
     AutopilotMode armed_mode;
     FlightPhase current_phase;
@@ -286,7 +286,7 @@ public:
      * @param status Mode status message
      * @return Status code indicating success or failure
      */
-    StatusCode writeModeStatus(const ModeStatusMessage& status);
+    StatusCode writeModeStatus(const AFDModeStatusMessage& status);
 
     /**
      * @brief Read mode status from ARINC 653 sampling port
@@ -295,7 +295,7 @@ public:
      * @param validity Output validity flag
      * @return Status code indicating success or failure
      */
-    StatusCode readModeStatus(ModeStatusMessage& status, bool& validity);
+    StatusCode readModeStatus(AFDModeStatusMessage& status, bool& validity);
 
     /**
      * @brief Write aircraft state to ARINC 653 sampling port

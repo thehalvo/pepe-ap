@@ -16,6 +16,10 @@
 #include <unordered_map>
 #include "certification.h"
 #include "performance_metrics.h"
+#include "ap_types.h"
+
+using ap::DesignAssuranceLevel;
+using ap::certification::CertificationManager;
 
 class PerformanceMeasurementTools {
 public:
@@ -44,7 +48,7 @@ public:
         MeasurementType type;
         double threshold;
         std::string unit;
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         std::string description;
     };
 
@@ -111,7 +115,7 @@ public:
         
         // Compliance status
         std::map<std::string, bool> requirementsMet;
-        DevelopmentAssuranceLevel assignedDAL;
+        DesignAssuranceLevel assignedDAL;
     };
 
     class ExecutionTimeTracker {
@@ -214,7 +218,7 @@ public:
     static PerformanceMeasurementTools& getInstance();
     
     // Registration and configuration
-    void registerComponent(ComponentType component, const std::string& name, DevelopmentAssuranceLevel dal);
+    void registerComponent(ComponentType component, const std::string& name, DesignAssuranceLevel dal);
     void registerRequirement(const PerformanceRequirement& requirement);
     
     // Measurement interfaces
@@ -300,15 +304,18 @@ public:
 // Performance test harness for certification
 class PerformanceTestHarness {
 public:
+    explicit PerformanceTestHarness(PerformanceMeasurementTools& perfTools)
+        : perfTools_(perfTools) {}
+
     struct TestScenario {
         std::string name;
         std::function<void()> setup;
         std::function<void()> execute;
         std::function<void()> teardown;
         std::map<std::string, double> expectedMetrics;
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
     };
-    
+
     void addScenario(const TestScenario& scenario);
     void runScenario(const std::string& scenarioName);
     void runAllScenarios();

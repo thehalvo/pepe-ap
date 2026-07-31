@@ -9,6 +9,7 @@
 #include <functional>
 #include "ap_types.h"
 #include "certification.h"
+#include "requirements_traceability_matrix.h"
 
 /**
  * @file issue_anomaly_tracker.h
@@ -68,6 +69,17 @@ enum class IssueStatus {
     DEFERRED,       ///< Issue deferred to future release
     REJECTED,       ///< Issue rejected as not valid
     DUPLICATE       ///< Issue is duplicate of another
+};
+
+/**
+ * @brief Issue priority classification
+ */
+enum class IssuePriority {
+    CRITICAL,       ///< Must be fixed immediately
+    HIGH,           ///< Must be fixed before next milestone
+    MEDIUM,         ///< Should be fixed in current release
+    LOW,            ///< Can be deferred to future release
+    NONE            ///< No priority assigned
 };
 
 /**
@@ -197,8 +209,8 @@ public:
     
     // Integration with certification framework
     void integrateCertificationFramework(CertificationVerifier* verifier);
-    void synchronizeWithTraceabilityMatrix(RequirementsTraceabilityMatrix* matrix);
-    
+    void synchronizeWithTraceabilityMatrix(certification::BasicRequirementsTraceabilityMatrix* matrix);
+
     // Configuration
     void setComplianceRules(const std::map<std::string, std::string>& rules);
     void configureWorkflow(const std::map<IssueStatus, std::vector<IssueStatus>>& transitions);
@@ -208,7 +220,7 @@ private:
     std::map<std::string, std::string> m_compliance_rules;
     std::map<IssueStatus, std::vector<IssueStatus>> m_workflow_transitions;
     CertificationVerifier* m_certification_verifier;
-    RequirementsTraceabilityMatrix* m_traceability_matrix;
+    certification::BasicRequirementsTraceabilityMatrix* m_traceability_matrix;
     
     std::string generateIssueId() const;
     std::string getCurrentTimestamp() const;

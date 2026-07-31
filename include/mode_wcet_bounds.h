@@ -44,7 +44,7 @@ struct ModeWCETBound {
     double total_mode_cycle_wcet_ns;         // Total WCET contribution per FCC cycle
 
     // DO-178C certification information
-    DevelopmentAssuranceLevel dal;           // DAL for this mode's functions
+    DesignAssuranceLevel dal;           // DAL for this mode's functions
     std::string requirement_id;              // Primary requirement ID (FR-AFDM-XX)
     std::vector<std::string> traced_requirements; // All traced requirements
 
@@ -74,7 +74,7 @@ struct ModeTransitionWCETBound {
     double total_transition_wcet_ns;         // Total transition WCET
 
     // DO-178C compliance
-    DevelopmentAssuranceLevel dal;
+    DesignAssuranceLevel dal;
     std::string requirement_id;
 
     // Validation
@@ -361,7 +361,7 @@ private:
 
     // Helper methods
     std::string getModeNameString(AutopilotMode mode) const;
-    DevelopmentAssuranceLevel getModeDAL(AutopilotMode mode) const;
+    DesignAssuranceLevel getModeDAL(AutopilotMode mode) const;
     std::string getRequirementIdForMode(AutopilotMode mode) const;
     std::vector<std::string> getTracedRequirementsForMode(AutopilotMode mode) const;
     double computeDefaultModeWCET(AutopilotMode mode) const;
@@ -371,7 +371,7 @@ private:
     std::string generateModeWCETRequirementId(AutopilotMode mode) const;
 
     // Compute safe WCET bound with margin
-    double applyWCETSafetyMargin(double base_wcet_ns, DevelopmentAssuranceLevel dal) const;
+    double applyWCETSafetyMargin(double base_wcet_ns, DesignAssuranceLevel dal) const;
 
     // Internal measurement state
     struct MeasurementState {

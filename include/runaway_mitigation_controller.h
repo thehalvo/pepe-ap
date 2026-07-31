@@ -41,6 +41,17 @@ enum class MitigationState {
 };
 
 /**
+ * @brief Safety alert priority levels
+ */
+enum class SafetyAlertPriority {
+    INFO,                     // Informational
+    CAUTION,                  // Advisory
+    WARNING,                  // Requires attention
+    CRITICAL,                 // Immediate action required
+    EMERGENCY                 // Safety critical
+};
+
+/**
  * @brief Active mitigation record
  */
 struct MitigationRecord {

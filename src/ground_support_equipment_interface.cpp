@@ -8,6 +8,21 @@
 
 namespace ap {
 
+namespace {
+std::string toString(StatusCode code) {
+    switch (code) {
+        case StatusCode::SUCCESS: return "SUCCESS";
+        case StatusCode::ERROR_GENERAL: return "ERROR_GENERAL";
+        case StatusCode::ERROR_TIMEOUT: return "ERROR_TIMEOUT";
+        case StatusCode::NOT_INITIALIZED: return "NOT_INITIALIZED";
+        case StatusCode::ERROR_INVALID_STATE: return "ERROR_INVALID_STATE";
+        case StatusCode::ERROR_ACCESS_DENIED: return "ERROR_ACCESS_DENIED";
+        case StatusCode::FAILURE: return "FAILURE";
+        default: return "UNKNOWN_STATUS_" + std::to_string(static_cast<int>(code));
+    }
+}
+} // anonymous namespace
+
 StandardGroundSupportEquipmentInterface::StandardGroundSupportEquipmentInterface() {
 }
 
@@ -21,7 +36,7 @@ StatusCode StandardGroundSupportEquipmentInterface::initialize(const GSEInterfac
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     
     if (initialized_) {
-        LOG_WARNING("GSE interface already initialized");
+        Logger::warning("GSE interface already initialized");
         return StatusCode::ALREADY_INITIALIZED;
     }
     
@@ -37,13 +52,13 @@ StatusCode StandardGroundSupportEquipmentInterface::initialize(const GSEInterfac
         
         arinc429_ = avionics::createARINC429Interface(arinc_config);
         if (!arinc429_) {
-            LOG_ERROR("Failed to create ARINC 429 interface for GSE");
-            return StatusCode::INITIALIZATION_FAILED;
+            Logger::error("Failed to create ARINC 429 interface for GSE");
+            return StatusCode::NOT_INITIALIZED;
         }
         
         StatusCode status = arinc429_->initialize();
         if (status != StatusCode::SUCCESS) {
-            LOG_ERROR("Failed to initialize ARINC 429 interface: " + toString(status));
+            Logger::error("Failed to initialize ARINC 429 interface: " + toString(status));
             return status;
         }
     }
@@ -62,7 +77,7 @@ StatusCode StandardGroundSupportEquipmentInterface::initialize(const GSEInterfac
     initialized_ = true;
     healthy_ = true;
     
-    LOG_INFO("GSE interface initialized successfully");
+    Logger::info("GSE interface initialized successfully");
     return StatusCode::SUCCESS;
 }
 
@@ -101,7 +116,7 @@ StatusCode StandardGroundSupportEquipmentInterface::shutdown() {
     
     initialized_ = false;
     
-    LOG_INFO("GSE interface shut down");
+    Logger::info("GSE interface shut down");
     return StatusCode::SUCCESS;
 }
 
@@ -126,19 +141,19 @@ StatusCode StandardGroundSupportEquipmentInterface::startSession(
     }
     
     if (active_count >= config_.max_concurrent_sessions) {
-        LOG_WARNING("Maximum concurrent GSE sessions reached");
-        return StatusCode::RESOURCE_BUSY;
+        Logger::warning("Maximum concurrent GSE sessions reached");
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Authenticate user
     if (config_.enable_authentication) {
         if (!authenticateUser(user_id, access_level, credentials)) {
-            LOG_WARNING("GSE authentication failed for user: " + user_id);
+            Logger::warning("GSE authentication failed for user: " + user_id);
             {
                 std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
                 metrics_.authentication_failures++;
             }
-            return StatusCode::AUTHENTICATION_FAILED;
+            return StatusCode::ERROR_ACCESS_DENIED;
         }
     }
     
@@ -181,7 +196,7 @@ StatusCode StandardGroundSupportEquipmentInterface::startSession(
     notifyEventCallbacks("SESSION_STARTED", 
                         {{"session_id", session_id}, {"user_id", user_id}});
     
-    LOG_INFO("GSE session started: " + session_id + " for user: " + user_id);
+    Logger::info("GSE session started: " + session_id + " for user: " + user_id);
     return StatusCode::SUCCESS;
 }
 
@@ -194,13 +209,13 @@ StatusCode StandardGroundSupportEquipmentInterface::endSession(const std::string
     
     auto it = active_sessions_.find(session_id);
     if (it == active_sessions_.end()) {
-        LOG_WARNING("Attempting to end non-existent session: " + session_id);
+        Logger::warning("Attempting to end non-existent session: " + session_id);
         return StatusCode::NOT_FOUND;
     }
     
     if (!it->second.session_active) {
-        LOG_WARNING("Session already ended: " + session_id);
-        return StatusCode::INVALID_STATE;
+        Logger::warning("Session already ended: " + session_id);
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // End session
@@ -218,7 +233,7 @@ StatusCode StandardGroundSupportEquipmentInterface::endSession(const std::string
     // Disable test mode if active
     if (test_mode_active_ && it->second.operation_mode == GSEOperationMode::INTERACTIVE) {
         test_mode_active_ = false;
-        LOG_INFO("Test mode disabled due to session end");
+        Logger::info("Test mode disabled due to session end");
     }
     
     // Notify callbacks
@@ -226,7 +241,7 @@ StatusCode StandardGroundSupportEquipmentInterface::endSession(const std::string
                         {{"session_id", session_id}, 
                          {"user_id", it->second.user_id}});
     
-    LOG_INFO("GSE session ended: " + session_id);
+    Logger::info("GSE session ended: " + session_id);
     return StatusCode::SUCCESS;
 }
 
@@ -241,7 +256,7 @@ StatusCode StandardGroundSupportEquipmentInterface::executeCommand(
     
     // Validate session and access
     if (!validateSession(session_id, command.required_access_level)) {
-        return StatusCode::ACCESS_DENIED;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
     
     // Update session activity
@@ -253,15 +268,15 @@ StatusCode StandardGroundSupportEquipmentInterface::executeCommand(
     
     // Check safety interlocks
     if (config_.enable_safety_interlocks && !checkSafetyInterlocks(command)) {
-        LOG_WARNING("GSE command blocked by safety interlock: " + command.command_type);
+        Logger::warning("GSE command blocked by safety interlock: " + command.command_type);
         response["error"] = "Command blocked by safety interlock";
-        return StatusCode::SAFETY_VIOLATION;
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Get confirmation if required
     if (command.requires_confirmation) {
         // In a real system, this would prompt the operator
-        LOG_INFO("GSE command requires confirmation: " + command.command_type);
+        Logger::info("GSE command requires confirmation: " + command.command_type);
         response["confirmation_required"] = "true";
     }
     
@@ -275,12 +290,12 @@ StatusCode StandardGroundSupportEquipmentInterface::executeCommand(
     
     // Check timeout
     if (duration > config_.command_timeout) {
-        LOG_ERROR("GSE command timeout: " + command.command_type);
+        Logger::error("GSE command timeout: " + command.command_type);
         {
             std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
             metrics_.command_timeouts++;
         }
-        status = StatusCode::TIMEOUT;
+        status = StatusCode::ERROR_TIMEOUT;
     }
     
     // Log command execution
@@ -315,17 +330,17 @@ StatusCode StandardGroundSupportEquipmentInterface::runTestSequence(
     
     // Validate session and access
     if (!validateSession(session_id, sequence.required_access_level)) {
-        return StatusCode::ACCESS_DENIED;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
     
-    LOG_INFO("Running GSE test sequence: " + sequence.sequence_name);
+    Logger::info("Running GSE test sequence: " + sequence.sequence_name);
     
     // Check prerequisites
     for (const auto& prereq : sequence.prerequisites) {
         if (results.find(prereq) == results.end() || results[prereq] != "PASS") {
-            LOG_ERROR("Test prerequisite not met: " + prereq);
+            Logger::error("Test prerequisite not met: " + prereq);
             results["error"] = "Prerequisite not met: " + prereq;
-            return StatusCode::PRECONDITION_FAILED;
+            return StatusCode::ERROR_INVALID_STATE;
         }
     }
     
@@ -346,7 +361,7 @@ StatusCode StandardGroundSupportEquipmentInterface::runTestSequence(
             all_passed = false;
             if (sequence.safety_critical) {
                 // Abort sequence on failure for safety-critical tests
-                LOG_ERROR("Safety-critical test step failed, aborting sequence");
+                Logger::error("Safety-critical test step failed, aborting sequence");
                 break;
             }
         }
@@ -384,7 +399,7 @@ StatusCode StandardGroundSupportEquipmentInterface::runTestSequence(
         metrics_.tests_run++;
     }
     
-    return all_passed ? StatusCode::SUCCESS : StatusCode::TEST_FAILED;
+    return all_passed ? StatusCode::SUCCESS : StatusCode::ERROR_SELF_TEST_FAILURE;
 }
 
 StatusCode StandardGroundSupportEquipmentInterface::downloadData(
@@ -398,10 +413,10 @@ StatusCode StandardGroundSupportEquipmentInterface::downloadData(
     
     // Validate session - data download requires at least technician access
     if (!validateSession(session_id, GSEAccessLevel::TECHNICIAN)) {
-        return StatusCode::ACCESS_DENIED;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
     
-    LOG_INFO("GSE data download request: " + request.data_type);
+    Logger::info("GSE data download request: " + request.data_type);
     
     // Simulate data retrieval based on type
     data.clear();
@@ -441,13 +456,13 @@ StatusCode StandardGroundSupportEquipmentInterface::downloadData(
         data.assign(content.begin(), content.end());
         
     } else {
-        LOG_ERROR("Unknown data type requested: " + request.data_type);
+        Logger::error("Unknown data type requested: " + request.data_type);
         return StatusCode::INVALID_PARAMETER;
     }
     
     // Check size limit
     if (data.size() > request.max_size_bytes && request.max_size_bytes > 0) {
-        LOG_WARNING("Data size exceeds limit, truncating");
+        Logger::warning("Data size exceeds limit, truncating");
         data.resize(request.max_size_bytes);
     }
     
@@ -485,16 +500,16 @@ StatusCode StandardGroundSupportEquipmentInterface::uploadSoftware(
     
     // Software upload requires manufacturer access
     if (!validateSession(session_id, GSEAccessLevel::MANUFACTURER)) {
-        LOG_ERROR("Insufficient access level for software upload");
-        return StatusCode::ACCESS_DENIED;
+        Logger::error("Insufficient access level for software upload");
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
     
-    LOG_INFO("GSE software upload request: " + software_id);
+    Logger::info("GSE software upload request: " + software_id);
     
     // Verify software package
     // In a real system, this would verify signatures and checksums
     if (verification_data.empty()) {
-        LOG_ERROR("No verification data provided for software upload");
+        Logger::error("No verification data provided for software upload");
         return StatusCode::VALIDATION_FAILED;
     }
     
@@ -502,19 +517,19 @@ StatusCode StandardGroundSupportEquipmentInterface::uploadSoftware(
     bool verified = true; // Would perform actual verification
     
     if (!verified) {
-        LOG_ERROR("Software verification failed");
+        Logger::error("Software verification failed");
         return StatusCode::VALIDATION_FAILED;
     }
     
     // Check if system is in correct state for upload
     if (test_mode_active_) {
-        LOG_ERROR("Cannot upload software while in test mode");
-        return StatusCode::INVALID_STATE;
+        Logger::error("Cannot upload software while in test mode");
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // Simulate software upload process
     // In a real system, this would write to flash memory
-    LOG_INFO("Uploading software package: " + software_id + 
+    Logger::info("Uploading software package: " + software_id + 
              " (size: " + std::to_string(data.size()) + " bytes)");
     
     // Log upload
@@ -547,15 +562,15 @@ StatusCode StandardGroundSupportEquipmentInterface::performCalibration(
     
     // Calibration requires engineer access
     if (!validateSession(session_id, GSEAccessLevel::ENGINEER)) {
-        return StatusCode::ACCESS_DENIED;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
     
-    LOG_INFO("GSE calibration request for " + 
+    Logger::info("GSE calibration request for " + 
              std::to_string(calibration_data.size()) + " parameters");
     
     // Process each calibration parameter
     for (auto& cal : calibration_data) {
-        LOG_INFO("Calibrating parameter: " + cal.parameter_name);
+        Logger::info("Calibrating parameter: " + cal.parameter_name);
         
         // Simulate calibration process
         // In a real system, this would adjust system parameters
@@ -565,11 +580,11 @@ StatusCode StandardGroundSupportEquipmentInterface::performCalibration(
         // Check if calibration is within acceptable range
         if (std::abs(cal.correction_factor - 1.0) > 0.1) { // 10% tolerance
             cal.calibration_passed = false;
-            LOG_WARNING("Calibration failed for: " + cal.parameter_name + 
+            Logger::warning("Calibration failed for: " + cal.parameter_name + 
                        " (correction factor: " + std::to_string(cal.correction_factor) + ")");
         } else {
             cal.calibration_passed = true;
-            LOG_INFO("Calibration passed for: " + cal.parameter_name);
+            Logger::info("Calibration passed for: " + cal.parameter_name);
         }
         
         cal.calibration_time = std::chrono::steady_clock::now();
@@ -605,7 +620,7 @@ StatusCode StandardGroundSupportEquipmentInterface::performCalibration(
     }
     
     return (passed_count == calibration_data.size()) ? 
-           StatusCode::SUCCESS : StatusCode::CALIBRATION_FAILED;
+           StatusCode::SUCCESS : StatusCode::ERROR_GENERAL;
 }
 
 StatusCode StandardGroundSupportEquipmentInterface::getSystemStatus(
@@ -618,7 +633,7 @@ StatusCode StandardGroundSupportEquipmentInterface::getSystemStatus(
     
     // Basic monitoring requires only basic access
     if (!validateSession(session_id, GSEAccessLevel::BASIC)) {
-        return StatusCode::ACCESS_DENIED;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
     
     // Gather system status
@@ -670,7 +685,7 @@ StatusCode StandardGroundSupportEquipmentInterface::setTestMode(
     
     // Test mode requires at least technician access
     if (!validateSession(session_id, GSEAccessLevel::TECHNICIAN)) {
-        return StatusCode::ACCESS_DENIED;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
     
     // Update session mode
@@ -682,17 +697,17 @@ StatusCode StandardGroundSupportEquipmentInterface::setTestMode(
             session.operation_mode = GSEOperationMode::INTERACTIVE;
             test_mode_active_ = true;
             
-            LOG_WARNING("TEST MODE ENABLED - System may not respond normally");
+            Logger::warning("TEST MODE ENABLED - System may not respond normally");
             
             // Apply test configuration
             for (const auto& [key, value] : test_config) {
-                LOG_INFO("Test config: " + key + " = " + value);
+                Logger::info("Test config: " + key + " = " + value);
             }
         } else {
             session.operation_mode = GSEOperationMode::MONITOR_ONLY;
             test_mode_active_ = false;
             
-            LOG_INFO("TEST MODE DISABLED - System returning to normal operation");
+            Logger::info("TEST MODE DISABLED - System returning to normal operation");
         }
     }
     
@@ -769,13 +784,13 @@ StatusCode StandardGroundSupportEquipmentInterface::performBuiltInTest() {
         return StatusCode::NOT_INITIALIZED;
     }
     
-    LOG_INFO("Starting GSE interface built-in test");
+    Logger::info("Starting GSE interface built-in test");
     
     // Test communication interface
     if (arinc429_) {
         StatusCode status = arinc429_->runBuiltInTest();
         if (status != StatusCode::SUCCESS) {
-            LOG_ERROR("ARINC 429 BIT failed: " + toString(status));
+            Logger::error("ARINC 429 BIT failed: " + toString(status));
             return status;
         }
     }
@@ -789,7 +804,7 @@ StatusCode StandardGroundSupportEquipmentInterface::performBuiltInTest() {
         };
         
         if (!authenticateUser("test_user", GSEAccessLevel::BASIC, test_creds)) {
-            LOG_ERROR("Authentication test failed");
+            Logger::error("Authentication test failed");
             return StatusCode::SELF_TEST_FAILED;
         }
     }
@@ -799,7 +814,7 @@ StatusCode StandardGroundSupportEquipmentInterface::performBuiltInTest() {
     StatusCode status = startSession("bit_test_user", GSEAccessLevel::BASIC,
                                    {{"equipment_id", "BIT-TEST"}}, test_session);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Session creation test failed: " + toString(status));
+        Logger::error("Session creation test failed: " + toString(status));
         return status;
     }
     
@@ -811,8 +826,8 @@ StatusCode StandardGroundSupportEquipmentInterface::performBuiltInTest() {
     
     std::map<std::string, std::string> response;
     status = executeCommand(test_session.session_id, test_cmd, response);
-    if (status != StatusCode::SUCCESS && status != StatusCode::NOT_IMPLEMENTED) {
-        LOG_ERROR("Command execution test failed: " + toString(status));
+    if (status != StatusCode::SUCCESS && status != StatusCode::ERROR_NOT_SUPPORTED) {
+        Logger::error("Command execution test failed: " + toString(status));
         endSession(test_session.session_id);
         return status;
     }
@@ -820,11 +835,11 @@ StatusCode StandardGroundSupportEquipmentInterface::performBuiltInTest() {
     // End test session
     status = endSession(test_session.session_id);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Session termination test failed: " + toString(status));
+        Logger::error("Session termination test failed: " + toString(status));
         return status;
     }
     
-    LOG_INFO("GSE interface built-in test passed");
+    Logger::info("GSE interface built-in test passed");
     return StatusCode::SUCCESS;
 }
 
@@ -878,8 +893,8 @@ StatusCode StandardGroundSupportEquipmentInterface::generateActivityReport(
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open activity report file: " + filepath);
-        return StatusCode::FILE_IO_ERROR;
+        Logger::error("Failed to open activity report file: " + filepath);
+        return StatusCode::IO_ERROR;
     }
     
     report << "Ground Support Equipment Activity Report\n";
@@ -926,9 +941,10 @@ StatusCode StandardGroundSupportEquipmentInterface::generateActivityReport(
             if ((start_time == TimePoint() || activity.timestamp >= start_time) &&
                 (end_time == TimePoint() || activity.timestamp <= end_time)) {
                 
+                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                    activity.timestamp - std::chrono::steady_clock::now());
                 auto activity_time_t = std::chrono::system_clock::to_time_t(
-                    std::chrono::system_clock::now() + 
-                    (activity.timestamp - std::chrono::steady_clock::now()));
+                    std::chrono::system_clock::now() + elapsed);
                 
                 report << "  " << std::ctime(&activity_time_t);
                 report << "    Session: " << activity.session_id << "\n";
@@ -962,7 +978,7 @@ StatusCode StandardGroundSupportEquipmentInterface::generateActivityReport(
     }
     
     report.close();
-    LOG_INFO("Generated GSE activity report: " + filepath);
+    Logger::info("Generated GSE activity report: " + filepath);
     return StatusCode::SUCCESS;
 }
 
@@ -984,18 +1000,18 @@ bool StandardGroundSupportEquipmentInterface::authenticateUser(
     if (access_level == GSEAccessLevel::MANUFACTURER) {
         // Only specific users can have manufacturer access
         if (user_id != "manufacturer_admin") {
-            LOG_WARNING("User not authorized for manufacturer access: " + user_id);
+            Logger::warning("User not authorized for manufacturer access: " + user_id);
             return false;
         }
     }
     
     // Verify equipment ID for traceability
     if (credentials.find("equipment_id") == credentials.end()) {
-        LOG_WARNING("No equipment ID provided for GSE authentication");
+        Logger::warning("No equipment ID provided for GSE authentication");
         return false;
     }
     
-    LOG_INFO("GSE user authenticated: " + user_id);
+    Logger::info("GSE user authenticated: " + user_id);
     return true;
 }
 
@@ -1007,12 +1023,12 @@ bool StandardGroundSupportEquipmentInterface::validateSession(
     
     auto it = active_sessions_.find(session_id);
     if (it == active_sessions_.end()) {
-        LOG_ERROR("Invalid session ID: " + session_id);
+        Logger::error("Invalid session ID: " + session_id);
         return false;
     }
     
     if (!it->second.session_active) {
-        LOG_ERROR("Session is not active: " + session_id);
+        Logger::error("Session is not active: " + session_id);
         return false;
     }
     
@@ -1020,14 +1036,14 @@ bool StandardGroundSupportEquipmentInterface::validateSession(
     auto now = std::chrono::steady_clock::now();
     auto last_activity = session_last_activity_[session_id];
     if (now - last_activity > config_.session_timeout) {
-        LOG_WARNING("Session timed out: " + session_id);
+        Logger::warning("Session timed out: " + session_id);
         it->second.session_active = false;
         return false;
     }
     
     // Check access level
     if (static_cast<int>(it->second.access_level) < static_cast<int>(required_access)) {
-        LOG_WARNING("Insufficient access level for session: " + session_id);
+        Logger::warning("Insufficient access level for session: " + session_id);
         return false;
     }
     
@@ -1040,7 +1056,7 @@ bool StandardGroundSupportEquipmentInterface::checkSafetyInterlocks(const GSECom
     if (command.command_type == GSECommands::SYSTEM_RESET) {
         // Don't allow reset during critical operations
         if (test_mode_active_) {
-            LOG_WARNING("Cannot reset system during test mode");
+            Logger::warning("Cannot reset system during test mode");
             return false;
         }
     }
@@ -1048,14 +1064,14 @@ bool StandardGroundSupportEquipmentInterface::checkSafetyInterlocks(const GSECom
     if (command.command_type == GSECommands::FORCE_FAILOVER) {
         // Require confirmation for failover
         if (!command.requires_confirmation) {
-            LOG_WARNING("Failover command must require confirmation");
+            Logger::warning("Failover command must require confirmation");
             return false;
         }
     }
     
     if (command.command_type == "DISABLE_ENVELOPE_PROTECTION") {
         // Never allow disabling safety features
-        LOG_ERROR("Attempted to disable critical safety feature");
+        Logger::error("Attempted to disable critical safety feature");
         return false;
     }
     
@@ -1129,8 +1145,8 @@ StatusCode StandardGroundSupportEquipmentInterface::executeSystemCommand(
         return StatusCode::SUCCESS;
         
     } else {
-        LOG_WARNING("Unknown GSE command: " + command.command_type);
-        return StatusCode::NOT_IMPLEMENTED;
+        Logger::warning("Unknown GSE command: " + command.command_type);
+        return StatusCode::ERROR_NOT_SUPPORTED;
     }
 }
 
@@ -1149,13 +1165,13 @@ void StandardGroundSupportEquipmentInterface::monitorSessionTimeouts() {
                     session.session_active = false;
                     session.end_time = now;
                     
-                    LOG_WARNING("GSE session timed out: " + session_id);
+                    Logger::warning("GSE session timed out: " + session_id);
                     logActivity(session_id, "SESSION_TIMEOUT", {});
                     
                     // Disable test mode if this session had it enabled
                     if (test_mode_active_ && session.operation_mode == GSEOperationMode::INTERACTIVE) {
                         test_mode_active_ = false;
-                        LOG_INFO("Test mode disabled due to session timeout");
+                        Logger::info("Test mode disabled due to session timeout");
                     }
                 }
             }
@@ -1225,7 +1241,7 @@ void StandardGroundSupportEquipmentInterface::notifyEventCallbacks(
         try {
             callback(event_type, event_data);
         } catch (const std::exception& e) {
-            LOG_ERROR("GSE event callback exception: " + std::string(e.what()));
+            Logger::error("GSE event callback exception: " + std::string(e.what()));
         }
     }
 }

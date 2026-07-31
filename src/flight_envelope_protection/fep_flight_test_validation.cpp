@@ -53,13 +53,18 @@ bool FEPFlightTestValidation::loadTestManeuvers(const std::string& maneuver_file
             return false;
         }
 
+        std::string file_contents((std::istreambuf_iterator<char>(file)),
+                                   std::istreambuf_iterator<char>());
+
         Json::Value root;
         Json::Reader reader;
-        if (!reader.parse(file, root)) {
+        if (!reader.parse(file_contents, root, false)) {
             return false;
         }
 
-        for (const auto& maneuver_json : root["maneuvers"]) {
+        auto maneuvers = root["maneuvers"];
+        for (size_t i = 0; i < maneuvers.size(); ++i) {
+            const auto& maneuver_json = maneuvers[static_cast<int>(i)];
             TestManeuver maneuver;
             maneuver.id = maneuver_json["id"].asString();
             maneuver.name = maneuver_json["name"].asString();
@@ -82,16 +87,19 @@ bool FEPFlightTestValidation::loadTestManeuvers(const std::string& maneuver_file
             maneuver.min_data_rate_hz = maneuver_json["data_rate"].asDouble();
 
             // Parse arrays
-            for (const auto& step : maneuver_json["steps"]) {
-                maneuver.steps.push_back(step.asString());
+            auto steps = maneuver_json["steps"];
+            for (size_t j = 0; j < steps.size(); ++j) {
+                maneuver.steps.push_back(steps[static_cast<int>(j)].asString());
             }
 
-            for (const auto& criteria : maneuver_json["success_criteria"]) {
-                maneuver.success_criteria.push_back(criteria.asString());
+            auto criteria = maneuver_json["success_criteria"];
+            for (size_t j = 0; j < criteria.size(); ++j) {
+                maneuver.success_criteria.push_back(criteria[static_cast<int>(j)].asString());
             }
 
-            for (const auto& limit : maneuver_json["safety_limits"]) {
-                maneuver.safety_limits.push_back(limit.asString());
+            auto limits = maneuver_json["safety_limits"];
+            for (size_t j = 0; j < limits.size(); ++j) {
+                maneuver.safety_limits.push_back(limits[static_cast<int>(j)].asString());
             }
 
             registerManeuver(maneuver);
@@ -260,7 +268,9 @@ bool FEPFlightTestValidation::generateCertificationEvidence(
         report << "============================================\n\n";
         report << "Aircraft Type: " << state_->aircraft_type << "\n";
         report << "Test Aircraft: " << state_->test_aircraft_id << "\n";
-        report << "Generated: " << std::chrono::system_clock::now() << "\n\n";
+        auto gen_time = std::chrono::system_clock::now();
+        auto gen_time_t = std::chrono::system_clock::to_time_t(gen_time);
+        report << "Generated: " << std::ctime(&gen_time_t) << "\n";
 
         // Summary statistics
         report << "TEST SUMMARY\n";

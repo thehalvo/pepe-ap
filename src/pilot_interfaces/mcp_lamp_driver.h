@@ -1,7 +1,7 @@
 #ifndef MCP_LAMP_DRIVER_H
 #define MCP_LAMP_DRIVER_H
 
-#include "../autopilot_flight_director_mode_manager/autopilot_flight_director.h"
+#include "autopilot_flight_director.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +13,11 @@
 #include <vector>
 
 namespace pilot_interfaces {
+
+using ap::AutopilotMode;
+using ap::AutopilotFlightDirector;
+using ap::AutopilotState;
+using ap::ModeAnnunciation;
 
 // Forward declaration
 enum class MCPButton;
@@ -346,7 +351,7 @@ public:
      * @brief Get lamp driver metrics
      * @return Performance metrics
      */
-    MCPLampDriverMetrics getMetrics() const;
+    const MCPLampDriverMetrics& getMetrics() const;
 
     /**
      * @brief Check if lamp updates are timing compliant
@@ -365,6 +370,13 @@ public:
      * @return Report string with all lamp states
      */
     std::string generateLampStateReport() const;
+
+    /**
+     * @brief Map an autopilot mode to the corresponding MCP buttons
+     * @param mode The autopilot mode
+     * @return Vector of MCP buttons associated with the mode
+     */
+    std::vector<MCPButton> mapModeToButtons(AutopilotMode mode) const;
 
     // =========================================================================
     // Callback Registration
@@ -421,7 +433,6 @@ private:
     void initializeLampStates();
     void initializeDiscreteOutputs();
     MCPButton mapModeToButton(AutopilotMode mode) const;
-    std::vector<MCPButton> mapModeToButtons(AutopilotMode mode) const;
 
     ap::StatusCode writeDiscreteOutput(MCPButton button, bool state);
     ap::StatusCode writeLampBrightness(MCPButton button, uint8_t brightness);

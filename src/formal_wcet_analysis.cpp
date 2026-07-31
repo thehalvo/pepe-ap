@@ -1329,10 +1329,10 @@ FormalWCETAnalysis::FormalVerificationReport FormalWCETAnalysis::verifyAllConstr
     report.verification_assumptions = assumptions_;
 
     if (report.all_constraints_satisfied) {
-        report.dal_compliance = DevelopmentAssuranceLevel::DAL_A;
+        report.dal_compliance = DesignAssuranceLevel::DAL_A;
         report.summary = "All timing constraints formally verified. System meets DO-178C DAL A timing requirements.";
     } else {
-        report.dal_compliance = DevelopmentAssuranceLevel::DAL_E;
+        report.dal_compliance = DesignAssuranceLevel::DAL_E;
         report.summary = "Some timing constraints not verified. Review required.";
     }
 
@@ -1580,7 +1580,7 @@ void FormalWCETAnalysis::generateDO178CEvidencePackage(const std::string& report
             summary << "      <Bound_ms>" << std::fixed << std::setprecision(3)
                     << (constraint.bound_ns / 1e6) << "</Bound_ms>\n";
             summary << "      <Verified>" << (constraint.verified ? "true" : "false") << "</Verified>\n";
-            summary << "      <DAL>" << (constraint.dal == DevelopmentAssuranceLevel::DAL_A ? "A" : "B")
+            summary << "      <DAL>" << (constraint.dal == DesignAssuranceLevel::DAL_A ? "A" : "B")
                     << "</DAL>\n";
             summary << "    </Constraint>\n";
         }
@@ -1760,7 +1760,7 @@ void AutopilotFormalWCET::registerFCCFormalConstraints(FormalWCETAnalysis& forma
     fcc_cycle.scope = "FlightControlComputer::executeCycle";
     fcc_cycle.bound_ns = 20.0 * 1e6;
     fcc_cycle.formal_expression = "wcet(executeCycle) <= 20ms";
-    fcc_cycle.dal = DevelopmentAssuranceLevel::DAL_A;
+    fcc_cycle.dal = DesignAssuranceLevel::DAL_A;
     fcc_cycle.verified = false;
     formal_wcet.addConstraint(fcc_cycle);
 
@@ -1770,7 +1770,7 @@ void AutopilotFormalWCET::registerFCCFormalConstraints(FormalWCETAnalysis& forma
     fcc_control_law.scope = "FlightControlComputer::computeControlLaw";
     fcc_control_law.bound_ns = 10.0 * 1e6;
     fcc_control_law.formal_expression = "wcet(computeControlLaw) <= 10ms";
-    fcc_control_law.dal = DevelopmentAssuranceLevel::DAL_A;
+    fcc_control_law.dal = DesignAssuranceLevel::DAL_A;
     fcc_control_law.verified = false;
     formal_wcet.addConstraint(fcc_control_law);
 
@@ -1780,7 +1780,7 @@ void AutopilotFormalWCET::registerFCCFormalConstraints(FormalWCETAnalysis& forma
     fcc_latency.scope = "FlightControlComputer";
     fcc_latency.bound_ns = 40.0 * 1e6;
     fcc_latency.formal_expression = "latency(sensor_input, actuator_command) <= 40ms";
-    fcc_latency.dal = DevelopmentAssuranceLevel::DAL_A;
+    fcc_latency.dal = DesignAssuranceLevel::DAL_A;
     fcc_latency.verified = false;
     formal_wcet.addConstraint(fcc_latency);
 }
@@ -1792,7 +1792,7 @@ void AutopilotFormalWCET::registerSensorFusionConstraints(FormalWCETAnalysis& fo
     sensor_fusion.scope = "SensorFusion::processSensorData";
     sensor_fusion.bound_ns = 25.0 * 1e6;
     sensor_fusion.formal_expression = "wcet(processSensorData) <= 25ms";
-    sensor_fusion.dal = DevelopmentAssuranceLevel::DAL_B;
+    sensor_fusion.dal = DesignAssuranceLevel::DAL_B;
     sensor_fusion.verified = false;
     formal_wcet.addConstraint(sensor_fusion);
 
@@ -1802,7 +1802,7 @@ void AutopilotFormalWCET::registerSensorFusionConstraints(FormalWCETAnalysis& fo
     sensor_latency.scope = "SensorFusion";
     sensor_latency.bound_ns = 50.0 * 1e6;
     sensor_latency.formal_expression = "latency(raw_sensor, fused_state) <= 50ms";
-    sensor_latency.dal = DevelopmentAssuranceLevel::DAL_B;
+    sensor_latency.dal = DesignAssuranceLevel::DAL_B;
     sensor_latency.verified = false;
     formal_wcet.addConstraint(sensor_latency);
 }
@@ -1814,7 +1814,7 @@ void AutopilotFormalWCET::registerFEPConstraints(FormalWCETAnalysis& formal_wcet
     fep_detection.scope = "FlightEnvelopeProtection::detectExceedance";
     fep_detection.bound_ns = 5.0 * 1e6;
     fep_detection.formal_expression = "wcet(detectExceedance) <= 5ms";
-    fep_detection.dal = DevelopmentAssuranceLevel::DAL_A;
+    fep_detection.dal = DesignAssuranceLevel::DAL_A;
     fep_detection.verified = false;
     formal_wcet.addConstraint(fep_detection);
 
@@ -1824,7 +1824,7 @@ void AutopilotFormalWCET::registerFEPConstraints(FormalWCETAnalysis& formal_wcet
     fep_response.scope = "FlightEnvelopeProtection";
     fep_response.bound_ns = 200.0 * 1e6;
     fep_response.formal_expression = "response_time(envelope_exceedance) <= 200ms";
-    fep_response.dal = DevelopmentAssuranceLevel::DAL_A;
+    fep_response.dal = DesignAssuranceLevel::DAL_A;
     fep_response.verified = false;
     formal_wcet.addConstraint(fep_response);
 }
@@ -1836,7 +1836,7 @@ void AutopilotFormalWCET::registerStallProtectionConstraints(FormalWCETAnalysis&
     sp_detection.scope = "StallProtection::detectStallCondition";
     sp_detection.bound_ns = 3.0 * 1e6;
     sp_detection.formal_expression = "wcet(detectStallCondition) <= 3ms";
-    sp_detection.dal = DevelopmentAssuranceLevel::DAL_A;
+    sp_detection.dal = DesignAssuranceLevel::DAL_A;
     sp_detection.verified = false;
     formal_wcet.addConstraint(sp_detection);
 
@@ -1846,7 +1846,7 @@ void AutopilotFormalWCET::registerStallProtectionConstraints(FormalWCETAnalysis&
     sp_pusher.scope = "StallProtection::activateStickPusher";
     sp_pusher.bound_ns = 1000.0 * 1e6;
     sp_pusher.formal_expression = "response_time(stick_pusher_activation) <= 1000ms";
-    sp_pusher.dal = DevelopmentAssuranceLevel::DAL_A;
+    sp_pusher.dal = DesignAssuranceLevel::DAL_A;
     sp_pusher.verified = false;
     formal_wcet.addConstraint(sp_pusher);
 }

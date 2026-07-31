@@ -217,7 +217,14 @@ public:
      * @return Percentage of timing budget used (0-100%)
      */
     double getTimingMargin() const;
-    
+
+    /**
+     * @brief Convert measurement point to string name
+     * @param point The measurement point enum value
+     * @return String representation of the measurement point
+     */
+    std::string getMeasurementPointName(MeasurementPoint point) const;
+
 private:
     /**
      * @brief Active measurement tracking

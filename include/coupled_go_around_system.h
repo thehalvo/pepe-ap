@@ -52,7 +52,7 @@ struct CoupledGoAroundStatus {
     double current_thrust_pct;
     double target_thrust_pct;
     bool toga_active;
-    EngineMode engine_mode;
+    avionics::systems::EngineMode engine_mode;
     
     // Flight path management
     double target_pitch_deg;
@@ -334,9 +334,6 @@ private:
     mutable std::mutex status_mutex_;
     std::atomic<bool> initialized_;
     std::atomic<bool> active_;
-    
-    // Certification tracking
-    std::shared_ptr<CertificationManager> cert_manager_;
 };
 
 } // namespace ap

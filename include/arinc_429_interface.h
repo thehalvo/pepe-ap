@@ -16,6 +16,13 @@
 
 namespace avionics {
 
+using ap::StatusCode;
+using ap::Degrees;
+using ap::Feet;
+using ap::FeetPerMinute;
+using ap::Knots;
+using ap::MetersPerSecond;
+
 struct ARINC429Word {
     static constexpr uint32_t LABEL_MASK = 0xFF;
     static constexpr uint32_t SDI_MASK = 0x300;
@@ -67,7 +74,7 @@ enum class ARINC429SSM : uint8_t {
 // use the centralized octal label definitions in arinc429_air_data_labels.h (IR-SIF-01)
 // and arinc429_ins_gps_labels.h (IR-SIF-02). Those headers provide proper octal
 // notation (e.g., 0203 for barometric altitude) as required by ARINC 429 specification.
-enum class ARINC429Label : uint8_t {
+enum class ARINC429Label : uint16_t {
     // Air Data Labels (SIMPLIFIED DECIMAL VALUES FOR INTERNAL INDEXING)
     // For proper ARINC 429 labels in octal, see arinc429_air_data_labels.h
     COMPUTED_AIRSPEED = 200,
@@ -135,8 +142,10 @@ struct ARINC429LabelHandler {
     std::chrono::milliseconds max_age{1000};
     std::chrono::steady_clock::time_point last_received;
     bool is_critical{false};
-    
-    ARINC429LabelHandler(std::function<void(const ARINC429Word&)> h, 
+
+    ARINC429LabelHandler() = default;
+
+    ARINC429LabelHandler(std::function<void(const ARINC429Word&)> h,
                         std::chrono::milliseconds age = std::chrono::milliseconds{1000},
                         bool critical = false)
         : handler(std::move(h)), max_age(age), is_critical(critical) {}
@@ -274,8 +283,9 @@ private:
     // DO-178C compliance helpers
     void logComplianceEvent(const std::string& event) const;
     bool checkTimingConstraints() const;
-    
-    // Utility methods
+
+public:
+    // Utility methods for ARINC 429 encoding/decoding
     static uint32_t encodeFloatToARINC429(float value, float scale = 1.0f);
     static float decodeARINC429ToFloat(uint32_t data, float scale = 1.0f);
     static uint32_t encodeIntToARINC429(int32_t value);

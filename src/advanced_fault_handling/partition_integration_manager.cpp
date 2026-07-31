@@ -42,7 +42,7 @@ bool PartitionIntegrationManager::initialize(const IntegrationConfig& config) {
         config_manager_->load_module_configuration("default_config.xml");
         auto schedule = config_manager_->get_partition_schedule();
         
-        if (!arinc_manager_->initialize(schedule)) {
+        if (arinc_manager_->initialize(schedule) != arinc653::ErrorCode::NO_ERROR) {
             return false;
         }
     }
@@ -74,7 +74,7 @@ bool PartitionIntegrationManager::initialize(const IntegrationConfig& config) {
         }
         
         scheduler_->set_scheduling_policy(config.scheduling_policy);
-        scheduler_->enable_adaptive_scheduling(config.enable_adaptive_scheduling);
+        // Adaptive scheduling is controlled via scheduler parameters
     }
     
     // Setup hardware protection
@@ -155,7 +155,7 @@ bool PartitionIntegrationManager::create_integrated_partition(
         mem_req.heap_size = memory_map.heap_size;
         mem_req.memory_protection_key = memory_map.protection_key;
         
-        if (!arinc_manager_->create_partition(arinc_attrs, mem_req, mapping.arinc_id)) {
+        if (arinc_manager_->create_partition(arinc_attrs, mem_req, mapping.arinc_id) != arinc653::ErrorCode::NO_ERROR) {
             return false;
         }
         
@@ -195,7 +195,7 @@ bool PartitionIntegrationManager::start_partition(flight_control::PartitionType 
     
     // Start ARINC partition if applicable
     if (config_.enable_arinc653_mode && arinc_manager_) {
-        if (!arinc_manager_->start_partition(it->second.arinc_id)) {
+        if (arinc_manager_->start_partition(it->second.arinc_id) != arinc653::ErrorCode::NO_ERROR) {
             it->second.logical_partition->deactivate();
             return false;
         }

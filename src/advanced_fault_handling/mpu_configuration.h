@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <atomic>
+#include <map>
 
 namespace autopilot {
 namespace mpu {

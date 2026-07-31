@@ -478,7 +478,7 @@ void FCCLoopDelayValidator::logComplianceViolation(
 CertificationEvidence FCCLoopDelayValidator::generateCertificationEvidence() const {
     CertificationEvidence evidence;
     
-    evidence.dal_level = DevelopmentAssuranceLevel::DAL_A;
+    evidence.dal_level = DesignAssuranceLevel::DAL_A;
     evidence.requirement_id = "FCC-1.2-LATENCY";
     evidence.description = "FCC Loop Delay Validation (40ms requirement)";
     evidence.test_environment = "HIL Simulation + Flight Test";

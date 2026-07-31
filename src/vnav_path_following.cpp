@@ -560,18 +560,18 @@ StatusCode VNAVPathFollowing::validatePath(
         // Check altitude limits
         if (segment.start_altitude > aircraft_config_.max_altitude ||
             segment.end_altitude > aircraft_config_.max_altitude) {
-            return StatusCode::ERROR_ENVELOPE_VIOLATION;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
         
         // Check vertical speed limits
         if (std::abs(segment.vertical_speed_fpm) > aircraft_config_.max_climb_rate &&
             std::abs(segment.vertical_speed_fpm) > aircraft_config_.max_descent_rate) {
-            return StatusCode::ERROR_ENVELOPE_VIOLATION;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
         
         // Check flight path angle limits
         if (segment.flight_path_angle_deg < MAX_DESCENT_ANGLE_DEG) {
-            return StatusCode::ERROR_ENVELOPE_VIOLATION;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
     }
     

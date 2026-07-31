@@ -18,6 +18,28 @@ namespace ap {
 
 // Forward declarations
 class AutopilotFlightDirector;
+
+/**
+ * @brief Vertical control mode for TCAS RA commands
+ */
+enum class VerticalControlMode : uint8_t {
+    NORMAL = 0,         // Normal vertical control
+    CLIMB = 1,          // Climb mode
+    DESCEND = 2,        // Descend mode
+    MAINTAIN_VS = 3,    // Maintain vertical speed
+    LEVEL_OFF = 4,      // Level off
+    TCAS_RA = 5         // TCAS Resolution Advisory mode
+};
+
+/**
+ * @brief Command priority levels
+ */
+enum class CommandPriority : uint8_t {
+    LOW = 0,
+    NORMAL = 1,
+    HIGH = 2,
+    CRITICAL = 3
+};
 class TimingRequirementsVerification;
 
 /**

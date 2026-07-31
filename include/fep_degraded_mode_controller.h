@@ -486,11 +486,4 @@ std::unique_ptr<FEPDegradedModeController> createDegradedModeController(
 
 } // namespace ap
 
-// DO-178C requirement traceability annotations
-AP_REQUIREMENT_TRACE("SR-FEP-06", "Maintain protection capability with single sensor failures");
-AP_REQUIREMENT_TRACE("FR-SIF-06", "Flag invalid or spurious sensor data");
-AP_REQUIREMENT_TRACE("FR-SIF-07", "Trigger fallback data sources or pilot alerts");
-AP_REQUIREMENT_TRACE("SR-FEP-05", "System shall not produce false protection activations");
-AP_REQUIREMENT_TRACE("PR-FEP-01", "200ms envelope exceedance detection and override");
-
 #endif // FEP_DEGRADED_MODE_CONTROLLER_H

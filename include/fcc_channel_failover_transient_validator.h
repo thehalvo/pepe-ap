@@ -197,7 +197,7 @@ public:
      */
     std::vector<FCCFailoverCriterionResult> validateFailoverTransient(
         const ControlCommands& current_commands,
-        const AttitudeData& current_attitude);
+        const ap::Attitude& current_attitude);
 
     /**
      * @brief End validation and generate comprehensive report
@@ -207,7 +207,7 @@ public:
      */
     FCCFailoverTransientValidationReport endFailoverValidation(
         const ControlCommands& final_commands,
-        const AttitudeData& final_attitude);
+        const ap::Attitude& final_attitude);
 
     /**
      * @brief Check if failover meets FCC-1.3 requirements
@@ -369,8 +369,8 @@ private:
     };
 
     AttitudeExcursions calculateAttitudeExcursions(
-        const AttitudeData& initial_attitude,
-        const AttitudeData& current_attitude) const;
+        const ap::Attitude& initial_attitude,
+        const ap::Attitude& current_attitude) const;
 
     /**
      * @brief Check if commands have settled
@@ -397,7 +397,7 @@ private:
 
     // Initial state
     ControlCommands initial_commands_;
-    AttitudeData initial_attitude_;
+    ap::Attitude initial_attitude_;
 
     // Previous state for rate calculation
     ControlCommands previous_commands_;
@@ -405,7 +405,7 @@ private:
 
     // Peak values tracking
     ControlCommands peak_commands_;
-    AttitudeData peak_attitude_;
+    ap::Attitude peak_attitude_;
     AttitudeExcursions max_excursions_;
     SurfaceRates max_rates_;
 

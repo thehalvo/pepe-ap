@@ -1,5 +1,6 @@
 #include "do254_requirements_phase_evidence_collector.h"
 #include "logger.h"
+#include "certification.h"
 #include <algorithm>
 #include <fstream>
 #include <sstream>

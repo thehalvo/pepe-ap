@@ -200,7 +200,7 @@ GPWSStatusCode Mode2Processor::runBuiltInTests() {
     
     // Test terrain closure rate calculation
     AircraftState test_state;
-    test_state.position = Position(40.0, -74.0);  // Example position
+    test_state.position = Position{40.0, -74.0, 500.0, true};
     test_state.radio_altitude = 500;
     test_state.vertical_speed = -2000;  // Descent
     test_state.ground_speed = 150;
@@ -442,9 +442,9 @@ GPWSStatusCode Mode4Processor::runBuiltInTests() {
     
     // Test terrain clearance calculation
     AircraftState test_state;
-    test_state.position = Position(40.0, -74.0);  // Example position
+    test_state.position = Position{40.0, -74.0, 500.0, true};
     test_state.radio_altitude = 300;
-    test_state.track_angle = 090;  // East
+    test_state.track_angle = 90.0;  // East
     test_state.ground_speed = 150;
     
     Feet clearance = checkTerrainClearance(test_state);
@@ -482,8 +482,8 @@ Feet Mode4Processor::checkTerrainClearance(const AircraftState& state) const {
     double lon_offset = distance_ahead * std::sin(state.track_angle * M_PI / 180.0) / 60.0;
     
     Position ahead_position = state.position;
-    ahead_position.setLatitude(ahead_position.getLatitude() + lat_offset);
-    ahead_position.setLongitude(ahead_position.getLongitude() + lon_offset);
+    ahead_position.latitude_degrees += lat_offset;
+    ahead_position.longitude_degrees += lon_offset;
     
     // Get terrain elevation ahead
     Feet terrain_elevation_ahead;

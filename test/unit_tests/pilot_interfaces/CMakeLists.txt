@@ -1,8 +1,7 @@
 # Pilot Interfaces Unit Tests
 cmake_minimum_required(VERSION 3.14)
 
-# Find GTest
-find_package(GTest REQUIRED)
+# GTest is provided by parent CMakeLists via FetchContent
 find_package(Threads REQUIRED)
 
 # MCP Fault Handler Test
@@ -20,8 +19,8 @@ target_include_directories(mcp_fault_handler_test PRIVATE
 target_link_libraries(mcp_fault_handler_test
     pilot_interfaces
     afdm
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     Threads::Threads
 )
 
@@ -61,8 +60,8 @@ target_include_directories(mcp_lamp_driver_test PRIVATE
 target_link_libraries(mcp_lamp_driver_test
     pilot_interfaces
     afdm
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     Threads::Threads
 )
 
@@ -104,9 +103,9 @@ target_link_libraries(arinc664_display_driver_test
     pilot_interfaces
     afdm
     cockpit_display
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     Threads::Threads
 )
 
@@ -148,9 +147,9 @@ target_link_libraries(fep_display_status_integration_test
     autopilot_system
     flight_envelope_protection
     pilot_interfaces
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     Threads::Threads
 )
 

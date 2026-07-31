@@ -426,7 +426,7 @@ private:
     void extractSysMLMetadata(Model& model) {
         // Extract SysML metadata
         model.metadata["modeling_language"] = "SysML v1.6";
-        model.metadata["diagram_type"] = determineeDiagramType(model);
+        model.metadata["diagram_type"] = determineDiagramType(model);
     }
     
     std::string determineDiagramType(const Model& model) {
@@ -1315,25 +1315,25 @@ AutopilotModelTemplates::createModeLogicModel() {
 
 // DO178CModelValidator implementation
 std::vector<DO178CModelValidator::ValidationRule> 
-DO178CModelValidator::getValidationRules(DevelopmentAssuranceLevel dal) {
+DO178CModelValidator::getValidationRules(DesignAssuranceLevel dal) {
     std::vector<ValidationRule> rules;
     
     // Common rules for all DALs
     ValidationRule req_trace;
     req_trace.rule_id = "VAL-001";
     req_trace.description = "All model elements must trace to requirements";
-    req_trace.applicable_dal = DevelopmentAssuranceLevel::LEVEL_D;
+    req_trace.applicable_dal = DesignAssuranceLevel::DAL_D;
     req_trace.validator = [](const ModelBasedDevelopmentArtifacts::Model& model) {
         return !model.requirement_ids.empty();
     };
     rules.push_back(req_trace);
     
     // DAL A/B specific rules
-    if (dal <= DevelopmentAssuranceLevel::LEVEL_B) {
+    if (dal <= DesignAssuranceLevel::DAL_B) {
         ValidationRule complexity;
         complexity.rule_id = "VAL-002";
         complexity.description = "Model complexity must be within limits";
-        complexity.applicable_dal = DevelopmentAssuranceLevel::LEVEL_B;
+        complexity.applicable_dal = DesignAssuranceLevel::DAL_B;
         complexity.validator = [](const ModelBasedDevelopmentArtifacts::Model& model) {
             // Check complexity metrics
             return true;  // Simplified

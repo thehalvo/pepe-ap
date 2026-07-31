@@ -33,14 +33,14 @@ struct CacheTimingWCETAnalyzer::Impl {
     std::map<std::string, std::set<uintptr_t>> ecb_cache;
 
     // Constants for typical embedded processors
-    static constexpr std::chrono::nanoseconds DEFAULT_L1_HIT_LATENCY{1};
-    static constexpr std::chrono::nanoseconds DEFAULT_L1_MISS_LATENCY{10};
-    static constexpr std::chrono::nanoseconds DEFAULT_L2_HIT_LATENCY{10};
-    static constexpr std::chrono::nanoseconds DEFAULT_L2_MISS_LATENCY{100};
-    static constexpr std::chrono::nanoseconds DEFAULT_MEMORY_LATENCY{100};
-    static constexpr std::chrono::nanoseconds DEFAULT_TLB_MISS_PENALTY{50};
-    static constexpr std::chrono::nanoseconds DEFAULT_WRITE_BUFFER_DRAIN{20};
-    static constexpr std::chrono::nanoseconds DEFAULT_COHERENCE_DELAY{50};
+    static constexpr std::chrono::microseconds DEFAULT_L1_HIT_LATENCY{1};
+    static constexpr std::chrono::microseconds DEFAULT_L1_MISS_LATENCY{10};
+    static constexpr std::chrono::microseconds DEFAULT_L2_HIT_LATENCY{10};
+    static constexpr std::chrono::microseconds DEFAULT_L2_MISS_LATENCY{100};
+    static constexpr std::chrono::microseconds DEFAULT_MEMORY_LATENCY{100};
+    static constexpr std::chrono::microseconds DEFAULT_TLB_MISS_PENALTY{50};
+    static constexpr std::chrono::microseconds DEFAULT_WRITE_BUFFER_DRAIN{20};
+    static constexpr std::chrono::microseconds DEFAULT_COHERENCE_DELAY{50};
 
     // Helper to get cache config by type
     const CacheConfiguration* getCacheConfig(CacheType type) const {
@@ -199,8 +199,8 @@ TaskCacheTimingProfile CacheTimingWCETAnalyzer::analyzeFunction(
     }
 
     // Analyze each path
-    std::chrono::nanoseconds max_cache_wcet{0};
-    std::chrono::nanoseconds min_cache_bcet = std::chrono::nanoseconds::max();
+    std::chrono::microseconds max_cache_wcet{0};
+    std::chrono::microseconds min_cache_bcet = std::chrono::microseconds::max();
 
     for (size_t i = 0; i < paths.size(); ++i) {
         std::string path_id = function_name + "_path_" + std::to_string(i);
@@ -221,7 +221,7 @@ TaskCacheTimingProfile CacheTimingWCETAnalyzer::analyzeFunction(
 
     // Compute CRPD if enabled
     if (impl_->config.compute_crpd) {
-        profile.max_crpd = std::chrono::nanoseconds{0};
+        profile.max_crpd = std::chrono::microseconds{0};
 
         for (const auto& preempting_task : impl_->config.potential_preempting_tasks) {
             // Use empty trace for preempting task if not available
@@ -259,9 +259,9 @@ PathCacheTimingResult CacheTimingWCETAnalyzer::analyzePath(
     auto may_state = performMayAnalysis(memory_accesses);
 
     // Analyze each access
-    std::chrono::nanoseconds total_wcet{0};
-    std::chrono::nanoseconds total_bcet{0};
-    std::chrono::nanoseconds total_average{0};
+    std::chrono::microseconds total_wcet{0};
+    std::chrono::microseconds total_bcet{0};
+    std::chrono::microseconds total_average{0};
 
     std::vector<MemoryAccessPattern> preceding_accesses;
 
@@ -303,7 +303,7 @@ PathCacheTimingResult CacheTimingWCETAnalyzer::analyzePath(
 
     // Calculate per-level breakdown
     for (const auto& cache : impl_->cache_hierarchy) {
-        std::chrono::nanoseconds level_wcet{0};
+        std::chrono::microseconds level_wcet{0};
         size_t hits = 0;
         size_t misses = 0;
 
@@ -430,7 +430,7 @@ CacheAccessTimingBound CacheTimingWCETAnalyzer::classifyAccess(
 
         // Apply unknown penalty for WCET
         auto penalty_factor = impl_->config.unknown_access_penalty;
-        bound.worst_case_time = std::chrono::nanoseconds(
+        bound.worst_case_time = std::chrono::microseconds(
             static_cast<int64_t>(bound.worst_case_time.count() * penalty_factor));
 
         bound.proof_annotation = "Unclassified: " +
@@ -451,10 +451,10 @@ CacheAccessTimingBound CacheTimingWCETAnalyzer::classifyAccess(
     return bound;
 }
 
-std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeCacheWCETContribution(
+std::chrono::microseconds CacheTimingWCETAnalyzer::computeCacheWCETContribution(
     const std::vector<PathCacheTimingResult>& path_results) {
 
-    std::chrono::nanoseconds max_wcet{0};
+    std::chrono::microseconds max_wcet{0};
 
     for (const auto& path : path_results) {
         if (path.cache_wcet_contribution > max_wcet) {
@@ -464,7 +464,7 @@ std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeCacheWCETContribution(
 
     // Apply safety factor
     auto safety_factor = impl_->config.wcet_safety_factor;
-    return std::chrono::nanoseconds(
+    return std::chrono::microseconds(
         static_cast<int64_t>(max_wcet.count() * safety_factor));
 }
 
@@ -490,9 +490,9 @@ CRPDAnalysisResult CacheTimingWCETAnalyzer::computeCRPD(
     // This is UCB - (UCB intersect ECB mapped to same sets)
     const auto* l1_cache = impl_->getL1DataCache();
     if (!l1_cache) {
-        result.crpd_upper_bound = std::chrono::nanoseconds{0};
-        result.crpd_lower_bound = std::chrono::nanoseconds{0};
-        result.crpd_typical = std::chrono::nanoseconds{0};
+        result.crpd_upper_bound = std::chrono::microseconds{0};
+        result.crpd_lower_bound = std::chrono::microseconds{0};
+        result.crpd_typical = std::chrono::microseconds{0};
         result.analysis_confidence = 1.0;
         result.analysis_method = "no_cache";
         return result;
@@ -534,15 +534,15 @@ CRPDAnalysisResult CacheTimingWCETAnalyzer::computeCRPD(
 
     // Calculate CRPD bounds
     // Upper bound: all evicted UCBs must be reloaded
-    result.crpd_upper_bound = std::chrono::nanoseconds(
+    result.crpd_upper_bound = std::chrono::microseconds(
         evicted_ucb_count * l1_cache->miss_latency.count());
 
     // Lower bound: assume some hits due to prefetching
-    result.crpd_lower_bound = std::chrono::nanoseconds(
+    result.crpd_lower_bound = std::chrono::microseconds(
         evicted_ucb_count * l1_cache->miss_latency.count() / 2);
 
     // Typical: average of bounds
-    result.crpd_typical = std::chrono::nanoseconds(
+    result.crpd_typical = std::chrono::microseconds(
         (result.crpd_upper_bound.count() + result.crpd_lower_bound.count()) / 2);
 
     // Per-level CRPD
@@ -551,7 +551,7 @@ CRPDAnalysisResult CacheTimingWCETAnalyzer::computeCRPD(
             result.per_level_crpd[cache.type] = result.crpd_upper_bound;
         } else {
             // Higher level caches have less CRPD impact
-            result.per_level_crpd[cache.type] = std::chrono::nanoseconds(
+            result.per_level_crpd[cache.type] = std::chrono::microseconds(
                 result.crpd_upper_bound.count() / 4);
         }
     }
@@ -616,10 +616,10 @@ std::set<uintptr_t> CacheTimingWCETAnalyzer::computeEvictingCacheBlocks(
     return ecb;
 }
 
-std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeMaxCRPD(
+std::chrono::microseconds CacheTimingWCETAnalyzer::computeMaxCRPD(
     const TaskCacheTimingProfile& task_profile) {
 
-    std::chrono::nanoseconds max_crpd{0};
+    std::chrono::microseconds max_crpd{0};
 
     for (const auto& [task_name, crpd_result] : task_profile.crpd_by_preempting_task) {
         if (crpd_result.crpd_upper_bound > max_crpd) {
@@ -666,13 +666,13 @@ MultiCoreCacheInterference CacheTimingWCETAnalyzer::analyzeMultiCoreInterference
             }
 
             // Max contention delay: assume worst case of full cache thrashing
-            contention.max_contention_delay = std::chrono::nanoseconds(
+            contention.max_contention_delay = std::chrono::microseconds(
                 static_cast<int64_t>(
                     contention.contention_probability *
                     cache.miss_latency.count() *
                     (cache.size_bytes / cache.line_size_bytes)));
 
-            contention.avg_contention_delay = std::chrono::nanoseconds(
+            contention.avg_contention_delay = std::chrono::microseconds(
                 contention.max_contention_delay.count() / 2);
 
             result.shared_cache_contention.push_back(contention);
@@ -684,7 +684,7 @@ MultiCoreCacheInterference CacheTimingWCETAnalyzer::analyzeMultiCoreInterference
     double per_core_utilization = 0.3;  // Assume 30% bus utilization per core
     result.bus_utilization = std::min(1.0, per_core_utilization * result.num_cores);
 
-    result.max_bus_contention = std::chrono::nanoseconds(
+    result.max_bus_contention = std::chrono::microseconds(
         static_cast<int64_t>(
             Impl::DEFAULT_MEMORY_LATENCY.count() *
             (result.num_cores - 1) *
@@ -703,12 +703,12 @@ MultiCoreCacheInterference CacheTimingWCETAnalyzer::analyzeMultiCoreInterference
         }
     }
 
-    result.max_coherence_delay = std::chrono::nanoseconds(
+    result.max_coherence_delay = std::chrono::microseconds(
         result.invalidation_count * Impl::DEFAULT_COHERENCE_DELAY.count() /
         task_profiles.size());
 
     // Total multi-core overhead
-    std::chrono::nanoseconds total_overhead{0};
+    std::chrono::microseconds total_overhead{0};
     for (const auto& contention : result.shared_cache_contention) {
         total_overhead += contention.max_contention_delay;
     }
@@ -720,14 +720,14 @@ MultiCoreCacheInterference CacheTimingWCETAnalyzer::analyzeMultiCoreInterference
     return result;
 }
 
-std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeSharedCacheContention(
+std::chrono::microseconds CacheTimingWCETAnalyzer::computeSharedCacheContention(
     const std::string& task_name,
     const std::vector<std::string>& contending_tasks) {
 
     // Find task profile
     auto it = impl_->task_profiles.find(task_name);
     if (it == impl_->task_profiles.end()) {
-        return std::chrono::nanoseconds{0};
+        return std::chrono::microseconds{0};
     }
 
     const auto& profile = it->second;
@@ -735,7 +735,7 @@ std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeSharedCacheContention(
     // Calculate contention based on working set overlap
     const auto* l2_cache = impl_->getCacheConfig(CacheType::L2_UNIFIED);
     if (!l2_cache) {
-        return std::chrono::nanoseconds{0};
+        return std::chrono::microseconds{0};
     }
 
     size_t target_footprint = 0;
@@ -757,14 +757,14 @@ std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeSharedCacheContention(
 
     // Contention delay proportional to oversubscription
     if (target_footprint + total_contending_footprint <= l2_cache->size_bytes) {
-        return std::chrono::nanoseconds{0};
+        return std::chrono::microseconds{0};
     }
 
     double oversubscription =
         static_cast<double>(target_footprint + total_contending_footprint - l2_cache->size_bytes) /
         l2_cache->size_bytes;
 
-    return std::chrono::nanoseconds(
+    return std::chrono::microseconds(
         static_cast<int64_t>(
             oversubscription * target_footprint / l2_cache->line_size_bytes *
             l2_cache->miss_latency.count()));
@@ -795,10 +795,10 @@ CacheTimingWCETAnalyzer::LoopCacheTimingResult CacheTimingWCETAnalyzer::analyzeL
     result.fits_in_l2 = l2_cache && result.loop_working_set_bytes <= l2_cache->size_bytes;
 
     if (!l1_cache) {
-        result.first_iteration_cache_time = std::chrono::nanoseconds(
+        result.first_iteration_cache_time = std::chrono::microseconds(
             loop_accesses.size() * Impl::DEFAULT_MEMORY_LATENCY.count());
         result.steady_state_cache_time = result.first_iteration_cache_time;
-        result.total_cache_wcet = std::chrono::nanoseconds(
+        result.total_cache_wcet = std::chrono::microseconds(
             result.first_iteration_cache_time.count() * iteration_count);
         result.first_iteration_misses = loop_accesses.size();
         result.steady_state_misses_per_iteration = loop_accesses.size();
@@ -808,7 +808,7 @@ CacheTimingWCETAnalyzer::LoopCacheTimingResult CacheTimingWCETAnalyzer::analyzeL
 
     // First iteration: all compulsory misses
     result.first_iteration_misses = unique_addresses.size();
-    result.first_iteration_cache_time = std::chrono::nanoseconds(
+    result.first_iteration_cache_time = std::chrono::microseconds(
         result.first_iteration_misses * l1_cache->miss_latency.count() +
         (loop_accesses.size() - result.first_iteration_misses) * l1_cache->hit_latency.count());
 
@@ -816,7 +816,7 @@ CacheTimingWCETAnalyzer::LoopCacheTimingResult CacheTimingWCETAnalyzer::analyzeL
     if (result.fits_in_l1) {
         // All hits after first iteration
         result.steady_state_misses_per_iteration = 0;
-        result.steady_state_cache_time = std::chrono::nanoseconds(
+        result.steady_state_cache_time = std::chrono::microseconds(
             loop_accesses.size() * l1_cache->hit_latency.count());
         result.persistence_ratio = 1.0;
     } else {
@@ -828,7 +828,7 @@ CacheTimingWCETAnalyzer::LoopCacheTimingResult CacheTimingWCETAnalyzer::analyzeL
         result.steady_state_misses_per_iteration = static_cast<size_t>(
             unique_addresses.size() * eviction_rate);
 
-        result.steady_state_cache_time = std::chrono::nanoseconds(
+        result.steady_state_cache_time = std::chrono::microseconds(
             result.steady_state_misses_per_iteration * l1_cache->miss_latency.count() +
             (loop_accesses.size() - result.steady_state_misses_per_iteration) *
                 l1_cache->hit_latency.count());
@@ -840,7 +840,7 @@ CacheTimingWCETAnalyzer::LoopCacheTimingResult CacheTimingWCETAnalyzer::analyzeL
     if (iteration_count > 0) {
         result.total_cache_wcet = result.first_iteration_cache_time;
         if (iteration_count > 1) {
-            result.total_cache_wcet += std::chrono::nanoseconds(
+            result.total_cache_wcet += std::chrono::microseconds(
                 (iteration_count - 1) * result.steady_state_cache_time.count());
         }
     }
@@ -1000,7 +1000,7 @@ CacheTimingCertificationEvidence CacheTimingWCETAnalyzer::generateCertificationE
     evidence.proven_cache_wcet_bound = profile.cache_wcet_contribution;
 
     // Apply safety factor for proven bound
-    evidence.proven_cache_wcet_bound = std::chrono::nanoseconds(
+    evidence.proven_cache_wcet_bound = std::chrono::microseconds(
         static_cast<int64_t>(evidence.proven_cache_wcet_bound.count() *
                             impl_->config.wcet_safety_factor));
 
@@ -1245,7 +1245,7 @@ CacheTimingWCETAnalyzer::verifyFCCCycleTime(const TaskCacheTimingProfile& fcc_pr
     // Typically cache timing should be < 20% of total cycle time for safety
     constexpr double CACHE_BUDGET_FRACTION = 0.20;
 
-    result.available_cache_budget = std::chrono::nanoseconds(
+    result.available_cache_budget = std::chrono::microseconds(
         static_cast<int64_t>(FCC_CYCLE_TIME.count() * 1000 * CACHE_BUDGET_FRACTION));
 
     result.cache_contribution = fcc_profile.cache_wcet_contribution;
@@ -1254,7 +1254,7 @@ CacheTimingWCETAnalyzer::verifyFCCCycleTime(const TaskCacheTimingProfile& fcc_pr
     result.cache_contribution += fcc_profile.max_crpd;
 
     // Apply safety factor
-    result.cache_contribution = std::chrono::nanoseconds(
+    result.cache_contribution = std::chrono::microseconds(
         static_cast<int64_t>(result.cache_contribution.count() *
                             impl_->config.wcet_safety_factor));
 
@@ -1291,18 +1291,18 @@ CacheTimingWCETAnalyzer::verifySensorPipelineLatency(
     // Cache budget for entire pipeline
     constexpr double CACHE_BUDGET_FRACTION = 0.15;
 
-    result.available_cache_budget = std::chrono::nanoseconds(
+    result.available_cache_budget = std::chrono::microseconds(
         static_cast<int64_t>(PIPELINE_LATENCY_BUDGET.count() * 1000 * CACHE_BUDGET_FRACTION));
 
     // Sum cache contributions from all stages
-    result.cache_contribution = std::chrono::nanoseconds{0};
+    result.cache_contribution = std::chrono::microseconds{0};
     for (const auto& stage : pipeline_stages) {
         result.cache_contribution += stage.cache_wcet_contribution;
         result.cache_contribution += stage.max_crpd;
     }
 
     // Apply safety factor
-    result.cache_contribution = std::chrono::nanoseconds(
+    result.cache_contribution = std::chrono::microseconds(
         static_cast<int64_t>(result.cache_contribution.count() *
                             impl_->config.wcet_safety_factor));
 
@@ -1335,13 +1335,13 @@ CacheTimingWCETAnalyzer::verifyFEPResponseTime(const TaskCacheTimingProfile& fep
     // Cache budget for FEP (critical path)
     constexpr double CACHE_BUDGET_FRACTION = 0.10;
 
-    result.available_cache_budget = std::chrono::nanoseconds(
+    result.available_cache_budget = std::chrono::microseconds(
         static_cast<int64_t>(FEP_RESPONSE_TIME.count() * 1000 * CACHE_BUDGET_FRACTION));
 
     result.cache_contribution = fep_profile.cache_wcet_contribution;
     result.cache_contribution += fep_profile.max_crpd;
 
-    result.cache_contribution = std::chrono::nanoseconds(
+    result.cache_contribution = std::chrono::microseconds(
         static_cast<int64_t>(result.cache_contribution.count() *
                             impl_->config.wcet_safety_factor));
 
@@ -1384,12 +1384,12 @@ void CacheTimingWCETAnalyzer::integrateWithWCETTools(ap::WCETAnalysisTools& wcet
     wcet_tools.configureAnalysis(options);
 }
 
-std::pair<std::chrono::nanoseconds, std::chrono::nanoseconds>
+std::pair<std::chrono::microseconds, std::chrono::microseconds>
 CacheTimingWCETAnalyzer::getCacheTimingBounds(const std::string& function_name) {
 
     auto it = impl_->task_profiles.find(function_name);
     if (it == impl_->task_profiles.end()) {
-        return {std::chrono::nanoseconds{0}, std::chrono::nanoseconds{0}};
+        return {std::chrono::microseconds{0}, std::chrono::microseconds{0}};
     }
 
     return {it->second.cache_bcet_contribution, it->second.cache_wcet_contribution};
@@ -1429,7 +1429,7 @@ ap::WCETAnalysisTools::WCETResult CacheTimingWCETAnalyzer::addCacheTimingToWCET(
 
 // Private helper methods
 
-std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeAccessTiming(
+std::chrono::microseconds CacheTimingWCETAnalyzer::computeAccessTiming(
     const MemoryAccessPattern& access,
     MemoryAccessClassification classification) const {
 
@@ -1501,7 +1501,7 @@ void CacheTimingWCETAnalyzer::updateCacheAbstractState(
     }
 }
 
-std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeWriteBufferDelay(
+std::chrono::microseconds CacheTimingWCETAnalyzer::computeWriteBufferDelay(
     const std::vector<MemoryAccessPattern>& write_sequence) const {
 
     size_t consecutive_writes = 0;
@@ -1516,15 +1516,15 @@ std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeWriteBufferDelay(
     // Write buffer typically holds 4-8 entries
     constexpr size_t WRITE_BUFFER_SIZE = 4;
     if (consecutive_writes > WRITE_BUFFER_SIZE) {
-        return std::chrono::nanoseconds(
+        return std::chrono::microseconds(
             (consecutive_writes - WRITE_BUFFER_SIZE) *
             Impl::DEFAULT_WRITE_BUFFER_DRAIN.count());
     }
 
-    return std::chrono::nanoseconds{0};
+    return std::chrono::microseconds{0};
 }
 
-std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeTLBMissPenalty(
+std::chrono::microseconds CacheTimingWCETAnalyzer::computeTLBMissPenalty(
     const std::vector<MemoryAccessPattern>& access_sequence) const {
 
     // Count unique pages accessed
@@ -1538,11 +1538,11 @@ std::chrono::nanoseconds CacheTimingWCETAnalyzer::computeTLBMissPenalty(
     // TLB typically holds 64-256 entries
     constexpr size_t TLB_SIZE = 64;
     if (pages.size() > TLB_SIZE) {
-        return std::chrono::nanoseconds(
+        return std::chrono::microseconds(
             (pages.size() - TLB_SIZE) * Impl::DEFAULT_TLB_MISS_PENALTY.count());
     }
 
-    return std::chrono::nanoseconds{0};
+    return std::chrono::microseconds{0};
 }
 
 // Helper function for confidence calculation
@@ -1647,8 +1647,8 @@ std::unique_ptr<CacheTimingWCETAnalyzer> CacheTimingAnalyzerFactory::createARMCo
     l1i.associativity = 4;
     l1i.replacement_policy = CacheReplacementPolicy::PLRU;
     l1i.write_policy = CacheWritePolicy::WRITE_THROUGH;
-    l1i.hit_latency = std::chrono::nanoseconds{1};
-    l1i.miss_latency = std::chrono::nanoseconds{20};
+    l1i.hit_latency = std::chrono::microseconds{1};
+    l1i.miss_latency = std::chrono::microseconds{20};
     l1i.is_inclusive = false;
     l1i.is_write_allocate = false;
     hierarchy.push_back(l1i);
@@ -1660,8 +1660,8 @@ std::unique_ptr<CacheTimingWCETAnalyzer> CacheTimingAnalyzerFactory::createARMCo
     l1d.associativity = 4;
     l1d.replacement_policy = CacheReplacementPolicy::PLRU;
     l1d.write_policy = CacheWritePolicy::WRITE_THROUGH;
-    l1d.hit_latency = std::chrono::nanoseconds{1};
-    l1d.miss_latency = std::chrono::nanoseconds{20};
+    l1d.hit_latency = std::chrono::microseconds{1};
+    l1d.miss_latency = std::chrono::microseconds{20};
     l1d.is_inclusive = false;
     l1d.is_write_allocate = true;
     hierarchy.push_back(l1d);
@@ -1681,8 +1681,8 @@ std::unique_ptr<CacheTimingWCETAnalyzer> CacheTimingAnalyzerFactory::createPower
     l1i.associativity = 8;
     l1i.replacement_policy = CacheReplacementPolicy::PLRU;
     l1i.write_policy = CacheWritePolicy::WRITE_THROUGH;
-    l1i.hit_latency = std::chrono::nanoseconds{1};
-    l1i.miss_latency = std::chrono::nanoseconds{15};
+    l1i.hit_latency = std::chrono::microseconds{1};
+    l1i.miss_latency = std::chrono::microseconds{15};
     l1i.is_inclusive = false;
     l1i.is_write_allocate = false;
     hierarchy.push_back(l1i);
@@ -1694,8 +1694,8 @@ std::unique_ptr<CacheTimingWCETAnalyzer> CacheTimingAnalyzerFactory::createPower
     l1d.associativity = 8;
     l1d.replacement_policy = CacheReplacementPolicy::PLRU;
     l1d.write_policy = CacheWritePolicy::WRITE_BACK;
-    l1d.hit_latency = std::chrono::nanoseconds{1};
-    l1d.miss_latency = std::chrono::nanoseconds{15};
+    l1d.hit_latency = std::chrono::microseconds{1};
+    l1d.miss_latency = std::chrono::microseconds{15};
     l1d.is_inclusive = false;
     l1d.is_write_allocate = true;
     hierarchy.push_back(l1d);
@@ -1707,8 +1707,8 @@ std::unique_ptr<CacheTimingWCETAnalyzer> CacheTimingAnalyzerFactory::createPower
     l2.associativity = 8;
     l2.replacement_policy = CacheReplacementPolicy::PLRU;
     l2.write_policy = CacheWritePolicy::WRITE_BACK;
-    l2.hit_latency = std::chrono::nanoseconds{10};
-    l2.miss_latency = std::chrono::nanoseconds{100};
+    l2.hit_latency = std::chrono::microseconds{10};
+    l2.miss_latency = std::chrono::microseconds{100};
     l2.is_inclusive = true;
     l2.is_write_allocate = true;
     hierarchy.push_back(l2);

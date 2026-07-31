@@ -2,7 +2,6 @@
 #define CROSS_CHANNEL_MONITOR_H
 
 #include "ap_types.h"
-#include "redundancy_manager.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -11,6 +10,9 @@
 #include <vector>
 
 namespace ap {
+
+// Forward declaration to break circular dependency with redundancy_manager.h
+struct CrossChannelData;
 
 /**
  * @brief Parameter types for cross-channel comparison

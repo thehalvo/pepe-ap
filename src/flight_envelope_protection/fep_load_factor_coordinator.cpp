@@ -80,19 +80,21 @@ StatusCode FEPLoadFactorCoordinator::initialize() {
 
     if (fep_) {
         fep_->registerCoordinationCallback(
-            [this](const ProtectionStatus& status) {
+            [](const ProtectionStatus& status) {
                 if (status.system == ProtectionSystem::LOAD_FACTOR_PROTECTION) {
-                    LOG_INFO("FEP load factor coordination callback: active=" <<
-                            status.active << ", priority=" <<
-                            static_cast<int>(status.priority));
+                    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                        "FEP load factor coordination callback: active=" +
+                        std::to_string(status.active) + ", priority=" +
+                        std::to_string(static_cast<int>(status.priority)));
                 }
             });
     }
 
     enabled_ = true;
 
-    LOG_INFO("FEP Load Factor Coordinator initialized: max_pos=" << max_positive_g_ <<
-             "g, max_neg=" << max_negative_g_ << "g, DAL A certified");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "FEP Load Factor Coordinator initialized: max_pos=" + std::to_string(max_positive_g_) +
+        "g, max_neg=" + std::to_string(max_negative_g_) + "g, DAL A certified");
 
     return StatusCode::OK;
 }
@@ -136,13 +138,13 @@ StatusCode FEPLoadFactorCoordinator::update(const AircraftState& state, double d
     if (should_activate) {
         auto status = activateProtection(trigger);
         if (status != StatusCode::OK) {
-            LOG_ERROR("Failed to activate load factor protection");
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to activate load factor protection");
             return status;
         }
     } else if (should_deactivate) {
         auto status = deactivateProtection();
         if (status != StatusCode::OK) {
-            LOG_ERROR("Failed to deactivate load factor protection");
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to deactivate load factor protection");
             return status;
         }
     }
@@ -156,7 +158,7 @@ StatusCode FEPLoadFactorCoordinator::update(const AircraftState& state, double d
 
     if (!validateTimingRequirements(start_time)) {
         timing_violations_++;
-        LOG_WARNING("FEP load factor coordinator timing violation");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "FEP load factor coordinator timing violation");
     }
 
     return StatusCode::OK;
@@ -258,7 +260,7 @@ StatusCode FEPLoadFactorCoordinator::activateProtection(const LoadFactorTrigger&
         fep_->notifyProtectionStatus(fep_status);
     }
 
-    LOG_WARNING("Load factor protection activated: " << reason);
+    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Load factor protection activated: " + reason);
 
     return StatusCode::OK;
 }
@@ -303,7 +305,8 @@ StatusCode FEPLoadFactorCoordinator::deactivateProtection() {
         fep_->notifyProtectionStatus(fep_status);
     }
 
-    LOG_INFO("Load factor protection deactivated after " << time_in_protection_ << " seconds");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "Load factor protection deactivated after " + std::to_string(time_in_protection_) + " seconds");
 
     return StatusCode::OK;
 }
@@ -374,20 +377,21 @@ StatusCode FEPLoadFactorCoordinator::setLoadFactorLimits(double max_positive, do
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (max_positive <= 0 || max_negative >= 0) {
-        LOG_ERROR("Invalid load factor limits: positive must be > 0, negative must be < 0");
-        return StatusCode::ERROR;
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid load factor limits: positive must be > 0, negative must be < 0");
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     if (max_positive > 10.0 || max_negative < -5.0) {
-        LOG_ERROR("Load factor limits out of reasonable range");
-        return StatusCode::ERROR;
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Load factor limits out of reasonable range");
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     max_positive_g_ = max_positive;
     max_negative_g_ = max_negative;
 
-    LOG_INFO("Load factor limits set: positive=" << max_positive_g_ <<
-             "g, negative=" << max_negative_g_ << "g");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "Load factor limits set: positive=" + std::to_string(max_positive_g_) +
+        "g, negative=" + std::to_string(max_negative_g_) + "g");
 
     return StatusCode::OK;
 }
@@ -396,15 +400,16 @@ StatusCode FEPLoadFactorCoordinator::setProtectionMargins(double positive_margin
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (positive_margin < 0 || negative_margin < 0) {
-        LOG_ERROR("Invalid protection margins: must be non-negative");
-        return StatusCode::ERROR;
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid protection margins: must be non-negative");
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     positive_margin_ = positive_margin;
     negative_margin_ = negative_margin;
 
-    LOG_INFO("Protection margins set: positive=" << positive_margin_ <<
-             "g, negative=" << negative_margin_ << "g");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "Protection margins set: positive=" + std::to_string(positive_margin_) +
+        "g, negative=" + std::to_string(negative_margin_) + "g");
 
     return StatusCode::OK;
 }
@@ -413,14 +418,15 @@ StatusCode FEPLoadFactorCoordinator::setHysteresisConfig(const LoadFactorHystere
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!config.isValid()) {
-        LOG_ERROR("Invalid hysteresis configuration");
-        return StatusCode::ERROR;
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid hysteresis configuration");
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     hysteresis_config_ = config;
 
-    LOG_INFO("Hysteresis configured: entry=" << config.entry_threshold_pct * 100 <<
-             "%, exit=" << config.exit_threshold_pct * 100 << "%");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "Hysteresis configured: entry=" + std::to_string(config.entry_threshold_pct * 100) +
+        "%, exit=" + std::to_string(config.exit_threshold_pct * 100) + "%");
 
     return StatusCode::OK;
 }
@@ -623,7 +629,7 @@ void FEPLoadFactorCoordinator::logCoordinationEvent(const LoadFactorCoordination
     ss << event.actual_load_factor << "g,";
     ss << event.reason;
 
-    LOG_INFO("CERTIFICATION_EVENT: " << ss.str());
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "CERTIFICATION_EVENT: " + ss.str());
 }
 
 bool FEPLoadFactorCoordinator::validateTimingRequirements(

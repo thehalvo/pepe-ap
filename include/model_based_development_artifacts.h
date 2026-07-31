@@ -348,18 +348,18 @@ public:
     struct ValidationRule {
         std::string rule_id;
         std::string description;
-        DevelopmentAssuranceLevel applicable_dal;
+        DesignAssuranceLevel applicable_dal;
         std::function<bool(const ModelBasedDevelopmentArtifacts::Model&)> validator;
     };
     
     // Get validation rules for DAL level
     static std::vector<ValidationRule> getValidationRules(
-        DevelopmentAssuranceLevel dal);
+        DesignAssuranceLevel dal);
     
     // Validate model against DO-178C rules
     static ModelValidationResult validateModel(
         const ModelBasedDevelopmentArtifacts::Model& model,
-        DevelopmentAssuranceLevel dal);
+        DesignAssuranceLevel dal);
     
     // Check model standards compliance
     static bool checkModelStandards(

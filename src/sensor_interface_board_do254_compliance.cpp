@@ -1187,7 +1187,8 @@ SensorInterfaceBoardDO254Factory::createDALACompliance() {
 
     auto compliance = std::make_unique<SensorInterfaceBoardDO254Compliance>();
 
-    auto tracker = HardwareComplianceTrackerFactory::createSafetyCriticalTracker();
+    auto tracker = std::shared_ptr<HardwareComplianceTracker>(
+        HardwareComplianceTrackerFactory::createSafetyCriticalTracker().release());
     compliance->initialize(tracker);
 
     return compliance;
@@ -1198,7 +1199,8 @@ SensorInterfaceBoardDO254Factory::createDALBCompliance() {
 
     auto compliance = std::make_unique<SensorInterfaceBoardDO254Compliance>();
 
-    auto tracker = HardwareComplianceTrackerFactory::createStandardTracker();
+    auto tracker = std::shared_ptr<HardwareComplianceTracker>(
+        HardwareComplianceTrackerFactory::createStandardTracker().release());
     compliance->initialize(tracker);
 
     return compliance;

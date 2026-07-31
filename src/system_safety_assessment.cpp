@@ -103,11 +103,11 @@ std::string SystemSafetyAssessment::generateFailureConditionSummary() const {
     for (const auto& condition : m_failure_conditions) {
         std::string dal_str;
         switch (condition.dal) {
-            case certification::DesignAssuranceLevel::A: dal_str = "A"; break;
-            case certification::DesignAssuranceLevel::B: dal_str = "B"; break;
-            case certification::DesignAssuranceLevel::C: dal_str = "C"; break;
-            case certification::DesignAssuranceLevel::D: dal_str = "D"; break;
-            case certification::DesignAssuranceLevel::E: dal_str = "E"; break;
+            case certification::DesignAssuranceLevel::DAL_A: dal_str = "A"; break;
+            case certification::DesignAssuranceLevel::DAL_B: dal_str = "B"; break;
+            case certification::DesignAssuranceLevel::DAL_C: dal_str = "C"; break;
+            case certification::DesignAssuranceLevel::DAL_D: dal_str = "D"; break;
+            case certification::DesignAssuranceLevel::DAL_E: dal_str = "E"; break;
             default: dal_str = "Unknown"; break;
         }
         
@@ -433,19 +433,19 @@ bool SystemSafetyAssessment::verifyDALAllocation() const {
         
         switch (condition.category) {
             case FailureConditionCategory::CATASTROPHIC:
-                expected_dal = certification::DesignAssuranceLevel::A;
+                expected_dal = certification::DesignAssuranceLevel::DAL_A;
                 break;
             case FailureConditionCategory::HAZARDOUS:
-                expected_dal = certification::DesignAssuranceLevel::B;
+                expected_dal = certification::DesignAssuranceLevel::DAL_B;
                 break;
             case FailureConditionCategory::MAJOR:
-                expected_dal = certification::DesignAssuranceLevel::C;
+                expected_dal = certification::DesignAssuranceLevel::DAL_C;
                 break;
             case FailureConditionCategory::MINOR:
-                expected_dal = certification::DesignAssuranceLevel::D;
+                expected_dal = certification::DesignAssuranceLevel::DAL_D;
                 break;
             case FailureConditionCategory::NO_SAFETY_EFFECT:
-                expected_dal = certification::DesignAssuranceLevel::E;
+                expected_dal = certification::DesignAssuranceLevel::DAL_E;
                 break;
         }
         
@@ -478,34 +478,34 @@ std::string SystemSafetyAssessment::generateDALAllocationReport() const {
         
         switch (condition.category) {
             case FailureConditionCategory::CATASTROPHIC:
-                expected_dal = certification::DesignAssuranceLevel::A;
+                expected_dal = certification::DesignAssuranceLevel::DAL_A;
                 expected_str = "A";
                 break;
             case FailureConditionCategory::HAZARDOUS:
-                expected_dal = certification::DesignAssuranceLevel::B;
+                expected_dal = certification::DesignAssuranceLevel::DAL_B;
                 expected_str = "B";
                 break;
             case FailureConditionCategory::MAJOR:
-                expected_dal = certification::DesignAssuranceLevel::C;
+                expected_dal = certification::DesignAssuranceLevel::DAL_C;
                 expected_str = "C";
                 break;
             case FailureConditionCategory::MINOR:
-                expected_dal = certification::DesignAssuranceLevel::D;
+                expected_dal = certification::DesignAssuranceLevel::DAL_D;
                 expected_str = "D";
                 break;
             case FailureConditionCategory::NO_SAFETY_EFFECT:
-                expected_dal = certification::DesignAssuranceLevel::E;
+                expected_dal = certification::DesignAssuranceLevel::DAL_E;
                 expected_str = "E";
                 break;
         }
         
         std::string actual_str;
         switch (condition.dal) {
-            case certification::DesignAssuranceLevel::A: actual_str = "A"; break;
-            case certification::DesignAssuranceLevel::B: actual_str = "B"; break;
-            case certification::DesignAssuranceLevel::C: actual_str = "C"; break;
-            case certification::DesignAssuranceLevel::D: actual_str = "D"; break;
-            case certification::DesignAssuranceLevel::E: actual_str = "E"; break;
+            case certification::DesignAssuranceLevel::DAL_A: actual_str = "A"; break;
+            case certification::DesignAssuranceLevel::DAL_B: actual_str = "B"; break;
+            case certification::DesignAssuranceLevel::DAL_C: actual_str = "C"; break;
+            case certification::DesignAssuranceLevel::DAL_D: actual_str = "D"; break;
+            case certification::DesignAssuranceLevel::DAL_E: actual_str = "E"; break;
             default: actual_str = "Unknown"; break;
         }
         
@@ -522,41 +522,45 @@ std::string SystemSafetyAssessment::generateDALAllocationReport() const {
 }
 
 bool SystemSafetyAssessment::exportToJSON(const std::string& filepath) const {
-    Json::Value root;
-    root["system_name"] = m_system_name;
-    root["generated"] = getCurrentDateTime();
-    
-    // Export failure conditions
-    Json::Value failure_conditions(Json::arrayValue);
-    for (const auto& condition : m_failure_conditions) {
-        Json::Value fc;
-        fc["id"] = condition.id;
-        fc["description"] = condition.description;
-        fc["category"] = failureConditionCategoryToString(condition.category);
-        fc["verified"] = condition.verified;
-        failure_conditions.append(fc);
-    }
-    root["failure_conditions"] = failure_conditions;
-    
-    // Export interface requirements
-    Json::Value interface_reqs(Json::arrayValue);
-    for (const auto& req : m_interface_requirements) {
-        Json::Value ir;
-        ir["id"] = req.id;
-        ir["source_system"] = req.source_system;
-        ir["target_system"] = req.target_system;
-        ir["verified"] = req.verified;
-        interface_reqs.append(ir);
-    }
-    root["interface_requirements"] = interface_reqs;
-    
     std::ofstream file(filepath);
     if (!file.is_open()) {
         Logger::error("Failed to open file for writing: " + filepath);
         return false;
     }
-    
-    file << root;
+
+    file << "{\n";
+    file << "  \"system_name\": \"" << m_system_name << "\",\n";
+    file << "  \"generated\": \"" << getCurrentDateTime() << "\",\n";
+
+    file << "  \"failure_conditions\": [\n";
+    for (size_t i = 0; i < m_failure_conditions.size(); ++i) {
+        const auto& condition = m_failure_conditions[i];
+        file << "    {\n";
+        file << "      \"id\": \"" << condition.id << "\",\n";
+        file << "      \"description\": \"" << condition.description << "\",\n";
+        file << "      \"category\": \"" << failureConditionCategoryToString(condition.category) << "\",\n";
+        file << "      \"verified\": " << (condition.verified ? "true" : "false") << "\n";
+        file << "    }";
+        if (i < m_failure_conditions.size() - 1) file << ",";
+        file << "\n";
+    }
+    file << "  ],\n";
+
+    file << "  \"interface_requirements\": [\n";
+    for (size_t i = 0; i < m_interface_requirements.size(); ++i) {
+        const auto& req = m_interface_requirements[i];
+        file << "    {\n";
+        file << "      \"id\": \"" << req.id << "\",\n";
+        file << "      \"source_system\": \"" << req.source_system << "\",\n";
+        file << "      \"target_system\": \"" << req.target_system << "\",\n";
+        file << "      \"verified\": " << (req.verified ? "true" : "false") << "\n";
+        file << "    }";
+        if (i < m_interface_requirements.size() - 1) file << ",";
+        file << "\n";
+    }
+    file << "  ]\n";
+    file << "}\n";
+
     return true;
 }
 
@@ -599,28 +603,35 @@ bool SystemSafetyAssessment::importFromJSON(const std::string& filepath) {
         Logger::error("Failed to open file for reading: " + filepath);
         return false;
     }
-    
+
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    std::string content = buffer.str();
+
     Json::Value root;
-    file >> root;
-    
+    Json::Reader reader;
+    if (!reader.parse(content, root, false)) {
+        Logger::error("Failed to parse JSON: " + reader.getFormattedErrorMessages());
+        return false;
+    }
+
     if (root.isMember("system_name")) {
         m_system_name = root["system_name"].asString();
     }
-    
-    // Import failure conditions
+
     if (root.isMember("failure_conditions")) {
         m_failure_conditions.clear();
         const Json::Value& conditions = root["failure_conditions"];
-        for (const auto& fc : conditions) {
+        for (size_t i = 0; i < conditions.size(); ++i) {
+            const Json::Value& fc = conditions[static_cast<int>(i)];
             FailureCondition condition;
             condition.id = fc["id"].asString();
             condition.description = fc["description"].asString();
             condition.verified = fc["verified"].asBool();
-            // Note: Would need full JSON schema for complete import
             m_failure_conditions.push_back(condition);
         }
     }
-    
+
     return true;
 }
 
@@ -1951,7 +1962,7 @@ void AutopilotSafetyAssessmentFactory::addFCCHazards(SystemSafetyAssessment& ssa
         {"Hardware failure", "Software failure", "Power loss"},
         {"Loss of aircraft control", "Potential aircraft loss"},
         {"Redundant FCC architecture", "Cross-channel monitoring", "Pilot override capability"},
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         "HIL testing and flight test",
         true,
         "Verified through redundancy testing and failure injection"
@@ -1967,7 +1978,7 @@ void AutopilotSafetyAssessmentFactory::addFCCHazards(SystemSafetyAssessment& ssa
         {"Software bug", "Sensor input error", "Memory corruption"},
         {"Uncommanded aircraft motion", "Pilot workload increase"},
         {"Input validation", "Reasonableness checks", "Channel comparison"},
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         "Software testing and HIL verification",
         true,
         "Verified through MC/DC testing and fault injection"
@@ -1989,7 +2000,7 @@ void AutopilotSafetyAssessmentFactory::addFEPHazards(SystemSafetyAssessment& ssa
         {"FEP system failure", "Sensor failure", "Software defect"},
         {"Potential envelope exceedance", "Pilot must manually avoid limits"},
         {"Redundant sensors", "Conservative limits", "Pilot training"},
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         "Envelope testing and simulation",
         true,
         "Verified through flight test and envelope exceedance scenarios"
@@ -2005,7 +2016,7 @@ void AutopilotSafetyAssessmentFactory::addFEPHazards(SystemSafetyAssessment& ssa
         {"False sensor reading", "Software logic error"},
         {"Unwanted control input", "Flight path deviation"},
         {"Sensor validation", "Pilot override capability"},
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         "False alarm testing",
         true,
         "Verified through sensor failure simulation"
@@ -2027,7 +2038,7 @@ void AutopilotSafetyAssessmentFactory::addSPSHazards(SystemSafetyAssessment& ssa
         {"AoA sensor failure", "System software failure"},
         {"No warning before stall", "Pilot unaware of impending stall"},
         {"Multiple AoA sensors", "Backup stall detection methods"},
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         "Stall testing with sensor failures",
         true,
         "Verified through AoA sensor failure injection testing"

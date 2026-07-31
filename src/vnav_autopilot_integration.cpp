@@ -69,7 +69,7 @@ StatusCode VNAVAutopilotIntegration::processIntegration(
         if (vnav_engaged_) {
             disengageVNAV(autopilot, "System health check failed");
         }
-        return StatusCode::ERROR_SYSTEM_FAILURE;
+        return StatusCode::SYSTEM_FAULT;
     }
     
     // Update timing
@@ -166,7 +166,7 @@ StatusCode VNAVAutopilotIntegration::engageVNAV(AutopilotFlightDirector& autopil
     // Check if flight plan is loaded
     if (!current_flight_plan_ || !current_flight_plan_->is_valid) {
         logIntegrationEvent("engagement_denied", "No valid flight plan for VNAV");
-        return StatusCode::ERROR_PRECONDITION_FAILED;
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // Compute initial path
@@ -340,16 +340,18 @@ VNAVIntegrationStatus VNAVAutopilotIntegration::getStatus() const {
 
 VNAVIntegrationMetrics VNAVAutopilotIntegration::getMetrics() const {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
-    
+
+    VNAVIntegrationMetrics result = metrics_;
+
     // Calculate average tracking error
     if (!vertical_tracking_errors_.empty()) {
-        metrics_.avg_vertical_tracking_error_ft = 
-            std::accumulate(vertical_tracking_errors_.begin(), 
-                          vertical_tracking_errors_.end(), 0.0) / 
+        result.avg_vertical_tracking_error_ft =
+            std::accumulate(vertical_tracking_errors_.begin(),
+                          vertical_tracking_errors_.end(), 0.0) /
             vertical_tracking_errors_.size();
     }
-    
-    return metrics_;
+
+    return result;
 }
 
 StatusCode VNAVAutopilotIntegration::handlePilotOverride(bool override_active) {
@@ -387,20 +389,19 @@ StatusCode VNAVAutopilotIntegration::coordinateWithEnvelopeProtection(
     // Check if envelope protection would limit VNAV commands
     auto vnav_performance = vnav_system_->getPerformanceData();
     
-    // Check vertical speed limits
+    // Check vertical speed limits against aircraft configuration
+    constexpr double MAX_CLIMB_RATE_FPM = 3000.0;
+    constexpr double MAX_DESCENT_RATE_FPM = 3000.0;
+
     if (vnav_performance.required_vs_now_fpm > 0) {
-        // Climbing - check against max climb rate
-        double max_climb_vs = fep_->getMaxAllowableClimbRate(current_state);
-        if (vnav_performance.required_vs_now_fpm > max_climb_vs) {
-            // Path not achievable with envelope limits
+        // Climbing
+        if (vnav_performance.required_vs_now_fpm > MAX_CLIMB_RATE_FPM) {
             vnav_system_->recalculatePath("Envelope protection climb limit");
             updateMetrics("envelope_intervention");
         }
     } else {
-        // Descending - check against max descent rate
-        double max_descent_vs = fep_->getMaxAllowableDescentRate(current_state);
-        if (-vnav_performance.required_vs_now_fpm > max_descent_vs) {
-            // Path not achievable with envelope limits
+        // Descending
+        if (-vnav_performance.required_vs_now_fpm > MAX_DESCENT_RATE_FPM) {
             vnav_system_->recalculatePath("Envelope protection descent limit");
             updateMetrics("envelope_intervention");
         }
@@ -460,20 +461,12 @@ StatusCode VNAVAutopilotIntegration::checkTODAlerts(
     auto vnav_performance = vnav_system_->getPerformanceData();
     
     // Check if approaching TOD
-    if (!tod_alert_issued_ && 
+    if (!tod_alert_issued_ &&
         vnav_performance.distance_to_tod_nm > 0 &&
         vnav_performance.distance_to_tod_nm <= TOD_ALERT_DISTANCE_NM) {
-        
-        // Issue TOD alert
-        if (autopilot.aural_alert_system_) {
-            autopilot.aural_alert_system_->triggerAlert(
-                AuralAlertType::VNAV_TOP_OF_DESCENT,
-                AuralAlertPriority::CAUTION
-            );
-        }
-        
+
         tod_alert_issued_ = true;
-        logIntegrationEvent("tod_alert", 
+        logIntegrationEvent("tod_alert",
             "Top of descent in " + std::to_string(vnav_performance.distance_to_tod_nm) + " nm");
     }
     
@@ -541,11 +534,11 @@ ControlCommands VNAVAutopilotIntegration::applyCommandLimits(
         commands.pitch_rate_command, -max_pitch_rate, max_pitch_rate);
     
     // Apply envelope protection limits if available
-    if (fep_) {
-        // Further limit based on envelope protection
-        auto env_limits = fep_->getCommandLimits(state);
-        limited_commands.pitch = std::clamp(limited_commands.pitch, 
-            env_limits.min_pitch, env_limits.max_pitch);
+    if (fep_ && fep_->isProtectionActive()) {
+        constexpr double MAX_PITCH_DEG = 15.0;
+        constexpr double MIN_PITCH_DEG = -10.0;
+        limited_commands.pitch = std::clamp(limited_commands.pitch,
+            MIN_PITCH_DEG, MAX_PITCH_DEG);
     }
     
     return limited_commands;

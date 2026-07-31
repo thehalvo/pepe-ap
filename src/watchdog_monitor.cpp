@@ -4,6 +4,8 @@
 
 namespace ap {
 
+using autopilot::hal::HALResult;
+
 // BSPWatchdogAdapter Implementation
 
 WatchdogResult BSPWatchdogAdapter::enable(uint32_t timeout_ms) {
@@ -24,8 +26,8 @@ WatchdogResult BSPWatchdogAdapter::enable(uint32_t timeout_ms) {
         return WatchdogResult::ERROR_ALREADY_ENABLED;
     }
 
-    hal::HALResult hal_result = bsp_->enable_hardware_watchdog(timeout_ms);
-    if (hal_result != hal::HALResult::SUCCESS) {
+    HALResult hal_result = bsp_->enable_hardware_watchdog(timeout_ms);
+    if (hal_result != HALResult::SUCCESS) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                     "BSPWatchdogAdapter: Hardware watchdog enable failed (HAL result: " +
                     std::to_string(static_cast<int>(hal_result)) + ")");
@@ -74,8 +76,8 @@ WatchdogResult BSPWatchdogAdapter::kick() {
     }
 
     // Kick the hardware watchdog via BSP
-    hal::HALResult hal_result = bsp_->kick_hardware_watchdog();
-    if (hal_result != hal::HALResult::SUCCESS) {
+    HALResult hal_result = bsp_->kick_hardware_watchdog();
+    if (hal_result != HALResult::SUCCESS) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                     "BSPWatchdogAdapter: Hardware watchdog kick failed (HAL result: " +
                     std::to_string(static_cast<int>(hal_result)) + ")");
@@ -97,8 +99,8 @@ WatchdogResult BSPWatchdogAdapter::disable() {
         return WatchdogResult::ERROR_NOT_ENABLED;
     }
 
-    hal::HALResult hal_result = bsp_->disable_hardware_watchdog();
-    if (hal_result != hal::HALResult::SUCCESS) {
+    HALResult hal_result = bsp_->disable_hardware_watchdog();
+    if (hal_result != HALResult::SUCCESS) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                     "BSPWatchdogAdapter: Hardware watchdog disable failed (HAL result: " +
                     std::to_string(static_cast<int>(hal_result)) + ")");

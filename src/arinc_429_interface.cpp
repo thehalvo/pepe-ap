@@ -84,13 +84,13 @@ public:
     StatusCode initialize(const ARINC429Interface::Config& config) override {
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = true;
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
 
     StatusCode shutdown() override {
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = false;
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
 
     StatusCode transmitWord(const ARINC429Word& word) override {
@@ -98,7 +98,7 @@ public:
 
         std::lock_guard<std::mutex> lock(mock_mutex_);
         mock_rx_buffer_.push(word);
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
 
     StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) override {
@@ -106,16 +106,16 @@ public:
 
         std::lock_guard<std::mutex> lock(mock_mutex_);
         if (mock_rx_buffer_.empty()) {
-            return StatusCode::TIMEOUT;
+            return StatusCode::ERROR_TIMEOUT;
         }
 
         word = mock_rx_buffer_.front();
         mock_rx_buffer_.pop();
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
 
     StatusCode runBuiltInTest() override {
-        return initialized_ ? StatusCode::OK : StatusCode::NOT_INITIALIZED;
+        return initialized_ ? StatusCode::SUCCESS : StatusCode::NOT_INITIALIZED;
     }
 
     bool isHealthy() const override {
@@ -165,8 +165,8 @@ private:
 
     static hal::HALResult halResultToStatus(StatusCode code) {
         switch (code) {
-            case StatusCode::OK: return hal::HALResult::SUCCESS;
-            case StatusCode::TIMEOUT: return hal::HALResult::ERROR_TIMEOUT;
+            case StatusCode::SUCCESS: return hal::HALResult::SUCCESS;
+            case StatusCode::ERROR_TIMEOUT: return hal::HALResult::ERROR_TIMEOUT;
             case StatusCode::NOT_INITIALIZED: return hal::HALResult::ERROR_NOT_INITIALIZED;
             case StatusCode::INVALID_PARAMETER: return hal::HALResult::ERROR_INVALID_PARAMETER;
             default: return hal::HALResult::ERROR_HARDWARE_FAULT;
@@ -175,13 +175,13 @@ private:
 
     static StatusCode statusCodeFromHal(hal::HALResult result) {
         switch (result) {
-            case hal::HALResult::SUCCESS: return StatusCode::OK;
-            case hal::HALResult::ERROR_TIMEOUT: return StatusCode::TIMEOUT;
+            case hal::HALResult::SUCCESS: return StatusCode::SUCCESS;
+            case hal::HALResult::ERROR_TIMEOUT: return StatusCode::ERROR_TIMEOUT;
             case hal::HALResult::ERROR_NOT_INITIALIZED: return StatusCode::NOT_INITIALIZED;
             case hal::HALResult::ERROR_INVALID_PARAMETER: return StatusCode::INVALID_PARAMETER;
-            case hal::HALResult::ERROR_BUSY: return StatusCode::BUFFER_FULL;
-            case hal::HALResult::ERROR_SELF_TEST_FAILED: return StatusCode::FAULT_DETECTED;
-            default: return StatusCode::INTERNAL_ERROR;
+            case hal::HALResult::ERROR_BUSY: return StatusCode::ERROR_GENERAL;
+            case hal::HALResult::ERROR_SELF_TEST_FAILED: return StatusCode::WARNING;
+            default: return StatusCode::ERROR_GENERAL;
         }
     }
 
@@ -212,7 +212,7 @@ public:
         // Create production HAL driver
         hal_driver_ = hal::ProductionARINCHALFactory::create_production_arinc429_hal(hal_config_);
         if (!hal_driver_) {
-            return StatusCode::INTERNAL_ERROR;
+            return StatusCode::ERROR_GENERAL;
         }
 
         // Enable transmitter and receiver
@@ -227,7 +227,7 @@ public:
         }
 
         initialized_ = true;
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
 
     StatusCode shutdown() override {
@@ -245,7 +245,7 @@ public:
         }
 
         initialized_ = false;
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
 
     StatusCode transmitWord(const ARINC429Word& word) override {
@@ -275,7 +275,7 @@ public:
                     if (result == hal::HALResult::SUCCESS) {
                         word.raw_word = raw_word;
                         word.timestamp = std::chrono::steady_clock::now();
-                        return StatusCode::OK;
+                        return StatusCode::SUCCESS;
                     }
                     return statusCodeFromHal(result);
                 }
@@ -283,7 +283,7 @@ public:
 
             auto elapsed = std::chrono::steady_clock::now() - start;
             if (elapsed >= timeout) {
-                return StatusCode::TIMEOUT;
+                return StatusCode::ERROR_TIMEOUT;
             }
 
             std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -342,7 +342,7 @@ StatusCode ARINC429Interface::initialize() {
     }
     
     StatusCode status = hardware_->initialize(config_);
-    if (status != StatusCode::OK) {
+    if (status != StatusCode::SUCCESS) {
         return status;
     }
     
@@ -354,13 +354,13 @@ StatusCode ARINC429Interface::initialize() {
         monitor_thread_ = std::thread(&ARINC429Interface::monitorThreadFunction, this);
     } catch (const std::exception& e) {
         hardware_->shutdown();
-        return StatusCode::INTERNAL_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     initialized_.store(true);
     logComplianceEvent("ARINC 429 interface initialized - DO-178C DAL B compliance active");
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC429Interface::shutdown() {
@@ -382,7 +382,7 @@ StatusCode ARINC429Interface::shutdown() {
     
     logComplianceEvent("ARINC 429 interface shutdown");
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
@@ -397,14 +397,14 @@ StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
     
     std::unique_lock<std::mutex> lock(tx_mutex_);
     if (tx_buffer_.size() >= config_.tx_buffer_size) {
-        return StatusCode::BUFFER_FULL;
+        return StatusCode::ERROR_GENERAL;
     }
     
     tx_buffer_.push(word);
     lock.unlock();
     
     tx_cv_.notify_one();
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC429Interface::receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) {
@@ -417,11 +417,11 @@ StatusCode ARINC429Interface::receiveWord(ARINC429Word& word, std::chrono::milli
     if (rx_buffer_.empty()) {
         if (rx_cv_.wait_for(lock, timeout, [this] { return !rx_buffer_.empty() || shutdown_requested_.load(); })) {
             if (shutdown_requested_.load()) {
-                return StatusCode::SHUTDOWN_REQUESTED;
+                return StatusCode::SUCCESS;
             }
         } else {
             updatePerformanceMetrics(false);
-            return StatusCode::TIMEOUT;
+            return StatusCode::ERROR_TIMEOUT;
         }
     }
     
@@ -429,7 +429,7 @@ StatusCode ARINC429Interface::receiveWord(ARINC429Word& word, std::chrono::milli
     rx_buffer_.pop();
     
     updatePerformanceMetrics(true);
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC429Interface::registerLabelHandler(ARINC429Label label, const ARINC429LabelHandler& handler) {
@@ -437,7 +437,7 @@ StatusCode ARINC429Interface::registerLabelHandler(ARINC429Label label, const AR
     label_handlers_[static_cast<uint8_t>(label)] = handler;
     
     logComplianceEvent("Label handler registered for label " + std::to_string(static_cast<uint8_t>(label)));
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC429Interface::unregisterLabelHandler(ARINC429Label label) {
@@ -446,7 +446,7 @@ StatusCode ARINC429Interface::unregisterLabelHandler(ARINC429Label label) {
     if (it != label_handlers_.end()) {
         label_handlers_.erase(it);
         logComplianceEvent("Label handler unregistered for label " + std::to_string(static_cast<uint8_t>(label)));
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     return StatusCode::NOT_FOUND;
 }
@@ -473,10 +473,10 @@ StatusCode ARINC429Interface::transmitAltitude(Feet altitude) {
 
 StatusCode ARINC429Interface::transmitAttitude(Degrees pitch, Degrees roll, Degrees heading) {
     StatusCode status = transmitWord(arinc429_utils::encodeAttitude(pitch, ARINC429Label::PITCH_ANGLE));
-    if (status != StatusCode::OK) return status;
+    if (status != StatusCode::SUCCESS) return status;
     
     status = transmitWord(arinc429_utils::encodeAttitude(roll, ARINC429Label::ROLL_ANGLE));
-    if (status != StatusCode::OK) return status;
+    if (status != StatusCode::SUCCESS) return status;
     
     return transmitWord(arinc429_utils::encodeAttitude(heading, ARINC429Label::MAGNETIC_HEADING));
 }
@@ -502,13 +502,13 @@ StatusCode ARINC429Interface::runBuiltInTest() {
     }
     
     StatusCode status = hardware_->runBuiltInTest();
-    if (status != StatusCode::OK) {
+    if (status != StatusCode::SUCCESS) {
         std::lock_guard<std::mutex> lock(fault_mutex_);
         active_faults_.push_back("Built-in test failed");
     }
     
-    logComplianceEvent("Built-in test executed - Status: " + 
-                      (status == StatusCode::OK ? "PASS" : "FAIL"));
+    logComplianceEvent(std::string("Built-in test executed - Status: ") +
+                      (status == StatusCode::SUCCESS ? "PASS" : "FAIL"));
     
     return status;
 }
@@ -525,24 +525,24 @@ StatusCode ARINC429Interface::runLoopbackTest() {
     test_word.calculateParity();
     
     StatusCode tx_status = transmitWord(test_word);
-    if (tx_status != StatusCode::OK) {
+    if (tx_status != StatusCode::SUCCESS) {
         return tx_status;
     }
     
     ARINC429Word received_word;
     StatusCode rx_status = receiveWord(received_word, std::chrono::milliseconds{500});
-    if (rx_status != StatusCode::OK) {
+    if (rx_status != StatusCode::SUCCESS) {
         return rx_status;
     }
     
     if (received_word.raw_word != test_word.raw_word) {
         std::lock_guard<std::mutex> lock(fault_mutex_);
         active_faults_.push_back("Loopback test data mismatch");
-        return StatusCode::INTERNAL_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     logComplianceEvent("Loopback test passed");
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 bool ARINC429Interface::isHealthy() const {
@@ -570,7 +570,7 @@ StatusCode ARINC429Interface::detectFaults() {
         active_faults_.push_back("Timing constraints violated");
     }
     
-    return active_faults_.empty() ? StatusCode::OK : StatusCode::FAULT_DETECTED;
+    return active_faults_.empty() ? StatusCode::SUCCESS : StatusCode::WARNING;
 }
 
 std::vector<std::string> ARINC429Interface::getActiveFaults() const {
@@ -613,10 +613,10 @@ StatusCode ARINC429Interface::generateComplianceReport() const {
     if (report_file.is_open()) {
         report_file << report.str();
         report_file.close();
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
-    return StatusCode::INTERNAL_ERROR;
+    return StatusCode::ERROR_GENERAL;
 }
 
 void ARINC429Interface::receiveThreadFunction() {
@@ -624,9 +624,9 @@ void ARINC429Interface::receiveThreadFunction() {
         ARINC429Word word;
         StatusCode status = hardware_->receiveWord(word, config_.rx_timeout);
         
-        if (status == StatusCode::OK) {
+        if (status == StatusCode::SUCCESS) {
             processReceivedWord(word);
-        } else if (status == StatusCode::TIMEOUT) {
+        } else if (status == StatusCode::ERROR_TIMEOUT) {
             continue;
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
@@ -648,7 +648,7 @@ void ARINC429Interface::transmitThreadFunction() {
         lock.unlock();
         
         StatusCode status = hardware_->transmitWord(word);
-        updatePerformanceMetrics(status == StatusCode::OK);
+        updatePerformanceMetrics(status == StatusCode::SUCCESS);
     }
 }
 

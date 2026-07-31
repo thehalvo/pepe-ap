@@ -1,8 +1,8 @@
 # Sensor Interfaces & Data Fusion unit tests
 add_executable(sensor_interface_test sensor_interface_test.cpp)
 target_link_libraries(sensor_interface_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     sensor_lib
     data_fusion_lib
 )
@@ -10,9 +10,9 @@ target_link_libraries(sensor_interface_test PRIVATE
 # Enhanced Kalman Filter unit tests
 add_executable(enhanced_kalman_filter_test enhanced_kalman_filter_test.cpp)
 target_link_libraries(enhanced_kalman_filter_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
-    GTest::gmock
+    gtest 
+    gtest_main
+    gmock
     data_fusion_lib
     Eigen3::Eigen
 )
@@ -20,8 +20,8 @@ target_link_libraries(enhanced_kalman_filter_test PRIVATE
 # Time Synchronization unit tests
 add_executable(time_synchronization_test time_synchronization_test.cpp)
 target_link_libraries(time_synchronization_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     sensor_lib
     data_fusion_lib
     Eigen3::Eigen
@@ -30,9 +30,9 @@ target_link_libraries(time_synchronization_test PRIVATE
 # Dynamic Filter unit tests
 add_executable(dynamic_filter_test dynamic_filter_test.cpp)
 target_link_libraries(dynamic_filter_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
-    GTest::gmock
+    gtest 
+    gtest_main
+    gmock
     data_fusion_lib
     Eigen3::Eigen
 )
@@ -40,8 +40,8 @@ target_link_libraries(dynamic_filter_test PRIVATE
 # Sensor Redundancy unit tests
 add_executable(sensor_redundancy_test sensor_redundancy_test.cpp)
 target_link_libraries(sensor_redundancy_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     certification_lib
 )
@@ -49,9 +49,9 @@ target_link_libraries(sensor_redundancy_test PRIVATE
 # GPS-Denied Sensor Fusion unit tests (VR-SIF-04)
 add_executable(gps_denied_sensor_fusion_test gps_denied_sensor_fusion_test.cpp)
 target_link_libraries(gps_denied_sensor_fusion_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     sensor_lib
     data_fusion_lib
     Eigen3::Eigen
@@ -60,8 +60,8 @@ target_link_libraries(gps_denied_sensor_fusion_test PRIVATE
 # Fused Heading Accuracy unit tests (PR-SIF-07)
 add_executable(fused_heading_accuracy_test fused_heading_accuracy_test.cpp)
 target_link_libraries(fused_heading_accuracy_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_lib
     data_fusion_lib
 )
@@ -69,8 +69,8 @@ target_link_libraries(fused_heading_accuracy_test PRIVATE
 # Fused Attitude Accuracy unit tests (PR-SIF-06)
 add_executable(fused_attitude_accuracy_test fused_attitude_accuracy_test.cpp)
 target_link_libraries(fused_attitude_accuracy_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_lib
     data_fusion_lib
 )
@@ -88,8 +88,8 @@ add_test(NAME fused_attitude_accuracy_test COMMAND fused_attitude_accuracy_test)
 # Magnetic Variation Converter unit tests (PR-SIF-07 declination application)
 add_executable(magnetic_variation_converter_test magnetic_variation_converter_test.cpp)
 target_link_libraries(magnetic_variation_converter_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     navigation_database_lib
 )
@@ -98,8 +98,8 @@ add_test(NAME magnetic_variation_converter_test COMMAND magnetic_variation_conve
 # Magnetic Heading Declination Application tests (PR-SIF-07)
 add_executable(magnetic_heading_declination_test magnetic_heading_declination_test.cpp)
 target_link_libraries(magnetic_heading_declination_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     sensor_lib
     data_fusion_lib
@@ -109,8 +109,8 @@ add_test(NAME magnetic_heading_declination_test COMMAND magnetic_heading_declina
 # Temperature Dependent Kalman Covariance Tuning tests (DR-SIF-01)
 add_executable(temperature_dependent_kalman_tuning_test temperature_dependent_kalman_tuning_test.cpp)
 target_link_libraries(temperature_dependent_kalman_tuning_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     data_fusion_lib
     Eigen3::Eigen
 )
@@ -120,9 +120,9 @@ add_test(NAME temperature_dependent_kalman_tuning_test COMMAND temperature_depen
 # Tests aerodynamic coupling where sideslip influences AoA measurement
 add_executable(aoa_sideslip_coupling_test aoa_sideslip_coupling_test.cpp)
 target_link_libraries(aoa_sideslip_coupling_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     data_fusion_lib
     Eigen3::Eigen
 )
@@ -132,8 +132,8 @@ add_test(NAME aoa_sideslip_coupling_test COMMAND aoa_sideslip_coupling_test)
 # Tests explicit documented procedures for handling 2+ simultaneous sensor failures
 add_executable(cascading_sensor_failure_procedures_test cascading_sensor_failure_procedures_test.cpp)
 target_link_libraries(cascading_sensor_failure_procedures_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     stall_protection_lib
     certification_lib
@@ -144,9 +144,9 @@ add_test(NAME cascading_sensor_failure_procedures_test COMMAND cascading_sensor_
 # Dedicated test harness for simulating and testing GPS outage scenarios
 add_executable(gps_denied_condition_testing_framework_test gps_denied_condition_testing_framework_test.cpp)
 target_link_libraries(gps_denied_condition_testing_framework_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     sensor_fusion
     sensor_lib
     data_fusion_lib
@@ -158,8 +158,8 @@ add_test(NAME gps_denied_condition_testing_framework_test COMMAND gps_denied_con
 # Tests adaptive sensor weighting based on flight phase and dynamics
 add_executable(flight_phase_sensor_weighting_adapter_test flight_phase_sensor_weighting_adapter_test.cpp)
 target_link_libraries(flight_phase_sensor_weighting_adapter_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     sensor_lib
     data_fusion_lib
@@ -171,9 +171,9 @@ add_test(NAME flight_phase_sensor_weighting_adapter_test COMMAND flight_phase_se
 # Production level air data sensor driver with redundancy, integrity monitoring, and fault detection
 add_executable(air_data_sensor_driver_test ${PROJECT_SOURCE_DIR}/test/air_data_sensor_driver_test.cpp)
 target_link_libraries(air_data_sensor_driver_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     sensor_fusion
     hal
 )
@@ -189,8 +189,8 @@ set_tests_properties(air_data_sensor_driver_test PROPERTIES
 add_executable(pitot_water_ingestion_detector_test
     ${PROJECT_SOURCE_DIR}/test/sensor_interfaces_data_fusion/pitot_water_ingestion_detector_test.cpp)
 target_link_libraries(pitot_water_ingestion_detector_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     sensor_lib
 )
@@ -205,9 +205,9 @@ set_tests_properties(pitot_water_ingestion_detector_test PROPERTIES
 # LAMBDA algorithm for carrier phase integer ambiguity resolution with cycle slip detection
 add_executable(rtk_ambiguity_resolution_test rtk_ambiguity_resolution_test.cpp)
 target_link_libraries(rtk_ambiguity_resolution_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     sensor_fusion
     sensor_lib
     data_fusion_lib
@@ -224,8 +224,8 @@ set_tests_properties(rtk_ambiguity_resolution_test PROPERTIES
 # Mathematical models for component wear, lifetime prediction, and time-based degradation
 add_executable(aging_degradation_models_test aging_degradation_models_test.cpp)
 target_link_libraries(aging_degradation_models_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     sensor_lib
     data_fusion_lib
@@ -241,9 +241,9 @@ set_tests_properties(aging_degradation_models_test PROPERTIES
 # Tests automatic airspeed source switching when frozen pitot status reaches CONFIRMED or CRITICAL
 add_executable(frozen_pitot_fallback_integration_test frozen_pitot_fallback_integration_test.cpp)
 target_link_libraries(frozen_pitot_fallback_integration_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     sensor_fusion
     sensor_lib
     data_fusion_lib
@@ -259,9 +259,9 @@ set_tests_properties(frozen_pitot_fallback_integration_test PROPERTIES
 # Production hardware driver for radio altimeter with dual redundancy, ARINC 429, and DAL A compliance
 add_executable(radio_altimeter_driver_test radio_altimeter_driver_test.cpp)
 target_link_libraries(radio_altimeter_driver_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     sensor_fusion
     sensor_lib
     hal
@@ -277,8 +277,8 @@ set_tests_properties(radio_altimeter_driver_test PROPERTIES
 # Enforces MEMS sensors are restricted to backup/non-critical roles and high grade INS for DAL A
 add_executable(mems_ins_dal_qualification_test mems_ins_dal_qualification_test.cpp)
 target_link_libraries(mems_ins_dal_qualification_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     sensor_lib
 )
@@ -293,8 +293,8 @@ set_tests_properties(mems_ins_dal_qualification_test PROPERTIES
 # Centralized sensor accuracy validation with consolidated compliance reporting
 add_executable(unified_sensor_accuracy_validator_test unified_sensor_accuracy_validator_test.cpp)
 target_link_libraries(unified_sensor_accuracy_validator_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     sensor_fusion
     sensor_lib
     data_fusion_lib
@@ -310,8 +310,8 @@ set_tests_properties(unified_sensor_accuracy_validator_test PROPERTIES
 # Aircraft specific temperature calibration lookup tables for sensor compensation
 add_executable(aircraft_temperature_calibration_test ${PROJECT_SOURCE_DIR}/test/test_aircraft_temperature_calibration.cpp)
 target_link_libraries(aircraft_temperature_calibration_test PRIVATE
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     autopilot_lib
     sensor_fusion
 )

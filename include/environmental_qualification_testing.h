@@ -354,7 +354,7 @@ struct EnvironmentalTestSuiteConfig {
 /**
  * @brief Certification evidence package
  */
-struct CertificationEvidencePackage {
+struct EnvironmentalCertificationEvidencePackage {
     std::string package_id;
     std::chrono::system_clock::time_point generation_date;
 

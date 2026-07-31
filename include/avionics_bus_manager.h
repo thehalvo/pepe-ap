@@ -12,8 +12,13 @@
 #include "arinc_629_interface.h"
 #include "sensor_interface.h"
 #include "ap_types.h"
+#include "flight_control_computer.h"
 
 namespace avionics {
+
+using ap::AircraftState;
+using ap::SensorData;
+using ap::StatusCode;
 
 class AvionicsBusManager {
 public:
@@ -91,7 +96,7 @@ public:
     const SystemPerformanceMetrics& getSystemMetrics() const { return system_metrics_; }
     
     // Integration with existing systems
-    StatusCode integrateFCC(std::shared_ptr<class FlightControlComputer> fcc);
+    StatusCode integrateFCC(std::shared_ptr<ap::FlightControlComputer> fcc);
     StatusCode integrateSensorManager(std::shared_ptr<class SensorManager> sensor_manager);
     StatusCode integrateFMS(std::shared_ptr<class FlightManagementSystem> fms);
     
@@ -121,7 +126,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<ARINC629Interface>> arinc629_interfaces_;
     
     // Integration with existing systems
-    std::shared_ptr<class FlightControlComputer> fcc_;
+    std::shared_ptr<ap::FlightControlComputer> fcc_;
     std::shared_ptr<class SensorManager> sensor_manager_;
     std::shared_ptr<class FlightManagementSystem> fms_;
     

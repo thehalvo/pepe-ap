@@ -192,10 +192,15 @@ public:
     using ValidationFailureCallback = std::function<void(const ValidationResult&)>;
 
     /**
-     * @brief Constructor with optional configuration
+     * @brief Default constructor
+     */
+    AFDMSensorInputValidator();
+
+    /**
+     * @brief Constructor with configuration
      * @param config Validation configuration
      */
-    explicit AFDMSensorInputValidator(const ValidationConfig& config = ValidationConfig());
+    explicit AFDMSensorInputValidator(const ValidationConfig& config);
 
     /**
      * @brief Destructor

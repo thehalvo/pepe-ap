@@ -39,8 +39,8 @@ target_include_directories(advanced_fault_handling PUBLIC
 # Link dependencies
 target_link_libraries(advanced_fault_handling
     PUBLIC
-        flight_control_computers
-        sensor_interfaces_data_fusion
+        fcc
+        sensor_fusion
         safety_monitors
         afdm
     PRIVATE

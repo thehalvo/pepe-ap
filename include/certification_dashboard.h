@@ -106,7 +106,7 @@ public:
     void integrateRTMTool(const std::string& rtm_path);
     void integrateCoverageTool(const std::string& coverage_path);
     void integrateTestManager(const std::string& test_path);
-    void integrateIssueTracker(std::shared_ptr<IssueAnomalyTracker> tracker);
+    void integrateIssueTracker(std::shared_ptr<ap::certification::IssueAnomalyTracker> tracker);
 
     // Generate certification package
     void generateCertificationPackage(const std::string& output_path);
@@ -114,7 +114,7 @@ public:
 private:
     DashboardConfig config_;
     CertificationMetrics current_metrics_;
-    std::shared_ptr<IssueAnomalyTracker> issue_tracker_;
+    std::shared_ptr<ap::certification::IssueAnomalyTracker> issue_tracker_;
     
     // Tool integration paths
     std::string rtm_tool_path_;

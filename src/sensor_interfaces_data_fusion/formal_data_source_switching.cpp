@@ -687,7 +687,7 @@ double FormalDataSourceSwitching::calculateAccuracyMetric(const ap::SensorData& 
     double accuracy = 1.0;
 
     // Check if within expected ranges
-    if (data.airspeed_kts < 0 || data.airspeed_kts > 600) {
+    if (data.airspeed_knots < 0 || data.airspeed_knots > 600) {
         accuracy *= 0.5;
     }
 
@@ -755,7 +755,7 @@ MultiSensorVoting::VotingResult MultiSensorVoting::performVoting(
             std::vector<std::pair<double, std::vector<std::string>>> groups;
 
             for (const auto& [source_id, data] : sensor_data) {
-                double value = data.airspeed_kts; // Example: use airspeed
+                double value = data.airspeed_knots; // Example: use airspeed
 
                 // Find group within tolerance
                 bool found_group = false;
@@ -794,7 +794,7 @@ MultiSensorVoting::VotingResult MultiSensorVoting::performVoting(
 
             for (size_t i = 0; i < sensor_data.size() && i < health_metrics.size(); ++i) {
                 double weight = health_metrics[i].quality_score;
-                double value = sensor_data[i].second.airspeed_kts; // Example
+                double value = sensor_data[i].second.airspeed_knots; // Example
 
                 weighted_sum += value * weight;
                 weight_sum += weight;
@@ -822,7 +822,7 @@ MultiSensorVoting::VotingResult MultiSensorVoting::performVoting(
                 // Sort values
                 std::vector<double> values;
                 for (const auto& [source_id, data] : sensor_data) {
-                    values.push_back(data.airspeed_kts); // Example
+                    values.push_back(data.airspeed_knots); // Example
                 }
                 std::sort(values.begin(), values.end());
 
@@ -845,7 +845,7 @@ MultiSensorVoting::VotingResult MultiSensorVoting::performVoting(
             // Median selection
             std::vector<std::pair<double, std::string>> values;
             for (const auto& [source_id, data] : sensor_data) {
-                values.push_back({data.airspeed_kts, source_id}); // Example
+                values.push_back({data.airspeed_knots, source_id}); // Example
             }
 
             std::sort(values.begin(), values.end());
@@ -892,7 +892,7 @@ bool MultiSensorVoting::detectByzantineFailure(
     // Check for outliers that could indicate Byzantine behavior
     std::vector<double> values;
     for (const auto& [source_id, data] : sensor_data) {
-        values.push_back(data.airspeed_kts); // Example
+        values.push_back(data.airspeed_knots); // Example
     }
 
     // Calculate mean and standard deviation
@@ -916,7 +916,7 @@ double MultiSensorVoting::calculateAgreement(const ap::SensorData& data1,
                                            const ap::SensorData& data2) {
 
     // Calculate normalized differences for various parameters
-    double airspeed_diff = std::abs(data1.airspeed_kts - data2.airspeed_kts) / 500.0;
+    double airspeed_diff = std::abs(data1.airspeed_knots - data2.airspeed_knots) / 500.0;
     double altitude_diff = std::abs(data1.altitude_ft - data2.altitude_ft) / 50000.0;
     double heading_diff = std::abs(data1.attitude.heading_deg - data2.attitude.heading_deg) / 360.0;
 

@@ -429,6 +429,19 @@ private:
      * @return Formatted string
      */
     std::string formatForce(double force) const;
+
+    /**
+     * @brief Get phase name as string
+     * @param phase Flight phase
+     * @return Phase name string
+     */
+    std::string getPhaseNameString(ForceSchedulePhase phase) const;
+
+    /**
+     * @brief Get current timestamp string
+     * @return Timestamp string
+     */
+    std::string getCurrentTimestamp() const;
 };
 
 /**

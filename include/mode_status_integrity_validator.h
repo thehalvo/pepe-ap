@@ -314,9 +314,9 @@ public:
 
     /**
      * @brief Get current integrity statistics
-     * @return Statistics structure
+     * @return Const reference to statistics structure
      */
-    ModeStatusIntegrityStatistics getStatistics() const;
+    const ModeStatusIntegrityStatistics& getStatistics() const;
 
     /**
      * @brief Reset integrity statistics

@@ -168,10 +168,11 @@ StatusCode FCCBoundsMonitor::recordMeasurement(const std::string& operation,
     std::lock_guard<std::mutex> lock(bounds_mutex_);
     
     // Update statistics
-    if (operation_stats_.find(operation) == operation_stats_.end()) {
-        operation_stats_[operation] = MetricsStatistics(1000); // Keep 1000 samples
+    auto it = operation_stats_.find(operation);
+    if (it == operation_stats_.end()) {
+        it = operation_stats_.emplace(operation, MetricsStatistics(1000)).first;
     }
-    operation_stats_[operation].addSample(value);
+    it->second.addSample(value);
     
     return StatusCode::OK;
 }
@@ -274,7 +275,7 @@ FEPBoundsMonitor::FEPBoundsMonitor()
 StatusCode FEPBoundsMonitor::initialize() {
     std::lock_guard<std::mutex> lock(bounds_mutex_);
     
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION, "Initializing FEP Performance Bounds Monitor");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Initializing FEP Performance Bounds Monitor");
     
     bounds_.clear();
     operation_stats_.clear();
@@ -349,11 +350,12 @@ StatusCode FEPBoundsMonitor::recordMeasurement(const std::string& operation,
                                               const std::string& context) {
     std::lock_guard<std::mutex> lock(bounds_mutex_);
     
-    if (operation_stats_.find(operation) == operation_stats_.end()) {
-        operation_stats_[operation] = MetricsStatistics(1000);
+    auto it = operation_stats_.find(operation);
+    if (it == operation_stats_.end()) {
+        it = operation_stats_.emplace(operation, MetricsStatistics(1000)).first;
     }
-    operation_stats_[operation].addSample(value);
-    
+    it->second.addSample(value);
+
     return StatusCode::OK;
 }
 
@@ -393,7 +395,7 @@ std::vector<BoundsViolation> FEPBoundsMonitor::checkBounds() {
 
 StatusCode FEPBoundsMonitor::setFaultMode(bool fault_active) {
     fault_mode_active_ = fault_active;
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, 
                "FEP bounds monitor fault mode: " + std::string(fault_active ? "ACTIVE" : "INACTIVE"));
     return StatusCode::OK;
 }
@@ -495,12 +497,13 @@ StatusCode SensorInterfaceBoundsMonitor::recordMeasurement(const std::string& op
                                                           MetricUnit unit,
                                                           const std::string& context) {
     std::lock_guard<std::mutex> lock(bounds_mutex_);
-    
-    if (operation_stats_.find(operation) == operation_stats_.end()) {
-        operation_stats_[operation] = MetricsStatistics(1000);
+
+    auto it = operation_stats_.find(operation);
+    if (it == operation_stats_.end()) {
+        it = operation_stats_.emplace(operation, MetricsStatistics(1000)).first;
     }
-    operation_stats_[operation].addSample(value);
-    
+    it->second.addSample(value);
+
     return StatusCode::OK;
 }
 
@@ -650,17 +653,18 @@ StatusCode StallProtectionBoundsMonitor::addBound(const PerformanceBound& bound)
     return StatusCode::OK;
 }
 
-StatusCode StallProtectionBoundsMonitor::recordMeasurement(const std::string& operation, 
-                                                          double value, 
+StatusCode StallProtectionBoundsMonitor::recordMeasurement(const std::string& operation,
+                                                          double value,
                                                           MetricUnit unit,
                                                           const std::string& context) {
     std::lock_guard<std::mutex> lock(bounds_mutex_);
-    
-    if (operation_stats_.find(operation) == operation_stats_.end()) {
-        operation_stats_[operation] = MetricsStatistics(1000);
+
+    auto it = operation_stats_.find(operation);
+    if (it == operation_stats_.end()) {
+        it = operation_stats_.emplace(operation, MetricsStatistics(1000)).first;
     }
-    operation_stats_[operation].addSample(value);
-    
+    it->second.addSample(value);
+
     return StatusCode::OK;
 }
 
@@ -741,7 +745,7 @@ AutopilotFlightDirectorBoundsMonitor::AutopilotFlightDirectorBoundsMonitor()
 StatusCode AutopilotFlightDirectorBoundsMonitor::initialize() {
     std::lock_guard<std::mutex> lock(bounds_mutex_);
     
-    AP_LOG_INFO(Subsystem::AUTOPILOT_FLIGHT_DIRECTOR, "Initializing AFD Performance Bounds Monitor");
+    AP_LOG_INFO(Subsystem::AUTOPILOT_DIRECTOR, "Initializing AFD Performance Bounds Monitor");
     
     bounds_.clear();
     operation_stats_.clear();
@@ -810,17 +814,18 @@ StatusCode AutopilotFlightDirectorBoundsMonitor::addBound(const PerformanceBound
     return StatusCode::OK;
 }
 
-StatusCode AutopilotFlightDirectorBoundsMonitor::recordMeasurement(const std::string& operation, 
-                                                                  double value, 
+StatusCode AutopilotFlightDirectorBoundsMonitor::recordMeasurement(const std::string& operation,
+                                                                  double value,
                                                                   MetricUnit unit,
                                                                   const std::string& context) {
     std::lock_guard<std::mutex> lock(bounds_mutex_);
-    
-    if (operation_stats_.find(operation) == operation_stats_.end()) {
-        operation_stats_[operation] = MetricsStatistics(1000);
+
+    auto it = operation_stats_.find(operation);
+    if (it == operation_stats_.end()) {
+        it = operation_stats_.emplace(operation, MetricsStatistics(1000)).first;
     }
-    operation_stats_[operation].addSample(value);
-    
+    it->second.addSample(value);
+
     return StatusCode::OK;
 }
 
@@ -860,7 +865,7 @@ std::vector<BoundsViolation> AutopilotFlightDirectorBoundsMonitor::checkBounds()
 
 StatusCode AutopilotFlightDirectorBoundsMonitor::setFaultMode(bool fault_active) {
     fault_mode_active_ = fault_active;
-    AP_LOG_INFO(Subsystem::AUTOPILOT_FLIGHT_DIRECTOR, 
+    AP_LOG_INFO(Subsystem::AUTOPILOT_DIRECTOR, 
                "AFD bounds monitor fault mode: " + std::string(fault_active ? "ACTIVE" : "INACTIVE"));
     return StatusCode::OK;
 }
@@ -1003,7 +1008,7 @@ StatusCode PerformanceBoundsVerificationManager::performSystemWideCheck() {
         }
     }
     
-    return all_violations.empty() ? StatusCode::OK : StatusCode::ERROR_PERFORMANCE_VIOLATION;
+    return all_violations.empty() ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
 }
 
 std::vector<BoundsViolation> PerformanceBoundsVerificationManager::getAllViolations() const {

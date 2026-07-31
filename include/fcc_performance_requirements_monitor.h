@@ -59,7 +59,7 @@ struct PerformanceRequirementsStatus {
 /**
  * @brief Certification evidence package
  */
-struct CertificationEvidencePackage {
+struct FCCCertificationEvidencePackage {
     std::string requirement_id;
     std::string description;
     std::vector<std::string> test_results;
@@ -183,7 +183,7 @@ public:
      * @param requirement_id Requirement identifier
      * @return Certification evidence package
      */
-    CertificationEvidencePackage createEvidencePackage(
+    FCCCertificationEvidencePackage createEvidencePackage(
         const std::string& requirement_id
     );
 
@@ -251,7 +251,7 @@ private:
     // Certification tracking
     std::map<std::string, size_t> requirement_violations_;
     std::map<std::string, TimePoint> last_violation_time_;
-    std::map<std::string, CertificationEvidencePackage> evidence_packages_;
+    std::map<std::string, FCCCertificationEvidencePackage> evidence_packages_;
 
     /**
      * @brief Continuous monitoring thread function

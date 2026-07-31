@@ -38,11 +38,11 @@ public:
     // Process alert with DO-178C timing compliance
     static StatusCode processAlertWithTiming(AuralAlertSystem& alert_system,
                                            const std::string& alert_id,
-                                           AuralAlertSystem::AlertPriority priority);
+                                           AuralAlertPriority priority);
     
     // Update timing metrics for compliance tracking
     static void updateTimingMetrics(AuralAlertSystem& alert_system,
-                                  AuralAlertSystem::AlertPriority priority,
+                                  AuralAlertPriority priority,
                                   std::chrono::milliseconds latency,
                                   std::chrono::milliseconds max_allowed);
     
@@ -55,7 +55,7 @@ private:
     
     // Log timing violations for certification
     static void logTimingViolation(const std::string& alert_id,
-                                 AuralAlertSystem::AlertPriority priority,
+                                 AuralAlertPriority priority,
                                  std::chrono::milliseconds actual,
                                  std::chrono::milliseconds required);
 };

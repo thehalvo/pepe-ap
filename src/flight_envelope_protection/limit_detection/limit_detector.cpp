@@ -38,7 +38,7 @@ public:
         // Initialize safety requirements
         safety_requirements_ = safety_manager_.getSafetyRequirements(subsystem_id_);
         
-        Logger::getInstance().log(LogLevel::INFO, 
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, 
             "Safety Limit Detector initialized with DAL A requirements");
     }
     
@@ -72,7 +72,7 @@ public:
      * @return Status code indicating test results
      */
     StatusCode performBuiltInTest() {
-        Logger::getInstance().log(LogLevel::INFO, "Performing limit detector built-in test");
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Performing limit detector built-in test");
         
         // Test 1: Validate limit thresholds are reasonable
         std::vector<EnvelopeLimit> limits = fep_.getLimits();
@@ -82,7 +82,7 @@ public:
                 limit.type != LimitType::MIN_AOA && 
                 limit.type != LimitType::MIN_LOAD_FACTOR) {
                 
-                Logger::getInstance().log(LogLevel::ERROR, 
+                Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, 
                     "Built-in test failed: Invalid limit configuration for " + limit.name);
                 return StatusCode::SELF_TEST_FAILED;
             }
@@ -96,7 +96,7 @@ public:
             std::chrono::steady_clock::now() - test_start).count();
         
         if (test_duration > safety_requirements_.max_response_time_ms) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Built-in test failed: Response time " + std::to_string(test_duration) + 
                 "ms exceeds requirement " + std::to_string(safety_requirements_.max_response_time_ms) + "ms");
             return StatusCode::SELF_TEST_FAILED;
@@ -108,7 +108,7 @@ public:
             return detection_test;
         }
         
-        Logger::getInstance().log(LogLevel::INFO, "Limit detector built-in test passed");
+        Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION, "Limit detector built-in test passed");
         return StatusCode::OK;
     }
     
@@ -185,7 +185,7 @@ private:
                                   ", Limit: " + std::to_string(limit.hard_limit);
                 alerts.push_back(alert);
                 
-                Logger::getInstance().log(LogLevel::ERROR, alert);
+                Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION, alert);
                 
             } else if (limit_approaching) {
                 // Log safety event for approaching limit
@@ -208,7 +208,7 @@ private:
                 // Log the warning (rate limited)
                 auto warning_interval = std::chrono::seconds(3);
                 if (current_time - last_warning_time_ > warning_interval) {
-                    Logger::getInstance().log(LogLevel::WARNING, warning);
+                    Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION, warning);
                     last_warning_time_ = current_time;
                 }
             }
@@ -393,7 +393,7 @@ private:
         test_state.airspeed = 1000.0; // Clearly over any reasonable limit
         StatusCode result = performLimitDetection(test_state);
         if (result != StatusCode::LIMIT_EXCEEDED) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Detection logic test failed: Overspeed not detected");
             return StatusCode::SELF_TEST_FAILED;
         }
@@ -407,7 +407,7 @@ private:
         
         result = performLimitDetection(test_state);
         if (result == StatusCode::LIMIT_EXCEEDED) {
-            Logger::getInstance().log(LogLevel::ERROR,
+            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "Detection logic test failed: False positive on normal conditions");
             false_positive_count_++; // Count this as a false positive
             return StatusCode::SELF_TEST_FAILED;

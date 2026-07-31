@@ -6,6 +6,8 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+using ap::Logger;
+
 // Static member definitions for MemoryTracker
 std::atomic<bool> PerformanceMeasurementTools::MemoryTracker::tracking_{false};
 std::atomic<size_t> PerformanceMeasurementTools::MemoryTracker::currentHeapUsage_{0};
@@ -337,7 +339,7 @@ PerformanceMeasurementTools& PerformanceMeasurementTools::getInstance() {
 }
 
 void PerformanceMeasurementTools::registerComponent(
-    ComponentType component, const std::string& name, DevelopmentAssuranceLevel dal) {
+    ComponentType component, const std::string& name, DesignAssuranceLevel dal) {
     std::lock_guard<std::mutex> lock(dataMutex_);
     
     ComponentPerformanceProfile profile;
@@ -451,13 +453,13 @@ void PerformanceMeasurementTools::recordViolation(
         alertCallback_(ss.str());
     }
     
-    LOG_ERROR(ss.str());
+    Logger::error(ss.str());
 }
 
 void PerformanceMeasurementTools::generatePerformanceReport(const std::string& filename) const {
     std::ofstream report(filename);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open performance report file: " + filename);
+        Logger::error("Failed to open performance report file: " + filename);
         return;
     }
     
@@ -509,13 +511,13 @@ void PerformanceMeasurementTools::generatePerformanceReport(const std::string& f
     }
     
     report.close();
-    LOG_INFO("Performance report generated: " + filename);
+    Logger::info("Performance report generated: " + filename);
 }
 
 void PerformanceMeasurementTools::generateDO178CComplianceReport(const std::string& filename) const {
     std::ofstream report(filename);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open DO-178C compliance report file: " + filename);
+        Logger::error("Failed to open DO-178C compliance report file: " + filename);
         return;
     }
     
@@ -549,13 +551,13 @@ void PerformanceMeasurementTools::generateDO178CComplianceReport(const std::stri
     // Add actual measurement results here
     
     report.close();
-    LOG_INFO("DO-178C compliance report generated: " + filename);
+    Logger::info("DO-178C compliance report generated: " + filename);
 }
 
 void PerformanceMeasurementTools::exportMetricsToCSV(const std::string& filename) const {
     std::ofstream csv(filename);
     if (!csv.is_open()) {
-        LOG_ERROR("Failed to open CSV file: " + filename);
+        Logger::error("Failed to open CSV file: " + filename);
         return;
     }
     
@@ -577,7 +579,7 @@ void PerformanceMeasurementTools::exportMetricsToCSV(const std::string& filename
     }
     
     csv.close();
-    LOG_INFO("Metrics exported to CSV: " + filename);
+    Logger::info("Metrics exported to CSV: " + filename);
 }
 
 void PerformanceMeasurementTools::enableRealTimeMonitoring(bool enable) {
@@ -593,11 +595,11 @@ std::vector<PerformanceMeasurementTools::PerformanceRequirement>
 DO178CPerformanceRequirements::getFCCRequirements() {
     return {
         {"FCC-PERF-001", PerformanceMeasurementTools::MeasurementType::EXECUTION_TIME, 
-         20.0, "ms", DevelopmentAssuranceLevel::A, "FCC cycle time shall not exceed 20ms"},
+         20.0, "ms", DesignAssuranceLevel::DAL_A, "FCC cycle time shall not exceed 20ms"},
         {"FCC-PERF-002", PerformanceMeasurementTools::MeasurementType::LATENCY,
-         40.0, "ms", DevelopmentAssuranceLevel::A, "Sensor-to-actuator latency shall not exceed 40ms"},
+         40.0, "ms", DesignAssuranceLevel::DAL_A, "Sensor-to-actuator latency shall not exceed 40ms"},
         {"FCC-PERF-003", PerformanceMeasurementTools::MeasurementType::CPU_UTILIZATION,
-         70.0, "%", DevelopmentAssuranceLevel::A, "CPU utilization shall not exceed 70%"}
+         70.0, "%", DesignAssuranceLevel::DAL_A, "CPU utilization shall not exceed 70%"}
     };
 }
 
@@ -605,11 +607,11 @@ std::vector<PerformanceMeasurementTools::PerformanceRequirement>
 DO178CPerformanceRequirements::getAFDRequirements() {
     return {
         {"AFD-PERF-001", PerformanceMeasurementTools::MeasurementType::LATENCY,
-         1000.0, "ms", DevelopmentAssuranceLevel::B, "Mode transition shall complete within 1s"},
+         1000.0, "ms", DesignAssuranceLevel::DAL_B, "Mode transition shall complete within 1s"},
         {"AFD-PERF-002", PerformanceMeasurementTools::MeasurementType::LATENCY,
-         100.0, "ms", DevelopmentAssuranceLevel::A, "Pilot override response within 100ms"},
+         100.0, "ms", DesignAssuranceLevel::DAL_A, "Pilot override response within 100ms"},
         {"AFD-PERF-003", PerformanceMeasurementTools::MeasurementType::LATENCY,
-         500.0, "ms", DevelopmentAssuranceLevel::B, "Annunciation update within 0.5s"}
+         500.0, "ms", DesignAssuranceLevel::DAL_B, "Annunciation update within 0.5s"}
     };
 }
 
@@ -617,11 +619,11 @@ std::vector<PerformanceMeasurementTools::PerformanceRequirement>
 DO178CPerformanceRequirements::getSensorInterfaceRequirements() {
     return {
         {"SENS-PERF-001", PerformanceMeasurementTools::MeasurementType::THROUGHPUT,
-         40.0, "Hz", DevelopmentAssuranceLevel::A, "Sensor update rate >= 40Hz"},
+         40.0, "Hz", DesignAssuranceLevel::DAL_A, "Sensor update rate >= 40Hz"},
         {"SENS-PERF-002", PerformanceMeasurementTools::MeasurementType::LATENCY,
-         200.0, "ms", DevelopmentAssuranceLevel::A, "Invalid data detection within 200ms"},
+         200.0, "ms", DesignAssuranceLevel::DAL_A, "Invalid data detection within 200ms"},
         {"SENS-PERF-003", PerformanceMeasurementTools::MeasurementType::LATENCY,
-         50.0, "ms", DevelopmentAssuranceLevel::A, "End-to-end sensor pipeline latency < 50ms"}
+         50.0, "ms", DesignAssuranceLevel::DAL_A, "End-to-end sensor pipeline latency < 50ms"}
     };
 }
 
@@ -629,7 +631,7 @@ std::vector<PerformanceMeasurementTools::PerformanceRequirement>
 DO178CPerformanceRequirements::getFEPRequirements() {
     return {
         {"FEP-PERF-001", PerformanceMeasurementTools::MeasurementType::LATENCY,
-         200.0, "ms", DevelopmentAssuranceLevel::A, "Envelope protection intervention within 200ms"}
+         200.0, "ms", DesignAssuranceLevel::DAL_A, "Envelope protection intervention within 200ms"}
     };
 }
 
@@ -637,7 +639,7 @@ std::vector<PerformanceMeasurementTools::PerformanceRequirement>
 DO178CPerformanceRequirements::getStallProtectionRequirements() {
     return {
         {"SPS-PERF-001", PerformanceMeasurementTools::MeasurementType::LATENCY,
-         1000.0, "ms", DevelopmentAssuranceLevel::A, "Stick pusher activation within 1s"}
+         1000.0, "ms", DesignAssuranceLevel::DAL_A, "Stick pusher activation within 1s"}
     };
 }
 
@@ -704,7 +706,7 @@ std::vector<PerformanceTestHarness::TestResult> PerformanceTestHarness::getResul
 void PerformanceTestHarness::generateTestReport(const std::string& filename) const {
     std::ofstream report(filename);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open test report file: " + filename);
+        Logger::error("Failed to open test report file: " + filename);
         return;
     }
     
@@ -734,5 +736,5 @@ void PerformanceTestHarness::generateTestReport(const std::string& filename) con
     report << "Summary: " << passed << "/" << results_.size() << " passed\n";
     
     report.close();
-    LOG_INFO("Test report generated: " + filename);
+    Logger::info("Test report generated: " + filename);
 }

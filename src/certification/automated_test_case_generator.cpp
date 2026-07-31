@@ -62,13 +62,13 @@ const std::map<std::string, std::vector<std::string>> COMPONENT_INCLUDES_MAP = {
 };
 
 // Helper to convert DAL to string
-std::string dalToString(DevelopmentAssuranceLevel dal) {
+std::string dalToString(DesignAssuranceLevel dal) {
     switch (dal) {
-        case DevelopmentAssuranceLevel::DAL_A: return "DAL_A";
-        case DevelopmentAssuranceLevel::DAL_B: return "DAL_B";
-        case DevelopmentAssuranceLevel::DAL_C: return "DAL_C";
-        case DevelopmentAssuranceLevel::DAL_D: return "DAL_D";
-        case DevelopmentAssuranceLevel::DAL_E: return "DAL_E";
+        case DesignAssuranceLevel::DAL_A: return "DAL_A";
+        case DesignAssuranceLevel::DAL_B: return "DAL_B";
+        case DesignAssuranceLevel::DAL_C: return "DAL_C";
+        case DesignAssuranceLevel::DAL_D: return "DAL_D";
+        case DesignAssuranceLevel::DAL_E: return "DAL_E";
         default: return "UNKNOWN";
     }
 }
@@ -157,7 +157,7 @@ size_t AutomatedTestCaseGenerator::loadCoverageGaps(const std::string& coverage_
         gap.line_number = std::stoul(match[3].str());
         gap.function_name = match[4].str();
         gap.decision_expression = match[5].str();
-        gap.dal = DevelopmentAssuranceLevel::DAL_A; // Default to DAL A
+        gap.dal = DesignAssuranceLevel::DAL_A; // Default to DAL A
 
         // Extract conditions from the decision expression
         std::regex condition_pattern(R"((\w+)\s*(?:==|!=|<|>|<=|>=|&&|\|\|))");
@@ -207,7 +207,7 @@ size_t AutomatedTestCaseGenerator::addGapsFromDecisionResult(
     const std::string& file_path,
     size_t line_number,
     const std::string& function_name,
-    DevelopmentAssuranceLevel dal) {
+    DesignAssuranceLevel dal) {
 
     size_t gaps_added = 0;
 
@@ -1150,7 +1150,7 @@ std::unique_ptr<AutomatedTestCaseGenerator> createTestCaseGenerator() {
 }
 
 TestGenerationConfig createConfigForDAL(
-    DevelopmentAssuranceLevel dal,
+    DesignAssuranceLevel dal,
     const std::string& output_dir) {
 
     TestGenerationConfig config;
@@ -1168,14 +1168,14 @@ TestGenerationConfig createConfigForDAL(
 
     // DAL specific settings
     switch (dal) {
-        case DevelopmentAssuranceLevel::DAL_A:
+        case DesignAssuranceLevel::DAL_A:
             config.include_timing_tests = true;
             // Full rigor for DAL A
             break;
-        case DevelopmentAssuranceLevel::DAL_B:
+        case DesignAssuranceLevel::DAL_B:
             config.include_timing_tests = true;
             break;
-        case DevelopmentAssuranceLevel::DAL_C:
+        case DesignAssuranceLevel::DAL_C:
             config.include_timing_tests = false;
             break;
         default:

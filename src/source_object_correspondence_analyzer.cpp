@@ -326,11 +326,11 @@ void SourceObjectCorrespondenceAnalyzer::detectSafetyCriticalMarkers(
     if (std::regex_search(context, dal_match, dal_regex)) {
         char level = std::toupper(dal_match[1].str()[0]);
         switch (level) {
-            case 'A': symbol.dal_level = DesignAssuranceLevel::A; break;
-            case 'B': symbol.dal_level = DesignAssuranceLevel::B; break;
-            case 'C': symbol.dal_level = DesignAssuranceLevel::C; break;
-            case 'D': symbol.dal_level = DesignAssuranceLevel::D; break;
-            case 'E': symbol.dal_level = DesignAssuranceLevel::E; break;
+            case 'A': symbol.dal_level = DesignAssuranceLevel::DAL_A; break;
+            case 'B': symbol.dal_level = DesignAssuranceLevel::DAL_B; break;
+            case 'C': symbol.dal_level = DesignAssuranceLevel::DAL_C; break;
+            case 'D': symbol.dal_level = DesignAssuranceLevel::DAL_D; break;
+            case 'E': symbol.dal_level = DesignAssuranceLevel::DAL_E; break;
         }
     }
 
@@ -1051,7 +1051,7 @@ CorrespondenceComplianceResult SourceObjectCorrespondenceAnalyzer::assessComplia
     }
 
     // DR-FCC-01 findings
-    if (pImpl_->config_.dal_level == DesignAssuranceLevel::A &&
+    if (pImpl_->config_.dal_level == DesignAssuranceLevel::DAL_A &&
         !result.metrics.meets_dal_a_requirements) {
         result.dr_fcc_01_findings.push_back(
             "DAL A correspondence requirements not fully met");
@@ -2110,11 +2110,11 @@ std::string SourceObjectCorrespondenceAnalyzer::formatStatus(
 std::string SourceObjectCorrespondenceAnalyzer::formatDAL(
     DesignAssuranceLevel dal) const {
     switch (dal) {
-        case DesignAssuranceLevel::A: return "DAL A";
-        case DesignAssuranceLevel::B: return "DAL B";
-        case DesignAssuranceLevel::C: return "DAL C";
-        case DesignAssuranceLevel::D: return "DAL D";
-        case DesignAssuranceLevel::E: return "DAL E";
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
         default: return "Unknown";
     }
 }
@@ -2349,7 +2349,7 @@ CorrespondenceAnalyzerConfig CorrespondenceAnalyzerFactory::createDALAConfig(
     const std::string& project_root) {
     CorrespondenceAnalyzerConfig config;
     config.project_root = project_root;
-    config.dal_level = DesignAssuranceLevel::A;
+    config.dal_level = DesignAssuranceLevel::DAL_A;
     config.analyze_all_symbols = true;
     config.detect_dead_code = true;
     config.detect_optimizations = true;
@@ -2366,7 +2366,7 @@ CorrespondenceAnalyzerConfig CorrespondenceAnalyzerFactory::createDALBConfig(
     const std::string& project_root) {
     CorrespondenceAnalyzerConfig config;
     config.project_root = project_root;
-    config.dal_level = DesignAssuranceLevel::B;
+    config.dal_level = DesignAssuranceLevel::DAL_B;
     config.analyze_all_symbols = true;
     config.detect_dead_code = true;
     config.detect_optimizations = true;
@@ -2383,7 +2383,7 @@ CorrespondenceAnalyzerConfig CorrespondenceAnalyzerFactory::createMinimalConfig(
     const std::string& project_root) {
     CorrespondenceAnalyzerConfig config;
     config.project_root = project_root;
-    config.dal_level = DesignAssuranceLevel::C;
+    config.dal_level = DesignAssuranceLevel::DAL_C;
     config.analyze_all_symbols = false;
     config.detect_dead_code = false;
     config.detect_optimizations = false;
@@ -2448,7 +2448,7 @@ bool CorrespondenceAnalysisUtils::isOptimizationAcceptable(
         "TAIL_CALL_OPTIMIZATION"
     };
 
-    if (dal == DesignAssuranceLevel::A && dal_a_unacceptable.count(optimization) > 0) {
+    if (dal == DesignAssuranceLevel::DAL_A && dal_a_unacceptable.count(optimization) > 0) {
         return false;
     }
 
@@ -2520,7 +2520,7 @@ std::vector<std::string> CompilerCorrespondenceIntegration::verifyCompilerOption
     };
 
     for (const auto& opt : options) {
-        if (dal == DesignAssuranceLevel::A && dal_a_unsafe.count(opt) > 0) {
+        if (dal == DesignAssuranceLevel::DAL_A && dal_a_unsafe.count(opt) > 0) {
             unsafe.push_back(opt);
         }
     }
@@ -2532,9 +2532,9 @@ std::vector<std::string> CompilerCorrespondenceIntegration::getRecommendedOption
     DesignAssuranceLevel dal, const std::string& compiler) {
     std::vector<std::string> options;
 
-    if (dal == DesignAssuranceLevel::A) {
+    if (dal == DesignAssuranceLevel::DAL_A) {
         options = {"-O1", "-g", "-fno-inline", "-fno-strict-aliasing"};
-    } else if (dal == DesignAssuranceLevel::B) {
+    } else if (dal == DesignAssuranceLevel::DAL_B) {
         options = {"-O2", "-g"};
     } else {
         options = {"-O2"};

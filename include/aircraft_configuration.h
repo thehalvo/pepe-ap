@@ -149,7 +149,16 @@ struct AircraftConfiguration {
     StallProtectionParameters stall_params;   // Stall protection parameters
     AutopilotModeParameters mode_params;      // Autopilot mode parameters
     PerformanceRequirements performance_reqs; // Performance requirements
-    
+
+    // Flight performance parameters
+    Feet cruise_altitude = 35000.0;           // Typical cruise altitude
+    Feet max_altitude = 43000.0;              // Maximum operating altitude
+    Knots cruise_speed = 280.0;               // Typical cruise speed
+    Knots climb_speed = 250.0;                // Typical climb speed
+    Knots descent_speed = 280.0;              // Typical descent speed
+    FeetPerMinute max_climb_rate = 3000.0;    // Maximum climb rate
+    FeetPerMinute max_descent_rate = 3000.0;  // Maximum descent rate
+
     // Navigation equipment capabilities
     bool has_fms = true;                      // Flight Management System
     bool has_gps = true;                      // GPS navigation

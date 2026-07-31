@@ -18,22 +18,21 @@ namespace sensors {
 EndToEndSensorPipelineLatency::EndToEndSensorPipelineLatency(const EndToEndLatencyConfig& config)
     : config_(config) {
 
-    AP_LOG_INFO("EndToEndLatency", "Initializing end-to-end sensor pipeline latency measurement");
-    AP_LOG_INFO("EndToEndLatency", "DO-178C requirement: < " +
+    AP_LOG_INFO(ap::Subsystem::SENSOR_INTERFACE, "Initializing end-to-end sensor pipeline latency measurement");
+    AP_LOG_INFO(ap::Subsystem::SENSOR_INTERFACE, "DO-178C requirement: < " +
                 std::to_string(config.max_end_to_end_latency_ms) + "ms end-to-end");
 
     // Initialize certification evidence
     certification_evidence_.evidence_start_time = std::chrono::system_clock::now();
     certification_evidence_.meets_latency_requirement = true;
 
-    // Reserve space for history
-    cycle_history_.reserve(config_.measurement_history_size);
+    // History will be managed as a rolling deque (no pre-allocation needed)
 }
 
 EndToEndSensorPipelineLatency::~EndToEndSensorPipelineLatency() {
     // Clean up any active measurements
     if (!active_cycles_.empty()) {
-        AP_LOG_WARNING("EndToEndLatency",
+        AP_LOG_WARNING(ap::Subsystem::SENSOR_INTERFACE,
                       "Destroying latency tracker with " +
                       std::to_string(active_cycles_.size()) + " active cycles");
     }
@@ -52,7 +51,7 @@ uint64_t EndToEndSensorPipelineLatency::startSensorCycle(const std::string& sens
     active_cycles_[cycle_id] = cycle;
 
     if (detailed_breakdown_enabled_) {
-        AP_LOG_DEBUG("EndToEndLatency", "Started sensor cycle " +
+        AP_LOG_DEBUG(ap::Subsystem::SENSOR_INTERFACE, "Started sensor cycle " +
                     std::to_string(cycle_id) + " for " + sensor_type);
     }
 
@@ -151,7 +150,7 @@ double EndToEndSensorPipelineLatency::completeSensorCycle(uint64_t cycle_id) {
 
     auto it = active_cycles_.find(cycle_id);
     if (it == active_cycles_.end()) {
-        AP_LOG_WARNING("EndToEndLatency", "Attempted to complete unknown cycle: " +
+        AP_LOG_WARNING(ap::Subsystem::SENSOR_INTERFACE, "Attempted to complete unknown cycle: " +
                       std::to_string(cycle_id));
         return -1.0;
     }
@@ -191,7 +190,7 @@ double EndToEndSensorPipelineLatency::completeSensorCycle(uint64_t cycle_id) {
     }
 
     if (detailed_breakdown_enabled_) {
-        AP_LOG_DEBUG("EndToEndLatency",
+        AP_LOG_DEBUG(ap::Subsystem::SENSOR_INTERFACE,
                     "Completed cycle " + std::to_string(cycle_id) +
                     " for " + cycle.sensor_type +
                     ": " + std::to_string(cycle.total_end_to_end_latency_ms) + "ms");
@@ -463,11 +462,11 @@ void EndToEndSensorPipelineLatency::resetStatistics() {
     certification_evidence_.evidence_start_time = std::chrono::system_clock::now();
     certification_evidence_.meets_latency_requirement = true;
 
-    AP_LOG_INFO("EndToEndLatency", "Reset all latency statistics");
+    AP_LOG_INFO(ap::Subsystem::SENSOR_INTERFACE, "Reset all latency statistics");
 }
 
 bool EndToEndSensorPipelineLatency::performSelfTest() {
-    AP_LOG_INFO("EndToEndLatency", "Performing self-test");
+    AP_LOG_INFO(ap::Subsystem::SENSOR_INTERFACE, "Performing self-test");
 
     // Test sensor cycle tracking
     uint64_t test_cycle = startSensorCycle("SELF_TEST");
@@ -497,7 +496,7 @@ bool EndToEndSensorPipelineLatency::performSelfTest() {
 
     // Verify timing is reasonable (accounting for sleep overhead)
     if (total_latency < 0.5 || total_latency > 5.0) {
-        AP_LOG_ERROR("EndToEndLatency", "Self-test failed: unexpected latency " +
+        AP_LOG_ERROR(ap::Subsystem::SENSOR_INTERFACE, "Self-test failed: unexpected latency " +
                     std::to_string(total_latency) + "ms");
         return false;
     }
@@ -511,11 +510,11 @@ bool EndToEndSensorPipelineLatency::performSelfTest() {
 
     double fusion_latency = completeFusionCycle(fusion_test);
     if (std::abs(fusion_latency - 4.0) > 0.1) {
-        AP_LOG_ERROR("EndToEndLatency", "Self-test failed: fusion latency mismatch");
+        AP_LOG_ERROR(ap::Subsystem::SENSOR_INTERFACE, "Self-test failed: fusion latency mismatch");
         return false;
     }
 
-    AP_LOG_INFO("EndToEndLatency", "Self-test passed");
+    AP_LOG_INFO(ap::Subsystem::SENSOR_INTERFACE, "Self-test passed");
     return true;
 }
 
@@ -672,7 +671,7 @@ void EndToEndSensorPipelineLatency::checkForViolations(const SensorCycleLatency&
             level = "WARNING";
         }
 
-        AP_LOG_WARNING("EndToEndLatency",
+        AP_LOG_WARNING(ap::Subsystem::SENSOR_INTERFACE,
                       level + " latency violation for " + cycle.sensor_type +
                       ": " + std::to_string(cycle.total_end_to_end_latency_ms) + "ms");
 

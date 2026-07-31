@@ -32,23 +32,26 @@ StatusCode FEPOverspeedPitchCalculator::initialize() {
     // Initialize models
     StatusCode status = aero_model_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize aerodynamic model");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to initialize aerodynamic model");
         return status;
     }
-    
+
     status = pitch_dynamics_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize pitch dynamics model");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to initialize pitch dynamics model");
         return status;
     }
-    
+
     // Reset state
     last_command_ = 0.0;
     total_calculations_ = 0;
-    
+
     dal_a_certified_ = true;
-    
-    LOG_INFO("FEP Overspeed Pitch Calculator initialized");
+
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "FEP Overspeed Pitch Calculator initialized");
     
     return StatusCode::OK;
 }
@@ -116,7 +119,7 @@ PitchCommandResult FEPOverspeedPitchCalculator::calculateNoseUpCommand(
     return result;
 }
 
-FEPOverspeedPitchCalculator::PitchCommandComponents 
+PitchCommandComponents
 FEPOverspeedPitchCalculator::calculatePitchComponents(
     const AircraftState& state,
     double speed_excess,
@@ -128,9 +131,9 @@ FEPOverspeedPitchCalculator::calculatePitchComponents(
     // Normalized by VMO for consistent response
     components.proportional = -(speed_excess / vmo) * 5.0;
     
-    // Derivative component - based on acceleration
+    // Derivative component, based on acceleration
     // Helps anticipate and dampen oscillations
-    double speed_rate = state.accelerations.ax * 1.94384;  // m/s² to knots/s
+    double speed_rate = state.nx * 9.81 * 1.94384;  // g to m/s^2 to knots/s
     components.derivative = -(speed_rate / 10.0);  // Normalized derivative gain
     
     // Feedforward component - based on flight path angle
@@ -194,9 +197,11 @@ double FEPOverspeedPitchCalculator::validateAndLimitCommand(
     double command,
     const AircraftState& state) {
     
-    // Ensure nose-up direction (negative elevator)
+    // Ensure nose up direction (negative elevator)
     if (command > 0.0) {
-        LOG_WARNING("Invalid nose-down command in overspeed protection: " << command);
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "Invalid nose down command in overspeed protection: " +
+                       std::to_string(command));
         command = 0.0;
     }
     
@@ -234,7 +239,7 @@ ExpectedResponse FEPOverspeedPitchCalculator::calculateExpectedResponse(
     
     // Use aerodynamic model to predict speed change
     double drag_increase = aero_model_->calculateDragIncrease(state, response.pitch_rate);
-    response.deceleration_rate = drag_increase / (state.airspeed * aircraft_config_.mass);
+    response.deceleration_rate = drag_increase / (state.airspeed * aircraft_config_.mass_kg);
     
     // Calculate time to target speed
     double speed_reduction_needed = state.airspeed - (state.vmo - 10.0);  // Target VMO-10
@@ -261,19 +266,23 @@ bool FEPOverspeedPitchCalculator::verifyCommandEffectiveness(
     
     // Verify expected deceleration is positive
     if (result.expected_response.deceleration_rate <= 0.0) {
-        LOG_WARNING("Pitch command will not produce deceleration");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "Pitch command will not produce deceleration");
         return false;
     }
-    
+
     // Verify we're not commanding beyond limits
     if (result.expected_response.pitch_rate > max_nose_up_rate_ * 1.2) {
-        LOG_WARNING("Pitch rate exceeds limits");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "Pitch rate exceeds limits");
         return false;
     }
-    
+
     // Verify settling time is reasonable
     if (result.expected_response.settling_time > 10.0) {
-        LOG_WARNING("Excessive settling time: " << result.expected_response.settling_time);
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "Excessive settling time: " +
+                       std::to_string(result.expected_response.settling_time));
         return false;
     }
     
@@ -294,7 +303,8 @@ bool FEPOverspeedPitchCalculator::generateDesignReport(const std::string& filepa
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open design report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to open design report file: " + filepath);
         return false;
     }
     
@@ -378,7 +388,8 @@ bool FEPOverspeedPitchCalculator::generateDesignReport(const std::string& filepa
     report << "5. Hardware-in-loop testing completed\n";
     
     report.close();
-    LOG_INFO("Overspeed pitch command design report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Overspeed pitch command design report generated: " + filepath);
     
     return true;
 }
@@ -406,8 +417,8 @@ double AerodynamicModel::calculateDragIncrease(
     double pitch_rate) {
     
     // Simplified drag model based on pitch attitude change
-    double base_drag = 0.5 * 1.225 * state.airspeed * state.airspeed * 
-                      aircraft_config_.wing_area * 0.025;  // Typical CD
+    double base_drag = 0.5 * 1.225 * state.airspeed * state.airspeed *
+                      aircraft_config_.wing_area_m2 * 0.025;  // Typical CD
     
     // Induced drag increase from pitch change
     double alpha_change = pitch_rate * 2.0;  // Approximate AoA change

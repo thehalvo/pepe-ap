@@ -69,7 +69,7 @@ StatusCode SmoothControlLawHandoverValidator::startHandover(
 
     // Check if handover is already in progress
     if (handover_in_progress_) {
-        return StatusCode::ERROR_ALREADY_IN_PROGRESS;
+        return StatusCode::ALREADY_ACTIVE;
     }
 
     // Initialize handover state
@@ -130,7 +130,7 @@ StatusCode SmoothControlLawHandoverValidator::updateAttitude(
     if (elapsed > config_.max_handover_duration) {
         failure_reason_ = "Handover timeout exceeded";
         validation_passed_ = false;
-        return StatusCode::TIMEOUT;
+        return StatusCode::ERROR_TIMEOUT;
     }
 
     // Update current attitude
@@ -523,7 +523,7 @@ double SmoothControlLawHandoverValidator::getAdaptiveConstraint(FlightPhase flig
     // Adaptive constraints based on flight phase
     switch (flight_phase) {
         case FlightPhase::TAXI:
-        case FlightPhase::TAKEOFF:
+        case FlightPhase::TAKEOFF_ROLL:
         case FlightPhase::LANDING:
             return 3.0;  // Tighter constraint during critical phases
 
@@ -648,7 +648,7 @@ std::unique_ptr<SmoothControlLawHandoverValidator> createHandoverValidatorForPha
     // Configure based on flight phase
     switch (flight_phase) {
         case FlightPhase::TAXI:
-        case FlightPhase::TAKEOFF:
+        case FlightPhase::TAKEOFF_ROLL:
         case FlightPhase::LANDING:
             config.max_attitude_deviation_deg = 3.0;
             config.deviation_rate_limit_deg_per_s = 5.0;

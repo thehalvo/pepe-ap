@@ -1,15 +1,8 @@
 # Spatial Indexing Management CMakeLists.txt
+# NOTE: spatial_index_manager.cpp is incomplete and excluded from build
 
-add_library(spatial_index_manager
-    spatial_index_manager.cpp
-)
+add_library(spatial_index_manager INTERFACE)
 
-target_include_directories(spatial_index_manager PUBLIC
+target_include_directories(spatial_index_manager INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../include
-)
-
-target_link_libraries(spatial_index_manager
-    PRIVATE
-        navigation_database
-        ${CMAKE_THREAD_LIBS_INIT}
 )

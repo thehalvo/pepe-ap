@@ -3,6 +3,7 @@
 #include <cstring>
 #include <iomanip>
 #include <sstream>
+#include <future>
 #include <sys/mman.h>
 #include <signal.h>
 #include <setjmp.h>
@@ -36,11 +37,11 @@ StatusCode PartitionVerificationManager::initialize() {
     sigemptyset(&sa.sa_mask);
     
     if (sigaction(SIGSEGV, &sa, nullptr) != 0) {
-        return StatusCode::SYSTEM_ERROR;
+        return StatusCode::SYSTEM_FAULT;
     }
     
     if (sigaction(SIGBUS, &sa, nullptr) != 0) {
-        return StatusCode::SYSTEM_ERROR;
+        return StatusCode::SYSTEM_FAULT;
     }
     
     return StatusCode::OK;
@@ -560,11 +561,12 @@ bool PartitionVerificationManager::monitorPartitionBehavior(
 
 std::string PartitionVerificationManager::generateComplianceEvidence() const {
     std::lock_guard<std::mutex> lock(verification_mutex_);
-    
+
     std::stringstream evidence;
     evidence << "=== DO-178C Partitioning Compliance Evidence ===\n\n";
+    std::time_t verification_time = std::chrono::system_clock::to_time_t(last_report_.verification_time);
     evidence << "Verification Date: " << std::put_time(
-        std::localtime(&std::chrono::system_clock::to_time_t(last_report_.verification_time)),
+        std::localtime(&verification_time),
         "%Y-%m-%d %H:%M:%S") << "\n\n";
     
     evidence << "Overall Status: " << last_report_.do178c_compliance_level << "\n";

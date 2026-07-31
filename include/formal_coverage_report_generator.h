@@ -32,6 +32,8 @@
 namespace autopilot {
 namespace certification {
 
+using ap::certification::StructuralCoverageAnalyzer;
+
 /**
  * @enum CoverageReportFormat
  * @brief Supported output formats for coverage reports

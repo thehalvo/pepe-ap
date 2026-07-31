@@ -17,6 +17,19 @@ namespace ap {
  */
 class DeadlineMonitor {
 public:
+    struct DeadlineStatistics {
+        uint64_t total_executions = 0;               // Total number of executions
+        uint64_t deadline_misses = 0;                // Total number of deadline misses
+        uint32_t consecutive_misses = 0;             // Current consecutive misses
+        uint32_t max_consecutive_misses = 0;         // Maximum consecutive misses
+        uint64_t max_overrun_ns = 0;                 // Maximum overrun in nanoseconds
+        uint64_t cumulative_overrun_ns = 0;          // Cumulative overrun in nanoseconds
+        uint64_t last_miss_timestamp = 0;            // Timestamp of last miss
+        uint64_t total_executions_since_last_miss = 0; // Executions since last miss
+        uint32_t miss_threshold = 3;                 // Threshold for consecutive misses
+        std::vector<uint64_t> execution_times;       // History of execution times
+    };
+
     /**
      * @brief Get singleton instance
      * @return DeadlineMonitor instance
@@ -51,7 +64,7 @@ public:
      * @param dal Development assurance level
      * @return true if task was registered successfully
      */
-    bool registerTask(const std::string& task_name, uint32_t deadline_ns, DevelopmentAssuranceLevel dal) {
+    bool registerTask(const std::string& task_name, uint32_t deadline_ns, DesignAssuranceLevel dal) {
         if (task_deadlines_.find(task_name) != task_deadlines_.end()) {
             AP_LOG_WARNING(Subsystem::RTOS, "Task already registered for deadline monitoring: " + task_name);
             return false;
@@ -73,13 +86,13 @@ public:
         
         // Set miss threshold based on DAL
         switch (dal) {
-            case DevelopmentAssuranceLevel::DAL_A:
+            case DesignAssuranceLevel::DAL_A:
                 stats.miss_threshold = 0; // No misses allowed for DAL A
                 break;
-            case DevelopmentAssuranceLevel::DAL_B:
+            case DesignAssuranceLevel::DAL_B:
                 stats.miss_threshold = 1; // Maximum 1 miss allowed for DAL B
                 break;
-            case DevelopmentAssuranceLevel::DAL_C:
+            case DesignAssuranceLevel::DAL_C:
                 stats.miss_threshold = 5; // Maximum 5 misses allowed for DAL C
                 break;
             default:
@@ -426,19 +439,6 @@ public:
     }
 
 private:
-    struct DeadlineStatistics {
-        uint64_t total_executions;                 // Total number of executions
-        uint64_t deadline_misses;                  // Total number of deadline misses
-        uint32_t consecutive_misses;               // Current consecutive misses
-        uint32_t max_consecutive_misses;           // Maximum consecutive misses
-        uint64_t max_overrun_ns;                   // Maximum overrun in nanoseconds
-        uint64_t cumulative_overrun_ns;            // Cumulative overrun in nanoseconds
-        uint64_t last_miss_timestamp;              // Timestamp of last miss
-        uint64_t total_executions_since_last_miss; // Executions since last miss
-        uint32_t miss_threshold;                   // Threshold for consecutive misses
-        std::vector<uint64_t> execution_times;     // History of execution times
-    };
-    
     /**
      * @brief Monitor task implementation
      */
@@ -510,52 +510,55 @@ private:
      * @param stats Task statistics
      */
     void handleThresholdExceeded(const std::string& task_name, const DeadlineStatistics& stats) {
-        DevelopmentAssuranceLevel dal = task_dals_[task_name];
+        DesignAssuranceLevel dal = task_dals_[task_name];
         
         // Actions based on DAL
         switch (dal) {
-            case DevelopmentAssuranceLevel::DAL_A:
+            case DesignAssuranceLevel::DAL_A:
                 // For DAL A, immediately report critical error
                 AP_LOG_CRITICAL(Subsystem::RTOS, "CRITICAL: DAL A task deadline threshold exceeded: " + task_name + 
                                ", Consecutive misses: " + std::to_string(stats.consecutive_misses) + 
                                ", Threshold: " + std::to_string(stats.miss_threshold));
                 
                 // Report error to error management system
-                ErrorManagement::reportError(
+                ErrorManager::getInstance().reportError(
+                    RTOSErrors::RTOS_DEADLINE_MISS,
+                    ErrorSeverity::CRITICAL,
                     Subsystem::RTOS,
-                    SubsystemError::RTOS_DEADLINE_MISS,
-                    "DAL A task deadline threshold exceeded: " + task_name,
-                    ErrorSeverity::CRITICAL
+                    ErrorCategory::TIMING,
+                    "DAL A task deadline threshold exceeded: " + task_name
                 );
                 break;
-                
-            case DevelopmentAssuranceLevel::DAL_B:
+
+            case DesignAssuranceLevel::DAL_B:
                 // For DAL B, report severe error
-                AP_LOG_ERROR(Subsystem::RTOS, "SEVERE: DAL B task deadline threshold exceeded: " + task_name + 
-                            ", Consecutive misses: " + std::to_string(stats.consecutive_misses) + 
+                AP_LOG_ERROR(Subsystem::RTOS, "SEVERE: DAL B task deadline threshold exceeded: " + task_name +
+                            ", Consecutive misses: " + std::to_string(stats.consecutive_misses) +
                             ", Threshold: " + std::to_string(stats.miss_threshold));
-                
+
                 // Report error to error management system
-                ErrorManagement::reportError(
+                ErrorManager::getInstance().reportError(
+                    RTOSErrors::RTOS_DEADLINE_MISS,
+                    ErrorSeverity::ALERT,
                     Subsystem::RTOS,
-                    SubsystemError::RTOS_DEADLINE_MISS,
-                    "DAL B task deadline threshold exceeded: " + task_name,
-                    ErrorSeverity::HIGH
+                    ErrorCategory::TIMING,
+                    "DAL B task deadline threshold exceeded: " + task_name
                 );
                 break;
-                
+
             default:
                 // For other DALs, report warning
-                AP_LOG_WARNING(Subsystem::RTOS, "WARNING: Task deadline threshold exceeded: " + task_name + 
-                              ", Consecutive misses: " + std::to_string(stats.consecutive_misses) + 
+                AP_LOG_WARNING(Subsystem::RTOS, "WARNING: Task deadline threshold exceeded: " + task_name +
+                              ", Consecutive misses: " + std::to_string(stats.consecutive_misses) +
                               ", Threshold: " + std::to_string(stats.miss_threshold));
-                
+
                 // Report error to error management system
-                ErrorManagement::reportError(
+                ErrorManager::getInstance().reportError(
+                    RTOSErrors::RTOS_DEADLINE_MISS,
+                    ErrorSeverity::WARNING,
                     Subsystem::RTOS,
-                    SubsystemError::RTOS_DEADLINE_MISS,
-                    "Task deadline threshold exceeded: " + task_name,
-                    ErrorSeverity::MEDIUM
+                    ErrorCategory::TIMING,
+                    "Task deadline threshold exceeded: " + task_name
                 );
                 break;
         }
@@ -567,49 +570,52 @@ private:
      * @param execution_time_ns Current execution time
      */
     void handleAbandonedTask(const std::string& task_name, uint64_t execution_time_ns) {
-        DevelopmentAssuranceLevel dal = task_dals_[task_name];
+        DesignAssuranceLevel dal = task_dals_[task_name];
         
         // Actions based on DAL
         switch (dal) {
-            case DevelopmentAssuranceLevel::DAL_A:
+            case DesignAssuranceLevel::DAL_A:
                 // For DAL A, immediately report critical error
                 AP_LOG_CRITICAL(Subsystem::RTOS, "CRITICAL: DAL A task abandoned: " + task_name + 
                                ", Running for: " + std::to_string(execution_time_ns / 1000000) + " ms");
                 
                 // Report error to error management system
-                ErrorManagement::reportError(
+                ErrorManager::getInstance().reportError(
+                    RTOSErrors::RTOS_TASK_BLOCKED,
+                    ErrorSeverity::CRITICAL,
                     Subsystem::RTOS,
-                    SubsystemError::RTOS_TASK_BLOCKED,
-                    "DAL A task abandoned: " + task_name,
-                    ErrorSeverity::CRITICAL
+                    ErrorCategory::TIMING,
+                    "DAL A task abandoned: " + task_name
                 );
                 break;
-                
-            case DevelopmentAssuranceLevel::DAL_B:
+
+            case DesignAssuranceLevel::DAL_B:
                 // For DAL B, report severe error
-                AP_LOG_ERROR(Subsystem::RTOS, "SEVERE: DAL B task abandoned: " + task_name + 
+                AP_LOG_ERROR(Subsystem::RTOS, "SEVERE: DAL B task abandoned: " + task_name +
                             ", Running for: " + std::to_string(execution_time_ns / 1000000) + " ms");
-                
+
                 // Report error to error management system
-                ErrorManagement::reportError(
+                ErrorManager::getInstance().reportError(
+                    RTOSErrors::RTOS_TASK_BLOCKED,
+                    ErrorSeverity::ALERT,
                     Subsystem::RTOS,
-                    SubsystemError::RTOS_TASK_BLOCKED,
-                    "DAL B task abandoned: " + task_name,
-                    ErrorSeverity::HIGH
+                    ErrorCategory::TIMING,
+                    "DAL B task abandoned: " + task_name
                 );
                 break;
-                
+
             default:
                 // For other DALs, report warning
-                AP_LOG_WARNING(Subsystem::RTOS, "WARNING: Task abandoned: " + task_name + 
+                AP_LOG_WARNING(Subsystem::RTOS, "WARNING: Task abandoned: " + task_name +
                               ", Running for: " + std::to_string(execution_time_ns / 1000000) + " ms");
-                
+
                 // Report error to error management system
-                ErrorManagement::reportError(
+                ErrorManager::getInstance().reportError(
+                    RTOSErrors::RTOS_TASK_BLOCKED,
+                    ErrorSeverity::WARNING,
                     Subsystem::RTOS,
-                    SubsystemError::RTOS_TASK_BLOCKED,
-                    "Task abandoned: " + task_name,
-                    ErrorSeverity::MEDIUM
+                    ErrorCategory::TIMING,
+                    "Task abandoned: " + task_name
                 );
                 break;
         }
@@ -625,7 +631,7 @@ private:
     
     RTOSSystemInterface* rtos_;                                   // RTOS system interface
     std::map<std::string, uint32_t> task_deadlines_;              // Task deadlines in nanoseconds
-    std::map<std::string, DevelopmentAssuranceLevel> task_dals_;  // Task DALs
+    std::map<std::string, DesignAssuranceLevel> task_dals_;  // Task DALs
     std::map<std::string, DeadlineStatistics> task_statistics_;   // Task statistics
     std::map<std::string, uint64_t> task_start_times_;            // Task start times
     bool running_;                                                // Whether monitor is running
@@ -649,7 +655,7 @@ bool initializeDeadlineMonitor(RTOSSystemInterface* rtos_interface) {
  * @param dal Development assurance level
  * @return true if task was registered successfully
  */
-bool registerTaskForDeadlineMonitoring(const std::string& task_name, uint32_t deadline_ns, DevelopmentAssuranceLevel dal) {
+bool registerTaskForDeadlineMonitoring(const std::string& task_name, uint32_t deadline_ns, DesignAssuranceLevel dal) {
     return DeadlineMonitor::getInstance().registerTask(task_name, deadline_ns, dal);
 }
 

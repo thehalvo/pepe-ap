@@ -23,10 +23,24 @@
 #include "sensor_interface.h"
 #include "navigation_database.h"
 #include "warning_system.h"
-#include "certification_manager.h"
+#include "certification.h"
 
 namespace autopilot {
 namespace gpws {
+
+using ap::Feet;
+using ap::Knots;
+using ap::Degrees;
+using ap::FeetPerMinute;
+using ap::Position;
+using ap::StatusCode;
+using ap::SensorInterface;
+using ap::NavigationDatabaseManager;
+using ap::WarningSystem;
+using ap::WarningConfig;
+using ap::WarningPriority;
+using ap::WarningType;
+using ap::certification::CertificationManager;
 
 /**
  * @brief Status codes for GPWS operations

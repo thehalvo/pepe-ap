@@ -1,4 +1,19 @@
 #include "fep_safety_allocation.h"
+#include "fep_bank_angle_coordinator.h"
+#include "fep_load_factor_coordinator.h"
+#include "fep_pitch_coordinator.h"
+#include "fep_intervention_logic.h"
+#include "fep_overspeed_pitch_calculator.h"
+#include "fep_dynamic_margin_adjuster.h"
+#include "fep_recovery_trajectory_optimizer.h"
+#include "fep_degraded_mode_controller.h"
+#include "pitch_authority_reserve_enforcer.h"
+#include "fep_warning_coordinator.h"
+#include "external_warning_interface.h"
+#include "pilot_override_manager.h"
+#include "fep_redundant_monitoring_channels.h"
+#include "flight_envelope_calculator.h"
+#include "stick_shaker.h"
 #include "logger.h"
 #include <algorithm>
 #include <iomanip>
@@ -22,13 +37,13 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
     
     // Define safety requirements based on DO-178C DAL A
     SafetyRequirements dal_a_requirements = {
-        DevelopmentAssuranceLevel::DAL_A,
+        DAL::A,
         200,    // 200ms max response time per requirements
         0.001,  // 0.1% max false positive rate
-        0.0001, // 0.01% max false negative rate  
+        0.0001, // 0.01% max false negative rate
         100,    // 100% MC/DC coverage required for DAL A
         true,   // Requires redundancy
-        "Catastrophic - Loss of flight envelope protection could result in loss of aircraft"
+        "Catastrophic: Loss of flight envelope protection could result in loss of aircraft"
     };
     
     // Register core FEP subsystems with DAL A allocation
@@ -41,7 +56,7 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
         {"Failure to detect limit violation", "False limit detection", "Timing violation"},
         {"Redundant limit checking", "Built-in self-test", "Cross-validation"},
         true,
-        SafetyAllocatedFEP::LIMIT_DETECTION_SUBSYSTEM_ID
+        1
     };
     
     // 2. Override Logic Subsystem  
@@ -52,7 +67,7 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
         {"Failure to override dangerous commands", "Incorrect override application", "Override timing failure"},
         {"Command validation", "Override rate limiting", "Pilot notification"},
         true,
-        SafetyAllocatedFEP::OVERRIDE_LOGIC_SUBSYSTEM_ID
+        2
     };
     
     // 3. Airspeed Protection Subsystem
@@ -63,7 +78,7 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
         {"Overspeed condition not prevented", "Underspeed condition not prevented", "Incorrect speed limit calculation"},
         {"Speed trend monitoring", "Predictive protection", "Multiple speed sources"},
         true,
-        SafetyAllocatedFEP::AIRSPEED_PROTECTION_SUBSYSTEM_ID
+        3
     };
     
     // 4. Angle of Attack Protection Subsystem
@@ -74,7 +89,7 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
         {"Stall condition not prevented", "Excessive AoA not limited", "AoA sensor failure not detected"},
         {"Multiple AoA sensors", "Synthetic AoA calculation", "Stall warning integration"},
         true,
-        SafetyAllocatedFEP::AOA_PROTECTION_SUBSYSTEM_ID
+        4
     };
     
     // 5. Bank Angle Protection Subsystem
@@ -85,7 +100,7 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
         {"Excessive bank angle not prevented", "Roll upset not corrected", "Bank angle calculation error"},
         {"Attitude sensor redundancy", "Roll rate limiting", "Automatic roll recovery"},
         true,
-        SafetyAllocatedFEP::BANK_PROTECTION_SUBSYSTEM_ID
+        5
     };
     
     // 6. Pitch Angle Protection Subsystem
@@ -96,7 +111,7 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
         {"Excessive pitch up not prevented", "Excessive pitch down not prevented", "Pitch calculation error"},
         {"Attitude sensor redundancy", "Pitch rate limiting", "Load factor monitoring"},
         true,
-        SafetyAllocatedFEP::PITCH_PROTECTION_SUBSYSTEM_ID
+        6
     };
     
     // 7. Load Factor Protection Subsystem
@@ -107,7 +122,7 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
         {"Structural overload not prevented", "Negative g condition not limited", "Load factor calculation error"},
         {"Accelerometer redundancy", "Structural monitoring", "Load factor prediction"},
         true,
-        SafetyAllocatedFEP::LOAD_FACTOR_PROTECTION_SUBSYSTEM_ID
+        7
     };
     
     // Register all subsystems
@@ -134,8 +149,8 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
     
     initialized_ = true;
     
-    Logger::getInstance().log(LogLevel::INFO, 
-        "FEP Safety Allocation Manager initialized with " + 
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "FEP Safety Allocation Manager initialized with " +
         std::to_string(subsystems_.size()) + " DAL A subsystems");
     
     return StatusCode::OK;
@@ -173,9 +188,9 @@ StatusCode FEPSafetyAllocationManager::registerSubsystem(const SubsystemAllocati
     
     current_metrics_[allocation.subsystem_id] = initial_metrics;
     
-    Logger::getInstance().log(LogLevel::INFO,
-        "Registered safety-critical subsystem: " + allocation.subsystem_name +
-        " (ID: " + std::to_string(allocation.subsystem_id) + 
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "Registered safety critical subsystem: " + allocation.subsystem_name +
+        " (ID: " + std::to_string(allocation.subsystem_id) +
         ", DAL: " + std::to_string(static_cast<int>(allocation.safety_requirements.dal_level)) + ")");
     
     return StatusCode::OK;
@@ -253,11 +268,11 @@ StatusCode FEPSafetyAllocationManager::logSafetyEvent(const SafetyEvent& event) 
     
     // Log critical events
     if (event.compliance_impact == ComplianceStatus::NON_COMPLIANT) {
-        Logger::getInstance().log(LogLevel::ERROR,
-            "SAFETY EVENT: " + event.subsystem_name + " - " + event.description);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+            "SAFETY EVENT: " + event.subsystem_name + ": " + event.description);
     } else if (event.compliance_impact == ComplianceStatus::WARNING) {
-        Logger::getInstance().log(LogLevel::WARNING,
-            "Safety Warning: " + event.subsystem_name + " - " + event.description);
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+            "Safety Warning: " + event.subsystem_name + ": " + event.description);
     }
     
     return StatusCode::OK;
@@ -324,7 +339,7 @@ SafetyRequirements FEPSafetyAllocationManager::getSafetyRequirements(uint32_t su
     
     // Return default DAL E requirements if not found
     return {
-        DevelopmentAssuranceLevel::DAL_E,
+        DAL::E,
         1000,   // 1 second max response
         0.1,    // 10% false positive rate
         0.1,    // 10% false negative rate
@@ -355,44 +370,44 @@ std::vector<SafetyEvent> FEPSafetyAllocationManager::getRecentSafetyEvents(uint3
 
 StatusCode FEPSafetyAllocationManager::performSelfTest() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    Logger::getInstance().log(LogLevel::INFO, "Performing FEP safety allocation self-test");
-    
+
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Performing FEP safety allocation self test");
+
     // Test 1: Verify all subsystems are registered
     if (subsystems_.size() < 7) {
-        Logger::getInstance().log(LogLevel::ERROR, 
-            "Self-test failed: Expected 7 subsystems, found " + std::to_string(subsystems_.size()));
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+            "Self test failed: Expected 7 subsystems, found " + std::to_string(subsystems_.size()));
         return StatusCode::SELF_TEST_FAILED;
     }
-    
+
     // Test 2: Verify all subsystems have DAL A allocation
     for (const auto& subsystem : subsystems_) {
-        if (subsystem.safety_requirements.dal_level != DevelopmentAssuranceLevel::DAL_A) {
-            Logger::getInstance().log(LogLevel::ERROR,
-                "Self-test failed: Subsystem " + subsystem.subsystem_name + 
+        if (subsystem.safety_requirements.dal_level != DAL::A) {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                "Self test failed: Subsystem " + subsystem.subsystem_name +
                 " does not have DAL A allocation");
             return StatusCode::SELF_TEST_FAILED;
         }
     }
-    
+
     // Test 3: Verify metrics are being tracked
     if (current_metrics_.size() != subsystems_.size()) {
-        Logger::getInstance().log(LogLevel::ERROR,
-            "Self-test failed: Metrics tracking mismatch");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+            "Self test failed: Metrics tracking mismatch");
         return StatusCode::SELF_TEST_FAILED;
     }
-    
+
     // Test 4: Verify timing requirements are appropriate
     for (const auto& subsystem : subsystems_) {
         if (subsystem.safety_requirements.max_response_time_ms > 200) {
-            Logger::getInstance().log(LogLevel::ERROR,
-                "Self-test failed: Subsystem " + subsystem.subsystem_name + 
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                "Self test failed: Subsystem " + subsystem.subsystem_name +
                 " has response time > 200ms requirement");
             return StatusCode::SELF_TEST_FAILED;
         }
     }
-    
-    Logger::getInstance().log(LogLevel::INFO, "FEP safety allocation self-test passed");
+
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP safety allocation self test passed");
     return StatusCode::OK;
 }
 
@@ -481,8 +496,8 @@ std::string FEPSafetyAllocationManager::generateComplianceReport() const {
 
 bool FEPSafetyAllocationManager::validateSubsystemAllocation(const SubsystemAllocation& allocation) const {
     // Validate DAL level
-    if (allocation.safety_requirements.dal_level < DevelopmentAssuranceLevel::DAL_A ||
-        allocation.safety_requirements.dal_level > DevelopmentAssuranceLevel::DAL_E) {
+    if (allocation.safety_requirements.dal_level < DAL::A ||
+        allocation.safety_requirements.dal_level > DAL::E) {
         return false;
     }
     
@@ -568,7 +583,7 @@ StatusCode SafetyAllocatedFEP::initialize() {
         return status;
     }
     
-    Logger::getInstance().log(LogLevel::INFO, "Safety Allocated FEP initialized successfully");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Safety Allocated FEP initialized successfully");
     return StatusCode::OK;
 }
 
@@ -594,7 +609,7 @@ ControlCommands SafetyAllocatedFEP::protectCommands(const ControlCommands& comma
     monitorProtectionTiming(start_time, OVERRIDE_LOGIC_SUBSYSTEM_ID);
     
     // Validate protection action for safety compliance
-    validateProtectionAction(commands, protected_commands, getCurrentState());
+    validateProtectionAction(commands, protected_commands, AircraftState{});
     
     return protected_commands;
 }
@@ -637,25 +652,25 @@ const FEPSafetyAllocationManager& SafetyAllocatedFEP::getSafetyManager() const {
 }
 
 StatusCode SafetyAllocatedFEP::performSafetyTest() {
-    Logger::getInstance().log(LogLevel::INFO, "Performing comprehensive FEP safety test");
-    
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Performing FEP safety test");
+
     // Test safety allocation manager
     StatusCode status = safety_manager_->performSelfTest();
     if (status != StatusCode::OK) {
         return status;
     }
-    
+
     // Test base FEP functionality
     // This would include testing all protection functions with known inputs
-    
+
     // Test compliance status
     ComplianceStatus compliance = safety_manager_->checkComplianceStatus();
     if (compliance == ComplianceStatus::NON_COMPLIANT) {
-        Logger::getInstance().log(LogLevel::ERROR, "Safety test failed: Non-compliant subsystems detected");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Safety test failed: Non compliant subsystems detected");
         return StatusCode::SELF_TEST_FAILED;
     }
-    
-    Logger::getInstance().log(LogLevel::INFO, "FEP safety test passed");
+
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP safety test passed");
     return StatusCode::OK;
 }
 
@@ -668,7 +683,7 @@ StatusCode SafetyAllocatedFEP::initializeSafetyAllocations() {
     // Safety allocations are initialized in the safety manager initialization
     // This method could perform additional validation or setup
     
-    Logger::getInstance().log(LogLevel::INFO, "Safety allocations initialized for all FEP subsystems");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Safety allocations initialized for all FEP subsystems");
     return StatusCode::OK;
 }
 
@@ -726,22 +741,32 @@ bool SafetyAllocatedFEP::validateProtectionAction(
     return true;
 }
 
-AircraftState SafetyAllocatedFEP::getCurrentState() const {
-    // Placeholder - would need to store current state
-    return AircraftState{};
+ProtectionStatus SafetyAllocatedFEP::getProtectionStatus(LimitType type) const {
+    return base_fep_->getProtectionStatus(type);
 }
 
-std::string FEPSafetyAllocationManager::getSubsystemName(uint32_t subsystem_id) const {
-    auto it = std::find_if(subsystems_.begin(), subsystems_.end(),
-        [subsystem_id](const SubsystemAllocation& subsystem) {
-            return subsystem.subsystem_id == subsystem_id;
-        });
-    
-    if (it != subsystems_.end()) {
-        return it->subsystem_name;
-    }
-    
-    return "Unknown Subsystem";
+StatusCode SafetyAllocatedFEP::registerCoordinationCallback(ProtectionCoordinationCallback callback) {
+    return base_fep_->registerCoordinationCallback(callback);
+}
+
+StatusCode SafetyAllocatedFEP::notifyProtectionStatus(const ProtectionStatus& status) {
+    return base_fep_->notifyProtectionStatus(status);
+}
+
+StatusCode SafetyAllocatedFEP::onAircraftConfigurationChange(const AircraftConfigurationChangeData& config_data) {
+    return base_fep_->onAircraftConfigurationChange(config_data);
+}
+
+StatusCode SafetyAllocatedFEP::registerConfigurationChangeCallback(AircraftConfigurationChangeCallback callback) {
+    return base_fep_->registerConfigurationChangeCallback(callback);
+}
+
+AircraftConfigurationChangeData SafetyAllocatedFEP::getCurrentConfiguration() const {
+    return base_fep_->getCurrentConfiguration();
+}
+
+bool SafetyAllocatedFEP::isConfigurationChangeInterfaceActive() const {
+    return base_fep_->isConfigurationChangeInterfaceActive();
 }
 
 std::unique_ptr<SafetyAllocatedFEP> createSafetyAllocatedFEP(const AircraftConfiguration& config) {

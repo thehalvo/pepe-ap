@@ -1,4 +1,5 @@
 #include "sensor_health_prediction_system.h"
+#include "sensor_interface.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -59,6 +60,10 @@ namespace {
 
         return {slope, intercept};
     }
+}
+
+SensorHealthPredictionSystem::SensorHealthPredictionSystem()
+    : SensorHealthPredictionSystem(Config{}) {
 }
 
 SensorHealthPredictionSystem::SensorHealthPredictionSystem(const Config& config)
@@ -762,7 +767,7 @@ std::vector<std::string> SensorHealthPredictionSystem::generateMaintenanceRecomm
 
 void SensorHealthPredictionSystem::updateHealthIndicators(
     const std::shared_ptr<Sensor>& sensor,
-    const SensorData& sensorData,
+    const ap::SensorData& sensorData,
     const CrossSensorReasonablenessValidator::ValidationResult& validationResult) {
 
     auto& indicators = healthIndicators_[sensor->getName()];
@@ -959,9 +964,12 @@ void SensorHealthPredictionSystem::ParticleFilter::update(double observation, do
 
 void SensorHealthPredictionSystem::ParticleFilter::resample() {
     std::vector<Particle> newParticles;
-    std::discrete_distribution<size_t> dist(
-        particles.begin(), particles.end(),
-        [](const Particle& p) { return p.weight; });
+    std::vector<double> weights;
+    weights.reserve(particles.size());
+    for (const auto& p : particles) {
+        weights.push_back(p.weight);
+    }
+    std::discrete_distribution<size_t> dist(weights.begin(), weights.end());
 
     for (size_t i = 0; i < numParticles; ++i) {
         newParticles.push_back(particles[dist(rng)]);

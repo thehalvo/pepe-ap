@@ -216,14 +216,14 @@ bool StructuralCoverageAnalyzer::meetsDalRequirements(DesignAssuranceLevel dal) 
     auto metrics = getOverallMetrics();
     
     switch (dal) {
-        case DesignAssuranceLevel::LEVEL_A:
+        case DesignAssuranceLevel::DAL_A:
             return metrics.meets_dal_a_requirements;
-        case DesignAssuranceLevel::LEVEL_B:
+        case DesignAssuranceLevel::DAL_B:
             return metrics.meets_dal_b_requirements;
-        case DesignAssuranceLevel::LEVEL_C:
+        case DesignAssuranceLevel::DAL_C:
             return metrics.meets_dal_c_requirements;
-        case DesignAssuranceLevel::LEVEL_D:
-        case DesignAssuranceLevel::LEVEL_E:
+        case DesignAssuranceLevel::DAL_D:
+        case DesignAssuranceLevel::DAL_E:
             return true; // No structural coverage required
         default:
             return false;
@@ -236,7 +236,7 @@ std::vector<CoverageGap> StructuralCoverageAnalyzer::findCoverageGaps(
     std::vector<CoverageGap> gaps;
     
     // Find uncovered statements
-    if (dal <= DesignAssuranceLevel::LEVEL_C) {
+    if (dal <= DesignAssuranceLevel::DAL_C) {
         for (const auto& [id, element] : code_elements_) {
             if (element.element_type == "statement" && !isElementCovered(id)) {
                 CoverageGap gap;
@@ -253,7 +253,7 @@ std::vector<CoverageGap> StructuralCoverageAnalyzer::findCoverageGaps(
     }
     
     // Find uncovered decisions
-    if (dal <= DesignAssuranceLevel::LEVEL_B) {
+    if (dal <= DesignAssuranceLevel::DAL_B) {
         for (const auto& [id, element] : code_elements_) {
             if (element.element_type == "decision" && !isElementCovered(id)) {
                 CoverageGap gap;
@@ -270,7 +270,7 @@ std::vector<CoverageGap> StructuralCoverageAnalyzer::findCoverageGaps(
     }
     
     // Find missing MC/DC pairs
-    if (dal == DesignAssuranceLevel::LEVEL_A && mcdc_reporter_) {
+    if (dal == DesignAssuranceLevel::DAL_A && mcdc_reporter_) {
         auto uncovered_decisions = mcdc_reporter_->getUncoveredDecisions();
         for (const auto& decision_id : uncovered_decisions) {
             auto missing_tests = mcdc_reporter_->getMissingTestCases(decision_id);
@@ -351,7 +351,7 @@ bool StructuralCoverageAnalyzer::generateStructuralCoverageReport(
         file << "</div>\n";
         
         // MC/DC Coverage
-        if (dal_level_ == DesignAssuranceLevel::LEVEL_A) {
+        if (dal_level_ == DesignAssuranceLevel::DAL_A) {
             file << "<div class='metric'>\n";
             file << "<h3>MC/DC Coverage</h3>\n";
             file << "<div class='metric-value "
@@ -605,6 +605,27 @@ bool CoverageReportFormatter::createDO178CComplianceMatrix(
         std::cerr << "Error creating compliance matrix: " << e.what() << std::endl;
         return false;
     }
+}
+
+StatusCode StructuralCoverageAnalyzer::loadCoverageData(const std::string& coverage_dir, CoverageFormat format) {
+    switch (format) {
+        case CoverageFormat::LCOV:
+            return importLCovData(coverage_dir + "/coverage.info");
+        case CoverageFormat::GCOV:
+            return importGCovData(coverage_dir);
+        case CoverageFormat::BULLSEYE:
+            return importBullseyeData(coverage_dir + "/test.cov");
+        case CoverageFormat::VECTORCAST:
+            return importVectorCastData(coverage_dir + "/coverage_data.xml");
+        case CoverageFormat::CUSTOM:
+            return importCustomCoverageData(coverage_dir + "/coverage.json");
+        default:
+            return StatusCode::INVALID_ARGUMENT;
+    }
+}
+
+StructuralCoverageMetrics StructuralCoverageAnalyzer::analyzeCoverage() const {
+    return getOverallMetrics();
 }
 
 } // namespace certification

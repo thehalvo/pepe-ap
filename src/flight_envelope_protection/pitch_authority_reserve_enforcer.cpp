@@ -62,7 +62,7 @@ PitchAuthorityReserveEnforcer::PitchAuthorityReserveEnforcer(
     // Initialize default phase authority requirements per Section 4
     initializeDefaultPhaseRequirements();
 
-    LOG_INFO("PitchAuthorityReserveEnforcer constructed with methodology version 1.0");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "PitchAuthorityReserveEnforcer constructed with methodology version 1.0");
 }
 
 StatusCode PitchAuthorityReserveEnforcer::initialize() {
@@ -72,22 +72,22 @@ StatusCode PitchAuthorityReserveEnforcer::initialize() {
     // Validate phase authority requirements are properly configured
 
     if (phase_requirements_.empty()) {
-        LOG_ERROR("Phase authority requirements not configured");
-        return StatusCode::ERROR;
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Phase authority requirements not configured");
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     // Verify all flight phases have requirements defined
     std::vector<FlightPhase> required_phases = {
         FlightPhase::CRUISE, FlightPhase::CLIMB, FlightPhase::DESCENT,
-        FlightPhase::APPROACH, FlightPhase::LANDING, FlightPhase::GO_AROUND,
-        FlightPhase::TAKEOFF
+        FlightPhase::APPROACH, FlightPhase::LANDING, FlightPhase::INITIAL_CLIMB,
+        FlightPhase::TAKEOFF_ROLL
     };
 
     for (const auto& phase : required_phases) {
         if (phase_requirements_.find(phase) == phase_requirements_.end()) {
-            LOG_ERROR("Missing authority requirements for flight phase: "
-                      << static_cast<int>(phase));
-            return StatusCode::ERROR;
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Missing authority requirements for flight phase: "
+                      + std::to_string(static_cast<int>(phase)));
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
     }
 
@@ -95,15 +95,15 @@ StatusCode PitchAuthorityReserveEnforcer::initialize() {
     for (const auto& [phase, requirements] : phase_requirements_) {
         if (requirements.min_nose_up_reserve_pct < 5.0 ||
             requirements.min_nose_up_reserve_pct > 50.0) {
-            LOG_ERROR("Invalid nose up reserve for phase: "
-                      << requirements.min_nose_up_reserve_pct);
-            return StatusCode::ERROR;
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid nose up reserve for phase: "
+                      + std::to_string(requirements.min_nose_up_reserve_pct));
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
         if (requirements.min_nose_down_reserve_pct < 5.0 ||
             requirements.min_nose_down_reserve_pct > 50.0) {
-            LOG_ERROR("Invalid nose down reserve for phase: "
-                      << requirements.min_nose_down_reserve_pct);
-            return StatusCode::ERROR;
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid nose down reserve for phase: "
+                      + std::to_string(requirements.min_nose_down_reserve_pct));
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
     }
 
@@ -133,10 +133,10 @@ StatusCode PitchAuthorityReserveEnforcer::initialize() {
     auto resolution = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 
     if (resolution.count() > 1000) {  // Should resolve to at least 1ms
-        LOG_WARNING("Timer resolution may be insufficient for PR-FEP-01 compliance");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Timer resolution may be insufficient for PR-FEP-01 compliance");
     }
 
-    LOG_INFO("PitchAuthorityReserveEnforcer initialized successfully");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "PitchAuthorityReserveEnforcer initialized successfully");
     return StatusCode::OK;
 }
 
@@ -184,21 +184,21 @@ void PitchAuthorityReserveEnforcer::initializeDefaultPhaseRequirements() {
         "Landing: Maximum nose up reserve ensures adequate flare authority"
     };
 
-    phase_requirements_[FlightPhase::GO_AROUND] = {
-        FlightPhase::GO_AROUND,
+    phase_requirements_[FlightPhase::INITIAL_CLIMB] = {
+        FlightPhase::INITIAL_CLIMB,
         15.0,   // Nose up reserve: lower, aggressive pitch up expected
         30.0,   // Nose down reserve: maximum for overspeed protection
         "Go Around: High nose down reserve for subsequent speed management"
     };
 
-    phase_requirements_[FlightPhase::TAKEOFF] = {
-        FlightPhase::TAKEOFF,
+    phase_requirements_[FlightPhase::TAKEOFF_ROLL] = {
+        FlightPhase::TAKEOFF_ROLL,
         15.0,   // Nose up reserve: lower, rotation requires full authority
         25.0,   // Nose down reserve: for rejected takeoff capability
         "Takeoff: Maintain nose down reserve for abort capability"
     };
 
-    LOG_INFO("Initialized default phase authority requirements for 7 phases");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Initialized default phase authority requirements for 7 phases");
 }
 
 bool PitchAuthorityReserveEnforcer::evaluateSteadyState(const AircraftState& state) {
@@ -519,8 +519,8 @@ double PitchAuthorityReserveEnforcer::enforceAuthorityReserve(
 
     if (processing_time.count() > 200000) {  // 200ms in microseconds
         timing_violations_++;
-        LOG_ERROR("Authority reserve enforcement timing violation: "
-                  << processing_time.count() << " us exceeds 200ms requirement");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Authority reserve enforcement timing violation: "
+                  + std::to_string(processing_time.count()) + " us exceeds 200ms requirement");
     }
 
     return limited_command;
@@ -662,8 +662,8 @@ void PitchAuthorityReserveEnforcer::acknowledgeTrimAdjustment(double adjustment_
     if (pending_trim_request_.has_value()) {
         pending_trim_request_->acknowledged = true;
 
-        LOG_INFO("Trim adjustment acknowledged: " << adjustment_applied
-                 << " (requested: " << pending_trim_request_->requested_trim_change << ")");
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Trim adjustment acknowledged: " + std::to_string(adjustment_applied)
+                 + " (requested: " + std::to_string(pending_trim_request_->requested_trim_change) + ")");
 
         // Reset persistent violation tracking
         persistent_violation_ = false;
@@ -679,22 +679,22 @@ bool PitchAuthorityReserveEnforcer::setPhaseRequirements(
     // Validate requirements
     if (requirements.min_nose_up_reserve_pct < 5.0 ||
         requirements.min_nose_up_reserve_pct > 50.0) {
-        LOG_ERROR("Invalid nose up reserve requirement: "
-                  << requirements.min_nose_up_reserve_pct);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid nose up reserve requirement: "
+                  + std::to_string(requirements.min_nose_up_reserve_pct));
         return false;
     }
 
     if (requirements.min_nose_down_reserve_pct < 5.0 ||
         requirements.min_nose_down_reserve_pct > 50.0) {
-        LOG_ERROR("Invalid nose down reserve requirement: "
-                  << requirements.min_nose_down_reserve_pct);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid nose down reserve requirement: "
+                  + std::to_string(requirements.min_nose_down_reserve_pct));
         return false;
     }
 
     phase_requirements_[requirements.phase] = requirements;
 
-    LOG_INFO("Updated authority requirements for phase: "
-             << static_cast<int>(requirements.phase));
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Updated authority requirements for phase: "
+             + std::to_string(static_cast<int>(requirements.phase)));
 
     return true;
 }
@@ -705,28 +705,28 @@ void PitchAuthorityReserveEnforcer::setSteadyStateCriteria(
     std::lock_guard<std::mutex> lock(mutex_);
     steady_state_criteria_ = criteria;
 
-    LOG_INFO("Updated steady state detection criteria");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Updated steady state detection criteria");
 }
 
 bool PitchAuthorityReserveEnforcer::configureHysteresis(const HysteresisConfiguration& config) {
-    // Requirement: DR-FEP-02 (Hysteresis in protection activation/deactivation)
+    // Requirement: DR FEP 02 (Hysteresis in protection activation/deactivation)
     // Validates and applies hysteresis configuration for deadband control
 
     if (!config.isValid()) {
-        LOG_ERROR("Invalid hysteresis configuration: entry_offset=" << config.entry_offset_pct
-                  << ", exit_offset=" << config.exit_offset_pct
-                  << ", min_duration=" << config.min_enforcement_duration_ms.count()
-                  << ", rate_limit=" << config.enforcement_rate_limit);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid hysteresis configuration: entry_offset=" + std::to_string(config.entry_offset_pct)
+                  + ", exit_offset=" + std::to_string(config.exit_offset_pct)
+                  + ", min_duration=" + std::to_string(config.min_enforcement_duration_ms.count())
+                  + ", rate_limit=" + std::to_string(config.enforcement_rate_limit));
         return false;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     hysteresis_config_ = config;
 
-    LOG_INFO("Hysteresis configuration updated: entry_offset=" << config.entry_offset_pct
-             << "%, exit_offset=" << config.exit_offset_pct
-             << "%, min_duration=" << config.min_enforcement_duration_ms.count()
-             << "ms, rate_limit=" << config.enforcement_rate_limit);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Hysteresis configuration updated: entry_offset=" + std::to_string(config.entry_offset_pct)
+             + "%, exit_offset=" + std::to_string(config.exit_offset_pct)
+             + "%, min_duration=" + std::to_string(config.min_enforcement_duration_ms.count())
+             + "ms, rate_limit=" + std::to_string(config.enforcement_rate_limit));
 
     return true;
 }
@@ -801,7 +801,7 @@ bool PitchAuthorityReserveEnforcer::generateCertificationReport(const std::strin
 
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open certification report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to open certification report file: " + filepath);
         return false;
     }
 
@@ -843,8 +843,8 @@ bool PitchAuthorityReserveEnforcer::generateCertificationReport(const std::strin
             case FlightPhase::DESCENT: phase_name = "DESCENT"; break;
             case FlightPhase::APPROACH: phase_name = "APPROACH"; break;
             case FlightPhase::LANDING: phase_name = "LANDING"; break;
-            case FlightPhase::GO_AROUND: phase_name = "GO_AROUND"; break;
-            case FlightPhase::TAKEOFF: phase_name = "TAKEOFF"; break;
+            case FlightPhase::INITIAL_CLIMB: phase_name = "GO_AROUND"; break;
+            case FlightPhase::TAKEOFF_ROLL: phase_name = "TAKEOFF"; break;
             default: phase_name = "UNKNOWN"; break;
         }
 
@@ -893,8 +893,8 @@ bool PitchAuthorityReserveEnforcer::generateCertificationReport(const std::strin
             case FlightPhase::DESCENT: phase_name = "DESCENT"; break;
             case FlightPhase::APPROACH: phase_name = "APPROACH"; break;
             case FlightPhase::LANDING: phase_name = "LANDING"; break;
-            case FlightPhase::GO_AROUND: phase_name = "GO_AROUND"; break;
-            case FlightPhase::TAKEOFF: phase_name = "TAKEOFF"; break;
+            case FlightPhase::INITIAL_CLIMB: phase_name = "GO_AROUND"; break;
+            case FlightPhase::TAKEOFF_ROLL: phase_name = "TAKEOFF"; break;
             default: phase_name = "UNKNOWN"; break;
         }
         report << phase_name << ": " << count << "\n";
@@ -933,7 +933,7 @@ bool PitchAuthorityReserveEnforcer::generateCertificationReport(const std::strin
 
     report.close();
 
-    LOG_INFO("Certification report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Certification report generated: " + filepath);
     return true;
 }
 
@@ -971,7 +971,7 @@ void PitchAuthorityReserveEnforcer::reset() {
     hysteresis_start_time_ = now;
     violation_start_time_ = now;
 
-    LOG_INFO("PitchAuthorityReserveEnforcer reset");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "PitchAuthorityReserveEnforcer reset");
 }
 
 std::string PitchAuthorityReserveEnforcer::getCurrentTimestamp() const {

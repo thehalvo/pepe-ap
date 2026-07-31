@@ -2,6 +2,7 @@
 #define CHANNEL_ISOLATION_TIMING_MONITOR_H
 
 #include "ap_types.h"
+#include "certification.h"
 #include <chrono>
 #include <atomic>
 #include <mutex>

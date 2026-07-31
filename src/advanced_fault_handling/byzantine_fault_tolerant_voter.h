@@ -132,7 +132,7 @@ private:
     std::vector<ChannelValue<T>> filter_valid_channels(
         const std::vector<ChannelValue<T>>& values) const;
     void update_channel_health(uint32_t channel_id, bool is_deviating);
-    void update_metrics(const ConsensusResult<T>& result, 
+    void update_metrics(ConsensusResult<T>& result,
                        std::chrono::microseconds duration);
     
     // Message passing for PBFT
@@ -186,8 +186,16 @@ public:
         float throttle_command;
         uint32_t mode_command;
         bool autopilot_engaged;
-        
+
         bool operator==(const FlightControlData& other) const;
+        bool operator<(const FlightControlData& other) const {
+            if (pitch_command != other.pitch_command) return pitch_command < other.pitch_command;
+            if (roll_command != other.roll_command) return roll_command < other.roll_command;
+            if (yaw_command != other.yaw_command) return yaw_command < other.yaw_command;
+            if (throttle_command != other.throttle_command) return throttle_command < other.throttle_command;
+            if (mode_command != other.mode_command) return mode_command < other.mode_command;
+            return autopilot_engaged < other.autopilot_engaged;
+        }
     };
     
     struct FlightConsensusResult {
@@ -211,3 +219,18 @@ private:
 
 }  // namespace fault_handling
 }  // namespace ap
+
+namespace std {
+template<>
+struct hash<ap::fault_handling::FlightControlByzantineVoter::FlightControlData> {
+    size_t operator()(const ap::fault_handling::FlightControlByzantineVoter::FlightControlData& data) const {
+        size_t h1 = std::hash<float>{}(data.pitch_command);
+        size_t h2 = std::hash<float>{}(data.roll_command);
+        size_t h3 = std::hash<float>{}(data.yaw_command);
+        size_t h4 = std::hash<float>{}(data.throttle_command);
+        size_t h5 = std::hash<uint32_t>{}(data.mode_command);
+        size_t h6 = std::hash<bool>{}(data.autopilot_engaged);
+        return h1 ^ (h2 << 1) ^ (h3 << 2) ^ (h4 << 3) ^ (h5 << 4) ^ (h6 << 5);
+    }
+};
+}  // namespace std

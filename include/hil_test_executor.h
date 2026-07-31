@@ -203,7 +203,7 @@ private:
     ExecutionStatistics current_stats_;
     
     // WCET analysis integration
-    std::unique_ptr<WCETAnalysisTools> wcet_analyzer_;
+    WCETAnalysisTools* wcet_analyzer_;
     std::map<std::string, WCETProfiler> function_profilers_;
     
     // Real-time resources

@@ -775,8 +775,8 @@ void AuralAlertSystem::updateTimingMetrics(const ActiveAuralAlert& alert) {
     timing_metrics_["average_latency_ms"] = ((current_avg * (total - 1)) + latency_ms) / total;
 }
 
-std::unique_ptr<AuralAlertSystem> createAuralAlertSystem() {
-    return std::make_unique<AuralAlertSystem>();
+std::shared_ptr<AuralAlertSystem> createAuralAlertSystem() {
+    return std::make_shared<AuralAlertSystem>();
 }
 
 } // namespace ap

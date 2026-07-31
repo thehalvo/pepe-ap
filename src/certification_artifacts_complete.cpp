@@ -297,7 +297,7 @@ public:
     }
 
     ProblemReportCategory categorizeReport(const ProblemReport& report) {
-        if (report.details.safety_impact) {
+        if (report.analysis.safety_impact) {
             return ProblemReportCategory::CATEGORY_1;
         } else if (report.severity == "Major") {
             return ProblemReportCategory::CATEGORY_2;
@@ -396,7 +396,7 @@ StatusCode ProblemReportTracker::updateStatus(const std::string& problem_id, con
     }
     
     if (!pImpl->isValidTransition(it->second.resolution.status, new_status)) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // Update status
@@ -562,7 +562,7 @@ StatusCode ProblemReportTracker::addResolution(const std::string& problem_id,
 
     std::string current_status = it->second.resolution.status;
     if (current_status == "Closed" || current_status == "Verified") {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     it->second.resolution.resolution_description = resolution.resolution_description;
@@ -651,7 +651,7 @@ StatusCode ProblemReportTracker::verifyResolution(const std::string& problem_id,
     }
 
     if (it->second.resolution.status != "Resolved") {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     it->second.resolution.verified_by = verifier;
@@ -1382,7 +1382,7 @@ StatusCode ConfigurationIndexManager::markAsApproved(
     }
 
     if (!it->second.certification.reviewed) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     it->second.certification.approved = true;
@@ -1756,7 +1756,7 @@ public:
             if (std::holds_alternative<double>(param.default_value)) {
                 p["default_value"] = std::get<double>(param.default_value);
             } else if (std::holds_alternative<int64_t>(param.default_value)) {
-                p["default_value"] = static_cast<Json::Int64>(std::get<int64_t>(param.default_value));
+                p["default_value"] = static_cast<long long>(std::get<int64_t>(param.default_value));
             } else if (std::holds_alternative<bool>(param.default_value)) {
                 p["default_value"] = std::get<bool>(param.default_value);
             } else if (std::holds_alternative<std::string>(param.default_value)) {
@@ -1896,10 +1896,10 @@ StatusCode ParameterDataItemManager::exportPDIToFormat(
         return StatusCode::SUCCESS;
     } else if (format == "XML") {
         // XML export implementation
-        return StatusCode::NOT_IMPLEMENTED;
+        return StatusCode::ERROR_NOT_SUPPORTED;
     } else if (format == "Binary") {
         // Binary export implementation
-        return StatusCode::NOT_IMPLEMENTED;
+        return StatusCode::ERROR_NOT_SUPPORTED;
     }
     
     return StatusCode::INVALID_PARAMETER;
@@ -1942,7 +1942,12 @@ StatusCode CertificationArtifactsManager::initialize(const std::string& project_
     }
     
     Json::Value config;
-    config_file >> config;
+    std::stringstream buffer;
+    buffer << config_file.rdbuf();
+    Json::Reader reader;
+    if (!reader.parse(buffer.str(), config, false)) {
+        return StatusCode::FILE_PARSE_ERROR;
+    }
     
     pImpl->project_name_ = config["project_name"].asString();
     pImpl->dal_level_ = config["dal_level"].asString();

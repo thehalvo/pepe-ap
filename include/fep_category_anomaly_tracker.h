@@ -190,6 +190,8 @@ private:
     void checkControlAuthority(const ControlCommands& pilot,
                              const ControlCommands& fep);
     void analyzeRecoveryCapability(const AircraftState& state);
+    std::string getAnomalyTypeName(FEPAnomalyType type) const;
+    std::string issueStatusToString(IssueStatus status) const;
 };
 
 /**

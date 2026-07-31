@@ -78,24 +78,39 @@ public:
      */
     struct Configuration {
         // Timing constraints
-        std::chrono::microseconds max_coordination_time{200000}; // 200ms requirement
-        std::chrono::microseconds notification_timeout{50000};   // 50ms for notifications
+        std::chrono::microseconds max_coordination_time;
+        std::chrono::microseconds notification_timeout;
 
         // Blending parameters
-        double shaker_blend_factor = 0.3;     // 30% SPS during stick shaker
-        double pusher_blend_factor = 0.9;     // 90% SPS during stick pusher
-        double approach_stall_blend = 0.1;    // 10% SPS when approaching stall
-        double blend_rate_limit = 2.0;        // Max blend change per second
+        double shaker_blend_factor;
+        double pusher_blend_factor;
+        double approach_stall_blend;
+        double blend_rate_limit;
 
         // Reversionary behavior
-        bool enable_predictive_reversion = true;
-        bool enable_smooth_transitions = true;
-        bool allow_pilot_override = true;
-        double pilot_force_threshold = 10.0;  // Newtons
+        bool enable_predictive_reversion;
+        bool enable_smooth_transitions;
+        bool allow_pilot_override;
+        double pilot_force_threshold;
 
         // Mode recommendations
-        bool enable_mode_recommendations = true;
-        double min_speed_margin_for_complex_modes = 15.0; // knots
+        bool enable_mode_recommendations;
+        double min_speed_margin_for_complex_modes;
+
+        Configuration()
+            : max_coordination_time(200000)
+            , notification_timeout(50000)
+            , shaker_blend_factor(0.3)
+            , pusher_blend_factor(0.9)
+            , approach_stall_blend(0.1)
+            , blend_rate_limit(2.0)
+            , enable_predictive_reversion(true)
+            , enable_smooth_transitions(true)
+            , allow_pilot_override(true)
+            , pilot_force_threshold(10.0)
+            , enable_mode_recommendations(true)
+            , min_speed_margin_for_complex_modes(15.0)
+        {}
     };
 
     using AFDNotificationCallback = std::function<void(const SPSReversionaryEvent&)>;
@@ -112,7 +127,7 @@ public:
         std::shared_ptr<StallProtectionSystem> sps,
         std::shared_ptr<AutopilotFlightDirector> afd,
         std::shared_ptr<FlightControlComputer> fcc,
-        const Configuration& config = Configuration{});
+        const Configuration& config = Configuration());
 
     /**
      * @brief Initialize the coordinator

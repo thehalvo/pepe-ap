@@ -19,7 +19,7 @@ CertificationPackageGenerator::CertificationPackageGenerator()
 
 CertificationPackageGenerator::~CertificationPackageGenerator() = default;
 
-StatusCode CertificationPackageGenerator::initialize(const CertificationPackageConfig& config) {
+StatusCode CertificationPackageGenerator::initialize(const PackageGeneratorConfig& config) {
     config_ = config;
     package_generation_date_ = std::chrono::system_clock::now();
     
@@ -28,7 +28,7 @@ StatusCode CertificationPackageGenerator::initialize(const CertificationPackageC
         fs::create_directories(config_.output_directory);
     } catch (const std::exception& e) {
         std::cerr << "Error creating output directory: " << e.what() << std::endl;
-        return StatusCode::INTERNAL_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     std::cout << "Certification Package Generator initialized for: " << config_.project_name
@@ -117,7 +117,7 @@ CertificationReadinessStatus CertificationPackageGenerator::checkReadiness() con
     // Check coverage
     if (coverage_analyzer_) {
         auto coverage_metrics = coverage_analyzer_->getOverallMetrics();
-        if (!coverage_metrics.meets_dal_a_requirements && config_.dal_level == DesignAssuranceLevel::LEVEL_A) {
+        if (!coverage_metrics.meets_dal_a_requirements && config_.dal_level == DesignAssuranceLevel::DAL_A) {
             status.blocking_issues.push_back("Structural coverage does not meet DAL A requirements");
         }
     }
@@ -237,7 +237,10 @@ bool CertificationPackageGenerator::generatePackageIndex(const std::string& outp
         file << "<h2>Version " << config_.project_version << "</h2>\n";
         file << "<p>Aircraft Type: " << config_.aircraft_type << "</p>\n";
         file << "<p>DAL Level: " << static_cast<char>('A' + static_cast<int>(config_.dal_level)) << "</p>\n";
-        file << "<p>Generated: " << std::put_time(std::localtime(&package_generation_date_), "%Y-%m-%d") << "</p>\n";
+        {
+            auto gen_time = std::chrono::system_clock::to_time_t(package_generation_date_);
+            file << "<p>Generated: " << std::put_time(std::localtime(&gen_time), "%Y-%m-%d") << "</p>\n";
+        }
         file << "</div>\n";
         
         // Table of contents
@@ -346,7 +349,10 @@ bool CertificationPackageGenerator::generateAccomplishmentSummary(
         file << "<h2>" << config_.project_name << "</h2>\n";
         file << "<p>Document Number: SAS-001</p>\n";
         file << "<p>Revision: " << config_.project_version << "</p>\n";
-        file << "<p>Date: " << std::put_time(std::localtime(&package_generation_date_), "%Y-%m-%d") << "</p>\n";
+        {
+            auto gen_time = std::chrono::system_clock::to_time_t(package_generation_date_);
+            file << "<p>Date: " << std::put_time(std::localtime(&gen_time), "%Y-%m-%d") << "</p>\n";
+        }
         file << "</div>\n";
         
         // System overview
@@ -494,7 +500,10 @@ bool CertificationPackageGenerator::generateSubmittalLetter(const std::string& o
         
         // Date
         file << "<div class='date'>\n";
-        file << std::put_time(std::localtime(&config_.submission_date), "%B %d, %Y") << "\n";
+        {
+            auto sub_time = std::chrono::system_clock::to_time_t(config_.submission_date);
+            file << std::put_time(std::localtime(&sub_time), "%B %d, %Y") << "\n";
+        }
         file << "</div>\n";
         
         // Recipient
@@ -677,7 +686,10 @@ bool CertificationPackageGenerator::generateMetadataFiles() {
         std::ofstream readme(config_.output_directory + "/README.txt");
         readme << config_.project_name << " Certification Package\n";
         readme << "Version: " << config_.project_version << "\n";
-        readme << "Generated: " << std::put_time(std::localtime(&package_generation_date_), "%Y-%m-%d") << "\n";
+        {
+            auto gen_time = std::chrono::system_clock::to_time_t(package_generation_date_);
+            readme << "Generated: " << std::put_time(std::localtime(&gen_time), "%Y-%m-%d") << "\n";
+        }
         readme << "\nThis package contains all deliverables required for DO-178C certification.\n";
         readme << "Please see index.html for complete documentation.\n";
         readme.close();
@@ -751,13 +763,13 @@ std::vector<std::string> CertificationPackageGenerator::getRequiredDeliverablesF
     };
     
     // Additional for DAL A/B
-    if (dal <= DesignAssuranceLevel::LEVEL_B) {
+    if (dal <= DesignAssuranceLevel::DAL_B) {
         required.push_back("Source Code");
         required.push_back("Structural Coverage Analysis");
     }
     
     // Additional for DAL A
-    if (dal == DesignAssuranceLevel::LEVEL_A) {
+    if (dal == DesignAssuranceLevel::DAL_A) {
         required.push_back("MC/DC Coverage Analysis");
         required.push_back("Source to Object Code Analysis");
     }
@@ -1139,9 +1151,8 @@ bool CertificationPackageGenerator::generateObjectFilePackage(const std::string&
         auto compliance = ofp_generator_->assessCompliance();
         if (!compliance.is_compliant) {
             std::cerr << "WARNING: Object File Package does not meet DO-178C requirements." << std::endl;
-            for (const auto& finding : compliance.findings) {
-                std::cerr << "  Severity " << static_cast<int>(finding.severity)
-                          << ": " << finding.finding << std::endl;
+            for (const auto& warning : compliance.warnings) {
+                std::cerr << "  " << warning << std::endl;
             }
         }
 
@@ -1218,9 +1229,8 @@ bool CertificationPackageGenerator::generateSourceFilePackage(const std::string&
         auto compliance = sfp_generator_->assessCompliance();
         if (!compliance.is_compliant) {
             std::cerr << "WARNING: Source File Package does not meet DO-178C requirements." << std::endl;
-            for (const auto& finding : compliance.findings) {
-                std::cerr << "  Severity " << static_cast<int>(finding.severity)
-                          << ": " << finding.finding << std::endl;
+            for (const auto& warning : compliance.warnings) {
+                std::cerr << "  " << warning << std::endl;
             }
         }
 

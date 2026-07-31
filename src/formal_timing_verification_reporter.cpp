@@ -156,8 +156,9 @@ bool FormalTimingVerificationReporter::generateTimingVerificationReport(
              << analysis_config_.clock_frequency_mhz << " MHz</td></tr>\n";
         file << "<tr><td><strong>RTOS:</strong></td><td>" 
              << analysis_config_.rtos_name << " " << analysis_config_.rtos_version << "</td></tr>\n";
-        file << "<tr><td><strong>Analysis Date:</strong></td><td>" 
-             << std::put_time(std::localtime(&analysis_date_), "%Y-%m-%d") << "</td></tr>\n";
+        auto analysis_time = std::chrono::system_clock::to_time_t(analysis_date_);
+        file << "<tr><td><strong>Analysis Date:</strong></td><td>"
+             << std::put_time(std::localtime(&analysis_time), "%Y-%m-%d") << "</td></tr>\n";
         file << "</table>\n</div>\n";
         
         // Executive summary
@@ -222,7 +223,8 @@ bool FormalTimingVerificationReporter::generateComplianceMatrix(
         file << generateHTMLHeader("Timing Requirements Compliance Matrix");
         
         file << "<h1>Timing Requirements Compliance Matrix</h1>\n";
-        file << "<p>Generated: " << std::put_time(std::localtime(&analysis_date_), "%Y-%m-%d %H:%M:%S") << "</p>\n";
+        auto matrix_gen_time = std::chrono::system_clock::to_time_t(analysis_date_);
+        file << "<p>Generated: " << std::put_time(std::localtime(&matrix_gen_time), "%Y-%m-%d %H:%M:%S") << "</p>\n";
         
         // Compliance matrix
         file << "<table>\n";
@@ -567,52 +569,52 @@ std::string FormalTimingVerificationReporter::formatTimingValue(double time_ms) 
 std::vector<TimingRequirement> AutopilotTimingRequirements::getFCCTimingRequirements() {
     return {
         {"TIM-FCC-001", "FCC control loop execution time", "FlightControlComputer::update", 
-         20.0, "execution_time", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"measurement", "analysis"}},
+         20.0, "execution_time", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"measurement", "analysis"}},
         
         {"TIM-FCC-002", "Sensor to actuator latency", "FCC_Pipeline", 
-         40.0, "response_time", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"measurement", "analysis"}},
+         40.0, "response_time", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"measurement", "analysis"}},
         
         {"TIM-FCC-003", "Cross-channel comparison", "CrossChannelComparison::compare", 
-         5.0, "execution_time", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"analysis"}}
+         5.0, "execution_time", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"analysis"}}
     };
 }
 
 std::vector<TimingRequirement> AutopilotTimingRequirements::getSensorFusionRequirements() {
     return {
         {"TIM-SENS-001", "Sensor data fusion cycle", "DataFusionManager::fuseData", 
-         10.0, "execution_time", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"measurement", "analysis"}},
+         10.0, "execution_time", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"measurement", "analysis"}},
         
         {"TIM-SENS-002", "Sensor pipeline latency", "SensorPipeline", 
-         50.0, "response_time", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"measurement"}},
+         50.0, "response_time", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"measurement"}},
         
         {"TIM-SENS-003", "Fault detection time", "SensorFaultDetection::detect", 
-         200.0, "deadline", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"analysis", "test"}}
+         200.0, "deadline", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"analysis", "test"}}
     };
 }
 
 std::vector<TimingRequirement> AutopilotTimingRequirements::getFEPTimingRequirements() {
     return {
         {"TIM-FEP-001", "Envelope exceedance detection", "FEP::detectExceedance", 
-         50.0, "execution_time", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"analysis"}},
+         50.0, "execution_time", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"analysis"}},
         
         {"TIM-FEP-002", "FEP intervention response", "FEP_Response", 
-         200.0, "response_time", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"measurement", "test"}},
+         200.0, "response_time", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"measurement", "test"}},
         
         {"TIM-FEP-003", "Overspeed protection", "FEP::overspeedProtection", 
-         100.0, "deadline", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"analysis", "test"}}
+         100.0, "deadline", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"analysis", "test"}}
     };
 }
 
 std::vector<TimingRequirement> AutopilotTimingRequirements::getStallProtectionRequirements() {
     return {
         {"TIM-SPS-001", "Stall condition detection", "StallProtection::detectStall", 
-         50.0, "execution_time", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"analysis"}},
+         50.0, "execution_time", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"analysis"}},
         
         {"TIM-SPS-002", "Stick shaker activation", "StallProtection::activateShaker", 
-         100.0, "deadline", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"measurement", "test"}},
+         100.0, "deadline", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"measurement", "test"}},
         
         {"TIM-SPS-003", "Stick pusher activation", "StallProtection::activatePusher", 
-         1000.0, "deadline", DesignAssuranceLevel::LEVEL_A, true, "DO-178C", {"measurement", "test"}}
+         1000.0, "deadline", DesignAssuranceLevel::DAL_A, true, "DO-178C", {"measurement", "test"}}
     };
 }
 

@@ -131,7 +131,7 @@ public:
     
     virtual RequestType get_type() const = 0;
     virtual uint32_t get_peripheral_address() const = 0;
-    virtual DataWidth get_data_width() const = 0;
+    virtual DMAController::DataWidth get_data_width() const = 0;
     virtual bool is_valid() const = 0;
 };
 

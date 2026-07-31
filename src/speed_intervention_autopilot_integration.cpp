@@ -30,7 +30,7 @@ StatusCode SpeedInterventionAutopilotIntegration::initialize() {
     if (speed_system_) {
         auto status = speed_system_->initialize();
         if (status != StatusCode::OK) {
-            LOG_ERROR("Failed to initialize speed intervention system");
+            Logger::error("Failed to initialize speed intervention system");
             return status;
         }
     }
@@ -39,9 +39,9 @@ StatusCode SpeedInterventionAutopilotIntegration::initialize() {
     if (speed_system_) {
         speed_system_->registerModeChangeCallback(
             [this](const SpeedModeTransitionRequest& request) {
-                LOG_INFO("Speed mode transition: " << 
-                        static_cast<int>(request.from_mode) << " -> " <<
-                        static_cast<int>(request.to_mode));
+                Logger::info("Speed mode transition: " +
+                        std::to_string(static_cast<int>(request.from_mode)) + " -> " +
+                        std::to_string(static_cast<int>(request.to_mode)));
                 mode_changes_++;
             });
     }
@@ -51,7 +51,7 @@ StatusCode SpeedInterventionAutopilotIntegration::initialize() {
     mode_changes_ = 0;
     protection_overrides_ = 0;
     
-    LOG_INFO("Speed Intervention Autopilot Integration initialized - DAL B");
+    Logger::info("Speed Intervention Autopilot Integration initialized - DAL B");
     
     return StatusCode::OK;
 }
@@ -67,7 +67,7 @@ StatusCode SpeedInterventionAutopilotIntegration::update(const AircraftState& st
     // Update speed intervention system
     auto status = speed_system_->update(state, dt);
     if (status != StatusCode::OK) {
-        LOG_WARNING("Speed intervention update failed");
+        Logger::warning("Speed intervention update failed");
         return status;
     }
     
@@ -79,8 +79,7 @@ StatusCode SpeedInterventionAutopilotIntegration::update(const AircraftState& st
     
     // Get commands from both systems
     ControlCommands speed_commands = speed_system_->getControlCommands();
-    ControlCommands ap_commands = flight_director_ ? 
-        flight_director_->getControlCommands() : ControlCommands{};
+    ControlCommands ap_commands = ControlCommands{};
     
     // Calculate blend factor
     current_blend_factor_ = calculateBlendFactor(state);
@@ -107,21 +106,21 @@ StatusCode SpeedInterventionAutopilotIntegration::enableSpeedMode(
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (!speed_system_) {
-        LOG_ERROR("No speed intervention system available");
-        return StatusCode::ERROR;
+        Logger::error("No speed intervention system available");
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Get current autopilot mode
     if (flight_director_) {
-        base_autopilot_mode_ = flight_director_->getCurrentMode();
+        base_autopilot_mode_ = flight_director_->getActiveMode();
     }
     
     // Validate compatibility
     if (!validateModeCompatibility(mode, base_autopilot_mode_)) {
-        LOG_WARNING("Speed mode " << static_cast<int>(mode) << 
-                   " incompatible with autopilot mode " << 
-                   static_cast<int>(base_autopilot_mode_));
-        return StatusCode::ERROR;
+        Logger::warning("Speed mode " + std::to_string(static_cast<int>(mode)) +
+                   " incompatible with autopilot mode " +
+                   std::to_string(static_cast<int>(base_autopilot_mode_)));
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Map to speed intervention mode
@@ -147,7 +146,7 @@ StatusCode SpeedInterventionAutopilotIntegration::enableSpeedMode(
     // Set mode
     auto status = speed_system_->setMode(si_mode, target_speed);
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to set speed intervention mode");
+        Logger::error("Failed to set speed intervention mode");
         return status;
     }
     
@@ -155,8 +154,8 @@ StatusCode SpeedInterventionAutopilotIntegration::enableSpeedMode(
     active_ = true;
     mode_changes_++;
     
-    LOG_INFO("Speed mode enabled: " << static_cast<int>(mode) << 
-             " with target speed: " << target_speed);
+    Logger::info("Speed mode enabled: " + std::to_string(static_cast<int>(mode)) +
+             " with target speed: " + std::to_string(target_speed));
     
     return StatusCode::OK;
 }
@@ -165,7 +164,7 @@ StatusCode SpeedInterventionAutopilotIntegration::disableSpeedMode() {
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (!speed_system_) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Disable speed system
@@ -176,7 +175,7 @@ StatusCode SpeedInterventionAutopilotIntegration::disableSpeedMode() {
     current_blend_factor_ = 0.0;
     blended_commands_ = ControlCommands{};
     
-    LOG_INFO("Speed mode disabled");
+    Logger::info("Speed mode disabled");
     
     return StatusCode::OK;
 }
@@ -201,7 +200,7 @@ StatusCode SpeedInterventionAutopilotIntegration::handleAutopilotModeChange(Auto
     // Check if new mode is compatible with current speed mode
     if (!validateModeCompatibility(current_speed_mode_, new_mode)) {
         // Disable speed mode if incompatible
-        LOG_WARNING("Disabling speed mode due to incompatible autopilot mode change");
+        Logger::warning("Disabling speed mode due to incompatible autopilot mode change");
         return disableSpeedMode();
     }
     
@@ -219,17 +218,17 @@ StatusCode SpeedInterventionAutopilotIntegration::setFMSSpeed(Knots speed) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (!speed_system_) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     return speed_system_->setFMSSpeed(speed);
 }
 
-SpeedInterventionAutopilotIntegration::IntegrationStatus 
+SpeedInterventionAutopilotIntegration::IntegrationStatusData 
 SpeedInterventionAutopilotIntegration::getStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    IntegrationStatus status;
+    IntegrationStatusData status;
     status.active = active_;
     status.speed_mode = current_speed_mode_;
     status.base_mode = base_autopilot_mode_;
@@ -377,7 +376,7 @@ StatusCode SpeedInterventionAutopilotIntegration::handleProtectionOverride(const
         current_speed_mode_ = SpeedAutopilotMode::SPEED_PROTECTION;
         protection_overrides_++;
         
-        LOG_WARNING("Speed protection override activated");
+        Logger::warning("Speed protection override activated");
     }
     
     return StatusCode::OK;
@@ -388,8 +387,9 @@ void SpeedInterventionAutopilotIntegration::updateMetrics() {
     update_count++;
     
     if (update_count % 100 == 0) {
-        LOG_DEBUG("Speed Integration Metrics - Mode changes: " << mode_changes_ <<
-                 ", Protection overrides: " << protection_overrides_);
+        Logger::debug("Speed Integration Metrics: Mode changes=" +
+                 std::to_string(mode_changes_.load()) +
+                 ", Protection overrides=" + std::to_string(protection_overrides_.load()));
     }
 }
 

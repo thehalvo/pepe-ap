@@ -2,6 +2,8 @@
 #define STALL_PROTECTION_METRICS_H
 
 #include "ap_types.h"
+#include "stall_protection.h"
+#include "aircraft_configuration.h"
 #include <chrono>
 #include <deque>
 #include <map>

@@ -704,16 +704,16 @@ GPSDeniedConditionTestingFramework::~GPSDeniedConditionTestingFramework() {
     shutdown();
 }
 
-StatusCode GPSDeniedConditionTestingFramework::initialize() {
+ap::StatusCode GPSDeniedConditionTestingFramework::initialize() {
     std::lock_guard<std::mutex> lock(pImpl_->mutex_);
 
     GPSDenialConditionSimulator::SimulatorConfig sim_config;
     if (!pImpl_->simulator_.initialize(sim_config)) {
-        return StatusCode::ERROR_NOT_INITIALIZED;
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     pImpl_->initialized_ = true;
-    return StatusCode::OK;
+    return ap::StatusCode::OK;
 }
 
 void GPSDeniedConditionTestingFramework::shutdown() {
@@ -1640,7 +1640,8 @@ ap::sensors::fault_injection::SensorFaultInjectionEngine::SensorFaultResult
 GPSDenialFaultInjectionAdapter::injectGPSDenial(const GPSDenialScenario& scenario) {
 
     auto config = convertToFaultConfig(scenario);
-    return engine_->injectGPSJamming("GPS_PRIMARY", config.intensity, config.duration);
+    return engine_->injectGPSJamming("GPS_PRIMARY", config.intensity,
+        std::chrono::duration_cast<std::chrono::seconds>(config.duration));
 }
 
 ap::sensors::fault_injection::SensorFaultInjectionEngine::MultiSensorFault

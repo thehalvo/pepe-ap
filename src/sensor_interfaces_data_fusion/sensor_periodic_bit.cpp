@@ -1,4 +1,5 @@
 #include "sensor_periodic_bit.h"
+#include "sensor_interface.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include <algorithm>
@@ -180,7 +181,7 @@ StatusCode SensorPeriodicBIT::configureTestSchedule(const TestSchedule& schedule
     return StatusCode::OK;
 }
 
-std::vector<TestResult> SensorPeriodicBIT::runTestNow(PeriodicTestType test_type, 
+std::vector<SensorPeriodicBIT::TestResult> SensorPeriodicBIT::runTestNow(PeriodicTestType test_type,
                                                       const std::string& sensor_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<TestResult> results;
@@ -258,7 +259,7 @@ std::vector<TestResult> SensorPeriodicBIT::runTestNow(PeriodicTestType test_type
     return results;
 }
 
-SensorHealthStatus SensorPeriodicBIT::getSensorHealthStatus(const std::string& sensor_id) const {
+SensorPeriodicBIT::SensorHealthStatus SensorPeriodicBIT::getSensorHealthStatus(const std::string& sensor_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     
     auto it = sensor_health_.find(sensor_id);
@@ -278,7 +279,7 @@ SensorHealthStatus SensorPeriodicBIT::getSensorHealthStatus(const std::string& s
     return status;
 }
 
-std::unordered_map<std::string, SensorHealthStatus> SensorPeriodicBIT::getAllSensorHealth() const {
+std::unordered_map<std::string, SensorPeriodicBIT::SensorHealthStatus> SensorPeriodicBIT::getAllSensorHealth() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return sensor_health_;
 }
@@ -313,7 +314,7 @@ void SensorPeriodicBIT::setTestEnabled(PeriodicTestType test_type, bool enabled)
     }
 }
 
-std::vector<TestResult> SensorPeriodicBIT::getTestHistory(const std::string& sensor_id, 
+std::vector<SensorPeriodicBIT::TestResult> SensorPeriodicBIT::getTestHistory(const std::string& sensor_id,
                                                           size_t max_results) const {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -472,7 +473,7 @@ void SensorPeriodicBIT::executeScheduledTests() {
     }
 }
 
-TestResult SensorPeriodicBIT::runConnectivityCheck(const std::string& sensor_id) {
+SensorPeriodicBIT::TestResult SensorPeriodicBIT::runConnectivityCheck(const std::string& sensor_id) {
     auto start_time = std::chrono::steady_clock::now();
     
     TestResult result;
@@ -501,7 +502,7 @@ TestResult SensorPeriodicBIT::runConnectivityCheck(const std::string& sensor_id)
     return result;
 }
 
-TestResult SensorPeriodicBIT::runDataValidityCheck(const std::string& sensor_id, 
+SensorPeriodicBIT::TestResult SensorPeriodicBIT::runDataValidityCheck(const std::string& sensor_id, 
                                                   const SensorData& data) {
     auto start_time = std::chrono::steady_clock::now();
     
@@ -549,7 +550,7 @@ TestResult SensorPeriodicBIT::runDataValidityCheck(const std::string& sensor_id,
     return result;
 }
 
-TestResult SensorPeriodicBIT::runRangeVerification(const std::string& sensor_id, 
+SensorPeriodicBIT::TestResult SensorPeriodicBIT::runRangeVerification(const std::string& sensor_id, 
                                                    const SensorData& data) {
     auto start_time = std::chrono::steady_clock::now();
     
@@ -591,7 +592,7 @@ TestResult SensorPeriodicBIT::runRangeVerification(const std::string& sensor_id,
     return result;
 }
 
-TestResult SensorPeriodicBIT::runNoiseAnalysis(const std::string& sensor_id, 
+SensorPeriodicBIT::TestResult SensorPeriodicBIT::runNoiseAnalysis(const std::string& sensor_id, 
                                                const SensorData& data) {
     auto start_time = std::chrono::steady_clock::now();
     
@@ -650,7 +651,7 @@ TestResult SensorPeriodicBIT::runNoiseAnalysis(const std::string& sensor_id,
     return result;
 }
 
-TestResult SensorPeriodicBIT::runDriftDetection(const std::string& sensor_id, 
+SensorPeriodicBIT::TestResult SensorPeriodicBIT::runDriftDetection(const std::string& sensor_id, 
                                                const SensorData& data) {
     auto start_time = std::chrono::steady_clock::now();
     
@@ -696,7 +697,7 @@ TestResult SensorPeriodicBIT::runDriftDetection(const std::string& sensor_id,
     return result;
 }
 
-TestResult SensorPeriodicBIT::runCrossCorrelation(const std::string& sensor_id, 
+SensorPeriodicBIT::TestResult SensorPeriodicBIT::runCrossCorrelation(const std::string& sensor_id, 
                                                  const SensorData& data) {
     auto start_time = std::chrono::steady_clock::now();
     
@@ -727,7 +728,7 @@ TestResult SensorPeriodicBIT::runCrossCorrelation(const std::string& sensor_id,
     return result;
 }
 
-TestResult SensorPeriodicBIT::runResponseTimeCheck(const std::string& sensor_id) {
+SensorPeriodicBIT::TestResult SensorPeriodicBIT::runResponseTimeCheck(const std::string& sensor_id) {
     auto start_time = std::chrono::steady_clock::now();
     
     TestResult result;
@@ -755,7 +756,7 @@ TestResult SensorPeriodicBIT::runResponseTimeCheck(const std::string& sensor_id)
     return result;
 }
 
-TestResult SensorPeriodicBIT::runCalibrationCheck(const std::string& sensor_id, 
+SensorPeriodicBIT::TestResult SensorPeriodicBIT::runCalibrationCheck(const std::string& sensor_id, 
                                                  const SensorData& data) {
     auto start_time = std::chrono::steady_clock::now();
     

@@ -394,7 +394,7 @@ StatusCode HardwareComplianceTracker::exportComplianceData(const std::string& ou
     
     std::ofstream file(output_path);
     if (!file.is_open()) {
-        return StatusCode::ERROR_FILE_ACCESS;
+        return StatusCode::IO_ERROR;
     }
     
     file << "DO-254 Hardware Compliance Report\n";

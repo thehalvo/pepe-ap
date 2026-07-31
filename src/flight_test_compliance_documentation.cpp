@@ -203,8 +203,9 @@ bool FlightTestComplianceDocumentation::generateFlightTestPlan(
         file << "<tr><td><strong>Aircraft Type:</strong></td><td>" << aircraft_type_ << "</td></tr>\n";
         file << "<tr><td><strong>Certification Basis:</strong></td><td>" 
              << certification_basis_ << "</td></tr>\n";
-        file << "<tr><td><strong>Document Date:</strong></td><td>" 
-             << std::put_time(std::localtime(&program_start_), "%Y-%m-%d") << "</td></tr>\n";
+        auto program_start_time = std::chrono::system_clock::to_time_t(program_start_);
+        file << "<tr><td><strong>Document Date:</strong></td><td>"
+             << std::put_time(std::localtime(&program_start_time), "%Y-%m-%d") << "</td></tr>\n";
         file << "</table>\n</div>\n";
         
         // Executive summary
@@ -313,7 +314,8 @@ bool FlightTestComplianceDocumentation::generateCertificationReport(
         file << "<p>Design Assurance Level: " 
              << static_cast<char>('A' + static_cast<int>(dal_level)) << "</p>\n";
         file << "<p>Document Number: FT-CERT-001</p>\n";
-        file << "<p>Date: " << std::put_time(std::localtime(&program_start_), "%Y-%m-%d") 
+        auto cert_report_time = std::chrono::system_clock::to_time_t(program_start_);
+        file << "<p>Date: " << std::put_time(std::localtime(&cert_report_time), "%Y-%m-%d")
              << "</p>\n";
         file << "</div>\n";
         

@@ -4,27 +4,39 @@
 #include <numeric>
 #include <iomanip>
 #include <sstream>
+#include <ctime>
 #include <json/json.h>
 
 namespace autopilot {
 namespace safety {
 
+namespace {
+
+std::string formatTimestamp(const std::chrono::system_clock::time_point& tp, const char* format = "%Y-%m-%d %H:%M:%S") {
+    std::time_t t = std::chrono::system_clock::to_time_t(tp);
+    std::ostringstream oss;
+    oss << std::put_time(std::localtime(&t), format);
+    return oss.str();
+}
+
+}
+
 CatastrophicDefectTracker::CatastrophicDefectTracker(
-    std::shared_ptr<IssueAnomalyTracker> base_tracker,
+    std::shared_ptr<ap::certification::IssueAnomalyTracker> base_tracker,
     std::shared_ptr<HazardAnalysisMapper> hazard_mapper,
-    std::shared_ptr<SystemSafetyAssessment> ssa,
-    std::shared_ptr<CertificationIntegration> cert_integration)
+    std::shared_ptr<ap::safety::SystemSafetyAssessment> ssa,
+    std::shared_ptr<ap::certification::CertificationIntegration> cert_integration)
     : base_tracker_(base_tracker),
       hazard_mapper_(hazard_mapper),
       ssa_(ssa),
       cert_integration_(cert_integration),
       monitoring_enabled_(false) {
-    
+
     const auto& issues = base_tracker_->getAllIssues();
     for (const auto& issue : issues) {
-        if (issue.severity == IssueAnomalyTracker::Severity::CATASTROPHIC ||
-            issue.severity == IssueAnomalyTracker::Severity::HAZARDOUS) {
-            updateDefectFromBaseTracker(issue.id);
+        if (issue.severity == ap::certification::IssueSeverity::CATASTROPHIC ||
+            issue.severity == ap::certification::IssueSeverity::HAZARDOUS) {
+            updateDefectFromBaseTracker(issue.issue_id);
         }
     }
 }
@@ -37,27 +49,27 @@ bool CatastrophicDefectTracker::registerCatastrophicDefect(
     std::lock_guard<std::mutex> lock(defects_mutex_);
     
     auto base_issue = base_tracker_->getIssue(defect_id);
-    if (!base_issue) {
+    if (base_issue.issue_id.empty()) {
         return false;
     }
-    
-    if (base_issue->severity != IssueAnomalyTracker::Severity::CATASTROPHIC &&
-        base_issue->severity != IssueAnomalyTracker::Severity::HAZARDOUS) {
+
+    if (base_issue.severity != ap::certification::IssueSeverity::CATASTROPHIC &&
+        base_issue.severity != ap::certification::IssueSeverity::HAZARDOUS) {
         return false;
     }
-    
+
     CatastrophicDefect defect;
     defect.defect_id = defect_id;
-    defect.title = base_issue->title;
-    defect.description = base_issue->description;
-    defect.severity = base_issue->severity;
+    defect.title = base_issue.title;
+    defect.description = base_issue.description;
+    defect.severity = base_issue.severity;
     defect.linked_hazard_ids = linked_hazard_ids;
     defect.impact = impact;
-    defect.current_status = base_issue->status;
-    defect.priority = base_issue->priority;
-    defect.created_date = base_issue->created_date;
-    defect.last_updated = base_issue->updated_date;
-    defect.sla_deadline = calculateSLADeadline(base_issue->severity);
+    defect.current_status = base_issue.status;
+    defect.priority = ap::certification::IssuePriority::CRITICAL;
+    defect.created_date = std::chrono::system_clock::now();
+    defect.last_updated = std::chrono::system_clock::now();
+    defect.sla_deadline = calculateSLADeadline(base_issue.severity);
     
     calculateImpactScore(defect);
     
@@ -69,30 +81,21 @@ bool CatastrophicDefectTracker::registerCatastrophicDefect(
         );
     }
     
-    defect.is_blocking_certification = 
-        (defect.severity == IssueAnomalyTracker::Severity::CATASTROPHIC) &&
-        (defect.current_status != IssueAnomalyTracker::Status::CLOSED);
-    
-    defect.requires_faa_notification = 
+    defect.is_blocking_certification =
+        (defect.severity == ap::certification::IssueSeverity::CATASTROPHIC) &&
+        (defect.current_status != ap::certification::IssueStatus::CLOSED);
+
+    defect.requires_faa_notification =
         defect.impact.affects_flight_control ||
         defect.impact.affects_envelope_protection ||
         defect.impact.affects_stall_protection;
-    
+
     catastrophic_defects_[defect_id] = defect;
-    
+
     if (notification_callback_) {
         notifyStakeholders(defect, "NEW_CATASTROPHIC_DEFECT");
     }
-    
-    if (cert_integration_) {
-        cert_integration_->recordDefect(
-            defect_id,
-            defect.severity == IssueAnomalyTracker::Severity::CATASTROPHIC ?
-                CertificationIntegration::DefectSeverity::Catastrophic :
-                CertificationIntegration::DefectSeverity::Hazardous,
-            defect.is_blocking_certification
-        );
-    }
+
     
     return true;
 }
@@ -113,9 +116,9 @@ bool CatastrophicDefectTracker::updateDefectImpactAssessment(
     it->second.last_updated = std::chrono::system_clock::now();
     
     bool was_blocking = it->second.is_blocking_certification;
-    it->second.is_blocking_certification = 
-        (it->second.severity == IssueAnomalyTracker::Severity::CATASTROPHIC) &&
-        (it->second.current_status != IssueAnomalyTracker::Status::CLOSED) &&
+    it->second.is_blocking_certification =
+        (it->second.severity == ap::certification::IssueSeverity::CATASTROPHIC) &&
+        (it->second.current_status != ap::certification::IssueStatus::CLOSED) &&
         (impact.safety_impact_score > 7.0);
     
     if (!was_blocking && it->second.is_blocking_certification) {
@@ -185,8 +188,8 @@ CatastrophicDefectTracker::getOpenCatastrophicDefects() const {
     
     std::vector<CatastrophicDefect> open_defects;
     for (const auto& [id, defect] : catastrophic_defects_) {
-        if (defect.current_status != IssueAnomalyTracker::Status::CLOSED &&
-            defect.current_status != IssueAnomalyTracker::Status::RESOLVED) {
+        if (defect.current_status != ap::certification::IssueStatus::CLOSED &&
+            defect.current_status != ap::certification::IssueStatus::RESOLVED) {
             open_defects.push_back(defect);
         }
     }
@@ -235,8 +238,8 @@ CatastrophicDefectTracker::getOverdueDefects() const {
     std::vector<CatastrophicDefect> overdue_defects;
     
     for (const auto& [id, defect] : catastrophic_defects_) {
-        if (defect.current_status != IssueAnomalyTracker::Status::CLOSED &&
-            defect.current_status != IssueAnomalyTracker::Status::RESOLVED &&
+        if (defect.current_status != ap::certification::IssueStatus::CLOSED &&
+            defect.current_status != ap::certification::IssueStatus::RESOLVED &&
             now > defect.sla_deadline) {
             overdue_defects.push_back(defect);
         }
@@ -272,34 +275,34 @@ CatastrophicDefectTracker::DefectMetrics CatastrophicDefectTracker::calculateMet
     auto now = std::chrono::system_clock::now();
     
     for (const auto& [id, defect] : catastrophic_defects_) {
-        if (defect.severity == IssueAnomalyTracker::Severity::CATASTROPHIC) {
+        if (defect.severity == ap::certification::IssueSeverity::CATASTROPHIC) {
             metrics.total_catastrophic_defects++;
-            if (defect.current_status != IssueAnomalyTracker::Status::CLOSED) {
+            if (defect.current_status != ap::certification::IssueStatus::CLOSED) {
                 metrics.open_catastrophic_defects++;
             }
-        } else if (defect.severity == IssueAnomalyTracker::Severity::HAZARDOUS) {
+        } else if (defect.severity == ap::certification::IssueSeverity::HAZARDOUS) {
             metrics.total_hazardous_defects++;
-            if (defect.current_status != IssueAnomalyTracker::Status::CLOSED) {
+            if (defect.current_status != ap::certification::IssueStatus::CLOSED) {
                 metrics.open_hazardous_defects++;
             }
         }
-        
+
         if (now > defect.sla_deadline && !isDefectResolved(defect)) {
             metrics.overdue_defects++;
         }
-        
+
         if (defect.is_blocking_certification) {
             metrics.defects_blocking_certification++;
         }
-        
+
         for (const auto& component : defect.affected_dal_a_components) {
             metrics.defects_by_component[component]++;
         }
         for (const auto& component : defect.affected_dal_b_components) {
             metrics.defects_by_component[component]++;
         }
-        
-        if (defect.current_status == IssueAnomalyTracker::Status::CLOSED) {
+
+        if (defect.current_status == ap::certification::IssueStatus::CLOSED) {
             auto duration = defect.last_updated - defect.created_date;
             auto days = std::chrono::duration_cast<std::chrono::hours>(duration).count() / 24.0;
             resolution_times.push_back(days);
@@ -383,8 +386,8 @@ double CatastrophicDefectTracker::calculateDefectRiskScore(const std::string& de
     
     const auto& defect = it->second;
     
-    double severity_factor = 
-        defect.severity == IssueAnomalyTracker::Severity::CATASTROPHIC ? 10.0 : 7.0;
+    double severity_factor =
+        defect.severity == ap::certification::IssueSeverity::CATASTROPHIC ? 10.0 : 7.0;
     
     double mitigation_factor = 1.0 - (defect.mitigation.mitigation_effectiveness * 0.5);
     
@@ -405,8 +408,7 @@ bool CatastrophicDefectTracker::generateDO178CComplianceReport(const std::string
     if (!report.is_open()) return false;
     
     report << "# DO-178C Compliance Report - Catastrophic/Hazardous Defects\n";
-    report << "Generated: " << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now())), "%Y-%m-%d %H:%M:%S") << "\n\n";
+    report << "Generated: " << formatTimestamp(std::chrono::system_clock::now()) << "\n\n";
     
     auto metrics = calculateMetrics();
     
@@ -425,7 +427,7 @@ bool CatastrophicDefectTracker::generateDO178CComplianceReport(const std::string
     std::map<std::string, std::vector<const CatastrophicDefect*>> dal_b_defects;
     
     for (const auto& defect : all_defects) {
-        if (defect.current_status != IssueAnomalyTracker::Status::CLOSED) {
+        if (defect.current_status != ap::certification::IssueStatus::CLOSED) {
             for (const auto& component : defect.affected_dal_a_components) {
                 dal_a_defects[component].push_back(&defect);
             }
@@ -481,8 +483,8 @@ bool CatastrophicDefectTracker::generateDO178CComplianceReport(const std::string
     } else {
         for (const auto& defect : blocking) {
             report << "### " << defect.defect_id << " - " << defect.title << "\n";
-            report << "- **Severity**: " << 
-                (defect.severity == IssueAnomalyTracker::Severity::CATASTROPHIC ? 
+            report << "- **Severity**: " <<
+                (defect.severity == ap::certification::IssueSeverity::CATASTROPHIC ?
                  "CATASTROPHIC" : "HAZARDOUS") << "\n";
             report << "- **Impact Score**: " << std::fixed << std::setprecision(1) 
                    << defect.impact.safety_impact_score << "/10\n";
@@ -507,15 +509,14 @@ bool CatastrophicDefectTracker::generateFAANotificationReport(const std::string&
     if (!report.is_open()) return false;
     
     report << "# FAA Notification Report - Safety-Critical Defects\n";
-    report << "Generated: " << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now())), "%Y-%m-%d %H:%M:%S") << "\n\n";
+    report << "Generated: " << formatTimestamp(std::chrono::system_clock::now()) << "\n\n";
     
     report << "## Defects Requiring FAA Notification\n\n";
     
     std::vector<CatastrophicDefect> faa_defects;
     for (const auto& [id, defect] : catastrophic_defects_) {
-        if (defect.requires_faa_notification && 
-            defect.current_status != IssueAnomalyTracker::Status::CLOSED) {
+        if (defect.requires_faa_notification &&
+            defect.current_status != ap::certification::IssueStatus::CLOSED) {
             faa_defects.push_back(defect);
         }
     }
@@ -526,8 +527,8 @@ bool CatastrophicDefectTracker::generateFAANotificationReport(const std::string&
         for (const auto& defect : faa_defects) {
             report << "### Defect ID: " << defect.defect_id << "\n";
             report << "**Title**: " << defect.title << "\n\n";
-            report << "**Severity**: " << 
-                (defect.severity == IssueAnomalyTracker::Severity::CATASTROPHIC ? 
+            report << "**Severity**: " <<
+                (defect.severity == ap::certification::IssueSeverity::CATASTROPHIC ?
                  "CATASTROPHIC" : "HAZARDOUS") << "\n\n";
             
             report << "**Systems Affected**:\n";
@@ -551,9 +552,8 @@ bool CatastrophicDefectTracker::generateFAANotificationReport(const std::string&
                 report << "- " << mitigation << "\n";
             }
             
-            report << "\n**Target Resolution Date**: " << std::put_time(
-                std::localtime(&std::chrono::system_clock::to_time_t(
-                    defect.mitigation.target_resolution_date)), "%Y-%m-%d") << "\n\n";
+            report << "\n**Target Resolution Date**: " << formatTimestamp(
+                defect.mitigation.target_resolution_date, "%Y-%m-%d") << "\n\n";
             
             report << "---\n\n";
         }
@@ -575,8 +575,7 @@ bool CatastrophicDefectTracker::generateExecutiveSafetyReport(const std::string&
     auto metrics = calculateMetrics();
     
     report << "# Executive Safety Report - Autopilot System\n";
-    report << "Generated: " << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now())), "%Y-%m-%d %H:%M:%S") << "\n\n";
+    report << "Generated: " << formatTimestamp(std::chrono::system_clock::now()) << "\n\n";
     
     report << "## Safety Metrics Summary\n\n";
     
@@ -611,7 +610,7 @@ bool CatastrophicDefectTracker::generateExecutiveSafetyReport(const std::string&
     std::vector<std::pair<double, const CatastrophicDefect*>> risk_ranked;
     
     for (const auto& defect : all_defects) {
-        if (defect.current_status != IssueAnomalyTracker::Status::CLOSED) {
+        if (defect.current_status != ap::certification::IssueStatus::CLOSED) {
             double risk = calculateDefectRiskScore(defect.defect_id);
             risk_ranked.push_back({risk, &defect});
         }
@@ -627,7 +626,18 @@ bool CatastrophicDefectTracker::generateExecutiveSafetyReport(const std::string&
         report << count << ". **" << defect->title << "**\n";
         report << "   - Risk Score: " << std::fixed << std::setprecision(1) << risk << "/100\n";
         report << "   - Impact: " << defect->impact.worst_case_scenario << "\n";
-        report << "   - Status: " << IssueAnomalyTracker::statusToString(defect->current_status) << "\n\n";
+        std::string status_str;
+        switch (defect->current_status) {
+            case ap::certification::IssueStatus::OPEN: status_str = "OPEN"; break;
+            case ap::certification::IssueStatus::IN_PROGRESS: status_str = "IN_PROGRESS"; break;
+            case ap::certification::IssueStatus::RESOLVED: status_str = "RESOLVED"; break;
+            case ap::certification::IssueStatus::VERIFIED: status_str = "VERIFIED"; break;
+            case ap::certification::IssueStatus::CLOSED: status_str = "CLOSED"; break;
+            case ap::certification::IssueStatus::DEFERRED: status_str = "DEFERRED"; break;
+            case ap::certification::IssueStatus::REJECTED: status_str = "REJECTED"; break;
+            case ap::certification::IssueStatus::DUPLICATE: status_str = "DUPLICATE"; break;
+        }
+        report << "   - Status: " << status_str << "\n\n";
     }
     
     report << "## Recommendations\n\n";
@@ -696,32 +706,32 @@ CatastrophicDefectTracker::validateCompliance() const {
     auto now = std::chrono::system_clock::now();
     
     for (const auto& [id, defect] : catastrophic_defects_) {
-        if (defect.severity == IssueAnomalyTracker::Severity::CATASTROPHIC) {
+        if (defect.severity == ap::certification::IssueSeverity::CATASTROPHIC) {
             if (defect.linked_hazard_ids.empty()) {
                 validation.all_catastrophic_tracked = false;
                 validation.compliance_gaps.push_back(
                     "Catastrophic defect " + id + " not linked to hazards");
             }
-            
+
             if (defect.impact.safety_impact_score == 0.0) {
                 validation.all_have_impact_assessment = false;
                 validation.compliance_gaps.push_back(
                     "Catastrophic defect " + id + " missing impact assessment");
             }
-            
-            if (defect.mitigation.active_mitigations.empty() && 
+
+            if (defect.mitigation.active_mitigations.empty() &&
                 defect.mitigation.planned_mitigations.empty()) {
                 validation.all_have_mitigation_plan = false;
                 validation.compliance_gaps.push_back(
                     "Catastrophic defect " + id + " has no mitigation plan");
             }
-            
+
             if (!defect.verification.test_case_exists) {
                 validation.all_have_verification_plan = false;
                 validation.compliance_gaps.push_back(
                     "Catastrophic defect " + id + " has no verification plan");
             }
-            
+
             if (now > defect.sla_deadline && !isDefectResolved(defect)) {
                 validation.meets_sla_requirements = false;
                 validation.compliance_gaps.push_back(
@@ -742,7 +752,15 @@ bool CatastrophicDefectTracker::exportToJSON(const std::string& output_path) con
         defect_json["id"] = defect.defect_id;
         defect_json["title"] = defect.title;
         defect_json["description"] = defect.description;
-        defect_json["severity"] = IssueAnomalyTracker::severityToString(defect.severity);
+        std::string sev_str;
+        switch (defect.severity) {
+            case ap::certification::IssueSeverity::CATASTROPHIC: sev_str = "CATASTROPHIC"; break;
+            case ap::certification::IssueSeverity::HAZARDOUS: sev_str = "HAZARDOUS"; break;
+            case ap::certification::IssueSeverity::MAJOR: sev_str = "MAJOR"; break;
+            case ap::certification::IssueSeverity::MINOR: sev_str = "MINOR"; break;
+            case ap::certification::IssueSeverity::NO_EFFECT: sev_str = "NO_EFFECT"; break;
+        }
+        defect_json["severity"] = sev_str;
         
         Json::Value hazards;
         for (const auto& hazard : defect.linked_hazard_ids) {
@@ -778,8 +796,27 @@ bool CatastrophicDefectTracker::exportToJSON(const std::string& output_path) con
         verification["mc_dc_coverage"] = defect.verification.mc_dc_coverage;
         defect_json["verification"] = verification;
         
-        defect_json["status"] = IssueAnomalyTracker::statusToString(defect.current_status);
-        defect_json["priority"] = IssueAnomalyTracker::priorityToString(defect.priority);
+        std::string stat_str;
+        switch (defect.current_status) {
+            case ap::certification::IssueStatus::OPEN: stat_str = "OPEN"; break;
+            case ap::certification::IssueStatus::IN_PROGRESS: stat_str = "IN_PROGRESS"; break;
+            case ap::certification::IssueStatus::RESOLVED: stat_str = "RESOLVED"; break;
+            case ap::certification::IssueStatus::VERIFIED: stat_str = "VERIFIED"; break;
+            case ap::certification::IssueStatus::CLOSED: stat_str = "CLOSED"; break;
+            case ap::certification::IssueStatus::DEFERRED: stat_str = "DEFERRED"; break;
+            case ap::certification::IssueStatus::REJECTED: stat_str = "REJECTED"; break;
+            case ap::certification::IssueStatus::DUPLICATE: stat_str = "DUPLICATE"; break;
+        }
+        defect_json["status"] = stat_str;
+        std::string prio_str;
+        switch (defect.priority) {
+            case ap::certification::IssuePriority::CRITICAL: prio_str = "CRITICAL"; break;
+            case ap::certification::IssuePriority::HIGH: prio_str = "HIGH"; break;
+            case ap::certification::IssuePriority::MEDIUM: prio_str = "MEDIUM"; break;
+            case ap::certification::IssuePriority::LOW: prio_str = "LOW"; break;
+            case ap::certification::IssuePriority::NONE: prio_str = "NONE"; break;
+        }
+        defect_json["priority"] = prio_str;
         defect_json["is_blocking_certification"] = defect.is_blocking_certification;
         defect_json["requires_faa_notification"] = defect.requires_faa_notification;
         
@@ -805,15 +842,18 @@ bool CatastrophicDefectTracker::exportToJSON(const std::string& output_path) con
 bool CatastrophicDefectTracker::importFromJSON(const std::string& input_path) {
     std::ifstream input(input_path);
     if (!input.is_open()) return false;
-    
+
+    std::stringstream buffer;
+    buffer << input.rdbuf();
+    std::string content = buffer.str();
+
     Json::Value root;
-    Json::CharReaderBuilder builder;
-    std::string errors;
-    
-    if (!Json::parseFromStream(builder, input, &root, &errors)) {
+    Json::Reader reader;
+
+    if (!reader.parse(content, root, false)) {
         return false;
     }
-    
+
     return true;
 }
 
@@ -848,15 +888,14 @@ void CatastrophicDefectTracker::checkSLACompliance() {
 
 void CatastrophicDefectTracker::updateDefectFromBaseTracker(const std::string& defect_id) {
     auto base_issue = base_tracker_->getIssue(defect_id);
-    if (!base_issue) return;
-    
+    if (base_issue.issue_id.empty()) return;
+
     auto it = catastrophic_defects_.find(defect_id);
     if (it != catastrophic_defects_.end()) {
-        it->second.current_status = base_issue->status;
-        it->second.priority = base_issue->priority;
-        it->second.last_updated = base_issue->updated_date;
-        
-        if (base_issue->status == IssueAnomalyTracker::Status::CLOSED &&
+        it->second.current_status = base_issue.status;
+        it->second.last_updated = std::chrono::system_clock::now();
+
+        if (base_issue.status == ap::certification::IssueStatus::CLOSED &&
             it->second.is_blocking_certification) {
             notifyStakeholders(it->second, "BLOCKING_DEFECT_CLOSED");
         }
@@ -877,10 +916,10 @@ void CatastrophicDefectTracker::calculateImpactScore(CatastrophicDefect& defect)
         score += std::min(dal_a_count * 0.5, 2.0);
     }
     
-    if (defect.severity == IssueAnomalyTracker::Severity::CATASTROPHIC) {
+    if (defect.severity == ap::certification::IssueSeverity::CATASTROPHIC) {
         score *= 1.5;
     }
-    
+
     defect.impact.safety_impact_score = std::min(score, 10.0);
 }
 
@@ -893,26 +932,26 @@ void CatastrophicDefectTracker::notifyStakeholders(
 }
 
 bool CatastrophicDefectTracker::isDefectResolved(const CatastrophicDefect& defect) const {
-    return defect.current_status == IssueAnomalyTracker::Status::CLOSED ||
-           defect.current_status == IssueAnomalyTracker::Status::RESOLVED;
+    return defect.current_status == ap::certification::IssueStatus::CLOSED ||
+           defect.current_status == ap::certification::IssueStatus::RESOLVED;
 }
 
 std::chrono::system_clock::time_point CatastrophicDefectTracker::calculateSLADeadline(
-    IssueAnomalyTracker::Severity severity) const {
+    ap::certification::IssueSeverity severity) const {
     auto now = std::chrono::system_clock::now();
-    
-    if (severity == IssueAnomalyTracker::Severity::CATASTROPHIC) {
+
+    if (severity == ap::certification::IssueSeverity::CATASTROPHIC) {
         return now + catastrophic_sla_;
-    } else if (severity == IssueAnomalyTracker::Severity::HAZARDOUS) {
+    } else if (severity == ap::certification::IssueSeverity::HAZARDOUS) {
         return now + hazardous_sla_;
     } else {
-        return now + std::chrono::hours(168);  
+        return now + std::chrono::hours(168);
     }
 }
 
 CatastrophicDefectAnalyzer::CatastrophicDefectAnalyzer(
     std::shared_ptr<CatastrophicDefectTracker> tracker,
-    std::shared_ptr<SystemSafetyAssessment> ssa)
+    std::shared_ptr<ap::safety::SystemSafetyAssessment> ssa)
     : tracker_(tracker), ssa_(ssa) {
     buildComponentDependencyMap();
 }
@@ -935,7 +974,7 @@ CatastrophicDefectAnalyzer::TrendAnalysis CatastrophicDefectAnalyzer::analyzeTre
         if (defect.created_date >= start_date && defect.created_date <= end_date) {
             defects_in_period++;
             
-            if (defect.current_status == IssueAnomalyTracker::Status::CLOSED) {
+            if (defect.current_status == ap::certification::IssueStatus::CLOSED) {
                 defects_resolved++;
                 auto duration = defect.last_updated - defect.created_date;
                 auto hours = std::chrono::duration_cast<std::chrono::hours>(duration).count();
@@ -1052,8 +1091,7 @@ bool CatastrophicDefectAnalyzer::generateParetoAnalysis(const std::string& outpu
     if (!report.is_open()) return false;
     
     report << "# Pareto Analysis - Catastrophic/Hazardous Defects\n";
-    report << "Generated: " << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now())), "%Y-%m-%d %H:%M:%S") << "\n\n";
+    report << "Generated: " << formatTimestamp(std::chrono::system_clock::now()) << "\n\n";
     
     std::map<std::string, int> defect_categories;
     auto all_defects = tracker_->getAllCatastrophicDefects();
@@ -1122,8 +1160,7 @@ bool CatastrophicDefectAnalyzer::generateDefectHeatMap(const std::string& output
     if (!report.is_open()) return false;
     
     report << "# Defect Heat Map - System Components\n";
-    report << "Generated: " << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now())), "%Y-%m-%d %H:%M:%S") << "\n\n";
+    report << "Generated: " << formatTimestamp(std::chrono::system_clock::now()) << "\n\n";
     
     auto metrics = tracker_->calculateMetrics();
     

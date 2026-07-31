@@ -117,6 +117,9 @@ struct BiasKalmanState {
     double offset_variance = 1.0;       // Offset estimate variance
     double scale_variance = 0.01;       // Scale estimate variance
     double covariance = 0.0;            // Cross covariance
+    double covariance_drift = 0.0;      // Drift covariance
+    double covariance_drift_rate = 0.0; // Drift rate covariance
+    double covariance_cross = 0.0;      // Additional cross covariance
 
     // Process noise parameters
     double offset_process_noise = 1e-6;

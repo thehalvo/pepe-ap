@@ -11,8 +11,8 @@
 // Core autopilot interfaces
 #include "ap_types.h"
 #include "flight_control_computer.h"
-#include "autopilot_flight_director_mode_manager.h"
-#include "sensor_fusion_interface.h"
+#include "autopilot_flight_director.h"
+#include "sensor_interface.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 

@@ -31,7 +31,7 @@ public:
         std::string functionName;
         double maxTimeMs;           // Maximum allowed time in milliseconds
         double warningThresholdMs;  // Warning threshold (typically 80% of max)
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         std::string description;
         bool enabled;
     };
@@ -57,7 +57,7 @@ public:
         double measuredTimeMs;
         double requiredTimeMs;
         double excessTimeMs;
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         std::string description;
         bool critical;
     };
@@ -151,7 +151,7 @@ private:
     TimingValidation(const TimingValidation&) = delete;
     TimingValidation& operator=(const TimingValidation&) = delete;
 
-    void checkRequirement(const TimingMeasurement& measurement);
+    void checkRequirement(TimingMeasurement& measurement);
     void updateStatistics(const TimingMeasurement& measurement);
     void reportViolation(const TimingViolation& violation);
     void cleanupOldMeasurements();
@@ -268,7 +268,7 @@ private:
 /**
  * @brief Sensor interface timing validation for 40Hz processing and fault detection
  */
-class SensorTimingValidation {
+class BasicSensorTimingValidation {
 public:
     // Sensor processing timing structure
     struct SensorProcessingTiming {
@@ -388,13 +388,13 @@ private:
         response_time <= 100.0, std::chrono::system_clock::now()})
 
 #define VALIDATE_SENSOR_PROCESSING(sensor_type, processing_time) \
-    SensorTimingValidation::validateProcessingTime(sensor_type, processing_time)
+    BasicSensorTimingValidation::validateProcessingTime(sensor_type, processing_time)
 
 #define VALIDATE_SENSOR_LATENCY(sensor_type, latency) \
-    SensorTimingValidation::validateLatency(sensor_type, latency)
+    BasicSensorTimingValidation::validateLatency(sensor_type, latency)
 
 #define VALIDATE_SENSOR_FAULT_DETECTION(sensor_type, fault_time) \
-    SensorTimingValidation::validateFaultDetection(sensor_type, fault_time)
+    BasicSensorTimingValidation::validateFaultDetection(sensor_type, fault_time)
 
 #define VALIDATE_FEP_INTERVENTION(parameter, detection_time, intervention_time) \
     FEPTimingValidation::validateIntervention({parameter, detection_time, intervention_time, \

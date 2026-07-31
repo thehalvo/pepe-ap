@@ -35,6 +35,12 @@
 namespace autopilot {
 namespace certification {
 
+using ap::certification::IssueSeverity;
+using ap::certification::IssueStatus;
+using ap::certification::IssueRecord;
+using ap::certification::IssueAnomalyTracker;
+using Issue = ap::certification::IssueRecord;
+
 /**
  * @enum ExternalSystemType
  * @brief Supported external defect tracking systems
@@ -206,9 +212,11 @@ public:
      */
     bool exportCertificationEvidence(const std::string& output_dir);
 
-private:
+protected:
     class Impl;
     std::unique_ptr<Impl> pImpl;
+
+private:
 
     // REST API handlers for different systems
     bool connectToJira();

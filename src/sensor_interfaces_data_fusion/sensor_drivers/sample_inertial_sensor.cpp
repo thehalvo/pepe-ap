@@ -20,7 +20,7 @@ public:
         : name_(name),
           simulate_failures_(simulate_failures),
           valid_(false),
-          attitude_{{0.0, 0.0, 0.0}},
+          attitude_{0.0, 0.0, 0.0},
           pitch_rate_(0.0),
           roll_rate_(0.0),
           yaw_rate_(0.0),

@@ -769,10 +769,11 @@ private:
     
     void updateProgress(double increment) {
         std::lock_guard<std::mutex> lock(results_mutex_);
-        progress_ += increment;
-        
+        double current = progress_.load();
+        progress_.store(current + increment);
+
         if (progress_callback_) {
-            progress_callback_(progress_);
+            progress_callback_(progress_.load());
         }
     }
     
@@ -977,16 +978,16 @@ MonteCarloSystemModel AutopilotMonteCarloAnalysis::createFCCTimingModel() {
 
 bool AutopilotMonteCarloAnalysis::runCertificationAnalysis(
     const std::string& component,
-    DevelopmentAssuranceLevel dal,
+    DesignAssuranceLevel dal,
     const std::string& report_dir) {
     
     MonteCarloConfig config;
     config.num_simulations = 10000000; // 10 million for certification
     
-    if (dal == DevelopmentAssuranceLevel::LEVEL_A) {
+    if (dal == DesignAssuranceLevel::DAL_A) {
         config.confidence_level = 0.9999;
         config.exceedance_probability = 1e-9;
-    } else if (dal == DevelopmentAssuranceLevel::LEVEL_B) {
+    } else if (dal == DesignAssuranceLevel::DAL_B) {
         config.confidence_level = 0.999;
         config.exceedance_probability = 1e-7;
     }

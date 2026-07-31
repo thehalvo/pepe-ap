@@ -14,7 +14,7 @@ namespace ap {
 /**
  * @brief Certification evidence item for aural alerts
  */
-struct AuralAlertCertificationEvidence {
+struct AuralAlertCertificationEvidenceItem {
     std::string evidence_id;
     std::string requirement_id;
     std::string description;
@@ -82,25 +82,25 @@ public:
      * @brief Verify DO-178C Section 2.2 requirements
      * @return Verification results with evidence
      */
-    std::vector<AuralAlertCertificationEvidence> verifySection2_2Requirements();
+    std::vector<AuralAlertCertificationEvidenceItem> verifySection2_2Requirements();
 
     /**
      * @brief Generate timing compliance evidence
      * @return Timing evidence items
      */
-    std::vector<AuralAlertCertificationEvidence> generateTimingEvidence();
+    std::vector<AuralAlertCertificationEvidenceItem> generateTimingEvidence();
 
     /**
      * @brief Generate mode annunciation evidence
      * @return Mode annunciation evidence items
      */
-    std::vector<AuralAlertCertificationEvidence> generateModeAnnunciationEvidence();
+    std::vector<AuralAlertCertificationEvidenceItem> generateModeAnnunciationEvidence();
 
     /**
      * @brief Generate aural alert integration evidence
      * @return Integration evidence items
      */
-    std::vector<AuralAlertCertificationEvidence> generateIntegrationEvidence();
+    std::vector<AuralAlertCertificationEvidenceItem> generateIntegrationEvidence();
 
     /**
      * @brief Create requirements traceability matrix
@@ -151,7 +151,7 @@ public:
      * @param evidence Test evidence to record
      * @return Status code indicating success or failure
      */
-    StatusCode recordTestResult(const AuralAlertCertificationEvidence& evidence);
+    StatusCode recordTestResult(const AuralAlertCertificationEvidenceItem& evidence);
 
 private:
     /**
@@ -166,7 +166,7 @@ private:
      * @param priority Alert priority to test
      * @return Certification evidence
      */
-    AuralAlertCertificationEvidence verifyTimingRequirement(
+    AuralAlertCertificationEvidenceItem verifyTimingRequirement(
         const std::string& requirement_id,
         double max_latency_ms,
         AuralAlertPriority priority);
@@ -175,13 +175,13 @@ private:
      * @brief Verify mode coverage requirement
      * @return Certification evidence
      */
-    AuralAlertCertificationEvidence verifyModeCoverage();
+    AuralAlertCertificationEvidenceItem verifyModeCoverage();
 
     /**
      * @brief Verify priority handling requirement
      * @return Certification evidence
      */
-    AuralAlertCertificationEvidence verifyPriorityHandling();
+    AuralAlertCertificationEvidenceItem verifyPriorityHandling();
 
     /**
      * @brief Generate evidence file
@@ -197,7 +197,7 @@ private:
      * @param evidence Evidence to format
      * @return Formatted string
      */
-    std::string formatEvidence(const AuralAlertCertificationEvidence& evidence) const;
+    std::string formatEvidence(const AuralAlertCertificationEvidenceItem& evidence) const;
 
     /**
      * @brief Calculate compliance percentage
@@ -210,7 +210,7 @@ private:
     std::shared_ptr<AuralAlertTimingValidator> timing_validator_;
 
     // Evidence storage
-    std::vector<AuralAlertCertificationEvidence> collected_evidence_;
+    std::vector<AuralAlertCertificationEvidenceItem> collected_evidence_;
     std::vector<DO178CRequirementMapping> requirement_mappings_;
 
     // State

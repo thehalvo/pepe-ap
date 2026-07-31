@@ -31,14 +31,14 @@ StatusCode FEPDynamicMarginAdjuster::initialize() {
     // Validate configuration
     if (adjustment_config_.min_speed_margin_kts <= 0.0 ||
         adjustment_config_.max_speed_margin_kts <= adjustment_config_.min_speed_margin_kts) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Invalid margin adjustment configuration: speed margins");
         return StatusCode::INVALID_ARGUMENT;
     }
 
     if (adjustment_config_.min_aoa_margin_deg <= 0.0 ||
         adjustment_config_.max_aoa_margin_deg <= adjustment_config_.min_aoa_margin_deg) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Invalid margin adjustment configuration: AoA margins");
         return StatusCode::INVALID_ARGUMENT;
     }
@@ -55,7 +55,7 @@ StatusCode FEPDynamicMarginAdjuster::initialize() {
 
     initialized_ = true;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "FEP Dynamic Margin Adjuster initialized with strategy: " +
                std::to_string(static_cast<int>(adjustment_config_.strategy)));
 
@@ -72,7 +72,7 @@ DynamicMargins FEPDynamicMarginAdjuster::calculateDynamicMargins(
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!initialized_) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "Margin adjuster not initialized, returning baseline margins");
         return getBaselineMargins();
     }
@@ -106,7 +106,7 @@ DynamicMargins FEPDynamicMarginAdjuster::calculateDynamicMargins(
             margins.max_aoa_warning_margin_deg = adjustment_config_.min_aoa_margin_deg;
             margins.safety_factor = 0.8;
             rationale << "Aggressive strategy: minimum margins";
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "Using aggressive margin strategy - not recommended for normal operations");
             break;
 
@@ -187,7 +187,7 @@ DynamicMargins FEPDynamicMarginAdjuster::calculateDynamicMargins(
 
     // Validate margins
     if (!validateMargins(margins)) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Calculated margins failed validation, using baseline");
         margins = getBaselineMargins();
         rationale.str("");
@@ -213,9 +213,9 @@ DynamicMargins FEPDynamicMarginAdjuster::calculateDynamicMargins(
 
     // Check timing requirement
     if (adjustment_config_.enforce_200ms_timing && calc_time > 200.0) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                    "CRITICAL: Margin calculation exceeded 200ms requirement: "
-                    << calc_time << "ms (DO-178C Section 4.2)");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                    "CRITICAL: Margin calculation exceeded 200ms requirement: " +
+                    std::to_string(calc_time) + "ms (DO 178C Section 4.2)");
     }
 
     return margins;
@@ -476,7 +476,7 @@ DynamicMargins FEPDynamicMarginAdjuster::calculateTemperatureAdjustment(
     if (isa_deviation >= adjustment_config_.extreme_hot_threshold_c) {
         // Extreme hot day (ISA+25C or more)
         temp_factor = adjustment_config_.extreme_hot_factor;
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "Extreme hot day detected (ISA+" + std::to_string(static_cast<int>(isa_deviation)) +
                    "C), applying factor " + std::to_string(temp_factor));
     } else if (isa_deviation >= adjustment_config_.hot_threshold_c) {
@@ -735,7 +735,7 @@ void FEPDynamicMarginAdjuster::updateConfiguration(const MarginAdjustmentConfig&
     std::lock_guard<std::mutex> lock(mutex_);
     adjustment_config_ = config;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "Margin adjustment configuration updated");
 }
 
@@ -748,7 +748,7 @@ void FEPDynamicMarginAdjuster::setStrategy(MarginStrategy strategy) {
     std::lock_guard<std::mutex> lock(mutex_);
     adjustment_config_.strategy = strategy;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "Margin adjustment strategy changed to: " +
                std::to_string(static_cast<int>(strategy)));
 }

@@ -497,9 +497,10 @@ ap::StatusCode MCPLampDriver::update(double dt) {
 }
 
 void MCPLampDriver::processFlashStates(double dt) {
+    (void)dt;
     std::lock_guard<std::mutex> lock(lamp_mutex_);
 
-    auto now = std::chrono::steady_clock::now();
+    (void)std::chrono::steady_clock::now();
 
     for (auto& pair : lamp_states_) {
         MCPButton button = pair.first;
@@ -601,7 +602,7 @@ ap::StatusCode MCPLampDriver::writeDiscreteOutput(MCPButton button, bool state) 
     const LampDiscreteOutput& output = output_it->second;
 
     // Apply active low/high logic
-    bool actual_state = output.active_high ? state : !state;
+    (void)(output.active_high ? state : !state);
 
     // Simulate I/O write
     // In production: outb(output.port_address, (actual_state ? (1 << (output.channel_id % 8)) : 0));
@@ -610,6 +611,7 @@ ap::StatusCode MCPLampDriver::writeDiscreteOutput(MCPButton button, bool state) 
 }
 
 ap::StatusCode MCPLampDriver::writeLampBrightness(MCPButton button, uint8_t brightness) {
+    (void)brightness;
     // In a real system, this would write PWM or DAC value for brightness
     auto output_it = discrete_outputs_.find(button);
     if (output_it == discrete_outputs_.end()) {
@@ -689,7 +691,7 @@ std::vector<MCPButton> MCPLampDriver::getFaultedButtons() const {
 // Performance and Compliance
 // =============================================================================
 
-MCPLampDriverMetrics MCPLampDriver::getMetrics() const {
+const MCPLampDriverMetrics& MCPLampDriver::getMetrics() const {
     return metrics_;
 }
 

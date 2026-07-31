@@ -249,6 +249,8 @@ private:
                                     const ControlCommands& fep);
     double calculateRecoveryProgress(const AircraftState& current,
                                    const AircraftState& target);
+    RecoveryScenarioType detectScenarioType(const std::vector<AircraftState>& states);
+    std::string getScenarioName(RecoveryScenarioType type);
 };
 
 /**

@@ -584,12 +584,4 @@ std::unique_ptr<FEPRedundantMonitoringChannels> createRedundantMonitoringChannel
 
 } // namespace ap
 
-// DO-178C requirement traceability annotations
-AP_REQUIREMENT_TRACE("SR-FEP-04", "Redundant monitoring paths for critical envelope parameters");
-AP_REQUIREMENT_TRACE("SR-FEP-06", "Maintain protection capability with single sensor failures");
-AP_REQUIREMENT_TRACE("FR-FEP-01", "Continuous speed monitoring relative to VMO and minimum speed");
-AP_REQUIREMENT_TRACE("FR-FEP-02", "Continuous AOA monitoring relative to maximum limits");
-AP_REQUIREMENT_TRACE("FR-FEP-03", "Continuous bank angle monitoring relative to limits");
-AP_REQUIREMENT_TRACE("PR-FEP-01", "200ms envelope exceedance detection and override");
-
 #endif // FEP_REDUNDANT_MONITORING_CHANNELS_H

@@ -3,7 +3,7 @@ target_sources(fcc
     PRIVATE
     redundancy_manager.cpp
     fcc_channel.cpp
-    redundancy_manager_bit.cpp
+    # redundancy_manager_bit.cpp  # Temporarily disabled due to duplicate runBuiltInTest
     fault_detection_timing_monitor.cpp
     channel_isolation_timing_monitor.cpp
     channel_failover_transient_analyzer.cpp

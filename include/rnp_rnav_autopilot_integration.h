@@ -66,6 +66,21 @@ struct IntegratedRNPGuidance {
 };
 
 /**
+ * @brief Approach data for primary flight display
+ */
+struct ApproachDisplayData {
+    std::string approach_type;
+    std::string approach_id;
+    std::string runway;
+    bool approach_active = false;
+    double lateral_deviation = 0.0;
+    double vertical_deviation = 0.0;
+    std::string lateral_scale;
+    std::string vertical_scale;
+    std::string performance_scale;
+};
+
+/**
  * @brief RNP/RNAV Autopilot Integration Manager
  * 
  * Manages the integration between RNP/RNAV approach system and the
@@ -156,7 +171,7 @@ public:
      * @param display_data Output display data
      * @return Status code
      */
-    StatusCode getDisplayData(PrimaryFlightDisplay::ApproachData& display_data) const;
+    StatusCode getDisplayData(ApproachDisplayData& display_data) const;
     
     /**
      * @brief Perform integration self-test

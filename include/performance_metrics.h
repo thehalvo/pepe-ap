@@ -31,7 +31,8 @@ enum class MetricType {
     TARGET_VALUE,              // Target value for control laws
     ACTUAL_VALUE,              // Actual value measured
     COMPLIANCE_STATUS,         // Compliance status (0 = non-compliant, 1 = compliant)
-    COUNT                      // Generic count metric
+    COUNT,                     // Generic count metric
+    TEST_DURATION              // Duration of a test execution
 };
 
 /**
@@ -90,7 +91,11 @@ struct MetricThreshold {
 class MetricsStatistics {
 public:
     MetricsStatistics(size_t max_samples = 100);
-    
+    MetricsStatistics(MetricsStatistics&& other) noexcept;
+    MetricsStatistics& operator=(MetricsStatistics&& other) noexcept;
+    MetricsStatistics(const MetricsStatistics&) = delete;
+    MetricsStatistics& operator=(const MetricsStatistics&) = delete;
+
     /**
      * @brief Add a data point to the statistics
      * @param value New value to add

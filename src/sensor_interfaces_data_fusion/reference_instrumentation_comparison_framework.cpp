@@ -482,8 +482,8 @@ ReferenceComparisonEngine::analyzeEnvironmentalEffects(
 
     for (const auto& [sensor, ref, env] : data) {
         errors.push_back(sensor.value - ref.value);
-        temperatures.push_back(env.temperature);
-        pressures.push_back(env.pressure);
+        temperatures.push_back(env.temperature_c);
+        pressures.push_back(env.pressure_hpa);
     }
 
     // Calculate correlations
@@ -536,7 +536,9 @@ void ReferenceComparisonEngine::generateAccuracyValidationReport(
 
     std::ofstream report(filename);
     report << "Sensor Accuracy Validation Report\n";
-    report << "Generated: " << std::chrono::system_clock::now() << "\n\n";
+    auto now = std::chrono::system_clock::now();
+    auto now_time = std::chrono::system_clock::to_time_t(now);
+    report << "Generated: " << std::ctime(&now_time) << "\n";
 
     report << std::fixed << std::setprecision(4);
 
@@ -579,7 +581,7 @@ ReferenceComparisonEngine::collectDO178CEvidence(
         if (results_it == pImpl->all_results_.end()) continue;
 
         for (const auto& req_id : requirement_ids) {
-            TestEvidence test_ev;
+            DO178CEvidence::TestEvidence test_ev;
             test_ev.test_id = sensor_id + "_" + req_id;
             test_ev.requirement_id = req_id;
 
@@ -694,15 +696,19 @@ void ReferenceComparisonEngine::performTimeAlignment(
 
     size_t ref_idx = 0;
     for (const auto& sensor : sensor_data) {
+        // Convert timestamps to milliseconds since epoch for comparison
+        auto sensor_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            sensor.timestamp.time_since_epoch()).count();
+
         // Find closest reference point
         while (ref_idx < reference_data.size() - 1) {
-            auto current_diff = std::abs(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    reference_data[ref_idx].timestamp - sensor.timestamp).count());
+            auto ref_current_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                reference_data[ref_idx].timestamp.time_since_epoch()).count();
+            auto ref_next_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                reference_data[ref_idx + 1].timestamp.time_since_epoch()).count();
 
-            auto next_diff = std::abs(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    reference_data[ref_idx + 1].timestamp - sensor.timestamp).count());
+            auto current_diff = std::abs(ref_current_ms - sensor_ms);
+            auto next_diff = std::abs(ref_next_ms - sensor_ms);
 
             if (next_diff < current_diff) {
                 ref_idx++;
@@ -742,7 +748,7 @@ void ReferenceComparisonEngine::ContinuousComparison::start(
         while (running_.load()) {
             // Get current sensor data (placeholder - would interface with real system)
             SensorData sensor_data;
-            sensor_data.timestamp = std::chrono::system_clock::now();
+            sensor_data.timestamp = std::chrono::steady_clock::now();
             // sensor_data.value = getCurrentSensorValue(sensor_id_);
 
             // Perform comparison
@@ -826,7 +832,8 @@ void ReferenceComparisonEngine::ContinuousComparison::exportResults(
     file << "Timestamp,SensorValue,ReferenceValue,Error,WithinTolerance\n";
 
     for (const auto& result : all_results_) {
-        file << result.comparison_time << ","
+        auto time_t_val = std::chrono::system_clock::to_time_t(result.comparison_time);
+        file << time_t_val << ","
              << result.sensor_value << ","
              << result.reference_value << ","
              << result.error << ","

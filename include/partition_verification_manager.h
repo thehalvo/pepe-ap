@@ -8,6 +8,8 @@
 #include <mutex>
 #include <atomic>
 #include <functional>
+#include <thread>
+#include <future>
 
 namespace ap {
 

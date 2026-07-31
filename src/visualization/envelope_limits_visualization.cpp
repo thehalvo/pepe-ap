@@ -147,18 +147,18 @@ StatusCode EnvelopeLimitsVisualization::generateOutput(const std::string& output
                 degrees.push_back(angle * 180.0 / M_PI);
             }
             
-            // Set up polar plot
-            plt::subplot_polar(111);
-            
+            // Set up plot
+            plt::figure();
+
             // Plot hard limits (always at 100%)
             plt::plot(degrees, normalized_hard_limits, "r--");
-            
+
             // Plot soft limits
             plt::plot(degrees, normalized_soft_limits, "y--");
-            
+
             // Plot current values
             plt::plot(degrees, normalized_values, "b-");
-            plt::fill(degrees, normalized_values, "b", {{"alpha", "0.3"}});
+            plt::fill(degrees, normalized_values);
             
             // Set labels
             std::string title;
@@ -227,10 +227,10 @@ StatusCode EnvelopeLimitsVisualization::generateOutput(const std::string& output
             
             // Plot bars
             plt::bar(x, values);
-            
+
             // Plot limit lines
-            plt::plot(x, soft_limits, "y--", {{"label", "Soft Limits"}});
-            plt::plot(x, hard_limits, "r--", {{"label", "Hard Limits"}});
+            plt::named_plot("Soft Limits", x, soft_limits, "y--");
+            plt::named_plot("Hard Limits", x, hard_limits, "r--");
             
             plt::title("Flight Envelope Limits");
             plt::xticks(x, labels);

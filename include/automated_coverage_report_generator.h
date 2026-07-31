@@ -34,9 +34,15 @@
 #include "mcdc_coverage_tool_adapter.h"
 #include "do178c_decision_coverage_tool.h"
 #include "requirements_traceability_matrix.h"
+#include "formal_coverage_report_generator.h"
+#include "fcc_mcdc_coverage_reporter.h"
 
 namespace ap {
 namespace certification {
+
+using ap::MCDCCoveragePoint;
+using ap::FCCMCDCCoverageReporter;
+using autopilot::certification::ComponentCoverageData;
 
 /**
  * @brief Report generation configuration

@@ -132,6 +132,7 @@ struct TestDataTimeSeries {
     std::string test_id;
     TestScenarioType scenario_type;
     GenericTestDataPoint::DataSource source;
+    std::string source_identifier;
     std::vector<GenericTestDataPoint> data_points;
 
     // Test metadata
@@ -258,8 +259,8 @@ public:
 
     // Import from existing frameworks
     void importFromHILFramework(const std::string& hil_log_path);
-    void importFromFEPFlightTest(const FlightTestDataPoint& data);
-    void importFromSPSFlightTest(const SPSTestDataPoint& data);
+    void importFromFEPFlightTest(const ap::flight_test::FlightTestDataPoint& data);
+    void importFromSPSFlightTest(const ap::test::SPSTestDataPoint& data);
 
     // Import from actual flight test data files (CSV/DAT)
     // Requirements: VR-FCC-01, VR-FCC-03, VR-FCC-05, CR-PT-03, CR-DEL-01
@@ -506,13 +507,13 @@ TestDataTimeSeries convertHILLogToTimeSeries(
 
 // Convert FEP flight test to time series
 TestDataTimeSeries convertFEPFlightTestToTimeSeries(
-    const std::vector<FlightTestDataPoint>& fep_data,
+    const std::vector<ap::flight_test::FlightTestDataPoint>& fep_data,
     const std::string& test_id
 );
 
 // Convert SPS flight test to time series
 TestDataTimeSeries convertSPSFlightTestToTimeSeries(
-    const std::vector<SPSTestDataPoint>& sps_data,
+    const std::vector<ap::test::SPSTestDataPoint>& sps_data,
     const std::string& test_id
 );
 

@@ -904,7 +904,7 @@ TimePartitionScheduler::MajorFrame AdaptiveScheduler::redistribute_time(
         auto it = demands.find(window.partition_id);
         
         if (it != demands.end() && it->second.utilization < 0.8) {
-            Duration unused = window.duration * (1.0 - it->second.utilization);
+            Duration unused = std::chrono::duration_cast<Duration>(window.duration * (1.0 - it->second.utilization));
             total_slack += unused;
             underutilized_indices.push_back(i);
         }
@@ -931,7 +931,7 @@ TimePartitionScheduler::MajorFrame AdaptiveScheduler::redistribute_time(
         auto it = demands.find(window.partition_id);
         
         if (it != demands.end()) {
-            Duration new_duration = it->second.average_execution * 1.2;  // 20% margin
+            Duration new_duration = std::chrono::duration_cast<Duration>(it->second.average_execution * 1.2);  // 20% margin
             new_duration = std::max(new_duration, parameters_.min_window_size);
             
             if (new_duration < window.duration) {

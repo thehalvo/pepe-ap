@@ -360,7 +360,9 @@ bool FEPRecoveryValidation::generateValidationReport(
 
         report << "FEP Recovery Validation Report\n";
         report << "==============================\n\n";
-        report << "Generated: " << std::chrono::system_clock::now() << "\n\n";
+        auto now = std::chrono::system_clock::now();
+        auto time_t_now = std::chrono::system_clock::to_time_t(now);
+        report << "Generated: " << std::ctime(&time_t_now) << "\n";
 
         // Summary statistics
         int total_scenarios = results.size();
@@ -627,10 +629,10 @@ double FEPRecoveryValidation::calculateRecoveryProgress(
 
     switch (state_->current_scenario) {
         case RecoveryScenarioType::STALL_RECOVERY: {
-            // Progress based on AOA reduction
-            double initial_excess = state_->current_state.exceedance_state.angle_of_attack -
-                                  state_->current_state.exceedance_state.angle_of_attack_critical;
-            double current_excess = current.angle_of_attack - current.angle_of_attack_critical;
+            // Progress based on AOA reduction (14.0 deg is typical critical AoA)
+            constexpr double CRITICAL_AOA_DEG = 14.0;
+            double initial_excess = state_->current_state.exceedance_state.angle_of_attack - CRITICAL_AOA_DEG;
+            double current_excess = current.angle_of_attack - CRITICAL_AOA_DEG;
 
             if (initial_excess > 0) {
                 progress = 100.0 * (1.0 - std::max(0.0, current_excess) / initial_excess);
@@ -639,10 +641,10 @@ double FEPRecoveryValidation::calculateRecoveryProgress(
         }
 
         case RecoveryScenarioType::OVERSPEED_RECOVERY: {
-            // Progress based on speed reduction
-            double initial_excess = state_->current_state.exceedance_state.airspeed -
-                                  state_->current_state.exceedance_state.vmo;
-            double current_excess = current.airspeed - current.vmo;
+            // Progress based on speed reduction (350 kts is typical VMO)
+            constexpr double VMO_KNOTS = 350.0;
+            double initial_excess = state_->current_state.exceedance_state.airspeed - VMO_KNOTS;
+            double current_excess = current.airspeed - VMO_KNOTS;
 
             if (initial_excess > 0) {
                 progress = 100.0 * (1.0 - std::max(0.0, current_excess) / initial_excess);
@@ -682,10 +684,12 @@ RecoveryScenarioType FEPRecoveryValidation::detectScenarioType(
         max_bank = std::max(max_bank, std::abs(state.attitude.roll));
     }
 
-    // Simple heuristic
-    if (max_aoa > states[0].angle_of_attack_critical * 0.9) {
+    // Simple heuristic (14.0 deg critical AoA, 350 kts VMO)
+    constexpr double CRITICAL_AOA_DEG = 14.0;
+    constexpr double VMO_KNOTS = 350.0;
+    if (max_aoa > CRITICAL_AOA_DEG * 0.9) {
         return RecoveryScenarioType::STALL_RECOVERY;
-    } else if (max_speed > states[0].vmo * 0.95) {
+    } else if (max_speed > VMO_KNOTS * 0.95) {
         return RecoveryScenarioType::OVERSPEED_RECOVERY;
     } else if (max_bank > 45.0) {
         return RecoveryScenarioType::UPSET_RECOVERY;
@@ -720,7 +724,6 @@ RecoveryScenarioGenerator::generateStallRecoveryScenario(
     initial_state.altitude = altitude;
     initial_state.airspeed = 140.0; // Near stall
     initial_state.angle_of_attack = 16.0 + (severity * 4.0); // Critical + excess
-    initial_state.angle_of_attack_critical = 16.0;
     initial_state.attitude.pitch = 10.0 + (severity * 5.0);
     initial_state.vertical_speed = -200.0;
     initial_state.nz = 1.0;
@@ -742,9 +745,9 @@ RecoveryScenarioGenerator::generateOverspeedRecoveryScenario(
 
     AircraftState initial_state;
     initial_state.altitude = altitude;
-    initial_state.vmo = 350.0;
-    initial_state.airspeed = initial_state.vmo + speed_excess;
-    initial_state.mach = 0.85 + (speed_excess / 1000.0);
+    constexpr double VMO_KNOTS = 350.0;
+    initial_state.airspeed = VMO_KNOTS + speed_excess;
+    initial_state.mach_number = 0.85 + (speed_excess / 1000.0);
     initial_state.attitude.pitch = -5.0;
     initial_state.vertical_speed = -2000.0;
 

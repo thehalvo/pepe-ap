@@ -88,21 +88,22 @@ public:
         operating_hours_ = 0.0;
     }
     
-    AirData read() override {
-        // Get base sensor data
-        AirData data = MockAirDataSensor::read();
-        
+    StatusCode read() override {
+        StatusCode status = MockAirDataSensor::read();
+
         // Apply realistic sensor characteristics if enabled
         if (enable_realistic_simulation_) {
+            AirData data;
+            data.indicated_airspeed = getAirspeed();
+            data.pressure_altitude = getAltitude();
+            data.angle_of_attack = getAngleOfAttack();
             applyRealisticSensorCharacteristics(data);
+            setAirspeed(data.indicated_airspeed);
+            setAltitude(data.pressure_altitude);
+            setAoA(data.angle_of_attack);
         }
-        
-        // Apply environmental effects
-        if (enable_environmental_effects_) {
-            applyEnvironmentalEffects(data);
-        }
-        
-        return data;
+
+        return status;
     }
     
     void enableRealisticSimulation(bool enable) {

@@ -94,7 +94,7 @@ public:
         size_t max_size_bytes;          // Maximum allowed size
         size_t current_usage_bytes;     // Current usage
         bool is_satisfied;              // Constraint satisfied
-        DevelopmentAssuranceLevel dal;  // DAL level
+        DesignAssuranceLevel dal;  // DAL level
     };
 
     /**
@@ -153,7 +153,7 @@ public:
         size_t max_stack_size;              // Maximum allowed stack size
         size_t max_static_size;             // Maximum allowed static size
         std::set<std::string> excluded_files; // Files to exclude
-        DevelopmentAssuranceLevel dal_level;  // Target DAL level
+        DesignAssuranceLevel dal_level;  // Target DAL level
     };
 
 public:

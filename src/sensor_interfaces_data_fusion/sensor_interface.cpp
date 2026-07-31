@@ -1,8 +1,10 @@
 #include "sensor_interface.h"
 #include "timing_validation.h"
 #include "sensor_timing_validation.h"
+#include "logger.h"
 #include <algorithm>
 #include <iostream>
+#include <cstdio>
 
 namespace ap {
 
@@ -14,7 +16,7 @@ SensorInterface::SensorInterface()
     , last_metrics_update_(std::chrono::steady_clock::now())
     , system_start_time_(std::chrono::steady_clock::now())
     , accuracy_validator_(std::make_unique<SensorAccuracyValidation>())
-    , reasonableness_bounds_(std::make_unique<SensorReasonablenessBounds>())
+    , reasonableness_bounds_(std::make_shared<SensorReasonablenessBounds>())
     , power_on_self_test_(std::make_unique<SensorPowerOnSelfTest>())
     , hardware_fault_detector_(std::make_unique<SensorHardwareFaultDetection>())
     , fallback_manager_(std::make_unique<SensorFallbackManager>())
@@ -85,7 +87,7 @@ StatusCode SensorInterface::initialize() {
     // Set timing violation callback for critical events
     sensor_timing_validator.setViolationCallback(
         [](const SensorTimingValidation::TimingViolationEvent& event) {
-            AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACES,
+            AP_LOG_CRITICAL_FMT(Subsystem::SENSOR_INTERFACE,
                            "Critical sensor timing violation: %s sensor %s - %s %.2f ms (required %.2f ms)",
                            event.sensor_id.c_str(), event.violation_type.c_str(),
                            event.critical ? "CRITICAL" : "WARNING",
@@ -501,7 +503,7 @@ StatusCode SensorInterface::update() {
     // Process weather radar sensors  
     int valid_weather_radar_count = 0;
     WeatherRadarData fused_weather_radar;
-    std::vector<WeatherRadarSensor::WeatherCell> all_weather_cells;
+    std::vector<WeatherCell> all_weather_cells;
     double total_radar_range = 0.0;
     double total_radar_tilt = 0.0;
     int max_intensity_overall = 0;
@@ -719,11 +721,11 @@ StatusCode SensorInterface::update() {
     current_measurement.validation_start = validation_start;
 
     // Calculate and validate data fusion phase latency
-    double fusion_time = std::chrono::duration<double, std::milli>(validation_start - fusion_start).count();
-    current_measurement.fusion_latency_ms = fusion_time;
+    double fusion_latency_ms = std::chrono::duration<double, std::milli>(validation_start - fusion_start).count();
+    current_measurement.fusion_latency_ms = fusion_latency_ms;
 
-    if (fusion_time > 15.0) {  // Fusion should be fast
-        std::cerr << "WARNING: Data fusion phase exceeded 15ms: " << fusion_time << "ms" << std::endl;
+    if (fusion_latency_ms > 15.0) {  // Fusion should be fast
+        std::cerr << "WARNING: Data fusion phase exceeded 15ms: " << fusion_latency_ms << "ms" << std::endl;
     }
 
     // CHECK SENSOR TIMING COMPLIANCE before data validation
@@ -880,43 +882,43 @@ StatusCode SensorInterface::update() {
                 anomaly_engine_ || health_prediction_system_) {
 
                 // Determine flight phase for context-aware validation
-                auto flight_phase_ap = SensorReasonablenessBounds::determineFlightPhase(current_sensor_data_);
-                autopilot::FlightPhase flight_phase_autopilot = autopilot::FlightPhase::CRUISE;
+                auto reasonableness_phase = SensorReasonablenessBounds::determineFlightPhase(current_sensor_data_);
 
-                // Convert flight phase
-                switch (flight_phase_ap) {
-                    case FlightPhase::TAXI:
-                    case FlightPhase::TAKEOFF_ROLL:
-                        flight_phase_autopilot = autopilot::FlightPhase::GROUND;
+                // Map SensorReasonablenessBounds::FlightPhase to ap::FlightPhase
+                ap::FlightPhase flight_phase_for_validation = ap::FlightPhase::CRUISE;
+                switch (reasonableness_phase) {
+                    case SensorReasonablenessBounds::FlightPhase::GROUND:
+                        flight_phase_for_validation = ap::FlightPhase::TAXI;
                         break;
-                    case FlightPhase::INITIAL_CLIMB:
-                    case FlightPhase::CLIMB:
-                        flight_phase_autopilot = autopilot::FlightPhase::CLIMB;
+                    case SensorReasonablenessBounds::FlightPhase::TAKEOFF:
+                        flight_phase_for_validation = ap::FlightPhase::TAKEOFF_ROLL;
                         break;
-                    case FlightPhase::CRUISE:
-                        flight_phase_autopilot = autopilot::FlightPhase::CRUISE;
+                    case SensorReasonablenessBounds::FlightPhase::CLIMB:
+                        flight_phase_for_validation = ap::FlightPhase::CLIMB;
                         break;
-                    case FlightPhase::DESCENT:
-                        flight_phase_autopilot = autopilot::FlightPhase::DESCENT;
+                    case SensorReasonablenessBounds::FlightPhase::CRUISE:
+                        flight_phase_for_validation = ap::FlightPhase::CRUISE;
                         break;
-                    case FlightPhase::APPROACH:
-                        flight_phase_autopilot = autopilot::FlightPhase::APPROACH;
+                    case SensorReasonablenessBounds::FlightPhase::DESCENT:
+                        flight_phase_for_validation = ap::FlightPhase::DESCENT;
                         break;
-                    case FlightPhase::LANDING:
-                    case FlightPhase::ROLLOUT:
-                        flight_phase_autopilot = autopilot::FlightPhase::LANDING;
+                    case SensorReasonablenessBounds::FlightPhase::APPROACH:
+                        flight_phase_for_validation = ap::FlightPhase::APPROACH;
                         break;
-                    case FlightPhase::EMERGENCY:
-                        flight_phase_autopilot = autopilot::FlightPhase::GO_AROUND;
+                    case SensorReasonablenessBounds::FlightPhase::LANDING:
+                        flight_phase_for_validation = ap::FlightPhase::LANDING;
+                        break;
+                    case SensorReasonablenessBounds::FlightPhase::GO_AROUND:
+                        flight_phase_for_validation = ap::FlightPhase::EMERGENCY;
                         break;
                 }
 
                 // Perform cross-sensor validation
-                auto crossValidationResult = performCrossSensorValidation(flight_phase_autopilot);
+                auto crossValidationResult = performCrossSensorValidation(flight_phase_for_validation);
 
                 // Log critical alerts
                 for (const auto& alert : crossValidationResult.criticalAlerts) {
-                    AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACES,
+                    AP_LOG_CRITICAL_FMT(Subsystem::SENSOR_INTERFACE,
                                    "Cross-sensor validation alert: %s", alert.c_str());
                 }
 
@@ -1722,7 +1724,7 @@ bool SensorInterface::generateSensorTimingComplianceReport(const std::string& fi
     bool report_generated = sensor_timing_validator.generateComplianceReport(filename);
 
     if (report_generated) {
-        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+        AP_LOG_INFO_FMT(Subsystem::SENSOR_INTERFACE,
                    "Generated sensor timing compliance report: %s", filename.c_str());
 
         // Also export detailed timing data for analysis
@@ -1732,31 +1734,31 @@ bool SensorInterface::generateSensorTimingComplianceReport(const std::string& fi
         // Get system health for summary
         auto health = sensor_timing_validator.getSystemHealth();
 
-        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
                    "Sensor Timing Compliance Summary:");
-        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+        AP_LOG_INFO_FMT(Subsystem::SENSOR_INTERFACE,
                    " - Overall Compliant: %s", health.overall_compliant ? "YES" : "NO");
-        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+        AP_LOG_INFO_FMT(Subsystem::SENSOR_INTERFACE,
                    " - System Min Rate: %.1f Hz (required: %.1f Hz)",
                    health.system_min_rate_hz, SensorTimingValidation::MIN_SENSOR_UPDATE_RATE_HZ);
-        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+        AP_LOG_INFO_FMT(Subsystem::SENSOR_INTERFACE,
                    " - System Max Latency: %.1f ms (limit: %.1f ms)",
                    health.system_max_latency_ms, SensorTimingValidation::MAX_PIPELINE_LATENCY_MS);
-        AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+        AP_LOG_INFO_FMT(Subsystem::SENSOR_INTERFACE,
                    " - Total Violations: Rate=%d, Latency=%d, Loop=%d",
                    health.total_rate_violations, health.total_latency_violations,
                    health.total_loop_delay_violations);
 
         // Check certification status
         if (health.overall_compliant) {
-            AP_LOG_INFO(Subsystem::SENSOR_INTERFACES,
+            AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
                        "DO-178C DAL A Timing Requirements: PASS");
         } else {
-            AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACES,
+            AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACE,
                            "DO-178C DAL A Timing Requirements: FAIL - Not compliant for certification");
         }
     } else {
-        AP_LOG_ERROR(Subsystem::SENSOR_INTERFACES,
+        AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE,
                     "Failed to generate sensor timing compliance report");
     }
 
@@ -1799,13 +1801,13 @@ bool SensorInterface::isSensorTimingCompliant() const {
     bool system_compliant = sensor_timing_validator.isSystemCompliant();
 
     if (!system_compliant) {
-        AP_LOG_WARNING(Subsystem::SENSOR_INTERFACES,
+        AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
                       "Sensor timing not compliant with DO-178C requirements");
 
         // Get recent violations for diagnostics
         auto violations = sensor_timing_validator.getRecentViolations("", 10);
         for (const auto& violation : violations) {
-            AP_LOG_WARNING(Subsystem::SENSOR_INTERFACES,
+            AP_LOG_WARNING_FMT(Subsystem::SENSOR_INTERFACE,
                           "Recent violation: %s sensor %s - %s: %.2f ms (required: %.2f ms)",
                           violation.sensor_id.c_str(), violation.violation_type.c_str(),
                           violation.critical ? "CRITICAL" : "WARNING",
@@ -1830,15 +1832,31 @@ public:
     SensorAdapter(ap::Sensor* sensor, const std::string& type)
         : sensor_(sensor), type_(type) {}
 
+    StatusCode initialize() override {
+        return sensor_->initialize();
+    }
+
+    StatusCode read() override {
+        return sensor_->read();
+    }
+
+    bool isValid() const override {
+        return sensor_->isValid();
+    }
+
     std::string getName() const override {
         return sensor_->getName();
+    }
+
+    std::chrono::steady_clock::time_point getLastUpdateTime() const override {
+        return sensor_->getLastUpdateTime();
     }
 
     std::string getType() const {
         return type_;
     }
 
-    autopilot::SensorData getSensorData() const override {
+    autopilot::SensorData getSensorData() const {
         autopilot::SensorData data;
         data.timestamp = sensor_->getLastUpdateTime();
         data.valid = sensor_->isValid();
@@ -1855,18 +1873,18 @@ public:
         } else if (auto inertial = dynamic_cast<InertialSensor*>(sensor_)) {
             auto attitude = inertial->getAttitude();
             if (type_ == "pitch") {
-                data.value = attitude.pitch_deg;
+                data.value = attitude.pitch;
             } else if (type_ == "roll") {
-                data.value = attitude.roll_deg;
+                data.value = attitude.roll;
             } else if (type_ == "yaw") {
-                data.value = attitude.yaw_deg;
+                data.value = attitude.yaw;
             }
         }
 
-        // Signal quality and noise level would need to be extracted from sensor-specific interfaces
+        // Signal quality and noise level would need to be extracted from sensor specific interfaces
         data.signalQuality = data.valid ? 0.9 : 0.0;
-        data.noiseLevel = 0.01; // Default low noise
-        data.updateRate = 50.0; // 50Hz default
+        data.noiseLevel = 0.01;
+        data.updateRate = 50.0;
 
         return data;
     }
@@ -1893,6 +1911,10 @@ SensorInterface::createSensorAdapter(Sensor* sensor) const {
     }
 
     return std::make_shared<SensorAdapter>(sensor, type);
+}
+
+StatusCode SensorInterface::initializeCrossSensorValidation() {
+    return initializeCrossSensorValidation(CrossSensorValidationConfig{});
 }
 
 StatusCode SensorInterface::initializeCrossSensorValidation(const CrossSensorValidationConfig& config) {

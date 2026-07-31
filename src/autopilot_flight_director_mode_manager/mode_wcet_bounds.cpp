@@ -59,7 +59,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         0.1 * 1e6,   // 0.1ms transition in
         0.1 * 1e6,   // 0.1ms transition out
         0.25 * 1e6,  // 0.25ms total cycle
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-01",
         {"FR-AFDM-01", "FR-AFDM-06"},
         false, 0.0, config_.default_safety_margin, ""
@@ -78,7 +78,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.0 * 1e6,   // 1.0ms transition in
         0.8 * 1e6,   // 0.8ms transition out
         4.4 * 1e6,   // 4.4ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-FCC-04",
         {"FR-FCC-04", "PR-FCC-03", "FR-AFDM-03", "DR-AFDM-01"},
         false, 0.0, config_.default_safety_margin, ""
@@ -97,7 +97,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.0 * 1e6,   // 1.0ms transition in
         0.8 * 1e6,   // 0.8ms transition out
         3.8 * 1e6,   // 3.8ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-FCC-04",
         {"FR-FCC-04", "PR-FCC-04", "FR-AFDM-03", "DR-AFDM-01"},
         false, 0.0, config_.default_safety_margin, ""
@@ -116,7 +116,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.5 * 1e6,   // 1.5ms transition in
         1.2 * 1e6,   // 1.2ms transition out
         7.9 * 1e6,   // 7.9ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-FCC-04",
         {"FR-FCC-04", "FR-AFDM-03", "FR-AFDM-04", "SR-AFDM-01"},
         false, 0.0, config_.default_safety_margin, ""
@@ -135,7 +135,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.0 * 1e6,   // 1.0ms transition in (fast)
         0.8 * 1e6,   // 0.8ms transition out
         5.5 * 1e6,   // 5.5ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_A,  // DAL A for safety critical
+        DesignAssuranceLevel::DAL_A,  // DAL A for safety critical
         "FR-AFDM-04",
         {"FR-FCC-04", "FR-AFDM-04", "SR-AFDM-01", "PR-FEP-01"},
         false, 0.0, config_.default_safety_margin, ""
@@ -154,7 +154,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.0 * 1e6,   // 1.0ms transition in
         0.8 * 1e6,   // 0.8ms transition out
         4.4 * 1e6,   // 4.4ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-04",
         {"FR-AFDM-04", "DR-AFDM-01", "PR-FCC-03"},
         false, 0.0, config_.default_safety_margin, ""
@@ -173,7 +173,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.0 * 1e6,   // 1.0ms transition in
         0.8 * 1e6,   // 0.8ms transition out
         4.4 * 1e6,   // 4.4ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-04",
         {"FR-AFDM-04", "DR-AFDM-01", "PR-FCC-03"},
         false, 0.0, config_.default_safety_margin, ""
@@ -192,7 +192,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.2 * 1e6,   // 1.2ms transition in
         1.0 * 1e6,   // 1.0ms transition out
         5.5 * 1e6,   // 5.5ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-02",
         {"FR-AFDM-02", "IR-AFDM-04", "FR-AFDM-03"},
         false, 0.0, config_.default_safety_margin, ""
@@ -211,7 +211,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.5 * 1e6,   // 1.5ms transition in
         1.2 * 1e6,   // 1.2ms transition out
         6.7 * 1e6,   // 6.7ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-02",
         {"FR-AFDM-02", "IR-AFDM-04", "FR-AFDM-03"},
         false, 0.0, config_.default_safety_margin, ""
@@ -230,7 +230,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.8 * 1e6,   // 1.8ms transition in
         1.5 * 1e6,   // 1.5ms transition out
         8.6 * 1e6,   // 8.6ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-02",
         {"FR-AFDM-02", "IR-AFDM-04", "FR-AFDM-03"},
         false, 0.0, config_.default_safety_margin, ""
@@ -249,7 +249,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.5 * 1e6,   // 1.5ms transition in
         1.2 * 1e6,   // 1.2ms transition out
         7.8 * 1e6,   // 7.8ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-04",
         {"FR-AFDM-02", "FR-AFDM-04", "IR-AFDM-04"},
         false, 0.0, config_.default_safety_margin, ""
@@ -268,7 +268,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.5 * 1e6,   // 1.5ms transition in
         1.2 * 1e6,   // 1.2ms transition out
         8.2 * 1e6,   // 8.2ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-04",
         {"FR-AFDM-02", "FR-AFDM-04", "IR-AFDM-04"},
         false, 0.0, config_.default_safety_margin, ""
@@ -287,7 +287,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         2.0 * 1e6,   // 2.0ms transition in
         1.5 * 1e6,   // 1.5ms transition out
         10.0 * 1e6,  // 10.0ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_A,  // DAL A for autoland
+        DesignAssuranceLevel::DAL_A,  // DAL A for autoland
         "FR-FCC-04",
         {"FR-FCC-04", "SR-FCC-01", "PR-FCC-01", "DR-FCC-02"},
         false, 0.0, config_.default_safety_margin, ""
@@ -306,7 +306,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.5 * 1e6,   // 1.5ms transition in
         1.2 * 1e6,   // 1.2ms transition out
         8.0 * 1e6,   // 8.0ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FR-FCC-04",
         {"FR-FCC-04", "SR-FCC-01", "PR-FCC-01"},
         false, 0.0, config_.default_safety_margin, ""
@@ -325,7 +325,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.2 * 1e6,   // 1.2ms transition in
         1.0 * 1e6,   // 1.0ms transition out
         6.5 * 1e6,   // 6.5ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-FCC-04",
         {"FR-FCC-04", "SR-FCC-01"},
         false, 0.0, config_.default_safety_margin, ""
@@ -344,7 +344,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         0.6 * 1e6,   // 0.6ms transition in (fast)
         0.5 * 1e6,   // 0.5ms transition out
         4.0 * 1e6,   // 4.0ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_A,  // DAL A emergency
+        DesignAssuranceLevel::DAL_A,  // DAL A emergency
         "FR-FEP-05",
         {"FR-FEP-05", "SR-FEP-01", "PR-FEP-01"},
         false, 0.0, config_.default_safety_margin, ""
@@ -363,7 +363,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         0.4 * 1e6,   // 0.4ms transition in (immediate)
         0.3 * 1e6,   // 0.3ms transition out
         3.0 * 1e6,   // 3.0ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_A,  // DAL A windshear escape
+        DesignAssuranceLevel::DAL_A,  // DAL A windshear escape
         "FR-FEP-05",
         {"FR-FEP-05", "SR-FEP-01", "PR-FEP-01", "FR-FEP-06"},
         false, 0.0, config_.default_safety_margin, ""
@@ -382,7 +382,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.0 * 1e6,   // 1.0ms transition in
         0.8 * 1e6,   // 0.8ms transition out
         3.8 * 1e6,   // 3.8ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-FCC-04",
         {"FR-FCC-04", "FR-AFDM-03"},
         false, 0.0, config_.default_safety_margin, ""
@@ -401,7 +401,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.2 * 1e6,   // 1.2ms transition in
         1.0 * 1e6,   // 1.0ms transition out
         5.1 * 1e6,   // 5.1ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-FCC-04",
         {"FR-FCC-04", "FR-AFDM-03", "FR-AFDM-04"},
         false, 0.0, config_.default_safety_margin, ""
@@ -420,7 +420,7 @@ void ModeWCETBoundsSpecification::registerDefaultModeBounds() {
         1.0 * 1e6,   // 1.0ms transition in
         0.8 * 1e6,   // 0.8ms transition out
         4.2 * 1e6,   // 4.2ms total cycle contribution
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-02",
         {"FR-AFDM-02", "IR-AFDM-04"},
         false, 0.0, config_.default_safety_margin, ""
@@ -439,7 +439,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         0.8 * 1e6,   // 0.8ms control law handover
         0.2 * 1e6,   // 0.2ms annunciation
         1.7 * 1e6,   // 1.7ms total
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-04",
         false, 0.0
     });
@@ -453,7 +453,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         0.8 * 1e6,
         0.2 * 1e6,
         1.7 * 1e6,
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-04",
         false, 0.0
     });
@@ -467,7 +467,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         0.6 * 1e6,   // 0.6ms control law handover (fast)
         0.15 * 1e6,  // 0.15ms annunciation
         1.25 * 1e6,  // 1.25ms total (fast for safety)
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FR-AFDM-04",
         false, 0.0
     });
@@ -481,7 +481,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         0.6 * 1e6,
         0.15 * 1e6,
         1.25 * 1e6,
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FR-AFDM-04",
         false, 0.0
     });
@@ -495,7 +495,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         0.6 * 1e6,
         0.15 * 1e6,
         1.25 * 1e6,
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FR-AFDM-04",
         false, 0.0
     });
@@ -513,7 +513,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
                 0.4 * 1e6,   // 0.4ms control law handover
                 0.1 * 1e6,   // 0.1ms annunciation
                 0.75 * 1e6,  // 0.75ms total (emergency speed)
-                DevelopmentAssuranceLevel::DAL_A,
+                DesignAssuranceLevel::DAL_A,
                 "FR-FEP-05",
                 false, 0.0
             });
@@ -533,7 +533,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
                 0.5 * 1e6,
                 0.1 * 1e6,
                 0.95 * 1e6,
-                DevelopmentAssuranceLevel::DAL_A,
+                DesignAssuranceLevel::DAL_A,
                 "FR-FEP-05",
                 false, 0.0
             });
@@ -549,7 +549,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         1.0 * 1e6,
         0.25 * 1e6,
         2.15 * 1e6,
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-AFDM-04",
         false, 0.0
     });
@@ -563,7 +563,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         1.2 * 1e6,
         0.25 * 1e6,
         2.55 * 1e6,
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FR-FCC-04",
         false, 0.0
     });
@@ -577,7 +577,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         1.0 * 1e6,
         0.2 * 1e6,
         2.1 * 1e6,
-        DevelopmentAssuranceLevel::DAL_A,
+        DesignAssuranceLevel::DAL_A,
         "FR-FCC-04",
         false, 0.0
     });
@@ -591,7 +591,7 @@ void ModeWCETBoundsSpecification::registerDefaultTransitionBounds() {
         0.8 * 1e6,
         0.2 * 1e6,
         1.7 * 1e6,
-        DevelopmentAssuranceLevel::DAL_B,
+        DesignAssuranceLevel::DAL_B,
         "FR-FCC-04",
         false, 0.0
     });
@@ -969,7 +969,7 @@ StatusCode ModeWCETBoundsSpecification::generateCertificationEvidence(
     for (const auto& pair : mode_bounds_) {
         const auto& bound = pair.second;
         file << "    <ModeBound mode=\"" << bound.mode_name << "\">\n";
-        file << "      <DAL>" << (bound.dal == DevelopmentAssuranceLevel::DAL_A ? "A" : "B")
+        file << "      <DAL>" << (bound.dal == DesignAssuranceLevel::DAL_A ? "A" : "B")
              << "</DAL>\n";
         file << "      <RequirementID>" << bound.requirement_id << "</RequirementID>\n";
         file << "      <ModeProcessingWCET_ms>"
@@ -1005,7 +1005,7 @@ StatusCode ModeWCETBoundsSpecification::generateCertificationEvidence(
         file << "    <TransitionBound id=\"" << bound.transition_id << "\">\n";
         file << "      <FromMode>" << getModeNameString(bound.from_mode) << "</FromMode>\n";
         file << "      <ToMode>" << getModeNameString(bound.to_mode) << "</ToMode>\n";
-        file << "      <DAL>" << (bound.dal == DevelopmentAssuranceLevel::DAL_A ? "A" : "B")
+        file << "      <DAL>" << (bound.dal == DesignAssuranceLevel::DAL_A ? "A" : "B")
              << "</DAL>\n";
         file << "      <ValidationWCET_ms>"
              << std::fixed << std::setprecision(3) << (bound.validation_check_wcet_ns / 1e6)
@@ -1050,7 +1050,7 @@ StatusCode ModeWCETBoundsSpecification::generateRequirementsTraceability(
         const auto& bound = pair.second;
         file << "| " << bound.mode_name << " | "
              << std::fixed << std::setprecision(2) << (bound.total_mode_cycle_wcet_ns / 1e6)
-             << " | " << (bound.dal == DevelopmentAssuranceLevel::DAL_A ? "A" : "B")
+             << " | " << (bound.dal == DesignAssuranceLevel::DAL_A ? "A" : "B")
              << " | " << bound.requirement_id << " | ";
 
         for (size_t i = 0; i < bound.traced_requirements.size(); ++i) {
@@ -1068,7 +1068,7 @@ StatusCode ModeWCETBoundsSpecification::generateRequirementsTraceability(
         const auto& bound = pair.second;
         file << "| " << bound.transition_id << " | "
              << std::fixed << std::setprecision(2) << (bound.total_transition_wcet_ns / 1e6)
-             << " | " << (bound.dal == DevelopmentAssuranceLevel::DAL_A ? "A" : "B")
+             << " | " << (bound.dal == DesignAssuranceLevel::DAL_A ? "A" : "B")
              << " | " << bound.requirement_id << " |\n";
     }
 
@@ -1149,7 +1149,7 @@ std::string ModeWCETBoundsSpecification::getModeNameString(AutopilotMode mode) c
     }
 }
 
-DevelopmentAssuranceLevel ModeWCETBoundsSpecification::getModeDAL(AutopilotMode mode) const {
+DesignAssuranceLevel ModeWCETBoundsSpecification::getModeDAL(AutopilotMode mode) const {
     // DAL A for safety critical modes per SR-FEP-01, SR-AFDM-01
     switch (mode) {
         case AutopilotMode::GO_AROUND:
@@ -1157,18 +1157,18 @@ DevelopmentAssuranceLevel ModeWCETBoundsSpecification::getModeDAL(AutopilotMode 
         case AutopilotMode::LANDING:
         case AutopilotMode::EMERGENCY_DESCENT:
         case AutopilotMode::WINDSHEAR_ESCAPE:
-            return DevelopmentAssuranceLevel::DAL_A;
+            return DesignAssuranceLevel::DAL_A;
         default:
-            return DevelopmentAssuranceLevel::DAL_B;
+            return DesignAssuranceLevel::DAL_B;
     }
 }
 
 double ModeWCETBoundsSpecification::applyWCETSafetyMargin(
     double base_wcet_ns,
-    DevelopmentAssuranceLevel dal) const {
+    DesignAssuranceLevel dal) const {
     // Apply higher safety margin for DAL A per DO-178C guidelines
     double margin = config_.default_safety_margin;
-    if (dal == DevelopmentAssuranceLevel::DAL_A) {
+    if (dal == DesignAssuranceLevel::DAL_A) {
         margin = std::max(margin, 0.25);  // At least 25% margin for DAL A
     }
     return base_wcet_ns * (1.0 + margin);

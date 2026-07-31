@@ -7,6 +7,8 @@
 #include <iomanip>
 #include <ctime>
 #include <filesystem>
+#include <thread>
+#include <chrono>
 
 namespace ap {
 namespace certification {
@@ -411,7 +413,7 @@ void RequirementsTraceabilityManager::addTestCase(const std::string& test_id,
 }
 
 void RequirementsTraceabilityManager::recordTestResult(const std::string& test_id, 
-                                                      const CertificationTestResult& result) {
+                                                      const FrameworkCertificationTestResult& result) {
     m_test_results[test_id] = result;
 }
 
@@ -452,11 +454,11 @@ std::string RequirementsTraceabilityManager::generateTraceabilityMatrix() const 
         
         std::string dal_str;
         switch (req.dal) {
-            case DesignAssuranceLevel::A: dal_str = "A"; break;
-            case DesignAssuranceLevel::B: dal_str = "B"; break;
-            case DesignAssuranceLevel::C: dal_str = "C"; break;
-            case DesignAssuranceLevel::D: dal_str = "D"; break;
-            case DesignAssuranceLevel::E: dal_str = "E"; break;
+            case DesignAssuranceLevel::DAL_A: dal_str = "A"; break;
+            case DesignAssuranceLevel::DAL_B: dal_str = "B"; break;
+            case DesignAssuranceLevel::DAL_C: dal_str = "C"; break;
+            case DesignAssuranceLevel::DAL_D: dal_str = "D"; break;
+            case DesignAssuranceLevel::DAL_E: dal_str = "E"; break;
         }
         
         std::string test_cases_str;
@@ -625,7 +627,7 @@ void AutomatedTestHarness::addTestConfiguration(const TestConfiguration& config)
 }
 
 void AutomatedTestHarness::setTestExecutor(const std::string& test_id, 
-                                          std::function<CertificationTestResult(const TestConfiguration&, TestExecutionContext&)> executor) {
+                                          std::function<FrameworkCertificationTestResult(const TestConfiguration&, TestExecutionContext&)> executor) {
     m_test_executors[test_id] = executor;
 }
 
@@ -634,7 +636,7 @@ void AutomatedTestHarness::runAllTests() {
     
     for (const auto& config_pair : m_test_configs) {
         const auto& test_id = config_pair.first;
-        CertificationTestResult result = executeTest(test_id);
+        FrameworkCertificationTestResult result = executeTest(test_id);
         m_test_results.push_back(result);
     }
 }
@@ -647,7 +649,7 @@ void AutomatedTestHarness::runTestsByCategory(TestCategory category) {
         const auto& config = config_pair.second;
         
         if (config.category == category) {
-            CertificationTestResult result = executeTest(test_id);
+            FrameworkCertificationTestResult result = executeTest(test_id);
             m_test_results.push_back(result);
         }
     }
@@ -661,7 +663,7 @@ void AutomatedTestHarness::runTestsByComponent(const std::string& component) {
         const auto& config = config_pair.second;
         
         if (config.component == component) {
-            CertificationTestResult result = executeTest(test_id);
+            FrameworkCertificationTestResult result = executeTest(test_id);
             m_test_results.push_back(result);
         }
     }
@@ -675,18 +677,18 @@ void AutomatedTestHarness::runTestsByDAL(DesignAssuranceLevel dal) {
         const auto& config = config_pair.second;
         
         if (config.dal == dal) {
-            CertificationTestResult result = executeTest(test_id);
+            FrameworkCertificationTestResult result = executeTest(test_id);
             m_test_results.push_back(result);
         }
     }
 }
 
-std::vector<CertificationTestResult> AutomatedTestHarness::getTestResults() const {
+std::vector<FrameworkCertificationTestResult> AutomatedTestHarness::getTestResults() const {
     return m_test_results;
 }
 
-std::vector<CertificationTestResult> AutomatedTestHarness::getFailedTests() const {
-    std::vector<CertificationTestResult> failed;
+std::vector<FrameworkCertificationTestResult> AutomatedTestHarness::getFailedTests() const {
+    std::vector<FrameworkCertificationTestResult> failed;
     for (const auto& result : m_test_results) {
         if (!result.pass) {
             failed.push_back(result);
@@ -704,13 +706,13 @@ std::string AutomatedTestHarness::generateTestReport() const {
     ss << std::string(22, '-') << "\n";
     ss << "Total Tests: " << m_test_results.size() << "\n";
     int passed = std::count_if(m_test_results.begin(), m_test_results.end(),
-                              [](const CertificationTestResult& result) { return result.pass; });
+                              [](const FrameworkCertificationTestResult& result) { return result.pass; });
     int failed = m_test_results.size() - passed;
     ss << "Passed: " << passed << " (" << (m_test_results.size() > 0 ? (passed * 100.0 / m_test_results.size()) : 0.0) << "%)\n";
     ss << "Failed: " << failed << " (" << (m_test_results.size() > 0 ? (failed * 100.0 / m_test_results.size()) : 0.0) << "%)\n\n";
     
     // Results by category
-    std::map<TestCategory, std::vector<CertificationTestResult>> results_by_category;
+    std::map<TestCategory, std::vector<FrameworkCertificationTestResult>> results_by_category;
     for (const auto& result : m_test_results) {
         results_by_category[result.category].push_back(result);
     }
@@ -733,7 +735,7 @@ std::string AutomatedTestHarness::generateTestReport() const {
         }
         
         int category_passed = std::count_if(results.begin(), results.end(),
-                                          [](const CertificationTestResult& result) { return result.pass; });
+                                          [](const FrameworkCertificationTestResult& result) { return result.pass; });
         ss << category_name << ": " << category_passed << "/" << results.size() 
            << " (" << (results.size() > 0 ? (category_passed * 100.0 / results.size()) : 0.0) << "%)\n";
     }
@@ -743,19 +745,19 @@ std::string AutomatedTestHarness::generateTestReport() const {
 
 bool AutomatedTestHarness::allTestsPassed() const {
     return std::all_of(m_test_results.begin(), m_test_results.end(),
-                      [](const CertificationTestResult& result) { return result.pass; });
+                      [](const FrameworkCertificationTestResult& result) { return result.pass; });
 }
 
 double AutomatedTestHarness::getOverallPassRate() const {
     if (m_test_results.empty()) return 0.0;
     
     int passed = std::count_if(m_test_results.begin(), m_test_results.end(),
-                              [](const CertificationTestResult& result) { return result.pass; });
+                              [](const FrameworkCertificationTestResult& result) { return result.pass; });
     return (passed * 100.0) / m_test_results.size();
 }
 
-CertificationTestResult AutomatedTestHarness::executeTest(const std::string& test_id) {
-    CertificationTestResult result;
+FrameworkCertificationTestResult AutomatedTestHarness::executeTest(const std::string& test_id) {
+    FrameworkCertificationTestResult result;
     result.test_id = test_id;
     result.pass = false;
     
@@ -966,7 +968,7 @@ void CertificationTestFramework::registerFCCTests() {
     fcc_cycle_config.test_id = "FCC_CYCLE_TIME_TEST";
     fcc_cycle_config.component = "FCC";
     fcc_cycle_config.category = TestCategory::PERFORMANCE_TEST;
-    fcc_cycle_config.dal = DesignAssuranceLevel::A;
+    fcc_cycle_config.dal = DesignAssuranceLevel::DAL_A;
     fcc_cycle_config.requirement_ids = {"FCC-TIMING-001"};
     fcc_cycle_config.requires_fault_injection = false;
     fcc_cycle_config.max_execution_time_ms = 20;
@@ -983,7 +985,7 @@ void CertificationTestFramework::registerFCCTests() {
     fcc_fault_config.test_id = "FCC_FAULT_DETECTION_TEST";
     fcc_fault_config.component = "FCC";
     fcc_fault_config.category = TestCategory::SAFETY_TEST;
-    fcc_fault_config.dal = DesignAssuranceLevel::A;
+    fcc_fault_config.dal = DesignAssuranceLevel::DAL_A;
     fcc_fault_config.requirement_ids = {"FCC-SAFETY-002"};
     fcc_fault_config.requires_fault_injection = true;
     fcc_fault_config.fault_types = {FaultType::SENSOR_FAILURE, FaultType::COMMUNICATION_LOSS};
@@ -1003,7 +1005,7 @@ void CertificationTestFramework::registerAFDTests() {
     afd_mode_config.test_id = "AFD_MODE_TRANSITION_TEST";
     afd_mode_config.component = "AFD";
     afd_mode_config.category = TestCategory::INTEGRATION_TEST;
-    afd_mode_config.dal = DesignAssuranceLevel::B;
+    afd_mode_config.dal = DesignAssuranceLevel::DAL_B;
     afd_mode_config.requirement_ids = {"AFD-TIMING-001", "AFD-SAFETY-001"};
     afd_mode_config.requires_fault_injection = false;
     afd_mode_config.max_execution_time_ms = 1000;
@@ -1022,7 +1024,7 @@ void CertificationTestFramework::registerSensorTests() {
     sensor_validation_config.test_id = "SENSOR_VALIDATION_TEST";
     sensor_validation_config.component = "SENSOR";
     sensor_validation_config.category = TestCategory::ROBUSTNESS_TEST;
-    sensor_validation_config.dal = DesignAssuranceLevel::B;
+    sensor_validation_config.dal = DesignAssuranceLevel::DAL_B;
     sensor_validation_config.requirement_ids = {"SENSOR-TIMING-002"};
     sensor_validation_config.requires_fault_injection = true;
     sensor_validation_config.fault_types = {FaultType::SENSOR_FAILURE};
@@ -1042,7 +1044,7 @@ void CertificationTestFramework::registerFEPTests() {
     fep_intervention_config.test_id = "FEP_INTERVENTION_TEST";
     fep_intervention_config.component = "FEP";
     fep_intervention_config.category = TestCategory::SAFETY_TEST;
-    fep_intervention_config.dal = DesignAssuranceLevel::A;
+    fep_intervention_config.dal = DesignAssuranceLevel::DAL_A;
     fep_intervention_config.requirement_ids = {"FEP-TIMING-001", "FEP-SAFETY-001"};
     fep_intervention_config.requires_fault_injection = false;
     fep_intervention_config.max_execution_time_ms = 200;
@@ -1061,7 +1063,7 @@ void CertificationTestFramework::registerStallProtectionTests() {
     stall_detection_config.test_id = "STALL_DETECTION_TEST";
     stall_detection_config.component = "STALL";
     stall_detection_config.category = TestCategory::SAFETY_TEST;
-    stall_detection_config.dal = DesignAssuranceLevel::A;
+    stall_detection_config.dal = DesignAssuranceLevel::DAL_A;
     stall_detection_config.requirement_ids = {"STALL-SAFETY-001", "STALL-TIMING-001"};
     stall_detection_config.requires_fault_injection = true;
     stall_detection_config.fault_types = {FaultType::SENSOR_FAILURE};
@@ -1262,46 +1264,46 @@ void CertificationTestFramework::setupDefaultRequirements() {
     // FCC Requirements
     m_traceability_manager.addRequirement("FCC-TIMING-001", 
         "FCC cycle time shall not exceed 20ms", 
-        DesignAssuranceLevel::A, "FCC");
+        DesignAssuranceLevel::DAL_A, "FCC");
     m_traceability_manager.addRequirement("FCC-SAFETY-002", 
         "FCC shall detect faults within 100ms", 
-        DesignAssuranceLevel::A, "FCC");
+        DesignAssuranceLevel::DAL_A, "FCC");
     
     // AFD Requirements
     m_traceability_manager.addRequirement("AFD-TIMING-001", 
         "AFD mode transitions shall complete within 1000ms", 
-        DesignAssuranceLevel::B, "AFD");
+        DesignAssuranceLevel::DAL_B, "AFD");
     m_traceability_manager.addRequirement("AFD-SAFETY-001", 
         "AFD shall prevent mode confusion", 
-        DesignAssuranceLevel::B, "AFD");
+        DesignAssuranceLevel::DAL_B, "AFD");
     
     // Sensor Requirements
     m_traceability_manager.addRequirement("SENSOR-TIMING-002", 
         "Sensor validation shall complete within 200ms", 
-        DesignAssuranceLevel::B, "SENSOR");
+        DesignAssuranceLevel::DAL_B, "SENSOR");
     
     // FEP Requirements
     m_traceability_manager.addRequirement("FEP-TIMING-001", 
         "FEP intervention shall occur within 200ms", 
-        DesignAssuranceLevel::A, "FEP");
+        DesignAssuranceLevel::DAL_A, "FEP");
     m_traceability_manager.addRequirement("FEP-SAFETY-001", 
         "FEP shall prevent envelope exceedances", 
-        DesignAssuranceLevel::A, "FEP");
+        DesignAssuranceLevel::DAL_A, "FEP");
     
     // Stall Protection Requirements
     m_traceability_manager.addRequirement("STALL-SAFETY-001", 
         "Stall detection shall have 5 knots margin", 
-        DesignAssuranceLevel::A, "STALL");
+        DesignAssuranceLevel::DAL_A, "STALL");
     m_traceability_manager.addRequirement("STALL-TIMING-001", 
         "Stall warning shall activate within 3000ms", 
-        DesignAssuranceLevel::A, "STALL");
+        DesignAssuranceLevel::DAL_A, "STALL");
     
     // Add performance requirements
-    m_performance_framework.addTimingRequirement("FCC", "cycle", 20, DesignAssuranceLevel::A, "FCC-TIMING-001");
-    m_performance_framework.addTimingRequirement("AFD", "mode_transition", 1000, DesignAssuranceLevel::B, "AFD-TIMING-001");
-    m_performance_framework.addTimingRequirement("SENSOR", "validation", 200, DesignAssuranceLevel::B, "SENSOR-TIMING-002");
-    m_performance_framework.addTimingRequirement("FEP", "intervention", 200, DesignAssuranceLevel::A, "FEP-TIMING-001");
-    m_performance_framework.addTimingRequirement("STALL", "warning", 3000, DesignAssuranceLevel::A, "STALL-TIMING-001");
+    m_performance_framework.addTimingRequirement("FCC", "cycle", 20, DesignAssuranceLevel::DAL_A, "FCC-TIMING-001");
+    m_performance_framework.addTimingRequirement("AFD", "mode_transition", 1000, DesignAssuranceLevel::DAL_B, "AFD-TIMING-001");
+    m_performance_framework.addTimingRequirement("SENSOR", "validation", 200, DesignAssuranceLevel::DAL_B, "SENSOR-TIMING-002");
+    m_performance_framework.addTimingRequirement("FEP", "intervention", 200, DesignAssuranceLevel::DAL_A, "FEP-TIMING-001");
+    m_performance_framework.addTimingRequirement("STALL", "warning", 3000, DesignAssuranceLevel::DAL_A, "STALL-TIMING-001");
 }
 
 void CertificationTestFramework::setupDefaultTestConfigurations() {
@@ -1328,8 +1330,8 @@ void CertificationTestFramework::setupDefaultTestConfigurations() {
 }
 
 // Component-specific test implementations
-CertificationTestResult CertificationTestFramework::executeFCCCycleTest(const TestConfiguration& config, TestExecutionContext& context) {
-    CertificationTestResult result;
+FrameworkCertificationTestResult CertificationTestFramework::executeFCCCycleTest(const TestConfiguration& config, TestExecutionContext& context) {
+    FrameworkCertificationTestResult result;
     result.test_id = config.test_id;
     result.component = config.component;
     result.category = config.category;
@@ -1370,8 +1372,8 @@ CertificationTestResult CertificationTestFramework::executeFCCCycleTest(const Te
     return result;
 }
 
-CertificationTestResult CertificationTestFramework::executeFCCFaultDetectionTest(const TestConfiguration& config, TestExecutionContext& context) {
-    CertificationTestResult result;
+FrameworkCertificationTestResult CertificationTestFramework::executeFCCFaultDetectionTest(const TestConfiguration& config, TestExecutionContext& context) {
+    FrameworkCertificationTestResult result;
     result.test_id = config.test_id;
     result.component = config.component;
     result.category = config.category;
@@ -1418,8 +1420,8 @@ CertificationTestResult CertificationTestFramework::executeFCCFaultDetectionTest
     return result;
 }
 
-CertificationTestResult CertificationTestFramework::executeAFDModeTransitionTest(const TestConfiguration& config, TestExecutionContext& context) {
-    CertificationTestResult result;
+FrameworkCertificationTestResult CertificationTestFramework::executeAFDModeTransitionTest(const TestConfiguration& config, TestExecutionContext& context) {
+    FrameworkCertificationTestResult result;
     result.test_id = config.test_id;
     result.component = config.component;
     result.category = config.category;
@@ -1458,8 +1460,8 @@ CertificationTestResult CertificationTestFramework::executeAFDModeTransitionTest
     return result;
 }
 
-CertificationTestResult CertificationTestFramework::executeSensorValidationTest(const TestConfiguration& config, TestExecutionContext& context) {
-    CertificationTestResult result;
+FrameworkCertificationTestResult CertificationTestFramework::executeSensorValidationTest(const TestConfiguration& config, TestExecutionContext& context) {
+    FrameworkCertificationTestResult result;
     result.test_id = config.test_id;
     result.component = config.component;
     result.category = config.category;
@@ -1508,8 +1510,8 @@ CertificationTestResult CertificationTestFramework::executeSensorValidationTest(
     return result;
 }
 
-CertificationTestResult CertificationTestFramework::executeFEPInterventionTest(const TestConfiguration& config, TestExecutionContext& context) {
-    CertificationTestResult result;
+FrameworkCertificationTestResult CertificationTestFramework::executeFEPInterventionTest(const TestConfiguration& config, TestExecutionContext& context) {
+    FrameworkCertificationTestResult result;
     result.test_id = config.test_id;
     result.component = config.component;
     result.category = config.category;
@@ -1548,8 +1550,8 @@ CertificationTestResult CertificationTestFramework::executeFEPInterventionTest(c
     return result;
 }
 
-CertificationTestResult CertificationTestFramework::executeStallDetectionTest(const TestConfiguration& config, TestExecutionContext& context) {
-    CertificationTestResult result;
+FrameworkCertificationTestResult CertificationTestFramework::executeStallDetectionTest(const TestConfiguration& config, TestExecutionContext& context) {
+    FrameworkCertificationTestResult result;
     result.test_id = config.test_id;
     result.component = config.component;
     result.category = config.category;

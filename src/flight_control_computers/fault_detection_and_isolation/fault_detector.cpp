@@ -1173,7 +1173,7 @@ StatusCode FaultDetector::runBuiltInTests() {
         all_tests_passed = false;
     }
     
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Built-in self-tests completed: " + 
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, std::string("Built-in self-tests completed: ") +
                (all_tests_passed ? "PASSED" : "FAILED"));
     
     return all_tests_passed ? StatusCode::OK : StatusCode::ERROR_SELF_TEST_FAILURE;

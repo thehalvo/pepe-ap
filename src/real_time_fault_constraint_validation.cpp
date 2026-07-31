@@ -30,7 +30,7 @@ void RealTimeFaultConstraintValidation::registerFaultRequirement(const FaultTimi
     std::lock_guard<std::mutex> lock(dataMutex_);
     faultRequirements_[requirement.requirementId] = requirement;
     
-    LOG_INFO("Registered fault timing requirement: " + requirement.requirementId + 
+    Logger::info("Registered fault timing requirement: " + requirement.requirementId + 
              " for " + requirement.componentName + "::" + requirement.functionName +
              " under " + faultConditionToString(requirement.faultCondition) +
              " (max: " + std::to_string(requirement.maxTimeMs) + "ms, " +
@@ -249,7 +249,7 @@ void RealTimeFaultConstraintValidation::checkFaultRequirement(FaultTimingMeasure
                 violation.degradationFactor = req.degradationFactor;
                 violation.dal = req.dal;
                 violation.description = req.description;
-                violation.critical = (req.dal == DevelopmentAssuranceLevel::A);
+                violation.critical = (req.dal == DesignAssuranceLevel::DAL_A);
                 violation.cascadingFailure = isCriticalFaultCombination(measurement.simultaneousFaults);
                 
                 measurement.violationReason = "Fault timing violation: " + 
@@ -309,7 +309,7 @@ void RealTimeFaultConstraintValidation::reportFaultViolation(const FaultTimingVi
     std::string severity = violation.critical ? "CRITICAL" : "WARNING";
     std::string cascading = violation.cascadingFailure ? " [CASCADING]" : "";
     
-    LOG_ERROR("FAULT TIMING VIOLATION [" + severity + "]" + cascading + " " + 
+    Logger::error("FAULT TIMING VIOLATION [" + severity + "]" + cascading + " " + 
               violation.requirementId + ": " + violation.componentName + "::" + 
               violation.functionName + " took " + std::to_string(violation.measuredTimeMs) + 
               "ms (limit: " + std::to_string(violation.requiredTimeMs) + 
@@ -373,7 +373,7 @@ RealTimeFaultConstraintValidation::getFaultTimingHealth() const {
 void RealTimeFaultConstraintValidation::generateFaultComplianceReport(const std::string& filename) const {
     std::ofstream report(filename);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open fault compliance report file: " + filename);
+        Logger::error("Failed to open fault compliance report file: " + filename);
         return;
     }
     
@@ -414,7 +414,7 @@ void RealTimeFaultConstraintValidation::generateFaultComplianceReport(const std:
     }
     
     report.close();
-    LOG_INFO("Fault timing compliance report generated: " + filename);
+    Logger::info("Fault timing compliance report generated: " + filename);
 }
 
 void RealTimeFaultConstraintValidation::cleanupOldFaultMeasurements() {
@@ -439,7 +439,7 @@ void RealTimeFaultConstraintValidation::FaultInjectionController::registerScenar
     std::lock_guard<std::mutex> lock(scenarioMutex_);
     scenarios_[scenario.scenarioId] = scenario;
     
-    LOG_INFO("Registered fault injection scenario: " + scenario.scenarioId + 
+    Logger::info("Registered fault injection scenario: " + scenario.scenarioId + 
              " (" + scenario.description + ")");
 }
 
@@ -449,7 +449,7 @@ void RealTimeFaultConstraintValidation::FaultInjectionController::activateScenar
     
     auto it = scenarios_.find(scenarioId);
     if (it == scenarios_.end()) {
-        LOG_ERROR("Unknown fault injection scenario: " + scenarioId);
+        Logger::error("Unknown fault injection scenario: " + scenarioId);
         return;
     }
     
@@ -457,7 +457,7 @@ void RealTimeFaultConstraintValidation::FaultInjectionController::activateScenar
     it->second.startTime = std::chrono::system_clock::now();
     activeScenariosByType_[it->second.faultType].push_back(scenarioId);
     
-    LOG_INFO("Activated fault injection scenario: " + scenarioId);
+    Logger::info("Activated fault injection scenario: " + scenarioId);
 }
 
 bool RealTimeFaultConstraintValidation::FaultInjectionController::isFaultActive(
@@ -493,7 +493,7 @@ RealTimeFaultConstraintValidation::getFaultInjectionController() {
 
 void RealTimeFaultConstraintValidation::enableFaultInjectionMode(bool enable) {
     faultInjectionModeEnabled_ = enable;
-    LOG_INFO("Fault injection mode " + std::string(enable ? "enabled" : "disabled"));
+    Logger::info("Fault injection mode " + std::string(enable ? "enabled" : "disabled"));
 }
 
 bool RealTimeFaultConstraintValidation::isFaultInjectionModeEnabled() const {
@@ -520,7 +520,7 @@ void FCCFaultTimingValidation::initialize() {
     sensorFailureReq.maxTimeMs = 24.0;           // 20% degradation allowed
     sensorFailureReq.normalMaxTimeMs = 20.0;
     sensorFailureReq.degradationFactor = 1.2;
-    sensorFailureReq.dal = DevelopmentAssuranceLevel::A;
+    sensorFailureReq.dal = DesignAssuranceLevel::DAL_A;
     sensorFailureReq.description = "FCC cycle time under sensor failure shall not exceed 24ms";
     sensorFailureReq.maxRecoveryTimeMs = 1000.0; // 1 second to recover
     sensorFailureReq.maxDetectionTimeMs = 100.0; // 100ms to detect sensor failure
@@ -536,7 +536,7 @@ void FCCFaultTimingValidation::initialize() {
     channelFailureReq.maxTimeMs = 26.0;          // 30% degradation allowed
     channelFailureReq.normalMaxTimeMs = 20.0;
     channelFailureReq.degradationFactor = 1.3;
-    channelFailureReq.dal = DevelopmentAssuranceLevel::A;
+    channelFailureReq.dal = DesignAssuranceLevel::DAL_A;
     channelFailureReq.description = "FCC cycle time under channel failure shall not exceed 26ms";
     channelFailureReq.maxRecoveryTimeMs = 500.0; // 500ms to failover
     channelFailureReq.maxDetectionTimeMs = 50.0; // 50ms to detect channel failure
@@ -552,14 +552,14 @@ void FCCFaultTimingValidation::initialize() {
     loopDelayFaultReq.maxTimeMs = 48.0;          // 20% degradation allowed
     loopDelayFaultReq.normalMaxTimeMs = 40.0;
     loopDelayFaultReq.degradationFactor = 1.2;
-    loopDelayFaultReq.dal = DevelopmentAssuranceLevel::A;
+    loopDelayFaultReq.dal = DesignAssuranceLevel::DAL_A;
     loopDelayFaultReq.description = "Total loop delay under fault shall not exceed 48ms";
     loopDelayFaultReq.maxRecoveryTimeMs = 1000.0;
     loopDelayFaultReq.maxDetectionTimeMs = 100.0;
     loopDelayFaultReq.enabled = true;
     validator.registerFaultRequirement(loopDelayFaultReq);
     
-    LOG_INFO("FCCFaultTimingValidation initialized with fault timing requirements");
+    Logger::info("FCCFaultTimingValidation initialized with fault timing requirements");
 }
 
 void FCCFaultTimingValidation::validateFaultCycleTime(double cycleTimeMs, 
@@ -570,7 +570,7 @@ void FCCFaultTimingValidation::validateFaultCycleTime(double cycleTimeMs,
     
     if (cycleTimeMs > limit) {
         faultViolations_++;
-        LOG_ERROR("FCC fault cycle time violation: " + std::to_string(cycleTimeMs) + 
+        Logger::error("FCC fault cycle time violation: " + std::to_string(cycleTimeMs) + 
                  "ms > " + std::to_string(limit) + "ms limit under " + 
                  RealTimeFaultConstraintValidation::getInstance().faultConditionToString(fault));
     }
@@ -602,7 +602,7 @@ void FEPFaultTimingValidation::initialize() {
     fepSensorFailureReq.maxTimeMs = 240.0;       // 20% degradation from 200ms
     fepSensorFailureReq.normalMaxTimeMs = 200.0;
     fepSensorFailureReq.degradationFactor = 1.2;
-    fepSensorFailureReq.dal = DevelopmentAssuranceLevel::A;
+    fepSensorFailureReq.dal = DesignAssuranceLevel::DAL_A;
     fepSensorFailureReq.description = "FEP intervention under sensor failure shall occur within 240ms";
     fepSensorFailureReq.maxRecoveryTimeMs = 2000.0; // 2 seconds to recover envelope protection
     fepSensorFailureReq.maxDetectionTimeMs = 50.0;  // 50ms to detect envelope violation
@@ -618,14 +618,14 @@ void FEPFaultTimingValidation::initialize() {
     fepOverloadReq.maxTimeMs = 300.0;            // 50% degradation allowed under high load
     fepOverloadReq.normalMaxTimeMs = 200.0;
     fepOverloadReq.degradationFactor = 1.5;
-    fepOverloadReq.dal = DevelopmentAssuranceLevel::A;
+    fepOverloadReq.dal = DesignAssuranceLevel::DAL_A;
     fepOverloadReq.description = "FEP intervention under processing overload shall occur within 300ms";
     fepOverloadReq.maxRecoveryTimeMs = 3000.0;   // 3 seconds to reduce processing load
     fepOverloadReq.maxDetectionTimeMs = 100.0;   // 100ms to detect overload condition
     fepOverloadReq.enabled = true;
     validator.registerFaultRequirement(fepOverloadReq);
     
-    LOG_INFO("FEPFaultTimingValidation initialized with fault timing requirements");
+    Logger::info("FEPFaultTimingValidation initialized with fault timing requirements");
 }
 
 void FEPFaultTimingValidation::validateFaultIntervention(const FEPFaultInterventionTiming& timing) {
@@ -634,13 +634,13 @@ void FEPFaultTimingValidation::validateFaultIntervention(const FEPFaultIntervent
     
     if (!timing.interventionCompliant) {
         faultInterventionViolations_++;
-        LOG_ERROR("FEP fault intervention timing violation: " + 
+        Logger::error("FEP fault intervention timing violation: " + 
                  std::to_string(timing.faultInterventionTimeMs) + "ms for " + 
                  timing.envelopeParameter + " under fault condition");
     }
     
     if (!timing.degradedModeCompliant) {
-        LOG_WARNING("FEP degraded mode timing concern: " + 
+        Logger::warning("FEP degraded mode timing concern: " + 
                    std::to_string(timing.faultInterventionTimeMs) + "ms exceeds preferred degraded timing");
     }
 }
@@ -692,7 +692,7 @@ void SensorFaultTimingValidation::initialize() {
     sensorProcessingFailureReq.maxTimeMs = 30.0;        // 40Hz becomes 33Hz under fault (30ms)
     sensorProcessingFailureReq.normalMaxTimeMs = 25.0;  // Normal 40Hz = 25ms
     sensorProcessingFailureReq.degradationFactor = 1.2;
-    sensorProcessingFailureReq.dal = DevelopmentAssuranceLevel::A;
+    sensorProcessingFailureReq.dal = DesignAssuranceLevel::DAL_A;
     sensorProcessingFailureReq.description = "Sensor processing under failure shall maintain 33Hz minimum";
     sensorProcessingFailureReq.maxRecoveryTimeMs = 500.0;  // 500ms to switch to backup sensor
     sensorProcessingFailureReq.maxDetectionTimeMs = 200.0; // 200ms to detect sensor failure
@@ -708,7 +708,7 @@ void SensorFaultTimingValidation::initialize() {
     sensorLatencyDegradedReq.maxTimeMs = 60.0;         // 20% degradation from 50ms
     sensorLatencyDegradedReq.normalMaxTimeMs = 50.0;
     sensorLatencyDegradedReq.degradationFactor = 1.2;
-    sensorLatencyDegradedReq.dal = DevelopmentAssuranceLevel::A;
+    sensorLatencyDegradedReq.dal = DesignAssuranceLevel::DAL_A;
     sensorLatencyDegradedReq.description = "Sensor pipeline latency under degraded conditions shall not exceed 60ms";
     sensorLatencyDegradedReq.maxRecoveryTimeMs = 1000.0; // 1 second to restore normal operation
     sensorLatencyDegradedReq.maxDetectionTimeMs = 100.0; // 100ms to detect degraded condition
@@ -724,14 +724,14 @@ void SensorFaultTimingValidation::initialize() {
     sensorFaultDetectionReq.maxTimeMs = 500.0;         // Extended detection time under multiple faults
     sensorFaultDetectionReq.normalMaxTimeMs = 200.0;
     sensorFaultDetectionReq.degradationFactor = 2.5;
-    sensorFaultDetectionReq.dal = DevelopmentAssuranceLevel::A;
+    sensorFaultDetectionReq.dal = DesignAssuranceLevel::DAL_A;
     sensorFaultDetectionReq.description = "Sensor fault detection under multiple failures shall complete within 500ms";
     sensorFaultDetectionReq.maxRecoveryTimeMs = 2000.0; // 2 seconds to establish valid sensor configuration
     sensorFaultDetectionReq.maxDetectionTimeMs = 500.0; // Same as execution time for this function
     sensorFaultDetectionReq.enabled = true;
     validator.registerFaultRequirement(sensorFaultDetectionReq);
     
-    LOG_INFO("SensorFaultTimingValidation initialized with fault timing requirements");
+    Logger::info("SensorFaultTimingValidation initialized with fault timing requirements");
 }
 
 void SensorFaultTimingValidation::validateSensorFaultTiming(const SensorFaultTiming& timing) {
@@ -740,14 +740,14 @@ void SensorFaultTimingValidation::validateSensorFaultTiming(const SensorFaultTim
     
     if (!timing.processingCompliant || !timing.latencyCompliant || !timing.faultDetectionCompliant) {
         sensorFaultViolations_++;
-        LOG_ERROR("Sensor fault timing violation for " + timing.sensorType + 
+        Logger::error("Sensor fault timing violation for " + timing.sensorType + 
                  " - Processing: " + (timing.processingCompliant ? "OK" : "FAIL") +
                  ", Latency: " + (timing.latencyCompliant ? "OK" : "FAIL") +
                  ", Fault Detection: " + (timing.faultDetectionCompliant ? "OK" : "FAIL"));
     }
     
     if (!timing.redundancySwitchSuccessful) {
-        LOG_WARNING("Sensor redundancy switch failed for " + timing.sensorType + 
+        Logger::warning("Sensor redundancy switch failed for " + timing.sensorType + 
                    " in " + std::to_string(timing.redundancySwitchTimeMs) + "ms");
     }
 }
@@ -818,7 +818,7 @@ void StallProtectionFaultTimingValidation::initialize() {
     stallWarningFailureReq.maxTimeMs = 6000.0;      // 5-knot margin becomes 6-knot margin (3.6s at 0.6 kts/s)
     stallWarningFailureReq.normalMaxTimeMs = 5000.0; // Normal 5-knot margin (3s warning)
     stallWarningFailureReq.degradationFactor = 1.2;
-    stallWarningFailureReq.dal = DevelopmentAssuranceLevel::A;
+    stallWarningFailureReq.dal = DesignAssuranceLevel::DAL_A;
     stallWarningFailureReq.description = "Stall warning under AoA sensor failure shall maintain 6-knot margin";
     stallWarningFailureReq.maxRecoveryTimeMs = 2000.0; // 2 seconds to switch to backup AoA
     stallWarningFailureReq.maxDetectionTimeMs = 500.0; // 500ms to detect AoA sensor failure
@@ -834,7 +834,7 @@ void StallProtectionFaultTimingValidation::initialize() {
     stallPusherDegradedReq.maxTimeMs = 1200.0;       // 20% degradation from 1000ms
     stallPusherDegradedReq.normalMaxTimeMs = 1000.0;
     stallPusherDegradedReq.degradationFactor = 1.2;
-    stallPusherDegradedReq.dal = DevelopmentAssuranceLevel::A;
+    stallPusherDegradedReq.dal = DesignAssuranceLevel::DAL_A;
     stallPusherDegradedReq.description = "Stick pusher activation under degraded conditions shall occur within 1.2s";
     stallPusherDegradedReq.maxRecoveryTimeMs = 3000.0; // 3 seconds to recover from stall condition
     stallPusherDegradedReq.maxDetectionTimeMs = 200.0; // 200ms to detect critical AoA
@@ -850,14 +850,14 @@ void StallProtectionFaultTimingValidation::initialize() {
     stallRecoveryMultipleReq.maxTimeMs = 5000.0;      // 5 seconds for full stall recovery under multiple faults
     stallRecoveryMultipleReq.normalMaxTimeMs = 3000.0; // Normal recovery in 3 seconds
     stallRecoveryMultipleReq.degradationFactor = 1.67;
-    stallRecoveryMultipleReq.dal = DevelopmentAssuranceLevel::A;
+    stallRecoveryMultipleReq.dal = DesignAssuranceLevel::DAL_A;
     stallRecoveryMultipleReq.description = "Stall recovery under multiple faults shall complete within 5s";
     stallRecoveryMultipleReq.maxRecoveryTimeMs = 5000.0; // Same as execution time for this function
     stallRecoveryMultipleReq.maxDetectionTimeMs = 1000.0; // 1 second to assess multiple fault impact
     stallRecoveryMultipleReq.enabled = true;
     validator.registerFaultRequirement(stallRecoveryMultipleReq);
     
-    LOG_INFO("StallProtectionFaultTimingValidation initialized with fault timing requirements");
+    Logger::info("StallProtectionFaultTimingValidation initialized with fault timing requirements");
 }
 
 void StallProtectionFaultTimingValidation::validateStallProtectionFaultTiming(
@@ -867,15 +867,15 @@ void StallProtectionFaultTimingValidation::validateStallProtectionFaultTiming(
     
     if (!timing.warningCompliant || !timing.pusherCompliant) {
         stallFaultViolations_++;
-        LOG_ERROR("Stall protection fault timing violation - Warning: " + 
-                 (timing.warningCompliant ? "OK" : "FAIL") + 
+        Logger::error(std::string("Stall protection fault timing violation - Warning: ") +
+                 (timing.warningCompliant ? "OK" : "FAIL") +
                  " (" + std::to_string(timing.faultWarningTimeMs) + "ms), Pusher: " +
-                 (timing.pusherCompliant ? "OK" : "FAIL") + 
+                 (timing.pusherCompliant ? "OK" : "FAIL") +
                  " (" + std::to_string(timing.faultPusherTimeMs) + "ms)");
     }
     
     if (!timing.degradedModeCompliant) {
-        LOG_WARNING("Stall protection degraded mode timing concern: system operating near limits");
+        Logger::warning("Stall protection degraded mode timing concern: system operating near limits");
     }
 }
 
@@ -917,7 +917,7 @@ void RealTimeFaultConstraintValidation::initializeAllFaultRequirements(
     SensorFaultTimingValidation::initialize();
     StallProtectionFaultTimingValidation::initialize();
     
-    LOG_INFO("All fault timing requirements initialized for DO-178C DAL A compliance");
+    Logger::info("All fault timing requirements initialized for DO-178C DAL A compliance");
 }
 
 } // namespace ap

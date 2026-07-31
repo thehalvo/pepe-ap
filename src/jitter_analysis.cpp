@@ -8,8 +8,33 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <ctime>
 
 namespace ap {
+
+namespace {
+    std::string getCurrentTimeString() {
+        auto now = std::chrono::system_clock::now();
+        auto time_t_now = std::chrono::system_clock::to_time_t(now);
+        std::tm tm = *std::localtime(&time_t_now);
+
+        char buffer[32];
+        std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &tm);
+
+        return std::string(buffer);
+    }
+
+    std::string certificateDALToString(DesignAssuranceLevel dal) {
+        switch (dal) {
+            case DesignAssuranceLevel::DAL_A: return "DAL A";
+            case DesignAssuranceLevel::DAL_B: return "DAL B";
+            case DesignAssuranceLevel::DAL_C: return "DAL C";
+            case DesignAssuranceLevel::DAL_D: return "DAL D";
+            case DesignAssuranceLevel::DAL_E: return "DAL E";
+            default: return "Unknown";
+        }
+    }
+}
 
 // FFT implementation - This is a simple radix-2 FFT implementation.
 // In a real implementation, consider using an optimized library like FFTW.
@@ -67,14 +92,14 @@ JitterAnalysis::JitterAnalysis()
     config_.nominal_period_ns = 20000000.0;  // 20 ms default period
     config_.max_acceptable_jitter_ratio = 0.05;  // 5% of period
     
-    AP_LOG_INFO(Subsystem::TIMING, "Jitter Analysis module initialized");
+    AP_LOG_INFO(Subsystem::RTOS, "Jitter Analysis module initialized");
 }
 
 bool JitterAnalysis::initialize(const JitterAnalysisConfig& config) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     config_ = config;
     
-    AP_LOG_INFO(Subsystem::TIMING, "Jitter Analysis configured with threshold: " + 
+    AP_LOG_INFO(Subsystem::RTOS, "Jitter Analysis configured with threshold: " + 
                 std::to_string(config_.threshold_ns) + " ns, buffer size: " + 
                 std::to_string(config_.buffer_size));
     
@@ -84,11 +109,11 @@ bool JitterAnalysis::initialize(const JitterAnalysisConfig& config) {
 bool JitterAnalysis::registerControlLoop(const std::string& name, 
                                        double nominal_period_ns,
                                        double jitter_threshold_ns,
-                                       DevelopmentAssuranceLevel dal) {
+                                       DesignAssuranceLevel dal) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     if (loop_data_.find(name) != loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop already registered: " + name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop already registered: " + name);
         return false;
     }
     
@@ -107,7 +132,7 @@ bool JitterAnalysis::registerControlLoop(const std::string& name,
     
     loop_data_[name] = data;
     
-    AP_LOG_INFO(Subsystem::TIMING, "Registered control loop for jitter analysis: " + name + 
+    AP_LOG_INFO(Subsystem::RTOS, "Registered control loop for jitter analysis: " + name + 
                 ", period: " + std::to_string(nominal_period_ns / 1000000.0) + " ms, " +
                 "threshold: " + std::to_string(jitter_threshold_ns / 1000.0) + " μs, " +
                 "DAL: " + certificateDALToString(dal));
@@ -121,7 +146,7 @@ double JitterAnalysis::recordCycleStart(const std::string& loop_name,
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not registered: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not registered: " + loop_name);
         return 0.0;
     }
     
@@ -188,11 +213,11 @@ double JitterAnalysis::recordCycleStart(const std::string& loop_name,
     // Check threshold
     if (measurement.exceeds_threshold) {
         if (absolute_jitter_ns > config.critical_threshold_ns) {
-            AP_LOG_ERROR(Subsystem::TIMING, "Critical jitter detected in " + loop_name + 
+            AP_LOG_ERROR(Subsystem::RTOS, "Critical jitter detected in " + loop_name + 
                         ": " + std::to_string(absolute_jitter_ns / 1000.0) + " μs " +
                         "(threshold: " + std::to_string(config.critical_threshold_ns / 1000.0) + " μs)");
         } else {
-            AP_LOG_WARNING(Subsystem::TIMING, "Jitter threshold exceeded in " + loop_name + 
+            AP_LOG_WARNING(Subsystem::RTOS, "Jitter threshold exceeded in " + loop_name + 
                           ": " + std::to_string(absolute_jitter_ns / 1000.0) + " μs " +
                           "(threshold: " + std::to_string(config.jitter_threshold_ns / 1000.0) + " μs)");
         }
@@ -216,7 +241,7 @@ void JitterAnalysis::recordExecutionDuration(const std::string& loop_name, doubl
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not registered for execution tracking: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not registered for execution tracking: " + loop_name);
         return;
     }
     
@@ -237,7 +262,7 @@ JitterStats JitterAnalysis::getJitterStats(const std::string& loop_name,
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not found for stats: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not found for stats: " + loop_name);
         return JitterStats{};
     }
     
@@ -345,7 +370,7 @@ FrequencyDomainAnalysis JitterAnalysis::performFrequencyAnalysis(const std::stri
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end() || it->second.measurements.empty()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not found or has no data for frequency analysis: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not found or has no data for frequency analysis: " + loop_name);
         return result;
     }
     
@@ -362,7 +387,7 @@ FrequencyDomainAnalysis JitterAnalysis::performFrequencyAnalysis(const std::stri
     
     // We need at least fft_window_size_ samples for FFT
     if (jitter_values.size() < fft_window_size_) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Not enough samples for FFT in " + loop_name + 
+        AP_LOG_WARNING(Subsystem::RTOS, "Not enough samples for FFT in " + loop_name + 
                       ": " + std::to_string(jitter_values.size()) + " (need " + 
                       std::to_string(fft_window_size_) + ")");
         return result;
@@ -509,7 +534,7 @@ JitterImpactAssessment JitterAnalysis::assessJitterImpact(const std::string& loo
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not found for impact assessment: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not found for impact assessment: " + loop_name);
         return assessment;
     }
     
@@ -604,7 +629,7 @@ JitterSource JitterAnalysis::detectJitterSource(const std::string& loop_name) co
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end() || it->second.measurements.empty()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not found or has no data for source detection: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not found or has no data for source detection: " + loop_name);
         return JitterSource::UNKNOWN;
     }
     
@@ -637,7 +662,7 @@ bool JitterAnalysis::setCompensationMethod(const std::string& loop_name,
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not found for compensation method: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not found for compensation method: " + loop_name);
         return false;
     }
     
@@ -663,7 +688,7 @@ bool JitterAnalysis::setCompensationMethod(const std::string& loop_name,
             break;
     }
     
-    AP_LOG_INFO(Subsystem::TIMING, "Set jitter compensation method for " + loop_name + 
+    AP_LOG_INFO(Subsystem::RTOS, "Set jitter compensation method for " + loop_name + 
                " to " + method_str);
     
     return true;
@@ -774,7 +799,7 @@ bool JitterAnalysis::generateJitterReport(const std::string& filename) const {
     
     std::ofstream file(filename);
     if (!file.is_open()) {
-        AP_LOG_ERROR(Subsystem::TIMING, "Failed to open file for jitter report: " + filename);
+        AP_LOG_ERROR(Subsystem::RTOS, "Failed to open file for jitter report: " + filename);
         return false;
     }
     
@@ -921,7 +946,7 @@ bool JitterAnalysis::generateJitterReport(const std::string& filename) const {
         file << "--------------------------------------------\n\n";
     }
     
-    AP_LOG_INFO(Subsystem::TIMING, "Generated jitter report: " + filename);
+    AP_LOG_INFO(Subsystem::RTOS, "Generated jitter report: " + filename);
     
     return true;
 }
@@ -932,7 +957,7 @@ bool JitterAnalysis::exportJitterData(const std::string& loop_name,
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not found for data export: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not found for data export: " + loop_name);
         return false;
     }
     
@@ -940,7 +965,7 @@ bool JitterAnalysis::exportJitterData(const std::string& loop_name,
     
     std::ofstream file(filename);
     if (!file.is_open()) {
-        AP_LOG_ERROR(Subsystem::TIMING, "Failed to open file for jitter data export: " + filename);
+        AP_LOG_ERROR(Subsystem::RTOS, "Failed to open file for jitter data export: " + filename);
         return false;
     }
     
@@ -994,7 +1019,7 @@ bool JitterAnalysis::exportJitterData(const std::string& loop_name,
             (m.exceeds_threshold ? "true" : "false") << "\n";
     }
     
-    AP_LOG_INFO(Subsystem::TIMING, "Exported jitter data for " + loop_name + " to " + filename);
+    AP_LOG_INFO(Subsystem::RTOS, "Exported jitter data for " + loop_name + " to " + filename);
     
     return true;
 }
@@ -1004,7 +1029,7 @@ bool JitterAnalysis::verifyDO178CJitterRequirements(const std::string& loop_name
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not found for DO-178C verification: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not found for DO-178C verification: " + loop_name);
         return false;
     }
     
@@ -1022,14 +1047,14 @@ bool JitterAnalysis::verifyDO178CJitterRequirements(const std::string& loop_name
     }
     
     // DAL A/B: No threshold violations allowed
-    if ((config.dal == DevelopmentAssuranceLevel::A || 
-         config.dal == DevelopmentAssuranceLevel::B) && 
+    if ((config.dal == DesignAssuranceLevel::DAL_A || 
+         config.dal == DesignAssuranceLevel::DAL_B) && 
         abs_stats.threshold_violations > 0) {
         compliant = false;
     }
     
     // DAL C: Limited threshold violations allowed (< 0.1%)
-    if (config.dal == DevelopmentAssuranceLevel::C && 
+    if (config.dal == DesignAssuranceLevel::DAL_C && 
         (abs_stats.threshold_violations * 100.0 / abs_stats.total_samples) > 0.1) {
         compliant = false;
     }
@@ -1038,10 +1063,10 @@ bool JitterAnalysis::verifyDO178CJitterRequirements(const std::string& loop_name
     std::string dal_str = certificateDALToString(config.dal);
     
     if (compliant) {
-        AP_LOG_INFO(Subsystem::TIMING, "Control loop " + loop_name + " meets DO-178C " + 
+        AP_LOG_INFO(Subsystem::RTOS, "Control loop " + loop_name + " meets DO-178C " + 
                    dal_str + " jitter requirements");
     } else {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop " + loop_name + " does NOT meet DO-178C " + 
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop " + loop_name + " does NOT meet DO-178C " + 
                       dal_str + " jitter requirements");
     }
     
@@ -1053,7 +1078,7 @@ void JitterAnalysis::resetStats(const std::string& loop_name) {
     
     auto it = loop_data_.find(loop_name);
     if (it == loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::TIMING, "Control loop not found for stats reset: " + loop_name);
+        AP_LOG_WARNING(Subsystem::RTOS, "Control loop not found for stats reset: " + loop_name);
         return;
     }
     
@@ -1061,7 +1086,7 @@ void JitterAnalysis::resetStats(const std::string& loop_name) {
     data.measurements.clear();
     data.execution_durations.clear();
     
-    AP_LOG_INFO(Subsystem::TIMING, "Reset jitter statistics for " + loop_name);
+    AP_LOG_INFO(Subsystem::RTOS, "Reset jitter statistics for " + loop_name);
 }
 
 void JitterAnalysis::setJitterAlertCallback(std::function<void(const std::string&, double)> callback) {
@@ -1087,7 +1112,7 @@ void JitterAnalysis::configureFrequencyAnalysis(uint32_t window_size,
     
     // Window size must be a power of 2
     if ((window_size & (window_size - 1)) != 0) {
-        AP_LOG_WARNING(Subsystem::TIMING, "FFT window size must be a power of 2. Using 1024 instead of " + 
+        AP_LOG_WARNING(Subsystem::RTOS, "FFT window size must be a power of 2. Using 1024 instead of " + 
                       std::to_string(window_size));
         fft_window_size_ = 1024;
     } else {
@@ -1096,7 +1121,7 @@ void JitterAnalysis::configureFrequencyAnalysis(uint32_t window_size,
     
     // Overlap must be between 0 and 1
     if (overlap < 0.0 || overlap >= 1.0) {
-        AP_LOG_WARNING(Subsystem::TIMING, "FFT overlap must be between 0.0 and 1.0. Using 0.5 instead of " + 
+        AP_LOG_WARNING(Subsystem::RTOS, "FFT overlap must be between 0.0 and 1.0. Using 0.5 instead of " + 
                       std::to_string(overlap));
         fft_overlap_ = 0.5;
     } else {
@@ -1106,14 +1131,13 @@ void JitterAnalysis::configureFrequencyAnalysis(uint32_t window_size,
     // Window type must be valid
     if (window_type != "hann" && window_type != "hamming" && 
         window_type != "blackman" && window_type != "rectangular") {
-        AP_LOG_WARNING(Subsystem::TIMING, "FFT window type must be one of: hann, hamming, blackman, rectangular. " + 
-                      "Using hann instead of " + window_type);
+        AP_LOG_WARNING(Subsystem::RTOS, std::string("FFT window type must be one of: hann, hamming, blackman, rectangular. Using hann instead of ") + window_type);
         fft_window_type_ = "hann";
     } else {
         fft_window_type_ = window_type;
     }
     
-    AP_LOG_INFO(Subsystem::TIMING, "Configured frequency analysis with window size: " + 
+    AP_LOG_INFO(Subsystem::RTOS, "Configured frequency analysis with window size: " + 
                std::to_string(fft_window_size_) + ", overlap: " + std::to_string(fft_overlap_) + 
                ", window type: " + fft_window_type_);
 }
@@ -1134,18 +1158,6 @@ bool JitterAnalysis::checkJitterThreshold(const std::string& loop_name, double j
     }
     
     return jitter_ns > it->second.config.jitter_threshold_ns;
-}
-
-// Helper function to get current time as string
-std::string getCurrentTimeString() {
-    auto now = std::chrono::system_clock::now();
-    auto time_t_now = std::chrono::system_clock::to_time_t(now);
-    std::tm tm = *std::localtime(&time_t_now);
-    
-    char buffer[32];
-    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &tm);
-    
-    return std::string(buffer);
 }
 
 // RAII JitterTracker implementation

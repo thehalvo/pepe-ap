@@ -14,9 +14,6 @@ add_library(fuel_management ${FUEL_MANAGEMENT_SOURCES})
 
 # Link required libraries
 target_link_libraries(fuel_management
-    ap_types
-    logger
-    certification
     pthread
 )
 

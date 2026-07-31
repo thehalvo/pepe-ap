@@ -1,14 +1,18 @@
 #include "fcc_worst_case_load_tester.h"
+#include "aircraft_dynamics_model.h"
 #include <algorithm>
-#include <numeric>
 #include <cmath>
 #include <fstream>
-#include <sstream>
 #include <iomanip>
+#include <numeric>
+#include <sstream>
 
 namespace ap {
 namespace fcc {
 namespace test {
+
+using SimAirData = ::ap::test::AirData;
+using SimInertialData = ::ap::test::InertialData;
 
 FCCWorstCaseLoadTester::FCCWorstCaseLoadTester()
     : test_running_(false),
@@ -28,7 +32,7 @@ StatusCode FCCWorstCaseLoadTester::initialize(
     const WorstCaseLoadConfig& config) {
 
     if (!fcc) {
-        return StatusCode::INVALID_ARGUMENT;
+        return StatusCode::INVALID_PARAMETER;
     }
 
     fcc_ = fcc;
@@ -258,20 +262,20 @@ void FCCWorstCaseLoadTester::monitoringLoop() {
 
         // Check for deadline misses
         if (fcc_) {
-            auto timing = fcc_->getExecutionTimingMetrics();
+            Milliseconds last_cycle_time = fcc_->getLastCycleTime();
 
             std::lock_guard<std::mutex> lock(metrics_mutex_);
 
-            if (timing.last_cycle_time_ms > config_.max_acceptable_latency_ms) {
+            if (last_cycle_time > config_.max_acceptable_latency_ms) {
                 current_metrics_.deadline_misses++;
             } else {
                 current_metrics_.cycles_meeting_deadline++;
             }
 
-            current_metrics_.execution_time_history.push_back(timing.last_cycle_time_ms);
+            current_metrics_.execution_time_history.push_back(last_cycle_time);
 
-            if (timing.last_cycle_time_ms > current_metrics_.worst_case_execution_time_ms) {
-                current_metrics_.worst_case_execution_time_ms = timing.last_cycle_time_ms;
+            if (last_cycle_time > current_metrics_.worst_case_execution_time_ms) {
+                current_metrics_.worst_case_execution_time_ms = last_cycle_time;
             }
         }
 
@@ -343,12 +347,12 @@ void FCCWorstCaseLoadTester::generateControlLawLoad() {
     ControlCommands commands;
     for (int i = 0; i < 100; ++i) {
         double angle = i * 0.1;
-        commands.elevator_deg = 10.0 * std::sin(angle);
-        commands.aileron_deg = 15.0 * std::cos(angle);
-        commands.rudder_deg = 5.0 * std::sin(angle * 2);
+        commands.elevator = 10.0 * std::sin(angle);
+        commands.aileron = 15.0 * std::cos(angle);
+        commands.rudder = 5.0 * std::sin(angle * 2);
 
         if (fcc_) {
-            fcc_->processControlLaws(commands);
+            fcc_->setControlCommands(commands);
         }
 
         performIntensiveCalculation(0.7);
@@ -359,11 +363,11 @@ void FCCWorstCaseLoadTester::generateSensorFusionLoad() {
     // Simulate sensor data fusion processing
     for (int i = 0; i < 50; ++i) {
         // Generate synthetic sensor data
-        AirData air_data;
-        air_data.indicated_airspeed_kts = 250.0 + uniform_dist_(rng_) * 50.0;
-        air_data.pressure_altitude_ft = 10000.0 + uniform_dist_(rng_) * 1000.0;
+        SimAirData air_data;
+        air_data.indicated_airspeed = 250.0 + uniform_dist_(rng_) * 50.0;
+        air_data.pressure_altitude = 10000.0 + uniform_dist_(rng_) * 1000.0;
 
-        InertialData inertial_data;
+        SimInertialData inertial_data;
         inertial_data.pitch_deg = uniform_dist_(rng_) * 20.0 - 10.0;
         inertial_data.roll_deg = uniform_dist_(rng_) * 60.0 - 30.0;
 

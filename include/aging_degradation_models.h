@@ -156,7 +156,8 @@ public:
         bool use_mle_estimation{true};
     };
 
-    explicit AgingDegradationModels(const Config& config = Config());
+    AgingDegradationModels();
+    explicit AgingDegradationModels(const Config& config);
     ~AgingDegradationModels() = default;
 
     DegradationModelResult computeExponentialDegradation(

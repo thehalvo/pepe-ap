@@ -39,7 +39,7 @@ public:
         TimingRequirementType type;
         double threshold;             // in milliseconds
         double safetyMargin;          // percentage
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         std::string rationale;
     };
 
@@ -162,7 +162,8 @@ public:
         void addEdge(const std::string& from, const std::string& to);
         double calculateWCET() const;
         std::vector<std::string> findCriticalPath() const;
-        
+        size_t getBlockCount() const { return cfg_.blocks.size(); }
+
     private:
         ControlFlowGraph cfg_;
         mutable std::map<std::string, double> wcetCache_;

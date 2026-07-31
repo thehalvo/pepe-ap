@@ -216,9 +216,18 @@ private:
     TimeoutCallback timeout_callback_;
 };
 
-// Forward declaration for BSP adapter (implemented in hal layer)
+} // namespace ap temporarily closed for forward declaration
+
+namespace autopilot {
 namespace hal {
     class BoardSupportPackage;
+} // namespace hal
+} // namespace autopilot
+
+namespace ap {
+
+namespace hal {
+    using BoardSupportPackage = autopilot::hal::BoardSupportPackage;
 }
 
 /**

@@ -350,7 +350,7 @@ StatusCode ModeTransitionFDRLogger::recordTransitionStart(
         last_event_times_[event_key] = std::chrono::steady_clock::now();
 
         AP_LOG_INFO(Subsystem::AUTOPILOT_DIRECTOR,
-                   "DR-AFDM-02: Recorded mode transition start to FDR: " << description.str());
+                   std::string("DR-AFDM-02: Recorded mode transition start to FDR: ") + description.str());
 
         // Record discrete parameters
         if (config_.enable_timing_logging) {
@@ -374,7 +374,7 @@ StatusCode ModeTransitionFDRLogger::recordTransitionStart(
         recording_error_count_++;
         healthy_ = false;
         AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
-                    "Failed to record mode transition start to FDR: " << toString(status));
+                    std::string("Failed to record mode transition start to FDR, status code: ") + std::to_string(static_cast<int>(status)));
     }
 
     return status;
@@ -510,7 +510,7 @@ StatusCode ModeTransitionFDRLogger::recordTransitionFailure(
         fdr_interface_->recordParameter(ModeTransitionFDRParameters::TRANSITION_SUCCESS, 0.0);
 
         AP_LOG_WARNING(Subsystem::AUTOPILOT_DIRECTOR,
-                      "DR-AFDM-02: Recorded mode transition failure to FDR: " << failure_reason);
+                      std::string("DR-AFDM-02: Recorded mode transition failure to FDR: ") + failure_reason);
     } else {
         recording_error_count_++;
     }
@@ -558,7 +558,7 @@ StatusCode ModeTransitionFDRLogger::recordTransitionAbort(
         aborted_transitions_++;
 
         AP_LOG_WARNING(Subsystem::AUTOPILOT_DIRECTOR,
-                      "DR-AFDM-02: Recorded mode transition abort to FDR: " << abort_reason);
+                      std::string("DR-AFDM-02: Recorded mode transition abort to FDR: ") + abort_reason);
     } else {
         recording_error_count_++;
     }
@@ -663,7 +663,7 @@ StatusCode ModeTransitionFDRLogger::recordModeReversion(
         fdr_interface_->recordParameter(ModeTransitionFDRParameters::MODE_REVERSION_EVENT, 1.0);
 
         AP_LOG_WARNING(Subsystem::AUTOPILOT_DIRECTOR,
-                      "DR-AFDM-02: Recorded mode reversion to FDR: " << reversion_reason);
+                      std::string("DR-AFDM-02: Recorded mode reversion to FDR: ") + reversion_reason);
     } else {
         recording_error_count_++;
     }
@@ -709,7 +709,7 @@ StatusCode ModeTransitionFDRLogger::recordModeConflict(
         fdr_interface_->recordParameter(ModeTransitionFDRParameters::CONFLICT_DETECTED, 1.0);
 
         AP_LOG_WARNING(Subsystem::AUTOPILOT_DIRECTOR,
-                      "SR-AFDM-03: Recorded mode conflict to FDR: " << conflict_description);
+                      std::string("SR-AFDM-03: Recorded mode conflict to FDR: ") + conflict_description);
     } else {
         recording_error_count_++;
     }
@@ -906,7 +906,7 @@ StatusCode ModeTransitionFDRLogger::recordTransitionRecord(const ModeTransitionR
         fdr_interface_->recordParameters(parameters);
 
         AP_LOG_INFO(Subsystem::AUTOPILOT_DIRECTOR,
-                   "DR-AFDM-02: Recorded complete transition record to FDR: id=" << record.record_id);
+                   std::string("DR-AFDM-02: Recorded complete transition record to FDR: id=") + std::to_string(record.record_id));
     } else {
         recording_error_count_++;
     }
@@ -951,8 +951,8 @@ StatusCode ModeTransitionFDRLogger::recordCertificationTest(
     if (status == StatusCode::SUCCESS) {
         recorded_event_count_++;
         AP_LOG_INFO(Subsystem::AUTOPILOT_DIRECTOR,
-                   "Recorded mode transition certification test to FDR: " << test_id
-                   << " result=" << (test_passed ? "PASS" : "FAIL"));
+                   std::string("Recorded mode transition certification test to FDR: ") + test_id
+                   + " result=" + (test_passed ? "PASS" : "FAIL"));
     } else {
         recording_error_count_++;
     }

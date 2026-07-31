@@ -523,7 +523,7 @@ void FCCMCDCCoverageReporter::clearCoverageData() {
 CertificationEvidence FCCMCDCCoverageReporter::getCertificationEvidence() const {
     CertificationEvidence evidence;
     
-    evidence.dal_level = DevelopmentAssuranceLevel::DAL_A;
+    evidence.dal_level = DesignAssuranceLevel::DAL_A;
     evidence.requirement_id = "DO-178C-6.4.4.2";
     evidence.description = "Modified Condition/Decision Coverage (MC/DC)";
     evidence.test_environment = "Instrumented Build + Test Suite";

@@ -81,7 +81,7 @@ public:
         // Get current flight plan
         FlightPlan flight_plan = fms_interface_->getActiveFlightPlan();
         if (!flight_plan.is_active) {
-            return StatusCode::INVALID_STATE;
+            return StatusCode::ERROR_INVALID_STATE;
         }
 
         // Determine current procedure from waypoint
@@ -345,7 +345,7 @@ private:
     StatusCode transitionToSID(const AircraftState& state) {
         // SID is typically engaged shortly after takeoff
         if (state.altitude < 50.0) {
-            return StatusCode::INVALID_STATE; // Too low for SID
+            return StatusCode::ERROR_INVALID_STATE; // Too low for SID
         }
 
         // Enable appropriate modes

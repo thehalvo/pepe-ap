@@ -75,6 +75,26 @@ enum class SensorFaultPattern {
     CROSS_CHANNEL_COUPLING,   // Signal bleed between channels
     COMMON_MODE_FAILURE,      // Multiple sensors affected by same cause
     CASCADE_FAILURE,          // One sensor failure triggering others
+
+    // GPS Interference Patterns
+    GPS_JAMMING,              // GPS signal jamming interference
+    GPS_SPOOFING,             // GPS spoofing attack pattern
+};
+
+/**
+ * @brief Sensor types for fault injection targeting
+ */
+enum class SensorType {
+    PITOT_STATIC,             // Pitot static system sensors
+    ANGLE_OF_ATTACK,          // AoA vane sensors
+    GPS,                      // GPS receivers
+    INERTIAL,                 // INS/IMU sensors
+    RADAR_ALTIMETER,          // Radio/radar altimeter
+    AIR_DATA,                 // General air data sensors
+    MAGNETOMETER,             // Magnetic heading sensors
+    TEMPERATURE,              // Temperature sensors
+    PRESSURE,                 // Pressure sensors
+    UNKNOWN                   // Unknown sensor type
 };
 
 /**
@@ -348,25 +368,30 @@ private:
  */
 class SensorFaultScenarioFactory {
 public:
+    using SensorFaultScenarioPtr = std::shared_ptr<SensorFaultInjectionEngine::SensorFaultScenario>;
+
     // Critical flight phase scenarios
-    static std::shared_ptr<SensorFaultScenario> createTakeoffSensorFailures();
-    static std::shared_ptr<SensorFaultScenario> createApproachSensorFailures();
-    static std::shared_ptr<SensorFaultScenario> createCruiseSensorFailures();
+    static SensorFaultScenarioPtr createTakeoffSensorFailures();
+    static SensorFaultScenarioPtr createApproachSensorFailures();
+    static SensorFaultScenarioPtr createCruiseSensorFailures();
 
     // Environmental condition scenarios
-    static std::shared_ptr<SensorFaultScenario> createIcingConditions();
-    static std::shared_ptr<SensorFaultScenario> createSevereWeather();
-    static std::shared_ptr<SensorFaultScenario> createHighAltitudeFailures();
+    static SensorFaultScenarioPtr createIcingConditions();
+    static SensorFaultScenarioPtr createSevereWeather();
+    static SensorFaultScenarioPtr createHighAltitudeFailures();
 
     // Complex failure scenarios
-    static std::shared_ptr<SensorFaultScenario> createCascadingFailures();
-    static std::shared_ptr<SensorFaultScenario> createCommonCauseFailures();
-    static std::shared_ptr<SensorFaultScenario> createByzantineFailures();
+    static SensorFaultScenarioPtr createCascadingFailures();
+    static SensorFaultScenarioPtr createCommonCauseFailures();
+    static SensorFaultScenarioPtr createByzantineFailures();
 
     // Certification test scenarios
-    static std::vector<std::shared_ptr<SensorFaultScenario>> createDO178CTestSuite();
-    static std::vector<std::shared_ptr<SensorFaultScenario>> createARP4761Scenarios();
+    static std::vector<SensorFaultScenarioPtr> createDO178CTestSuite();
+    static std::vector<SensorFaultScenarioPtr> createARP4761Scenarios();
 };
+
+SensorFaultConfig createSensorFaultConfig(SensorFaultPattern pattern,
+                                           FaultSeverity severity);
 
 } // namespace fault_injection
 } // namespace sensors

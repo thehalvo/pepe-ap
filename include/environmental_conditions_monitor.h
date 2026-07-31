@@ -355,7 +355,7 @@ private:
      */
     EnvironmentalFault checkTemperatureConditions(ZoneMonitorState& state,
                                                   const EnvironmentalSensorData& data,
-                                                  const TemperatureLimits& limits);
+                                                  const EnvironmentalMonitorConfig::TemperatureLimits& limits);
     
     /**
      * @brief Check humidity conditions

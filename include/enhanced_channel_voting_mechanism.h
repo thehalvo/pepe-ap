@@ -3,7 +3,7 @@
 
 #include "ap_types.h"
 #include "redundancy_manager.h"
-#include "byzantine_fault_tolerant_voter.h"
+#include "advanced_fault_handling/byzantine_fault_tolerant_voter.h"
 #include "input_data_mismatch_detector.h"
 #include <memory>
 #include <vector>
@@ -196,8 +196,7 @@ public:
     }
 
     /**
-     * @brief Get voting performance statistics
-     * @return Performance statistics
+     * @brief Voting performance statistics
      */
     struct VotingStatistics {
         uint64_t total_votes;
@@ -209,7 +208,13 @@ public:
         double average_consensus_score;
         double average_voting_time_ms;
         uint64_t byzantine_detections;
-    } getStatistics() const;
+    };
+
+    /**
+     * @brief Get voting performance statistics
+     * @return Performance statistics
+     */
+    VotingStatistics getStatistics() const;
 
     /**
      * @brief Reset voting statistics
@@ -360,6 +365,18 @@ private:
  * Analyzes voting patterns to predict future voting outcomes
  * and detect potential issues before they occur.
  */
+/**
+ * @brief System conditions for predictive voting analysis
+ */
+struct SystemConditions {
+    FlightPhase flight_phase = FlightPhase::CRUISE;
+    double turbulence_level = 0.0;
+    double sensor_noise_level = 0.0;
+    bool high_workload = false;
+    bool high_turbulence = false;
+    bool critical_phase = false;
+};
+
 class PredictiveVotingAnalyzer {
 public:
     /**

@@ -349,7 +349,7 @@ private:
 
     // Instrumentation data
     std::map<std::string, InstrumentationPoint> instrumentation_points_;
-    std::mutex instrumentation_mutex_;
+    mutable std::mutex instrumentation_mutex_;
 
     // Real-time monitoring
     std::atomic<bool> monitoring_enabled_;
@@ -373,6 +373,17 @@ private:
     void processLCovData(const std::string& data_file);
     void processBullseyeData(const std::string& data_file);
     void processVectorCASTData(const std::string& data_file);
+    void parseGCovFile(const std::string& gcov_file);
+
+    // MC/DC analysis helpers
+    bool evaluateDecision(
+        const std::vector<InstrumentationPoint>& conditions,
+        size_t combination) const;
+    std::string findIndependencePairs(
+        const std::vector<InstrumentationPoint>& conditions,
+        size_t combination) const;
+    double calculateMCDCCoverage(
+        const std::vector<InstrumentationPoint>& conditions) const;
 
     // Instrumentation
     void instrumentFunction(const std::string& function_name);

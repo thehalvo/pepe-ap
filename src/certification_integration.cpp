@@ -4,9 +4,23 @@
 #include <fstream>
 #include <iostream>
 #include <algorithm>
+#include <sstream>
 
 namespace ap {
 namespace certification {
+
+namespace {
+    std::string IssueSeverityToString(IssueSeverity severity) {
+        switch (severity) {
+            case IssueSeverity::CATASTROPHIC: return "CATASTROPHIC";
+            case IssueSeverity::HAZARDOUS: return "HAZARDOUS";
+            case IssueSeverity::MAJOR: return "MAJOR";
+            case IssueSeverity::MINOR: return "MINOR";
+            case IssueSeverity::NO_EFFECT: return "NO_EFFECT";
+            default: return "UNKNOWN";
+        }
+    }
+}
 
 CertificationIntegration::CertificationIntegration() 
     : m_initialized(false) {

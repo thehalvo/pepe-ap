@@ -36,6 +36,7 @@ enum class Subsystem {
     GENERAL,                // General errors not specific to a subsystem
     SENSOR_INTERFACE,       // Sensor interface errors
     DATA_FUSION,            // Data fusion errors
+    SENSOR_FUSION = DATA_FUSION,  // Alias for DATA_FUSION
     FLIGHT_CONTROL,         // Flight control computer errors
     AUTOPILOT_DIRECTOR,     // Autopilot/Flight Director errors
     ENVELOPE_PROTECTION,    // Flight envelope protection errors
@@ -44,7 +45,8 @@ enum class Subsystem {
     FAULT_DETECTION,        // Fault detection errors
     HARDWARE_INTERFACE,     // Hardware interface errors
     RTOS,                   // Real Time Operating System scheduling and timing
-    CERTIFICATION           // Certification and verification tools
+    CERTIFICATION,          // Certification and verification tools
+    MONITORING              // Performance monitoring and dashboard
 };
 
 /**
@@ -72,9 +74,10 @@ enum class ErrorCategory {
 enum class ErrorCode {
     // General codes (0-99)
     NONE = 0,
-    UNKNOWN_ERROR = 1,
-    NOT_IMPLEMENTED = 2,
-    INVALID_STATE = 3,
+    GENERAL = 1,
+    UNKNOWN_ERROR = 2,
+    NOT_IMPLEMENTED = 3,
+    INVALID_STATE = 4,
     
     // Initialization codes (100-199)
     INIT_FAILED = 100,
@@ -106,6 +109,7 @@ enum class ErrorCode {
     COMMUNICATION_TIMEOUT = 600,
     COMMUNICATION_PROTOCOL_ERROR = 601,
     MESSAGE_VALIDATION_FAILED = 602,
+    NETWORK_ERROR = 603,
     
     // State machine codes (700-799)
     INVALID_MODE_TRANSITION = 700,

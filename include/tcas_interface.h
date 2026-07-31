@@ -29,6 +29,7 @@
 #include "sensor_interface.h"
 #include "avionics_bus_manager.h"
 #include "flight_control_computer.h"
+#include "tcas_transponder_sensor.h"
 
 namespace ap {
 
@@ -146,7 +147,7 @@ public:
      * @param fcc Shared pointer to flight control computer
      */
     TCASInterface(std::shared_ptr<SensorInterface> sensor_interface,
-                  std::shared_ptr<AvionicsBusManager> bus_manager,
+                  std::shared_ptr<avionics::AvionicsBusManager> bus_manager,
                   std::shared_ptr<FlightControlComputer> fcc);
     
     /**
@@ -334,18 +335,39 @@ protected:
     
     /**
      * @brief Validate traffic data
-     * 
+     *
      * Validates incoming traffic data for consistency and accuracy
-     * 
+     *
      * @param target Traffic target to validate
      * @return True if data is valid, false otherwise
      */
     virtual bool validateTrafficData(const TrafficTarget& target) const;
 
+    /**
+     * @brief Handle TCAS data from ARINC 429 bus
+     *
+     * Processes TCAS data received from ARINC 429 bus
+     *
+     * @param label ARINC 429 label
+     * @param data Raw data word
+     * @param ssm Sign status matrix
+     * @return true if data was handled successfully
+     */
+    virtual bool handleTCASData(avionics::ARINC429Label label, uint32_t data, avionics::ARINC429SSM ssm);
+
+    /**
+     * @brief Process transponder reply
+     *
+     * Processes Mode S transponder reply message
+     *
+     * @param reply Mode S reply data
+     */
+    virtual void processTransponderReply(const ModeS_Reply& reply);
+
 private:
     // System components
     std::shared_ptr<SensorInterface> sensor_interface_;
-    std::shared_ptr<AvionicsBusManager> bus_manager_;
+    std::shared_ptr<avionics::AvionicsBusManager> bus_manager_;
     std::shared_ptr<FlightControlComputer> fcc_;
     
     // TCAS subsystem components
@@ -430,7 +452,7 @@ private:
      * @param ssm Source/Sign/Status Matrix
      * @return StatusCode indicating processing result
      */
-    StatusCode handleTCASStatus(uint32_t data, ARINC429SSM ssm);
+    StatusCode handleTCASStatus(uint32_t data, avionics::ARINC429SSM ssm);
     
     /**
      * @brief Handle traffic data
@@ -441,7 +463,7 @@ private:
      * @param ssm Source/Sign/Status Matrix
      * @return StatusCode indicating processing result
      */
-    StatusCode handleTrafficData(uint32_t data, ARINC429SSM ssm);
+    StatusCode handleTrafficData(uint32_t data, avionics::ARINC429SSM ssm);
     
     /**
      * @brief Handle resolution advisory data
@@ -452,7 +474,7 @@ private:
      * @param ssm Source/Sign/Status Matrix
      * @return StatusCode indicating processing result
      */
-    StatusCode handleResolutionAdvisoryData(uint32_t data, ARINC429SSM ssm);
+    StatusCode handleResolutionAdvisoryData(uint32_t data, avionics::ARINC429SSM ssm);
 };
 
 } // namespace ap

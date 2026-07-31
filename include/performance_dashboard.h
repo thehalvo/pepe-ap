@@ -4,8 +4,10 @@
 #include "performance_metrics.h"
 #include "error_management.h"
 #include "ap_types.h"
+#ifdef WEBSOCKET_ENABLED
 #include <websocketpp/config/asio_no_tls.hpp>
 #include <websocketpp/server.hpp>
+#endif
 #include <json/json.h>
 #include <thread>
 #include <chrono>
@@ -143,6 +145,7 @@ public:
     void setAlertCallback(std::function<void(const MetricUpdate&)> callback);
 
 private:
+#ifdef WEBSOCKET_ENABLED
     using WebSocketServer = websocketpp::server<websocketpp::config::asio>;
     using ConnectionHandle = websocketpp::connection_hdl;
 
@@ -151,17 +154,33 @@ private:
         std::unordered_set<MetricCategory> subscribed_categories;
         std::chrono::steady_clock::time_point last_update;
     };
+#else
+    using WebSocketServer = void;
+    using ConnectionHandle = int;
+
+    struct ClientConnection {
+        ConnectionHandle handle;
+        std::unordered_set<MetricCategory> subscribed_categories;
+        std::chrono::steady_clock::time_point last_update;
+    };
+#endif
 
     Config config_;
+#ifdef WEBSOCKET_ENABLED
     std::unique_ptr<WebSocketServer> ws_server_;
+#endif
     std::unique_ptr<std::thread> ws_thread_;
     std::unique_ptr<std::thread> http_thread_;
     std::unique_ptr<std::thread> metric_thread_;
 
     std::atomic<bool> running_;
     std::mutex clients_mutex_;
+#ifdef WEBSOCKET_ENABLED
     std::unordered_map<ConnectionHandle, ClientConnection,
                        std::owner_less<ConnectionHandle>> clients_;
+#else
+    std::unordered_map<ConnectionHandle, ClientConnection> clients_;
+#endif
 
     std::mutex queue_mutex_;
     std::queue<MetricUpdate> metric_queue_;
@@ -173,10 +192,12 @@ private:
 
     PerformanceMetricsManager& metrics_manager_;
 
+#ifdef WEBSOCKET_ENABLED
     // WebSocket handlers
     void onOpen(ConnectionHandle hdl);
     void onClose(ConnectionHandle hdl);
     void onMessage(ConnectionHandle hdl, WebSocketServer::message_ptr msg);
+#endif
 
     // Server threads
     void runWebSocketServer();

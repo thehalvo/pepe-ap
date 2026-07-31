@@ -29,9 +29,9 @@ FMSInterface::FMSInterface(const AircraftConfiguration& config)
     active_flight_plan_.is_valid = false;
     active_flight_plan_.active_waypoint_index = 0;
 
-    // Initialize performance data
-    performance_data_.cruise_speed = aircraft_config_.cruise_speed;
-    performance_data_.cruise_altitude = aircraft_config_.cruise_altitude;
+    // Initialize performance data with typical cruise values
+    performance_data_.cruise_speed = 250.0;
+    performance_data_.cruise_altitude = 35000.0;
     performance_data_.fuel_flow_gph = 0.0;
     performance_data_.remaining_fuel_lbs = 0.0;
     performance_data_.cost_index = 0.0;
@@ -97,9 +97,9 @@ StatusCode FMSInterface::loadFlightPlan(const FlightPlan& flight_plan) {
     }
     active_flight_plan_.total_distance_nm = total_distance;
 
-    // Calculate estimated flight time
-    if (aircraft_config_.cruise_speed > 0) {
-        double hours = total_distance / aircraft_config_.cruise_speed;
+    // Calculate estimated flight time using performance data cruise speed
+    if (performance_data_.cruise_speed > 0) {
+        double hours = total_distance / performance_data_.cruise_speed;
         active_flight_plan_.total_flight_time =
             std::chrono::milliseconds(static_cast<int64_t>(hours * 3600000));
     }
@@ -137,7 +137,7 @@ StatusCode FMSInterface::updateCurrentPosition(const Position& current_position)
     // Check for reasonable position values
     if (std::abs(current_position.latitude_degrees) > 90.0 ||
         std::abs(current_position.longitude_degrees) > 180.0) {
-        return StatusCode::OUT_OF_RANGE;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     current_position_ = current_position;
@@ -185,8 +185,8 @@ LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState&
 
     // Update aircraft position
     Position aircraft_pos;
-    aircraft_pos.latitude_degrees = current_state.latitude;
-    aircraft_pos.longitude_degrees = current_state.longitude;
+    aircraft_pos.latitude_degrees = current_state.position.latitude;
+    aircraft_pos.longitude_degrees = current_state.position.longitude;
     aircraft_pos.altitude_msl = current_state.altitude;
     aircraft_pos.position_valid = true;
 
@@ -351,7 +351,7 @@ StatusCode FMSInterface::activateNavigationMode(FMSNavigationMode mode) {
 
     // Validate mode activation
     if (!system_status_.system_operational || !system_status_.flight_plan_active) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Check for valid transitions
@@ -360,14 +360,14 @@ StatusCode FMSInterface::activateNavigationMode(FMSNavigationMode mode) {
         case FMSNavigationMode::VNAV:
         case FMSNavigationMode::LNAV_VNAV:
             if (!active_flight_plan_.is_active) {
-                return StatusCode::INVALID_STATE;
+                return StatusCode::ERROR_INVALID_STATE;
             }
             break;
         case FMSNavigationMode::APPROACH_LNAV:
         case FMSNavigationMode::APPROACH_VNAV:
             // Check if we're in approach phase
             if (active_flight_plan_.waypoints.empty()) {
-                return StatusCode::INVALID_STATE;
+                return StatusCode::ERROR_INVALID_STATE;
             }
             break;
         default:
@@ -417,12 +417,12 @@ StatusCode FMSInterface::proceedToNextWaypoint() {
     auto start_time = std::chrono::steady_clock::now();
 
     if (!active_flight_plan_.is_active) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     if (active_flight_plan_.active_waypoint_index >= active_flight_plan_.waypoints.size() - 1) {
         // Already at last waypoint
-        return StatusCode::OUT_OF_RANGE;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     // Advance to next waypoint
@@ -447,11 +447,11 @@ StatusCode FMSInterface::insertWaypoint(const Waypoint& waypoint, uint32_t inser
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!active_flight_plan_.is_active) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     if (insert_index > active_flight_plan_.waypoints.size()) {
-        return StatusCode::OUT_OF_RANGE;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     // Validate waypoint
@@ -485,16 +485,16 @@ StatusCode FMSInterface::deleteWaypoint(uint32_t waypoint_index) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!active_flight_plan_.is_active) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     if (waypoint_index >= active_flight_plan_.waypoints.size()) {
-        return StatusCode::OUT_OF_RANGE;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     // Don't allow deletion of active waypoint
     if (waypoint_index == active_flight_plan_.active_waypoint_index) {
-        return StatusCode::INVALID_OPERATION;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Delete waypoint
@@ -589,7 +589,7 @@ StatusCode FMSInterface::updateNavigationDatabase(const std::string& database_pa
     // Validate database file exists
     std::ifstream db_file(database_path);
     if (!db_file.good()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
 
     nav_database_path_ = database_path;
@@ -614,13 +614,13 @@ StatusCode FMSInterface::validateNavigationDatabase() {
     // Check if database is loaded
     if (nav_database_path_.empty() || nav_database_cycle_ == 0) {
         system_status_.navigation_database_valid = false;
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Check expiry
     if (std::chrono::steady_clock::now() > nav_database_expiry_) {
         system_status_.navigation_database_valid = false;
-        return StatusCode::EXPIRED;
+        return StatusCode::ERROR_DATA_STALE;
     }
 
     system_status_.navigation_database_valid = true;
@@ -632,8 +632,8 @@ StatusCode FMSInterface::processUpdates(const AircraftState& current_state) {
 
     // Update position from aircraft state
     Position current_pos;
-    current_pos.latitude_degrees = current_state.latitude;
-    current_pos.longitude_degrees = current_state.longitude;
+    current_pos.latitude_degrees = current_state.position.latitude;
+    current_pos.longitude_degrees = current_state.position.longitude;
     current_pos.altitude_msl = current_state.altitude;
     current_pos.position_valid = true;
 
@@ -642,9 +642,7 @@ StatusCode FMSInterface::processUpdates(const AircraftState& current_state) {
     // Update waypoint estimates
     updateWaypointEstimates(current_state);
 
-    // Update performance data
-    performance_data_.fuel_flow_gph = current_state.fuel_flow;
-    performance_data_.remaining_fuel_lbs = current_state.fuel_remaining;
+    // Performance data updated via separate fuel system interface if available
 
     // Check for automatic waypoint sequencing
     if (active_flight_plan_.is_active && system_status_.position_valid) {
@@ -726,7 +724,7 @@ StatusCode FMSInterface::activateDirectToNavigation(const Waypoint& target_waypo
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!active_flight_plan_.is_active) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Validate waypoint
@@ -789,7 +787,7 @@ double FMSInterface::getAlongTrackDistance() const {
 bool FMSInterface::isFlightPlanModificationAllowed(FlightPhase current_phase) const {
     // Allow modifications in most phases except critical ones
     switch (current_phase) {
-        case FlightPhase::TAKEOFF:
+        case FlightPhase::TAKEOFF_ROLL:
         case FlightPhase::LANDING:
         case FlightPhase::EMERGENCY:
             return false;
@@ -814,20 +812,20 @@ StatusCode FMSInterface::validateWaypoint(const Waypoint& waypoint) {
     // Check latitude/longitude bounds
     if (std::abs(waypoint.position.latitude_degrees) > 90.0 ||
         std::abs(waypoint.position.longitude_degrees) > 180.0) {
-        return StatusCode::OUT_OF_RANGE;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     // Check altitude bounds
     if (waypoint.altitude_constraint) {
         if (waypoint.target_altitude < -1000.0 || waypoint.target_altitude > 60000.0) {
-            return StatusCode::OUT_OF_RANGE;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
     }
 
     // Check speed bounds
     if (waypoint.speed_constraint) {
         if (waypoint.target_speed < 0.0 || waypoint.target_speed > 500.0) {
-            return StatusCode::OUT_OF_RANGE;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
     }
 
@@ -905,8 +903,8 @@ void FMSInterface::updateWaypointEstimates(const AircraftState& current_state) {
 
     // Update distances and ETAs for all waypoints
     Position aircraft_pos;
-    aircraft_pos.latitude_degrees = current_state.latitude;
-    aircraft_pos.longitude_degrees = current_state.longitude;
+    aircraft_pos.latitude_degrees = current_state.position.latitude;
+    aircraft_pos.longitude_degrees = current_state.position.longitude;
     aircraft_pos.altitude_msl = current_state.altitude;
     aircraft_pos.position_valid = true;
 
@@ -981,8 +979,8 @@ bool FMSInterface::checkWaypointSequencing(const Position& current_pos) {
         }
 
         // Calculate turn anticipation distance
-        // Simplified: based on 3 deg/sec turn rate
-        double ground_speed_nm_per_sec = aircraft_config_.cruise_speed / 3600.0;
+        // Simplified: based on 3 deg/sec turn rate and typical cruise speed
+        double ground_speed_nm_per_sec = 250.0 / 3600.0;
         double turn_time_sec = track_change / 3.0;
         double anticipation_distance = ground_speed_nm_per_sec * turn_time_sec * 0.5;
 
@@ -1036,12 +1034,12 @@ void FMSInterface::computeVerticalProfile(FlightPlan& flight_plan) {
         return;
     }
 
-    // Find top of climb and top of descent points
-    double cruise_altitude = aircraft_config_.cruise_altitude;
+    // Find top of climb and top of descent points using performance data
+    double cruise_altitude = performance_data_.cruise_altitude;
 
     // Calculate climb distance (simplified: 2000 fpm climb)
     double climb_rate_fpm = 2000.0;
-    double climb_speed_kts = aircraft_config_.cruise_speed * 0.8; // 80% of cruise
+    double climb_speed_kts = performance_data_.cruise_speed * 0.8;
     double altitude_to_climb = cruise_altitude;
     double climb_time_min = altitude_to_climb / climb_rate_fpm;
     double climb_distance_nm = (climb_speed_kts / 60.0) * climb_time_min;
@@ -1218,7 +1216,7 @@ StatusCode FMSIntegrationManager::validateFMSGuidance(const LateralGuidanceComma
     if (lateral_guidance.guidance_valid) {
         if (std::abs(lateral_guidance.cross_track_error_nm) >
             FMSValidationCriteria::MAX_CROSS_TRACK_ERROR_NM) {
-            return StatusCode::OUT_OF_RANGE;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
     }
 
@@ -1226,7 +1224,7 @@ StatusCode FMSIntegrationManager::validateFMSGuidance(const LateralGuidanceComma
     if (vertical_guidance.guidance_valid) {
         if (std::abs(vertical_guidance.altitude_error_ft) >
             FMSValidationCriteria::MAX_ALTITUDE_DEVIATION_FT) {
-            return StatusCode::OUT_OF_RANGE;
+            return StatusCode::ERROR_INVALID_PARAMETER;
         }
     }
 

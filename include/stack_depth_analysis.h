@@ -120,7 +120,7 @@ public:
         std::string scope;              // Function/component/system
         size_t max_stack_bytes;         // Maximum allowed stack
         size_t warning_threshold_bytes; // Warning threshold
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         bool include_interrupt_overhead;
         bool include_rtos_overhead;
     };
@@ -254,7 +254,7 @@ public:
      * @return Recommended safety margin
      */
     size_t calculateSafetyMargin(size_t measured_stack, 
-                                DevelopmentAssuranceLevel dal);
+                                DesignAssuranceLevel dal);
 
     /**
      * @brief Monitor runtime stack usage

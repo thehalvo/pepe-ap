@@ -40,7 +40,7 @@ void TimingValidation::registerRequirement(const TimingRequirement& requirement)
     
     timingTools_.registerTimingRequirement(timingReq);
     
-    LOG_INFO("Registered timing requirement: " + requirement.requirementId + 
+    Logger::info("Registered timing requirement: " + requirement.requirementId + 
              " for " + requirement.componentName + "::" + requirement.functionName +
              " (max: " + std::to_string(requirement.maxTimeMs) + "ms)");
 }
@@ -155,7 +155,7 @@ void TimingValidation::checkRequirement(TimingMeasurement& measurement) {
                 violation.excessTimeMs = measurement.executionTimeMs - req.maxTimeMs;
                 violation.dal = req.dal;
                 violation.description = req.description;
-                violation.critical = (req.dal == DevelopmentAssuranceLevel::A);
+                violation.critical = (req.dal == DesignAssuranceLevel::DAL_A);
                 
                 measurement.violationReason = "Execution time " + 
                     std::to_string(measurement.executionTimeMs) + "ms exceeds requirement " +
@@ -213,7 +213,7 @@ void TimingValidation::reportViolation(const TimingViolation& violation) {
     
     // Log the violation
     std::string severity = violation.critical ? "CRITICAL" : "WARNING";
-    LOG_ERROR("TIMING VIOLATION [" + severity + "] " + violation.requirementId + 
+    Logger::error("TIMING VIOLATION [" + severity + "] " + violation.requirementId + 
               ": " + violation.componentName + "::" + violation.functionName +
               " took " + std::to_string(violation.measuredTimeMs) + "ms (limit: " +
               std::to_string(violation.requiredTimeMs) + "ms, excess: " +
@@ -266,7 +266,7 @@ TimingValidation::SystemTimingHealth TimingValidation::getSystemHealth() const {
 void TimingValidation::generateComplianceReport(const std::string& filename) const {
     std::ofstream report(filename);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open timing compliance report file: " + filename);
+        Logger::error("Failed to open timing compliance report file: " + filename);
         return;
     }
     
@@ -303,7 +303,7 @@ void TimingValidation::generateComplianceReport(const std::string& filename) con
     }
     
     report.close();
-    LOG_INFO("Timing compliance report generated: " + filename);
+    Logger::info("Timing compliance report generated: " + filename);
 }
 
 // =============================================================================
@@ -326,7 +326,7 @@ void FCCTimingValidation::initialize() {
     cycleTimeReq.functionName = "controlLoop";
     cycleTimeReq.maxTimeMs = 20.0;
     cycleTimeReq.warningThresholdMs = 16.0; // 80% of max
-    cycleTimeReq.dal = DevelopmentAssuranceLevel::A;
+    cycleTimeReq.dal = DesignAssuranceLevel::DAL_A;
     cycleTimeReq.description = "FCC cycle time shall not exceed 20ms per Section 1.2";
     cycleTimeReq.enabled = true;
     validator.registerRequirement(cycleTimeReq);
@@ -338,18 +338,18 @@ void FCCTimingValidation::initialize() {
     loopDelayReq.functionName = "sensorToActuatorLoop";
     loopDelayReq.maxTimeMs = 40.0;
     loopDelayReq.warningThresholdMs = 32.0; // 80% of max
-    loopDelayReq.dal = DevelopmentAssuranceLevel::A;
+    loopDelayReq.dal = DesignAssuranceLevel::DAL_A;
     loopDelayReq.description = "Total loop delay from sensor input to actuator command shall not exceed 40ms";
     loopDelayReq.enabled = true;
     validator.registerRequirement(loopDelayReq);
     
-    LOG_INFO("FCCTimingValidation initialized with DO-178C requirements");
+    Logger::info("FCCTimingValidation initialized with DO-178C requirements");
 }
 
 void FCCTimingValidation::validateCycleTime(double cycleTimeMs) {
     if (cycleTimeMs > 20.0) {
         cycleTimeViolations_++;
-        LOG_ERROR("FCC cycle time violation: " + std::to_string(cycleTimeMs) + "ms > 20ms limit");
+        Logger::error("FCC cycle time violation: " + std::to_string(cycleTimeMs) + "ms > 20ms limit");
     }
     
     if (continuousMonitoringEnabled_) {
@@ -369,7 +369,7 @@ void FCCTimingValidation::validateCycleTime(double cycleTimeMs) {
 void FCCTimingValidation::validateLoopDelay(double loopDelayMs) {
     if (loopDelayMs > 40.0) {
         loopDelayViolations_++;
-        LOG_ERROR("FCC loop delay violation: " + std::to_string(loopDelayMs) + "ms > 40ms limit");
+        Logger::error("FCC loop delay violation: " + std::to_string(loopDelayMs) + "ms > 40ms limit");
     }
     
     if (continuousMonitoringEnabled_) {
@@ -430,7 +430,7 @@ void AFDTimingValidation::initialize() {
     transitionReq.functionName = "engageMode";
     transitionReq.maxTimeMs = 1000.0;
     transitionReq.warningThresholdMs = 800.0;
-    transitionReq.dal = DevelopmentAssuranceLevel::B;
+    transitionReq.dal = DesignAssuranceLevel::DAL_B;
     transitionReq.description = "Mode transitions shall complete within 1 second";
     transitionReq.enabled = true;
     validator.registerRequirement(transitionReq);
@@ -442,7 +442,7 @@ void AFDTimingValidation::initialize() {
     overrideReq.functionName = "processInputs";
     overrideReq.maxTimeMs = 100.0;
     overrideReq.warningThresholdMs = 80.0;
-    overrideReq.dal = DevelopmentAssuranceLevel::A;
+    overrideReq.dal = DesignAssuranceLevel::DAL_A;
     overrideReq.description = "Pilot override shall be recognized within 100ms";
     overrideReq.enabled = true;
     validator.registerRequirement(overrideReq);
@@ -454,12 +454,12 @@ void AFDTimingValidation::initialize() {
     annunciationReq.functionName = "processAnnunciationTiming";
     annunciationReq.maxTimeMs = 500.0;
     annunciationReq.warningThresholdMs = 400.0;
-    annunciationReq.dal = DevelopmentAssuranceLevel::B;
+    annunciationReq.dal = DesignAssuranceLevel::DAL_B;
     annunciationReq.description = "Mode annunciations must update within 0.5 seconds";
     annunciationReq.enabled = true;
     validator.registerRequirement(annunciationReq);
     
-    LOG_INFO("AFDTimingValidation initialized with DO-178C requirements");
+    Logger::info("AFDTimingValidation initialized with DO-178C requirements");
 }
 
 void AFDTimingValidation::validateModeTransition(const ModeTransitionTiming& timing) {
@@ -468,12 +468,12 @@ void AFDTimingValidation::validateModeTransition(const ModeTransitionTiming& tim
     
     if (!timing.transitionCompliant) {
         transitionViolations_++;
-        LOG_ERROR("AFD mode transition timing violation: " + 
+        Logger::error("AFD mode transition timing violation: " + 
                  std::to_string(timing.transitionTimeMs) + "ms > 1000ms limit");
     }
     
     if (!timing.annunciationCompliant) {
-        LOG_ERROR("AFD annunciation timing violation: " + 
+        Logger::error("AFD annunciation timing violation: " + 
                  std::to_string(timing.annunciationTimeMs) + "ms > 500ms limit");
     }
 }
@@ -484,7 +484,7 @@ void AFDTimingValidation::validatePilotOverride(const PilotOverrideTiming& timin
     
     if (!timing.withinRequirement) {
         overrideViolations_++;
-        LOG_ERROR("AFD pilot override timing violation: " + 
+        Logger::error("AFD pilot override timing violation: " + 
                  std::to_string(timing.responseTimeMs) + "ms > 100ms limit");
     }
 }
@@ -493,14 +493,14 @@ void AFDTimingValidation::validatePilotOverride(const PilotOverrideTiming& timin
 // Sensor Timing Validation Implementation  
 // =============================================================================
 
-std::mutex SensorTimingValidation::sensorMutex_;
-std::map<std::string, std::vector<SensorTimingValidation::SensorProcessingTiming>> 
-    SensorTimingValidation::sensorTimingHistory_;
-std::atomic<size_t> SensorTimingValidation::processingViolations_{0};
-std::atomic<size_t> SensorTimingValidation::latencyViolations_{0};
-std::atomic<size_t> SensorTimingValidation::faultDetectionViolations_{0};
+std::mutex BasicSensorTimingValidation::sensorMutex_;
+std::map<std::string, std::vector<BasicSensorTimingValidation::SensorProcessingTiming>> 
+    BasicSensorTimingValidation::sensorTimingHistory_;
+std::atomic<size_t> BasicSensorTimingValidation::processingViolations_{0};
+std::atomic<size_t> BasicSensorTimingValidation::latencyViolations_{0};
+std::atomic<size_t> BasicSensorTimingValidation::faultDetectionViolations_{0};
 
-void SensorTimingValidation::initialize() {
+void BasicSensorTimingValidation::initialize() {
     auto& validator = TimingValidation::getInstance();
     
     // SENS-TIME-001: 40Hz processing requirement (Section 3.2)
@@ -510,7 +510,7 @@ void SensorTimingValidation::initialize() {
     processingReq.functionName = "processSensorData";
     processingReq.maxTimeMs = 25.0; // 40Hz = 25ms period
     processingReq.warningThresholdMs = 20.0;
-    processingReq.dal = DevelopmentAssuranceLevel::A;
+    processingReq.dal = DesignAssuranceLevel::DAL_A;
     processingReq.description = "Sensor data must be processed at minimum 40Hz";
     processingReq.enabled = true;
     validator.registerRequirement(processingReq);
@@ -522,7 +522,7 @@ void SensorTimingValidation::initialize() {
     latencyReq.functionName = "sensorPipeline";
     latencyReq.maxTimeMs = 50.0;
     latencyReq.warningThresholdMs = 40.0;
-    latencyReq.dal = DevelopmentAssuranceLevel::A;
+    latencyReq.dal = DesignAssuranceLevel::DAL_A;
     latencyReq.description = "End-to-end sensor pipeline latency must be < 50ms";
     latencyReq.enabled = true;
     validator.registerRequirement(latencyReq);
@@ -534,12 +534,12 @@ void SensorTimingValidation::initialize() {
     faultReq.functionName = "faultDetection";
     faultReq.maxTimeMs = 200.0;
     faultReq.warningThresholdMs = 160.0;
-    faultReq.dal = DevelopmentAssuranceLevel::A;
+    faultReq.dal = DesignAssuranceLevel::DAL_A;
     faultReq.description = "Sensor fault detection within 200ms";
     faultReq.enabled = true;
     validator.registerRequirement(faultReq);
     
-    LOG_INFO("SensorTimingValidation initialized with DO-178C requirements");
+    Logger::info("SensorTimingValidation initialized with DO-178C requirements");
 }
 
 // Additional methods for sensor timing validation would be implemented here...
@@ -571,7 +571,7 @@ void TimingValidation::initializeAFDRequirements(TimingValidation& validator) {
 }
 
 void TimingValidation::initializeSensorRequirements(TimingValidation& validator) {
-    SensorTimingValidation::initialize();
+    BasicSensorTimingValidation::initialize();
 }
 
 } // namespace ap

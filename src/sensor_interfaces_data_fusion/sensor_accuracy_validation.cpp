@@ -217,7 +217,7 @@ SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAc
         }
         
         if (sensor_data.attitude_valid && reference_data->attitude_valid) {
-            validateHeadingAccuracy(sensor_data.attitude.yaw_deg, reference_data->attitude.yaw_deg);
+            validateHeadingAccuracy(sensor_data.attitude.yaw, reference_data->attitude.yaw);
         }
     }
     

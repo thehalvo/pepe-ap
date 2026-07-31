@@ -732,6 +732,7 @@ PerformanceDashboard::~PerformanceDashboard() {
 StatusCode PerformanceDashboard::initialize(const Config& config) {
     config_ = config;
 
+#ifdef WEBSOCKET_ENABLED
     try {
         // Initialize WebSocket server
         ws_server_ = std::make_unique<WebSocketServer>();
@@ -766,6 +767,9 @@ StatusCode PerformanceDashboard::initialize(const Config& config) {
         );
         return StatusCode::INITIALIZATION_FAILED;
     }
+#else
+    return StatusCode::SUCCESS;
+#endif
 }
 
 StatusCode PerformanceDashboard::start() {
@@ -773,6 +777,7 @@ StatusCode PerformanceDashboard::start() {
         return StatusCode::ALREADY_RUNNING;
     }
 
+#ifdef WEBSOCKET_ENABLED
     try {
         running_ = true;
 
@@ -802,6 +807,9 @@ StatusCode PerformanceDashboard::start() {
         );
         return StatusCode::OPERATION_FAILED;
     }
+#else
+    return StatusCode::SUCCESS;
+#endif
 }
 
 StatusCode PerformanceDashboard::stop() {
@@ -811,6 +819,7 @@ StatusCode PerformanceDashboard::stop() {
 
     running_ = false;
 
+#ifdef WEBSOCKET_ENABLED
     try {
         // Stop WebSocket server
         if (ws_server_) {
@@ -838,6 +847,9 @@ StatusCode PerformanceDashboard::stop() {
         );
         return StatusCode::OPERATION_FAILED;
     }
+#else
+    return StatusCode::SUCCESS;
+#endif
 }
 
 bool PerformanceDashboard::isRunning() const {
@@ -859,7 +871,7 @@ StatusCode PerformanceDashboard::addCustomMetric(const std::string& name,
     return StatusCode::SUCCESS;
 }
 
-SystemStatus PerformanceDashboard::getSystemStatus() const {
+PerformanceDashboard::SystemStatus PerformanceDashboard::getSystemStatus() const {
     SystemStatus status{};
 
     // Get status from various components
@@ -897,6 +909,7 @@ void PerformanceDashboard::setAlertCallback(
     alert_callback_ = callback;
 }
 
+#ifdef WEBSOCKET_ENABLED
 // WebSocket handlers
 void PerformanceDashboard::onOpen(ConnectionHandle hdl) {
     std::lock_guard<std::mutex> lock(clients_mutex_);
@@ -965,9 +978,11 @@ void PerformanceDashboard::onMessage(ConnectionHandle hdl, WebSocketServer::mess
         // Handle parse error
     }
 }
+#endif
 
 // Server thread implementations
 void PerformanceDashboard::runWebSocketServer() {
+#ifdef WEBSOCKET_ENABLED
     try {
         ws_server_->run();
     } catch (const std::exception& e) {
@@ -978,6 +993,7 @@ void PerformanceDashboard::runWebSocketServer() {
             "WebSocket server error: " + std::string(e.what())
         );
     }
+#endif
 }
 
 void PerformanceDashboard::runHTTPServer() {
@@ -1021,7 +1037,7 @@ void PerformanceDashboard::collectFCCMetrics() {
     auto cpu_stats = monitor->getStatistics(MetricType::CPU_UTILIZATION, "FCC");
     if (cpu_stats) {
         MetricUpdate update;
-        update.timestamp = std::chrono::system_clock::now();
+        update.timestamp = std::chrono::steady_clock::now();
         update.category = MetricCategory::FCC_PERFORMANCE;
         update.component = "FCC";
         update.metric_name = "cpu_utilization";
@@ -1038,7 +1054,7 @@ void PerformanceDashboard::collectFCCMetrics() {
     auto cycle_stats = monitor->getStatistics(MetricType::EXECUTION_TIME, "FCC", "control_loop");
     if (cycle_stats) {
         MetricUpdate update;
-        update.timestamp = std::chrono::system_clock::now();
+        update.timestamp = std::chrono::steady_clock::now();
         update.category = MetricCategory::FCC_PERFORMANCE;
         update.component = "FCC";
         update.metric_name = "cycle_time";
@@ -1055,7 +1071,7 @@ void PerformanceDashboard::collectFCCMetrics() {
     auto latency_stats = monitor->getStatistics(MetricType::LATENCY, "FCC", "sensor_to_actuator");
     if (latency_stats) {
         MetricUpdate update;
-        update.timestamp = std::chrono::system_clock::now();
+        update.timestamp = std::chrono::steady_clock::now();
         update.category = MetricCategory::FCC_PERFORMANCE;
         update.component = "FCC";
         update.metric_name = "latency";
@@ -1076,7 +1092,7 @@ void PerformanceDashboard::collectSensorMetrics() {
     auto rate_stats = monitor->getStatistics(MetricType::THROUGHPUT, "SensorFusion");
     if (rate_stats) {
         MetricUpdate update;
-        update.timestamp = std::chrono::system_clock::now();
+        update.timestamp = std::chrono::steady_clock::now();
         update.category = MetricCategory::SENSOR_FUSION;
         update.component = "SensorFusion";
         update.metric_name = "update_rate";
@@ -1093,7 +1109,7 @@ void PerformanceDashboard::collectSensorMetrics() {
     auto valid_stats = monitor->getStatistics(MetricType::COUNT, "SensorFusion", "valid_sensors");
     if (valid_stats) {
         MetricUpdate update;
-        update.timestamp = std::chrono::system_clock::now();
+        update.timestamp = std::chrono::steady_clock::now();
         update.category = MetricCategory::SENSOR_FUSION;
         update.component = "SensorFusion";
         update.metric_name = "valid_sensors";
@@ -1114,7 +1130,7 @@ void PerformanceDashboard::collectEnvelopeProtectionMetrics() {
     auto margin_stats = monitor->getStatistics(MetricType::ACTUAL_VALUE, "FEP", "protection_margin");
     if (margin_stats) {
         MetricUpdate update;
-        update.timestamp = std::chrono::system_clock::now();
+        update.timestamp = std::chrono::steady_clock::now();
         update.category = MetricCategory::ENVELOPE_PROTECTION;
         update.component = "FEP";
         update.metric_name = "protection_margin";
@@ -1143,7 +1159,7 @@ void PerformanceDashboard::collectSystemHealthMetrics() {
     auto memory_stats = monitor->getStatistics(MetricType::MEMORY_USAGE, "System");
     if (memory_stats) {
         MetricUpdate update;
-        update.timestamp = std::chrono::system_clock::now();
+        update.timestamp = std::chrono::steady_clock::now();
         update.category = MetricCategory::SYSTEM_HEALTH;
         update.component = "System";
         update.metric_name = "memory_usage";
@@ -1164,7 +1180,7 @@ void PerformanceDashboard::collectComplianceMetrics() {
     auto timing_stats = monitor->getStatistics(MetricType::COMPLIANCE_STATUS, "System", "timing");
     if (timing_stats) {
         MetricUpdate update;
-        update.timestamp = std::chrono::system_clock::now();
+        update.timestamp = std::chrono::steady_clock::now();
         update.category = MetricCategory::COMPLIANCE;
         update.component = "System";
         update.metric_name = "timing_compliance";
@@ -1200,6 +1216,7 @@ void PerformanceDashboard::processMetricQueue() {
 }
 
 void PerformanceDashboard::broadcastMetric(const MetricUpdate& update) {
+#ifdef WEBSOCKET_ENABLED
     Json::Value msg;
     msg["type"] = "metric_update";
     msg["metric"] = serializeMetricUpdate(update);
@@ -1218,6 +1235,9 @@ void PerformanceDashboard::broadcastMetric(const MetricUpdate& update) {
             }
         }
     }
+#else
+    (void)update;
+#endif
 }
 
 Json::Value PerformanceDashboard::serializeMetricUpdate(const MetricUpdate& update) {
@@ -1389,7 +1409,7 @@ Json::Value PerformanceDataAggregator::exportToJson() const {
     }
 
     root["metrics"] = metrics_array;
-    root["window_size_ms"] = static_cast<Json::Value::UInt64>(window_size_ms_);
+    root["window_size_ms"] = static_cast<Json::UInt64>(window_size_ms_);
 
     return root;
 }
@@ -1428,7 +1448,7 @@ void PerformanceDataAggregator::updateStatistics(AggregatedMetric& metric) {
 }
 
 bool PerformanceDataAggregator::isWithinWindow(const TimePoint& timestamp) const {
-    auto now = std::chrono::system_clock::now();
+    auto now = std::chrono::steady_clock::now();
     auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - timestamp);
     return age.count() <= static_cast<long>(window_size_ms_);
 }

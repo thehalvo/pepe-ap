@@ -10,8 +10,8 @@ add_executable(sensor_data_fusion_test ${TEST_SOURCES})
 
 # Link against GTest and project libraries
 target_link_libraries(sensor_data_fusion_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     # Project libraries needed for this test
 )
 

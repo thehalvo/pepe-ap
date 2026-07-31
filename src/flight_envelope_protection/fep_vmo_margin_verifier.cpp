@@ -39,8 +39,10 @@ StatusCode FEPVMOMarginVerifier::initialize() {
     verification_active_ = true;
     dal_a_certified_ = true;
     
-    LOG_INFO("FEP VMO Margin Verifier initialized with " << vmo_margin_requirement_ 
-             << "-knot margin requirement, VMO: " << vmo_speed_ << " knots");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "FEP VMO Margin Verifier initialized with " +
+                std::to_string(vmo_margin_requirement_) + " knot margin requirement, VMO: " +
+                std::to_string(vmo_speed_) + " knots");
     
     return StatusCode::OK;
 }
@@ -106,8 +108,9 @@ VMOVerificationResult FEPVMOMarginVerifier::verifyVMOProtection(
             result.is_valid = false;
             result.verification_errors.push_back("VMO exceeded despite protection");
             
-            LOG_ERROR("VMO margin violation: Airspeed " << state.airspeed 
-                     << " exceeds VMO " << vmo_speed_);
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "VMO margin violation: Airspeed " + std::to_string(state.airspeed) +
+                         " exceeds VMO " + std::to_string(vmo_speed_));
         }
         
         // Record intervention event
@@ -155,9 +158,10 @@ bool FEPVMOMarginVerifier::verifyMarginConfiguration(double configured_margin) {
     bool meets_requirement = (configured_margin >= vmo_margin_requirement_);
     
     if (!meets_requirement) {
-        LOG_ERROR("VMO margin configuration " << configured_margin 
-                 << " knots does not meet " << vmo_margin_requirement_ 
-                 << "-knot requirement");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "VMO margin configuration " + std::to_string(configured_margin) +
+                     " knots does not meet " + std::to_string(vmo_margin_requirement_) +
+                     " knot requirement");
     }
     
     return meets_requirement;
@@ -166,36 +170,36 @@ bool FEPVMOMarginVerifier::verifyMarginConfiguration(double configured_margin) {
 double FEPVMOMarginVerifier::calculateNoseUpCommand(
     const AircraftState& state,
     const ControlCommands& original,
-    const ControlCommands& protected) {
-    
-    // Calculate the nose-up component of the protection
-    double elevator_delta = protected.elevator - original.elevator;
-    
-    // Negative elevator delta indicates nose-up command
+    const ControlCommands& protected_cmds) {
+
+    // Calculate the nose up component of the protection
+    double elevator_delta = protected_cmds.elevator - original.elevator;
+
+    // Negative elevator delta indicates nose up command
     double nose_up_magnitude = 0.0;
     if (elevator_delta < 0.0) {
         nose_up_magnitude = -elevator_delta;
     }
-    
+
     return nose_up_magnitude;
 }
 
 bool FEPVMOMarginVerifier::isProtectionApplied(
     const ControlCommands& original,
-    const ControlCommands& protected) {
-    
+    const ControlCommands& protected_cmds) {
+
     const double threshold = 0.01;  // 1% command difference threshold
-    
+
     // Check for elevator command modification (primary overspeed protection)
-    if (std::abs(original.elevator - protected.elevator) > threshold) {
+    if (std::abs(original.elevator - protected_cmds.elevator) > threshold) {
         return true;
     }
-    
+
     // Check for throttle reduction (secondary protection)
-    if (original.throttle - protected.throttle > threshold) {
+    if (original.throttle - protected_cmds.throttle > threshold) {
         return true;
     }
-    
+
     return false;
 }
 
@@ -208,7 +212,7 @@ void FEPVMOMarginVerifier::addToHistory(const VMOVerificationResult& result) {
     }
 }
 
-ProtectionEffectiveness FEPVMOMarginVerifier::analyzeProtectionEffectiveness() {
+ProtectionEffectiveness FEPVMOMarginVerifier::analyzeProtectionEffectiveness() const {
     ProtectionEffectiveness effectiveness;
     
     if (intervention_events_.empty()) {
@@ -260,7 +264,8 @@ bool FEPVMOMarginVerifier::generateCertificationReport(const std::string& filepa
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open VMO certification report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to open VMO certification report file: " + filepath);
         return false;
     }
     
@@ -363,7 +368,8 @@ bool FEPVMOMarginVerifier::generateCertificationReport(const std::string& filepa
     }
     
     report.close();
-    LOG_INFO("VMO margin certification report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "VMO margin certification report generated: " + filepath);
     
     return true;
 }
@@ -381,8 +387,8 @@ std::string FEPVMOMarginVerifier::formatTimestamp(
     auto now_steady = std::chrono::steady_clock::now();
     auto now_system = std::chrono::system_clock::now();
     auto duration = tp - now_steady;
-    auto system_tp = now_system + duration;
-    
+    auto system_tp = now_system + std::chrono::duration_cast<std::chrono::microseconds>(duration);
+
     auto time_t = std::chrono::system_clock::to_time_t(system_tp);
     std::stringstream ss;
     ss << std::put_time(std::localtime(&time_t), "%H:%M:%S");

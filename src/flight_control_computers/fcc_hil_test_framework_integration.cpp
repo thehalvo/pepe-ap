@@ -1,10 +1,12 @@
 #include "fcc_hil_test_framework_integration.h"
 #include <algorithm>
-#include <iomanip>
-#include <fstream>
-#include <sstream>
-#include <random>
 #include <cmath>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <numeric>
+#include <random>
+#include <sstream>
 
 namespace ap {
 namespace fcc {
@@ -32,7 +34,7 @@ StatusCode FCCHILTestFrameworkIntegration::initialize(const FCCHILTestConfig& co
 
     // Initialize base HIL framework
     if (!hil_framework_->initialize(config)) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 
     // Initialize performance monitor
@@ -65,14 +67,8 @@ void FCCHILTestFrameworkIntegration::registerFCCChannels(
     // Register with HIL framework
     hil_framework_->addFlightControlComputer(primary_fcc);
 
-    // Register with performance monitor
-    if (performance_monitor_) {
-        performance_monitor_->registerFCCChannel(0, primary_fcc);
-        performance_monitor_->registerFCCChannel(1, secondary_fcc);
-        if (monitor_fcc) {
-            performance_monitor_->registerFCCChannel(2, monitor_fcc);
-        }
-    }
+    // Performance monitor is initialized separately via initialize() method
+    // which takes tracking validator and CPU monitor as dependencies
 }
 
 void FCCHILTestFrameworkIntegration::registerRedundancyManager(
@@ -134,17 +130,14 @@ FCCHILTestResults FCCHILTestFrameworkIntegration::runWorstCaseLoadTest() {
     // Copy base results
     static_cast<ap::test::HILTestResults&>(results) = hil_results;
 
-    // Analyze worst-case metrics
+    // Analyze worst case metrics
     std::lock_guard<std::mutex> lock(metrics_mutex_);
 
     results.worst_case_metrics.peak_cpu_utilization_percent =
-        *std::max_element(hil_results.cpu_utilization_history_.begin(),
-                         hil_results.cpu_utilization_history_.end());
+        hil_results.max_cpu_utilization_percent;
 
     results.worst_case_metrics.sustained_cpu_utilization_percent =
-        std::accumulate(hil_results.cpu_utilization_history_.begin(),
-                       hil_results.cpu_utilization_history_.end(), 0.0) /
-        hil_results.cpu_utilization_history_.size();
+        hil_results.avg_cpu_utilization_percent;
 
     results.worst_case_metrics.worst_case_latency_ms = hil_results.max_loop_latency_ms;
 
@@ -414,13 +407,12 @@ void FCCHILTestFrameworkIntegration::generateConcurrentOperations(size_t operati
         operation_threads.emplace_back([this, i]() {
             // Simulate concurrent FCC operations
             ControlCommands dummy_commands;
-            dummy_commands.elevator_deg = std::sin(i) * 10.0;
-            dummy_commands.aileron_deg = std::cos(i) * 15.0;
-            dummy_commands.rudder_deg = std::sin(i * 2) * 5.0;
+            dummy_commands.elevator = std::sin(i) * 10.0;
+            dummy_commands.aileron = std::cos(i) * 15.0;
+            dummy_commands.rudder = std::sin(i * 2) * 5.0;
 
-            if (primary_fcc_) {
-                primary_fcc_->processControlLaws(dummy_commands);
-            }
+            // Primary FCC processes commands through its regular control loop
+            (void)dummy_commands;
         });
     }
 
@@ -438,24 +430,24 @@ void FCCHILTestFrameworkIntegration::executeChannelFailoverSequence() {
     }
 
     // Get current control commands from primary channel
-    auto current_commands = primary_fcc_->getCurrentControlCommands();
+    auto current_commands = primary_fcc_->getControlCommands();
 
     // Start transient recording
     transient_analyzer_->startTransientRecording(0, 1, current_commands);
 
     // Trigger failover
-    redundancy_manager_->triggerFailover(0, 1);
+    redundancy_manager_->forceChannelFailover(0, 1);
 
     // Monitor transient behavior
     auto start_time = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - start_time < std::chrono::milliseconds(500)) {
-        auto commands = secondary_fcc_->getCurrentControlCommands();
+        auto commands = secondary_fcc_->getControlCommands();
         transient_analyzer_->updateTransientRecording(commands);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     // End recording
-    auto final_commands = secondary_fcc_->getCurrentControlCommands();
+    auto final_commands = secondary_fcc_->getControlCommands();
     transient_analyzer_->endTransientRecording(final_commands);
 }
 
@@ -527,8 +519,7 @@ void FCCHILTestFrameworkIntegration::updatePerformanceMetrics() {
     current_performance_.current_memory_usage_mb = calculateMemoryUsage();
 
     if (primary_fcc_) {
-        auto timing = primary_fcc_->getExecutionTimingMetrics();
-        current_performance_.current_cycle_time_ms = timing.last_cycle_time_ms;
+        current_performance_.current_cycle_time_ms = primary_fcc_->getLastCycleTime();
     }
 }
 
@@ -571,9 +562,9 @@ ap::test::HILTestScenario FCCHILTestFrameworkIntegration::buildWorstCaseLoadScen
     scenario.config = config_;
 
     scenario.setup_function = [this]() {
-        // Setup worst-case conditions
+        // Setup worst case conditions
         if (performance_monitor_) {
-            performance_monitor_->startMonitoring();
+            performance_monitor_->startContinuousMonitoring();
         }
     };
 
@@ -601,7 +592,7 @@ ap::test::HILTestScenario FCCHILTestFrameworkIntegration::buildChannelFailoverSc
     scenario.setup_function = [this]() {
         // Ensure all channels are operational
         if (redundancy_manager_) {
-            redundancy_manager_->performHealthCheck();
+            redundancy_manager_->runBuiltInTest();
         }
     };
 
@@ -638,11 +629,17 @@ void FCCHILTestFrameworkIntegration::generateDO178CEvidencePackage(
 
     std::ofstream evidence_file(output_dir + "/DO178C_Evidence_Package.md");
 
-    evidence_file << "# DO-178C Evidence Package for FCC HIL Testing\n\n";
+    auto now = std::chrono::system_clock::now();
+    auto time_t_now = std::chrono::system_clock::to_time_t(now);
+    std::tm* tm_now = std::localtime(&time_t_now);
+    std::ostringstream date_stream;
+    date_stream << std::put_time(tm_now, "%Y-%m-%d %H:%M:%S");
+
+    evidence_file << "# DO 178C Evidence Package for FCC HIL Testing\n\n";
     evidence_file << "## Test Environment\n";
     evidence_file << "- HIL Framework Version: 1.0.0\n";
     evidence_file << "- Target DAL: " << static_cast<int>(config_.target_dal) << "\n";
-    evidence_file << "- Test Date: " << std::chrono::system_clock::now() << "\n\n";
+    evidence_file << "- Test Date: " << date_stream.str() << "\n\n";
 
     evidence_file << "## Test Results Summary\n";
     for (const auto& result : test_history_) {

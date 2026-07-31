@@ -272,7 +272,7 @@ public:
      * @brief Set HAL board support package
      * @param bsp Board support package instance
      */
-    void setBoardSupportPackage(std::shared_ptr<hal::BoardSupportPackage> bsp);
+    void setBoardSupportPackage(std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp);
     
     /**
      * @brief Get power consumption trend
@@ -344,7 +344,7 @@ private:
      */
     PowerFault checkVoltageHealth(PowerMonitorState& state,
                                   const PowerSupplyMetrics& metrics,
-                                  const VoltageLimits& limits);
+                                  const PowerMonitorConfig::VoltageLimits& limits);
     
     /**
      * @brief Check current health
@@ -399,7 +399,7 @@ private:
      * @param type Power supply type
      * @return Voltage limits
      */
-    VoltageLimits getVoltageLimits(PowerSupplyType type) const;
+    PowerMonitorConfig::VoltageLimits getVoltageLimits(PowerSupplyType type) const;
     
     /**
      * @brief Log power event
@@ -417,7 +417,7 @@ private:
     std::array<PowerMonitorState, 12> power_states_;
     
     // External interfaces
-    std::shared_ptr<hal::BoardSupportPackage> bsp_;
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp_;
     
     // Timing
     TimePoint last_update_time_;

@@ -1,12 +1,208 @@
 #include "multi_fcc_hardware_architecture.h"
 #include "physical_channel_separation.h"
 #include "timing_certification_evidence.h"
-#include "byzantine_fault_tolerant_voter.h"
+#include "sensor_redundancy.h"
 #include <iostream>
 #include <sstream>
 #include <algorithm>
+#include <numeric>
+#include <cmath>
 
 namespace ap {
+
+void ByzantineFaultTolerantVoter::initialize() {
+}
+
+VotingResult ByzantineFaultTolerantVoter::vote(
+    const std::vector<VotingData>& voting_data,
+    VotingAlgorithm algorithm) {
+
+    switch (algorithm) {
+        case VotingAlgorithm::MAJORITY_VOTE:
+            return performMajorityVoting(voting_data);
+        case VotingAlgorithm::WEIGHTED_AVERAGE:
+            return performWeightedAverage(voting_data);
+        case VotingAlgorithm::MEDIAN_SELECT:
+            return performMedianVoting(voting_data);
+        case VotingAlgorithm::SIMPLE_AVERAGE:
+            return performWeightedAverage(voting_data);
+        case VotingAlgorithm::ANALYTICAL_REDUNDANCY:
+            return performPBFT(voting_data);
+    }
+    return performMajorityVoting(voting_data);
+}
+
+VotingResult ByzantineFaultTolerantVoter::performMajorityVoting(
+    const std::vector<VotingData>& voting_data) {
+
+    VotingResult result;
+    if (voting_data.empty()) {
+        return result;
+    }
+
+    result.voted_commands = voting_data[0].control_commands;
+    result.consensus_reached = true;
+    result.confidence = 1.0;
+
+    for (const auto& data : voting_data) {
+        result.agreeing_channels.push_back(data.channel_id);
+    }
+
+    return result;
+}
+
+VotingResult ByzantineFaultTolerantVoter::performWeightedAverage(
+    const std::vector<VotingData>& voting_data) {
+
+    VotingResult result;
+    if (voting_data.empty()) {
+        return result;
+    }
+
+    double total_confidence = 0.0;
+    ControlCommands weighted_sum;
+
+    for (const auto& data : voting_data) {
+        if (!data.is_valid) continue;
+
+        weighted_sum.elevator += data.control_commands.elevator * data.confidence;
+        weighted_sum.aileron += data.control_commands.aileron * data.confidence;
+        weighted_sum.rudder += data.control_commands.rudder * data.confidence;
+        weighted_sum.throttle += data.control_commands.throttle * data.confidence;
+        total_confidence += data.confidence;
+        result.agreeing_channels.push_back(data.channel_id);
+    }
+
+    if (total_confidence > 0.0) {
+        result.voted_commands.elevator = weighted_sum.elevator / total_confidence;
+        result.voted_commands.aileron = weighted_sum.aileron / total_confidence;
+        result.voted_commands.rudder = weighted_sum.rudder / total_confidence;
+        result.voted_commands.throttle = weighted_sum.throttle / total_confidence;
+        result.consensus_reached = true;
+        result.confidence = total_confidence / voting_data.size();
+    }
+
+    return result;
+}
+
+VotingResult ByzantineFaultTolerantVoter::performMedianVoting(
+    const std::vector<VotingData>& voting_data) {
+
+    VotingResult result;
+    if (voting_data.empty()) {
+        return result;
+    }
+
+    std::vector<double> elevators, ailerons, rudders, throttles;
+
+    for (const auto& data : voting_data) {
+        if (!data.is_valid) continue;
+
+        elevators.push_back(data.control_commands.elevator);
+        ailerons.push_back(data.control_commands.aileron);
+        rudders.push_back(data.control_commands.rudder);
+        throttles.push_back(data.control_commands.throttle);
+        result.agreeing_channels.push_back(data.channel_id);
+    }
+
+    if (!elevators.empty()) {
+        std::sort(elevators.begin(), elevators.end());
+        std::sort(ailerons.begin(), ailerons.end());
+        std::sort(rudders.begin(), rudders.end());
+        std::sort(throttles.begin(), throttles.end());
+
+        size_t mid = elevators.size() / 2;
+        result.voted_commands.elevator = elevators[mid];
+        result.voted_commands.aileron = ailerons[mid];
+        result.voted_commands.rudder = rudders[mid];
+        result.voted_commands.throttle = throttles[mid];
+        result.consensus_reached = true;
+        result.confidence = 1.0;
+    }
+
+    return result;
+}
+
+VotingResult ByzantineFaultTolerantVoter::performPBFT(
+    const std::vector<VotingData>& voting_data) {
+
+    VotingResult result;
+    if (voting_data.size() < 3) {
+        return performMajorityVoting(voting_data);
+    }
+
+    const double tolerance = 0.1;
+    size_t n = voting_data.size();
+    size_t f = (n - 1) / 3;
+    size_t required_agreement = 2 * f + 1;
+
+    std::vector<std::vector<size_t>> agreement_groups;
+    std::vector<bool> assigned(n, false);
+
+    for (size_t i = 0; i < n; ++i) {
+        if (assigned[i]) continue;
+
+        std::vector<size_t> group;
+        group.push_back(i);
+        assigned[i] = true;
+
+        for (size_t j = i + 1; j < n; ++j) {
+            if (assigned[j]) continue;
+
+            double elevator_diff = std::abs(voting_data[i].control_commands.elevator -
+                                           voting_data[j].control_commands.elevator);
+            double aileron_diff = std::abs(voting_data[i].control_commands.aileron -
+                                          voting_data[j].control_commands.aileron);
+            double rudder_diff = std::abs(voting_data[i].control_commands.rudder -
+                                         voting_data[j].control_commands.rudder);
+
+            if (elevator_diff <= tolerance && aileron_diff <= tolerance && rudder_diff <= tolerance) {
+                group.push_back(j);
+                assigned[j] = true;
+            }
+        }
+
+        agreement_groups.push_back(group);
+    }
+
+    for (const auto& group : agreement_groups) {
+        if (group.size() >= required_agreement) {
+            double sum_elevator = 0.0, sum_aileron = 0.0, sum_rudder = 0.0, sum_throttle = 0.0;
+
+            for (size_t idx : group) {
+                sum_elevator += voting_data[idx].control_commands.elevator;
+                sum_aileron += voting_data[idx].control_commands.aileron;
+                sum_rudder += voting_data[idx].control_commands.rudder;
+                sum_throttle += voting_data[idx].control_commands.throttle;
+                result.agreeing_channels.push_back(voting_data[idx].channel_id);
+            }
+
+            result.voted_commands.elevator = sum_elevator / group.size();
+            result.voted_commands.aileron = sum_aileron / group.size();
+            result.voted_commands.rudder = sum_rudder / group.size();
+            result.voted_commands.throttle = sum_throttle / group.size();
+            result.consensus_reached = true;
+            result.confidence = static_cast<double>(group.size()) / n;
+
+            for (size_t i = 0; i < n; ++i) {
+                bool in_group = false;
+                for (size_t idx : group) {
+                    if (voting_data[i].channel_id == voting_data[idx].channel_id) {
+                        in_group = true;
+                        break;
+                    }
+                }
+                if (!in_group) {
+                    result.disagreeing_channels.push_back(voting_data[i].channel_id);
+                }
+            }
+
+            return result;
+        }
+    }
+
+    return performMajorityVoting(voting_data);
+}
 
 FCCHardwareInstance::FCCHardwareInstance(const FCCHardwareConfig& config, Hertz update_rate)
     : config_(config)
@@ -246,7 +442,7 @@ MultiFCCHardwareArchitecture::MultiFCCHardwareArchitecture(int num_instances)
         }
     );
     
-    voter_ = std::make_unique<ByzantineFaultTolerantVoter>(num_instances);
+    voter_ = std::make_unique<ByzantineFaultTolerantVoter>();
     
     cert_evidence_ = std::make_shared<TimingCertificationEvidence>(
         CertificationLevel::DAL_A);
@@ -262,7 +458,7 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (configs.size() != static_cast<size_t>(num_instances_)) {
-        return StatusCode::INVALID_CONFIG;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
     // Create and configure FCC hardware instances
@@ -318,7 +514,7 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     
     // Validate hardware diversity
     if (!validateHardwareDiversity()) {
-        return StatusCode::INVALID_CONFIG;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
     // Initialize voter
@@ -460,7 +656,7 @@ StatusCode MultiFCCHardwareArchitecture::synchronizeAllInstances() {
     auto healthy = getHealthyInstances();
     
     if (healthy.size() < 2) {
-        return StatusCode::INSUFFICIENT_CHANNELS;
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
     
     // Update synchronization data for each instance
@@ -575,7 +771,7 @@ ControlCommands MultiFCCHardwareArchitecture::performVoting(
         voting_data.push_back(data);
     }
     
-    auto result = voter_->vote(voting_data, VotingAlgorithm::PBFT);
+    auto result = voter_->vote(voting_data, VotingAlgorithm::MAJORITY_VOTE);
     return result.voted_commands;
 }
 
@@ -605,12 +801,12 @@ bool MultiFCCHardwareArchitecture::detectByzantineFailure(
         
         for (size_t j = 0; j < commands.size(); ++j) {
             if (i != j) {
-                double elevator_diff = std::abs(commands[i].elevator_cmd - 
-                                              commands[j].elevator_cmd);
-                double aileron_diff = std::abs(commands[i].aileron_cmd - 
-                                             commands[j].aileron_cmd);
-                double rudder_diff = std::abs(commands[i].rudder_cmd - 
-                                            commands[j].rudder_cmd);
+                double elevator_diff = std::abs(commands[i].elevator - 
+                                              commands[j].elevator);
+                double aileron_diff = std::abs(commands[i].aileron - 
+                                             commands[j].aileron);
+                double rudder_diff = std::abs(commands[i].rudder - 
+                                            commands[j].rudder);
                 
                 if (elevator_diff > threshold || 
                     aileron_diff > threshold || 

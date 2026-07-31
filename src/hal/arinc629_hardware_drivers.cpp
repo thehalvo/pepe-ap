@@ -352,7 +352,7 @@ bool HoneywellHI6130Driver::is_message_available() const {
 }
 
 HALResult HoneywellHI6130Driver::configure_schedule(
-    const std::vector<avionics::ARINC629Schedule>& schedules) {
+    const std::vector<ARINC629Schedule>& schedules) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -1356,7 +1356,7 @@ bool DDCBU65169Driver::is_message_available_on_channel(Channel channel) const {
 }
 
 HALResult DDCBU65169Driver::configure_schedule(
-    const std::vector<avionics::ARINC629Schedule>& schedules) {
+    const std::vector<ARINC629Schedule>& schedules) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 

@@ -30,7 +30,8 @@ StatusCode FEPAoAAccuracyValidator::initialize() {
     // Initialize flight dynamics model
     StatusCode status = flight_dynamics_model_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize flight dynamics model for AoA validation");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to initialize flight dynamics model for AoA validation");
         return status;
     }
     
@@ -42,7 +43,9 @@ StatusCode FEPAoAAccuracyValidator::initialize() {
     validation_active_ = true;
     dal_a_certified_ = true;  // Mark as certified after successful initialization
     
-    LOG_INFO("FEP AoA Accuracy Validator initialized with ±" << aoa_accuracy_requirement_ << "° requirement");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "FEP AoA Accuracy Validator initialized with +/- " +
+                std::to_string(aoa_accuracy_requirement_) + " degree requirement");
     
     return StatusCode::OK;
 }
@@ -109,7 +112,8 @@ ValidationResult FEPAoAAccuracyValidator::validateAoAControl(
         
         aoa_violations_.push_back(violation);
         
-        LOG_ERROR("DO-178C AoA accuracy violation: " << error_msg.str());
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "DO-178C AoA accuracy violation: " + error_msg.str());
     }
     
     // Add to validation history
@@ -138,7 +142,7 @@ FEPAoAAccuracyValidator::AoAPrediction FEPAoAAccuracyValidator::predictAoARespon
     
     // Predict steady-state AoA after control application
     // Account for aircraft dynamics and control surface effectiveness
-    double delta_elevator = commands.elevator - state.control_positions.elevator;
+    double delta_elevator = commands.elevator;  // Use commanded elevator directly
     double expected_aoa_change = -delta_elevator * elevator_effectiveness;
     
     prediction.predicted_aoa = state.angle_of_attack + expected_aoa_change;
@@ -185,7 +189,7 @@ void FEPAoAAccuracyValidator::addToHistory(const ValidationResult& result) {
     }
 }
 
-AccuracyStatistics FEPAoAAccuracyValidator::analyzeAccuracyTrend() {
+AccuracyStatistics FEPAoAAccuracyValidator::analyzeAccuracyTrend() const {
     AccuracyStatistics stats;
     
     if (validation_history_.empty()) {
@@ -229,7 +233,8 @@ bool FEPAoAAccuracyValidator::generateCertificationReport(const std::string& fil
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open certification report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to open certification report file: " + filepath);
         return false;
     }
     
@@ -297,7 +302,8 @@ bool FEPAoAAccuracyValidator::generateCertificationReport(const std::string& fil
     }
     
     report.close();
-    LOG_INFO("AoA accuracy certification report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "AoA accuracy certification report generated: " + filepath);
     
     return true;
 }
@@ -316,8 +322,8 @@ std::string FEPAoAAccuracyValidator::formatTimestamp(
     auto now_steady = std::chrono::steady_clock::now();
     auto now_system = std::chrono::system_clock::now();
     auto duration = tp - now_steady;
-    auto system_tp = now_system + duration;
-    
+    auto system_tp = now_system + std::chrono::duration_cast<std::chrono::microseconds>(duration);
+
     auto time_t = std::chrono::system_clock::to_time_t(system_tp);
     std::stringstream ss;
     ss << std::put_time(std::localtime(&time_t), "%H:%M:%S");
@@ -334,10 +340,10 @@ FlightDynamicsModel::FlightDynamicsModel(const AircraftConfiguration& config)
 
 StatusCode FlightDynamicsModel::initialize() {
     // Validate configuration parameters
-    if (aircraft_config_.mass <= 0.0 || aircraft_config_.wing_area <= 0.0) {
+    if (aircraft_config_.mass_kg <= 0.0 || aircraft_config_.wing_area_m2 <= 0.0) {
         return StatusCode::INVALID_CONFIGURATION;
     }
-    
+
     return StatusCode::OK;
 }
 
@@ -349,22 +355,22 @@ FlightDynamicsModel::StateDerivatives FlightDynamicsModel::calculateDerivatives(
     
     // Simplified aerodynamic model for AoA rate calculation
     double q = 0.5 * 1.225 * state.airspeed * state.airspeed;  // Dynamic pressure
-    double S = aircraft_config_.wing_area;
-    double c = aircraft_config_.mean_aerodynamic_chord;
-    
-    // Elevator effectiveness
-    double de = commands.elevator - state.control_positions.elevator;
+    double S = aircraft_config_.wing_area_m2;
+    double c = aircraft_config_.mean_aerodynamic_chord_m;
+
+    // Elevator effectiveness (use commanded elevator position directly)
+    double de = commands.elevator;
     double Cm_de = -0.8;  // Elevator control derivative (typical value)
-    
+
     // Pitch moment coefficient
     double Cm = Cm_de * de;
-    
-    // Pitch acceleration
-    double Iyy = aircraft_config_.inertia.Iyy;
+
+    // Pitch acceleration (use default Iyy for typical transport aircraft)
+    double Iyy = 5000000.0;  // Default pitch moment of inertia in kg*m^2
     double pitch_accel = (q * S * c * Cm) / Iyy;
-    
+
     // AoA rate (simplified relationship)
-    derivatives.alpha_dot = pitch_accel - state.attitude.pitch_rate;
+    derivatives.alpha_dot = pitch_accel - state.pitch_rate;
     
     return derivatives;
 }

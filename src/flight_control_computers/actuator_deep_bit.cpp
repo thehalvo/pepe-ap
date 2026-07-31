@@ -869,7 +869,7 @@ FailureModeResult ActuatorDeepBIT::testFailureMode(
     bool injected = injectFailure(actuator, failure_type);
 
     if (!injected) {
-        result.failure_detail = "Could not inject failure";
+        result.response_action = "Could not inject failure";
         result.status = ActuatorBITStatus::INCONCLUSIVE;
         return result;
     }
@@ -1007,7 +1007,7 @@ ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
     last_report_ = ActuatorBITReport{};
     last_report_.report_timestamp = std::chrono::system_clock::now();
     last_report_.report_id = "ACT-BIT-" + std::to_string(++report_id_counter_);
-    last_report_.dal = DevelopmentAssuranceLevel::DAL_A;
+    last_report_.dal = DesignAssuranceLevel::DAL_A;
 
     if (!initialized_) {
         last_report_.overall_status = ActuatorBITStatus::FAIL;
@@ -1097,7 +1097,7 @@ ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
                 "Actuator Deep BIT completed in " + std::to_string(last_report_.execution_time_ms) +
                 " ms. Status: " + (last_report_.overall_status == ActuatorBITStatus::PASS ? "PASS" : "FAIL"));
 
-    AP_RECORD_METRIC(MetricType::TEST_DURATION, last_report_.execution_time_ms,
+    AP_RECORD_METRIC(MetricType::EXECUTION_TIME, last_report_.execution_time_ms,
                      MetricUnit::MILLISECONDS, "ActuatorDeepBIT", "fullBIT");
     AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS,
                      last_report_.overall_status == ActuatorBITStatus::PASS ? 1.0 : 0.0,
@@ -1157,7 +1157,7 @@ std::string ActuatorDeepBIT::generateCertificationReport(
 
     ss << "Report ID: " << report.report_id << "\n";
     ss << "Timestamp: " << std::chrono::system_clock::to_time_t(report.report_timestamp) << "\n";
-    ss << "DAL: " << (report.dal == DevelopmentAssuranceLevel::DAL_A ? "A" : "B") << "\n\n";
+    ss << "DAL: " << (report.dal == DesignAssuranceLevel::DAL_A ? "A" : "B") << "\n\n";
 
     ss << "Overall Status: ";
     switch (report.overall_status) {

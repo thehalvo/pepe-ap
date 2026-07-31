@@ -1,5 +1,6 @@
 #include "kalman_filter_tuning_validator.h"
 #include "logger.h"
+#include "certification.h"
 #include <algorithm>
 #include <numeric>
 #include <cmath>
@@ -224,9 +225,9 @@ KalmanFilterValidationResult KalmanFilterTuningValidator::validateFilterPerforma
         result.failure_reasons.push_back("Update latency exceeds 50ms requirement: " + 
             std::to_string(result.max_update_latency_ms) + "ms");
         
-        AP_REQUIREMENT_VERIFY(false, "Kalman filter update completed within 50ms");
+        AP_REQUIREMENT_VERIFY("KF-TIMING-01", certification::VerificationStatus::NON_COMPLIANT, "Kalman filter update completed within 50ms");
     } else {
-        AP_REQUIREMENT_VERIFY(true, "Kalman filter update completed within 50ms");
+        AP_REQUIREMENT_VERIFY("KF-TIMING-01", certification::VerificationStatus::VERIFIED, "Kalman filter update completed within 50ms");
     }
     
     // Check convergence
@@ -779,7 +780,7 @@ StatusCode AutomatedKalmanFilterTuner::performAutomatedTuning(
     
     last_tuning_result_.final_validation = validator.validateFilterParameters(Q, R, P, F, H);
     
-    return last_tuning_result_.success ? StatusCode::OK : StatusCode::ERROR_CONVERGENCE_FAILED;
+    return last_tuning_result_.success ? StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
 
 double AutomatedKalmanFilterTuner::calculateCostFunction(

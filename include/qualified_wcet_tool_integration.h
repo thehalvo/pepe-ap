@@ -517,10 +517,10 @@ private:
         int& exit_code);
 
     std::string generateToolQualificationXML(
-        const ToolQualificationEvidence& evidence);
+        const ToolQualificationEvidence& evidence) const;
 
     std::string generateToolQualificationHTML(
-        const ToolQualificationEvidence& evidence);
+        const ToolQualificationEvidence& evidence) const;
 
     std::string generateCertificationEvidenceXML(
         const std::vector<QualifiedWCETResult>& results);

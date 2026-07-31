@@ -60,7 +60,7 @@ public:
         if (connector_) {
             return connector_->get_signal_integrity();
         }
-        return SensorConnector::SignalIntegrity::FAILED;
+        return SensorConnector::SignalIntegrity{0.0, 0.0, 1.0, false, SensorConnector::SignalIntegrityLevel::FAILED};
     }
     
     HALResult start_data_acquisition() override {
@@ -80,22 +80,22 @@ public:
         return acquiring_;
     }
     
-    HALResult read_sensor_data(SensorData& data) override {
+    HALResult read_sensor_data(ap::SensorData& data) override {
         if (!acquiring_ || !sensor_) {
             return HALResult::ERROR_NOT_INITIALIZED;
         }
-        
-        auto result = sensor_->read_data(data);
-        if (result == HALResult::SUCCESS) {
+
+        auto result = sensor_->read();
+        if (result == ap::StatusCode::OK) {
             sample_count_++;
             if (calibration_.is_valid) {
                 apply_calibration_to_data(data);
             }
+            return HALResult::SUCCESS;
         } else {
             error_count_++;
+            return HALResult::ERROR_COMMUNICATION;
         }
-        
-        return result;
     }
     
     HALResult read_raw_data(uint8_t* buffer, size_t size, size_t& bytes_read) override {
@@ -160,8 +160,8 @@ public:
     }
     
 protected:
-    void apply_calibration_to_data(SensorData& data) {
-        
+    void apply_calibration_to_data(ap::SensorData& /* data */) {
+        // Calibration application placeholder
     }
     
     SensorHardwareConfig config_;
@@ -176,293 +176,399 @@ protected:
     uint32_t error_count_{0};
 };
 
-class SimulationAirDataHAL : public AirDataSensorHAL, public SimulationSensorHAL {
+class SimulationAirDataHAL : public AirDataSensorHAL {
 public:
+    SimulationAirDataHAL() = default;
+    ~SimulationAirDataHAL() override = default;
+
     HALResult configure_probe_heating(const AirDataHardwareConfig& config) override {
         heating_config_ = config;
         return HALResult::SUCCESS;
     }
-    
+
     HALResult enable_probe_heating() override {
         probe_heating_enabled_ = true;
         return HALResult::SUCCESS;
     }
-    
+
     HALResult disable_probe_heating() override {
         probe_heating_enabled_ = false;
         return HALResult::SUCCESS;
     }
-    
+
     float get_probe_temperature() const override {
         return probe_heating_enabled_ ? heating_config_.target_temperature_c : 15.0f;
     }
-    
+
     HALResult perform_pneumatic_test(uint32_t test_pressure_pa) override {
         last_test_pressure_ = test_pressure_pa;
         return HALResult::SUCCESS;
     }
-    
+
     HALResult perform_leak_test() override {
         return HALResult::SUCCESS;
     }
-    
+
     bool is_probe_blocked() const override {
         return false;
     }
-    
+
     HALResult initialize(const SensorHardwareConfig& config) override {
-        return SimulationSensorHAL::initialize(config);
+        config_ = config;
+        initialized_ = true;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult shutdown() override {
-        return SimulationSensorHAL::shutdown();
+        if (acquiring_) {
+            stop_data_acquisition();
+        }
+        initialized_ = false;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult reset() override {
-        return SimulationSensorHAL::reset();
+        error_count_ = 0;
+        sample_count_ = 0;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult connect_sensor(std::shared_ptr<Sensor> sensor) override {
-        return SimulationSensorHAL::connect_sensor(sensor);
+        if (!initialized_) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+        sensor_ = sensor;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult disconnect_sensor() override {
-        return SimulationSensorHAL::disconnect_sensor();
+        sensor_.reset();
+        return HALResult::SUCCESS;
     }
-    
+
     bool is_sensor_connected() const override {
-        return SimulationSensorHAL::is_sensor_connected();
+        return sensor_ != nullptr;
     }
-    
+
     HALResult configure_hardware_interface(std::shared_ptr<SensorConnector> connector) override {
-        return SimulationSensorHAL::configure_hardware_interface(connector);
+        connector_ = connector;
+        return connector_->enable();
     }
-    
+
     SensorConnector::ConnectorType get_connector_type() const override {
-        return SimulationSensorHAL::get_connector_type();
+        return config_.connector_type;
     }
-    
+
     SensorConnector::SignalIntegrity get_signal_integrity() const override {
-        return SimulationSensorHAL::get_signal_integrity();
+        if (connector_) {
+            return connector_->get_signal_integrity();
+        }
+        return SensorConnector::SignalIntegrity{0.0, 0.0, 1.0, false, SensorConnector::SignalIntegrityLevel::FAILED};
     }
-    
+
     HALResult start_data_acquisition() override {
-        return SimulationSensorHAL::start_data_acquisition();
+        if (!sensor_ || !connector_) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+        acquiring_ = true;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult stop_data_acquisition() override {
-        return SimulationSensorHAL::stop_data_acquisition();
+        acquiring_ = false;
+        return HALResult::SUCCESS;
     }
-    
+
     bool is_acquiring_data() const override {
-        return SimulationSensorHAL::is_acquiring_data();
+        return acquiring_;
     }
-    
-    HALResult read_sensor_data(SensorData& data) override {
-        return SimulationSensorHAL::read_sensor_data(data);
+
+    HALResult read_sensor_data(ap::SensorData& /* data */) override {
+        if (!acquiring_ || !sensor_) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+        auto result = sensor_->read();
+        if (result == ap::StatusCode::OK) {
+            sample_count_++;
+            return HALResult::SUCCESS;
+        }
+        error_count_++;
+        return HALResult::ERROR_COMMUNICATION;
     }
-    
+
     HALResult read_raw_data(uint8_t* buffer, size_t size, size_t& bytes_read) override {
-        return SimulationSensorHAL::read_raw_data(buffer, size, bytes_read);
+        if (!connector_) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+        return connector_->read_raw(buffer, size, bytes_read);
     }
-    
+
     HALResult apply_calibration(const SensorCalibrationData& calibration) override {
-        return SimulationSensorHAL::apply_calibration(calibration);
+        calibration_ = calibration;
+        return HALResult::SUCCESS;
     }
-    
+
     SensorCalibrationData get_calibration() const override {
-        return SimulationSensorHAL::get_calibration();
+        return calibration_;
     }
-    
+
     HALResult enable_hardware_fault_detection() override {
-        return SimulationSensorHAL::enable_hardware_fault_detection();
+        fault_detection_enabled_ = true;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult disable_hardware_fault_detection() override {
-        return SimulationSensorHAL::disable_hardware_fault_detection();
+        fault_detection_enabled_ = false;
+        return HALResult::SUCCESS;
     }
-    
+
     bool is_hardware_fault_detected() const override {
-        return SimulationSensorHAL::is_hardware_fault_detected();
+        return !hardware_faults_.empty();
     }
-    
+
     std::vector<HardwareFault> get_hardware_faults() const override {
-        return SimulationSensorHAL::get_hardware_faults();
+        return hardware_faults_;
     }
-    
+
     HALResult perform_hardware_self_test() override {
-        return SimulationSensorHAL::perform_hardware_self_test();
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult perform_signal_integrity_test() override {
-        return SimulationSensorHAL::perform_signal_integrity_test();
+        if (connector_) {
+            return connector_->perform_loopback_test();
+        }
+        return HALResult::ERROR_NOT_INITIALIZED;
     }
-    
+
     HALResult perform_continuity_test() override {
-        return SimulationSensorHAL::perform_continuity_test();
+        return HALResult::SUCCESS;
     }
-    
+
     uint32_t get_sample_count() const override {
-        return SimulationSensorHAL::get_sample_count();
+        return sample_count_;
     }
-    
+
     uint32_t get_error_count() const override {
-        return SimulationSensorHAL::get_error_count();
+        return error_count_;
     }
-    
+
     std::chrono::microseconds get_average_latency() const override {
-        return SimulationSensorHAL::get_average_latency();
+        return std::chrono::microseconds(25);
     }
-    
+
 private:
+    SensorHardwareConfig config_;
+    std::shared_ptr<Sensor> sensor_;
+    std::shared_ptr<SensorConnector> connector_;
+    SensorCalibrationData calibration_;
+    std::vector<HardwareFault> hardware_faults_;
     AirDataHardwareConfig heating_config_;
+    bool initialized_{false};
+    bool acquiring_{false};
+    bool fault_detection_enabled_{false};
     bool probe_heating_enabled_{false};
+    uint32_t sample_count_{0};
+    uint32_t error_count_{0};
     uint32_t last_test_pressure_{0};
 };
 
-class SimulationInertialHAL : public InertialSensorHAL, public SimulationSensorHAL {
+class SimulationInertialHAL : public InertialSensorHAL {
 public:
+    SimulationInertialHAL() = default;
+    ~SimulationInertialHAL() override = default;
+
     HALResult configure_gyro_range(InertialHardwareConfig::GyroRange range) override {
         gyro_range_ = range;
         return HALResult::SUCCESS;
     }
-    
+
     HALResult configure_accel_range(InertialHardwareConfig::AccelRange range) override {
         accel_range_ = range;
         return HALResult::SUCCESS;
     }
-    
+
     HALResult calibrate_gyro_bias() override {
         gyro_calibrated_ = true;
         return HALResult::SUCCESS;
     }
-    
+
     HALResult calibrate_accel_bias() override {
         accel_calibrated_ = true;
         return HALResult::SUCCESS;
     }
-    
+
     float get_gyro_temperature() const override {
         return 25.0f;
     }
-    
+
     float get_accel_temperature() const override {
         return 25.5f;
     }
-    
+
     HALResult perform_vibration_test() override {
         return HALResult::SUCCESS;
     }
-    
+
     HALResult initialize(const SensorHardwareConfig& config) override {
-        return SimulationSensorHAL::initialize(config);
+        config_ = config;
+        initialized_ = true;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult shutdown() override {
-        return SimulationSensorHAL::shutdown();
+        if (acquiring_) {
+            stop_data_acquisition();
+        }
+        initialized_ = false;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult reset() override {
-        return SimulationSensorHAL::reset();
+        error_count_ = 0;
+        sample_count_ = 0;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult connect_sensor(std::shared_ptr<Sensor> sensor) override {
-        return SimulationSensorHAL::connect_sensor(sensor);
+        if (!initialized_) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+        sensor_ = sensor;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult disconnect_sensor() override {
-        return SimulationSensorHAL::disconnect_sensor();
+        sensor_.reset();
+        return HALResult::SUCCESS;
     }
-    
+
     bool is_sensor_connected() const override {
-        return SimulationSensorHAL::is_sensor_connected();
+        return sensor_ != nullptr;
     }
-    
+
     HALResult configure_hardware_interface(std::shared_ptr<SensorConnector> connector) override {
-        return SimulationSensorHAL::configure_hardware_interface(connector);
+        connector_ = connector;
+        return connector_->enable();
     }
-    
+
     SensorConnector::ConnectorType get_connector_type() const override {
-        return SimulationSensorHAL::get_connector_type();
+        return config_.connector_type;
     }
-    
+
     SensorConnector::SignalIntegrity get_signal_integrity() const override {
-        return SimulationSensorHAL::get_signal_integrity();
+        if (connector_) {
+            return connector_->get_signal_integrity();
+        }
+        return SensorConnector::SignalIntegrity{0.0, 0.0, 1.0, false, SensorConnector::SignalIntegrityLevel::FAILED};
     }
-    
+
     HALResult start_data_acquisition() override {
-        return SimulationSensorHAL::start_data_acquisition();
+        if (!sensor_ || !connector_) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+        acquiring_ = true;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult stop_data_acquisition() override {
-        return SimulationSensorHAL::stop_data_acquisition();
+        acquiring_ = false;
+        return HALResult::SUCCESS;
     }
-    
+
     bool is_acquiring_data() const override {
-        return SimulationSensorHAL::is_acquiring_data();
+        return acquiring_;
     }
-    
-    HALResult read_sensor_data(SensorData& data) override {
-        return SimulationSensorHAL::read_sensor_data(data);
+
+    HALResult read_sensor_data(ap::SensorData& /* data */) override {
+        if (!acquiring_ || !sensor_) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+        auto result = sensor_->read();
+        if (result == ap::StatusCode::OK) {
+            sample_count_++;
+            return HALResult::SUCCESS;
+        }
+        error_count_++;
+        return HALResult::ERROR_COMMUNICATION;
     }
-    
+
     HALResult read_raw_data(uint8_t* buffer, size_t size, size_t& bytes_read) override {
-        return SimulationSensorHAL::read_raw_data(buffer, size, bytes_read);
+        if (!connector_) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+        return connector_->read_raw(buffer, size, bytes_read);
     }
-    
+
     HALResult apply_calibration(const SensorCalibrationData& calibration) override {
-        return SimulationSensorHAL::apply_calibration(calibration);
+        calibration_ = calibration;
+        return HALResult::SUCCESS;
     }
-    
+
     SensorCalibrationData get_calibration() const override {
-        return SimulationSensorHAL::get_calibration();
+        return calibration_;
     }
-    
+
     HALResult enable_hardware_fault_detection() override {
-        return SimulationSensorHAL::enable_hardware_fault_detection();
+        fault_detection_enabled_ = true;
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult disable_hardware_fault_detection() override {
-        return SimulationSensorHAL::disable_hardware_fault_detection();
+        fault_detection_enabled_ = false;
+        return HALResult::SUCCESS;
     }
-    
+
     bool is_hardware_fault_detected() const override {
-        return SimulationSensorHAL::is_hardware_fault_detected();
+        return !hardware_faults_.empty();
     }
-    
+
     std::vector<HardwareFault> get_hardware_faults() const override {
-        return SimulationSensorHAL::get_hardware_faults();
+        return hardware_faults_;
     }
-    
+
     HALResult perform_hardware_self_test() override {
-        return SimulationSensorHAL::perform_hardware_self_test();
+        return HALResult::SUCCESS;
     }
-    
+
     HALResult perform_signal_integrity_test() override {
-        return SimulationSensorHAL::perform_signal_integrity_test();
+        if (connector_) {
+            return connector_->perform_loopback_test();
+        }
+        return HALResult::ERROR_NOT_INITIALIZED;
     }
-    
+
     HALResult perform_continuity_test() override {
-        return SimulationSensorHAL::perform_continuity_test();
+        return HALResult::SUCCESS;
     }
-    
+
     uint32_t get_sample_count() const override {
-        return SimulationSensorHAL::get_sample_count();
+        return sample_count_;
     }
-    
+
     uint32_t get_error_count() const override {
-        return SimulationSensorHAL::get_error_count();
+        return error_count_;
     }
-    
+
     std::chrono::microseconds get_average_latency() const override {
-        return SimulationSensorHAL::get_average_latency();
+        return std::chrono::microseconds(25);
     }
-    
+
 private:
+    SensorHardwareConfig config_;
+    std::shared_ptr<Sensor> sensor_;
+    std::shared_ptr<SensorConnector> connector_;
+    SensorCalibrationData calibration_;
+    std::vector<HardwareFault> hardware_faults_;
     InertialHardwareConfig::GyroRange gyro_range_{InertialHardwareConfig::GyroRange::RANGE_250_DPS};
     InertialHardwareConfig::AccelRange accel_range_{InertialHardwareConfig::AccelRange::RANGE_2G};
+    bool initialized_{false};
+    bool acquiring_{false};
+    bool fault_detection_enabled_{false};
     bool gyro_calibrated_{false};
     bool accel_calibrated_{false};
+    uint32_t sample_count_{0};
+    uint32_t error_count_{0};
 };
 
 std::unique_ptr<SensorHALInterface> SensorHALFactory::create_sensor_hal(

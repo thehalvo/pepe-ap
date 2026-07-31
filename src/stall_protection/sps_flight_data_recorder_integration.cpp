@@ -1,5 +1,7 @@
 #include "sps_flight_data_recorder_integration.h"
+#include "stall_protection.h"
 #include "logger.h"
+#include "error_management.h"
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -29,7 +31,7 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (initialized_) {
-        LOG_WARNING("SPS FDR integration already initialized");
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION, "SPS FDR integration already initialized");
         return StatusCode::ALREADY_INITIALIZED;
     }
 
@@ -52,7 +54,7 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
 
         StatusCode status = fdr_interface_->initialize(fdr_config);
         if (status != StatusCode::SUCCESS) {
-            LOG_ERROR("Failed to initialize FDR interface for SPS");
+            AP_LOG_ERROR(Subsystem::STALL_PROTECTION, "Failed to initialize FDR interface for SPS");
             if (owns_fdr_interface_) {
                 delete fdr_interface_;
                 fdr_interface_ = nullptr;
@@ -63,7 +65,7 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
 
     StatusCode status = registerSPSParameters();
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to register SPS parameters with FDR");
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION, "Failed to register SPS parameters with FDR");
         return status;
     }
 
@@ -71,7 +73,7 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
     initialized_ = true;
     enabled_ = config.enabled;
 
-    LOG_INFO("SPS FDR integration initialized successfully");
+    AP_LOG_INFO(Subsystem::STALL_PROTECTION, "SPS FDR integration initialized successfully");
     return StatusCode::SUCCESS;
 }
 
@@ -92,7 +94,7 @@ StatusCode SPSFlightDataRecorderIntegration::shutdown() {
 
     initialized_ = false;
 
-    LOG_INFO("SPS FDR integration shut down");
+    AP_LOG_INFO(Subsystem::STALL_PROTECTION, "SPS FDR integration shut down");
     return StatusCode::SUCCESS;
 }
 
@@ -295,7 +297,7 @@ StatusCode SPSFlightDataRecorderIntegration::registerSPSParameters() {
         if (status != StatusCode::SUCCESS) return status;
     }
 
-    LOG_INFO("Registered " + std::to_string(registered_parameters_.size()) +
+    AP_LOG_INFO(Subsystem::STALL_PROTECTION, "Registered " + std::to_string(registered_parameters_.size()) +
              " SPS parameters with FDR");
 
     return StatusCode::SUCCESS;
@@ -328,7 +330,7 @@ StatusCode SPSFlightDataRecorderIntegration::registerParameter(
         return StatusCode::SUCCESS;
     }
 
-    LOG_ERROR("Failed to register SPS FDR parameter: " + name);
+    AP_LOG_ERROR(Subsystem::STALL_PROTECTION, "Failed to register SPS FDR parameter: " + name);
     return status;
 }
 
@@ -372,10 +374,10 @@ SPSTelemetrySnapshot SPSFlightDataRecorderIntegration::buildSnapshot(
 
     snapshot.state = sps->getState();
     snapshot.aoa_margin_deg = sps->getAoAMargin();
-    snapshot.current_aoa_deg = state.getAlpha();
-    snapshot.stall_aoa_deg = state.getAlpha() + sps->getAoAMargin();
-    snapshot.aoa_rate_deg_per_sec = state.getAlphaRate();
-    snapshot.pitch_rate_deg_per_sec = state.getPitchRate();
+    snapshot.current_aoa_deg = state.angle_of_attack;
+    snapshot.stall_aoa_deg = state.angle_of_attack + sps->getAoAMargin();
+    snapshot.aoa_rate_deg_per_sec = state.aoa_rate_deg_per_sec;
+    snapshot.pitch_rate_deg_per_sec = state.pitch_rate;
 
     auto shaker_status = sps->getStickShakerStatus();
     snapshot.stick_shaker_active = shaker_status.active;
@@ -389,12 +391,12 @@ SPSTelemetrySnapshot SPSFlightDataRecorderIntegration::buildSnapshot(
     snapshot.time_to_stall_sec = sps->getPredictedTimeToStall();
     snapshot.prediction_confidence = sps->getPredictionConfidence();
 
-    snapshot.airspeed_kts = state.getIndicatedAirspeed();
+    snapshot.airspeed_kts = state.airspeed;
     snapshot.stall_speed_kts = 0.0;
     snapshot.speed_margin_kts = 0.0;
 
-    snapshot.flap_position_deg = state.getFlapPosition();
-    snapshot.landing_gear_down = state.isGearDown();
+    snapshot.flap_position_deg = state.flap_position_deg;
+    snapshot.landing_gear_down = state.gear_down;
     snapshot.ice_contamination_factor = 0.0;
 
     snapshot.autopilot_override_active = sps->isAutopilotOverrideActive();
@@ -717,8 +719,8 @@ StatusCode SPSFlightDataRecorderIntegration::generateComplianceReport(
 
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open SPS FDR compliance report file: " + filepath);
-        return StatusCode::FILE_IO_ERROR;
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION, "Failed to open SPS FDR compliance report file: " + filepath);
+        return StatusCode::FILE_ERROR;
     }
 
     report << "Stall Protection System FDR Integration Compliance Report\n";
@@ -791,7 +793,7 @@ StatusCode SPSFlightDataRecorderIntegration::generateComplianceReport(
 
     report.close();
 
-    LOG_INFO("Generated SPS FDR compliance report: " + filepath);
+    AP_LOG_INFO(Subsystem::STALL_PROTECTION, "Generated SPS FDR compliance report: " + filepath);
     return StatusCode::SUCCESS;
 }
 

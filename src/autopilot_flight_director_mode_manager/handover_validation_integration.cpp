@@ -60,7 +60,7 @@ void AutopilotFlightDirector::registerHandoverCallbacks() {
             // Trigger mode transition alert
             if (aural_alert_system_) {
                 std::string alert_msg = "Mode transition in progress";
-                triggerCustomAutopilotAlert(alert_msg, AuralAlertPriority::INFO);
+                triggerCustomAutopilotAlert(alert_msg, AuralAlertPriority::ADVISORY);
             }
         });
 

@@ -458,7 +458,7 @@ std::string StickPusherForceCalibrationValidator::generateHILTestReport(
 
     ss << "TEST CONFIGURATION\n";
     ss << "------------------\n";
-    ss << "Aircraft Type:         " << aircraft_config_.aircraft_type << "\n";
+    ss << "Aircraft:              " << aircraft_config_.name << "\n";
     ss << "MTOW:                  " << aircraft_config_.mtow_lbs << " lbs\n";
     ss << "Test Points:           " << stats.total_test_points << "\n";
     ss << "Force Tolerance:       ±" << force_accuracy_tolerance_ << "%\n";

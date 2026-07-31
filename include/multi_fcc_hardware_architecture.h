@@ -19,6 +19,48 @@ class PhysicalChannelSeparation;
 class TimingCertificationEvidence;
 
 /**
+ * @brief Voting data from a single channel
+ */
+struct VotingData {
+    size_t channel_id = 0;
+    ControlCommands control_commands;
+    double confidence = 1.0;
+    bool is_valid = true;
+};
+
+/**
+ * @brief Result of voting operation
+ */
+struct VotingResult {
+    ControlCommands voted_commands;
+    std::vector<size_t> agreeing_channels;
+    std::vector<size_t> disagreeing_channels;
+    bool consensus_reached = false;
+    double confidence = 0.0;
+};
+
+/**
+ * @brief Byzantine fault tolerant voter for multi-channel control commands
+ *
+ * Provides voting algorithms to reach consensus among multiple FCC channels
+ * while tolerating Byzantine (arbitrary) failures.
+ */
+class ByzantineFaultTolerantVoter {
+public:
+    ByzantineFaultTolerantVoter() = default;
+    ~ByzantineFaultTolerantVoter() = default;
+
+    void initialize();
+    VotingResult vote(const std::vector<VotingData>& voting_data, VotingAlgorithm algorithm);
+
+private:
+    VotingResult performMajorityVoting(const std::vector<VotingData>& voting_data);
+    VotingResult performWeightedAverage(const std::vector<VotingData>& voting_data);
+    VotingResult performMedianVoting(const std::vector<VotingData>& voting_data);
+    VotingResult performPBFT(const std::vector<VotingData>& voting_data);
+};
+
+/**
  * @brief Hardware configuration for physical FCC instances
  */
 struct FCCHardwareConfig {

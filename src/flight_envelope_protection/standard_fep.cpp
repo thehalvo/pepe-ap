@@ -110,6 +110,8 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
     last_update_time_ = std::chrono::steady_clock::now();
 }
 
+StandardFEP::~StandardFEP() = default;
+
 StatusCode StandardFEP::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -123,7 +125,7 @@ StatusCode StandardFEP::initialize() {
     if (bank_angle_coordinator_) {
         StatusCode coord_status = bank_angle_coordinator_->initialize();
         if (coord_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize bank angle coordinator");
             return coord_status;
         }
@@ -133,11 +135,11 @@ StatusCode StandardFEP::initialize() {
     if (load_factor_coordinator_) {
         StatusCode load_factor_status = load_factor_coordinator_->initialize();
         if (load_factor_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize load factor coordinator");
             return load_factor_status;
         }
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "FEP load factor coordination initialized");
     }
 
@@ -149,11 +151,11 @@ StatusCode StandardFEP::initialize() {
         }
         StatusCode pitch_coord_status = pitch_coordinator_->initialize();
         if (pitch_coord_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize pitch coordinator");
             return pitch_coord_status;
         }
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "FEP pitch coordination initialized with cross system integration");
     }
 
@@ -182,7 +184,7 @@ StatusCode StandardFEP::initialize() {
     // Initialize intervention logic
     StatusCode intervention_status = intervention_logic_->initialize();
     if (intervention_status != StatusCode::OK) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Failed to initialize FEP intervention logic");
         return intervention_status;
     }
@@ -190,7 +192,7 @@ StatusCode StandardFEP::initialize() {
     // Initialize overspeed pitch calculator
     StatusCode overspeed_status = fep_overspeed_calculator_->initialize();
     if (overspeed_status != StatusCode::OK) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Failed to initialize FEP overspeed pitch calculator");
         return overspeed_status;
     }
@@ -199,7 +201,7 @@ StatusCode StandardFEP::initialize() {
     if (recovery_trajectory_optimizer_) {
         StatusCode recovery_status = recovery_trajectory_optimizer_->initialize();
         if (recovery_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize FEP recovery trajectory optimizer");
             return recovery_status;
         }
@@ -210,7 +212,7 @@ StatusCode StandardFEP::initialize() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 current_recovery_trajectory_ = trajectory;
 
-                AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                            "Recovery trajectory computed: " + trajectory.recovery_strategy +
                            ", time=" + std::to_string(trajectory.total_time_sec) + "s" +
                            ", alt_loss=" + std::to_string(trajectory.altitude_loss_ft) + "ft");
@@ -222,11 +224,11 @@ StatusCode StandardFEP::initialize() {
     if (dynamic_margin_adjuster_) {
         StatusCode margin_status = dynamic_margin_adjuster_->initialize();
         if (margin_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize FEP dynamic margin adjuster");
             return margin_status;
         }
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "FEP dynamic margin adjustment initialized");
     }
 
@@ -248,7 +250,7 @@ StatusCode StandardFEP::initialize() {
         // Run self-test
         StatusCode shaker_status = stick_shaker_->runSelfTest();
         if (shaker_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION, 
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, 
                           "Stick shaker self-test failed, continuing with degraded mode");
         }
     }
@@ -264,7 +266,7 @@ StatusCode StandardFEP::initialize() {
         
         StatusCode ext_status = external_warning_->initialize(ext_config);
         if (ext_status != StatusCode::SUCCESS) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "External warning interface initialization failed");
         } else {
             // Register FEP-specific warnings
@@ -289,7 +291,7 @@ StatusCode StandardFEP::initialize() {
     if (pilot_override_manager_) {
         StatusCode override_status = pilot_override_manager_->initialize();
         if (override_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "Pilot override manager initialization failed");
         } else {
             // Configure override detection
@@ -318,7 +320,7 @@ StatusCode StandardFEP::initialize() {
                     pilot_override_blend_factor_ = state.transition_progress;
 
                     if (state.is_active) {
-                        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                                    "Pilot override detected - transitioning control");
                     }
                 }
@@ -341,15 +343,15 @@ StatusCode StandardFEP::initialize() {
 
         StatusCode coordinator_status = fep_warning_coordinator_->initialize();
         if (coordinator_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize FEP Warning Coordinator");
             return coordinator_status;
         }
 
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "FEP Warning Coordinator initialized - full caution light integration active");
     } else {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "FEP Warning Coordinator not initialized - missing required components");
     }
 
@@ -361,7 +363,7 @@ StatusCode StandardFEP::initialize() {
     if (degraded_mode_controller_) {
         StatusCode degraded_status = degraded_mode_controller_->initialize();
         if (degraded_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize FEP Degraded Mode Controller");
             return degraded_status;
         }
@@ -370,30 +372,30 @@ StatusCode StandardFEP::initialize() {
         degraded_mode_controller_->setDegradedModeCallback(
             [](const FEPDegradedModeState& state) {
                 if (state.is_degraded) {
-                    AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                                  "SR-FEP-06: FEP entering degraded mode - " << state.summary);
+                    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                                  std::string("SR-FEP-06: FEP entering degraded mode: ") + state.summary);
                 } else {
-                    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                                "SR-FEP-06: FEP returning to normal operation");
                 }
             });
 
         degraded_mode_controller_->setSensorFailureCallback(
             [](FEPSensorType sensor, const std::string& reason) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                              "SR-FEP-06: Sensor failure detected - "
-                              << sensorTypeToString(sensor) << ": " << reason);
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                              std::string("SR-FEP-06: Sensor failure detected: ") +
+                              sensorTypeToString(sensor) + ": " + reason);
             });
 
         degraded_mode_controller_->setProtectionStatusCallback(
             [](bool available, const std::string& reason) {
                 if (!available) {
-                    AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                                "SR-FEP-06: Protection availability changed - " << reason);
+                    AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                                std::string("SR-FEP-06: Protection availability changed: ") + reason);
                 }
             });
 
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "SR-FEP-06: Degraded Mode Controller initialized - single sensor failure protection enabled");
     }
 
@@ -414,7 +416,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     if (degraded_mode_controller_) {
         StatusCode degraded_status = degraded_mode_controller_->updateSensorStatus(state);
         if (degraded_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "SR-FEP-06: Failed to update degraded mode controller");
         }
 
@@ -442,7 +444,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
             // Check if protection is still feasible
             if (!fused.protection_feasible) {
-                AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                             "SR-FEP-06: Insufficient sensors for protection - "
                             "FEP operating with reduced capability");
             }
@@ -551,7 +553,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     if (intervention_logic_) {
         StatusCode strategy_status = intervention_logic_->updateStrategies(state, limits_);
         if (strategy_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "Failed to update intervention strategies");
         }
     }
@@ -564,7 +566,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
         StatusCode load_factor_status = load_factor_coordinator_->update(state, dt);
         if (load_factor_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "Failed to update load factor coordinator");
         }
     }
@@ -594,8 +596,8 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         // Check timing compliance
         if (!intervention_logic_->meetsTimingRequirement()) {
             auto stats = intervention_logic_->getInterventionStats();
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                        "FEP intervention timing violations: " << stats.first << "/" << stats.second);
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                        "FEP intervention timing violations: " + std::to_string(stats.first) + "/" + std::to_string(stats.second));
         }
     } else {
         // Fallback to basic protection (legacy code path)
@@ -683,7 +685,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
                 current_recovery_trajectory_ =
                     recovery_trajectory_optimizer_->computeOptimalTrajectory(scenario);
 
-                AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                            "Optimal recovery trajectory computed: " +
                            current_recovery_trajectory_.recovery_strategy);
             } else {
@@ -700,14 +702,15 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
                     recovery_timeout_count_++;
                     recovery_trajectory_active_ = false;
 
-                    AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                                "RECOVERY TIMEOUT: Recovery exceeded " << MAX_RECOVERY_TIME_SEC
+                    std::ostringstream timeout_msg;
+                    timeout_msg << "RECOVERY TIMEOUT: Recovery exceeded " << MAX_RECOVERY_TIME_SEC
                                 << " seconds (elapsed: " << std::fixed << std::setprecision(2)
                                 << elapsed << "s). Forcing termination per PR-FEP-06. "
                                 << "Aircraft state: airspeed=" << current_state_.airspeed
                                 << "kts, AoA=" << current_state_.angle_of_attack
                                 << "deg, pitch=" << current_state_.attitude.pitch
-                                << "deg, bank=" << current_state_.attitude.roll << "deg");
+                                << "deg, bank=" << current_state_.attitude.roll << "deg";
+                    AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, timeout_msg.str());
 
                     // Activate emergency warning for recovery timeout
                     if (external_warning_) {
@@ -716,13 +719,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
 
                     // Trigger master caution for crew awareness
                     if (warning_system_) {
-                        WarningConfig timeout_warning;
-                        timeout_warning.id = "FEP_RECOVERY_TIMEOUT";
-                        timeout_warning.priority = WarningPriority::CAUTION;
-                        timeout_warning.message = "FEP RECOVERY TIMEOUT";
-                        timeout_warning.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
-                        timeout_warning.type = WarningType::COMBINED;
-                        warning_system_->triggerWarning(timeout_warning);
+                        warning_system_->activateWarning("FEP_RECOVERY_TIMEOUT");
                     }
                 } else {
                     // Normal trajectory update within timeout
@@ -736,12 +733,12 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
             if (recovery_trajectory_active_) {
                 // Clear timeout flag on successful recovery completion
                 recovery_timeout_occurred_ = false;
-                AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                            "Recovery trajectory complete - returning to normal flight");
                 recovery_trajectory_active_ = false;
 
                 // Deactivate recovery timeout warning if it was active
-                if (external_warning_ && external_warning_->isWarningActive("FEP_RECOVERY_TIMEOUT")) {
+                if (external_warning_) {
                     external_warning_->deactivateWarning("FEP_RECOVERY_TIMEOUT");
                 }
             }
@@ -802,14 +799,14 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         if (fep_warning_coordinator_) {
             StatusCode warning_status = fep_warning_coordinator_->updateWarnings(limits_, current_state_);
             if (warning_status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                               "Failed to update FEP warning coordinator");
             }
         } else {
             // Fallback to legacy warning logic if coordinator not available
             StatusCode warning_status = updateVisualWarnings(limits_);
             if (warning_status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                               "Failed to update visual warnings");
             }
         }
@@ -989,7 +986,7 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
     if (!fep_warning_coordinator_ && max_aoa_it != limits_.end()) {
         StatusCode shaker_status = updateStickShaker(state, *max_aoa_it);
         if (shaker_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "Failed to update stick shaker status");
         }
     }
@@ -1017,17 +1014,17 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
                 double correction = std::min(0.5, -aoa_margin * 0.2);
                 commands.elevator = correction;  // Override with nose-down
 
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                              "AoA CRITICAL: Overriding pitch-up command. AoA=" << state.angle_of_attack
-                              << "°, Limit=" << max_aoa_it->hard_limit << "°");
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                              "AoA CRITICAL: Overriding pitch up command. AoA=" + std::to_string(state.angle_of_attack)
+                              + " deg, Limit=" + std::to_string(max_aoa_it->hard_limit) + " deg");
 
             } else if (aoa_margin <= CRITICAL_MARGIN) {
                 // Critical zone - severe pitch-up limitation
                 limitation_factor = aoa_margin / CRITICAL_MARGIN * 0.1;  // Max 10% authority
 
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                              "AoA protection CRITICAL zone: Limiting pitch-up to "
-                              << (limitation_factor * 100) << "% authority");
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                              "AoA protection CRITICAL zone: Limiting pitch up to "
+                              + std::to_string(limitation_factor * 100) + "% authority");
 
             } else if (aoa_margin <= WARNING_MARGIN) {
                 // Warning zone - moderate pitch-up limitation
@@ -1054,9 +1051,9 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
                 double required_change = (max_aoa_it->hard_limit - 0.5) - state.angle_of_attack;
                 commands.elevator = std::max(commands.elevator, -required_change / 0.5);
 
-                AP_LOG_DEBUG(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                            "AoA accuracy enforcement: Limited elevator to " << commands.elevator
-                            << " to maintain AoA < " << (max_aoa_it->hard_limit - 0.5) << "°");
+                AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
+                            "AoA accuracy enforcement: Limited elevator to " + std::to_string(commands.elevator)
+                            + " to maintain AoA < " + std::to_string(max_aoa_it->hard_limit - 0.5) + " deg");
             }
         }
 
@@ -1195,7 +1192,7 @@ void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const Ai
         commands.elevator = protected_pitch;
 
         if (protected_pitch != original_pitch) {
-            AP_LOG_DEBUG(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
                         "Load factor coordinator applied protection: " +
                         std::to_string(original_pitch) + " -> " + std::to_string(protected_pitch));
         }
@@ -1484,7 +1481,7 @@ StatusCode StandardFEP::initializeFEPWarnings() {
     envelope_config.visual_color = "red";
     envelope_config.aural_intensity = 1.0;
     envelope_config.aural_frequency_hz = 600;  // 600 Hz tone
-    envelope_config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+    envelope_config.source = Subsystem::ENVELOPE_PROTECTION;
     envelope_config.coordination = WarningCoordination::COORDINATED;
     envelope_config.coordinates_with = {"STALL_WARNING", "STALL_PROTECTION"};
     envelope_config.dal_b_required = true;
@@ -1504,7 +1501,7 @@ StatusCode StandardFEP::initializeFEPWarnings() {
     overspeed_config.visual_color = "red";
     overspeed_config.aural_intensity = 1.0;
     overspeed_config.aural_frequency_hz = 1000;  // 1000 Hz tone (urgent)
-    overspeed_config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+    overspeed_config.source = Subsystem::ENVELOPE_PROTECTION;
     overspeed_config.coordination = WarningCoordination::MASTER;  // Master for speed-related warnings
     overspeed_config.dal_b_required = true;
     
@@ -1520,7 +1517,7 @@ StatusCode StandardFEP::initializeFEPWarnings() {
     approaching_config.display_delay = std::chrono::milliseconds(500);
     approaching_config.visual_intensity = 0.7;
     approaching_config.visual_color = "amber";
-    approaching_config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+    approaching_config.source = Subsystem::ENVELOPE_PROTECTION;
     approaching_config.coordination = WarningCoordination::INDEPENDENT;
     approaching_config.dal_b_required = false;
     
@@ -1555,32 +1552,32 @@ std::pair<size_t, size_t> StandardFEP::getTimingComplianceStats() const {
     return std::make_pair(timing_violations_.load(), total_interventions_.load());
 }
 
-bool StandardFEP::isProtectionApplied(const ControlCommands& original, const ControlCommands& protected) const {
+bool StandardFEP::isProtectionApplied(const ControlCommands& original, const ControlCommands& protected_cmds) const {
     const double threshold = 0.001; // Small threshold for floating point comparison
-    
-    return (std::abs(original.elevator - protected.elevator) > threshold) ||
-           (std::abs(original.aileron - protected.aileron) > threshold) ||
-           (std::abs(original.rudder - protected.rudder) > threshold);
+
+    return (std::abs(original.elevator - protected_cmds.elevator) > threshold) ||
+           (std::abs(original.aileron - protected_cmds.aileron) > threshold) ||
+           (std::abs(original.rudder - protected_cmds.rudder) > threshold);
 }
 
-void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, const ControlCommands& protected) {
+void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, const ControlCommands& protected_cmds) {
     // Check if AoA protection was likely applied (elevator change suggests pitch control)
-    const double elevator_change = std::abs(original.elevator - protected.elevator);
+    const double elevator_change = std::abs(original.elevator - protected_cmds.elevator);
     if (elevator_change < 0.001) {
         return; // No significant elevator change, likely no AoA protection
     }
-    
+
     // Get AoA accuracy requirement from configuration
     const double aoa_accuracy_requirement = aircraft_config_.envelope_limits.aoa_control_accuracy_deg;
-    
+
     // Find AoA limits to check if we're in AoA protection range
     auto max_aoa_it = std::find_if(limits_.begin(), limits_.end(),
                                   [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
-    
+
     if (max_aoa_it != limits_.end() && (max_aoa_it->approaching || max_aoa_it->exceeding)) {
         // Calculate expected AoA change based on elevator command
-        // This is a simplified calculation - in practice would use flight dynamics model
-        double expected_aoa_change = -protected.elevator * 5.0; // Approximate: 5°/unit elevator
+        // This is a simplified calculation: in practice would use flight dynamics model
+        double expected_aoa_change = -protected_cmds.elevator * 5.0;
         double target_aoa = max_aoa_it->hard_limit - 1.0; // Target 1° below hard limit
         double expected_final_aoa = current_state_.angle_of_attack + expected_aoa_change;
         
@@ -1622,9 +1619,9 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
         if (speed_to_threshold < THRESHOLD_ZONE) {
             // Pre-threshold zone: Prepare for intervention
             // No command yet, but system is armed
-            AP_LOG_DEBUG(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                        "VMO protection armed: " << std::abs(speed_to_threshold)
-                        << " knots before VMO-" << margin << " threshold");
+            AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
+                        "VMO protection armed: " + std::to_string(std::abs(speed_to_threshold))
+                        + " knots before VMO " + std::to_string(margin) + " threshold");
 
         } else if (speed_to_threshold >= THRESHOLD_ZONE && speed_to_threshold < WARNING_ZONE) {
             // Threshold zone: Initiate explicit nose-up command
@@ -1632,8 +1629,8 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             nose_up_command = -0.1 - (zone_ratio * 0.1);  // -0.1 to -0.2 elevator units
             apply_command = true;
 
-            AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                       "VMO-" << margin << " protection ACTIVE: Initiating nose-up pitch command");
+            AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                       "VMO " + std::to_string(margin) + " protection ACTIVE: Initiating nose up pitch command");
 
         } else if (speed_to_threshold >= WARNING_ZONE && speed_to_threshold < CRITICAL_ZONE) {
             // Warning zone: Stronger nose-up command
@@ -1641,9 +1638,9 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             nose_up_command = -0.2 - (zone_ratio * 0.2);  // -0.2 to -0.4 elevator units
             apply_command = true;
 
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                          "VMO protection WARNING: Speed " << state.airspeed
-                          << " knots, applying nose-up command: " << nose_up_command);
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                          "VMO protection WARNING: Speed " + std::to_string(state.airspeed)
+                          + " knots, applying nose up command: " + std::to_string(nose_up_command));
 
         } else if (speed_to_threshold >= CRITICAL_ZONE) {
             // Critical zone: Maximum nose-up command
@@ -1651,9 +1648,9 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             nose_up_command = -0.4 - (excess_ratio * 0.1);  // -0.4 to -0.5 elevator units
             apply_command = true;
 
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                        "VMO protection CRITICAL: At or exceeding VMO! Speed " << state.airspeed
-                        << " knots, maximum nose-up command: " << nose_up_command);
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                        "VMO protection CRITICAL: At or exceeding VMO! Speed " + std::to_string(state.airspeed)
+                        + " knots, maximum nose up command: " + std::to_string(nose_up_command));
         }
 
         // Apply the nose-up command if needed
@@ -1663,7 +1660,7 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
                 // Pilot commanding nose-down - override completely
                 commands.elevator = nose_up_command;
 
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                               "VMO protection overriding pilot nose-down input");
 
             } else if (commands.elevator > nose_up_command) {
@@ -1680,9 +1677,9 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
                     if (pitch_result.command_valid && pitch_result.pitch_command < commands.elevator) {
                         commands.elevator = pitch_result.pitch_command;
 
-                        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                                    "VMO protection using calculated optimal command: "
-                                   << pitch_result.pitch_command);
+                                   + std::to_string(pitch_result.pitch_command));
                     }
                 }
             }
@@ -1698,8 +1695,8 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             }
         }
     } else {
-        // Below pre-threshold zone - ensure warnings are cleared
-        if (external_warning_ && external_warning_->isWarningActive("FEP_OVERSPEED_WARNING")) {
+        // Below pre threshold zone: ensure warnings are cleared
+        if (external_warning_) {
             external_warning_->deactivateWarning("FEP_OVERSPEED_WARNING");
         }
     }
@@ -1737,18 +1734,18 @@ StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const Enve
     
     // Activate or deactivate stick shaker based on state
     if (should_activate && !stick_shaker_active_) {
-        StatusCode status = stick_shaker_->activate(intensity, 
-                                                   state.indicated_airspeed,
-                                                   state.stall_speed);
+        StatusCode status = stick_shaker_->activate(intensity,
+                                                   state.airspeed,
+                                                   state.airspeed_reference);
         if (status != StatusCode::OK) {
             return status;
         }
         stick_shaker_active_ = true;
-        
+
         // Log activation per certification requirements
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                      "Stick shaker activated - AoA: " + std::to_string(state.angle_of_attack) +
-                      "°, Speed: " + std::to_string(state.indicated_airspeed) + " kts");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                      "Stick shaker activated: AoA: " + std::to_string(state.angle_of_attack) +
+                      " deg, Speed: " + std::to_string(state.airspeed) + " kts");
         
         // Activate master warning light
         if (external_warning_) {
@@ -1759,7 +1756,7 @@ StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const Enve
         stick_shaker_->deactivate();
         stick_shaker_active_ = false;
         
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "Stick shaker deactivated");
         
         // Deactivate master warning light
@@ -1771,8 +1768,8 @@ StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const Enve
         // Update intensity if already active
         if (stick_shaker_->getIntensity() != intensity) {
             StatusCode status = stick_shaker_->activate(intensity,
-                                                       state.indicated_airspeed,
-                                                       state.stall_speed);
+                                                       state.airspeed,
+                                                       state.airspeed_reference);
             if (status != StatusCode::OK) {
                 return status;
             }
@@ -1832,7 +1829,7 @@ StatusCode StandardFEP::updateVisualWarnings(const std::vector<EnvelopeLimit>& l
                 config.duration = std::chrono::milliseconds(0);  // Persistent until cleared
                 config.visual_intensity = (priority == WarningPriority::HIGH) ? 1.0 : 0.7;
                 config.visual_color = (priority == WarningPriority::HIGH) ? "red" : "amber";
-                config.source = Subsystem::FLIGHT_ENVELOPE_PROTECTION;
+                config.source = Subsystem::ENVELOPE_PROTECTION;
                 
                 // Register and activate warning
                 warning_system_->registerWarning(config);
@@ -1868,8 +1865,8 @@ ControlCommands StandardFEP::processPilotOverrideCoordination(const ControlComma
     
     // Update pilot override manager with current state
     FlightPhase current_phase = detectFlightPhaseFromState(current_state_);
-    pilot_override_manager_->processInputs(current_state_, pilot_inputs, 
-                                          current_phase, AutopilotMode::FBW_NORMAL);
+    pilot_override_manager_->processInputs(current_state_, pilot_inputs,
+                                          current_phase, AutopilotMode::NONE);
     
     // Get current override state
     OverrideState override_state = pilot_override_manager_->getOverrideState();
@@ -1881,7 +1878,7 @@ ControlCommands StandardFEP::processPilotOverrideCoordination(const ControlComma
         
         // Log override coordination
         if (override_state.transition_progress > 0.9) {
-            AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                        "Pilot override complete - FEP releasing control");
         }
         
@@ -1907,19 +1904,13 @@ ControlCommands StandardFEP::blendCommandsForTransition(const ControlCommands& f
                       pilot_commands.elevator * blend_factor;
     blended.rudder = fep_commands.rudder * (1.0 - blend_factor) + 
                     pilot_commands.rudder * blend_factor;
-    blended.throttle = fep_commands.throttle * (1.0 - blend_factor) + 
+    blended.throttle = fep_commands.throttle * (1.0 - blend_factor) +
                       pilot_commands.throttle * blend_factor;
-    blended.flaps = fep_commands.flaps * (1.0 - blend_factor) + 
-                   pilot_commands.flaps * blend_factor;
-    blended.spoilers = fep_commands.spoilers * (1.0 - blend_factor) + 
-                      pilot_commands.spoilers * blend_factor;
-    blended.trim_elevator = fep_commands.trim_elevator * (1.0 - blend_factor) + 
-                           pilot_commands.trim_elevator * blend_factor;
-    blended.trim_aileron = fep_commands.trim_aileron * (1.0 - blend_factor) + 
-                          pilot_commands.trim_aileron * blend_factor;
-    blended.trim_rudder = fep_commands.trim_rudder * (1.0 - blend_factor) + 
-                         pilot_commands.trim_rudder * blend_factor;
-    
+    blended.pitch_trim = fep_commands.pitch_trim * (1.0 - blend_factor) +
+                        pilot_commands.pitch_trim * blend_factor;
+    blended.yaw_trim = fep_commands.yaw_trim * (1.0 - blend_factor) +
+                      pilot_commands.yaw_trim * blend_factor;
+
     return blended;
 }
 
@@ -1981,9 +1972,9 @@ void StandardFEP::applyCoordinatedBankProtection(ControlCommands& commands, cons
             
             // Log coordination activity
             if (coordination_result.active_protections.size() > 1) {
-                AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                           "Bank angle coordinated with " << coordination_result.active_protections.size() 
-                           << " active protections, limit: " << coordination_result.coordinated_bank_limit << "°");
+                AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                           "Bank angle coordinated with " + std::to_string(coordination_result.active_protections.size())
+                           + " active protections, limit: " + std::to_string(coordination_result.coordinated_bank_limit) + " deg");
             }
         }
     }
@@ -2061,10 +2052,10 @@ void StandardFEP::setDynamicMarginsEnabled(bool enabled) {
     dynamic_margins_enabled_ = enabled;
 
     if (enabled) {
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "Dynamic margin adjustment enabled - margins will adapt to flight conditions");
     } else {
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "Dynamic margin adjustment disabled - using fixed baseline margins");
     }
 }
@@ -2172,7 +2163,7 @@ void StandardFEP::setRedundantMonitoringEnabled(bool enabled) {
 
         StatusCode status = redundant_monitoring_->initialize();
         if (status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize redundant monitoring channels for SR-FEP-04");
             redundant_monitoring_.reset();
             return;
@@ -2181,24 +2172,24 @@ void StandardFEP::setRedundantMonitoringEnabled(bool enabled) {
         // Set up callbacks for discrepancy notifications
         redundant_monitoring_->setDiscrepancyCallback(
             [](const ChannelDiscrepancy& discrepancy) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                               "Redundant monitoring discrepancy: type="
-                              << static_cast<int>(discrepancy.parameter_type)
-                              << " magnitude=" << discrepancy.discrepancy_magnitude);
+                              + std::to_string(static_cast<int>(discrepancy.parameter_type))
+                              + " magnitude=" + std::to_string(discrepancy.discrepancy_magnitude));
             });
 
         redundant_monitoring_->setChannelFailureCallback(
             [](int channel_id, const std::string& reason) {
-                AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                            "Redundant monitoring channel " << channel_id
-                            << " failed: " << reason);
+                AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                            "Redundant monitoring channel " + std::to_string(channel_id)
+                            + " failed: " + reason);
             });
 
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "SR-FEP-04: Redundant monitoring channels enabled with triplex configuration");
     } else if (!enabled && redundant_monitoring_) {
         redundant_monitoring_.reset();
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "SR-FEP-04: Redundant monitoring channels disabled");
     }
 }
@@ -2281,13 +2272,13 @@ bool StandardFEP::configureHysteresis(const HysteresisConfiguration& config) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!pitch_authority_enforcer_) {
-        LOG_ERROR("Pitch authority enforcer not initialized, cannot configure hysteresis");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Pitch authority enforcer not initialized, cannot configure hysteresis");
         return false;
     }
 
     bool result = pitch_authority_enforcer_->configureHysteresis(config);
     if (result) {
-        LOG_INFO("FEP hysteresis configuration updated via system level API");
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP hysteresis configuration updated via system level API");
     }
     return result;
 }
@@ -2296,14 +2287,14 @@ bool StandardFEP::setHysteresis(double entry_offset_pct, double exit_offset_pct)
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!pitch_authority_enforcer_) {
-        LOG_ERROR("Pitch authority enforcer not initialized, cannot set hysteresis");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Pitch authority enforcer not initialized, cannot set hysteresis");
         return false;
     }
 
     bool result = pitch_authority_enforcer_->setHysteresis(entry_offset_pct, exit_offset_pct);
     if (result) {
-        LOG_INFO("FEP hysteresis deadband set: entry=" << entry_offset_pct
-                 << "%, exit=" << exit_offset_pct << "%");
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP hysteresis deadband set: entry=" + std::to_string(entry_offset_pct)
+                 + "%, exit=" + std::to_string(exit_offset_pct) + "%");
     }
     return result;
 }
@@ -2312,7 +2303,7 @@ HysteresisConfiguration StandardFEP::getHysteresis() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!pitch_authority_enforcer_) {
-        LOG_WARNING("Pitch authority enforcer not initialized, returning default hysteresis");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Pitch authority enforcer not initialized, returning default hysteresis");
         return HysteresisConfiguration{};
     }
 
@@ -2332,7 +2323,7 @@ bool StandardFEP::isPitchAuthorityEnforcementEnabled() const {
 void StandardFEP::setPitchAuthorityEnforcementEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     pitch_authority_enforcement_enabled_ = enabled;
-    LOG_INFO("Pitch authority enforcement " << (enabled ? "enabled" : "disabled"));
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, std::string("Pitch authority enforcement ") + (enabled ? "enabled" : "disabled"));
 }
 
 // ============================================================================
@@ -2356,7 +2347,7 @@ void StandardFEP::setLoadFactorCoordinationEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (load_factor_coordinator_) {
         load_factor_coordinator_->setEnabled(enabled);
-        LOG_INFO("Load factor coordination " << (enabled ? "enabled" : "disabled"));
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, std::string("Load factor coordination ") + (enabled ? "enabled" : "disabled"));
     }
 }
 
@@ -2389,7 +2380,7 @@ void StandardFEP::setPitchCoordinationEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (pitch_coordinator_) {
         pitch_coordinator_->setEnabled(enabled);
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                    "Pitch coordination " + std::string(enabled ? "enabled" : "disabled"));
     }
 }
@@ -2414,7 +2405,7 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
     configuration_changes_received_++;
 
     if (!config_data.valid) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "IR-FEP-05: Received invalid configuration data");
         return StatusCode::INVALID_PARAMETER;
     }
@@ -2430,9 +2421,9 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
         previous_configuration_, current_configuration_);
 
     if (change_type != ConfigurationChangeType::MULTIPLE) {
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                   "IR-FEP-05: Configuration change received, type: " <<
-                   static_cast<int>(change_type) << ", seq: " << configuration_sequence_number_);
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                   "IR-FEP-05: Configuration change received, type: " +
+                   std::to_string(static_cast<int>(change_type)) + ", seq: " + std::to_string(configuration_sequence_number_));
     }
 
     current_state_.flaps_extended = config_data.flaps_extended;
@@ -2486,9 +2477,9 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
     if (processing_time_ms <= CONFIG_CHANGE_TIMING_REQUIREMENT_MS) {
         configuration_changes_processed_in_time_++;
     } else {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "IR-FEP-05: Configuration change processing exceeded timing requirement: "
-                      << processing_time_ms << "ms > " << CONFIG_CHANGE_TIMING_REQUIREMENT_MS << "ms");
+                      + std::to_string(processing_time_ms) + "ms > " + std::to_string(CONFIG_CHANGE_TIMING_REQUIREMENT_MS) + "ms");
     }
 
     return StatusCode::OK;
@@ -2499,15 +2490,15 @@ StatusCode StandardFEP::registerConfigurationChangeCallback(
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!callback) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "IR-FEP-05: Attempted to register null configuration change callback");
         return StatusCode::INVALID_PARAMETER;
     }
 
     configuration_change_callbacks_.push_back(callback);
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "IR-FEP-05: Configuration change callback registered, total: "
-               << configuration_change_callbacks_.size());
+               + std::to_string(configuration_change_callbacks_.size()));
 
     return StatusCode::OK;
 }

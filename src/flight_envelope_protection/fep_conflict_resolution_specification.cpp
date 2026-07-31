@@ -47,9 +47,9 @@ StatusCode ConflictResolutionSpecification::initializeDefaultSpecifications() {
 
     blending_config_ = getDefaultBlendingConfiguration();
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "Conflict resolution specification initialized with "
-               << adjustment_specifications_.size() << " adjustment specifications");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "Conflict resolution specification initialized with " +
+               std::to_string(adjustment_specifications_.size()) + " adjustment specifications");
 
     return StatusCode::OK;
 }
@@ -60,16 +60,16 @@ StatusCode ConflictResolutionSpecification::registerAdjustmentSpecification(
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!spec.isValid()) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                    "Invalid adjustment specification for requirement " << spec.requirement_id);
-        return StatusCode::INVALID_INPUT;
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                    "Invalid adjustment specification for requirement " + spec.requirement_id);
+        return StatusCode::FAILURE;
     }
 
     auto key = generateSpecificationKey(spec.conflict_type, spec.severity);
     adjustment_specifications_[key] = spec;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "Registered adjustment specification: " << spec.requirement_id);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "Registered adjustment specification: " + spec.requirement_id);
 
     return StatusCode::OK;
 }
@@ -98,9 +98,9 @@ StatusCode ConflictResolutionSpecification::configureAuthorityBlending(
 
     blending_config_ = config;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "Configured authority blending with method: "
-               << static_cast<int>(config.method));
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "Configured authority blending with method: " +
+               std::to_string(static_cast<int>(config.method)));
 
     return StatusCode::OK;
 }
@@ -441,8 +441,8 @@ StatusCode ConflictResolutionSpecification::exportSpecification(
 
     std::ofstream file(filename);
     if (!file.is_open()) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                    "Failed to open file for export: " << filename);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                    "Failed to open file for export: " + filename);
         return StatusCode::FILE_ERROR;
     }
 
@@ -469,8 +469,8 @@ StatusCode ConflictResolutionSpecification::exportSpecification(
 
     file.close();
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "Exported conflict resolution specification to: " << filename);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "Exported conflict resolution specification to: " + filename);
 
     return StatusCode::OK;
 }

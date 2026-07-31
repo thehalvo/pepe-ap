@@ -6,6 +6,9 @@
 #include <fstream>
 #include <iomanip>
 #include <thread>
+#include <set>
+
+using ap::Logger;
 
 // TimingProfiler implementation
 TimingAnalysisTools::TimingProfiler::TimingProfiler(
@@ -348,7 +351,7 @@ TimingAnalysisTools::performStaticAnalysis(const std::string& functionName) {
     if (it != staticAnalyzers_.end()) {
         result.wcet = it->second.calculateWCET();
         result.criticalPaths = it->second.findCriticalPath();
-        result.executionPaths = it->second.cfg_.blocks.size();
+        result.executionPaths = it->second.getBlockCount();
         
         // For static analysis, we use the WCET with safety margin
         result.wcet *= (1.0 + globalSafetyMargin_);
@@ -525,7 +528,7 @@ std::vector<std::string> TimingAnalysisTools::getTimingViolations() const {
 void TimingAnalysisTools::generateTimingReport(const std::string& filename) const {
     std::ofstream report(filename);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open timing report file: " + filename);
+        Logger::error("Failed to open timing report file: " + filename);
         return;
     }
     
@@ -582,13 +585,13 @@ void TimingAnalysisTools::generateTimingReport(const std::string& filename) cons
     }
     
     report.close();
-    LOG_INFO("Timing report generated: " + filename);
+    Logger::info("Timing report generated: " + filename);
 }
 
 void TimingAnalysisTools::generateWCETReport(const std::string& filename) const {
     std::ofstream report(filename);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open WCET report file: " + filename);
+        Logger::error("Failed to open WCET report file: " + filename);
         return;
     }
     
@@ -612,7 +615,7 @@ void TimingAnalysisTools::generateWCETReport(const std::string& filename) const 
     }
     
     report.close();
-    LOG_INFO("WCET report generated: " + filename);
+    Logger::info("WCET report generated: " + filename);
 }
 
 void TimingAnalysisTools::enableDeadlineMonitoring(bool enable) {
@@ -677,32 +680,32 @@ AutopilotTimingAnalysis::getDO178CTimingRequirements() {
     return {
         // FCC Requirements
         {"FCC-TIME-001", "FCC_ProcessCycle", TimingAnalysisTools::TimingRequirementType::WORST_CASE_EXECUTION_TIME,
-         20.0, 0.1, DevelopmentAssuranceLevel::A, "FCC cycle time shall not exceed 20ms"},
+         20.0, 0.1, DesignAssuranceLevel::DAL_A, "FCC cycle time shall not exceed 20ms"},
         
         {"FCC-TIME-002", "FCC_ProcessCycle", TimingAnalysisTools::TimingRequirementType::AVERAGE_EXECUTION_TIME,
-         15.0, 0.1, DevelopmentAssuranceLevel::A, "FCC average cycle time shall be under 15ms"},
+         15.0, 0.1, DesignAssuranceLevel::DAL_A, "FCC average cycle time shall be under 15ms"},
         
         {"FCC-TIME-003", "FCC_ProcessCycle", TimingAnalysisTools::TimingRequirementType::JITTER,
-         2.0, 0.1, DevelopmentAssuranceLevel::A, "FCC timing jitter shall not exceed 2ms"},
+         2.0, 0.1, DesignAssuranceLevel::DAL_A, "FCC timing jitter shall not exceed 2ms"},
         
         // AFD Requirements
         {"AFD-TIME-001", "AFD_ModeTransition", TimingAnalysisTools::TimingRequirementType::WORST_CASE_EXECUTION_TIME,
-         1000.0, 0.1, DevelopmentAssuranceLevel::B, "Mode transitions shall complete within 1s"},
+         1000.0, 0.1, DesignAssuranceLevel::DAL_B, "Mode transitions shall complete within 1s"},
         
         {"AFD-TIME-002", "AFD_PilotOverride", TimingAnalysisTools::TimingRequirementType::RESPONSE_TIME,
-         100.0, 0.1, DevelopmentAssuranceLevel::A, "Pilot override response within 100ms"},
+         100.0, 0.1, DesignAssuranceLevel::DAL_A, "Pilot override response within 100ms"},
         
         // Sensor Requirements
         {"SENS-TIME-001", "Sensor_DataFusion", TimingAnalysisTools::TimingRequirementType::WORST_CASE_EXECUTION_TIME,
-         50.0, 0.1, DevelopmentAssuranceLevel::A, "Sensor fusion shall complete within 50ms"},
+         50.0, 0.1, DesignAssuranceLevel::DAL_A, "Sensor fusion shall complete within 50ms"},
         
         // FEP Requirements
         {"FEP-TIME-001", "FEP_Intervention", TimingAnalysisTools::TimingRequirementType::RESPONSE_TIME,
-         200.0, 0.1, DevelopmentAssuranceLevel::A, "FEP intervention within 200ms"},
+         200.0, 0.1, DesignAssuranceLevel::DAL_A, "FEP intervention within 200ms"},
         
         // Stall Protection Requirements
         {"SPS-TIME-001", "SPS_StickPusher", TimingAnalysisTools::TimingRequirementType::RESPONSE_TIME,
-         1000.0, 0.1, DevelopmentAssuranceLevel::A, "Stick pusher activation within 1s"}
+         1000.0, 0.1, DesignAssuranceLevel::DAL_A, "Stick pusher activation within 1s"}
     };
 }
 

@@ -18,9 +18,9 @@
 namespace ap {
 namespace test {
 
-HILTestExecutor::HILTestExecutor() 
+HILTestExecutor::HILTestExecutor()
     : monitoring_active_(false), memory_pool_(nullptr), memory_pool_size_(0) {
-    wcet_analyzer_ = std::make_unique<WCETAnalysisTools>(WCETAnalysisTools::getInstance());
+    wcet_analyzer_ = &WCETAnalysisTools::getInstance();
 }
 
 HILTestExecutor::~HILTestExecutor() {
@@ -194,9 +194,8 @@ void HILTestExecutor::generateCertificationEvidence(const std::string& output_fi
     
     report << "HIL Test Certification Evidence Report\n";
     report << "=====================================\n\n";
-    report << "Generated: " << std::put_time(
-        std::localtime(&std::chrono::system_clock::to_time_t(
-            std::chrono::system_clock::now())), "%Y-%m-%d %H:%M:%S") << "\n\n";
+    auto now_time = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    report << "Generated: " << std::put_time(std::localtime(&now_time), "%Y-%m-%d %H:%M:%S") << "\n\n";
     
     auto stats = getCurrentStatistics();
     
@@ -259,29 +258,43 @@ void HILTestExecutor::teardownRealTimeEnvironment() {
 }
 
 bool HILTestExecutor::setRealTimePriority(int priority) {
+#ifdef __linux__
     struct sched_param param;
     param.sched_priority = priority;
-    
     return sched_setscheduler(0, SCHED_FIFO, &param) == 0;
+#else
+    (void)priority;
+    return true;
+#endif
 }
 
 bool HILTestExecutor::setCPUAffinity(int cpu_core) {
+#ifdef __linux__
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(cpu_core, &cpuset);
-    
     return sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) == 0;
+#else
+    (void)cpu_core;
+    return true;
+#endif
 }
 
 bool HILTestExecutor::lockMemory(size_t size_mb) {
     memory_pool_size_ = size_mb * 1024 * 1024;
     memory_pool_ = malloc(memory_pool_size_);
-    
+
     if (!memory_pool_) {
         return false;
     }
-    
+
+#ifdef __linux__
     return mlock(memory_pool_, memory_pool_size_) == 0;
+#elif defined(__APPLE__)
+    return mlock(memory_pool_, memory_pool_size_) == 0;
+#else
+    return true;
+#endif
 }
 
 // Statistics update

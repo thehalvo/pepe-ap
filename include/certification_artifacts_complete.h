@@ -12,6 +12,7 @@
 #include <set>
 #include <optional>
 #include <variant>
+#include <future>
 
 namespace ap {
 namespace certification {

@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "certification.h"
+#include "automated_certification_report_builder.h"
 #include <chrono>
 #include <deque>
 #include <mutex>
@@ -217,7 +218,7 @@ private:
      * @brief Generate detailed certification evidence
      * @return Certification evidence structure
      */
-    CertificationEvidence generateCertificationEvidence() const;
+    certification::CertificationEvidence generateCertificationEvidence() const;
 
     /**
      * @brief Log compliance violation

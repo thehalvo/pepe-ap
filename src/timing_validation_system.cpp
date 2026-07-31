@@ -18,7 +18,7 @@ public:
     static void initializeComprehensiveTimingValidation() {
         auto& validator = TimingValidation::getInstance();
         
-        LOG_INFO("Initializing comprehensive timing validation system per DO-178C requirements...");
+        Logger::info("Initializing comprehensive timing validation system per DO-178C requirements...");
         
         // Initialize FCC timing requirements (Section 1.2 & 1.3)
         initializeFCCTimingRequirements(validator);
@@ -42,12 +42,12 @@ public:
         // Set up violation callback for critical timing violations
         validator.setViolationCallback([](const TimingValidation::TimingViolation& violation) {
             if (violation.critical) {
-                LOG_ERROR("CRITICAL TIMING VIOLATION: " + violation.requirementId + 
+                Logger::error("CRITICAL TIMING VIOLATION: " + violation.requirementId + 
                          " - " + violation.componentName + "::" + violation.functionName +
                          " exceeded " + std::to_string(violation.requiredTimeMs) + "ms by " +
                          std::to_string(violation.excessTimeMs) + "ms");
             } else {
-                LOG_WARNING("Timing violation: " + violation.requirementId + 
+                Logger::warning("Timing violation: " + violation.requirementId + 
                            " - " + violation.componentName + "::" + violation.functionName +
                            " exceeded " + std::to_string(violation.requiredTimeMs) + "ms by " +
                            std::to_string(violation.excessTimeMs) + "ms");
@@ -57,15 +57,15 @@ public:
         // Initialize component-specific timing validators
         FCCTimingValidation::initialize();
         AFDTimingValidation::initialize();
-        SensorTimingValidation::initialize();
+        BasicSensorTimingValidation::initialize();
         FEPTimingValidation::initialize();
         StallProtectionTimingValidation::initialize();
         
         // Enable continuous monitoring for critical components
         FCCTimingValidation::enableContinuousMonitoring(true);
         
-        LOG_INFO("Comprehensive timing validation system initialized successfully");
-        LOG_INFO("Real-time timing monitoring enabled for all components");
+        Logger::info("Comprehensive timing validation system initialized successfully");
+        Logger::info("Real-time timing monitoring enabled for all components");
     }
     
     /**
@@ -79,7 +79,7 @@ public:
         fccCycleReq.functionName = "controlLoop";
         fccCycleReq.maxTimeMs = 20.0;
         fccCycleReq.warningThresholdMs = 16.0; // 80% of limit
-        fccCycleReq.dal = DevelopmentAssuranceLevel::A;
+        fccCycleReq.dal = DesignAssuranceLevel::DAL_A;
         fccCycleReq.description = "FCC iteration cycle shall complete within 20ms (Section 1.2)";
         fccCycleReq.enabled = true;
         validator.registerRequirement(fccCycleReq);
@@ -91,7 +91,7 @@ public:
         fccLoopReq.functionName = "sensorToActuatorLoop";
         fccLoopReq.maxTimeMs = 40.0;
         fccLoopReq.warningThresholdMs = 32.0; // 80% of limit
-        fccLoopReq.dal = DevelopmentAssuranceLevel::A;
+        fccLoopReq.dal = DesignAssuranceLevel::DAL_A;
         fccLoopReq.description = "Total loop delay from sensor input to actuator command shall not exceed 40ms (Section 1.2)";
         fccLoopReq.enabled = true;
         validator.registerRequirement(fccLoopReq);
@@ -103,12 +103,12 @@ public:
         fccFaultReq.functionName = "faultDetection";
         fccFaultReq.maxTimeMs = 100.0;
         fccFaultReq.warningThresholdMs = 80.0; // 80% of limit
-        fccFaultReq.dal = DevelopmentAssuranceLevel::A;
+        fccFaultReq.dal = DesignAssuranceLevel::DAL_A;
         fccFaultReq.description = "FCC fault detection shall complete within 100ms (Section 1.3)";
         fccFaultReq.enabled = true;
         validator.registerRequirement(fccFaultReq);
         
-        LOG_INFO("FCC timing requirements initialized: 3 requirements registered");
+        Logger::info("FCC timing requirements initialized: 3 requirements registered");
     }
     
     /**
@@ -122,7 +122,7 @@ public:
         afdModeReq.functionName = "engageMode";
         afdModeReq.maxTimeMs = 1000.0;
         afdModeReq.warningThresholdMs = 800.0; // 80% of limit
-        afdModeReq.dal = DevelopmentAssuranceLevel::B;
+        afdModeReq.dal = DesignAssuranceLevel::DAL_B;
         afdModeReq.description = "Mode transitions shall complete within 1 second (Section 2.2)";
         afdModeReq.enabled = true;
         validator.registerRequirement(afdModeReq);
@@ -134,7 +134,7 @@ public:
         afdOverrideReq.functionName = "processInputs";
         afdOverrideReq.maxTimeMs = 100.0;
         afdOverrideReq.warningThresholdMs = 80.0; // 80% of limit
-        afdOverrideReq.dal = DevelopmentAssuranceLevel::A;
+        afdOverrideReq.dal = DesignAssuranceLevel::DAL_A;
         afdOverrideReq.description = "Pilot override shall be recognized within 100ms (Section 2.1)";
         afdOverrideReq.enabled = true;
         validator.registerRequirement(afdOverrideReq);
@@ -146,12 +146,12 @@ public:
         afdAnnunciationReq.functionName = "processAnnunciationTiming";
         afdAnnunciationReq.maxTimeMs = 500.0;
         afdAnnunciationReq.warningThresholdMs = 400.0; // 80% of limit
-        afdAnnunciationReq.dal = DevelopmentAssuranceLevel::B;
+        afdAnnunciationReq.dal = DesignAssuranceLevel::DAL_B;
         afdAnnunciationReq.description = "Mode annunciations must update within 0.5 seconds (Section 2.2)";
         afdAnnunciationReq.enabled = true;
         validator.registerRequirement(afdAnnunciationReq);
         
-        LOG_INFO("AFD timing requirements initialized: 3 requirements registered");
+        Logger::info("AFD timing requirements initialized: 3 requirements registered");
     }
     
     /**
@@ -165,7 +165,7 @@ public:
         sensorProcessingReq.functionName = "update";
         sensorProcessingReq.maxTimeMs = 25.0; // 40Hz = 25ms period
         sensorProcessingReq.warningThresholdMs = 20.0; // 80% of limit
-        sensorProcessingReq.dal = DevelopmentAssuranceLevel::A;
+        sensorProcessingReq.dal = DesignAssuranceLevel::DAL_A;
         sensorProcessingReq.description = "Sensor data must be processed at minimum 40Hz (Section 3.2)";
         sensorProcessingReq.enabled = true;
         validator.registerRequirement(sensorProcessingReq);
@@ -177,7 +177,7 @@ public:
         sensorLatencyReq.functionName = "sensorPipeline";
         sensorLatencyReq.maxTimeMs = 50.0;
         sensorLatencyReq.warningThresholdMs = 40.0; // 80% of limit
-        sensorLatencyReq.dal = DevelopmentAssuranceLevel::A;
+        sensorLatencyReq.dal = DesignAssuranceLevel::DAL_A;
         sensorLatencyReq.description = "End-to-end sensor pipeline latency must be < 50ms (Section 3.2)";
         sensorLatencyReq.enabled = true;
         validator.registerRequirement(sensorLatencyReq);
@@ -189,12 +189,12 @@ public:
         sensorFaultReq.functionName = "faultDetection";
         sensorFaultReq.maxTimeMs = 200.0;
         sensorFaultReq.warningThresholdMs = 160.0; // 80% of limit
-        sensorFaultReq.dal = DevelopmentAssuranceLevel::A;
+        sensorFaultReq.dal = DesignAssuranceLevel::DAL_A;
         sensorFaultReq.description = "Sensor fault detection within 200ms (Section 3.1)";
         sensorFaultReq.enabled = true;
         validator.registerRequirement(sensorFaultReq);
         
-        LOG_INFO("Sensor timing requirements initialized: 3 requirements registered");
+        Logger::info("Sensor timing requirements initialized: 3 requirements registered");
     }
     
     /**
@@ -208,7 +208,7 @@ public:
         fepInterventionReq.functionName = "protectCommands";
         fepInterventionReq.maxTimeMs = 200.0;
         fepInterventionReq.warningThresholdMs = 160.0; // 80% of limit
-        fepInterventionReq.dal = DevelopmentAssuranceLevel::A;
+        fepInterventionReq.dal = DesignAssuranceLevel::DAL_A;
         fepInterventionReq.description = "FEP intervention from detection to override within 200ms (Section 4.2)";
         fepInterventionReq.enabled = true;
         validator.registerRequirement(fepInterventionReq);
@@ -220,12 +220,12 @@ public:
         fepMonitoringReq.functionName = "update";
         fepMonitoringReq.maxTimeMs = 50.0;
         fepMonitoringReq.warningThresholdMs = 40.0; // 80% of limit
-        fepMonitoringReq.dal = DevelopmentAssuranceLevel::A;
+        fepMonitoringReq.dal = DesignAssuranceLevel::DAL_A;
         fepMonitoringReq.description = "Continuous envelope monitoring within 50ms (Section 4.1)";
         fepMonitoringReq.enabled = true;
         validator.registerRequirement(fepMonitoringReq);
         
-        LOG_INFO("FEP timing requirements initialized: 2 requirements registered");
+        Logger::info("FEP timing requirements initialized: 2 requirements registered");
     }
     
     /**
@@ -239,7 +239,7 @@ public:
         stallWarningReq.functionName = "updateStickShaker";
         stallWarningReq.maxTimeMs = 100.0; // Fast response for warning
         stallWarningReq.warningThresholdMs = 80.0; // 80% of limit
-        stallWarningReq.dal = DevelopmentAssuranceLevel::A;
+        stallWarningReq.dal = DesignAssuranceLevel::DAL_A;
         stallWarningReq.description = "Stall warning activation within 100ms (Section 5.2)";
         stallWarningReq.enabled = true;
         validator.registerRequirement(stallWarningReq);
@@ -251,7 +251,7 @@ public:
         stallPusherReq.functionName = "updateStickPusher";
         stallPusherReq.maxTimeMs = 1000.0;
         stallPusherReq.warningThresholdMs = 800.0; // 80% of limit
-        stallPusherReq.dal = DevelopmentAssuranceLevel::A;
+        stallPusherReq.dal = DesignAssuranceLevel::DAL_A;
         stallPusherReq.description = "Stick pusher activation within 1 second of sustained critical AoA (Section 5.2)";
         stallPusherReq.enabled = true;
         validator.registerRequirement(stallPusherReq);
@@ -263,12 +263,12 @@ public:
         stallDetectionReq.functionName = "update";
         stallDetectionReq.maxTimeMs = 50.0;
         stallDetectionReq.warningThresholdMs = 40.0; // 80% of limit
-        stallDetectionReq.dal = DevelopmentAssuranceLevel::A;
+        stallDetectionReq.dal = DesignAssuranceLevel::DAL_A;
         stallDetectionReq.description = "Stall detection and state update within 50ms (Section 5.1)";
         stallDetectionReq.enabled = true;
         validator.registerRequirement(stallDetectionReq);
         
-        LOG_INFO("Stall Protection timing requirements initialized: 3 requirements registered");
+        Logger::info("Stall Protection timing requirements initialized: 3 requirements registered");
     }
     
     /**
@@ -281,7 +281,7 @@ public:
         // Also generate timing-specific report
         validator.generateTimingReport(filename + "_detailed");
         
-        LOG_INFO("Comprehensive timing validation reports generated: " + filename);
+        Logger::info("Comprehensive timing validation reports generated: " + filename);
     }
     
     /**
@@ -291,11 +291,11 @@ public:
         auto& validator = TimingValidation::getInstance();
         auto systemHealth = validator.getSystemHealth();
         
-        LOG_INFO("System timing compliance check:");
-        LOG_INFO("  Overall compliance rate: " + std::to_string(systemHealth.overallComplianceRate * 100.0) + "%");
-        LOG_INFO("  Total violations: " + std::to_string(systemHealth.totalViolations));
-        LOG_INFO("  Critical violations: " + std::to_string(systemHealth.criticalViolations));
-        LOG_INFO("  System healthy: " + std::string(systemHealth.systemHealthy ? "YES" : "NO"));
+        Logger::info("System timing compliance check:");
+        Logger::info("  Overall compliance rate: " + std::to_string(systemHealth.overallComplianceRate * 100.0) + "%");
+        Logger::info("  Total violations: " + std::to_string(systemHealth.totalViolations));
+        Logger::info("  Critical violations: " + std::to_string(systemHealth.criticalViolations));
+        Logger::info("  System healthy: " + std::string(systemHealth.systemHealthy ? "YES" : "NO"));
         
         return systemHealth.systemHealthy;
     }

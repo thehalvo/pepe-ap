@@ -9,6 +9,11 @@
 namespace ap {
 
 CoordinationHealthMonitor::CoordinationHealthMonitor(
+    std::shared_ptr<CrossSystemCoordinationFramework> framework)
+    : CoordinationHealthMonitor(framework, Configuration{}) {
+}
+
+CoordinationHealthMonitor::CoordinationHealthMonitor(
     std::shared_ptr<CrossSystemCoordinationFramework> framework,
     const Configuration& config)
     : framework_(framework)

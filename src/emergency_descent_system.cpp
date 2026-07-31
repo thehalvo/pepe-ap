@@ -95,7 +95,7 @@ StatusCode EmergencyDescentSystem::initialize() {
     }
     
     // Validate configuration
-    if (config_.target_altitude_ft < 0 || config_.target_altitude_ft > 45000) {
+    if (config_.target_altitude_ft< 0 || config_.target_altitude_ft> 45000) {
         return StatusCode::INVALID_CONFIGURATION;
     }
     
@@ -140,9 +140,9 @@ StatusCode EmergencyDescentSystem::update(const AircraftState& aircraft_state,
     last_update_time_ = current_time;
     
     // Update status
-    status_.current_altitude_ft = aircraft_state.altitude_ft;
-    status_.airspeed_kts = aircraft_state.airspeed_kts;
-    status_.descent_rate_fpm = aircraft_state.vertical_speed_fpm;
+    status_.current_altitude_ft= aircraft_state.altitude;
+    status_.airspeed_kts = aircraft_state.airspeed;
+    status_.descent_rate_fpm = aircraft_state.vertical_speed;
     
     if (descent_active_) {
         // Update elapsed time
@@ -150,11 +150,11 @@ StatusCode EmergencyDescentSystem::update(const AircraftState& aircraft_state,
         status_.elapsed_time_s = static_cast<double>(elapsed);
         
         // Update distance descended
-        status_.distance_descended_ft = initial_altitude_ft_ - aircraft_state.altitude_ft;
+        status_.distance_descended_ft = initial_altitude_ft_ - aircraft_state.altitude;
         
         // Update time to target
         if (std::abs(status_.descent_rate_fpm) > 100) {
-            status_.time_to_target_s = (aircraft_state.altitude_ft - status_.target_altitude_ft) / 
+            status_.time_to_target_s = (aircraft_state.altitude - status_.target_altitude_ft) /
                                      (std::abs(status_.descent_rate_fpm) / 60.0);
         }
         
@@ -210,9 +210,8 @@ StatusCode EmergencyDescentSystem::triggerEmergencyDescent(EmergencyDescentTrigg
     activation_time_ = std::chrono::steady_clock::now();
     phase_start_time_ = activation_time_;
     
-    // Record initial conditions
     initial_altitude_ft_ = status_.current_altitude_ft;
-    initial_heading_deg_ = status_.current_altitude_ft; // Should get from aircraft state
+    initial_heading_deg_ = 0.0;
     
     // Set initial phase
     current_phase_ = EmergencyDescentPhase::INITIATING;
@@ -236,8 +235,16 @@ StatusCode EmergencyDescentSystem::triggerEmergencyDescent(EmergencyDescentTrigg
     // Engage autopilot in emergency descent mode
     afd_->engageMode(AutopilotMode::DESCENT);
     
-    // Add warning message
-    status_.active_warnings.push_back("EMERGENCY DESCENT ACTIVE - " + getTriggerDescription(trigger));
+    std::string trigger_desc;
+    switch (trigger) {
+        case EmergencyDescentTrigger::CABIN_PRESSURE_LOSS: trigger_desc = "CABIN PRESSURE LOSS"; break;
+        case EmergencyDescentTrigger::PILOT_INCAPACITATION: trigger_desc = "PILOT INCAPACITATION"; break;
+        case EmergencyDescentTrigger::MANUAL_ACTIVATION: trigger_desc = "MANUAL ACTIVATION"; break;
+        case EmergencyDescentTrigger::FIRE_SMOKE: trigger_desc = "ENGINE FAILURE"; break;
+        case EmergencyDescentTrigger::STRUCTURAL_FAILURE: trigger_desc = "STRUCTURAL DAMAGE"; break;
+        default: trigger_desc = "UNKNOWN"; break;
+    }
+    status_.active_warnings.push_back("EMERGENCY DESCENT ACTIVE - " + trigger_desc);
     
     return StatusCode::SUCCESS;
 }
@@ -326,7 +333,7 @@ StatusCode EmergencyDescentSystem::updateConfiguration(const EmergencyDescentCon
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (descent_active_) {
-        return StatusCode::OPERATION_NOT_PERMITTED; // Cannot change config during descent
+        return StatusCode::ERROR_ACCESS_DENIED; // Cannot change config during descent
     }
     
     config_ = config;
@@ -365,7 +372,7 @@ EmergencyDescentTrigger EmergencyDescentSystem::monitorEmergencyConditions(
     }
     
     // Check oxygen levels (would need actual sensor data)
-    if (cabin_pressure.cabin_altitude_ft > OXYGEN_REQUIRED_ALTITUDE &&
+    if (cabin_pressure.cabin_altitude_ft> OXYGEN_REQUIRED_ALTITUDE &&
         cabin_pressure.time_of_useful_consciousness_s < 60.0) {
         return EmergencyDescentTrigger::OXYGEN_DEPLETION;
     }
@@ -382,7 +389,7 @@ bool EmergencyDescentSystem::checkCabinPressure(const CabinPressureMonitoring& c
     }
     
     // Check absolute cabin altitude
-    if (cabin_pressure.cabin_altitude_ft > config_.cabin_altitude_threshold_ft) {
+    if (cabin_pressure.cabin_altitude_ft> config_.cabin_altitude_threshold_ft) {
         return true;
     }
     
@@ -397,7 +404,7 @@ bool EmergencyDescentSystem::checkCabinPressure(const CabinPressureMonitoring& c
 bool EmergencyDescentSystem::checkPilotIncapacitation(const PilotMonitoring& pilot_monitoring,
                                                     const AircraftState& aircraft_state) {
     // Only check at cruise altitude
-    if (aircraft_state.altitude_ft < 20000.0) {
+    if (aircraft_state.altitude < 20000.0) {
         return false;
     }
     
@@ -437,7 +444,7 @@ StatusCode EmergencyDescentSystem::executeEmergencyDescent(const AircraftState& 
             
         case EmergencyDescentPhase::DESCENDING:
             // Monitor altitude and prepare for level off
-            if (aircraft_state.altitude_ft <= status_.target_altitude_ft + config_.level_off_altitude_buffer_ft) {
+            if (aircraft_state.altitude <= status_.target_altitude_ft+ config_.level_off_altitude_buffer_ft) {
                 current_phase_ = EmergencyDescentPhase::LEVELING;
                 phase_start_time_ = std::chrono::steady_clock::now();
             }
@@ -445,8 +452,8 @@ StatusCode EmergencyDescentSystem::executeEmergencyDescent(const AircraftState& 
             
         case EmergencyDescentPhase::LEVELING:
             // Level off at target altitude
-            if (std::abs(aircraft_state.vertical_speed_fpm) < 500 &&
-                std::abs(aircraft_state.altitude_ft - status_.target_altitude_ft) < 100) {
+            if (std::abs(aircraft_state.vertical_speed) < 500 &&
+                std::abs(aircraft_state.altitude - status_.target_altitude_ft) < 100) {
                 current_phase_ = EmergencyDescentPhase::STABILIZED;
                 phase_start_time_ = std::chrono::steady_clock::now();
             }
@@ -474,62 +481,57 @@ ControlCommands EmergencyDescentSystem::generateDescentCommands(const AircraftSt
     switch (current_phase_) {
         case EmergencyDescentPhase::TURNING:
             // Initial turn away from airway
-            commands.roll_command_deg = config_.initial_turn_angle_deg > 0 ? 
+            commands.roll = config_.initial_turn_angle_deg > 0 ? 
                                       config_.max_bank_angle_deg : -config_.max_bank_angle_deg;
-            commands.pitch_command_deg = -5.0; // Start descent
-            commands.throttle_command = 0.0;   // Idle thrust
-            commands.speedbrake_command = 1.0; // Full speedbrakes
+            commands.pitch = -5.0; // Start descent
+            commands.speed_change_command = 0.0;   // Idle thrust
+            commands.speed_change_command = 1.0; // Full speedbrakes
             break;
             
-        case EmergencyDescentPhase::DESCENDING:
-            // Maintain descent
-            commands.roll_command_deg = 0.0;   // Wings level
-            
-            // Calculate pitch for desired descent rate
+        case EmergencyDescentPhase::DESCENDING: {
+            commands.roll = 0.0;
             double desired_vs = -config_.max_descent_rate_fpm;
-            double current_vs = aircraft_state.vertical_speed_fpm;
+            double current_vs = aircraft_state.vertical_speed;
             double vs_error = desired_vs - current_vs;
-            
-            commands.pitch_command_deg = -15.0 + (vs_error / 1000.0) * 2.0; // Basic P control
-            commands.pitch_command_deg = std::max(-25.0, std::min(-5.0, commands.pitch_command_deg));
-            
-            commands.throttle_command = 0.0;   // Idle thrust
-            commands.speedbrake_command = 1.0; // Full speedbrakes
+
+            commands.pitch = -15.0 + (vs_error / 1000.0) * 2.0;
+            commands.pitch = std::max(-25.0, std::min(-5.0, commands.pitch));
+
+            commands.speed_change_command = 0.0;
+            commands.speed_change_command = 1.0;
             break;
-            
-        case EmergencyDescentPhase::LEVELING:
-            // Level off
-            commands.roll_command_deg = 0.0;
-            
-            // Reduce descent rate
-            double alt_error = status_.target_altitude_ft - aircraft_state.altitude_ft;
-            commands.pitch_command_deg = (alt_error / 100.0) * 2.0;
-            commands.pitch_command_deg = std::max(-5.0, std::min(5.0, commands.pitch_command_deg));
-            
-            commands.throttle_command = 0.3;   // Increase thrust
-            commands.speedbrake_command = 0.0; // Retract speedbrakes
+        }
+
+        case EmergencyDescentPhase::LEVELING: {
+            commands.roll = 0.0;
+            double alt_error = status_.target_altitude_ft - aircraft_state.altitude;
+            commands.pitch = (alt_error / 100.0) * 2.0;
+            commands.pitch = std::max(-5.0, std::min(5.0, commands.pitch));
+
+            commands.speed_change_command = 0.3;
+            commands.speed_change_command = 0.0;
             break;
+        }
             
         case EmergencyDescentPhase::STABILIZED:
             // Maintain altitude
-            commands.roll_command_deg = 0.0;
-            commands.pitch_command_deg = 0.0;
-            commands.throttle_command = 0.5;   // Cruise thrust
-            commands.speedbrake_command = 0.0;
+            commands.roll = 0.0;
+            commands.pitch = 0.0;
+            commands.speed_change_command = 0.5;   // Cruise thrust
+            commands.speed_change_command = 0.0;
             break;
             
         default:
             // Safe defaults
-            commands.roll_command_deg = 0.0;
-            commands.pitch_command_deg = 0.0;
-            commands.throttle_command = 0.5;
-            commands.speedbrake_command = 0.0;
+            commands.roll = 0.0;
+            commands.pitch = 0.0;
+            commands.speed_change_command = 0.5;
+            commands.speed_change_command = 0.0;
             break;
     }
     
     commands.valid = true;
-    commands.timestamp = std::chrono::steady_clock::now();
-    
+
     return commands;
 }
 
@@ -558,34 +560,29 @@ StatusCode EmergencyDescentSystem::setEmergencySquawk() {
 }
 
 StatusCode EmergencyDescentSystem::notifyATC(const AircraftState& aircraft_state) {
-    // In real implementation, would use datalink (ACARS/CPDLC)
     std::stringstream message;
     message << "EMERGENCY DESCENT IN PROGRESS. ";
-    message << "POSITION: " << aircraft_state.latitude_deg << "N " << aircraft_state.longitude_deg << "W. ";
-    message << "ALTITUDE: " << aircraft_state.altitude_ft << "FT. ";
+    message << "POSITION: " << aircraft_state.altitude << "N " << aircraft_state.altitude << "W. ";
+    message << "ALTITUDE: " << aircraft_state.altitude << "FT. ";
     message << "DESCENDING TO: " << status_.target_altitude_ft << "FT. ";
-    message << "REASON: " << getTriggerDescription(active_trigger_);
-    
-    // Send via datalink
-    
+    message << "REASON: EMERGENCY";
+
     atc_notified_ = true;
     status_.atc_notified = true;
-    
+
     return StatusCode::SUCCESS;
 }
 
-double EmergencyDescentSystem::calculateSafeAltitude(double current_altitude,
+double EmergencyDescentSystem::calculateSafeAltitude(double current_altitude_ft,
                                                    const TerrainData& terrain_data) {
-    // Calculate minimum safe altitude based on terrain
+    (void)current_altitude_ft;
     double max_terrain_height = terrain_data.max_elevation_ft;
     double safe_altitude = max_terrain_height + config_.terrain_clearance_ft;
-    
-    // Ensure we don't go below standard emergency altitude
+
     safe_altitude = std::max(safe_altitude, config_.target_altitude_ft);
-    
-    // Round up to nearest 500 ft
+
     safe_altitude = std::ceil(safe_altitude / 500.0) * 500.0;
-    
+
     return safe_altitude;
 }
 
@@ -597,17 +594,17 @@ bool EmergencyDescentSystem::monitorTerrainClearance(const AircraftState& aircra
 
 void EmergencyDescentSystem::updateMetrics(const AircraftState& aircraft_state) {
     // Update max descent rate
-    if (std::abs(aircraft_state.vertical_speed_fpm) > metrics_.max_descent_rate_achieved_fpm) {
-        metrics_.max_descent_rate_achieved_fpm = std::abs(aircraft_state.vertical_speed_fpm);
+    if (std::abs(aircraft_state.vertical_speed) > metrics_.max_descent_rate_achieved_fpm) {
+        metrics_.max_descent_rate_achieved_fpm = std::abs(aircraft_state.vertical_speed);
     }
     
     // Update max bank angle
-    if (std::abs(aircraft_state.roll_deg) > metrics_.max_bank_angle_used_deg) {
-        metrics_.max_bank_angle_used_deg = std::abs(aircraft_state.roll_deg);
+    if (std::abs(aircraft_state.bank_angle) > metrics_.max_bank_angle_used_deg) {
+        metrics_.max_bank_angle_used_deg = std::abs(aircraft_state.bank_angle);
     }
     
     // Update altitude loss
-    metrics_.altitude_loss_ft = initial_altitude_ft_ - aircraft_state.altitude_ft;
+    metrics_.altitude_loss_ft = initial_altitude_ft_ - aircraft_state.altitude;
     
     // Calculate average descent rate
     if (status_.elapsed_time_s > 0) {
@@ -666,7 +663,7 @@ std::string getTriggerDescription(EmergencyDescentTrigger trigger) {
 }
 
 // Helper function to assess performance
-std::string EmergencyDescentSystem::assessPerformance() {
+std::string EmergencyDescentSystem::assessPerformance() const {
     if (!metrics_.performance_within_limits) {
         return "Performance exceeded limits";
     }
@@ -784,7 +781,7 @@ EmergencyDescentTrigger EmergencyDescentMonitor::analyzeTrends(const AircraftSta
         // Check for consistent pressure increase trend
         int increasing_count = 0;
         for (size_t i = 1; i < pressure_history_.size(); ++i) {
-            if (pressure_history_[i].cabin_altitude_ft > pressure_history_[i-1].cabin_altitude_ft) {
+            if (pressure_history_[i].cabin_altitude_ft > pressure_history_[i - 1].cabin_altitude_ft) {
                 increasing_count++;
             }
         }

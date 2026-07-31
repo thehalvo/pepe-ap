@@ -15,7 +15,7 @@ namespace safety {
 SSADocumentationGenerator::SSADocumentationGenerator(
     std::shared_ptr<SystemSafetyAssessment> ssa,
     std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper,
-    std::shared_ptr<CatastrophicDefectTracker> defect_tracker)
+    std::shared_ptr<autopilot::safety::CatastrophicDefectTracker> defect_tracker)
     : ssa_(ssa),
       hazard_mapper_(hazard_mapper),
       defect_tracker_(defect_tracker),
@@ -1011,22 +1011,22 @@ bool SSADocumentationGenerator::generateDALJustificationReport(const std::string
             }
         }
         
-        certification::DesignAssuranceLevel required_dal = certification::DesignAssuranceLevel::E;
+        certification::DesignAssuranceLevel required_dal = certification::DesignAssuranceLevel::DAL_E;
         switch (highest) {
             case FailureConditionCategory::CATASTROPHIC:
-                required_dal = certification::DesignAssuranceLevel::A;
+                required_dal = certification::DesignAssuranceLevel::DAL_A;
                 break;
             case FailureConditionCategory::HAZARDOUS:
-                required_dal = certification::DesignAssuranceLevel::B;
+                required_dal = certification::DesignAssuranceLevel::DAL_B;
                 break;
             case FailureConditionCategory::MAJOR:
-                required_dal = certification::DesignAssuranceLevel::C;
+                required_dal = certification::DesignAssuranceLevel::DAL_C;
                 break;
             case FailureConditionCategory::MINOR:
-                required_dal = certification::DesignAssuranceLevel::D;
+                required_dal = certification::DesignAssuranceLevel::DAL_D;
                 break;
             default:
-                required_dal = certification::DesignAssuranceLevel::E;
+                required_dal = certification::DesignAssuranceLevel::DAL_E;
         }
         
         file << "**Required DAL**: Level " << static_cast<char>('A' + static_cast<int>(required_dal)) << "\n";
@@ -1038,14 +1038,14 @@ bool SSADocumentationGenerator::generateDALJustificationReport(const std::string
         }
         
         file << "\n**DO-178C Objectives Required**:\n";
-        if (required_dal <= certification::DesignAssuranceLevel::A) {
+        if (required_dal <= certification::DesignAssuranceLevel::DAL_A) {
             file << "- All 71 objectives including MC/DC coverage\n";
             file << "- Independence between development and verification\n";
             file << "- Configuration management and quality assurance\n";
-        } else if (required_dal == certification::DesignAssuranceLevel::B) {
+        } else if (required_dal == certification::DesignAssuranceLevel::DAL_B) {
             file << "- 69 objectives (MC/DC recommended but not required)\n";
             file << "- Independence for key verification activities\n";
-        } else if (required_dal == certification::DesignAssuranceLevel::C) {
+        } else if (required_dal == certification::DesignAssuranceLevel::DAL_C) {
             file << "- 62 objectives with statement coverage\n";
             file << "- Basic verification and validation\n";
         }

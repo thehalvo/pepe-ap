@@ -251,7 +251,7 @@ public:
         // Configure for DO-178C
         CertificationPackageGenerator::PackageConfig config;
         config.project_name = "Iron Bird Test Results";
-        config.dal_level = DevelopmentAssuranceLevel::LEVEL_A;
+        config.dal_level = DesignAssuranceLevel::DAL_A;
         config.standard = CertificationStandard::DO178C;
         config.include_timing_analysis = true;
         config.include_coverage_analysis = true;

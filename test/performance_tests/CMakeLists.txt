@@ -14,8 +14,8 @@ target_link_libraries(fep_performance_validation_test
     configuration
     warning_system
     test_utils
-    GTest::gtest
-    GTest::gtest_main
+    gtest
+    gtest_main
     Threads::Threads
 )
 

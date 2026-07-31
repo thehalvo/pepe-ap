@@ -1,4 +1,5 @@
 #include "rtos_integration_specification.h"
+#include "autopilot_rtos_scheduler.h"
 #include "logger.h"
 #include "error_management.h"
 #include "subsystem_errors.h"

@@ -3,7 +3,6 @@
 
 #include "ap_types.h"
 #include "warning_system.h"
-#include "autopilot_flight_director.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -361,9 +360,9 @@ private:
 
 /**
  * @brief Factory function to create aural alert system
- * @return Unique pointer to aural alert system
+ * @return Shared pointer to aural alert system
  */
-std::unique_ptr<AuralAlertSystem> createAuralAlertSystem();
+std::shared_ptr<AuralAlertSystem> createAuralAlertSystem();
 
 } // namespace ap
 

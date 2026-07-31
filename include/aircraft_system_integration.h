@@ -253,7 +253,7 @@ public:
     
     // Data validation
     bool validateSensorData(const AircraftState& state) const;
-    bool validateActuatorCommands(const ActuatorCommands& commands) const;
+    bool validateActuatorCommands(const ControlCommands& commands) const;
     bool validatePowerStatus() const;
     bool validateHydraulicStatus() const;
     

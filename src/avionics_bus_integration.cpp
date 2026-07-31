@@ -61,13 +61,13 @@ StatusCode AvionicsBusManager::initialize() {
             cross_validation_thread_ = std::thread(&AvionicsBusManager::crossValidationThreadFunction, this);
         }
     } catch (const std::exception& e) {
-        return StatusCode::INTERNAL_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     initialized_.store(true);
     logSystemEvent("Avionics Bus Manager initialized - DO-178C DAL B compliance active");
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::shutdown() {
@@ -95,7 +95,7 @@ StatusCode AvionicsBusManager::shutdown() {
     initialized_.store(false);
     logSystemEvent("Avionics Bus Manager shutdown");
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::addARINC429Interface(const std::string& name, 
@@ -103,19 +103,19 @@ StatusCode AvionicsBusManager::addARINC429Interface(const std::string& name,
     std::lock_guard<std::mutex> lock(interfaces_mutex_);
     
     if (arinc429_interfaces_.size() >= config_.max_concurrent_interfaces) {
-        return StatusCode::RESOURCE_LIMIT_EXCEEDED;
+        return StatusCode::ERROR_GENERAL;
     }
     
     auto interface = createARINC429Interface(config);
     StatusCode status = interface->initialize();
-    if (status != StatusCode::OK) {
+    if (status != StatusCode::SUCCESS) {
         return status;
     }
     
     arinc429_interfaces_[name] = std::move(interface);
     logSystemEvent("ARINC 429 interface added: " + name);
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::addARINC629Interface(const std::string& name, 
@@ -123,19 +123,19 @@ StatusCode AvionicsBusManager::addARINC629Interface(const std::string& name,
     std::lock_guard<std::mutex> lock(interfaces_mutex_);
     
     if (arinc629_interfaces_.size() >= config_.max_concurrent_interfaces) {
-        return StatusCode::RESOURCE_LIMIT_EXCEEDED;
+        return StatusCode::ERROR_GENERAL;
     }
     
     auto interface = createARINC629Interface(config);
     StatusCode status = interface->initialize();
-    if (status != StatusCode::OK) {
+    if (status != StatusCode::SUCCESS) {
         return status;
     }
     
     arinc629_interfaces_[name] = std::move(interface);
     logSystemEvent("ARINC 629 interface added: " + name);
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::removeInterface(const std::string& name) {
@@ -146,7 +146,7 @@ StatusCode AvionicsBusManager::removeInterface(const std::string& name) {
         arinc429_it->second->shutdown();
         arinc429_interfaces_.erase(arinc429_it);
         logSystemEvent("ARINC 429 interface removed: " + name);
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
     auto arinc629_it = arinc629_interfaces_.find(name);
@@ -154,7 +154,7 @@ StatusCode AvionicsBusManager::removeInterface(const std::string& name) {
         arinc629_it->second->shutdown();
         arinc629_interfaces_.erase(arinc629_it);
         logSystemEvent("ARINC 629 interface removed: " + name);
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
     return StatusCode::NOT_FOUND;
@@ -188,7 +188,7 @@ StatusCode AvionicsBusManager::distributeFlightData(const AircraftState& state) 
     }
     
     system_metrics_.total_messages_processed.fetch_add(1);
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::distributeAutopilotCommands(const AutopilotCommands& commands) {
@@ -212,7 +212,7 @@ StatusCode AvionicsBusManager::distributeAutopilotCommands(const AutopilotComman
     }
     
     system_metrics_.total_messages_processed.fetch_add(1);
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::distributeSensorData(const SensorData& sensor_data) {
@@ -231,7 +231,7 @@ StatusCode AvionicsBusManager::distributeSensorData(const SensorData& sensor_dat
     }
     
     system_metrics_.total_messages_processed.fetch_add(1);
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::distributeSystemStatus(const SystemStatus& status) {
@@ -251,7 +251,7 @@ StatusCode AvionicsBusManager::distributeSystemStatus(const SystemStatus& status
     }
     
     system_metrics_.total_messages_processed.fetch_add(1);
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::distributeWarningData(const WarningData& warnings) {
@@ -264,53 +264,53 @@ StatusCode AvionicsBusManager::distributeWarningData(const WarningData& warnings
     }
     
     system_metrics_.total_messages_processed.fetch_add(1);
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::aggregateAircraftState(AircraftState& state) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     if (aggregated_data_.aircraft_states.empty()) {
-        return StatusCode::NO_DATA_AVAILABLE;
+        return StatusCode::ERROR_GENERAL;
     }
     
     state = fuseAircraftStates(aggregated_data_.aircraft_states);
     system_metrics_.data_fusion_operations.fetch_add(1);
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::aggregateAutopilotCommands(AutopilotCommands& commands) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     if (aggregated_data_.autopilot_commands.empty()) {
-        return StatusCode::NO_DATA_AVAILABLE;
+        return StatusCode::ERROR_GENERAL;
     }
     
     commands = fuseAutopilotCommands(aggregated_data_.autopilot_commands);
     system_metrics_.data_fusion_operations.fetch_add(1);
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::aggregateSensorData(SensorData& sensor_data) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     if (aggregated_data_.sensor_data.empty()) {
-        return StatusCode::NO_DATA_AVAILABLE;
+        return StatusCode::ERROR_GENERAL;
     }
     
     sensor_data = fuseSensorData(aggregated_data_.sensor_data);
     system_metrics_.data_fusion_operations.fetch_add(1);
     
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::performCrossChannelValidation() {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     if (aggregated_data_.aircraft_states.size() < 2) {
-        return StatusCode::INSUFFICIENT_DATA;
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Cross-validate aircraft states
@@ -336,7 +336,7 @@ StatusCode AvionicsBusManager::performCrossChannelValidation() {
     }
     
     system_metrics_.cross_channel_validations.fetch_add(1);
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::detectChannelDiscrepancies() {
@@ -363,7 +363,7 @@ StatusCode AvionicsBusManager::isolateFaultyChannels() {
         }
     }
     
-    return system_faults_.empty() ? StatusCode::OK : StatusCode::FAULT_DETECTED;
+    return system_faults_.empty() ? StatusCode::SUCCESS : StatusCode::WARNING;
 }
 
 bool AvionicsBusManager::isSystemHealthy() const {
@@ -408,19 +408,19 @@ void AvionicsBusManager::clearSystemFaults() {
 StatusCode AvionicsBusManager::integrateFCC(std::shared_ptr<ap::FlightControlComputer> fcc) {
     fcc_ = fcc;
     logSystemEvent("FCC integration established");
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::integrateSensorManager(std::shared_ptr<SensorManager> sensor_manager) {
     sensor_manager_ = sensor_manager;
     logSystemEvent("Sensor Manager integration established");
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::integrateFMS(std::shared_ptr<class FlightManagementSystem> fms) {
     fms_ = fms;
     logSystemEvent("FMS integration established");
-    return StatusCode::OK;
+    return StatusCode::SUCCESS;
 }
 
 StatusCode AvionicsBusManager::generateSystemComplianceReport() const {
@@ -478,10 +478,10 @@ StatusCode AvionicsBusManager::generateSystemComplianceReport() const {
     if (report_file.is_open()) {
         report_file << report.str();
         report_file.close();
-        return StatusCode::OK;
+        return StatusCode::SUCCESS;
     }
     
-    return StatusCode::INTERNAL_ERROR;
+    return StatusCode::ERROR_GENERAL;
 }
 
 bool AvionicsBusManager::isWithinSystemConstraints() const {
@@ -492,14 +492,14 @@ bool AvionicsBusManager::isWithinSystemConstraints() const {
 }
 
 StatusCode AvionicsBusManager::runSystemBIT() const {
-    StatusCode overall_status = StatusCode::OK;
+    StatusCode overall_status = StatusCode::SUCCESS;
     
     std::lock_guard<std::mutex> interfaces_lock(interfaces_mutex_);
     
     // Run BIT on all ARINC 429 interfaces
     for (const auto& interface_pair : arinc429_interfaces_) {
         StatusCode status = interface_pair.second->runBuiltInTest();
-        if (status != StatusCode::OK) {
+        if (status != StatusCode::SUCCESS) {
             overall_status = status;
         }
     }
@@ -507,13 +507,13 @@ StatusCode AvionicsBusManager::runSystemBIT() const {
     // Run BIT on all ARINC 629 interfaces
     for (const auto& interface_pair : arinc629_interfaces_) {
         StatusCode status = interface_pair.second->runBuiltInTest();
-        if (status != StatusCode::OK) {
+        if (status != StatusCode::SUCCESS) {
             overall_status = status;
         }
     }
     
-    logSystemEvent("System BIT executed - Status: " + 
-                  (overall_status == StatusCode::OK ? "PASS" : "FAIL"));
+    logSystemEvent(std::string("System BIT executed - Status: ") +
+                  (overall_status == StatusCode::SUCCESS ? "PASS" : "FAIL"));
     
     return overall_status;
 }

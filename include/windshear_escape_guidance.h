@@ -16,6 +16,17 @@
 
 namespace ap {
 
+// Type aliases for convenience
+using WindshearSeverity = WindshearDetectionSensor::WindshearSeverity;
+
+// Wind gradient data structure
+struct WindGradient {
+    double horizontal_gradient_kts_per_nm;
+    double vertical_gradient_kts_per_100ft;
+    Degrees direction_deg;
+    double magnitude_kts;
+};
+
 // Forward declarations
 class FlightEnvelopeProtection;
 class StallProtection;
@@ -347,11 +358,11 @@ private:
     /**
      * @brief Phase-specific guidance methods
      */
-    ControlCommands executeDetectionPhase(const AircraftState& aircraft_state);
-    ControlCommands executeInitialRecoveryPhase(const AircraftState& aircraft_state);
-    ControlCommands executeSustainedEscapePhase(const AircraftState& aircraft_state);
-    ControlCommands executeAltitudeRecoveryPhase(const AircraftState& aircraft_state);
-    ControlCommands executeMonitoringPhase(const AircraftState& aircraft_state);
+    ControlCommands executeDetectionPhase(const AircraftState& aircraft_state) const;
+    ControlCommands executeInitialRecoveryPhase(const AircraftState& aircraft_state) const;
+    ControlCommands executeSustainedEscapePhase(const AircraftState& aircraft_state) const;
+    ControlCommands executeAltitudeRecoveryPhase(const AircraftState& aircraft_state) const;
+    ControlCommands executeMonitoringPhase(const AircraftState& aircraft_state) const;
     
     // Configuration
     WindshearEscapeConfig config_;
@@ -393,7 +404,7 @@ private:
     uint32_t update_count_;
     
     // Certification tracking
-    CertificationTracker cert_tracker_;
+    ap::certification::CertificationTracker cert_tracker_;
 };
 
 } // namespace ap

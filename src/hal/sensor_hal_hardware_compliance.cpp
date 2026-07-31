@@ -1,13 +1,15 @@
 #include "hal/sensor_hal_interface.h"
 #include "hal/hardware_board_compliance_verification.h"
 #include "hardware_compliance_tracker.h"
-#include "logging.h"
+#include "logger.h"
 #include <stdexcept>
 #include <thread>
 #include <chrono>
 
 namespace autopilot {
 namespace hal {
+
+using ap::SensorData;
 
 /**
  * @brief Hardware-compliant sensor HAL implementation with DO-254 verification

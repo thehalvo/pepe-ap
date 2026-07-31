@@ -27,6 +27,38 @@ namespace ap {
  */
 class TimingVerificationTools {
 public:
+    struct JitterAnalysisResult {
+        std::string task_name;
+        uint64_t min_execution_time_ns = 0;
+        uint64_t max_execution_time_ns = 0;
+        double avg_execution_time_ns = 0.0;
+        uint64_t absolute_jitter_ns = 0;
+        double relative_jitter = 0.0;
+        double std_deviation_ns = 0.0;
+        uint64_t percentile_95_ns = 0;
+        uint64_t percentile_99_ns = 0;
+    };
+
+    struct DeadlineMissAnalysisResult {
+        std::string task_name;
+        uint64_t deadline_ns = 0;
+        size_t total_executions = 0;
+        size_t deadline_misses = 0;
+        double miss_ratio = 0.0;
+        uint64_t max_overrun_ns = 0;
+        double probability_of_miss = 0.0;
+    };
+
+    struct MonteCarloSimulationResult {
+        size_t simulation_runs = 0;
+        size_t schedulable_runs = 0;
+        double schedulability_probability = 0.0;
+        std::vector<double> utilization_samples;
+        double min_utilization = 0.0;
+        double max_utilization = 0.0;
+        double avg_utilization = 0.0;
+    };
+
     /**
      * @brief Get singleton instance
      * @return TimingVerificationTools instance
@@ -84,8 +116,8 @@ public:
         double bound = n * (std::pow(2.0, 1.0 / n) - 1.0);
         
         if (utilization <= bound) {
-            AP_LOG_INFO(Subsystem::RTOS, "Task set is schedulable under RMS: " +
-                       "Utilization: " + std::to_string(utilization) + 
+            AP_LOG_INFO(Subsystem::RTOS, std::string("Task set is schedulable under RMS: ") +
+                       "Utilization: " + std::to_string(utilization) +
                        ", Bound: " + std::to_string(bound));
             return true;
         }
@@ -192,11 +224,11 @@ public:
         }
         
         if (utilization <= 1.0) {
-            AP_LOG_INFO(Subsystem::RTOS, "Task set is schedulable under EDF: " +
+            AP_LOG_INFO(Subsystem::RTOS, std::string("Task set is schedulable under EDF: ") +
                        "Utilization: " + std::to_string(utilization));
             return true;
         } else {
-            AP_LOG_WARNING(Subsystem::RTOS, "Task set not schedulable under EDF: " +
+            AP_LOG_WARNING(Subsystem::RTOS, std::string("Task set not schedulable under EDF: ") +
                           "Utilization: " + std::to_string(utilization) + " > 1.0");
             return false;
         }
@@ -647,16 +679,16 @@ public:
         file << "                <tr><td>Total Tasks</td><td>" << tasks.size() << "</td></tr>" << std::endl;
         
         // Count tasks by DAL
-        std::unordered_map<DevelopmentAssuranceLevel, size_t> tasks_by_dal;
+        std::unordered_map<DesignAssuranceLevel, size_t> tasks_by_dal;
         for (const auto& task : tasks) {
             tasks_by_dal[task.dal]++;
         }
         
-        file << "                <tr><td>DAL A Tasks</td><td>" << tasks_by_dal[DevelopmentAssuranceLevel::DAL_A] << "</td></tr>" << std::endl;
-        file << "                <tr><td>DAL B Tasks</td><td>" << tasks_by_dal[DevelopmentAssuranceLevel::DAL_B] << "</td></tr>" << std::endl;
-        file << "                <tr><td>DAL C Tasks</td><td>" << tasks_by_dal[DevelopmentAssuranceLevel::DAL_C] << "</td></tr>" << std::endl;
-        file << "                <tr><td>DAL D Tasks</td><td>" << tasks_by_dal[DevelopmentAssuranceLevel::DAL_D] << "</td></tr>" << std::endl;
-        file << "                <tr><td>DAL E Tasks</td><td>" << tasks_by_dal[DevelopmentAssuranceLevel::DAL_E] << "</td></tr>" << std::endl;
+        file << "                <tr><td>DAL A Tasks</td><td>" << tasks_by_dal[DesignAssuranceLevel::DAL_A] << "</td></tr>" << std::endl;
+        file << "                <tr><td>DAL B Tasks</td><td>" << tasks_by_dal[DesignAssuranceLevel::DAL_B] << "</td></tr>" << std::endl;
+        file << "                <tr><td>DAL C Tasks</td><td>" << tasks_by_dal[DesignAssuranceLevel::DAL_C] << "</td></tr>" << std::endl;
+        file << "                <tr><td>DAL D Tasks</td><td>" << tasks_by_dal[DesignAssuranceLevel::DAL_D] << "</td></tr>" << std::endl;
+        file << "                <tr><td>DAL E Tasks</td><td>" << tasks_by_dal[DesignAssuranceLevel::DAL_E] << "</td></tr>" << std::endl;
         
         // Calculate total CPU utilization
         double total_utilization = 0.0;
@@ -785,7 +817,7 @@ public:
         // Get WCET analysis results for each task
         for (const auto& task : tasks) {
             // Only show DAL A/B tasks
-            if (task.dal != DevelopmentAssuranceLevel::DAL_A && task.dal != DevelopmentAssuranceLevel::DAL_B) {
+            if (task.dal != DesignAssuranceLevel::DAL_A && task.dal != DesignAssuranceLevel::DAL_B) {
                 continue;
             }
             
@@ -793,8 +825,8 @@ public:
             // This is a placeholder - in a real implementation, you would get actual results
             double wcet_ms = static_cast<double>(task.wcet_ns) / 1000000.0;
             std::string analysis_method = "Hybrid (Static + Measurement)";
-            double safety_margin = (task.dal == DevelopmentAssuranceLevel::DAL_A) ? 0.2 : 0.15; // 20% for DAL A, 15% for DAL B
-            double confidence_level = (task.dal == DevelopmentAssuranceLevel::DAL_A) ? 0.99 : 0.95; // 99% for DAL A, 95% for DAL B
+            double safety_margin = (task.dal == DesignAssuranceLevel::DAL_A) ? 0.2 : 0.15; // 20% for DAL A, 15% for DAL B
+            double confidence_level = (task.dal == DesignAssuranceLevel::DAL_A) ? 0.99 : 0.95; // 99% for DAL A, 95% for DAL B
             
             file << "            <tr>" << std::endl;
             file << "                <td>" << task.name << "</td>" << std::endl;
@@ -832,7 +864,7 @@ public:
         // 1. Execution time constraints
         bool all_execution_time_constraints_met = true;
         for (const auto& task : tasks) {
-            if (task.dal == DevelopmentAssuranceLevel::DAL_A || task.dal == DevelopmentAssuranceLevel::DAL_B) {
+            if (task.dal == DesignAssuranceLevel::DAL_A || task.dal == DesignAssuranceLevel::DAL_B) {
                 if (task.wcet_ns > task.deadline_ns) {
                     all_execution_time_constraints_met = false;
                     break;
@@ -1119,7 +1151,7 @@ public:
         // Estimate WCET
         uint64_t wcet_estimate = max_observed + static_cast<uint64_t>(safety_factor * tail_std_dev);
         
-        AP_LOG_INFO(Subsystem::RTOS, "WCET estimation using EVT: " +
+        AP_LOG_INFO(Subsystem::RTOS, std::string("WCET estimation using EVT: ") +
                    "Max observed: " + std::to_string(max_observed / 1000) + " us, " +
                    "Estimate: " + std::to_string(wcet_estimate / 1000) + " us, " +
                    "Confidence: " + std::to_string(confidence_level * 100.0) + "%");
@@ -1230,7 +1262,7 @@ public:
         double sum = std::accumulate(result.utilization_samples.begin(), result.utilization_samples.end(), 0.0);
         result.avg_utilization = sum / result.utilization_samples.size();
         
-        AP_LOG_INFO(Subsystem::RTOS, "Monte Carlo simulation: " +
+        AP_LOG_INFO(Subsystem::RTOS, std::string("Monte Carlo simulation: ") +
                    "Runs: " + std::to_string(simulation_runs) + ", " +
                    "Schedulable: " + std::to_string(result.schedulable_runs) + ", " +
                    "Probability: " + std::to_string(result.schedulability_probability * 100.0) + "%");
@@ -1239,38 +1271,6 @@ public:
     }
 
 private:
-    struct JitterAnalysisResult {
-        std::string task_name;
-        uint64_t min_execution_time_ns;
-        uint64_t max_execution_time_ns;
-        double avg_execution_time_ns;
-        uint64_t absolute_jitter_ns;
-        double relative_jitter;
-        double std_deviation_ns;
-        uint64_t percentile_95_ns;
-        uint64_t percentile_99_ns;
-    };
-    
-    struct DeadlineMissAnalysisResult {
-        std::string task_name;
-        uint64_t deadline_ns;
-        size_t total_executions;
-        size_t deadline_misses;
-        double miss_ratio;
-        uint64_t max_overrun_ns;
-        double probability_of_miss;
-    };
-    
-    struct MonteCarloSimulationResult {
-        size_t simulation_runs;
-        size_t schedulable_runs;
-        double schedulability_probability;
-        std::vector<double> utilization_samples;
-        double min_utilization;
-        double max_utilization;
-        double avg_utilization;
-    };
-    
     /**
      * @brief Get current date and time as string
      * @return Current date and time

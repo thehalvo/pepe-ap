@@ -9,6 +9,9 @@
 
 namespace AP {
 
+using ap::certification::IssueStatus;
+using ap::certification::IssueSeverity;
+
 // CertificationDashboard Implementation
 CertificationDashboard::CertificationDashboard() 
     : config_(), current_metrics_() {
@@ -171,7 +174,12 @@ void CertificationDashboard::generateHTMLReport(const CertificationMetrics& metr
 <body>
     <div class="header">
         <h1>DO-178C Certification Dashboard</h1>
-        <p>Generated: )" << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(metrics.generated_at)), "%Y-%m-%d %H:%M:%S") << R"(</p>
+        <p>Generated: )";
+        {
+            auto gen_time = std::chrono::system_clock::to_time_t(metrics.generated_at);
+            file << std::put_time(std::localtime(&gen_time), "%Y-%m-%d %H:%M:%S");
+        }
+        file << R"(</p>
     </div>
     
     <h2>Overall Certification Readiness</h2>
@@ -497,8 +505,11 @@ void ConfigurationIndexManager::collectSourceFiles() {
                 item.version = "1.0";
                 item.type = type;
                 item.status = "controlled";
-                item.created = std::filesystem::last_write_time(entry).time_since_epoch().count();
-                item.modified = item.created;
+                auto file_time = std::filesystem::last_write_time(entry);
+                auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                    file_time - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+                item.created = sctp;
+                item.modified = sctp;
                 
                 // Get git hash
                 std::string cmd = "git hash-object " + entry.path().string();

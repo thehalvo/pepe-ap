@@ -56,7 +56,7 @@ StatusCode HILComprehensiveCertificationFramework::initialize(
 
     auto status = timing_reporter_->initialize("Autopilot System", timing_config);
     if (status != StatusCode::SUCCESS) {
-        LOG_ERROR("Failed to initialize timing reporter");
+        Logger::error("Failed to initialize timing reporter");
         return status;
     }
 
@@ -74,7 +74,7 @@ StatusCode HILComprehensiveCertificationFramework::initialize(
     }
 
     initialized_ = true;
-    LOG_INFO("HIL Comprehensive Certification Framework initialized successfully");
+    Logger::info("HIL Comprehensive Certification Framework initialized successfully");
 
     return StatusCode::SUCCESS;
 }
@@ -95,7 +95,7 @@ ComprehensiveTestResults HILComprehensiveCertificationFramework::runCertificatio
         return results;
     }
 
-    LOG_INFO("Starting certification scenario: " + scenario.base_scenario.name);
+    Logger::info("Starting certification scenario: " + scenario.base_scenario.name);
     test_running_ = true;
 
     // Register timing requirements with reporter
@@ -150,18 +150,18 @@ ComprehensiveTestResults HILComprehensiveCertificationFramework::runCertificatio
     }
 
     test_running_ = false;
-    LOG_INFO("Certification scenario completed: " + scenario.base_scenario.name);
+    Logger::info("Certification scenario completed: " + scenario.base_scenario.name);
 
     return results;
 }
 
 ComprehensiveTestResults HILComprehensiveCertificationFramework::runDO178CCertificationSuite(
-    DevelopmentAssuranceLevel dal_level) {
+    DesignAssuranceLevel dal_level) {
 
     ComprehensiveTestResults aggregated_results;
     std::vector<ComprehensiveTestResults> test_results;
 
-    LOG_INFO("Running DO-178C certification suite for DAL " +
+    Logger::info("Running DO-178C certification suite for DAL " +
              std::to_string(static_cast<int>(dal_level)));
 
     // Run all required certification tests
@@ -215,7 +215,7 @@ ComprehensiveTestResults HILComprehensiveCertificationFramework::runDO178CCertif
         generateCertificationPackage(aggregated_results, config_.certification_output_directory);
     }
 
-    LOG_INFO("DO-178C certification suite completed. Status: " +
+    Logger::info("DO-178C certification suite completed. Status: " +
              std::string(aggregated_results.certification_ready ? "READY" : "NOT READY"));
 
     return aggregated_results;
@@ -223,31 +223,31 @@ ComprehensiveTestResults HILComprehensiveCertificationFramework::runDO178CCertif
 
 ComprehensiveTestResults HILComprehensiveCertificationFramework::runFCCFaultToleranceTests() {
     auto scenario = buildFCCFaultScenario();
-    LOG_INFO("Running FCC Fault Tolerance Tests");
+    Logger::info("Running FCC Fault Tolerance Tests");
     return runCertificationScenario(scenario);
 }
 
 ComprehensiveTestResults HILComprehensiveCertificationFramework::runSensorFailureTimingTests() {
     auto scenario = buildSensorFailureScenario();
-    LOG_INFO("Running Sensor Failure Timing Tests");
+    Logger::info("Running Sensor Failure Timing Tests");
     return runCertificationScenario(scenario);
 }
 
 ComprehensiveTestResults HILComprehensiveCertificationFramework::runFEPFaultResponseTests() {
     auto scenario = buildFEPFaultScenario();
-    LOG_INFO("Running FEP Fault Response Tests");
+    Logger::info("Running FEP Fault Response Tests");
     return runCertificationScenario(scenario);
 }
 
 ComprehensiveTestResults HILComprehensiveCertificationFramework::runStallProtectionFaultTests() {
     auto scenario = buildStallProtectionFaultScenario();
-    LOG_INFO("Running Stall Protection Fault Tests");
+    Logger::info("Running Stall Protection Fault Tests");
     return runCertificationScenario(scenario);
 }
 
 ComprehensiveTestResults HILComprehensiveCertificationFramework::runMultipleFaultTests() {
     auto scenario = buildMultipleFaultScenario();
-    LOG_INFO("Running Multiple Fault Tests");
+    Logger::info("Running Multiple Fault Tests");
     return runCertificationScenario(scenario);
 }
 
@@ -260,7 +260,7 @@ ComprehensiveTestResults HILComprehensiveCertificationFramework::runTimingBounda
 
     // Test at timing boundaries
     scenario.base_scenario.setup_function = [this]() {
-        LOG_INFO("Setting up timing boundary test conditions");
+        Logger::info("Setting up timing boundary test conditions");
         // Configure system to operate near timing limits
     };
 
@@ -270,21 +270,21 @@ ComprehensiveTestResults HILComprehensiveCertificationFramework::runTimingBounda
 
     // Add all timing requirements
     scenario.timing_requirements = AutopilotTimingRequirements::getAllRequirements(
-        DevelopmentAssuranceLevel::A);
+        DesignAssuranceLevel::DAL_A);
 
-    LOG_INFO("Running Timing Boundary Tests");
+    Logger::info("Running Timing Boundary Tests");
     return runCertificationScenario(scenario);
 }
 
 ComprehensiveTestResults HILComprehensiveCertificationFramework::runCPUOverloadTests() {
     auto scenario = buildCPUOverloadScenario();
-    LOG_INFO("Running CPU Overload Tests");
+    Logger::info("Running CPU Overload Tests");
     return runCertificationScenario(scenario);
 }
 
 ComprehensiveTestResults HILComprehensiveCertificationFramework::runMemoryConstraintTests() {
     auto scenario = buildMemoryConstraintScenario();
-    LOG_INFO("Running Memory Constraint Tests");
+    Logger::info("Running Memory Constraint Tests");
     return runCertificationScenario(scenario);
 }
 
@@ -294,7 +294,7 @@ void HILComprehensiveCertificationFramework::setupFaultTimingRequirements() {
         RealTimeFaultConstraintValidation::getInstance());
 
     // Additional custom requirements can be added here
-    LOG_INFO("Fault timing requirements configured for DO-178C compliance");
+    Logger::info("Fault timing requirements configured for DO-178C compliance");
 }
 
 void HILComprehensiveCertificationFramework::injectFaultScenarios(
@@ -461,7 +461,7 @@ void HILComprehensiveCertificationFramework::generateDetailedReports(
             report_dir + "/timing_compliance_matrix.html");
     }
 
-    LOG_INFO("Detailed certification reports generated in: " + report_dir);
+    Logger::info("Detailed certification reports generated in: " + report_dir);
 }
 
 StatusCode HILComprehensiveCertificationFramework::generateCertificationPackage(
@@ -473,7 +473,7 @@ StatusCode HILComprehensiveCertificationFramework::generateCertificationPackage(
         bool success = timing_reporter_->generateCertificationEvidence(output_directory);
 
         if (!success) {
-            LOG_ERROR("Failed to generate certification evidence package");
+            Logger::error("Failed to generate certification evidence package");
             return StatusCode::FAILURE;
         }
 
@@ -491,11 +491,11 @@ StatusCode HILComprehensiveCertificationFramework::generateCertificationPackage(
         timing_bound_reporter.generateJSONReport(timing_report,
             output_directory + "/timing_bound_verification_data.json");
 
-        LOG_INFO("Certification package generated successfully in: " + output_directory);
+        Logger::info("Certification package generated successfully in: " + output_directory);
         return StatusCode::SUCCESS;
 
     } catch (const std::exception& e) {
-        LOG_ERROR("Exception generating certification package: " + std::string(e.what()));
+        Logger::error("Exception generating certification package: " + std::string(e.what()));
         return StatusCode::FAILURE;
     }
 }
@@ -510,7 +510,7 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildFCCFaultS
     scenario.base_scenario.config.max_test_duration_sec = 120.0;
 
     scenario.base_scenario.setup_function = [this]() {
-        LOG_INFO("Setting up FCC dual-channel configuration");
+        Logger::info("Setting up FCC dual-channel configuration");
     };
 
     scenario.base_scenario.completion_criteria = []() {
@@ -557,7 +557,7 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildFCCFaultS
         "Verify continued operation with single channel",
         "Verify no uncommanded surface movements during failover"
     };
-    scenario.dal_level = DevelopmentAssuranceLevel::A;
+    scenario.dal_level = DesignAssuranceLevel::DAL_A;
 
     return scenario;
 }
@@ -595,7 +595,7 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildSensorFai
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::SENSOR_FAILURE] = 1.2;
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::SENSOR_DEGRADED] = 1.1;
 
-    scenario.dal_level = DevelopmentAssuranceLevel::A;
+    scenario.dal_level = DesignAssuranceLevel::DAL_A;
 
     return scenario;
 }
@@ -609,7 +609,7 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildFEPFaultS
     scenario.base_scenario.config.max_test_duration_sec = 150.0;
 
     scenario.base_scenario.setup_function = []() {
-        LOG_INFO("Setting up flight conditions near envelope boundaries");
+        Logger::info("Setting up flight conditions near envelope boundaries");
     };
 
     // Sensor failure during envelope excursion
@@ -641,7 +641,7 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildFEPFaultS
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::SENSOR_FAILURE] = 1.2;
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::PROCESSING_OVERLOAD] = 1.5;
 
-    scenario.dal_level = DevelopmentAssuranceLevel::A;
+    scenario.dal_level = DesignAssuranceLevel::DAL_A;
 
     return scenario;
 }
@@ -683,7 +683,7 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildStallProt
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::SENSOR_FAILURE] = 1.2;
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::SENSOR_DEGRADED] = 1.1;
 
-    scenario.dal_level = DevelopmentAssuranceLevel::A;
+    scenario.dal_level = DesignAssuranceLevel::DAL_A;
 
     return scenario;
 }
@@ -729,12 +729,12 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildMultipleF
 
     // All timing requirements
     scenario.timing_requirements = AutopilotTimingRequirements::getAllRequirements(
-        DevelopmentAssuranceLevel::A);
+        DesignAssuranceLevel::DAL_A);
 
     // Expected degradation for multiple faults
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::MULTIPLE_FAULTS] = 2.5;
 
-    scenario.dal_level = DevelopmentAssuranceLevel::A;
+    scenario.dal_level = DesignAssuranceLevel::DAL_A;
 
     return scenario;
 }
@@ -761,11 +761,11 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildCPUOverlo
 
     // All timing requirements with tighter bounds
     scenario.timing_requirements = AutopilotTimingRequirements::getAllRequirements(
-        DevelopmentAssuranceLevel::A);
+        DesignAssuranceLevel::DAL_A);
 
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::PROCESSING_OVERLOAD] = 1.5;
 
-    scenario.dal_level = DevelopmentAssuranceLevel::A;
+    scenario.dal_level = DesignAssuranceLevel::DAL_A;
 
     return scenario;
 }
@@ -790,11 +790,11 @@ CertificationTestScenario HILComprehensiveCertificationFramework::buildMemoryCon
     scenario.fault_scenarios.push_back(memory_fault);
 
     scenario.timing_requirements = AutopilotTimingRequirements::getAllRequirements(
-        DevelopmentAssuranceLevel::A);
+        DesignAssuranceLevel::DAL_A);
 
     scenario.expected_degradation[RealTimeFaultConstraintValidation::FaultCondition::MEMORY_CONSTRAINT] = 1.4;
 
-    scenario.dal_level = DevelopmentAssuranceLevel::A;
+    scenario.dal_level = DesignAssuranceLevel::DAL_A;
 
     return scenario;
 }
@@ -833,7 +833,7 @@ void HILComprehensiveCertificationFramework::generateFaultTimingReport(
 
     std::ofstream file(output_file);
     if (!file.is_open()) {
-        LOG_ERROR("Failed to open fault timing report file: " + output_file);
+        Logger::error("Failed to open fault timing report file: " + output_file);
         return;
     }
 
@@ -902,7 +902,7 @@ void HILComprehensiveCertificationFramework::generateCertificationSummary(
 
     std::ofstream file(output_file);
     if (!file.is_open()) {
-        LOG_ERROR("Failed to open certification summary file: " + output_file);
+        Logger::error("Failed to open certification summary file: " + output_file);
         return;
     }
 
@@ -985,7 +985,7 @@ void HILComprehensiveCertificationFramework::generateDO178CEvidenceMatrix(
 
     std::ofstream file(output_file);
     if (!file.is_open()) {
-        LOG_ERROR("Failed to open DO-178C evidence matrix file: " + output_file);
+        Logger::error("Failed to open DO-178C evidence matrix file: " + output_file);
         return;
     }
 
@@ -1302,11 +1302,11 @@ bool AutomatedTimingBoundVerificationReporter::generateHTMLReport(
         file << generateHTMLContent(report);
         file.close();
 
-        LOG_INFO("Automated timing bound verification report generated: " + output_file);
+        Logger::info("Automated timing bound verification report generated: " + output_file);
         return true;
 
     } catch (const std::exception& e) {
-        LOG_ERROR("Failed to generate HTML report: " + std::string(e.what()));
+        Logger::error("Failed to generate HTML report: " + std::string(e.what()));
         return false;
     }
 }
@@ -1535,11 +1535,11 @@ bool AutomatedTimingBoundVerificationReporter::generateJSONReport(
         writer->write(root, &file);
         file.close();
 
-        LOG_INFO("JSON timing bound verification report generated: " + output_file);
+        Logger::info("JSON timing bound verification report generated: " + output_file);
         return true;
 
     } catch (const std::exception& e) {
-        LOG_ERROR("Failed to generate JSON report: " + std::string(e.what()));
+        Logger::error("Failed to generate JSON report: " + std::string(e.what()));
         return false;
     }
 }
@@ -1569,8 +1569,8 @@ std::vector<CertificationTestScenario> CertificationTestSuiteBuilder::buildDALAT
     boundary_test.base_scenario.config = HILTestUtils::createCertificationTestConfig();
     boundary_test.base_scenario.config.max_test_duration_sec = 300.0; // 5 minutes
     boundary_test.timing_requirements = AutopilotTimingRequirements::getAllRequirements(
-        DevelopmentAssuranceLevel::A);
-    boundary_test.dal_level = DevelopmentAssuranceLevel::A;
+        DesignAssuranceLevel::DAL_A);
+    boundary_test.dal_level = DesignAssuranceLevel::DAL_A;
     test_suite.push_back(boundary_test);
 
     return test_suite;
@@ -1588,7 +1588,7 @@ std::vector<CertificationTestScenario> CertificationTestSuiteBuilder::buildDALBT
 
     // Modify for DAL B requirements (decision coverage instead of MC/DC)
     for (auto& scenario : test_suite) {
-        scenario.dal_level = DevelopmentAssuranceLevel::B;
+        scenario.dal_level = DesignAssuranceLevel::DAL_B;
     }
 
     return test_suite;

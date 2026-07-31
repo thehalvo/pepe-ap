@@ -14,17 +14,29 @@ set(FLIGHT_TEST_SOURCES
 # Create flight test library
 add_library(flight_test STATIC ${FLIGHT_TEST_SOURCES})
 
+# Find Eigen for matrix operations
+find_package(Eigen3 REQUIRED NO_MODULE)
+
+# Find jsoncpp for requirements traceability matrix
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(JSONCPP jsoncpp)
+if(NOT JSONCPP_FOUND)
+    find_package(jsoncpp REQUIRED)
+endif()
+
 # Set include directories
 target_include_directories(flight_test
     PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${JSONCPP_INCLUDE_DIRS}
 )
 
 # Link dependencies
 target_link_libraries(flight_test
     PUBLIC
     ${JSONCPP_LIBRARIES}
+    Eigen3::Eigen
     PRIVATE
     OpenSSL::SSL
     OpenSSL::Crypto

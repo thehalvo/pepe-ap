@@ -16,29 +16,40 @@ public:
         ARINC629,
         ARINC664,
         MIL_STD_1553,
+        MILSTD1553 = MIL_STD_1553,
         ETHERNET,
         CAN_AEROSPACE,
+        RS232,
         RS422,
         RS485,
         ANALOG,
         DISCRETE_IO,
+        DISCRETE = DISCRETE_IO,
         SPI,
         I2C,
-        AFDX,           // Added for AFDX/ARINC 664 Part 7
-        CANOPEN,        // Added for CANopen protocol
-        ETHERNET_AFDX,  // Added for AFDX Ethernet variant
-        USB_3_0,        // Added for QAR high-speed download
-        WIFI_80211AC,   // Added for QAR wireless offload
-        CELLULAR_LTE,   // Added for QAR cellular offload
-        ETHERNET_1000BASE_T // Added for QAR gigabit ethernet
+        AFDX,
+        CANOPEN,
+        ETHERNET_AFDX,
+        USB_3_0,
+        WIFI_80211AC,
+        CELLULAR_LTE,
+        ETHERNET_1000BASE_T
     };
     
-    enum class SignalIntegrity {
+    enum class SignalIntegrityLevel {
         EXCELLENT,
         GOOD,
         MARGINAL,
         POOR,
         FAILED
+    };
+
+    struct SignalIntegrity {
+        double signal_quality{1.0};
+        double snr_db{60.0};
+        double bit_error_rate{1e-12};
+        bool connection_stable{true};
+        SignalIntegrityLevel level{SignalIntegrityLevel::EXCELLENT};
     };
     
     struct ConnectorConfig {
@@ -176,6 +187,8 @@ public:
     static bool is_board_supported(BoardType board_type);
     static std::vector<BoardType> get_available_boards();
 };
+
+std::unique_ptr<BoardSupportPackage> createCollinsFccBSP();
 
 } // namespace hal
 } // namespace autopilot

@@ -55,7 +55,7 @@ void PowerSupplyFaultMonitor::update(const std::vector<PowerSupplyMetrics>& metr
         }
         
         // Get voltage limits
-        VoltageLimits limits = getVoltageLimits(metric.type);
+        PowerMonitorConfig::VoltageLimits limits = getVoltageLimits(metric.type);
         
         // Check various fault conditions
         PowerFault fault = checkVoltageHealth(state, metric, limits);
@@ -208,7 +208,7 @@ void PowerSupplyFaultMonitor::resetFaultHistory(PowerSupplyType type) {
 }
 
 void PowerSupplyFaultMonitor::setBoardSupportPackage(
-    std::shared_ptr<hal::BoardSupportPackage> bsp) {
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp) {
     bsp_ = bsp;
 }
 
@@ -260,19 +260,17 @@ bool PowerSupplyFaultMonitor::performBuiltInTest() {
 }
 
 bool PowerSupplyFaultMonitor::testRedundancySwitchover(
-    PowerSupplyType primary, PowerSupplyType backup) {
-    
-    // In real implementation, this would coordinate with BSP to test switchover
-    // For now, simulate successful switchover
+    PowerSupplyType primary, [[maybe_unused]] PowerSupplyType backup) {
+
     switchover_count_++;
     logPowerEvent(primary, "Redundancy switchover test", "INFO");
     return true;
 }
 
 PowerFault PowerSupplyFaultMonitor::checkVoltageHealth(
-    PowerMonitorState& state, const PowerSupplyMetrics& metrics,
-    const VoltageLimits& limits) {
-    
+    PowerMonitorState& state, [[maybe_unused]] const PowerSupplyMetrics& metrics,
+    const PowerMonitorConfig::VoltageLimits& limits) {
+
     double voltage = state.filtered_voltage;
     
     if (voltage < limits.undervoltage_fault) {
@@ -351,8 +349,8 @@ PowerFault PowerSupplyFaultMonitor::analyzePowerQuality(
 }
 
 void PowerSupplyFaultMonitor::updateDegradationAnalysis(
-    PowerMonitorState& state, double dt) {
-    
+    PowerMonitorState& state, [[maybe_unused]] double dt) {
+
     if (state.metrics_history.size() < 100) return;
     
     // Calculate efficiency trend
@@ -498,8 +496,9 @@ PowerMonitorConfig::VoltageLimits PowerSupplyFaultMonitor::getVoltageLimits(
 }
 
 void PowerSupplyFaultMonitor::logPowerEvent(
-    PowerSupplyType type, const std::string& event, const std::string& severity) {
-    // In real implementation, log to flight data recorder and maintenance systems
+    [[maybe_unused]] PowerSupplyType type,
+    [[maybe_unused]] const std::string& event,
+    [[maybe_unused]] const std::string& severity) {
 }
 
 } // namespace ap

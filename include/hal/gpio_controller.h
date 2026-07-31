@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hal_types.h"
+#include "arinc_hal_interface.h"
 #include <cstdint>
 #include <array>
 #include <functional>

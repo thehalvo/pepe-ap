@@ -502,14 +502,23 @@ private:
     
     /**
      * @brief Calculate moving average
-     * 
-     * Calculates moving average from queue
-     * 
-     * @param queue Queue of values
+     *
+     * Calculates moving average from queue of milliseconds
+     *
+     * @param queue Queue of milliseconds values
      * @return Moving average
      */
-    template<typename T>
-    double calculateMovingAverage(const std::queue<T>& queue) const;
+    double calculateMovingAverageMs(const std::queue<std::chrono::milliseconds>& queue) const;
+
+    /**
+     * @brief Calculate moving average for doubles
+     *
+     * Calculates moving average from queue of doubles
+     *
+     * @param queue Queue of double values
+     * @return Moving average
+     */
+    double calculateMovingAverageDouble(const std::queue<double>& queue) const;
     
     /**
      * @brief Generate unique alert ID

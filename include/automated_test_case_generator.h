@@ -73,7 +73,7 @@ struct GeneratedTestCase {
     std::string documentation;                  // DO-178C documentation comment
     std::vector<std::string> includes;          // Required header includes
     std::vector<std::string> dependencies;      // Dependencies on other tests
-    DevelopmentAssuranceLevel dal;              // DAL level for this test
+    DesignAssuranceLevel dal;              // DAL level for this test
 };
 
 /**
@@ -105,7 +105,7 @@ struct CoverageGap {
     std::vector<bool> missing_combination;      // Missing condition combination
     std::string gap_description;                // Description of the gap
     std::string requirement_trace;              // Associated requirement
-    DevelopmentAssuranceLevel dal;              // DAL level
+    DesignAssuranceLevel dal;              // DAL level
     bool is_independence_gap;                   // True if MC/DC independence not shown
     size_t uncovered_condition_index;           // Which condition lacks independence
 };
@@ -122,7 +122,7 @@ struct TestGenerationConfig {
     bool include_timing_tests;                  // Include timing verification
     bool include_certification_docs;            // Include DO-178C documentation
     bool generate_cmake;                        // Generate CMakeLists.txt entries
-    DevelopmentAssuranceLevel target_dal;       // Target DAL for test rigor
+    DesignAssuranceLevel target_dal;       // Target DAL for test rigor
     size_t max_tests_per_file;                  // Maximum tests per file
     bool use_parametrized_tests;                // Use Google Test INSTANTIATE_TEST_SUITE_P
     std::string base_fixture_class;             // Base fixture class to inherit
@@ -221,7 +221,7 @@ public:
         const std::string& file_path,
         size_t line_number,
         const std::string& function_name,
-        DevelopmentAssuranceLevel dal
+        DesignAssuranceLevel dal
     );
 
     /**
@@ -481,7 +481,7 @@ std::unique_ptr<AutomatedTestCaseGenerator> createTestCaseGenerator();
  * @return Configuration preset for the DAL
  */
 TestGenerationConfig createConfigForDAL(
-    DevelopmentAssuranceLevel dal,
+    DesignAssuranceLevel dal,
     const std::string& output_dir
 );
 

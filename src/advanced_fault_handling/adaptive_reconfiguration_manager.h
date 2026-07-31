@@ -8,8 +8,8 @@
 #include <optional>
 #include <mutex>
 #include <atomic>
-#include "../flight_control_computers/redundancy_management/redundancy_manager.h"
-#include "../sensor_interfaces_data_fusion/sensor_redundancy.h"
+#include "redundancy_manager.h"
+#include "sensor_redundancy.h"
 #include "byzantine_fault_tolerant_voter.h"
 
 namespace ap {
@@ -116,6 +116,7 @@ public:
     
     // Configuration constraints
     void set_minimum_configuration(SystemConfiguration min_config);
+    SystemConfiguration get_minimum_configuration() const;
     void enable_configuration(SystemConfiguration config, bool enabled);
     
     // Performance metrics
@@ -238,7 +239,7 @@ public:
     ReconfigurationCoordinator(
         std::shared_ptr<AdaptiveReconfigurationManager> reconfig_mgr,
         std::shared_ptr<RedundancyManager> redundancy_mgr,
-        std::shared_ptr<sensor_interfaces::SensorRedundancyManager> sensor_mgr,
+        std::shared_ptr<ap::SensorRedundancyManager> sensor_mgr,
         std::shared_ptr<ByzantineFaultTolerantVoter<float>> bft_voter);
     
     // Coordinated reconfiguration
@@ -260,7 +261,7 @@ public:
 private:
     std::shared_ptr<AdaptiveReconfigurationManager> reconfig_mgr_;
     std::shared_ptr<RedundancyManager> redundancy_mgr_;
-    std::shared_ptr<sensor_interfaces::SensorRedundancyManager> sensor_mgr_;
+    std::shared_ptr<ap::SensorRedundancyManager> sensor_mgr_;
     std::shared_ptr<ByzantineFaultTolerantVoter<float>> bft_voter_;
     
     bool synchronize_configurations();

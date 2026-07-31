@@ -79,7 +79,7 @@ struct FormalSpecification {
     } timing;
     
     // DO-178C mapping
-    DevelopmentAssuranceLevel dal_level;
+    DesignAssuranceLevel dal_level;
     std::string requirement_id;
     std::string certification_objective;
 };
@@ -115,9 +115,10 @@ struct FormalVerificationResult {
     
     // Coverage information
     struct CoverageInfo {
-        double state_coverage_percent;
-        double transition_coverage_percent;
-        double code_coverage_percent;
+        double state_coverage_percent = 0.0;
+        double transition_coverage_percent = 0.0;
+        double code_coverage_percent = 0.0;
+        double property_coverage_percent = 0.0;
         std::vector<std::string> uncovered_states;
         std::vector<std::string> uncovered_code_blocks;
     } coverage;
@@ -154,13 +155,14 @@ struct FormalModel {
     } state_machine;
     
     // Variables and their domains
-    std::map<std::string, struct Variable {
+    struct Variable {
         std::string type;
         std::variant<std::pair<int, int>, std::pair<double, double>> range;
         std::optional<std::string> initial_value;
-        bool is_input;
-        bool is_output;
-    }> variables;
+        bool is_input = false;
+        bool is_output = false;
+    };
+    std::map<std::string, Variable> variables;
     
     // Timing model
     struct TimingModel {
@@ -330,7 +332,7 @@ public:
     // Generate recommended bounds based on model complexity
     ModuleStateSpaceConfig generateRecommendedBounds(
         const FormalModel& model,
-        DevelopmentAssuranceLevel dal_level);
+        DesignAssuranceLevel dal_level);
 
     // Verification with explicit state space bounds
     FormalVerificationResult verifyWithStateSpaceBounds(
@@ -370,7 +372,7 @@ public:
     
     // DO-178C specific verification
     struct DO178CVerification {
-        DevelopmentAssuranceLevel dal_level;
+        DesignAssuranceLevel dal_level;
         std::vector<std::string> objectives_to_verify;
         bool generate_evidence_package = true;
         std::string evidence_output_dir;
@@ -446,7 +448,7 @@ public:
 
     // Create complete property set for DO-178C
     static std::vector<FormalSpecification> createDO178CPropertySet(
-        DevelopmentAssuranceLevel dal);
+        DesignAssuranceLevel dal);
 };
 
 /**

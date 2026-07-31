@@ -13,11 +13,19 @@ private:
     MilStd1553Config config_;
     MilStd1553Statistics stats_;
     MessageCallback message_callback_;
-    
+
+    // State tracking
+    bool initialized_{false};
+    bool simulated_{false};
+
     // Simulation state
     bool bus_active_{false};
     std::chrono::steady_clock::time_point last_activity_;
     std::mt19937 rng_{std::random_device{}()};
+
+    void set_initialized(bool v) { initialized_ = v; }
+    void set_simulated(bool v) { simulated_ = v; }
+    bool is_initialized() const { return initialized_; }
     
     // Error injection flags
     bool inject_parity_{false};
@@ -81,28 +89,25 @@ public:
     HALStatus initialize() override {
         set_initialized(true);
         last_activity_ = std::chrono::steady_clock::now();
-        return HALStatus{HALStatusCode::SUCCESS, "MIL-STD-1553 initialized"};
+        return HALResult::SUCCESS;
     }
     
-    HALStatus deinitialize() override {
+    void deinitialize() {
         stop_bus();
         set_initialized(false);
-        return HALStatus{HALStatusCode::SUCCESS, "MIL-STD-1553 deinitialized"};
     }
     
     HALStatus configure(const MilStd1553Config& config) override {
         if (!is_initialized()) {
-            return HALStatus{HALStatusCode::NOT_INITIALIZED, 
-                           "HAL not initialized"};
+            return HALResult::ERROR_NOT_INITIALIZED;
         }
         
         if (!validate_terminal_address(config.terminal_address)) {
-            return HALStatus{HALStatusCode::INVALID_PARAMETER, 
-                           "Invalid terminal address"};
+            return HALResult::ERROR_INVALID_PARAMETER;
         }
         
         config_ = config;
-        return HALStatus{HALStatusCode::SUCCESS, "Configuration updated"};
+        return HALResult::SUCCESS;
     }
     
     MilStd1553Config get_configuration() const override {
@@ -112,12 +117,11 @@ public:
     HALStatus send_command(uint8_t rt_address, uint8_t subaddress,
                           bool transmit_receive, uint8_t word_count) override {
         if (!bus_active_) {
-            return HALStatus{HALStatusCode::NOT_READY, "Bus not active"};
+            return HALResult::ERROR_BUSY;
         }
         
         if (config_.mode != MilStd1553Mode::BUS_CONTROLLER) {
-            return HALStatus{HALStatusCode::INVALID_STATE, 
-                           "Not in Bus Controller mode"};
+            return HALResult::ERROR_NOT_SUPPORTED;
         }
         
         // Build command word
@@ -129,24 +133,22 @@ public:
         // Simulate command transmission
         if (simulate_transmission_error()) {
             stats_.manchester_errors++;
-            return HALStatus{HALStatusCode::COMMUNICATION_ERROR, 
-                           "Manchester encoding error"};
+            return HALResult::ERROR_COMMUNICATION;
         }
         
         stats_.messages_transmitted++;
         last_activity_ = std::chrono::steady_clock::now();
         
-        return HALStatus{HALStatusCode::SUCCESS, "Command sent"};
+        return HALResult::SUCCESS;
     }
     
     HALStatus send_data_words(const std::vector<uint16_t>& data) override {
         if (!bus_active_) {
-            return HALStatus{HALStatusCode::NOT_READY, "Bus not active"};
+            return HALResult::ERROR_BUSY;
         }
         
         if (data.size() > 32) {
-            return HALStatus{HALStatusCode::INVALID_PARAMETER, 
-                           "Data exceeds 32 words"};
+            return HALResult::ERROR_INVALID_PARAMETER;
         }
         
         // Apply parity to each word if enabled
@@ -160,14 +162,13 @@ public:
         // Simulate data transmission
         if (simulate_transmission_error()) {
             if (inject_parity_) stats_.parity_errors++;
-            return HALStatus{HALStatusCode::COMMUNICATION_ERROR, 
-                           "Data transmission error"};
+            return HALResult::ERROR_COMMUNICATION;
         }
         
         stats_.messages_transmitted++;
         last_activity_ = std::chrono::steady_clock::now();
         
-        return HALStatus{HALStatusCode::SUCCESS, "Data words sent"};
+        return HALResult::SUCCESS;
     }
     
     std::optional<uint16_t> receive_status_word(
@@ -222,17 +223,15 @@ public:
     HALStatus set_rt_data(uint8_t subaddress, 
                          const std::vector<uint16_t>& data) override {
         if (!validate_subaddress(subaddress)) {
-            return HALStatus{HALStatusCode::INVALID_PARAMETER, 
-                           "Invalid subaddress"};
+            return HALResult::ERROR_INVALID_PARAMETER;
         }
         
         if (data.size() > 32) {
-            return HALStatus{HALStatusCode::INVALID_PARAMETER, 
-                           "Data exceeds 32 words"};
+            return HALResult::ERROR_INVALID_PARAMETER;
         }
         
         rt_subaddress_data_[subaddress] = data;
-        return HALStatus{HALStatusCode::SUCCESS, "RT data updated"};
+        return HALResult::SUCCESS;
     }
     
     std::optional<std::vector<uint16_t>> get_rt_data(
@@ -246,12 +245,12 @@ public:
     
     HALStatus set_status_word(uint16_t status) override {
         rt_status_word_ = status & 0x7FFF;  // Clear parity bit
-        return HALStatus{HALStatusCode::SUCCESS, "Status word updated"};
+        return HALResult::SUCCESS;
     }
     
     HALStatus set_vector_word(uint16_t vector) override {
         rt_vector_word_ = vector & 0x7FFF;  // Clear parity bit
-        return HALStatus{HALStatusCode::SUCCESS, "Vector word updated"};
+        return HALResult::SUCCESS;
     }
     
     std::optional<MilStd1553Message> monitor_bus(
@@ -299,12 +298,12 @@ public:
     
     HALStatus start_bus() override {
         if (bus_active_) {
-            return HALStatus{HALStatusCode::INVALID_STATE, "Bus already active"};
+            return HALResult::ERROR_NOT_SUPPORTED;
         }
         
         bus_active_ = true;
         last_activity_ = std::chrono::steady_clock::now();
-        return HALStatus{HALStatusCode::SUCCESS, "Bus started"};
+        return HALResult::SUCCESS;
     }
     
     HALStatus stop_bus() override {
@@ -317,7 +316,7 @@ public:
             while (!rx_queue_.empty()) rx_queue_.pop();
         }
         
-        return HALStatus{HALStatusCode::SUCCESS, "Bus stopped"};
+        return HALResult::SUCCESS;
     }
     
     bool is_bus_active() const override {
@@ -326,14 +325,13 @@ public:
     
     HALStatus send_message(const MilStd1553Message& message) override {
         if (!bus_active_) {
-            return HALStatus{HALStatusCode::NOT_READY, "Bus not active"};
+            return HALResult::ERROR_BUSY;
         }
         
         // Simulate message transmission
         if (simulate_transmission_error()) {
             if (inject_sync_) stats_.sync_errors++;
-            return HALStatus{HALStatusCode::COMMUNICATION_ERROR, 
-                           "Sync pattern error"};
+            return HALResult::ERROR_COMMUNICATION;
         }
         
         {
@@ -349,7 +347,7 @@ public:
         stats_.messages_transmitted++;
         last_activity_ = std::chrono::steady_clock::now();
         
-        return HALStatus{HALStatusCode::SUCCESS, "Message sent"};
+        return HALResult::SUCCESS;
     }
     
     std::optional<MilStd1553Message> receive_message(
@@ -375,12 +373,11 @@ public:
     HALStatus send_mode_command(uint8_t rt_address, uint8_t mode_code,
                                bool transmit_receive) override {
         if (!bus_active_) {
-            return HALStatus{HALStatusCode::NOT_READY, "Bus not active"};
+            return HALResult::ERROR_BUSY;
         }
         
         if (config_.mode != MilStd1553Mode::BUS_CONTROLLER) {
-            return HALStatus{HALStatusCode::INVALID_STATE, 
-                           "Not in Bus Controller mode"};
+            return HALResult::ERROR_NOT_SUPPORTED;
         }
         
         // Mode commands use subaddress 0 or 31
@@ -395,13 +392,12 @@ public:
         stats_.messages_transmitted++;
         last_activity_ = std::chrono::steady_clock::now();
         
-        return HALStatus{HALStatusCode::SUCCESS, "Mode command sent"};
+        return HALResult::SUCCESS;
     }
     
     HALStatus run_loopback_test() override {
         if (!config_.loopback_test) {
-            return HALStatus{HALStatusCode::INVALID_STATE, 
-                           "Loopback test not enabled"};
+            return HALResult::ERROR_NOT_SUPPORTED;
         }
         
         // Send test message
@@ -413,7 +409,7 @@ public:
         test_msg.data[2] = 0x9ABC;
         
         auto status = send_message(test_msg);
-        if (status.code != HALStatusCode::SUCCESS) {
+        if (status != HALResult::SUCCESS) {
             return status;
         }
         
@@ -426,7 +422,7 @@ public:
         // Try to receive
         auto received = receive_message(std::chrono::milliseconds(100));
         if (!received) {
-            return HALStatus{HALStatusCode::TIMEOUT, "Loopback receive timeout"};
+            return HALResult::ERROR_TIMEOUT;
         }
         
         // Verify data
@@ -435,13 +431,12 @@ public:
             received->data[0] != test_msg.data[0] ||
             received->data[1] != test_msg.data[1] ||
             received->data[2] != test_msg.data[2]) {
-            return HALStatus{HALStatusCode::VERIFICATION_FAILED, 
-                           "Loopback data mismatch"};
+            return HALResult::ERROR_HARDWARE_FAULT;
         }
-        
-        return HALStatus{HALStatusCode::SUCCESS, "Loopback test passed"};
+
+        return HALResult::SUCCESS;
     }
-    
+
     HALStatus run_memory_test() override {
         // Test RT data storage
         for (uint8_t sa = 1; sa < 31; ++sa) {
@@ -449,21 +444,19 @@ public:
             for (uint8_t i = 0; i < 32; ++i) {
                 test_data.push_back((sa << 8) | i);
             }
-            
+
             auto status = set_rt_data(sa, test_data);
-            if (status.code != HALStatusCode::SUCCESS) {
-                return HALStatus{HALStatusCode::SELF_TEST_FAILED, 
-                               "Memory write failed"};
+            if (status != HALResult::SUCCESS) {
+                return HALResult::ERROR_HARDWARE_FAULT;
             }
-            
+
             auto read_data = get_rt_data(sa);
             if (!read_data || *read_data != test_data) {
-                return HALStatus{HALStatusCode::SELF_TEST_FAILED, 
-                               "Memory read mismatch"};
+                return HALResult::ERROR_HARDWARE_FAULT;
             }
         }
         
-        return HALStatus{HALStatusCode::SUCCESS, "Memory test passed"};
+        return HALResult::SUCCESS;
     }
     
     MilStd1553Statistics get_statistics() const override {
@@ -473,38 +466,32 @@ public:
     HALStatus reset_statistics() override {
         stats_ = MilStd1553Statistics{};
         stats_.last_message_time = current_time();
-        return HALStatus{HALStatusCode::SUCCESS, "Statistics reset"};
+        return HALResult::SUCCESS;
     }
     
     HALStatus register_message_callback(MessageCallback callback) override {
         message_callback_ = callback;
-        return HALStatus{HALStatusCode::SUCCESS, "Callback registered"};
+        return HALResult::SUCCESS;
     }
     
     HALStatus unregister_message_callback() override {
         message_callback_ = nullptr;
-        return HALStatus{HALStatusCode::SUCCESS, "Callback unregistered"};
+        return HALResult::SUCCESS;
     }
     
     HALStatus inject_parity_error(bool enable) override {
         inject_parity_ = enable;
-        return HALStatus{HALStatusCode::SUCCESS, 
-                        enable ? "Parity error injection enabled" : 
-                                "Parity error injection disabled"};
+        return HALResult::SUCCESS;
     }
-    
+
     HALStatus inject_manchester_error(bool enable) override {
         inject_manchester_ = enable;
-        return HALStatus{HALStatusCode::SUCCESS,
-                        enable ? "Manchester error injection enabled" : 
-                                "Manchester error injection disabled"};
+        return HALResult::SUCCESS;
     }
-    
+
     HALStatus inject_sync_error(bool enable) override {
         inject_sync_ = enable;
-        return HALStatus{HALStatusCode::SUCCESS,
-                        enable ? "Sync error injection enabled" : 
-                                "Sync error injection disabled"};
+        return HALResult::SUCCESS;
     }
     
     bool is_bus_idle() const override {
@@ -529,10 +516,10 @@ public:
                stats_.response_timeouts + stats_.bus_busy_errors;
     }
     
-    HALStatus run_self_test() override {
+    HALStatus run_self_test() {
         // Run memory test
         auto mem_status = run_memory_test();
-        if (mem_status.code != HALStatusCode::SUCCESS) {
+        if (mem_status != HALResult::SUCCESS) {
             return mem_status;
         }
         
@@ -541,8 +528,20 @@ public:
             return run_loopback_test();
         }
         
-        return HALStatus{HALStatusCode::SUCCESS, "Self test passed"};
+        return HALResult::SUCCESS;
     }
+
+    // HALBase pure virtual method implementations
+    HALResult shutdown() override { deinitialize(); return HALResult::SUCCESS; }
+    HALResult reset() override { deinitialize(); return HALResult::SUCCESS; }
+    HALState get_state() const override { return initialized_ ? HALState::READY : HALState::UNINITIALIZED; }
+    HardwarePlatform get_platform() const override { return HardwarePlatform::SIMULATION; }
+    BoardType get_board_type() const override { return BoardType::SIMULATION_BOARD; }
+    HardwareVersion get_hardware_version() const override { return HardwareVersion{1, 0, 0, 0}; }
+    HardwareCapabilities get_capabilities() const override { return HardwareCapabilities{}; }
+    HALResult perform_self_test() override { return run_self_test(); }
+    HALResult get_last_error() const override { return HALResult::SUCCESS; }
+    std::string get_error_description() const override { return ""; }
 };
 
 // Factory function implementation

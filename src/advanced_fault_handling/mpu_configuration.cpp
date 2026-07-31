@@ -4,6 +4,19 @@
 #include <stdexcept>
 #include <chrono>
 
+// Platform-specific memory barrier macros
+#if defined(__arm__) || defined(__ARM_ARCH)
+    #define DSB_BARRIER() __asm__ __volatile__("dsb sy" ::: "memory")
+    #define ISB_BARRIER() __asm__ __volatile__("isb sy" ::: "memory")
+#elif defined(__aarch64__)
+    #define DSB_BARRIER() __asm__ __volatile__("dsb sy" ::: "memory")
+    #define ISB_BARRIER() ISB_BARRIER()
+#else
+    // For non-ARM platforms (x86, etc.), use compiler memory barriers
+    #define DSB_BARRIER() __asm__ __volatile__("" ::: "memory")
+    #define ISB_BARRIER() __asm__ __volatile__("" ::: "memory")
+#endif
+
 namespace autopilot {
 namespace mpu {
 
@@ -544,8 +557,8 @@ bool CortexM7MPU::enable_mpu() {
     *ctrl = 0x05;  // Enable MPU with default memory map for privileged access
     
     // Memory barrier to ensure MPU settings take effect
-    __asm__ __volatile__("dsb" ::: "memory");
-    __asm__ __volatile__("isb" ::: "memory");
+    DSB_BARRIER();
+    ISB_BARRIER();
     
     return true;
 }
@@ -555,8 +568,8 @@ bool CortexM7MPU::disable_mpu() {
     *ctrl = 0x00;  // Disable MPU
     
     // Memory barrier
-    __asm__ __volatile__("dsb" ::: "memory");
-    __asm__ __volatile__("isb" ::: "memory");
+    DSB_BARRIER();
+    ISB_BARRIER();
     
     return true;
 }

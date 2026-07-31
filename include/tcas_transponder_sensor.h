@@ -28,6 +28,10 @@
 
 namespace ap {
 
+using avionics::AvionicsBusManager;
+using avionics::ARINC429Label;
+using avionics::ARINC429SSM;
+
 /**
  * @brief Mode S Transponder Operating Modes
  */

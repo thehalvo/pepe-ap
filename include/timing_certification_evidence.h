@@ -8,6 +8,9 @@
 #include <map>
 #include <string>
 #include <memory>
+#include <thread>
+#include <atomic>
+#include <mutex>
 
 namespace ap {
 

@@ -33,6 +33,7 @@
 
 # Build directories
 build/
+bin/
 Debug/
 Release/
 x64/
@@ -64,6 +65,7 @@ cmake-build-*/
 /lib/
 /vendor/
 /deps/
+_deps/
 
 # CMake
 CMakeCache.txt
@@ -74,6 +76,12 @@ cmake_install.cmake
 install_manifest.txt
 compile_commands.json
 CTestTestfile.cmake
+CMakeDoxyfile.in
+CMakeDoxygenDefaults.cmake
+
+# In source build artifacts
+src/autopilot_app
+**/Makefile
 
 # Logs and databases
 *.log

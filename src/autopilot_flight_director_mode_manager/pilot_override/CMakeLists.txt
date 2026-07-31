@@ -1,6 +1,6 @@
 # Add source files to parent library
-target_sources(afdm
+target_sources(autopilot_flight_director
     PRIVATE
-    pilot_override.cpp
-    pilot_override_manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/pilot_override.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/pilot_override_manager.cpp
 )

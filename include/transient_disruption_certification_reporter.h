@@ -15,9 +15,9 @@
 namespace ap {
 
 /**
- * @brief Certification test result for a specific requirement
+ * @brief Certification test result for a specific transient requirement
  */
-struct CertificationTestResult {
+struct TransientCertificationTestResult {
     std::string requirement_id;
     std::string requirement_text;
     std::string test_description;
@@ -220,7 +220,7 @@ private:
     // DO-178C requirements mapping
     std::map<std::string, std::string> do178c_requirements_;
     std::map<std::string, TransientRequirementCoverage> requirement_coverage_;
-    std::map<std::string, std::vector<CertificationTestResult>> test_results_;
+    std::map<std::string, std::vector<TransientCertificationTestResult>> test_results_;
 
     // Collected data
     std::vector<TransientValidationReport> validation_reports_;

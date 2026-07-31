@@ -93,7 +93,9 @@ void FEPCategoryAnomalyTracker::processState(
             anomaly.category = rule.default_category;
             anomaly.title = "FEP Anomaly: " + rule.name;
             anomaly.description = "Anomaly detected by rule " + rule.rule_id;
-            anomaly.found_date = std::chrono::system_clock::now();
+            auto now = std::chrono::system_clock::now();
+            auto time_t_now = std::chrono::system_clock::to_time_t(now);
+            anomaly.found_date = std::ctime(&time_t_now);
             anomaly.aircraft_state_at_detection = state;
             anomaly.detection_method = "Real-time monitoring";
             anomaly.confidence_level = 0.95;
@@ -240,7 +242,9 @@ bool FEPCategoryAnomalyTracker::generateComplianceReport(const std::string& outp
 
         report << "FEP Category 1/2 Anomaly Compliance Report\n";
         report << "==========================================\n\n";
-        report << "Generated: " << std::chrono::system_clock::now() << "\n\n";
+        auto gen_time = std::chrono::system_clock::now();
+        auto gen_time_t = std::chrono::system_clock::to_time_t(gen_time);
+        report << "Generated: " << std::ctime(&gen_time_t) << "\n";
 
         // Summary
         report << "ANOMALY SUMMARY\n";
@@ -289,7 +293,7 @@ bool FEPCategoryAnomalyTracker::generateComplianceReport(const std::string& outp
                 report << "Type: " << getAnomalyTypeName(anomaly.anomaly_type) << "\n";
                 report << "Description: " << anomaly.description << "\n";
                 report << "Safety Impact: " << anomaly.safety_impact_score << "/100\n";
-                report << "Status: " << IssueStatusToString(anomaly.status) << "\n";
+                report << "Status: " << issueStatusToString(anomaly.status) << "\n";
                 report << "Detection Method: " << anomaly.detection_method << "\n";
 
                 if (!anomaly.immediate_action.empty()) {
@@ -314,7 +318,7 @@ bool FEPCategoryAnomalyTracker::generateComplianceReport(const std::string& outp
                 report << "ID: " << anomaly.issue_id << "\n";
                 report << "Type: " << getAnomalyTypeName(anomaly.anomaly_type) << "\n";
                 report << "Description: " << anomaly.description << "\n";
-                report << "Status: " << IssueStatusToString(anomaly.status) << "\n";
+                report << "Status: " << issueStatusToString(anomaly.status) << "\n";
                 report << "\n";
             }
         }
@@ -575,7 +579,7 @@ void FEPCategoryAnomalyTracker::analyzeRecoveryCapability(const AircraftState& s
     }
 }
 
-std::string FEPCategoryAnomalyTracker::getAnomalyTypeName(FEPAnomalyType type) {
+std::string FEPCategoryAnomalyTracker::getAnomalyTypeName(FEPAnomalyType type) const {
     switch (type) {
         case FEPAnomalyType::TIMING_VIOLATION: return "Timing Violation";
         case FEPAnomalyType::ENVELOPE_EXCEEDANCE: return "Envelope Exceedance";
@@ -587,6 +591,20 @@ std::string FEPCategoryAnomalyTracker::getAnomalyTypeName(FEPAnomalyType type) {
         case FEPAnomalyType::MISSED_PROTECTION: return "Missed Protection";
         case FEPAnomalyType::PILOT_OVERRIDE_FAILURE: return "Pilot Override Failure";
         case FEPAnomalyType::COORDINATION_CONFLICT: return "Coordination Conflict";
+        default: return "Unknown";
+    }
+}
+
+std::string FEPCategoryAnomalyTracker::issueStatusToString(IssueStatus status) const {
+    switch (status) {
+        case IssueStatus::OPEN: return "Open";
+        case IssueStatus::IN_PROGRESS: return "In Progress";
+        case IssueStatus::RESOLVED: return "Resolved";
+        case IssueStatus::VERIFIED: return "Verified";
+        case IssueStatus::CLOSED: return "Closed";
+        case IssueStatus::DEFERRED: return "Deferred";
+        case IssueStatus::REJECTED: return "Rejected";
+        case IssueStatus::DUPLICATE: return "Duplicate";
         default: return "Unknown";
     }
 }
@@ -615,10 +633,13 @@ AnomalyDetectionRule StandardFEPAnomalyRules::createEnvelopeExceedanceRule() {
     rule.enabled = true;
 
     rule.detector = [](const AircraftState& state, const ControlCommands&, const ControlCommands&) {
-        // Check for exceedances
-        if (state.airspeed > state.vmo + 5.0) return true;
-        if (state.mach > state.mmo + 0.01) return true;
-        if (state.angle_of_attack > state.angle_of_attack_critical + 1.0) return true;
+        // Check for exceedances (VMO=350, MMO=0.87, critical AoA=14.0)
+        constexpr double VMO_KNOTS = 350.0;
+        constexpr double MMO = 0.87;
+        constexpr double CRITICAL_AOA_DEG = 14.0;
+        if (state.airspeed > VMO_KNOTS + 5.0) return true;
+        if (state.mach_number > MMO + 0.01) return true;
+        if (state.angle_of_attack > CRITICAL_AOA_DEG + 1.0) return true;
         if (std::abs(state.attitude.roll) > 50.0) return true;
         if (state.nz > 2.5 || state.nz < -1.0) return true;
         return false;
@@ -691,9 +712,11 @@ AnomalyDetectionRule StandardFEPAnomalyRules::createFalseActivationRule() {
     rule.enabled = true;
 
     rule.detector = [](const AircraftState& state, const ControlCommands& pilot, const ControlCommands& fep) {
-        // Detect unnecessary intervention
-        bool safe_envelope = state.airspeed < state.vmo - 20.0 &&
-                           state.angle_of_attack < state.angle_of_attack_critical - 3.0 &&
+        // Detect unnecessary intervention (VMO=350, critical AoA=14.0)
+        constexpr double VMO_KNOTS = 350.0;
+        constexpr double CRITICAL_AOA_DEG = 14.0;
+        bool safe_envelope = state.airspeed < VMO_KNOTS - 20.0 &&
+                           state.angle_of_attack < CRITICAL_AOA_DEG - 3.0 &&
                            std::abs(state.attitude.roll) < 25.0;
 
         bool intervention_active = (pilot.elevator != fep.elevator) ||
@@ -743,19 +766,31 @@ std::map<std::string, double> AnomalyTrendAnalyzer::analyzeTrends(
         return trends;
     }
 
-    // Calculate anomaly rate over time
-    auto earliest = std::min_element(anomalies.begin(), anomalies.end(),
+    // Calculate anomaly rate over time (using string date comparison)
+    std::string earliest = std::min_element(anomalies.begin(), anomalies.end(),
         [](const FEPAnomalyRecord& a, const FEPAnomalyRecord& b) {
             return a.found_date < b.found_date;
         })->found_date;
 
-    auto latest = std::max_element(anomalies.begin(), anomalies.end(),
+    std::string latest = std::max_element(anomalies.begin(), anomalies.end(),
         [](const FEPAnomalyRecord& a, const FEPAnomalyRecord& b) {
             return a.found_date < b.found_date;
         })->found_date;
 
-    double duration_hours = std::chrono::duration<double, std::ratio<3600>>(
-        latest - earliest).count();
+    // Parse date strings to calculate duration (expected format: YYYY-MM-DD or similar)
+    std::tm earliest_tm = {};
+    std::tm latest_tm = {};
+    std::istringstream earliest_ss(earliest);
+    std::istringstream latest_ss(latest);
+    earliest_ss >> std::get_time(&earliest_tm, "%Y-%m-%d");
+    latest_ss >> std::get_time(&latest_tm, "%Y-%m-%d");
+
+    double duration_hours = 0.0;
+    if (!earliest_ss.fail() && !latest_ss.fail()) {
+        std::time_t earliest_time = std::mktime(&earliest_tm);
+        std::time_t latest_time = std::mktime(&latest_tm);
+        duration_hours = std::difftime(latest_time, earliest_time) / 3600.0;
+    }
 
     if (duration_hours > 0) {
         trends["anomalies_per_hour"] = anomalies.size() / duration_hours;

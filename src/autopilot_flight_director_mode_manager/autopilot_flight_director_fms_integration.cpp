@@ -9,7 +9,7 @@ namespace ap {
 
 StatusCode AutopilotFlightDirector::initializeFMSIntegration(
     std::shared_ptr<FMSInterface> fms_interface,
-    std::shared_ptr<NavigationDatabase> nav_database) {
+    std::shared_ptr<NavigationDatabaseManager> nav_database) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -130,7 +130,7 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!fms_integration_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     auto start_time = std::chrono::steady_clock::now();
@@ -268,7 +268,7 @@ NavigationPerformanceMetrics AutopilotFlightDirector::getNavigationPerformance()
 
 ControlCommands ModeLogic::generateLNAVCommands(const AircraftState& state, double target_heading) {
     ControlCommands commands;
-    commands.pilot_input_active = false;
+    commands.valid = true;
 
     // LNAV uses more sophisticated control than basic heading hold
     // It tracks a ground track rather than magnetic heading
@@ -301,15 +301,15 @@ ControlCommands ModeLogic::generateLNAVCommands(const AircraftState& state, doub
     // No rudder input for coordinated turn
     commands.rudder = 0.0;
 
-    // No throttle change
-    commands.throttle = state.throttle_position;
+    // No throttle change, use current thrust setting
+    commands.throttle = state.thrust_setting_pct / 100.0;
 
     return commands;
 }
 
 ControlCommands ModeLogic::generateVNAVCommands(const AircraftState& state, double target_altitude) {
     ControlCommands commands;
-    commands.pilot_input_active = false;
+    commands.valid = true;
 
     // VNAV uses energy management principles
     double altitude_error = target_altitude - state.altitude;
@@ -362,12 +362,12 @@ ControlCommands ModeLogic::generateLNAVVNAVCommands(const AircraftState& state, 
     ControlCommands lnav_commands = generateLNAVCommands(state, target_value);
 
     // Get VNAV commands for vertical control
-    ControlCommands vnav_commands = generateVNAVCommands(state,
-        aircraft_config_.cruise_altitude); // Use cruise altitude as default
+    // Use a standard cruise altitude of 35000 feet as default
+    ControlCommands vnav_commands = generateVNAVCommands(state, 35000.0);
 
     // Combine commands
     ControlCommands commands;
-    commands.pilot_input_active = false;
+    commands.valid = true;
     commands.aileron = lnav_commands.aileron;
     commands.elevator = vnav_commands.elevator;
     commands.rudder = 0.0;
@@ -380,7 +380,7 @@ ControlCommands ModeLogic::generateApproachLNAVCommands(const AircraftState& sta
                                                        double target_heading) {
     // Approach LNAV is more precise than cruise LNAV
     ControlCommands commands;
-    commands.pilot_input_active = false;
+    commands.valid = true;
 
     // Calculate heading error
     double heading_error = target_heading - state.attitude.yaw;
@@ -402,7 +402,7 @@ ControlCommands ModeLogic::generateApproachLNAVCommands(const AircraftState& sta
     const double kp_aileron = 0.4;
     const double kd_aileron = 0.1;
     commands.aileron = kp_aileron * (desired_bank - state.attitude.roll) -
-                      kd_aileron * state.angular_velocity.x;
+                      kd_aileron * state.roll_rate;
 
     // Maintain approach pitch attitude
     const double approach_pitch = 2.5; // Slight nose up
@@ -421,7 +421,7 @@ ControlCommands ModeLogic::generateApproachVNAVCommands(const AircraftState& sta
                                                        double target_altitude) {
     // Approach VNAV follows glideslope or VNAV path
     ControlCommands commands;
-    commands.pilot_input_active = false;
+    commands.valid = true;
 
     // Calculate altitude error
     double altitude_error = target_altitude - state.altitude;

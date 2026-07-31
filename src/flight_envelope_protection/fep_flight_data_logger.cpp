@@ -15,13 +15,13 @@ StatusCode FEPFlightDataLogger::initialize(const FEPFlightDataLoggerConfig& conf
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (initialized_) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "FEP Flight Data Logger already initialized");
         return StatusCode::ALREADY_INITIALIZED;
     }
 
     if (!fdr_interface_) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "FEP Flight Data Logger requires valid FDR interface");
         return StatusCode::INVALID_PARAMETER;
     }
@@ -32,7 +32,7 @@ StatusCode FEPFlightDataLogger::initialize(const FEPFlightDataLoggerConfig& conf
     // Register FEP specific parameters with FDR
     StatusCode status = registerFEPParameters();
     if (status != StatusCode::SUCCESS && status != StatusCode::ALREADY_EXISTS) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Failed to register FEP parameters with FDR");
         return status;
     }
@@ -50,7 +50,7 @@ StatusCode FEPFlightDataLogger::initialize(const FEPFlightDataLoggerConfig& conf
     initialized_ = true;
     healthy_ = true;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "DR-FEP-03: FEP Flight Data Logger initialized for persistent activation logging");
 
     return StatusCode::OK;
@@ -84,7 +84,7 @@ StatusCode FEPFlightDataLogger::shutdown() {
     initialized_ = false;
     healthy_ = false;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "FEP Flight Data Logger shutdown complete");
 
     return StatusCode::OK;
@@ -291,7 +291,7 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
     };
     fdr_interface_->registerParameter(fep_load_factor);
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "Registered FEP parameters with Flight Data Recorder");
 
     return StatusCode::SUCCESS;
@@ -354,8 +354,8 @@ StatusCode FEPFlightDataLogger::recordProtectionActivation(
         activation_count_++;
         last_event_times_[event_key] = std::chrono::steady_clock::now();
 
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                   "DR-FEP-03: Recorded FEP activation to FDR: " << description.str());
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                   "DR-FEP-03: Recorded FEP activation to FDR: " + description.str());
 
         // Also record aircraft state parameters
         if (config_.enable_aircraft_state_logging) {
@@ -377,8 +377,9 @@ StatusCode FEPFlightDataLogger::recordProtectionActivation(
     } else {
         recording_error_count_++;
         healthy_ = false;
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                    "Failed to record FEP activation to FDR: " << toString(status));
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                    "Failed to record FEP activation to FDR: status=" +
+                    std::to_string(static_cast<int>(status)));
     }
 
     return status;
@@ -454,7 +455,7 @@ StatusCode FEPFlightDataLogger::recordControlOverride(
                 FEPFDRParameters::FEP_OVERRIDE_RUDDER, rudder_override);
         }
 
-        AP_LOG_DEBUG(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
                     "DR-FEP-03: Recorded FEP control override to FDR");
     } else {
         recording_error_count_++;
@@ -507,9 +508,9 @@ StatusCode FEPFlightDataLogger::recordProtectionDeactivation(
                 FEPFDRParameters::FEP_RECOVERY_TIME, static_cast<double>(recovery_time_ms));
         }
 
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                   "DR-FEP-03: Recorded FEP deactivation to FDR: recovery in "
-                   << recovery_time_ms << " ms");
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                   "DR-FEP-03: Recorded FEP deactivation to FDR: recovery in " +
+                   std::to_string(recovery_time_ms) + " ms");
     } else {
         recording_error_count_++;
     }
@@ -555,9 +556,9 @@ StatusCode FEPFlightDataLogger::recordLimitViolation(
         recorded_event_count_++;
         violation_count_++;
 
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                      "DR-FEP-03: Recorded FEP limit violation to FDR: "
-                      << limitTypeToString(limit_type));
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                      "DR-FEP-03: Recorded FEP limit violation to FDR: " +
+                      limitTypeToString(limit_type));
     } else {
         recording_error_count_++;
     }
@@ -615,9 +616,10 @@ StatusCode FEPFlightDataLogger::recordTimingCompliance(
         }
 
         if (!meets_200ms_requirement) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                        "PR-FEP-01: Timing violation recorded to FDR: " << total_response_time_ms
-                        << " ms exceeds 200 ms requirement");
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                        "PR-FEP-01: Timing violation recorded to FDR: " +
+                        std::to_string(total_response_time_ms) +
+                        " ms exceeds 200 ms requirement");
         }
     } else {
         recording_error_count_++;
@@ -696,9 +698,9 @@ StatusCode FEPFlightDataLogger::recordEngagementEvent(const FEPEngagementEvent& 
         recorded_event_count_++;
         activation_count_++;
 
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                   "DR-FEP-03: Recorded complete FEP engagement event to FDR: event_id="
-                   << event.event_id);
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                   "DR-FEP-03: Recorded complete FEP engagement event to FDR: event_id=" +
+                   std::to_string(event.event_id));
     } else {
         recording_error_count_++;
     }
@@ -760,9 +762,9 @@ StatusCode FEPFlightDataLogger::recordCertificationTest(
 
     if (status == StatusCode::SUCCESS) {
         recorded_event_count_++;
-        AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                   "Recorded FEP certification test to FDR: " << test_id
-                   << " result=" << (test_passed ? "PASS" : "FAIL"));
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                   "Recorded FEP certification test to FDR: " + test_id +
+                   " result=" + (test_passed ? "PASS" : "FAIL"));
     } else {
         recording_error_count_++;
     }
@@ -806,8 +808,8 @@ StatusCode FEPFlightDataLogger::recordDegradedModeEntry(
 
     if (status == StatusCode::SUCCESS) {
         recorded_event_count_++;
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                      "SR-FEP-06: Recorded FEP degraded mode entry to FDR: " << reason);
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                      "SR-FEP-06: Recorded FEP degraded mode entry to FDR: " + reason);
     } else {
         recording_error_count_++;
     }

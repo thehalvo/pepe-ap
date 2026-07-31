@@ -124,7 +124,7 @@ public:
         std::chrono::system_clock::time_point generation_time;
 
         std::vector<std::string> certified_requirements;
-        DevelopmentAssuranceLevel dal_level;
+        DesignAssuranceLevel dal_level;
         std::string certifier_signature;
     };
 
@@ -174,7 +174,7 @@ public:
     struct CertificationEvidencePackage {
         std::string package_id;
         std::string system_name;
-        DevelopmentAssuranceLevel dal_level;
+        DesignAssuranceLevel dal_level;
         std::chrono::system_clock::time_point generation_time;
 
         std::vector<MachineVerifiableProof> wcet_proofs;
@@ -208,7 +208,7 @@ public:
         std::string z3_executable_path;
         std::string coq_executable_path;
         std::string isabelle_executable_path;
-        DevelopmentAssuranceLevel target_dal;
+        DesignAssuranceLevel target_dal;
     };
 
 public:

@@ -6,6 +6,7 @@
 #include <sstream>
 #include <iomanip>
 #include <chrono>
+#include <iostream>
 
 namespace ap {
 
@@ -210,7 +211,8 @@ void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, Autopilot
 
     // Update visual annunciations in parallel
     if (annunciation_manager_) {
-        annunciation_manager_->requestModeAnnunciation(new_mode, true, false, priority);
+        annunciation_manager_->requestModeAnnunciation(new_mode, true, false,
+            static_cast<AnnunciationPriority>(priority));
         annunciation_manager_->processAnnunciationTiming();
     }
 }
@@ -573,7 +575,7 @@ StatusCode AuralAlertIntegration::handleStallAlert(AuralAlertSystem& alert_syste
 
 StatusCode AuralAlertIntegration::processAlertWithTiming(AuralAlertSystem& alert_system,
                                                         const std::string& alert_id,
-                                                        AuralAlertSystem::AlertPriority priority) {
+                                                        AuralAlertPriority priority) {
     auto start_time = std::chrono::steady_clock::now();
 
     // Trigger the alert
@@ -590,7 +592,7 @@ StatusCode AuralAlertIntegration::processAlertWithTiming(AuralAlertSystem& alert
             end_time - start_time);
 
         std::chrono::milliseconds max_allowed(500); // DO-178C requirement
-        if (priority == static_cast<AuralAlertSystem::AlertPriority>(AuralAlertPriority::CRITICAL)) {
+        if (priority == static_cast<AuralAlertPriority>(AuralAlertPriority::CRITICAL)) {
             max_allowed = std::chrono::milliseconds(100);
         }
 
@@ -602,7 +604,7 @@ StatusCode AuralAlertIntegration::processAlertWithTiming(AuralAlertSystem& alert
 }
 
 void AuralAlertIntegration::updateTimingMetrics(AuralAlertSystem& alert_system,
-                                               AuralAlertSystem::AlertPriority priority,
+                                               AuralAlertPriority priority,
                                                std::chrono::milliseconds latency,
                                                std::chrono::milliseconds max_allowed) {
     // This would update internal metrics tracking
@@ -697,7 +699,7 @@ void AuralAlertIntegration::initializeSpecialAlerts(AuralAlertSystem& alert_syst
 }
 
 void AuralAlertIntegration::logTimingViolation(const std::string& alert_id,
-                                              AuralAlertSystem::AlertPriority priority,
+                                              AuralAlertPriority priority,
                                               std::chrono::milliseconds actual,
                                               std::chrono::milliseconds required) {
     std::cerr << "[AURAL ALERT TIMING VIOLATION]\n";

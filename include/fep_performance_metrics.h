@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "flight_envelope_protection.h"
+#include "fep_safety_allocation.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -254,7 +255,7 @@ public:
     
     void recordLimitApproach(LimitType limit_type, double current_value, double limit_value);
     void recordLimitViolation(LimitType limit_type, double violation_value, double limit_value);
-    void recordControlProtection(const ControlCommands& original, const ControlCommands& protected);
+    void recordControlProtection(const ControlCommands& original, const ControlCommands& protected_cmds);
     void recordProtectionRecovery(bool successful);
     
     void endProtectionMonitoring();

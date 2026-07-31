@@ -191,7 +191,15 @@ public:
     Duration get_timer_resolution() override;
     
 private:
-    struct TimerContext;
+    struct TimerContext {
+        std::function<void()> callback;
+#if defined(__linux__)
+        timer_t timer_id;
+        struct itimerspec its;
+#elif defined(_WIN32)
+        void* timer_handle;
+#endif
+    };
     std::unique_ptr<TimerContext> context_;
     Duration resolution_;
     std::atomic<bool> running_;

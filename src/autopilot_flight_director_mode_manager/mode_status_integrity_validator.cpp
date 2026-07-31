@@ -620,7 +620,7 @@ void ModeStatusIntegrityValidator::notifyViolationCallbacks(const ModeStatusInte
     }
 }
 
-ModeStatusIntegrityStatistics ModeStatusIntegrityValidator::getStatistics() const {
+const ModeStatusIntegrityStatistics& ModeStatusIntegrityValidator::getStatistics() const {
     return statistics_;
 }
 
@@ -732,7 +732,7 @@ StatusCode ModeStatusIntegrityValidator::deserializeMessage(
 
     // Minimum message size check
     if (data.size() < 32) {
-        return StatusCode::ERROR_INVALID_DATA;
+        return StatusCode::INVALID_DATA;
     }
 
     size_t offset = 0;

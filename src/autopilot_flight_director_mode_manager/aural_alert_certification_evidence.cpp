@@ -63,7 +63,7 @@ StatusCode AuralAlertCertificationEvidence::generateCertificationPackage() {
         mapping.satisfied = true;
         for (const auto& evidence_id : mapping.evidence_items) {
             auto it = std::find_if(collected_evidence_.begin(), collected_evidence_.end(),
-                [&evidence_id](const AuralAlertCertificationEvidence& evidence) {
+                [&evidence_id](const AuralAlertCertificationEvidenceItem& evidence) {
                     return evidence.evidence_id == evidence_id && evidence.passed;
                 });
             if (it == collected_evidence_.end()) {
@@ -76,9 +76,9 @@ StatusCode AuralAlertCertificationEvidence::generateCertificationPackage() {
     return StatusCode::OK;
 }
 
-std::vector<AuralAlertCertificationEvidence>
+std::vector<AuralAlertCertificationEvidenceItem>
 AuralAlertCertificationEvidence::verifySection2_2Requirements() {
-    std::vector<AuralAlertCertificationEvidence> evidence;
+    std::vector<AuralAlertCertificationEvidenceItem> evidence;
 
     // DO-178C Section 2.2: Mode annunciations within 0.5 seconds
     auto mode_timing = verifyTimingRequirement(
@@ -97,7 +97,7 @@ AuralAlertCertificationEvidence::verifySection2_2Requirements() {
     evidence.push_back(critical_timing);
 
     // Pilot override recognition within 100ms
-    AuralAlertCertificationEvidence override_evidence;
+    AuralAlertCertificationEvidenceItem override_evidence;
     override_evidence.evidence_id = "DO178C_2.2_PILOT_OVERRIDE";
     override_evidence.requirement_id = "REQ_2.2.3";
     override_evidence.description = "Pilot override recognition within 100ms";
@@ -112,9 +112,9 @@ AuralAlertCertificationEvidence::verifySection2_2Requirements() {
     return evidence;
 }
 
-std::vector<AuralAlertCertificationEvidence>
+std::vector<AuralAlertCertificationEvidenceItem>
 AuralAlertCertificationEvidence::generateTimingEvidence() {
-    std::vector<AuralAlertCertificationEvidence> evidence;
+    std::vector<AuralAlertCertificationEvidenceItem> evidence;
 
     if (!timing_validator_) {
         return evidence;
@@ -123,7 +123,7 @@ AuralAlertCertificationEvidence::generateTimingEvidence() {
     auto metrics = timing_validator_->getTimingMetrics();
 
     // Overall timing compliance
-    AuralAlertCertificationEvidence overall_timing;
+    AuralAlertCertificationEvidenceItem overall_timing;
     overall_timing.evidence_id = "TIMING_OVERALL_COMPLIANCE";
     overall_timing.requirement_id = "REQ_TIMING_001";
     overall_timing.description = "Overall aural alert timing compliance";
@@ -144,7 +144,7 @@ AuralAlertCertificationEvidence::generateTimingEvidence() {
         AuralAlertPriority priority = pair.first;
         double avg_latency = pair.second;
 
-        AuralAlertCertificationEvidence priority_timing;
+        AuralAlertCertificationEvidenceItem priority_timing;
         priority_timing.evidence_id = "TIMING_PRIORITY_" + std::to_string(static_cast<int>(priority));
         priority_timing.requirement_id = "REQ_TIMING_PRIORITY";
         priority_timing.description = "Timing compliance for priority " +
@@ -168,9 +168,9 @@ AuralAlertCertificationEvidence::generateTimingEvidence() {
     return evidence;
 }
 
-std::vector<AuralAlertCertificationEvidence>
+std::vector<AuralAlertCertificationEvidenceItem>
 AuralAlertCertificationEvidence::generateModeAnnunciationEvidence() {
-    std::vector<AuralAlertCertificationEvidence> evidence;
+    std::vector<AuralAlertCertificationEvidenceItem> evidence;
 
     // Mode coverage verification
     auto mode_coverage = verifyModeCoverage();
@@ -188,7 +188,7 @@ AuralAlertCertificationEvidence::generateModeAnnunciationEvidence() {
     };
 
     for (AutopilotMode mode : modes) {
-        AuralAlertCertificationEvidence mode_evidence;
+        AuralAlertCertificationEvidenceItem mode_evidence;
         mode_evidence.evidence_id = "MODE_ANNUNC_" + std::to_string(static_cast<int>(mode));
         mode_evidence.requirement_id = "REQ_MODE_ANNUNC";
         mode_evidence.description = "Aural annunciation for mode " +
@@ -212,12 +212,12 @@ AuralAlertCertificationEvidence::generateModeAnnunciationEvidence() {
     return evidence;
 }
 
-std::vector<AuralAlertCertificationEvidence>
+std::vector<AuralAlertCertificationEvidenceItem>
 AuralAlertCertificationEvidence::generateIntegrationEvidence() {
-    std::vector<AuralAlertCertificationEvidence> evidence;
+    std::vector<AuralAlertCertificationEvidenceItem> evidence;
 
     // FEP integration
-    AuralAlertCertificationEvidence fep_integration;
+    AuralAlertCertificationEvidenceItem fep_integration;
     fep_integration.evidence_id = "INTEGRATION_FEP";
     fep_integration.requirement_id = "REQ_FEP_ALERTS";
     fep_integration.description = "Flight envelope protection aural alert integration";
@@ -228,7 +228,7 @@ AuralAlertCertificationEvidence::generateIntegrationEvidence() {
     evidence.push_back(fep_integration);
 
     // Stall protection integration
-    AuralAlertCertificationEvidence stall_integration;
+    AuralAlertCertificationEvidenceItem stall_integration;
     stall_integration.evidence_id = "INTEGRATION_STALL";
     stall_integration.requirement_id = "REQ_STALL_ALERTS";
     stall_integration.description = "Stall protection aural alert integration";
@@ -365,7 +365,7 @@ StatusCode AuralAlertCertificationEvidence::exportEvidencePackage(
         std::filesystem::create_directories(directory);
     } catch (const std::exception& e) {
         std::cerr << "Failed to create directory: " << e.what() << std::endl;
-        return StatusCode::ERROR_FILE_OPERATION;
+        return StatusCode::ERROR_NOT_FOUND;
     }
 
     // Generate all reports
@@ -396,7 +396,7 @@ StatusCode AuralAlertCertificationEvidence::exportEvidencePackage(
     // Export individual evidence items
     std::ofstream evidence_file(directory + "/evidence_items.txt");
     if (!evidence_file.is_open()) {
-        return StatusCode::ERROR_FILE_OPERATION;
+        return StatusCode::ERROR_NOT_FOUND;
     }
 
     for (const auto& evidence : collected_evidence_) {
@@ -490,7 +490,7 @@ std::string AuralAlertCertificationEvidence::generateTestProcedure(
 }
 
 StatusCode AuralAlertCertificationEvidence::recordTestResult(
-    const AuralAlertCertificationEvidence& evidence) {
+    const AuralAlertCertificationEvidenceItem& evidence) {
 
     collected_evidence_.push_back(evidence);
 
@@ -557,12 +557,12 @@ void AuralAlertCertificationEvidence::initializeRequirementMappings() {
     requirement_mappings_.push_back(req_priority);
 }
 
-AuralAlertCertificationEvidence AuralAlertCertificationEvidence::verifyTimingRequirement(
+AuralAlertCertificationEvidenceItem AuralAlertCertificationEvidence::verifyTimingRequirement(
     const std::string& requirement_id,
     double max_latency_ms,
     AuralAlertPriority priority) {
 
-    AuralAlertCertificationEvidence evidence;
+    AuralAlertCertificationEvidenceItem evidence;
     evidence.evidence_id = requirement_id;
     evidence.requirement_id = requirement_id;
     evidence.description = "Timing verification for " + requirement_id;
@@ -598,8 +598,8 @@ AuralAlertCertificationEvidence AuralAlertCertificationEvidence::verifyTimingReq
     return evidence;
 }
 
-AuralAlertCertificationEvidence AuralAlertCertificationEvidence::verifyModeCoverage() {
-    AuralAlertCertificationEvidence evidence;
+AuralAlertCertificationEvidenceItem AuralAlertCertificationEvidence::verifyModeCoverage() {
+    AuralAlertCertificationEvidenceItem evidence;
     evidence.evidence_id = "MODE_COVERAGE_VERIFICATION";
     evidence.requirement_id = "REQ_MODE_COVERAGE";
     evidence.description = "Verify all autopilot modes have aural alerts";
@@ -645,8 +645,8 @@ AuralAlertCertificationEvidence AuralAlertCertificationEvidence::verifyModeCover
     return evidence;
 }
 
-AuralAlertCertificationEvidence AuralAlertCertificationEvidence::verifyPriorityHandling() {
-    AuralAlertCertificationEvidence evidence;
+AuralAlertCertificationEvidenceItem AuralAlertCertificationEvidence::verifyPriorityHandling() {
+    AuralAlertCertificationEvidenceItem evidence;
     evidence.evidence_id = "PRIORITY_HANDLING_VERIFICATION";
     evidence.requirement_id = "REQ_PRIORITY_HANDLING";
     evidence.description = "Verify priority-based alert handling";
@@ -671,7 +671,7 @@ StatusCode AuralAlertCertificationEvidence::generateEvidenceFile(
 
     if (!file.is_open()) {
         std::cerr << "Failed to create file: " << filepath << std::endl;
-        return StatusCode::ERROR_FILE_OPERATION;
+        return StatusCode::ERROR_NOT_FOUND;
     }
 
     file << content;
@@ -681,7 +681,7 @@ StatusCode AuralAlertCertificationEvidence::generateEvidenceFile(
 }
 
 std::string AuralAlertCertificationEvidence::formatEvidence(
-    const AuralAlertCertificationEvidence& evidence) const {
+    const AuralAlertCertificationEvidenceItem& evidence) const {
 
     std::ostringstream formatted;
     formatted << "Evidence ID: " << evidence.evidence_id << "\n";

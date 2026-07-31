@@ -288,17 +288,85 @@ private:
 
     struct TaskInfo {
         std::string name;
-        RTOSPriority priority;
-        uint32_t stack_size;
+        RTOSPriority priority = RTOSPriority::IDLE;
+        uint32_t stack_size = 0;
         std::function<void()> task_function;
-        RTOSTaskStatus status;
-        RTOSTaskStats stats;
-        uint32_t id;
-        bool thread_created;
-        std::atomic<bool> running;
+        RTOSTaskStatus status = RTOSTaskStatus::CREATED;
+        RTOSTaskStats stats = {};
+        uint32_t id = 0;
+        bool thread_created = false;
+        std::atomic<bool> running{false};
 #if QNX_AVAILABLE
-        pthread_t thread;
+        pthread_t thread = {};
 #endif
+
+        TaskInfo() = default;
+
+        TaskInfo(const TaskInfo& other)
+            : name(other.name)
+            , priority(other.priority)
+            , stack_size(other.stack_size)
+            , task_function(other.task_function)
+            , status(other.status)
+            , stats(other.stats)
+            , id(other.id)
+            , thread_created(other.thread_created)
+            , running(other.running.load())
+#if QNX_AVAILABLE
+            , thread(other.thread)
+#endif
+        {}
+
+        TaskInfo& operator=(const TaskInfo& other) {
+            if (this != &other) {
+                name = other.name;
+                priority = other.priority;
+                stack_size = other.stack_size;
+                task_function = other.task_function;
+                status = other.status;
+                stats = other.stats;
+                id = other.id;
+                thread_created = other.thread_created;
+                running.store(other.running.load());
+#if QNX_AVAILABLE
+                thread = other.thread;
+#endif
+            }
+            return *this;
+        }
+
+        TaskInfo(TaskInfo&& other) noexcept
+            : name(std::move(other.name))
+            , priority(other.priority)
+            , stack_size(other.stack_size)
+            , task_function(std::move(other.task_function))
+            , status(other.status)
+            , stats(other.stats)
+            , id(other.id)
+            , thread_created(other.thread_created)
+            , running(other.running.load())
+#if QNX_AVAILABLE
+            , thread(other.thread)
+#endif
+        {}
+
+        TaskInfo& operator=(TaskInfo&& other) noexcept {
+            if (this != &other) {
+                name = std::move(other.name);
+                priority = other.priority;
+                stack_size = other.stack_size;
+                task_function = std::move(other.task_function);
+                status = other.status;
+                stats = other.stats;
+                id = other.id;
+                thread_created = other.thread_created;
+                running.store(other.running.load());
+#if QNX_AVAILABLE
+                thread = other.thread;
+#endif
+            }
+            return *this;
+        }
     };
 
     mutable std::mutex mutex_;
@@ -1079,7 +1147,7 @@ public:
         }
 
         it->second.bits |= bits;
-        it->second.condition.notify_all();
+        it->second.condition->notify_all();
 
         return true;
     }
@@ -1122,9 +1190,9 @@ public:
                 return 0;
             }
         } else if (timeout_ms == UINT32_MAX) {
-            it->second.condition.wait(lock, check_condition);
+            it->second.condition->wait(lock, check_condition);
         } else {
-            if (!it->second.condition.wait_for(
+            if (!it->second.condition->wait_for(
                     lock, std::chrono::milliseconds(timeout_ms), check_condition)) {
                 return 0;
             }
@@ -1168,8 +1236,40 @@ public:
 private:
     struct EventGroupInfo {
         std::string name;
-        uint32_t bits;
-        std::condition_variable condition;
+        uint32_t bits = 0;
+        std::unique_ptr<std::condition_variable> condition;
+
+        EventGroupInfo() : condition(std::make_unique<std::condition_variable>()) {}
+
+        EventGroupInfo(const std::string& n, uint32_t b)
+            : name(n), bits(b), condition(std::make_unique<std::condition_variable>()) {}
+
+        EventGroupInfo(const EventGroupInfo& other)
+            : name(other.name)
+            , bits(other.bits)
+            , condition(std::make_unique<std::condition_variable>()) {}
+
+        EventGroupInfo& operator=(const EventGroupInfo& other) {
+            if (this != &other) {
+                name = other.name;
+                bits = other.bits;
+            }
+            return *this;
+        }
+
+        EventGroupInfo(EventGroupInfo&& other) noexcept
+            : name(std::move(other.name))
+            , bits(other.bits)
+            , condition(std::move(other.condition)) {}
+
+        EventGroupInfo& operator=(EventGroupInfo&& other) noexcept {
+            if (this != &other) {
+                name = std::move(other.name);
+                bits = other.bits;
+                condition = std::move(other.condition);
+            }
+            return *this;
+        }
     };
 
     mutable std::mutex mutex_;

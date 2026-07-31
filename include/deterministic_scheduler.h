@@ -68,7 +68,7 @@ struct DeterministicTask {
     uint32_t max_jitter_ns;            // Maximum allowed jitter in nanoseconds
     bool is_preemptible;               // True if task can be preempted
     std::map<TimingConstraintType, TimingConstraint> constraints; // Timing constraints
-    DevelopmentAssuranceLevel dal;     // Development assurance level
+    DesignAssuranceLevel dal;     // Development assurance level
 };
 
 /**
@@ -311,7 +311,7 @@ private:
     RTOSSystemInterface* rtos_;                        // RTOS system interface
     std::map<std::string, DeterministicTask> tasks_;   // Tasks managed by scheduler
     std::map<std::string, TaskExecutionStats> stats_;  // Task execution statistics
-    std::mutex stats_mutex_;                           // Mutex for statistics
+    mutable std::mutex stats_mutex_;                    // Mutex for statistics
     bool running_;                                     // Whether scheduler is running
 };
 
@@ -396,7 +396,7 @@ private:
     std::map<std::string, RTOSPriority> mutex_ceilings_;     // Priority ceilings for mutexes
     std::map<std::string, std::string> mutex_owners_;        // Current owners of mutexes
     std::map<std::string, RTOSPriority> original_priorities_; // Original priorities of tasks
-    std::mutex mutex_;                                       // Mutex for thread safety
+    mutable std::mutex mutex_;                               // Mutex for thread safety
 };
 
 /**

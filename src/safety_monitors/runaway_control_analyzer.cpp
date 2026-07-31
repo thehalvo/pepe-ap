@@ -57,7 +57,7 @@ StatusCode RunawayControlAnalyzer::initialize() {
     last_update_time_ = initialization_time_;
     initialized_ = true;
 
-    LOG_INFO("RunawayControlAnalyzer initialized for ARP4754A DR-FCC-03 compliance");
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "RunawayControlAnalyzer initialized for ARP4754A DR-FCC-03 compliance");
     return StatusCode::OK;
 }
 
@@ -230,7 +230,7 @@ void RunawayControlAnalyzer::update(
         std::lock_guard<std::mutex> lock(detections_mutex_);
         active_detections_.erase(
             std::remove_if(active_detections_.begin(), active_detections_.end(),
-                [this, &now](const RunawayDetectionResult& det) {
+                [this](const RunawayDetectionResult& det) {
                     auto surface_idx = static_cast<size_t>(det.affected_surface);
                     if (surface_idx < surface_states_.size()) {
                         const auto& state = surface_states_[surface_idx];
@@ -333,7 +333,7 @@ void RunawayControlAnalyzer::updateSurfaceState(
 }
 
 void RunawayControlAnalyzer::performFrequencyAnalysis(
-    SurfaceAnalysisState& state, double dt) {
+    SurfaceAnalysisState& state, double /* dt */) {
 
     if (state.position_history.size() < 10) return;
 
@@ -459,7 +459,6 @@ std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkTrimRunaway(
     }
 
     const auto& state = surface_states_[surface_idx];
-    auto now = std::chrono::steady_clock::now();
 
     // Check for uncommanded trim movement
     bool rate_exceeded = std::abs(state.current_rate) >
@@ -1108,9 +1107,10 @@ void RunawayControlAnalyzer::logDetection(const RunawayDetectionResult& result) 
         default: severity_str = "NONE"; break;
     }
 
-    LOG_WARNING("Runaway detection [" << severity_str << "]: " << result.description
-                << " (Hazard: " << result.hazard_id << ", Confidence: "
-                << result.confidence << ")");
+    std::string warning_msg = "Runaway detection [" + severity_str + "]: " + result.description
+                + " (Hazard: " + result.hazard_id + ", Confidence: "
+                + std::to_string(result.confidence) + ")";
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, warning_msg);
 }
 
 bool RunawayControlAnalyzer::performBuiltInTest() {
@@ -1149,7 +1149,7 @@ bool RunawayControlAnalyzer::performBuiltInTest() {
 bool RunawayControlAnalyzer::generateComplianceReport(const std::string& filepath) {
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open compliance report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Failed to open compliance report file: " + filepath);
         return false;
     }
 
@@ -1270,7 +1270,7 @@ bool RunawayControlAnalyzer::generateComplianceReport(const std::string& filepat
     report << "===============================================================\n";
 
     report.close();
-    LOG_INFO("ARP4754A compliance report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "ARP4754A compliance report generated: " + filepath);
 
     return true;
 }

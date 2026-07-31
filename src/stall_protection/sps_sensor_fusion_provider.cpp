@@ -381,8 +381,8 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
         SPSSensorChannelData kalman;
         kalman.sensor_id = "AOA_KALMAN";
         kalman.source_type = SPSSensorSource::KALMAN_FILTERED;
-        kalman.raw_value = sensor_data.angle_of_attack;
-        kalman.filtered_value = sensor_data.angle_of_attack;
+        kalman.raw_value = sensor_data.aoa_deg;
+        kalman.filtered_value = sensor_data.aoa_deg;
         kalman.uncertainty = 0.3;  // Lower uncertainty from filter
         kalman.health = SensorHealth::HEALTHY;
         kalman.quality_factor = 0.95;
@@ -403,8 +403,8 @@ void SPSSensorFusionProvider::updateAirspeedChannels(const SensorData& sensor_da
     SPSSensorChannelData primary;
     primary.sensor_id = "AIRSPEED_PRIMARY";
     primary.source_type = SPSSensorSource::PRIMARY;
-    primary.raw_value = sensor_data.airspeed;
-    primary.filtered_value = sensor_data.airspeed;
+    primary.raw_value = sensor_data.airspeed_knots;
+    primary.filtered_value = sensor_data.airspeed_knots;
     primary.uncertainty = 2.0;  // Default uncertainty in knots
     primary.health = sensor_status.airspeed_primary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
     primary.quality_factor = sensor_status.airspeed_primary_valid ? 1.0 : 0.0;
@@ -418,8 +418,8 @@ void SPSSensorFusionProvider::updateAirspeedChannels(const SensorData& sensor_da
     SPSSensorChannelData secondary;
     secondary.sensor_id = "AIRSPEED_SECONDARY";
     secondary.source_type = SPSSensorSource::SECONDARY;
-    secondary.raw_value = sensor_data.airspeed;  // Would use actual secondary if available
-    secondary.filtered_value = sensor_data.airspeed;
+    secondary.raw_value = sensor_data.airspeed_knots;  // Would use actual secondary if available
+    secondary.filtered_value = sensor_data.airspeed_knots;
     secondary.uncertainty = 2.0;
     secondary.health = sensor_status.airspeed_secondary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
     secondary.quality_factor = sensor_status.airspeed_secondary_valid ? 1.0 : 0.0;
@@ -434,8 +434,8 @@ void SPSSensorFusionProvider::updateAirspeedChannels(const SensorData& sensor_da
         SPSSensorChannelData standby;
         standby.sensor_id = "AIRSPEED_STANDBY";
         standby.source_type = SPSSensorSource::TERTIARY;
-        standby.raw_value = sensor_data.airspeed;
-        standby.filtered_value = sensor_data.airspeed;
+        standby.raw_value = sensor_data.airspeed_knots;
+        standby.filtered_value = sensor_data.airspeed_knots;
         standby.uncertainty = 3.0;  // Higher uncertainty for standby
         standby.health = SensorHealth::HEALTHY;
         standby.quality_factor = 0.8;  // Lower quality for standby
@@ -455,8 +455,8 @@ void SPSSensorFusionProvider::updatePitchRateChannels(const SensorData& sensor_d
     SPSSensorChannelData primary;
     primary.sensor_id = "PITCH_RATE_PRIMARY";
     primary.source_type = SPSSensorSource::PRIMARY;
-    primary.raw_value = sensor_data.pitch_rate;
-    primary.filtered_value = sensor_data.pitch_rate;
+    primary.raw_value = sensor_data.state.pitch_rate;
+    primary.filtered_value = sensor_data.state.pitch_rate;
     primary.uncertainty = 0.5;  // deg/s
     primary.health = SensorHealth::HEALTHY;  // Assume valid unless we have explicit status
     primary.quality_factor = 1.0;

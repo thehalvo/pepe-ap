@@ -24,7 +24,26 @@ enum class HALResult {
     ERROR_SELF_TEST_FAILED = -10,
     ERROR_OVERTEMPERATURE = -11,
     ERROR_INVALID_MODE = -12,
-    ERROR_NO_DATA = -13
+    ERROR_NO_DATA = -13,
+    HARDWARE_COMPLIANCE_ERROR = -14,
+    HARDWARE_INIT_ERROR = -15,
+    BIT_TEST_FAILED = -16,
+    CONNECTION_FAILED = -17,
+    SIGNAL_INTEGRITY_ERROR = -18,
+    ALREADY_STARTED = -19,
+    TIMING_ERROR = -20,
+    HARDWARE_START_ERROR = -21,
+    NOT_STARTED = -22,
+    READ_ERROR = -23,
+    CALIBRATION_ERROR = -24,
+    CONFIG_ERROR = -25,
+    WRITE_ERROR = -26,
+    INVALID_CALIBRATION = -27,
+    SELF_TEST_FAILED = -28,
+    CONTINUITY_ERROR = -29,
+    NULL_POINTER_ERROR = -30,
+    OPERATION_IN_PROGRESS = -31,
+    FILE_OPERATION_ERROR = -32
 };
 
 enum class HALState {
@@ -320,6 +339,46 @@ struct RawSensorData {
 };
 constexpr uint32_t HAL_MAX_RETRY_COUNT = 3;
 constexpr uint32_t HAL_WATCHDOG_TIMEOUT_MS = 100;
+
+// Sensor types for HAL factory
+enum class SensorType {
+    AIR_DATA,
+    INERTIAL,
+    NAVIGATION,
+    GPS,
+    RADAR_ALTIMETER,
+    RADIO_ALTIMETER,
+    WEATHER_RADAR,
+    WINDSHEAR_DETECTION,
+    ANGLE_OF_ATTACK,
+    ENGINE,
+    FUEL,
+    ELECTRICAL,
+    HYDRAULIC,
+    TEMPERATURE,
+    PRESSURE,
+    UNKNOWN
+};
+
+// Hardware fault information for sensor monitoring
+struct HardwareFault {
+    enum class FaultType {
+        NONE,
+        COMMUNICATION_ERROR,
+        SENSOR_FAILURE,
+        POWER_FAULT,
+        OVERTEMPERATURE,
+        SIGNAL_OUT_OF_RANGE,
+        CALIBRATION_ERROR,
+        SELF_TEST_FAILURE
+    };
+
+    FaultType type{FaultType::NONE};
+    std::string description;
+    std::chrono::steady_clock::time_point timestamp{std::chrono::steady_clock::now()};
+    bool active{false};
+    uint32_t occurrence_count{0};
+};
 
 // Alias for HALResult for interface compatibility
 using HALStatus = HALResult;

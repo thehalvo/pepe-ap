@@ -22,6 +22,98 @@
 namespace autopilot {
 namespace certification {
 
+namespace {
+
+std::string issueStatusToString(IssueStatus status) {
+    switch (status) {
+        case IssueStatus::OPEN: return "OPEN";
+        case IssueStatus::IN_PROGRESS: return "IN_PROGRESS";
+        case IssueStatus::RESOLVED: return "RESOLVED";
+        case IssueStatus::VERIFIED: return "VERIFIED";
+        case IssueStatus::CLOSED: return "CLOSED";
+        case IssueStatus::DEFERRED: return "DEFERRED";
+        case IssueStatus::REJECTED: return "REJECTED";
+        case IssueStatus::DUPLICATE: return "DUPLICATE";
+        default: return "UNKNOWN";
+    }
+}
+
+IssueStatus stringToIssueStatus(const std::string& status_str) {
+    std::string upper = status_str;
+    std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+
+    if (upper == "OPEN") return IssueStatus::OPEN;
+    if (upper == "IN_PROGRESS" || upper == "IN PROGRESS") return IssueStatus::IN_PROGRESS;
+    if (upper == "RESOLVED") return IssueStatus::RESOLVED;
+    if (upper == "VERIFIED") return IssueStatus::VERIFIED;
+    if (upper == "CLOSED") return IssueStatus::CLOSED;
+    if (upper == "DEFERRED") return IssueStatus::DEFERRED;
+    if (upper == "REJECTED") return IssueStatus::REJECTED;
+    if (upper == "DUPLICATE") return IssueStatus::DUPLICATE;
+    return IssueStatus::OPEN;
+}
+
+std::string issueSeverityToString(IssueSeverity severity) {
+    switch (severity) {
+        case IssueSeverity::CATASTROPHIC: return "CATASTROPHIC";
+        case IssueSeverity::HAZARDOUS: return "HAZARDOUS";
+        case IssueSeverity::MAJOR: return "MAJOR";
+        case IssueSeverity::MINOR: return "MINOR";
+        case IssueSeverity::NO_EFFECT: return "NO_EFFECT";
+        default: return "UNKNOWN";
+    }
+}
+
+std::string issueCategoryToString(ap::certification::IssueCategory category) {
+    switch (category) {
+        case ap::certification::IssueCategory::SOFTWARE_DEFECT: return "SOFTWARE_DEFECT";
+        case ap::certification::IssueCategory::REQUIREMENT_DEFECT: return "REQUIREMENT_DEFECT";
+        case ap::certification::IssueCategory::DESIGN_DEFECT: return "DESIGN_DEFECT";
+        case ap::certification::IssueCategory::TEST_DEFECT: return "TEST_DEFECT";
+        case ap::certification::IssueCategory::PROCESS_DEFECT: return "PROCESS_DEFECT";
+        case ap::certification::IssueCategory::CONFIGURATION_DEFECT: return "CONFIGURATION_DEFECT";
+        case ap::certification::IssueCategory::DOCUMENTATION_DEFECT: return "DOCUMENTATION_DEFECT";
+        case ap::certification::IssueCategory::EXTERNAL_INTERFACE: return "EXTERNAL_INTERFACE";
+        case ap::certification::IssueCategory::PERFORMANCE_ISSUE: return "PERFORMANCE_ISSUE";
+        case ap::certification::IssueCategory::SAFETY_CONCERN: return "SAFETY_CONCERN";
+        default: return "UNKNOWN";
+    }
+}
+
+ap::certification::IssueCategory stringToIssueCategory(const std::string& cat_str) {
+    std::string upper = cat_str;
+    std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+
+    if (upper == "SOFTWARE_DEFECT" || upper == "BUG") return ap::certification::IssueCategory::SOFTWARE_DEFECT;
+    if (upper == "REQUIREMENT_DEFECT") return ap::certification::IssueCategory::REQUIREMENT_DEFECT;
+    if (upper == "DESIGN_DEFECT") return ap::certification::IssueCategory::DESIGN_DEFECT;
+    if (upper == "TEST_DEFECT") return ap::certification::IssueCategory::TEST_DEFECT;
+    if (upper == "PROCESS_DEFECT") return ap::certification::IssueCategory::PROCESS_DEFECT;
+    if (upper == "CONFIGURATION_DEFECT") return ap::certification::IssueCategory::CONFIGURATION_DEFECT;
+    if (upper == "DOCUMENTATION_DEFECT") return ap::certification::IssueCategory::DOCUMENTATION_DEFECT;
+    if (upper == "EXTERNAL_INTERFACE") return ap::certification::IssueCategory::EXTERNAL_INTERFACE;
+    if (upper == "PERFORMANCE_ISSUE") return ap::certification::IssueCategory::PERFORMANCE_ISSUE;
+    if (upper == "SAFETY_CONCERN") return ap::certification::IssueCategory::SAFETY_CONCERN;
+    return ap::certification::IssueCategory::SOFTWARE_DEFECT;
+}
+
+std::string dalToString(ap::DesignAssuranceLevel dal) {
+    switch (dal) {
+        case ap::DesignAssuranceLevel::DAL_A: return "DAL_A";
+        case ap::DesignAssuranceLevel::DAL_B: return "DAL_B";
+        case ap::DesignAssuranceLevel::DAL_C: return "DAL_C";
+        case ap::DesignAssuranceLevel::DAL_D: return "DAL_D";
+        case ap::DesignAssuranceLevel::DAL_E: return "DAL_E";
+        default: return "UNKNOWN";
+    }
+}
+
+bool isOpenIssue(IssueStatus status) {
+    return status != IssueStatus::CLOSED && status != IssueStatus::VERIFIED;
+}
+
+}
+
 /**
  * @class ExternalDefectTrackingIntegration::Impl
  * @brief Private implementation class
@@ -33,17 +125,14 @@ public:
     std::map<std::string, ExternalIssueMapping> issue_mappings;
     std::unique_ptr<IssueAnomalyTracker> internal_tracker;
 
-    // Synchronization thread management
     std::thread sync_thread;
-    std::mutex sync_mutex;
+    mutable std::mutex sync_mutex;
     std::condition_variable sync_cv;
     bool sync_running{false};
     bool sync_stop_requested{false};
 
-    // Callbacks
     std::function<void(const std::string&)> sync_callback;
 
-    // CURL handle for REST API calls
     CURL* curl_handle{nullptr};
 
     Impl() : internal_tracker(std::make_unique<IssueAnomalyTracker>()) {
@@ -62,13 +151,11 @@ public:
         curl_global_cleanup();
     }
 
-    // HTTP response callback
     static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
         ((std::string*)userp)->append((char*)contents, size * nmemb);
         return size * nmemb;
     }
 
-    // Perform HTTP request
     std::pair<bool, std::string> performHttpRequest(const std::string& url,
                                                     const std::string& method,
                                                     const std::string& data = "",
@@ -79,7 +166,6 @@ public:
         curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, WriteCallback);
         curl_easy_setopt(curl_handle, CURLOPT_WRITEDATA, &response_string);
 
-        // Set method
         if (method == "POST") {
             curl_easy_setopt(curl_handle, CURLOPT_POST, 1L);
             curl_easy_setopt(curl_handle, CURLOPT_POSTFIELDS, data.c_str());
@@ -90,14 +176,12 @@ public:
             curl_easy_setopt(curl_handle, CURLOPT_CUSTOMREQUEST, "DELETE");
         }
 
-        // Set headers
         struct curl_slist* header_list = nullptr;
         for (const auto& [key, value] : headers) {
             std::string header = key + ": " + value;
             header_list = curl_slist_append(header_list, header.c_str());
         }
 
-        // Add authorization header
         std::string auth_header = "Authorization: " + config.api_token;
         header_list = curl_slist_append(header_list, auth_header.c_str());
         header_list = curl_slist_append(header_list, "Content-Type: application/json");
@@ -106,10 +190,8 @@ public:
             curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, header_list);
         }
 
-        // Perform request
         CURLcode res = curl_easy_perform(curl_handle);
 
-        // Clean up headers
         if (header_list) {
             curl_slist_free_all(header_list);
         }
@@ -127,35 +209,49 @@ public:
             return {false, "HTTP error " + std::to_string(http_code) + ": " + response_string};
         }
     }
+
+    bool issueExistsInTracker(const std::string& issue_id) const {
+        auto all_issues = internal_tracker->getAllIssues();
+        for (const auto& existing : all_issues) {
+            if (existing.issue_id == issue_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool updateIssueStatusInTracker(const std::string& issue_id, IssueStatus new_status) {
+        auto issue = internal_tracker->getIssue(issue_id);
+        if (issue.issue_id.empty()) {
+            return false;
+        }
+        issue.status = new_status;
+        return internal_tracker->updateIssue(issue_id, issue);
+    }
 };
 
-// Constructor
 ExternalDefectTrackingIntegration::ExternalDefectTrackingIntegration()
     : pImpl(std::make_unique<Impl>()) {
 }
 
-// Destructor
 ExternalDefectTrackingIntegration::~ExternalDefectTrackingIntegration() {
     stopSyncThread();
 }
 
-// Configure connection to external system
 bool ExternalDefectTrackingIntegration::configure(const SyncConfiguration& config) {
     std::lock_guard<std::mutex> lock(pImpl->sync_mutex);
 
     pImpl->config = config;
 
-    // Validate configuration
     auto [valid, errors] = validateConfiguration();
     if (!valid) {
         std::cerr << "Configuration validation failed:\n";
         for (const auto& error : errors) {
-            std::cerr << "  - " << error << "\n";
+            std::cerr << "  " << error << "\n";
         }
         return false;
     }
 
-    // Test connection based on system type
     bool connected = false;
     switch (config.system_type) {
         case ExternalSystemType::JIRA:
@@ -182,7 +278,6 @@ bool ExternalDefectTrackingIntegration::configure(const SyncConfiguration& confi
     return connected;
 }
 
-// Test connection to external system
 std::pair<bool, std::string> ExternalDefectTrackingIntegration::testConnection() {
     std::string test_url;
 
@@ -209,7 +304,6 @@ std::pair<bool, std::string> ExternalDefectTrackingIntegration::testConnection()
     }
 }
 
-// Synchronize issues with external system
 size_t ExternalDefectTrackingIntegration::synchronizeIssues(bool force) {
     std::lock_guard<std::mutex> lock(pImpl->sync_mutex);
 
@@ -223,47 +317,38 @@ size_t ExternalDefectTrackingIntegration::synchronizeIssues(bool force) {
     size_t synced_count = 0;
 
     try {
-        // Import issues from external system
         auto external_issues = importExternalIssues();
 
-        // Update internal tracker
         for (const auto& issue : external_issues) {
-            if (!pImpl->internal_tracker->issueExists(issue.id)) {
-                pImpl->internal_tracker->createIssue(
-                    issue.type, issue.severity, issue.category,
-                    issue.title, issue.description, issue.component
-                );
+            if (!pImpl->issueExistsInTracker(issue.issue_id)) {
+                pImpl->internal_tracker->createIssue(issue);
             } else {
-                // Update existing issue
-                pImpl->internal_tracker->updateIssueStatus(issue.id, issue.status);
+                pImpl->updateIssueStatusInTracker(issue.issue_id, issue.status);
             }
             synced_count++;
         }
 
-        // Export internal issues to external system if bidirectional
         if (pImpl->config.bidirectional_sync) {
             auto internal_issues = pImpl->internal_tracker->getAllIssues();
             for (const auto& issue : internal_issues) {
-                auto mapping_it = pImpl->issue_mappings.find(issue.id);
+                auto mapping_it = pImpl->issue_mappings.find(issue.issue_id);
                 if (mapping_it == pImpl->issue_mappings.end()) {
-                    // Create in external system
                     auto external_id = createExternalIssue(issue);
                     if (external_id) {
                         ExternalIssueMapping mapping;
-                        mapping.internal_id = issue.id;
+                        mapping.internal_id = issue.issue_id;
                         mapping.external_id = *external_id;
                         mapping.external_project = pImpl->config.project_key;
                         mapping.last_sync = now;
                         mapping.sync_enabled = true;
-                        pImpl->issue_mappings[issue.id] = mapping;
+                        pImpl->issue_mappings[issue.issue_id] = mapping;
                         synced_count++;
                     }
                 } else if (mapping_it->second.sync_enabled) {
-                    // Update in external system
                     std::map<std::string, std::string> updates;
-                    updates["status"] = issue.status;
+                    updates["status"] = issueStatusToString(issue.status);
                     updates["resolution"] = issue.resolution_description;
-                    if (updateExternalIssue(issue.id, updates)) {
+                    if (updateExternalIssue(issue.issue_id, updates)) {
                         mapping_it->second.last_sync = now;
                         synced_count++;
                     }
@@ -274,17 +359,16 @@ size_t ExternalDefectTrackingIntegration::synchronizeIssues(bool force) {
         pImpl->status.issues_synced += synced_count;
         pImpl->status.last_successful_sync = now;
 
-        // Update open issues count by severity
         pImpl->status.open_issues_by_severity.clear();
         auto issues = pImpl->internal_tracker->getIssuesBySeverity(IssueSeverity::CATASTROPHIC);
         pImpl->status.open_issues_by_severity[IssueSeverity::CATASTROPHIC] =
             std::count_if(issues.begin(), issues.end(),
-                         [](const Issue& i) { return i.status != "CLOSED" && i.status != "VERIFIED"; });
+                         [](const Issue& i) { return isOpenIssue(i.status); });
 
         issues = pImpl->internal_tracker->getIssuesBySeverity(IssueSeverity::HAZARDOUS);
         pImpl->status.open_issues_by_severity[IssueSeverity::HAZARDOUS] =
             std::count_if(issues.begin(), issues.end(),
-                         [](const Issue& i) { return i.status != "CLOSED" && i.status != "VERIFIED"; });
+                         [](const Issue& i) { return isOpenIssue(i.status); });
 
         if (pImpl->sync_callback) {
             pImpl->sync_callback("Synchronized " + std::to_string(synced_count) + " issues");
@@ -301,7 +385,6 @@ size_t ExternalDefectTrackingIntegration::synchronizeIssues(bool force) {
     return synced_count;
 }
 
-// Create issue in external system
 std::optional<std::string> ExternalDefectTrackingIntegration::createExternalIssue(const Issue& issue) {
     auto external_data = transformToExternalFormat(issue);
     Json::Value json_data;
@@ -330,7 +413,7 @@ std::optional<std::string> ExternalDefectTrackingIntegration::createExternalIssu
     if (success) {
         Json::Value response_json;
         Json::Reader reader;
-        if (reader.parse(response, response_json)) {
+        if (reader.parse(response, response_json, true)) {
             if (pImpl->config.system_type == ExternalSystemType::JIRA) {
                 return response_json["key"].asString();
             } else if (pImpl->config.system_type == ExternalSystemType::GITHUB_ISSUES) {
@@ -342,7 +425,38 @@ std::optional<std::string> ExternalDefectTrackingIntegration::createExternalIssu
     return std::nullopt;
 }
 
-// Import issues from external system
+bool ExternalDefectTrackingIntegration::updateExternalIssue(const std::string& internal_id,
+                                                            const std::map<std::string, std::string>& updates) {
+    auto mapping_it = pImpl->issue_mappings.find(internal_id);
+    if (mapping_it == pImpl->issue_mappings.end()) {
+        return false;
+    }
+
+    Json::Value json_data;
+    for (const auto& [key, value] : updates) {
+        json_data[key] = value;
+    }
+
+    Json::StreamWriterBuilder writer;
+    std::string json_string = Json::writeString(writer, json_data);
+
+    std::string update_url;
+    switch (pImpl->config.system_type) {
+        case ExternalSystemType::JIRA:
+            update_url = pImpl->config.base_url + "/rest/api/2/issue/" + mapping_it->second.external_id;
+            break;
+        case ExternalSystemType::GITHUB_ISSUES:
+            update_url = "https://api.github.com/repos/" + pImpl->config.project_key +
+                        "/issues/" + mapping_it->second.external_id;
+            break;
+        default:
+            return false;
+    }
+
+    auto [success, response] = pImpl->performHttpRequest(update_url, "PUT", json_string);
+    return success;
+}
+
 std::vector<Issue> ExternalDefectTrackingIntegration::importExternalIssues(const std::string& filter) {
     std::vector<Issue> imported_issues;
     std::string query_url;
@@ -373,9 +487,11 @@ std::vector<Issue> ExternalDefectTrackingIntegration::importExternalIssues(const
     if (success) {
         Json::Value response_json;
         Json::Reader reader;
-        if (reader.parse(response, response_json)) {
+        if (reader.parse(response, response_json, true)) {
             if (pImpl->config.system_type == ExternalSystemType::JIRA) {
-                for (const auto& issue_json : response_json["issues"]) {
+                const Json::Value& issues_array = response_json["issues"];
+                for (size_t i = 0; i < issues_array.size(); ++i) {
+                    const Json::Value& issue_json = issues_array[static_cast<int>(i)];
                     std::map<std::string, std::string> external_data;
                     external_data["key"] = issue_json["key"].asString();
                     external_data["summary"] = issue_json["fields"]["summary"].asString();
@@ -387,18 +503,19 @@ std::vector<Issue> ExternalDefectTrackingIntegration::importExternalIssues(const
                     imported_issues.push_back(transformFromExternalFormat(external_data));
                 }
             } else if (pImpl->config.system_type == ExternalSystemType::GITHUB_ISSUES) {
-                for (const auto& issue_json : response_json) {
+                for (size_t i = 0; i < response_json.size(); ++i) {
+                    const Json::Value& issue_json = response_json[static_cast<int>(i)];
                     std::map<std::string, std::string> external_data;
                     external_data["number"] = std::to_string(issue_json["number"].asInt());
                     external_data["title"] = issue_json["title"].asString();
                     external_data["body"] = issue_json["body"].asString();
                     external_data["state"] = issue_json["state"].asString();
 
-                    // Extract labels
                     std::string labels;
-                    for (const auto& label : issue_json["labels"]) {
+                    const Json::Value& labels_array = issue_json["labels"];
+                    for (size_t j = 0; j < labels_array.size(); ++j) {
                         if (!labels.empty()) labels += ",";
-                        labels += label["name"].asString();
+                        labels += labels_array[static_cast<int>(j)]["name"].asString();
                     }
                     external_data["labels"] = labels;
 
@@ -411,39 +528,32 @@ std::vector<Issue> ExternalDefectTrackingIntegration::importExternalIssues(const
     return imported_issues;
 }
 
-// Get certification blocking issues
 std::vector<Issue> ExternalDefectTrackingIntegration::getCertificationBlockingIssues() {
     std::vector<Issue> blocking_issues;
 
-    // Get all catastrophic and hazardous issues
     auto catastrophic = pImpl->internal_tracker->getIssuesBySeverity(IssueSeverity::CATASTROPHIC);
     auto hazardous = pImpl->internal_tracker->getIssuesBySeverity(IssueSeverity::HAZARDOUS);
 
-    // Filter for open issues
     for (const auto& issue : catastrophic) {
-        if (issue.status != "CLOSED" && issue.status != "VERIFIED") {
+        if (isOpenIssue(issue.status)) {
             blocking_issues.push_back(issue);
         }
     }
 
     for (const auto& issue : hazardous) {
-        if (issue.status != "CLOSED" && issue.status != "VERIFIED") {
+        if (isOpenIssue(issue.status)) {
             blocking_issues.push_back(issue);
         }
     }
 
-    // Check for issues with certification blocking labels
     if (!pImpl->config.certification_blocking_labels.empty()) {
         auto all_issues = pImpl->internal_tracker->getAllIssues();
         for (const auto& issue : all_issues) {
-            // Check if issue has any blocking labels
-            // (Implementation would check against external system labels)
-            auto mapping_it = pImpl->issue_mappings.find(issue.id);
+            auto mapping_it = pImpl->issue_mappings.find(issue.issue_id);
             if (mapping_it != pImpl->issue_mappings.end()) {
-                // Would check external system for blocking labels
-                // For now, we'll check the category
+                std::string category_str = issueCategoryToString(issue.category);
                 for (const auto& label : pImpl->config.certification_blocking_labels) {
-                    if (issue.category.find(label) != std::string::npos) {
+                    if (category_str.find(label) != std::string::npos) {
                         blocking_issues.push_back(issue);
                         break;
                     }
@@ -455,9 +565,7 @@ std::vector<Issue> ExternalDefectTrackingIntegration::getCertificationBlockingIs
     return blocking_issues;
 }
 
-// Check certification readiness
 std::pair<bool, std::string> ExternalDefectTrackingIntegration::checkCertificationReadiness() {
-    // Synchronize first to get latest status
     synchronizeIssues();
 
     auto blocking_issues = getCertificationBlockingIssues();
@@ -473,22 +581,22 @@ std::pair<bool, std::string> ExternalDefectTrackingIntegration::checkCertificati
     size_t hazardous_count = 0;
 
     for (const auto& issue : blocking_issues) {
-        if (issue.severity == "CATASTROPHIC") catastrophic_count++;
-        if (issue.severity == "HAZARDOUS") hazardous_count++;
+        if (issue.severity == IssueSeverity::CATASTROPHIC) catastrophic_count++;
+        if (issue.severity == IssueSeverity::HAZARDOUS) hazardous_count++;
 
-        details << "- [" << issue.id << "] " << issue.title
-                << " (Severity: " << issue.severity << ", Status: " << issue.status << ")\n";
+        details << "  [" << issue.issue_id << "] " << issue.title
+                << " (Severity: " << issueSeverityToString(issue.severity)
+                << ", Status: " << issueStatusToString(issue.status) << ")\n";
     }
 
     details << "\nSummary:\n";
-    details << "- Catastrophic issues: " << catastrophic_count << "\n";
-    details << "- Hazardous issues: " << hazardous_count << "\n";
+    details << "  Catastrophic issues: " << catastrophic_count << "\n";
+    details << "  Hazardous issues: " << hazardous_count << "\n";
     details << "\nCertification cannot proceed until all catastrophic and hazardous issues are resolved.";
 
     return {false, details.str()};
 }
 
-// Generate synchronization report
 bool ExternalDefectTrackingIntegration::generateSyncReport(const std::string& output_path) {
     std::ofstream report(output_path);
     if (!report.is_open()) {
@@ -538,25 +646,7 @@ bool ExternalDefectTrackingIntegration::generateSyncReport(const std::string& ou
     report << "Open Issues by Severity\n";
     report << "-----------------------\n";
     for (const auto& [severity, count] : pImpl->status.open_issues_by_severity) {
-        std::string severity_str;
-        switch (severity) {
-            case IssueSeverity::CATASTROPHIC:
-                severity_str = "Catastrophic";
-                break;
-            case IssueSeverity::HAZARDOUS:
-                severity_str = "Hazardous";
-                break;
-            case IssueSeverity::MAJOR:
-                severity_str = "Major";
-                break;
-            case IssueSeverity::MINOR:
-                severity_str = "Minor";
-                break;
-            case IssueSeverity::NO_EFFECT:
-                severity_str = "No Effect";
-                break;
-        }
-        report << severity_str << ": " << count << "\n";
+        report << issueSeverityToString(severity) << ": " << count << "\n";
     }
 
     report << "\nIssue Mappings\n";
@@ -567,11 +657,10 @@ bool ExternalDefectTrackingIntegration::generateSyncReport(const std::string& ou
         report << "Recent Errors\n";
         report << "-------------\n";
         for (const auto& error : pImpl->status.error_messages) {
-            report << "- " << error << "\n";
+            report << "  " << error << "\n";
         }
     }
 
-    // Certification readiness check
     auto [ready, details] = checkCertificationReadiness();
     report << "\nCertification Readiness\n";
     report << "-----------------------\n";
@@ -582,13 +671,11 @@ bool ExternalDefectTrackingIntegration::generateSyncReport(const std::string& ou
     return true;
 }
 
-// Connect to JIRA
 bool ExternalDefectTrackingIntegration::connectToJira() {
     auto [success, message] = testConnection();
     if (success) {
         std::cout << "Successfully connected to JIRA at " << pImpl->config.base_url << "\n";
 
-        // Set up field mappings for DO-178C
         pImpl->config.custom_field_mappings["dal_level"] = "customfield_10001";
         pImpl->config.custom_field_mappings["certification_status"] = "customfield_10002";
         pImpl->config.custom_field_mappings["safety_impact"] = "customfield_10003";
@@ -599,16 +686,13 @@ bool ExternalDefectTrackingIntegration::connectToJira() {
     return false;
 }
 
-// Connect to GitHub
 bool ExternalDefectTrackingIntegration::connectToGithub() {
-    // GitHub uses bearer token authentication
     pImpl->config.api_token = "Bearer " + pImpl->config.api_token;
 
     auto [success, message] = testConnection();
     if (success) {
         std::cout << "Successfully connected to GitHub repository " << pImpl->config.project_key << "\n";
 
-        // Set up label mappings for DO-178C
         pImpl->config.certification_blocking_labels = {
             "catastrophic",
             "hazardous",
@@ -621,30 +705,46 @@ bool ExternalDefectTrackingIntegration::connectToGithub() {
     return false;
 }
 
-// Transform to external format
+bool ExternalDefectTrackingIntegration::connectToBugzilla() {
+    return false;
+}
+
+bool ExternalDefectTrackingIntegration::connectToAzureDevOps() {
+    return false;
+}
+
 std::map<std::string, std::string> ExternalDefectTrackingIntegration::transformToExternalFormat(const Issue& issue) {
     std::map<std::string, std::string> external_data;
 
+    std::string severity_str = issueSeverityToString(issue.severity);
+    std::string category_str = issueCategoryToString(issue.category);
+
     switch (pImpl->config.system_type) {
-        case ExternalSystemType::JIRA:
-            external_data["project"] = Json::Value(Json::objectValue).append("key", pImpl->config.project_key).toStyledString();
+        case ExternalSystemType::JIRA: {
+            Json::Value project_val;
+            project_val["key"] = pImpl->config.project_key;
+            Json::StreamWriterBuilder writer;
+            external_data["project"] = Json::writeString(writer, project_val);
             external_data["summary"] = issue.title;
             external_data["description"] = issue.description;
-            external_data["issuetype"] = Json::Value(Json::objectValue).append("name", issue.type).toStyledString();
 
-            // Map severity to JIRA priority
-            if (issue.severity == "CATASTROPHIC" || issue.severity == "HAZARDOUS") {
-                external_data["priority"] = Json::Value(Json::objectValue).append("name", "Critical").toStyledString();
-            } else if (issue.severity == "MAJOR") {
-                external_data["priority"] = Json::Value(Json::objectValue).append("name", "Major").toStyledString();
+            Json::Value issuetype_val;
+            issuetype_val["name"] = category_str;
+            external_data["issuetype"] = Json::writeString(writer, issuetype_val);
+
+            Json::Value priority_val;
+            if (issue.severity == IssueSeverity::CATASTROPHIC || issue.severity == IssueSeverity::HAZARDOUS) {
+                priority_val["name"] = "Critical";
+            } else if (issue.severity == IssueSeverity::MAJOR) {
+                priority_val["name"] = "Major";
             } else {
-                external_data["priority"] = Json::Value(Json::objectValue).append("name", "Minor").toStyledString();
+                priority_val["name"] = "Minor";
             }
+            external_data["priority"] = Json::writeString(writer, priority_val);
 
-            // Add custom fields
             if (!pImpl->config.custom_field_mappings.empty()) {
                 if (pImpl->config.custom_field_mappings.count("dal_level")) {
-                    external_data[pImpl->config.custom_field_mappings["dal_level"]] = issue.dal_impact;
+                    external_data[pImpl->config.custom_field_mappings["dal_level"]] = dalToString(issue.dal_impact);
                 }
                 if (pImpl->config.custom_field_mappings.count("certification_status")) {
                     external_data[pImpl->config.custom_field_mappings["certification_status"]] =
@@ -652,32 +752,105 @@ std::map<std::string, std::string> ExternalDefectTrackingIntegration::transformT
                 }
             }
             break;
+        }
 
-        case ExternalSystemType::GITHUB_ISSUES:
+        case ExternalSystemType::GITHUB_ISSUES: {
             external_data["title"] = issue.title;
-            external_data["body"] = issue.description + "\n\n**Severity:** " + issue.severity +
-                                   "\n**Category:** " + issue.category +
+            external_data["body"] = issue.description + "\n\n**Severity:** " + severity_str +
+                                   "\n**Category:** " + category_str +
                                    "\n**Component:** " + issue.component;
 
-            // Set labels based on severity and certification impact
             std::vector<std::string> labels;
-            if (issue.severity == "CATASTROPHIC") labels.push_back("catastrophic");
-            if (issue.severity == "HAZARDOUS") labels.push_back("hazardous");
+            if (issue.severity == IssueSeverity::CATASTROPHIC) labels.push_back("catastrophic");
+            if (issue.severity == IssueSeverity::HAZARDOUS) labels.push_back("hazardous");
             if (issue.affects_certification_artifacts) labels.push_back("certification-blocker");
-            labels.push_back(issue.category);
+            labels.push_back(category_str);
 
             Json::Value labels_array(Json::arrayValue);
             for (const auto& label : labels) {
                 labels_array.append(label);
             }
-            external_data["labels"] = Json::FastWriter().write(labels_array);
+            Json::StreamWriterBuilder writer;
+            external_data["labels"] = Json::writeString(writer, labels_array);
+            break;
+        }
+
+        default:
             break;
     }
 
     return external_data;
 }
 
-// Map external severity
+Issue ExternalDefectTrackingIntegration::transformFromExternalFormat(const std::map<std::string, std::string>& external_data) {
+    Issue issue;
+
+    if (pImpl->config.system_type == ExternalSystemType::JIRA) {
+        auto key_it = external_data.find("key");
+        if (key_it != external_data.end()) {
+            issue.issue_id = key_it->second;
+        }
+
+        auto summary_it = external_data.find("summary");
+        if (summary_it != external_data.end()) {
+            issue.title = summary_it->second;
+        }
+
+        auto desc_it = external_data.find("description");
+        if (desc_it != external_data.end()) {
+            issue.description = desc_it->second;
+        }
+
+        auto status_it = external_data.find("status");
+        if (status_it != external_data.end()) {
+            issue.status = stringToIssueStatus(status_it->second);
+        }
+
+        auto priority_it = external_data.find("priority");
+        if (priority_it != external_data.end()) {
+            issue.severity = mapExternalSeverity(priority_it->second);
+        }
+
+        auto type_it = external_data.find("issuetype");
+        if (type_it != external_data.end()) {
+            issue.category = stringToIssueCategory(type_it->second);
+        }
+    } else if (pImpl->config.system_type == ExternalSystemType::GITHUB_ISSUES) {
+        auto number_it = external_data.find("number");
+        if (number_it != external_data.end()) {
+            issue.issue_id = "GH-" + number_it->second;
+        }
+
+        auto title_it = external_data.find("title");
+        if (title_it != external_data.end()) {
+            issue.title = title_it->second;
+        }
+
+        auto body_it = external_data.find("body");
+        if (body_it != external_data.end()) {
+            issue.description = body_it->second;
+        }
+
+        auto state_it = external_data.find("state");
+        if (state_it != external_data.end()) {
+            if (state_it->second == "open") {
+                issue.status = IssueStatus::OPEN;
+            } else {
+                issue.status = IssueStatus::CLOSED;
+            }
+        }
+
+        auto labels_it = external_data.find("labels");
+        if (labels_it != external_data.end()) {
+            issue.severity = mapExternalSeverity(labels_it->second);
+        }
+
+        issue.category = ap::certification::IssueCategory::SOFTWARE_DEFECT;
+    }
+
+    return issue;
+}
+
 IssueSeverity ExternalDefectTrackingIntegration::mapExternalSeverity(const std::string& external_severity) const {
     std::string severity_lower = external_severity;
     std::transform(severity_lower.begin(), severity_lower.end(), severity_lower.begin(), ::tolower);
@@ -693,7 +866,6 @@ IssueSeverity ExternalDefectTrackingIntegration::mapExternalSeverity(const std::
             return IssueSeverity::MINOR;
         }
     } else if (pImpl->config.system_type == ExternalSystemType::GITHUB_ISSUES) {
-        // Check labels for severity indicators
         if (severity_lower.find("catastrophic") != std::string::npos) {
             return IssueSeverity::CATASTROPHIC;
         } else if (severity_lower.find("hazardous") != std::string::npos ||
@@ -706,10 +878,9 @@ IssueSeverity ExternalDefectTrackingIntegration::mapExternalSeverity(const std::
         }
     }
 
-    return IssueSeverity::MINOR; // Default to minor if unknown
+    return IssueSeverity::MINOR;
 }
 
-// Start synchronization thread
 void ExternalDefectTrackingIntegration::startSyncThread() {
     if (pImpl->sync_running) return;
 
@@ -731,7 +902,6 @@ void ExternalDefectTrackingIntegration::startSyncThread() {
     });
 }
 
-// Stop synchronization thread
 void ExternalDefectTrackingIntegration::stopSyncThread() {
     if (!pImpl->sync_running) return;
 
@@ -749,7 +919,6 @@ void ExternalDefectTrackingIntegration::stopSyncThread() {
     pImpl->sync_running = false;
 }
 
-// Validate configuration
 std::pair<bool, std::vector<std::string>> ExternalDefectTrackingIntegration::validateConfiguration() const {
     std::vector<std::string> errors;
 
@@ -772,18 +941,15 @@ std::pair<bool, std::vector<std::string>> ExternalDefectTrackingIntegration::val
     return {errors.empty(), errors};
 }
 
-// Get sync status
 SyncStatus ExternalDefectTrackingIntegration::getSyncStatus() const {
     std::lock_guard<std::mutex> lock(pImpl->sync_mutex);
     return pImpl->status;
 }
 
-// Set sync callback
 void ExternalDefectTrackingIntegration::setSyncCallback(std::function<void(const std::string&)> callback) {
     pImpl->sync_callback = callback;
 }
 
-// Set auto sync enabled
 void ExternalDefectTrackingIntegration::setAutoSyncEnabled(bool enabled) {
     if (enabled && !pImpl->sync_running) {
         startSyncThread();
@@ -792,7 +958,34 @@ void ExternalDefectTrackingIntegration::setAutoSyncEnabled(bool enabled) {
     }
 }
 
-// JIRA Integration Implementation
+std::optional<ExternalIssueMapping> ExternalDefectTrackingIntegration::getIssueMapping(const std::string& internal_id) const {
+    auto it = pImpl->issue_mappings.find(internal_id);
+    if (it != pImpl->issue_mappings.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+bool ExternalDefectTrackingIntegration::exportCertificationEvidence(const std::string& output_dir) {
+    return generateSyncReport(output_dir + "/sync_report.txt");
+}
+
+bool ExternalDefectTrackingIntegration::validateIssueForCertification(const Issue& issue) {
+    if (issue.severity == IssueSeverity::CATASTROPHIC || issue.severity == IssueSeverity::HAZARDOUS) {
+        return issue.status == IssueStatus::CLOSED || issue.status == IssueStatus::VERIFIED;
+    }
+    return true;
+}
+
+std::vector<std::string> ExternalDefectTrackingIntegration::identifyCertificationGaps() {
+    std::vector<std::string> gaps;
+    auto blocking = getCertificationBlockingIssues();
+    for (const auto& issue : blocking) {
+        gaps.push_back(issue.issue_id + ": " + issue.title);
+    }
+    return gaps;
+}
+
 JiraIntegration::JiraIntegration() : ExternalDefectTrackingIntegration() {
 }
 
@@ -802,7 +995,7 @@ bool JiraIntegration::configureJira(const std::string& jira_url,
     SyncConfiguration config;
     config.system_type = ExternalSystemType::JIRA;
     config.base_url = jira_url;
-    config.api_token = "Basic " + api_token; // JIRA uses Basic auth with base64 encoded credentials
+    config.api_token = "Basic " + api_token;
     config.project_key = project_key;
 
     return configure(config);
@@ -821,7 +1014,6 @@ std::string JiraIntegration::createCertificationJQL() const {
            "AND status not in (Closed, Resolved, Verified)";
 }
 
-// GitHub Integration Implementation
 GithubIssuesIntegration::GithubIssuesIntegration() : ExternalDefectTrackingIntegration() {
 }
 
@@ -831,7 +1023,7 @@ bool GithubIssuesIntegration::configureGithub(const std::string& repo_owner,
     SyncConfiguration config;
     config.system_type = ExternalSystemType::GITHUB_ISSUES;
     config.base_url = "https://api.github.com";
-    config.api_token = access_token; // Will be converted to Bearer token
+    config.api_token = access_token;
     config.project_key = repo_owner + "/" + repo_name;
 
     return configure(config);

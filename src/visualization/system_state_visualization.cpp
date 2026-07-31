@@ -209,7 +209,9 @@ StatusCode SystemStateVisualization::generateOutput(const std::string& output_pa
             plt::title("FCC Health Status");
             plt::xlabel("Time (s)");
             plt::ylabel("Health Status");
-            plt::yticks({0, 1}, {"DEGRADED", "HEALTHY"});
+            std::vector<double> ytick_positions = {0, 1};
+            std::vector<std::string> ytick_labels = {"DEGRADED", "HEALTHY"};
+            plt::yticks(ytick_positions, ytick_labels);
             plt::grid(true);
             
             // Save the plot

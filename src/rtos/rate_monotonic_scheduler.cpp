@@ -112,8 +112,8 @@ ScheduleAnalysisResult RateMonotonicScheduler::analyzeSchedulability() {
     if (result.cpu_utilization > bound) {
         result.is_schedulable = false;
         result.limitation_factor = "Utilization exceeds Liu & Layland bound";
-        AP_LOG_WARNING(Subsystem::RTOS, "Task set may not be schedulable under RMS: " +
-                      "Utilization: " + std::to_string(result.cpu_utilization) + 
+        AP_LOG_WARNING(Subsystem::RTOS, std::string("Task set may not be schedulable under RMS: ") +
+                      "Utilization: " + std::to_string(result.cpu_utilization) +
                       ", Bound: " + std::to_string(bound));
     }
     
@@ -140,8 +140,8 @@ ScheduleAnalysisResult RateMonotonicScheduler::analyzeSchedulability() {
     
     // Log schedulability result
     if (result.is_schedulable) {
-        AP_LOG_INFO(Subsystem::RTOS, "Task set is schedulable under RMS: " +
-                   "Utilization: " + std::to_string(result.cpu_utilization) + 
+        AP_LOG_INFO(Subsystem::RTOS, std::string("Task set is schedulable under RMS: ") +
+                   "Utilization: " + std::to_string(result.cpu_utilization) +
                    ", Bound: " + std::to_string(bound));
     } else {
         std::stringstream ss;

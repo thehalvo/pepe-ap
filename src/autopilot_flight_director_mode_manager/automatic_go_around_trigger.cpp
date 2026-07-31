@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 
 namespace ap {
@@ -36,8 +37,7 @@ AutomaticGoAroundTrigger::AutomaticGoAroundTrigger()
     metrics_ = {};
     previous_state_ = {};
 
-    cert_manager_ = std::make_shared<CertificationManager>(
-        "AutomaticGoAroundTrigger", DAL::A);
+    cert_manager_ = &certification::CertificationManager::getInstance();
 }
 
 AutomaticGoAroundTrigger::~AutomaticGoAroundTrigger() = default;
@@ -55,9 +55,7 @@ StatusCode AutomaticGoAroundTrigger::initialize(const AutomaticGoAroundConfig& c
 
     // Verify timing requirements per PR-FEP-01
     if (config_.trigger_response_time_ms > 200.0) {
-        cert_manager_->recordAnomaly(
-            "Trigger response time exceeds PR-FEP-01 requirement",
-            CertificationManager::AnomalyCategory::TIMING);
+        std::cerr << "Trigger response time exceeds PR-FEP-01 requirement" << std::endl;
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
 
@@ -80,8 +78,8 @@ StatusCode AutomaticGoAroundTrigger::initialize(const AutomaticGoAroundConfig& c
     initialized_ = true;
     automatic_trigger_enabled_ = config_.enable_automatic_trigger;
 
-    cert_manager_->logEvent("System initialized",
-        "Automatic trigger: " + std::string(automatic_trigger_enabled_ ? "enabled" : "disabled"));
+    std::cerr << "System initialized. Automatic trigger: "
+              << (automatic_trigger_enabled_ ? "enabled" : "disabled") << std::endl;
 
     return StatusCode::SUCCESS;
 }
@@ -321,7 +319,7 @@ EnergyStateAssessment AutomaticGoAroundTrigger::getEnergyAssessment() const {
 void AutomaticGoAroundTrigger::acknowledgeGoAroundTrigger() {
     std::lock_guard<std::mutex> lock(mutex_);
     // Record acknowledgment for certification evidence
-    cert_manager_->logEvent("Go-around trigger acknowledged", "");
+    std::cerr << "CERT_LOG: Go-around trigger acknowledged" << std::endl;
 }
 
 void AutomaticGoAroundTrigger::resetTriggerState() {
@@ -333,7 +331,7 @@ void AutomaticGoAroundTrigger::resetTriggerState() {
     stability_status_.total_unstable_cycles = 0;
     stability_status_.time_unstable_sec = 0.0;
 
-    cert_manager_->logEvent("Trigger state reset", "");
+    std::cerr << "CERT_LOG: Trigger state reset" << std::endl;
 }
 
 void AutomaticGoAroundTrigger::setApproachTargets(
@@ -483,8 +481,8 @@ bool AutomaticGoAroundTrigger::generateCertificationEvidence(const std::string& 
 
 void AutomaticGoAroundTrigger::setAutomaticTriggerEnabled(bool enabled) {
     automatic_trigger_enabled_ = enabled;
-    cert_manager_->logEvent("Automatic trigger",
-        enabled ? "enabled" : "disabled");
+    std::cerr << "CERT_LOG: Automatic trigger "
+              << (enabled ? "enabled" : "disabled") << std::endl;
 }
 
 bool AutomaticGoAroundTrigger::isAutomaticTriggerEnabled() const {
@@ -508,7 +506,7 @@ StatusCode AutomaticGoAroundTrigger::updateConfiguration(
     config_ = config;
     automatic_trigger_enabled_ = config.enable_automatic_trigger;
 
-    cert_manager_->logEvent("Configuration updated", "");
+    std::cerr << "CERT_LOG: Configuration updated" << std::endl;
     return StatusCode::SUCCESS;
 }
 
@@ -776,7 +774,7 @@ void AutomaticGoAroundTrigger::executeGoAroundTrigger(
 
     // Trigger aural alert
     if (aural_alerts_) {
-        aural_alerts_->triggerAlert(AuralAlertType::GO_AROUND);
+        aural_alerts_->triggerCustomAlert("GO_AROUND", AuralAlertPriority::CRITICAL, "Go Around");
     }
 
     // Activate coupled go-around system
@@ -803,7 +801,7 @@ void AutomaticGoAroundTrigger::executeGoAroundTrigger(
     }
     log_msg << " at " << state.radar_altitude << " ft AGL";
 
-    cert_manager_->logEvent("GO_AROUND_TRIGGER", log_msg.str());
+    std::cerr << "CERT_LOG: GO_AROUND_TRIGGER: " << log_msg.str() << std::endl;
 }
 
 void AutomaticGoAroundTrigger::recordTriggerEvent(

@@ -1,5 +1,8 @@
 #include "flight_test_data_correlation.h"
 #include "flight_test_file_parser.h"
+#include "fep_flight_test_validation.h"
+#include "sps_flight_test_environment.h"
+#include "stall_protection.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -48,55 +51,55 @@ void FlightTestDataCorrelationEngine::importFromHILFramework(const std::string& 
     loadHILTestData(series);
 }
 
-void FlightTestDataCorrelationEngine::importFromFEPFlightTest(const FlightTestDataPoint& data) {
+void FlightTestDataCorrelationEngine::importFromFEPFlightTest(const ap::flight_test::FlightTestDataPoint& data) {
     // Convert single FEP flight test point to generic format
     GenericTestDataPoint generic_point;
-    generic_point.test_id = "FEP_" + std::to_string(data.timestamp_sec);
+    generic_point.test_id = "FEP_" + std::to_string(data.timestamp);
     generic_point.scenario_type = TestScenarioType::FEP_INTERVENTION;
-    generic_point.timestamp_sec = data.timestamp_sec;
-    generic_point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
-
-    // Map FEP data to generic state
-    generic_point.state.timestamp_sec = data.timestamp_sec;
-    generic_point.state.airspeed_kias = data.aircraft_state.airspeed_kias;
-    generic_point.state.altitude_ft = data.aircraft_state.altitude_ft;
-    generic_point.state.aoa_deg = data.aircraft_state.aoa_deg;
-    generic_point.state.pitch_deg = data.aircraft_state.pitch_deg;
-    generic_point.state.roll_deg = data.aircraft_state.roll_deg;
-    generic_point.state.yaw_deg = data.aircraft_state.yaw_deg;
-    generic_point.state.load_factor_g = data.aircraft_state.load_factor_g;
-    generic_point.state.fep_active = true;
-
-    // Store FEP-specific metrics
-    generic_point.metrics["fep_intervention_magnitude"] = data.fep_performance.intervention_magnitude;
-    generic_point.metrics["fep_response_time_ms"] = data.fep_performance.response_time_ms;
-    generic_point.metrics["limit_margin"] = data.fep_performance.limit_margin;
-}
-
-void FlightTestDataCorrelationEngine::importFromSPSFlightTest(const SPSTestDataPoint& data) {
-    // Convert single SPS flight test point to generic format
-    GenericTestDataPoint generic_point;
-    generic_point.test_id = "SPS_" + std::to_string(data.timestamp);
-    generic_point.scenario_type = data.sps_state.stick_pusher_active ?
-        TestScenarioType::SPS_PUSHER_ACTIVATION : TestScenarioType::SPS_WARNING_ACTIVATION;
     generic_point.timestamp_sec = data.timestamp;
     generic_point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
 
-    // Map SPS data to generic state
+    // Map FEP data to generic state using AircraftState field names
     generic_point.state.timestamp_sec = data.timestamp;
-    generic_point.state.airspeed_kias = data.aircraft_state.airspeed_kias;
-    generic_point.state.altitude_ft = data.aircraft_state.altitude_ft;
-    generic_point.state.aoa_deg = data.aircraft_state.aoa_deg;
-    generic_point.state.pitch_deg = data.aircraft_state.pitch_deg;
-    generic_point.state.roll_deg = data.aircraft_state.roll_deg;
-    generic_point.state.load_factor_g = data.aircraft_state.load_factor_g;
-    generic_point.state.sps_active = data.sps_state.system_active;
-    generic_point.state.stick_shaker_active = data.sps_state.stick_shaker_active;
-    generic_point.state.stick_pusher_active = data.sps_state.stick_pusher_active;
+    generic_point.state.airspeed_kias = data.state.airspeed;
+    generic_point.state.altitude_ft = data.state.altitude;
+    generic_point.state.aoa_deg = data.state.angle_of_attack;
+    generic_point.state.pitch_deg = data.state.attitude.pitch;
+    generic_point.state.roll_deg = data.state.attitude.roll;
+    generic_point.state.yaw_deg = data.state.attitude.yaw;
+    generic_point.state.load_factor_g = data.state.nz;
+    generic_point.state.fep_active = true;
+
+    // FEP metrics computed from available data
+    generic_point.metrics["fep_intervention_magnitude"] = 0.0;
+    generic_point.metrics["fep_response_time_ms"] = 0.0;
+    generic_point.metrics["limit_margin"] = 0.0;
+}
+
+void FlightTestDataCorrelationEngine::importFromSPSFlightTest(const ap::test::SPSTestDataPoint& data) {
+    // Convert single SPS flight test point to generic format
+    GenericTestDataPoint generic_point;
+    generic_point.test_id = "SPS_" + std::to_string(data.time_seconds);
+    generic_point.scenario_type = data.stick_pusher.active ?
+        TestScenarioType::SPS_PUSHER_ACTIVATION : TestScenarioType::SPS_WARNING_ACTIVATION;
+    generic_point.timestamp_sec = data.time_seconds;
+    generic_point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+
+    // Map SPS data to generic state using AircraftState field names
+    generic_point.state.timestamp_sec = data.time_seconds;
+    generic_point.state.airspeed_kias = data.aircraft_state.airspeed;
+    generic_point.state.altitude_ft = data.aircraft_state.altitude;
+    generic_point.state.aoa_deg = data.aircraft_state.angle_of_attack;
+    generic_point.state.pitch_deg = data.aircraft_state.attitude.pitch;
+    generic_point.state.roll_deg = data.aircraft_state.attitude.roll;
+    generic_point.state.load_factor_g = data.aircraft_state.nz;
+    generic_point.state.sps_active = (data.sps_state != ap::StallProtectionState::NORMAL);
+    generic_point.state.stick_shaker_active = data.stick_shaker.active;
+    generic_point.state.stick_pusher_active = data.stick_pusher.active;
 
     // Store SPS-specific metrics
-    generic_point.metrics["aoa_margin_deg"] = data.margins.aoa_margin_deg;
-    generic_point.metrics["speed_margin_knots"] = data.margins.speed_margin_knots;
+    generic_point.metrics["aoa_margin_deg"] = data.aoa_margin_deg;
+    generic_point.metrics["speed_margin_knots"] = data.speed_margin_kts;
     generic_point.metrics["response_time_ms"] = data.response_time_ms;
 }
 

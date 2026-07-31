@@ -18,11 +18,11 @@ constexpr double UNIT_TEST_EFFORT_HOURS = 2.0;
 
 std::string dalToString(DesignAssuranceLevel dal) {
     switch (dal) {
-        case DesignAssuranceLevel::A: return "DAL A";
-        case DesignAssuranceLevel::B: return "DAL B";
-        case DesignAssuranceLevel::C: return "DAL C";
-        case DesignAssuranceLevel::D: return "DAL D";
-        case DesignAssuranceLevel::E: return "DAL E";
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
         default: return "Unknown";
     }
 }
@@ -270,8 +270,8 @@ std::vector<AffectedRequirement> ChangeImpactAnalysisTool::analyzeRequirementsIm
                 affected.requirement_type = req_opt->type;
                 affected.dal_level = req_opt->dal;
                 affected.status =
-                    affected.dal_level == DesignAssuranceLevel::A ? "REQUIRES_REVERIFICATION" :
-                    affected.dal_level == DesignAssuranceLevel::B ? "REVERIFICATION_RECOMMENDED" :
+                    affected.dal_level == DesignAssuranceLevel::DAL_A ? "REQUIRES_REVERIFICATION" :
+                    affected.dal_level == DesignAssuranceLevel::DAL_B ? "REVERIFICATION_RECOMMENDED" :
                     "REVIEW_RECOMMENDED";
             }
         }
@@ -287,13 +287,13 @@ std::vector<AffectedRequirement> ChangeImpactAnalysisTool::analyzeRequirementsIm
         }
 
         affected.requires_reverification = has_safety_critical_change ||
-            affected.dal_level == DesignAssuranceLevel::A ||
-            affected.dal_level == DesignAssuranceLevel::B;
+            affected.dal_level == DesignAssuranceLevel::DAL_A ||
+            affected.dal_level == DesignAssuranceLevel::DAL_B;
 
         if (affected.requires_reverification) {
             affected.reverification_level =
-                affected.dal_level == DesignAssuranceLevel::A ? ReverificationLevel::FULL_REGRESSION :
-                affected.dal_level == DesignAssuranceLevel::B ? ReverificationLevel::SYSTEM_TEST :
+                affected.dal_level == DesignAssuranceLevel::DAL_A ? ReverificationLevel::FULL_REGRESSION :
+                affected.dal_level == DesignAssuranceLevel::DAL_B ? ReverificationLevel::SYSTEM_TEST :
                 ReverificationLevel::INTEGRATION_TEST;
         } else {
             affected.reverification_level = ReverificationLevel::UNIT_TEST;
@@ -397,7 +397,7 @@ std::vector<AffectedArtifact> ChangeImpactAnalysisTool::analyzeArtifactImpact() 
         if (change.is_safety_critical) {
             has_safety_critical = true;
         }
-        if (change.dal_level == DesignAssuranceLevel::A) {
+        if (change.dal_level == DesignAssuranceLevel::DAL_A) {
             has_dal_a = true;
         }
     }
@@ -502,8 +502,8 @@ ReverificationScope ChangeImpactAnalysisTool::determineReverificationScope() {
     }
 
     for (const auto& req : pImpl_->affected_requirements) {
-        if (req.dal_level == DesignAssuranceLevel::A ||
-            req.dal_level == DesignAssuranceLevel::B) {
+        if (req.dal_level == DesignAssuranceLevel::DAL_A ||
+            req.dal_level == DesignAssuranceLevel::DAL_B) {
             scope.structural_coverage_required = true;
         }
     }
@@ -580,8 +580,8 @@ ImpactAnalysisSummary ChangeImpactAnalysisTool::performFullAnalysis() {
 
     summary.certification_impact =
         summary.safety_critical_changes > 0 ||
-        summary.changes_by_dal[DesignAssuranceLevel::A] > 0 ||
-        summary.changes_by_dal[DesignAssuranceLevel::B] > 0;
+        summary.changes_by_dal[DesignAssuranceLevel::DAL_A] > 0 ||
+        summary.changes_by_dal[DesignAssuranceLevel::DAL_B] > 0;
 
     if (summary.safety_critical_changes > 0) {
         std::stringstream finding;
@@ -692,7 +692,7 @@ DesignAssuranceLevel ChangeImpactAnalysisTool::getChangeDALLevel(
             return change.dal_level;
         }
     }
-    return DesignAssuranceLevel::D;
+    return DesignAssuranceLevel::DAL_D;
 }
 
 std::vector<std::string> ChangeImpactAnalysisTool::validateChangeCompliance(
@@ -722,8 +722,8 @@ std::vector<std::string> ChangeImpactAnalysisTool::validateChangeCompliance(
         issues.push_back("CR-SW-07: Safety-critical code lacks requirement traceability");
     }
 
-    if (target_change->dal_level == DesignAssuranceLevel::A ||
-        target_change->dal_level == DesignAssuranceLevel::B) {
+    if (target_change->dal_level == DesignAssuranceLevel::DAL_A ||
+        target_change->dal_level == DesignAssuranceLevel::DAL_B) {
 
         auto tests = findTestsForFunction(target_change->function_name);
         if (tests.empty()) {
@@ -805,7 +805,7 @@ StatusCode ChangeImpactAnalysisTool::generateReport(
     const std::string& output_path, ReportFormat format) const {
 
     if (!pImpl_->analysis_complete) {
-        return StatusCode::NOT_READY;
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     std::string content;
@@ -847,7 +847,7 @@ StatusCode ChangeImpactAnalysisTool::generateDO178CAssessment(
     const std::string& output_path) const {
 
     if (!pImpl_->analysis_complete) {
-        return StatusCode::NOT_READY;
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     std::stringstream html;
@@ -922,8 +922,8 @@ StatusCode ChangeImpactAnalysisTool::generateDO178CAssessment(
     html << "<tr><th>Requirement ID</th><th>DAL</th><th>Type</th><th>Re-verification</th></tr>\n";
 
     for (const auto& req : pImpl_->affected_requirements) {
-        std::string dal_class = req.dal_level == DesignAssuranceLevel::A ? "dal-a" :
-                               req.dal_level == DesignAssuranceLevel::B ? "dal-b" : "";
+        std::string dal_class = req.dal_level == DesignAssuranceLevel::DAL_A ? "dal-a" :
+                               req.dal_level == DesignAssuranceLevel::DAL_B ? "dal-b" : "";
         html << "<tr><td>" << req.requirement_id << "</td>"
              << "<td class='" << dal_class << "'>" << dalToString(req.dal_level) << "</td>"
              << "<td>" << requirementTypeToString(req.requirement_type) << "</td>"
@@ -986,7 +986,7 @@ StatusCode ChangeImpactAnalysisTool::generateRequirementsImpactMatrix(
     const std::string& output_path) const {
 
     if (!pImpl_->analysis_complete) {
-        return StatusCode::NOT_READY;
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     std::stringstream html;
@@ -1040,7 +1040,7 @@ StatusCode ChangeImpactAnalysisTool::generateTestImpactMatrix(
     const std::string& output_path) const {
 
     if (!pImpl_->analysis_complete) {
-        return StatusCode::NOT_READY;
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     std::stringstream html;
@@ -1099,7 +1099,7 @@ StatusCode ChangeImpactAnalysisTool::generateReverificationPlan(
     const std::string& output_path) const {
 
     if (!pImpl_->analysis_complete) {
-        return StatusCode::NOT_READY;
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     std::stringstream html;
@@ -1219,7 +1219,7 @@ StatusCode ChangeImpactAnalysisTool::generateCertificationPackage(
     const std::string& output_directory) const {
 
     if (!pImpl_->analysis_complete) {
-        return StatusCode::NOT_READY;
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     std::filesystem::create_directories(output_directory);
@@ -1403,18 +1403,18 @@ DesignAssuranceLevel ChangeImpactAnalysisTool::determineCodeDAL(
         lower_path.find("flight_control") != std::string::npos ||
         lower_path.find("fep") != std::string::npos ||
         lower_path.find("stall_protection") != std::string::npos) {
-        return DesignAssuranceLevel::A;
+        return DesignAssuranceLevel::DAL_A;
     }
 
     if (lower_path.find("mode_manager") != std::string::npos ||
         lower_path.find("autopilot") != std::string::npos ||
         lower_path.find("sensor") != std::string::npos) {
-        return DesignAssuranceLevel::B;
+        return DesignAssuranceLevel::DAL_B;
     }
 
     if (lower_path.find("display") != std::string::npos ||
         lower_path.find("interface") != std::string::npos) {
-        return DesignAssuranceLevel::C;
+        return DesignAssuranceLevel::DAL_C;
     }
 
     return pImpl_->config.target_dal;
@@ -1518,7 +1518,7 @@ ReverificationLevel ChangeImpactAnalysisTool::calculateReverificationLevel(
     bool has_safety_critical = false;
 
     for (const auto& change : pImpl_->code_changes) {
-        if (change.dal_level == DesignAssuranceLevel::A) {
+        if (change.dal_level == DesignAssuranceLevel::DAL_A) {
             has_dal_a = true;
         }
         if (change.is_safety_critical) {
@@ -1694,7 +1694,7 @@ std::string ChangeImpactAnalysisTool::generateJSONReport() const {
     summary["certification_impact"] = pImpl_->summary.certification_impact;
     root["summary"] = summary;
 
-    Json::Value changes(Json::arrayValue);
+    Json::Value changes (Json::arrayValue);
     for (const auto& change : pImpl_->code_changes) {
         Json::Value c;
         c["change_id"] = change.change_id;
@@ -1709,7 +1709,7 @@ std::string ChangeImpactAnalysisTool::generateJSONReport() const {
     }
     root["code_changes"] = changes;
 
-    Json::Value requirements(Json::arrayValue);
+    Json::Value requirements (Json::arrayValue);
     for (const auto& req : pImpl_->affected_requirements) {
         Json::Value r;
         r["requirement_id"] = req.requirement_id;
@@ -1722,7 +1722,7 @@ std::string ChangeImpactAnalysisTool::generateJSONReport() const {
     }
     root["affected_requirements"] = requirements;
 
-    Json::Value tests(Json::arrayValue);
+    Json::Value tests (Json::arrayValue);
     for (const auto& test : pImpl_->affected_tests) {
         Json::Value t;
         t["test_id"] = test.test_id;
@@ -1912,7 +1912,7 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createDALAConfig(
     config.project_root = project_root;
     config.source_directory = project_root + "/src";
     config.test_directory = project_root + "/test";
-    config.target_dal = DesignAssuranceLevel::A;
+    config.target_dal = DesignAssuranceLevel::DAL_A;
     config.use_git_integration = true;
     config.strict_traceability = true;
     config.include_derived_requirements = true;
@@ -1922,11 +1922,11 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createDALAConfig(
     config.safety_critical_markers = {"fcc", "fep", "stall_protection", "actuator"};
 
     config.component_dal_map = {
-        {"flight_control_computer", DesignAssuranceLevel::A},
-        {"flight_envelope_protection", DesignAssuranceLevel::A},
-        {"stall_protection", DesignAssuranceLevel::A},
-        {"sensor_interface", DesignAssuranceLevel::B},
-        {"mode_manager", DesignAssuranceLevel::B}
+        {"flight_control_computer", DesignAssuranceLevel::DAL_A},
+        {"flight_envelope_protection", DesignAssuranceLevel::DAL_A},
+        {"stall_protection", DesignAssuranceLevel::DAL_A},
+        {"sensor_interface", DesignAssuranceLevel::DAL_B},
+        {"mode_manager", DesignAssuranceLevel::DAL_B}
     };
 
     return config;
@@ -1936,7 +1936,7 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createDALBConfig(
     const std::string& project_root) {
 
     ChangeImpactAnalysisConfig config = createDALAConfig(project_root);
-    config.target_dal = DesignAssuranceLevel::B;
+    config.target_dal = DesignAssuranceLevel::DAL_B;
     config.strict_traceability = false;
     config.cross_reference_timing = false;
 
@@ -1950,7 +1950,7 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createQuickConfig(
     config.project_root = project_root;
     config.source_directory = project_root + "/src";
     config.test_directory = project_root + "/test";
-    config.target_dal = DesignAssuranceLevel::D;
+    config.target_dal = DesignAssuranceLevel::DAL_D;
     config.use_git_integration = true;
     config.strict_traceability = false;
     config.include_derived_requirements = false;
@@ -1962,7 +1962,7 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createQuickConfig(
 
 ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createFCCConfig() {
     ChangeImpactAnalysisConfig config;
-    config.target_dal = DesignAssuranceLevel::A;
+    config.target_dal = DesignAssuranceLevel::DAL_A;
     config.strict_traceability = true;
     config.include_derived_requirements = true;
     config.analyze_indirect_impacts = true;
@@ -1971,10 +1971,10 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createFCCConfig() {
     config.safety_critical_markers = {"fcc", "flight_control", "control_law", "actuator"};
 
     config.component_dal_map = {
-        {"flight_control_computer", DesignAssuranceLevel::A},
-        {"control_law", DesignAssuranceLevel::A},
-        {"actuator_interface", DesignAssuranceLevel::A},
-        {"redundancy_manager", DesignAssuranceLevel::A}
+        {"flight_control_computer", DesignAssuranceLevel::DAL_A},
+        {"control_law", DesignAssuranceLevel::DAL_A},
+        {"actuator_interface", DesignAssuranceLevel::DAL_A},
+        {"redundancy_manager", DesignAssuranceLevel::DAL_A}
     };
 
     return config;
@@ -1982,7 +1982,7 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createFCCConfig() {
 
 ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createFEPConfig() {
     ChangeImpactAnalysisConfig config;
-    config.target_dal = DesignAssuranceLevel::A;
+    config.target_dal = DesignAssuranceLevel::DAL_A;
     config.strict_traceability = true;
     config.include_derived_requirements = true;
     config.analyze_indirect_impacts = true;
@@ -1991,10 +1991,10 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createFEPConfig() {
     config.safety_critical_markers = {"fep", "envelope", "protection", "limit"};
 
     config.component_dal_map = {
-        {"flight_envelope_protection", DesignAssuranceLevel::A},
-        {"speed_protection", DesignAssuranceLevel::A},
-        {"angle_protection", DesignAssuranceLevel::A},
-        {"bank_protection", DesignAssuranceLevel::A}
+        {"flight_envelope_protection", DesignAssuranceLevel::DAL_A},
+        {"speed_protection", DesignAssuranceLevel::DAL_A},
+        {"angle_protection", DesignAssuranceLevel::DAL_A},
+        {"bank_protection", DesignAssuranceLevel::DAL_A}
     };
 
     return config;
@@ -2002,7 +2002,7 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createFEPConfig() {
 
 ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createStallProtectionConfig() {
     ChangeImpactAnalysisConfig config;
-    config.target_dal = DesignAssuranceLevel::A;
+    config.target_dal = DesignAssuranceLevel::DAL_A;
     config.strict_traceability = true;
     config.include_derived_requirements = true;
     config.analyze_indirect_impacts = true;
@@ -2011,10 +2011,10 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createStallProtectionCon
     config.safety_critical_markers = {"stall", "aoa", "stick_shaker", "stick_pusher"};
 
     config.component_dal_map = {
-        {"stall_protection", DesignAssuranceLevel::A},
-        {"aoa_monitor", DesignAssuranceLevel::A},
-        {"stick_shaker", DesignAssuranceLevel::A},
-        {"stick_pusher", DesignAssuranceLevel::A}
+        {"stall_protection", DesignAssuranceLevel::DAL_A},
+        {"aoa_monitor", DesignAssuranceLevel::DAL_A},
+        {"stick_shaker", DesignAssuranceLevel::DAL_A},
+        {"stick_pusher", DesignAssuranceLevel::DAL_A}
     };
 
     return config;
@@ -2022,7 +2022,7 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createStallProtectionCon
 
 ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createSensorInterfaceConfig() {
     ChangeImpactAnalysisConfig config;
-    config.target_dal = DesignAssuranceLevel::B;
+    config.target_dal = DesignAssuranceLevel::DAL_B;
     config.strict_traceability = true;
     config.include_derived_requirements = true;
     config.analyze_indirect_impacts = true;
@@ -2031,10 +2031,10 @@ ChangeImpactAnalysisConfig ChangeImpactAnalysisFactory::createSensorInterfaceCon
     config.safety_critical_markers = {"sensor", "fusion", "validation"};
 
     config.component_dal_map = {
-        {"sensor_interface", DesignAssuranceLevel::B},
-        {"sensor_fusion", DesignAssuranceLevel::B},
-        {"data_validation", DesignAssuranceLevel::B},
-        {"redundancy", DesignAssuranceLevel::B}
+        {"sensor_interface", DesignAssuranceLevel::DAL_B},
+        {"sensor_fusion", DesignAssuranceLevel::DAL_B},
+        {"data_validation", DesignAssuranceLevel::DAL_B},
+        {"redundancy", DesignAssuranceLevel::DAL_B}
     };
 
     return config;

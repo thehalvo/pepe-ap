@@ -2,13 +2,15 @@
 #define SENSOR_DATA_COORDINATOR_H
 
 #include "cross_system_coordination_framework.h"
-#include "sensor_fusion_interface.h"
+#include "sps_sensor_fusion_interface.h"
 #include <memory>
 #include <map>
 #include <vector>
 #include <chrono>
 
 namespace ap {
+
+class ISensorDataProvider;
 
 /**
  * @brief Sensor arbitration method
@@ -67,7 +69,7 @@ struct SensorConflict {
  */
 class SensorDataCoordinator : public ISystemCoordinator {
 public:
-    explicit SensorDataCoordinator(std::shared_ptr<SensorFusionManager> fusion_mgr);
+    explicit SensorDataCoordinator(std::shared_ptr<DataFusionManager> fusion_mgr);
 
     std::string getSystemId() const override { return "SENSOR_COORD"; }
 
@@ -90,7 +92,7 @@ public:
     }
 
 private:
-    std::shared_ptr<SensorFusionManager> fusion_mgr_;
+    std::shared_ptr<DataFusionManager> fusion_mgr_;
     mutable std::mutex state_mutex_;
 };
 
@@ -116,21 +118,27 @@ public:
      * @brief Configuration
      */
     struct Configuration {
-        // Arbitration settings
         std::map<std::string, SensorArbitrationMethod> sensor_methods;
-        double max_sensor_deviation_percent = 5.0;
-        double outlier_threshold_sigma = 3.0;
-        bool enable_drift_compensation = true;
-        bool enable_predictive_fusion = true;
+        double max_sensor_deviation_percent;
+        double outlier_threshold_sigma;
+        bool enable_drift_compensation;
+        bool enable_predictive_fusion;
+        std::chrono::milliseconds max_sensor_age;
+        std::chrono::milliseconds synchronization_window;
+        double min_confidence_threshold;
+        double max_noise_threshold;
+        size_t min_valid_sources;
 
-        // Timing settings
-        std::chrono::milliseconds max_sensor_age{100};
-        std::chrono::milliseconds synchronization_window{20};
-
-        // Quality thresholds
-        double min_confidence_threshold = 0.7;
-        double max_noise_threshold = 0.1;
-        size_t min_valid_sources = 2;
+        Configuration()
+            : max_sensor_deviation_percent(5.0)
+            , outlier_threshold_sigma(3.0)
+            , enable_drift_compensation(true)
+            , enable_predictive_fusion(true)
+            , max_sensor_age(100)
+            , synchronization_window(20)
+            , min_confidence_threshold(0.7)
+            , max_noise_threshold(0.1)
+            , min_valid_sources(2) {}
     };
 
     /**
@@ -140,7 +148,7 @@ public:
      */
     SensorDataCoordinationModule(
         std::shared_ptr<CrossSystemCoordinationFramework> framework,
-        const Configuration& config = Configuration{});
+        const Configuration& config = Configuration());
 
     /**
      * @brief Initialize the module

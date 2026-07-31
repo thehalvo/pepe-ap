@@ -14,11 +14,14 @@ static constexpr float SEA_LEVEL_PRESSURE_PA = 101325.0f;  // Pa
 static constexpr float SEA_LEVEL_TEMP_K = 288.15f;         // K
 static constexpr float TEMP_LAPSE_RATE = 0.0065f;          // K/m
 
+FrozenPitotPhysicsValidator::FrozenPitotPhysicsValidator()
+    : params_() {}
+
 FrozenPitotPhysicsValidator::FrozenPitotPhysicsValidator(const AircraftParameters& params)
     : params_(params) {}
 
 FrozenPitotPhysicsValidator::ValidationResult FrozenPitotPhysicsValidator::validate(
-    const AircraftState& state, const AirDataMeasurements& air_data) {
+    const ap::AircraftState& state, const AirDataMeasurements& air_data) {
 
     ValidationResult result;
 
@@ -78,7 +81,7 @@ FrozenPitotPhysicsValidator::ValidationResult FrozenPitotPhysicsValidator::valid
 }
 
 bool FrozenPitotPhysicsValidator::checkFrozenPitotSignature(
-    const AircraftState& state,
+    const ap::AircraftState& state,
     const AirDataMeasurements& air_data,
     float& anomaly_score) {
 
@@ -103,7 +106,7 @@ bool FrozenPitotPhysicsValidator::checkFrozenPitotSignature(
     float energy_error = 0.0f;
     if (!validateEnergyConservation(state, air_data, energy_error)) {
         // Specific pattern for frozen pitot: energy appears to increase in climb
-        if (state.vertical_speed_ft_min > 100 && energy_error > 0) {
+        if (state.vertical_speed > 100 && energy_error > 0) {
             anomaly_score += 0.25f;
             anomaly_count++;
         }
@@ -141,7 +144,7 @@ bool FrozenPitotPhysicsValidator::checkFrozenPitotSignature(
 }
 
 bool FrozenPitotPhysicsValidator::validateEnergyConservation(
-    const AircraftState& state,
+    const ap::AircraftState& state,
     const AirDataMeasurements& air_data,
     float& error_magnitude) {
 
@@ -176,8 +179,8 @@ bool FrozenPitotPhysicsValidator::validateEnergyConservation(
     float thrust_n = drag_n;
 
     // For climbing/descending flight, add component for altitude change
-    if (std::abs(state.vertical_speed_ft_min) > 50) {
-        float vertical_speed_ms = state.vertical_speed_ft_min * 0.00508f;
+    if (std::abs(state.vertical_speed) > 50) {
+        float vertical_speed_ms = state.vertical_speed * 0.00508f;
         float climb_power = weight_n * vertical_speed_ms;
         thrust_n = drag_n + climb_power / velocity_ms;
     }
@@ -187,8 +190,8 @@ bool FrozenPitotPhysicsValidator::validateEnergyConservation(
 
     // Actual energy rate (would need time history for accurate calculation)
     // For now, estimate from vertical speed and acceleration
-    float vertical_speed_ms = state.vertical_speed_ft_min * 0.00508f;
-    float energy_rate_actual = velocity_ms * state.longitudinal_accel_g * G_ACCEL +
+    float vertical_speed_ms = state.vertical_speed * 0.00508f;
+    float energy_rate_actual = velocity_ms * state.nx * G_ACCEL +
                               G_ACCEL * vertical_speed_ms;
 
     // Compare
@@ -200,7 +203,7 @@ bool FrozenPitotPhysicsValidator::validateEnergyConservation(
 }
 
 bool FrozenPitotPhysicsValidator::validateLiftEquation(
-    const AircraftState& state,
+    const ap::AircraftState& state,
     const AirDataMeasurements& air_data,
     float& cl_calculated) {
 
@@ -212,7 +215,7 @@ bool FrozenPitotPhysicsValidator::validateLiftEquation(
     float weight_n = params_.mass_kg * G_ACCEL;
 
     // Account for bank angle
-    float bank_rad = state.roll_angle_deg * M_PI / 180.0f;
+    float bank_rad = state.attitude.roll * M_PI / 180.0f;
     float required_lift_n = weight_n / std::cos(bank_rad);
 
     // Account for g-loading
@@ -233,7 +236,7 @@ bool FrozenPitotPhysicsValidator::validateLiftEquation(
 }
 
 bool FrozenPitotPhysicsValidator::validateDragPolar(
-    const AircraftState& state,
+    const ap::AircraftState& state,
     const AirDataMeasurements& air_data,
     float cl_calculated) {
 
@@ -257,8 +260,8 @@ bool FrozenPitotPhysicsValidator::validateDragPolar(
     // In steady flight, thrust should approximately equal drag
     // Allow for climb/descent
     float thrust_for_climb = 0;
-    if (std::abs(state.vertical_speed_ft_min) > 50) {
-        float vertical_speed_ms = state.vertical_speed_ft_min * 0.00508f;
+    if (std::abs(state.vertical_speed) > 50) {
+        float vertical_speed_ms = state.vertical_speed * 0.00508f;
         float weight_n = params_.mass_kg * G_ACCEL;
         thrust_for_climb = weight_n * vertical_speed_ms / velocity_ms;
     }
@@ -270,7 +273,7 @@ bool FrozenPitotPhysicsValidator::validateDragPolar(
 }
 
 bool FrozenPitotPhysicsValidator::validatePowerRequired(
-    const AircraftState& state,
+    const ap::AircraftState& state,
     const AirDataMeasurements& air_data) {
 
     float velocity_ms = air_data.true_airspeed_kts * 0.514444f;
@@ -291,8 +294,8 @@ bool FrozenPitotPhysicsValidator::validatePowerRequired(
     float power_required_w = drag_n * velocity_ms;
 
     // Add power for climb
-    if (state.vertical_speed_ft_min > 50) {
-        float vertical_speed_ms = state.vertical_speed_ft_min * 0.00508f;
+    if (state.vertical_speed > 50) {
+        float vertical_speed_ms = state.vertical_speed * 0.00508f;
         power_required_w += weight_n * vertical_speed_ms;
     }
 
@@ -433,7 +436,7 @@ float FrozenPitotPhysicsValidator::calculateThrustAvailable(float altitude_ft, f
 FrozenPitotTrendAnalyzer::FrozenPitotTrendAnalyzer() {}
 
 FrozenPitotTrendAnalyzer::TrendResult FrozenPitotTrendAnalyzer::analyzeTrends(
-    const std::vector<AircraftState>& state_history,
+    const std::vector<ap::AircraftState>& state_history,
     const std::vector<AirDataMeasurements>& air_data_history) {
 
     TrendResult result;
@@ -529,7 +532,7 @@ float FrozenPitotTrendAnalyzer::calculateGradient(
 }
 
 float FrozenPitotTrendAnalyzer::detectEnergyAnomaly(
-    const std::vector<AircraftState>& states,
+    const std::vector<ap::AircraftState>& states,
     const std::vector<AirDataMeasurements>& air_data) const {
 
     if (states.size() < 2) return 0;
@@ -552,7 +555,7 @@ float FrozenPitotTrendAnalyzer::detectEnergyAnomaly(
 
         // Expected energy rate based on thrust/drag (simplified)
         // In level flight with no acceleration, should be near zero
-        float expected_rate = states[i].longitudinal_accel_g * G_ACCEL *
+        float expected_rate = states[i].nx * G_ACCEL *
                              (v1_ms + v2_ms) / 2.0f;
 
         float violation = std::abs(energy_rate - expected_rate);

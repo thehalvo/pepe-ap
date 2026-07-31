@@ -8,9 +8,9 @@ target_link_libraries(advanced_environmental_test
     ap_sensor_interfaces_data_fusion
     ap_flight_envelope_protection
     ap_stall_protection
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     pthread
 )
 

@@ -26,6 +26,8 @@
 namespace autopilot {
 namespace gpws {
 
+using NauticalMiles = double;
+
 /**
  * @brief TAWS alert types
  * 

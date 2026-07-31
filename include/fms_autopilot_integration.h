@@ -4,12 +4,13 @@
 #include "ap_types.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
-#include "autopilot_flight_director.h"
 #include <memory>
 #include <mutex>
 #include <atomic>
 
 namespace ap {
+
+class AutopilotFlightDirector;
 
 /**
  * @brief FMS data validity status
@@ -68,7 +69,7 @@ class FMSAutopilotIntegration {
 public:
     FMSAutopilotIntegration(
         std::shared_ptr<FMSInterface> fms,
-        std::shared_ptr<NavigationDatabase> nav_db);
+        std::shared_ptr<NavigationDatabaseManager> nav_db);
     ~FMSAutopilotIntegration();
 
     /**
@@ -216,9 +217,37 @@ private:
         double fms_altitude,
         double current_altitude) const;
 
+    /**
+     * @brief Compute great circle distance between two positions
+     * @param pos1 First position
+     * @param pos2 Second position
+     * @return Distance in nautical miles
+     */
+    double computeDistance(const Position& pos1, const Position& pos2) const;
+
+    /**
+     * @brief Compute bearing from one position to another
+     * @param from_pos Starting position
+     * @param to_pos Destination position
+     * @return Bearing in degrees (0 to 360)
+     */
+    double computeBearing(const Position& from_pos, const Position& to_pos) const;
+
+    /**
+     * @brief Compute cross track error from a flight path leg
+     * @param aircraft_pos Current aircraft position
+     * @param leg_start Start of flight path leg
+     * @param leg_end End of flight path leg
+     * @return Cross track error in nautical miles (positive = right of track)
+     */
+    double computeCrossTrackError(
+        const Position& aircraft_pos,
+        const Position& leg_start,
+        const Position& leg_end) const;
+
     // FMS and navigation database interfaces
     std::shared_ptr<FMSInterface> fms_interface_;
-    std::shared_ptr<NavigationDatabase> nav_database_;
+    std::shared_ptr<NavigationDatabaseManager> nav_database_;
     
     // State tracking
     FMSDataValidity fms_validity_;

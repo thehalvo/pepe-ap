@@ -2,6 +2,7 @@
 #define MODE_COMMAND_STRUCTURE_H
 
 #include "ap_types.h"
+#include "fms_interface.h"
 #include <chrono>
 #include <string>
 #include <optional>

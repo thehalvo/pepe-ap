@@ -169,19 +169,19 @@ private:
     };
     
     /**
-     * @brief Calculate nose-up command magnitude
+     * @brief Calculate nose up command magnitude
      */
     double calculateNoseUpCommand(
         const AircraftState& state,
         const ControlCommands& original,
-        const ControlCommands& protected);
-    
+        const ControlCommands& protected_cmds);
+
     /**
      * @brief Check if protection was applied
      */
     bool isProtectionApplied(
         const ControlCommands& original,
-        const ControlCommands& protected);
+        const ControlCommands& protected_cmds);
     
     /**
      * @brief Add result to verification history

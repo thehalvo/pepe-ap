@@ -240,8 +240,8 @@ void WCETToolIntegration::generateDO178CReport(
     
     report << "DO-178C WCET Analysis Report\n";
     report << "============================\n\n";
-    report << "Generated: " << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now())), "%Y-%m-%d %H:%M:%S") << "\n\n";
+    auto gen_time = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    report << "Generated: " << std::put_time(std::localtime(&gen_time), "%Y-%m-%d %H:%M:%S") << "\n\n";
     
     report << "Processor Model: " << processor_model_.processor_name << "\n";
     report << "Clock Frequency: " << processor_model_.clock_frequency_mhz << " MHz\n\n";

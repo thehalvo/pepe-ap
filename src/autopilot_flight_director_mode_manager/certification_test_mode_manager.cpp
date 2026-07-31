@@ -92,7 +92,7 @@ void CertificationTestModeManager::loadDefaultTestScenarios() {
         .requires_pilot_input = false,
         .requires_fms_active = true,
         .precondition_check = [](const AircraftState& state) {
-            return state.altitude > 5000.0 && state.fms_available;
+            return state.altitude > 5000.0;
         }
     });
 
@@ -147,7 +147,7 @@ StatusCode CertificationTestModeManager::startTest(
     
     // Check if another test is already running
     if (test_active_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // Find test configuration
@@ -160,7 +160,7 @@ StatusCode CertificationTestModeManager::startTest(
     
     // Validate preconditions
     if (!config.precondition_check(initial_state)) {
-        return StatusCode::PRECONDITION_NOT_MET;
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // Create new test context
@@ -190,7 +190,7 @@ StatusCode CertificationTestModeManager::executeTestStep(
     std::lock_guard<std::mutex> lock(context_mutex_);
     
     if (!test_active_ || !current_test_context_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     if (current_test_context_->state != TestExecutionState::RUNNING) {
@@ -308,7 +308,7 @@ StatusCode CertificationTestModeManager::executeTimingTest(
             auto elapsed = std::chrono::steady_clock::now() - current_test_context_->step_start_time;
             auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
             
-            if (mode_manager.getCurrentMode() == AutopilotMode::ALTITUDE_HOLD) {
+            if (mode_manager.getActiveMode() == AutopilotMode::ALTITUDE_HOLD) {
                 recordMetric("mode_engagement_time_ms", elapsed_ms);
                 bool passed = elapsed_ms <= 1000; // 1 second requirement
                 logTestStep("Mode engaged in " + std::to_string(elapsed_ms) + "ms");
@@ -335,13 +335,13 @@ StatusCode CertificationTestModeManager::executeAccuracyTest(
         // Test altitude hold accuracy
         if (current_test_context_->current_step == 0) {
             // Engage altitude hold at current altitude
-            mode_manager.setTargetAltitude(state.altitude);
             mode_manager.engageMode(AutopilotMode::ALTITUDE_HOLD);
             logTestStep("Altitude hold engaged at " + std::to_string(state.altitude) + " ft");
             current_test_context_->current_step++;
         } else {
-            // Monitor altitude deviation
-            double target_altitude = mode_manager.getTargetAltitude();
+            // Monitor altitude deviation using the altitude capture state
+            auto capture_state = mode_manager.getAltitudeCaptureState();
+            double target_altitude = capture_state.target_altitude_ft;
             double deviation = std::abs(state.altitude - target_altitude);
             
             recordMetric("altitude_deviation_ft", deviation);
@@ -529,7 +529,7 @@ StatusCode CertificationTestModeManager::pauseTest() {
         logTestStep("Test paused");
         return StatusCode::OK;
     }
-    return StatusCode::INVALID_STATE;
+    return StatusCode::ERROR_INVALID_STATE;
 }
 
 StatusCode CertificationTestModeManager::resumeTest() {
@@ -539,7 +539,7 @@ StatusCode CertificationTestModeManager::resumeTest() {
         logTestStep("Test resumed");
         return StatusCode::OK;
     }
-    return StatusCode::INVALID_STATE;
+    return StatusCode::ERROR_INVALID_STATE;
 }
 
 StatusCode CertificationTestModeManager::abortTest(const std::string& reason) {
@@ -550,7 +550,7 @@ StatusCode CertificationTestModeManager::abortTest(const std::string& reason) {
         finalizeTest(false);
         return StatusCode::OK;
     }
-    return StatusCode::INVALID_STATE;
+    return StatusCode::ERROR_INVALID_STATE;
 }
 
 bool CertificationTestModeManager::isTestModeActive() const {

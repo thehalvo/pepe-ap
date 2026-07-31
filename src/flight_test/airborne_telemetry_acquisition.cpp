@@ -334,7 +334,7 @@ StatusCode AirborneTelemetryAcquisition::registerParameter(const TelemetryParame
 StatusCode AirborneTelemetryAcquisition::getLatestFrame(TelemetryFrame& frame) const {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     if (frame_buffer_.empty()) {
-        return StatusCode::NO_DATA;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     frame = latest_frame_;
     return StatusCode::SUCCESS;
@@ -405,12 +405,12 @@ StatusCode AirborneTelemetryAcquisition::exportData(const std::string& filepath,
     std::lock_guard<std::mutex> lock(frame_mutex_);
 
     if (frame_buffer_.empty()) {
-        return StatusCode::NO_DATA;
+        return StatusCode::ERROR_NOT_FOUND;
     }
 
     std::ofstream file(filepath);
     if (!file.is_open()) {
-        return StatusCode::IO_ERROR;
+        return StatusCode::FILE_ERROR;
     }
 
     if (format == "csv") {
@@ -457,7 +457,7 @@ StatusCode AirborneTelemetryAcquisition::exportData(const std::string& filepath,
 StatusCode AirborneTelemetryAcquisition::generateQualityReport(const std::string& filepath) const {
     std::ofstream file(filepath);
     if (!file.is_open()) {
-        return StatusCode::IO_ERROR;
+        return StatusCode::FILE_ERROR;
     }
 
     auto stats = getStatistics();
@@ -532,7 +532,7 @@ StatusCode AirborneTelemetryAcquisition::performBuiltInTest() {
     }
 
     healthy_.store(all_channels_ok);
-    return all_channels_ok ? StatusCode::SUCCESS : StatusCode::HARDWARE_FAILURE;
+    return all_channels_ok ? StatusCode::SUCCESS : StatusCode::ERROR_HARDWARE_FAILURE;
 }
 
 bool AirborneTelemetryAcquisition::isHealthy() const {

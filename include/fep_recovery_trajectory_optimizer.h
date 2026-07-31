@@ -3,7 +3,6 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
-#include "flight_envelope_protection.h"
 #include <vector>
 #include <memory>
 #include <functional>
@@ -11,6 +10,9 @@
 #include <map>
 
 namespace ap {
+
+enum class LimitType;
+struct EnvelopeLimit;
 
 /**
  * @brief Recovery trajectory waypoint

@@ -121,8 +121,8 @@ std::vector<AccuracyValidationResult> UnifiedSensorAccuracyValidator::validateAl
             reference_data->attitude.pitch
         ));
         results.push_back(validateHeadingAccuracy(
-            sensor_data.attitude.yaw_deg,
-            reference_data->attitude.yaw_deg
+            sensor_data.attitude.yaw,
+            reference_data->attitude.yaw
         ));
     }
 

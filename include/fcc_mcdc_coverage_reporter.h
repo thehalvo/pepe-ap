@@ -19,6 +19,7 @@
 
 #include "ap_types.h"
 #include "certification.h"
+#include "automated_certification_report_builder.h"
 #include <chrono>
 #include <map>
 #include <vector>
@@ -216,7 +217,7 @@ public:
      * @brief Get certification evidence for MC/DC coverage
      * @return Certification evidence
      */
-    CertificationEvidence getCertificationEvidence() const;
+    certification::CertificationEvidence getCertificationEvidence() const;
 
 private:
     // Coverage data storage

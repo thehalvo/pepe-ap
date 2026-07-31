@@ -69,8 +69,8 @@ struct CacheAccessTimingBound {
 
     MemoryAccessClassification classification;
 
-    std::chrono::nanoseconds best_case_time;   // BCET contribution
-    std::chrono::nanoseconds worst_case_time;  // WCET contribution
+    std::chrono::microseconds best_case_time;   // BCET contribution
+    std::chrono::microseconds worst_case_time;  // WCET contribution
 
     CacheTimingContribution primary_contribution;
     std::vector<CacheTimingContribution> secondary_contributions;
@@ -87,9 +87,9 @@ struct PathCacheTimingResult {
     std::vector<std::string> basic_blocks;
 
     // Timing bounds
-    std::chrono::nanoseconds cache_wcet_contribution;
-    std::chrono::nanoseconds cache_bcet_contribution;
-    std::chrono::nanoseconds cache_average_contribution;
+    std::chrono::microseconds cache_wcet_contribution;
+    std::chrono::microseconds cache_bcet_contribution;
+    std::chrono::microseconds cache_average_contribution;
 
     // Cache state analysis
     size_t total_accesses;
@@ -98,7 +98,7 @@ struct PathCacheTimingResult {
     size_t unclassified_accesses;
 
     // Per-cache level breakdown
-    std::map<CacheType, std::chrono::nanoseconds> per_level_wcet;
+    std::map<CacheType, std::chrono::microseconds> per_level_wcet;
     std::map<CacheType, double> per_level_hit_rate;
 
     // Access classification breakdown
@@ -121,9 +121,9 @@ struct CRPDAnalysisResult {
     std::string preempting_task;
 
     // CRPD bounds
-    std::chrono::nanoseconds crpd_upper_bound;    // Worst case CRPD
-    std::chrono::nanoseconds crpd_lower_bound;    // Best case CRPD
-    std::chrono::nanoseconds crpd_typical;        // Expected CRPD
+    std::chrono::microseconds crpd_upper_bound;    // Worst case CRPD
+    std::chrono::microseconds crpd_lower_bound;    // Best case CRPD
+    std::chrono::microseconds crpd_typical;        // Expected CRPD
 
     // Useful Cache Block (UCB) analysis
     size_t ucb_count;                              // Cache blocks useful to preempted task
@@ -137,10 +137,10 @@ struct CRPDAnalysisResult {
     size_t rucb_count;                             // UCBs that survive preemption
 
     // Per-preemption-point analysis
-    std::map<std::string, std::chrono::nanoseconds> per_point_crpd;
+    std::map<std::string, std::chrono::microseconds> per_point_crpd;
 
     // Multi-level cache CRPD
-    std::map<CacheType, std::chrono::nanoseconds> per_level_crpd;
+    std::map<CacheType, std::chrono::microseconds> per_level_crpd;
 
     // Analysis confidence
     double analysis_confidence;
@@ -156,8 +156,8 @@ struct TaskCacheTimingProfile {
     std::chrono::microseconds deadline;
 
     // Cache timing bounds for the task
-    std::chrono::nanoseconds cache_wcet_contribution;
-    std::chrono::nanoseconds cache_bcet_contribution;
+    std::chrono::microseconds cache_wcet_contribution;
+    std::chrono::microseconds cache_bcet_contribution;
 
     // Working set analysis
     size_t instruction_working_set_bytes;
@@ -169,7 +169,7 @@ struct TaskCacheTimingProfile {
 
     // Preemption analysis
     std::map<std::string, CRPDAnalysisResult> crpd_by_preempting_task;
-    std::chrono::nanoseconds max_crpd;
+    std::chrono::microseconds max_crpd;
 
     // Path analysis results
     std::vector<PathCacheTimingResult> path_results;
@@ -189,8 +189,8 @@ struct CacheTimingCertificationEvidence {
     CacheAnalysisDAL dal;
 
     // Analysis results
-    std::chrono::nanoseconds proven_cache_wcet_bound;
-    std::chrono::nanoseconds measured_cache_wcet_max;
+    std::chrono::microseconds proven_cache_wcet_bound;
+    std::chrono::microseconds measured_cache_wcet_max;
     double safety_margin;  // proven_bound / measured_max
 
     // Coverage
@@ -221,23 +221,23 @@ struct MultiCoreCacheInterference {
     // Shared cache contention
     struct SharedCacheContention {
         CacheType cache_level;
-        std::chrono::nanoseconds max_contention_delay;
-        std::chrono::nanoseconds avg_contention_delay;
+        std::chrono::microseconds max_contention_delay;
+        std::chrono::microseconds avg_contention_delay;
         double contention_probability;
         std::vector<std::string> contending_tasks;
     };
     std::vector<SharedCacheContention> shared_cache_contention;
 
     // Memory bus contention
-    std::chrono::nanoseconds max_bus_contention;
+    std::chrono::microseconds max_bus_contention;
     double bus_utilization;
 
     // Cache coherence overhead
-    std::chrono::nanoseconds max_coherence_delay;
+    std::chrono::microseconds max_coherence_delay;
     size_t invalidation_count;
 
     // Total multi-core overhead
-    std::chrono::nanoseconds total_multicore_wcet_overhead;
+    std::chrono::microseconds total_multicore_wcet_overhead;
 };
 
 /**
@@ -363,7 +363,7 @@ public:
      * @param path_results Results from path analysis
      * @return Total cache WCET contribution in nanoseconds
      */
-    std::chrono::nanoseconds computeCacheWCETContribution(
+    std::chrono::microseconds computeCacheWCETContribution(
         const std::vector<PathCacheTimingResult>& path_results);
 
     // =========================================================================
@@ -409,7 +409,7 @@ public:
      * @param task_profile Task cache timing profile
      * @return Maximum CRPD across all potential preempting tasks
      */
-    std::chrono::nanoseconds computeMaxCRPD(
+    std::chrono::microseconds computeMaxCRPD(
         const TaskCacheTimingProfile& task_profile);
 
     // =========================================================================
@@ -430,7 +430,7 @@ public:
      * @param contending_tasks Tasks that may contend for shared cache
      * @return Maximum contention delay
      */
-    std::chrono::nanoseconds computeSharedCacheContention(
+    std::chrono::microseconds computeSharedCacheContention(
         const std::string& task_name,
         const std::vector<std::string>& contending_tasks);
 
@@ -450,15 +450,15 @@ public:
         uint32_t iteration_count;
 
         // First iteration (cold cache)
-        std::chrono::nanoseconds first_iteration_cache_time;
+        std::chrono::microseconds first_iteration_cache_time;
         size_t first_iteration_misses;
 
         // Steady state (warm cache)
-        std::chrono::nanoseconds steady_state_cache_time;
+        std::chrono::microseconds steady_state_cache_time;
         size_t steady_state_misses_per_iteration;
 
         // Total loop cache timing
-        std::chrono::nanoseconds total_cache_wcet;
+        std::chrono::microseconds total_cache_wcet;
 
         // Working set analysis
         size_t loop_working_set_bytes;
@@ -567,8 +567,8 @@ public:
      */
     struct FCCTimingVerificationResult {
         bool requirement_met;
-        std::chrono::nanoseconds cache_contribution;
-        std::chrono::nanoseconds available_cache_budget;
+        std::chrono::microseconds cache_contribution;
+        std::chrono::microseconds available_cache_budget;
         double margin_percentage;
         std::string evidence_summary;
     };
@@ -613,7 +613,7 @@ public:
      * @param function_name Function name
      * @return Pair of (BCET, WCET) cache timing contributions
      */
-    std::pair<std::chrono::nanoseconds, std::chrono::nanoseconds>
+    std::pair<std::chrono::microseconds, std::chrono::microseconds>
     getCacheTimingBounds(const std::string& function_name);
 
     /**
@@ -631,7 +631,7 @@ private:
     std::unique_ptr<Impl> impl_;
 
     // Internal analysis helpers
-    std::chrono::nanoseconds computeAccessTiming(
+    std::chrono::microseconds computeAccessTiming(
         const MemoryAccessPattern& access,
         MemoryAccessClassification classification) const;
 
@@ -656,10 +656,10 @@ private:
         uintptr_t new_address,
         const CacheConfiguration& config);
 
-    std::chrono::nanoseconds computeWriteBufferDelay(
+    std::chrono::microseconds computeWriteBufferDelay(
         const std::vector<MemoryAccessPattern>& write_sequence) const;
 
-    std::chrono::nanoseconds computeTLBMissPenalty(
+    std::chrono::microseconds computeTLBMissPenalty(
         const std::vector<MemoryAccessPattern>& access_sequence) const;
 };
 

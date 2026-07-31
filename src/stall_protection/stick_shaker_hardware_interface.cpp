@@ -98,14 +98,14 @@ public:
             if (!initializeVibrationMotors()) {
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Failed to initialize vibration motors");
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             // Initialize vibration sensors
             if (!initializeVibrationSensors()) {
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Failed to initialize vibration sensors");
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             // Configure safety limits
@@ -127,7 +127,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (!enabled_) {
-            return StatusCode::NOT_ENABLED;
+            return StatusCode::NOT_ACTIVE;
         }
 
         auto command_time = std::chrono::steady_clock::now();
@@ -211,7 +211,7 @@ public:
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Motor control test failed");
                 fault_code_ = 0x1001;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             // Test 2: Vibration sensor test
@@ -219,7 +219,7 @@ public:
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Vibration sensor test failed");
                 fault_code_ = 0x1002;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             // Test 3: Frequency response test
@@ -227,7 +227,7 @@ public:
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Frequency response test failed");
                 fault_code_ = 0x1004;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             // Test 4: Safety interlock test
@@ -235,7 +235,7 @@ public:
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Safety interlock test failed");
                 fault_code_ = 0x1008;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             self_test_passed_ = true;
@@ -266,7 +266,7 @@ public:
         if (enable && health_status_ == ActuatorHealth::FAILED) {
             AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                         "Cannot enable stick shaker - actuator failed");
-            return StatusCode::HARDWARE_FAILURE;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         enabled_ = enable;
@@ -339,7 +339,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (!enabled_) {
-            return StatusCode::NOT_ENABLED;
+            return StatusCode::NOT_ACTIVE;
         }
 
         // Validate parameters

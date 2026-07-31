@@ -830,8 +830,8 @@ SensorFaultScenarioFactory::createDO178CTestSuite() {
 // Helper function for creating fault configs
 //=============================================================================
 
-static SensorFaultConfig createSensorFaultConfig(SensorFaultPattern pattern,
-                                               FaultSeverity severity) {
+SensorFaultConfig createSensorFaultConfig(SensorFaultPattern pattern,
+                                          FaultSeverity severity) {
     SensorFaultConfig config;
     config.pattern = pattern;
     config.severity = severity;

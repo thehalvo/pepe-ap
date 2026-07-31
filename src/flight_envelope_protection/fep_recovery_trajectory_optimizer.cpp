@@ -1,4 +1,5 @@
 #include "fep_recovery_trajectory_optimizer.h"
+#include "flight_envelope_protection.h"
 #include "logger.h"
 #include <algorithm>
 #include <cmath>
@@ -62,7 +63,7 @@ StatusCode FEPRecoveryTrajectoryOptimizer::initialize() {
     max_computation_time_ = std::chrono::microseconds(0);
     has_previous_trajectory_ = false;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                 "FEP Recovery Trajectory Optimizer initialized");
 
     return StatusCode::OK;
@@ -118,7 +119,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::computeOptimalTrajectory(
 
     // If no feasible trajectory found, use conservative fallback
     if (!optimal_trajectory.feasible) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "No optimal trajectory found, using conservative fallback");
         optimal_trajectory = generateConservativeRecovery(scenario);
     }
@@ -166,7 +167,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::computeOptimalTrajectory(
     if (computation_time > std::chrono::milliseconds(200)) {
         timing_violations_++;
         statistics_["timing_violations"]++;
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "Recovery trajectory optimization exceeded 200ms: " +
                       std::to_string(computation_time.count()) + "us");
     }
@@ -381,7 +382,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateAggressiveRecovery(
 
         // Throttle adjustment for energy management
         double speed_error = target.airspeed - current.airspeed;
-        commands.throttle = std::clamp(current.throttle + speed_error * 0.02, 0.0, 1.0);
+        commands.throttle = std::clamp((current.thrust_setting_pct / 100.0) + speed_error * 0.02, 0.0, 1.0);
 
         waypoint.required_commands = commands;
 
@@ -467,7 +468,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateConservativeRecovery(
 
         // Conservative throttle adjustment
         double speed_error = target.airspeed - current.airspeed;
-        commands.throttle = std::clamp(current.throttle + speed_error * 0.01, 0.0, 1.0);
+        commands.throttle = std::clamp((current.thrust_setting_pct / 100.0) + speed_error * 0.01, 0.0, 1.0);
 
         waypoint.required_commands = commands;
 
@@ -554,7 +555,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateBalancedRecovery(
 
         // Balanced throttle adjustment
         double speed_error = target.airspeed - current.airspeed;
-        commands.throttle = std::clamp(current.throttle + speed_error * 0.015, 0.0, 1.0);
+        commands.throttle = std::clamp((current.thrust_setting_pct / 100.0) + speed_error * 0.015, 0.0, 1.0);
 
         waypoint.required_commands = commands;
 
@@ -656,11 +657,11 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateEnergyOptimalRecovery
 
         // Throttle management for energy
         if (energy_deficit > 0.15) {
-            commands.throttle = std::min(1.0, current.throttle + 0.05);
+            commands.throttle = std::min(1.0, (current.thrust_setting_pct / 100.0) + 0.05);
         } else if (energy_deficit < -0.15) {
-            commands.throttle = std::max(0.0, current.throttle - 0.02);
+            commands.throttle = std::max(0.0, (current.thrust_setting_pct / 100.0) - 0.02);
         } else {
-            commands.throttle = current.throttle;
+            commands.throttle = (current.thrust_setting_pct / 100.0);
         }
 
         waypoint.required_commands = commands;
@@ -754,10 +755,10 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateMinAltitudeLossRecove
 
         // Increase throttle to support pitch up
         if (vertical_speed < 0.0) {
-            commands.throttle = std::min(1.0, current.throttle + 0.1);
+            commands.throttle = std::min(1.0, (current.thrust_setting_pct / 100.0) + 0.1);
         } else {
             double speed_error = target.airspeed - current.airspeed;
-            commands.throttle = std::clamp(current.throttle + speed_error * 0.02, 0.0, 1.0);
+            commands.throttle = std::clamp((current.thrust_setting_pct / 100.0) + speed_error * 0.02, 0.0, 1.0);
         }
 
         waypoint.required_commands = commands;
@@ -1035,7 +1036,7 @@ AircraftState FEPRecoveryTrajectoryOptimizer::propagateDynamics(
     next.angle_of_attack = (next.attitude.pitch * DEG_TO_RAD - flight_path_angle) * RAD_TO_DEG;
 
     // Throttle tracking
-    next.throttle = commands.throttle;
+    next.thrust_setting_pct = commands.throttle * 100.0;
 
     return next;
 }
@@ -1057,7 +1058,7 @@ ControlCommands FEPRecoveryTrajectoryOptimizer::calculateRequiredControls(
 
     // Throttle control
     double speed_error = target_state.airspeed - current_state.airspeed;
-    commands.throttle = std::clamp(current_state.throttle + speed_error * 0.01, 0.0, 1.0);
+    commands.throttle = std::clamp((current_state.thrust_setting_pct / 100.0) + speed_error * 0.01, 0.0, 1.0);
 
     commands.rudder = 0.0;  // Coordinated turn assumed
 

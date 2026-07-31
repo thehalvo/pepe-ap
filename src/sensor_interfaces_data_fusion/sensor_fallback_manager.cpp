@@ -1,6 +1,7 @@
 #include "sensor_fallback_manager.h"
 #include "logger.h"
 #include "subsystem_errors.h"
+#include "certification.h"
 #include <algorithm>
 #include <cmath>
 
@@ -308,7 +309,7 @@ void SensorFallbackManager::reportSensorFailure(const std::string& sensor_id,
     }
 }
 
-FallbackStatus SensorFallbackManager::getFallbackStatus(const std::string& sensor_type) const {
+SensorFallbackManager::FallbackStatus SensorFallbackManager::getFallbackStatus(const std::string& sensor_type) const {
     std::lock_guard<std::mutex> lock(mutex_);
     
     auto it = active_fallbacks_.find(sensor_type);
@@ -327,12 +328,12 @@ FallbackStatus SensorFallbackManager::getFallbackStatus(const std::string& senso
     return status;
 }
 
-std::unordered_map<std::string, FallbackStatus> SensorFallbackManager::getAllFallbackStatus() const {
+std::unordered_map<std::string, SensorFallbackManager::FallbackStatus> SensorFallbackManager::getAllFallbackStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return active_fallbacks_;
 }
 
-SensorHealthMetrics SensorFallbackManager::getSensorHealth(const std::string& sensor_id) const {
+SensorFallbackManager::SensorHealthMetrics SensorFallbackManager::getSensorHealth(const std::string& sensor_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     
     auto it = sensor_health_.find(sensor_id);
@@ -404,7 +405,7 @@ SensorFallbackManager::FallbackStatistics SensorFallbackManager::getStatistics()
     return statistics_;
 }
 
-FailureMode SensorFallbackManager::detectFailureMode(const SensorData& sensor_data,
+SensorFallbackManager::FailureMode SensorFallbackManager::detectFailureMode(const SensorData& sensor_data,
                                                     const std::string& sensor_id) {
     AP_REQUIREMENT_TRACE("FR-SIF-06", "System shall flag invalid or spurious sensor data including frozen pitot tube conditions");
 
@@ -511,7 +512,7 @@ FailureMode SensorFallbackManager::detectFailureMode(const SensorData& sensor_da
     return FailureMode::NO_FAILURE;
 }
 
-std::pair<DataSourceType, std::string> SensorFallbackManager::selectDataSource(
+std::pair<SensorFallbackManager::DataSourceType, std::string> SensorFallbackManager::selectDataSource(
     const std::string& sensor_type,
     const std::vector<SensorData>& all_sensor_data) {
     

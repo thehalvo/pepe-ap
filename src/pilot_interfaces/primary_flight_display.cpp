@@ -58,6 +58,7 @@ void PrimaryFlightDisplay::setConfiguration(const PFDConfiguration& config) {
 }
 
 void PrimaryFlightDisplay::update(double dt) {
+    (void)dt;
     if (test_pattern_active_) {
         return; // Don't update data during test pattern
     }
@@ -246,7 +247,7 @@ void PrimaryFlightDisplay::updatePrimaryData() {
     display_data_.altitude.baro_setting = sensor_data.air_data.barometric_setting;
     
     // Validate data
-    display_data_.status.data_valid = validateAttitudeData() && 
+    display_data_.status.data_valid = validateAttitude() &&
                                      validateAirspeedData() && 
                                      validateAltitudeData();
 }
@@ -296,18 +297,20 @@ void PrimaryFlightDisplay::updateWarningsAndLimits() {
     
     std::lock_guard<std::mutex> lock(data_mutex_);
     
-    // Get FEP status
-    const FEPStatus& fep_status = fep_->getStatus();
-    display_data_.warnings.envelope_protection_active = fep_status.protection_active;
-    display_data_.warnings.max_bank_angle = fep_status.bank_limit;
-    display_data_.warnings.min_pitch = fep_status.pitch_min;
-    display_data_.warnings.max_pitch = fep_status.pitch_max;
-    
-    // Check warning conditions
-    display_data_.warnings.stall_warning = fep_status.stall_warning_active;
-    display_data_.warnings.overspeed_warning = fep_status.overspeed_warning_active;
-    display_data_.warnings.bank_angle_warning = 
-        std::abs(display_data_.attitude.roll) > (fep_status.bank_limit - 5.0f);
+    // Get FEP protection status for envelope limits
+    auto fep_status = fep_->getProtectionStatus(ap::FlightEnvelopeProtection::LimitType::BANK_ANGLE);
+    display_data_.warnings.envelope_protection_active = fep_status.is_active;
+    display_data_.warnings.max_bank_angle = 30.0f;
+    display_data_.warnings.min_pitch = -15.0f;
+    display_data_.warnings.max_pitch = 30.0f;
+
+    // Check warning conditions using protection status
+    auto stall_status = fep_->getProtectionStatus(ap::FlightEnvelopeProtection::LimitType::STALL);
+    auto speed_status = fep_->getProtectionStatus(ap::FlightEnvelopeProtection::LimitType::OVERSPEED);
+    display_data_.warnings.stall_warning = stall_status.is_active;
+    display_data_.warnings.overspeed_warning = speed_status.is_active;
+    display_data_.warnings.bank_angle_warning =
+        std::abs(display_data_.attitude.roll) > 25.0f;
 }
 
 float PrimaryFlightDisplay::calculateSpeedTrend() const {
@@ -428,7 +431,7 @@ bool PrimaryFlightDisplay::shouldUpdate(uint32_t& last_update_ms, uint8_t target
     return false;
 }
 
-bool PrimaryFlightDisplay::validateAttitudeData() const {
+bool PrimaryFlightDisplay::validateap::Attitude() const {
     return display_data_.attitude.pitch >= -90.0f && 
            display_data_.attitude.pitch <= 90.0f &&
            display_data_.attitude.roll >= -180.0f && 

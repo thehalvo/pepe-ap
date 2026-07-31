@@ -29,7 +29,8 @@ StatusCode FEPBankAngleAccuracyValidator::initialize() {
 
     StatusCode status = flight_dynamics_model_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize flight dynamics model for bank angle validation");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to initialize flight dynamics model for bank angle validation");
         return status;
     }
 
@@ -40,8 +41,9 @@ StatusCode FEPBankAngleAccuracyValidator::initialize() {
     validation_active_ = true;
     dal_a_certified_ = true;
 
-    LOG_INFO("FEP Bank Angle Accuracy Validator initialized with plus or minus "
-             << bank_angle_accuracy_requirement_ << " degree requirement per PR-FEP-04");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "FEP Bank Angle Accuracy Validator initialized with plus or minus " +
+                std::to_string(bank_angle_accuracy_requirement_) + " degree requirement per PR-FEP-04");
 
     return StatusCode::OK;
 }
@@ -105,7 +107,8 @@ BankAngleValidationResult FEPBankAngleAccuracyValidator::validateBankAngleContro
 
         bank_angle_violations_.push_back(violation);
 
-        LOG_ERROR("PR-FEP-04 bank angle accuracy violation: " << error_msg.str());
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "PR-FEP-04 bank angle accuracy violation: " + error_msg.str());
     }
 
     addToHistory(result);
@@ -240,7 +243,8 @@ bool FEPBankAngleAccuracyValidator::generateCertificationReport(
 
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open certification report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to open certification report file: " + filepath);
         return false;
     }
 
@@ -356,7 +360,8 @@ bool FEPBankAngleAccuracyValidator::generateCertificationReport(
     }
 
     report.close();
-    LOG_INFO("Bank angle accuracy certification report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Bank angle accuracy certification report generated: " + filepath);
 
     return true;
 }
@@ -375,7 +380,7 @@ std::string FEPBankAngleAccuracyValidator::formatTimestamp(
     auto now_steady = std::chrono::steady_clock::now();
     auto now_system = std::chrono::system_clock::now();
     auto duration = tp - now_steady;
-    auto system_tp = now_system + duration;
+    auto system_tp = now_system + std::chrono::duration_cast<std::chrono::microseconds>(duration);
 
     auto time_t = std::chrono::system_clock::to_time_t(system_tp);
     std::stringstream ss;

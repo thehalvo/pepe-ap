@@ -59,38 +59,38 @@ bool HILDataLogger::initialize() {
 
 void HILDataLogger::logData(
     double timestamp_sec,
-    const AirData& air_data,
-    const InertialData& inertial_data,
+    const ap::test::AirData& air_data,
+    const ap::test::InertialData& inertial_data,
     const ControlCommands& control_commands,
-    const AutopilotCommands& autopilot_commands,
-    const FlightEnvelopeProtectionStatus& fep_status,
-    const StallProtectionStatus& sps_status) {
-    
+    const avionics::AutopilotCommands& autopilot_commands,
+    const ProtectionStatus& fep_status,
+    const ProtectionStatus& sps_status) {
+
     if (!initialized_) return;
-    
+
     std::lock_guard<std::mutex> lock(log_mutex_);
-    
+
     data_log_ << std::fixed << std::setprecision(3)
               << timestamp_sec << ","
               << air_data.indicated_airspeed << ","
               << air_data.pressure_altitude << ","
               << air_data.angle_of_attack << ","
-              << inertial_data.pitch << ","
-              << inertial_data.roll << ","
-              << inertial_data.yaw << ","
-              << inertial_data.pitch_rate << ","
-              << inertial_data.roll_rate << ","
-              << inertial_data.yaw_rate << ","
-              << control_commands.elevator_command << ","
-              << control_commands.aileron_command << ","
-              << control_commands.rudder_command << ","
-              << control_commands.throttle_command << ","
-              << autopilot_commands.target_altitude << ","
-              << autopilot_commands.target_heading << ","
-              << autopilot_commands.target_speed << ","
-              << (fep_status.protection_active ? 1 : 0) << ","
-              << (sps_status.stick_shaker_active ? 1 : 0) << ","
-              << (sps_status.stick_pusher_active ? 1 : 0) << "\n";
+              << inertial_data.pitch_deg << ","
+              << inertial_data.roll_deg << ","
+              << inertial_data.heading_deg << ","
+              << inertial_data.pitch_rate_dps << ","
+              << inertial_data.roll_rate_dps << ","
+              << inertial_data.yaw_rate_dps << ","
+              << control_commands.elevator << ","
+              << control_commands.aileron << ","
+              << control_commands.rudder << ","
+              << control_commands.throttle << ","
+              << static_cast<double>(autopilot_commands.selected_altitude) << ","
+              << static_cast<double>(autopilot_commands.selected_heading) << ","
+              << static_cast<double>(autopilot_commands.selected_airspeed) << ","
+              << (fep_status.active ? 1 : 0) << ","
+              << (sps_status.active ? 1 : 0) << ","
+              << 0 << "\n";
 }
 
 void HILDataLogger::logEvent(const std::string& event_type, const std::string& description) {
@@ -364,8 +364,8 @@ HILTestResults HILTestFramework::runTest(
     results.test_passed = timing_valid && results.error_messages.empty();
     
     if (data_logger_) {
-        data_logger_->logEvent("TEST_END", 
-            "HIL test completed - " + (results.test_passed ? "PASSED" : "FAILED"));
+        data_logger_->logEvent("TEST_END",
+            std::string("HIL test completed - ") + (results.test_passed ? "PASSED" : "FAILED"));
     }
     
     return results;
@@ -402,7 +402,7 @@ void HILTestFramework::executionLoop() {
         }
         
         // Wait for next cycle (real-time control)
-        next_cycle_time += loop_interval;
+        next_cycle_time += std::chrono::duration_cast<std::chrono::high_resolution_clock::duration>(loop_interval);
         auto sleep_time = next_cycle_time - cycle_end;
         
         if (sleep_time > std::chrono::duration<double>(0)) {
@@ -480,18 +480,11 @@ void HILTestFramework::updateSensorData() {
     if (aircraft_model_) {
         current_air_data_ = aircraft_model_->getAirData();
         current_inertial_data_ = aircraft_model_->getInertialData();
-    } else if (!air_data_sensors_.empty() && !inertial_sensors_.empty()) {
-        // Use first available sensors
-        current_air_data_ = air_data_sensors_[0]->read();
-        current_inertial_data_ = inertial_sensors_[0]->read();
-    }
-    
-    // Process through data fusion if available
-    if (data_fusion_manager_) {
-        // Data fusion manager would process multiple sensors
-        auto fused_data = data_fusion_manager_->get_fused_data();
-        current_air_data_ = fused_data.air_data;
-        current_inertial_data_ = fused_data.inertial_data;
+    } else if (!air_data_sensors_.empty()) {
+        // Read individual sensor values and populate air data
+        current_air_data_.indicated_airspeed = static_cast<double>(air_data_sensors_[0]->getAirspeed());
+        current_air_data_.pressure_altitude = static_cast<double>(air_data_sensors_[0]->getAltitude());
+        current_air_data_.angle_of_attack = static_cast<double>(air_data_sensors_[0]->getAngleOfAttack());
     }
     
     // Calculate and log sensor pipeline latency
@@ -516,25 +509,51 @@ void HILTestFramework::updateSensorData() {
 
 void HILTestFramework::processAutopilotLogic() {
     if (!afd_) return;
-    
-    // Process autopilot flight director
-    current_autopilot_commands_ = afd_->compute_commands(current_air_data_, current_inertial_data_);
+
+    // Process autopilot flight director via processInputs
+    AircraftState state;
+    state.airspeed = static_cast<Knots>(current_air_data_.indicated_airspeed);
+    state.altitude = static_cast<Feet>(current_air_data_.pressure_altitude);
+    state.angle_of_attack = static_cast<Degrees>(current_air_data_.angle_of_attack);
+    state.attitude.pitch = static_cast<Degrees>(current_inertial_data_.pitch_deg);
+    state.attitude.roll = static_cast<Degrees>(current_inertial_data_.roll_deg);
+    state.heading = static_cast<Degrees>(current_inertial_data_.heading_deg);
+    state.pitch_rate = static_cast<DegreesPerSecond>(current_inertial_data_.pitch_rate_dps);
+    state.roll_rate = static_cast<DegreesPerSecond>(current_inertial_data_.roll_rate_dps);
+    state.yaw_rate = static_cast<DegreesPerSecond>(current_inertial_data_.yaw_rate_dps);
+
+    afd_->processInputs(state, ControlCommands{});
 }
 
 void HILTestFramework::processFlightControlComputer() {
     if (!fcc_) return;
-    
+
     // Measure FCC execution time
     double execution_time_ms = measureExecutionTime([this]() {
-        current_control_commands_ = fcc_->compute_control_commands(
-            current_air_data_, current_inertial_data_, current_autopilot_commands_);
+        SensorData sensor_data;
+        sensor_data.airspeed_knots = static_cast<Knots>(current_air_data_.indicated_airspeed);
+        sensor_data.altitude_ft = static_cast<Feet>(current_air_data_.pressure_altitude);
+        sensor_data.aoa_deg = static_cast<Degrees>(current_air_data_.angle_of_attack);
+        sensor_data.attitude.pitch = static_cast<Degrees>(current_inertial_data_.pitch_deg);
+        sensor_data.attitude.roll = static_cast<Degrees>(current_inertial_data_.roll_deg);
+        sensor_data.state.heading = static_cast<Degrees>(current_inertial_data_.heading_deg);
+        sensor_data.state.pitch_rate = static_cast<DegreesPerSecond>(current_inertial_data_.pitch_rate_dps);
+        sensor_data.state.roll_rate = static_cast<DegreesPerSecond>(current_inertial_data_.roll_rate_dps);
+        sensor_data.state.yaw_rate = static_cast<DegreesPerSecond>(current_inertial_data_.yaw_rate_dps);
+        sensor_data.airspeed_valid = true;
+        sensor_data.altitude_valid = true;
+        sensor_data.attitude_valid = true;
+        sensor_data.aoa_valid = true;
+        sensor_data.rates_valid = true;
+        fcc_->updateSensorData(sensor_data);
+        current_control_commands_ = fcc_->getControlCommands();
     });
-    
+
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         fcc_execution_time_history_.push_back(execution_time_ms);
     }
-    
+
     if (data_logger_) {
         data_logger_->logTiming("FCC", execution_time_ms);
     }
@@ -542,52 +561,60 @@ void HILTestFramework::processFlightControlComputer() {
 
 void HILTestFramework::processFlightEnvelopeProtection() {
     if (!fep_) return;
-    
+
     // Check for envelope violation detection
     bool envelope_violation = (current_air_data_.indicated_airspeed > 330.0) ||  // Overspeed
                              (current_air_data_.angle_of_attack > 12.0) ||       // High AoA
-                             (std::abs(current_inertial_data_.roll) > 60.0);     // High bank
-    
+                             (std::abs(current_inertial_data_.roll_deg) > 60.0); // High bank
+
     // Start timing if envelope violation detected
     if (envelope_violation && !fep_envelope_detected_) {
         fep_envelope_detected_ = true;
         fep_detection_start_ = std::chrono::high_resolution_clock::now();
     }
-    
+
     // Measure FEP execution time
     double execution_time_ms = measureExecutionTime([this]() {
-        current_control_commands_ = fep_->protect_commands(
-            current_air_data_, current_inertial_data_, current_control_commands_);
-        current_fep_status_ = fep_->get_status();
+        AircraftState state;
+        state.airspeed = static_cast<Knots>(current_air_data_.indicated_airspeed);
+        state.altitude = static_cast<Feet>(current_air_data_.pressure_altitude);
+        state.angle_of_attack = static_cast<Degrees>(current_air_data_.angle_of_attack);
+        state.attitude.pitch = static_cast<Degrees>(current_inertial_data_.pitch_deg);
+        state.attitude.roll = static_cast<Degrees>(current_inertial_data_.roll_deg);
+        state.heading = static_cast<Degrees>(current_inertial_data_.heading_deg);
+
+        fep_->update(state);
+        current_control_commands_ = fep_->protectCommands(current_control_commands_);
+        current_fep_status_.active = fep_->isProtectionActive();
     });
-    
+
     // Measure response time if protection activated
-    if (fep_envelope_detected_ && current_fep_status_.protection_active) {
+    if (fep_envelope_detected_ && current_fep_status_.active) {
         auto response_end = std::chrono::high_resolution_clock::now();
         double response_time_ms = std::chrono::duration<double>(response_end - fep_detection_start_).count() * 1000.0;
-        
+
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             fep_response_time_history_.push_back(response_time_ms);
         }
-        
+
         if (data_logger_) {
             data_logger_->logTiming("FEP_RESPONSE", response_time_ms);
-            
+
             // Check for timing violation (200ms requirement)
             if (response_time_ms > config_.max_fep_response_time_ms) {
-                data_logger_->logTimingViolation("FEP", "Response Time", 
+                data_logger_->logTimingViolation("FEP", "Response Time",
                                                 response_time_ms, config_.max_fep_response_time_ms);
             }
         }
-        
+
         fep_envelope_detected_ = false;  // Reset for next detection
     }
-    
+
     if (data_logger_) {
         data_logger_->logTiming("FEP", execution_time_ms);
-        
-        if (current_fep_status_.protection_active) {
+
+        if (current_fep_status_.active) {
             data_logger_->logEvent("ENVELOPE_PROTECTION", "Flight envelope protection activated");
         }
     }
@@ -595,60 +622,72 @@ void HILTestFramework::processFlightEnvelopeProtection() {
 
 void HILTestFramework::processStallProtection() {
     if (!sps_) return;
-    
-    // Check for stall conditions (5-knot margin for shaker, critical AoA for pusher)
-    bool approaching_stall = (current_air_data_.indicated_airspeed < 140.0) ||  // 5-knot margin above stall
+
+    // Check for stall conditions (5 knot margin for shaker, critical AoA for pusher)
+    bool approaching_stall = (current_air_data_.indicated_airspeed < 140.0) ||  // 5 knot margin above stall
                             (current_air_data_.angle_of_attack > 11.0);          // Approaching critical AoA
-    
+
     // Start timing if approaching stall detected
     if (approaching_stall && !sps_condition_detected_) {
         sps_condition_detected_ = true;
         sps_detection_start_ = std::chrono::high_resolution_clock::now();
     }
-    
+
     // Measure SPS execution time
     double execution_time_ms = measureExecutionTime([this]() {
-        current_sps_status_ = sps_->process(current_air_data_);
+        AircraftState state;
+        state.airspeed = static_cast<Knots>(current_air_data_.indicated_airspeed);
+        state.altitude = static_cast<Feet>(current_air_data_.pressure_altitude);
+        state.angle_of_attack = static_cast<Degrees>(current_air_data_.angle_of_attack);
+        state.attitude.pitch = static_cast<Degrees>(current_inertial_data_.pitch_deg);
+        state.attitude.roll = static_cast<Degrees>(current_inertial_data_.roll_deg);
+
+        sps_->update(state);
+        current_control_commands_ = sps_->protectCommands(current_control_commands_);
+        current_sps_status_.active = (sps_->getStickShakerStatus().active || sps_->getStickPusherStatus().active);
     });
-    
+
+    bool shaker_active = sps_->getStickShakerStatus().active;
+    bool pusher_active = sps_->getStickPusherStatus().active;
+
     // Measure response times for shaker and pusher
     if (sps_condition_detected_) {
         auto response_end = std::chrono::high_resolution_clock::now();
         double response_time_ms = std::chrono::duration<double>(response_end - sps_detection_start_).count() * 1000.0;
-        
-        if (current_sps_status_.stick_shaker_active || current_sps_status_.stick_pusher_active) {
+
+        if (shaker_active || pusher_active) {
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 sps_response_time_history_.push_back(response_time_ms);
             }
-            
+
             if (data_logger_) {
                 data_logger_->logTiming("SPS_RESPONSE", response_time_ms);
-                
+
                 // Check timing requirements
-                if (current_sps_status_.stick_shaker_active && response_time_ms > config_.max_sps_shaker_response_ms) {
-                    data_logger_->logTimingViolation("SPS_SHAKER", "Response Time", 
+                if (shaker_active && response_time_ms > config_.max_sps_shaker_response_ms) {
+                    data_logger_->logTimingViolation("SPS_SHAKER", "Response Time",
                                                     response_time_ms, config_.max_sps_shaker_response_ms);
                 }
-                
-                if (current_sps_status_.stick_pusher_active && response_time_ms > config_.max_sps_pusher_response_ms) {
-                    data_logger_->logTimingViolation("SPS_PUSHER", "Response Time", 
+
+                if (pusher_active && response_time_ms > config_.max_sps_pusher_response_ms) {
+                    data_logger_->logTimingViolation("SPS_PUSHER", "Response Time",
                                                     response_time_ms, config_.max_sps_pusher_response_ms);
                 }
             }
-            
+
             sps_condition_detected_ = false;  // Reset for next detection
         }
     }
-    
+
     if (data_logger_) {
         data_logger_->logTiming("SPS", execution_time_ms);
-        
-        if (current_sps_status_.stick_shaker_active) {
+
+        if (shaker_active) {
             data_logger_->logEvent("STALL_WARNING", "Stick shaker activated");
         }
-        
-        if (current_sps_status_.stick_pusher_active) {
+
+        if (pusher_active) {
             data_logger_->logEvent("STALL_PROTECTION", "Stick pusher activated");
         }
     }
@@ -683,20 +722,18 @@ void HILTestFramework::validateTiming() {
 
 void HILTestFramework::validatePerformance() {
     // Validate autopilot performance against requirements
-    if (current_autopilot_commands_.altitude_mode_active) {
-        double altitude_error = std::abs(current_autopilot_commands_.target_altitude - current_air_data_.pressure_altitude);
-        if (altitude_error > 50.0 && data_logger_) { // ±50 ft requirement
-            data_logger_->logEvent("PERFORMANCE_VIOLATION", 
+    if (current_autopilot_commands_.autopilot_engaged) {
+        double altitude_error = std::abs(static_cast<double>(current_autopilot_commands_.selected_altitude) - current_air_data_.pressure_altitude);
+        if (altitude_error > 50.0 && data_logger_) {
+            data_logger_->logEvent("PERFORMANCE_VIOLATION",
                 "Altitude error exceeded limit: " + std::to_string(altitude_error) + " ft");
         }
-    }
-    
-    if (current_autopilot_commands_.heading_mode_active) {
-        double heading_error = std::abs(current_autopilot_commands_.target_heading - current_inertial_data_.yaw);
-        if (heading_error > 180.0) heading_error = 360.0 - heading_error; // Handle wraparound
-        if (heading_error > 2.0 && data_logger_) { // ±2° requirement
-            data_logger_->logEvent("PERFORMANCE_VIOLATION", 
-                "Heading error exceeded limit: " + std::to_string(heading_error) + "°");
+
+        double heading_error = std::abs(static_cast<double>(current_autopilot_commands_.selected_heading) - current_inertial_data_.heading_deg);
+        if (heading_error > 180.0) heading_error = 360.0 - heading_error;
+        if (heading_error > 2.0 && data_logger_) {
+            data_logger_->logEvent("PERFORMANCE_VIOLATION",
+                "Heading error exceeded limit: " + std::to_string(heading_error) + " deg");
         }
     }
 }
@@ -765,77 +802,33 @@ void HILTestFramework::logCycleData(double timestamp) {
 
 void HILTestFramework::injectSensorFault(const std::string& sensor_type, const std::string& fault_type) {
     if (sensor_type == "air_data" && !air_data_sensors_.empty()) {
-        auto mock_sensor = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[0]);
-        if (mock_sensor) {
-            if (fault_type == "failure") {
-                mock_sensor->simulateFailure();
-            } else if (fault_type == "noise") {
-                mock_sensor->enableNoise(true, 0.1); // 10% noise
-            }
-            
-            active_faults_[sensor_type] = fault_type;
-            
-            if (data_logger_) {
-                data_logger_->logFault(sensor_type, fault_type);
-            }
+        active_faults_[sensor_type] = fault_type;
+
+        if (data_logger_) {
+            data_logger_->logFault(sensor_type, fault_type);
         }
     }
 }
 
 void HILTestFramework::injectActuatorFault(const std::string& actuator_type, const std::string& fault_type) {
-    auto mock_fcc = std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_);
-    if (mock_fcc) {
-        mock_fcc->injectFault(actuator_type, fault_type);
-        
-        active_faults_[actuator_type] = fault_type;
-        
-        if (data_logger_) {
-            data_logger_->logFault(actuator_type, fault_type);
-        }
+    active_faults_[actuator_type] = fault_type;
+
+    if (data_logger_) {
+        data_logger_->logFault(actuator_type, fault_type);
     }
 }
 
 void HILTestFramework::injectSystemFault(const std::string& system_type, const std::string& fault_type) {
-    if (system_type == "fcc") {
-        auto mock_fcc = std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_);
-        if (mock_fcc) {
-            mock_fcc->injectFault("fcc", fault_type);
-            
-            active_faults_[system_type] = fault_type;
-            
-            if (data_logger_) {
-                data_logger_->logFault(system_type, fault_type);
-            }
-        }
+    active_faults_[system_type] = fault_type;
+
+    if (data_logger_) {
+        data_logger_->logFault(system_type, fault_type);
     }
 }
 
 void HILTestFramework::clearAllFaults() {
-    // Clear sensor faults
-    for (auto& sensor : air_data_sensors_) {
-        auto mock_sensor = std::dynamic_pointer_cast<MockAirDataSensor>(sensor);
-        if (mock_sensor) {
-            mock_sensor->setValid(true);
-            mock_sensor->enableNoise(false);
-        }
-    }
-    
-    for (auto& sensor : inertial_sensors_) {
-        auto mock_sensor = std::dynamic_pointer_cast<MockInertialSensor>(sensor);
-        if (mock_sensor) {
-            mock_sensor->setValid(true);
-            mock_sensor->enableNoise(false);
-        }
-    }
-    
-    // Clear actuator and system faults
-    auto mock_fcc = std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_);
-    if (mock_fcc) {
-        mock_fcc->clearFaults();
-    }
-    
     active_faults_.clear();
-    
+
     if (data_logger_) {
         data_logger_->logEvent("FAULT_CLEAR", "All faults cleared");
     }

@@ -50,7 +50,7 @@ public:
     virtual HALResult stop_data_acquisition() = 0;
     virtual bool is_acquiring_data() const = 0;
 
-    virtual HALResult read_sensor_data(SensorData& data) = 0;
+    virtual HALResult read_sensor_data(ap::SensorData& data) = 0;
     virtual HALResult read_raw_data(uint8_t* buffer, size_t size, size_t& bytes_read) = 0;
 
     // Read structured raw sensor data for hardware integration per IR-SIF-01, IR-SIF-02, IR-SIF-03

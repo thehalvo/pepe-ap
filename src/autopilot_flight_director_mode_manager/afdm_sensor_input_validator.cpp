@@ -26,6 +26,11 @@ namespace {
     }
 }
 
+AFDMSensorInputValidator::AFDMSensorInputValidator()
+    : config_()
+    , initialized_(false) {
+}
+
 AFDMSensorInputValidator::AFDMSensorInputValidator(const ValidationConfig& config)
     : config_(config)
     , initialized_(false) {

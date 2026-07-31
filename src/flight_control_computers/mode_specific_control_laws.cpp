@@ -185,7 +185,7 @@ double FlightPathAngleMode::execute(const AircraftState& state,
                                    double dt) {
     // Calculate current flight path angle
     // FPA = arctan(vertical_speed / ground_speed)
-    double ground_speed = state.groundspeed > 10.0 ? state.groundspeed : 10.0; // Prevent div by zero
+    double ground_speed = state.ground_speed > 10.0 ? state.ground_speed : 10.0; // Prevent div by zero
     current_fpa_ = std::atan2(state.vertical_speed, ground_speed * 1.68781) * 57.2958; // Convert to degrees
 
     // Calculate FPA error
@@ -450,7 +450,7 @@ double HeadingSelectMode::execute(const AircraftState& state,
 bool HeadingSelectMode::isValid(const AircraftState& state,
                                const ModeControlParameters& params) const {
     return state.airspeed > 60.0 &&
-           std::abs(state.pitch_angle) < 30.0;
+           std::abs(state.attitude.pitch) < 30.0;
 }
 
 void HeadingSelectMode::reset() {

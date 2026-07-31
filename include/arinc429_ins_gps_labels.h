@@ -45,8 +45,8 @@ namespace arinc429_ins_labels {
     constexpr uint8_t INS_BARO_CORRECTED_ALTITUDE = 0203;         // Label 203: Barometric Corrected Altitude
 
     // INS Velocity Labels
-    constexpr uint8_t INS_GROUND_SPEED = 0312;                    // Label 312: Ground Speed
-    constexpr uint8_t INS_TRACK_ANGLE_TRUE = 0313;                // Label 313: Track Angle True
+    constexpr uint8_t INS_GROUND_SPEED = 0361;                    // Label 361: Ground Speed
+    constexpr uint8_t INS_TRACK_ANGLE_TRUE = 0362;                // Label 362: Track Angle True
     constexpr uint8_t INS_TRACK_ANGLE_MAG = 0314;                 // Label 314: Track Angle Magnetic
     constexpr uint8_t INS_DRIFT_ANGLE = 0315;                     // Label 315: Drift Angle
     constexpr uint8_t INS_NORTH_SOUTH_VELOCITY = 0366;            // Label 366: North/South Velocity Component
@@ -508,7 +508,8 @@ public:
         std::string compliance_details;
     };
 
-    explicit ARINC429INSGPSAdapter(const Config& config = Config{});
+    ARINC429INSGPSAdapter();
+    explicit ARINC429INSGPSAdapter(const Config& config);
     ~ARINC429INSGPSAdapter();
 
     // Initialization
@@ -625,5 +626,3 @@ namespace arinc429_ins_gps_utils {
 }
 
 } // namespace ap
-
-#endif // ARINC429_INS_GPS_LABELS_H

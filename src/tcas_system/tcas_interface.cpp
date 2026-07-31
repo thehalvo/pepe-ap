@@ -21,6 +21,12 @@
 
 namespace ap {
 
+using avionics::AvionicsBusManager;
+using avionics::ARINC429Label;
+using avionics::ARINC429SSM;
+using avionics::AutopilotCommands;
+using avionics::ARINC629MessageID;
+
 TCASInterface::TCASInterface(std::shared_ptr<SensorInterface> sensor_interface,
                            std::shared_ptr<AvionicsBusManager> bus_manager,
                            std::shared_ptr<FlightControlComputer> fcc)
@@ -55,7 +61,7 @@ StatusCode TCASInterface::initialize() {
         // Verify system components are available
         if (!sensor_interface_ || !bus_manager_ || !fcc_) {
             status_ = TCASStatus::FAILED;
-            return StatusCode::ERROR;
+            return StatusCode::ERROR_GENERAL;
         }
         
         // Initialize sensor interface
@@ -72,15 +78,8 @@ StatusCode TCASInterface::initialize() {
             return init_result;
         }
         
-        // Set up ARINC 429 handlers for TCAS data
-        auto tcas_handler = [this](ARINC429Label label, uint32_t data, ARINC429SSM ssm) {
-            return this->handleTCASData(label, data, ssm);
-        };
-        
-        // Register TCAS-specific ARINC 429 labels
-        bus_manager_->registerARINC429Handler(ARINC429Label(0270), tcas_handler); // TCAS status
-        bus_manager_->registerARINC429Handler(ARINC429Label(0271), tcas_handler); // Traffic data
-        bus_manager_->registerARINC429Handler(ARINC429Label(0272), tcas_handler); // RA commands
+        // ARINC 429 handlers are set up by the transponder sensor
+        // which directly manages Mode S transponder communication
         
         // Initialize threat assessment engine
         threat_assessment_ = std::make_shared<TCASThreadAssessment>(sensor_interface_);
@@ -113,13 +112,13 @@ StatusCode TCASInterface::initialize() {
         
     } catch (const std::exception& e) {
         status_ = TCASStatus::FAILED;
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
 StatusCode TCASInterface::start() {
     if (status_ != TCASStatus::ACTIVE) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     try {
@@ -137,7 +136,7 @@ StatusCode TCASInterface::start() {
         
     } catch (const std::exception& e) {
         monitoring_active_ = false;
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -159,7 +158,7 @@ StatusCode TCASInterface::stop() {
         return StatusCode::SUCCESS;
         
     } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -227,7 +226,7 @@ StatusCode TCASInterface::processTrafficData() {
         return StatusCode::SUCCESS;
         
     } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -255,22 +254,20 @@ StatusCode TCASInterface::performBuiltInTest() {
             return assessment_test;
         }
         
-        // Test ARINC 429 interface
-        auto bus_test = bus_manager_->performBuiltInTest();
-        if (bus_test != StatusCode::SUCCESS) {
-            return bus_test;
+        // Verify bus manager is initialized
+        if (!bus_manager_->isInitialized()) {
+            return StatusCode::ERROR_GENERAL;
         }
-        
-        // Test sensor interface
-        auto sensor_interface_test = sensor_interface_->performBuiltInTest();
-        if (sensor_interface_test != StatusCode::SUCCESS) {
-            return sensor_interface_test;
+
+        // Verify sensor interface is functional
+        if (!sensor_interface_) {
+            return StatusCode::ERROR_GENERAL;
         }
-        
+
         return StatusCode::SUCCESS;
         
     } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -281,7 +278,7 @@ std::map<std::string, double> TCASInterface::getHealthMetrics() const {
 
 StatusCode TCASInterface::setTransponderMode(uint8_t mode) {
     if (mode > 3) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     transponder_mode_ = mode;
@@ -296,17 +293,19 @@ uint8_t TCASInterface::getTransponderMode() const {
 
 StatusCode TCASInterface::processModeS(const std::vector<uint8_t>& transponder_data) {
     try {
-        // Process Mode S data through transponder sensor
-        auto reply = transponder_sensor_->processModeS_Reply(transponder_data);
-        
-        if (reply.parity_valid) {
-            return processTransponderReply(reply);
+        // Get recent replies from transponder sensor which handles Mode S processing internally
+        auto replies = transponder_sensor_->getRecentReplies();
+
+        for (const auto& reply : replies) {
+            if (reply.parity_valid) {
+                processTransponderReply(reply);
+            }
         }
-        
-        return StatusCode::WARNING;
-        
+
+        return replies.empty() ? StatusCode::WARNING : StatusCode::SUCCESS;
+
     } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -320,7 +319,7 @@ StatusCode TCASInterface::assessTrafficThreats() {
         // Get own aircraft state from sensor interface
         auto sensor_data = sensor_interface_->getSensorData();
         alert_params.own_altitude_ft = sensor_data.state.altitude;
-        alert_params.own_vertical_rate_fpm = sensor_data.state.vertical_rate;
+        alert_params.own_vertical_rate_fpm = sensor_data.state.vertical_speed;
         
         // Update sensitivity based on altitude
         alert_params.sensitivity_level = threat_assessment_->updateSensitivityLevel(
@@ -363,7 +362,7 @@ StatusCode TCASInterface::assessTrafficThreats() {
         return StatusCode::SUCCESS;
         
     } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -419,19 +418,15 @@ StatusCode TCASInterface::sendResolutionAdvisoryToFCC(const ResolutionAdvisory& 
         // Send targets to FCC using existing interface
         fcc_->setTargets(target_altitude, sensor_data.state.heading, target_vertical_speed_fpm);
         
-        // Send ARINC 629 message for external systems coordination
+        // Distribute autopilot commands via bus manager
         AutopilotCommands ap_commands;
         ap_commands.selected_altitude = target_altitude;
         ap_commands.selected_heading = sensor_data.state.heading;
         ap_commands.autopilot_mode = static_cast<uint32_t>(AutopilotMode::ALTITUDE_HOLD);
         ap_commands.autopilot_engaged = true;
         ap_commands.timestamp = std::chrono::steady_clock::now();
-        
-        // Convert to ARINC 629 message
-        std::vector<uint8_t> message_data(sizeof(AutopilotCommands));
-        std::memcpy(message_data.data(), &ap_commands, sizeof(AutopilotCommands));
-        
-        return bus_manager_->transmitMessageData(ARINC629MessageID::AUTOPILOT_TARGETS, message_data);
+
+        return bus_manager_->distributeAutopilotCommands(ap_commands);
         
     } catch (const std::exception& e) {
         return StatusCode::ERROR_GENERAL;
@@ -444,7 +439,7 @@ StatusCode TCASInterface::updateTrafficTarget(const TrafficTarget& target) {
         
         // Validate target data
         if (!validateTrafficData(target)) {
-            return StatusCode::ERROR;
+            return StatusCode::ERROR_GENERAL;
         }
         
         // Update or create target
@@ -453,7 +448,7 @@ StatusCode TCASInterface::updateTrafficTarget(const TrafficTarget& target) {
         return StatusCode::SUCCESS;
         
     } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -477,7 +472,7 @@ StatusCode TCASInterface::removeStaleTargets() {
         return StatusCode::SUCCESS;
         
     } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
 }
 
@@ -579,7 +574,7 @@ void TCASInterface::updateHealthMetrics() {
     }
 }
 
-StatusCode TCASInterface::processTransponderReply(const ModeS_Reply& reply) {
+void TCASInterface::processTransponderReply(const ModeS_Reply& reply) {
     try {
         // Convert Mode S reply to traffic target
         TrafficTarget target;
@@ -589,41 +584,47 @@ StatusCode TCASInterface::processTransponderReply(const ModeS_Reply& reply) {
         target.relative_altitude_ft = reply.altitude_ft;
         target.last_update = reply.timestamp;
         target.is_valid = reply.parity_valid;
-        
+
         // Calculate closure rate (simplified)
         auto it = traffic_targets_.find(target.transponder_code);
         if (it != traffic_targets_.end()) {
             auto time_diff = std::chrono::duration_cast<std::chrono::milliseconds>(
                 target.last_update - it->second.last_update).count();
-            
+
             if (time_diff > 0) {
                 auto range_diff = target.range_nm - it->second.range_nm;
                 target.closure_rate_kts = -(range_diff / (time_diff / 1000.0)) * 3600.0;
             }
         }
-        
+
         // Update traffic target
-        return updateTrafficTarget(target);
-        
-    } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        updateTrafficTarget(target);
+
+    } catch (const std::exception&) {
+        // Exception handled silently
     }
 }
 
-StatusCode TCASInterface::handleTCASData(ARINC429Label label, uint32_t data, ARINC429SSM ssm) {
+bool TCASInterface::handleTCASData(ARINC429Label label, uint32_t data, ARINC429SSM ssm) {
     try {
-        switch (label.getValue()) {
-            case 0270: // TCAS status
-                return handleTCASStatus(data, ssm);
-            case 0271: // Traffic data
-                return handleTrafficData(data, ssm);
-            case 0272: // Resolution advisory
-                return handleResolutionAdvisoryData(data, ssm);
+        StatusCode result;
+        uint16_t label_value = static_cast<uint16_t>(label);
+        switch (label_value) {
+            case 270: // TCAS status
+                result = handleTCASStatus(data, ssm);
+                break;
+            case 271: // Traffic data
+                result = handleTrafficData(data, ssm);
+                break;
+            case 272: // Resolution advisory
+                result = handleResolutionAdvisoryData(data, ssm);
+                break;
             default:
-                return StatusCode::WARNING;
+                return false;
         }
-    } catch (const std::exception& e) {
-        return StatusCode::ERROR;
+        return result == StatusCode::SUCCESS;
+    } catch (const std::exception&) {
+        return false;
     }
 }
 

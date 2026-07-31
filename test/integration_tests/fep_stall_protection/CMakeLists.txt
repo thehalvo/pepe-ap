@@ -10,8 +10,8 @@ add_executable(fep_stall_protection_test ${TEST_SOURCES})
 
 # Link against GTest and project libraries
 target_link_libraries(fep_stall_protection_test PRIVATE 
-    GTest::gtest 
-    GTest::gtest_main
+    gtest 
+    gtest_main
     # Project libraries needed for this test
 )
 

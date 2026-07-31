@@ -617,6 +617,7 @@ bool MCPFaultHandler::isPowerHealthy() const {
 // =========================================================================
 
 ap::StatusCode MCPFaultHandler::update(double dt) {
+    (void)dt;
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!initialized_) {

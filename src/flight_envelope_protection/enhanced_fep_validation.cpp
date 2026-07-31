@@ -5,6 +5,7 @@
 #include <cmath>
 #include <deque>
 #include <numeric>
+#include <iostream>
 
 namespace ap {
 
@@ -14,10 +15,10 @@ public:
     EnhancedFEPValidation(const AircraftConfiguration& config, WarningSystem* warning_system)
         : StandardFEP(config, warning_system),
           aoa_accuracy_violations_(0),
-          load_factor_violations_(0),
           aoa_control_samples_(0),
           cumulative_aoa_error_(0.0),
           max_aoa_error_(0.0),
+          load_factor_violations_(0),
           load_factor_exceedances_(0),
           max_load_factor_exceeded_(0.0),
           min_load_factor_exceeded_(0.0) {
@@ -137,11 +138,11 @@ private:
     std::chrono::steady_clock::time_point current_exceedance_start_;
     bool in_load_factor_exceedance_ = false;
     
-    // Enhanced AoA control accuracy validation
-    void validateAoAControlAccuracyEnhanced(const ControlCommands& original, 
-                                           const ControlCommands& protected) {
+    // AoA control accuracy validation
+    void validateAoAControlAccuracyEnhanced(const ControlCommands& original,
+                                           const ControlCommands& protected_cmds) {
         // Check if AoA protection was applied
-        const double elevator_change = std::abs(original.elevator - protected.elevator);
+        const double elevator_change = std::abs(original.elevator - protected_cmds.elevator);
         if (elevator_change < 0.001) {
             return; // No significant elevator change
         }
@@ -169,7 +170,7 @@ private:
         
         // Update AoA history
         aoa_history_.push_back(current_state_.angle_of_attack);
-        aoa_command_history_.push_back(protected.elevator);
+        aoa_command_history_.push_back(protected_cmds.elevator);
         
         // Keep history size limited
         const size_t max_history = 50;

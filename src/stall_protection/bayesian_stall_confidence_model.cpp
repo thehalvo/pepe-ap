@@ -586,7 +586,7 @@ std::pair<double, double> BayesianStallConfidenceModel::computeStallParameters(
         base_stall_speed *= 1.02;
     }
 
-    double weight_factor = std::sqrt(state.mass / aircraft_config_.max_takeoff_weight);
+    double weight_factor = std::sqrt(state.weight_kg / aircraft_config_.mtow_kg);
     base_stall_speed *= weight_factor;
 
     if (std::abs(state.attitude.roll) > 5.0) {

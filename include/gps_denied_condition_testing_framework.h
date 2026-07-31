@@ -317,7 +317,7 @@ public:
     /**
      * @brief Initialize the testing framework
      */
-    StatusCode initialize();
+    ap::StatusCode initialize();
     void shutdown();
 
     /**

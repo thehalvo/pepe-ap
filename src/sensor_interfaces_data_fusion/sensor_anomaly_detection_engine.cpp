@@ -61,6 +61,10 @@ namespace {
     }
 }
 
+SensorAnomalyDetectionEngine::SensorAnomalyDetectionEngine()
+    : SensorAnomalyDetectionEngine(Config{}) {
+}
+
 SensorAnomalyDetectionEngine::SensorAnomalyDetectionEngine(const Config& config)
     : config_(config) {
 }

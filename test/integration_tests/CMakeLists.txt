@@ -12,11 +12,8 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --coverage")
 endif()
 
-# Find Eigen package for flight dynamics test
-find_package(Eigen3 3.3 QUIET)
-if(NOT Eigen3_FOUND)
-    set(EIGEN3_INCLUDE_DIR ${PROJECT_BINARY_DIR}/_deps/eigen-src)
-endif()
+# Use Eigen3 include directory set by parent test/CMakeLists.txt
+# EIGEN3_INCLUDE_DIR is already set by the parent CMakeLists
 
 # Build mock hardware integration example
 add_executable(hardware_integration_example

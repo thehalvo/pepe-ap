@@ -18,6 +18,7 @@
 #include "actuator_interface.h"
 #include "advanced_fault_handling/arinc653_partition_manager.h"
 #include "advanced_fault_handling/time_partition_scheduler.h"
+#include "aircraft_dynamics_model.h"
 
 namespace ap {
 namespace hil {
@@ -25,6 +26,9 @@ namespace hil {
 using namespace autopilot::hal;
 using namespace autopilot::arinc653;
 using namespace autopilot::scheduler;
+using ap::test::AirData;
+using ap::test::InertialData;
+using ap::test::GPSData;
 
 /**
  * @brief HIL Hardware Configuration for target avionics systems
@@ -227,9 +231,9 @@ public:
         } limits;
         
         // Bus-specific configuration (similar to sensor)
-        ARINC429Config arinc429;
-        ARINC664Config arinc664;
-        MILSTD1553Config mil1553;
+        HILSensorInterface::SensorChannelConfig::ARINC429Config arinc429;
+        HILSensorInterface::SensorChannelConfig::ARINC664Config arinc664;
+        HILSensorInterface::SensorChannelConfig::MILSTD1553Config mil1553;
     };
     
     HILActuatorInterface();

@@ -358,7 +358,7 @@ private:
         sample.title = "Flight Control Computer Cycle Time";
         sample.description = "The system shall complete each FCC iteration cycle within 20 ms";
         sample.requirement_type = "Performance";
-        sample.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        sample.dal = certification::DesignAssuranceLevel::DAL_A;
         sample.status = "Approved";
         requirements.push_back(sample);
 
@@ -891,23 +891,23 @@ certification::DesignAssuranceLevel CMRequirementConverter::parseDAL(
     const std::string& dal_string) {
 
     if (dal_string.find('A') != std::string::npos || dal_string.find('a') != std::string::npos) {
-        return certification::DesignAssuranceLevel::LEVEL_A;
+        return certification::DesignAssuranceLevel::DAL_A;
     } else if (dal_string.find('B') != std::string::npos || dal_string.find('b') != std::string::npos) {
-        return certification::DesignAssuranceLevel::LEVEL_B;
+        return certification::DesignAssuranceLevel::DAL_B;
     } else if (dal_string.find('C') != std::string::npos || dal_string.find('c') != std::string::npos) {
-        return certification::DesignAssuranceLevel::LEVEL_C;
+        return certification::DesignAssuranceLevel::DAL_C;
     } else if (dal_string.find('D') != std::string::npos || dal_string.find('d') != std::string::npos) {
-        return certification::DesignAssuranceLevel::LEVEL_D;
+        return certification::DesignAssuranceLevel::DAL_D;
     }
-    return certification::DesignAssuranceLevel::LEVEL_E;
+    return certification::DesignAssuranceLevel::DAL_E;
 }
 
 std::string CMRequirementConverter::formatDAL(certification::DesignAssuranceLevel dal) {
     switch (dal) {
-        case certification::DesignAssuranceLevel::LEVEL_A: return "DAL A";
-        case certification::DesignAssuranceLevel::LEVEL_B: return "DAL B";
-        case certification::DesignAssuranceLevel::LEVEL_C: return "DAL C";
-        case certification::DesignAssuranceLevel::LEVEL_D: return "DAL D";
+        case certification::DesignAssuranceLevel::DAL_A: return "DAL A";
+        case certification::DesignAssuranceLevel::DAL_B: return "DAL B";
+        case certification::DesignAssuranceLevel::DAL_C: return "DAL C";
+        case certification::DesignAssuranceLevel::DAL_D: return "DAL D";
         default: return "DAL E";
     }
 }
@@ -991,9 +991,6 @@ std::string CMToolAdapterFactory::getToolName(CMToolType tool_type) {
     }
 }
 
-} // namespace cm
-} // namespace ap
-
 // PolarionAdapter Implementation
 class PolarionAdapter::Implementation {
 public:
@@ -1032,7 +1029,7 @@ public:
         sample.title = "System Performance Requirement";
         sample.description = "The system shall meet all timing constraints";
         sample.requirement_type = "Performance";
-        sample.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        sample.dal = certification::DesignAssuranceLevel::DAL_A;
         sample.status = "Approved";
         cached_requirements_[sample.id] = sample;
 
@@ -1224,7 +1221,7 @@ public:
         sample.title = "Safety Critical Requirement";
         sample.description = "The system shall implement fault detection";
         sample.requirement_type = "Safety";
-        sample.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        sample.dal = certification::DesignAssuranceLevel::DAL_A;
         sample.status = "Active";
         cached_requirements_[sample.id] = sample;
 
@@ -1403,7 +1400,7 @@ public:
         sample.title = "Interface Requirement";
         sample.description = "The system shall provide ARINC 429 interface";
         sample.requirement_type = "Interface";
-        sample.dal = certification::DesignAssuranceLevel::LEVEL_B;
+        sample.dal = certification::DesignAssuranceLevel::DAL_B;
         sample.status = "Accepted";
         cached_requirements_[sample.id] = sample;
 
@@ -1583,7 +1580,7 @@ public:
         sample.title = "Verification Requirement";
         sample.description = "All requirements shall be verified";
         sample.requirement_type = "Verification";
-        sample.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        sample.dal = certification::DesignAssuranceLevel::DAL_A;
         sample.status = "Active";
         cached_requirements_[sample.id] = sample;
 
@@ -1830,7 +1827,7 @@ public:
         sample.title = "Functional Requirement";
         sample.description = "The system shall process sensor data";
         sample.requirement_type = "Functional";
-        sample.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        sample.dal = certification::DesignAssuranceLevel::DAL_A;
         sample.status = "Approved";
         cached_requirements_[sample.id] = sample;
 
@@ -2550,4 +2547,7 @@ bool CMCertificationEvidenceGenerator::exportEvidencePackage(
     const std::string& output_directory) const {
     return impl_->exportEvidencePackage(evidence, output_directory);
 }
+
+} // namespace cm
+} // namespace ap
 

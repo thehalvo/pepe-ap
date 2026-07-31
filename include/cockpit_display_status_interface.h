@@ -25,7 +25,7 @@ namespace ap {
  * per IR-FCC-04 requirements. Labels 292-299 added for FEP detailed status
  * per IR-FEP-03 to provide pilots visibility into envelope protection state.
  */
-enum class DisplayStatusLabel : uint8_t {
+enum class DisplayStatusLabel : uint16_t {
     AP_ENGAGEMENT_STATUS = 280,   // Autopilot engagement and mode status
     ACTIVE_LATERAL_MODE = 281,    // Active lateral guidance mode
     ACTIVE_VERTICAL_MODE = 282,   // Active vertical guidance mode
@@ -485,6 +485,53 @@ struct DisplayStatusMetrics {
     std::atomic<uint64_t> fep_status_transmissions{0};
     std::atomic<uint64_t> fep_status_failures{0};
     std::atomic<bool> fep_status_compliant{true};
+
+    DisplayStatusMetrics() = default;
+
+    DisplayStatusMetrics(const DisplayStatusMetrics& other) {
+        total_updates.store(other.total_updates.load());
+        successful_transmissions.store(other.successful_transmissions.load());
+        failed_transmissions.store(other.failed_transmissions.load());
+        missed_updates.store(other.missed_updates.load());
+        average_update_interval_ms.store(other.average_update_interval_ms.load());
+        max_update_interval_ms.store(other.max_update_interval_ms.load());
+        min_update_interval_ms.store(other.min_update_interval_ms.load());
+        update_jitter_ms.store(other.update_jitter_ms.load());
+        average_transmission_time_ms.store(other.average_transmission_time_ms.load());
+        max_transmission_time_ms.store(other.max_transmission_time_ms.load());
+        rate_compliant.store(other.rate_compliant.load());
+        timing_compliant.store(other.timing_compliant.load());
+        mode_integrity_validations.store(other.mode_integrity_validations.load());
+        mode_integrity_failures.store(other.mode_integrity_failures.load());
+        mode_integrity_compliant.store(other.mode_integrity_compliant.load());
+        fep_status_transmissions.store(other.fep_status_transmissions.load());
+        fep_status_failures.store(other.fep_status_failures.load());
+        fep_status_compliant.store(other.fep_status_compliant.load());
+    }
+
+    DisplayStatusMetrics& operator=(const DisplayStatusMetrics& other) {
+        if (this != &other) {
+            total_updates.store(other.total_updates.load());
+            successful_transmissions.store(other.successful_transmissions.load());
+            failed_transmissions.store(other.failed_transmissions.load());
+            missed_updates.store(other.missed_updates.load());
+            average_update_interval_ms.store(other.average_update_interval_ms.load());
+            max_update_interval_ms.store(other.max_update_interval_ms.load());
+            min_update_interval_ms.store(other.min_update_interval_ms.load());
+            update_jitter_ms.store(other.update_jitter_ms.load());
+            average_transmission_time_ms.store(other.average_transmission_time_ms.load());
+            max_transmission_time_ms.store(other.max_transmission_time_ms.load());
+            rate_compliant.store(other.rate_compliant.load());
+            timing_compliant.store(other.timing_compliant.load());
+            mode_integrity_validations.store(other.mode_integrity_validations.load());
+            mode_integrity_failures.store(other.mode_integrity_failures.load());
+            mode_integrity_compliant.store(other.mode_integrity_compliant.load());
+            fep_status_transmissions.store(other.fep_status_transmissions.load());
+            fep_status_failures.store(other.fep_status_failures.load());
+            fep_status_compliant.store(other.fep_status_compliant.load());
+        }
+        return *this;
+    }
 
     // Computed metrics
     double getUpdateRate() const;

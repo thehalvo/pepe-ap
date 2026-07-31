@@ -770,10 +770,11 @@ FlightTestFileParser::FileMetadata FlightTestFileParser::extractMetadata(
 
     // Get file info
     metadata.file_size_bytes = std::filesystem::file_size(filepath);
-    metadata.file_modification_time = std::chrono::system_clock::from_time_t(
-        std::chrono::system_clock::to_time_t(
-            std::chrono::file_clock::to_sys(
-                std::filesystem::last_write_time(filepath))));
+    // Convert file time to system clock time (C++17 compatible approach)
+    auto file_time = std::filesystem::last_write_time(filepath);
+    auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        file_time - decltype(file_time)::clock::now() + std::chrono::system_clock::now());
+    metadata.file_modification_time = sctp;
 
     // Compute hash
     metadata.sha256_hash = computeFileHash(filepath);
@@ -1054,7 +1055,7 @@ ap::StatusCode FlightTestFileParser::generateCertificationEvidence(
 
     std::ofstream file(output_path);
     if (!file) {
-        return ap::StatusCode::ERROR;
+        return ap::StatusCode::ERROR_GENERAL;
     }
 
     file << "# Flight Test Data Certification Evidence\n\n";

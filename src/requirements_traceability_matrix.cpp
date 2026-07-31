@@ -13,8 +13,27 @@ namespace certification {
 
 namespace fs = std::filesystem;
 
-RequirementsTraceabilityMatrix::RequirementsTraceabilityMatrix() 
+RequirementsTraceabilityMatrix::RequirementsTraceabilityMatrix()
     : last_update_(std::chrono::system_clock::now()) {
+}
+
+void RequirementsTraceabilityMatrix::configure(size_t estimated_requirements, size_t estimated_code_files) {
+    (void)estimated_requirements;
+    (void)estimated_code_files;
+}
+
+size_t RequirementsTraceabilityMatrix::scanCodeFile(const std::string& file_path) {
+    parseCodeFile(file_path);
+    return 0;
+}
+
+size_t RequirementsTraceabilityMatrix::scanTestFile(const std::string& file_path) {
+    parseCodeFile(file_path);
+    return 0;
+}
+
+RTMCoverageStatistics RequirementsTraceabilityMatrix::generateStatistics() const {
+    return calculateCoverageStatistics();
 }
 
 RequirementsTraceabilityMatrix::~RequirementsTraceabilityMatrix() = default;
@@ -44,11 +63,15 @@ StatusCode RequirementsTraceabilityMatrix::importRequirementsFromJSON(
     Json::Value root;
     Json::Reader reader;
     
-    if (!reader.parse(file, root)) {
+    std::string content((std::istreambuf_iterator<char>(file)),
+                         std::istreambuf_iterator<char>());
+    if (!reader.parse(content, root, true)) {
         return StatusCode::INVALID_ARGUMENT;
     }
     
-    for (const auto& req_json : root["requirements"]) {
+    const Json::Value& requirements_array = root["requirements"];
+    for (size_t i = 0; i < requirements_array.size(); ++i) {
+        const Json::Value& req_json = requirements_array[static_cast<int>(i)];
         RequirementRecord req;
         req.id = req_json["id"].asString();
         req.title = req_json["title"].asString();
@@ -61,17 +84,17 @@ StatusCode RequirementsTraceabilityMatrix::importRequirementsFromJSON(
         req.version = req_json["version"].asString();
         req.is_mandatory = req_json["is_mandatory"].asBool();
         req.affects_safety = req_json["affects_safety"].asBool();
-        
-        // Import parent requirements
-        for (const auto& parent : req_json["parent_requirements"]) {
-            req.parent_requirements.insert(parent.asString());
+
+        const Json::Value& parents_array = req_json["parent_requirements"];
+        for (size_t j = 0; j < parents_array.size(); ++j) {
+            req.parent_requirements.insert(parents_array[static_cast<int>(j)].asString());
         }
-        
-        // Import test cases
-        for (const auto& test : req_json["test_cases"]) {
-            req.test_cases.insert(test.asString());
+
+        const Json::Value& tests_array = req_json["test_cases"];
+        for (size_t j = 0; j < tests_array.size(); ++j) {
+            req.test_cases.insert(tests_array[static_cast<int>(j)].asString());
         }
-        
+
         requirements_[req.id] = req;
     }
     
@@ -351,8 +374,8 @@ std::vector<std::string> RequirementsTraceabilityMatrix::checkDO178CCompliance()
     
     // Check DAL A/B requirements have MC/DC coverage
     for (const auto& [req_id, req] : requirements_) {
-        if (req.dal == DesignAssuranceLevel::LEVEL_A || 
-            req.dal == DesignAssuranceLevel::LEVEL_B) {
+        if (req.dal == DesignAssuranceLevel::DAL_A ||
+            req.dal == DesignAssuranceLevel::DAL_B) {
             
             bool has_coverage_evidence = false;
             for (const auto& evidence : req.verification_evidence) {
@@ -451,7 +474,8 @@ std::string RequirementsTraceabilityMatrix::generateHTMLReport() const {
     html << "<h1>Requirements Traceability Matrix</h1>\n";
     html << "<p><strong>Project:</strong> " << project_name_ << "</p>\n";
     html << "<p><strong>Certification Basis:</strong> " << certification_basis_ << "</p>\n";
-    html << "<p><strong>Generated:</strong> " << std::put_time(std::localtime(&last_update_), "%Y-%m-%d %H:%M:%S") << "</p>\n";
+    auto last_update_time_t = std::chrono::system_clock::to_time_t(last_update_);
+    html << "<p><strong>Generated:</strong> " << std::put_time(std::localtime(&last_update_time_t), "%Y-%m-%d %H:%M:%S") << "</p>\n";
     
     // Coverage statistics
     auto stats = calculateCoverageStatistics();
@@ -560,6 +584,119 @@ bool RequirementsTraceabilityMatrix::validateRequirementId(const std::string& re
     // Basic validation - alphanumeric with dashes and underscores
     std::regex id_pattern("^[A-Z0-9][A-Z0-9_-]*$");
     return std::regex_match(req_id, id_pattern);
+}
+
+std::vector<RequirementRecord> RequirementsTraceabilityMatrix::getAllRequirements() const {
+    std::vector<RequirementRecord> result;
+    result.reserve(requirements_.size());
+    for (const auto& [id, req] : requirements_) {
+        result.push_back(req);
+    }
+    return result;
+}
+
+std::vector<std::string> RequirementsTraceabilityMatrix::getImplementingFiles(const std::string& req_id) const {
+    std::vector<std::string> result;
+    auto it = requirements_.find(req_id);
+    if (it != requirements_.end()) {
+        for (const auto& [file, line] : it->second.implementation_files) {
+            result.push_back(file + ":" + line);
+        }
+    }
+    return result;
+}
+
+std::vector<std::string> RequirementsTraceabilityMatrix::getCodeReferences(const std::string& req_id) const {
+    return getImplementingFiles(req_id);
+}
+
+std::vector<std::string> RequirementsTraceabilityMatrix::getVerifyingTests(const std::string& req_id) const {
+    std::vector<std::string> result;
+    auto it = requirements_.find(req_id);
+    if (it != requirements_.end()) {
+        result.assign(it->second.test_cases.begin(), it->second.test_cases.end());
+    }
+    return result;
+}
+
+std::vector<std::string> RequirementsTraceabilityMatrix::getTestReferences(const std::string& req_id) const {
+    return getVerifyingTests(req_id);
+}
+
+std::vector<RequirementRecord> RequirementsTraceabilityMatrix::getRequirementsByType(RequirementType type) const {
+    std::vector<RequirementRecord> result;
+    for (const auto& [id, req] : requirements_) {
+        if (req.type == type) {
+            result.push_back(req);
+        }
+    }
+    return result;
+}
+
+std::vector<RequirementRecord> RequirementsTraceabilityMatrix::getRequirementsByStatus(RequirementStatus status) const {
+    std::vector<RequirementRecord> result;
+    for (const auto& [id, req] : requirements_) {
+        if (req.status == status) {
+            result.push_back(req);
+        }
+    }
+    return result;
+}
+
+std::vector<RequirementRecord> RequirementsTraceabilityMatrix::getRequirementsByDAL(DesignAssuranceLevel dal) const {
+    std::vector<RequirementRecord> result;
+    for (const auto& [id, req] : requirements_) {
+        if (req.dal == dal) {
+            result.push_back(req);
+        }
+    }
+    return result;
+}
+
+std::vector<RequirementRecord> RequirementsTraceabilityMatrix::getSafetyRequirements() const {
+    std::vector<RequirementRecord> result;
+    for (const auto& [id, req] : requirements_) {
+        if (req.affects_safety || req.type == RequirementType::SAFETY) {
+            result.push_back(req);
+        }
+    }
+    return result;
+}
+
+std::vector<RequirementRecord> RequirementsTraceabilityMatrix::getMandatoryRequirements() const {
+    std::vector<RequirementRecord> result;
+    for (const auto& [id, req] : requirements_) {
+        if (req.is_mandatory) {
+            result.push_back(req);
+        }
+    }
+    return result;
+}
+
+std::vector<std::string> RequirementsTraceabilityMatrix::getChildRequirements(const std::string& req_id) const {
+    std::vector<std::string> result;
+    auto it = requirements_.find(req_id);
+    if (it != requirements_.end()) {
+        result.assign(it->second.child_requirements.begin(), it->second.child_requirements.end());
+    }
+    return result;
+}
+
+std::vector<std::string> RequirementsTraceabilityMatrix::getParentRequirements(const std::string& req_id) const {
+    std::vector<std::string> result;
+    auto it = requirements_.find(req_id);
+    if (it != requirements_.end()) {
+        result.assign(it->second.parent_requirements.begin(), it->second.parent_requirements.end());
+    }
+    return result;
+}
+
+std::optional<RequirementRecord> RequirementsTraceabilityMatrix::getRequirement(const std::string& req_id) const {
+    auto it = requirements_.find(req_id);
+    if (it != requirements_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
 }
 
 // RTMReportGenerator implementation

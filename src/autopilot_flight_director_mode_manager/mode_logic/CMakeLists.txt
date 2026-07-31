@@ -1,5 +1,5 @@
 # Add source files to parent library
-target_sources(afdm
+target_sources(autopilot_flight_director
     PRIVATE
-    mode_logic.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/mode_logic.cpp
 )

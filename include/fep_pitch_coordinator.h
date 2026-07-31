@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "stall_protection.h"
+#include "fep_bank_angle_coordinator.h"
 #include <chrono>
 #include <memory>
 #include <mutex>

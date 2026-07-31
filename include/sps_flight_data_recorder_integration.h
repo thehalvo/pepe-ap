@@ -3,7 +3,6 @@
 
 #include "ap_types.h"
 #include "flight_data_recorder_interface.h"
-#include "stall_protection.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -12,6 +11,12 @@
 #include <string>
 
 namespace ap {
+
+enum class StallProtectionState;
+enum class ProtectionPriority;
+enum class SPSOverrideAuthority;
+struct AoASensorVotingResult;
+class StallProtectionSystem;
 
 /**
  * @brief SPS FDR parameter identifiers

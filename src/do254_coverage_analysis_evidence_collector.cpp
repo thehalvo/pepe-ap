@@ -1,5 +1,6 @@
 #include "do254_coverage_analysis_evidence_collector.h"
 #include "logger.h"
+#include "certification.h"
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -732,7 +733,7 @@ StatusCode CoverageAnalysisEvidenceCollector::exportCoverageAnalysisEvidence(
 
 std::vector<std::string> CoverageAnalysisEvidenceCollector::validateDALCompliance(
     const std::string& component_id,
-    HardwareDAL dal) {
+    HardwareDAL dal) const {
 
     std::vector<std::string> gaps;
 

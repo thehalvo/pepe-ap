@@ -312,7 +312,7 @@ public:
     bool isScenarioRunning() const;
 
     // Monitoring
-    std::vector<std::string> getActiveF aults() const;
+    std::vector<std::string> getActiveFaults() const;
     std::map<std::string, FaultInjectionPoint> getInjectionPoints() const;
 
     // Statistics
@@ -460,6 +460,7 @@ private:
     Summary summary_;
 
     void updateSummary();
+    void generateExecutiveSummary(std::ostream& out);
     void generateComplianceMatrix(std::ostream& out);
     void generateDetailedAnalysis(std::ostream& out);
 };

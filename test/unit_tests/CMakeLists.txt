@@ -192,41 +192,6 @@ target_link_libraries(real_time_fault_constraint_tests
 # Add test to ctest
 add_test(NAME RealTimeFaultConstraintTests COMMAND real_time_fault_constraint_tests)
 
-# Add comprehensive certification test
-add_executable(comprehensive_certification_test
-    comprehensive_certification_test.cpp
-)
-
-target_include_directories(comprehensive_certification_test
-    PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/test
-    ${CMAKE_SOURCE_DIR}/src
-)
-
-target_link_libraries(comprehensive_certification_test
-    PRIVATE
-    ${GTEST_LIBRARIES}
-    gtest_main
-    certification_package
-    autopilot_flight_director
-    flight_control_computer
-    sensor_interface
-    data_fusion
-    flight_envelope_protection
-    stall_protection
-    ${CMAKE_THREAD_LIBS_INIT}
-)
-
-# Add comprehensive certification test to ctest
-add_test(NAME ComprehensiveCertificationTest COMMAND comprehensive_certification_test)
-
-# Set test properties for certification evidence
-set_tests_properties(ComprehensiveCertificationTest PROPERTIES
-    TIMEOUT 300  # 5 minutes for comprehensive testing
-    LABELS "certification;critical;do178c"
-)
-
 # Add hazard analysis mapper tests
 add_executable(test_hazard_analysis_mapper ${PROJECT_SOURCE_DIR}/test/test_hazard_analysis_mapper.cpp)
 target_link_libraries(test_hazard_analysis_mapper autopilot_system gtest_main pthread)

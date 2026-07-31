@@ -1,4 +1,5 @@
 #include "fep_performance_metrics.h"
+#include "fep_safety_allocation.h"
 #include "logger.h"
 #include <algorithm>
 #include <iomanip>
@@ -55,7 +56,7 @@ StatusCode FEPPerformanceMetricsCollector::initialize() {
         {}     // violations_by_limit
     };
     
-    Logger::getInstance().log(LogLevel::INFO, "FEP Performance Metrics Collector initialized");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP Performance Metrics Collector initialized");
     return StatusCode::OK;
 }
 
@@ -96,7 +97,7 @@ uint64_t FEPPerformanceMetricsCollector::startEngagementTracking(
     event.accuracy_metrics = {};
     event.engagement_successful = false;
     event.engagement_description = "Engagement started";
-    event.engagement_result = StatusCode::IN_PROGRESS;
+    event.engagement_result = StatusCode::OK;
     
     engagement_events_[event_id] = event;
     event_order_.push_back(event_id);
@@ -106,7 +107,7 @@ uint64_t FEPPerformanceMetricsCollector::startEngagementTracking(
         pruneOldEvents();
     }
     
-    Logger::getInstance().log(LogLevel::DEBUG,
+    AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
         "Started FEP engagement tracking - Event ID: " + std::to_string(event_id) +
         ", Type: " + std::to_string(static_cast<int>(engagement_type)));
     
@@ -172,7 +173,7 @@ StatusCode FEPPerformanceMetricsCollector::updateEngagementPhase(
             break;
     }
     
-    Logger::getInstance().log(LogLevel::DEBUG,
+    AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
         "Updated engagement phase - Event ID: " + std::to_string(event_id) +
         ", Phase: " + std::to_string(static_cast<int>(phase)));
     
@@ -205,7 +206,7 @@ StatusCode FEPPerformanceMetricsCollector::recordLimitViolation(
     event.violation_metrics.safety_margin_remaining = 
         std::max(0.0, limit_value - violation_value);
     
-    Logger::getInstance().log(LogLevel::WARNING,
+    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
         "Limit violation recorded - Event ID: " + std::to_string(event_id) +
         ", Limit: " + std::to_string(static_cast<int>(limit_type)) +
         ", Violation: " + std::to_string(violation_value) +
@@ -256,7 +257,7 @@ StatusCode FEPPerformanceMetricsCollector::recordControlOverride(
             std::chrono::steady_clock::now() - event.timing_metrics.detection_time;
     }
     
-    Logger::getInstance().log(LogLevel::INFO,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
         "Control override recorded - Event ID: " + std::to_string(event_id) +
         ", Total Override Authority: " + std::to_string(event.override_metrics.total_override_authority));
     
@@ -289,7 +290,7 @@ StatusCode FEPPerformanceMetricsCollector::recordAccuracyMetrics(
         event.accuracy_metrics.accuracy_violations_count++;
     }
     
-    Logger::getInstance().log(LogLevel::DEBUG,
+    AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
         "Accuracy metrics recorded - Event ID: " + std::to_string(event_id) +
         ", Meets Requirements: " + (event.accuracy_metrics.meets_accuracy_requirements ? "YES" : "NO"));
     
@@ -312,7 +313,7 @@ StatusCode FEPPerformanceMetricsCollector::completeEngagement(
     event.engagement_successful = successful;
     event.engagement_description = description.empty() ? 
         (successful ? "Engagement completed successfully" : "Engagement failed") : description;
-    event.engagement_result = successful ? StatusCode::OK : StatusCode::FAILED;
+    event.engagement_result = successful ? StatusCode::OK : StatusCode::FAILURE;
     
     // Finalize timing if not already done
     if (event.phase != EngagementPhase::RECOVERY) {
@@ -338,7 +339,7 @@ StatusCode FEPPerformanceMetricsCollector::completeEngagement(
     
     updateStatistics();
     
-    Logger::getInstance().log(LogLevel::INFO,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
         "Engagement completed - Event ID: " + std::to_string(event_id) +
         ", Successful: " + (successful ? "YES" : "NO") +
         ", Description: " + event.engagement_description);
@@ -599,7 +600,7 @@ void FEPPerformanceMetricsCollector::clearMetrics() {
     next_event_id_ = 1;
     current_statistics_ = {};
     
-    Logger::getInstance().log(LogLevel::INFO, "FEP performance metrics cleared");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP performance metrics cleared");
 }
 
 void FEPPerformanceMetricsCollector::exportMetricsToCSV(const std::string& filename) const {
@@ -607,7 +608,7 @@ void FEPPerformanceMetricsCollector::exportMetricsToCSV(const std::string& filen
     
     std::ofstream file(filename);
     if (!file.is_open()) {
-        Logger::getInstance().log(LogLevel::ERROR, "Failed to open CSV file for export: " + filename);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to open CSV file for export: " + filename);
         return;
     }
     
@@ -636,7 +637,7 @@ void FEPPerformanceMetricsCollector::exportMetricsToCSV(const std::string& filen
     }
     
     file.close();
-    Logger::getInstance().log(LogLevel::INFO, "FEP metrics exported to CSV: " + filename);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP metrics exported to CSV: " + filename);
 }
 
 uint64_t FEPPerformanceMetricsCollector::generateEventId() {
@@ -767,7 +768,7 @@ StatusCode FEPPerformanceMonitor::initialize() {
     current_event_id_ = 0;
     monitoring_active_ = false;
     
-    Logger::getInstance().log(LogLevel::INFO, "FEP Performance Monitor initialized");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP Performance Monitor initialized");
     return StatusCode::OK;
 }
 
@@ -786,7 +787,7 @@ void FEPPerformanceMonitor::beginProtectionMonitoring(
     current_event_id_ = metrics_collector_->startEngagementTracking(type, state, commands);
     monitoring_active_ = true;
     
-    Logger::getInstance().log(LogLevel::DEBUG,
+    AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
         "Protection monitoring started - Type: " + std::to_string(static_cast<int>(type)) +
         ", Event ID: " + std::to_string(current_event_id_));
 }
@@ -800,7 +801,7 @@ void FEPPerformanceMonitor::recordLimitApproach(LimitType limit_type, double cur
     
     metrics_collector_->updateEngagementPhase(current_event_id_, EngagementPhase::WARNING, initial_state_);
     
-    Logger::getInstance().log(LogLevel::DEBUG,
+    AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
         "Limit approach recorded - Limit: " + std::to_string(static_cast<int>(limit_type)) +
         ", Current: " + std::to_string(current_value) +
         ", Limit: " + std::to_string(limit_value));
@@ -816,22 +817,23 @@ void FEPPerformanceMonitor::recordLimitViolation(LimitType limit_type, double vi
     metrics_collector_->updateEngagementPhase(current_event_id_, EngagementPhase::OVERRIDE, initial_state_);
     metrics_collector_->recordLimitViolation(current_event_id_, limit_type, violation_value, limit_value);
     
-    Logger::getInstance().log(LogLevel::WARNING,
+    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
         "Limit violation recorded - Limit: " + std::to_string(static_cast<int>(limit_type)) +
         ", Violation: " + std::to_string(violation_value) +
         ", Limit: " + std::to_string(limit_value));
 }
 
-void FEPPerformanceMonitor::recordControlProtection(const ControlCommands& original, const ControlCommands& protected) {
+void FEPPerformanceMonitor::recordControlProtection(const ControlCommands& original, const ControlCommands& protected_cmds) {
+    (void)original;
     std::lock_guard<std::mutex> lock(monitor_mutex_);
-    
+
     if (!monitoring_active_ || current_event_id_ == 0) {
         return;
     }
+
+    metrics_collector_->recordControlOverride(current_event_id_, protected_cmds);
     
-    metrics_collector_->recordControlOverride(current_event_id_, protected);
-    
-    Logger::getInstance().log(LogLevel::INFO,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
         "Control protection recorded - Event ID: " + std::to_string(current_event_id_));
 }
 
@@ -845,7 +847,7 @@ void FEPPerformanceMonitor::recordProtectionRecovery(bool successful) {
     metrics_collector_->updateEngagementPhase(current_event_id_, EngagementPhase::RECOVERY, initial_state_);
     metrics_collector_->completeEngagement(current_event_id_, successful);
     
-    Logger::getInstance().log(LogLevel::INFO,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
         "Protection recovery recorded - Successful: " + (successful ? std::string("YES") : std::string("NO")));
 }
 
@@ -863,7 +865,7 @@ void FEPPerformanceMonitor::endProtectionMonitoring() {
     monitoring_active_ = false;
     current_event_id_ = 0;
     
-    Logger::getInstance().log(LogLevel::DEBUG, "Protection monitoring ended");
+    AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION, "Protection monitoring ended");
 }
 
 bool FEPPerformanceMonitor::isMonitoringActive() const {

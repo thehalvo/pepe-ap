@@ -1,10 +1,10 @@
 #ifndef PRIMARY_FLIGHT_DISPLAY_H
 #define PRIMARY_FLIGHT_DISPLAY_H
 
-#include "../autopilot_flight_director_mode_manager/autopilot_flight_director.h"
-#include "../flight_envelope_protection/standard_fep.h"
-#include "../sensor_interfaces_data_fusion/sensor_interface.h"
-#include "../warning_system.h"
+#include "autopilot_flight_director.h"
+#include "flight_envelope_protection.h"
+#include "sensor_interface.h"
+#include "warning_system.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -12,6 +12,14 @@
 #include <atomic>
 
 namespace pilot_interfaces {
+
+using ap::AutopilotMode;
+using ap::AutopilotState;
+using ap::AutopilotFlightDirector;
+using ap::SensorInterface;
+using ap::FlightEnvelopeProtection;
+using ap::WarningSystem;
+using ap::SensorData;
 
 enum class PFDSymbology {
     // Basic flight instruments
@@ -278,7 +286,7 @@ private:
     bool shouldUpdate(uint32_t& last_update_ms, uint8_t target_rate_hz);
     
     // Data validation
-    bool validateAttitudeData() const;
+    bool validateAttitude() const;
     bool validateAirspeedData() const;
     bool validateAltitudeData() const;
     

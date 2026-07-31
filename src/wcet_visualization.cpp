@@ -620,9 +620,9 @@ void WCETAnalysisTools::generateDO178CComplianceReport(const std::string& filena
          << "  </div>\n\n";
     
     // Group results by DAL
-    std::map<DevelopmentAssuranceLevel, std::vector<WCETResult>> dal_results;
-    std::map<DevelopmentAssuranceLevel, size_t> dal_passes;
-    std::map<DevelopmentAssuranceLevel, size_t> dal_failures;
+    std::map<DesignAssuranceLevel, std::vector<WCETResult>> dal_results;
+    std::map<DesignAssuranceLevel, size_t> dal_passes;
+    std::map<DesignAssuranceLevel, size_t> dal_failures;
     
     for (const auto& result : report.results) {
         const auto& req_id = result.requirement_id;
@@ -631,7 +631,7 @@ void WCETAnalysisTools::generateDO178CComplianceReport(const std::string& filena
         auto req_it = report.requirements.find(req_id);
         if (req_it == report.requirements.end()) continue;
         
-        DevelopmentAssuranceLevel dal = req_it->second.dal;
+        DesignAssuranceLevel dal = req_it->second.dal;
         dal_results[dal].push_back(result);
         
         if (result.passes_requirement) {
@@ -649,22 +649,22 @@ void WCETAnalysisTools::generateDO178CComplianceReport(const std::string& filena
     
     // Generate detailed DAL sections
     for (const auto& dal_pair : dal_results) {
-        DevelopmentAssuranceLevel dal = dal_pair.first;
+        DesignAssuranceLevel dal = dal_pair.first;
         const auto& results = dal_pair.second;
         
         std::string dal_letter;
         std::string dal_class;
         
         switch (dal) {
-            case DevelopmentAssuranceLevel::DAL_A:
+            case DesignAssuranceLevel::DAL_A:
                 dal_letter = "A";
                 dal_class = "dal-a";
                 break;
-            case DevelopmentAssuranceLevel::DAL_B:
+            case DesignAssuranceLevel::DAL_B:
                 dal_letter = "B";
                 dal_class = "dal-b";
                 break;
-            case DevelopmentAssuranceLevel::DAL_C:
+            case DesignAssuranceLevel::DAL_C:
                 dal_letter = "C";
                 dal_class = "dal-c";
                 break;
@@ -893,19 +893,19 @@ void WCETAnalysisTools::generateDO178CComplianceReport(const std::string& filena
         if (!first) file << ", ";
         
         switch (dal_pair.first) {
-            case DevelopmentAssuranceLevel::DAL_A:
+            case DesignAssuranceLevel::DAL_A:
                 file << "'DAL A'";
                 break;
-            case DevelopmentAssuranceLevel::DAL_B:
+            case DesignAssuranceLevel::DAL_B:
                 file << "'DAL B'";
                 break;
-            case DevelopmentAssuranceLevel::DAL_C:
+            case DesignAssuranceLevel::DAL_C:
                 file << "'DAL C'";
                 break;
-            case DevelopmentAssuranceLevel::DAL_D:
+            case DesignAssuranceLevel::DAL_D:
                 file << "'DAL D'";
                 break;
-            case DevelopmentAssuranceLevel::DAL_E:
+            case DesignAssuranceLevel::DAL_E:
                 file << "'DAL E'";
                 break;
             default:

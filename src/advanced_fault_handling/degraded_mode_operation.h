@@ -9,12 +9,11 @@
 #include <optional>
 #include <set>
 #include <mutex>
+#include <thread>
+#include "adaptive_reconfiguration_manager.h"
 
 namespace ap {
 namespace fault_handling {
-
-// Forward declarations
-class AdaptiveReconfigurationManager;
 
 enum class DegradedMode {
     NORMAL_OPERATION,           // Full functionality

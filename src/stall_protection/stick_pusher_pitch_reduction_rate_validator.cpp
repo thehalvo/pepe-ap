@@ -375,7 +375,7 @@ std::string StickPusherPitchReductionRateValidator::generateHILTestReport(
 
     ss << "TEST CONFIGURATION\n";
     ss << "------------------\n";
-    ss << "Aircraft Type:         " << aircraft_config_.aircraft_type << "\n";
+    ss << "Aircraft:              " << aircraft_config_.name << "\n";
     ss << "Sample Rate:           " << sample_rate_hz_ << " Hz\n";
     ss << "Test Duration:         " << test_duration_sec_ << " sec\n";
     ss << "Total Conditions:      " << stats.total_conditions_tested << "\n\n";

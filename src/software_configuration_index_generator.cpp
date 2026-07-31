@@ -391,7 +391,7 @@ void SoftwareConfigurationIndexGenerator::scanDocumentation(const std::string& d
                 item.type = ConfigurationItemType::DOCUMENTATION;
                 item.status = ConfigurationItemStatus::CONTROLLED;
                 item.file_size_bytes = fs::file_size(entry.path());
-                item.dal_level = DesignAssuranceLevel::E; // Documentation typically DAL E
+                item.dal_level = DesignAssuranceLevel::DAL_E; // Documentation typically DAL E
 
                 if (pImpl_->config_.calculate_hashes) {
                     item.sha256_hash = calculateSHA256(path);
@@ -473,13 +473,13 @@ DesignAssuranceLevel SoftwareConfigurationIndexGenerator::determineDAL(const std
 
     for (const auto& pattern : dal_a_patterns) {
         if (lower_path.find(pattern) != std::string::npos) {
-            return DesignAssuranceLevel::A;
+            return DesignAssuranceLevel::DAL_A;
         }
     }
 
     for (const auto& pattern : dal_b_patterns) {
         if (lower_path.find(pattern) != std::string::npos) {
-            return DesignAssuranceLevel::B;
+            return DesignAssuranceLevel::DAL_B;
         }
     }
 
@@ -857,11 +857,11 @@ std::string SoftwareConfigurationIndexGenerator::formatItemStatus(ConfigurationI
 
 std::string SoftwareConfigurationIndexGenerator::formatDAL(DesignAssuranceLevel dal) const {
     switch (dal) {
-        case DesignAssuranceLevel::A: return "DAL A";
-        case DesignAssuranceLevel::B: return "DAL B";
-        case DesignAssuranceLevel::C: return "DAL C";
-        case DesignAssuranceLevel::D: return "DAL D";
-        case DesignAssuranceLevel::E: return "DAL E";
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
         default: return "Unknown";
     }
 }
@@ -968,11 +968,11 @@ std::string SoftwareConfigurationIndexGenerator::generateItemTableHTML(
     for (const auto& item : items) {
         std::string dal_class;
         switch (item.dal_level) {
-            case DesignAssuranceLevel::A: dal_class = "dal-a"; break;
-            case DesignAssuranceLevel::B: dal_class = "dal-b"; break;
-            case DesignAssuranceLevel::C: dal_class = "dal-c"; break;
-            case DesignAssuranceLevel::D: dal_class = "dal-d"; break;
-            case DesignAssuranceLevel::E: dal_class = "dal-e"; break;
+            case DesignAssuranceLevel::DAL_A: dal_class = "dal-a"; break;
+            case DesignAssuranceLevel::DAL_B: dal_class = "dal-b"; break;
+            case DesignAssuranceLevel::DAL_C: dal_class = "dal-c"; break;
+            case DesignAssuranceLevel::DAL_D: dal_class = "dal-d"; break;
+            case DesignAssuranceLevel::DAL_E: dal_class = "dal-e"; break;
             default: dal_class = ""; break;
         }
 

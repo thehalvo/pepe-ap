@@ -25,7 +25,7 @@ FEPSpeedInterventionCoordinator::FEPSpeedInterventionCoordinator(
       total_intervention_time_(0.0),
       max_intervention_time_(0.0) {
     
-    protection_status_ = ProtectionStatus{};
+    protection_status_ = ProtectionStatusData{};
     last_trigger_ = SpeedInterventionTrigger{};
 }
 
@@ -37,10 +37,11 @@ StatusCode FEPSpeedInterventionCoordinator::initialize() {
         fep_->registerCoordinationCallback(
             [this](const ProtectionStatus& status) {
                 // Handle FEP protection status changes
-                if (status.protection_system == ProtectionSystem::SPEED_PROTECTION) {
-                    LOG_INFO("FEP speed protection status: active=" << 
-                            status.active << ", priority=" << 
-                            static_cast<int>(status.priority));
+                if (status.system == ProtectionSystem::OVERSPEED_PROTECTION) {
+                    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                                "FEP speed protection status: active=" +
+                                std::string(status.active ? "true" : "false") +
+                                ", priority=" + std::to_string(static_cast<int>(status.priority)));
                 }
             });
     }
@@ -48,10 +49,11 @@ StatusCode FEPSpeedInterventionCoordinator::initialize() {
     // Reset state
     protection_active_ = false;
     time_in_protection_ = 0.0;
-    protection_status_ = ProtectionStatus{};
+    protection_status_ = ProtectionStatusData{};
     last_trigger_ = SpeedInterventionTrigger{};
     
-    LOG_INFO("FEP Speed Intervention Coordinator initialized - DAL A");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "FEP Speed Intervention Coordinator initialized, DAL A");
     
     return StatusCode::OK;
 }
@@ -74,14 +76,16 @@ StatusCode FEPSpeedInterventionCoordinator::update(const AircraftState& state, d
         // Activate protection
         auto status = activateSpeedProtection(trigger);
         if (status != StatusCode::OK) {
-            LOG_ERROR("Failed to activate speed protection");
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "Failed to activate speed protection");
             return status;
         }
     } else if (protection_active_ && checkRecoveryConditions(state)) {
         // Deactivate protection
         auto status = deactivateSpeedProtection();
         if (status != StatusCode::OK) {
-            LOG_ERROR("Failed to deactivate speed protection");
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "Failed to deactivate speed protection");
             return status;
         }
     }
@@ -94,7 +98,8 @@ StatusCode FEPSpeedInterventionCoordinator::update(const AircraftState& state, d
     // Validate timing requirements (200ms max)
     if (!validateTimingRequirements(start_time)) {
         timing_violations_++;
-        LOG_WARNING("FEP speed intervention timing violation");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "FEP speed intervention timing violation");
     }
     
     return StatusCode::OK;
@@ -106,7 +111,7 @@ SpeedInterventionTrigger FEPSpeedInterventionCoordinator::checkInterventionRequi
     SpeedInterventionTrigger trigger;
     
     // Calculate current speed limits
-    SpeedLimits limits = calculateSpeedLimits(state);
+    SpeedLimitsData limits = calculateSpeedLimits(state);
     
     // Set trigger values
     trigger.current_speed = state.airspeed;
@@ -183,8 +188,9 @@ StatusCode FEPSpeedInterventionCoordinator::activateSpeedProtection(
     // Log event
     logProtectionEvent("ACTIVATION", reason);
     
-    LOG_WARNING("Speed protection activated: " << reason << 
-               ", Target speed: " << target_speed);
+    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                   "Speed protection activated: " + reason +
+                   ", Target speed: " + std::to_string(target_speed));
     
     return StatusCode::OK;
 }
@@ -217,7 +223,8 @@ StatusCode FEPSpeedInterventionCoordinator::deactivateSpeedProtection() {
     logProtectionEvent("DEACTIVATION", 
         "Protection time: " + std::to_string(time_in_protection_) + " seconds");
     
-    LOG_INFO("Speed protection deactivated after " << time_in_protection_ << " seconds");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Speed protection deactivated after " + std::to_string(time_in_protection_) + " seconds");
     
     return StatusCode::OK;
 }
@@ -227,7 +234,7 @@ bool FEPSpeedInterventionCoordinator::isProtectionActive() const {
     return protection_active_;
 }
 
-FEPSpeedInterventionCoordinator::ProtectionStatus 
+FEPSpeedInterventionCoordinator::ProtectionStatusData
 FEPSpeedInterventionCoordinator::getProtectionStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -249,15 +256,16 @@ StatusCode FEPSpeedInterventionCoordinator::setProtectionMargins(
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (overspeed_margin < 0 || underspeed_margin < 0) {
-        LOG_ERROR("Invalid protection margins");
-        return StatusCode::ERROR;
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Invalid protection margins");
+        return StatusCode::FAILURE;
     }
-    
+
     overspeed_margin_ = overspeed_margin;
     underspeed_margin_ = underspeed_margin;
-    
-    LOG_INFO("Protection margins set - Overspeed: " << overspeed_margin_ << 
-             " knots, Underspeed: " << underspeed_margin_ << " knots");
+
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Protection margins set, Overspeed: " + std::to_string(overspeed_margin_) +
+                " knots, Underspeed: " + std::to_string(underspeed_margin_) + " knots");
     
     return StatusCode::OK;
 }
@@ -273,11 +281,11 @@ void FEPSpeedInterventionCoordinator::setEnabled(bool enabled) {
     enabled_ = enabled;
 }
 
-FEPSpeedInterventionCoordinator::PerformanceMetrics 
+FEPSpeedInterventionCoordinator::PerformanceMetricsData
 FEPSpeedInterventionCoordinator::getMetrics() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    PerformanceMetrics metrics;
+
+    PerformanceMetricsData metrics;
     metrics.total_activations = total_activations_;
     metrics.overspeed_interventions = overspeed_interventions_;
     metrics.underspeed_interventions = underspeed_interventions_;
@@ -289,9 +297,9 @@ FEPSpeedInterventionCoordinator::getMetrics() const {
     return metrics;
 }
 
-FEPSpeedInterventionCoordinator::SpeedLimits 
+FEPSpeedInterventionCoordinator::SpeedLimitsData 
 FEPSpeedInterventionCoordinator::calculateSpeedLimits(const AircraftState& state) const {
-    SpeedLimits limits;
+    SpeedLimitsData limits;
     
     // Get base limits from configuration
     limits.vmo = 340.0; // Would come from aircraft config
@@ -371,7 +379,8 @@ void FEPSpeedInterventionCoordinator::logProtectionEvent(
         std::chrono::steady_clock::now().time_since_epoch()).count() << ",";
     ss << details;
     
-    LOG_INFO("CERTIFICATION_EVENT: " << ss.str());
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "CERTIFICATION_EVENT: " + ss.str());
 }
 
 bool FEPSpeedInterventionCoordinator::validateTimingRequirements(

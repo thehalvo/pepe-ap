@@ -197,7 +197,7 @@ struct INSPerformanceMetrics {
 };
 
 // Main INS sensor interface
-class INSSensor : public InertialSensor {
+class INSSensor : public ap::InertialSensor {
 public:
     INSSensor(const std::string& name, INSSensorType type)
         : name_(name), sensor_type_(type) {}
@@ -288,10 +288,43 @@ public:
     INSNavigationState getNavigationState() const override;
     bool updateNavigationState(const INSNavigationState& external_update) override;
 
-    // Additional high-grade features
+    // Calibration
+    bool loadCalibration(const INSCalibration& calibration) override;
+    bool saveCalibration(INSCalibration& calibration) const override;
+    bool performFieldCalibration() override;
+
+    // Alignment
+    bool startAlignment(bool use_gps_aiding = true) override;
+    bool isAligned() const override;
+    INSAlignmentState getAlignmentState() const override;
+    float getAlignmentProgress() const override;
+
+    // Configuration
+    bool setOperationMode(INSOperationMode mode) override;
+    INSOperationMode getOperationMode() const override;
+    bool configureBandwidth(float gyro_bw_hz, float accel_bw_hz) override;
+
+    // Performance monitoring
+    INSPerformanceMetrics getPerformanceMetrics() const override;
+    bool runPerformanceTest() override;
+
+    // Built in test
+    bool performBuiltInTest() override;
+    bool performContinuousBuiltInTest() override;
+    uint32_t getBuiltInTestResults() const override;
+
+    // Temperature compensation
+    bool enableTemperatureCompensation(bool enable) override;
+    float getCurrentTemperature() const override;
+
+    // Additional high grade features
     bool enablePrecisionMode(bool enable);
     bool performGyroCompassing();
     bool performMultiPositionAlignment();
+
+    // Data logging
+    bool startDataLogging(const std::string& filename) override;
+    bool stopDataLogging() override;
 
     // DO-178C timing requirements
     static constexpr double MAX_IMU_LATENCY_MS = 5.0;      // 5ms max latency

@@ -331,7 +331,7 @@ StatusCode AuralAlertTimingValidator::exportTimingData(const std::string& filepa
 
     std::ofstream file(filepath);
     if (!file.is_open()) {
-        return StatusCode::ERROR_FILE_OPERATION;
+        return StatusCode::ERROR_NOT_FOUND;
     }
 
     // Write CSV header

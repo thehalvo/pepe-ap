@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "flight_envelope_protection.h"
+#include "hazard_analysis_mapper.h"
 #include <string>
 #include <vector>
 #include <map>
@@ -11,9 +12,6 @@
 #include <chrono>
 
 namespace ap {
-
-// Forward declarations
-class HazardAnalysisMapper;
 
 /**
  * @brief Hazard categories from ARP4754A
@@ -111,7 +109,7 @@ public:
      * @param hazard_mapper System hazard analysis mapper
      * @param fep Flight envelope protection system
      */
-    FEPHazardMapper(std::shared_ptr<HazardAnalysisMapper> hazard_mapper,
+    FEPHazardMapper(std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper,
                     std::shared_ptr<FlightEnvelopeProtection> fep);
     
     /**
@@ -236,7 +234,7 @@ private:
      */
     std::string getCurrentTimestamp();
     
-    std::shared_ptr<HazardAnalysisMapper> hazard_mapper_;
+    std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     
     mutable std::mutex mutex_;

@@ -332,44 +332,44 @@ SensorReasonablenessBounds::checkAllSensorData(const SensorData& sensor_data,
     // Check attitude
     if (sensor_data.attitude_valid && previous_data.attitude_valid) {
         results["pitch"] = checkReasonableness("pitch",
-                                             sensor_data.attitude.pitch_deg,
-                                             previous_data.attitude.pitch_deg,
+                                             sensor_data.attitude.pitch,
+                                             previous_data.attitude.pitch,
                                              dt, phase);
-        
+
         results["roll"] = checkReasonableness("roll",
-                                            sensor_data.attitude.roll_deg,
-                                            previous_data.attitude.roll_deg,
+                                            sensor_data.attitude.roll,
+                                            previous_data.attitude.roll,
                                             dt, phase);
-        
+
         results["heading"] = checkReasonableness("heading",
-                                               sensor_data.attitude.yaw_deg,
-                                               previous_data.attitude.yaw_deg,
+                                               sensor_data.attitude.yaw,
+                                               previous_data.attitude.yaw,
                                                dt, phase);
     }
-    
+
     // Check angle of attack
     if (sensor_data.aoa_valid && previous_data.aoa_valid) {
         results["angle_of_attack"] = checkReasonableness("angle_of_attack",
-                                                        sensor_data.angle_of_attack_deg,
-                                                        previous_data.angle_of_attack_deg,
+                                                        sensor_data.aoa_deg,
+                                                        previous_data.aoa_deg,
                                                         dt, phase);
     }
-    
+
     // Check angular rates
     if (sensor_data.rates_valid && previous_data.rates_valid) {
         results["pitch_rate"] = checkReasonableness("pitch_rate",
-                                                   sensor_data.pitch_rate_dps,
-                                                   previous_data.pitch_rate_dps,
+                                                   sensor_data.state.pitch_rate,
+                                                   previous_data.state.pitch_rate,
                                                    dt, phase);
-        
+
         results["roll_rate"] = checkReasonableness("roll_rate",
-                                                  sensor_data.roll_rate_dps,
-                                                  previous_data.roll_rate_dps,
+                                                  sensor_data.state.roll_rate,
+                                                  previous_data.state.roll_rate,
                                                   dt, phase);
-        
+
         results["yaw_rate"] = checkReasonableness("yaw_rate",
-                                                 sensor_data.yaw_rate_dps,
-                                                 previous_data.yaw_rate_dps,
+                                                 sensor_data.state.yaw_rate,
+                                                 previous_data.state.yaw_rate,
                                                  dt, phase);
     }
     

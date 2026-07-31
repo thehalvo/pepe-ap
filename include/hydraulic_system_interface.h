@@ -164,6 +164,7 @@ struct HydraulicHealthStatus {
     uint32_t active_faults;
     ComponentStatus overall_status;
     std::string status_message;
+    std::vector<std::string> fault_descriptions;
     std::chrono::steady_clock::time_point timestamp;
 };
 

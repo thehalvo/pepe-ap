@@ -165,7 +165,7 @@ struct TransferPolicy {
     bool auto_offload_enabled;
     std::vector<NetworkType> preferred_networks;
     std::chrono::seconds scan_interval;
-    uint32_t min_signal_strength_dbm;
+    int32_t min_signal_strength_dbm;
     uint64_t max_transfer_size_mb;
     std::chrono::hours retention_period;
     bool delete_after_transfer;

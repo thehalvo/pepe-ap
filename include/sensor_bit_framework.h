@@ -307,6 +307,16 @@ private:
     BITTestResult executeLatencyTest(const std::string& sensor_id);
     BITTestResult executeUpdateRateTest(const std::string& sensor_id);
     BITTestResult executeTimeSyncTest(const std::string& sensor_id);
+
+    /**
+     * @brief Update BIT coverage metrics
+     */
+    void updateCoverageMetrics();
+
+    /**
+     * @brief Configure default BIT tests
+     */
+    void configureDefaultBITTests();
     
     /**
      * @brief Redundancy test implementations

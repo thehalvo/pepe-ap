@@ -1,11 +1,21 @@
 #pragma once
 #include "cross_sensor_reasonableness_validator.h"
 #include "sensors/frozen_pitot_detector.h"
+#include "sensors/gps_sensor_interface.h"
 #include "ap_types.h"
 #include <functional>
 
 namespace autopilot {
 namespace sensors {
+
+struct EngineData {
+    double n1_percent{0.0};
+    double n2_percent{0.0};
+    double fuel_flow_pph{0.0};
+    double egt_celsius{0.0};
+    double thrust_pounds{0.0};
+    bool valid{false};
+};
 
 /**
  * @brief Cross-sensor validation rules specifically for frozen pitot detection
@@ -60,7 +70,7 @@ public:
      */
     FrozenPitotValidationResult validateForFrozenPitot(
         const AirDataMeasurements& airData,
-        const AircraftState& state,
+        const ap::AircraftState& state,
         const GPSData& gpsData,
         const EngineData& engineData
     );
@@ -71,7 +81,7 @@ public:
     bool checkRule(
         FrozenPitotRule rule,
         const AirDataMeasurements& airData,
-        const AircraftState& state,
+        const ap::AircraftState& state,
         float& confidence
     );
 
@@ -79,7 +89,7 @@ private:
     // Rule implementations
     bool checkIasAltitudeCorrelation(
         const AirDataMeasurements& airData,
-        const AircraftState& state,
+        const ap::AircraftState& state,
         float& confidence
     );
 
@@ -91,20 +101,20 @@ private:
 
     bool checkIasInsVelocityMismatch(
         const AirDataMeasurements& airData,
-        const AircraftState& state,
+        const ap::AircraftState& state,
         float& confidence
     );
 
     bool checkIasAoaLiftInconsistency(
         const AirDataMeasurements& airData,
-        const AircraftState& state,
+        const ap::AircraftState& state,
         float& confidence
     );
 
     bool checkIasPowerSettingMismatch(
         const AirDataMeasurements& airData,
         const EngineData& engineData,
-        const AircraftState& state,
+        const ap::AircraftState& state,
         float& confidence
     );
 
@@ -115,7 +125,7 @@ private:
 
     bool checkIasVsEnergyImbalance(
         const AirDataMeasurements& airData,
-        const AircraftState& state,
+        const ap::AircraftState& state,
         float& confidence
     );
 
@@ -137,7 +147,7 @@ private:
     // Historical data for correlation analysis
     struct HistoricalData {
         std::deque<AirDataMeasurements> airDataHistory;
-        std::deque<AircraftState> stateHistory;
+        std::deque<ap::AircraftState> stateHistory;
         std::deque<GPSData> gpsHistory;
         std::deque<EngineData> engineHistory;
         static constexpr size_t MAX_HISTORY_SIZE = 50;
@@ -159,7 +169,7 @@ private:
     float calculateWindComponent(
         const AirDataMeasurements& airData,
         const GPSData& gpsData,
-        const AircraftState& state
+        const ap::AircraftState& state
     );
 };
 
@@ -184,7 +194,7 @@ public:
     /**
      * @brief Create energy balance validator
      */
-    static std::function<bool(const AircraftState&, const AirDataMeasurements&)>
+    static std::function<bool(const ap::AircraftState&, const AirDataMeasurements&)>
     createEnergyBalanceValidator();
 
     /**
@@ -192,7 +202,7 @@ public:
      */
     static void integrateAllRules(
         CrossSensorReasonablenessValidator& mainValidator,
-        MultiSensorCorrelator& correlator
+        MultiSensorCorrelationFramework& correlator
     );
 };
 

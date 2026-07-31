@@ -409,7 +409,7 @@ private:
      */
     void logDatabaseOperation(const std::string& operation,
                              StatusCode result,
-                             const std::string& additional_data = "");
+                             const std::string& additional_data = "") const;
 
     // Terrain database components
     std::unordered_map<std::string, TerrainGridCell> terrain_grid_cells_;
@@ -431,7 +431,7 @@ private:
     // System status and metrics
     DatabaseStatus database_status_;
     mutable std::map<std::string, double> timing_metrics_;
-    std::vector<std::string> certification_log_;
+    mutable std::vector<std::string> certification_log_;
     
     // Configuration and validation
     AircraftConfiguration aircraft_config_;

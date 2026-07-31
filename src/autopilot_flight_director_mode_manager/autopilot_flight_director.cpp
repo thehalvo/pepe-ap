@@ -3,6 +3,8 @@
 #include "timing_validation.h"
 #include "mode_transition_handler.h"
 #include "aural_alert_system.h"
+#include "aural_alert_timing_validator.h"
+#include "certification_test_mode_manager.h"
 #include "smooth_control_law_handover_validator.h"
 #include "windshear_escape_guidance.h"
 #include <chrono>
@@ -58,10 +60,10 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
     AFDMSensorInputValidator::ValidationConfig validator_config;
     // Configure validation bounds based on aircraft configuration
-    validator_config.max_airspeed_kts = aircraft_config_.max_speed + 50.0;  // Allow margin above VMO
-    validator_config.max_altitude_ft = aircraft_config_.max_altitude + 2000.0;  // Allow margin above ceiling
-    validator_config.max_pitch_deg = aircraft_config_.max_pitch_angle + 10.0;
-    validator_config.max_roll_deg = aircraft_config_.max_bank_angle + 10.0;
+    validator_config.max_airspeed_kts = aircraft_config_.envelope_limits.max_speed_knots.soft_limit + 50.0;  // Allow margin above VMO
+    validator_config.max_altitude_ft = 45000.0 + 2000.0;  // Allow margin above typical ceiling
+    validator_config.max_pitch_deg = aircraft_config_.envelope_limits.max_pitch_up_deg.soft_limit + 10.0;
+    validator_config.max_roll_deg = aircraft_config_.envelope_limits.max_bank_angle_deg.soft_limit + 10.0;
     sensor_input_validator_ = std::make_unique<AFDMSensorInputValidator>(validator_config);
     StatusCode validator_init = sensor_input_validator_->initialize();
     if (validator_init != StatusCode::OK) {
@@ -113,11 +115,11 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     envelope_constraint_status_.aoa_constraint_valid = true;
     envelope_constraint_status_.constraint_violation_reason = "";
     envelope_constraint_status_.min_allowed_altitude = 0.0;
-    envelope_constraint_status_.max_allowed_altitude = aircraft_config_.max_altitude;
+    envelope_constraint_status_.max_allowed_altitude = 45000.0;
     envelope_constraint_status_.min_allowed_airspeed = 40.0;  // Minimum safe airspeed (knots)
-    envelope_constraint_status_.max_allowed_airspeed = aircraft_config_.max_speed;
-    envelope_constraint_status_.max_allowed_bank_angle = aircraft_config_.max_bank_angle;
-    envelope_constraint_status_.max_allowed_pitch_angle = aircraft_config_.max_pitch_angle;
+    envelope_constraint_status_.max_allowed_airspeed = aircraft_config_.envelope_limits.max_speed_knots.soft_limit;
+    envelope_constraint_status_.max_allowed_bank_angle = aircraft_config_.envelope_limits.max_bank_angle_deg.soft_limit;
+    envelope_constraint_status_.max_allowed_pitch_angle = aircraft_config_.envelope_limits.max_pitch_up_deg.soft_limit;
     envelope_constraint_status_.max_allowed_aoa = 20.0;  // Maximum safe angle of attack (degrees)
     
     // Initialize armed modes
@@ -146,7 +148,7 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
         annunciation.armed = false;
         annunciation.activation_time = std::chrono::steady_clock::time_point();
         annunciation.deactivation_time = std::chrono::steady_clock::time_point();
-        annunciation.annunciation_update_time = std::chrono::steady_clock::time_point();
+        annunciation.annunciation_display_time = std::chrono::steady_clock::time_point();
         annunciation.annunciation_pending = false;
         mode_annunciations_[pair.first] = annunciation;
     }
@@ -724,11 +726,7 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
         
         // Log detailed timing breakdown for certification analysis
         std::cerr << "Mode Transition Timing Breakdown:" << std::endl;
-        std::cerr << "  - Total engagement time: " << engagementTimeMs << "ms" << std::endl;
-        std::cerr << "  - Validation phase: " << timingValidator.getPhaseTime("validation_start", "transition_validation_complete") << "ms" << std::endl;
-        std::cerr << "  - Envelope validation: " << timingValidator.getPhaseTime("transition_validation_complete", "envelope_constraint_validation_complete") << "ms" << std::endl;
-        std::cerr << "  - Mode transition: " << timingValidator.getPhaseTime("envelope_constraint_validation_complete", "mode_transition_complete") << "ms" << std::endl;
-        std::cerr << "  - Annunciation: " << timingValidator.getPhaseTime("mode_transition_complete", "annunciation_complete") << "ms" << std::endl;
+        std::cerr << "  Total engagement time: " << engagementTimeMs << "ms" << std::endl;
         
         // Record timing violation for certification audit
         timing_metrics_["last_timing_violation_ms"] = engagementTimeMs;
@@ -1284,7 +1282,7 @@ StatusCode AutopilotFlightDirector::processPendingAnnunciations() {
     
     for (auto& pair : mode_annunciations_) {
         if (pair.second.annunciation_pending) {
-            auto time_since_update = current_time - pair.second.annunciation_update_time;
+            auto time_since_update = current_time - pair.second.annunciation_display_time;
             
             // Check if annunciation timing requirement is met (≤ 0.5 seconds)
             if (time_since_update >= TimingConstraints::ANNUNCIATION_TIMEOUT) {
@@ -2839,12 +2837,12 @@ StatusCode AutopilotFlightDirector::initializePartitions() {
     return StatusCode::OK;
 }
 
-StatusCode AutopilotFlightDirector::engageModeWithPartitioning(AutopilotMode mode) {
+StatusCode AutopilotFlightDirector::engageModeWithPartitioning(AutopilotMode mode, const FunctionAuthorizationToken& /* authorization_token */) {
     if (!partition_manager_) {
         // Fallback to non-partitioned mode engagement
         return engageMode(mode);
     }
-    
+
     // Execute mode engagement within flight-critical partition
     return partition_manager_->executeInPartition(
         LogicalPartitionManager::FLIGHT_CRITICAL_CONTROL,

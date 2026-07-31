@@ -20,6 +20,7 @@
 #include <memory>
 #include <vector>
 #include <deque>
+#include <map>
 #include <chrono>
 #include <mutex>
 #include <atomic>

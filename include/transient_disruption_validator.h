@@ -268,6 +268,8 @@ private:
     static constexpr double DO178C_MAX_TRANSIENT_DURATION = 100.0; // ms
     static constexpr double DO178C_MAX_SETTLING_TIME = 500.0;     // ms
     static constexpr double DO178C_MAX_ATTITUDE_CHANGE = 5.0;     // degrees
+    static constexpr double SETTLING_THRESHOLD_DEG = 0.5;         // degrees
+    static constexpr double SETTLING_THRESHOLD_PERCENT = 1.0;     // percent
 
     // Thread safety
     mutable std::mutex mutex_;

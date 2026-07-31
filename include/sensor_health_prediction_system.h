@@ -7,13 +7,20 @@
 #include <optional>
 #include <deque>
 #include <functional>
+#include <random>
 #include <Eigen/Dense>
 
-#include "sensor_interface.h"
+#include "ap_types.h"
 #include "sensor_validation_manager.h"
 #include "cross_sensor_reasonableness_validator.h"
 
+namespace ap {
+class Sensor;
+}
+
 namespace autopilot {
+
+using Sensor = ap::Sensor;
 
 /**
  * @brief Predictive sensor health monitoring and failure prediction system
@@ -49,9 +56,7 @@ public:
         std::vector<std::string> degradationModes; // Detected failure modes
         double degradationRate{0.0};               // Health loss per hour
         std::string dominantFailureMode;           // Most likely failure mode
-        std::unordered_map<std::string, double> failureModeProba
-
-bilities;
+        std::unordered_map<std::string, double> failureModeProbabilities;
 
         // Trend analysis
         double healthTrend{0.0};                   // Positive = improving, negative = degrading
@@ -178,7 +183,8 @@ bilities;
         COX_REGRESSION              // Survival analysis
     };
 
-    SensorHealthPredictionSystem(const Config& config = Config());
+    SensorHealthPredictionSystem();
+    explicit SensorHealthPredictionSystem(const Config& config);
     ~SensorHealthPredictionSystem() = default;
 
     /**
@@ -251,7 +257,7 @@ bilities;
      */
     void updateHealthIndicators(
         const std::shared_ptr<Sensor>& sensor,
-        const SensorData& sensorData,
+        const ap::SensorData& sensorData,
         const CrossSensorReasonablenessValidator::ValidationResult& validationResult);
 
     /**
@@ -262,7 +268,7 @@ bilities;
      */
     void trainPrognosticModels(
         const std::shared_ptr<Sensor>& sensor,
-        const std::vector<SensorData>& historicalData,
+        const std::vector<ap::SensorData>& historicalData,
         const std::vector<std::chrono::system_clock::time_point>& failureEvents);
 
     /**

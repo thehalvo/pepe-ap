@@ -24,15 +24,14 @@ HILTestScenario HILTestFramework::createFCCLatencyScenario() {
             if (mock_air) {
                 MockHardwareFactory::configureForNormalFlight(mock_air, 
                     std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[0]),
-                    std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_));
+                    nullptr);
             }
         }
         
         // Set autopilot commands for active control
-        current_autopilot_commands_.altitude_mode_active = true;
-        current_autopilot_commands_.target_altitude = 20000.0;
-        current_autopilot_commands_.heading_mode_active = true;
-        current_autopilot_commands_.target_heading = 90.0;
+        current_autopilot_commands_.autopilot_engaged = true;
+        current_autopilot_commands_.selected_altitude = 20000.0;
+        current_autopilot_commands_.selected_heading = 90.0;
         
         if (data_logger_) {
             data_logger_->logEvent("SCENARIO_START", "FCC Latency Test - Normal flight configuration");
@@ -83,7 +82,7 @@ HILTestScenario HILTestFramework::createSensorFaultDetectionScenario() {
             if (mock_air) {
                 MockHardwareFactory::configureForNormalFlight(mock_air, 
                     std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[0]),
-                    std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_));
+                    nullptr);
             }
         }
         
@@ -151,7 +150,7 @@ HILTestScenario HILTestFramework::createEnvelopeProtectionScenario() {
             if (mock_air) {
                 MockHardwareFactory::configureForNormalFlight(mock_air, 
                     std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[0]),
-                    std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_));
+                    nullptr);
                 
                 // Set up dynamic speed increase for overspeed test
                 mock_air->setDynamicParameter("indicated_airspeed", 
@@ -284,27 +283,27 @@ HILTestScenario HILTestFramework::createStallProtectionScenario() {
                 std::thread([this, &shaker_activated, &pusher_activated, &shaker_time, &pusher_time]() {
                     while (test_active_) {
                         if (sps_ && !shaker_activated) {
-                            if (current_sps_status_.stick_shaker_active) {
+                            if (sps_->getStickShakerStatus().active) {
                                 shaker_activated = true;
                                 shaker_time = std::chrono::high_resolution_clock::now();
-                                
+
                                 if (data_logger_) {
                                     data_logger_->logEvent("STALL_WARNING", "Stick shaker activated");
                                 }
                             }
                         }
-                        
+
                         if (sps_ && !pusher_activated && shaker_activated) {
-                            if (current_sps_status_.stick_pusher_active) {
+                            if (sps_->getStickPusherStatus().active) {
                                 pusher_activated = true;
                                 pusher_time = std::chrono::high_resolution_clock::now();
-                                
+
                                 if (data_logger_) {
                                     data_logger_->logEvent("STALL_PROTECTION", "Stick pusher activated");
                                 }
                             }
                         }
-                        
+
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
                 }).detach();
@@ -371,44 +370,44 @@ HILTestScenario HILTestFramework::createModeTransitionScenario() {
             if (mock_air) {
                 MockHardwareFactory::configureForNormalFlight(mock_air, 
                     std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[0]),
-                    std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_));
+                    nullptr);
             }
         }
         
         // Schedule mode transitions
         std::thread([this, &transition_times, &mode_sequence]() {
             if (!afd_) return;
-            
-            // Test sequence: ALT_HOLD -> HDG_SEL -> APPROACH -> ALT_HOLD
+
+            // Test sequence: ALTITUDE_HOLD -> HEADING_HOLD -> APPROACH -> ALTITUDE_HOLD
             std::vector<AutopilotMode> modes = {
-                AutopilotMode::ALT_HOLD,
-                AutopilotMode::HDG_SEL, 
+                AutopilotMode::ALTITUDE_HOLD,
+                AutopilotMode::HEADING_HOLD,
                 AutopilotMode::APPROACH,
-                AutopilotMode::ALT_HOLD
+                AutopilotMode::ALTITUDE_HOLD
             };
-            
+
             for (auto mode : modes) {
                 std::this_thread::sleep_for(std::chrono::seconds(5));
-                
+
                 auto transition_start = std::chrono::high_resolution_clock::now();
-                afd_->set_mode(mode);
+                afd_->engageMode(mode);
                 transition_times.push_back(transition_start);
                 mode_sequence.push_back(mode);
-                
+
                 if (data_logger_) {
-                    data_logger_->logEvent("MODE_TRANSITION", 
+                    data_logger_->logEvent("MODE_TRANSITION",
                         "Requested mode change to " + std::to_string(static_cast<int>(mode)));
                 }
-                
+
                 // Wait for transition to complete (up to 1 second)
                 auto timeout = transition_start + std::chrono::seconds(1);
                 while (std::chrono::high_resolution_clock::now() < timeout) {
-                    if (afd_->get_current_mode() == mode) {
+                    if (afd_->getActiveMode() == mode) {
                         auto transition_end = std::chrono::high_resolution_clock::now();
                         auto transition_time = std::chrono::duration<double>(transition_end - transition_start);
-                        
+
                         if (data_logger_) {
-                            data_logger_->logEvent("MODE_COMPLETED", 
+                            data_logger_->logEvent("MODE_COMPLETED",
                                 "Mode transition completed in " + std::to_string(transition_time.count() * 1000.0) + "ms");
                         }
                         break;
@@ -416,12 +415,12 @@ HILTestScenario HILTestFramework::createModeTransitionScenario() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
             }
-            
+
             // Test pilot override at end
             std::this_thread::sleep_for(std::chrono::seconds(2));
             auto override_start = std::chrono::high_resolution_clock::now();
-            
-            if (afd_->process_pilot_input(true)) { // Simulate pilot input
+
+            if (afd_->processPilotOverride(true) == StatusCode::SUCCESS) {
                 auto override_end = std::chrono::high_resolution_clock::now();
                 auto override_time = std::chrono::duration<double>(override_end - override_start);
                 
@@ -492,7 +491,7 @@ HILTestScenario HILTestFramework::createCertificationScenario() {
             if (mock_air) {
                 MockHardwareFactory::configureForNormalFlight(mock_air, 
                     std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[0]),
-                    std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_));
+                    nullptr);
             }
         }
         
@@ -545,7 +544,7 @@ HILTestScenario HILTestFramework::createCertificationScenario() {
                     // Return to normal
                     MockHardwareFactory::configureForNormalFlight(mock_air, 
                         std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[0]),
-                        std::dynamic_pointer_cast<MockFlightControlComputer>(fcc_));
+                        nullptr);
                 }
             }
             

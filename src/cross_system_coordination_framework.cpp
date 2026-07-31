@@ -530,12 +530,12 @@ ControlCommands CrossSystemCoordinationFramework::applyPredictiveCoordination(
     ControlCommands predicted = commands;
 
     // If approaching limits, preemptively adjust
-    if (state.angle_of_attack_deg > 10.0 && state.pitch_rate_deg_s > 2.0) {
+    if (state.angle_of_attack > 10.0 && state.pitch_rate > 2.0) {
         // Predict potential stall - reduce pitch up command
         predicted.elevator = std::min(predicted.elevator, 0.0);
     }
 
-    if (state.airspeed_knots > 240.0 && state.vertical_speed_ft_min < -2000.0) {
+    if (state.airspeed > 240.0 && state.vertical_speed < -2000.0) {
         // Predict potential overspeed - reduce dive
         predicted.elevator = std::max(predicted.elevator, 0.0);
     }

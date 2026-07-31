@@ -42,27 +42,23 @@ add_library(enhanced_fep_with_metrics STATIC
 # Create the FEP-AFD Coordination library
 add_library(fep_afd_coordination STATIC
     fep_afd_coordination.cpp
-    fep_afd_integration_example.cpp
 )
 
 # Link enhanced FEP with dependencies
 target_link_libraries(enhanced_fep_with_metrics
     flight_envelope_protection
-    logger
 )
 
 # Link FEP-AFD coordination with dependencies
 target_link_libraries(fep_afd_coordination
     flight_envelope_protection
     enhanced_fep_with_metrics
-    logger
 )
 
 # Link flight_envelope_protection with dependencies
 target_link_libraries(flight_envelope_protection
     PUBLIC
     sensor_fusion
-    logger
 )
 
 # Add include paths for all FEP components

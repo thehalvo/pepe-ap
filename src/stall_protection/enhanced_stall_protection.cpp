@@ -380,21 +380,9 @@ FEPCoordinationEvent EnhancedStallProtection::verifyFEPCoordination(
         event.coordination_action = "No FEP system available";
         return event;
     }
-    
-    // Get FEP status
-    FEPStatus fep_status = fep_system_->getStatus();
-    
-    // Map FEP protection to our protection system enum
-    if (fep_status.overspeed_protection_active) {
-        event.other_system = ProtectionSystem::OVERSPEED_PROTECTION;
-        event.other_priority = ProtectionPriority::HIGH;
-    } else if (fep_status.bank_angle_protection_active) {
-        event.other_system = ProtectionSystem::BANK_ANGLE_PROTECTION;
-        event.other_priority = ProtectionPriority::MEDIUM;
-    } else if (fep_status.pitch_protection_active) {
-        event.other_system = ProtectionSystem::PITCH_PROTECTION;
-        event.other_priority = ProtectionPriority::MEDIUM;
-    }
+
+    // FEP coordination is handled through callbacks; no direct status query needed
+    event.coordination_action = "FEP coordination via callbacks";
     
     // Verify coordination
     if (event.other_system != ProtectionSystem::NONE) {
@@ -445,8 +433,7 @@ void EnhancedStallProtection::updateCertificationMetrics(const AircraftState& st
     
     // Log any compliance issues
     if (!timing_compliant) {
-        std::cout << "CERTIFICATION: Timing requirement not met at " 
-                  << state.timestamp << std::endl;
+        std::cout << "CERTIFICATION: Timing requirement not met" << std::endl;
     }
     
     if (!margin_compliant && margin_validation_state_.consecutive_violations > 3) {
@@ -466,10 +453,10 @@ double EnhancedStallProtection::calculateEnhancedStallSpeed(const AircraftState&
     double stall_aoa = calculateStallAoA(state);
     
     // Convert AoA to approximate stall speed
-    // This is a simplified model - real implementation would use detailed aerodynamics
-    double cl_max = 1.5; // Typical value, would be configuration-specific
-    double wing_area = aircraft_config_.aerodynamics.wing_area_sqft;
-    double weight = state.weight;
+    // This is a simplified model
+    double cl_max = 1.5; // Typical value, would be configuration specific
+    double wing_area = aircraft_config_.wing_area_m2 * 10.7639; // Convert m^2 to sqft
+    double weight = state.weight_lbs > 0 ? state.weight_lbs : state.weight_kg * 2.205;
     
     // Basic lift equation rearranged for velocity
     // L = 0.5 * rho * V^2 * S * CL

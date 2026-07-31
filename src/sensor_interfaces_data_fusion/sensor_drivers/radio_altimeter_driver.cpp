@@ -110,7 +110,7 @@ StatusCode RadioAltimeterDriver::read() {
     auto elapsed_since_last = std::chrono::duration_cast<std::chrono::milliseconds>(
         start_time - last_update_time_).count();
 
-    float actual_rate_hz = 1000.0f / static_cast<float>(std::max(1L, elapsed_since_last));
+    float actual_rate_hz = 1000.0f / static_cast<float>(std::max(1LL, elapsed_since_last));
     if (actual_rate_hz < DriverConfig::MIN_UPDATE_RATE_HZ) {
         performance_.timing_violations++;
         fault_state_.rate_violation_counter++;
@@ -233,7 +233,7 @@ StatusCode RadioAltimeterDriver::addUnit(autopilot::hal::ARINC429HAL* unit_inter
     }
 
     if (unit_interfaces_.size() >= 3) {
-        return StatusCode::ERROR_BUFFER_FULL;
+        return StatusCode::ERROR_QUEUE_FULL;
     }
 
     unit_interfaces_.push_back(unit_interface);

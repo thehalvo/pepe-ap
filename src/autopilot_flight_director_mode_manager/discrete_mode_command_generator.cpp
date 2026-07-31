@@ -540,9 +540,9 @@ SpeedModeCommand DiscreteModeCommandGenerator::generateSpeedCommand(
 
     if (use_mach) {
         command.target_mach_number = target_speed;
-        // Convert to IAS for error calculation (simplified)
-        command.target_airspeed_kts = target_speed * 661.0 *
-            std::sqrt(current_state.static_pressure / 29.92);
+        // Convert to IAS for error calculation (simplified using sea level approximation)
+        // Actual conversion would use pressure altitude from air data computer
+        command.target_airspeed_kts = target_speed * 661.0;
     } else {
         command.target_airspeed_kts = target_speed;
     }

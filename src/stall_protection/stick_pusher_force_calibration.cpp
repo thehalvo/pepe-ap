@@ -17,7 +17,7 @@ StatusCode StickPusherForceCalibration::initialize() {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Initialize stick pusher force calibration for different flight conditions");
 
     // Validate aircraft configuration parameters
-    if (aircraft_config_.mtow_lbs <= 0 || aircraft_config_.mac_feet <= 0) {
+    if (aircraft_config_.mtow_lbs <= 0 || aircraft_config_.mean_aerodynamic_chord_m <= 0) {
         std::cerr << "Invalid aircraft configuration for force calibration" << std::endl;
         return StatusCode::INVALID_PARAMETER;
     }
@@ -522,15 +522,45 @@ StatusCode StickPusherForceCalibration::parseCSVCalibration(std::ifstream& file)
     }
 
     if (calibration_tables_.phase_schedules.empty()) {
-        calibration_tables_.phase_schedules = {
-            {ForceSchedulePhase::TAKEOFF,   {0.7, 0.1, 0.25, 2.0, 0.0, 0.0, 0.8}},
-            {ForceSchedulePhase::CLIMB,     {0.9, 0.12, 0.3, 1.5, 0.0, 0.0, 1.0}},
-            {ForceSchedulePhase::CRUISE,    {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
-            {ForceSchedulePhase::DESCENT,   {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
-            {ForceSchedulePhase::APPROACH,  {1.1, 0.15, 0.35, 1.2, 0.05, 8.0, 1.0}},
-            {ForceSchedulePhase::LANDING,   {1.15, 0.15, 0.4, 1.0, 0.08, 10.0, 1.0}},
-            {ForceSchedulePhase::GO_AROUND, {0.85, 0.12, 0.3, 1.3, 0.0, 0.0, 0.9}}
-        };
+        ForceCalibrationPoint takeoff_point, climb_point, cruise_point, descent_point;
+        ForceCalibrationPoint approach_point, landing_point, go_around_point;
+
+        takeoff_point.base_force = 0.7; takeoff_point.force_gradient = 0.1;
+        takeoff_point.initial_force_ratio = 0.25; takeoff_point.ramp_time_sec = 2.0;
+        takeoff_point.modulation_amplitude = 0.0; takeoff_point.modulation_frequency = 0.0;
+        takeoff_point.max_force_limit = 0.8;
+
+        climb_point.base_force = 0.9; climb_point.force_gradient = 0.12;
+        climb_point.initial_force_ratio = 0.3; climb_point.ramp_time_sec = 1.5;
+        climb_point.max_force_limit = 1.0;
+
+        cruise_point.base_force = 1.0; cruise_point.force_gradient = 0.1;
+        cruise_point.initial_force_ratio = 0.3; cruise_point.ramp_time_sec = 1.5;
+        cruise_point.max_force_limit = 1.0;
+
+        descent_point = cruise_point;
+
+        approach_point.base_force = 1.1; approach_point.force_gradient = 0.15;
+        approach_point.initial_force_ratio = 0.35; approach_point.ramp_time_sec = 1.2;
+        approach_point.modulation_amplitude = 0.05; approach_point.modulation_frequency = 8.0;
+        approach_point.max_force_limit = 1.0;
+
+        landing_point.base_force = 1.15; landing_point.force_gradient = 0.15;
+        landing_point.initial_force_ratio = 0.4; landing_point.ramp_time_sec = 1.0;
+        landing_point.modulation_amplitude = 0.08; landing_point.modulation_frequency = 10.0;
+        landing_point.max_force_limit = 1.0;
+
+        go_around_point.base_force = 0.85; go_around_point.force_gradient = 0.12;
+        go_around_point.initial_force_ratio = 0.3; go_around_point.ramp_time_sec = 1.3;
+        go_around_point.max_force_limit = 0.9;
+
+        calibration_tables_.phase_schedules[ForceSchedulePhase::TAKEOFF] = takeoff_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::CLIMB] = climb_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::CRUISE] = cruise_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::DESCENT] = descent_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::APPROACH] = approach_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::LANDING] = landing_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::GO_AROUND] = go_around_point;
     }
 
     return StatusCode::OK;
@@ -839,15 +869,45 @@ StatusCode StickPusherForceCalibration::parseXMLCalibration(std::ifstream& file)
     }
 
     if (calibration_tables_.phase_schedules.empty()) {
-        calibration_tables_.phase_schedules = {
-            {ForceSchedulePhase::TAKEOFF,   {0.7, 0.1, 0.25, 2.0, 0.0, 0.0, 0.8}},
-            {ForceSchedulePhase::CLIMB,     {0.9, 0.12, 0.3, 1.5, 0.0, 0.0, 1.0}},
-            {ForceSchedulePhase::CRUISE,    {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
-            {ForceSchedulePhase::DESCENT,   {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
-            {ForceSchedulePhase::APPROACH,  {1.1, 0.15, 0.35, 1.2, 0.05, 8.0, 1.0}},
-            {ForceSchedulePhase::LANDING,   {1.15, 0.15, 0.4, 1.0, 0.08, 10.0, 1.0}},
-            {ForceSchedulePhase::GO_AROUND, {0.85, 0.12, 0.3, 1.3, 0.0, 0.0, 0.9}}
-        };
+        ForceCalibrationPoint takeoff_point, climb_point, cruise_point, descent_point;
+        ForceCalibrationPoint approach_point, landing_point, go_around_point;
+
+        takeoff_point.base_force = 0.7; takeoff_point.force_gradient = 0.1;
+        takeoff_point.initial_force_ratio = 0.25; takeoff_point.ramp_time_sec = 2.0;
+        takeoff_point.modulation_amplitude = 0.0; takeoff_point.modulation_frequency = 0.0;
+        takeoff_point.max_force_limit = 0.8;
+
+        climb_point.base_force = 0.9; climb_point.force_gradient = 0.12;
+        climb_point.initial_force_ratio = 0.3; climb_point.ramp_time_sec = 1.5;
+        climb_point.max_force_limit = 1.0;
+
+        cruise_point.base_force = 1.0; cruise_point.force_gradient = 0.1;
+        cruise_point.initial_force_ratio = 0.3; cruise_point.ramp_time_sec = 1.5;
+        cruise_point.max_force_limit = 1.0;
+
+        descent_point = cruise_point;
+
+        approach_point.base_force = 1.1; approach_point.force_gradient = 0.15;
+        approach_point.initial_force_ratio = 0.35; approach_point.ramp_time_sec = 1.2;
+        approach_point.modulation_amplitude = 0.05; approach_point.modulation_frequency = 8.0;
+        approach_point.max_force_limit = 1.0;
+
+        landing_point.base_force = 1.15; landing_point.force_gradient = 0.15;
+        landing_point.initial_force_ratio = 0.4; landing_point.ramp_time_sec = 1.0;
+        landing_point.modulation_amplitude = 0.08; landing_point.modulation_frequency = 10.0;
+        landing_point.max_force_limit = 1.0;
+
+        go_around_point.base_force = 0.85; go_around_point.force_gradient = 0.12;
+        go_around_point.initial_force_ratio = 0.3; go_around_point.ramp_time_sec = 1.3;
+        go_around_point.max_force_limit = 0.9;
+
+        calibration_tables_.phase_schedules[ForceSchedulePhase::TAKEOFF] = takeoff_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::CLIMB] = climb_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::CRUISE] = cruise_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::DESCENT] = descent_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::APPROACH] = approach_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::LANDING] = landing_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::GO_AROUND] = go_around_point;
     }
 
     return StatusCode::OK;
@@ -1088,31 +1148,90 @@ StatusCode StickPusherForceCalibration::saveCalibrationTables(
 
 void StickPusherForceCalibration::initializeDefaultTables() {
     // Configuration-specific base forces
-    // Format: {flap_position, gear_extended} -> calibration
-    calibration_tables_.config_forces = {
-        // Clean configuration
-        {{0.0, false}, {0.5, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},
+    ForceCalibrationPoint clean_config;
+    clean_config.base_force = 0.5; clean_config.force_gradient = 0.1;
+    clean_config.initial_force_ratio = 0.3; clean_config.ramp_time_sec = 1.5;
+    clean_config.max_force_limit = 1.0;
 
-        // Approach configurations
-        {{15.0, false}, {0.55, 0.12, 0.35, 1.3, 0.05, 8.0, 1.0}},
-        {{15.0, true}, {0.58, 0.13, 0.35, 1.3, 0.05, 8.0, 1.0}},
+    calibration_tables_.config_forces[{0.0, false}] = clean_config;
 
-        // Landing configurations
-        {{25.0, true}, {0.62, 0.15, 0.4, 1.2, 0.08, 10.0, 1.0}},
-        {{30.0, true}, {0.65, 0.15, 0.4, 1.1, 0.1, 10.0, 1.0}},
-        {{40.0, true}, {0.7, 0.18, 0.45, 1.0, 0.12, 12.0, 1.0}}
-    };
+    ForceCalibrationPoint approach15;
+    approach15.base_force = 0.55; approach15.force_gradient = 0.12;
+    approach15.initial_force_ratio = 0.35; approach15.ramp_time_sec = 1.3;
+    approach15.modulation_amplitude = 0.05; approach15.modulation_frequency = 8.0;
+    approach15.max_force_limit = 1.0;
+    calibration_tables_.config_forces[{15.0, false}] = approach15;
 
-    // Phase-specific schedules
-    calibration_tables_.phase_schedules = {
-        {ForceSchedulePhase::TAKEOFF,   {0.7, 0.1, 0.25, 2.0, 0.0, 0.0, 0.8}},   // Reduced to prevent rotation issues
-        {ForceSchedulePhase::CLIMB,     {0.9, 0.12, 0.3, 1.5, 0.0, 0.0, 1.0}},   // Near normal
-        {ForceSchedulePhase::CRUISE,    {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},    // Normal baseline
-        {ForceSchedulePhase::DESCENT,   {1.0, 0.1, 0.3, 1.5, 0.0, 0.0, 1.0}},    // Normal
-        {ForceSchedulePhase::APPROACH,  {1.1, 0.15, 0.35, 1.2, 0.05, 8.0, 1.0}}, // Enhanced for safety
-        {ForceSchedulePhase::LANDING,   {1.15, 0.15, 0.4, 1.0, 0.08, 10.0, 1.0}},// Quick response
-        {ForceSchedulePhase::GO_AROUND, {0.85, 0.12, 0.3, 1.3, 0.0, 0.0, 0.9}}   // Balanced for climb
-    };
+    ForceCalibrationPoint approach15_gear;
+    approach15_gear.base_force = 0.58; approach15_gear.force_gradient = 0.13;
+    approach15_gear.initial_force_ratio = 0.35; approach15_gear.ramp_time_sec = 1.3;
+    approach15_gear.modulation_amplitude = 0.05; approach15_gear.modulation_frequency = 8.0;
+    approach15_gear.max_force_limit = 1.0;
+    calibration_tables_.config_forces[{15.0, true}] = approach15_gear;
+
+    ForceCalibrationPoint landing25;
+    landing25.base_force = 0.62; landing25.force_gradient = 0.15;
+    landing25.initial_force_ratio = 0.4; landing25.ramp_time_sec = 1.2;
+    landing25.modulation_amplitude = 0.08; landing25.modulation_frequency = 10.0;
+    landing25.max_force_limit = 1.0;
+    calibration_tables_.config_forces[{25.0, true}] = landing25;
+
+    ForceCalibrationPoint landing30;
+    landing30.base_force = 0.65; landing30.force_gradient = 0.15;
+    landing30.initial_force_ratio = 0.4; landing30.ramp_time_sec = 1.1;
+    landing30.modulation_amplitude = 0.1; landing30.modulation_frequency = 10.0;
+    landing30.max_force_limit = 1.0;
+    calibration_tables_.config_forces[{30.0, true}] = landing30;
+
+    ForceCalibrationPoint landing40;
+    landing40.base_force = 0.7; landing40.force_gradient = 0.18;
+    landing40.initial_force_ratio = 0.45; landing40.ramp_time_sec = 1.0;
+    landing40.modulation_amplitude = 0.12; landing40.modulation_frequency = 12.0;
+    landing40.max_force_limit = 1.0;
+    calibration_tables_.config_forces[{40.0, true}] = landing40;
+
+    // Phase-specific schedules (already initialized in load function)
+    if (calibration_tables_.phase_schedules.empty()) {
+        ForceCalibrationPoint takeoff_point, climb_point, cruise_point, descent_point;
+        ForceCalibrationPoint approach_point, landing_point, go_around_point;
+
+        takeoff_point.base_force = 0.7; takeoff_point.force_gradient = 0.1;
+        takeoff_point.initial_force_ratio = 0.25; takeoff_point.ramp_time_sec = 2.0;
+        takeoff_point.modulation_amplitude = 0.0; takeoff_point.modulation_frequency = 0.0;
+        takeoff_point.max_force_limit = 0.8;
+
+        climb_point.base_force = 0.9; climb_point.force_gradient = 0.12;
+        climb_point.initial_force_ratio = 0.3; climb_point.ramp_time_sec = 1.5;
+        climb_point.max_force_limit = 1.0;
+
+        cruise_point.base_force = 1.0; cruise_point.force_gradient = 0.1;
+        cruise_point.initial_force_ratio = 0.3; cruise_point.ramp_time_sec = 1.5;
+        cruise_point.max_force_limit = 1.0;
+
+        descent_point = cruise_point;
+
+        approach_point.base_force = 1.1; approach_point.force_gradient = 0.15;
+        approach_point.initial_force_ratio = 0.35; approach_point.ramp_time_sec = 1.2;
+        approach_point.modulation_amplitude = 0.05; approach_point.modulation_frequency = 8.0;
+        approach_point.max_force_limit = 1.0;
+
+        landing_point.base_force = 1.15; landing_point.force_gradient = 0.15;
+        landing_point.initial_force_ratio = 0.4; landing_point.ramp_time_sec = 1.0;
+        landing_point.modulation_amplitude = 0.08; landing_point.modulation_frequency = 10.0;
+        landing_point.max_force_limit = 1.0;
+
+        go_around_point.base_force = 0.85; go_around_point.force_gradient = 0.12;
+        go_around_point.initial_force_ratio = 0.3; go_around_point.ramp_time_sec = 1.3;
+        go_around_point.max_force_limit = 0.9;
+
+        calibration_tables_.phase_schedules[ForceSchedulePhase::TAKEOFF] = takeoff_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::CLIMB] = climb_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::CRUISE] = cruise_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::DESCENT] = descent_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::APPROACH] = approach_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::LANDING] = landing_point;
+        calibration_tables_.phase_schedules[ForceSchedulePhase::GO_AROUND] = go_around_point;
+    }
 
     // Asymmetric condition factors
     calibration_tables_.asymmetric_factors = {

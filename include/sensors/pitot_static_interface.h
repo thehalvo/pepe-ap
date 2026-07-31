@@ -8,6 +8,8 @@
 namespace autopilot {
 namespace sensors {
 
+using ap::Sensor;
+
 // Pitot-static system failure modes
 enum class PitotStaticFailureMode {
     NONE = 0,
@@ -167,21 +169,31 @@ public:
 class AirDataComputer {
 public:
     struct ADCConfig {
-        float sea_level_pressure_hpa = 1013.25f;
-        float tropopause_altitude_ft = 36089.0f;
-        float temperature_lapse_rate_c_per_ft = -0.00198f;
-        bool enable_true_airspeed_calc = true;
-        bool enable_mach_calc = true;
-        bool enable_ssec = true;  // Static source error correction
+        float sea_level_pressure_hpa{1013.25f};
+        float tropopause_altitude_ft{36089.0f};
+        float temperature_lapse_rate_c_per_ft{-0.00198f};
+        bool enable_true_airspeed_calc{true};
+        bool enable_mach_calc{true};
+        bool enable_ssec{true};
+
+        ADCConfig() = default;
     };
-    
+
     // Compute calibrated air data from raw pressures
     static AirDataMeasurements computeAirData(
         float pitot_pressure_pa,
         float static_pressure_pa,
         float total_temperature_c,
         const PitotStaticCalibration& calibration,
-        const ADCConfig& config = ADCConfig());
+        const ADCConfig& config);
+
+    static AirDataMeasurements computeAirData(
+        float pitot_pressure_pa,
+        float static_pressure_pa,
+        float total_temperature_c,
+        const PitotStaticCalibration& calibration) {
+        return computeAirData(pitot_pressure_pa, static_pressure_pa, total_temperature_c, calibration, ADCConfig());
+    }
     
     // Individual calculations
     static float computeIndicatedAirspeed(float dynamic_pressure_pa);
@@ -238,6 +250,15 @@ public:
     
     // Select best probe based on health metrics
     static uint8_t selectBestProbe(const std::vector<PitotProbeStatus>& probe_status);
+
+private:
+    // Helper methods for redundancy processing
+    static AirDataMeasurements averageMeasurements(
+        const std::vector<AirDataMeasurements>& measurements);
+    static AirDataMeasurements medianSelectMeasurements(
+        const std::vector<AirDataMeasurements>& measurements);
+    static float calculateAgreementScore(
+        const std::vector<AirDataMeasurements>& measurements);
 };
 
 } // namespace sensors

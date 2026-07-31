@@ -1466,7 +1466,7 @@ MultiCoreTimingAnalyzerFactory::createARMCortexR5DualCore() {
     core0.has_private_l1 = true;
     core0.has_private_l2 = false;
     core0.is_safety_critical_core = true;
-    core0.dal = ap::DesignAssuranceLevel::A;
+    core0.dal = ap::DesignAssuranceLevel::DAL_A;
     analyzer->registerCore(core0);
 
     CoreConfiguration core1;
@@ -1477,7 +1477,7 @@ MultiCoreTimingAnalyzerFactory::createARMCortexR5DualCore() {
     core1.has_private_l1 = true;
     core1.has_private_l2 = false;
     core1.is_safety_critical_core = true;
-    core1.dal = ap::DesignAssuranceLevel::A;
+    core1.dal = ap::DesignAssuranceLevel::DAL_A;
     analyzer->registerCore(core1);
 
     // Register shared resources
@@ -1642,7 +1642,7 @@ void AutopilotMultiCoreTimingAnalysis::configureForFCCDualCore(
     core0.has_private_l1 = true;
     core0.has_private_l2 = false;
     core0.is_safety_critical_core = true;
-    core0.dal = ap::DesignAssuranceLevel::A;
+    core0.dal = ap::DesignAssuranceLevel::DAL_A;
     analyzer.registerCore(core0);
 
     CoreConfiguration core1;
@@ -1652,7 +1652,7 @@ void AutopilotMultiCoreTimingAnalysis::configureForFCCDualCore(
     core1.has_private_l1 = true;
     core1.has_private_l2 = false;
     core1.is_safety_critical_core = true;
-    core1.dal = ap::DesignAssuranceLevel::A;
+    core1.dal = ap::DesignAssuranceLevel::DAL_A;
     analyzer.registerCore(core1);
 
     SharedResourceConfig memory_bus;

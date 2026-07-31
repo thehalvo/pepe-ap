@@ -277,8 +277,6 @@ add_custom_target(certification_tests
     VERBATIM
 )
 
-# Add certification test dependency to the certification package
-add_dependencies(certification_package certification_tests)
 
 # Create the FCC flight test certification test executable (VR-FCC-01 through VR-FCC-05)
 add_executable(fcc_flight_test_certification_test

@@ -31,6 +31,7 @@
 #include "fcc_hil_test_framework_integration.h"
 #include "flight_data_recorder_acquisition.h"
 #include "airborne_telemetry_acquisition.h"
+#include "reliability_compliance_validator.h"
 #include <chrono>
 #include <memory>
 #include <string>
@@ -43,6 +44,8 @@
 namespace ap {
 namespace flight_test {
 namespace timing {
+
+using ap::DesignAssuranceLevel;
 
 /**
  * @brief Timing test condition category

@@ -83,7 +83,7 @@ StatusCode FlightTestTimingProcedureManager::startTestExecution(
     std::lock_guard<std::mutex> lock(execution_mutex_);
 
     if (execution_active_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_MODE;
     }
 
     {
@@ -105,7 +105,7 @@ StatusCode FlightTestTimingProcedureManager::startTestExecution(
 StatusCode FlightTestTimingProcedureManager::recordMeasurement(
     const TimingMeasurement& measurement) {
     if (!execution_active_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_MODE;
     }
 
     std::lock_guard<std::mutex> lock(execution_mutex_);

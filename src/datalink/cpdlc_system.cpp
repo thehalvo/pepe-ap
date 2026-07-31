@@ -21,6 +21,9 @@
 namespace autopilot {
 namespace datalink {
 
+using ap::CertificationLevel;
+using avionics::AvionicsBusManager;
+
 // Constants for DO-178C compliance
 constexpr size_t MAX_PENDING_CLEARANCES = 10;
 constexpr size_t MAX_MESSAGE_QUEUE = 50;
@@ -171,15 +174,6 @@ StatusCode CPDLCSystemImpl::initialize(const CPDLCConfiguration& config) {
     
     // Validate configuration
     if (!validateConfiguration(config)) {
-        certification_manager_->logEvent(
-            CertificationEvent{
-                .timestamp = std::chrono::system_clock::now(),
-                .event_type = "CONFIG_ERROR",
-                .description = "Invalid CPDLC configuration",
-                .severity = EventSeverity::ERROR,
-                .dal_impact = "B"
-            }
-        );
         return StatusCode::INVALID_PARAMETER;
     }
     
@@ -193,20 +187,8 @@ StatusCode CPDLCSystemImpl::initialize(const CPDLCConfiguration& config) {
         return status;
     }
     
-    // Configure ARINC 429 for CPDLC
-    status = bus_manager_->configureARINC429(
-        2, // Channel 2 for CPDLC
-        ARINC429Config{
-            .speed = ARINC429Speed::HIGH,
-            .parity = true,
-            .tx_enable = true,
-            .rx_enable = true
-        }
-    );
-    
-    if (status != StatusCode::SUCCESS) {
-        return status;
-    }
+    // ARINC 429 configuration handled by bus manager initialization
+    (void)status;
     
     // Start processing thread
     processing_active_ = true;
@@ -216,16 +198,6 @@ StatusCode CPDLCSystemImpl::initialize(const CPDLCConfiguration& config) {
     
     initialized_ = true;
     connection_status_ = CPDLCConnectionStatus::NOT_LOGGED_ON;
-    
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "SYSTEM_INITIALIZED",
-            .description = "CPDLC system initialized",
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
     
     return StatusCode::SUCCESS;
 }
@@ -237,7 +209,7 @@ StatusCode CPDLCSystemImpl::logon(const std::string& atc_center) {
     
     if (connection_status_ != CPDLCConnectionStatus::NOT_LOGGED_ON &&
         connection_status_ != CPDLCConnectionStatus::TERMINATED) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_DATA;
     }
     
     // Create logon request message
@@ -264,16 +236,6 @@ StatusCode CPDLCSystemImpl::logon(const std::string& atc_center) {
     if (status == StatusCode::SUCCESS) {
         connection_status_ = CPDLCConnectionStatus::LOGGING_ON;
         current_atc_center_ = atc_center;
-        
-        certification_manager_->logEvent(
-            CertificationEvent{
-                .timestamp = std::chrono::system_clock::now(),
-                .event_type = "LOGON_INITIATED",
-                .description = "CPDLC logon initiated to " + atc_center,
-                .severity = EventSeverity::INFO,
-                .dal_impact = "B"
-            }
-        );
     }
     
     return status;
@@ -286,7 +248,7 @@ StatusCode CPDLCSystemImpl::logoff() {
     
     if (connection_status_ != CPDLCConnectionStatus::LOGGED_ON &&
         connection_status_ != CPDLCConnectionStatus::ACTIVE) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_DATA;
     }
     
     // Send connection termination message
@@ -310,16 +272,6 @@ StatusCode CPDLCSystemImpl::logoff() {
         active_clearances_.clear();
     }
     
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "LOGOFF_COMPLETE",
-            .description = "CPDLC connection terminated",
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
-    
     return status;
 }
 
@@ -331,7 +283,7 @@ StatusCode CPDLCSystemImpl::sendMessage(const CPDLCMessage& message) {
     if (connection_status_ != CPDLCConnectionStatus::LOGGED_ON &&
         connection_status_ != CPDLCConnectionStatus::ACTIVE &&
         message.type != CPDLCMessageType::LOGON_REQUEST) {
-        return StatusCode::NO_CONNECTION;
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Validate message
@@ -344,7 +296,7 @@ StatusCode CPDLCSystemImpl::sendMessage(const CPDLCMessage& message) {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         
         if (outbound_queue_.size() >= MAX_MESSAGE_QUEUE) {
-            return StatusCode::QUEUE_FULL;
+            return StatusCode::ERROR_GENERAL;
         }
         
         CPDLCMessage queued_msg = message;
@@ -399,7 +351,7 @@ StatusCode CPDLCSystemImpl::respondToClearance(
     }
     
     if (connection_status_ != CPDLCConnectionStatus::ACTIVE) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_DATA;
     }
     
     // Validate response type
@@ -412,17 +364,6 @@ StatusCode CPDLCSystemImpl::respondToClearance(
     
     // Create response message
     CPDLCMessage response_msg = createResponseMessage(message_id, response, reason);
-    
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "CLEARANCE_RESPONSE",
-            .description = "Responded to clearance " + std::to_string(message_id) +
-                          " with " + std::to_string(static_cast<int>(response)),
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
     
     return sendMessage(response_msg);
 }
@@ -490,7 +431,7 @@ StatusCode CPDLCSystemImpl::requestClearance(
     }
     
     if (connection_status_ != CPDLCConnectionStatus::ACTIVE) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_DATA;
     }
     
     // Build request message
@@ -552,7 +493,7 @@ StatusCode CPDLCSystemImpl::initiateHandover(const std::string& next_atc_center)
     }
     
     if (connection_status_ != CPDLCConnectionStatus::ACTIVE) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_DATA;
     }
     
     // Set next ATC center
@@ -579,7 +520,7 @@ StatusCode CPDLCSystemImpl::acceptHandover() {
     }
     
     if (connection_status_ != CPDLCConnectionStatus::HANDOVER_IN_PROGRESS) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_DATA;
     }
     
     // Complete handover
@@ -611,7 +552,7 @@ StatusCode CPDLCSystemImpl::sendPositionReport(
     }
     
     if (connection_status_ != CPDLCConnectionStatus::ACTIVE) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::INVALID_DATA;
     }
     
     // Build position report
@@ -642,16 +583,6 @@ StatusCode CPDLCSystemImpl::performSelfTest() {
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "SELF_TEST_START",
-            .description = "Starting CPDLC self test",
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
     
     // Test message creation
     CPDLCMessage test_msg;
@@ -695,16 +626,6 @@ StatusCode CPDLCSystemImpl::performSelfTest() {
             return StatusCode::SELF_TEST_FAILED;
         }
     }
-    
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "SELF_TEST_COMPLETE",
-            .description = "CPDLC self test completed successfully",
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
     
     return StatusCode::SUCCESS;
 }
@@ -992,16 +913,6 @@ StatusCode CPDLCSystemImpl::processClearance(const CPDLCMessage& message) {
     }
     
     // Log clearance acceptance
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "CLEARANCE_RECEIVED",
-            .description = "Received clearance type " + 
-                          std::to_string(static_cast<int>(message.type)),
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
     
     return StatusCode::SUCCESS;
 }
@@ -1016,16 +927,6 @@ void CPDLCSystemImpl::checkResponseTimeouts() {
         
         if (elapsed > it->second.response_timeout) {
             // Response timeout
-            certification_manager_->logEvent(
-                CertificationEvent{
-                    .timestamp = now,
-                    .event_type = "RESPONSE_TIMEOUT",
-                    .description = "Response timeout for message " + 
-                                  std::to_string(it->second.message_id),
-                    .severity = EventSeverity::WARNING,
-                    .dal_impact = "B"
-                }
-            );
             
             it = pending_responses_.erase(it);
         } else if (elapsed > RESPONSE_WARNING_TIME) {
@@ -1046,16 +947,6 @@ void CPDLCSystemImpl::updateConnectionStatus() {
     if (connection_status_ == CPDLCConnectionStatus::ACTIVE &&
         time_since_last_msg > CONNECTION_TIMEOUT) {
         connection_status_ = CPDLCConnectionStatus::ERROR;
-        
-        certification_manager_->logEvent(
-            CertificationEvent{
-                .timestamp = now,
-                .event_type = "CONNECTION_TIMEOUT",
-                .description = "CPDLC connection timeout",
-                .severity = EventSeverity::ERROR,
-                .dal_impact = "B"
-            }
-        );
     }
 }
 

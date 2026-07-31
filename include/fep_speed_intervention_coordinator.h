@@ -89,11 +89,7 @@ public:
      */
     bool isProtectionActive() const;
     
-    /**
-     * @brief Get protection status
-     * @return Protection status structure
-     */
-    struct ProtectionStatus {
+    struct ProtectionStatusData {
         bool active;
         SpeedInterventionMode intervention_mode;
         Knots target_speed;
@@ -101,7 +97,13 @@ public:
         double time_in_protection;
         std::string protection_reason;
         std::chrono::steady_clock::time_point activation_time;
-    } getProtectionStatus() const;
+    };
+
+    /**
+     * @brief Get protection status
+     * @return Protection status structure
+     */
+    ProtectionStatusData getProtectionStatus() const;
     
     /**
      * @brief Set speed protection margins
@@ -117,33 +119,37 @@ public:
      */
     void setEnabled(bool enabled);
     
-    /**
-     * @brief Get performance metrics
-     * @return Metrics structure
-     */
-    struct PerformanceMetrics {
+    struct PerformanceMetricsData {
         size_t total_activations;
         size_t overspeed_interventions;
         size_t underspeed_interventions;
         double average_intervention_time;
         double max_intervention_time;
         size_t timing_violations;
-    } getMetrics() const;
+    };
+
+    /**
+     * @brief Get performance metrics
+     * @return Metrics structure
+     */
+    PerformanceMetricsData getMetrics() const;
 
 private:
-    /**
-     * @brief Calculate speed limits based on current configuration
-     * @param state Current aircraft state
-     * @return Speed limits structure
-     */
-    struct SpeedLimits {
+    struct SpeedLimitsData {
         Knots vmo;
         Knots mmo_ias;
         Knots vne;
         Knots vstall_warning;
         Knots vstall_1g;
         Knots vmin_operating;
-    } calculateSpeedLimits(const AircraftState& state) const;
+    };
+
+    /**
+     * @brief Calculate speed limits based on current configuration
+     * @param state Current aircraft state
+     * @return Speed limits structure
+     */
+    SpeedLimitsData calculateSpeedLimits(const AircraftState& state) const;
     
     /**
      * @brief Determine protection target speed
@@ -188,7 +194,7 @@ private:
     std::atomic<bool> enabled_;
     std::atomic<bool> protection_active_;
     SpeedInterventionTrigger last_trigger_;
-    ProtectionStatus protection_status_;
+    ProtectionStatusData protection_status_;
     std::chrono::steady_clock::time_point protection_start_time_;
     double time_in_protection_;
     

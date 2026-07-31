@@ -55,7 +55,7 @@ public:
         std::string scope;              // Function/component/path
         double bound_ns;                // Time bound in nanoseconds
         std::string formal_expression;  // Formal constraint expression
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         bool verified;
         std::string proof_artifact;     // Path to proof artifact
     };
@@ -147,7 +147,7 @@ public:
         std::vector<std::string> unverified_functions;
         std::vector<std::string> verification_assumptions;
         std::string summary;
-        DevelopmentAssuranceLevel dal_compliance;
+        DesignAssuranceLevel dal_compliance;
     };
 
 public:

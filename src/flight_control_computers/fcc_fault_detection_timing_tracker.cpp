@@ -542,7 +542,7 @@ void FCCFaultDetectionTimingTracker::logComplianceViolation(
 CertificationEvidence FCCFaultDetectionTimingTracker::generateCertificationEvidence() const {
     CertificationEvidence evidence;
     
-    evidence.dal_level = DevelopmentAssuranceLevel::DAL_A;
+    evidence.dal_level = DesignAssuranceLevel::DAL_A;
     evidence.requirement_id = "FCC-3.2";
     evidence.description = "FCC Fault Detection Timing (100ms requirement)";
     evidence.test_environment = "HIL Simulation + Fault Injection";

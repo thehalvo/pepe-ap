@@ -26,43 +26,70 @@ namespace {
         }
     }
     
-    // Calculate great circle distance between two positions
-    double calculateDistance(const Position& pos1, const Position& pos2) {
-        const double R = 3440.065; // Earth radius in nautical miles
-        double lat1 = pos1.latitude_degrees * M_PI / 180.0;
-        double lat2 = pos2.latitude_degrees * M_PI / 180.0;
+    double calculateDistanceInternal(double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg) {
+        const double R = 3440.065;
+        double lat1 = lat1_deg * M_PI / 180.0;
+        double lat2 = lat2_deg * M_PI / 180.0;
         double dlat = lat2 - lat1;
-        double dlon = (pos2.longitude_degrees - pos1.longitude_degrees) * M_PI / 180.0;
-        
+        double dlon = (lon2_deg - lon1_deg) * M_PI / 180.0;
+
         double a = sin(dlat/2) * sin(dlat/2) +
                    cos(lat1) * cos(lat2) * sin(dlon/2) * sin(dlon/2);
         double c = 2 * atan2(sqrt(a), sqrt(1-a));
         return R * c;
     }
-    
-    // Calculate bearing between two positions
-    double calculateBearing(const Position& pos1, const Position& pos2) {
-        double lat1 = pos1.latitude_degrees * M_PI / 180.0;
-        double lat2 = pos2.latitude_degrees * M_PI / 180.0;
-        double dlon = (pos2.longitude_degrees - pos1.longitude_degrees) * M_PI / 180.0;
-        
+
+    double calculateBearingInternal(double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg) {
+        double lat1 = lat1_deg * M_PI / 180.0;
+        double lat2 = lat2_deg * M_PI / 180.0;
+        double dlon = (lon2_deg - lon1_deg) * M_PI / 180.0;
+
         double y = sin(dlon) * cos(lat2);
         double x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dlon);
         double bearing = atan2(y, x) * 180.0 / M_PI;
-        
+
         return fmod(bearing + 360.0, 360.0);
     }
-    
-    // Calculate cross track error
-    double calculateCrossTrackError(const Position& current, 
-                                   const Position& start, 
+
+    double calculateDistance(const GeoPosition& pos1, const GeoPosition& pos2) {
+        return calculateDistanceInternal(pos1.latitude, pos1.longitude, pos2.latitude, pos2.longitude);
+    }
+
+    double calculateDistance(const Position& pos1, const Position& pos2) {
+        return calculateDistanceInternal(pos1.latitude_degrees, pos1.longitude_degrees,
+                                        pos2.latitude_degrees, pos2.longitude_degrees);
+    }
+
+    double calculateDistance(const GeoPosition& pos1, const Position& pos2) {
+        return calculateDistanceInternal(pos1.latitude, pos1.longitude,
+                                        pos2.latitude_degrees, pos2.longitude_degrees);
+    }
+
+    double calculateBearing(const GeoPosition& pos1, const GeoPosition& pos2) {
+        return calculateBearingInternal(pos1.latitude, pos1.longitude, pos2.latitude, pos2.longitude);
+    }
+
+    double calculateBearing(const Position& pos1, const Position& pos2) {
+        return calculateBearingInternal(pos1.latitude_degrees, pos1.longitude_degrees,
+                                       pos2.latitude_degrees, pos2.longitude_degrees);
+    }
+
+    double calculateBearing(const GeoPosition& pos1, const Position& pos2) {
+        return calculateBearingInternal(pos1.latitude, pos1.longitude,
+                                       pos2.latitude_degrees, pos2.longitude_degrees);
+    }
+
+    double calculateCrossTrackError(const GeoPosition& current,
+                                   const Position& start,
                                    const Position& end) {
-        double d13 = calculateDistance(start, current);
-        double bearing13 = calculateBearing(start, current) * M_PI / 180.0;
-        double bearing12 = calculateBearing(start, end) * M_PI / 180.0;
-        
+        GeoPosition gstart{start.latitude_degrees, start.longitude_degrees, 0.0};
+        GeoPosition gend{end.latitude_degrees, end.longitude_degrees, 0.0};
+        double d13 = calculateDistance(gstart, current);
+        double bearing13 = calculateBearing(gstart, current) * M_PI / 180.0;
+        double bearing12 = calculateBearing(gstart, gend) * M_PI / 180.0;
+
         double xtk = asin(sin(d13/3440.065) * sin(bearing13 - bearing12)) * 3440.065;
-        return xtk; // Positive = right of track
+        return xtk;
     }
 }
 
@@ -521,13 +548,12 @@ void RNPRNAVApproachSystem::updateApproachPhase(const AircraftState& state) {
         return;
     }
     
-    Position current_pos{
-        state.position.latitude, 
+    GeoPosition current_pos{
+        state.position.latitude,
         state.position.longitude,
         state.altitude
     };
-    
-    // Check distance to FAF for phase transitions
+
     double dist_to_faf = calculateDistance(current_pos, loaded_procedure_->final_approach_point);
     double dist_to_map = calculateDistance(current_pos, loaded_procedure_->missed_approach_point);
     
@@ -594,40 +620,39 @@ StatusCode RNPRNAVApproachSystem::calculateLateralGuidance(
     }
     
     const auto& waypoint = segment.waypoints[active_waypoint_index_];
-    Position current_pos{
+    GeoPosition current_pos{
         state.position.latitude,
         state.position.longitude,
         state.altitude
     };
-    
-    // Check for RF leg
+
     if (waypoint.leg_type == LegType::RADIUS_TO_FIX && config_.rf_leg_capable) {
         return calculateRFLegGuidance(state, waypoint, guidance);
     }
-    
-    // Standard track-to-fix guidance
-    Position waypoint_pos{
+
+    GeoPosition waypoint_geo{
         waypoint.position.latitude_degrees,
         waypoint.position.longitude_degrees,
         waypoint.position.altitude_msl
     };
-    
-    // Calculate desired track
-    Position prev_pos = current_pos; // Default to current
+
+    GeoPosition prev_geo = current_pos;
     if (active_waypoint_index_ > 0) {
         const auto& prev_waypoint = segment.waypoints[active_waypoint_index_ - 1];
-        prev_pos = Position{
+        prev_geo = GeoPosition{
             prev_waypoint.position.latitude_degrees,
             prev_waypoint.position.longitude_degrees,
             prev_waypoint.position.altitude_msl
         };
     }
-    
-    guidance.desired_track = calculateBearing(prev_pos, waypoint_pos);
+
+    guidance.desired_track = calculateBearing(prev_geo, waypoint_geo);
     guidance.active_waypoint_id = waypoint.identifier;
-    
-    // Calculate cross track error
-    guidance.cross_track_error_nm = calculateCrossTrackError(current_pos, prev_pos, waypoint_pos);
+
+    double d13 = calculateDistance(prev_geo, current_pos);
+    double bearing13 = calculateBearing(prev_geo, current_pos) * M_PI / 180.0;
+    double bearing12 = calculateBearing(prev_geo, waypoint_geo) * M_PI / 180.0;
+    guidance.cross_track_error_nm = asin(sin(d13/3440.065) * sin(bearing13 - bearing12)) * 3440.065;
     
     // Calculate track angle error
     double current_track = state.track;
@@ -642,7 +667,7 @@ StatusCode RNPRNAVApproachSystem::calculateLateralGuidance(
     while (guidance.command_heading >= 360.0) guidance.command_heading -= 360.0;
     
     // Calculate distance to waypoint
-    guidance.distance_to_waypoint_nm = calculateDistance(current_pos, waypoint_pos);
+    guidance.distance_to_waypoint_nm = calculateDistance(current_pos, waypoint_geo);
     guidance.time_to_waypoint_sec = guidance.distance_to_waypoint_nm / 
                                    (state.ground_speed / 3600.0); // Convert knots to nm/s
     
@@ -680,13 +705,12 @@ StatusCode RNPRNAVApproachSystem::calculateVerticalGuidance(
         return StatusCode::SUCCESS;
     }
     
-    Position current_pos{
+    GeoPosition current_pos{
         state.position.latitude,
         state.position.longitude,
         state.altitude
     };
-    
-    // Calculate position along approach path
+
     double dist_to_threshold = calculateDistance(
         current_pos, loaded_procedure_->missed_approach_point);
     
@@ -717,10 +741,9 @@ StatusCode RNPRNAVApproachSystem::calculateVerticalGuidance(
     guidance.vertical_guidance_available = true;
     
     // Update performance metrics
-    current_performance_.vertical_deviation_ft = std::abs(guidance.vertical_deviation_ft);
     current_performance_.max_vertical_deviation_ft = std::max(
         current_performance_.max_vertical_deviation_ft,
-        current_performance_.vertical_deviation_ft);
+        std::abs(guidance.vertical_deviation_ft));
     
     return StatusCode::SUCCESS;
 }
@@ -734,13 +757,13 @@ StatusCode RNPRNAVApproachSystem::calculateRFLegGuidance(
     // This is a simplified implementation
     // Full implementation would use the RF leg center point from database
     
-    Position current_pos{
+    GeoPosition current_pos{
         state.position.latitude,
         state.position.longitude,
         state.altitude
     };
-    
-    Position waypoint_pos{
+
+    GeoPosition waypoint_geo{
         rf_waypoint.position.latitude_degrees,
         rf_waypoint.position.longitude_degrees,
         rf_waypoint.position.altitude_msl
@@ -748,11 +771,11 @@ StatusCode RNPRNAVApproachSystem::calculateRFLegGuidance(
     
     // For now, provide standard guidance
     // Full RF implementation would calculate arc intercept and follow circular path
-    guidance.desired_track = calculateBearing(current_pos, waypoint_pos);
+    guidance.desired_track = calculateBearing(current_pos, waypoint_geo);
     guidance.cross_track_error_nm = 0.0; // Simplified
     guidance.turn_radius_nm = 5.0; // Example fixed radius
     guidance.command_heading = guidance.desired_track;
-    guidance.distance_to_waypoint_nm = calculateDistance(current_pos, waypoint_pos);
+    guidance.distance_to_waypoint_nm = calculateDistance(current_pos, waypoint_geo);
     guidance.lateral_guidance_valid = true;
     
     certification_log_.push_back("RF leg guidance provided (simplified)");
@@ -791,8 +814,8 @@ StatusCode RNPRNAVApproachSystem::validateProcedure(const RNPApproachProcedure& 
     }
     
     // Validate approach points
-    if (procedure.final_approach_point.latitude_degrees == 0.0 ||
-        procedure.missed_approach_point.latitude_degrees == 0.0) {
+    if (procedure.final_approach_point.latitude == 0.0 ||
+        procedure.missed_approach_point.latitude == 0.0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     

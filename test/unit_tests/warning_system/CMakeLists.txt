@@ -14,9 +14,9 @@ target_link_libraries(enhanced_warning_integration_test
     ap_types
     
     # Test dependencies
-    GTest::gtest
-    GTest::gtest_main
-    GTest::gmock
+    gtest
+    gtest_main
+    gmock
     
     # System libraries
     ${CMAKE_THREAD_LIBS_INIT}

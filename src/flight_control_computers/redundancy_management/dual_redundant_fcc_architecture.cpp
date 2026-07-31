@@ -34,7 +34,7 @@ DualRedundantFCCArchitecture::~DualRedundantFCCArchitecture() {
 
 StatusCode DualRedundantFCCArchitecture::initialize() {
     if (initialized_) {
-        return StatusCode::ERROR_ALREADY_INITIALIZED;
+        return StatusCode::ALREADY_INITIALIZED;
     }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -264,35 +264,35 @@ InputValidationResult DualRedundantFCCArchitecture::validateInputData(
     }
 
     // Check airspeed data
-    if (sensor_data.indicated_airspeed_kt < 0.0 ||
-        sensor_data.indicated_airspeed_kt > 600.0) {
+    if (sensor_data.airspeed_knots < 0.0 ||
+        sensor_data.airspeed_knots > 600.0) {
         result.valid = false;
         result.validation_errors.push_back("Airspeed out of range: " +
-            std::to_string(sensor_data.indicated_airspeed_kt) + " kt");
+            std::to_string(sensor_data.airspeed_knots) + " kt");
         result.confidence_score *= 0.5;
     }
 
     // Check attitude data
-    if (std::abs(sensor_data.pitch_deg) > 90.0) {
+    if (std::abs(sensor_data.attitude.pitch) > 90.0) {
         result.valid = false;
         result.validation_errors.push_back("Pitch angle out of range: " +
-            std::to_string(sensor_data.pitch_deg) + " deg");
+            std::to_string(sensor_data.attitude.pitch) + " deg");
         result.confidence_score *= 0.5;
     }
 
-    if (std::abs(sensor_data.roll_deg) > 180.0) {
+    if (std::abs(sensor_data.attitude.roll) > 180.0) {
         result.valid = false;
         result.validation_errors.push_back("Roll angle out of range: " +
-            std::to_string(sensor_data.roll_deg) + " deg");
+            std::to_string(sensor_data.attitude.roll) + " deg");
         result.confidence_score *= 0.5;
     }
 
     // Check angle of attack
-    if (sensor_data.angle_of_attack_deg < -20.0 ||
-        sensor_data.angle_of_attack_deg > 40.0) {
+    if (sensor_data.aoa_deg < -20.0 ||
+        sensor_data.aoa_deg > 40.0) {
         result.valid = false;
         result.validation_errors.push_back("Angle of attack out of range: " +
-            std::to_string(sensor_data.angle_of_attack_deg) + " deg");
+            std::to_string(sensor_data.aoa_deg) + " deg");
         result.confidence_score *= 0.5;
     }
 
@@ -306,10 +306,10 @@ InputValidationResult DualRedundantFCCArchitecture::validateInputData(
     };
 
     checkNaN(sensor_data.altitude_ft, "Altitude");
-    checkNaN(sensor_data.indicated_airspeed_kt, "Airspeed");
-    checkNaN(sensor_data.pitch_deg, "Pitch");
-    checkNaN(sensor_data.roll_deg, "Roll");
-    checkNaN(sensor_data.yaw_deg, "Yaw");
+    checkNaN(sensor_data.airspeed_knots, "Airspeed");
+    checkNaN(sensor_data.attitude.pitch, "Pitch");
+    checkNaN(sensor_data.attitude.roll, "Roll");
+    checkNaN(sensor_data.attitude.yaw, "Yaw");
 
     // Store validation result
     last_validation_time_ = result.timestamp;
@@ -606,15 +606,15 @@ std::vector<std::string> DualRedundantFCCArchitecture::detectInputMismatches(
     // Check all sensor values
     checkMismatch(primary_sensor.altitude_ft, secondary_sensor.altitude_ft,
                  config_.sensor_mismatch_threshold, "Altitude");
-    checkMismatch(primary_sensor.indicated_airspeed_kt, secondary_sensor.indicated_airspeed_kt,
+    checkMismatch(primary_sensor.airspeed_knots, secondary_sensor.airspeed_knots,
                  config_.sensor_mismatch_threshold, "Airspeed");
-    checkMismatch(primary_sensor.pitch_deg, secondary_sensor.pitch_deg,
+    checkMismatch(primary_sensor.attitude.pitch, secondary_sensor.attitude.pitch,
                  config_.sensor_mismatch_threshold, "Pitch");
-    checkMismatch(primary_sensor.roll_deg, secondary_sensor.roll_deg,
+    checkMismatch(primary_sensor.attitude.roll, secondary_sensor.attitude.roll,
                  config_.sensor_mismatch_threshold, "Roll");
-    checkMismatch(primary_sensor.yaw_deg, secondary_sensor.yaw_deg,
+    checkMismatch(primary_sensor.attitude.yaw, secondary_sensor.attitude.yaw,
                  config_.sensor_mismatch_threshold, "Yaw");
-    checkMismatch(primary_sensor.angle_of_attack_deg, secondary_sensor.angle_of_attack_deg,
+    checkMismatch(primary_sensor.aoa_deg, secondary_sensor.aoa_deg,
                  config_.sensor_mismatch_threshold, "AoA");
 
     return mismatches;

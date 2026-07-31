@@ -374,6 +374,9 @@ public:
     }
 };
 
+ARINC429AirDataAdapter::ARINC429AirDataAdapter()
+    : pImpl_(std::make_unique<Implementation>(Config{})) {}
+
 ARINC429AirDataAdapter::ARINC429AirDataAdapter(const Config& config)
     : pImpl_(std::make_unique<Implementation>(config)) {}
 

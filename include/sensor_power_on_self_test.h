@@ -2,7 +2,6 @@
 #define SENSOR_POWER_ON_SELF_TEST_H
 
 #include "ap_types.h"
-#include "sensor_interface.h"
 #include <chrono>
 #include <vector>
 #include <functional>
@@ -10,6 +9,12 @@
 #include <mutex>
 
 namespace ap {
+
+// Forward declarations to break circular dependency
+class Sensor;
+class SensorInterface;
+class AirDataSensor;
+class InertialSensor;
 
 /**
  * @brief Power-On Self-Test (POST) sequence for sensor interfaces

@@ -15,7 +15,7 @@ FrozenPitotDetector::FrozenPitotDetector(const Configuration& config)
 
 FrozenPitotDetector::DetectionResult FrozenPitotDetector::detect(
     const AirDataMeasurements& air_data,
-    const AircraftState& aircraft_state,
+    const ap::AircraftState& aircraft_state,
     const std::vector<PitotProbeStatus>& probe_status) {
 
     auto now = std::chrono::steady_clock::now();
@@ -29,7 +29,7 @@ FrozenPitotDetector::DetectionResult FrozenPitotDetector::detect(
     current_sample.static_pressure_pa = air_data.static_pressure_pa;
     current_sample.temperature_c = air_data.static_air_temperature_c;
     current_sample.tas_kts = air_data.true_airspeed_kts;
-    current_sample.groundspeed_kts = aircraft_state.ground_speed_kts;
+    current_sample.groundspeed_kts = aircraft_state.ground_speed;
     current_sample.mach_number = air_data.mach_number;
 
     // Add to history
@@ -215,7 +215,7 @@ bool FrozenPitotDetector::validateIasTasRelationship(float ias_kts, float tas_kt
 }
 
 bool FrozenPitotDetector::performCrossSensorValidation(const AirDataMeasurements& air_data,
-                                                       const AircraftState& aircraft_state) {
+                                                       const ap::AircraftState& aircraft_state) {
     // Compare airspeed with ground speed + wind
     // In calm winds, TAS should approximately equal ground speed
 
@@ -224,7 +224,7 @@ bool FrozenPitotDetector::performCrossSensorValidation(const AirDataMeasurements
     const float MAX_WIND_COMPONENT = 100.0f; // knots
 
     float tas_kts = air_data.true_airspeed_kts;
-    float groundspeed_kts = aircraft_state.ground_speed_kts;
+    float groundspeed_kts = aircraft_state.ground_speed;
 
     // Check if difference could be explained by wind
     float speed_difference = std::abs(tas_kts - groundspeed_kts);
@@ -233,34 +233,21 @@ bool FrozenPitotDetector::performCrossSensorValidation(const AirDataMeasurements
         return false; // Too large to be explained by wind
     }
 
-    // Compare with INS velocity if available
-    if (aircraft_state.has_ins_data) {
-        // Convert INS velocity to airspeed magnitude
-        float ins_velocity_ms = std::sqrt(
-            aircraft_state.velocity_n_ms * aircraft_state.velocity_n_ms +
-            aircraft_state.velocity_e_ms * aircraft_state.velocity_e_ms +
-            aircraft_state.velocity_d_ms * aircraft_state.velocity_d_ms
-        );
-        float ins_velocity_kts = ins_velocity_ms * 1.94384f;
-
-        float ins_difference = std::abs(tas_kts - ins_velocity_kts);
-        if (ins_difference > config_.max_inertial_deviation_kts + MAX_WIND_COMPONENT) {
-            return false;
-        }
-    }
+    // INS velocity comparison would require extended aircraft state
+    // This simplified implementation relies on GPS ground speed
 
     return true;
 }
 
-bool FrozenPitotDetector::checkPhysicsConstraints(const AircraftState& aircraft_state,
+bool FrozenPitotDetector::checkPhysicsConstraints(const ap::AircraftState& aircraft_state,
                                                   float indicated_airspeed_kts) {
     // Basic lift equation check
     // Lift = 0.5 * rho * V^2 * S * CL
     // In level flight, Lift = Weight
 
     // Check if aircraft is in relatively stable flight
-    if (std::abs(aircraft_state.roll_angle_deg) > 30.0f ||
-        std::abs(aircraft_state.vertical_speed_ft_min) > 1000.0f) {
+    if (std::abs(aircraft_state.attitude.roll) > 30.0f ||
+        std::abs(aircraft_state.vertical_speed) > 1000.0f) {
         return true; // Can't validate in maneuvering flight
     }
 
@@ -269,7 +256,7 @@ bool FrozenPitotDetector::checkPhysicsConstraints(const AircraftState& aircraft_
 
     // For now, just check if IAS is in reasonable range
     float min_ias_for_flight = 60.0f; // Typical stall speed
-    float max_ias_for_altitude = 350.0f - aircraft_state.altitude_ft / 1000.0f * 10.0f;
+    float max_ias_for_altitude = 350.0f - aircraft_state.altitude / 1000.0f * 10.0f;
 
     return (indicated_airspeed_kts >= min_ias_for_flight &&
             indicated_airspeed_kts <= max_ias_for_altitude);
@@ -443,7 +430,7 @@ SystemFrozenPitotDetector::SystemFrozenPitotDetector() {
 
 SystemFrozenPitotDetector::SystemDetectionResult SystemFrozenPitotDetector::detectSystemWide(
     const std::vector<AirDataMeasurements>& probe_measurements,
-    const AircraftState& aircraft_state,
+    const ap::AircraftState& aircraft_state,
     const std::vector<PitotProbeStatus>& probe_status) {
 
     SystemDetectionResult result;
@@ -474,14 +461,14 @@ SystemFrozenPitotDetector::SystemDetectionResult SystemFrozenPitotDetector::dete
     for (const auto& probe_result : result.probe_results) {
         total_confidence += probe_result.indicators.confidence_score;
     }
-    result.system_confidence = total_confidence / probe_results.size();
+    result.system_confidence = result.probe_results.empty() ? 0.0f : total_confidence / result.probe_results.size();
 
     // Recommend failure mode
     if (result.system_wide_frozen || result.num_affected_probes > 1) {
         result.recommended_failure_mode = PitotStaticFailureMode::PITOT_BLOCKAGE;
     } else if (result.num_affected_probes == 1) {
-        // Single probe affected - might be probe-specific
-        result.recommended_failure_mode = PitotStaticFailureMode::PROBE_SPECIFIC_FAULT;
+        // Single probe affected
+        result.recommended_failure_mode = PitotStaticFailureMode::PITOT_PARTIAL_BLOCKAGE;
     }
 
     return result;

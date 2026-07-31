@@ -12,6 +12,49 @@
 namespace ap {
 namespace certification {
 
+namespace {
+    std::string IssueSeverityToString(IssueSeverity severity) {
+        switch (severity) {
+            case IssueSeverity::CATASTROPHIC: return "CATASTROPHIC";
+            case IssueSeverity::HAZARDOUS: return "HAZARDOUS";
+            case IssueSeverity::MAJOR: return "MAJOR";
+            case IssueSeverity::MINOR: return "MINOR";
+            case IssueSeverity::NO_EFFECT: return "NO_EFFECT";
+            default: return "UNKNOWN";
+        }
+    }
+
+    std::string IssueStatusToString(IssueStatus status) {
+        switch (status) {
+            case IssueStatus::OPEN: return "OPEN";
+            case IssueStatus::IN_PROGRESS: return "IN_PROGRESS";
+            case IssueStatus::RESOLVED: return "RESOLVED";
+            case IssueStatus::VERIFIED: return "VERIFIED";
+            case IssueStatus::CLOSED: return "CLOSED";
+            case IssueStatus::DEFERRED: return "DEFERRED";
+            case IssueStatus::REJECTED: return "REJECTED";
+            case IssueStatus::DUPLICATE: return "DUPLICATE";
+            default: return "UNKNOWN";
+        }
+    }
+
+    std::string IssueCategoryToString(IssueCategory category) {
+        switch (category) {
+            case IssueCategory::SOFTWARE_DEFECT: return "SOFTWARE_DEFECT";
+            case IssueCategory::REQUIREMENT_DEFECT: return "REQUIREMENT_DEFECT";
+            case IssueCategory::DESIGN_DEFECT: return "DESIGN_DEFECT";
+            case IssueCategory::TEST_DEFECT: return "TEST_DEFECT";
+            case IssueCategory::PROCESS_DEFECT: return "PROCESS_DEFECT";
+            case IssueCategory::CONFIGURATION_DEFECT: return "CONFIGURATION_DEFECT";
+            case IssueCategory::DOCUMENTATION_DEFECT: return "DOCUMENTATION_DEFECT";
+            case IssueCategory::EXTERNAL_INTERFACE: return "EXTERNAL_INTERFACE";
+            case IssueCategory::PERFORMANCE_ISSUE: return "PERFORMANCE_ISSUE";
+            case IssueCategory::SAFETY_CONCERN: return "SAFETY_CONCERN";
+            default: return "UNKNOWN";
+        }
+    }
+}
+
 /**
  * @brief Implementation class for IssueAndAnomalyLogGenerator
  */
@@ -555,11 +598,11 @@ std::string IssueAndAnomalyLogGenerator::formatRootCauseCategory(RootCauseCatego
 
 std::string IssueAndAnomalyLogGenerator::formatDAL(DesignAssuranceLevel dal) const {
     switch (dal) {
-        case DesignAssuranceLevel::A: return "DAL A";
-        case DesignAssuranceLevel::B: return "DAL B";
-        case DesignAssuranceLevel::C: return "DAL C";
-        case DesignAssuranceLevel::D: return "DAL D";
-        case DesignAssuranceLevel::E: return "DAL E";
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
         default: return "Unknown";
     }
 }

@@ -43,12 +43,13 @@ StatusCode FEPBankAngleCoordinator::initialize() {
     
     dal_a_certified_ = true;
     
-    LOG_INFO("FEP Bank Angle Coordinator initialized with multi-protection coordination");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "FEP Bank Angle Coordinator initialized with multi-protection coordination");
     
     return StatusCode::OK;
 }
 
-BankCoordinationResult FEPBankAngleCoordinator::coordinateBankProtection(
+FEPBankAngleCoordinator::BankCoordinationResult FEPBankAngleCoordinator::coordinateBankProtection(
     const AircraftState& state,
     const ProtectionStates& protection_states,
     double requested_bank_limit) {
@@ -167,7 +168,7 @@ FEPBankAngleCoordinator::calculateProtectionLimits(
     // Stall protection bank limit
     if (protection_states.stall_protection_active) {
         // Reduce bank limit based on proximity to stall
-        double aoa_margin = state.angle_of_attack_critical - state.angle_of_attack;
+        double aoa_margin = aircraft_config_.envelope_limits.max_aoa_deg.hard_limit - state.angle_of_attack;
         if (aoa_margin < 10.0) {  // Within 10° of critical AoA
             double reduction_factor = aoa_margin / 10.0;
             limits[ProtectionType::STALL] = stall_bank_limit_ + 
@@ -193,7 +194,7 @@ FEPBankAngleCoordinator::calculateProtectionLimits(
     // Load factor protection bank limit
     if (protection_states.load_factor_protection_active) {
         // Calculate bank limit based on available g margin
-        double g_margin = aircraft_config_.envelope_limits.max_load_factor - std::abs(state.nz);
+        double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
         if (g_margin < 0.5) {  // Within 0.5g of limit
             // Bank angle that would produce remaining g at current speed
             double max_bank_for_g = calculateBankForLoadFactor(state, g_margin);
@@ -307,7 +308,7 @@ FEPBankAngleCoordinator::detectConflicts(
         ProtectionConflict conflict;
         conflict.type1 = ProtectionType::STALL;
         conflict.type2 = ProtectionType::OVERSPEED;
-        conflict.severity = ConflictSeverity::HIGH;
+        conflict.severity = ProtectionConflict::ConflictSeverity::HIGH;
         conflict.description = "Coffin corner: simultaneous stall and overspeed risk";
         conflicts.push_back(conflict);
     }
@@ -317,7 +318,7 @@ FEPBankAngleCoordinator::detectConflicts(
         ProtectionConflict conflict;
         conflict.type1 = ProtectionType::LOAD_FACTOR;
         conflict.type2 = ProtectionType::STALL;
-        conflict.severity = ConflictSeverity::MEDIUM;
+        conflict.severity = ProtectionConflict::ConflictSeverity::MEDIUM;
         conflict.description = "High g-loading with stall risk";
         conflicts.push_back(conflict);
     }
@@ -325,12 +326,12 @@ FEPBankAngleCoordinator::detectConflicts(
     return conflicts;
 }
 
-ConflictResolution FEPBankAngleCoordinator::resolveConflicts(
+FEPBankAngleCoordinator::ConflictResolution FEPBankAngleCoordinator::resolveConflicts(
     const std::vector<ProtectionConflict>& conflicts,
     const AircraftState& state) {
 
     ConflictResolution resolution;
-    resolution.strategy = ResolutionStrategy::MOST_CONSERVATIVE;
+    resolution.strategy = ConflictResolution::ResolutionStrategy::MOST_CONSERVATIVE;
 
     if (conflicts.empty()) {
         resolution.bank_limit_adjustment = 0.0;
@@ -356,7 +357,7 @@ ConflictResolution FEPBankAngleCoordinator::resolveConflicts(
 
         double margin_to_limit = 0.0;
         if (highest_severity->type1 == ProtectionType::STALL) {
-            margin_to_limit = state.angle_of_attack_critical - state.angle_of_attack;
+            margin_to_limit = aircraft_config_.envelope_limits.max_aoa_deg.hard_limit - state.angle_of_attack;
         }
 
         double computed_adjustment = conflict_resolution_spec_->computeAdjustment(
@@ -365,7 +366,7 @@ ConflictResolution FEPBankAngleCoordinator::resolveConflicts(
         resolution.bank_limit_adjustment = computed_adjustment;
 
         if (conflict_type == ConflictType::COFFIN_CORNER) {
-            resolution.strategy = ResolutionStrategy::BALANCED;
+            resolution.strategy = ConflictResolution::ResolutionStrategy::BALANCED;
             resolution.additional_actions.push_back("Maintain wings level");
             resolution.additional_actions.push_back("Descend if possible");
         } else if (severity_level == ConflictSeverityLevel::HIGH ||
@@ -379,7 +380,7 @@ ConflictResolution FEPBankAngleCoordinator::resolveConflicts(
 
 double FEPBankAngleCoordinator::calculateStallActivationLevel(const AircraftState& state) {
     // Calculate activation level based on AoA margin
-    double aoa_margin = state.angle_of_attack_critical - state.angle_of_attack;
+    double aoa_margin = aircraft_config_.envelope_limits.max_aoa_deg.hard_limit - state.angle_of_attack;
     if (aoa_margin <= 0) return 1.0;  // Full activation
     if (aoa_margin >= 10.0) return 0.0;  // No activation
     return 1.0 - (aoa_margin / 10.0);
@@ -395,7 +396,7 @@ double FEPBankAngleCoordinator::calculateOverspeedActivationLevel(const Aircraft
 
 double FEPBankAngleCoordinator::calculateLoadFactorActivationLevel(const AircraftState& state) {
     // Calculate activation level based on g margin
-    double g_limit = aircraft_config_.envelope_limits.max_load_factor;
+    double g_limit = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit;
     double g_margin = g_limit - std::abs(state.nz);
     if (g_margin <= 0) return 1.0;  // Full activation
     if (g_margin >= 0.5) return 0.0;  // No activation
@@ -471,7 +472,8 @@ bool FEPBankAngleCoordinator::generateCoordinationReport(const std::string& file
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open coordination report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to open coordination report file: " + filepath);
         return false;
     }
     
@@ -548,7 +550,8 @@ bool FEPBankAngleCoordinator::generateCoordinationReport(const std::string& file
     report << "5. DO-178C DAL A requirements satisfied\n";
     
     report.close();
-    LOG_INFO("Bank angle coordination report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Bank angle coordination report generated: " + filepath);
     
     return true;
 }
@@ -585,7 +588,8 @@ StatusCode FEPBankAngleCoordinator::configureConflictResolution(
         CertificationLevel::DAL_A);
     conflict_resolution_spec_->initializeDefaultSpecifications();
 
-    LOG_INFO("Conflict resolution specification configured");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Conflict resolution specification configured");
 
     return StatusCode::OK;
 }
@@ -597,7 +601,8 @@ StatusCode FEPBankAngleCoordinator::configureAuthorityBlending(
 
     if (conflict_resolution_spec_) {
         conflict_resolution_spec_->configureAuthorityBlending(config);
-        LOG_INFO("Authority blending configuration updated");
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                    "Authority blending configuration updated");
         return StatusCode::OK;
     }
 
@@ -675,11 +680,11 @@ ConflictSeverityLevel FEPBankAngleCoordinator::mapToSeverityLevel(
     const ProtectionConflict& conflict) const {
 
     switch (conflict.severity) {
-        case ConflictSeverity::HIGH:
+        case ProtectionConflict::ConflictSeverity::HIGH:
             return ConflictSeverityLevel::HIGH;
-        case ConflictSeverity::MEDIUM:
+        case ProtectionConflict::ConflictSeverity::MEDIUM:
             return ConflictSeverityLevel::MEDIUM;
-        case ConflictSeverity::LOW:
+        case ProtectionConflict::ConflictSeverity::LOW:
             return ConflictSeverityLevel::LOW;
         default:
             return ConflictSeverityLevel::NONE;

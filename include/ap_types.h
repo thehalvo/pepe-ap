@@ -37,16 +37,18 @@ using Duration = std::chrono::steady_clock::duration;
  * @brief Flight phases following typical aircraft operation profile
  */
 enum class FlightPhase {
-    TAXI,               // Ground operations - taxi
+    TAXI,               // Ground operations on the ground
     TAKEOFF_ROLL,       // Takeoff roll on runway
-    INITIAL_CLIMB,      // Initial climb after takeoff (0-1500 ft AGL)
+    INITIAL_CLIMB,      // Initial climb after takeoff (0 to 1500 ft AGL)
     CLIMB,              // Climb to cruise altitude
     CRUISE,             // Cruise flight
     DESCENT,            // Descent from cruise altitude
     APPROACH,           // Approach phase for landing
     LANDING,            // Landing phase
     ROLLOUT,            // Landing rollout
-    EMERGENCY           // Emergency procedures active
+    EMERGENCY,          // Emergency procedures active
+    GO_AROUND,          // Go around procedure after aborted landing
+    MANUAL              // Manual flight phase
 };
 
 /**
@@ -86,8 +88,14 @@ enum class AutopilotMode {
     EMERGENCY_DESCENT,  // Automatic emergency descent mode
     WINDSHEAR_ESCAPE,   // Windshear escape guidance mode
     VERTICAL_SPEED,     // Vertical speed hold mode
+    VS = VERTICAL_SPEED,// Alias for vertical speed mode
     FLIGHT_LEVEL_CHANGE,// Flight level change mode (FLC)
-    NAVIGATION          // Basic navigation mode (NAV)
+    FLCH = FLIGHT_LEVEL_CHANGE, // Alias for flight level change
+    NAVIGATION,         // Basic navigation mode (NAV)
+    FPA,                // Flight path angle mode
+    IAS_MACH_HOLD,      // Indicated airspeed / Mach hold mode
+    SPEED,              // Speed mode (general)
+    NUM_MODES           // Must be last, used for iteration
 };
 
 /**
@@ -102,9 +110,32 @@ enum class DAL {
 };
 
 /**
- * @brief Alias for DAL for compatibility with certification module
+ * @brief Annunciation type for different display types
  */
-using DesignAssuranceLevel = DAL;
+enum class AnnunciationType {
+    VISUAL_PFD,                     // Primary Flight Display visual annunciation
+    VISUAL_ND,                      // Navigation Display visual annunciation
+    VISUAL_EICAS,                   // EICAS/ECAM display annunciation
+    VISUAL_DISPLAY = VISUAL_PFD,    // Alias for cockpit display annunciation
+    AURAL_ALERT,                    // Audio alert/chime
+    AURAL = AURAL_ALERT,            // Alias for AURAL_ALERT
+    STATUS_LIGHT,                   // Status indicator light
+    STATUS = STATUS_LIGHT,          // Alias for STATUS_LIGHT
+    TEXT_MESSAGE,                   // Text message on display
+    TACTILE_FEEDBACK,               // Tactile feedback (stick shaker, etc.)
+    COMBINED                        // Combined visual and aural
+};
+
+/**
+ * @brief Priority levels for annunciations following DO-178C guidelines
+ */
+enum class AnnunciationPriority {
+    CRITICAL,           // Critical safety alerts (immediate display required)
+    WARNING,            // Warning level (high priority)
+    CAUTION,            // Caution level (medium priority)
+    ADVISORY,           // Advisory/informational (low priority)
+    STATUS              // Status information (lowest priority)
+};
 
 /**
  * @brief Aircraft attitude representation
@@ -113,7 +144,9 @@ struct Attitude {
     Degrees pitch = 0.0;    // Pitch angle in degrees
     Degrees roll = 0.0;     // Roll angle in degrees
     Degrees yaw = 0.0;      // Yaw angle in degrees
-    Degrees& yaw_deg = yaw; // Alias for consistency with sensor accuracy validation
+
+    Degrees getYawDeg() const { return yaw; }
+    void setYawDeg(Degrees value) { yaw = value; }
 };
 
 /**
@@ -222,6 +255,7 @@ struct AircraftState {
     Knots airspeed = 0.0;               // Indicated airspeed in knots
     Feet altitude = 0.0;                // Barometric altitude in feet
     Degrees angle_of_attack = 0.0;      // Angle of attack in degrees
+    DegreesPerSecond aoa_rate_deg_per_sec = 0.0;  // Angle of attack rate in degrees per second
     Degrees sideslip_angle = 0.0;       // Sideslip angle in degrees
     
     // Enhanced state for advanced fault detection and Kalman filtering
@@ -317,8 +351,17 @@ struct ControlCommands {
     double yaw = 0.0;        // Yaw angle command in degrees
 
     // Trim commands for runaway control detection (DR-FCC-03)
-    double pitch_trim = 0.0; // Pitch trim command (-1.0 to 1.0)
-    double yaw_trim = 0.0;   // Yaw/rudder trim command (-1.0 to 1.0)
+    double pitch_trim = 0.0;    // Pitch trim command (-1.0 to 1.0)
+    double yaw_trim = 0.0;      // Yaw/rudder trim command (-1.0 to 1.0)
+    double elevator_trim = 0.0; // Elevator trim command (-1.0 to 1.0)
+    double aileron_trim = 0.0;  // Aileron trim command (-1.0 to 1.0)
+    double rudder_trim = 0.0;   // Rudder trim command (-1.0 to 1.0)
+
+    // Secondary surface commands
+    double flaps = 0.0;         // Flap position command (0.0 to 1.0)
+    double gear = 0.0;          // Landing gear command (0.0 = up, 1.0 = down)
+    double speedbrake = 0.0;    // Speedbrake command (0.0 to 1.0)
+    double spoilers = 0.0;      // Spoiler command (0.0 to 1.0)
 
     // Rate commands for constraint enforcement
     double pitch_rate_command = 0.0;     // Pitch rate command in deg/s
@@ -441,7 +484,14 @@ struct SensorData {
     // Temperature sensor validity (required for DR-SIF-01 temperature-dependent covariance tuning)
     bool temperature_valid = false;
 
-    TimePoint timestamp = std::chrono::steady_clock::now(); // Timestamp when data was acquired
+    TimePoint timestamp = std::chrono::steady_clock::now();
+
+    // Generic sensor value for comparison framework operations
+    double value = 0.0;
+
+    // Sensor quality metrics for health prediction
+    double signalQuality = 1.0;
+    double noiseLevel = 0.0;
 };
 
 /**
@@ -463,7 +513,11 @@ enum class StatusCode {
     ERROR_SELF_TEST_FAILURE,      // Built-in self-test failure
     ERROR_ALREADY_EXISTS,         // Resource already exists
     ERROR_NOT_FOUND,              // Resource not found
-    
+    INVALID_ARGUMENT,             // Invalid argument provided
+    ERROR_MEMORY_ALLOCATION_FAILED, // Memory allocation failure
+    ERROR_BIT_FAILURE,            // Built in test failure
+    ERROR_PREFLIGHT_CHECK_FAILED, // Preflight check failure
+
     // Additional status codes for Flight Envelope Protection
     LIMIT_EXCEEDED,               // Flight envelope limit exceeded
     WARNING,                      // Warning condition detected
@@ -475,12 +529,18 @@ enum class StatusCode {
     SIGNAL_WEAK,                  // Signal strength too weak
     NOT_INITIALIZED,              // System not initialized
     SYSTEM_FAULT,                 // System fault detected
+    ERROR_INVALID_STATE,          // Invalid state for operation
+    ERROR_ACCESS_DENIED,          // Access denied
     
+    // I/O error for sensor and file operations
+    IO_ERROR,
+
     // Aliases for consistency with FEP implementation
     SELF_TEST_FAILED = ERROR_SELF_TEST_FAILURE,
     INVALID_PARAMETER = ERROR_INVALID_PARAMETER,
     ALREADY_EXISTS = ERROR_ALREADY_EXISTS,
     NOT_FOUND = ERROR_NOT_FOUND,
+    NOT_IMPLEMENTED = ERROR_NOT_SUPPORTED,
 
     // Additional status codes for reliability tracking and file I/O
     FILE_WRITE_ERROR,             // File write operation failed
@@ -500,6 +560,9 @@ enum class StatusCode {
     INVALID_CONFIGURATION,        // Invalid configuration data
     NOT_ACTIVE,                   // Operation not active
     ALREADY_ACTIVE,               // Operation already active
+    ALREADY_RUNNING,              // Operation already running
+    INITIALIZATION_FAILED,        // Initialization failed
+    OPERATION_FAILED,             // Operation failed
     FILE_ERROR,                   // File I/O error
 
     // Additional status codes for certification evidence database
@@ -514,6 +577,7 @@ enum class StatusCode {
     ERROR_SEQUENCE_GAP,           // Missing messages in sequence
     ERROR_SEQUENCE_DUPLICATE,     // Duplicate sequence number detected
     ERROR_DATA_STALE,             // Data is too old
+    ERROR_DATA_INVALID,           // Data validation failed
     ERROR_TIMESTAMP_INVALID,      // Timestamp validation failed
     ERROR_VERSION_MISMATCH,       // Protocol version mismatch
     ERROR_INVALID_SOURCE,         // Invalid source system

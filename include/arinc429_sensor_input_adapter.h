@@ -65,7 +65,7 @@ public:
      * @brief Individual label reception statistics
      */
     struct LabelStatistics {
-        ARINC429Label label;
+        ARINC429Label label{};
         std::atomic<uint64_t> words_received{0};
         std::atomic<uint64_t> parity_errors{0};
         std::atomic<uint64_t> ssm_failures{0};
@@ -78,6 +78,34 @@ public:
 
         LabelStatistics() = default;
         explicit LabelStatistics(ARINC429Label l) : label(l) {}
+
+        LabelStatistics(const LabelStatistics& other)
+            : label(other.label)
+            , words_received(other.words_received.load())
+            , parity_errors(other.parity_errors.load())
+            , ssm_failures(other.ssm_failures.load())
+            , stale_data_events(other.stale_data_events.load())
+            , last_reception(other.last_reception)
+            , average_update_rate_hz(other.average_update_rate_hz)
+            , minimum_update_rate_hz(other.minimum_update_rate_hz)
+            , maximum_update_rate_hz(other.maximum_update_rate_hz)
+            , is_valid(other.is_valid) {}
+
+        LabelStatistics& operator=(const LabelStatistics& other) {
+            if (this != &other) {
+                label = other.label;
+                words_received.store(other.words_received.load());
+                parity_errors.store(other.parity_errors.load());
+                ssm_failures.store(other.ssm_failures.load());
+                stale_data_events.store(other.stale_data_events.load());
+                last_reception = other.last_reception;
+                average_update_rate_hz = other.average_update_rate_hz;
+                minimum_update_rate_hz = other.minimum_update_rate_hz;
+                maximum_update_rate_hz = other.maximum_update_rate_hz;
+                is_valid = other.is_valid;
+            }
+            return *this;
+        }
     };
 
     /**
@@ -113,7 +141,8 @@ public:
         std::chrono::steady_clock::time_point mapping_timestamp;
     };
 
-    explicit ARINC429SensorInputAdapter(const Config& config = Config{});
+    ARINC429SensorInputAdapter();
+    explicit ARINC429SensorInputAdapter(const Config& config);
     ~ARINC429SensorInputAdapter();
 
     /**

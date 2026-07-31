@@ -153,6 +153,7 @@ struct AutolandPerformanceMetrics {
     double approach_speed_deviation; // Knots from target
     double flare_initiation_height;  // Feet AGL
     double flare_rate;              // Degrees per second
+    double sink_rate;               // Feet per minute sink rate
     bool performance_acceptable;
     std::chrono::steady_clock::time_point landing_time;
     std::string performance_category;
@@ -316,6 +317,12 @@ private:
      * @return Status code indicating success or failure
      */
     StatusCode updateAutolandPhase(const AircraftState& aircraft_state);
+
+    /**
+     * @brief Update performance metrics with current state
+     * @param aircraft_state Current aircraft state
+     */
+    void updatePerformanceMetrics(const AircraftState& aircraft_state);
 
     /**
      * @brief Generate lateral guidance commands

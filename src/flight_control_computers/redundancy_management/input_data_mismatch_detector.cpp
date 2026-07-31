@@ -574,11 +574,11 @@ void InputDataMismatchDetector::updateSensorHistory(
     // Define sensor parameters
     std::vector<std::pair<std::string, double>> sensor_values = {
         {"altitude", sensor_data.altitude_ft},
-        {"airspeed", sensor_data.indicated_airspeed_kt},
-        {"pitch", sensor_data.pitch_deg},
-        {"roll", sensor_data.roll_deg},
-        {"yaw", sensor_data.yaw_deg},
-        {"aoa", sensor_data.angle_of_attack_deg}
+        {"airspeed", sensor_data.airspeed_knots},
+        {"pitch", sensor_data.attitude.pitch},
+        {"roll", sensor_data.attitude.roll},
+        {"yaw", sensor_data.attitude.yaw},
+        {"aoa", sensor_data.aoa_deg}
     };
 
     for (const auto& [param_name, value] : sensor_values) {
@@ -611,16 +611,16 @@ double InputDataMismatchDetector::getSensorValue(
 
     if (param_name == "altitude_ft") {
         return sensor_data.altitude_ft;
-    } else if (param_name == "indicated_airspeed_kt") {
-        return sensor_data.indicated_airspeed_kt;
-    } else if (param_name == "pitch_deg") {
-        return sensor_data.pitch_deg;
-    } else if (param_name == "roll_deg") {
-        return sensor_data.roll_deg;
-    } else if (param_name == "yaw_deg") {
-        return sensor_data.yaw_deg;
-    } else if (param_name == "angle_of_attack_deg") {
-        return sensor_data.angle_of_attack_deg;
+    } else if (param_name == "indicated_airspeed_kt" || param_name == "airspeed") {
+        return sensor_data.airspeed_knots;
+    } else if (param_name == "pitch_deg" || param_name == "pitch") {
+        return sensor_data.attitude.pitch;
+    } else if (param_name == "roll_deg" || param_name == "roll") {
+        return sensor_data.attitude.roll;
+    } else if (param_name == "yaw_deg" || param_name == "yaw") {
+        return sensor_data.attitude.yaw;
+    } else if (param_name == "angle_of_attack_deg" || param_name == "aoa") {
+        return sensor_data.aoa_deg;
     }
 
     return 0.0;
@@ -724,7 +724,7 @@ InputDataMismatchDetector::getOverallSensorHealth() const {
 
 void InputDataMismatchDetector::updateAdaptiveThresholds(
     FlightPhase flight_phase,
-    const EnvironmentalConditions& environmental_conditions) {
+    const sensors::validation::EnvironmentalConditions& environmental_conditions) {
 
     if (!config_.enable_adaptive_thresholds) {
         return;
@@ -736,7 +736,7 @@ void InputDataMismatchDetector::updateAdaptiveThresholds(
     double phase_multiplier = 1.0;
 
     switch (flight_phase) {
-        case FlightPhase::TAKEOFF:
+        case FlightPhase::TAKEOFF_ROLL:
         case FlightPhase::LANDING:
             phase_multiplier = 1.5;  // More tolerance during critical phases
             break;
@@ -755,8 +755,8 @@ void InputDataMismatchDetector::updateAdaptiveThresholds(
     double env_multiplier = 1.0;
 
     // Turbulence adjustment
-    if (environmental_conditions.turbulence_level > 0.5) {
-        env_multiplier += 0.3 * environmental_conditions.turbulence_level;
+    if (environmental_conditions.turbulence_intensity > 0.5) {
+        env_multiplier += 0.3 * environmental_conditions.turbulence_intensity;
     }
 
     // Apply adjustments

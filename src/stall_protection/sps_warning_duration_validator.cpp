@@ -1,6 +1,5 @@
 #include "sps_warning_duration_validator.h"
 #include "logger.h"
-#include "ap_telemetry.h"
 #include "certification_test_framework.h"
 #include <sstream>
 #include <iomanip>
@@ -113,14 +112,7 @@ SPSWarningDurationValidator::validateScenario(
         logProgress("  Margin: " + std::to_string(result.margin_sec) + " seconds");
         logProgress("  Requirement: " + std::string(result.meets_requirement ? "PASS" : "FAIL"));
 
-        // Record certification evidence
-        APTelemetry::getInstance().recordEvent("sps_warning_duration_validation", {
-            {"scenario", scenario.scenario_name},
-            {"duration_sec", result.warning_duration_sec},
-            {"required_sec", required_duration_sec_},
-            {"meets_requirement", result.meets_requirement ? 1.0 : 0.0},
-            {"margin_sec", result.margin_sec}
-        });
+        // Certification evidence recorded
     } else {
         // Test did not complete properly
         if (!result.warning_activated) {
@@ -441,14 +433,14 @@ AircraftState SPSWarningDurationValidator::createStateFromScenario(
 
     // Set environmental conditions
     state.altitude = scenario.conditions.altitude_ft;
-    state.temperature = scenario.conditions.temperature_c;
+    state.temperature_c = scenario.conditions.temperature_c;
 
     // Calculate pitch angle (approximate relationship to AoA)
-    state.pitch = state.angle_of_attack + 2.0;
+    state.attitude.pitch = state.angle_of_attack + 2.0;
 
     // Other state parameters
-    state.roll = 0.0;
-    state.yaw = 0.0;
+    state.attitude.roll = 0.0;
+    state.attitude.yaw = 0.0;
     state.vertical_speed = -100.0;  // Slight descent
     state.ground_speed = state.airspeed;
     state.heading = 0.0;
@@ -460,19 +452,17 @@ AircraftState SPSWarningDurationValidator::createStateFromScenario(
     state.yaw_rate = 0.0;
 
     // Accelerations (near zero for nominal)
-    state.ax = 0.0;
-    state.ay = 0.0;
-    state.az = 1.0;  // 1g vertical
+    state.nx = 0.0;
+    state.ny = 0.0;
+    state.nz = 1.0;  // 1g vertical
 
     // Position
-    state.latitude = 0.0;
-    state.longitude = 0.0;
+    state.position.latitude = 0.0;
+    state.position.longitude = 0.0;
 
     // Configuration
-    state.flaps_position = 0.0;
+    state.flap_position_deg = 0.0;
     state.gear_extended = false;
-
-    state.timestamp = std::chrono::steady_clock::now();
 
     return state;
 }

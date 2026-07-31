@@ -2,7 +2,7 @@
 #define MODE_REVERSION_MANAGER_H
 
 #include "ap_types.h"
-#include "autopilot_flight_director.h"
+#include "failure_severity.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -12,6 +12,8 @@
 #include <vector>
 
 namespace ap {
+
+class AutopilotFlightDirector;
 
 /**
  * @brief Failure condition that can trigger mode reversion
@@ -26,17 +28,6 @@ enum class SystemFailureType : uint8_t {
     COMMUNICATION_FAILURE,  // Datalink or radio failure
     ENVELOPE_VIOLATION,     // Flight envelope protection activated
     COMPUTATIONAL_FAILURE   // FCC or computational overload
-};
-
-/**
- * @brief Severity levels for system failures
- */
-enum class FailureSeverity : uint8_t {
-    CATASTROPHIC,   // DAL A - Loss of aircraft
-    HAZARDOUS,      // DAL B - Large reduction in safety margins
-    MAJOR,          // DAL C - Significant reduction in safety margins
-    MINOR,          // DAL D - Slight reduction in safety margins
-    NO_EFFECT       // DAL E - No safety effect
 };
 
 /**

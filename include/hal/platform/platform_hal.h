@@ -13,8 +13,26 @@ namespace platform {
 
 class PlatformHAL : public HALBase {
 public:
+    enum class PowerMode {
+        NORMAL,
+        SLEEP,
+        DEEP_SLEEP,
+        STANDBY,
+        SHUTDOWN
+    };
+
+    enum class ResetReason {
+        POWER_ON,
+        EXTERNAL_RESET,
+        WATCHDOG,
+        SOFTWARE,
+        BROWNOUT,
+        LOCKUP,
+        UNKNOWN
+    };
+
     virtual ~PlatformHAL() = default;
-    
+
     virtual std::shared_ptr<HardwareTimer> get_timer(TimerChannel channel) = 0;
     virtual std::shared_ptr<SystemClock> get_system_clock() = 0;
     virtual std::shared_ptr<HighResolutionTimer> get_high_resolution_timer() = 0;
@@ -45,24 +63,6 @@ public:
     virtual uint32_t get_flash_size() const = 0;
     virtual uint32_t get_ram_size() const = 0;
     
-protected:
-    enum class PowerMode {
-        NORMAL,
-        SLEEP,
-        DEEP_SLEEP,
-        STANDBY,
-        SHUTDOWN
-    };
-    
-    enum class ResetReason {
-        POWER_ON,
-        EXTERNAL_RESET,
-        WATCHDOG,
-        SOFTWARE,
-        BROWNOUT,
-        LOCKUP,
-        UNKNOWN
-    };
 };
 
 class CortexM7HAL : public PlatformHAL {

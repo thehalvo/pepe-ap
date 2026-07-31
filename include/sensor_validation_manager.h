@@ -2,7 +2,6 @@
 #define SENSOR_VALIDATION_MANAGER_H
 
 #include "ap_types.h"
-#include "sensor_interface.h"
 #include "sensor_reasonableness_bounds.h"
 #include <chrono>
 #include <memory>
@@ -205,12 +204,33 @@ public:
      * @brief Real-time validation monitoring
      */
     struct RealTimeValidationMetrics {
-        std::atomic<int> active_validations;
-        std::atomic<int> validations_per_second;
-        std::atomic<double> current_latency_ms;
-        std::atomic<double> max_latency_ms;
-        std::atomic<bool> is_200ms_compliant;
-        std::chrono::steady_clock::time_point last_violation_time;
+        std::atomic<int> active_validations{0};
+        std::atomic<int> validations_per_second{0};
+        std::atomic<double> current_latency_ms{0.0};
+        std::atomic<double> max_latency_ms{0.0};
+        std::atomic<bool> is_200ms_compliant{true};
+        std::chrono::steady_clock::time_point last_violation_time{};
+
+        RealTimeValidationMetrics() = default;
+        RealTimeValidationMetrics(const RealTimeValidationMetrics& other) {
+            active_validations.store(other.active_validations.load());
+            validations_per_second.store(other.validations_per_second.load());
+            current_latency_ms.store(other.current_latency_ms.load());
+            max_latency_ms.store(other.max_latency_ms.load());
+            is_200ms_compliant.store(other.is_200ms_compliant.load());
+            last_violation_time = other.last_violation_time;
+        }
+        RealTimeValidationMetrics& operator=(const RealTimeValidationMetrics& other) {
+            if (this != &other) {
+                active_validations.store(other.active_validations.load());
+                validations_per_second.store(other.validations_per_second.load());
+                current_latency_ms.store(other.current_latency_ms.load());
+                max_latency_ms.store(other.max_latency_ms.load());
+                is_200ms_compliant.store(other.is_200ms_compliant.load());
+                last_violation_time = other.last_violation_time;
+            }
+            return *this;
+        }
     };
     
     RealTimeValidationMetrics getRealTimeMetrics() const;

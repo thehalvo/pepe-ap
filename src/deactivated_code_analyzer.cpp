@@ -429,11 +429,11 @@ void DeactivatedCodeAnalyzer::detectSafetyCriticalCode(
     if (std::regex_search(content, dal_match, dal_regex)) {
         char level = std::toupper(dal_match[1].str()[0]);
         switch (level) {
-            case 'A': conditional.highest_dal = DesignAssuranceLevel::A; break;
-            case 'B': conditional.highest_dal = DesignAssuranceLevel::B; break;
-            case 'C': conditional.highest_dal = DesignAssuranceLevel::C; break;
-            case 'D': conditional.highest_dal = DesignAssuranceLevel::D; break;
-            case 'E': conditional.highest_dal = DesignAssuranceLevel::E; break;
+            case 'A': conditional.highest_dal = DesignAssuranceLevel::DAL_A; break;
+            case 'B': conditional.highest_dal = DesignAssuranceLevel::DAL_B; break;
+            case 'C': conditional.highest_dal = DesignAssuranceLevel::DAL_C; break;
+            case 'D': conditional.highest_dal = DesignAssuranceLevel::DAL_D; break;
+            case 'E': conditional.highest_dal = DesignAssuranceLevel::DAL_E; break;
         }
     }
 
@@ -480,7 +480,7 @@ size_t DeactivatedCodeAnalyzer::loadFeatureFlags(const std::string& config_file)
     buffer << file.rdbuf();
     std::string content = buffer.str();
 
-    std::regex flag_regex(R"("name"\s*:\s*"([^"]+)".*?"state"\s*:\s*"([^"]+)")",
+    std::regex flag_regex("\"name\"\\s*:\\s*\"([^\"]+)\".*?\"state\"\\s*:\\s*\"([^\"]+)\"",
                          std::regex::ECMAScript);
 
     std::sregex_iterator iter(content.begin(), content.end(), flag_regex);
@@ -1390,11 +1390,11 @@ std::string DeactivatedCodeAnalyzer::formatFeatureFlagState(FeatureFlagState sta
 
 std::string DeactivatedCodeAnalyzer::formatDAL(DesignAssuranceLevel dal) const {
     switch (dal) {
-        case DesignAssuranceLevel::A: return "DAL A";
-        case DesignAssuranceLevel::B: return "DAL B";
-        case DesignAssuranceLevel::C: return "DAL C";
-        case DesignAssuranceLevel::D: return "DAL D";
-        case DesignAssuranceLevel::E: return "DAL E";
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
         default: return "N/A";
     }
 }
@@ -1778,7 +1778,7 @@ DeactivatedCodeAnalyzerConfig DeactivatedCodeAnalyzerFactory::createDALAConfig(
     const std::string& project_root) {
     DeactivatedCodeAnalyzerConfig config;
     config.project_root = project_root;
-    config.dal_level = DesignAssuranceLevel::A;
+    config.dal_level = DesignAssuranceLevel::DAL_A;
     config.require_justification = true;
     config.verify_inadvertent_activation = true;
     config.track_feature_flags = true;
@@ -1791,7 +1791,7 @@ DeactivatedCodeAnalyzerConfig DeactivatedCodeAnalyzerFactory::createDALBConfig(
     const std::string& project_root) {
     DeactivatedCodeAnalyzerConfig config;
     config.project_root = project_root;
-    config.dal_level = DesignAssuranceLevel::B;
+    config.dal_level = DesignAssuranceLevel::DAL_B;
     config.require_justification = true;
     config.verify_inadvertent_activation = true;
     config.track_feature_flags = true;

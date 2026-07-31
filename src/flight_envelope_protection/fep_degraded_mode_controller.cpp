@@ -103,7 +103,7 @@ StatusCode FEPDegradedModeController::initialize() {
     // Run self-test to verify initial sensor configuration
     StatusCode test_result = runSelfTest();
     if (test_result != StatusCode::OK) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "FEP Degraded Mode Controller self-test failed");
         return test_result;
     }
@@ -120,7 +120,7 @@ StatusCode FEPDegradedModeController::initialize() {
     degraded_state_.protection_available = true;
     protection_available_ = true;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "FEP Degraded Mode Controller initialized (SR-FEP-06 compliance)");
 
     return StatusCode::OK;
@@ -161,10 +161,10 @@ StatusCode FEPDegradedModeController::updateSensorStatus(const AircraftState& st
 
     if (update_duration > degraded_config_.max_degraded_detection_time) {
         timing_violations_++;
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "Degraded mode detection timing violation: "
-                      << update_duration.count() << " ms > "
-                      << degraded_config_.max_degraded_detection_time.count() << " ms");
+                      + std::to_string(update_duration.count()) + " ms > "
+                      + std::to_string(degraded_config_.max_degraded_detection_time.count()) + " ms");
     }
 
     last_update_time_ = update_end;
@@ -417,15 +417,15 @@ void FEPDegradedModeController::selectBestAirspeedSource() {
             degraded_state_.airspeed_degraded = true;
             last_switchover_time_ = std::chrono::steady_clock::now();
 
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                          "Airspeed source switched to " << sensorTypeToString(best_source)
-                          << " (SR-FEP-06 degraded mode)");
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                          "Airspeed source switched to " + sensorTypeToString(best_source)
+                          + " (SR FEP 06 degraded mode)");
         } else {
             degraded_state_.airspeed_degraded = false;
         }
     } else {
         degraded_state_.airspeed_degraded = true;
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "No valid airspeed sensor available - protection degraded");
     }
 }
@@ -462,15 +462,15 @@ void FEPDegradedModeController::selectBestAOASource() {
             degraded_state_.aoa_degraded = true;
             last_switchover_time_ = std::chrono::steady_clock::now();
 
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                          "AOA source switched to " << sensorTypeToString(best_source)
-                          << " (SR-FEP-06 degraded mode)");
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                          "AOA source switched to " + sensorTypeToString(best_source)
+                          + " (SR FEP 06 degraded mode)");
         } else {
             degraded_state_.aoa_degraded = false;
         }
     } else {
         degraded_state_.aoa_degraded = true;
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "No valid AOA sensor available - protection degraded");
     }
 }
@@ -504,9 +504,9 @@ void FEPDegradedModeController::selectBestBankAngleSource() {
             degraded_state_.bank_angle_degraded = true;
             last_switchover_time_ = std::chrono::steady_clock::now();
 
-            AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                          "Bank angle source switched to " << sensorTypeToString(best_source)
-                          << " (SR-FEP-06 degraded mode)");
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                          "Bank angle source switched to " + sensorTypeToString(best_source)
+                          + " (SR FEP 06 degraded mode)");
         } else {
             degraded_state_.bank_angle_degraded = false;
         }
@@ -725,9 +725,9 @@ void FEPDegradedModeController::markSensorFailed(FEPSensorType sensor_type,
     health.failure_time = std::chrono::steady_clock::now();
     health.total_failures++;
 
-    AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                  "Sensor failure: " << sensorTypeToString(sensor_type)
-                  << " - " << reason << " (SR-FEP-06 failover active)");
+    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                  "Sensor failure: " + sensorTypeToString(sensor_type)
+                  + " " + reason + " (SR FEP 06 failover active)");
 
     // Invoke sensor failure callback
     if (sensor_failure_callback_) {
@@ -912,8 +912,8 @@ StatusCode FEPDegradedModeController::restoreSensor(FEPSensorType sensor_type) {
     it->second.failure_reason.clear();
     it->second.confidence = it->second.is_primary ? 1.0 : 0.95;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-               "Sensor restored: " << sensorTypeToString(sensor_type));
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+               "Sensor restored: " + sensorTypeToString(sensor_type));
 
     return StatusCode::OK;
 }

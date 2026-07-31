@@ -175,7 +175,7 @@ StatusCode SPSFEPCoordinationVerifier::verifyCoordinationCycle(
 
     if (sps_status != StatusCode::OK || fep_status != StatusCode::OK) {
         violations_.push_back("Update failure in coordination cycle");
-        return StatusCode::UPDATE_FAILED;
+        return StatusCode::ERROR_GENERAL;
     }
 
     // Check timing requirements
@@ -207,9 +207,9 @@ StatusCode SPSFEPCoordinationVerifier::verifyCoordinationCycle(
     }
 
     // Get protection status from both systems
-    // IR-SP-06: Provide stall protection status to the Flight Envelope Protection system
+    // IR SP 06: Provide stall protection status to the Flight Envelope Protection system
     ProtectionStatus sps_protection = sps_->getProtectionStatus();
-    ProtectionStatus fep_protection = fep_->getProtectionStatus();
+    ProtectionStatus fep_protection = fep_->getProtectionStatus(LimitType::MAX_AOA);
 
     // Apply protections to commands
     // IR-SP-05/IR-SP-06: Coordinate SPS and FEP protection commands
@@ -419,7 +419,9 @@ StatusCode SPSFEPCoordinationVerifier::generateVerificationReport(const std::str
     report << "========================================\n\n";
 
     report << "Test: " << current_test_name_ << "\n";
-    report << "Date: " << getCurrentDateTimeString() << "\n\n";
+    auto now = std::chrono::system_clock::now();
+    std::time_t now_time = std::chrono::system_clock::to_time_t(now);
+    report << "Date: " << std::ctime(&now_time) << "\n";
 
     // Overall results
     CoordinationVerificationResult result = stopVerification();
@@ -674,16 +676,35 @@ bool runCoordinationVerificationSuite(
     verifier->startVerification("Normal Coordination Test");
 
     // Simulate various flight conditions
-    std::vector<AircraftState> test_states = {
-        // Normal flight
-        createNormalFlightState(),
-        // Approaching stall
-        createApproachingStallState(),
-        // Overspeed condition
-        createOverspeedState(),
-        // Combined threats
-        createMultipleThreatState()
-    };
+    std::vector<AircraftState> test_states;
+
+    // Normal flight state
+    AircraftState normal_state;
+    normal_state.airspeed = 250.0;
+    normal_state.angle_of_attack = 5.0;
+    normal_state.altitude = 10000.0;
+    test_states.push_back(normal_state);
+
+    // Approaching stall state
+    AircraftState approaching_stall;
+    approaching_stall.airspeed = 150.0;
+    approaching_stall.angle_of_attack = 12.0;
+    approaching_stall.altitude = 5000.0;
+    test_states.push_back(approaching_stall);
+
+    // Overspeed state
+    AircraftState overspeed;
+    overspeed.airspeed = 400.0;
+    overspeed.angle_of_attack = 2.0;
+    overspeed.altitude = 20000.0;
+    test_states.push_back(overspeed);
+
+    // Multiple threat state
+    AircraftState multiple_threat;
+    multiple_threat.airspeed = 380.0;
+    multiple_threat.angle_of_attack = 10.0;
+    multiple_threat.altitude = 15000.0;
+    test_states.push_back(multiple_threat);
 
     for (const auto& state : test_states) {
         ControlCommands test_commands;

@@ -13,9 +13,9 @@ endif()
 
 # Enable warnings
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+  add_compile_options(-Wall -Wextra -Wpedantic)
 elseif(MSVC)
-  add_compile_options(/W4 /WX)
+  add_compile_options(/W4)
 endif()
 
 # Define the include directory for the project

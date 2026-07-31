@@ -9,6 +9,7 @@
 #include <optional>
 #include <functional>
 #include "ap_types.h"
+#include "failure_severity.h"
 
 // Component Operational Hours Tracker
 // DO-178C Level: DAL A (Critical for long-term reliability and certification)
@@ -45,14 +46,6 @@ enum class ComponentStatus {
     STANDBY            // Redundant standby mode
 };
 
-// Failure severity classification per ARP4754A
-enum class FailureSeverity {
-    NO_SAFETY_EFFECT,     // No impact on safety
-    MINOR,                 // Slight reduction in safety margins
-    MAJOR,                 // Significant reduction in safety margins
-    HAZARDOUS,             // Large reduction in safety margins or crew workload
-    CATASTROPHIC           // Multiple fatalities or hull loss
-};
 
 // Component operational hours record
 struct ComponentHoursRecord {

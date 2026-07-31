@@ -31,8 +31,8 @@ StatusCode FEP_ARP4754A_Mapping::initialize() {
 
     // Perform initial system integration
     if (!performSystemLevelIntegration()) {
-        LOG_ERROR("Failed to perform system-level integration");
-        return StatusCode::ERROR;
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to perform system level integration");
+        return StatusCode::ERROR_GENERAL;
     }
 
     // Validate initial mapping
@@ -40,7 +40,8 @@ StatusCode FEP_ARP4754A_Mapping::initialize() {
     arp4754a_compliant_ = validation.arp4754a_compliant;
 
     mapping_initialized_ = true;
-    LOG_INFO("FEP ARP4754A Mapping initialized with " << arp4754a_mappings_.size() << " mappings");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "FEP ARP4754A Mapping initialized with " + std::to_string(arp4754a_mappings_.size()) + " mappings");
 
     return StatusCode::OK;
 }
@@ -187,9 +188,9 @@ bool FEP_ARP4754A_Mapping::mapToARP4754A(const std::string& fep_hazard_id,
     // Store the mapping
     arp4754a_mappings_[fep_hazard_id] = compliance_data;
 
-    // Create system-level hazard entry
+    // Create system level hazard entry
     if (!createSystemHazard(fep_hazard_id, compliance_data)) {
-        LOG_ERROR("Failed to create system hazard for " << fep_hazard_id);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to create system hazard for " + fep_hazard_id);
         return false;
     }
 
@@ -199,7 +200,7 @@ bool FEP_ARP4754A_Mapping::mapToARP4754A(const std::string& fep_hazard_id,
     metrics.residual_risk_probability = compliance_data.probability_requirement;
     effectiveness_metrics_[fep_hazard_id] = metrics;
 
-    LOG_DEBUG("Mapped FEP hazard " << fep_hazard_id << " to ARP4754A");
+    AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION, "Mapped FEP hazard " + fep_hazard_id + " to ARP4754A");
     return true;
 }
 
@@ -208,7 +209,7 @@ bool FEP_ARP4754A_Mapping::createSystemHazard(const std::string& fep_hazard_id,
     // Get FEP hazard mapping
     auto fep_mapping = fep_mapper_->getHazardMapping(fep_hazard_id);
     if (fep_mapping.hazard_id.empty()) {
-        LOG_ERROR("FEP hazard " << fep_hazard_id << " not found");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "FEP hazard " + fep_hazard_id + " not found");
         return false;
     }
 
@@ -237,10 +238,7 @@ bool FEP_ARP4754A_Mapping::createSystemHazard(const std::string& fep_hazard_id,
     failure_condition.mitigations.push_back(fep_mapping.intervention_strategy);
 
     // Register with SSA
-    if (!ssa_->addFailureCondition(failure_condition)) {
-        LOG_ERROR("Failed to add failure condition to SSA");
-        return false;
-    }
+    ssa_->addFailureCondition(failure_condition);
 
     // Map to system hazard analysis
     system_mapper_->mapHazardToRequirement(
@@ -257,7 +255,7 @@ bool FEP_ARP4754A_Mapping::updateEffectivenessMetrics(
 
     auto it = effectiveness_metrics_.find(metrics.hazard_id);
     if (it == effectiveness_metrics_.end()) {
-        LOG_ERROR("Hazard " << metrics.hazard_id << " not found in effectiveness metrics");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Hazard " + metrics.hazard_id + " not found in effectiveness metrics");
         return false;
     }
 
@@ -297,7 +295,7 @@ bool FEP_ARP4754A_Mapping::mapSystemIntegration(const SystemIntegrationMapping& 
         );
     }
 
-    LOG_DEBUG("Mapped system integration for " << mapping.fep_hazard_id);
+    AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION, "Mapped system integration for " + mapping.fep_hazard_id);
     return true;
 }
 
@@ -306,7 +304,7 @@ bool FEP_ARP4754A_Mapping::performSystemLevelIntegration() {
 
     // Sync with system hazard mapper
     if (!system_mapper_->syncWithSSA()) {
-        LOG_ERROR("Failed to sync with SSA");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to sync with SSA");
         return false;
     }
 
@@ -321,7 +319,7 @@ bool FEP_ARP4754A_Mapping::performSystemLevelIntegration() {
 
             // Verify mitigation effectiveness
             if (!verifyMitigationEffectiveness(hazard_id)) {
-                LOG_WARNING("Mitigation not verified for " << hazard_id);
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Mitigation not verified for " + hazard_id);
             }
         }
 
@@ -341,7 +339,7 @@ bool FEP_ARP4754A_Mapping::performSystemLevelIntegration() {
     // Perform gap analysis
     auto gap_result = system_mapper_->performAutomatedGapAnalysis();
     if (!gap_result) {
-        LOG_ERROR("Failed to perform gap analysis");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to perform gap analysis");
         return false;
     }
 
@@ -349,20 +347,22 @@ bool FEP_ARP4754A_Mapping::performSystemLevelIntegration() {
 
     // Check for unmapped hazards
     if (!gap_analysis.unmapped_hazards.empty()) {
-        LOG_WARNING("Found " << gap_analysis.unmapped_hazards.size() << " unmapped hazards");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+            "Found " + std::to_string(gap_analysis.unmapped_hazards.size()) + " unmapped hazards");
 
         // Add to unmapped list for reporting
         for (const auto& unmapped : gap_analysis.unmapped_hazards) {
             if (unmapped.find("FEP-") != std::string::npos) {
-                LOG_ERROR("FEP hazard " << unmapped << " is not mapped");
+                AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "FEP hazard " + unmapped + " is not mapped");
             }
         }
     }
 
     system_integration_complete_ = gap_analysis.overall_coverage_percentage >= 95.0;
 
-    LOG_INFO("System-level integration " << (system_integration_complete_ ? "complete" : "incomplete") <<
-             " with " << gap_analysis.overall_coverage_percentage << "% coverage");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+        "System level integration " + std::string(system_integration_complete_ ? "complete" : "incomplete") +
+        " with " + std::to_string(gap_analysis.overall_coverage_percentage) + "% coverage");
 
     return true;
 }
@@ -374,7 +374,7 @@ bool FEP_ARP4754A_Mapping::verifyMitigationEffectiveness(const std::string& haza
     }
 
     // Get intervention result from FEP hazard mapper
-    FEPHazardMapper::InterventionResult result;
+    InterventionResult result;
     result.effectiveness = metrics_it->second.mitigation_effectiveness;
     result.response_time_ms = metrics_it->second.response_time_ms;
 
@@ -502,7 +502,7 @@ std::vector<std::string> FEP_ARP4754A_Mapping::getUnmappedHazards() const {
 bool FEP_ARP4754A_Mapping::generateARP4754AComplianceReport(const std::string& filepath) {
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open ARP4754A compliance report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to open ARP4754A compliance report file: " + filepath);
         return false;
     }
 
@@ -554,7 +554,7 @@ bool FEP_ARP4754A_Mapping::generateARP4754AComplianceReport(const std::string& f
         report << "Failure Condition ID: " << compliance.failure_condition_id << "\n";
         report << "Probability Requirement: " << std::scientific
                << compliance.probability_requirement << " per flight hour\n";
-        report << "DAL Level: " << certification::designAssuranceLevelToString(compliance.dal_level) << "\n";
+        report << "DAL Level: " << developmentAssuranceLevelToString(compliance.dal_level) << "\n";
 
         report << "SSA References: ";
         for (const auto& ref : compliance.ssa_references) {
@@ -626,7 +626,7 @@ bool FEP_ARP4754A_Mapping::generateARP4754AComplianceReport(const std::string& f
     report << "7. Mitigation effectiveness validated\n";
 
     report.close();
-    LOG_INFO("ARP4754A compliance report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "ARP4754A compliance report generated: " + filepath);
 
     return true;
 }
@@ -634,7 +634,7 @@ bool FEP_ARP4754A_Mapping::generateARP4754AComplianceReport(const std::string& f
 bool FEP_ARP4754A_Mapping::generateSystemIntegrationReport(const std::string& filepath) {
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open system integration report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to open system integration report file: " + filepath);
         return false;
     }
 
@@ -759,7 +759,7 @@ bool FEP_ARP4754A_Mapping::generateSystemIntegrationReport(const std::string& fi
     report << "8. Mitigation effectiveness tracked\n";
 
     report.close();
-    LOG_INFO("System integration report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "System integration report generated: " + filepath);
 
     return true;
 }

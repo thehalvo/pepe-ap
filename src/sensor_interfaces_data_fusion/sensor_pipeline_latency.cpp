@@ -43,8 +43,8 @@ StatusCode SensorPipelineLatency::initialize(
     violations_.clear();
     consecutive_violations_.clear();
     
-    AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, 
-               "Sensor pipeline latency tracking initialized with thresholds: " +
+    AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
+               std::string("Sensor pipeline latency tracking initialized with thresholds: ") +
                "warning=" + std::to_string(config.warning_threshold_ms) + "ms, " +
                "error=" + std::to_string(config.error_threshold_ms) + "ms");
     

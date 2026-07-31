@@ -296,29 +296,29 @@ public:
     /**
      * @brief Air data sensor voting with pressure altitude correlation
      */
-    static VotingResult airDataVoting(
+    static SensorVotingAlgorithms::VotingResult airDataVoting(
         const std::vector<SensorMeasurement>& airspeed_measurements,
         const std::vector<SensorMeasurement>& altitude_measurements);
-    
+
     /**
      * @brief Attitude sensor voting with quaternion consistency
      */
-    static VotingResult attitudeVoting(
+    static SensorVotingAlgorithms::VotingResult attitudeVoting(
         const std::vector<SensorMeasurement>& pitch_measurements,
         const std::vector<SensorMeasurement>& roll_measurements,
         const std::vector<SensorMeasurement>& yaw_measurements);
-    
+
     /**
      * @brief GPS/INS voting with position/velocity consistency
      */
-    static VotingResult navigationVoting(
+    static SensorVotingAlgorithms::VotingResult navigationVoting(
         const std::vector<SensorMeasurement>& gps_measurements,
         const std::vector<SensorMeasurement>& ins_measurements);
-    
+
     /**
      * @brief AoA sensor voting with stall protection priority
      */
-    static VotingResult aoaVoting(
+    static SensorVotingAlgorithms::VotingResult aoaVoting(
         const std::vector<SensorMeasurement>& aoa_measurements,
         bool near_stall_condition);
 };

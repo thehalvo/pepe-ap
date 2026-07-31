@@ -11,10 +11,16 @@
 #include <algorithm>
 #include <Eigen/Dense>
 
-#include "sensor_interface.h"
+#include "ap_types.h"
 #include "sensor_validation_manager.h"
 
+namespace ap {
+class Sensor;
+}
+
 namespace autopilot {
+
+using Sensor = ap::Sensor;
 
 /**
  * @brief Advanced multi-sensor correlation framework
@@ -92,7 +98,7 @@ public:
         // Frequency analysis parameters
         size_t fftSize{512};                    // FFT size for spectral analysis
         double coherenceThreshold{0.7};         // Significant coherence level
-        std::vector<double> frequencyBands{{0.1, 1.0}, {1.0, 5.0}, {5.0, 10.0}}; // Hz
+        std::vector<std::pair<double, double>> frequencyBands{{0.1, 1.0}, {1.0, 5.0}, {5.0, 10.0}}; // Hz
 
         // Non-linear analysis
         bool enableNonLinearAnalysis{true};     // Compute non-linear correlations
@@ -126,7 +132,8 @@ public:
         bool degradationDetected{false};        // Correlation degradation flag
     };
 
-    MultiSensorCorrelationFramework(const Config& config = Config());
+    MultiSensorCorrelationFramework();
+    explicit MultiSensorCorrelationFramework(const Config& config);
     ~MultiSensorCorrelationFramework() = default;
 
     /**

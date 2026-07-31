@@ -296,26 +296,24 @@ public:
     }
     
     HALResult perform_bus_test() override {
-        ARINC629Message test_msg;
-        test_msg.label = 0x123;
-        test_msg.data = {0x01, 0x02, 0x03, 0x04};
-        test_msg.word_count = 4;
-        test_msg.terminal_address = config_.terminal_address;
-        
+        avionics::ARINC629Message test_msg;
+        test_msg.header.message_id = 0x123;
+        test_msg.setData({0x01, 0x02, 0x03, 0x04});
+
         auto tx_result = transmit_message(test_msg);
         if (tx_result != HALResult::SUCCESS) {
             return tx_result;
         }
-        
+
         rx_buffer_.push_back(test_msg);
-        
-        ARINC629Message rx_msg;
+
+        avionics::ARINC629Message rx_msg;
         auto rx_result = receive_message(rx_msg);
         if (rx_result != HALResult::SUCCESS) {
             return rx_result;
         }
-        
-        return (test_msg.label == rx_msg.label) ? HALResult::SUCCESS : HALResult::ERROR_HARDWARE_FAULT;
+
+        return (test_msg.header.message_id == rx_msg.header.message_id) ? HALResult::SUCCESS : HALResult::ERROR_HARDWARE_FAULT;
     }
     
     HALResult measure_bus_loading() override {
@@ -333,8 +331,8 @@ private:
     bool periodic_enabled_{false};
     uint32_t message_count_{0};
     uint32_t collision_count_{0};
-    std::vector<ARINC629Message> tx_buffer_;
-    std::vector<ARINC629Message> rx_buffer_;
+    std::vector<avionics::ARINC629Message> tx_buffer_;
+    std::vector<avionics::ARINC629Message> rx_buffer_;
     std::vector<ARINC629Schedule> schedules_;
     std::chrono::steady_clock::time_point last_sync_time_;
 };

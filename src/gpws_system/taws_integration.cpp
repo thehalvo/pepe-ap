@@ -133,8 +133,8 @@ GPWSStatusCode TAWSSystemPlaceholder::getTerrainProfile(
         double lon_offset = distance * std::sin(track_angle * M_PI / 180.0) / 60.0;
         
         Position point_position = current_position;
-        point_position.setLatitude(current_position.getLatitude() + lat_offset);
-        point_position.setLongitude(current_position.getLongitude() + lon_offset);
+        point_position.latitude_degrees += lat_offset;
+        point_position.longitude_degrees += lon_offset;
         
         // Get terrain elevation
         Feet elevation;
@@ -191,7 +191,7 @@ GPWSStatusCode TAWSSystemPlaceholder::runBuiltInTests() {
     }
     
     // Test terrain query
-    Position test_position(40.0, -74.0);
+    Position test_position{40.0, -74.0, 0.0, true};
     Feet elevation;
     StatusCode status = nav_database_->getTerrainElevation(test_position, elevation);
     if (status != StatusCode::SUCCESS) {

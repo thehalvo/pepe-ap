@@ -60,7 +60,7 @@ StatusCode FEPInterventionLogic::initialize() {
     timing_violations_ = 0;
     total_interventions_ = 0;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                 "FEP Intervention Logic initialized");
 
     return StatusCode::OK;
@@ -231,9 +231,10 @@ InterventionCommand FEPInterventionLogic::applyIntervention(const ControlCommand
     // Check DO-178C timing requirement
     if (result.processing_time.count() > 200000) { // 200ms in microseconds
         timing_violations_++;
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
-                    "FEP intervention timing violation: " << result.processing_time.count()
-                    << "μs exceeds 200ms requirement");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                    "FEP intervention timing violation: " +
+                    std::to_string(result.processing_time.count()) +
+                    " microseconds exceeds 200ms requirement");
     }
 
     last_intervention_time_ = end_time;

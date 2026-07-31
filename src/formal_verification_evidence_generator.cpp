@@ -903,7 +903,7 @@ public:
     std::string title_;
     std::string project_name_;
     std::string project_version_;
-    DevelopmentAssuranceLevel dal_level_;
+    DesignAssuranceLevel dal_level_;
     std::vector<std::pair<std::string, std::string>> authors_;
     std::chrono::system_clock::time_point date_;
     
@@ -945,7 +945,7 @@ void EvidenceDocumentBuilder::setProjectInfo(const std::string& name, const std:
     impl_->project_version_ = version;
 }
 
-void EvidenceDocumentBuilder::setDALLevel(DevelopmentAssuranceLevel dal) {
+void EvidenceDocumentBuilder::setDALLevel(DesignAssuranceLevel dal) {
     impl_->dal_level_ = dal;
 }
 

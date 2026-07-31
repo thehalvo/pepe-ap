@@ -246,7 +246,7 @@ public:
      * @param enabled Enable/disable flag
      * @return Status code indicating success or failure
      */
-    StatusCode enableARINC429Communication(std::shared_ptr<ARINC429Interface> bus_429, bool enabled);
+    StatusCode enableARINC429Communication(std::shared_ptr<avionics::ARINC429Interface> bus_429, bool enabled);
     
     /**
      * @brief Enable/disable ARINC 629 bus communication
@@ -254,7 +254,7 @@ public:
      * @param enabled Enable/disable flag
      * @return Status code indicating success or failure
      */
-    StatusCode enableARINC629Communication(std::shared_ptr<ARINC629Interface> bus_629, bool enabled);
+    StatusCode enableARINC629Communication(std::shared_ptr<avionics::ARINC629Interface> bus_629, bool enabled);
     
     /**
      * @brief Run built-in test (BIT) on weather radar system
@@ -430,8 +430,8 @@ private:
     // System integration
     std::shared_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
-    std::shared_ptr<ARINC429Interface> arinc_429_;
-    std::shared_ptr<ARINC629Interface> arinc_629_;
+    std::shared_ptr<avionics::ARINC429Interface> arinc_429_;
+    std::shared_ptr<avionics::ARINC629Interface> arinc_629_;
     
     // Status and health monitoring
     std::atomic<bool> healthy_;
@@ -460,7 +460,7 @@ private:
     };
     
     // Certification compliance tracking
-    CertificationTracker cert_tracker_;
+    CertificationManager cert_tracker_;
 };
 
 } // namespace ap

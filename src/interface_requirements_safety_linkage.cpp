@@ -259,7 +259,7 @@ bool InterfaceRequirementsSafetyLinkage::checkDALConsistency(const std::string& 
         return true;
     }
 
-    certification::DesignAssuranceLevel highest_required = certification::DesignAssuranceLevel::E;
+    certification::DesignAssuranceLevel highest_required = certification::DesignAssuranceLevel::DAL_E;
 
     for (const auto& linkage : linkages) {
         auto objective = getSafetyObjective(linkage.safety_objective_id);
@@ -274,7 +274,7 @@ bool InterfaceRequirementsSafetyLinkage::checkDALConsistency(const std::string& 
         auto interface_req = interface_docs_->getInterfaceRequirement(interface_id);
         return static_cast<int>(interface_req.interface_dal) <= static_cast<int>(highest_required);
     } catch (const std::exception& e) {
-        Logger::warn("Could not check DAL consistency for interface: " + interface_id);
+        Logger::warning("Could not check DAL consistency for interface: " + interface_id);
         return false;
     }
 }
@@ -786,22 +786,22 @@ void InterfaceRequirementsSafetyLinkage::importSafetyObjectivesFromFHA() {
             case FailureConditionCategory::CATASTROPHIC:
                 objective.type = SafetyObjectiveType::CATASTROPHIC_PREVENTION;
                 objective.probability_target = 1e-9;
-                objective.required_dal = certification::DesignAssuranceLevel::A;
+                objective.required_dal = certification::DesignAssuranceLevel::DAL_A;
                 break;
             case FailureConditionCategory::HAZARDOUS:
                 objective.type = SafetyObjectiveType::HAZARDOUS_MITIGATION;
                 objective.probability_target = 1e-7;
-                objective.required_dal = certification::DesignAssuranceLevel::B;
+                objective.required_dal = certification::DesignAssuranceLevel::DAL_B;
                 break;
             case FailureConditionCategory::MAJOR:
                 objective.type = SafetyObjectiveType::MAJOR_REDUCTION;
                 objective.probability_target = 1e-5;
-                objective.required_dal = certification::DesignAssuranceLevel::C;
+                objective.required_dal = certification::DesignAssuranceLevel::DAL_C;
                 break;
             default:
                 objective.type = SafetyObjectiveType::MINOR_CONTROL;
                 objective.probability_target = 1e-3;
-                objective.required_dal = certification::DesignAssuranceLevel::D;
+                objective.required_dal = certification::DesignAssuranceLevel::DAL_D;
                 break;
         }
 
@@ -1062,15 +1062,15 @@ certification::DesignAssuranceLevel InterfaceRequirementsSafetyLinkage::determin
 
     switch (severity) {
         case FailureConditionCategory::CATASTROPHIC:
-            return certification::DesignAssuranceLevel::A;
+            return certification::DesignAssuranceLevel::DAL_A;
         case FailureConditionCategory::HAZARDOUS:
-            return certification::DesignAssuranceLevel::B;
+            return certification::DesignAssuranceLevel::DAL_B;
         case FailureConditionCategory::MAJOR:
-            return certification::DesignAssuranceLevel::C;
+            return certification::DesignAssuranceLevel::DAL_C;
         case FailureConditionCategory::MINOR:
-            return certification::DesignAssuranceLevel::D;
+            return certification::DesignAssuranceLevel::DAL_D;
         default:
-            return certification::DesignAssuranceLevel::E;
+            return certification::DesignAssuranceLevel::DAL_E;
     }
 }
 
@@ -1293,7 +1293,7 @@ void AutopilotSafetyLinkageFactory::addCatastrophicSafetyObjectives(
     loc_prevention.source = SafetyObjectiveSource::FHA;
     loc_prevention.associated_hazard_severity = FailureConditionCategory::CATASTROPHIC;
     loc_prevention.probability_target = 1e-9;
-    loc_prevention.required_dal = certification::DesignAssuranceLevel::A;
+    loc_prevention.required_dal = certification::DesignAssuranceLevel::DAL_A;
     loc_prevention.requires_independence = true;
     loc_prevention.requires_dissimilarity = true;
     linkage.defineSafetyObjective(loc_prevention);
@@ -1306,7 +1306,7 @@ void AutopilotSafetyLinkageFactory::addCatastrophicSafetyObjectives(
     runaway_prevention.source = SafetyObjectiveSource::FHA;
     runaway_prevention.associated_hazard_severity = FailureConditionCategory::CATASTROPHIC;
     runaway_prevention.probability_target = 1e-9;
-    runaway_prevention.required_dal = certification::DesignAssuranceLevel::A;
+    runaway_prevention.required_dal = certification::DesignAssuranceLevel::DAL_A;
     runaway_prevention.requires_independence = true;
     linkage.defineSafetyObjective(runaway_prevention);
 
@@ -1318,7 +1318,7 @@ void AutopilotSafetyLinkageFactory::addCatastrophicSafetyObjectives(
     stall_prevention.source = SafetyObjectiveSource::FHA;
     stall_prevention.associated_hazard_severity = FailureConditionCategory::CATASTROPHIC;
     stall_prevention.probability_target = 1e-9;
-    stall_prevention.required_dal = certification::DesignAssuranceLevel::A;
+    stall_prevention.required_dal = certification::DesignAssuranceLevel::DAL_A;
     linkage.defineSafetyObjective(stall_prevention);
 }
 
@@ -1333,7 +1333,7 @@ void AutopilotSafetyLinkageFactory::addHazardousSafetyObjectives(
     fep_integrity.source = SafetyObjectiveSource::SSA;
     fep_integrity.associated_hazard_severity = FailureConditionCategory::HAZARDOUS;
     fep_integrity.probability_target = 1e-7;
-    fep_integrity.required_dal = certification::DesignAssuranceLevel::B;
+    fep_integrity.required_dal = certification::DesignAssuranceLevel::DAL_B;
     linkage.defineSafetyObjective(fep_integrity);
 
     SystemSafetyObjective sensor_integrity;
@@ -1344,7 +1344,7 @@ void AutopilotSafetyLinkageFactory::addHazardousSafetyObjectives(
     sensor_integrity.source = SafetyObjectiveSource::SSA;
     sensor_integrity.associated_hazard_severity = FailureConditionCategory::HAZARDOUS;
     sensor_integrity.probability_target = 1e-7;
-    sensor_integrity.required_dal = certification::DesignAssuranceLevel::B;
+    sensor_integrity.required_dal = certification::DesignAssuranceLevel::DAL_B;
     linkage.defineSafetyObjective(sensor_integrity);
 
     SystemSafetyObjective mode_integrity;
@@ -1355,7 +1355,7 @@ void AutopilotSafetyLinkageFactory::addHazardousSafetyObjectives(
     mode_integrity.source = SafetyObjectiveSource::SSA;
     mode_integrity.associated_hazard_severity = FailureConditionCategory::HAZARDOUS;
     mode_integrity.probability_target = 1e-7;
-    mode_integrity.required_dal = certification::DesignAssuranceLevel::B;
+    mode_integrity.required_dal = certification::DesignAssuranceLevel::DAL_B;
     linkage.defineSafetyObjective(mode_integrity);
 }
 
@@ -1370,7 +1370,7 @@ void AutopilotSafetyLinkageFactory::addMajorSafetyObjectives(
     display_integrity.source = SafetyObjectiveSource::SSA;
     display_integrity.associated_hazard_severity = FailureConditionCategory::MAJOR;
     display_integrity.probability_target = 1e-5;
-    display_integrity.required_dal = certification::DesignAssuranceLevel::C;
+    display_integrity.required_dal = certification::DesignAssuranceLevel::DAL_C;
     linkage.defineSafetyObjective(display_integrity);
 
     SystemSafetyObjective timing_integrity;
@@ -1381,7 +1381,7 @@ void AutopilotSafetyLinkageFactory::addMajorSafetyObjectives(
     timing_integrity.source = SafetyObjectiveSource::SSA;
     timing_integrity.associated_hazard_severity = FailureConditionCategory::MAJOR;
     timing_integrity.probability_target = 1e-5;
-    timing_integrity.required_dal = certification::DesignAssuranceLevel::C;
+    timing_integrity.required_dal = certification::DesignAssuranceLevel::DAL_C;
     linkage.defineSafetyObjective(timing_integrity);
 }
 
@@ -1396,7 +1396,7 @@ void AutopilotSafetyLinkageFactory::addFCCInterfaceLinkages(
     fcc_sensor_linkage.role_justification = "Sensor data interface provides primary flight state information for control law execution";
     fcc_sensor_linkage.contribution_description = "Provides validated sensor data at 50Hz for flight control computations";
     fcc_sensor_linkage.contribution_factor = 0.6;
-    fcc_sensor_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    fcc_sensor_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     fcc_sensor_linkage.dal_rationale = "DAL A required per SR-FCC-01 for flight control functions";
     fcc_sensor_linkage.is_critical_path = true;
     fcc_sensor_linkage.requires_monitoring = true;
@@ -1413,7 +1413,7 @@ void AutopilotSafetyLinkageFactory::addFCCInterfaceLinkages(
     fcc_actuator_linkage.role_justification = "Dual redundant actuator interface prevents single point failure in control surface commands";
     fcc_actuator_linkage.contribution_description = "Provides redundant command paths with cross-channel monitoring";
     fcc_actuator_linkage.contribution_factor = 0.8;
-    fcc_actuator_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    fcc_actuator_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     fcc_actuator_linkage.dal_rationale = "DAL A required for primary flight control actuator interface";
     fcc_actuator_linkage.is_critical_path = true;
     fcc_actuator_linkage.requires_monitoring = true;
@@ -1430,7 +1430,7 @@ void AutopilotSafetyLinkageFactory::addFCCInterfaceLinkages(
     fcc_cross_channel.role_justification = "Cross-channel communication enables fault detection and redundancy management";
     fcc_cross_channel.contribution_description = "Enables comparison voting and channel failover within 200ms per SR-FCC-06";
     fcc_cross_channel.contribution_factor = 0.4;
-    fcc_cross_channel.allocated_dal = certification::DesignAssuranceLevel::A;
+    fcc_cross_channel.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     fcc_cross_channel.is_critical_path = true;
     fcc_cross_channel.requires_monitoring = true;
     fcc_cross_channel.created = std::chrono::system_clock::now();
@@ -1449,7 +1449,7 @@ void AutopilotSafetyLinkageFactory::addAFDMInterfaceLinkages(
     afdm_mode_linkage.role_justification = "Mode command interface ensures consistent mode state between AFDM and FCC";
     afdm_mode_linkage.contribution_description = "Transmits validated mode commands with integrity checking";
     afdm_mode_linkage.contribution_factor = 0.7;
-    afdm_mode_linkage.allocated_dal = certification::DesignAssuranceLevel::B;
+    afdm_mode_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_B;
     afdm_mode_linkage.dal_rationale = "DAL B per SR-AFDM-01 for mode management functions";
     afdm_mode_linkage.is_critical_path = true;
     afdm_mode_linkage.requires_monitoring = true;
@@ -1465,7 +1465,7 @@ void AutopilotSafetyLinkageFactory::addAFDMInterfaceLinkages(
     afdm_display_linkage.role_justification = "Display interface ensures crew awareness of autopilot mode state";
     afdm_display_linkage.contribution_description = "Provides mode status within 0.5s per PR-AFDM-03";
     afdm_display_linkage.contribution_factor = 0.5;
-    afdm_display_linkage.allocated_dal = certification::DesignAssuranceLevel::C;
+    afdm_display_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_C;
     afdm_display_linkage.is_critical_path = false;
     afdm_display_linkage.requires_monitoring = true;
     afdm_display_linkage.created = std::chrono::system_clock::now();
@@ -1484,7 +1484,7 @@ void AutopilotSafetyLinkageFactory::addSensorInterfaceLinkages(
     sensor_pitot_linkage.role_justification = "Pitot-static interface provides airspeed and altitude for envelope protection";
     sensor_pitot_linkage.contribution_description = "Receives validated air data via ARINC 429 at 50Hz minimum";
     sensor_pitot_linkage.contribution_factor = 0.6;
-    sensor_pitot_linkage.allocated_dal = certification::DesignAssuranceLevel::B;
+    sensor_pitot_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_B;
     sensor_pitot_linkage.dal_rationale = "DAL B per SR-SIF-01 for safety critical sensor data";
     sensor_pitot_linkage.is_critical_path = true;
     sensor_pitot_linkage.requires_monitoring = true;
@@ -1500,7 +1500,7 @@ void AutopilotSafetyLinkageFactory::addSensorInterfaceLinkages(
     sensor_insgps_linkage.role_justification = "INS/GPS interface provides position and attitude for flight control";
     sensor_insgps_linkage.contribution_description = "Receives fused navigation data with integrity flags";
     sensor_insgps_linkage.contribution_factor = 0.6;
-    sensor_insgps_linkage.allocated_dal = certification::DesignAssuranceLevel::B;
+    sensor_insgps_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_B;
     sensor_insgps_linkage.is_critical_path = true;
     sensor_insgps_linkage.requires_monitoring = true;
     sensor_insgps_linkage.created = std::chrono::system_clock::now();
@@ -1515,7 +1515,7 @@ void AutopilotSafetyLinkageFactory::addSensorInterfaceLinkages(
     sensor_aoa_linkage.role_justification = "AoA sensor interface is primary input for stall protection";
     sensor_aoa_linkage.contribution_description = "Provides angle of attack data for stall warning and protection";
     sensor_aoa_linkage.contribution_factor = 0.8;
-    sensor_aoa_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    sensor_aoa_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     sensor_aoa_linkage.dal_rationale = "DAL A required for stall protection input per SR-SIF-02";
     sensor_aoa_linkage.is_critical_path = true;
     sensor_aoa_linkage.requires_monitoring = true;
@@ -1535,7 +1535,7 @@ void AutopilotSafetyLinkageFactory::addFEPInterfaceLinkages(
     fep_state_linkage.role_justification = "Aircraft state interface provides envelope monitoring data";
     fep_state_linkage.contribution_description = "Receives speed, AoA, attitude for envelope limit detection";
     fep_state_linkage.contribution_factor = 0.7;
-    fep_state_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    fep_state_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     fep_state_linkage.dal_rationale = "DAL A per SR-FEP-01 for envelope protection";
     fep_state_linkage.is_critical_path = true;
     fep_state_linkage.requires_monitoring = true;
@@ -1551,7 +1551,7 @@ void AutopilotSafetyLinkageFactory::addFEPInterfaceLinkages(
     fep_fcc_linkage.role_justification = "FCC command interface enables envelope protection intervention";
     fep_fcc_linkage.contribution_description = "Transmits protection commands within 200ms per PR-FEP-01";
     fep_fcc_linkage.contribution_factor = 0.8;
-    fep_fcc_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    fep_fcc_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     fep_fcc_linkage.is_critical_path = true;
     fep_fcc_linkage.requires_monitoring = true;
     fep_fcc_linkage.created = std::chrono::system_clock::now();
@@ -1566,7 +1566,7 @@ void AutopilotSafetyLinkageFactory::addFEPInterfaceLinkages(
     fep_warning_linkage.role_justification = "Warning interface enables crew awareness of envelope exceedance";
     fep_warning_linkage.contribution_description = "Activates stick shaker and aural warnings per FR-FEP-07/08";
     fep_warning_linkage.contribution_factor = 0.3;
-    fep_warning_linkage.allocated_dal = certification::DesignAssuranceLevel::B;
+    fep_warning_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_B;
     fep_warning_linkage.is_critical_path = false;
     fep_warning_linkage.requires_monitoring = true;
     fep_warning_linkage.created = std::chrono::system_clock::now();
@@ -1585,7 +1585,7 @@ void AutopilotSafetyLinkageFactory::addStallProtectionLinkages(
     sp_aoa_linkage.role_justification = "AoA input is primary sensor for stall detection";
     sp_aoa_linkage.contribution_description = "Receives fused AoA data for stall warning threshold monitoring";
     sp_aoa_linkage.contribution_factor = 0.7;
-    sp_aoa_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    sp_aoa_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     sp_aoa_linkage.dal_rationale = "DAL A per SR-SP-01 for stall protection logic";
     sp_aoa_linkage.is_critical_path = true;
     sp_aoa_linkage.requires_monitoring = true;
@@ -1601,7 +1601,7 @@ void AutopilotSafetyLinkageFactory::addStallProtectionLinkages(
     sp_shaker_linkage.role_justification = "Stick shaker provides tactile warning of impending stall";
     sp_shaker_linkage.contribution_description = "Activates at least 5 knots above stall per PR-SP-01";
     sp_shaker_linkage.contribution_factor = 0.4;
-    sp_shaker_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    sp_shaker_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     sp_shaker_linkage.is_critical_path = true;
     sp_shaker_linkage.requires_monitoring = true;
     sp_shaker_linkage.created = std::chrono::system_clock::now();
@@ -1616,7 +1616,7 @@ void AutopilotSafetyLinkageFactory::addStallProtectionLinkages(
     sp_pusher_linkage.role_justification = "Stick pusher provides automatic stall recovery intervention";
     sp_pusher_linkage.contribution_description = "Commands pitch reduction within 1s of critical AoA per PR-SP-03";
     sp_pusher_linkage.contribution_factor = 0.6;
-    sp_pusher_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    sp_pusher_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     sp_pusher_linkage.is_critical_path = true;
     sp_pusher_linkage.requires_monitoring = true;
     sp_pusher_linkage.created = std::chrono::system_clock::now();
@@ -1631,7 +1631,7 @@ void AutopilotSafetyLinkageFactory::addStallProtectionLinkages(
     sp_fcc_linkage.role_justification = "FCC interface enables autopilot override for stall protection";
     sp_fcc_linkage.contribution_description = "Transmits stall protection commands per FR-SP-06";
     sp_fcc_linkage.contribution_factor = 0.5;
-    sp_fcc_linkage.allocated_dal = certification::DesignAssuranceLevel::A;
+    sp_fcc_linkage.allocated_dal = certification::DesignAssuranceLevel::DAL_A;
     sp_fcc_linkage.is_critical_path = true;
     sp_fcc_linkage.requires_monitoring = true;
     sp_fcc_linkage.created = std::chrono::system_clock::now();

@@ -54,8 +54,8 @@ struct CacheConfiguration {
     size_t associativity; // 1 = direct mapped, N = N-way set associative
     CacheReplacementPolicy replacement_policy;
     CacheWritePolicy write_policy;
-    std::chrono::nanoseconds hit_latency;
-    std::chrono::nanoseconds miss_latency;
+    std::chrono::microseconds hit_latency;
+    std::chrono::microseconds miss_latency;
     bool is_inclusive; // For hierarchical caches
     bool is_write_allocate;
 };

@@ -24,6 +24,7 @@ namespace autopilot {
 namespace certification {
 
 namespace fs = std::filesystem;
+using ap::certification::CoverageFormat;
 
 /**
  * @class UnifiedCertificationAutomationPipeline::Impl
@@ -579,8 +580,10 @@ bool UnifiedCertificationAutomationPipeline::executeDelivery() {
     summary["project"]["dal_level"] = "DAL " + std::string(1, 'A' + static_cast<int>(pImpl->config.dal_level));
 
     auto now = std::chrono::system_clock::now();
-    auto time_t = std::chrono::system_clock::to_time_t(now);
-    summary["generation"]["timestamp"] = std::put_time(std::localtime(&time_t), "%Y-%m-%d %H:%M:%S");
+    auto time_t_val = std::chrono::system_clock::to_time_t(now);
+    std::ostringstream timestamp_ss;
+    timestamp_ss << std::put_time(std::localtime(&time_t_val), "%Y-%m-%d %H:%M:%S");
+    summary["generation"]["timestamp"] = timestamp_ss.str();
     summary["generation"]["duration_seconds"] =
         std::chrono::duration_cast<std::chrono::seconds>(now - pImpl->status.start_time).count();
 

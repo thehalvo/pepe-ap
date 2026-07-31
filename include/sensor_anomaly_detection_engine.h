@@ -11,10 +11,16 @@
 #include <functional>
 #include <Eigen/Dense>
 
-#include "sensor_interface.h"
+#include "ap_types.h"
 #include "sensor_validation_manager.h"
 
+namespace ap {
+class Sensor;
+}
+
 namespace autopilot {
+
+using Sensor = ap::Sensor;
 
 /**
  * @brief Advanced sensor anomaly detection engine
@@ -174,7 +180,8 @@ public:
         std::shared_ptr<void> modelData;  // Polymorphic model storage
     };
 
-    SensorAnomalyDetectionEngine(const Config& config = Config());
+    SensorAnomalyDetectionEngine();
+    explicit SensorAnomalyDetectionEngine(const Config& config);
     ~SensorAnomalyDetectionEngine() = default;
 
     /**

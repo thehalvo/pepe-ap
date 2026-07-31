@@ -9,7 +9,8 @@
 #include <chrono>
 #include <memory>
 
-// Performance measurement integration for autopilot components
+namespace ap {
+
 class AutopilotPerformanceMetrics {
 public:
     // FCC Performance Metrics
@@ -227,3 +228,5 @@ public:
     static std::vector<PerformanceTestHarness::TestScenario> getStallProtectionTestScenarios();
     static std::vector<PerformanceTestHarness::TestScenario> getEndToEndTestScenarios();
 };
+
+} // namespace ap

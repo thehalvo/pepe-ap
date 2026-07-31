@@ -104,7 +104,7 @@ void FEPOverrideAuthorityMatrix::initializeDefaultMatrix() {
     matrix_initialized_ = true;
     dal_a_certified_ = true;
     
-    LOG_INFO("FEP Override Authority Matrix initialized with " 
+    Logger::info("FEP Override Authority Matrix initialized with " 
              << authority_matrix_.size() << " protection types");
 }
 
@@ -289,13 +289,13 @@ bool FEPOverrideAuthorityMatrix::updateAuthorityMatrix(
     
     // Validate new authority
     if (new_authority.priority < 1 || new_authority.priority > 10) {
-        LOG_ERROR("Invalid priority level: " << new_authority.priority);
+        Logger::error("Invalid priority level: " << new_authority.priority);
         return false;
     }
     
     if (new_authority.override_force_threshold < 0 || 
         new_authority.override_force_threshold > 500) {
-        LOG_ERROR("Invalid force threshold: " << new_authority.override_force_threshold);
+        Logger::error("Invalid force threshold: " << new_authority.override_force_threshold);
         return false;
     }
     
@@ -304,7 +304,7 @@ bool FEPOverrideAuthorityMatrix::updateAuthorityMatrix(
     force_thresholds_[type] = new_authority.override_force_threshold;
     transition_times_[type] = new_authority.transition_time_ms;
     
-    LOG_INFO("Updated authority matrix for " << protectionTypeToString(type));
+    Logger::info("Updated authority matrix for " << protectionTypeToString(type));
     
     return true;
 }
@@ -323,7 +323,7 @@ bool FEPOverrideAuthorityMatrix::generateAuthorityReport(const std::string& file
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open authority report file: " << filepath);
+        Logger::error("Failed to open authority report file: " << filepath);
         return false;
     }
     
@@ -435,7 +435,7 @@ bool FEPOverrideAuthorityMatrix::generateAuthorityReport(const std::string& file
     report << "6. DO-178C DAL A requirements satisfied\n";
     
     report.close();
-    LOG_INFO("Override authority report generated: " << filepath);
+    Logger::info("Override authority report generated: " << filepath);
     
     return true;
 }

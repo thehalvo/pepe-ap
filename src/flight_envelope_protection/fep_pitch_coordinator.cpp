@@ -103,7 +103,7 @@ StatusCode FEPPitchCoordinator::initialize() {
     current_status_.coordination_reason = "Initialized";
     current_status_.priority = ProtectionPriority::NONE;
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "FEP Pitch Coordinator initialized with cross system coordination");
 
     return StatusCode::OK;
@@ -127,7 +127,7 @@ StatusCode FEPPitchCoordinator::update(const AircraftState& state, double dt) {
     bool timing_ok = validateTimingRequirements(start_time);
     if (!timing_ok) {
         timing_violations_++;
-        AP_LOG_WARNING(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "FEP Pitch Coordinator timing violation detected");
     }
 
@@ -302,7 +302,7 @@ double FEPPitchCoordinator::getPitchLimit(const AircraftState& state) const {
     double limit = max_pitch_rate_deg_sec_;
 
     if (isProtectionTypeEnabled(PitchProtectionType::STALL)) {
-        double aoa_margin = state.angle_of_attack_critical - state.angle_of_attack;
+        double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
         if (aoa_margin < aoa_margin_deg_) {
             double stall_limit = calculateStallPitchLimit(state, aoa_margin);
             limit = std::min(limit, stall_limit);
@@ -310,7 +310,7 @@ double FEPPitchCoordinator::getPitchLimit(const AircraftState& state) const {
     }
 
     if (isProtectionTypeEnabled(PitchProtectionType::OVERSPEED)) {
-        double speed_margin = state.vmo - state.airspeed;
+        double speed_margin = aircraft_config_.envelope_limits.max_operating_speed - state.airspeed;
         if (speed_margin < speed_margin_knots_) {
             double overspeed_limit = calculateOverspeedPitchLimit(state, speed_margin);
             limit = std::min(limit, overspeed_limit);
@@ -318,7 +318,7 @@ double FEPPitchCoordinator::getPitchLimit(const AircraftState& state) const {
     }
 
     if (isProtectionTypeEnabled(PitchProtectionType::LOAD_FACTOR)) {
-        double g_margin = aircraft_config_.envelope_limits.max_load_factor - std::abs(state.nz);
+        double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
         if (g_margin < 0.5) {
             double load_limit = calculateLoadFactorPitchLimit(state, g_margin);
             limit = std::min(limit, load_limit);
@@ -332,7 +332,7 @@ double FEPPitchCoordinator::getNoseUpLimit(const AircraftState& state) const {
     double base_limit = getPitchLimit(state);
 
     if (isProtectionTypeEnabled(PitchProtectionType::STALL)) {
-        double aoa_margin = state.angle_of_attack_critical - state.angle_of_attack;
+        double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
         if (aoa_margin < aoa_margin_deg_ * 2.0) {
             double reduction = 1.0 - (aoa_margin / (aoa_margin_deg_ * 2.0));
             base_limit *= (1.0 - reduction * 0.5);
@@ -346,7 +346,7 @@ double FEPPitchCoordinator::getNoseDownLimit(const AircraftState& state) const {
     double base_limit = getPitchLimit(state);
 
     if (isProtectionTypeEnabled(PitchProtectionType::OVERSPEED)) {
-        double speed_margin = state.vmo - state.airspeed;
+        double speed_margin = aircraft_config_.envelope_limits.max_operating_speed - state.airspeed;
         if (speed_margin < speed_margin_knots_ * 2.0) {
             double reduction = 1.0 - (speed_margin / (speed_margin_knots_ * 2.0));
             base_limit *= (1.0 - reduction * 0.5);
@@ -369,7 +369,7 @@ ProtectionStatus FEPPitchCoordinator::getProtectionStatusForCoordination() const
     std::lock_guard<std::mutex> lock(mutex_);
 
     ProtectionStatus status;
-    status.system = ProtectionSystem::FEP;
+    status.system = ProtectionSystem::PITCH_PROTECTION;
     status.active = coordination_active_.load();
     status.priority = current_status_.priority;
     status.activation_time = current_status_.activation_time;
@@ -501,7 +501,7 @@ const std::vector<PitchCoordinationEvent>& FEPPitchCoordinator::getEventHistory(
 bool FEPPitchCoordinator::generateCertificationReport(const std::string& filepath) const {
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Failed to open pitch coordination report file: " + filepath);
         return false;
     }
@@ -509,7 +509,7 @@ bool FEPPitchCoordinator::generateCertificationReport(const std::string& filepat
     report << generateCertificationReportString();
     report.close();
 
-    AP_LOG_INFO(Subsystem::FLIGHT_ENVELOPE_PROTECTION,
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "Pitch coordination certification report generated: " + filepath);
     return true;
 }
@@ -660,7 +660,7 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
         ap.activation_level = calculateStallActivationLevel(state);
         ap.priority = getProtectionPriority(PitchProtectionType::STALL);
         ap.commanded_limit = calculateStallPitchLimit(
-            state, state.angle_of_attack_critical - state.angle_of_attack);
+            state, aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack);
         ap.reason = "AoA approaching critical limit";
         active.push_back(ap);
     }
@@ -671,7 +671,7 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
         ap.type = PitchProtectionType::OVERSPEED;
         ap.activation_level = calculateOverspeedActivationLevel(state);
         ap.priority = getProtectionPriority(PitchProtectionType::OVERSPEED);
-        ap.commanded_limit = calculateOverspeedPitchLimit(state, state.vmo - state.airspeed);
+        ap.commanded_limit = calculateOverspeedPitchLimit(state, aircraft_config_.envelope_limits.max_operating_speed - state.airspeed);
         ap.reason = "Airspeed approaching VMO";
         active.push_back(ap);
     }
@@ -682,7 +682,7 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
         ap.type = PitchProtectionType::LOAD_FACTOR;
         ap.activation_level = calculateLoadFactorActivationLevel(state);
         ap.priority = getProtectionPriority(PitchProtectionType::LOAD_FACTOR);
-        double g_margin = aircraft_config_.envelope_limits.max_load_factor - std::abs(state.nz);
+        double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
         ap.commanded_limit = calculateLoadFactorPitchLimit(state, g_margin);
         ap.reason = "Load factor approaching limit";
         active.push_back(ap);
@@ -709,7 +709,7 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
         ap.type = PitchProtectionType::ANGLE_OF_ATTACK;
         ap.activation_level = aoa_activation;
         ap.priority = getProtectionPriority(PitchProtectionType::ANGLE_OF_ATTACK);
-        double aoa_margin = state.angle_of_attack_critical - state.angle_of_attack;
+        double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
         ap.commanded_limit = calculateStallPitchLimit(state, aoa_margin);
         ap.reason = "AoA protection engaged";
         active.push_back(ap);
@@ -730,7 +730,7 @@ std::map<PitchProtectionType, double> FEPPitchCoordinator::calculateProtectionLi
     limits[PitchProtectionType::PITCH_ATTITUDE] = max_pitch_rate_deg_sec_;
 
     if (protection_states.stall_protection_active) {
-        double aoa_margin = state.angle_of_attack_critical - state.angle_of_attack;
+        double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
         if (aoa_margin < aoa_margin_deg_ * 2.0) {
             limits[PitchProtectionType::STALL] = calculateStallPitchLimit(state, aoa_margin);
         } else {
@@ -739,7 +739,7 @@ std::map<PitchProtectionType, double> FEPPitchCoordinator::calculateProtectionLi
     }
 
     if (protection_states.overspeed_protection_active) {
-        double speed_margin = state.vmo - state.airspeed;
+        double speed_margin = aircraft_config_.envelope_limits.max_operating_speed - state.airspeed;
         if (speed_margin < speed_margin_knots_ * 2.0) {
             limits[PitchProtectionType::OVERSPEED] = calculateOverspeedPitchLimit(state, speed_margin);
         } else {
@@ -748,7 +748,7 @@ std::map<PitchProtectionType, double> FEPPitchCoordinator::calculateProtectionLi
     }
 
     if (protection_states.load_factor_protection_active) {
-        double g_margin = aircraft_config_.envelope_limits.max_load_factor - std::abs(state.nz);
+        double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
         if (g_margin < 0.5) {
             limits[PitchProtectionType::LOAD_FACTOR] = calculateLoadFactorPitchLimit(state, g_margin);
         } else {
@@ -886,21 +886,21 @@ PitchConflictResolution FEPPitchCoordinator::resolveConflicts(
 }
 
 double FEPPitchCoordinator::calculateStallActivationLevel(const AircraftState& state) const {
-    double aoa_margin = state.angle_of_attack_critical - state.angle_of_attack;
+    double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
     if (aoa_margin <= 0) return 1.0;
     if (aoa_margin >= aoa_margin_deg_ * 2.0) return 0.0;
     return 1.0 - (aoa_margin / (aoa_margin_deg_ * 2.0));
 }
 
 double FEPPitchCoordinator::calculateOverspeedActivationLevel(const AircraftState& state) const {
-    double speed_margin = state.vmo - state.airspeed;
+    double speed_margin = aircraft_config_.envelope_limits.max_operating_speed - state.airspeed;
     if (speed_margin <= 0) return 1.0;
     if (speed_margin >= speed_margin_knots_ * 2.0) return 0.0;
     return 1.0 - (speed_margin / (speed_margin_knots_ * 2.0));
 }
 
 double FEPPitchCoordinator::calculateLoadFactorActivationLevel(const AircraftState& state) const {
-    double g_limit = aircraft_config_.envelope_limits.max_load_factor;
+    double g_limit = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit;
     double g_margin = g_limit - std::abs(state.nz);
     if (g_margin <= 0) return 1.0;
     if (g_margin >= 0.5) return 0.0;

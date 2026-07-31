@@ -68,7 +68,6 @@ add_executable(test_sps_mcdc_coverage_reporter
     ${PROJECT_SOURCE_DIR}/src/stall_protection/standard_sps.cpp
     ${PROJECT_SOURCE_DIR}/src/certification/mcdc_coverage_tool_adapter.cpp
     ${PROJECT_SOURCE_DIR}/src/certification.cpp
-    ${PROJECT_SOURCE_DIR}/test/test_utils.cpp
 )
 
 target_link_libraries(test_sps_mcdc_coverage_reporter

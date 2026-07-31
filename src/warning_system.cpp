@@ -1,6 +1,7 @@
 #include "warning_system.h"
 #include "logger.h"
 #include "error_management.h"
+#include "visualization.h"
 #include <algorithm>
 #include <iostream>
 #include <sstream>

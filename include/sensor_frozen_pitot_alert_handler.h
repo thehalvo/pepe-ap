@@ -143,7 +143,7 @@ public:
      */
     static void integrateWithSensorInterface(
         ap::SensorInterface& sensorInterface,
-        PitotStaticDriver& pitotDriver
+        PitotStaticSystem& pitotDriver
     );
 
     /**
@@ -207,7 +207,7 @@ public:
      */
     static bool shouldInhibitAlert(
         const FrozenPitotAlert& alert,
-        FlightPhase phase,
+        ap::FlightPhase phase,
         float radioAltitude
     );
 };

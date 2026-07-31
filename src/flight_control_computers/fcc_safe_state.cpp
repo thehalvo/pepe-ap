@@ -460,8 +460,7 @@ SafeStateCertificationReport FCCSafeStateManager::generateCertificationReport() 
     // Document entry conditions
     report.documented_entry_conditions = {
         "MULTIPLE_CHANNEL_FAILURE: Two or more FCC channels have failed",
-        "ALL_CHANNELS_DEGRADED: All channels degraded below " +
-            std::to_string(FCCSafeStateMonitor::CHANNEL_DEGRADED_THRESHOLD) + "% health",
+        "ALL_CHANNELS_DEGRADED: All channels degraded below 50% health",
         "CROSS_CHANNEL_PERSISTENT_DISAGREEMENT: Persistent cross-channel data mismatch",
         "SENSOR_COMPLETE_FAILURE: All redundant sensors for critical data have failed",
         "WATCHDOG_TIMEOUT: Watchdog timeout detected on all channels",

@@ -131,7 +131,7 @@ StatusCode SensorBITFramework::executePowerOnSelfTest(std::chrono::milliseconds 
     auto total_duration = std::chrono::steady_clock::now() - start_time;
     double duration_ms = std::chrono::duration<double, std::milli>(total_duration).count();
     
-    AP_RECORD_METRIC(MetricType::TEST_DURATION, duration_ms, 
+    AP_RECORD_METRIC(MetricType::EXECUTION_TIME, duration_ms, 
                      MetricUnit::MILLISECONDS, "BIT", "postDuration");
     
     if (overall_pass) {

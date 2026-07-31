@@ -20,8 +20,9 @@ StatusCode FCCChannel::initialize() {
                "Initializing FCC Channel " + std::to_string(channel_id_));
     
     try {
-        // Create control law manager for this channel
-        control_law_manager_ = std::make_unique<ControlLawManager>();
+        // Create control law manager with default aircraft configuration
+        AircraftConfiguration default_config;
+        control_law_manager_ = std::make_unique<ControlLawManager>(default_config);
         
         // Reset all control laws
         control_law_manager_->resetAll();
@@ -71,7 +72,9 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
 
     // Execute control laws
     try {
-        ControlCommands commands = control_law_manager_->executeAll(sensor_data.state, mode);
+        ControlLawFlightPhase phase = control_law_manager_->determineFlightPhase(sensor_data.state, mode);
+        double dt = 0.02;
+        ControlCommands commands = control_law_manager_->executeAll(sensor_data.state, mode, phase, dt);
         
         // Validate commands
         if (!validateCommands(commands)) {

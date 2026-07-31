@@ -125,17 +125,19 @@ struct CabinPressureConfig {
     float max_negative_pressure_psi;
     float safety_valve_open_pressure_psi;
     float dump_valve_rate_cfm;
-    
+
     // Control parameters
     float control_loop_rate_hz;
     float valve_response_time_s;
     float pressure_sensor_accuracy_psi;
-    
+
     // Warning thresholds
     float high_altitude_warning_ft;     // e.g., 10000 ft
+    float max_cabin_altitude_ft = 10000.0f;  // Maximum allowed cabin altitude
     float rapid_depress_rate_fpm;       // e.g., 2000 fpm
+    float max_rate_fpm = 500.0f;        // Maximum rate of change
     float low_pressure_diff_psi;        // e.g., 0.1 psi
-    
+
     // DO-178C parameters
     uint32_t dal_level;
     uint32_t partition_id;

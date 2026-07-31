@@ -67,6 +67,7 @@ public:
         double distance_to_nearest_nm = 0.0;    // Distance to nearest waypoint used
         uint32_t waypoints_used = 0;            // Number of waypoints used in interpolation
         std::string source;                     // Source of variation data
+        std::string error_message;              // Error message if lookup failed
         std::chrono::steady_clock::time_point timestamp;
     };
 

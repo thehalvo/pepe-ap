@@ -1,6 +1,7 @@
 #include "sensor_validation_manager.h"
 #include "logger.h"
 #include "subsystem_errors.h"
+#include "certification.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -70,7 +71,7 @@ StatusCode SensorValidationManager::configureValidation(const ValidationConfig& 
     return StatusCode::OK;
 }
 
-ValidationResult SensorValidationManager::validateSensorData(
+SensorValidationManager::ValidationResult SensorValidationManager::validateSensorData(
     const std::string& sensor_id,
     const std::string& sensor_type,
     const SensorData& current_data,
@@ -217,7 +218,7 @@ ValidationResult SensorValidationManager::validateSensorData(
     return result;
 }
 
-std::unordered_map<std::string, ValidationResult> SensorValidationManager::validateBatch(
+std::unordered_map<std::string, SensorValidationManager::ValidationResult> SensorValidationManager::validateBatch(
     const std::unordered_map<std::string, SensorData>& sensor_readings) {
     
     std::unordered_map<std::string, ValidationResult> results;
@@ -250,7 +251,7 @@ std::unordered_map<std::string, ValidationResult> SensorValidationManager::valid
     return results;
 }
 
-SensorValidationState SensorValidationManager::getValidationState(const std::string& sensor_id) const {
+SensorValidationManager::SensorValidationState SensorValidationManager::getValidationState(const std::string& sensor_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     
     auto it = validation_states_.find(sensor_id);
@@ -377,10 +378,17 @@ void SensorValidationManager::registerCrossCheck(const std::string& sensor_id,
 }
 
 SensorValidationManager::RealTimeValidationMetrics SensorValidationManager::getRealTimeMetrics() const {
-    return real_time_metrics_;
+    RealTimeValidationMetrics result;
+    result.active_validations.store(real_time_metrics_.active_validations.load());
+    result.validations_per_second.store(real_time_metrics_.validations_per_second.load());
+    result.current_latency_ms.store(real_time_metrics_.current_latency_ms.load());
+    result.max_latency_ms.store(real_time_metrics_.max_latency_ms.load());
+    result.is_200ms_compliant.store(real_time_metrics_.is_200ms_compliant.load());
+    result.last_violation_time = real_time_metrics_.last_violation_time;
+    return result;
 }
 
-ValidationResult SensorValidationManager::validateRange(const std::string& sensor_type,
+SensorValidationManager::ValidationResult SensorValidationManager::validateRange(const std::string& sensor_type,
                                                        const SensorData& data) {
     ValidationResult result;
     result.is_valid = true;
@@ -415,7 +423,7 @@ ValidationResult SensorValidationManager::validateRange(const std::string& senso
     return result;
 }
 
-ValidationResult SensorValidationManager::validateRate(const std::string& sensor_id,
+SensorValidationManager::ValidationResult SensorValidationManager::validateRate(const std::string& sensor_id,
                                                       const std::string& sensor_type,
                                                       const SensorData& current_data,
                                                       const SensorData& previous_data,
@@ -450,7 +458,7 @@ ValidationResult SensorValidationManager::validateRate(const std::string& sensor
     return result;
 }
 
-ValidationResult SensorValidationManager::detectSpike(const std::string& sensor_id,
+SensorValidationManager::ValidationResult SensorValidationManager::detectSpike(const std::string& sensor_id,
                                                      const SensorData& current_data) {
     ValidationResult result;
     result.is_valid = true;
@@ -491,7 +499,7 @@ ValidationResult SensorValidationManager::detectSpike(const std::string& sensor_
     return result;
 }
 
-ValidationResult SensorValidationManager::detectNoise(const std::string& sensor_id,
+SensorValidationManager::ValidationResult SensorValidationManager::detectNoise(const std::string& sensor_id,
                                                      const SensorData& current_data) {
     ValidationResult result;
     result.is_valid = true;
@@ -524,7 +532,7 @@ ValidationResult SensorValidationManager::detectNoise(const std::string& sensor_
     return result;
 }
 
-ValidationResult SensorValidationManager::detectFrozenValue(const std::string& sensor_id,
+SensorValidationManager::ValidationResult SensorValidationManager::detectFrozenValue(const std::string& sensor_id,
                                                            const SensorData& current_data) {
     ValidationResult result;
     result.is_valid = true;

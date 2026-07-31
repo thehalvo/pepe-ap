@@ -1,177 +1,209 @@
 #include "control_laws.h"
 #include <chrono>
 #include <cmath>
-#include <iostream>
+#include <algorithm>
 
 namespace ap {
 
-RollControlLaw::RollControlLaw()
-    : proportional_gain_(2.0),
-      integral_gain_(0.1),
-      derivative_gain_(0.5),
-      target_heading_(0.0),
-      target_bank_angle_(0.0),
-      previous_error_(0.0),
-      error_integral_(0.0),
-      last_execution_time_(std::chrono::steady_clock::now()) {
+RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
+    : aircraft_config_(config)
+    , target_heading_(0.0)
+    , target_bank_angle_(0.0)
+    , target_track_(0.0)
+    , localizer_deviation_(0.0)
+    , previous_error_(0.0)
+    , error_integral_(0.0)
+    , previous_command_(0.0)
+    , previous_heading_(0.0)
+    , last_execution_time_(std::chrono::steady_clock::now())
+    , filtered_heading_error_(0.0)
+    , filtered_bank_angle_(0.0) {
+
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {2.0, 0.1, 0.6, 0.1, 10.0};
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {1.8, 0.08, 0.5, 0.05, 10.0};
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {1.5, 0.05, 0.4, 0.0, 10.0};
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {1.6, 0.06, 0.45, 0.0, 10.0};
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {1.8, 0.08, 0.5, 0.05, 10.0};
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {2.0, 0.1, 0.55, 0.1, 10.0};
+    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {2.0, 0.12, 0.6, 0.15, 10.0};
+
+    limits_.max_command = 1.0;
+    limits_.min_command = -1.0;
+    limits_.max_rate = 0.6;
+    limits_.max_integral = 10.0;
 }
 
-ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode) {
-    // Calculate current time and delta time
-    auto current_time = std::chrono::steady_clock::now();
-    double dt = std::chrono::duration<double>(current_time - last_execution_time_).count();
-    last_execution_time_ = current_time;
-    
-    // Limit dt to a reasonable value
-    if (dt > 0.1) {
-        dt = 0.1; // Cap at 100ms
-    } else if (dt < 0.001) {
-        dt = 0.001; // At least 1ms
-    }
-    
-    // Initialize commands
+ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode,
+                                        ControlLawFlightPhase phase, double dt) {
     ControlCommands commands;
-    
-    // Calculate error based on the current mode
-    double error = 0.0;
-    double target_roll = 0.0;
-    
+
+    if (dt > 0.1) {
+        dt = 0.1;
+    } else if (dt < 0.001) {
+        dt = 0.001;
+    }
+
+    last_execution_time_ = std::chrono::steady_clock::now();
+
+    double roll_command = 0.0;
+
     switch (mode) {
         case AutopilotMode::HEADING_HOLD:
-            // Calculate heading error (handling wrap-around at 360 degrees)
-            double heading_error = target_heading_ - state.attitude.yaw;
-            
-            // Normalize to [-180, 180] range
-            if (heading_error > 180.0) {
-                heading_error -= 360.0;
-            } else if (heading_error < -180.0) {
-                heading_error += 360.0;
-            }
-            
-            // Convert heading error to bank angle command
-            // Positive heading error means we need to turn right (positive bank)
-            target_roll = 0.5 * heading_error; // Simple proportional control
-            
-            // Limit bank angle to a reasonable range
-            target_roll = std::max(-25.0, std::min(25.0, target_roll));
-            
-            // Now calculate roll error
-            error = target_roll - state.attitude.roll;
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+            roll_command = calculateHeadingHoldCommand(state, phase, dt);
             break;
-            
+
         case AutopilotMode::APPROACH:
-            // For approach, we may need more gentle bank angles
-            // Calculate heading error (handling wrap-around at 360 degrees)
-            heading_error = target_heading_ - state.attitude.yaw;
-            
-            // Normalize to [-180, 180] range
-            if (heading_error > 180.0) {
-                heading_error -= 360.0;
-            } else if (heading_error < -180.0) {
-                heading_error += 360.0;
-            }
-            
-            // Convert heading error to bank angle command with more gentle response
-            target_roll = 0.3 * heading_error;
-            
-            // Limit bank angle to a smaller range for approach
-            target_roll = std::max(-15.0, std::min(15.0, target_roll));
-            
-            // Now calculate roll error
-            error = target_roll - state.attitude.roll;
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::AUTOLAND:
+            roll_command = calculateLocalizerCommand(state, phase, dt);
             break;
-            
-        case AutopilotMode::GO_AROUND:
-            // For go-around, initially we want wings level
-            target_roll = 0.0;
-            error = target_roll - state.attitude.roll;
-            break;
-            
-        case AutopilotMode::ALTITUDE_HOLD:
-        case AutopilotMode::CLIMB:
-        case AutopilotMode::DESCENT:
-            // For altitude-oriented modes, use target bank angle directly
-            target_roll = target_bank_angle_;
-            error = target_roll - state.attitude.roll;
-            break;
-            
-        case AutopilotMode::NONE:
+
         default:
-            // For modes that don't control roll, try to maintain wings level
-            target_roll = 0.0;
-            error = target_roll - state.attitude.roll;
+            roll_command = calculateBankAttitudeCommand(state, phase, dt);
             break;
     }
-    
-    // Implement PID control
-    // P-term
-    double p_term = proportional_gain_ * error;
-    
-    // I-term (with anti-windup)
-    error_integral_ += error * dt;
-    error_integral_ = std::max(-5.0, std::min(5.0, error_integral_)); // Anti-windup
-    double i_term = integral_gain_ * error_integral_;
-    
-    // D-term
-    double error_derivative = (error - previous_error_) / dt;
-    double d_term = derivative_gain_ * error_derivative;
-    previous_error_ = error;
-    
-    // Calculate aileron command
-    commands.aileron = p_term + i_term + d_term;
-    
-    // Limit aileron command to valid range [-1.0, 1.0]
-    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
-    
+
+    roll_command = applyRateLimiting(roll_command, dt);
+
+    commands.aileron = std::clamp(roll_command, limits_.min_command, limits_.max_command);
+    previous_command_ = commands.aileron;
+    previous_heading_ = state.attitude.yaw;
+
     return commands;
 }
 
 void RollControlLaw::reset() {
     previous_error_ = 0.0;
     error_integral_ = 0.0;
+    previous_command_ = 0.0;
+    previous_heading_ = 0.0;
     last_execution_time_ = std::chrono::steady_clock::now();
+    filtered_heading_error_ = 0.0;
+    filtered_bank_angle_ = 0.0;
 }
 
 bool RollControlLaw::isValid(const AircraftState& state) const {
-    // Check if the aircraft state is valid for roll control
-    
-    // In a real implementation, we would check for:
-    // - Valid airspeed (not too slow, not too fast)
-    // - Valid attitude (not extreme roll angles)
-    // - Valid sensor data
-    
-    // For this example, just check for a few basic constraints
     if (state.airspeed < 60.0) {
-        // Too slow for safe control
         return false;
     }
-    
+
     if (std::abs(state.attitude.roll) > 60.0) {
-        // Roll angle too extreme
         return false;
     }
-    
-    // All checks passed
+
     return true;
 }
 
+void RollControlLaw::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) {
+    fep_ = fep;
+}
+
+void RollControlLaw::setSPS(std::shared_ptr<StallProtectionSystem> sps) {
+    sps_ = sps;
+}
+
 void RollControlLaw::setTargetHeading(Degrees heading) {
-    // Normalize heading to [0, 360) range
-    while (heading >= 360.0) {
-        heading -= 360.0;
-    }
-    while (heading < 0.0) {
-        heading += 360.0;
-    }
-    
     target_heading_ = heading;
 }
 
 void RollControlLaw::setTargetBankAngle(Degrees bank_angle) {
-    // Limit bank angle to a reasonable range
-    bank_angle = std::max(-30.0, std::min(30.0, bank_angle));
-    
     target_bank_angle_ = bank_angle;
+}
+
+void RollControlLaw::setTargetTrack(Degrees track) {
+    target_track_ = track;
+}
+
+void RollControlLaw::setLocalizerDeviation(Degrees deviation) {
+    localizer_deviation_ = deviation;
+}
+
+ControlGains RollControlLaw::getGainsForPhase(ControlLawFlightPhase phase) const {
+    size_t idx = static_cast<size_t>(phase);
+    if (idx < phase_gains_.size()) {
+        return phase_gains_[idx];
+    }
+    return phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)];
+}
+
+double RollControlLaw::applyRateLimiting(double command, double dt) {
+    double max_delta = limits_.max_rate * dt;
+    double delta = command - previous_command_;
+    delta = std::clamp(delta, -max_delta, max_delta);
+    return previous_command_ + delta;
+}
+
+double RollControlLaw::calculateHeadingHoldCommand(const AircraftState& state,
+                                                   ControlLawFlightPhase phase, double dt) {
+    ControlGains gains = getGainsForPhase(phase);
+
+    double heading_error = target_heading_ - state.attitude.yaw;
+
+    while (heading_error > 180.0) heading_error -= 360.0;
+    while (heading_error < -180.0) heading_error += 360.0;
+
+    constexpr double FILTER_ALPHA = 0.3;
+    filtered_heading_error_ = FILTER_ALPHA * heading_error + (1.0 - FILTER_ALPHA) * filtered_heading_error_;
+
+    double target_bank = std::clamp(filtered_heading_error_ * 1.5, -30.0, 30.0);
+
+    double bank_error = target_bank - state.attitude.roll;
+
+    double p_term = gains.proportional * bank_error * 0.02;
+
+    error_integral_ += bank_error * dt;
+    error_integral_ = std::clamp(error_integral_, -gains.max_integral, gains.max_integral);
+    double i_term = gains.integral * error_integral_ * 0.02;
+
+    double error_derivative = (bank_error - previous_error_) / dt;
+    double d_term = gains.derivative * error_derivative * 0.01;
+    previous_error_ = bank_error;
+
+    return p_term + i_term + d_term;
+}
+
+double RollControlLaw::calculateBankAttitudeCommand(const AircraftState& state,
+                                                    ControlLawFlightPhase phase, double dt) {
+    ControlGains gains = getGainsForPhase(phase);
+
+    double bank_error = target_bank_angle_ - state.attitude.roll;
+
+    double p_term = gains.proportional * bank_error * 0.02;
+
+    error_integral_ += bank_error * dt;
+    error_integral_ = std::clamp(error_integral_, -gains.max_integral, gains.max_integral);
+    double i_term = gains.integral * error_integral_ * 0.02;
+
+    double error_derivative = (bank_error - previous_error_) / dt;
+    double d_term = gains.derivative * error_derivative * 0.01;
+    previous_error_ = bank_error;
+
+    double ff_term = gains.feed_forward * target_bank_angle_ * 0.01;
+
+    return p_term + i_term + d_term + ff_term;
+}
+
+double RollControlLaw::calculateLocalizerCommand(const AircraftState& state,
+                                                 ControlLawFlightPhase phase, double dt) {
+    ControlGains gains = getGainsForPhase(phase);
+
+    double target_bank = std::clamp(localizer_deviation_ * -10.0, -15.0, 15.0);
+
+    double bank_error = target_bank - state.attitude.roll;
+
+    double p_term = gains.proportional * bank_error * 0.02;
+
+    error_integral_ += bank_error * dt;
+    error_integral_ = std::clamp(error_integral_, -gains.max_integral, gains.max_integral);
+    double i_term = gains.integral * error_integral_ * 0.02;
+
+    double error_derivative = (bank_error - previous_error_) / dt;
+    double d_term = gains.derivative * error_derivative * 0.01;
+    previous_error_ = bank_error;
+
+    return p_term + i_term + d_term;
 }
 
 } // namespace ap

@@ -10,7 +10,7 @@
 namespace ap {
 
 FEPHazardMapper::FEPHazardMapper(
-    std::shared_ptr<HazardAnalysisMapper> hazard_mapper,
+    std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper,
     std::shared_ptr<FlightEnvelopeProtection> fep)
     : hazard_mapper_(hazard_mapper),
       fep_(fep),
@@ -32,20 +32,25 @@ StatusCode FEPHazardMapper::initialize() {
     // Perform initial mapping
     StatusCode status = performHazardMapping();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to perform initial hazard mapping");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to perform initial hazard mapping");
         return status;
     }
-    
+
     // Validate mapping completeness
     ValidationResult validation = validateMappingCompleteness();
     if (!validation.is_complete) {
-        LOG_WARNING("Hazard mapping incomplete: " << validation.missing_mappings.size() << " unmapped hazards");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "Hazard mapping incomplete: " +
+                       std::to_string(validation.missing_mappings.size()) + " unmapped hazards");
     }
-    
+
     mapping_complete_ = validation.is_complete;
     dal_a_certified_ = mapping_complete_ && validation.meets_dal_a;
-    
-    LOG_INFO("FEP Hazard Mapper initialized with " << hazard_to_protection_mappings_.size() << " mappings");
+
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "FEP Hazard Mapper initialized with " +
+                std::to_string(hazard_to_protection_mappings_.size()) + " mappings");
     
     return StatusCode::OK;
 }
@@ -374,7 +379,7 @@ std::string FEPHazardMapper::defineVerificationMethod(const HazardDefinition& ha
     return method;
 }
 
-FEPHazardMapper::ProtectionMapping FEPHazardMapper::getHazardMapping(
+ProtectionMapping FEPHazardMapper::getHazardMapping(
     const std::string& hazard_id) const {
     
     std::lock_guard<std::mutex> lock(mutex_);
@@ -492,7 +497,8 @@ bool FEPHazardMapper::generateHazardMappingReport(const std::string& filepath) {
     
     std::ofstream report(filepath);
     if (!report.is_open()) {
-        LOG_ERROR("Failed to open hazard mapping report file: " << filepath);
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Failed to open hazard mapping report file: " + filepath);
         return false;
     }
     
@@ -582,7 +588,8 @@ bool FEPHazardMapper::generateHazardMappingReport(const std::string& filepath) {
     report << "5. System-level hazards addressed\n";
     
     report.close();
-    LOG_INFO("Hazard mapping report generated: " << filepath);
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Hazard mapping report generated: " + filepath);
     
     return true;
 }

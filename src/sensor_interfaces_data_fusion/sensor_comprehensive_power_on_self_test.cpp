@@ -1,5 +1,5 @@
 #include "sensor_comprehensive_power_on_self_test.h"
-#include "logging.h"
+#include "logger.h"
 #include "certification.h"
 #include <algorithm>
 #include <cmath>

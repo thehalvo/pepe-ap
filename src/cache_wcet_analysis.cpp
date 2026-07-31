@@ -530,7 +530,7 @@ std::chrono::microseconds CacheWCETAnalyzer::computeCacheRelatedPreemptionDelay(
     
     // CRPD = min(UCB, ECB) * miss_penalty
     size_t affected_blocks = std::min(useful_blocks, evicting_blocks);
-    
+
     return affected_blocks * l1_cache.miss_latency;
 }
 
@@ -1134,8 +1134,8 @@ InstructionCacheAnalyzer::InstructionCacheAnalyzer() : impl_(std::make_unique<Im
     impl_->icache_config.line_size_bytes = 64;
     impl_->icache_config.associativity = 8;
     impl_->icache_config.replacement_policy = CacheReplacementPolicy::LRU;
-    impl_->icache_config.hit_latency = std::chrono::nanoseconds(1);
-    impl_->icache_config.miss_latency = std::chrono::nanoseconds(100);
+    impl_->icache_config.hit_latency = std::chrono::microseconds(1);
+    impl_->icache_config.miss_latency = std::chrono::microseconds(100);
 }
 
 InstructionCacheAnalyzer::~InstructionCacheAnalyzer() = default;
@@ -1271,8 +1271,8 @@ DataCacheAnalyzer::DataCacheAnalyzer() : impl_(std::make_unique<Impl>()) {
     impl_->dcache_config.associativity = 8;
     impl_->dcache_config.replacement_policy = CacheReplacementPolicy::LRU;
     impl_->dcache_config.write_policy = CacheWritePolicy::WRITE_BACK;
-    impl_->dcache_config.hit_latency = std::chrono::nanoseconds(4);
-    impl_->dcache_config.miss_latency = std::chrono::nanoseconds(100);
+    impl_->dcache_config.hit_latency = std::chrono::microseconds(1);
+    impl_->dcache_config.miss_latency = std::chrono::microseconds(100);
 }
 
 DataCacheAnalyzer::~DataCacheAnalyzer() = default;
@@ -1351,8 +1351,8 @@ DataCacheAnalyzer::DCacheAnalysis DataCacheAnalyzer::analyzeDataCache(
         size_t hits = static_cast<size_t>(accesses.size() * hit_rate);
         size_t misses = accesses.size() - hits;
         
-        analysis.total_access_time += 
-            std::chrono::nanoseconds(hits * impl_->dcache_config.hit_latency.count() +
+        analysis.total_access_time +=
+            std::chrono::microseconds(hits * impl_->dcache_config.hit_latency.count() +
                                    misses * impl_->dcache_config.miss_latency.count());
     }
     

@@ -5,6 +5,7 @@
 #include <sstream>
 #include <numeric>
 #include <iomanip>
+#include <set>
 
 namespace ap {
 
@@ -1004,7 +1005,7 @@ ComponentStatus stringToComponentStatus(const std::string& status_str) {
 
 std::string failureSeverityToString(FailureSeverity severity) {
     switch (severity) {
-        case FailureSeverity::NO_SAFETY_EFFECT: return "NO_SAFETY_EFFECT";
+        case FailureSeverity::NO_EFFECT: return "NO_EFFECT";
         case FailureSeverity::MINOR: return "MINOR";
         case FailureSeverity::MAJOR: return "MAJOR";
         case FailureSeverity::HAZARDOUS: return "HAZARDOUS";
@@ -1014,7 +1015,7 @@ std::string failureSeverityToString(FailureSeverity severity) {
 }
 
 FailureSeverity stringToFailureSeverity(const std::string& severity_str) {
-    if (severity_str == "NO_SAFETY_EFFECT") return FailureSeverity::NO_SAFETY_EFFECT;
+    if (severity_str == "NO_EFFECT") return FailureSeverity::NO_EFFECT;
     if (severity_str == "MINOR") return FailureSeverity::MINOR;
     if (severity_str == "MAJOR") return FailureSeverity::MAJOR;
     if (severity_str == "HAZARDOUS") return FailureSeverity::HAZARDOUS;

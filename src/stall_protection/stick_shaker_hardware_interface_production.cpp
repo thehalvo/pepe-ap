@@ -99,7 +99,7 @@ public:
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Failed to initialize motor HAL: " +
                            std::string(autopilot::hal::hal_result_to_string(hal_result)));
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             motor_hal_->setFaultCallback(
@@ -137,7 +137,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (!enabled_) {
-            return StatusCode::NOT_ENABLED;
+            return StatusCode::NOT_ACTIVE;
         }
 
         auto command_time = std::chrono::steady_clock::now();
@@ -155,7 +155,7 @@ public:
                     if (result != autopilot::hal::HALResult::SUCCESS) {
                         AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                                    "Failed to enable motor driver");
-                        return StatusCode::HARDWARE_FAILURE;
+                        return StatusCode::ERROR_HARDWARE_FAILURE;
                     }
 
                     shaker_active_ = true;
@@ -246,42 +246,42 @@ public:
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Motor HAL POST failed: " + bit_result.failure_description);
                 fault_code_ = 0x1000;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             if (!bit_result.motor_control_ok) {
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Motor control test failed");
                 fault_code_ = 0x1001;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             if (!bit_result.vibration_sensor_ok) {
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Vibration sensor test failed");
                 fault_code_ = 0x1002;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             if (!bit_result.current_sense_ok) {
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Current sensor test failed");
                 fault_code_ = 0x1003;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             if (!bit_result.temperature_sense_ok) {
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Temperature sensor test failed");
                 fault_code_ = 0x1004;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             if (!bit_result.interlock_circuit_ok) {
                 AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                            "Safety interlock test failed");
                 fault_code_ = 0x1008;
-                return StatusCode::HARDWARE_FAILURE;
+                return StatusCode::ERROR_HARDWARE_FAILURE;
             }
 
             autopilot::hal::StickShakerBITResult motor_test_result;
@@ -319,13 +319,13 @@ public:
         if (enable && health_status_ == ActuatorHealth::FAILED) {
             AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                         "Cannot enable stick shaker in failed state");
-            return StatusCode::HARDWARE_FAILURE;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         if (enable && !motor_hal_->isInterlockClosed()) {
             AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                         "Cannot enable stick shaker with interlock open");
-            return StatusCode::HARDWARE_FAILURE;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         enabled_ = enable;
@@ -397,7 +397,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (!enabled_) {
-            return StatusCode::NOT_ENABLED;
+            return StatusCode::NOT_ACTIVE;
         }
 
         target_intensity_ = std::max(0.0, std::min(1.0, intensity));
@@ -407,7 +407,7 @@ public:
         if (result != autopilot::hal::HALResult::SUCCESS) {
             AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                        "Failed to enable motor driver for activation");
-            return StatusCode::HARDWARE_FAILURE;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         shaker_active_ = true;

@@ -1,4 +1,5 @@
 #include "cross_channel_monitor.h"
+#include "redundancy_manager.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include "performance_metrics.h"
@@ -107,7 +108,10 @@ CrossChannelComparisonResult CrossChannelMonitor::compareChannels(
     if (!result.all_channels_agree) {
         total_mismatches_++;
     }
-    max_deviation_detected_ = std::max(max_deviation_detected_, result.max_deviation);
+    double current_max = max_deviation_detected_.load();
+    while (result.max_deviation > current_max &&
+           !max_deviation_detected_.compare_exchange_weak(current_max, result.max_deviation)) {
+    }
     
     // Store result for history
     {
@@ -121,8 +125,8 @@ CrossChannelComparisonResult CrossChannelMonitor::compareChannels(
     // Log if mismatches detected
     if (!result.all_channels_agree) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "Cross-channel comparison detected mismatches. Max deviation: %.4f",
-                      result.max_deviation);
+                      "Cross-channel comparison detected mismatches. Max deviation: " +
+                      std::to_string(result.max_deviation));
     }
     
     return result;
@@ -294,7 +298,7 @@ double CrossChannelMonitor::extractParameterValue(
 
         default:
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                        "Unknown parameter ID: %d", param.id);
+                        "Unknown parameter ID: " + std::to_string(param.id));
             return 0.0;
     }
 }
@@ -441,7 +445,7 @@ std::vector<std::string> CrossChannelMonitor::getParametersExceedingThreshold() 
 void CrossChannelMonitor::setMonitoringEnabled(bool enabled) {
     monitoring_enabled_ = enabled;
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                "Cross-channel monitoring %s", enabled ? "enabled" : "disabled");
+                std::string("Cross-channel monitoring ") + (enabled ? "enabled" : "disabled"));
 }
 
 void CrossChannelMonitor::setComparisonThresholds(const ComparisonThresholds& thresholds) {

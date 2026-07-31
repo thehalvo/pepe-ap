@@ -22,6 +22,25 @@ MetricsStatistics::MetricsStatistics(size_t max_samples)
       max_(std::numeric_limits<double>::lowest()) {
 }
 
+MetricsStatistics::MetricsStatistics(MetricsStatistics&& other) noexcept
+    : samples_(std::move(other.samples_)),
+      max_samples_(other.max_samples_),
+      sum_(other.sum_),
+      min_(other.min_),
+      max_(other.max_) {
+}
+
+MetricsStatistics& MetricsStatistics::operator=(MetricsStatistics&& other) noexcept {
+    if (this != &other) {
+        samples_ = std::move(other.samples_);
+        max_samples_ = other.max_samples_;
+        sum_ = other.sum_;
+        min_ = other.min_;
+        max_ = other.max_;
+    }
+    return *this;
+}
+
 void MetricsStatistics::addSample(double value) {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -241,14 +260,9 @@ StatusCode PerformanceMonitorImpl::recordMetric(
     // Create key for statistics lookup
     MetricKey key = {type, component_name, operation_name};
     
-    // Update statistics
-    auto it = statistics_.find(key);
-    if (it == statistics_.end()) {
-        // Create new statistics object if needed
-        statistics_[key] = MetricsStatistics();
-    }
-    
-    statistics_[key].addSample(value);
+    // Update statistics using try_emplace which constructs in place
+    auto [it, inserted] = statistics_.try_emplace(key);
+    it->second.addSample(value);
     
     return StatusCode::OK;
 }

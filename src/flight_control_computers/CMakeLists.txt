@@ -1,3 +1,6 @@
+# Find Eigen for matrix operations (required by sensor correlation framework)
+find_package(Eigen3 REQUIRED NO_MODULE)
+
 # Create the Flight Control Computer (FCC) library
 add_library(fcc STATIC
     flight_control_computer.cpp
@@ -13,6 +16,8 @@ add_library(fcc STATIC
     actuator_deep_bit.cpp
     multi_fcc_hardware_architecture.cpp
     physical_channel_separation.cpp
+    fcc_fms_navigation_interface.cpp
+    fcc_memory_protection_controller.cpp
 )
 
 # Add include path for this component
@@ -21,6 +26,19 @@ target_include_directories(fcc
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/include
 )
+
+# Find jsoncpp for requirements traceability matrix
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(JSONCPP jsoncpp)
+if(NOT JSONCPP_FOUND)
+    find_package(jsoncpp REQUIRED)
+endif()
+
+# Link Eigen for multi_sensor_correlation_framework.h
+target_link_libraries(fcc PUBLIC Eigen3::Eigen ${JSONCPP_LIBRARIES})
+
+# Add jsoncpp include directories
+target_include_directories(fcc PUBLIC ${JSONCPP_INCLUDE_DIRS})
 
 # Add subdirectories for subcomponents
 add_subdirectory(pitch_roll_yaw_control_laws)

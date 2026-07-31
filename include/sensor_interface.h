@@ -32,37 +32,49 @@ namespace ap {
  */
 class Sensor {
 public:
+    Sensor() = default;
+    explicit Sensor(std::string name) : sensor_name_(std::move(name)) {}
     virtual ~Sensor() = default;
-    
+
     /**
      * @brief Initialize the sensor
      * @return Status code indicating success or failure
      */
     virtual StatusCode initialize() = 0;
-    
+
     /**
      * @brief Read the sensor data
      * @return Status code indicating success or failure
      */
     virtual StatusCode read() = 0;
-    
+
     /**
      * @brief Check if the sensor is valid
      * @return true if the sensor is valid, false otherwise
      */
     virtual bool isValid() const = 0;
-    
+
     /**
      * @brief Get the sensor name
      * @return Sensor name
      */
-    virtual std::string getName() const = 0;
-    
+    virtual std::string getName() const { return sensor_name_; }
+
+    /**
+     * @brief Get the sensor type
+     * @return Sensor type as string
+     */
+    virtual std::string getType() const { return sensor_type_; }
+
     /**
      * @brief Get the time of the last update
      * @return Time of the last update
      */
     virtual std::chrono::steady_clock::time_point getLastUpdateTime() const = 0;
+
+protected:
+    std::string sensor_name_;
+    std::string sensor_type_;
 };
 
 /**
@@ -695,7 +707,8 @@ public:
      * @param config Configuration for validation features
      * @return Status code
      */
-    StatusCode initializeCrossSensorValidation(const CrossSensorValidationConfig& config = CrossSensorValidationConfig());
+    StatusCode initializeCrossSensorValidation();
+    StatusCode initializeCrossSensorValidation(const CrossSensorValidationConfig& config);
 
     /**
      * @brief Perform comprehensive cross-sensor validation
@@ -848,7 +861,7 @@ private:
     
     // New sensor validation components
     std::unique_ptr<SensorAccuracyValidation> accuracy_validator_;
-    std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
+    std::shared_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
     std::unique_ptr<SensorPowerOnSelfTest> power_on_self_test_;
     std::unique_ptr<SensorHardwareFaultDetection> hardware_fault_detector_;
     std::unique_ptr<SensorFallbackManager> fallback_manager_;

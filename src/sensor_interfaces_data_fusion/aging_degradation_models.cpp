@@ -16,6 +16,10 @@ namespace {
     constexpr double KELVIN_OFFSET = 273.15;
 }
 
+AgingDegradationModels::AgingDegradationModels()
+    : AgingDegradationModels(Config{}) {
+}
+
 AgingDegradationModels::AgingDegradationModels(const Config& config)
     : config_(config) {
 }

@@ -32,6 +32,8 @@
 namespace autopilot {
 namespace certification {
 
+using ap::safety::FailureConditionCategory;
+
 /**
  * @enum SSADocumentType
  * @brief Types of SSA documents per ARP4754A

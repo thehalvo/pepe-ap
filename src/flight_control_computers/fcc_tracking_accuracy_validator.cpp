@@ -457,7 +457,7 @@ TimePoint FCCTrackingAccuracyValidator::getLastValidationTime() const {
 CertificationEvidence FCCTrackingAccuracyValidator::generateCertificationEvidence() const {
     CertificationEvidence evidence;
     
-    evidence.dal_level = DevelopmentAssuranceLevel::DAL_A;
+    evidence.dal_level = DesignAssuranceLevel::DAL_A;
     evidence.requirement_id = "FCC-1.2";
     evidence.description = "FCC Tracking Accuracy Validation";
     evidence.test_environment = "HIL Simulation + Flight Test";

@@ -141,9 +141,9 @@ struct TimingViolation {
 };
 
 /**
- * @brief Mode engagement queue entry
+ * @brief Mode engagement queue entry for timing verification
  */
-struct ModeEngagementRequest {
+struct TimingModeEngagementRequest {
     AutopilotMode requested_mode;
     std::chrono::steady_clock::time_point request_time;
     std::chrono::steady_clock::time_point deadline;
@@ -231,7 +231,7 @@ public:
     void recordModeRequest(AutopilotMode mode, const std::chrono::steady_clock::time_point& timestamp);
     void recordModeEngaged(AutopilotMode mode, const std::chrono::steady_clock::time_point& timestamp);
     TimingMeasurementResult getModeEngagementTiming(AutopilotMode mode) const;
-    std::vector<ModeEngagementRequest> getModeQueue() const;
+    std::vector<TimingModeEngagementRequest> getModeQueue() const;
 
     /**
      * @brief Pilot Override Detection (100ms requirement)
@@ -355,7 +355,7 @@ private:
     std::weak_ptr<ForceBasedOverrideDetector> override_detector_;
 
     // Certification evidence collector
-    std::unique_ptr<TimingCertificationEvidence> evidence_collector_;
+    std::shared_ptr<TimingCertificationEvidence> evidence_collector_;
     std::unique_ptr<RealTimeTimingMonitor> realtime_monitor_;
 
     // Active measurements
@@ -365,7 +365,7 @@ private:
     std::map<std::string, std::deque<TimingHistoryEntry>> timing_history_;
 
     // Mode engagement queue
-    std::deque<ModeEngagementRequest> mode_queue_;
+    std::deque<TimingModeEngagementRequest> mode_queue_;
 
     // Statistics
     std::map<std::string, TimingStatistics> timing_statistics_;

@@ -145,6 +145,27 @@ private:
     };
     std::array<ProbeStatus, 4> probe_status_;
 
+    // Failure modes (declared before ComputedAirData which uses it)
+    enum class FailureMode {
+        NONE = 0,
+        PITOT_BLOCKAGE = 1,
+        STATIC_BLOCKAGE = 2,
+        PITOT_FROZEN = 3,
+        PROBE_HEATER_FAILURE = 4,
+        PRESSURE_SENSOR_FAULT = 5,
+        AOA_VANE_STUCK = 6,
+        SIDESLIP_VANE_STUCK = 7,
+        CROSS_PROBE_DISAGREEMENT = 8,
+        TEMPERATURE_OUT_OF_RANGE = 9,
+        ICING_CONDITIONS = 10,
+        WATER_INGESTION = 11,
+        CALIBRATION_INVALID = 12,
+        ELECTRICAL_FAULT = 13,
+        DATA_RATE_VIOLATION = 14,
+        LATENCY_VIOLATION = 15,
+        REDUNDANCY_LOSS = 16
+    };
+
     // Current computed air data
     struct ComputedAirData {
         // Primary measurements
@@ -185,26 +206,6 @@ private:
     ComputedAirData current_data_;
     ComputedAirData last_valid_data_;
 
-    // Failure modes
-    enum class FailureMode {
-        NONE = 0,
-        PITOT_BLOCKAGE = 1,
-        STATIC_BLOCKAGE = 2,
-        PITOT_FROZEN = 3,
-        PROBE_HEATER_FAILURE = 4,
-        PRESSURE_SENSOR_FAULT = 5,
-        AOA_VANE_STUCK = 6,
-        SIDESLIP_VANE_STUCK = 7,
-        CROSS_PROBE_DISAGREEMENT = 8,
-        TEMPERATURE_OUT_OF_RANGE = 9,
-        ICING_CONDITIONS = 10,
-        WATER_INGESTION = 11,
-        CALIBRATION_INVALID = 12,
-        ELECTRICAL_FAULT = 13,
-        DATA_RATE_VIOLATION = 14,
-        LATENCY_VIOLATION = 15,
-        REDUNDANCY_LOSS = 16
-    };
     FailureMode current_failure_mode_ = FailureMode::NONE;
 
     // Fault detection state
@@ -797,7 +798,7 @@ private:
         }
 
         // Read raw sensor data
-        autopilot::SensorData raw_data;
+        ap::SensorData raw_data;
         auto result = probe_hal->read_sensor_data(raw_data);
         if (result != autopilot::hal::HALResult::SUCCESS) {
             probe_status_[probe_id].is_valid = false;
@@ -1951,7 +1952,7 @@ private:
     // Data extraction from HAL per IR-SIF-01, IR-SIF-03 sensor interface requirements
     // Converts high level sensor state to physical pressure values using ISA formulas
 
-    float extractPitotPressure(const autopilot::SensorData& data) {
+    float extractPitotPressure(const ap::SensorData& data) {
         // Extract pitot total pressure from airspeed and altitude
         // Total pressure = static pressure + dynamic pressure (impact pressure)
         // Per FR-SIF-01 and PR-SIF-02 airspeed accuracy requirements
@@ -1979,7 +1980,7 @@ private:
         return total_pressure_pa;
     }
 
-    float extractStaticPressure(const autopilot::SensorData& data) {
+    float extractStaticPressure(const ap::SensorData& data) {
         // Extract static pressure from altitude using ISA formula
         // Per FR-SIF-01 pitot static systems requirement
         if (!data.altitude_valid) {
@@ -2002,7 +2003,7 @@ private:
         return static_pressure_pa;
     }
 
-    float extractTotalTemperature(const autopilot::SensorData& data) {
+    float extractTotalTemperature(const ap::SensorData& data) {
         // Extract total air temperature from sensor data
         // TAT = SAT * (1 + 0.2 * M^2 * recovery_factor)
         // Per FR-SIF-01 air data requirements
@@ -2043,7 +2044,7 @@ private:
      * @param probe_id Probe identifier for calibration selection
      * @return Calibrated angle of attack in degrees
      */
-    float extractAngleOfAttack(const autopilot::SensorData& data, uint8_t probe_id = 0) {
+    float extractAngleOfAttack(const ap::SensorData& data, uint8_t probe_id = 0) {
         // Try to use dedicated AoA HAL interface per IR-SIF-03 first
         float hal_angle_deg = 0.0f;
         bool hal_valid = false;
@@ -2112,7 +2113,7 @@ private:
      * @param probe_id Probe identifier
      * @return Raw voltage in volts
      */
-    float extractAoARawVoltage(const autopilot::SensorData& data, uint8_t probe_id) {
+    float extractAoARawVoltage(const ap::SensorData& data, uint8_t probe_id) {
         // The HAL provides the AoA reading in the state structure
         // For voltage based sensors, this is scaled to the excitation voltage
         // For direct angle sensors, this is the indicated angle
@@ -2161,7 +2162,7 @@ private:
      * @param probe_id Probe identifier
      * @return Sensor temperature in degrees Celsius
      */
-    float extractAoASensorTemperature(const autopilot::SensorData& data, uint8_t probe_id) {
+    float extractAoASensorTemperature(const ap::SensorData& data, uint8_t probe_id) {
         // Temperature may be provided in state or from dedicated sensor
         if (data.temperature_valid) {
             // Use outside air temperature from state
@@ -2218,11 +2219,11 @@ private:
     }
 
     // Legacy single parameter version for backward compatibility
-    float extractAngleOfAttack(const autopilot::SensorData& data) {
+    float extractAngleOfAttack(const ap::SensorData& data) {
         return extractAngleOfAttack(data, 0);
     }
 
-    float extractSideslipAngle(const autopilot::SensorData& data) {
+    float extractSideslipAngle(const ap::SensorData& data) {
         // Extract sideslip angle (beta) from sensor data
         // Per FR-SIF-03 angle of attack and sideslip vane requirements
         // Sideslip is derived from lateral acceleration and yaw rate
@@ -2255,7 +2256,7 @@ private:
         return 0.0f;
     }
 
-    float extractProbeTemperature(const autopilot::SensorData& data) {
+    float extractProbeTemperature(const ap::SensorData& data) {
         // Extract probe/vane temperature for ice protection monitoring
         // Per SR-SIF-04 and SR-SIF-05 built in test requirements
         // Probe temperature is typically measured by embedded RTD or thermocouple
@@ -2289,7 +2290,7 @@ private:
         return 20.0f;
     }
 
-    float extractHeaterCurrent(const autopilot::SensorData& data) {
+    float extractHeaterCurrent(const ap::SensorData& data) {
         // Extract probe heater current for ice protection system monitoring
         // Per SR-SIF-04 power up self test and SR-SIF-05 continuous BIT
         // Heater current indicates operational status and potential faults

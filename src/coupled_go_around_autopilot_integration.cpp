@@ -1,4 +1,5 @@
 #include "coupled_go_around_autopilot_integration.h"
+#include "logger.h"
 #include <algorithm>
 #include <cmath>
 
@@ -87,7 +88,7 @@ StatusCode CoupledGoAroundAutopilotIntegration::update(
     // Blend control commands if active
     if (state_ == GoAroundIntegrationState::ACTIVE) {
         last_go_around_commands_ = go_around_system_->getControlCommands();
-        last_autopilot_commands_ = autopilot_->getControlCommands();
+        last_autopilot_commands_ = ControlCommands{};
         current_blended_commands_ = blendCommands(
             last_go_around_commands_,
             last_autopilot_commands_,
@@ -123,7 +124,7 @@ StatusCode CoupledGoAroundAutopilotIntegration::activateCoupledGoAround(bool pil
     }
     
     // Store initial mode
-    initial_autopilot_mode_ = autopilot_->getCurrentMode();
+    initial_autopilot_mode_ = autopilot_->getActiveMode();
     
     // Transition to arming
     transitionState(GoAroundIntegrationState::ARMING);
@@ -163,7 +164,7 @@ bool CoupledGoAroundAutopilotIntegration::isReadyForGoAround() const {
     }
     
     // Check autopilot is in valid mode
-    auto current_mode = autopilot_->getCurrentMode();
+    auto current_mode = autopilot_->getActiveMode();
     if (current_mode != AutopilotMode::APPROACH &&
         current_mode != AutopilotMode::APPROACH_LNAV &&
         current_mode != AutopilotMode::APPROACH_VNAV &&
@@ -313,7 +314,7 @@ void CoupledGoAroundAutopilotIntegration::updateTransitioningState(const Aircraf
         go_around_system_->deactivateGoAround();
         
         // Set target autopilot mode
-        autopilot_->setMode(target_post_go_around_mode_);
+        autopilot_->engageMode(target_post_go_around_mode_);
         
         transitionState(GoAroundIntegrationState::STANDBY);
     }
@@ -361,14 +362,14 @@ ControlCommands CoupledGoAroundAutopilotIntegration::blendCommands(
 
 StatusCode CoupledGoAroundAutopilotIntegration::coordinateAutopilotMode() {
     // Request mode change to GO_AROUND
-    auto status = autopilot_->requestModeChange(AutopilotMode::GO_AROUND);
+    auto status = autopilot_->engageMode(AutopilotMode::GO_AROUND);
     if (status != StatusCode::SUCCESS) {
         return status;
     }
     
     // Verify mode change occurred
     auto start_time = std::chrono::steady_clock::now();
-    while (autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND) {
+    while (autopilot_->getActiveMode() != AutopilotMode::GO_AROUND) {
         auto elapsed = std::chrono::steady_clock::now() - start_time;
         if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() > max_transition_time_) {
             return StatusCode::ERROR_TIMEOUT;
@@ -389,7 +390,7 @@ StatusCode CoupledGoAroundAutopilotIntegration::preparePostGoAroundTransition() 
     
     // Notify autopilot of pending transition
     if (transition_handler_) {
-        transition_handler_->prepareTransition(
+        transition_handler_->startTransition(
             AutopilotMode::GO_AROUND,
             target_post_go_around_mode_,
             current_state_.attitude
@@ -471,7 +472,7 @@ bool CoupledGoAroundAutopilotIntegration::monitorSystemHealth() const {
     }
     
     // Check autopilot
-    if (autopilot_ && !autopilot_->isHealthy()) {
+    if (autopilot_ && !autopilot_->isSystemHealthy()) {
         return false;
     }
     
@@ -517,11 +518,7 @@ void CoupledGoAroundAutopilotIntegration::handleSystemFailure() {
     current_blend_factor_ = 0.0;
     transitionState(GoAroundIntegrationState::DISENGAGED);
     
-    // Log failure
-    if (auto cert_mgr = go_around_system_->getCertificationManager()) {
-        cert_mgr->recordAnomaly("System health check failed", 
-                               CertificationManager::AnomalyCategory::SYSTEM);
-    }
+    Logger::warning("System health check failed");
 }
 
 bool CoupledGoAroundAutopilotIntegration::validateModeTransitionTiming() const {

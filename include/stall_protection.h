@@ -3,15 +3,17 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
-#include "warning_system.h"
 #include "flight_envelope_calculator.h"
-#include "stall_protection_metrics.h"
 #include "sensor_voting_algorithms.h"
 #include "sensor_redundancy.h"
 #include "sps_sensor_fusion_interface.h"
-#include "sps_flight_data_recorder_integration.h"
 #include "sps_deep_stall_threshold_specification.h"
 #include "bayesian_stall_confidence_model.h"
+#include "predictive_stall_detector.h"
+#include "actuator_interface.h"
+#include "stick_pusher_force_calibration.h"
+#include "warning_system.h"
+#include "stick_shaker.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -21,6 +23,10 @@
 #include <functional>
 
 namespace ap {
+
+// Forward declarations
+class AoAReductionTracker;
+class StallProtectionMetrics;
 
 // Type alias for sensor voting internal result type
 using SensorVotingResult = SensorVotingAlgorithms::VotingResult;
@@ -59,6 +65,15 @@ enum class ProtectionSystem {
     PITCH_PROTECTION = 4,     // Pitch Protection
     LOAD_FACTOR_PROTECTION = 5 // Load Factor Protection
 };
+
+} // namespace ap
+
+#include "stall_protection_metrics.h"
+#include "sps_flight_data_recorder_integration.h"
+
+namespace ap {
+
+class WarningSystem;
 
 /**
  * @brief Protection status information used for coordination between protection systems
@@ -1207,7 +1222,7 @@ public:
      */
     bool isBayesianLearningEnabled() const;
 
-private:
+protected:
     /**
      * @brief Calculate the stall AoA based on current flight conditions
      * @param state Current aircraft state
@@ -1344,7 +1359,7 @@ private:
     bool warnings_initialized_;
     
     // Stall detector
-    std::unique_ptr<class PredictiveStallDetector> stall_detector_;
+    std::unique_ptr<PredictiveStallDetector> stall_detector_;
     
     // Data fusion for prediction
     KalmanFilter* kalman_filter_;
@@ -1964,14 +1979,6 @@ std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& co
  * @brief Factory function to create predictive stall detector
  * @return Unique pointer to predictive stall detector
  */
-std::unique_ptr<class PredictiveStallDetector> createPredictiveStallDetector();
-
-/**
- * @brief Factory function to create stick shaker
- * @return Unique pointer to stick shaker
- */
-std::unique_ptr<class StickShaker> createStickShaker();
-
 /**
  * @brief Factory function to create stick pusher
  * @return Unique pointer to stick pusher

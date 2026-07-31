@@ -483,7 +483,7 @@ void ByzantineFaultTolerantVoter<T>::update_channel_health(
 
 template<typename T>
 void ByzantineFaultTolerantVoter<T>::update_metrics(
-    const ConsensusResult<T>& result, std::chrono::microseconds duration) {
+    ConsensusResult<T>& result, std::chrono::microseconds duration) {
     
     result.consensus_duration = duration;
     

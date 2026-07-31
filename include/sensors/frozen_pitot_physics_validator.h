@@ -1,5 +1,6 @@
 #pragma once
 #include "../ap_types.h"
+#include "pitot_static_interface.h"
 #include <vector>
 #include <cmath>
 
@@ -50,7 +51,8 @@ public:
         float max_mach = 0.82f;                // MMO
     };
 
-    FrozenPitotPhysicsValidator(const AircraftParameters& params = AircraftParameters());
+    FrozenPitotPhysicsValidator();
+    explicit FrozenPitotPhysicsValidator(const AircraftParameters& params);
 
     /**
      * @brief Validate flight parameters against physics constraints
@@ -59,7 +61,7 @@ public:
      * @param air_data Air data measurements to validate
      * @return ValidationResult indicating if physics constraints are satisfied
      */
-    ValidationResult validate(const AircraftState& state, const AirDataMeasurements& air_data);
+    ValidationResult validate(const ap::AircraftState& state, const AirDataMeasurements& air_data);
 
     /**
      * @brief Check for frozen pitot specific signatures
@@ -69,9 +71,18 @@ public:
      * - Energy balance is violated
      * - Lift/drag relationships become inconsistent
      */
-    bool checkFrozenPitotSignature(const AircraftState& state,
+    bool checkFrozenPitotSignature(const ap::AircraftState& state,
                                   const AirDataMeasurements& air_data,
                                   float& anomaly_score);
+
+    /**
+     * @brief Validate lift equation consistency
+     *
+     * Lift = 0.5 * rho * V^2 * S * CL = Weight (in level flight)
+     */
+    bool validateLiftEquation(const ap::AircraftState& state,
+                             const AirDataMeasurements& air_data,
+                             float& cl_calculated);
 
 private:
     AircraftParameters params_;
@@ -82,18 +93,9 @@ private:
      * Total energy = Kinetic Energy + Potential Energy
      * Should be conserved in steady flight (with thrust/drag balance)
      */
-    bool validateEnergyConservation(const AircraftState& state,
+    bool validateEnergyConservation(const ap::AircraftState& state,
                                    const AirDataMeasurements& air_data,
                                    float& error_magnitude);
-
-    /**
-     * @brief Validate lift equation consistency
-     *
-     * Lift = 0.5 * rho * V^2 * S * CL = Weight (in level flight)
-     */
-    bool validateLiftEquation(const AircraftState& state,
-                             const AirDataMeasurements& air_data,
-                             float& cl_calculated);
 
     /**
      * @brief Validate drag polar relationship
@@ -101,7 +103,7 @@ private:
      * CD = CD0 + k * CL^2
      * Thrust = Drag (in steady flight)
      */
-    bool validateDragPolar(const AircraftState& state,
+    bool validateDragPolar(const ap::AircraftState& state,
                           const AirDataMeasurements& air_data,
                           float cl_calculated);
 
@@ -111,7 +113,7 @@ private:
      * Power = Thrust * Velocity
      * Should follow expected curve for aircraft
      */
-    bool validatePowerRequired(const AircraftState& state,
+    bool validatePowerRequired(const ap::AircraftState& state,
                               const AirDataMeasurements& air_data);
 
     /**
@@ -178,7 +180,7 @@ public:
     /**
      * @brief Analyze trends over time to detect frozen pitot
      */
-    TrendResult analyzeTrends(const std::vector<AircraftState>& state_history,
+    TrendResult analyzeTrends(const std::vector<ap::AircraftState>& state_history,
                              const std::vector<AirDataMeasurements>& air_data_history);
 
     /**
@@ -198,7 +200,7 @@ private:
     /**
      * @brief Detect anomalous energy changes
      */
-    float detectEnergyAnomaly(const std::vector<AircraftState>& states,
+    float detectEnergyAnomaly(const std::vector<ap::AircraftState>& states,
                              const std::vector<AirDataMeasurements>& air_data) const;
 };
 

@@ -19,12 +19,20 @@ namespace certification {
  * @brief Coverage level classification per DO-178C
  */
 enum class CoverageLevel {
-    STATEMENT,          // Statement coverage
-    DECISION,           // Decision coverage (branch)
-    MCDC,              // Modified Condition/Decision Coverage
-    MULTIPLE_CONDITION, // Multiple condition coverage
-    PATH,              // Path coverage
-    DATA_FLOW          // Data flow coverage
+    STATEMENT,
+    DECISION,
+    MCDC,
+    MULTIPLE_CONDITION,
+    PATH,
+    DATA_FLOW
+};
+
+enum class CoverageFormat {
+    LCOV,
+    GCOV,
+    BULLSEYE,
+    VECTORCAST,
+    CUSTOM
 };
 
 /**
@@ -86,10 +94,13 @@ struct StructuralCoverageMetrics {
     std::map<std::string, double> coverage_by_component;
     std::map<std::string, double> coverage_by_file;
     
-    // DAL-specific compliance
-    bool meets_dal_a_requirements;
-    bool meets_dal_b_requirements;
-    bool meets_dal_c_requirements;
+    // DAL specific compliance
+    bool meets_dal_a_requirements = false;
+    bool meets_dal_b_requirements = false;
+    bool meets_dal_c_requirements = false;
+    bool dal_a_compliant = false;
+    bool dal_b_compliant = false;
+    bool dal_c_compliant = false;
 };
 
 /**
@@ -241,8 +252,22 @@ public:
      * @param format Export format (JSON, XML, CSV)
      * @return Status code
      */
-    StatusCode exportCoverageData(const std::string& export_file, 
+    StatusCode exportCoverageData(const std::string& export_file,
                                  const std::string& format = "JSON");
+
+    /**
+     * @brief Load coverage data from a directory in the specified format
+     * @param coverage_dir Coverage data directory
+     * @param format Coverage data format
+     * @return Status code
+     */
+    StatusCode loadCoverageData(const std::string& coverage_dir, CoverageFormat format);
+
+    /**
+     * @brief Analyze coverage and return overall metrics
+     * @return Overall coverage metrics
+     */
+    StructuralCoverageMetrics analyzeCoverage() const;
 
 private:
     // Internal data structures

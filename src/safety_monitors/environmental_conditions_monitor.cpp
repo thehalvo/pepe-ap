@@ -294,8 +294,8 @@ bool EnvironmentalConditionsMonitor::performBuiltInTest() {
 
 EnvironmentalFault EnvironmentalConditionsMonitor::checkTemperatureConditions(
     ZoneMonitorState& state, const EnvironmentalSensorData& data,
-    const TemperatureLimits& limits) {
-    
+    const EnvironmentalMonitorConfig::TemperatureLimits& limits) {
+
     double temp = state.filtered_temperature;
     double rate = data.temperature_rate;
     
@@ -536,8 +536,9 @@ void EnvironmentalConditionsMonitor::applyFiltering(
 }
 
 void EnvironmentalConditionsMonitor::logEnvironmentalEvent(
-    EnvironmentalZone zone, const std::string& event, const std::string& severity) {
-    // In real implementation, log to flight data recorder and maintenance systems
+    [[maybe_unused]] EnvironmentalZone zone,
+    [[maybe_unused]] const std::string& event,
+    [[maybe_unused]] const std::string& severity) {
 }
 
 void EnvironmentalConditionsMonitor::performFFT(

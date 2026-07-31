@@ -10,6 +10,11 @@
 
 namespace ap {
 
+// Default constructor
+FCCFMSNavigationInterface::FCCFMSNavigationInterface()
+    : FCCFMSNavigationInterface(Config{}) {
+}
+
 // Constructor
 FCCFMSNavigationInterface::FCCFMSNavigationInterface(const Config& config)
     : config_(config) {
@@ -123,7 +128,7 @@ StatusCode FCCFMSNavigationInterface::connectARINC429(
     if (!arinc429_interface->isInitialized()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                     "ARINC 429 interface not initialized");
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     arinc429_interface_ = arinc429_interface;
@@ -174,7 +179,7 @@ StatusCode FCCFMSNavigationInterface::processNavigationData(
         "Interface with FMS to receive flight plan and navigation data");
 
     if (!initialized_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     auto process_start = std::chrono::steady_clock::now();
@@ -656,7 +661,7 @@ bool FCCFMSNavigationInterface::isWaypointSequencingImminent(
 // Register ARINC 429 label handlers for FMS data
 StatusCode FCCFMSNavigationInterface::registerARINC429Handlers() {
     if (!arinc429_interface_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     using namespace avionics;
@@ -851,7 +856,7 @@ StatusCode FCCFMSNavigationInterface::updateLateralGuidanceFromFMS(
     const AircraftState& state) {
 
     if (!fms_interface_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Get lateral guidance from FMS
@@ -888,7 +893,7 @@ StatusCode FCCFMSNavigationInterface::updateVerticalGuidanceFromFMS(
     const AircraftState& state) {
 
     if (!fms_interface_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Get vertical guidance from FMS
@@ -931,7 +936,7 @@ StatusCode FCCFMSNavigationInterface::updateVerticalGuidanceFromFMS(
 // Update flight plan data from FMS interface
 StatusCode FCCFMSNavigationInterface::updateFlightPlanFromFMS() {
     if (!fms_interface_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Get flight plan from FMS
@@ -963,7 +968,7 @@ StatusCode FCCFMSNavigationInterface::updateFlightPlanFromFMS() {
 // Update waypoint cache from FMS interface
 StatusCode FCCFMSNavigationInterface::updateWaypointCache() {
     if (!fms_interface_) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Get flight plan from FMS

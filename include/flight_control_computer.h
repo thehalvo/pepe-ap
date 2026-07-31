@@ -9,7 +9,7 @@
 #include "fcc_control_law_bit.h"  // For DR-FCC-06 deep control law verification
 #include "actuator_deep_bit.h"  // For DR-FCC-06 deep actuator verification
 #include "fcc_safe_state.h"  // For SR-FCC-05 automatic safe state recovery
-#include "fep_safety_allocation.h"  // For DevelopmentAssuranceLevel [DR-FCC-04, CR-PT-05]
+#include "fep_safety_allocation.h"  // For DesignAssuranceLevel [DR-FCC-04, CR-PT-05]
 #include "jitter_analysis.h"
 #include "mode_transition_fdr_logger.h"  // For DR-AFDM-02 mode transition logging
 #include "sensor_reasonableness_bounds.h"
@@ -40,7 +40,7 @@ class CockpitDisplayStatusInterface;
 class PilotOverrideManager;
 class AutopilotFlightDirector;
 class FCCMemoryProtectionController;
-struct FlightPhaseChangeEvent;  // For FR-FCC-05 flight phase synchronization
+struct FlightPhaseChangeEvent;
 
 // Hardware status enumeration
 enum class HardwareStatus {
@@ -196,6 +196,8 @@ struct FCCModeTransitionMetrics {
  * DAL: A (catastrophic failure condition)
  */
 class FlightControlComputer {
+    friend class BITScheduler;
+
 public:
     /**
      * @brief Constructor
@@ -547,7 +549,7 @@ public:
      * @brief Get the last received flight phase change event
      * @return Last flight phase change event from AFD
      */
-    FlightPhaseChangeEvent getLastFlightPhaseEvent() const;
+    const FlightPhaseChangeEvent* getLastFlightPhaseEvent() const;
 
     /**
      * @brief Check if FCC flight phase is synchronized with AFD
@@ -1022,7 +1024,7 @@ public:
     struct FCCWCETReport {
         std::chrono::system_clock::time_point report_timestamp;
         std::string report_id;
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
 
         // Overall control loop WCET
         FCCWCETResult control_loop_wcet;
@@ -1185,7 +1187,7 @@ public:
     void registerWCETRequirement(
         const std::string& function_name,
         double max_time_ns,
-        DevelopmentAssuranceLevel dal = DevelopmentAssuranceLevel::DAL_A);
+        DAL dal = DAL::A);
 
     /**
      * @brief Get WCET analysis tools instance
@@ -1335,7 +1337,7 @@ private:
     std::chrono::steady_clock::time_point last_pilot_input_time_;
 
     // Flight phase synchronization with AFD [FR-FCC-05]
-    FlightPhaseChangeEvent last_flight_phase_event_;
+    std::unique_ptr<FlightPhaseChangeEvent> last_flight_phase_event_;
     bool flight_phase_synchronized_{false};
     uint64_t flight_phase_updates_received_{0};
     std::chrono::steady_clock::time_point last_flight_phase_sync_time_;

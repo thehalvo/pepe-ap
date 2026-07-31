@@ -63,7 +63,7 @@ std::vector<SystemArchitectureElement> ARP4754ASSAIntegration::getElementsByFunc
             try {
                 result.push_back(getArchitectureElement(element_id));
             } catch (const std::exception& e) {
-                Logger::warn("Element not found during function lookup: " + element_id);
+                Logger::warning("Element not found during function lookup: " + element_id);
             }
         }
     }
@@ -174,7 +174,9 @@ ConsistencyCheckResult ARP4754ASSAIntegration::checkDALAllocationConsistency() c
 
     // Check that no child element has lower DAL than parent
     for (const auto& element : architecture_elements_) {
-        for (const auto& dep_id : element_dependencies_[element.element_id]) {
+        auto deps_it = element_dependencies_.find(element.element_id);
+        if (deps_it == element_dependencies_.end()) continue;
+        for (const auto& dep_id : deps_it->second) {
             try {
                 auto dep_element = getArchitectureElement(dep_id);
                 if (!checkDALDowngrade(element, dep_element)) {
@@ -306,7 +308,7 @@ ConsistencyCheckResult ARP4754ASSAIntegration::checkRedundancyImplementation() c
     result.passed = true;
 
     // Check elements with high DAL for proper redundancy
-    auto dal_a_elements = getElementsByDAL(certification::DesignAssuranceLevel::A);
+    auto dal_a_elements = getElementsByDAL(certification::DesignAssuranceLevel::DAL_A);
 
     for (const auto& element : dal_a_elements) {
         if (!checkRedundancyRequirements(element)) {
@@ -565,11 +567,11 @@ bool ARP4754ASSAIntegration::generateSSAIntegrationReport(const std::string& out
     for (const auto& dal_count : metrics.elements_by_dal) {
         std::string dal_str;
         switch (dal_count.first) {
-            case certification::DesignAssuranceLevel::A: dal_str = "A"; break;
-            case certification::DesignAssuranceLevel::B: dal_str = "B"; break;
-            case certification::DesignAssuranceLevel::C: dal_str = "C"; break;
-            case certification::DesignAssuranceLevel::D: dal_str = "D"; break;
-            case certification::DesignAssuranceLevel::E: dal_str = "E"; break;
+            case certification::DesignAssuranceLevel::DAL_A: dal_str = "A"; break;
+            case certification::DesignAssuranceLevel::DAL_B: dal_str = "B"; break;
+            case certification::DesignAssuranceLevel::DAL_C: dal_str = "C"; break;
+            case certification::DesignAssuranceLevel::DAL_D: dal_str = "D"; break;
+            case certification::DesignAssuranceLevel::DAL_E: dal_str = "E"; break;
         }
         file << "  DAL " << dal_str << ": " << dal_count.second << "\n";
     }
@@ -701,11 +703,11 @@ bool ARP4754ASSAIntegration::generateArchitectureAllocationReport(const std::str
             for (const auto& element : elements) {
                 std::string dal_str;
                 switch (element.allocated_dal) {
-                    case certification::DesignAssuranceLevel::A: dal_str = "A"; break;
-                    case certification::DesignAssuranceLevel::B: dal_str = "B"; break;
-                    case certification::DesignAssuranceLevel::C: dal_str = "C"; break;
-                    case certification::DesignAssuranceLevel::D: dal_str = "D"; break;
-                    case certification::DesignAssuranceLevel::E: dal_str = "E"; break;
+                    case certification::DesignAssuranceLevel::DAL_A: dal_str = "A"; break;
+                    case certification::DesignAssuranceLevel::DAL_B: dal_str = "B"; break;
+                    case certification::DesignAssuranceLevel::DAL_C: dal_str = "C"; break;
+                    case certification::DesignAssuranceLevel::DAL_D: dal_str = "D"; break;
+                    case certification::DesignAssuranceLevel::DAL_E: dal_str = "E"; break;
                 }
                 file << "  - " << element.element_name << " (DAL " << dal_str << ")\n";
             }
@@ -722,11 +724,11 @@ bool ARP4754ASSAIntegration::generateArchitectureAllocationReport(const std::str
 
         std::string dal_str;
         switch (element.allocated_dal) {
-            case certification::DesignAssuranceLevel::A: dal_str = "A"; break;
-            case certification::DesignAssuranceLevel::B: dal_str = "B"; break;
-            case certification::DesignAssuranceLevel::C: dal_str = "C"; break;
-            case certification::DesignAssuranceLevel::D: dal_str = "D"; break;
-            case certification::DesignAssuranceLevel::E: dal_str = "E"; break;
+            case certification::DesignAssuranceLevel::DAL_A: dal_str = "A"; break;
+            case certification::DesignAssuranceLevel::DAL_B: dal_str = "B"; break;
+            case certification::DesignAssuranceLevel::DAL_C: dal_str = "C"; break;
+            case certification::DesignAssuranceLevel::DAL_D: dal_str = "D"; break;
+            case certification::DesignAssuranceLevel::DAL_E: dal_str = "E"; break;
         }
         file << "Allocated DAL: " << dal_str << "\n";
 
@@ -1175,7 +1177,7 @@ ARP4754ASSAIntegration::IntegrationMetrics ARP4754ASSAIntegration::calculateMetr
     // Calculate DAL allocation coverage
     int allocated_elements = 0;
     for (const auto& element : architecture_elements_) {
-        if (element.allocated_dal != certification::DesignAssuranceLevel::E) {
+        if (element.allocated_dal != certification::DesignAssuranceLevel::DAL_E) {
             allocated_elements++;
         }
         metrics.elements_by_dal[element.allocated_dal]++;
@@ -1281,7 +1283,7 @@ bool ARP4754ASSAIntegration::checkInterfaceCompatibility(const std::string& sour
 
 bool ARP4754ASSAIntegration::checkRedundancyRequirements(const SystemArchitectureElement& element) const {
     // DAL A elements should have redundancy
-    if (element.allocated_dal == certification::DesignAssuranceLevel::A) {
+    if (element.allocated_dal == certification::DesignAssuranceLevel::DAL_A) {
         // Check for redundant implementation
         auto elements_for_functions = getElementsByFunction(element.implements_functions[0]);
         return elements_for_functions.size() > 1;
@@ -1361,7 +1363,7 @@ std::unique_ptr<ARP4754ASSAIntegration> SSAIntegrationFactory::createFCCIntegrat
         "FCC-PRI",
         "Flight Control Computer - Primary",
         "hardware/software",
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         {"FC-001", "FC-002", "FC-003"}, // Function IDs
         {"FCC-001", "FCC-002"},         // Failure modes
         {"ADS", "INS", "ACTUATORS"},    // Interfaces
@@ -1373,7 +1375,7 @@ std::unique_ptr<ARP4754ASSAIntegration> SSAIntegrationFactory::createFCCIntegrat
         "FCC-SEC",
         "Flight Control Computer - Secondary",
         "hardware/software",
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         {"FC-001", "FC-002", "FC-003"},
         {"FCC-001", "FCC-002"},
         {"ADS", "INS", "ACTUATORS"},
@@ -1393,7 +1395,7 @@ void SSAIntegrationFactory::addStandardAutopilotArchitecture(ARP4754ASSAIntegrat
         "FCC-A",
         "Flight Control Computer Channel A",
         "hardware/software",
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         {"AP-CTRL", "FD-MODE", "ENV-MON"},
         {"FCC-FC-001", "FCC-FC-002"},
         {"SENSORS", "ACTUATORS", "FCC-B"},
@@ -1405,7 +1407,7 @@ void SSAIntegrationFactory::addStandardAutopilotArchitecture(ARP4754ASSAIntegrat
         "FCC-B",
         "Flight Control Computer Channel B",
         "hardware/software",
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         {"AP-CTRL", "FD-MODE", "ENV-MON"},
         {"FCC-FC-001", "FCC-FC-002"},
         {"SENSORS", "ACTUATORS", "FCC-A"},
@@ -1418,7 +1420,7 @@ void SSAIntegrationFactory::addStandardAutopilotArchitecture(ARP4754ASSAIntegrat
         "FEP-MOD",
         "Flight Envelope Protection Module",
         "software",
-        certification::DesignAssuranceLevel::A,
+        certification::DesignAssuranceLevel::DAL_A,
         {"FEP-PROT", "STALL-PROT"},
         {"FEP-FC-001", "FEP-FC-002"},
         {"SENSORS", "FCC-A", "FCC-B"},
@@ -1431,7 +1433,7 @@ void SSAIntegrationFactory::addStandardAutopilotArchitecture(ARP4754ASSAIntegrat
         "SENSOR-IF",
         "Sensor Interface Unit",
         "hardware/software",
-        certification::DesignAssuranceLevel::B,
+        certification::DesignAssuranceLevel::DAL_B,
         {"SENSOR-MON", "DATA-FUSION"},
         {"SEN-FC-001"},
         {"ADS", "INS", "AOA", "FCC-A", "FCC-B"},

@@ -23,12 +23,12 @@ StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
 
     // Check if mode is valid for current flight phase
     if (!isModeValidForPhase(mode, flight_phase_context_.current_phase)) {
-        return StatusCode::INVALID_STATE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Check if transition is valid from current mode
     if (!isTransitionValid(active_mode_, mode)) {
-        return StatusCode::INVALID_TRANSITION;
+        return StatusCode::INVALID_MODE;
     }
 
     // Set up pending mode request
@@ -57,7 +57,7 @@ StatusCode AutopilotFlightDirector::processPendingModeRequests() {
         // Log timing violation
         timing_metrics_["mode_engagement_timeout_count"] += 1.0;
 
-        return StatusCode::TIMEOUT;
+        return StatusCode::ERROR_TIMEOUT;
     }
 
     AutopilotMode requested_mode = pending_mode_request_.requested_mode;
@@ -264,7 +264,7 @@ StatusCode AutopilotFlightDirector::validateModeCommandIntegrity(
     // Approximate AoA prediction (simplified)
     double lift_coefficient_change = command.pitch_angle_command * 0.1;
     command_integrity_status_.predicted_aoa =
-        current_state.aoa + lift_coefficient_change;
+        current_state.angle_of_attack + lift_coefficient_change;
 
     const double MAX_AOA = 15.0; // Simplified max AoA
     command_integrity_status_.aoa_margin = MAX_AOA - command_integrity_status_.predicted_aoa;
@@ -311,7 +311,7 @@ StatusCode AutopilotFlightDirector::processTimingEnforcement() {
 
     // Update overall timing compliance metrics
     bool timing_compliant =
-        (mode_status != StatusCode::TIMEOUT) &&
+        (mode_status != StatusCode::ERROR_TIMEOUT) &&
         (annunciation_status == StatusCode::OK) &&
         !annunciation_manager_->hasTimingViolations();
 
@@ -422,15 +422,15 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
 void AutopilotFlightDirector::initializeFlightPhaseTransitions() {
     // Initialize valid flight phase transitions per requirements
 
-    // Ground to Takeoff
+    // Taxi to Takeoff Roll
     valid_flight_phase_transitions_.push_back({
-        FlightPhase::GROUND, FlightPhase::TAKEOFF, true, false,
+        FlightPhase::TAXI, FlightPhase::TAKEOFF_ROLL, true, false,
         "Throttles advanced for takeoff", 0, 100, 50, 200
     });
 
-    // Takeoff to Climb
+    // Takeoff Roll to Initial Climb
     valid_flight_phase_transitions_.push_back({
-        FlightPhase::TAKEOFF, FlightPhase::CLIMB, true, false,
+        FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB, true, false,
         "Positive rate of climb and gear up", 50, 10000, 120, 250
     });
 
@@ -458,19 +458,19 @@ void AutopilotFlightDirector::initializeFlightPhaseTransitions() {
         "Runway in sight and landing clearance", 0, 2000, 100, 180
     });
 
-    // Any phase to Go-Around (except ground)
-    for (auto phase : {FlightPhase::TAKEOFF, FlightPhase::CLIMB, FlightPhase::CRUISE,
-                      FlightPhase::DESCENT, FlightPhase::APPROACH, FlightPhase::LANDING}) {
+    // Any phase can transition to Emergency mode
+    for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB, FlightPhase::CLIMB,
+                      FlightPhase::CRUISE, FlightPhase::DESCENT, FlightPhase::APPROACH, FlightPhase::LANDING}) {
         valid_flight_phase_transitions_.push_back({
-            phase, FlightPhase::GO_AROUND, true, true,
-            "Go-around initiated", 0, 50000, 100, 500
+            phase, FlightPhase::EMERGENCY, true, true,
+            "Emergency or go around initiated", 0, 50000, 100, 500
         });
     }
 
-    // Go-Around to Climb
+    // Emergency to Initial Climb (for go around recovery)
     valid_flight_phase_transitions_.push_back({
-        FlightPhase::GO_AROUND, FlightPhase::CLIMB, true, false,
-        "Go-around complete, climbing", 500, 10000, 120, 250
+        FlightPhase::EMERGENCY, FlightPhase::INITIAL_CLIMB, true, false,
+        "Go around complete, climbing", 500, 10000, 120, 250
     });
 }
 

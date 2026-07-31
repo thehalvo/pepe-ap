@@ -267,8 +267,8 @@ ActuatorFault ActuatorHealthMonitor::checkMechanicalHealth(
 }
 
 ActuatorFault ActuatorHealthMonitor::checkThermalHealth(
-    ActuatorMonitorState& state, const ActuatorHealthMetrics& metrics) {
-    
+    ActuatorMonitorState& state, [[maybe_unused]] const ActuatorHealthMetrics& metrics) {
+
     if (state.filtered_temperature > config_.temperature_limit) {
         auto duration = std::chrono::steady_clock::now() - state.overtemp_start_time;
         if (duration > std::chrono::seconds(10)) {
@@ -454,8 +454,9 @@ double ActuatorHealthMonitor::applyLowPassFilter(
 }
 
 void ActuatorHealthMonitor::logHealthEvent(
-    ActuatorType type, const std::string& event, const std::string& severity) {
-    // In real implementation, log to flight data recorder and maintenance systems
+    [[maybe_unused]] ActuatorType type,
+    [[maybe_unused]] const std::string& event,
+    [[maybe_unused]] const std::string& severity) {
 }
 
 bool ActuatorHealthMonitor::checkActuatorPairing(

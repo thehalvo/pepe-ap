@@ -263,6 +263,13 @@ private:
      */
     void synchronizationThread();
 
+    /**
+     * @brief Convert channel status to string representation
+     * @param status Channel status enum value
+     * @return String representation of the status
+     */
+    std::string channelStatusToString(ChannelStatus status) const;
+
     // Configuration
     DualRedundantConfig config_;
 

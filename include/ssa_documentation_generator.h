@@ -37,7 +37,7 @@ public:
     SSADocumentationGenerator(
         std::shared_ptr<SystemSafetyAssessment> ssa,
         std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper = nullptr,
-        std::shared_ptr<CatastrophicDefectTracker> defect_tracker = nullptr);
+        std::shared_ptr<autopilot::safety::CatastrophicDefectTracker> defect_tracker = nullptr);
     
     ~SSADocumentationGenerator();
     
@@ -173,7 +173,7 @@ public:
 private:
     std::shared_ptr<SystemSafetyAssessment> ssa_;
     std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper_;
-    std::shared_ptr<CatastrophicDefectTracker> defect_tracker_;
+    std::shared_ptr<autopilot::safety::CatastrophicDefectTracker> defect_tracker_;
     
     // Document configuration
     std::string document_id_;

@@ -28,8 +28,8 @@ private:
     std::vector<StatusCallback> status_callbacks_;
     std::vector<FaultCallback> fault_callbacks_;
     
-    std::mt19937 rng_{std::random_device{}()};
-    std::normal_distribution<float> noise_{0.0f, 0.1f};
+    mutable std::mt19937 rng_{std::random_device{}()};
+    mutable std::normal_distribution<float> noise_{0.0f, 0.1f};
     
     void updateEngineModel() {
         auto now = std::chrono::steady_clock::now();
@@ -152,8 +152,8 @@ public:
     ThrustLeverPosition getThrustLeverPosition() const override {
         ThrustLeverPosition pos = lever_position_;
         pos.angle_deg = last_command_.thrust_command_percent * 0.9f - 10.0f;
-        pos.resolver_1_deg = pos.angle_deg + noise_(const_cast<FADECSimulation*>(this)->rng_) * 0.1f;
-        pos.resolver_2_deg = pos.angle_deg + noise_(const_cast<FADECSimulation*>(this)->rng_) * 0.1f;
+        pos.resolver_1_deg = pos.angle_deg + noise_(rng_) * 0.1f;
+        pos.resolver_2_deg = pos.angle_deg + noise_(rng_) * 0.1f;
         pos.data_valid = true;
         pos.timestamp = std::chrono::steady_clock::now();
         return pos;

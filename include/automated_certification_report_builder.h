@@ -23,21 +23,25 @@
 #ifndef AUTOMATED_CERTIFICATION_REPORT_BUILDER_H
 #define AUTOMATED_CERTIFICATION_REPORT_BUILDER_H
 
-#include <string>
-#include <vector>
+#include <chrono>
 #include <map>
 #include <memory>
-#include <chrono>
+#include <string>
+#include <thread>
+#include <vector>
 #include <functional>
 #include "ap_types.h"
 #include "certification.h"
-#include "coverage_rtm_integration.h"
-#include "automated_coverage_report_generator.h"
 #include "issue_anomaly_tracker.h"
 #include "system_safety_assessment.h"
 
 namespace ap {
 namespace certification {
+
+class AutomatedCoverageReportGenerator;
+class CoverageRTMIntegration;
+
+using ap::safety::SystemSafetyAssessment;
 
 /**
  * @brief DO-178C document types
@@ -90,22 +94,11 @@ struct CertificationPackageConfig {
     bool perform_completeness_check = true;
     bool validate_traceability = true;
     bool check_open_issues = true;
+
+    // Timestamp for report generation
+    std::time_t generation_time = std::time(nullptr);
 };
 
-/**
- * @brief Certification evidence item
- */
-struct CertificationEvidence {
-    std::string evidence_id;
-    std::string evidence_type;  // test_result, review_record, analysis_report
-    std::string description;
-    std::string file_path;
-    std::string referenced_requirement;
-    std::string referenced_objective;  // DO-178C objective
-    TimePoint creation_date;
-    std::string author;
-    bool approved = false;
-};
 
 /**
  * @brief Certification report section

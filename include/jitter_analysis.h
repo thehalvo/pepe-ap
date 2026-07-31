@@ -155,7 +155,7 @@ public:
     bool registerControlLoop(const std::string& name, 
                             double nominal_period_ns,
                             double jitter_threshold_ns,
-                            DevelopmentAssuranceLevel dal);
+                            DesignAssuranceLevel dal);
     
     /**
      * @brief Record cycle start time for jitter calculation
@@ -335,7 +335,7 @@ private:
         double nominal_period_ns;
         double jitter_threshold_ns;
         double critical_threshold_ns;
-        DevelopmentAssuranceLevel dal;
+        DesignAssuranceLevel dal;
         JitterCompensationMethod compensation_method;
         std::chrono::high_resolution_clock::time_point last_cycle_time;
         std::chrono::high_resolution_clock::time_point expected_next_cycle_time;

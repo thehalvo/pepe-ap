@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "certification.h"
+#include "automated_certification_report_builder.h"
 #include <chrono>
 #include <deque>
 #include <mutex>
@@ -238,7 +239,7 @@ private:
      * @brief Generate certification evidence
      * @return Certification evidence structure
      */
-    CertificationEvidence generateCertificationEvidence() const;
+    certification::CertificationEvidence generateCertificationEvidence() const;
 
     /**
      * @brief Get stage name from measurement points

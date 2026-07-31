@@ -14,7 +14,7 @@ namespace ap {
 
 FEPEnhancedIntegration::FEPEnhancedIntegration(
     std::shared_ptr<FlightEnvelopeProtection> fep,
-    std::shared_ptr<HazardAnalysisMapper> hazard_mapper,
+    std::shared_ptr<autopilot::safety::HazardAnalysisMapper> hazard_mapper,
     std::shared_ptr<safety::SystemSafetyAssessment> ssa,
     const AircraftConfiguration& config)
     : fep_(fep),
@@ -27,59 +27,59 @@ FEPEnhancedIntegration::FEPEnhancedIntegration(
     aoa_validator_ = std::make_unique<FEPAoAAccuracyValidator>(config);
     vmo_verifier_ = std::make_unique<FEPVMOMarginVerifier>(config);
     pitch_calculator_ = std::make_unique<FEPOverspeedPitchCalculator>(config);
-    fep_hazard_mapper_ = std::make_unique<FEPHazardMapper>(hazard_mapper, fep);
+    fep_hazard_mapper_ = std::make_shared<FEPHazardMapper>(hazard_mapper, fep);
     arp4754a_mapper_ = std::make_unique<FEP_ARP4754A_Mapping>(fep_hazard_mapper_, hazard_mapper, ssa);
 }
 
 StatusCode FEPEnhancedIntegration::initialize() {
-    LOG_INFO("Initializing FEP Enhanced Integration");
-    
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Initializing FEP Integration");
+
     // Initialize all components
     StatusCode status = aoa_validator_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize AoA validator");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to initialize AoA validator");
         return status;
     }
-    
+
     status = vmo_verifier_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize VMO verifier");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to initialize VMO verifier");
         return status;
     }
-    
+
     status = pitch_calculator_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize pitch calculator");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to initialize pitch calculator");
         return status;
     }
-    
+
     status = fep_hazard_mapper_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize hazard mapper");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to initialize hazard mapper");
         return status;
     }
 
     status = arp4754a_mapper_->initialize();
     if (status != StatusCode::OK) {
-        LOG_ERROR("Failed to initialize ARP4754A mapper");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to initialize ARP4754A mapper");
         return status;
     }
 
     // Verify VMO margin configuration
     double vmo_margin = aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
     if (!vmo_verifier_->verifyMarginConfiguration(vmo_margin)) {
-        LOG_WARNING("VMO margin configuration does not meet requirements");
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "VMO margin configuration does not meet requirements");
     }
-    
+
     // Register FEP coordination callback
     fep_->registerCoordinationCallback(
         [this](const ProtectionStatus& status) {
             handleProtectionStatusUpdate(status);
         });
-    
+
     integration_active_ = true;
-    
-    LOG_INFO("FEP Enhanced Integration initialized successfully");
+
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "FEP Integration initialized successfully");
     return StatusCode::OK;
 }
 
@@ -115,7 +115,9 @@ EnhancedProtectionResult FEPEnhancedIntegration::processWithEnhancedProtection(
             result.overspeed_nose_up_applied = true;
             result.overspeed_pitch_command = pitch_result.pitch_command;
             
-            LOG_INFO("Applied formal overspeed nose-up command: " << pitch_result.pitch_command);
+            AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                        "Applied formal overspeed nose up command: " +
+                        std::to_string(pitch_result.pitch_command));
         }
     }
     
@@ -145,7 +147,9 @@ EnhancedProtectionResult FEPEnhancedIntegration::processWithEnhancedProtection(
         result.aoa_control_error = aoa_result.aoa_error;
         
         if (!aoa_result.meets_requirement) {
-            LOG_WARNING("AoA control accuracy violation: " << aoa_result.aoa_error << "°");
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                           "AoA control accuracy violation: " +
+                           std::to_string(aoa_result.aoa_error) + " degrees");
         }
     }
     
@@ -162,14 +166,14 @@ EnhancedProtectionResult FEPEnhancedIntegration::processWithEnhancedProtection(
 
 bool FEPEnhancedIntegration::isProtectionApplied(
     const ControlCommands& original,
-    const ControlCommands& protected) {
-    
+    const ControlCommands& protected_cmds) {
+
     const double threshold = 0.001;
-    
-    return (std::abs(original.elevator - protected.elevator) > threshold) ||
-           (std::abs(original.aileron - protected.aileron) > threshold) ||
-           (std::abs(original.rudder - protected.rudder) > threshold) ||
-           (std::abs(original.throttle - protected.throttle) > threshold);
+
+    return (std::abs(original.elevator - protected_cmds.elevator) > threshold) ||
+           (std::abs(original.aileron - protected_cmds.aileron) > threshold) ||
+           (std::abs(original.rudder - protected_cmds.rudder) > threshold) ||
+           (std::abs(original.throttle - protected_cmds.throttle) > threshold);
 }
 
 void FEPEnhancedIntegration::verifyHazardMitigation(
@@ -227,65 +231,67 @@ void FEPEnhancedIntegration::verifyHazardMitigation(
 
 void FEPEnhancedIntegration::handleProtectionStatusUpdate(const ProtectionStatus& status) {
     // Log protection status changes
-    LOG_INFO("FEP Protection status update: " << protectionSystemToString(status.system)
-             << " - Active: " << status.active
-             << " - Priority: " << static_cast<int>(status.priority));
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "FEP Protection status update: " + protectionSystemToString(status.system) +
+                " Active: " + (status.active ? "true" : "false") +
+                " Priority: " + std::to_string(static_cast<int>(status.priority)));
 }
 
 bool FEPEnhancedIntegration::generateCertificationPackage(const std::string& output_dir) {
-    LOG_INFO("Generating FEP certification package in " << output_dir);
-    
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Generating FEP certification package in " + output_dir);
+
     bool success = true;
-    
+
     // Generate AoA accuracy report
     std::string aoa_report = output_dir + "/fep_aoa_accuracy_certification.txt";
     if (!aoa_validator_->generateCertificationReport(aoa_report)) {
-        LOG_ERROR("Failed to generate AoA accuracy report");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to generate AoA accuracy report");
         success = false;
     }
-    
+
     // Generate VMO margin report
     std::string vmo_report = output_dir + "/fep_vmo_margin_certification.txt";
     if (!vmo_verifier_->generateCertificationReport(vmo_report)) {
-        LOG_ERROR("Failed to generate VMO margin report");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to generate VMO margin report");
         success = false;
     }
-    
+
     // Generate pitch command design report
     std::string pitch_report = output_dir + "/fep_overspeed_pitch_design.txt";
     if (!pitch_calculator_->generateDesignReport(pitch_report)) {
-        LOG_ERROR("Failed to generate pitch command design report");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to generate pitch command design report");
         success = false;
     }
-    
+
     // Generate hazard mapping report
     std::string hazard_report = output_dir + "/fep_hazard_mapping_report.txt";
     if (!fep_hazard_mapper_->generateHazardMappingReport(hazard_report)) {
-        LOG_ERROR("Failed to generate hazard mapping report");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to generate hazard mapping report");
         success = false;
     }
 
     // Generate ARP4754A compliance report
     std::string arp4754a_report = output_dir + "/fep_arp4754a_compliance_report.txt";
     if (!arp4754a_mapper_->generateARP4754AComplianceReport(arp4754a_report)) {
-        LOG_ERROR("Failed to generate ARP4754A compliance report");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to generate ARP4754A compliance report");
         success = false;
     }
 
     // Generate system integration report
     std::string integration_report = output_dir + "/fep_system_integration_report.txt";
     if (!arp4754a_mapper_->generateSystemIntegrationReport(integration_report)) {
-        LOG_ERROR("Failed to generate system integration report");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to generate system integration report");
         success = false;
     }
 
     // Generate summary report
     std::string summary_report = output_dir + "/fep_certification_summary.txt";
     if (!generateSummaryReport(summary_report)) {
-        LOG_ERROR("Failed to generate summary report");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to generate summary report");
         success = false;
     }
-    
+
     return success;
 }
 
@@ -366,14 +372,12 @@ bool FEPEnhancedIntegration::generateSummaryReport(const std::string& filepath) 
 
 std::string FEPEnhancedIntegration::protectionSystemToString(ProtectionSystem system) {
     switch (system) {
+        case ProtectionSystem::NONE: return "None";
         case ProtectionSystem::STALL_PROTECTION: return "Stall Protection";
         case ProtectionSystem::OVERSPEED_PROTECTION: return "Overspeed Protection";
         case ProtectionSystem::BANK_ANGLE_PROTECTION: return "Bank Angle Protection";
         case ProtectionSystem::PITCH_PROTECTION: return "Pitch Protection";
         case ProtectionSystem::LOAD_FACTOR_PROTECTION: return "Load Factor Protection";
-        case ProtectionSystem::WINDSHEAR_PROTECTION: return "Windshear Protection";
-        case ProtectionSystem::GPWS: return "GPWS";
-        case ProtectionSystem::TCAS: return "TCAS";
         default: return "Unknown";
     }
 }

@@ -2,7 +2,7 @@
 #define AFD_SPS_COORDINATOR_H
 
 #include "cross_system_coordination_framework.h"
-#include "autopilot_flight_director_mode_manager.h"
+#include "autopilot_flight_director.h"
 #include "stall_protection.h"
 #include <memory>
 #include <chrono>

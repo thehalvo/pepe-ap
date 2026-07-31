@@ -5,12 +5,12 @@
 #include "aircraft_configuration.h"
 #include "pilot_override_manager.h"
 #include "mode_reversion_manager.h"
-#include "certification_test_mode_manager.h"
 #include "fms_autopilot_integration.h"
 #include "autopilot_mode_conflict_detector.h"
 #include "afdm_sensor_input_validator.h"
 #include "mode_engagement_interlock.h"
 #include "flight_phase_state_machine.h"
+#include "aural_alert_system.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -30,7 +30,9 @@ namespace ap {
 
 // Forward declarations
 class ModeTransitionHandler;
+class ModeAnnunciationManager;
 class AuralAlertSystem;
+class FlightControlComputer;
 class AuralAlertTimingValidator;
 class WarningSystem;
 class VNAVPathFollowing;
@@ -38,6 +40,9 @@ class VNAVAutopilotIntegration;
 class SmoothControlLawHandoverValidator;
 class AFD_ARINC653_PartitionAdapter;
 class WindshearEscapeGuidance;
+class CertificationTestModeManager;
+enum class CertificationTestType : uint8_t;
+struct CertificationTestResult;
 struct AttitudeDeviationData;
 struct HandoverValidationMetrics;
 struct HandoverValidationConfig;
@@ -62,6 +67,17 @@ enum class FunctionIsolationLevel : uint8_t {
     MISSION_CRITICAL = 2,       // Mission-critical functions (navigation, guidance)
     OPERATIONAL = 3,            // Operational functions (annunciation, monitoring)
     ANCILLARY = 4              // Ancillary functions (diagnostics, maintenance)
+};
+
+/**
+ * @brief Partition access privilege levels per DO-178C Section 3.3
+ */
+enum class PartitionPrivilege : uint8_t {
+    CRITICAL_CONTROL = 0,     // Full access to flight-critical functions
+    SAFETY_MONITOR = 1,       // Read-only access to safety-critical data
+    SYSTEM_MONITOR = 2,       // Access to system status data only
+    USER_INTERFACE = 3,       // Display and annunciation access only
+    RESTRICTED = 4            // No access to safety-critical functions
 };
 
 /**
@@ -106,17 +122,6 @@ struct InterferenceDetectionMetrics {
     std::chrono::steady_clock::time_point last_violation_time;
     std::vector<std::string> violation_log;
     double violation_rate_per_hour;
-};
-
-/**
- * @brief Partition access privilege levels per DO-178C Section 3.3
- */
-enum class PartitionPrivilege : uint8_t {
-    CRITICAL_CONTROL = 0,     // Full access to flight-critical functions
-    SAFETY_MONITOR = 1,       // Read-only access to safety-critical data
-    SYSTEM_MONITOR = 2,       // Access to system status data only
-    USER_INTERFACE = 3,       // Display and annunciation access only
-    RESTRICTED = 4            // No access to safety-critical functions
 };
 
 /**
@@ -217,6 +222,33 @@ struct ModeTransition {
     bool is_valid;
     std::string condition_description;
     FlightPhase valid_phase;    // Flight phase where this transition is valid
+};
+
+/**
+ * @brief Current autopilot state for MCP and display coordination
+ */
+struct AutopilotState {
+    AutopilotMode current_mode = AutopilotMode::NONE;
+    AutopilotMode vertical_mode = AutopilotMode::NONE;
+    AutopilotMode lateral_mode = AutopilotMode::NONE;
+    double altitude = 0.0;
+    double target_altitude = 0.0;
+    double selected_altitude = 0.0;
+    double heading = 0.0;
+    double target_heading = 0.0;
+    double selected_heading = 0.0;
+    double vertical_speed = 0.0;
+    double target_vertical_speed = 0.0;
+    double selected_vertical_speed = 0.0;
+    double airspeed = 0.0;
+    double speed = 0.0;
+    double target_airspeed = 0.0;
+    double target_speed = 0.0;
+    double selected_speed = 0.0;
+    bool engaged = false;
+    bool fd_active = false;
+    bool flight_director_on = false;
+    bool at_active = false;
 };
 
 /**
@@ -378,27 +410,6 @@ struct AltitudeCaptureState {
         altitude_at_capture_start = 0.0;
         is_climbing = true;
     }
-};
-
-/**
- * @brief Annunciation type for different display types
- */
-enum class AnnunciationType {
-    VISUAL_DISPLAY,      // Cockpit display annunciation
-    AURAL_ALERT,         // Audio alert/chime
-    STATUS_LIGHT,        // Status indicator light
-    TEXT_MESSAGE         // Text message on display
-};
-
-/**
- * @brief Priority levels for annunciations following DO-178C guidelines
- */
-enum class AnnunciationPriority {
-    CRITICAL,            // Critical safety alerts (immediate display required)
-    WARNING,             // Warning level (high priority)
-    CAUTION,             // Caution level (medium priority)
-    ADVISORY,            // Advisory/informational (low priority)
-    STATUS              // Status information (lowest priority)
 };
 
 /**
@@ -736,6 +747,68 @@ private:
     std::map<uint32_t, std::chrono::steady_clock::time_point> emergency_override_timestamps_;
 };
 
+template<typename Func>
+StatusCode LogicalPartitionManager::executeInPartition(uint32_t partition_id,
+                                                       PartitionPrivilege required_privilege,
+                                                       Func&& function) {
+    std::lock_guard<std::mutex> lock(partition_mutex_);
+
+    auto it = partitions_.find(partition_id);
+    if (it == partitions_.end()) {
+        return StatusCode::ERROR_NOT_FOUND;
+    }
+
+    PartitionContext& context = it->second;
+
+    if (!context.is_healthy) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    if (context.current_privilege > required_privilege) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+
+    PartitionContext* previous_context = current_partition_context_;
+    current_partition_context_ = &context;
+
+    auto start_time = std::chrono::steady_clock::now();
+    context.execution_thread_id = std::this_thread::get_id();
+    context.last_execution_time = start_time;
+    context.total_execution_cycles++;
+
+    StatusCode result = StatusCode::OK;
+
+    try {
+        result = function();
+
+        auto end_time = std::chrono::steady_clock::now();
+        auto execution_time = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
+        context.total_cpu_time_us += execution_time.count();
+
+        if (execution_time > context.resource_limits.max_execution_time) {
+            context.resource_violation = true;
+            context.violation_reason = "Execution time exceeded: " + std::to_string(execution_time.count()) + "us";
+            handleResourceViolation(partition_id, "EXECUTION_TIME_VIOLATION");
+        }
+
+        if (context.total_cpu_time_us > context.resource_limits.max_cpu_time_us) {
+            context.resource_violation = true;
+            context.violation_reason = "CPU time budget exceeded";
+            handleResourceViolation(partition_id, "CPU_TIME_VIOLATION");
+        }
+
+    } catch (const std::exception& e) {
+        result = StatusCode::ERROR_GENERAL;
+        context.resource_violation = true;
+        context.violation_reason = "Exception during execution: " + std::string(e.what());
+        handleResourceViolation(partition_id, "EXCEPTION_VIOLATION");
+    }
+
+    current_partition_context_ = previous_context;
+
+    return result;
+}
+
 /**
  * @brief Autopilot Flight Director and Mode Manager with Flight Phase State Machine
  * 
@@ -942,12 +1015,31 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode disengageAll();
-    
+
     /**
      * @brief Disengage autopilot (alias for disengageAll)
      * @return Status code indicating success or failure
      */
     StatusCode disengageAutopilot() { return disengageAll(); }
+
+    /**
+     * @brief Disengage autopilot (alias for disengageAll)
+     * @return Status code indicating success or failure
+     */
+    StatusCode disengage() { return disengageAll(); }
+
+    /**
+     * @brief Engage autopilot (engages current mode)
+     * @return Status code indicating success or failure
+     */
+    StatusCode engage();
+
+    /**
+     * @brief Select a mode for engagement
+     * @param mode Mode to select
+     * @return Status code indicating success or failure
+     */
+    StatusCode selectMode(AutopilotMode mode) { return engageMode(mode); }
     
     /**
      * @brief Check if a specific mode is active
@@ -1024,8 +1116,13 @@ public:
      * @return Map of timing metrics for validation
      */
     std::map<std::string, double> getTimingMetrics() const;
-    
+
     /**
+     * @brief Get current autopilot state for MCP and display coordination
+     * @return Current autopilot state
+     */
+    AutopilotState getCurrentState() const;
+
     /**
      * @brief Generate autopilot control commands with graceful override handling
      *
@@ -1366,7 +1463,7 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode initializeFMSIntegration(std::shared_ptr<FMSInterface> fms_interface,
-                                       std::shared_ptr<NavigationDatabase> nav_database);
+                                       std::shared_ptr<NavigationDatabaseManager> nav_database);
     
     /**
      * @brief Update FMS guidance for LNAV/VNAV modes
@@ -2172,7 +2269,7 @@ private:
     
     // Warning and alert systems
     std::shared_ptr<WarningSystem> warning_system_;
-    std::unique_ptr<AuralAlertSystem> aural_alert_system_;
+    std::shared_ptr<AuralAlertSystem> aural_alert_system_;
     std::unique_ptr<AuralAlertTimingValidator> aural_timing_validator_;
     
     // Timing metrics for certification
@@ -2332,8 +2429,7 @@ public:
      * @brief Constructor
      */
     ModeAnnunciationManager();
-    
-    ~ModeAnnunciationManager() = default;
+    ~ModeAnnunciationManager();
     
     /**
      * @brief Initialize the annunciation manager with mode-specific configurations
@@ -2427,6 +2523,25 @@ public:
      * @return True if compliant, false otherwise
      */
     bool meetsDoTimingRequirements() const;
+
+    /**
+     * @brief Add a text annunciation to the display
+     * @param message The message to display
+     * @param type Annunciation type
+     * @param priority Priority level
+     * @param requires_ack Whether acknowledgment is required
+     * @return Status code indicating success or failure
+     */
+    StatusCode addAnnunciation(const std::string& message, AnnunciationType type,
+                              AnnunciationPriority priority, bool requires_ack = false);
+
+    /**
+     * @brief Update mode annunciation based on autopilot state
+     * @param mode The mode that changed
+     * @param state Current autopilot state
+     * @return Status code indicating success or failure
+     */
+    StatusCode updateModeAnnunciation(AutopilotMode mode, const AutopilotState& state);
 
 private:
     /**
