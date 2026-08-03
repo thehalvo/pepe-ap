@@ -246,6 +246,11 @@ private:
      * @brief Initialize default transition limits
      */
     void initializeDefaultLimits();
+    StatusCode completeTransitionUnlocked();
+    ModeTransitionLimits getTransitionLimitsUnlocked(
+        AutopilotMode from_mode,
+        AutopilotMode to_mode) const;
+    void resetUnlocked();
     
     /**
      * @brief Calculate transition profile (S-curve)

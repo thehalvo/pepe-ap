@@ -784,6 +784,8 @@ private:
     // Configuration
     ADCDriverConfig config_;
     std::vector<ADCChannelConfig> channel_configs_;
+    std::vector<float> conversion_range_min_v_;
+    std::vector<float> conversion_range_max_v_;
     std::vector<uint8_t> scan_sequence_;
 
     // State
@@ -875,6 +877,11 @@ private:
      * @brief Execute noise measurement test
      */
     bool testNoise(float& noise_rms_lsb);
+
+    HALResult getVoltageRangeUnlocked(uint8_t channel_id, float& min_v, float& max_v) const;
+    HALResult executePowerOnSelfTestUnlocked(ADCSelfTestResult& result);
+    HALResult performAutoCalibrationUnlocked();
+    void resetPerformanceStatsUnlocked();
 };
 
 /**

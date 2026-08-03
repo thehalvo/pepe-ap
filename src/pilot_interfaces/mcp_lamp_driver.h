@@ -403,6 +403,7 @@ private:
     MCPLampDriverConfig config_;
 
     // State
+    mutable std::mutex initialization_mutex_;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> lamp_test_active_{false};
 

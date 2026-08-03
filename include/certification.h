@@ -37,6 +37,22 @@ enum class CertificationLevel {
     DAL_E       // No safety effect
 };
 
+enum class CertificationEvent {
+    SYSTEM_INITIALIZED,
+    SYSTEM_SHUTDOWN,
+    TEST_PASSED,
+    TEST_FAILED,
+    CLEARANCE_RECEIVED,
+    CLEARANCE_EXECUTED,
+    CLEARANCE_FAILED,
+    CONNECTION_ESTABLISHED,
+    CONNECTION_LOST,
+    DATA_TRANSMITTED,
+    DATA_RECEIVED,
+    ERROR_DETECTED,
+    WARNING_DETECTED
+};
+
 namespace certification {
 
 // Import DesignAssuranceLevel from parent namespace
@@ -434,6 +450,14 @@ public:
      */
     bool generateCertificationReport(const std::string& output_file) const;
 
+    /**
+     * @brief Log a certification event
+     * @param event_type Type of certification event
+     */
+    void logEvent(ap::CertificationEvent event_type) {
+        (void)event_type;
+    }
+
 private:
     CertificationManager();
     ~CertificationManager();
@@ -556,6 +580,9 @@ private:
 };
 
 } // namespace certification
+
+std::string developmentAssuranceLevelToString(DesignAssuranceLevel dal);
+
 } // namespace ap
 
 /**

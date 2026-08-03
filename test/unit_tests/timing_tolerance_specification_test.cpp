@@ -2,6 +2,7 @@
 #include "timing_tolerance_specification.h"
 #include <thread>
 #include <chrono>
+#include <fstream>
 
 namespace ap {
 namespace test {

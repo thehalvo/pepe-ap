@@ -21,13 +21,12 @@ endif()
 # Define the include directory for the project
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+enable_testing()
+
 # Add subdirectories
 add_subdirectory(src)
 add_subdirectory(test)
 add_subdirectory(tools)
-
-# Testing
-enable_testing()
 
 # Certification and ARP4754A compliance
 option(BUILD_CERTIFICATION "Build certification infrastructure" ON)

@@ -26,13 +26,13 @@ using ap::MetersPerSecond;
 struct ARINC429Word {
     static constexpr uint32_t LABEL_MASK = 0xFF;
     static constexpr uint32_t SDI_MASK = 0x300;
-    static constexpr uint32_t DATA_MASK = 0x3FFFC00;
-    static constexpr uint32_t SSM_MASK = 0xC0000000;
+    static constexpr uint32_t DATA_MASK = 0x1FFFFC00;
+    static constexpr uint32_t SSM_MASK = 0x60000000;
     static constexpr uint32_t PARITY_MASK = 0x80000000;
     
     static constexpr uint8_t SDI_SHIFT = 8;
     static constexpr uint8_t DATA_SHIFT = 10;
-    static constexpr uint8_t SSM_SHIFT = 30;
+    static constexpr uint8_t SSM_SHIFT = 29;
     static constexpr uint8_t PARITY_SHIFT = 31;
     
     uint32_t raw_word{0};

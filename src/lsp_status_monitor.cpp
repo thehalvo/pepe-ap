@@ -160,8 +160,8 @@ public:
             
             // Overall health
             root["overall_health"] = healthStatusToString(report.overall_health);
-            root["report_generated"] = std::chrono::system_clock::to_time_t(
-                report.report_generated);
+            root["report_generated"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(
+                report.report_generated));
             
             // Metrics
             Json::Value metrics;
@@ -187,7 +187,7 @@ public:
             for (const auto& event : report.recent_events) {
                 Json::Value evt;
                 evt["type"] = eventTypeToString(event.type);
-                evt["timestamp"] = std::chrono::system_clock::to_time_t(event.timestamp);
+                evt["timestamp"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(event.timestamp));
                 evt["part_number"] = event.part_number;
                 evt["description"] = event.description;
                 events.append(evt);

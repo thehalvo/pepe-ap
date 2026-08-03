@@ -23,9 +23,8 @@ protected:
         test_state_.altitude = 10000.0;
         test_state_.angle_of_attack = 5.0;
         test_state_.bank_angle = 0.0;
-        test_state_.pitch_angle = 3.0;
-        test_state_.load_factor = 1.0;
-        test_state_.timestamp = std::chrono::steady_clock::now();
+        test_state_.attitude.pitch = 3.0;
+        test_state_.load_factor_g = 1.0;
         
         // Setup test control commands
         test_commands_.elevator = 0.1;
@@ -84,11 +83,13 @@ TEST_F(FEPPerformanceMetricsTest, UpdateEngagementPhaseTest) {
         FEPEngagementType::AIRSPEED_PROTECTION, test_state_, test_commands_);
     
     // Test phase progression
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::WARNING, test_state_), StatusCode::OK);
-    
+
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    
+
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::OVERRIDE, test_state_), StatusCode::OK);
     
@@ -513,6 +514,7 @@ TEST_F(FEPPerformanceMetricsTest, EndToEndPerformanceMonitoringTest) {
     EXPECT_GT(event_id, 0);
     
     // 2. Limit approach detected
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     performance_monitor_->recordLimitApproach(LimitType::MAX_AOA, 14.5, 15.0);
     
     std::this_thread::sleep_for(std::chrono::milliseconds(20));

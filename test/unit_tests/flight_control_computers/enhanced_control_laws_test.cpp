@@ -19,6 +19,11 @@ public:
     MOCK_METHOD(bool, isEnabled, (), (const, override));
     MOCK_METHOD(bool, isProtectionActive, (), (const, override));
     MOCK_METHOD(std::vector<EnvelopeLimit>, getLimits, (), (const, override));
+    MOCK_METHOD(ProtectionStatus, getProtectionStatus, (LimitType type), (const, override));
+    MOCK_METHOD(StatusCode, registerCoordinationCallback, (ProtectionCoordinationCallback callback), (override));
+    MOCK_METHOD(StatusCode, notifyProtectionStatus, (const ProtectionStatus& status), (override));
+    MOCK_METHOD(AircraftConfigurationChangeData, getCurrentConfiguration, (), (const, override));
+    MOCK_METHOD(bool, isConfigurationChangeInterfaceActive, (), (const, override));
 };
 
 class MockStallProtectionSystem : public StallProtectionSystem {
@@ -32,6 +37,22 @@ public:
     MOCK_METHOD(StickShakerStatus, getStickShakerStatus, (), (const, override));
     MOCK_METHOD(StickPusherStatus, getStickPusherStatus, (), (const, override));
     MOCK_METHOD(double, getAoAMargin, (), (const, override));
+    MOCK_METHOD(bool, isPredictedStall, (), (const, override));
+    MOCK_METHOD(double, getPredictedTimeToStall, (), (const, override));
+    MOCK_METHOD(double, getPredictedAoAMargin, (), (const, override));
+    MOCK_METHOD(double, getPredictionConfidence, (), (const, override));
+    MOCK_METHOD(void, setPredictionWindow, (double window_sec), (override));
+    MOCK_METHOD(ProtectionStatus, getProtectionStatus, (), (const, override));
+    MOCK_METHOD(StatusCode, registerCoordinationCallback, (ProtectionCoordinationCallback callback), (override));
+    MOCK_METHOD(StatusCode, notifyProtectionStatus, (const ProtectionStatus& status), (override));
+    MOCK_METHOD(StatusCode, setAutopilotInterface, (IAutopilotInterface* interface), (override));
+    MOCK_METHOD(AutopilotCoordinationState, getAutopilotCoordinationState, (), (const, override));
+    MOCK_METHOD(StatusCode, requestAutopilotDisconnect, (AutopilotDisconnectReason reason), (override));
+    MOCK_METHOD(SPSOverrideAuthority, getOverrideAuthority, (), (const, override));
+    MOCK_METHOD(bool, isAutopilotOverrideActive, (), (const, override));
+    MOCK_METHOD(StatusCode, registerAutopilotStatusCallback, (AutopilotStatusCallback callback), (override));
+    MOCK_METHOD(StatusCode, setSensorFusionInterface, (ISPSSensorFusionInterface* interface), (override));
+    MOCK_METHOD(ISPSSensorFusionInterface*, getSensorFusionInterface, (), (const, override));
 };
 
 class EnhancedControlLawsTest : public Test {
@@ -39,9 +60,8 @@ protected:
     void SetUp() override {
         // Create aircraft configuration for testing
         config_.max_speed = 250.0;
-        config_.stall_speed = 65.0;
-        config_.approach_category = "B";
-        
+        config_.min_speed = 65.0;
+
         // Create control law manager
         control_law_manager_ = std::make_unique<ControlLawManager>(config_);
         
@@ -90,7 +110,7 @@ TEST_F(EnhancedControlLawsTest, AltitudeHoldMode) {
     
     // Execute control laws for altitude hold
     ControlCommands commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+        test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     // Should command pitch up (negative elevator) to climb
     EXPECT_LT(commands.elevator, 0.0);
@@ -117,7 +137,7 @@ TEST_F(EnhancedControlLawsTest, HeadingHoldMode) {
     
     // Execute control laws for heading hold
     ControlCommands commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::HEADING_HOLD, FlightPhase::CRUISE, 0.02);
+        test_state_, AutopilotMode::HEADING_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     // Should command right bank (positive aileron)
     EXPECT_GT(commands.aileron, 0.0);
@@ -144,7 +164,7 @@ TEST_F(EnhancedControlLawsTest, ApproachMode) {
     
     // Execute control laws for approach
     ControlCommands commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::APPROACH, FlightPhase::APPROACH, 0.02);
+        test_state_, AutopilotMode::APPROACH, ControlLawFlightPhase::APPROACH, 0.02);
     
     // All control commands should be within valid range
     EXPECT_GE(commands.elevator, -1.0);
@@ -165,7 +185,7 @@ TEST_F(EnhancedControlLawsTest, GoAroundMode) {
     
     // Execute control laws for go-around
     ControlCommands commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::GO_AROUND, FlightPhase::GO_AROUND, 0.02);
+        test_state_, AutopilotMode::GO_AROUND, ControlLawFlightPhase::GO_AROUND, 0.02);
     
     // Should command aggressive pitch up for climb
     EXPECT_LT(commands.elevator, -0.2);
@@ -194,11 +214,11 @@ TEST_F(EnhancedControlLawsTest, FlightPhaseAdaptation) {
     
     // Test cruise phase response
     ControlCommands cruise_commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+        test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     // Test approach phase response (should be more aggressive)
     ControlCommands approach_commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::APPROACH, 0.02);
+        test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::APPROACH, 0.02);
     
     // Approach should have different (typically more aggressive) response
     // The exact comparison depends on implementation details
@@ -230,7 +250,7 @@ TEST_F(EnhancedControlLawsTest, SafetySystemIntegration) {
     
     // Execute control laws
     ControlCommands commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+        test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     // Commands should be limited by safety systems
     EXPECT_GE(commands.elevator, -0.5);
@@ -251,7 +271,7 @@ TEST_F(EnhancedControlLawsTest, ValidityChecks) {
     
     // Should still return commands but they might be limited
     ControlCommands commands = control_law_manager_->executeAll(
-        invalid_state, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+        invalid_state, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     // Commands should be within safe range
     EXPECT_GE(commands.elevator, -1.0);
@@ -269,12 +289,12 @@ TEST_F(EnhancedControlLawsTest, RateLimiting) {
     // Execute first command
     control_law_manager_->getPitchControlLaw().setTargetAltitude(5100.0);
     ControlCommands cmd1 = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+        test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     // Execute second command with very different target
     control_law_manager_->getPitchControlLaw().setTargetAltitude(4900.0);
     ControlCommands cmd2 = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+        test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     // Rate limiting should prevent large jumps
     double elevator_change = std::abs(cmd2.elevator - cmd1.elevator);
@@ -295,7 +315,7 @@ TEST_F(EnhancedControlLawsTest, CrossChannelCoordination) {
     
     // Execute control laws
     ControlCommands commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::HEADING_HOLD, FlightPhase::CRUISE, 0.02);
+        test_state_, AutopilotMode::HEADING_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     // Rudder should provide turn coordination
     EXPECT_NE(commands.rudder, 0.0);
@@ -311,22 +331,22 @@ TEST_F(EnhancedControlLawsTest, AutomaticFlightPhaseDetermination) {
     // Test takeoff detection
     AircraftState takeoff_state = test_state_;
     takeoff_state.altitude = 500.0; // Low altitude
-    FlightPhase detected_phase = control_law_manager_->determineFlightPhase(
+    ControlLawFlightPhase detected_phase = control_law_manager_->determineFlightPhase(
         takeoff_state, AutopilotMode::CLIMB);
     // Should detect takeoff or climb phase
-    EXPECT_TRUE(detected_phase == FlightPhase::TAKEOFF || detected_phase == FlightPhase::CLIMB);
-    
+    EXPECT_TRUE(detected_phase == ControlLawFlightPhase::TAKEOFF || detected_phase == ControlLawFlightPhase::CLIMB);
+
     // Test approach detection
     AircraftState approach_state = test_state_;
     approach_state.altitude = 2000.0; // Low altitude for approach
     detected_phase = control_law_manager_->determineFlightPhase(
         approach_state, AutopilotMode::APPROACH);
-    EXPECT_EQ(detected_phase, FlightPhase::APPROACH);
-    
+    EXPECT_EQ(detected_phase, ControlLawFlightPhase::APPROACH);
+
     // Test cruise detection
     detected_phase = control_law_manager_->determineFlightPhase(
         test_state_, AutopilotMode::ALTITUDE_HOLD);
-    EXPECT_EQ(detected_phase, FlightPhase::CRUISE);
+    EXPECT_EQ(detected_phase, ControlLawFlightPhase::CRUISE);
 }
 
 // Performance test for timing requirements
@@ -342,7 +362,7 @@ TEST_F(EnhancedControlLawsTest, PerformanceRequirements) {
     // Execute control laws multiple times to simulate load
     for (int i = 0; i < 100; ++i) {
         ControlCommands commands = control_law_manager_->executeAll(
-            test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+            test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     }
     
     auto end_time = std::chrono::high_resolution_clock::now();
@@ -368,7 +388,7 @@ TEST_F(EnhancedControlLawsTest, ResetFunctionality) {
     // Execute to build up internal state
     for (int i = 0; i < 10; ++i) {
         control_law_manager_->executeAll(
-            test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+            test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     }
     
     // Reset all control laws
@@ -376,16 +396,9 @@ TEST_F(EnhancedControlLawsTest, ResetFunctionality) {
     
     // Execute again - should work without issues
     ControlCommands commands = control_law_manager_->executeAll(
-        test_state_, AutopilotMode::ALTITUDE_HOLD, FlightPhase::CRUISE, 0.02);
+        test_state_, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.02);
     
     EXPECT_TRUE(std::isfinite(commands.elevator));
     EXPECT_TRUE(std::isfinite(commands.aileron));
     EXPECT_TRUE(std::isfinite(commands.rudder));
-}
-
-} // namespace (anonymous)
-
-int main(int argc, char **argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
 }

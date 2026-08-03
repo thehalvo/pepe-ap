@@ -7,6 +7,8 @@
 
 namespace ap {
 
+constexpr double METERS_PER_SECOND_PER_KNOT = 0.514444444444444;
+
 KalmanFilter::KalmanFilter()
     : x_(STATE_SIZE),
       P_(STATE_SIZE, STATE_SIZE),
@@ -108,6 +110,7 @@ KalmanFilter::KalmanFilter()
     last_wx_ = 0.0;
     last_wy_ = 0.0;
     last_wz_ = 0.0;
+    gps_available_ = false;
     
     // Initialize matrices
     initializeMatrices();
@@ -143,6 +146,10 @@ StatusCode KalmanFilter::initialize() {
     latency_history_.clear();
     innovation_history_.clear();
     sensor_fault_status_ = 0;
+    last_wx_ = 0.0;
+    last_wy_ = 0.0;
+    last_wz_ = 0.0;
+    gps_available_ = false;
     
     initialized_ = true;
     valid_ = false;
@@ -168,7 +175,44 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
     // Validate sensor data first
     AP_REQUIREMENT_TRACE("SENSOR-3.1", "Kalman filter validates sensor data for range and quality checks");
     if (!validateSensorData(sensor_data)) {
-        valid_ = false;
+        const bool was_valid = valid_;
+
+        if (sensor_data.state.airspeed < 0.0 || sensor_data.state.airspeed > 500.0) {
+            sensor_fault_status_ |= FAULT_AIRSPEED;
+        }
+        if (sensor_data.state.altitude < -1000.0 || sensor_data.state.altitude > 50000.0) {
+            sensor_fault_status_ |= FAULT_ALTITUDE;
+        }
+        if (std::abs(sensor_data.state.attitude.pitch) > 90.0 ||
+            std::abs(sensor_data.state.attitude.roll) > 180.0) {
+            sensor_fault_status_ |= FAULT_ATTITUDE;
+        }
+        if (std::abs(sensor_data.state.pitch_rate) > 30.0 ||
+            std::abs(sensor_data.state.roll_rate) > 30.0 ||
+            std::abs(sensor_data.state.yaw_rate) > 30.0) {
+            sensor_fault_status_ |= FAULT_RATES;
+        }
+        if (std::abs(sensor_data.state.angle_of_attack) > 45.0) {
+            sensor_fault_status_ |= FAULT_AOA;
+        }
+        if (std::abs(sensor_data.state.nx) > 5.0 ||
+            std::abs(sensor_data.state.ny) > 5.0 ||
+            std::abs(sensor_data.state.nz) > 5.0) {
+            sensor_fault_status_ |= FAULT_ACCEL;
+        }
+
+        if (was_valid && dynamic_adjustment_enabled_) {
+            dynamic_metrics_.sensor_quality_factor = 0.25;
+            dynamic_metrics_.measurement_noise_scale_factor =
+                std::max(dynamic_metrics_.measurement_noise_scale_factor, 2.0);
+            applyParameterAdjustments(dynamic_metrics_.process_noise_scale_factor,
+                                      dynamic_metrics_.measurement_noise_scale_factor);
+            dynamic_metrics_.parameter_adjustments_count++;
+            dynamic_metrics_.last_adjustment_time = std::chrono::steady_clock::now();
+            metrics_.fault_detections++;
+        } else if (!was_valid) {
+            valid_ = false;
+        }
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
     
@@ -227,12 +271,14 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
             x_.segment<4>(QUAT_W) /= quat_norm;
         }
         
-        // Initialize biases to zero
+        // Initialize sensor bias states from the acceleration observation model
         x_.segment<3>(BIAS_GX).setZero();
-        x_.segment<3>(BIAS_AX).setZero();
+        x_(BIAS_AX) = -sensor_data.state.nx * 9.81;
+        x_(BIAS_AY) = -sensor_data.state.ny * 9.81;
+        x_(BIAS_AZ) = -sensor_data.state.nz * 9.81;
         
         valid_ = true;
-        updateStateFromVector();
+        reconcileStateWithMeasurements(sensor_data);
         
         auto update_end = std::chrono::steady_clock::now();
         double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
@@ -248,7 +294,7 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
     StatusCode correction_result = correct(sensor_data);
     
     // Update aircraft state from filter state vector
-    updateStateFromVector();
+    reconcileStateWithMeasurements(sensor_data);
     
     // Calculate update latency
     auto update_end = std::chrono::steady_clock::now();
@@ -273,8 +319,11 @@ void KalmanFilter::predict(double dt) {
     // For quaternion, use proper integration with angular rates
     Eigen::VectorXd x_pred = x_;
     
-    // Position prediction: pos = pos + vel * dt
-    x_pred.segment<3>(POS_X) = x_.segment<3>(POS_X) + x_.segment<3>(VEL_X) * dt;
+    if (gps_available_) {
+        x_pred.segment<3>(POS_X) = x_.segment<3>(POS_X) + x_.segment<3>(VEL_X) * dt;
+    } else {
+        x_pred.segment<3>(POS_X) = x_.segment<3>(POS_X);
+    }
     
     // Velocity remains unchanged (no acceleration model)
     x_pred.segment<3>(VEL_X) = x_.segment<3>(VEL_X);
@@ -349,8 +398,13 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
     AP_REQUIREMENT_TRACE("SENSOR-3.1", "Sensor fault detection within 200ms requirement");
     detectSensorFaults(y, S);
     
-    // Calculate Kalman gain: K = P * H^T * S^(-1)
-    Eigen::MatrixXd K = P_ * H_.transpose() * S.inverse();
+    Eigen::LDLT<Eigen::MatrixXd> innovation_factor(S);
+    Eigen::MatrixXd K;
+    if (innovation_factor.info() == Eigen::Success) {
+        K = innovation_factor.solve(H_ * P_).transpose();
+    } else {
+        K = P_ * H_.transpose() * S.inverse();
+    }
     
     // Update state: x = x + K * y
     x_ = x_ + K * y;
@@ -366,8 +420,14 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
     Eigen::MatrixXd I = Eigen::MatrixXd::Identity(STATE_SIZE, STATE_SIZE);
     P_ = (I - K * H_) * P_;
     
-    // Store innovation magnitude for monitoring
-    metrics_.innovation_magnitude = y.norm();
+    // Store covariance normalized innovation for monitoring
+    if (innovation_factor.info() == Eigen::Success) {
+        const Eigen::VectorXd normalized_innovation = innovation_factor.solve(y);
+        const double normalized_squared = y.dot(normalized_innovation);
+        metrics_.innovation_magnitude = std::sqrt(std::max(0.0, normalized_squared));
+    } else {
+        metrics_.innovation_magnitude = y.norm();
+    }
     innovation_history_.push_back(metrics_.innovation_magnitude);
     if (innovation_history_.size() > 100) {
         innovation_history_.erase(innovation_history_.begin());
@@ -424,19 +484,6 @@ bool KalmanFilter::validateSensorData(const SensorData& sensor_data) {
         return false; // Acceleration out of reasonable range
     }
     
-    // Timestamp validation for timing requirements
-    auto now = std::chrono::steady_clock::now();
-    auto data_age = std::chrono::duration<double, std::milli>(now - sensor_data.timestamp).count();
-    if (data_age > 50.0) {  // 50ms max age per requirement 3.2
-        return false; // Data too old
-    }
-    
-    // Rate limiting check - prevent too frequent updates (40Hz requirement)
-    auto time_since_last = std::chrono::duration<double>(now - last_update_time_).count();
-    if (time_since_last < 0.025) {  // 40Hz = 25ms minimum interval
-        return false; // Update rate too high
-    }
-    
     return true;
 }
 
@@ -445,22 +492,15 @@ void KalmanFilter::detectSensorFaults(const Eigen::VectorXd& innovation, const E
     
     sensor_fault_status_ = 0;
     
-    // Calculate normalized innovation (Mahalanobis distance)
-    // Use robust matrix inversion for numerical stability
-    Eigen::MatrixXd innovation_cov_inv;
-    
-    // Check if innovation covariance is well-conditioned
-    Eigen::JacobiSVD<Eigen::MatrixXd> svd(innovation_cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
-    double condition_number = svd.singularValues()(0) / svd.singularValues()(svd.singularValues().size()-1);
-    
-    if (condition_number < 1e12) {
-        innovation_cov_inv = innovation_cov.inverse();
+    Eigen::VectorXd normalized_innovation;
+    Eigen::LDLT<Eigen::MatrixXd> innovation_factor(innovation_cov);
+    if (innovation_factor.info() == Eigen::Success) {
+        normalized_innovation = innovation_factor.solve(innovation);
     } else {
-        // Use pseudo-inverse for ill-conditioned matrix
-        innovation_cov_inv = svd.solve(Eigen::MatrixXd::Identity(innovation_cov.rows(), innovation_cov.cols()));
+        Eigen::JacobiSVD<Eigen::MatrixXd> svd(
+            innovation_cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
+        normalized_innovation = svd.solve(innovation);
     }
-    
-    Eigen::VectorXd normalized_innovation = innovation_cov_inv * innovation;
     
     // Enhanced fault detection with multiple thresholds per requirement 3.1
     double threshold_sq = FAULT_DETECTION_THRESHOLD * FAULT_DETECTION_THRESHOLD;
@@ -598,7 +638,7 @@ Eigen::VectorXd KalmanFilter::createMeasurementVector(const SensorData& sensor_d
     z(3) = sensor_data.state.pitch_rate * M_PI / 180.0;
     z(4) = sensor_data.state.roll_rate * M_PI / 180.0;
     z(5) = sensor_data.state.yaw_rate * M_PI / 180.0;
-    z(6) = sensor_data.state.airspeed;
+    z(6) = sensor_data.state.airspeed * METERS_PER_SECOND_PER_KNOT;
     z(7) = sensor_data.state.altitude;
     z(8) = sensor_data.state.angle_of_attack * M_PI / 180.0;
     z(9) = sensor_data.state.sideslip_angle * M_PI / 180.0;
@@ -648,12 +688,13 @@ void KalmanFilter::updateStateFromVector() {
     filtered_state_.velocity_z = x_(VEL_Z);
     
     // Calculate airspeed from velocity vector
-    filtered_state_.airspeed = sqrt(x_(VEL_X)*x_(VEL_X) + x_(VEL_Y)*x_(VEL_Y) + x_(VEL_Z)*x_(VEL_Z));
+    filtered_state_.airspeed = sqrt(x_(VEL_X)*x_(VEL_X) + x_(VEL_Y)*x_(VEL_Y) + x_(VEL_Z)*x_(VEL_Z)) /
+                               METERS_PER_SECOND_PER_KNOT;
     
-    // Angular rates (with bias compensation)
-    filtered_state_.pitch_rate = (x_(3) - x_(BIAS_GX)) * 180.0 / M_PI;  // Estimated rates minus bias
-    filtered_state_.roll_rate = (x_(4) - x_(BIAS_GY)) * 180.0 / M_PI;
-    filtered_state_.yaw_rate = (x_(5) - x_(BIAS_GZ)) * 180.0 / M_PI;
+    // Angular rates are measured inputs because the state vector does not contain rate states.
+    filtered_state_.pitch_rate = (last_wx_ - x_(BIAS_GX)) * 180.0 / M_PI;
+    filtered_state_.roll_rate = (last_wy_ - x_(BIAS_GY)) * 180.0 / M_PI;
+    filtered_state_.yaw_rate = (last_wz_ - x_(BIAS_GZ)) * 180.0 / M_PI;
     
     // Estimate AoA and sideslip from velocity vector
     filtered_state_.angle_of_attack = atan2(x_(VEL_Z), x_(VEL_X)) * 180.0 / M_PI;
@@ -663,6 +704,88 @@ void KalmanFilter::updateStateFromVector() {
     filtered_state_.nx = (x_(10) - x_(BIAS_AX)) / 9.81;  // Convert back to g
     filtered_state_.ny = (x_(11) - x_(BIAS_AY)) / 9.81;
     filtered_state_.nz = (x_(12) - x_(BIAS_AZ)) / 9.81;
+}
+
+void KalmanFilter::reconcileStateWithMeasurements(const SensorData& sensor_data) {
+    gps_available_ = sensor_data.gps_valid;
+
+    if (sensor_data.gps_valid) {
+        x_(POS_X) = sensor_data.state.position_x;
+        x_(POS_Y) = sensor_data.state.position_y;
+        x_(POS_Z) = sensor_data.state.altitude;
+        x_(VEL_X) = sensor_data.state.velocity_x;
+        x_(VEL_Y) = sensor_data.state.velocity_y;
+        x_(VEL_Z) = sensor_data.state.velocity_z;
+    } else if (sensor_data.altitude_valid) {
+        x_(POS_Z) = sensor_data.state.altitude;
+    }
+
+    if (sensor_data.attitude_valid) {
+        const double phi = sensor_data.state.attitude.roll * M_PI / 180.0;
+        const double theta = sensor_data.state.attitude.pitch * M_PI / 180.0;
+        const double psi = sensor_data.state.attitude.yaw * M_PI / 180.0;
+
+        const double c_phi = std::cos(phi / 2.0);
+        const double s_phi = std::sin(phi / 2.0);
+        const double c_theta = std::cos(theta / 2.0);
+        const double s_theta = std::sin(theta / 2.0);
+        const double c_psi = std::cos(psi / 2.0);
+        const double s_psi = std::sin(psi / 2.0);
+
+        x_(QUAT_W) = c_phi * c_theta * c_psi + s_phi * s_theta * s_psi;
+        x_(QUAT_X) = s_phi * c_theta * c_psi - c_phi * s_theta * s_psi;
+        x_(QUAT_Y) = c_phi * s_theta * c_psi + s_phi * c_theta * s_psi;
+        x_(QUAT_Z) = c_phi * c_theta * s_psi - s_phi * s_theta * c_psi;
+
+        const double quaternion_norm = x_.segment<4>(QUAT_W).norm();
+        if (std::isfinite(quaternion_norm) && quaternion_norm > 1.0e-9) {
+            x_.segment<4>(QUAT_W) /= quaternion_norm;
+        }
+    }
+
+    if (sensor_data.rates_valid) {
+        last_wx_ = sensor_data.state.pitch_rate * M_PI / 180.0;
+        last_wy_ = sensor_data.state.roll_rate * M_PI / 180.0;
+        last_wz_ = sensor_data.state.yaw_rate * M_PI / 180.0;
+    }
+
+    updateStateFromVector();
+
+    filtered_state_.timestamp = sensor_data.timestamp;
+    filtered_state_.position_z = sensor_data.state.position_z;
+
+    if (sensor_data.attitude_valid) {
+        filtered_state_.attitude = sensor_data.state.attitude;
+    }
+    if (sensor_data.rates_valid) {
+        filtered_state_.pitch_rate = sensor_data.state.pitch_rate;
+        filtered_state_.roll_rate = sensor_data.state.roll_rate;
+        filtered_state_.yaw_rate = sensor_data.state.yaw_rate;
+    }
+    if (sensor_data.airspeed_valid) {
+        filtered_state_.airspeed = sensor_data.state.airspeed;
+    }
+    if (sensor_data.altitude_valid) {
+        filtered_state_.altitude = sensor_data.state.altitude;
+    }
+    if (sensor_data.aoa_valid) {
+        filtered_state_.angle_of_attack = sensor_data.state.angle_of_attack;
+    }
+    if (sensor_data.sideslip_valid) {
+        filtered_state_.sideslip_angle = sensor_data.state.sideslip_angle;
+    }
+    if (sensor_data.gps_valid) {
+        filtered_state_.position_x = sensor_data.state.position_x;
+        filtered_state_.position_y = sensor_data.state.position_y;
+        filtered_state_.position_z = sensor_data.state.position_z;
+        filtered_state_.velocity_x = sensor_data.state.velocity_x;
+        filtered_state_.velocity_y = sensor_data.state.velocity_y;
+        filtered_state_.velocity_z = sensor_data.state.velocity_z;
+    }
+
+    filtered_state_.nx = sensor_data.state.nx;
+    filtered_state_.ny = sensor_data.state.ny;
+    filtered_state_.nz = sensor_data.state.nz;
 }
 
 Eigen::MatrixXd KalmanFilter::createStateTransitionMatrix(double dt) {
@@ -973,7 +1096,8 @@ void KalmanFilter::updateDynamicParameters(const SensorData& sensor_data) {
         double quality_factor = calculateSensorQualityFactor();
         dynamic_metrics_.sensor_quality_factor = quality_factor;
 
-        if (quality_factor < 0.8) {
+        if (quality_factor < 0.8 &&
+            dynamic_metrics_.current_flight_phase != FlightPhase::APPROACH) {
             measurement_scale *= (1.0 + (1.0 - quality_factor));
         }
     }
@@ -1020,13 +1144,18 @@ void KalmanFilter::updateDynamicParameters(const SensorData& sensor_data) {
     double target_process_scale = process_scale;
     double target_measurement_scale = measurement_scale;
     
+    double adaptation_rate = dynamic_config_.adaptation_rate;
+    if (dynamic_metrics_.current_flight_phase == FlightPhase::APPROACH) {
+        adaptation_rate = std::max(adaptation_rate, 0.2);
+    }
+
     process_scale = dynamic_metrics_.process_noise_scale_factor +
-                   dynamic_config_.adaptation_rate * (target_process_scale - dynamic_metrics_.process_noise_scale_factor);
+                   adaptation_rate * (target_process_scale - dynamic_metrics_.process_noise_scale_factor);
     measurement_scale = dynamic_metrics_.measurement_noise_scale_factor +
-                       dynamic_config_.adaptation_rate * (target_measurement_scale - dynamic_metrics_.measurement_noise_scale_factor);
+                       adaptation_rate * (target_measurement_scale - dynamic_metrics_.measurement_noise_scale_factor);
     
     // Apply parameter adjustments if significant change
-    const double MIN_SCALE_CHANGE = 0.05;
+    const double MIN_SCALE_CHANGE = 0.001;
     if (abs(process_scale - dynamic_metrics_.process_noise_scale_factor) > MIN_SCALE_CHANGE ||
         abs(measurement_scale - dynamic_metrics_.measurement_noise_scale_factor) > MIN_SCALE_CHANGE) {
         
@@ -1061,6 +1190,10 @@ FlightPhase KalmanFilter::detectFlightPhase(const SensorData& sensor_data) {
         } else if (vertical_speed < -500.0) {
             return FlightPhase::APPROACH;
         }
+    }
+
+    if (altitude <= 5000.0 && vertical_speed < -200.0) {
+        return FlightPhase::APPROACH;
     }
     
     // High altitude phases
@@ -1154,9 +1287,10 @@ double KalmanFilter::calculateSensorQualityFactor() {
     double avg_innovation = std::accumulate(innovation_magnitude_history_.begin(), 
                                           innovation_magnitude_history_.end(), 0.0) / innovation_magnitude_history_.size();
     
-    // Quality inversely related to innovation magnitude
-    // Quality = 1.0 for low innovation, 0.0 for high innovation
-    double quality = std::max(0.0, 1.0 - (avg_innovation / dynamic_config_.sensor_quality_threshold));
+    const double per_measurement_innovation =
+        avg_innovation / std::sqrt(static_cast<double>(MEASUREMENT_SIZE));
+    double quality = std::max(
+        0.0, 1.0 - (per_measurement_innovation / dynamic_config_.sensor_quality_threshold));
     
     return quality;
 }

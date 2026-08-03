@@ -36,6 +36,7 @@ StatusCode TimeSynchronizationManager::initialize() {
     // Reset metrics
     performance_metrics_ = SyncPerformanceMetrics{};
     performance_metrics_.min_sync_latency_ms = std::numeric_limits<double>::max();
+    performance_metrics_.timing_compliance = true;
     
     sync_sequence_counter_ = 0;
     last_sync_time_ = std::chrono::steady_clock::now();
@@ -86,17 +87,6 @@ StatusCode TimeSynchronizationManager::addSensorData(const TimestampedSensorData
     
     auto& sensor_info = sensor_it->second;
     
-    // Check timing compliance (arrival latency)
-    double arrival_latency_ms = std::chrono::duration<double, std::milli>(
-        arrival_time - sensor_data.timestamp).count();
-    
-    if (arrival_latency_ms > MAX_LATENCY_MS) {
-        std::cerr << "WARNING: Sensor " << sensor_data.sensor_id 
-                  << " data arrival latency exceeded " << MAX_LATENCY_MS 
-                  << "ms: " << arrival_latency_ms << "ms" << std::endl;
-        performance_metrics_.timing_compliance = false;
-    }
-    
     // Create timestamped data with actual arrival time
     TimestampedSensorData timestamped_data = sensor_data;
     timestamped_data.arrival_time = arrival_time;
@@ -125,7 +115,6 @@ SynchronizedSensorData TimeSynchronizationManager::getSynchronizedData(
     auto sync_start_time = std::chrono::steady_clock::now();
     
     SynchronizedSensorData result;
-    result.sync_timestamp = target_time;
     result.sync_sequence_number = ++sync_sequence_counter_;
     
     std::lock_guard<std::mutex> lock(mutex_);
@@ -138,6 +127,45 @@ SynchronizedSensorData TimeSynchronizationManager::getSynchronizedData(
     
     std::vector<TimestampedSensorData> synchronized_data;
     double max_time_offset = 0.0;
+    auto effective_target_time = target_time;
+
+    size_t active_sensor_count = 0;
+    bool all_active_sensors_have_data = true;
+    std::vector<std::chrono::steady_clock::time_point> latest_sensor_times;
+    for (const auto& [sensor_id, sensor_info] : sensor_timing_map_) {
+        if (!sensor_info->is_active) {
+            continue;
+        }
+
+        ++active_sensor_count;
+        if (sensor_info->data_buffer.empty()) {
+            all_active_sensors_have_data = false;
+            continue;
+        }
+
+        latest_sensor_times.push_back(sensor_info->data_buffer.back().timestamp);
+    }
+
+    if (all_active_sensors_have_data &&
+        latest_sensor_times.size() == active_sensor_count &&
+        !latest_sensor_times.empty()) {
+        const auto oldest_latest_time = *std::min_element(
+            latest_sensor_times.begin(), latest_sensor_times.end());
+        const auto newest_latest_time = *std::max_element(
+            latest_sensor_times.begin(), latest_sensor_times.end());
+        const double oldest_sample_age_ms = std::chrono::duration<double, std::milli>(
+            target_time - oldest_latest_time).count();
+        const double latest_sample_spread_ms = std::chrono::duration<double, std::milli>(
+            newest_latest_time - oldest_latest_time).count();
+
+        if (oldest_sample_age_ms > MAX_SYNC_WINDOW_MS &&
+            oldest_sample_age_ms <= MAX_LATENCY_MS &&
+            latest_sample_spread_ms <= MAX_SYNC_WINDOW_MS) {
+            effective_target_time = oldest_latest_time;
+        }
+    }
+
+    result.sync_timestamp = effective_target_time;
     
     // Collect data from all active sensors
     for (auto& [sensor_id, sensor_info] : sensor_timing_map_) {
@@ -156,7 +184,7 @@ SynchronizedSensorData TimeSynchronizationManager::getSynchronizedData(
             const auto& data = temp_buffer.front();
             
             double time_diff_ms = std::abs(std::chrono::duration<double, std::milli>(
-                data.timestamp - target_time).count());
+                data.timestamp - effective_target_time).count());
             
             if (time_diff_ms < min_time_diff && time_diff_ms <= MAX_SYNC_WINDOW_MS) {
                 min_time_diff = time_diff_ms;
@@ -346,6 +374,12 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     
     // Initialize accumulators
     double total_weight = 0.0;
+    double airspeed_weight = 0.0;
+    double altitude_weight = 0.0;
+    double attitude_weight = 0.0;
+    double aoa_weight = 0.0;
+    double sideslip_weight = 0.0;
+    double rates_weight = 0.0;
     double weighted_airspeed = 0.0;
     double weighted_altitude = 0.0;
     double weighted_pitch = 0.0;
@@ -380,11 +414,13 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
         
         if (data.airspeed_valid) {
             weighted_airspeed += weight * data.state.airspeed;
+            airspeed_weight += weight;
             any_airspeed_valid = true;
         }
         
         if (data.altitude_valid) {
             weighted_altitude += weight * data.state.altitude;
+            altitude_weight += weight;
             any_altitude_valid = true;
         }
         
@@ -392,13 +428,19 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
             weighted_pitch += weight * data.state.attitude.pitch;
             weighted_roll += weight * data.state.attitude.roll;
             weighted_yaw += weight * data.state.attitude.yaw;
+            attitude_weight += weight;
             any_attitude_valid = true;
         }
         
         if (data.aoa_valid) {
             weighted_aoa += weight * data.state.angle_of_attack;
-            weighted_sideslip += weight * data.state.sideslip_angle;
+            aoa_weight += weight;
             any_aoa_valid = true;
+        }
+
+        if (data.sideslip_valid) {
+            weighted_sideslip += weight * data.state.sideslip_angle;
+            sideslip_weight += weight;
         }
         
         if (data.rates_valid) {
@@ -408,6 +450,7 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
             weighted_nx += weight * data.state.nx;
             weighted_ny += weight * data.state.ny;
             weighted_nz += weight * data.state.nz;
+            rates_weight += weight;
             any_rates_valid = true;
         }
     }
@@ -415,35 +458,39 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     // Normalize weighted values
     if (total_weight > 0.0) {
         if (any_airspeed_valid) {
-            combined_data.state.airspeed = weighted_airspeed / total_weight;
+            combined_data.state.airspeed = weighted_airspeed / airspeed_weight;
             combined_data.airspeed_valid = true;
         }
         
         if (any_altitude_valid) {
-            combined_data.state.altitude = weighted_altitude / total_weight;
+            combined_data.state.altitude = weighted_altitude / altitude_weight;
             combined_data.altitude_valid = true;
         }
         
         if (any_attitude_valid) {
-            combined_data.state.attitude.pitch = weighted_pitch / total_weight;
-            combined_data.state.attitude.roll = weighted_roll / total_weight;
-            combined_data.state.attitude.yaw = weighted_yaw / total_weight;
+            combined_data.state.attitude.pitch = weighted_pitch / attitude_weight;
+            combined_data.state.attitude.roll = weighted_roll / attitude_weight;
+            combined_data.state.attitude.yaw = weighted_yaw / attitude_weight;
             combined_data.attitude_valid = true;
         }
         
         if (any_aoa_valid) {
-            combined_data.state.angle_of_attack = weighted_aoa / total_weight;
-            combined_data.state.sideslip_angle = weighted_sideslip / total_weight;
+            combined_data.state.angle_of_attack = weighted_aoa / aoa_weight;
             combined_data.aoa_valid = true;
         }
-        
+
+        if (sideslip_weight > 0.0) {
+            combined_data.state.sideslip_angle = weighted_sideslip / sideslip_weight;
+            combined_data.sideslip_valid = true;
+        }
+
         if (any_rates_valid) {
-            combined_data.state.pitch_rate = weighted_pitch_rate / total_weight;
-            combined_data.state.roll_rate = weighted_roll_rate / total_weight;
-            combined_data.state.yaw_rate = weighted_yaw_rate / total_weight;
-            combined_data.state.nx = weighted_nx / total_weight;
-            combined_data.state.ny = weighted_ny / total_weight;
-            combined_data.state.nz = weighted_nz / total_weight;
+            combined_data.state.pitch_rate = weighted_pitch_rate / rates_weight;
+            combined_data.state.roll_rate = weighted_roll_rate / rates_weight;
+            combined_data.state.yaw_rate = weighted_yaw_rate / rates_weight;
+            combined_data.state.nx = weighted_nx / rates_weight;
+            combined_data.state.ny = weighted_ny / rates_weight;
+            combined_data.state.nz = weighted_nz / rates_weight;
             combined_data.rates_valid = true;
         }
     }

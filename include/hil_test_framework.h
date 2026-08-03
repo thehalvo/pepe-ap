@@ -40,6 +40,7 @@ struct HILTestConfig {
     
     // Performance monitoring
     bool enable_timing_validation = true;      // Enable timing requirement validation
+    bool validate_sps_timing = true;           // Validate stall protection response timing
     double max_loop_latency_ms = 50.0;        // Maximum allowable loop latency
     double max_fcc_execution_time_ms = 20.0;  // Maximum FCC execution time (DO-178C DAL A/B)
     
@@ -88,8 +89,11 @@ struct HILTestResults {
     double avg_fep_response_time_ms = 0.0;
     double max_sps_response_time_ms = 0.0;
     double avg_sps_response_time_ms = 0.0;
+    double max_sps_pusher_response_time_ms = 0.0;
+    double avg_sps_pusher_response_time_ms = 0.0;
     double max_mode_transition_time_ms = 0.0;
     double avg_mode_transition_time_ms = 0.0;
+    double pilot_override_response_time_ms = 0.0;
     
     // CPU utilization metrics
     double max_cpu_utilization_percent = 0.0;
@@ -100,6 +104,7 @@ struct HILTestResults {
     int sensor_timing_violations = 0;
     int fep_timing_violations = 0;
     int sps_timing_violations = 0;
+    int sps_pusher_timing_violations = 0;
     int mode_transition_violations = 0;
     int cpu_utilization_violations = 0;
     
@@ -233,6 +238,8 @@ public:
     AirData getCurrentAirData() const;
     InertialData getCurrentInertialData() const;
     ControlCommands getCurrentControlCommands() const;
+    int getSafetyInterventionCount() const;
+    bool isSensorFaultDetected(const std::string& sensor_id) const;
     
     // Performance monitoring
     double getMeanLoopLatency() const;
@@ -282,31 +289,58 @@ private:
     
     // Timing measurements
     std::vector<double> loop_latency_history_;
+    std::vector<double> afd_execution_time_history_;
     std::vector<double> fcc_execution_time_history_;
     std::vector<double> sensor_pipeline_latency_history_;
+    std::vector<double> fep_execution_time_history_;
+    std::vector<double> sps_execution_time_history_;
     std::vector<double> fep_response_time_history_;
     std::vector<double> sps_response_time_history_;
+    std::vector<double> sps_pusher_response_time_history_;
     std::vector<double> mode_transition_time_history_;
     std::vector<double> cpu_utilization_history_;
     std::chrono::high_resolution_clock::time_point last_cycle_start_;
     std::chrono::high_resolution_clock::time_point sensor_update_start_;
+    std::chrono::high_resolution_clock::time_point previous_air_data_sample_time_;
+    double previous_air_data_altitude_ft_ = 0.0;
+    bool has_previous_air_data_sample_ = false;
     std::chrono::high_resolution_clock::time_point fep_detection_start_;
     std::chrono::high_resolution_clock::time_point sps_detection_start_;
+    std::chrono::high_resolution_clock::time_point sps_shaker_detection_start_;
+    std::chrono::high_resolution_clock::time_point sps_pusher_detection_start_;
     std::chrono::high_resolution_clock::time_point mode_transition_start_;
+    std::map<LimitType, std::pair<std::chrono::high_resolution_clock::time_point, bool>> fep_limit_detections_;
     
     // Timing validation state
     bool fep_envelope_detected_ = false;
     bool sps_condition_detected_ = false;
+    bool sps_shaker_condition_detected_ = false;
+    bool sps_pusher_condition_detected_ = false;
+    bool sps_shaker_response_recorded_ = false;
+    bool sps_pusher_response_recorded_ = false;
+    bool sps_intervention_recorded_ = false;
     bool mode_transition_requested_ = false;
+    bool fep_activation_event_logged_ = false;
+    bool sps_shaker_event_logged_ = false;
+    bool sps_pusher_event_logged_ = false;
+    bool envelope_protection_triggered_ = false;
+    bool stall_protection_triggered_ = false;
+    std::atomic<int> safety_intervention_count_{0};
     
     // Fault injection state
     std::map<std::string, std::string> active_faults_;
+    std::map<std::string, bool> sensor_fault_active_;
+    mutable std::mutex fault_mutex_;
+    int sensor_faults_injected_ = 0;
+    int sensor_faults_detected_ = 0;
+    double fault_detection_time_ms_ = 0.0;
     std::mt19937 fault_injection_rng_;
     
     // Internal methods
     void executionLoop();
     void updateAircraftDynamics(double dt_seconds);
     void updateSensorData();
+    void monitorSensorFaults();
     void processAutopilotLogic();
     void processFlightControlComputer();
     void processFlightEnvelopeProtection();

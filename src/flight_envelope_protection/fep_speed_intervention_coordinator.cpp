@@ -302,13 +302,18 @@ FEPSpeedInterventionCoordinator::calculateSpeedLimits(const AircraftState& state
     SpeedLimitsData limits;
     
     // Get base limits from configuration
-    limits.vmo = 340.0; // Would come from aircraft config
+    limits.vmo = state.vmo > 0.0 ? state.vmo : 340.0;
     limits.vne = 365.0; // Never exceed speed
     
     // Calculate MMO equivalent IAS
     // MMO = 0.82 typical, convert to IAS based on altitude
-    double pressure_ratio = std::pow(1.0 - (state.altitude * 0.0000225577), 5.25588);
-    double mach_0_82_ias = 661.47 * 0.82 * std::sqrt(pressure_ratio);
+    const double bounded_altitude = std::clamp(state.altitude, -2000.0, 60000.0);
+    const double pressure_base = 1.0 - bounded_altitude * 0.00000687535;
+    const double pressure_ratio = std::pow(pressure_base, 5.25588);
+    const double impact_pressure_ratio = pressure_ratio *
+        (std::pow(1.0 + 0.2 * 0.82 * 0.82, 3.5) - 1.0);
+    const double mach_0_82_ias = 661.47 * std::sqrt(
+        5.0 * (std::pow(impact_pressure_ratio + 1.0, 2.0 / 7.0) - 1.0));
     limits.mmo_ias = mach_0_82_ias;
     
     // Calculate stall speeds based on configuration and weight

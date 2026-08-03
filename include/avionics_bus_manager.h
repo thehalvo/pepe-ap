@@ -105,8 +105,12 @@ public:
     bool isWithinSystemConstraints() const;
     StatusCode runSystemBIT() const;
     
+    // ARINC 429 data access for datalink systems
+    StatusCode readARINC429(uint32_t channel, std::vector<ARINC429Word>& words, uint32_t timeout_ms);
+    StatusCode transmitARINC429(uint32_t channel, const std::vector<ARINC429Word>& words);
+
     // Real-time data routing
-    StatusCode routeData(const std::string& source_interface, 
+    StatusCode routeData(const std::string& source_interface,
                         const std::string& destination_interface,
                         const std::vector<uint8_t>& data);
     

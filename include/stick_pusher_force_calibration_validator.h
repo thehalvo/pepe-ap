@@ -329,7 +329,8 @@ private:
     ForceFeedbackMeasurement measureForceFeedback(
         StickPusherForceCalibration* calibration,
         const FlightConditionParameters& conditions,
-        double commanded_force);
+        double commanded_force,
+        bool include_measurement_noise = true);
 
     /**
      * @brief Validate force application timing

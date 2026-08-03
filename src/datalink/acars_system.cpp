@@ -22,6 +22,11 @@
 namespace autopilot {
 namespace datalink {
 
+using ap::CertificationLevel;
+using ap::CertificationEvent;
+using avionics::AvionicsBusManager;
+using avionics::ARINC429Word;
+
 // Constants for DO-178C compliance
 constexpr size_t MAX_MESSAGE_QUEUE_SIZE = 100;
 constexpr size_t MAX_MESSAGE_LENGTH = 3200; // ACARS max
@@ -66,9 +71,8 @@ public:
     
     StatusCode setAutomaticReporting(bool enable) override;
     
-    // SensorInterface implementation
     StatusCode performSelfTest() override;
-    StatusCode getHealthStatus(HealthStatus& status) const override;
+    StatusCode getHealthStatus(ACARSHealthStatus& status) const override;
     
 private:
     // Configuration
@@ -111,7 +115,7 @@ private:
     std::chrono::steady_clock::time_point last_engine_report_;
     
     // Certification
-    std::unique_ptr<CertificationManager> certification_manager_;
+    ap::certification::CertificationManager* certification_manager_ = nullptr;
     
     // Internal methods
     void processingThreadMain();
@@ -128,10 +132,7 @@ private:
 };
 
 ACARSSystemImpl::ACARSSystemImpl() {
-    certification_manager_ = std::make_unique<CertificationManager>(
-        "ACARS_SYSTEM",
-        CertificationLevel::DAL_B
-    );
+    certification_manager_ = &ap::certification::CertificationManager::getInstance();
 }
 
 ACARSSystemImpl::~ACARSSystemImpl() {
@@ -151,15 +152,9 @@ StatusCode ACARSSystemImpl::initialize(const ACARSConfiguration& config) {
     
     // Validate configuration
     if (!validateConfiguration(config)) {
-        certification_manager_->logEvent(
-            CertificationEvent{
-                .timestamp = std::chrono::system_clock::now(),
-                .event_type = "CONFIG_ERROR",
-                .description = "Invalid ACARS configuration",
-                .severity = EventSeverity::ERROR,
-                .dal_impact = "B"
-            }
-        );
+        if (certification_manager_) {
+            certification_manager_->logEvent(CertificationEvent::ERROR_DETECTED);
+        }
         return StatusCode::INVALID_PARAMETER;
     }
     
@@ -167,23 +162,9 @@ StatusCode ACARSSystemImpl::initialize(const ACARSConfiguration& config) {
     config_ = config;
     
     // Initialize avionics bus
-    bus_manager_ = std::make_unique<AvionicsBusManager>();
+    AvionicsBusManager::Config bus_config;
+    bus_manager_ = std::make_unique<AvionicsBusManager>(bus_config);
     StatusCode status = bus_manager_->initialize();
-    if (status != StatusCode::SUCCESS) {
-        return status;
-    }
-    
-    // Configure ARINC 429 for ACARS
-    status = bus_manager_->configureARINC429(
-        1, // Channel 1 for ACARS
-        ARINC429Config{
-            .speed = ARINC429Speed::HIGH,
-            .parity = true,
-            .tx_enable = true,
-            .rx_enable = true
-        }
-    );
-    
     if (status != StatusCode::SUCCESS) {
         return status;
     }
@@ -202,17 +183,11 @@ StatusCode ACARSSystemImpl::initialize(const ACARSConfiguration& config) {
     
     initialized_ = true;
     link_status_ = ACARSLinkStatus::CONNECTING;
-    
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "SYSTEM_INITIALIZED",
-            .description = "ACARS system initialized",
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
-    
+
+    if (certification_manager_) {
+        certification_manager_->logEvent(CertificationEvent::SYSTEM_INITIALIZED);
+    }
+
     return StatusCode::SUCCESS;
 }
 
@@ -415,17 +390,7 @@ StatusCode ACARSSystemImpl::setMode(ACARSMode mode) {
     }
     
     active_mode_ = mode;
-    
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "MODE_CHANGE",
-            .description = "ACARS mode changed to " + std::to_string(static_cast<int>(mode)),
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
-    
+
     return StatusCode::SUCCESS;
 }
 
@@ -468,17 +433,7 @@ StatusCode ACARSSystemImpl::performSelfTest() {
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "SELF_TEST_START",
-            .description = "Starting ACARS self test",
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
-    
+
     // Test message creation and encoding
     ACARSMessage test_msg;
     test_msg.type = ACARSMessageType::TEST;
@@ -506,54 +461,31 @@ StatusCode ACARSSystemImpl::performSelfTest() {
     }
     
     // Test bus communication
-    if (bus_manager_) {
-        HealthStatus bus_health;
-        status = bus_manager_->getHealthStatus(bus_health);
-        if (status != StatusCode::SUCCESS || !bus_health.is_healthy) {
-            return StatusCode::SELF_TEST_FAILED;
-        }
+    if (bus_manager_ && !bus_manager_->isSystemHealthy()) {
+        return StatusCode::SELF_TEST_FAILED;
     }
-    
-    certification_manager_->logEvent(
-        CertificationEvent{
-            .timestamp = std::chrono::system_clock::now(),
-            .event_type = "SELF_TEST_COMPLETE",
-            .description = "ACARS self test completed successfully",
-            .severity = EventSeverity::INFO,
-            .dal_impact = "B"
-        }
-    );
-    
+
+    if (certification_manager_) {
+        certification_manager_->logEvent(CertificationEvent::TEST_PASSED);
+    }
+
     return StatusCode::SUCCESS;
 }
 
-StatusCode ACARSSystemImpl::getHealthStatus(HealthStatus& status) const {
-    status.is_healthy = initialized_ && (link_status_ != ACARSLinkStatus::ERROR);
-    status.status_flags = 0;
-    
+StatusCode ACARSSystemImpl::getHealthStatus(ACARSHealthStatus& status) const {
+    status.operational = initialized_ && (link_status_ != ACARSLinkStatus::ERROR);
+    status.health_percentage = status.operational ? 100.0 : 0.0;
+
     if (!initialized_) {
-        status.status_flags |= 0x01;
+        status.status_message = "Not initialized";
+    } else if (link_status_ == ACARSLinkStatus::ERROR) {
+        status.status_message = "Link error";
+    } else if (link_status_ == ACARSLinkStatus::DISCONNECTED) {
+        status.status_message = "Disconnected";
+    } else {
+        status.status_message = "Operational";
     }
-    
-    if (link_status_ == ACARSLinkStatus::ERROR) {
-        status.status_flags |= 0x02;
-    }
-    
-    if (link_status_ == ACARSLinkStatus::DISCONNECTED) {
-        status.status_flags |= 0x04;
-    }
-    
-    // Check message queue health
-    {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (outbound_queue_.size() > MAX_MESSAGE_QUEUE_SIZE * 0.8) {
-            status.status_flags |= 0x08;
-        }
-    }
-    
-    status.sensor_type = SensorType::DATALINK;
-    status.last_update = std::chrono::steady_clock::now();
-    
+
     return StatusCode::SUCCESS;
 }
 
@@ -620,16 +552,10 @@ StatusCode ACARSSystemImpl::processOutboundQueue() {
                 // Remove failed message
                 outbound_queue_.pop();
                 messages_failed_++;
-                
-                certification_manager_->logEvent(
-                    CertificationEvent{
-                        .timestamp = std::chrono::system_clock::now(),
-                        .event_type = "MESSAGE_FAILED",
-                        .description = "Message transmission failed after max retries",
-                        .severity = EventSeverity::WARNING,
-                        .dal_impact = "B"
-                    }
-                );
+
+                if (certification_manager_) {
+                    certification_manager_->logEvent(CertificationEvent::ERROR_DETECTED);
+                }
             } else {
                 // Update message in queue
                 outbound_queue_.pop();
@@ -659,9 +585,10 @@ StatusCode ACARSSystemImpl::processInboundData() {
     
     for (const auto& word : words) {
         // Extract data bytes from ARINC word
-        uint8_t byte1 = (word.data >> 0) & 0xFF;
-        uint8_t byte2 = (word.data >> 8) & 0xFF;
-        uint8_t byte3 = (word.data >> 16) & 0xFF;
+        uint32_t data_value = word.getData();
+        uint8_t byte1 = (data_value >> 0) & 0xFF;
+        uint8_t byte2 = (data_value >> 8) & 0xFF;
+        uint8_t byte3 = (data_value >> 16) & 0xFF;
         
         rx_buffer.push_back(byte1);
         if (byte2) rx_buffer.push_back(byte2);
@@ -722,25 +649,25 @@ StatusCode ACARSSystemImpl::transmitMessage(const ACARSMessage& message) {
     
     // Convert to ARINC 429 words
     std::vector<ARINC429Word> words;
-    
+
     for (size_t i = 0; i < encoded_data.size(); i += 3) {
         ARINC429Word word;
-        word.label = 0x80; // ACARS data label
-        word.data = 0;
-        
+        word.setLabel(0x80); // ACARS data label
+
         // Pack up to 3 bytes per word
-        word.data |= encoded_data[i] << 0;
+        uint32_t data_value = 0;
+        data_value |= encoded_data[i] << 0;
         if (i + 1 < encoded_data.size()) {
-            word.data |= encoded_data[i + 1] << 8;
+            data_value |= encoded_data[i + 1] << 8;
         }
         if (i + 2 < encoded_data.size()) {
-            word.data |= encoded_data[i + 2] << 16;
+            data_value |= encoded_data[i + 2] << 16;
         }
-        
-        word.sdi = 0;
-        word.ssm = ARINC429SSM::NORMAL_OPERATION;
-        word.parity = false; // Will be calculated
-        
+        word.setData(data_value);
+
+        word.setSDI(0);
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+
         words.push_back(word);
     }
     
@@ -938,7 +865,7 @@ StatusCode ACARSSystemImpl::decodeMessage(
     }
     
     if (*(etx_pos + 1) != checksum) {
-        return StatusCode::CHECKSUM_ERROR;
+        return StatusCode::ERROR_CHECKSUM_MISMATCH;
     }
     
     // Set additional fields
@@ -1019,8 +946,8 @@ ACARSMessage ACARSReportGenerator::generatePositionReport(
         .setType(ACARSMessageType::POSITION_REPORT)
         .setPriority(ACARSPriority::NORMAL)
         .setFlightId(flight_id)
-        .addParameter("LAT", std::to_string(params.current_position.getLatitude()))
-        .addParameter("LON", std::to_string(params.current_position.getLongitude()))
+        .addParameter("LAT", std::to_string(params.current_position.latitude_degrees))
+        .addParameter("LON", std::to_string(params.current_position.longitude_degrees))
         .addParameter("ALT", std::to_string(static_cast<int>(params.altitude)))
         .addParameter("HDG", std::to_string(static_cast<int>(params.heading)))
         .addParameter("GS", std::to_string(static_cast<int>(params.groundspeed)))

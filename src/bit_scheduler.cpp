@@ -64,7 +64,7 @@ StatusCode BITScheduler::initialize() {
     
     std::lock_guard<std::mutex> lock(scheduler_mutex_);
     
-    if (initialized_) {
+    if (initialized_ && running_) {
         return StatusCode::OK; // Already initialized
     }
     
@@ -73,6 +73,10 @@ StatusCode BITScheduler::initialize() {
     // Initialize execution history
     execution_history_.clear();
     execution_history_.reserve(MAX_HISTORY_RECORDS);
+
+    for (auto& statistic : bit_statistics_) {
+        statistic.second = {0, 0};
+    }
     
     // Reset timing markers
     last_periodic_test_ = std::chrono::steady_clock::now();
@@ -133,10 +137,38 @@ StatusCode BITScheduler::registerFlightControlComputer(std::shared_ptr<FlightCon
     }
     
     std::lock_guard<std::mutex> lock(scheduler_mutex_);
+    const auto existing = std::find_if(
+        flight_control_computers_.begin(), flight_control_computers_.end(),
+        [&fcc](const auto& registered) {
+            return registered.get() == fcc.get();
+        });
+    if (existing != flight_control_computers_.end()) {
+        return StatusCode::OK;
+    }
     flight_control_computers_.push_back(fcc);
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Flight Control Computer registered with BIT scheduler");
     return StatusCode::OK;
+}
+
+StatusCode BITScheduler::unregisterFlightControlComputer(FlightControlComputer* fcc) {
+    if (!fcc) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
+    const auto previous_size = flight_control_computers_.size();
+    flight_control_computers_.erase(
+        std::remove_if(
+            flight_control_computers_.begin(), flight_control_computers_.end(),
+            [fcc](const auto& registered) {
+                return registered.get() == fcc;
+            }),
+        flight_control_computers_.end());
+
+    return flight_control_computers_.size() < previous_size
+        ? StatusCode::OK
+        : StatusCode::ERROR_NOT_FOUND;
 }
 
 BITResult BITScheduler::executePowerOnSelfTest() {
@@ -147,22 +179,23 @@ BITResult BITScheduler::executePowerOnSelfTest() {
     auto post_start = std::chrono::steady_clock::now();
     bool all_tests_passed = true;
     
-    // Test all registered sensor interfaces
+    std::vector<std::shared_ptr<SensorInterface>> sensor_interfaces;
+    std::vector<std::shared_ptr<FlightControlComputer>> flight_control_computers;
     {
         std::lock_guard<std::mutex> lock(scheduler_mutex_);
-        for (auto& sensor_interface : sensor_interfaces_) {
-            BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::POWER_ON_SELF_TEST);
-            if (result != BITResult::PASS) {
-                all_tests_passed = false;
-            }
+        sensor_interfaces = sensor_interfaces_;
+        flight_control_computers = flight_control_computers_;
+    }
+    for (const auto& sensor_interface : sensor_interfaces) {
+        BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::POWER_ON_SELF_TEST);
+        if (result != BITResult::PASS) {
+            all_tests_passed = false;
         }
-        
-        // Test all registered flight control computers
-        for (auto& fcc : flight_control_computers_) {
-            BITResult result = executeFCCBIT(fcc, BITScheduleType::POWER_ON_SELF_TEST);
-            if (result != BITResult::PASS) {
-                all_tests_passed = false;
-            }
+    }
+    for (const auto& fcc : flight_control_computers) {
+        BITResult result = executeFCCBIT(fcc, BITScheduleType::POWER_ON_SELF_TEST);
+        if (result != BITResult::PASS) {
+            all_tests_passed = false;
         }
     }
     
@@ -208,21 +241,23 @@ BITResult BITScheduler::executePeriodicTests() {
     auto test_start = std::chrono::steady_clock::now();
     bool all_tests_passed = true;
     
-    // Test all registered components
+    std::vector<std::shared_ptr<SensorInterface>> sensor_interfaces;
+    std::vector<std::shared_ptr<FlightControlComputer>> flight_control_computers;
     {
         std::lock_guard<std::mutex> lock(scheduler_mutex_);
-        for (auto& sensor_interface : sensor_interfaces_) {
-            BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::PERIODIC_CONTINUOUS);
-            if (result != BITResult::PASS) {
-                all_tests_passed = false;
-            }
+        sensor_interfaces = sensor_interfaces_;
+        flight_control_computers = flight_control_computers_;
+    }
+    for (const auto& sensor_interface : sensor_interfaces) {
+        BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::PERIODIC_CONTINUOUS);
+        if (result != BITResult::PASS) {
+            all_tests_passed = false;
         }
-        
-        for (auto& fcc : flight_control_computers_) {
-            BITResult result = executeFCCBIT(fcc, BITScheduleType::PERIODIC_CONTINUOUS);
-            if (result != BITResult::PASS) {
-                all_tests_passed = false;
-            }
+    }
+    for (const auto& fcc : flight_control_computers) {
+        BITResult result = executeFCCBIT(fcc, BITScheduleType::PERIODIC_CONTINUOUS);
+        if (result != BITResult::PASS) {
+            all_tests_passed = false;
         }
     }
     
@@ -270,24 +305,26 @@ BITResult BITScheduler::executeMaintenanceTests(const std::string& component_nam
     auto test_start = std::chrono::steady_clock::now();
     bool all_tests_passed = true;
     
-    // Test all registered components (or specific component if specified)
+    std::vector<std::shared_ptr<SensorInterface>> sensor_interfaces;
+    std::vector<std::shared_ptr<FlightControlComputer>> flight_control_computers;
     {
         std::lock_guard<std::mutex> lock(scheduler_mutex_);
-        for (auto& sensor_interface : sensor_interfaces_) {
-            if (component_name.empty() || component_name == "SensorInterface") {
-                BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::INITIATED_MAINTENANCE);
-                if (result != BITResult::PASS) {
-                    all_tests_passed = false;
-                }
+        sensor_interfaces = sensor_interfaces_;
+        flight_control_computers = flight_control_computers_;
+    }
+    for (const auto& sensor_interface : sensor_interfaces) {
+        if (component_name.empty() || component_name == "SensorInterface") {
+            BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::INITIATED_MAINTENANCE);
+            if (result != BITResult::PASS) {
+                all_tests_passed = false;
             }
         }
-        
-        for (auto& fcc : flight_control_computers_) {
-            if (component_name.empty() || component_name == "FlightControlComputer") {
-                BITResult result = executeFCCBIT(fcc, BITScheduleType::INITIATED_MAINTENANCE);
-                if (result != BITResult::PASS) {
-                    all_tests_passed = false;
-                }
+    }
+    for (const auto& fcc : flight_control_computers) {
+        if (component_name.empty() || component_name == "FlightControlComputer") {
+            BITResult result = executeFCCBIT(fcc, BITScheduleType::INITIATED_MAINTENANCE);
+            if (result != BITResult::PASS) {
+                all_tests_passed = false;
             }
         }
     }
@@ -326,25 +363,26 @@ BITResult BITScheduler::executeFaultTriggeredTests(const std::string& fault_comp
     auto test_start = std::chrono::steady_clock::now();
     bool all_tests_passed = true;
     
-    // Test specific component that triggered the fault
+    std::vector<std::shared_ptr<SensorInterface>> sensor_interfaces;
+    std::vector<std::shared_ptr<FlightControlComputer>> flight_control_computers;
     {
         std::lock_guard<std::mutex> lock(scheduler_mutex_);
-        
-        if (fault_component == "SensorInterface" || fault_component.find("Sensor") != std::string::npos) {
-            for (auto& sensor_interface : sensor_interfaces_) {
-                BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::FAULT_TRIGGERED);
-                if (result != BITResult::PASS) {
-                    all_tests_passed = false;
-                }
+        sensor_interfaces = sensor_interfaces_;
+        flight_control_computers = flight_control_computers_;
+    }
+    if (fault_component == "SensorInterface" || fault_component.find("Sensor") != std::string::npos) {
+        for (const auto& sensor_interface : sensor_interfaces) {
+            BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::FAULT_TRIGGERED);
+            if (result != BITResult::PASS) {
+                all_tests_passed = false;
             }
         }
-        
-        if (fault_component == "FlightControlComputer" || fault_component.find("FCC") != std::string::npos) {
-            for (auto& fcc : flight_control_computers_) {
-                BITResult result = executeFCCBIT(fcc, BITScheduleType::FAULT_TRIGGERED);
-                if (result != BITResult::PASS) {
-                    all_tests_passed = false;
-                }
+    }
+    if (fault_component == "FlightControlComputer" || fault_component.find("FCC") != std::string::npos) {
+        for (const auto& fcc : flight_control_computers) {
+            BITResult result = executeFCCBIT(fcc, BITScheduleType::FAULT_TRIGGERED);
+            if (result != BITResult::PASS) {
+                all_tests_passed = false;
             }
         }
     }

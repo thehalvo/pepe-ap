@@ -10,13 +10,13 @@
 #include <sstream>
 #include <json/json.h>
 
+namespace fs = std::filesystem;
+
 // Forward declare the new functions
 std::string generateDO178CComplianceSummary(ap::certification::CertificationManager& manager, const std::string& dal_level);
 std::string generateExecutiveSummary(ap::certification::CertificationManager& manager, const std::string& dal_level);
 bool processNewComplianceTools(const fs::path& mcdc_report, const fs::path& traceability_report, 
                               const fs::path& structural_report, ap::certification::CertificationManager& manager);
-
-namespace fs = std::filesystem;
 
 /**
  * @brief Generate a certification report based on test results
@@ -319,7 +319,7 @@ bool processNewComplianceTools(const fs::path& mcdc_report, const fs::path& trac
                         summary["overall_mcdc_percentage"].asString() + "% coverage");
                 } else {
                     manager.getVerifier().setVerificationStatus("MCDC-001", 
-                        ap::certification::VerificationStatus::NOT_VERIFIED,
+                        ap::certification::VerificationStatus::UNVERIFIED,
                         "MC/DC coverage analysis failed - requires 100% coverage for DAL A");
                 }
             }
@@ -346,7 +346,7 @@ bool processNewComplianceTools(const fs::path& mcdc_report, const fs::path& trac
                         summary["traceability_percentage"].asString() + "% coverage");
                 } else {
                     manager.getVerifier().setVerificationStatus("TRACE-001", 
-                        ap::certification::VerificationStatus::NOT_VERIFIED,
+                        ap::certification::VerificationStatus::UNVERIFIED,
                         "Requirements traceability incomplete - requires 100% bidirectional traceability");
                 }
             }
@@ -372,7 +372,7 @@ bool processNewComplianceTools(const fs::path& mcdc_report, const fs::path& trac
                         "Structural coverage analysis passed - all DAL A objectives met");
                 } else {
                     manager.getVerifier().setVerificationStatus("STRUCT-001", 
-                        ap::certification::VerificationStatus::NOT_VERIFIED,
+                        ap::certification::VerificationStatus::UNVERIFIED,
                         "Structural coverage analysis failed - DAL A objectives not met");
                 }
             }

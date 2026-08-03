@@ -23,14 +23,15 @@ void CriticalSection::exit() {
 std::unique_ptr<HALBase> HALFactory::create_hal(HardwarePlatform platform, BoardType board) {
     switch (platform) {
         case HardwarePlatform::SIMULATION:
+            if (board != BoardType::SIMULATION_BOARD) {
+                throw std::invalid_argument("Simulation HAL requires SIMULATION_BOARD");
+            }
             return std::make_unique<platform::SimulationHAL>();
-            
+
         case HardwarePlatform::CORTEX_M7:
-            return std::make_unique<platform::CortexM7HAL>();
-            
         case HardwarePlatform::POWERPC:
-            return std::make_unique<platform::PowerPCHAL>();
-            
+            throw std::runtime_error("Requested hardware HAL backend is not linked");
+
         default:
             throw std::runtime_error("Unsupported hardware platform");
     }
@@ -38,9 +39,7 @@ std::unique_ptr<HALBase> HALFactory::create_hal(HardwarePlatform platform, Board
 
 std::vector<HardwarePlatform> HALFactory::get_supported_platforms() {
     return {
-        HardwarePlatform::SIMULATION,
-        HardwarePlatform::CORTEX_M7,
-        HardwarePlatform::POWERPC
+        HardwarePlatform::SIMULATION
     };
 }
 
@@ -48,21 +47,6 @@ std::vector<BoardType> HALFactory::get_supported_boards(HardwarePlatform platfor
     switch (platform) {
         case HardwarePlatform::SIMULATION:
             return { BoardType::SIMULATION_BOARD };
-            
-        case HardwarePlatform::CORTEX_M7:
-            return {
-                BoardType::FCC_MAIN_BOARD_REV_A,
-                BoardType::FCC_MAIN_BOARD_REV_B,
-                BoardType::SENSOR_INTERFACE_BOARD,
-                BoardType::ACTUATOR_CONTROL_BOARD
-            };
-            
-        case HardwarePlatform::POWERPC:
-            return {
-                BoardType::FCC_MAIN_BOARD_REV_A,
-                BoardType::FCC_MAIN_BOARD_REV_B,
-                BoardType::COMMUNICATION_BOARD
-            };
             
         default:
             return {};

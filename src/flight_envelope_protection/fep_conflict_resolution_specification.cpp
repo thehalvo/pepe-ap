@@ -62,7 +62,7 @@ StatusCode ConflictResolutionSpecification::registerAdjustmentSpecification(
     if (!spec.isValid()) {
         AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                     "Invalid adjustment specification for requirement " + spec.requirement_id);
-        return StatusCode::FAILURE;
+        return StatusCode::INVALID_ARGUMENT;
     }
 
     auto key = generateSpecificationKey(spec.conflict_type, spec.severity);
@@ -119,6 +119,16 @@ double ConflictResolutionSpecification::computeAdjustment(
 
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return computeAdjustmentUnlocked(
+        conflict_type, severity, activation_level, margin_to_limit);
+}
+
+double ConflictResolutionSpecification::computeAdjustmentUnlocked(
+    ConflictType conflict_type,
+    ConflictSeverityLevel severity,
+    double activation_level,
+    double margin_to_limit) const {
+
     auto key = generateSpecificationKey(conflict_type, severity);
     auto it = adjustment_specifications_.find(key);
 
@@ -174,7 +184,7 @@ ConflictResolutionResult ConflictResolutionSpecification::resolveConflict(
         result.requirement_trace = spec_it->second.requirement_id;
         result.resolution_rationale = spec_it->second.rationale;
     } else {
-        result.computed_adjustment_deg = computeAdjustment(
+        result.computed_adjustment_deg = computeAdjustmentUnlocked(
             conflict_type, result.severity, max_activation, 0.0);
         result.resolution_rationale = "Default adjustment formula applied";
     }
@@ -236,6 +246,17 @@ ConflictType ConflictResolutionSpecification::classifyConflict(
         }
     }
 
+    size_t active_count = 0;
+    for (const auto& [id, level] : activation_levels) {
+        if (level >= blending_config_.activation_threshold) {
+            active_count++;
+        }
+    }
+
+    if (active_count >= 3) {
+        return ConflictType::TRIPLE_PROTECTION;
+    }
+
     if (has_stall && has_overspeed) {
         return ConflictType::COFFIN_CORNER;
     }
@@ -246,17 +267,6 @@ ConflictType ConflictResolutionSpecification::classifyConflict(
 
     if (has_load_factor && has_overspeed) {
         return ConflictType::HIGH_G_OVERSPEED;
-    }
-
-    size_t active_count = 0;
-    for (const auto& [id, level] : activation_levels) {
-        if (level >= blending_config_.activation_threshold) {
-            active_count++;
-        }
-    }
-
-    if (active_count >= 3) {
-        return ConflictType::TRIPLE_PROTECTION;
     }
 
     if (active_count >= 2) {
@@ -319,6 +329,11 @@ ConflictResolutionStatistics ConflictResolutionSpecification::getStatistics() co
 bool ConflictResolutionSpecification::meetsCertificationCriteria() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return meetsCertificationCriteriaUnlocked();
+}
+
+bool ConflictResolutionSpecification::meetsCertificationCriteriaUnlocked() const {
+
     for (const auto& [key, spec] : adjustment_specifications_) {
         if (!spec.isValid()) {
             return false;
@@ -336,6 +351,11 @@ bool ConflictResolutionSpecification::meetsCertificationCriteria() const {
 
 std::string ConflictResolutionSpecification::generateCertificationReport() const {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return generateCertificationReportUnlocked();
+}
+
+std::string ConflictResolutionSpecification::generateCertificationReportUnlocked() const {
 
     std::ostringstream report;
 
@@ -419,7 +439,7 @@ std::string ConflictResolutionSpecification::generateCertificationReport() const
 
     report << "Certification Compliance\n";
     report << "-----------------------\n";
-    report << "Status: " << (meetsCertificationCriteria() ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
+    report << "Status: " << (meetsCertificationCriteriaUnlocked() ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
     report << "Certification Evidence: " << statistics_.certification_status << "\n\n";
 
     report << "Requirement Traceability\n";
@@ -464,7 +484,7 @@ StatusCode ConflictResolutionSpecification::exportSpecification(
                  << "\"" << spec.rationale << "\"\n";
         }
     } else {
-        file << generateCertificationReport();
+        file << generateCertificationReportUnlocked();
     }
 
     file.close();

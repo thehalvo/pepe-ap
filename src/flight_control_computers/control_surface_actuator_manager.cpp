@@ -156,19 +156,30 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
         {ControlSurfaceType::FLAPERON_RIGHT, deflections.flaperon_right}
     };
 
-    // Send commands to all actuators
-    for (const auto& [surface_type, actuators] : actuator_map_) {
-        // Get deflection for this surface
-        Degrees deflection = deflection_map[surface_type];
-
-        // Create actuator command
+    // Convert every surface command, including surfaces without hardware bindings.
+    // This preserves the command record and resolution metrics while clearly marking
+    // commands that could not be delivered to a physical actuator.
+    for (const auto& [surface_type, deflection] : deflection_map) {
         ActuatorCommand command = createActuatorCommand(surface_type, deflection);
+        auto actuator_it = actuator_map_.find(surface_type);
 
-        // Send to all actuators for this surface
-        for (auto& actuator : actuators) {
+        if (actuator_it == actuator_map_.end() || actuator_it->second.empty()) {
+            ExtendedActuatorCommand ext_cmd;
+            ext_cmd.command = command;
+            ext_cmd.surface_type = surface_type;
+            ext_cmd.actuator_id = "unconfigured_" + surfaceTypeToString(surface_type);
+            ext_cmd.command_valid = false;
+            ext_cmd.actuator_healthy = false;
+            ext_cmd.fault_description = "No actuator configured";
+            current_commands_.push_back(ext_cmd);
+            total_commands_sent_++;
+            last_commanded_positions_[surface_type] = command.position;
+            continue;
+        }
+
+        for (auto& actuator : actuator_it->second) {
             StatusCode status = sendCommandToActuator(actuator, command, surface_type);
 
-            // Record command for logging
             ExtendedActuatorCommand ext_cmd;
             ext_cmd.command = command;
             ext_cmd.surface_type = surface_type;
@@ -187,8 +198,7 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
             total_commands_sent_++;
         }
 
-        // Store last commanded position
-        last_commanded_positions_[surface_type] = deflection;
+        last_commanded_positions_[surface_type] = command.position;
     }
 
     // Update timing metrics

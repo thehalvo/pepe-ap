@@ -84,7 +84,7 @@ TEST_F(DOORSAdapterTest, ExportRequirementsWhenConnected) {
     req.title = "Flight Control Computer Cycle Time";
     req.description = "The system shall complete each FCC iteration cycle within 20 ms";
     req.requirement_type = "Performance";
-    req.dal = certification::DesignAssuranceLevel::LEVEL_A;
+    req.dal = certification::DesignAssuranceLevel::DAL_A;
     req.status = "Approved";
     requirements.push_back(req);
 
@@ -148,14 +148,14 @@ protected:
         req1.id = "REQ-001";
         req1.title = "Cycle Time Requirement";
         req1.description = "The system shall complete processing within 20 ms";
-        req1.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        req1.dal = certification::DesignAssuranceLevel::DAL_A;
         requirements.push_back(req1);
 
         CMRequirement req2;
         req2.id = "REQ-002";
         req2.title = "Sensor Processing";
         req2.description = "The system shall process sensor data at 50 Hz";
-        req2.dal = certification::DesignAssuranceLevel::LEVEL_B;
+        req2.dal = certification::DesignAssuranceLevel::DAL_B;
         requirements.push_back(req2);
 
         std::string xml = ReqIFAdapter::generateReqIFXML(requirements, {});
@@ -176,7 +176,7 @@ TEST_F(ReqIFAdapterTest, GenerateReqIFXML) {
     req.id = "FR-FCC-01";
     req.title = "Performance Requirement";
     req.description = "Cycle time shall be less than 20 ms";
-    req.dal = certification::DesignAssuranceLevel::LEVEL_A;
+    req.dal = certification::DesignAssuranceLevel::DAL_A;
     requirements.push_back(req);
 
     std::string xml = ReqIFAdapter::generateReqIFXML(requirements, {});
@@ -218,7 +218,7 @@ TEST_F(ReqIFAdapterTest, ParseReqIFXML) {
 
     ASSERT_EQ(requirements.size(), 1);
     EXPECT_EQ(requirements[0].id, "REQ-TEST-001");
-    EXPECT_EQ(requirements[0].dal, certification::DesignAssuranceLevel::LEVEL_A);
+    EXPECT_EQ(requirements[0].dal, certification::DesignAssuranceLevel::DAL_A);
 }
 
 TEST_F(ReqIFAdapterTest, ImportFromFile) {
@@ -239,7 +239,7 @@ TEST_F(ReqIFAdapterTest, ExportToFile) {
     req.id = "EXPORT-001";
     req.title = "Exported Requirement";
     req.description = "This requirement was exported";
-    req.dal = certification::DesignAssuranceLevel::LEVEL_B;
+    req.dal = certification::DesignAssuranceLevel::DAL_B;
     requirements.push_back(req);
 
     CMSyncResult result = adapter_.exportRequirements(requirements, output_file);
@@ -299,7 +299,7 @@ TEST_F(PolarionAdapterTest, ExportRequirements) {
     CMRequirement req;
     req.id = "POL-001";
     req.title = "Test Requirement";
-    req.dal = certification::DesignAssuranceLevel::LEVEL_A;
+    req.dal = certification::DesignAssuranceLevel::DAL_A;
     requirements.push_back(req);
 
     CMSyncResult result = adapter_.exportRequirements(requirements, "/Requirements/Export");
@@ -544,20 +544,20 @@ class CMRequirementConverterTest : public ::testing::Test {};
 
 TEST_F(CMRequirementConverterTest, ParseDAL) {
     EXPECT_EQ(CMRequirementConverter::parseDAL("DAL A"),
-              certification::DesignAssuranceLevel::LEVEL_A);
+              certification::DesignAssuranceLevel::DAL_A);
     EXPECT_EQ(CMRequirementConverter::parseDAL("Level B"),
-              certification::DesignAssuranceLevel::LEVEL_B);
+              certification::DesignAssuranceLevel::DAL_B);
     EXPECT_EQ(CMRequirementConverter::parseDAL("C"),
-              certification::DesignAssuranceLevel::LEVEL_C);
+              certification::DesignAssuranceLevel::DAL_C);
     EXPECT_EQ(CMRequirementConverter::parseDAL("DAL D"),
-              certification::DesignAssuranceLevel::LEVEL_D);
+              certification::DesignAssuranceLevel::DAL_D);
 }
 
 TEST_F(CMRequirementConverterTest, FormatDAL) {
     EXPECT_EQ(CMRequirementConverter::formatDAL(
-        certification::DesignAssuranceLevel::LEVEL_A), "DAL A");
+        certification::DesignAssuranceLevel::DAL_A), "DAL A");
     EXPECT_EQ(CMRequirementConverter::formatDAL(
-        certification::DesignAssuranceLevel::LEVEL_B), "DAL B");
+        certification::DesignAssuranceLevel::DAL_B), "DAL B");
 }
 
 TEST_F(CMRequirementConverterTest, ParseRequirementType) {
@@ -583,7 +583,7 @@ TEST_F(CMRequirementConverterTest, ConvertFromRTMRecord) {
     record.id = "FR-FCC-01";
     record.title = "Cycle Time";
     record.description = "Complete within 20 ms";
-    record.dal = certification::DesignAssuranceLevel::LEVEL_A;
+    record.dal = certification::DesignAssuranceLevel::DAL_A;
     record.type = certification::RequirementType::PERFORMANCE;
     record.status = certification::RequirementStatus::VERIFIED;
     record.affects_safety = true;
@@ -592,7 +592,7 @@ TEST_F(CMRequirementConverterTest, ConvertFromRTMRecord) {
 
     EXPECT_EQ(cm_req.id, "FR-FCC-01");
     EXPECT_EQ(cm_req.title, "Cycle Time");
-    EXPECT_EQ(cm_req.dal, certification::DesignAssuranceLevel::LEVEL_A);
+    EXPECT_EQ(cm_req.dal, certification::DesignAssuranceLevel::DAL_A);
     EXPECT_TRUE(cm_req.is_safety_critical);
     EXPECT_EQ(cm_req.status, "Verified");
 }
@@ -602,7 +602,7 @@ TEST_F(CMRequirementConverterTest, ConvertToRTMRecord) {
     cm_req.id = "FR-FCC-01";
     cm_req.title = "Cycle Time";
     cm_req.description = "Complete within 20 ms";
-    cm_req.dal = certification::DesignAssuranceLevel::LEVEL_A;
+    cm_req.dal = certification::DesignAssuranceLevel::DAL_A;
     cm_req.type = certification::RequirementType::PERFORMANCE;
     cm_req.status = "Verified";
     cm_req.is_safety_critical = true;
@@ -610,7 +610,7 @@ TEST_F(CMRequirementConverterTest, ConvertToRTMRecord) {
     certification::RequirementRecord record = CMRequirementConverter::toRTMRecord(cm_req);
 
     EXPECT_EQ(record.id, "FR-FCC-01");
-    EXPECT_EQ(record.dal, certification::DesignAssuranceLevel::LEVEL_A);
+    EXPECT_EQ(record.dal, certification::DesignAssuranceLevel::DAL_A);
     EXPECT_EQ(record.status, certification::RequirementStatus::VERIFIED);
     EXPECT_TRUE(record.affects_safety);
 }
@@ -624,7 +624,7 @@ protected:
         req1.title = "FCC Cycle Time";
         req1.description = "The system shall complete each FCC iteration within 20 ms";
         req1.requirement_type = "Performance";
-        req1.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        req1.dal = certification::DesignAssuranceLevel::DAL_A;
         req1.status = "Approved";
         req1.is_safety_critical = true;
         requirements.push_back(req1);
@@ -634,7 +634,7 @@ protected:
         req2.title = "Sensor Processing Rate";
         req2.description = "The system shall process sensor inputs at 50 Hz minimum";
         req2.requirement_type = "Performance";
-        req2.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        req2.dal = certification::DesignAssuranceLevel::DAL_A;
         req2.status = "Approved";
         requirements.push_back(req2);
 
@@ -643,7 +643,7 @@ protected:
         req3.title = "Dual Redundancy";
         req3.description = "The system shall operate with dual redundant FCC channels";
         req3.requirement_type = "Safety";
-        req3.dal = certification::DesignAssuranceLevel::LEVEL_A;
+        req3.dal = certification::DesignAssuranceLevel::DAL_A;
         req3.status = "Approved";
         req3.is_safety_critical = true;
         requirements.push_back(req3);

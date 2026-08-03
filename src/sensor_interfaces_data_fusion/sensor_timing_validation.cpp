@@ -116,7 +116,7 @@ StatusCode SensorTimingValidation::registerSensor(const std::string& sensor_id,
 
     if (sensor_stats_.find(sensor_id) != sensor_stats_.end()) {
         AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
-                       "Sensor %s already registered", sensor_id.c_str());
+                       std::string("Sensor ") + sensor_id + " already registered");
         return StatusCode::ERROR_ALREADY_EXISTS;
     }
 
@@ -147,8 +147,7 @@ StatusCode SensorTimingValidation::registerSensor(const std::string& sensor_id,
     sensor_stats_[sensor_id] = stats;
 
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
-                "Registered sensor %s (type: %s) for timing validation",
-                sensor_id.c_str(), sensor_type.c_str());
+                std::string("Registered sensor ") + sensor_id + " (type: " + sensor_type + ") for timing validation");
 
     return StatusCode::OK;
 }
@@ -160,8 +159,7 @@ StatusCode SensorTimingValidation::recordMeasurement(const SensorTimingMeasureme
     auto it = sensor_stats_.find(measurement.sensor_id);
     if (it == sensor_stats_.end()) {
         AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE,
-                     "Sensor %s not registered for timing validation",
-                     measurement.sensor_id.c_str());
+                     std::string("Sensor ") + measurement.sensor_id + " not registered for timing validation");
         return StatusCode::ERROR_NOT_FOUND;
     }
 
@@ -172,7 +170,7 @@ StatusCode SensorTimingValidation::recordMeasurement(const SensorTimingMeasureme
     checkViolations(measurement.sensor_id, measurement);
 
     // Record performance metrics
-    AP_RECORD_METRIC(MetricType::UPDATE_RATE, measurement.instantaneous_rate_hz,
+    AP_RECORD_METRIC(MetricType::THROUGHPUT, measurement.instantaneous_rate_hz,
                      MetricUnit::HERTZ, "SensorTiming", measurement.sensor_id);
     AP_RECORD_METRIC(MetricType::LATENCY, measurement.total_pipeline_latency_ms,
                      MetricUnit::MILLISECONDS, "SensorPipeline", measurement.sensor_id);
@@ -218,8 +216,7 @@ bool SensorTimingValidation::validateUpdateRate(const std::string& sensor_id,
 
         if (!rate_compliant) {
             AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
-                          "Sensor %s update rate %.1f Hz below minimum %.1f Hz",
-                          sensor_id.c_str(), rate_hz, MIN_SENSOR_UPDATE_RATE_HZ);
+                          std::string("Sensor ") + sensor_id + " update rate " + std::to_string(rate_hz) + " Hz below minimum " + std::to_string(MIN_SENSOR_UPDATE_RATE_HZ) + " Hz");
 
             // Validate with main timing validator
             main_timing_validator_.validateTiming("SensorInterface", sensor_id, period);
@@ -239,11 +236,7 @@ bool SensorTimingValidation::validatePipelineLatency(const std::string& sensor_i
 
     if (!compliant) {
         AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
-                      "Sensor %s pipeline latency %.1f ms exceeds maximum %.1f ms",
-                      sensor_id.c_str(), latency_ms, MAX_PIPELINE_LATENCY_MS);
-
-        // Validate with sensor timing validator
-        SensorTimingValidation::validateProcessingTime(sensor_id, latency_ms);
+                      std::string("Sensor ") + sensor_id + " pipeline latency " + std::to_string(latency_ms) + " ms exceeds maximum " + std::to_string(MAX_PIPELINE_LATENCY_MS) + " ms");
     }
 
     return compliant;
@@ -256,8 +249,7 @@ bool SensorTimingValidation::validateLoopDelay(const std::string& sensor_id,
 
     if (!compliant) {
         AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
-                      "Sensor %s loop delay %.1f ms exceeds maximum %.1f ms",
-                      sensor_id.c_str(), loop_delay_ms, MAX_LOOP_DELAY_MS);
+                      std::string("Sensor ") + sensor_id + " loop delay " + std::to_string(loop_delay_ms) + " ms exceeds maximum " + std::to_string(MAX_LOOP_DELAY_MS) + " ms");
     }
 
     return compliant;
@@ -280,8 +272,7 @@ bool SensorTimingValidation::enforceNominalUpdateRate(const std::string& sensor_
 
     if (!nominal_compliant) {
         AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
-                      "Sensor %s rate %.1f Hz outside nominal 50Hz ±5%% tolerance",
-                      sensor_id.c_str(), stats.current_rate_hz);
+                      std::string("Sensor ") + sensor_id + " rate " + std::to_string(stats.current_rate_hz) + " Hz outside nominal 50Hz ±5% tolerance");
 
         // Record enforcement attempt
         AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 0.0, MetricUnit::BOOLEAN,
@@ -297,11 +288,7 @@ bool SensorTimingValidation::validateFaultDetectionTiming(double fault_detection
 
     if (!compliant) {
         AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
-                      "Fault detection time %.1f ms exceeds requirement %.1f ms",
-                      fault_detection_time_ms, MAX_FAULT_DETECTION_TIME_MS);
-
-        // Validate with sensor timing validator
-        SensorTimingValidation::validateFaultDetection("system", fault_detection_time_ms);
+                      std::string("Fault detection time ") + std::to_string(fault_detection_time_ms) + " ms exceeds requirement " + std::to_string(MAX_FAULT_DETECTION_TIME_MS) + " ms");
     }
 
     AP_RECORD_METRIC(MetricType::LATENCY, fault_detection_time_ms,
@@ -420,6 +407,11 @@ SensorTimingValidation::getRecentViolations(const std::string& sensor_id,
 bool SensorTimingValidation::isSensorCompliant(const std::string& sensor_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return isSensorCompliantUnlocked(sensor_id);
+}
+
+bool SensorTimingValidation::isSensorCompliantUnlocked(const std::string& sensor_id) const {
+
     auto it = sensor_stats_.find(sensor_id);
     if (it != sensor_stats_.end()) {
         const auto& stats = it->second;
@@ -438,7 +430,7 @@ bool SensorTimingValidation::isSystemCompliant() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     for (const auto& [sensor_id, stats] : sensor_stats_) {
-        if (!isSensorCompliant(sensor_id)) {
+        if (!isSensorCompliantUnlocked(sensor_id)) {
             return false;
         }
     }
@@ -446,12 +438,11 @@ bool SensorTimingValidation::isSystemCompliant() const {
     return true;
 }
 
-// Enable/disable real-time monitoring
+// Enable/disable real time monitoring
 void SensorTimingValidation::enableRealTimeMonitoring(bool enable) {
     real_time_monitoring_enabled_ = enable;
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
-                "Real-time sensor timing monitoring %s",
-                enable ? "enabled" : "disabled");
+                std::string("Real time sensor timing monitoring ") + (enable ? "enabled" : "disabled"));
 }
 
 // Set violation callback
@@ -468,12 +459,15 @@ bool SensorTimingValidation::generateComplianceReport(const std::string& filenam
     std::ofstream report(filename);
     if (!report.is_open()) {
         AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE,
-                     "Failed to open compliance report file: %s", filename.c_str());
+                     std::string("Failed to open compliance report file: ") + filename);
         return false;
     }
 
+    auto now = std::chrono::system_clock::now();
+    auto now_time_t = std::chrono::system_clock::to_time_t(now);
+
     report << "=== SENSOR TIMING COMPLIANCE REPORT ===\n";
-    report << "Generated: " << std::chrono::system_clock::now() << "\n";
+    report << "Generated: " << std::ctime(&now_time_t);
     report << "\nRequirements:\n";
     report << " - Nominal update rate: " << NOMINAL_SENSOR_UPDATE_RATE_HZ << " Hz\n";
     report << " - Minimum update rate: " << MIN_SENSOR_UPDATE_RATE_HZ << " Hz\n";
@@ -524,7 +518,8 @@ bool SensorTimingValidation::generateComplianceReport(const std::string& filenam
     report << "\n=== RECENT VIOLATIONS ===\n";
     auto violations = getRecentViolations("", 20);
     for (const auto& violation : violations) {
-        report << "\n" << violation.timestamp << " - " << violation.sensor_id << "\n";
+        auto violation_time = std::chrono::system_clock::to_time_t(violation.timestamp);
+        report << "\n" << std::ctime(&violation_time) << " - " << violation.sensor_id << "\n";
         report << "  Type: " << violation.violation_type << "\n";
         report << "  Measured: " << std::fixed << std::setprecision(2)
                << violation.measured_value << "\n";
@@ -547,7 +542,7 @@ bool SensorTimingValidation::generateComplianceReport(const std::string& filenam
     report.close();
 
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
-                "Generated sensor timing compliance report: %s", filename.c_str());
+                std::string("Generated sensor timing compliance report: ") + filename);
 
     return true;
 }
@@ -560,7 +555,7 @@ bool SensorTimingValidation::exportTimingData(const std::string& filename,
     std::ofstream data_file(filename);
     if (!data_file.is_open()) {
         AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE,
-                     "Failed to open timing data file: %s", filename.c_str());
+                     std::string("Failed to open timing data file: ") + filename);
         return false;
     }
 
@@ -601,7 +596,7 @@ bool SensorTimingValidation::exportTimingData(const std::string& filename,
     data_file.close();
 
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
-                "Exported sensor timing data to: %s", filename.c_str());
+                std::string("Exported sensor timing data to: ") + filename);
 
     return true;
 }
@@ -613,15 +608,19 @@ void SensorTimingValidation::resetStatistics(const std::string& sensor_id) {
     if (sensor_id.empty()) {
         // Reset all sensors
         for (auto& [sid, stats] : sensor_stats_) {
+            stats.current_rate_hz = 0.0;
             stats.min_rate_hz = std::numeric_limits<double>::max();
             stats.max_rate_hz = 0.0;
             stats.avg_rate_hz = 0.0;
+            stats.current_pipeline_latency_ms = 0.0;
             stats.max_pipeline_latency_ms = 0.0;
             stats.avg_pipeline_latency_ms = 0.0;
+            stats.current_loop_delay_ms = 0.0;
             stats.max_loop_delay_ms = 0.0;
             stats.avg_loop_delay_ms = 0.0;
             stats.max_jitter_ms = 0.0;
             stats.avg_jitter_ms = 0.0;
+            stats.last_update_time = std::chrono::steady_clock::time_point{};
             stats.total_measurements = 0;
             stats.rate_violations = 0;
             stats.latency_violations = 0;
@@ -639,15 +638,19 @@ void SensorTimingValidation::resetStatistics(const std::string& sensor_id) {
         auto it = sensor_stats_.find(sensor_id);
         if (it != sensor_stats_.end()) {
             auto& stats = it->second;
+            stats.current_rate_hz = 0.0;
             stats.min_rate_hz = std::numeric_limits<double>::max();
             stats.max_rate_hz = 0.0;
             stats.avg_rate_hz = 0.0;
+            stats.current_pipeline_latency_ms = 0.0;
             stats.max_pipeline_latency_ms = 0.0;
             stats.avg_pipeline_latency_ms = 0.0;
+            stats.current_loop_delay_ms = 0.0;
             stats.max_loop_delay_ms = 0.0;
             stats.avg_loop_delay_ms = 0.0;
             stats.max_jitter_ms = 0.0;
             stats.avg_jitter_ms = 0.0;
+            stats.last_update_time = std::chrono::steady_clock::time_point{};
             stats.total_measurements = 0;
             stats.rate_violations = 0;
             stats.latency_violations = 0;
@@ -666,7 +669,7 @@ void SensorTimingValidation::resetStatistics(const std::string& sensor_id) {
                 violation_history_.end());
 
             AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
-                        "Reset timing statistics for sensor: %s", sensor_id.c_str());
+                        std::string("Reset timing statistics for sensor: ") + sensor_id);
         }
     }
 }
@@ -848,11 +851,11 @@ void SensorTimingValidation::recordViolation(const TimingViolationEvent& event) 
     // Log critical violations
     if (event.critical) {
         AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACE,
-                        "Critical timing violation - Sensor: %s, Type: %s, "
-                        "Value: %.2f (Required: %.2f), Consecutive: %d",
-                        event.sensor_id.c_str(), event.violation_type.c_str(),
-                        event.measured_value, event.required_value,
-                        event.consecutive_count);
+                        std::string("Critical timing violation. Sensor: ") + event.sensor_id +
+                        ", Type: " + event.violation_type +
+                        ", Value: " + std::to_string(event.measured_value) +
+                        " (Required: " + std::to_string(event.required_value) +
+                        "), Consecutive: " + std::to_string(event.consecutive_count));
     }
 }
 

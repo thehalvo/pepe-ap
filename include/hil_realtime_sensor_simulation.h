@@ -12,6 +12,7 @@
 #include <random>
 #include <map>
 #include <queue>
+#include <fstream>
 
 #include "ap_types.h"
 #include "sensor_interface.h"
@@ -85,7 +86,10 @@ public:
         
         // Data access
         bool isValid() const { return valid_; }
-        double getLastUpdateTime() const { return last_update_time_; }
+        double getLastUpdateTimeSeconds() const { return last_update_time_; }
+        void setCurrentSimulationTime(double time_sec) { last_update_time_ = time_sec; }
+        double getConfiguredLatencyMs() const { return latency_ms_; }
+        double getConfiguredNoisePower() const { return noise_power_; }
         std::string getSensorId() const { return sensor_id_; }
         std::string getSensorType() const { return sensor_type_; }
         
@@ -132,8 +136,15 @@ public:
         void processRealtimeUpdate() override;
         
         // AirDataSensor interface
-        AirData read() override;
+        StatusCode initialize() override;
+        StatusCode read() override;
         bool isValid() const override { return SimulatedSensor::isValid(); }
+        std::chrono::steady_clock::time_point getLastUpdateTime() const override;
+        Knots getAirspeed() const override;
+        Feet getAltitude() const override;
+        Degrees getAngleOfAttack() const override;
+        Degrees getSideslipAngle() const override;
+        AirData getData() const;
         
         // Configuration specific to air data
         void setStaticPressureNoise(double noise_pa);
@@ -144,6 +155,7 @@ public:
         AirData current_data_;
         AirData truth_data_;
         mutable std::mutex data_mutex_;
+        std::chrono::steady_clock::time_point last_read_time_{};
         
         // Noise configuration
         double static_pressure_noise_ = 50.0;    // Pa
@@ -164,8 +176,16 @@ public:
         void processRealtimeUpdate() override;
         
         // InertialSensor interface
-        InertialData read() override;
+        StatusCode initialize() override;
+        StatusCode read() override;
         bool isValid() const override { return SimulatedSensor::isValid(); }
+        std::chrono::steady_clock::time_point getLastUpdateTime() const override;
+        Attitude getAttitude() const override;
+        void getAngularRates(DegreesPerSecond& pitch_rate,
+                             DegreesPerSecond& roll_rate,
+                             DegreesPerSecond& yaw_rate) const override;
+        void getAccelerations(double& nx, double& ny, double& nz) const override;
+        InertialData getData() const;
         
         // Configuration specific to inertial sensors
         void setAccelerometerNoise(double noise_mps2);
@@ -176,6 +196,7 @@ public:
         InertialData current_data_;
         InertialData truth_data_;
         mutable std::mutex data_mutex_;
+        std::chrono::steady_clock::time_point last_read_time_{};
         
         // Noise configuration
         double accelerometer_noise_ = 0.1;   // m/s²

@@ -1,3 +1,7 @@
+# Ensure C++17 standard for all tests
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 # Find Google Test package
 find_package(GTest QUIET)
 

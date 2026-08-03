@@ -4,6 +4,8 @@ find_package(LibXml2 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSONCPP jsoncpp)
 
+include_directories(${JSONCPP_INCLUDE_DIRS})
+
 # Find Eigen for matrix operations (needed by stubs and other subdirectories)
 find_package(Eigen3 REQUIRED NO_MODULE)
 
@@ -18,12 +20,12 @@ add_subdirectory(fms)
 add_subdirectory(navigation_database)
 add_subdirectory(visualization)
 add_subdirectory(hal)
-# add_subdirectory(pilot_interfaces)  # Temporarily disabled due to API mismatches
+add_subdirectory(pilot_interfaces)
 add_subdirectory(safety_monitors)
 add_subdirectory(simulation)
 add_subdirectory(drivers)
 add_subdirectory(advanced_fault_handling)
-# add_subdirectory(certification)  # Temporarily disabled due to API mismatches
+# add_subdirectory(certification)  # Disabled due to API mismatches
 add_subdirectory(flight_test)
 add_subdirectory(tcas_system)
 add_subdirectory(stubs)
@@ -222,11 +224,10 @@ add_library(autopilot_system STATIC
     rtos/qnx_kernel_binding.cpp
     # TCAS system components are in separate tcas_interface library (see tcas_system/CMakeLists.txt)
     # Datalink components: CPDLC, ACARS, ADS-B (IR-FCC-01, FR-SIF-08, DR-FCC-01)
-    # TODO: Fix datalink module API compatibility
-    # datalink/cpdlc_system.cpp
-    # datalink/acars_system.cpp
-    # datalink/adsb_system.cpp
-    # datalink/datalink_autopilot_integration.cpp
+    datalink/cpdlc_system.cpp
+    datalink/acars_system.cpp
+    datalink/adsb_system.cpp
+    datalink/datalink_autopilot_integration.cpp
     # ARINC 429/629 bus interfaces and integration (IR-FCC-01, IR-SIF-01, IR-SIF-02, IR-AFDM-04)
     arinc_429_interface.cpp
     arinc_629_interface.cpp
@@ -408,6 +409,29 @@ target_include_directories(autopilot_system
     $<$<BOOL:${ENABLE_WEBSOCKET}>:${Boost_INCLUDE_DIRS}>
     $<$<BOOL:${ENABLE_WEBSOCKET}>:${websocketpp_INCLUDE_DIR}>
 )
+
+# Add ALIAS targets for backward compatibility with test files
+add_library(warning_system ALIAS autopilot_system)
+add_library(certification_test_utilities ALIAS autopilot_system)
+add_library(aural_alert_system ALIAS autopilot_system)
+add_library(weather_radar_interface ALIAS autopilot_system)
+add_library(sps_lib ALIAS autopilot_system)
+add_library(autopilot_lib ALIAS autopilot_flight_director)
+add_library(autopilot_flight_director_lib ALIAS autopilot_flight_director)
+add_library(flight_envelope_protection_lib ALIAS flight_envelope_protection)
+add_library(sensor_interface ALIAS autopilot_system)
+add_library(data_fusion ALIAS autopilot_system)
+add_library(sensor_interfaces_lib ALIAS autopilot_system)
+add_library(flight_control_computer_lib ALIAS fcc)
+add_library(flight_control_computers_lib ALIAS fcc)
+add_library(pilot_interfaces_lib ALIAS autopilot_system)
+add_library(test_utilities_lib ALIAS autopilot_system)
+add_library(certification_test_lib ALIAS autopilot_system)
+add_library(certification_framework_lib ALIAS autopilot_system)
+add_library(hil_test_framework_lib ALIAS autopilot_system)
+add_library(comprehensive_fault_injection_lib ALIAS autopilot_system)
+add_library(warning_system_lib ALIAS autopilot_system)
+add_library(mock_hardware_lib ALIAS autopilot_system)
 
 # Create the main executable
 add_executable(autopilot_app

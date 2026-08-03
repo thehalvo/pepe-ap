@@ -12,8 +12,6 @@
 
 namespace ap {
 
-void FCCTimingValidation::enableContinuousMonitoring(bool) {}
-
 StatusCode FCCLoopDelayValidator::recordTimestamp(uint64_t, DelayMeasurementPoint, const std::chrono::steady_clock::time_point&) { return StatusCode::OK; }
 StatusCode FCCLoopDelayValidator::startMeasurement(uint64_t) { return StatusCode::OK; }
 StatusCode FCCLoopDelayValidator::completeMeasurement(uint64_t, FlightPhase, AutopilotMode, bool) { return StatusCode::OK; }
@@ -30,9 +28,6 @@ StatusCode FCCCpuUtilizationMonitor::recordSample(FlightPhase, AutopilotMode, bo
 
 StatusCode FCCTrackingAccuracyValidator::recordSample(double, double, double, double, FlightPhase, double, const WindConditions&) { return StatusCode::OK; }
 
-void StallProtectionTimingValidation::validateWarningTime(double) {}
-void StallProtectionTimingValidation::validatePusherActivation(double) {}
-
 WeatherRadarMode WeatherRadarInterface::getCurrentMode() const { return WeatherRadarMode::STANDBY; }
 bool WeatherRadarInterface::isWeatherHazardOnFlightPath(double) const { return false; }
 
@@ -48,16 +43,6 @@ double PredictiveStallDetector::getPredictedStallMarginPercent() const { return 
 std::unique_ptr<PredictiveStallDetector> createPredictiveStallDetector() {
     return std::make_unique<PredictiveStallDetector>();
 }
-
-SensorTimingValidation::SensorTimingValidation()
-    : real_time_monitoring_enabled_(false),
-      initialized_(false),
-      global_sequence_number_(0),
-      system_start_time_(std::chrono::steady_clock::now()),
-      main_timing_validator_(TimingValidation::getInstance()) {
-}
-
-StatusCode AutopilotFlightDirector::initializeHandoverValidator() { return StatusCode::OK; }
 
 bool RedundancyManager::isHealthy() const { return true; }
 

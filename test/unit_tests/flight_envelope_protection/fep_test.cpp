@@ -25,6 +25,7 @@
 
 #include "flight_envelope_protection.h"
 #include "flight_phase_sensor_weighting_adapter.h"
+#include "pitch_authority_reserve_enforcer.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -36,8 +37,9 @@ namespace test {
 class FlightEnvelopeProtectionTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        // Create FEP
-        fep = createFEP();
+        // Create FEP with default aircraft configuration
+        AircraftConfiguration config;
+        fep = createFEP(config);
         ASSERT_TRUE(fep != nullptr);
         
         // Initialize
@@ -206,9 +208,14 @@ TEST_F(FlightEnvelopeProtectionTest, MaximumSpeedProtection) {
     
     // Create neutral commands
     ControlCommands original_cmds = createNeutralCommands();
-    
-    // Set the speed above the maximum limit (StandardFEP sets MAX_SPEED.hard_limit = 270.0)
-    state.airspeed = 280.0;
+
+    auto normal_limits = fep->getLimits();
+    auto normal_max_speed_limit = std::find_if(
+        normal_limits.begin(), normal_limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_SPEED; });
+    ASSERT_NE(normal_max_speed_limit, normal_limits.end());
+
+    state.airspeed = normal_max_speed_limit->hard_limit + 10.0;
     
     // Update with high airspeed state
     EXPECT_EQ(fep->update(state), StatusCode::OK);
@@ -216,9 +223,9 @@ TEST_F(FlightEnvelopeProtectionTest, MaximumSpeedProtection) {
     // Check that protection is active
     EXPECT_TRUE(fep->isProtectionActive());
     
-    // With neutral commands, nothing should change
+    // Overspeed protection must command nose up even from neutral input
     ControlCommands protected_cmds = fep->protectCommands(original_cmds);
-    EXPECT_DOUBLE_EQ(protected_cmds.elevator, original_cmds.elevator);
+    EXPECT_LT(protected_cmds.elevator, original_cmds.elevator);
     
     // Try with dive commands, which should be limited
     original_cmds = createDescentCommands();
@@ -476,7 +483,13 @@ TEST_F(FlightEnvelopeProtectionTest, LoadFactorProtections) {
     EXPECT_GT(protected_cmds.elevator, original_cmds.elevator);
     
     // Check minimum load factor protection
-    state.nz = -0.2; // Below MIN_LOAD_FACTOR.hard_limit = 0.0
+    auto normal_limits = fep->getLimits();
+    auto normal_min_load_factor_limit = std::find_if(
+        normal_limits.begin(), normal_limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MIN_LOAD_FACTOR; });
+    ASSERT_NE(normal_min_load_factor_limit, normal_limits.end());
+
+    state.nz = normal_min_load_factor_limit->hard_limit - 0.2;
     EXPECT_EQ(fep->update(state), StatusCode::OK);
     
     // Create descent commands (which would decrease load factor)
@@ -620,31 +633,34 @@ TEST_F(FlightEnvelopeProtectionTest, TimingRequirements) {
 TEST_F(FlightEnvelopeProtectionTest, VMOOverspeedPrevention) {
     // Get aircraft configuration to determine VMO
     AircraftConfiguration config;
-    config.max_operating_speed = 270.0; // VMO = 270 knots
+    config.envelope_limits.max_operating_speed = 270.0; // VMO = 270 knots
     
     // Create enhanced FEP with metrics to test VMO-5 logic
     // Note: This test assumes we have access to the enhanced FEP implementation
     // In a real implementation, we might need to create a test-specific version
+    auto vmo_fep = createFEP(config);
+    ASSERT_NE(vmo_fep, nullptr);
+    ASSERT_EQ(vmo_fep->initialize(), StatusCode::OK);
     
     // Test 1: Speed below VMO-5 threshold (should not trigger prevention)
     AircraftState state = createNormalAircraftState();
     state.airspeed = 260.0; // 260 < (270-5) = 265, no prevention needed
     
-    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    EXPECT_EQ(vmo_fep->update(state), StatusCode::OK);
     
     ControlCommands original_cmds = createNeutralCommands();
-    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
+    ControlCommands protected_cmds = vmo_fep->protectCommands(original_cmds);
     
     // Commands should remain unchanged
     EXPECT_DOUBLE_EQ(protected_cmds.elevator, original_cmds.elevator);
     
     // Test 2: Speed at VMO-5 threshold (should trigger prevention)
     state.airspeed = 265.0; // 265 = VMO-5, prevention should activate
-    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    EXPECT_EQ(vmo_fep->update(state), StatusCode::OK);
     
     // Try descent commands (which would increase speed)
     original_cmds = createDescentCommands();
-    protected_cmds = fep->protectCommands(original_cmds);
+    protected_cmds = vmo_fep->protectCommands(original_cmds);
     
     // Elevator should be limited to prevent further speed increase
     // Nose-down commands should be reduced or converted to nose-up
@@ -652,20 +668,20 @@ TEST_F(FlightEnvelopeProtectionTest, VMOOverspeedPrevention) {
     
     // Test 3: Speed above VMO-5 threshold (should apply stronger prevention)
     state.airspeed = 268.0; // 268 > VMO-5, stronger prevention needed
-    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    EXPECT_EQ(vmo_fep->update(state), StatusCode::OK);
     
     original_cmds = createDescentCommands();
-    protected_cmds = fep->protectCommands(original_cmds);
+    protected_cmds = vmo_fep->protectCommands(original_cmds);
     
     // Protection should be even stronger
     EXPECT_LT(protected_cmds.elevator, original_cmds.elevator);
     
     // Test 4: Speed at VMO (maximum prevention)
     state.airspeed = 270.0; // At VMO, maximum prevention
-    EXPECT_EQ(fep->update(state), StatusCode::OK);
+    EXPECT_EQ(vmo_fep->update(state), StatusCode::OK);
     
     original_cmds = createDescentCommands();
-    protected_cmds = fep->protectCommands(original_cmds);
+    protected_cmds = vmo_fep->protectCommands(original_cmds);
     
     // Should apply maximum nose-up command to reduce speed
     EXPECT_LT(protected_cmds.elevator, -0.1); // Strong nose-up command
@@ -1007,10 +1023,8 @@ TEST_F(FlightEnvelopeProtectionTest, FEPUsesDetectedPhaseForPilotOverride) {
     cruise_state.airspeed = 280.0;
     cruise_state.vertical_speed = 50.0;
 
-    ControlCommands commands = createNeutralCommands();
-
     // Update FEP with cruise state
-    StatusCode status = fep->update(cruise_state, commands);
+    StatusCode status = fep->update(cruise_state);
     EXPECT_EQ(status, StatusCode::OK);
 
     // Verify detected phase is CRUISE (not hardcoded, but dynamically detected)
@@ -1023,7 +1037,7 @@ TEST_F(FlightEnvelopeProtectionTest, FEPUsesDetectedPhaseForPilotOverride) {
     descent_state.airspeed = 290.0;
     descent_state.vertical_speed = -1500.0;
 
-    status = fep->update(descent_state, commands);
+    status = fep->update(descent_state);
     EXPECT_EQ(status, StatusCode::OK);
 
     detected = detectFlightPhaseFromState(descent_state);
@@ -1036,7 +1050,7 @@ TEST_F(FlightEnvelopeProtectionTest, FEPUsesDetectedPhaseForPilotOverride) {
     approach_state.vertical_speed = -800.0;
     approach_state.gear_down = true;
 
-    status = fep->update(approach_state, commands);
+    status = fep->update(approach_state);
     EXPECT_EQ(status, StatusCode::OK);
 
     detected = detectFlightPhaseFromState(approach_state);

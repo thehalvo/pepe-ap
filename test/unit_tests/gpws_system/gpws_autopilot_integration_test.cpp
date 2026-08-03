@@ -32,26 +32,26 @@ using ::testing::Return;
 using ::testing::AtLeast;
 
 // Mock GPWS System for testing
-class MockGPWSSystem : public GPWSSystem {
+class MockGPWSSystem : public autopilot::gpws::GPWSSystem {
 public:
-    MOCK_METHOD(GPWSStatusCode, initialize,
-        (const GPWSConfiguration&, std::shared_ptr<SensorInterface>,
-         std::shared_ptr<NavigationDatabaseManager>, std::shared_ptr<WarningSystem>),
+    MOCK_METHOD(autopilot::gpws::GPWSStatusCode, initialize,
+        (const autopilot::gpws::GPWSConfiguration&, std::shared_ptr<ap::SensorInterface>,
+         std::shared_ptr<ap::NavigationDatabaseManager>, std::shared_ptr<ap::WarningSystem>),
         (override));
-    MOCK_METHOD(GPWSStatusCode, update, (const AircraftState&), (override));
-    MOCK_METHOD(GPWSStatusCode, getActiveAlerts, (std::vector<GPWSAlert>&), (const, override));
+    MOCK_METHOD(autopilot::gpws::GPWSStatusCode, update, (const autopilot::gpws::AircraftState&), (override));
+    MOCK_METHOD(autopilot::gpws::GPWSStatusCode, getActiveAlerts, (std::vector<autopilot::gpws::GPWSAlert>&), (const, override));
     MOCK_METHOD(bool, isSystemOperational, (), (const, override));
-    MOCK_METHOD(GPWSStatusCode, setSystemEnabled, (bool), (override));
-    MOCK_METHOD(GPWSStatusCode, updateConfiguration, (const GPWSConfiguration&), (override));
-    MOCK_METHOD(GPWSStatusCode, runBuiltInTests, (), (override));
+    MOCK_METHOD(autopilot::gpws::GPWSStatusCode, setSystemEnabled, (bool), (override));
+    MOCK_METHOD(autopilot::gpws::GPWSStatusCode, updateConfiguration, (const autopilot::gpws::GPWSConfiguration&), (override));
+    MOCK_METHOD(autopilot::gpws::GPWSStatusCode, runBuiltInTests, (), (override));
     MOCK_METHOD(std::string, getPerformanceMetrics, (), (const, override));
-    MOCK_METHOD(const GPWSConfiguration&, getConfiguration, (), (const, override));
-    MOCK_METHOD(void, setAlertCallback, (std::function<void(const GPWSAlert&)>), (override));
+    MOCK_METHOD(const autopilot::gpws::GPWSConfiguration&, getConfiguration, (), (const, override));
+    MOCK_METHOD(void, setAlertCallback, (std::function<void(const autopilot::gpws::GPWSAlert&)>), (override));
     MOCK_METHOD(std::string, getSystemStatus, (), (const, override));
     MOCK_METHOD(void, registerRequirementTrace, (const std::string&, const std::string&), (override));
 
-    GPWSConfiguration config_;
-    const GPWSConfiguration& getConfigurationImpl() const { return config_; }
+    autopilot::gpws::GPWSConfiguration config_;
+    const autopilot::gpws::GPWSConfiguration& getConfigurationImpl() const { return config_; }
 };
 
 // Test fixture for GPWS Autopilot Integration tests
@@ -62,8 +62,9 @@ protected:
         mock_gpws_ = std::make_shared<MockGPWSSystem>();
 
         // Create real AFD and FCC for integration testing
-        afd_ = std::make_shared<AutopilotFlightDirector>();
-        fcc_ = std::make_shared<FlightControlComputer>();
+        ap::AircraftConfiguration config(ap::AircraftType::GENERIC_NARROW_BODY);
+        afd_ = std::make_shared<AutopilotFlightDirector>(config);
+        fcc_ = std::make_shared<FlightControlComputer>(50.0);
 
         // Initialize AFD and FCC
         afd_->initialize();

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <numeric>
 #include <sstream>
 
@@ -34,7 +35,9 @@ StatusCode RunawayControlAnalyzer::initialize() {
         state.at_high_deflection = false;
         state.detection_active = false;
         state.active_scenario = RunawayScenarioType::NONE;
+        state.accumulated_high_deflection_ms = 0.0;
         state.zero_crossing_count = 0;
+        state.zero_crossing_elapsed_sec = 0.0;
         state.estimated_frequency = 0.0;
         state.estimated_amplitude = 0.0;
         state.estimated_damping = 1.0;
@@ -110,8 +113,9 @@ void RunawayControlAnalyzer::update(
             pilot_commanding = pilot_it->second;
         }
 
-        // Convert actual position to degrees (assuming normalized -1 to 1)
-        double position_deg = fb.actual_position * getSurfaceLimit(fb.type, fb.actual_position >= 0);
+        // Convert actual position to degrees while preserving feedback sign
+        double position_limit = getSurfaceLimit(fb.type, fb.actual_position >= 0);
+        double position_deg = fb.actual_position * std::abs(position_limit);
 
         updateSurfaceState(fb.type, position_deg, commanded, pilot_commanding, dt);
     }
@@ -315,10 +319,15 @@ void RunawayControlAnalyzer::updateSurfaceState(
         if (!state.at_high_deflection) {
             state.high_deflection_start = now;
             state.at_high_deflection = true;
+            state.accumulated_high_deflection_ms = 0.0;
+        }
+        if (std::isfinite(dt) && dt > 0.0) {
+            state.accumulated_high_deflection_ms += dt * 1000.0;
         }
         state.peak_position = std::max(state.peak_position, std::abs(position));
     } else {
         state.at_high_deflection = false;
+        state.accumulated_high_deflection_ms = 0.0;
         state.peak_position = 0.0;
     }
 
@@ -333,7 +342,11 @@ void RunawayControlAnalyzer::updateSurfaceState(
 }
 
 void RunawayControlAnalyzer::performFrequencyAnalysis(
-    SurfaceAnalysisState& state, double /* dt */) {
+    SurfaceAnalysisState& state, double dt) {
+
+    if (std::isfinite(dt) && dt > 0.0) {
+        state.zero_crossing_elapsed_sec += dt;
+    }
 
     if (state.position_history.size() < 10) return;
 
@@ -354,27 +367,33 @@ void RunawayControlAnalyzer::performFrequencyAnalysis(
         if ((prev_deviation > 0 && curr_deviation <= 0) ||
             (prev_deviation < 0 && curr_deviation >= 0)) {
 
-            // Calculate frequency from time between crossings
+            bool valid_crossing = true;
             if (state.zero_crossing_count > 0 &&
                 state.last_zero_crossing_time.time_since_epoch().count() > 0) {
+                double crossing_interval_sec = state.zero_crossing_elapsed_sec;
+                double minimum_half_period_sec =
+                    1.0 / (2.0 * config_.oscillation_frequency_max_hz);
+                double maximum_half_period_sec =
+                    1.0 / (2.0 * config_.oscillation_frequency_min_hz);
+                valid_crossing = crossing_interval_sec >= minimum_half_period_sec &&
+                                 crossing_interval_sec <= maximum_half_period_sec;
 
-                auto crossing_interval = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    now - state.last_zero_crossing_time).count();
-
-                if (crossing_interval > 0) {
+                if (valid_crossing) {
                     // Two zero crossings per cycle
-                    double half_period_sec = crossing_interval / 1000.0;
-                    double frequency = 1.0 / (2.0 * half_period_sec);
+                    double frequency = 1.0 / (2.0 * crossing_interval_sec);
 
-                    // Low-pass filter frequency estimate
+                    // Low pass filter frequency estimate
                     state.estimated_frequency = 0.7 * state.estimated_frequency +
                                                0.3 * frequency;
                 }
             }
 
-            state.zero_crossing_count++;
-            state.last_zero_crossing_time = now;
-            state.last_zero_crossing_position = state.current_position;
+            if (valid_crossing) {
+                state.zero_crossing_count++;
+                state.last_zero_crossing_time = now;
+                state.last_zero_crossing_position = state.current_position;
+                state.zero_crossing_elapsed_sec = 0.0;
+            }
         }
     }
 
@@ -488,7 +507,9 @@ std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkTrimRunaway(
         } else if (time_to_limit < config_.trim_time_to_limit_warning_sec) {
             severity = RunawaySeverity::CRITICAL;
             confidence = 0.9;
-        } else if (acceleration_exceeded) {
+        } else if (acceleration_exceeded ||
+                   std::abs(state.current_rate) >=
+                       2.0 * config_.trim_runaway_rate_threshold_deg_s) {
             severity = RunawaySeverity::CAUTION;
             confidence = 0.8;
         } else {
@@ -556,6 +577,13 @@ std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkHardoverFailu
     const auto& state = surface_states_[surface_idx];
     auto now = std::chrono::steady_clock::now();
 
+    if (state.at_high_deflection &&
+        (!std::isfinite(state.accumulated_high_deflection_ms) ||
+         state.accumulated_high_deflection_ms < 0.0)) {
+        std::cerr << "Invalid hardover timing state at "
+                  << now.time_since_epoch().count() << std::endl;
+    }
+
     // Calculate percentage of limit
     double limit = getSurfaceLimit(surface, state.current_position >= 0);
     double percent_of_limit = (std::abs(state.current_position) / std::abs(limit)) * 100.0;
@@ -565,8 +593,7 @@ std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkHardoverFailu
 
     double time_at_high = 0.0;
     if (state.at_high_deflection) {
-        time_at_high = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - state.high_deflection_start).count();
+        time_at_high = state.accumulated_high_deflection_ms;
     }
 
     bool sustained = time_at_high >= config_.hardover_sustained_time_ms;
@@ -1070,7 +1097,10 @@ void RunawayControlAnalyzer::resetDetections() {
         state.detection_active = false;
         state.active_scenario = RunawayScenarioType::NONE;
         state.accumulated_uncommanded = 0.0;
+        state.at_high_deflection = false;
+        state.accumulated_high_deflection_ms = 0.0;
         state.zero_crossing_count = 0;
+        state.zero_crossing_elapsed_sec = 0.0;
     }
 }
 

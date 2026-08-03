@@ -3,6 +3,7 @@
 #include "runaway_mitigation_controller.h"
 #include <chrono>
 #include <thread>
+#include <fstream>
 
 using namespace ap;
 
@@ -616,6 +617,7 @@ TEST_F(RunawayMitigationControllerTest, ProcessDetection_TrimRunaway) {
     detection.trim_data = trim_data;
 
     controller_->processDetection(detection);
+    controller_->update(0.11);
 
     EXPECT_TRUE(cutout_called);
     EXPECT_TRUE(disconnect_called);  // AP disconnect also triggered for trim runaway
@@ -651,6 +653,7 @@ TEST_F(RunawayMitigationControllerTest, ProcessDetection_Oscillation) {
     detection.oscillatory_data = osc_data;
 
     controller_->processDetection(detection);
+    controller_->update(0.06);
 
     EXPECT_TRUE(gain_reduced);
     EXPECT_TRUE(ap_disconnected);
@@ -747,4 +750,3 @@ TEST(RunawayIntegrationTest, AnalyzerControllerIntegration) {
     EXPECT_TRUE(analyzer->hasActiveRunaway());
     // Note: mitigation timing depends on severity reaching threshold
 }
-

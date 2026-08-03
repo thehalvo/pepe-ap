@@ -297,6 +297,8 @@ struct SASGeneratorConfig {
     bool include_all_evidence_refs;
 };
 
+enum class SASRequiredSection;
+
 /**
  * @brief Software Accomplishment Summary Generator
  *
@@ -308,14 +310,14 @@ struct SASGeneratorConfig {
 class SoftwareAccomplishmentSummaryGenerator {
 public:
     SoftwareAccomplishmentSummaryGenerator();
-    ~SoftwareAccomplishmentSummaryGenerator();
+    virtual ~SoftwareAccomplishmentSummaryGenerator();
 
     /**
      * @brief Initialize the generator with configuration
      * @param config Generator configuration
      * @return StatusCode indicating success or failure
      */
-    StatusCode initialize(const SASGeneratorConfig& config);
+    virtual StatusCode initialize(const SASGeneratorConfig& config);
 
     /**
      * @brief Initialize standard DO-178C objectives for DAL level
@@ -565,6 +567,9 @@ public:
      */
     StatusCode saveToFile(const std::string& file_path) const;
 
+    virtual std::optional<double> getCustomSectionCompleteness(
+        SASRequiredSection section) const;
+
 protected:
     class Impl;
     std::unique_ptr<Impl> pImpl_;
@@ -590,6 +595,9 @@ protected:
     std::string formatDAL(DesignAssuranceLevel dal) const;
 
 private:
+
+    SASStatistics calculateStatisticsUnlocked() const;
+    SASComplianceResult assessComplianceUnlocked() const;
 
     // Initialization helpers
     void initializeTableA1Objectives();  // Planning process
@@ -963,6 +971,8 @@ public:
     SASTableA10CompliantGenerator();
     ~SASTableA10CompliantGenerator();
 
+    StatusCode initialize(const SASGeneratorConfig& config) override;
+
     /**
      * @brief Set software verification summary data
      * @param test_procedures_count Number of test procedures
@@ -1044,6 +1054,9 @@ public:
      * @return Reference to internal validator
      */
     const SASFormatValidator& getValidator() const;
+
+    std::optional<double> getCustomSectionCompleteness(
+        SASRequiredSection section) const override;
 
 private:
     struct TableA10Data;

@@ -19,6 +19,8 @@ StandardSpeedInterventionSystem::StandardSpeedInterventionSystem(
       target_source_(SpeedTargetSource::PILOT_SELECTED),
       target_speed_(0.0),
       fms_speed_(0.0),
+      current_speed_(0.0),
+      capture_hold_speed_(true),
       throttle_integrator_(0.0),
       pitch_integrator_(0.0),
       last_speed_error_(0.0),
@@ -39,6 +41,9 @@ StatusCode StandardSpeedInterventionSystem::initialize() {
     target_source_ = SpeedTargetSource::PILOT_SELECTED;
     target_speed_ = 0.0;
     fms_speed_ = 0.0;
+    current_speed_ = 0.0;
+    capture_hold_speed_ = true;
+    current_commands_ = ControlCommands{};
     resetIntegrators();
     
     // Reset performance metrics
@@ -55,21 +60,34 @@ StatusCode StandardSpeedInterventionSystem::initialize() {
 
 StatusCode StandardSpeedInterventionSystem::update(const AircraftState& state, double dt) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!std::isfinite(dt) || dt <= 0.0 ||
+        !std::isfinite(state.airspeed) || !std::isfinite(state.altitude)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
     
     if (!enabled_) {
         return StatusCode::OK;
     }
     
     total_updates_++;
+    current_speed_ = state.airspeed;
     
     // Check for protection override conditions
     if (checkProtectionOverride(state)) {
         if (current_mode_ != SpeedInterventionMode::SPEED_PROTECTION) {
+            Knots protection_target = state.airspeed;
+            if (state.vmo > 0.0 && state.airspeed > state.vmo) {
+                protection_target = std::max(0.0, state.vmo - 5.0);
+            } else if (state.vstall_current > 0.0 && state.airspeed < state.vstall_current) {
+                protection_target = state.vstall_current + 10.0;
+            }
+
             SpeedModeTransitionRequest request{
                 current_mode_,
                 SpeedInterventionMode::SPEED_PROTECTION,
                 SpeedTargetSource::PROTECTION_LIMIT,
-                state.airspeed,
+                protection_target,
                 std::chrono::steady_clock::now(),
                 false,
                 "Envelope protection override"
@@ -79,6 +97,8 @@ StatusCode StandardSpeedInterventionSystem::update(const AircraftState& state, d
         }
     }
     
+    ControlCommands previous_commands = current_commands_;
+
     // Update based on current mode
     switch (current_mode_) {
         case SpeedInterventionMode::SPEED_SELECT:
@@ -103,8 +123,13 @@ StatusCode StandardSpeedInterventionSystem::update(const AircraftState& state, d
             break;
     }
     
-    // Apply rate limiting
-    current_commands_ = applyRateLimiting(current_commands_, dt);
+    ControlCommands requested_commands = current_commands_;
+    current_commands_ = previous_commands;
+    if (current_mode_ == SpeedInterventionMode::SPEED_PROTECTION) {
+        current_commands_ = requested_commands;
+    } else {
+        current_commands_ = applyRateLimiting(requested_commands, dt);
+    }
     
     // Coordinate with envelope protection
     current_commands_ = coordinateWithEnvelopeProtection(current_commands_, state);
@@ -168,7 +193,7 @@ SpeedInterventionStatus StandardSpeedInterventionSystem::getStatus() const {
     status.active_mode = current_mode_;
     status.target_source = target_source_;
     status.target_speed = target_speed_;
-    status.current_speed = 0.0; // Would be from last state update
+    status.current_speed = current_speed_;
     status.speed_error = last_speed_error_;
     status.throttle_command = current_commands_.throttle;
     status.pitch_command = current_commands_.pitch;
@@ -217,6 +242,23 @@ bool StandardSpeedInterventionSystem::isEnabled() const {
 
 StatusCode StandardSpeedInterventionSystem::setControlParameters(const SpeedControlParameters& params) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!std::isfinite(params.kp_throttle) || params.kp_throttle < 0.0 ||
+        !std::isfinite(params.ki_throttle) || params.ki_throttle < 0.0 ||
+        !std::isfinite(params.kd_throttle) || params.kd_throttle < 0.0 ||
+        !std::isfinite(params.kp_pitch) || params.kp_pitch < 0.0 ||
+        !std::isfinite(params.ki_pitch) || params.ki_pitch < 0.0 ||
+        !std::isfinite(params.kd_pitch) || params.kd_pitch < 0.0 ||
+        !std::isfinite(params.max_throttle_rate) || params.max_throttle_rate <= 0.0 ||
+        !std::isfinite(params.max_pitch_rate) || params.max_pitch_rate <= 0.0 ||
+        !std::isfinite(params.speed_tolerance) || params.speed_tolerance < 0.0 ||
+        !std::isfinite(params.energy_share_factor) || params.energy_share_factor < 0.0 ||
+        params.energy_share_factor > 1.0 ||
+        !std::isfinite(params.altitude_priority) || params.altitude_priority < 0.0 ||
+        params.altitude_priority > 1.0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
     control_params_ = params;
     return StatusCode::OK;
 }
@@ -269,6 +311,20 @@ bool StandardSpeedInterventionSystem::validateModeTransition(
 }
 
 StatusCode StandardSpeedInterventionSystem::executeModeTransition(const SpeedModeTransitionRequest& request) {
+    const bool mode_changed = current_mode_ != request.to_mode;
+
+    if (mode_changed) {
+        resetIntegrators();
+        last_speed_error_ = 0.0;
+    }
+
+    if (current_mode_ == SpeedInterventionMode::INACTIVE &&
+        request.to_mode != SpeedInterventionMode::INACTIVE) {
+        current_commands_ = ControlCommands{};
+        current_commands_.throttle = 0.5;
+        current_commands_.valid = true;
+    }
+
     // Update mode
     current_mode_ = request.to_mode;
     target_source_ = request.target_source;
@@ -280,7 +336,7 @@ StatusCode StandardSpeedInterventionSystem::executeModeTransition(const SpeedMod
             break;
             
         case SpeedInterventionMode::SPEED_HOLD:
-            // Target will be set to current speed in next update
+            capture_hold_speed_ = true;
             break;
             
         case SpeedInterventionMode::MANAGED_SPEED:
@@ -288,7 +344,9 @@ StatusCode StandardSpeedInterventionSystem::executeModeTransition(const SpeedMod
             break;
             
         case SpeedInterventionMode::SPEED_PROTECTION:
-            // Target will be set based on protection limits
+            if (request.target_speed > 0.0 && std::isfinite(request.target_speed)) {
+                target_speed_ = request.target_speed;
+            }
             break;
             
         case SpeedInterventionMode::INACTIVE:
@@ -314,26 +372,23 @@ StatusCode StandardSpeedInterventionSystem::executeModeTransition(const SpeedMod
 void StandardSpeedInterventionSystem::updateSpeedSelectMode(const AircraftState& state, double dt) {
     // Compute speed error
     Knots speed_error = target_speed_ - state.airspeed;
-    last_speed_error_ = speed_error;
-    
     // Compute control commands
     current_commands_ = computeSpeedControl(speed_error, state, dt);
+    last_speed_error_ = speed_error;
 }
 
 void StandardSpeedInterventionSystem::updateSpeedHoldMode(const AircraftState& state, double dt) {
     // On first entry, capture current speed
-    static bool first_entry = true;
-    if (first_entry) {
+    if (capture_hold_speed_) {
         target_speed_ = state.airspeed;
-        first_entry = false;
+        capture_hold_speed_ = false;
     }
     
     // Compute speed error
     Knots speed_error = target_speed_ - state.airspeed;
-    last_speed_error_ = speed_error;
-    
     // Compute control commands
     current_commands_ = computeSpeedControl(speed_error, state, dt);
+    last_speed_error_ = speed_error;
 }
 
 void StandardSpeedInterventionSystem::updateManagedSpeedMode(const AircraftState& state, double dt) {
@@ -342,10 +397,9 @@ void StandardSpeedInterventionSystem::updateManagedSpeedMode(const AircraftState
     
     // Compute speed error
     Knots speed_error = target_speed_ - state.airspeed;
-    last_speed_error_ = speed_error;
-    
     // Compute control commands
     current_commands_ = computeSpeedControl(speed_error, state, dt);
+    last_speed_error_ = speed_error;
 }
 
 void StandardSpeedInterventionSystem::updateSpeedProtectionMode(const AircraftState& state, double dt) {
@@ -369,14 +423,17 @@ void StandardSpeedInterventionSystem::updateSpeedProtectionMode(const AircraftSt
     
     // Compute speed error with higher gains for protection
     Knots speed_error = target_speed_ - state.airspeed;
-    last_speed_error_ = speed_error;
-    
     // Use more aggressive control for protection
     auto saved_params = control_params_;
     control_params_.kp_throttle *= 2.0;
+    control_params_.ki_throttle *= 2.0;
+    control_params_.kd_throttle *= 2.0;
     control_params_.kp_pitch *= 2.0;
+    control_params_.ki_pitch *= 2.0;
+    control_params_.kd_pitch *= 2.0;
     
     current_commands_ = computeSpeedControl(speed_error, state, dt);
+    last_speed_error_ = speed_error;
     
     // Restore normal parameters
     control_params_ = saved_params;
@@ -409,11 +466,9 @@ ControlCommands StandardSpeedInterventionSystem::computeSpeedControl(
     double d_pitch = control_params_.kd_pitch * speed_error_rate;
     
     // Energy management - distribute between throttle and pitch
-    double energy_error = speed_error * control_params_.energy_share_factor;
-    
     // Compute raw commands
-    double raw_throttle = p_throttle + throttle_integrator_ + d_throttle;
-    double raw_pitch = -(p_pitch + pitch_integrator_ + d_pitch); // Negative for nose up/down
+    double raw_throttle = 0.5 + p_throttle + throttle_integrator_ + d_throttle;
+    double raw_pitch = p_pitch + pitch_integrator_ + d_pitch;
     
     // Consider altitude priority
     if (std::abs(state.altitude - state.altitude) > 100.0) { // If altitude error exists
@@ -467,6 +522,14 @@ ControlCommands StandardSpeedInterventionSystem::coordinateWithEnvelopeProtectio
 }
 
 bool StandardSpeedInterventionSystem::checkProtectionOverride(const AircraftState& state) const {
+    if (state.vmo > 0.0 && state.airspeed > state.vmo) {
+        return true;
+    }
+
+    if (state.vstall_current > 0.0 && state.airspeed < state.vstall_current) {
+        return true;
+    }
+
     if (!fep_) {
         return false;
     }
@@ -490,10 +553,7 @@ void StandardSpeedInterventionSystem::resetIntegrators() {
 
 void StandardSpeedInterventionSystem::updatePerformanceMetrics(const AircraftState& state) {
     // Track performance metrics for certification
-    static size_t update_count = 0;
-    update_count++;
-    
-    if (update_count % 100 == 0) {
+    if (total_updates_.load() % 100 == 0) {
         Logger::debug("Speed Intervention Performance: Updates=" +
                  std::to_string(total_updates_.load()) +
                  ", Mode transitions=" + std::to_string(mode_transitions_.load()) +

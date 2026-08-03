@@ -16,8 +16,9 @@ ForceBasedOverrideDetector::ForceBasedOverrideDetector() {
     base_config_.base_throttle_threshold_N = 30.0;  // ~3kg force
     
     // Phase multipliers (lower = more sensitive)
-    base_config_.phase_multipliers[FlightPhase::GROUND] = 1.5;
-    base_config_.phase_multipliers[FlightPhase::TAKEOFF] = 1.2;
+    base_config_.phase_multipliers[FlightPhase::TAXI] = 1.5;
+    base_config_.phase_multipliers[FlightPhase::TAKEOFF_ROLL] = 1.2;
+    base_config_.phase_multipliers[FlightPhase::INITIAL_CLIMB] = 1.0;
     base_config_.phase_multipliers[FlightPhase::CLIMB] = 1.0;
     base_config_.phase_multipliers[FlightPhase::CRUISE] = 1.0;
     base_config_.phase_multipliers[FlightPhase::DESCENT] = 0.9;
@@ -44,25 +45,22 @@ ForceBasedOverrideDetector::ForceBasedOverrideDetector() {
 
 StatusCode ForceBasedOverrideDetector::initialize(const AircraftConfiguration& config) {
     aircraft_config_ = config;
-    
+
     // Adjust thresholds based on aircraft type
-    if (aircraft_config_.control_system_type == "fly-by-wire") {
+    // Modern fly by wire aircraft typically have lower force thresholds
+    if (config.type == AircraftType::GENERIC_NARROW_BODY ||
+        config.type == AircraftType::GENERIC_WIDE_BODY) {
         // FBW systems typically have lower force thresholds
         base_config_.base_elevator_threshold_N *= 0.8;
         base_config_.base_aileron_threshold_N *= 0.8;
         base_config_.base_rudder_threshold_N *= 0.8;
-    } else if (aircraft_config_.control_system_type == "hydraulic-assisted") {
-        // Hydraulic systems need moderate forces
+    } else {
+        // Default thresholds for other aircraft types
         base_config_.base_elevator_threshold_N *= 1.0;
         base_config_.base_aileron_threshold_N *= 1.0;
         base_config_.base_rudder_threshold_N *= 1.0;
-    } else {
-        // Manual/cable systems need higher forces
-        base_config_.base_elevator_threshold_N *= 1.5;
-        base_config_.base_aileron_threshold_N *= 1.5;
-        base_config_.base_rudder_threshold_N *= 1.5;
     }
-    
+
     return StatusCode::OK;
 }
 
@@ -294,12 +292,12 @@ ForceBasedOverrideDetector::adaptThresholdsForConditions(
     
     // Apply turbulence compensation
     double turb_factor = calculateTurbulenceCompensation(state);
-    
+
     // Apply airspeed scaling
-    double speed_factor = calculateAirspeedScaling(state.indicated_airspeed);
-    
+    double speed_factor = calculateAirspeedScaling(state.airspeed);
+
     // Apply altitude scaling
-    double alt_factor = calculateAltitudeScaling(state.altitude_msl);
+    double alt_factor = calculateAltitudeScaling(state.altitude);
     
     // Combined factor
     double combined_factor = phase_mult * turb_factor * speed_factor * alt_factor;
@@ -315,8 +313,9 @@ ForceBasedOverrideDetector::adaptThresholdsForConditions(
 
 double ForceBasedOverrideDetector::calculateTurbulenceCompensation(const AircraftState& state) const {
     // In turbulence, increase thresholds to avoid false detections
-    if (state.turbulence_intensity > 0.5) {
-        return 1.0 + (state.turbulence_intensity * 0.5);  // Up to 1.5x in severe turbulence
+    // Use gust_intensity as proxy for turbulence
+    if (state.gust_intensity > 0.5) {
+        return 1.0 + (state.gust_intensity * 0.5);  // Up to 1.5x in severe turbulence
     }
     return 1.0;
 }
@@ -336,9 +335,8 @@ double ForceBasedOverrideDetector::calculateAirspeedScaling(double airspeed) con
 double ForceBasedOverrideDetector::calculateAltitudeScaling(double altitude) const {
     // Higher altitude = lower air density = need to compensate
     // Exponential decrease in required forces with altitude
-    const double SEA_LEVEL = 0.0;
     const double SCALE_ALTITUDE = 40000.0;  // feet
-    
+
     double factor = std::exp(-altitude / SCALE_ALTITUDE);
     return 0.7 + (0.3 * factor);  // Range from 0.7x to 1.0x
 }

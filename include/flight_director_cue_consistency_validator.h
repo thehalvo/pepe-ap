@@ -304,6 +304,8 @@ private:
         std::chrono::steady_clock::time_point transition_time,
         std::chrono::steady_clock::time_point cue_update_time) const;
 
+    FDCueConsistencyValidationResult getValidationResultsUnlocked() const;
+
     // Configuration
     double max_cue_update_latency_ms_;      ///< Maximum allowed cue update latency (default 100ms)
     static constexpr double NEUTRAL_CUE_TOLERANCE = 0.01;  ///< Tolerance for neutral cue check

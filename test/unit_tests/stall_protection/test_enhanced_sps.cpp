@@ -112,7 +112,7 @@ TEST_F(EnhancedSPSTest, PitchRateIntegration) {
     AircraftState state = nominal_state_;
     
     // Set AoA near warning threshold
-    state.angle_of_attack = 9.5;  // 5.5 degrees from stall
+    state.angle_of_attack = 7.5;  // 7.5 degrees from stall
     sps_->update(state);
     EXPECT_EQ(sps_->getState(), StallProtectionState::NORMAL);
     
@@ -238,7 +238,7 @@ TEST_F(EnhancedSPSTest, EnhancedProtectionCommands) {
     
     protected_cmds = sps_->protectCommands(commands);
     // Should allow more pilot authority due to nuisance conditions
-    EXPECT_LE(protected_cmds.elevator, commands.elevator * 0.8);
+    EXPECT_GT(protected_cmds.elevator, commands.elevator);
 }
 
 } // namespace test

@@ -254,8 +254,8 @@ OccurrenceRating FMEAAnalysisGenerator::probabilityToOccurrenceRating(double pro
 }
 
 RiskLevel FMEAAnalysisGenerator::calculateRiskLevel(uint32_t rpn) const {
-    if (rpn >= 200) return RiskLevel::CRITICAL;
-    if (rpn >= 100) return RiskLevel::HIGH;
+    if (rpn >= 500) return RiskLevel::CRITICAL;
+    if (rpn >= 200) return RiskLevel::HIGH;
     if (rpn >= 50)  return RiskLevel::MEDIUM;
     return RiskLevel::LOW;
 }
@@ -444,6 +444,9 @@ RPNResult FMEAAnalysisGenerator::calculateRPN(const std::string& mode_id) const 
 
     result.rpn = result.severity * result.occurrence * result.detection;
     result.risk_level = calculateRiskLevel(result.rpn);
+    if (mode.severity_rating == SeverityRating::HAZARDOUS_NO_WARNING) {
+        result.risk_level = RiskLevel::CRITICAL;
+    }
     result.requires_action = (result.rpn >= impl_->rpn_threshold_);
 
     if (result.requires_action) {

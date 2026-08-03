@@ -415,6 +415,9 @@ private:
      */
     void initializeProtectionPriorities();
 
+    bool isProtectionTypeEnabledUnlocked(PitchProtectionType type) const;
+    int getProtectionPriorityUnlocked(PitchProtectionType type) const;
+
     /**
      * @brief Identify all active protections affecting pitch
      * @param state Current aircraft state

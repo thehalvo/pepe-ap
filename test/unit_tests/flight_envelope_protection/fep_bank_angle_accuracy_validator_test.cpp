@@ -41,6 +41,7 @@ protected:
         config_.mass_kg = 50000.0;
         config_.wing_area_m2 = 120.0;
         config_.wing_span_m = 35.0;
+        config_.stall_params.base_stall_aoa_deg = 18.0;
 
         validator_ = std::make_unique<FEPBankAngleAccuracyValidator>(config_);
         ASSERT_EQ(validator_->initialize(), StatusCode::OK);
@@ -65,7 +66,6 @@ protected:
         state.nz = nz;
         state.sideslip_angle = 0.0;
         state.vmo = 350.0;
-        state.angle_of_attack_critical = 18.0;
         return state;
     }
 

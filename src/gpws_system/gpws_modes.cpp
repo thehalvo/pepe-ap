@@ -485,16 +485,16 @@ Feet Mode4Processor::checkTerrainClearance(const AircraftState& state) const {
     ahead_position.latitude_degrees += lat_offset;
     ahead_position.longitude_degrees += lon_offset;
     
-    // Get terrain elevation ahead
-    Feet terrain_elevation_ahead;
-    StatusCode status = nav_database_->getTerrainElevation(ahead_position, terrain_elevation_ahead);
+    // Calculate current altitude MSL
+    Feet current_elevation;
+    StatusCode status = nav_database_->getTerrainElevation(state.position, current_elevation);
     if (status != StatusCode::SUCCESS) {
         return state.radio_altitude;  // Return current altitude as clearance
     }
-    
-    // Calculate current altitude MSL
-    Feet current_elevation;
-    status = nav_database_->getTerrainElevation(state.position, current_elevation);
+
+    // Get terrain elevation ahead
+    Feet terrain_elevation_ahead;
+    status = nav_database_->getTerrainElevation(ahead_position, terrain_elevation_ahead);
     if (status != StatusCode::SUCCESS) {
         return state.radio_altitude;  // Return current altitude as clearance
     }
@@ -699,8 +699,10 @@ void Mode6Processor::checkAltitudeCallouts(const AircraftState& state, std::vect
             GPWSAlert alert;
             alert.mode = GPWSMode::MODE_6;
             alert.severity = AlertSeverity::ADVISORY;
-            alert.message = std::to_string(callout_altitude) + " FEET";
-            alert.aural_message = std::to_string(callout_altitude);
+            std::ostringstream altitude_text;
+            altitude_text << std::defaultfloat << callout_altitude;
+            alert.message = altitude_text.str() + " FEET";
+            alert.aural_message = altitude_text.str();
             alert.aural_alert_required = true;
             alert.visual_alert_required = false;
             alert.master_warning_required = false;

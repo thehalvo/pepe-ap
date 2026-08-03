@@ -33,19 +33,26 @@ protected:
         config_.max_speed = 500.0;
         config_.max_bank_angle = 45.0;
         config_.max_pitch_angle = 30.0;
-        
+
         // Create autopilot flight director with partitioning
         flight_director_ = std::make_unique<AutopilotFlightDirector>(config_);
-        
+
         // Initialize the system
         StatusCode result = flight_director_->initialize();
         ASSERT_EQ(result, StatusCode::OK) << "Failed to initialize flight director with partitioning";
     }
-    
+
     void TearDown() override {
         flight_director_.reset();
     }
-    
+
+    FunctionAuthorizationToken getAuthorizationToken(AutopilotMode mode) {
+        return flight_director_->requestModeEngagementAuthorization(
+            mode,
+            LogicalPartitionManager::FLIGHT_CRITICAL_CONTROL,
+            "Test authorization request");
+    }
+
     AircraftConfiguration config_;
     std::unique_ptr<AutopilotFlightDirector> flight_director_;
 };
@@ -102,7 +109,8 @@ TEST_F(LogicalPartitioningTest, PartitionInitializationTest) {
  */
 TEST_F(LogicalPartitioningTest, PartitionedModeEngagementTest) {
     // Test mode engagement through partitioned interface
-    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD);
+    auto token = getAuthorizationToken(AutopilotMode::ALTITUDE_HOLD);
+    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD, token);
     EXPECT_EQ(result, StatusCode::OK) << "Failed to engage altitude hold mode with partitioning";
     
     // Verify mode is active
@@ -117,7 +125,8 @@ TEST_F(LogicalPartitioningTest, PartitionedModeEngagementTest) {
     EXPECT_DOUBLE_EQ(target, 10000.0) << "Mode target not set correctly";
     
     // Test multiple mode engagements
-    result = flight_director_->engageModeWithPartitioning(AutopilotMode::HEADING_HOLD);
+    auto heading_token = getAuthorizationToken(AutopilotMode::HEADING_HOLD);
+    result = flight_director_->engageModeWithPartitioning(AutopilotMode::HEADING_HOLD, heading_token);
     EXPECT_EQ(result, StatusCode::OK) << "Failed to engage heading hold mode";
     
     // Verify both modes can be active (depending on implementation)
@@ -133,7 +142,8 @@ TEST_F(LogicalPartitioningTest, PartitionedModeEngagementTest) {
  */
 TEST_F(LogicalPartitioningTest, PartitionedPilotOverrideTest) {
     // First engage a mode
-    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD);
+    auto token = getAuthorizationToken(AutopilotMode::ALTITUDE_HOLD);
+    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD, token);
     ASSERT_EQ(result, StatusCode::OK) << "Failed to engage mode for override test";
     
     // Create pilot input that should trigger override
@@ -183,10 +193,11 @@ TEST_F(LogicalPartitioningTest, ResourceLimitEnforcementTest) {
     
     // Perform multiple operations to generate load
     for (int i = 0; i < 10; i++) {
-        StatusCode result = flight_director_->engageModeWithPartitioning(
-            (i % 2 == 0) ? AutopilotMode::ALTITUDE_HOLD : AutopilotMode::HEADING_HOLD);
+        AutopilotMode mode = (i % 2 == 0) ? AutopilotMode::ALTITUDE_HOLD : AutopilotMode::HEADING_HOLD;
+        auto token = getAuthorizationToken(mode);
+        StatusCode result = flight_director_->engageModeWithPartitioning(mode, token);
         EXPECT_EQ(result, StatusCode::OK) << "Mode engagement failed on iteration " << i;
-        
+
         // Small delay to allow resource monitoring
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -220,7 +231,8 @@ TEST_F(LogicalPartitioningTest, ResourceLimitEnforcementTest) {
  */
 TEST_F(LogicalPartitioningTest, PartitionFaultIsolationTest) {
     // Engage a mode first
-    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD);
+    auto token = getAuthorizationToken(AutopilotMode::ALTITUDE_HOLD);
+    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD, token);
     ASSERT_EQ(result, StatusCode::OK) << "Failed to engage mode for fault test";
     
     // Simulate a fault in the annunciation partition (non-critical)
@@ -332,7 +344,8 @@ TEST_F(LogicalPartitioningTest, PrivilegeAndAccessControlTest) {
     // For now, we test indirectly through the flight director interface
     
     // Critical operations should succeed with proper partitioning
-    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD);
+    auto token = getAuthorizationToken(AutopilotMode::ALTITUDE_HOLD);
+    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD, token);
     EXPECT_EQ(result, StatusCode::OK) << "Critical operation should succeed";
     
     // Generate evidence to verify privilege controls are in place
@@ -358,7 +371,8 @@ TEST_F(LogicalPartitioningTest, PrivilegeAndAccessControlTest) {
 TEST_F(LogicalPartitioningTest, TimingRequirementsTest) {
     // Test mode engagement timing (≤ 1 second)
     auto start_time = std::chrono::steady_clock::now();
-    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD);
+    auto token = getAuthorizationToken(AutopilotMode::ALTITUDE_HOLD);
+    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD, token);
     auto end_time = std::chrono::steady_clock::now();
     
     EXPECT_EQ(result, StatusCode::OK) << "Mode engagement failed";
@@ -408,7 +422,8 @@ TEST_F(LogicalPartitioningTest, TimingRequirementsTest) {
  */
 TEST_F(LogicalPartitioningTest, SystemDegradationTest) {
     // Start with normal operation
-    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD);
+    auto token = getAuthorizationToken(AutopilotMode::ALTITUDE_HOLD);
+    StatusCode result = flight_director_->engageModeWithPartitioning(AutopilotMode::ALTITUDE_HOLD, token);
     ASSERT_EQ(result, StatusCode::OK) << "Initial mode engagement failed";
     
     // Simulate progressive partition failures

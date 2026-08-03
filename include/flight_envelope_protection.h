@@ -271,6 +271,8 @@ public:
  */
 class StandardFEP : public FlightEnvelopeProtection {
 public:
+    static constexpr double MAX_RECOVERY_TIME_SEC = 5.0;
+
     /**
      * @brief Constructor
      * @param config Aircraft configuration
@@ -830,6 +832,7 @@ protected:
     AircraftConfiguration aircraft_config_;
 
     bool isProtectionApplied(const ControlCommands& original, const ControlCommands& protected_cmds) const;
+    bool isProtectionActiveUnlocked() const;
 
 private:
     WarningSystem* warning_system_;  // Warning system for coordinated alerts
@@ -850,6 +853,7 @@ private:
     std::vector<ProtectionCoordinationCallback> coordination_callbacks_;
     std::vector<ProtectionStatus> other_protection_systems_;
     std::unordered_map<LimitType, ProtectionStatus> protection_statuses_;
+    std::unordered_map<LimitType, LimitRange> custom_limit_overrides_;
     
     // Timing measurements for certification
     std::chrono::steady_clock::time_point last_update_time_;
@@ -868,6 +872,10 @@ private:
     // Warning state tracking (deprecated - now handled by FEPWarningCoordinator)
     bool stick_shaker_active_;
     bool visual_warnings_active_;
+    bool overspeed_warning_active_;
+    bool vmo_protection_active_;
+    bool bank_coordination_log_active_{false};
+    bool aoa_accuracy_log_active_{false};
     std::chrono::steady_clock::time_point last_warning_update_;
     
     // Pilot override state
@@ -880,8 +888,6 @@ private:
     std::chrono::steady_clock::time_point recovery_start_time_;
 
     // PR-FEP-06: Recovery runtime timeout enforcement
-    // Maximum recovery time in seconds before forced termination
-    static constexpr double MAX_RECOVERY_TIME_SEC = 5.0;
     bool recovery_timeout_occurred_;
     std::atomic<size_t> recovery_timeout_count_{0};
 

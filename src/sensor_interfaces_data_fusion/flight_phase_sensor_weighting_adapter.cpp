@@ -61,12 +61,6 @@ void FlightPhaseSensorWeightingAdapter::initializeDefaultProfiles() {
     initializeLandingProfile();
     initializeEmergencyProfile();
 
-    // Also map TAKEOFF_ROLL to takeoff, INITIAL_CLIMB to climb, ROLLOUT to landing
-    phase_profiles_[FlightPhase::TAKEOFF_ROLL] = phase_profiles_[FlightPhase::TAXI];
-    phase_profiles_[FlightPhase::TAKEOFF_ROLL].phase = FlightPhase::TAKEOFF_ROLL;
-    phase_profiles_[FlightPhase::TAKEOFF_ROLL].rationale =
-        "Takeoff roll uses taxi profile with high ground reference emphasis";
-
     phase_profiles_[FlightPhase::INITIAL_CLIMB] = phase_profiles_[FlightPhase::CLIMB];
     phase_profiles_[FlightPhase::INITIAL_CLIMB].phase = FlightPhase::INITIAL_CLIMB;
     phase_profiles_[FlightPhase::INITIAL_CLIMB].rationale =
@@ -551,7 +545,9 @@ EffectiveSensorWeights FlightPhaseSensorWeightingAdapter::getEffectiveWeights() 
     const_cast<FlightPhaseSensorWeightingAdapter*>(this)->updateTransition();
 
     if (!weights_dirty_ && !transition_state_.transition_active) {
-        // Return cached weights
+        auto end_time = std::chrono::steady_clock::now();
+        double computation_time_us = std::chrono::duration<double, std::micro>(end_time - start_time).count();
+        const_cast<FlightPhaseSensorWeightingAdapter*>(this)->updateMetrics(computation_time_us);
         return cached_weights_;
     }
 
@@ -1003,12 +999,10 @@ FlightPhase detectFlightPhaseFromState(const AircraftState& state) {
 
     // Approach/landing detection
     if (state.altitude < 3000.0 && state.vertical_speed < -200.0) {
-        if (state.gear_down) {
-            if (state.altitude < 500.0) {
-                return FlightPhase::LANDING;
-            }
-            return FlightPhase::APPROACH;
+        if (state.gear_down && state.altitude < 500.0) {
+            return FlightPhase::LANDING;
         }
+        return FlightPhase::APPROACH;
     }
 
     // High altitude phases

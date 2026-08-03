@@ -55,6 +55,12 @@ HALResult CollinsWXR2100Driver::initialize(const WeatherRadarHardwareConfig& con
     state_ = HALState::INITIALIZING;
     config_ = config;
 
+    if (config.default_range_nm < 5.0 || config.default_range_nm > 320.0 ||
+        config.default_tilt_deg < -15.0 || config.default_tilt_deg > 15.0) {
+        state_ = HALState::ERROR;
+        return HALResult::ERROR_INVALID_PARAMETER;
+    }
+
     writeRegister(wxr2100::REG_CONTROL, wxr2100::CTRL_RESET);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -81,11 +87,14 @@ HALResult CollinsWXR2100Driver::initialize(const WeatherRadarHardwareConfig& con
 
     writeRegister(wxr2100::REG_CONTROL, control);
 
-    setRange(config.default_range_nm);
-    setTilt(config.default_tilt_deg);
-    setMode(wxr2100::MODE_WEATHER);
+    writeRegister(wxr2100::REG_RANGE_SELECT, convertRangeToHardware(config.default_range_nm));
+    current_range_nm_ = config.default_range_nm;
+    writeRegister(wxr2100::REG_ANTENNA_TILT, convertTiltToHardware(config.default_tilt_deg));
+    current_tilt_deg_ = config.default_tilt_deg;
+    writeRegister(wxr2100::REG_MODE_SELECT, wxr2100::MODE_WEATHER);
+    current_mode_ = wxr2100::MODE_WEATHER;
 
-    auto bit_result = performPowerOnBIT();
+    auto bit_result = performPowerOnBITUnlocked();
     if (bit_result != HALResult::SUCCESS) {
         state_ = HALState::ERROR;
         return bit_result;
@@ -102,10 +111,14 @@ HALResult CollinsWXR2100Driver::shutdown() {
     std::lock_guard<std::mutex> lock(register_mutex_);
 
     if (scan_active_) {
-        stopScan();
+        uint32_t control = readRegister(wxr2100::REG_CONTROL);
+        control &= ~(wxr2100::CTRL_TRANSMIT_ON | wxr2100::CTRL_SCAN_ENABLE);
+        writeRegister(wxr2100::REG_CONTROL, control);
+        scan_active_ = false;
     }
 
-    setMode(wxr2100::MODE_STANDBY);
+    writeRegister(wxr2100::REG_MODE_SELECT, wxr2100::MODE_STANDBY);
+    current_mode_ = wxr2100::MODE_STANDBY;
 
     writeRegister(wxr2100::REG_CONTROL, 0);
 
@@ -305,7 +318,10 @@ HALResult CollinsWXR2100Driver::getWindshearData(double& range, double& azimuth,
 
 HALResult CollinsWXR2100Driver::performPowerOnBIT() {
     std::lock_guard<std::mutex> lock(register_mutex_);
+    return performPowerOnBITUnlocked();
+}
 
+HALResult CollinsWXR2100Driver::performPowerOnBITUnlocked() {
     writeRegister(wxr2100::REG_BIT_CONTROL, wxr2100::BIT_START_PBIT);
 
     auto start = std::chrono::steady_clock::now();
@@ -368,7 +384,7 @@ HALResult CollinsWXR2100Driver::performInitiatedBIT() {
         stopScan();
     }
 
-    std::lock_guard<std::mutex> lock(register_mutex_);
+    std::unique_lock<std::mutex> lock(register_mutex_);
 
     writeRegister(wxr2100::REG_BIT_CONTROL, wxr2100::BIT_START_IBIT | wxr2100::BIT_LOOPBACK);
 
@@ -390,7 +406,7 @@ HALResult CollinsWXR2100Driver::performInitiatedBIT() {
                 diagnostics_.last_bit_time = std::chrono::steady_clock::now();
 
                 if (was_scanning) {
-                    lock.~lock_guard();
+                    lock.unlock();
                     startScan();
                 }
                 return HALResult::SUCCESS;
@@ -622,7 +638,7 @@ HALResult HoneywellRDR4000Driver::initialize(const WeatherRadarHardwareConfig& c
         }
     }
 
-    auto bit_result = performPowerOnBIT();
+    auto bit_result = performPowerOnBITUnlocked();
     if (bit_result != HALResult::SUCCESS) {
         state_ = HALState::ERROR;
         return bit_result;
@@ -639,7 +655,11 @@ HALResult HoneywellRDR4000Driver::shutdown() {
     std::lock_guard<std::mutex> lock(register_mutex_);
 
     if (scan_active_) {
-        stopScan();
+        uint32_t control = readRegister(rdr4000::REG_SYSTEM_CONTROL);
+        control &= ~0x100;
+        writeRegister(rdr4000::REG_SYSTEM_CONTROL, control);
+        scan_active_ = false;
+        dma_active_ = false;
     }
 
     writeRegister(rdr4000::REG_SYSTEM_CONTROL, 0);
@@ -817,7 +837,10 @@ HALResult HoneywellRDR4000Driver::getWindshearData(double& range, double& azimut
 
 HALResult HoneywellRDR4000Driver::performPowerOnBIT() {
     std::lock_guard<std::mutex> lock(register_mutex_);
+    return performPowerOnBITUnlocked();
+}
 
+HALResult HoneywellRDR4000Driver::performPowerOnBITUnlocked() {
     writeRegister(rdr4000::REG_SYSTEM_CONTROL + 0x80, 0x01);
 
     auto start = std::chrono::steady_clock::now();

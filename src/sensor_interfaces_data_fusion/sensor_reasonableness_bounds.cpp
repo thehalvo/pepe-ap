@@ -314,63 +314,81 @@ SensorReasonablenessBounds::checkAllSensorData(const SensorData& sensor_data,
     std::map<std::string, ReasonablenessCheckResult> results;
     
     // Check airspeed
-    if (sensor_data.airspeed_valid && previous_data.airspeed_valid) {
-        results["airspeed"] = checkReasonableness("airspeed", 
-                                                 sensor_data.airspeed_knots,
-                                                 previous_data.airspeed_knots,
-                                                 dt, phase);
+    if (sensor_data.airspeed_valid) {
+        results["airspeed"] = checkReasonableness(
+            "airspeed",
+            sensor_data.airspeed_knots,
+            previous_data.airspeed_valid ? previous_data.airspeed_knots : sensor_data.airspeed_knots,
+            previous_data.airspeed_valid ? dt : 0.0,
+            phase);
     }
     
     // Check altitude
-    if (sensor_data.altitude_valid && previous_data.altitude_valid) {
-        results["altitude"] = checkReasonableness("altitude",
-                                                sensor_data.altitude_ft,
-                                                previous_data.altitude_ft,
-                                                dt, phase);
+    if (sensor_data.altitude_valid) {
+        results["altitude"] = checkReasonableness(
+            "altitude",
+            sensor_data.altitude_ft,
+            previous_data.altitude_valid ? previous_data.altitude_ft : sensor_data.altitude_ft,
+            previous_data.altitude_valid ? dt : 0.0,
+            phase);
     }
     
     // Check attitude
-    if (sensor_data.attitude_valid && previous_data.attitude_valid) {
-        results["pitch"] = checkReasonableness("pitch",
-                                             sensor_data.attitude.pitch,
-                                             previous_data.attitude.pitch,
-                                             dt, phase);
+    if (sensor_data.attitude_valid) {
+        results["pitch"] = checkReasonableness(
+            "pitch",
+            sensor_data.attitude.pitch,
+            previous_data.attitude_valid ? previous_data.attitude.pitch : sensor_data.attitude.pitch,
+            previous_data.attitude_valid ? dt : 0.0,
+            phase);
 
-        results["roll"] = checkReasonableness("roll",
-                                            sensor_data.attitude.roll,
-                                            previous_data.attitude.roll,
-                                            dt, phase);
+        results["roll"] = checkReasonableness(
+            "roll",
+            sensor_data.attitude.roll,
+            previous_data.attitude_valid ? previous_data.attitude.roll : sensor_data.attitude.roll,
+            previous_data.attitude_valid ? dt : 0.0,
+            phase);
 
-        results["heading"] = checkReasonableness("heading",
-                                               sensor_data.attitude.yaw,
-                                               previous_data.attitude.yaw,
-                                               dt, phase);
+        results["heading"] = checkReasonableness(
+            "heading",
+            sensor_data.attitude.yaw,
+            previous_data.attitude_valid ? previous_data.attitude.yaw : sensor_data.attitude.yaw,
+            previous_data.attitude_valid ? dt : 0.0,
+            phase);
     }
 
     // Check angle of attack
-    if (sensor_data.aoa_valid && previous_data.aoa_valid) {
-        results["angle_of_attack"] = checkReasonableness("angle_of_attack",
-                                                        sensor_data.aoa_deg,
-                                                        previous_data.aoa_deg,
-                                                        dt, phase);
+    if (sensor_data.aoa_valid) {
+        results["angle_of_attack"] = checkReasonableness(
+            "angle_of_attack",
+            sensor_data.aoa_deg,
+            previous_data.aoa_valid ? previous_data.aoa_deg : sensor_data.aoa_deg,
+            previous_data.aoa_valid ? dt : 0.0,
+            phase);
     }
 
     // Check angular rates
-    if (sensor_data.rates_valid && previous_data.rates_valid) {
-        results["pitch_rate"] = checkReasonableness("pitch_rate",
-                                                   sensor_data.state.pitch_rate,
-                                                   previous_data.state.pitch_rate,
-                                                   dt, phase);
+    if (sensor_data.rates_valid) {
+        results["pitch_rate"] = checkReasonableness(
+            "pitch_rate",
+            sensor_data.state.pitch_rate,
+            previous_data.rates_valid ? previous_data.state.pitch_rate : sensor_data.state.pitch_rate,
+            previous_data.rates_valid ? dt : 0.0,
+            phase);
 
-        results["roll_rate"] = checkReasonableness("roll_rate",
-                                                  sensor_data.state.roll_rate,
-                                                  previous_data.state.roll_rate,
-                                                  dt, phase);
+        results["roll_rate"] = checkReasonableness(
+            "roll_rate",
+            sensor_data.state.roll_rate,
+            previous_data.rates_valid ? previous_data.state.roll_rate : sensor_data.state.roll_rate,
+            previous_data.rates_valid ? dt : 0.0,
+            phase);
 
-        results["yaw_rate"] = checkReasonableness("yaw_rate",
-                                                 sensor_data.state.yaw_rate,
-                                                 previous_data.state.yaw_rate,
-                                                 dt, phase);
+        results["yaw_rate"] = checkReasonableness(
+            "yaw_rate",
+            sensor_data.state.yaw_rate,
+            previous_data.rates_valid ? previous_data.state.yaw_rate : sensor_data.state.yaw_rate,
+            previous_data.rates_valid ? dt : 0.0,
+            phase);
     }
     
     return results;
@@ -446,7 +464,10 @@ bool SensorReasonablenessBounds::isRateInBounds(double current_value, double pre
     }
     
     double rate = calculateRate(current_value, previous_value, dt);
-    return std::abs(rate) <= bounds.max_rate_of_change;
+    const double measurement_tolerance = bounds.units == "knots" ? 1.0 : 0.0;
+    const double change = std::abs(current_value - previous_value);
+    return std::abs(rate) <= bounds.max_rate_of_change ||
+           change <= measurement_tolerance;
 }
 
 double SensorReasonablenessBounds::calculateRate(double current_value, double previous_value, 

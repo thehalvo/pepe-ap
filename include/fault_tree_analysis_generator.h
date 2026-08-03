@@ -94,17 +94,17 @@ struct BasicEvent {
     std::string name;
     std::string description;
 
-    double probability;                     ///< Point probability per flight hour
-    double failure_rate;                    ///< Failure rate (lambda) per hour
-    double exposure_time;                   ///< Mission exposure time in hours
-    double mean_time_to_failure;            ///< MTTF in hours
+    double probability = 0.0;                     ///< Point probability per flight hour
+    double failure_rate = 0.0;                    ///< Failure rate (lambda) per hour
+    double exposure_time = 0.0;                   ///< Mission exposure time in hours
+    double mean_time_to_failure = 0.0;            ///< MTTF in hours
 
-    DistributionType distribution;
+    DistributionType distribution = DistributionType::POINT_ESTIMATE;
     std::vector<double> distribution_params;
 
-    double probability_lower_bound;
-    double probability_upper_bound;
-    double error_factor;                    ///< For lognormal: 95th/50th percentile ratio
+    double probability_lower_bound = 0.0;
+    double probability_upper_bound = 0.0;
+    double error_factor = 0.0;                    ///< For lognormal: 95th/50th percentile ratio
 
     std::string data_source;                ///< Source of failure data
     std::string data_reference;             ///< Reference document
@@ -114,9 +114,9 @@ struct BasicEvent {
     std::vector<std::string> hazard_ids;    ///< Linked hazard identifiers
     std::vector<std::string> requirement_ids; ///< Linked requirement identifiers
 
-    bool is_common_cause;                   ///< Part of common cause group
+    bool is_common_cause = false;                   ///< Part of common cause group
     std::string common_cause_group;         ///< Common cause group identifier
-    double beta_factor;                     ///< Beta factor for CCF modeling
+    double beta_factor = 0.0;                     ///< Beta factor for CCF modeling
 };
 
 /**
@@ -127,15 +127,15 @@ struct GateEvent {
     std::string name;
     std::string description;
 
-    EventType event_type;                   ///< TOP or INTERMEDIATE
-    GateType gate_type;
+    EventType event_type = EventType::INTERMEDIATE;                   ///< TOP or INTERMEDIATE
+    GateType gate_type = GateType::OR;
     std::vector<std::string> input_ids;     ///< Input event identifiers
 
-    uint32_t voting_k;                      ///< K value for voting gates
-    uint32_t voting_n;                      ///< N value for voting gates
+    uint32_t voting_k = 0;                      ///< K value for voting gates
+    uint32_t voting_n = 0;                      ///< N value for voting gates
 
     std::string conditioning_event_id;      ///< For INHIBIT gates
-    double conditioning_probability;        ///< Conditioning event probability
+    double conditioning_probability = 1.0;        ///< Conditioning event probability
 
     std::vector<std::string> hazard_ids;
     std::vector<std::string> requirement_ids;

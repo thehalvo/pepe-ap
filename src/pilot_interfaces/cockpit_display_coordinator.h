@@ -4,9 +4,9 @@
 #include "mode_control_panel.h"
 #include "primary_flight_display.h"
 #include "navigation_display.h"
-#include "../autopilot_flight_director_mode_manager/aural_alert_system.h"
-#include "../warning_system.h"
-#include "../external_warning_interface.h"
+#include "aural_alert_system.h"
+#include "warning_system.h"
+#include "external_warning_interface.h"
 #include <memory>
 #include <vector>
 #include <mutex>
@@ -48,7 +48,7 @@ public:
                    SensorInterface* sensors,
                    FlightEnvelopeProtection* fep,
                    FMSInterface* fms,
-                   NavigationDatabase* nav_db,
+                   NavigationDatabaseManager* nav_db,
                    TCASInterface* tcas,
                    WeatherRadarInterface* weather_radar,
                    WarningSystem* warning_system);
@@ -108,9 +108,8 @@ private:
     
     // System references
     AutopilotFlightDirector* afd_{nullptr};
-    AuralAlertSystem* aural_system_{nullptr};
-    WarningSystem* warning_system_{nullptr};
-    ExternalWarningInterface* external_warnings_{nullptr};
+    ap::AuralAlertSystem* aural_system_{nullptr};
+    ap::WarningSystem* warning_system_{nullptr};
     
     // Alert management
     std::vector<DisplayAlert> active_alerts_;

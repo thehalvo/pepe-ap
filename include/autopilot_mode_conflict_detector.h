@@ -326,6 +326,8 @@ public:
     size_t getConflictDefinitionCount() const;
 
 private:
+    StatusCode addConflictDefinitionUnlocked(const ModeConflictDefinition& conflict);
+
     /**
      * @brief Initialize all standard autopilot mode conflicts
      */

@@ -12,24 +12,24 @@ protected:
     void SetUp() override {
         // Initialize aircraft configuration
         config_.max_altitude = 50000.0;
-        config_.max_airspeed = 500.0;
-        config_.min_airspeed = 60.0;
-        config_.max_vertical_speed = 6000.0;
-        config_.max_turn_rate = 3.0;
-        
+        config_.envelope_limits.max_speed_knots = {500.0, 520.0};
+        config_.envelope_limits.min_speed_knots = {60.0, 50.0};
+        config_.max_climb_rate = 6000.0;
+        config_.mode_params.default_turn_rate_deg_s = 3.0;
+
         // Create autopilot flight director
         autopilot_ = std::make_unique<AutopilotFlightDirector>(config_);
         autopilot_->initialize();
-        
+
         // Initialize test aircraft state
         aircraft_state_.altitude = 10000.0;
         aircraft_state_.airspeed = 250.0;
         aircraft_state_.heading = 90.0;
-        aircraft_state_.pitch = 0.0;
-        aircraft_state_.roll = 0.0;
-        aircraft_state_.yaw = 0.0;
+        aircraft_state_.attitude.pitch = 0.0;
+        aircraft_state_.attitude.roll = 0.0;
+        aircraft_state_.attitude.yaw = 0.0;
         aircraft_state_.vertical_speed = 0.0;
-        
+
         // Initialize neutral pilot inputs
         pilot_input_.elevator = 0.0;
         pilot_input_.aileron = 0.0;
@@ -97,6 +97,19 @@ protected:
         return config;
     }
 
+    void transitionToCruise() {
+        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL));
+        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB));
+        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::CLIMB));
+        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::CRUISE));
+    }
+
+    void transitionToApproach() {
+        transitionToCruise();
+        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::DESCENT));
+        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
+    }
+
 protected:
     AircraftConfiguration config_;
     std::unique_ptr<AutopilotFlightDirector> autopilot_;
@@ -149,7 +162,8 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseAdaptiveThresholds) {
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
     // Test during approach phase (more sensitive)
-    EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
+    transitionToApproach();
+    aircraft_state_.airspeed = 180.0;
     EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
     
     // Apply input that would be below cruise threshold but above approach threshold
@@ -396,7 +410,7 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseIntegration) {
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
     // Start in cruise phase
-    EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::CRUISE));
+    transitionToCruise();
     EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
     
     // Use cruise threshold
@@ -406,7 +420,10 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseIntegration) {
     EXPECT_FALSE(autopilot_->isPilotOverrideActive());
     
     // Transition to approach phase
+    EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::DESCENT));
+    aircraft_state_.airspeed = 180.0;
     EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
+    EXPECT_EQ(StatusCode::OK, autopilot_->processInputs(aircraft_state_, ControlCommands{}));
     EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
     
     // Same input should now trigger override due to lower approach threshold

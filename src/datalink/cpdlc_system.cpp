@@ -22,6 +22,7 @@ namespace autopilot {
 namespace datalink {
 
 using ap::CertificationLevel;
+using ap::FeetPerMinute;
 using avionics::AvionicsBusManager;
 
 // Constants for DO-178C compliance
@@ -79,7 +80,7 @@ public:
     StatusCode acceptHandover() override;
     
     StatusCode sendPositionReport(
-        const Position& position,
+        const CPDLCPosition& position,
         Feet altitude,
         const std::string& next_waypoint,
         const std::chrono::system_clock::time_point& eta
@@ -120,14 +121,14 @@ private:
     // Communication
     std::unique_ptr<AvionicsBusManager> bus_manager_;
     std::function<void(const CPDLCMessage&)> message_callback_;
-    
+
     // Processing thread
     std::unique_ptr<std::thread> processing_thread_;
     std::atomic<bool> processing_active_{false};
     std::condition_variable processing_cv_;
-    
-    // Certification
-    std::unique_ptr<CertificationManager> certification_manager_;
+
+    // Certification (uses singleton, no ownership)
+    ap::certification::CertificationManager* certification_manager_;
     
     // Internal methods
     void processingThreadMain();
@@ -150,11 +151,8 @@ private:
     );
 };
 
-CPDLCSystemImpl::CPDLCSystemImpl() {
-    certification_manager_ = std::make_unique<CertificationManager>(
-        "CPDLC_SYSTEM",
-        CertificationLevel::DAL_B
-    );
+CPDLCSystemImpl::CPDLCSystemImpl()
+    : certification_manager_(&ap::certification::CertificationManager::getInstance()) {
 }
 
 CPDLCSystemImpl::~CPDLCSystemImpl() {
@@ -181,7 +179,11 @@ StatusCode CPDLCSystemImpl::initialize(const CPDLCConfiguration& config) {
     config_ = config;
     
     // Initialize avionics bus
-    bus_manager_ = std::make_unique<AvionicsBusManager>();
+    AvionicsBusManager::Config bus_config;
+    bus_config.enable_cross_channel_monitoring = true;
+    bus_config.enable_fault_tolerance = true;
+    bus_config.enable_performance_monitoring = true;
+    bus_manager_ = std::make_unique<AvionicsBusManager>(bus_config);
     StatusCode status = bus_manager_->initialize();
     if (status != StatusCode::SUCCESS) {
         return status;
@@ -542,7 +544,7 @@ StatusCode CPDLCSystemImpl::acceptHandover() {
 }
 
 StatusCode CPDLCSystemImpl::sendPositionReport(
-    const Position& position,
+    const CPDLCPosition& position,
     Feet altitude,
     const std::string& next_waypoint,
     const std::chrono::system_clock::time_point& eta
@@ -559,7 +561,7 @@ StatusCode CPDLCSystemImpl::sendPositionReport(
     std::ostringstream report;
     report << "POSITION REPORT\n";
     report << std::fixed << std::setprecision(4);
-    report << "POS: " << position.getLatitude() << "/" << position.getLongitude() << "\n";
+    report << "POS: " << position.latitude << "/" << position.longitude << "\n";
     report << "FL" << static_cast<int>(altitude / 100) << "\n";
     report << "NEXT: " << next_waypoint << "\n";
     
@@ -606,13 +608,13 @@ StatusCode CPDLCSystemImpl::performSelfTest() {
     // Test clearance validation
     CPDLCClearance test_clearance;
     test_clearance.assigned_altitude = 35000;
-    test_clearance.assigned_heading = 090;
+    test_clearance.assigned_heading = 90;
     test_clearance.assigned_speed = 250;
     
     AircraftState test_state;
-    test_state.altitude_msl = 25000;
-    test_state.heading = 085;
-    test_state.indicated_airspeed = 280;
+    test_state.altitude = 25000;
+    test_state.heading = 85;
+    test_state.airspeed = 280;
     
     if (!CPDLCClearanceValidator::validateClearance(test_clearance, test_state)) {
         return StatusCode::SELF_TEST_FAILED;
@@ -620,9 +622,7 @@ StatusCode CPDLCSystemImpl::performSelfTest() {
     
     // Test bus communication
     if (bus_manager_) {
-        HealthStatus bus_health;
-        status = bus_manager_->getHealthStatus(bus_health);
-        if (status != StatusCode::SUCCESS || !bus_health.is_healthy) {
+        if (!bus_manager_->isSystemHealthy()) {
             return StatusCode::SELF_TEST_FAILED;
         }
     }
@@ -732,21 +732,22 @@ StatusCode CPDLCSystemImpl::processInboundData() {
     }
     
     // Read ARINC 429 data
-    std::vector<ARINC429Word> words;
+    std::vector<avionics::ARINC429Word> words;
     StatusCode status = bus_manager_->readARINC429(2, words, 100);
-    
+
     if (status != StatusCode::SUCCESS || words.empty()) {
         return status;
     }
-    
+
     // Process received data
     static std::vector<uint8_t> rx_buffer;
-    
+
     for (const auto& word : words) {
         // Extract data bytes
-        uint8_t byte1 = (word.data >> 0) & 0xFF;
-        uint8_t byte2 = (word.data >> 8) & 0xFF;
-        uint8_t byte3 = (word.data >> 16) & 0xFF;
+        uint32_t data_value = word.getData();
+        uint8_t byte1 = (data_value >> 0) & 0xFF;
+        uint8_t byte2 = (data_value >> 8) & 0xFF;
+        uint8_t byte3 = (data_value >> 16) & 0xFF;
         
         rx_buffer.push_back(byte1);
         if (byte2) rx_buffer.push_back(byte2);
@@ -802,25 +803,25 @@ StatusCode CPDLCSystemImpl::transmitMessage(const CPDLCMessage& message) {
     tx_data.insert(tx_data.end(), encoded_data.begin(), encoded_data.end());
     
     // Convert to ARINC 429 words
-    std::vector<ARINC429Word> words;
-    
+    std::vector<avionics::ARINC429Word> words;
+
     for (size_t i = 0; i < tx_data.size(); i += 3) {
-        ARINC429Word word;
-        word.label = 0x81; // CPDLC data label
-        word.data = 0;
-        
-        word.data |= tx_data[i] << 0;
+        avionics::ARINC429Word word;
+        word.setLabel(0x81); // CPDLC data label
+
+        uint32_t data_value = 0;
+        data_value |= tx_data[i] << 0;
         if (i + 1 < tx_data.size()) {
-            word.data |= tx_data[i + 1] << 8;
+            data_value |= tx_data[i + 1] << 8;
         }
         if (i + 2 < tx_data.size()) {
-            word.data |= tx_data[i + 2] << 16;
+            data_value |= tx_data[i + 2] << 16;
         }
-        
-        word.sdi = 0;
-        word.ssm = ARINC429SSM::NORMAL_OPERATION;
-        word.parity = false;
-        
+        word.setData(data_value);
+
+        word.setSDI(0);
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+
         words.push_back(word);
     }
     
@@ -903,7 +904,7 @@ StatusCode CPDLCSystemImpl::processClearance(const CPDLCMessage& message) {
         if (!CPDLCClearanceValidator::checkForConflicts(message.clearance, active_clearances_)) {
             respondToClearance(message.message_id, CPDLCMessageType::UNABLE,
                              "CONFLICTS WITH EXISTING CLEARANCE");
-            return StatusCode::CONFLICT;
+            return StatusCode::INVALID_PARAMETER;
         }
         
         // Add to active clearances
@@ -1061,7 +1062,7 @@ StatusCode CPDLCSystemImpl::decodeMessage(
         checksum ^= data[i];
     }
     if (checksum != data.back()) {
-        return StatusCode::CHECKSUM_ERROR;
+        return StatusCode::ERROR_CHECKSUM_MISMATCH;
     }
     
     size_t idx = 0;
@@ -1237,7 +1238,7 @@ bool CPDLCClearanceValidator::validateClearance(
         }
         
         // Check reasonable altitude change
-        Feet alt_change = std::abs(alt - aircraft_state.altitude_msl);
+        Feet alt_change = std::abs(alt - aircraft_state.altitude);
         if (alt_change > 10000) { // More than 10,000 ft change
             // Would need additional validation
         }
@@ -1307,7 +1308,7 @@ StatusCode CPDLCClearanceValidator::calculateCompliance(
     
     // Calculate altitude compliance
     if (clearance.assigned_altitude) {
-        Feet alt_diff = *clearance.assigned_altitude - current_state.altitude_msl;
+        Feet alt_diff = *clearance.assigned_altitude - current_state.altitude;
         FeetPerMinute required_vs = alt_diff / 3.0; // 3 minutes to comply
         compliance_params["required_vs"] = required_vs;
         compliance_params["altitude_delta"] = alt_diff;
@@ -1326,7 +1327,7 @@ StatusCode CPDLCClearanceValidator::calculateCompliance(
     
     // Calculate speed compliance
     if (clearance.assigned_speed) {
-        Knots spd_diff = *clearance.assigned_speed - current_state.indicated_airspeed;
+        Knots spd_diff = *clearance.assigned_speed - current_state.airspeed;
         compliance_params["speed_delta"] = spd_diff;
         compliance_params["acceleration"] = spd_diff / 60.0; // 1 minute to comply
     }

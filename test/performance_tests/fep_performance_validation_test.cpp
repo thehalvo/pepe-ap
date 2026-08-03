@@ -36,7 +36,7 @@ class FEPPerformanceValidationTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Configure a test aircraft
-        config_ = createTestAircraftConfiguration();
+        config_ = TestUtils::createTestAircraftConfiguration();
         
         // Set specific envelope limits for testing
         config_.envelope_limits.max_operating_speed = 350.0; // VMO = 350 knots
@@ -157,7 +157,7 @@ TEST_F(FEPPerformanceValidationTest, VMOMinusFiveKnotsTrigger) {
     for (const auto& test_case : test_cases) {
         AircraftState state;
         state.airspeed = test_case.airspeed;
-        state.altitude = 35000.0;
+        state.altitude = 10000.0;
         state.angle_of_attack = 2.0;
         state.attitude = {0.0, 5.0, 90.0};
         state.nz = 1.0;
@@ -272,7 +272,7 @@ TEST_F(FEPPerformanceValidationTest, CombinedPerformanceUnderStress) {
     state.airspeed = 348.0; // Near VMO
     state.altitude = 35000.0;
     state.angle_of_attack = 15.0; // High AoA
-    state.attitude = {60.0, 20.0, 90.0}; // High bank angle
+    state.attitude = {0.0, 60.0, 90.0}; // High bank angle
     state.nz = 2.3; // Near max load factor
     
     ASSERT_EQ(fep_->update(state), StatusCode::OK);
@@ -340,15 +340,19 @@ TEST_F(FEPPerformanceValidationTest, TimingConsistencyAndDeterminism) {
     commands.rudder = 0.0;
     
     const int NUM_CONSISTENCY_TESTS = 100;
+    constexpr int CALLS_PER_SAMPLE = 5000;
     std::vector<double> timing_samples;
     
     for (int i = 0; i < NUM_CONSISTENCY_TESTS; i++) {
         auto start_time = std::chrono::high_resolution_clock::now();
-        ControlCommands protected_commands = fep_->protectCommands(commands);
+        ControlCommands protected_commands;
+        for (int call = 0; call < CALLS_PER_SAMPLE; ++call) {
+            protected_commands = fep_->protectCommands(commands);
+        }
         auto end_time = std::chrono::high_resolution_clock::now();
         
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
-        timing_samples.push_back(duration.count() / 1000.0);
+        std::chrono::duration<double, std::milli> duration = end_time - start_time;
+        timing_samples.push_back(duration.count() / CALLS_PER_SAMPLE);
     }
     
     // Calculate timing statistics

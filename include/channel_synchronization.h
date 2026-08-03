@@ -297,6 +297,7 @@ private:
     std::map<int, ChannelSyncData> channel_sync_data_;
     
     // Synchronization state
+    std::atomic<bool> initialized_;
     std::atomic<bool> sync_active_;
     std::atomic<SyncState> global_sync_state_;
     

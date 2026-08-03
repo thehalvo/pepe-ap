@@ -1,4 +1,5 @@
 #include "cross_sensor_reasonableness_validator.h"
+#include "sensor_interface.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -51,24 +52,23 @@ void CrossSensorReasonablenessValidator::initializePhysicsValidators() {
     // Initialize physics-based validators with lambda functions
     physicsValidators_[PhysicsRelationship::AIRSPEED_ALTITUDE_TEMPERATURE] =
         [this](const std::vector<std::shared_ptr<Sensor>>& sensors) {
-            // Find required sensors
-            std::shared_ptr<Sensor> airspeed, altitude, temperature;
+            // Find required sensors (AirDataSensor provides airspeed and altitude)
+            std::shared_ptr<Sensor> airDataSensor;
             for (const auto& sensor : sensors) {
-                if (auto airData = std::dynamic_pointer_cast<AirDataSensor>(sensor)) {
-                    if (airData->hasAirspeed()) airspeed = sensor;
-                    if (airData->hasAltitude()) altitude = sensor;
-                    if (airData->hasTemperature()) temperature = sensor;
+                if (auto airData = std::dynamic_pointer_cast<ap::AirDataSensor>(sensor)) {
+                    airDataSensor = sensor;
+                    break;
                 }
             }
 
-            if (!airspeed || !altitude || !temperature) {
+            if (!airDataSensor) {
                 ValidationResult result;
                 result.passed = false;
-                result.failureReason = "Missing required sensors for airspeed-altitude-temperature validation";
+                result.failureReason = "Missing required air data sensor for validation";
                 return result;
             }
 
-            return validateAirspeedAltitudeTemperature(airspeed, altitude, temperature);
+            return validateAirspeedAltitudeTemperature(airDataSensor, airDataSensor, airDataSensor);
         };
 
     physicsValidators_[PhysicsRelationship::MACH_AIRSPEED_TEMPERATURE] =
@@ -82,6 +82,11 @@ void CrossSensorReasonablenessValidator::initializePhysicsValidators() {
         };
 
     // Add more physics validators...
+}
+
+void CrossSensorReasonablenessValidator::setPhysicsRelationshipEnabled(
+    PhysicsRelationship relationship, bool enabled) {
+    enabledRelationships_[relationship] = enabled;
 }
 
 CrossSensorReasonablenessValidator::ValidationResult
@@ -184,9 +189,9 @@ CrossSensorReasonablenessValidator::validateAirspeedAltitudeTemperature(
 
     try {
         // Get sensor values
-        auto airData1 = std::dynamic_pointer_cast<AirDataSensor>(airspeedSensor);
-        auto airData2 = std::dynamic_pointer_cast<AirDataSensor>(altitudeSensor);
-        auto airData3 = std::dynamic_pointer_cast<AirDataSensor>(temperatureSensor);
+        auto airData1 = std::dynamic_pointer_cast<ap::AirDataSensor>(airspeedSensor);
+        auto airData2 = std::dynamic_pointer_cast<ap::AirDataSensor>(altitudeSensor);
+        auto airData3 = std::dynamic_pointer_cast<ap::AirDataSensor>(temperatureSensor);
 
         if (!airData1 || !airData2 || !airData3) {
             result.passed = false;
@@ -196,11 +201,12 @@ CrossSensorReasonablenessValidator::validateAirspeedAltitudeTemperature(
 
         double airspeedKnots = airData1->getAirspeed();
         double altitudeFeet = airData2->getAltitude();
-        double temperatureCelsius = airData3->getTemperature();
-
+        // Estimate temperature from altitude using standard atmosphere model
         // Convert to SI units
         double airspeedMs = airspeedKnots * KNOTS_TO_MS;
         double altitudeM = altitudeFeet * FEET_TO_METERS;
+        // Estimate temperature from standard atmosphere model
+        double temperatureCelsius = (SEA_LEVEL_TEMPERATURE + TEMPERATURE_LAPSE_RATE * altitudeM) - 273.15;
         double temperatureK = celsiusToKelvin(temperatureCelsius);
 
         // Calculate expected temperature using standard atmosphere model
@@ -272,9 +278,9 @@ CrossSensorReasonablenessValidator::validateMachNumberConsistency(
 
     try {
         // Get sensor values
-        auto airData1 = std::dynamic_pointer_cast<AirDataSensor>(airspeedSensor);
-        auto airData2 = std::dynamic_pointer_cast<AirDataSensor>(altitudeSensor);
-        auto airData3 = std::dynamic_pointer_cast<AirDataSensor>(temperatureSensor);
+        auto airData1 = std::dynamic_pointer_cast<ap::AirDataSensor>(airspeedSensor);
+        auto airData2 = std::dynamic_pointer_cast<ap::AirDataSensor>(altitudeSensor);
+        auto airData3 = std::dynamic_pointer_cast<ap::AirDataSensor>(temperatureSensor);
 
         if (!airData1 || !airData2 || !airData3) {
             result.passed = false;
@@ -284,8 +290,10 @@ CrossSensorReasonablenessValidator::validateMachNumberConsistency(
 
         double airspeedKnots = airData1->getAirspeed();
         double altitudeFeet = airData2->getAltitude();
-        double temperatureCelsius = airData3->getTemperature();
-        double measuredMach = airData1->getMachNumber(); // If available
+        // Estimate temperature from altitude using standard atmosphere model
+        double altitudeM = altitudeFeet * FEET_TO_METERS;
+        double temperatureCelsius = (SEA_LEVEL_TEMPERATURE + TEMPERATURE_LAPSE_RATE * altitudeM) - 273.15;
+        double measuredMach = 0.0; // Mach number not directly available from sensor
 
         // Convert to SI units
         double airspeedMs = airspeedKnots * KNOTS_TO_MS;
@@ -346,9 +354,9 @@ CrossSensorReasonablenessValidator::validateCoordinatedTurn(
 
     try {
         // Get sensor values
-        auto inertial1 = std::dynamic_pointer_cast<InertialSensor>(bankAngleSensor);
-        auto inertial2 = std::dynamic_pointer_cast<InertialSensor>(turnRateSensor);
-        auto airData = std::dynamic_pointer_cast<AirDataSensor>(airspeedSensor);
+        auto inertial1 = std::dynamic_pointer_cast<ap::InertialSensor>(bankAngleSensor);
+        auto inertial2 = std::dynamic_pointer_cast<ap::InertialSensor>(turnRateSensor);
+        auto airData = std::dynamic_pointer_cast<ap::AirDataSensor>(airspeedSensor);
 
         if (!inertial1 || !inertial2 || !airData) {
             result.passed = false;
@@ -356,8 +364,12 @@ CrossSensorReasonablenessValidator::validateCoordinatedTurn(
             return result;
         }
 
-        double bankAngleDeg = inertial1->getRollAngle();
-        double turnRateDegSec = inertial2->getYawRate();
+        // Get roll angle from attitude
+        double bankAngleDeg = inertial1->getAttitude().roll;
+        // Get yaw rate from angular rates
+        ap::DegreesPerSecond pitch_rate, roll_rate, yaw_rate;
+        inertial2->getAngularRates(pitch_rate, roll_rate, yaw_rate);
+        double turnRateDegSec = yaw_rate;
         double airspeedKnots = airData->getAirspeed();
 
         // Convert to radians and SI units
@@ -420,12 +432,12 @@ CrossSensorReasonablenessValidator::validateEnergyBalance(
 
     try {
         // Get sensor values
-        auto airData1 = std::dynamic_pointer_cast<AirDataSensor>(airspeedSensor);
-        auto airData2 = std::dynamic_pointer_cast<AirDataSensor>(altitudeSensor);
-        auto airData3 = std::dynamic_pointer_cast<AirDataSensor>(verticalSpeedSensor);
-        auto inertial = std::dynamic_pointer_cast<InertialSensor>(pitchSensor);
+        auto airData1 = std::dynamic_pointer_cast<ap::AirDataSensor>(airspeedSensor);
+        auto airData2 = std::dynamic_pointer_cast<ap::AirDataSensor>(altitudeSensor);
+        auto airData3 = std::dynamic_pointer_cast<ap::AirDataSensor>(verticalSpeedSensor);
+        auto inertial = std::dynamic_pointer_cast<ap::InertialSensor>(pitchSensor);
 
-        if (!airData1 || !airData2 || !airData3 || !inertial) {
+        if (!airData1 || !airData2 || !inertial) {
             result.passed = false;
             result.failureReason = "Invalid sensor types for energy validation";
             return result;
@@ -433,14 +445,15 @@ CrossSensorReasonablenessValidator::validateEnergyBalance(
 
         double airspeedKnots = airData1->getAirspeed();
         double altitudeFeet = airData2->getAltitude();
-        double verticalSpeedFpm = airData3->getVerticalSpeed();
-        double pitchAngleDeg = inertial->getPitchAngle();
-
-        // Convert to SI units
-        double airspeedMs = airspeedKnots * KNOTS_TO_MS;
-        double altitudeM = altitudeFeet * FEET_TO_METERS;
-        double verticalSpeedMs = verticalSpeedFpm * FEET_TO_METERS / 60.0;
+        // Estimate vertical speed from pitch angle and airspeed
+        double pitchAngleDeg = inertial->getAttitude().pitch;
         double pitchAngleRad = pitchAngleDeg * DEG_TO_RAD;
+        double airspeedMs = airspeedKnots * KNOTS_TO_MS;
+        // Convert to SI units
+        double altitudeM = altitudeFeet * FEET_TO_METERS;
+        // Estimate vertical speed from pitch angle and airspeed
+        double verticalSpeedFpm = airspeedMs * std::sin(pitchAngleRad) * 60.0 / FEET_TO_METERS;
+        double verticalSpeedMs = verticalSpeedFpm * FEET_TO_METERS / 60.0;
 
         // Calculate specific energy and energy rate
         double specificEnergy = altitudeM * GRAVITY + 0.5 * airspeedMs * airspeedMs;
@@ -794,8 +807,8 @@ std::string CrossSensorReasonablenessValidator::generateValidationReport() const
     // Recent validation results
     report << "Recent Validation Results:" << std::endl;
     int count = 0;
-    for (auto it = lastValidationResults_.rbegin();
-         it != lastValidationResults_.rend() && count < 10; ++it, ++count) {
+    for (auto it = lastValidationResults_.begin();
+         it != lastValidationResults_.end() && count < 10; ++it, ++count) {
 
         const auto& result = it->second;
         report << "  Result " << count + 1 << ":" << std::endl;

@@ -6,6 +6,7 @@ add_executable(visualization_test
 target_link_libraries(visualization_test
     PRIVATE
     visualization
+    autopilot_system
     gtest
     gtest_main
 )

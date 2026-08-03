@@ -178,7 +178,7 @@ DynamicMargins FEPDynamicMarginAdjuster::calculateDynamicMargins(
     margins = applySafetyConstraints(margins);
 
     // Apply rate limiting to prevent oscillation
-    if (adjustment_config_.enable_adjustment_rate_limiting) {
+    if (adjustment_config_.enable_adjustment_rate_limiting && calculation_count_ > 0) {
         auto now = std::chrono::steady_clock::now();
         double delta_time = std::chrono::duration<double>(now - last_calculation_time_).count();
         margins = applyRateLimiting(margins, previous_margins_, delta_time);
@@ -571,6 +571,8 @@ DynamicMargins FEPDynamicMarginAdjuster::applySafetyConstraints(const DynamicMar
         0.1,  // Never less than 0.1g
         std::min(0.5, margins.min_load_factor_warning_margin));
 
+    constrained.safety_factor = std::clamp(margins.safety_factor, 0.5, 2.0);
+
     return constrained;
 }
 
@@ -623,48 +625,42 @@ DynamicMargins FEPDynamicMarginAdjuster::combineAdjustments(
         return adjustments[0];
     }
 
-    // Use maximum margins from all adjustments (most conservative approach)
-    DynamicMargins combined = adjustments[0];
+    DynamicMargins baseline = getBaselineMargins();
+    DynamicMargins combined = baseline;
 
-    for (size_t i = 1; i < adjustments.size(); ++i) {
-        combined.min_speed_warning_margin_kts = std::max(
-            combined.min_speed_warning_margin_kts,
-            adjustments[i].min_speed_warning_margin_kts);
+    const auto combineField = [&adjustments, &baseline](double DynamicMargins::*field) {
+        double value = baseline.*field;
+        for (const auto& adjustment : adjustments) {
+            const double base_value = baseline.*field;
+            if (std::abs(base_value) > 1.0e-9) {
+                value *= (adjustment.*field) / base_value;
+            }
+        }
+        return value;
+    };
 
-        combined.max_speed_warning_margin_kts = std::max(
-            combined.max_speed_warning_margin_kts,
-            adjustments[i].max_speed_warning_margin_kts);
+    combined.min_speed_warning_margin_kts = combineField(
+        &DynamicMargins::min_speed_warning_margin_kts);
+    combined.max_speed_warning_margin_kts = combineField(
+        &DynamicMargins::max_speed_warning_margin_kts);
+    combined.max_aoa_warning_margin_deg = combineField(
+        &DynamicMargins::max_aoa_warning_margin_deg);
+    combined.min_aoa_warning_margin_deg = combineField(
+        &DynamicMargins::min_aoa_warning_margin_deg);
+    combined.max_bank_warning_margin_deg = combineField(
+        &DynamicMargins::max_bank_warning_margin_deg);
+    combined.max_pitch_up_warning_margin_deg = combineField(
+        &DynamicMargins::max_pitch_up_warning_margin_deg);
+    combined.max_pitch_down_warning_margin_deg = combineField(
+        &DynamicMargins::max_pitch_down_warning_margin_deg);
+    combined.max_load_factor_warning_margin = combineField(
+        &DynamicMargins::max_load_factor_warning_margin);
+    combined.min_load_factor_warning_margin = combineField(
+        &DynamicMargins::min_load_factor_warning_margin);
 
-        combined.max_aoa_warning_margin_deg = std::max(
-            combined.max_aoa_warning_margin_deg,
-            adjustments[i].max_aoa_warning_margin_deg);
-
-        combined.min_aoa_warning_margin_deg = std::max(
-            combined.min_aoa_warning_margin_deg,
-            adjustments[i].min_aoa_warning_margin_deg);
-
-        combined.max_bank_warning_margin_deg = std::max(
-            combined.max_bank_warning_margin_deg,
-            adjustments[i].max_bank_warning_margin_deg);
-
-        combined.max_pitch_up_warning_margin_deg = std::max(
-            combined.max_pitch_up_warning_margin_deg,
-            adjustments[i].max_pitch_up_warning_margin_deg);
-
-        combined.max_pitch_down_warning_margin_deg = std::max(
-            combined.max_pitch_down_warning_margin_deg,
-            adjustments[i].max_pitch_down_warning_margin_deg);
-
-        combined.max_load_factor_warning_margin = std::max(
-            combined.max_load_factor_warning_margin,
-            adjustments[i].max_load_factor_warning_margin);
-
-        combined.min_load_factor_warning_margin = std::max(
-            combined.min_load_factor_warning_margin,
-            adjustments[i].min_load_factor_warning_margin);
-
-        // Combine safety factors multiplicatively
-        combined.safety_factor *= adjustments[i].safety_factor;
+    combined.safety_factor = 1.0;
+    for (const auto& adjustment : adjustments) {
+        combined.safety_factor *= adjustment.safety_factor;
     }
 
     return combined;
@@ -800,12 +796,14 @@ std::string FEPDynamicMarginAdjuster::generateAdjustmentReport() const {
     }
 
     report << "\nTiming Statistics:\n";
-    auto [max_time, avg_time] = getTimingStatistics();
+    double avg_time = (calculation_count_ > 0) ?
+                      (total_calculation_time_ms_ / calculation_count_) : 0.0;
     report << "  Maximum calculation time: " << std::fixed << std::setprecision(2)
-           << max_time << " ms\n";
+           << max_calculation_time_ms_ << " ms\n";
     report << "  Average calculation time: " << avg_time << " ms\n";
     report << "  Total calculations: " << calculation_count_ << "\n";
-    report << "  Meets 200ms requirement: " << (meetsTimingRequirement() ? "YES" : "NO") << "\n";
+    report << "  Meets 200ms requirement: "
+           << (max_calculation_time_ms_ <= 200.0 ? "YES" : "NO") << "\n";
 
     if (!previous_margins_.adjustment_rationale.empty()) {
         report << "\nCurrent Adjustment Rationale:\n";

@@ -153,7 +153,7 @@ TEST_F(ModeStatusIntegrityValidatorTest, ValidateReceivedMessageRejectsCRCMismat
     EXPECT_FALSE(message.integrity_valid);
 
     // Verify violation was recorded
-    auto stats = validator_->getStatistics();
+    const auto& stats = validator_->getStatistics();
     EXPECT_GT(stats.crc_failures.load(), 0);
 }
 
@@ -327,7 +327,7 @@ TEST_F(ModeStatusIntegrityValidatorTest, DeserializeRejectsTruncatedData) {
     std::vector<uint8_t> truncated_data = {0x01, 0x02, 0x03};  // Too short
 
     ModeStatusMessage message;
-    EXPECT_EQ(StatusCode::ERROR_INVALID_DATA, validator_->deserializeMessage(truncated_data, message));
+    EXPECT_EQ(StatusCode::INVALID_DATA, validator_->deserializeMessage(truncated_data, message));
 }
 
 // Sequence number tracking tests
@@ -386,7 +386,7 @@ TEST_F(ModeStatusIntegrityValidatorTest, SequenceGapDetected) {
 
     EXPECT_EQ(StatusCode::ERROR_SEQUENCE_GAP, validator_->validateReceivedMessage(msg_gap));
 
-    auto stats = validator_->getStatistics();
+    const auto& stats = validator_->getStatistics();
     EXPECT_GT(stats.sequence_errors.load(), 0);
 }
 
@@ -407,7 +407,7 @@ TEST_F(ModeStatusIntegrityValidatorTest, StatisticsTrackTransmissions) {
             ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR);
     }
 
-    auto stats = validator_->getStatistics();
+    const auto& stats = validator_->getStatistics();
     EXPECT_EQ(10, stats.messages_transmitted.load());
 }
 
@@ -429,7 +429,7 @@ TEST_F(ModeStatusIntegrityValidatorTest, StatisticsCalculateSuccessRate) {
         validator_->validateReceivedMessage(msg);
     }
 
-    auto stats = validator_->getStatistics();
+    const auto& stats = validator_->getStatistics();
     EXPECT_NEAR(1.0, stats.getIntegritySuccessRate(), 0.01);
 }
 

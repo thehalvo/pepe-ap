@@ -123,7 +123,7 @@ void PitchControlLaw::setTargetAltitude(Feet altitude) {
 }
 
 void PitchControlLaw::setTargetVerticalSpeed(double vertical_speed) {
-    target_vertical_speed_ = vertical_speed;
+    target_vertical_speed_ = std::clamp(vertical_speed, -3000.0, 3000.0);
 }
 
 void PitchControlLaw::setTargetPitch(Degrees pitch) {
@@ -197,6 +197,7 @@ double PitchControlLaw::calculateVerticalSpeedCommand(const AircraftState& state
     } else {
         double raw_vs = (state.altitude - previous_altitude_) / dt * 60.0;
         constexpr double FILTER_ALPHA = 0.2;
+        raw_vs = std::clamp(raw_vs, -8000.0, 6000.0);
         filtered_vertical_speed_ = FILTER_ALPHA * raw_vs + (1.0 - FILTER_ALPHA) * filtered_vertical_speed_;
         filtered_vertical_speed_ = std::clamp(filtered_vertical_speed_, -8000.0, 6000.0);
     }

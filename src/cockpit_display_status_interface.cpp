@@ -994,8 +994,8 @@ avionics::ARINC429Word CockpitDisplayStatusInterface::encodeFEPProtectionAuthori
     //           Bits 11-13: roll intervention level (0-4)
     //           Bits 14-16: overall intervention level (0-4)
     //           Bit 17: pilot override available
-    uint32_t auth_encoded = static_cast<uint32_t>(
-        std::clamp(authority.fep_authority_percentage * 2.55, 0.0, 255.0));
+    uint32_t auth_encoded = static_cast<uint32_t>(std::lround(
+        std::clamp(authority.fep_authority_percentage * 2.55, 0.0, 255.0)));
 
     uint32_t pitch_level = static_cast<uint32_t>(authority.pitch_intervention_level);
     uint32_t roll_level = static_cast<uint32_t>(authority.roll_intervention_level);

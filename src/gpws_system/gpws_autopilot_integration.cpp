@@ -159,11 +159,11 @@ StatusCode GPWSAutopilotIntegration::update(const AircraftState& state, double d
                 });
 
             // Process the highest priority alert
-            processGPWSAlert(active_alerts.front(), state);
+            processGPWSAlertUnlocked(active_alerts.front(), state);
         } else if (intervention_active_.load()) {
             // No active alerts, end intervention if conditions allow
             if (current_intervention_level_ <= GPWSInterventionLevel::CAUTION) {
-                endIntervention("Alert conditions cleared");
+                endInterventionUnlocked("Alert conditions cleared");
             }
         }
     }
@@ -231,6 +231,14 @@ StatusCode GPWSAutopilotIntegration::processGPWSAlert(
     const autopilot::gpws::GPWSAlert& alert,
     const AircraftState& state)
 {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return processGPWSAlertUnlocked(alert, state);
+}
+
+StatusCode GPWSAutopilotIntegration::processGPWSAlertUnlocked(
+    const autopilot::gpws::GPWSAlert& alert,
+    const AircraftState& state)
+{
     if (!initialized_.load() || !enabled_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
@@ -270,7 +278,7 @@ StatusCode GPWSAutopilotIntegration::processGPWSAlert(
     // Transition to new terrain avoidance mode if needed
     if (required_mode != current_terrain_mode_) {
         std::string reason = "GPWS alert: " + alert.message;
-        StatusCode result = requestTerrainAvoidanceMode(required_mode, reason);
+        StatusCode result = requestTerrainAvoidanceModeUnlocked(required_mode, reason);
         if (result != StatusCode::SUCCESS) {
             // Log but continue
         }
@@ -394,6 +402,13 @@ StatusCode GPWSAutopilotIntegration::requestTerrainAvoidanceMode(
     const std::string& reason)
 {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    return requestTerrainAvoidanceModeUnlocked(mode, reason);
+}
+
+StatusCode GPWSAutopilotIntegration::requestTerrainAvoidanceModeUnlocked(
+    TerrainAvoidanceMode mode,
+    const std::string& reason)
+{
 
     TerrainAvoidanceMode previous_mode = current_terrain_mode_;
 
@@ -656,7 +671,7 @@ void GPWSAutopilotIntegration::reset() {
 
     // End any active intervention
     if (intervention_active_.load()) {
-        endIntervention("System reset");
+        endInterventionUnlocked("System reset");
     }
 
     // Reset terrain avoidance mode
@@ -818,6 +833,11 @@ StatusCode GPWSAutopilotIntegration::startIntervention(
 }
 
 StatusCode GPWSAutopilotIntegration::endIntervention(const std::string& reason) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return endInterventionUnlocked(reason);
+}
+
+StatusCode GPWSAutopilotIntegration::endInterventionUnlocked(const std::string& reason) {
     if (!intervention_active_.load()) {
         return StatusCode::SUCCESS;
     }
@@ -850,7 +870,7 @@ StatusCode GPWSAutopilotIntegration::endIntervention(const std::string& reason) 
 
     // Transition back to normal terrain avoidance mode
     if (current_terrain_mode_ != TerrainAvoidanceMode::NORMAL) {
-        requestTerrainAvoidanceMode(TerrainAvoidanceMode::NORMAL, reason);
+        requestTerrainAvoidanceModeUnlocked(TerrainAvoidanceMode::NORMAL, reason);
     }
 
     return StatusCode::SUCCESS;

@@ -16,7 +16,6 @@ target_link_libraries(fep_afd_integration_test
     
     # Configuration and utilities
     aircraft_configuration
-    logger
     
     # Test framework
     gtest_main
@@ -42,7 +41,7 @@ set_target_properties(fep_afd_integration_test PROPERTIES
 target_compile_options(fep_afd_integration_test PRIVATE
     -Wall -Wextra -Werror
     -DTESTING_ENABLED
-    $<$<CONFIG:Debug>:-g -O0 --coverage>
+    $<$<CONFIG:Debug>:-g -O0>
     $<$<CONFIG:Release>:-O3 -DNDEBUG>
 )
 
@@ -56,7 +55,8 @@ set_tests_properties(FEPAFDIntegrationTest PROPERTIES
 )
 
 # Add coverage target if in debug mode
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(fep_afd_integration_test PRIVATE --coverage)
     target_link_libraries(fep_afd_integration_test gcov)
 endif()
 
@@ -72,7 +72,6 @@ target_link_libraries(fep_afd_integration_test_lib
     enhanced_fep_with_metrics
     fep_afd_coordination
     aircraft_configuration
-    logger
     gtest
     gmock
 )

@@ -37,20 +37,28 @@ using ap::AircraftState;
 using avionics::AvionicsBusManager;
 using avionics::AutopilotCommands;
 
-struct Position {
+struct CPDLCPosition {
     double latitude{0.0};
     double longitude{0.0};
     double altitude_ft{0.0};
 };
 
-enum class HealthStatus : uint8_t {
+enum class HealthLevel : uint8_t {
     HEALTHY = 0,
     DEGRADED = 1,
     FAILED = 2
 };
 
 enum class SensorType : uint8_t {
-    CPDLC_DATALINK = 100
+    CPDLC_DATALINK = 100,
+    DATALINK = 100
+};
+
+struct HealthStatus {
+    bool is_healthy{true};
+    uint32_t status_flags{0};
+    SensorType sensor_type{SensorType::CPDLC_DATALINK};
+    std::chrono::steady_clock::time_point last_update{std::chrono::steady_clock::now()};
 };
 
 using AutopilotCommand = AutopilotCommands;
@@ -353,7 +361,7 @@ public:
      * @return StatusCode indicating report result
      */
     virtual StatusCode sendPositionReport(
-        const Position& position,
+        const CPDLCPosition& position,
         Feet altitude,
         const std::string& next_waypoint,
         const std::chrono::system_clock::time_point& eta

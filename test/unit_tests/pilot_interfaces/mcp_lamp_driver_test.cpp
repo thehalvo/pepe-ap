@@ -391,7 +391,7 @@ TEST_F(MCPLampDriverTest, GetMetrics) {
     lamp_driver_->setLampState(MCPButton::ALT_HOLD, LampState::ON_STEADY);
     lamp_driver_->setLampState(MCPButton::HDG_SEL, LampState::ON_STEADY);
 
-    MCPLampDriverMetrics metrics = lamp_driver_->getMetrics();
+    const auto& metrics = lamp_driver_->getMetrics();
 
     EXPECT_GE(metrics.total_updates.load(), 2);
     EXPECT_GE(metrics.successful_updates.load(), 2);
@@ -407,7 +407,7 @@ TEST_F(MCPLampDriverTest, TimingCompliance) {
 
     EXPECT_TRUE(lamp_driver_->isTimingCompliant());
 
-    MCPLampDriverMetrics metrics = lamp_driver_->getMetrics();
+    const auto& metrics = lamp_driver_->getMetrics();
     EXPECT_GE(metrics.timing_compliance_rate.load(), 99.0);
 }
 

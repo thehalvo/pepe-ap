@@ -42,7 +42,9 @@ protected:
         config_.envelope_limits.max_pitch_down_deg = {-15.0, -20.0};
         config_.envelope_limits.max_aoa_deg = {12.0, 15.0};
         config_.envelope_limits.max_speed_knots = {280.0, 300.0};
-        config_.envelope_limits.max_load_factor = 2.5;
+        config_.envelope_limits.max_operating_speed = 300.0;
+        config_.envelope_limits.max_load_factor_g = {2.0, 2.5};
+        config_.stall_params.base_stall_aoa_deg = 15.0;
 
         coordinator_ = std::make_unique<FEPPitchCoordinator>(config_);
         coordinator_->initialize();
@@ -57,12 +59,9 @@ protected:
         state.attitude.pitch = pitch;
         state.pitch_rate = pitch_rate;
         state.angle_of_attack = aoa;
-        state.angle_of_attack_critical = 15.0;
         state.airspeed = airspeed;
-        state.vmo = 300.0;
         state.nz = nz;
         state.altitude = 10000.0;
-        state.vstall_current = 120.0;
         return state;
     }
 
@@ -192,10 +191,8 @@ TEST_F(FEPPitchCoordinatorTest, LoadFactorProtectionLimitsPitch) {
  */
 TEST_F(FEPPitchCoordinatorTest, GraduatedProtectionResponse) {
     AircraftState state_far = createTestState(5.0, 2.0, 8.0, 200.0, 1.0);
-    state_far.angle_of_attack_critical = 15.0;
 
     AircraftState state_close = createTestState(12.0, 2.0, 13.0, 200.0, 1.0);
-    state_close.angle_of_attack_critical = 15.0;
 
     ProtectionStates protection = createProtectionStates(true, false, false, false);
 
@@ -213,7 +210,6 @@ TEST_F(FEPPitchCoordinatorTest, GraduatedProtectionResponse) {
  */
 TEST_F(FEPPitchCoordinatorTest, ConflictDetectionCoffinCorner) {
     AircraftState state = createTestState(5.0, 0.0, 12.0, 295.0, 1.5);
-    state.angle_of_attack_critical = 14.0;
     ProtectionStates protection = createProtectionStates(true, true, false, false);
 
     auto result = coordinator_->coordinatePitchProtection(state, protection, 5.0);
@@ -237,7 +233,6 @@ TEST_F(FEPPitchCoordinatorTest, ConflictDetectionCoffinCorner) {
  */
 TEST_F(FEPPitchCoordinatorTest, ConflictResolutionStrategy) {
     AircraftState state = createTestState(5.0, 0.0, 13.0, 295.0, 2.0);
-    state.angle_of_attack_critical = 14.0;
     ProtectionStates protection = createProtectionStates(true, true, true, false);
 
     auto result = coordinator_->coordinatePitchProtection(state, protection, 5.0);
@@ -364,7 +359,6 @@ TEST_F(FEPPitchCoordinatorTest, ProtectionMarginConfiguration) {
 TEST_F(FEPPitchCoordinatorTest, NoseUpLimitCalculation) {
     AircraftState state_normal = createTestState(5.0, 0.0, 5.0, 200.0, 1.0);
     AircraftState state_near_stall = createTestState(15.0, 0.0, 13.0, 200.0, 1.0);
-    state_near_stall.angle_of_attack_critical = 15.0;
 
     double limit_normal = coordinator_->getNoseUpLimit(state_normal);
     double limit_near_stall = coordinator_->getNoseUpLimit(state_near_stall);
@@ -506,7 +500,7 @@ TEST_F(FEPPitchCoordinatorTest, ProtectionStatusForCoordination) {
 
     ProtectionStatus status = coordinator_->getProtectionStatusForCoordination();
 
-    EXPECT_EQ(status.system, ProtectionSystem::FEP);
+    EXPECT_EQ(status.system, ProtectionSystem::PITCH_PROTECTION);
 }
 
 /**
@@ -583,7 +577,6 @@ TEST_F(FEPPitchCoordinatorTest, DisabledCoordinatorNoProtection) {
  */
 TEST_F(FEPPitchCoordinatorTest, MultipleProtectionCoordination) {
     AircraftState state = createTestState(12.0, 5.0, 13.0, 290.0, 2.2);
-    state.angle_of_attack_critical = 14.0;
     ProtectionStates protection = createProtectionStates(true, true, true, false);
 
     auto result = coordinator_->coordinatePitchProtection(state, protection, 10.0);
@@ -599,7 +592,6 @@ TEST_F(FEPPitchCoordinatorTest, MultipleProtectionCoordination) {
  */
 TEST_F(FEPPitchCoordinatorTest, ApplyProtectionConvenienceMethod) {
     AircraftState state = createTestState(15.0, 8.0, 13.0, 250.0, 2.0);
-    state.angle_of_attack_critical = 14.0;
 
     double protected_pitch = coordinator_->applyProtection(10.0, state);
 

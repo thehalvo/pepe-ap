@@ -29,7 +29,7 @@ struct WindGradient {
 
 // Forward declarations
 class FlightEnvelopeProtection;
-class StallProtection;
+class StallProtectionSystem;
 class AuralAlertSystem;
 
 /**
@@ -229,7 +229,7 @@ public:
     void setFlightControlComputer(std::shared_ptr<FlightControlComputer> fcc);
     void setAutopilotFlightDirector(std::shared_ptr<AutopilotFlightDirector> afd);
     void setFlightEnvelopeProtection(std::shared_ptr<FlightEnvelopeProtection> fep);
-    void setStallProtection(std::shared_ptr<StallProtection> sps);
+    void setStallProtection(std::shared_ptr<StallProtectionSystem> sps);
     void setWeatherRadar(std::shared_ptr<WeatherRadarInterface> weather_radar);
     void setAuralAlertSystem(std::shared_ptr<AuralAlertSystem> aural_alerts);
     
@@ -388,7 +388,7 @@ private:
     std::shared_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<AutopilotFlightDirector> afd_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
-    std::shared_ptr<StallProtection> sps_;
+    std::shared_ptr<StallProtectionSystem> sps_;
     std::shared_ptr<WeatherRadarInterface> weather_radar_;
     std::shared_ptr<AuralAlertSystem> aural_alerts_;
     
@@ -400,7 +400,7 @@ private:
     // Timing validation
     std::chrono::milliseconds last_detection_time_;
     std::chrono::milliseconds last_activation_time_;
-    std::chrono::milliseconds average_update_interval_;
+    std::chrono::duration<double, std::milli> average_update_interval_;
     uint32_t update_count_;
     
     // Certification tracking

@@ -129,6 +129,10 @@ FlightPlan FMSInterface::getActiveFlightPlan() const {
 StatusCode FMSInterface::updateCurrentPosition(const Position& current_position) {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return updateCurrentPositionUnlocked(current_position);
+}
+
+StatusCode FMSInterface::updateCurrentPositionUnlocked(const Position& current_position) {
     // Validate position
     if (!current_position.position_valid) {
         return StatusCode::INVALID_PARAMETER;
@@ -159,15 +163,41 @@ LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState&
     guidance.guidance_valid = false;
     guidance.active_mode = active_nav_mode_;
 
-    // Check if we have valid flight plan and position
-    if (!active_flight_plan_.is_active || !system_status_.position_valid) {
+    Position aircraft_pos;
+    aircraft_pos.latitude_degrees = current_state.position.latitude;
+    aircraft_pos.longitude_degrees = current_state.position.longitude;
+    aircraft_pos.altitude_msl = current_state.altitude;
+    const bool state_position_valid =
+        std::isfinite(aircraft_pos.latitude_degrees) &&
+        std::isfinite(aircraft_pos.longitude_degrees) &&
+        std::abs(aircraft_pos.latitude_degrees) <= 90.0 &&
+        std::abs(aircraft_pos.longitude_degrees) <= 180.0;
+
+    // Check if we have a valid flight plan and at least one current position source.
+    if (!active_flight_plan_.is_active ||
+        (!system_status_.position_valid && !state_position_valid)) {
         current_lateral_guidance_ = guidance;
         return guidance;
     }
 
-    // Check position data age
-    auto position_age = std::chrono::steady_clock::now() - last_position_update_;
-    if (position_age > FMSValidationCriteria::MAX_POSITION_AGE) {
+    // Prefer the aircraft state supplied for this computation. If it is not
+    // available, use the most recent position received by the FMS.
+    if (state_position_valid) {
+        aircraft_pos.position_valid = true;
+        current_position_ = aircraft_pos;
+        last_position_update_ = std::chrono::steady_clock::now();
+        system_status_.position_valid = true;
+    } else {
+        auto position_age = std::chrono::steady_clock::now() - last_position_update_;
+        if (position_age > FMSValidationCriteria::MAX_POSITION_AGE) {
+            guidance.guidance_valid = false;
+            current_lateral_guidance_ = guidance;
+            return guidance;
+        }
+        aircraft_pos = current_position_;
+    }
+
+    if (!aircraft_pos.position_valid) {
         guidance.guidance_valid = false;
         current_lateral_guidance_ = guidance;
         return guidance;
@@ -182,13 +212,6 @@ LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState&
 
     const Waypoint& active_waypoint =
         active_flight_plan_.waypoints[active_flight_plan_.active_waypoint_index];
-
-    // Update aircraft position
-    Position aircraft_pos;
-    aircraft_pos.latitude_degrees = current_state.position.latitude;
-    aircraft_pos.longitude_degrees = current_state.position.longitude;
-    aircraft_pos.altitude_msl = current_state.altitude;
-    aircraft_pos.position_valid = true;
 
     // Calculate navigation parameters
     double bearing_to_waypoint = computeBearing(aircraft_pos, active_waypoint.position);
@@ -233,7 +256,7 @@ LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState&
 
     // Check for waypoint sequencing
     if (checkWaypointSequencing(aircraft_pos)) {
-        proceedToNextWaypoint();
+        proceedToNextWaypointUnlocked();
     }
 
     current_lateral_guidance_ = guidance;
@@ -414,6 +437,10 @@ Waypoint FMSInterface::getActiveWaypoint() const {
 StatusCode FMSInterface::proceedToNextWaypoint() {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return proceedToNextWaypointUnlocked();
+}
+
+StatusCode FMSInterface::proceedToNextWaypointUnlocked() {
     auto start_time = std::chrono::steady_clock::now();
 
     if (!active_flight_plan_.is_active) {
@@ -637,7 +664,10 @@ StatusCode FMSInterface::processUpdates(const AircraftState& current_state) {
     current_pos.altitude_msl = current_state.altitude;
     current_pos.position_valid = true;
 
-    updateCurrentPosition(current_pos);
+    StatusCode position_result = updateCurrentPositionUnlocked(current_pos);
+    if (position_result != StatusCode::OK) {
+        return position_result;
+    }
 
     // Update waypoint estimates
     updateWaypointEstimates(current_state);
@@ -647,7 +677,7 @@ StatusCode FMSInterface::processUpdates(const AircraftState& current_state) {
     // Check for automatic waypoint sequencing
     if (active_flight_plan_.is_active && system_status_.position_valid) {
         if (checkWaypointSequencing(current_position_)) {
-            proceedToNextWaypoint();
+            proceedToNextWaypointUnlocked();
         }
     }
 
@@ -1213,7 +1243,8 @@ StatusCode FMSIntegrationManager::validateFMSGuidance(const LateralGuidanceComma
                                                      const VerticalGuidanceCommand& vertical_guidance,
                                                      const AircraftState& current_state) {
     // Validate lateral guidance
-    if (lateral_guidance.guidance_valid) {
+    if (lateral_guidance.guidance_valid &&
+        lateral_guidance.active_mode != FMSNavigationMode::NONE) {
         if (std::abs(lateral_guidance.cross_track_error_nm) >
             FMSValidationCriteria::MAX_CROSS_TRACK_ERROR_NM) {
             return StatusCode::ERROR_INVALID_PARAMETER;
@@ -1221,7 +1252,8 @@ StatusCode FMSIntegrationManager::validateFMSGuidance(const LateralGuidanceComma
     }
 
     // Validate vertical guidance
-    if (vertical_guidance.guidance_valid) {
+    if (vertical_guidance.guidance_valid &&
+        vertical_guidance.active_mode != FMSNavigationMode::NONE) {
         if (std::abs(vertical_guidance.altitude_error_ft) >
             FMSValidationCriteria::MAX_ALTITUDE_DEVIATION_FT) {
             return StatusCode::ERROR_INVALID_PARAMETER;

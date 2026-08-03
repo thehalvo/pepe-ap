@@ -18,7 +18,7 @@ protected:
         config.generate_coq_proofs = true;
         config.generate_isabelle_proofs = true;
         config.prover_timeout_seconds = 60.0;
-        config.target_dal = DevelopmentAssuranceLevel::DAL_A;
+        config.target_dal = DesignAssuranceLevel::DAL_A;
         config.output_directory = "/tmp/wcet_test_proofs";
         generator.configure(config);
     }
@@ -29,66 +29,71 @@ protected:
 
     WCETAnalysisTools::CodeStructureModel createSimpleCFGModel() {
         WCETAnalysisTools::CodeStructureModel model;
-        model.function_name = "test_function";
 
-        WCETAnalysisTools::CodeBlock entry;
-        entry.block_id = "entry";
+        WCETAnalysisTools::CodeStructureModel::CodeBlock entry;
+        entry.id = "entry";
+        entry.function_name = "test_function";
         entry.base_wcet = 1000.0;
         entry.next_blocks = {"body"};
         entry.has_loop = false;
         model.blocks["entry"] = entry;
         model.entry_points.insert("entry");
 
-        WCETAnalysisTools::CodeBlock body;
-        body.block_id = "body";
+        WCETAnalysisTools::CodeStructureModel::CodeBlock body;
+        body.id = "body";
+        body.function_name = "test_function";
         body.base_wcet = 5000.0;
         body.next_blocks = {"exit"};
         body.has_loop = false;
         model.blocks["body"] = body;
 
-        WCETAnalysisTools::CodeBlock exit;
-        exit.block_id = "exit";
-        exit.base_wcet = 500.0;
-        exit.next_blocks = {};
-        exit.has_loop = false;
-        model.blocks["exit"] = exit;
+        WCETAnalysisTools::CodeStructureModel::CodeBlock exit_block;
+        exit_block.id = "exit";
+        exit_block.function_name = "test_function";
+        exit_block.base_wcet = 500.0;
+        exit_block.next_blocks = {};
+        exit_block.has_loop = false;
+        model.blocks["exit"] = exit_block;
 
         return model;
     }
 
     WCETAnalysisTools::CodeStructureModel createLoopCFGModel() {
         WCETAnalysisTools::CodeStructureModel model;
-        model.function_name = "loop_function";
 
-        WCETAnalysisTools::CodeBlock entry;
-        entry.block_id = "entry";
+        WCETAnalysisTools::CodeStructureModel::CodeBlock entry;
+        entry.id = "entry";
+        entry.function_name = "loop_function";
         entry.base_wcet = 1000.0;
         entry.next_blocks = {"loop_header"};
         entry.has_loop = false;
         model.blocks["entry"] = entry;
         model.entry_points.insert("entry");
 
-        WCETAnalysisTools::CodeBlock loop_header;
-        loop_header.block_id = "loop_header";
+        WCETAnalysisTools::CodeStructureModel::CodeBlock loop_header;
+        loop_header.id = "loop_header";
+        loop_header.function_name = "loop_function";
         loop_header.base_wcet = 500.0;
         loop_header.next_blocks = {"loop_body", "exit"};
         loop_header.has_loop = true;
         loop_header.max_loop_iterations = 10;
         model.blocks["loop_header"] = loop_header;
 
-        WCETAnalysisTools::CodeBlock loop_body;
-        loop_body.block_id = "loop_body";
+        WCETAnalysisTools::CodeStructureModel::CodeBlock loop_body;
+        loop_body.id = "loop_body";
+        loop_body.function_name = "loop_function";
         loop_body.base_wcet = 2000.0;
         loop_body.next_blocks = {"loop_header"};
         loop_body.has_loop = false;
         model.blocks["loop_body"] = loop_body;
 
-        WCETAnalysisTools::CodeBlock exit;
-        exit.block_id = "exit";
-        exit.base_wcet = 500.0;
-        exit.next_blocks = {};
-        exit.has_loop = false;
-        model.blocks["exit"] = exit;
+        WCETAnalysisTools::CodeStructureModel::CodeBlock exit_block;
+        exit_block.id = "exit";
+        exit_block.function_name = "loop_function";
+        exit_block.base_wcet = 500.0;
+        exit_block.next_blocks = {};
+        exit_block.has_loop = false;
+        model.blocks["exit"] = exit_block;
 
         return model;
     }
@@ -391,7 +396,7 @@ TEST_F(FormalWCETProofGeneratorTest, ClearProofsTest) {
 TEST_F(FormalWCETProofGeneratorTest, FactoryDALAConfigTest) {
     auto config = AutopilotWCETProofFactory::createDALAConfig();
 
-    EXPECT_EQ(config.target_dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(config.target_dal, DesignAssuranceLevel::DAL_A);
     EXPECT_TRUE(config.generate_z3_proofs);
     EXPECT_TRUE(config.generate_coq_proofs);
     EXPECT_TRUE(config.generate_isabelle_proofs);
@@ -404,7 +409,7 @@ TEST_F(FormalWCETProofGeneratorTest, FactoryDALAConfigTest) {
 TEST_F(FormalWCETProofGeneratorTest, FactoryDALBConfigTest) {
     auto config = AutopilotWCETProofFactory::createDALBConfig();
 
-    EXPECT_EQ(config.target_dal, DevelopmentAssuranceLevel::DAL_B);
+    EXPECT_EQ(config.target_dal, DesignAssuranceLevel::DAL_B);
     EXPECT_TRUE(config.generate_z3_proofs);
     EXPECT_FALSE(config.generate_coq_proofs);
     EXPECT_FALSE(config.generate_isabelle_proofs);

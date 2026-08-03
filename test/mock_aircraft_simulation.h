@@ -74,7 +74,7 @@ public:
     // Get sensor interfaces
     std::vector<std::shared_ptr<AirDataSensor>> getAirDataSensors();
     std::vector<std::shared_ptr<InertialSensor>> getInertialSensors();
-    std::shared_ptr<MockFlightControlComputer> getFlightControlComputer();
+    std::shared_ptr<FlightControlComputer> getFlightControlComputer();
     
     // Inject failures
     void injectAirDataSensorFailure(int sensor_index, const std::string& failure_type);
@@ -111,7 +111,7 @@ private:
     // Mock sensors
     std::vector<std::shared_ptr<MockAirDataSensor>> air_data_sensors_;
     std::vector<std::shared_ptr<MockInertialSensor>> inertial_sensors_;
-    std::shared_ptr<MockFlightControlComputer> flight_control_computer_;
+    std::shared_ptr<FlightControlComputer> flight_control_computer_;
     
     // Simulation thread
     std::thread simulation_thread_;

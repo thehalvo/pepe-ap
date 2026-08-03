@@ -71,22 +71,29 @@ protected:
                                    double roll = 0.0) {
         SensorData data;
         data.altitude_ft = altitude;
-        data.indicated_airspeed_kt = airspeed;
-        data.pitch_deg = pitch;
-        data.roll_deg = roll;
-        data.yaw_deg = 0.0;
-        data.angle_of_attack_deg = 2.5;
-        data.pitch_rate_deg_s = 0.0;
-        data.roll_rate_deg_s = 0.0;
-        data.yaw_rate_deg_s = 0.0;
-        data.vertical_speed_ft_min = 0.0;
-        data.ground_speed_kt = 250.0;
-        data.true_airspeed_kt = 280.0;
-        data.mach_number = 0.42;
-        data.static_pressure_mbar = 696.0;
-        data.total_pressure_mbar = 850.0;
+        data.airspeed_knots = airspeed;
+        data.state.altitude = altitude;
+        data.state.airspeed = airspeed;
+        data.attitude.pitch = pitch;
+        data.attitude.roll = roll;
+        data.attitude.yaw = 0.0;
+        data.state.attitude.pitch = pitch;
+        data.state.attitude.roll = roll;
+        data.state.attitude.yaw = 0.0;
+        data.aoa_deg = 2.5;
+        data.state.angle_of_attack = 2.5;
+        data.state.pitch_rate = 0.0;
+        data.state.roll_rate = 0.0;
+        data.state.yaw_rate = 0.0;
+        data.state.vertical_speed = 0.0;
+        data.state.ground_speed = 250.0;
+        data.state.mach_number = 0.42;
         data.timestamp = std::chrono::steady_clock::now();
-        data.validity_flags = 0xFFFFFFFF;
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.aoa_valid = true;
+        data.rates_valid = true;
         return data;
     }
 
@@ -238,7 +245,8 @@ TEST_F(ChannelSynchronizationTimingValidationTest, CrossChannelTimingAgreementSt
     for (int i = 0; i < 100; i++) {
         data.timestamp = std::chrono::steady_clock::now();
         data.altitude_ft = 10000.0 + std::sin(i * 0.1) * 50.0;
-        data.indicated_airspeed_kt = 250.0 + std::cos(i * 0.1) * 5.0;
+        data.airspeed_knots = 250.0 + std::cos(i * 0.1) * 5.0;
+        data.state.airspeed = data.airspeed_knots;
 
         fcc_architecture_->processSensorData(data, mode);
 
@@ -467,8 +475,10 @@ TEST_F(ChannelSynchronizationTimingValidationTest, SyncTimingUnderVaryingLoad) {
         for (int i = 0; i < 50; i++) {
             data.timestamp = std::chrono::steady_clock::now();
             data.altitude_ft = 5000.0 + i * 100.0;
-            data.indicated_airspeed_kt = 150.0 + std::sin(i * 0.2) * 30.0;
-            data.pitch_deg = 2.0 + std::cos(i * 0.3) * 5.0;
+            data.airspeed_knots = 150.0 + std::sin(i * 0.2) * 30.0;
+            data.state.airspeed = data.airspeed_knots;
+            data.attitude.pitch = 2.0 + std::cos(i * 0.3) * 5.0;
+            data.state.attitude.pitch = data.attitude.pitch;
 
             fcc_architecture_->processSensorData(data, mode);
 

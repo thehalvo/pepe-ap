@@ -504,6 +504,8 @@ private:
      */
     Milliseconds getOperationLimit(const std::string& operation) const;
 
+    SPSWCETStatistics getStatisticsUnlocked() const;
+
     // Configuration
     std::atomic<bool> enabled_;
     SPSTimingRequirements requirements_;

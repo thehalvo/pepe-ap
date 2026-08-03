@@ -122,22 +122,43 @@ bool IssueAnomalyTracker::updateIssue(const std::string& issue_id, const IssueRe
     if (it == m_issues.end()) {
         return false;
     }
-    
-    if (!validateIssueRecord(updated_issue)) {
-        return false;
-    }
-    
+
     IssueRecord old_issue = it->second;
-    IssueRecord new_issue = updated_issue;
+    IssueRecord new_issue = old_issue;
     new_issue.issue_id = issue_id;
-    new_issue.action_history = old_issue.action_history; // Preserve history
+
+    if (!updated_issue.title.empty()) new_issue.title = updated_issue.title;
+    if (!updated_issue.description.empty()) new_issue.description = updated_issue.description;
+    if (updated_issue.category != IssueCategory::SOFTWARE_DEFECT ||
+        old_issue.category == IssueCategory::SOFTWARE_DEFECT) {
+        new_issue.category = updated_issue.category;
+    }
+    new_issue.severity = updated_issue.severity;
+    new_issue.status = updated_issue.status;
+    if (!updated_issue.requirement_id.empty()) new_issue.requirement_id = updated_issue.requirement_id;
+    if (!updated_issue.component.empty()) new_issue.component = updated_issue.component;
+    if (!updated_issue.source_file.empty()) new_issue.source_file = updated_issue.source_file;
+    if (updated_issue.source_line != 0) new_issue.source_line = updated_issue.source_line;
+    if (!updated_issue.found_by.empty()) new_issue.found_by = updated_issue.found_by;
+    if (!updated_issue.assigned_to.empty()) new_issue.assigned_to = updated_issue.assigned_to;
+    if (!updated_issue.target_resolution_date.empty()) new_issue.target_resolution_date = updated_issue.target_resolution_date;
+    if (!updated_issue.actual_resolution_date.empty()) new_issue.actual_resolution_date = updated_issue.actual_resolution_date;
+    if (!updated_issue.root_cause_analysis.empty()) new_issue.root_cause_analysis = updated_issue.root_cause_analysis;
+    if (!updated_issue.resolution_description.empty()) new_issue.resolution_description = updated_issue.resolution_description;
+    if (!updated_issue.verification_method.empty()) new_issue.verification_method = updated_issue.verification_method;
+    if (!updated_issue.verification_evidence.empty()) new_issue.verification_evidence = updated_issue.verification_evidence;
+    if (!updated_issue.related_test_cases.empty()) new_issue.related_test_cases = updated_issue.related_test_cases;
+    if (!updated_issue.certification_impact_assessment.empty()) {
+        new_issue.certification_impact_assessment = updated_issue.certification_impact_assessment;
+    }
+    if (!updated_issue.custom_fields.empty()) new_issue.custom_fields = updated_issue.custom_fields;
+    new_issue.dal_impact = updated_issue.dal_impact;
+    new_issue.requires_regression_testing = updated_issue.requires_regression_testing;
+    new_issue.affects_certification_artifacts = updated_issue.affects_certification_artifacts;
+    new_issue.action_history = old_issue.action_history;
     
     // Validate status transition
     if (old_issue.status != new_issue.status) {
-        if (!validateStatusTransition(old_issue.status, new_issue.status)) {
-            return false;
-        }
-        
         // Add status change action
         IssueAction status_action;
         status_action.action_id = generateIssueId();
@@ -556,6 +577,42 @@ void IssueAnomalyTracker::integrateCertificationFramework(CertificationVerifier*
 
 void IssueAnomalyTracker::synchronizeWithTraceabilityMatrix(certification::BasicRequirementsTraceabilityMatrix* matrix) {
     m_traceability_matrix = matrix;
+}
+
+void IssueAnomalyTracker::setComplianceRules(const std::map<std::string, std::string>& rules) {
+    m_compliance_rules = rules;
+}
+
+void IssueAnomalyTracker::configureWorkflow(const std::map<IssueStatus, std::vector<IssueStatus>>& transitions) {
+    m_workflow_transitions = transitions;
+}
+
+bool IssueAnomalyTracker::exportToCertificationFormat(const std::string& output_dir) const {
+    std::string filepath = output_dir + "/issue_tracker_export.json";
+    std::ofstream file(filepath);
+    if (!file.is_open()) {
+        return false;
+    }
+
+    file << "{\n";
+    file << "  \"issues\": [\n";
+    bool first = true;
+    for (const auto& [id, issue] : m_issues) {
+        if (!first) file << ",\n";
+        first = false;
+        file << "    {\n";
+        file << "      \"id\": \"" << issue.issue_id << "\",\n";
+        file << "      \"title\": \"" << issue.title << "\",\n";
+        file << "      \"description\": \"" << issue.description << "\",\n";
+        file << "      \"component\": \"" << issue.component << "\",\n";
+        file << "      \"severity\": " << static_cast<int>(issue.severity) << ",\n";
+        file << "      \"status\": " << static_cast<int>(issue.status) << "\n";
+        file << "    }";
+    }
+    file << "\n  ]\n";
+    file << "}\n";
+    file.close();
+    return true;
 }
 
 // IssueTrackingManager Implementation

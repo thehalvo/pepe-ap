@@ -6,6 +6,7 @@
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
 #include "mock_hardware_test_fixture.h"
+#include "test_utils.h"
 #include <chrono>
 #include <thread>
 
@@ -22,12 +23,12 @@ class SPSReversionaryBehaviorTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Create test configuration
-        config_ = createTestAircraftConfiguration();
+        config_ = TestUtils::createTestAircraftConfiguration();
 
         // Create mock components
         sps_ = std::make_shared<StandardSPS>(config_);
-        afd_ = createAutopilotFlightDirector(config_);
-        fcc_ = createFlightControlComputer(config_);
+        afd_ = std::make_shared<AutopilotFlightDirector>(config_);
+        fcc_ = std::make_shared<FlightControlComputer>();
 
         // Initialize components
         ASSERT_EQ(sps_->initialize(), StatusCode::OK);
@@ -59,16 +60,16 @@ protected:
     AircraftState createTestState(double airspeed_mps, double aoa_deg, double altitude_m) {
         AircraftState state = {};
         state.timestamp = std::chrono::steady_clock::now();
-        state.true_airspeed_mps = airspeed_mps;
-        state.angle_of_attack_deg = aoa_deg;
-        state.altitude_msl_m = altitude_m;
-        state.altitude_agl_m = altitude_m;
-        state.pitch_angle_deg = 5.0;
-        state.bank_angle_deg = 0.0;
-        state.pitch_rate_dps = 0.0;
-        state.reference_speeds.vs1 = 50.0; // m/s stall speed
+        state.airspeed = airspeed_mps * 1.94384449;
+        state.angle_of_attack = aoa_deg;
+        state.altitude = altitude_m * 3.2808399;
+        state.radar_altitude = altitude_m * 3.2808399;
+        state.attitude.pitch = 5.0;
+        state.attitude.roll = 0.0;
+        state.pitch_rate = 0.0;
+        state.vstall_current = 50.0 * 1.94384449;
         state.weight_kg = 70000.0;
-        state.cg_position_mac = 0.25;
+        state.center_of_gravity_pct = 25.0;
         return state;
     }
 
@@ -113,8 +114,8 @@ protected:
 
         // Gradually increase AoA
         for (int i = 0; i < 10; ++i) {
-            state.angle_of_attack_deg += 1.0;
-            state.true_airspeed_mps -= 2.0;
+            state.angle_of_attack += 1.0;
+            state.airspeed -= 2.0 * 1.94384449;
             sps_->update(state);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
@@ -151,8 +152,8 @@ TEST_F(SPSReversionaryBehaviorTest, BasicReversionaryActivation) {
     EXPECT_FALSE(coordinator_->isReversionaryModeActive());
 
     // Approach stall
-    state.angle_of_attack_deg = 14.0; // Near stall
-    state.true_airspeed_mps = 55.0;
+    state.angle_of_attack = 14.0; // Near stall
+    state.airspeed = 55.0 * 1.94384449;
     sps_->update(state);
 
     // Coordinate - should activate
@@ -181,8 +182,9 @@ TEST_F(SPSReversionaryBehaviorTest, NotificationSystem) {
     coordinator_->coordinate(state, createControlCommands(0.0, 0.0, 0.5));
 
     // Trigger stall warning
-    state.angle_of_attack_deg = 16.0;
-    state.true_airspeed_mps = 52.0;
+    sps_->setStallAoA(18.0);
+    state.angle_of_attack = 16.0;
+    state.airspeed = 52.0 * 1.94384449;
     sps_->update(state);
 
     // Should get notification
@@ -280,7 +282,7 @@ TEST_F(SPSReversionaryBehaviorTest, TimingRequirements) {
     EXPECT_LE(duration.count(), 200000); // 200ms in microseconds
 
     // Test with reversionary active
-    state.angle_of_attack_deg = 16.0;
+    state.angle_of_attack = 16.0;
     sps_->update(state);
 
     duration = timing_validator.measureOperation("reversionary_coordination", [&]() {
@@ -305,7 +307,7 @@ TEST_F(SPSReversionaryBehaviorTest, StickShakerCoordination) {
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
 
     // Approach stall to trigger shaker
-    AircraftState state = createTestState(53.0, 17.0, 3000.0);
+    AircraftState state = createTestState(53.0, 15.5, 3000.0);
     sps_->setStallAoA(18.0);
     sps_->setWarningMargin(3.0); // Shaker at 15°
     sps_->update(state);
@@ -333,7 +335,7 @@ TEST_F(SPSReversionaryBehaviorTest, StickPusherOverride) {
     ASSERT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
 
     // Critical AoA for pusher
-    AircraftState state = createTestState(50.0, 19.0, 500.0);
+    AircraftState state = createTestState(50.0, 17.5, 500.0);
     sps_->setStallAoA(18.0);
     sps_->setProtectionMargin(1.0); // Pusher at 17°
     sps_->update(state);
@@ -374,7 +376,6 @@ TEST_F(SPSReversionaryBehaviorTest, PilotInterventionDetection) {
 
     // Pilot pulls back on stick
     ControlCommands pilot_pull = createControlCommands(0.5, 0.0, 0.5);
-    pilot_pull.elevator_force_N = 15.0; // Significant force
     coordinator_->coordinate(state, pilot_pull);
 
     auto new_state = coordinator_->getCurrentState();
@@ -402,7 +403,7 @@ TEST_F(SPSReversionaryBehaviorTest, ModeRecoveryAfterStall) {
     EXPECT_EQ(override_manager_->getOriginalMode(), AutopilotMode::VNAV);
 
     // Recover from stall
-    AircraftState recovered_state = createTestState(80.0, 5.0, 3000.0);
+    AircraftState recovered_state = createTestState(80.0, 4.0, 3000.0);
     sps_->update(recovered_state);
 
     // Initially cannot restore

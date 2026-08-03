@@ -40,7 +40,6 @@
 #include <thread>
 
 using namespace ap;
-using namespace ap::sensors;
 using namespace testing;
 
 /**

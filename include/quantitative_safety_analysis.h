@@ -123,20 +123,20 @@ struct MarkovState {
     std::string description;
 
     // State characteristics
-    bool is_operational;              // System operational in this state
-    bool is_failed;                   // System failed (absorbing or not)
-    bool is_degraded;                 // System degraded but operational
-    bool is_absorbing;                // Absorbing state (no transitions out)
+    bool is_operational{false};       // System operational in this state
+    bool is_failed{false};            // System failed (absorbing or not)
+    bool is_degraded{false};          // System degraded but operational
+    bool is_absorbing{false};         // Absorbing state (no transitions out)
 
     // Safety classification
-    FailureConditionCategory safety_effect;
+    FailureConditionCategory safety_effect{FailureConditionCategory::NO_SAFETY_EFFECT};
 
     // Component status in this state
     std::map<std::string, bool> component_status; // true = working, false = failed
 
     // State probability (result from analysis)
-    double steady_state_probability;
-    double transient_probability;
+    double steady_state_probability{0.0};
+    double transient_probability{0.0};
 };
 
 /**
@@ -145,7 +145,7 @@ struct MarkovState {
 struct MarkovTransition {
     std::string from_state;
     std::string to_state;
-    double transition_rate;           // Rate per hour
+    double transition_rate{0.0};       // Rate per hour
     std::string transition_type;      // "failure", "repair", "reconfiguration"
     std::string associated_component; // Component causing transition
     std::string failure_mode;         // Specific failure mode if applicable

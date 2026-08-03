@@ -1,4 +1,5 @@
 #include "sensor_anomaly_detection_engine.h"
+#include "sensor_interface.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -9,7 +10,10 @@
 #include <thread>
 #include <future>
 #include <queue>
+#include <map>
+#ifdef FFTW3_AVAILABLE
 #include <fftw3.h>
+#endif
 
 namespace autopilot {
 
@@ -18,7 +22,7 @@ namespace {
     constexpr double EPSILON = 1e-10;
 
     // Grubbs test critical values (alpha = 0.05)
-    const std::unordered_map<size_t, double> GRUBBS_CRITICAL_VALUES = {
+    const std::map<size_t, double> GRUBBS_CRITICAL_VALUES = {
         {3, 1.155}, {4, 1.481}, {5, 1.715}, {6, 1.887}, {7, 2.020},
         {8, 2.126}, {9, 2.215}, {10, 2.290}, {15, 2.549}, {20, 2.709},
         {25, 2.822}, {30, 2.908}, {50, 3.128}, {100, 3.409}
@@ -2227,6 +2231,7 @@ std::vector<double> SensorAnomalyDetectionEngine::computeFFTMagnitudes(
         return magnitudes;
     }
 
+#ifdef FFTW3_AVAILABLE
     size_t n = data.size();
 
     // Allocate FFTW arrays
@@ -2261,6 +2266,11 @@ std::vector<double> SensorAnomalyDetectionEngine::computeFFTMagnitudes(
 
     fftw_free(in);
     fftw_free(out);
+#else
+    // FFT not available: return empty magnitudes
+    // Spectral analysis will be skipped
+    (void)data;
+#endif
 
     return magnitudes;
 }

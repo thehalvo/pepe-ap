@@ -46,7 +46,9 @@ double melbourneWubbena(
     constexpr double f1 = 1575.42e6;
     constexpr double f2 = 1227.60e6;
 
-    double phase_wl = l1_phase - l2_phase;  // Wide lane phase in cycles
+    double phase_wl = (l1_phase * GPS_L1_WAVELENGTH_M -
+                       l2_phase * GPS_L2_WAVELENGTH_M) /
+                      WIDE_LANE_WAVELENGTH_M;
     double code_nl = (f1 * l1_code + f2 * l2_code) / (f1 + f2);  // Narrow lane code
     double code_wl_cycles = code_nl / WIDE_LANE_WAVELENGTH_M;
 
@@ -588,6 +590,8 @@ public:
                 Q_work.block(0, j, j + 1, 1) -= L(j, i) * Q_work.block(0, i, j + 1, 1);
             }
         }
+
+        L.transposeInPlace();
     }
 
     // Gauss transform to reduce off-diagonal elements
@@ -637,7 +641,7 @@ public:
                 if (k < n - 2) {
                     sw = 1;
                 }
-                k++;
+                k = std::min(k + 1, n - 2);
             } else {
                 sw = 0;
                 k--;
@@ -754,12 +758,11 @@ bool LAMBDAAlgorithm::decorrelate(
     Eigen::VectorXd D;
     pImpl_->ltdl(Q_float, L, D);
 
-    // Convert D vector to diagonal matrix for output
-    D_mat = D.asDiagonal();
-
     // Apply decorrelation (placeholder z_hat for interface)
     Eigen::VectorXd z_dummy = Eigen::VectorXd::Zero(n);
     pImpl_->reduction(L, D, Z, z_dummy);
+
+    D_mat = D.asDiagonal();
 
     return true;
 }
@@ -883,6 +886,19 @@ LAMBDAResult LAMBDAAlgorithm::resolve(
 
     // Step 3: Inverse transform
     inverseTransform(candidates, Z);
+
+    Eigen::LDLT<Eigen::MatrixXd> covariance_factorization(float_covariance);
+    for (auto& candidate : candidates) {
+        Eigen::VectorXd difference =
+            candidate.ambiguities.cast<double>() - float_ambiguities;
+        Eigen::VectorXd weighted_difference = covariance_factorization.solve(difference);
+        candidate.squared_residual = difference.dot(weighted_difference);
+    }
+
+    std::sort(candidates.begin(), candidates.end(),
+        [](const AmbiguityCandidate& first, const AmbiguityCandidate& second) {
+            return first.squared_residual < second.squared_residual;
+        });
 
     result.candidates = candidates;
 
@@ -1285,6 +1301,7 @@ LAMBDAResult RTKPositioningEngine::process(
 
     // Detect cycle slips
     double dt = 0.1;  // Assume 10Hz for now
+    bool cycle_slip_detected = false;
     if (!pImpl_->previous_measurements_.empty()) {
         auto slips = pImpl_->slip_detector_.detect(
             rover_measurements, pImpl_->previous_measurements_, dt);
@@ -1292,6 +1309,7 @@ LAMBDAResult RTKPositioningEngine::process(
         // Reset constraints for satellites with cycle slips
         for (const auto& slip : slips) {
             if (slip.slip_type != CycleSlipType::NONE) {
+                cycle_slip_detected = true;
                 pImpl_->constraint_solver_.removeConstraint(slip.satellite_prn);
             }
         }
@@ -1322,6 +1340,7 @@ LAMBDAResult RTKPositioningEngine::process(
         float_amb(i) = dds[i].dd_l1_carrier_cycles - dd_code_cycles;
     }
 
+
     // Approximate rover position from code
     Eigen::Vector3d approx_pos = base_position_ecef;
     for (const auto& m : rover_measurements) {
@@ -1332,20 +1351,29 @@ LAMBDAResult RTKPositioningEngine::process(
         }
     }
 
-    // Resolve ambiguities
-    result = pImpl_->lambda_algorithm_.resolve(float_amb, float_cov, dds, approx_pos);
+    auto constraints = pImpl_->constraint_solver_.getConstraints();
+    if (!constraints.empty() && !cycle_slip_detected) {
+        result = pImpl_->lambda_algorithm_.resolvePartial(
+            float_amb, float_cov, constraints);
+    } else {
+        result = pImpl_->lambda_algorithm_.resolve(
+            float_amb, float_cov, dds, approx_pos);
+    }
 
     // Update state
     if (result.status == RTKSolutionStatus::VALIDATED_FIXED ||
-        result.status == RTKSolutionStatus::FIXED_SOLUTION) {
+        result.status == RTKSolutionStatus::FIXED_SOLUTION ||
+        result.status == RTKSolutionStatus::PARTIAL_FIXED) {
 
         pImpl_->current_status_ = result.status;
         pImpl_->current_fixed_ambiguities_ = result.fixed_ambiguities;
         pImpl_->last_fix_time_ = std::chrono::steady_clock::now();
-        pImpl_->fix_count_++;
-        pImpl_->cumulative_success_rate_ =
-            (pImpl_->cumulative_success_rate_ * (pImpl_->fix_count_ - 1) +
-             result.success_rate) / pImpl_->fix_count_;
+        if (result.status != RTKSolutionStatus::PARTIAL_FIXED) {
+            pImpl_->fix_count_++;
+            pImpl_->cumulative_success_rate_ =
+                (pImpl_->cumulative_success_rate_ * (pImpl_->fix_count_ - 1) +
+                 result.success_rate) / pImpl_->fix_count_;
+        }
 
         // Add constraints for fixed ambiguities
         for (int i = 0; i < result.fixed_ambiguities.size(); ++i) {

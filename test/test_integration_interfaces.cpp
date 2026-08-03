@@ -157,7 +157,7 @@ TEST_F(IntegrationInterfacesTest, FDRParameterRecording) {
     cert_data.start_time = std::chrono::steady_clock::now();
     cert_data.test_conditions = {"Normal operation", "All systems online"};
     cert_data.pass_criteria = {"No errors", "Performance within limits"};
-    cert_data.results = {{"param_recording", "PASS"}, {"timing", "PASS"}};
+    cert_data.results = {{"param_recording", 1.0}, {"timing", 1.0}};
     cert_data.test_passed = true;
     cert_data.certification_level = "DO-178C DAL A";
     cert_data.approver = "Test System";
@@ -443,9 +443,9 @@ TEST_F(IntegrationInterfacesTest, DO178CCompliance) {
     
     cert_data.end_time = end;
     cert_data.results = {
-        {"timing_test", "PASS"},
-        {"parameters_recorded", "100"},
-        {"total_duration_ms", std::to_string(duration.count())}
+        {"timing_test", 1.0},
+        {"parameters_recorded", 100.0},
+        {"total_duration_ms", static_cast<double>(duration.count())}
     };
     cert_data.test_passed = true;
     cert_data.certification_level = "DO-178C DAL A";

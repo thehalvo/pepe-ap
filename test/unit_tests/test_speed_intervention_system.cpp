@@ -16,29 +16,30 @@ protected:
     void SetUp() override {
         // Create test aircraft configuration
         config_ = TestUtils::createTestAircraftConfiguration();
-        
+
         // Create FEP
         fep_ = createFEP(config_);
         fep_->initialize();
-        
-        // Create speed intervention system
-        speed_system_ = createSpeedInterventionSystem(config_, fep_.get());
+
+        // Create speed intervention system as shared_ptr for compatibility with integration classes
+        auto speed_system_unique = createSpeedInterventionSystem(config_, fep_.get());
+        speed_system_ = std::shared_ptr<SpeedInterventionSystem>(std::move(speed_system_unique));
         speed_system_->initialize();
-        
+
         // Create test aircraft state
         state_ = TestUtils::createTestAircraftState();
         state_.airspeed = 250.0; // 250 knots
         state_.altitude = 10000.0; // 10,000 feet
     }
-    
+
     void TearDown() override {
         speed_system_.reset();
         fep_.reset();
     }
-    
+
     AircraftConfiguration config_;
     std::unique_ptr<FlightEnvelopeProtection> fep_;
-    std::unique_ptr<SpeedInterventionSystem> speed_system_;
+    std::shared_ptr<SpeedInterventionSystem> speed_system_;
     AircraftState state_;
 };
 
@@ -98,6 +99,12 @@ TEST_F(SpeedInterventionSystemTest, SpeedSelectControl) {
     EXPECT_EQ(speed_system_->update(state_, 0.1), StatusCode::OK);
     
     commands = speed_system_->getControlCommands();
+    EXPECT_NEAR(commands.throttle, 0.5, 1e-9);
+    EXPECT_NEAR(commands.pitch, 0.0, 1e-9);
+
+    EXPECT_EQ(speed_system_->update(state_, 0.1), StatusCode::OK);
+
+    commands = speed_system_->getControlCommands();
     // Should command throttle increase and pitch down
     EXPECT_GT(commands.throttle, 0.5);
     EXPECT_GT(commands.pitch, 0.0); // Positive pitch for nose down
@@ -139,6 +146,8 @@ TEST_F(SpeedInterventionSystemTest, RateLimiting) {
     speed_system_->update(state_, 0.1);
     auto commands1 = speed_system_->getControlCommands();
     
+    state_.airspeed = 180.0;
+
     // Second update - should see rate limiting
     speed_system_->update(state_, 0.1);
     auto commands2 = speed_system_->getControlCommands();

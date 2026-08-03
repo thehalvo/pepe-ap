@@ -189,7 +189,7 @@ public:
      * @param elevation_result Interpolated elevation result
      * @return Status code indicating success or failure
      */
-    StatusCode getTerrainElevation(const Position& position, Feet& elevation_result) const;
+    virtual StatusCode getTerrainElevation(const Position& position, Feet& elevation_result) const;
     
     /**
      * @brief Get terrain elevation along flight path
@@ -213,7 +213,7 @@ public:
      * @param terrain_alerts Vector of terrain alerts
      * @return Status code indicating success or failure
      */
-    StatusCode assessTerrainThreats(const Position& current_position,
+    virtual StatusCode assessTerrainThreats(const Position& current_position,
                                    Feet current_altitude,
                                    Degrees track_angle,
                                    Knots ground_speed,

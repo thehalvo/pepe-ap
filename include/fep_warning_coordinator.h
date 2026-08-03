@@ -276,6 +276,11 @@ private:
      */
     StatusCode registerWarningConfigurations();
 
+    StatusCode coordinateStickShakerUnlocked(const std::vector<EnvelopeLimit>& limits,
+                                             const AircraftState& state);
+
+    StatusCode updateCautionLightsUnlocked(const std::vector<EnvelopeLimit>& limits);
+
     /**
      * @brief Get warning ID string from type
      * @param type Warning type

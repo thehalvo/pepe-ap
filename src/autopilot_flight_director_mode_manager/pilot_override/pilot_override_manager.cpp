@@ -159,6 +159,11 @@ StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
         override_detected = true;
         detection_method = OverrideDetectionMethod::FLIGHT_PHASE_ADAPTIVE;
     }
+
+    if (detection_config_.require_multiple_axes &&
+        !detectMultipleInputOverride(pilot_input)) {
+        override_detected = false;
+    }
     
     // Process override state changes
     bool was_override_active = current_state_.is_active;
@@ -193,12 +198,19 @@ StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
         // Override condition cleared but not in transition - start recovery
         auto time_since_start = std::chrono::steady_clock::now() - current_state_.start_time;
         if (time_since_start >= detection_config_.hysteresis_time) {
-            clearOverride();
+            clearOverrideUnlocked();
         }
     }
     
-    // Update metrics
-    updatePerformanceMetrics();
+    if (override_detected) {
+        updatePerformanceMetrics();
+    }
+
+    if (current_state_.transition_in_progress) {
+        ControlCommands no_commands;
+        updateTransitionProgress(no_commands, no_commands);
+    }
+
     last_update_time_ = std::chrono::steady_clock::now();
     
     return StatusCode::OK;
@@ -270,6 +282,11 @@ StatusCode PilotOverrideManager::forceOverride(const std::string& reason) {
 
 StatusCode PilotOverrideManager::clearOverride() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return clearOverrideUnlocked();
+}
+
+StatusCode PilotOverrideManager::clearOverrideUnlocked() {
     
     current_state_.is_active = false;
     current_state_.is_confirmed = false;
@@ -292,8 +309,16 @@ StatusCode PilotOverrideManager::clearOverride() {
 bool PilotOverrideManager::canReengageAutopilot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    if (current_state_.is_active || current_state_.transition_in_progress) {
-        return false;
+    if (current_state_.transition_in_progress) {
+        auto time_since_start = std::chrono::steady_clock::now() - current_state_.start_time;
+        auto required_time = std::max(transition_config_.fade_out_duration / 2,
+                                      transition_config_.min_manual_time);
+        return time_since_start >= required_time;
+    }
+
+    if (current_state_.is_active) {
+        auto time_since_start = std::chrono::steady_clock::now() - current_state_.start_time;
+        return time_since_start >= transition_config_.min_manual_time;
     }
     
     // Check minimum manual time requirement
@@ -332,6 +357,7 @@ bool PilotOverrideManager::detectForceOverride(const ControlCommands& pilot_inpu
                                                   detection_config_.aileron_force_thresholds);
     double rudder_threshold = getAdaptiveThreshold(0.3, flight_phase,
                                                  detection_config_.rudder_force_thresholds);
+
     
     // Check if any control input exceeds threshold
     return (std::abs(pilot_input.elevator) > elevator_threshold ||
@@ -342,6 +368,12 @@ bool PilotOverrideManager::detectForceOverride(const ControlCommands& pilot_inpu
 bool PilotOverrideManager::detectRateOverride(const ControlCommands& pilot_input) {
     if (input_history_.size() < 2) {
         return false;  // Not enough history for rate calculation
+    }
+
+    if (std::abs(pilot_input.elevator) <= 0.1 &&
+        std::abs(pilot_input.aileron) <= 0.1 &&
+        std::abs(pilot_input.rudder) <= 0.1) {
+        return false;
     }
     
     // Calculate rates from input history
@@ -365,7 +397,6 @@ bool PilotOverrideManager::detectMultipleInputOverride(const ControlCommands& pi
     if (std::abs(pilot_input.elevator) > min_input_threshold) active_axes++;
     if (std::abs(pilot_input.aileron) > min_input_threshold) active_axes++;
     if (std::abs(pilot_input.rudder) > min_input_threshold) active_axes++;
-    if (std::abs(pilot_input.throttle) > min_input_threshold) active_axes++;
     
     // Require input on multiple axes simultaneously
     return active_axes >= 2;
@@ -435,10 +466,10 @@ ControlCommands PilotOverrideManager::updateTransitionProgress(
     // Calculate transition progress based on elapsed time
     auto current_time = std::chrono::steady_clock::now();
     auto transition_elapsed = current_time - current_state_.transition_start;
-    auto total_transition_time = transition_config_.fade_out_duration;
-    
-    double progress = static_cast<double>(transition_elapsed.count()) / 
-                     static_cast<double>(total_transition_time.count());
+    double elapsed_ms = std::chrono::duration<double, std::milli>(transition_elapsed).count();
+    double total_ms = std::chrono::duration<double, std::milli>(transition_config_.fade_out_duration).count();
+
+    double progress = elapsed_ms / total_ms;
     progress = std::clamp(progress, 0.0, 1.0);
     
     current_state_.transition_progress = progress;
@@ -456,6 +487,23 @@ ControlCommands PilotOverrideManager::updateTransitionProgress(
                              pilot_weight * pilot_commands.rudder;
     blended_commands.throttle = ap_weight * autopilot_commands.throttle + 
                                pilot_weight * pilot_commands.throttle;
+
+    auto limit_to_pilot_magnitude = [](double blended, double pilot) {
+        double pilot_magnitude = std::abs(pilot);
+        if (pilot_magnitude == 0.0 || std::abs(blended) < pilot_magnitude) {
+            return blended;
+        }
+        return std::copysign(std::nextafter(pilot_magnitude, 0.0), blended);
+    };
+
+    blended_commands.elevator = limit_to_pilot_magnitude(
+        blended_commands.elevator, pilot_commands.elevator);
+    blended_commands.aileron = limit_to_pilot_magnitude(
+        blended_commands.aileron, pilot_commands.aileron);
+    blended_commands.rudder = limit_to_pilot_magnitude(
+        blended_commands.rudder, pilot_commands.rudder);
+    blended_commands.throttle = limit_to_pilot_magnitude(
+        blended_commands.throttle, pilot_commands.throttle);
     
     // Complete transition when progress reaches 1.0
     if (progress >= 1.0) {

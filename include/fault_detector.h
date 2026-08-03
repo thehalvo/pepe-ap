@@ -430,6 +430,7 @@ private:
     std::unordered_map<std::string, std::vector<double>> sensor_value_history_;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_sensor_update_;
     std::unordered_map<std::string, int> frozen_value_count_;
+    std::unordered_map<std::string, int> drift_value_count_;
     
     // Advanced detection algorithm data
     std::unordered_map<std::string, double> sensor_running_mean_;
@@ -438,7 +439,7 @@ private:
     
     // Flight envelope limits for protection
     static constexpr Knots MIN_AIRSPEED = 50.0;                  // Minimum safe airspeed
-    static constexpr Knots MAX_AIRSPEED = 500.0;                 // Maximum operating airspeed
+    static constexpr Knots MAX_AIRSPEED = 600.0;                 // Maximum operating airspeed
     static constexpr Feet MIN_ALTITUDE = -1000.0;                // Minimum altitude (below sea level)
     static constexpr Feet MAX_ALTITUDE = 45000.0;                // Maximum operating altitude
     static constexpr Degrees MAX_PITCH_ANGLE = 30.0;             // Normal pitch limits

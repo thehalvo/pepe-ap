@@ -251,6 +251,7 @@ StatusCode FCCSafeStateManager::initialize(const SafeStateBehavior& behavior) {
     current_phase_ = SafeStatePhase::NORMAL_OPERATION;
     entry_condition_ = SafeStateEntryCondition::NONE;
     recovery_attempt_count_ = 0;
+    stable_since_ = std::chrono::steady_clock::time_point{};
     event_history_.clear();
     initialized_ = true;
 
@@ -278,6 +279,7 @@ bool FCCSafeStateManager::enterSafeState(SafeStateEntryCondition condition,
     // Record entry time
     safe_state_entry_time_ = std::chrono::steady_clock::now();
     last_update_time_ = safe_state_entry_time_;
+    stable_since_ = std::chrono::steady_clock::time_point{};
     entry_condition_ = condition;
     entry_channel_statuses_ = channel_statuses;
     recovery_attempt_count_ = 0;
@@ -306,6 +308,7 @@ bool FCCSafeStateManager::enterSafeState(SafeStateEntryCondition condition,
     // Execute crew alerting
     executeCrewAlert();
     transitionToPhase(SafeStatePhase::CREW_ALERTED, "Crew notification complete");
+    stable_since_ = std::chrono::steady_clock::now();
 
     return true;
 }
@@ -336,7 +339,8 @@ bool FCCSafeStateManager::attemptRecovery() {
     auto stable_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - stable_since_).count();
 
-    if (stable_duration < behavior_.min_stable_time_for_recovery) {
+    if (recovery_attempt_count_ > 0 &&
+        stable_duration < behavior_.min_stable_time_for_recovery) {
         return false;
     }
 
@@ -360,6 +364,7 @@ bool FCCSafeStateManager::attemptRecovery() {
 
     recovery_attempt_count_++;
     last_recovery_attempt_ = now;
+    stable_since_ = std::chrono::steady_clock::now();
 
     // Return to safe state active
     transitionToPhase(SafeStatePhase::SAFE_STATE_ACTIVE,
@@ -439,12 +444,6 @@ void FCCSafeStateManager::update(const SensorData& current_sensor_data) {
         // For now, maintain the safe state commands
     }
 
-    // Check if system has stabilized for recovery attempt
-    if (current_phase_ == SafeStatePhase::SAFE_STATE_ACTIVE ||
-        current_phase_ == SafeStatePhase::CREW_ALERTED) {
-        // System is stable in safe state
-        stable_since_ = last_update_time_;
-    }
 }
 
 std::vector<SafeStateEvent> FCCSafeStateManager::getEventHistory() const {
@@ -595,6 +594,7 @@ void FCCSafeStateManager::reset() {
     current_phase_ = SafeStatePhase::NORMAL_OPERATION;
     entry_condition_ = SafeStateEntryCondition::NONE;
     recovery_attempt_count_ = 0;
+    stable_since_ = std::chrono::steady_clock::time_point{};
     entry_channel_statuses_.clear();
     current_commands_ = SafeStateControlCommands{};
 }

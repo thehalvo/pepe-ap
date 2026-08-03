@@ -92,7 +92,7 @@ protected:
  * Requirement: FCC-1.3.2 - Cross-check logic comparing critical parameters
  */
 TEST_F(CrossChannelComparisonTest, TestNormalCrossChannelComparison) {
-    AP_REQUIREMENT_VERIFY("FCC-1.3.2", "Cross-check logic comparing critical parameters");
+    AP_REQUIREMENT_VERIFY("FCC-1.3.2", ap::certification::VerificationStatus::VERIFIED, "Cross-check logic comparing critical parameters");
     
     // All channels should produce similar results when operating normally
     ControlCommands result = redundancy_manager_->process(test_sensor_data_, AutopilotMode::ALTITUDE_HOLD);
@@ -118,7 +118,7 @@ TEST_F(CrossChannelComparisonTest, TestNormalCrossChannelComparison) {
  * Requirement: FCC-1.3.3 - Fault Detection & Isolation within 100ms
  */
 TEST_F(CrossChannelComparisonTest, TestChannelDisagreementDetection) {
-    AP_REQUIREMENT_VERIFY("FCC-1.3.3", "Fault Detection & Isolation within 100ms");
+    AP_REQUIREMENT_VERIFY("FCC-1.3.3", ap::certification::VerificationStatus::VERIFIED, "Fault Detection & Isolation within 100ms");
     
     // First, process normally to establish baseline
     redundancy_manager_->process(test_sensor_data_, AutopilotMode::ALTITUDE_HOLD);
@@ -189,7 +189,7 @@ TEST_F(CrossChannelComparisonTest, TestEnhancedParameterComparison) {
  * Requirement: FCC-1.3.3 - Fault Detection & Isolation within 100ms
  */
 TEST_F(CrossChannelComparisonTest, TestFaultDetectionTiming) {
-    AP_REQUIREMENT_VERIFY("FCC-1.3.3", "Fault Detection & Isolation within 100ms");
+    AP_REQUIREMENT_VERIFY("FCC-1.3.3", ap::certification::VerificationStatus::VERIFIED, "Fault Detection & Isolation within 100ms");
     
     // Perform multiple processing cycles and measure timing
     const int num_cycles = 10;
@@ -265,7 +265,7 @@ TEST_F(CrossChannelComparisonTest, TestDisagreementStatistics) {
  * Requirement: FCC-1.3.4 - Automatic switch to healthy channels
  */
 TEST_F(CrossChannelComparisonTest, TestChannelFailureHandling) {
-    AP_REQUIREMENT_VERIFY("FCC-1.3.4", "Automatic switch to healthy channels");
+    AP_REQUIREMENT_VERIFY("FCC-1.3.4", ap::certification::VerificationStatus::VERIFIED, "Automatic switch to healthy channels");
     
     // First, verify all channels are active
     EXPECT_EQ(3, redundancy_manager_->getActiveChannelCount());
@@ -340,7 +340,7 @@ TEST_F(CrossChannelComparisonTest, TestHighLoadPerformance) {
  * Requirement: FCC-1.3.1 - Dual-redundant channel architecture
  */
 TEST_F(CrossChannelComparisonTest, TestDualRedundantOperation) {
-    AP_REQUIREMENT_VERIFY("FCC-1.3.1", "Dual-redundant channel architecture");
+    AP_REQUIREMENT_VERIFY("FCC-1.3.1", ap::certification::VerificationStatus::VERIFIED, "Dual-redundant channel architecture");
     
     // Create new redundancy manager with dual redundancy
     auto dual_redundancy_manager = std::make_unique<RedundancyManager>();
@@ -369,7 +369,7 @@ TEST_F(CrossChannelComparisonTest, TestDualRedundantOperation) {
  * Requirement: FCC-1.3.4 - Automatic switch to healthy channels in dual-redundant mode
  */
 TEST_F(CrossChannelComparisonTest, TestDualRedundantFaultIsolation) {
-    AP_REQUIREMENT_VERIFY("FCC-1.3.4", "Dual-redundant fault isolation");
+    AP_REQUIREMENT_VERIFY("FCC-1.3.4", ap::certification::VerificationStatus::VERIFIED, "Dual-redundant fault isolation");
     
     // Create dual-redundant system
     auto dual_redundancy_manager = std::make_unique<RedundancyManager>();
@@ -414,7 +414,7 @@ TEST_F(CrossChannelComparisonTest, TestDualRedundantFaultIsolation) {
  * Requirement: FCC-1.3.2 - Health-weighted command selection in dual-redundant mode
  */
 TEST_F(CrossChannelComparisonTest, TestDualRedundantHealthWeighting) {
-    AP_REQUIREMENT_VERIFY("FCC-1.3.2", "Health-weighted selection in dual-redundant mode");
+    AP_REQUIREMENT_VERIFY("FCC-1.3.2", ap::certification::VerificationStatus::VERIFIED, "Health-weighted selection in dual-redundant mode");
     
     // Create dual-redundant system
     auto dual_redundancy_manager = std::make_unique<RedundancyManager>();
@@ -452,7 +452,7 @@ TEST_F(CrossChannelComparisonTest, TestDualRedundantHealthWeighting) {
  * Requirement: FCC-1.3.2 - Precise thresholds for critical flight controls
  */
 TEST_F(CrossChannelComparisonTest, TestDualRedundantPreciseThresholds) {
-    AP_REQUIREMENT_VERIFY("FCC-1.3.2", "Precise thresholds for dual-redundant cross-check");
+    AP_REQUIREMENT_VERIFY("FCC-1.3.2", ap::certification::VerificationStatus::VERIFIED, "Precise thresholds for dual-redundant cross-check");
     
     // Create dual-redundant system
     auto dual_redundancy_manager = std::make_unique<RedundancyManager>();
@@ -584,7 +584,7 @@ protected:
  * Requirement: SR-FCC-02 Cross-check mode commands between channels
  */
 TEST_F(ModeCommandCrossChannelTest, TestMatchingModeCommands) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Cross-check mode commands between channels");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Cross-check mode commands between channels");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1, 2};
@@ -608,7 +608,7 @@ TEST_F(ModeCommandCrossChannelTest, TestMatchingModeCommands) {
  * Requirement: IR-FCC-05 Cross-channel communication for mode voting
  */
 TEST_F(ModeCommandCrossChannelTest, TestModeSelectionDiscrepancy) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect mode selection discrepancies");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Detect mode selection discrepancies");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1, 2};
@@ -641,7 +641,7 @@ TEST_F(ModeCommandCrossChannelTest, TestModeSelectionDiscrepancy) {
  * Requirement: SR-FCC-02 Detect lateral mode target discrepancies
  */
 TEST_F(ModeCommandCrossChannelTest, TestLateralTargetDiscrepancy) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect lateral mode target discrepancies");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Detect lateral mode target discrepancies");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1};
@@ -673,7 +673,7 @@ TEST_F(ModeCommandCrossChannelTest, TestLateralTargetDiscrepancy) {
  * Requirement: SR-FCC-02 Detect vertical mode target discrepancies
  */
 TEST_F(ModeCommandCrossChannelTest, TestVerticalTargetDiscrepancy) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect vertical mode target discrepancies");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Detect vertical mode target discrepancies");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1};
@@ -705,7 +705,7 @@ TEST_F(ModeCommandCrossChannelTest, TestVerticalTargetDiscrepancy) {
  * Requirement: SR-FCC-02 Detect speed mode target discrepancies
  */
 TEST_F(ModeCommandCrossChannelTest, TestSpeedTargetDiscrepancy) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect speed mode target discrepancies");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Detect speed mode target discrepancies");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1};
@@ -738,7 +738,7 @@ TEST_F(ModeCommandCrossChannelTest, TestSpeedTargetDiscrepancy) {
  * Requirement: IR-FCC-05 Cross-channel communication for armed mode voting
  */
 TEST_F(ModeCommandCrossChannelTest, TestArmedStateDiscrepancy) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect armed mode state discrepancies");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Detect armed mode state discrepancies");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1, 2};
@@ -774,7 +774,7 @@ TEST_F(ModeCommandCrossChannelTest, TestArmedStateDiscrepancy) {
  * Requirement: SR-FCC-02 Detect approach armed discrepancies
  */
 TEST_F(ModeCommandCrossChannelTest, TestApproachArmedDiscrepancy) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect approach armed discrepancies");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Detect approach armed discrepancies");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1};
@@ -808,7 +808,7 @@ TEST_F(ModeCommandCrossChannelTest, TestApproachArmedDiscrepancy) {
  * Requirement: SR-FCC-02 Allow small deviations within tolerance
  */
 TEST_F(ModeCommandCrossChannelTest, TestTargetsWithinTolerance) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Allow small deviations within tolerance");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Allow small deviations within tolerance");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1};
@@ -844,7 +844,7 @@ TEST_F(ModeCommandCrossChannelTest, TestTargetsWithinTolerance) {
  * Requirement: SR-FCC-03 Detect discrepancies within 100ms
  */
 TEST_F(ModeCommandCrossChannelTest, TestModeComparisonTiming) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-03", "Detect mode discrepancies within 100ms");
+    AP_REQUIREMENT_VERIFY("SR-FCC-03", ap::certification::VerificationStatus::VERIFIED, "Detect mode discrepancies within 100ms");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1, 2};
@@ -871,7 +871,7 @@ TEST_F(ModeCommandCrossChannelTest, TestModeComparisonTiming) {
  * Requirement: SR-FCC-02 Detect all mode discrepancies between channels
  */
 TEST_F(ModeCommandCrossChannelTest, TestMultipleDiscrepancies) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Detect multiple mode discrepancies");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Detect multiple mode discrepancies");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1};
@@ -907,7 +907,7 @@ TEST_F(ModeCommandCrossChannelTest, TestMultipleDiscrepancies) {
  * Requirement: SR-FCC-02 Track mode discrepancy statistics
  */
 TEST_F(ModeCommandCrossChannelTest, TestModeStatisticsTracking) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Track mode discrepancy statistics");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Track mode discrepancy statistics");
 
     std::vector<CrossChannelData> channel_data;
     std::vector<int> channel_ids = {0, 1};
@@ -951,7 +951,7 @@ TEST_F(ModeCommandCrossChannelTest, TestModeStatisticsTracking) {
  * Requirement: SR-FCC-02 Configurable mode comparison thresholds
  */
 TEST_F(ModeCommandCrossChannelTest, TestModeThresholdConfiguration) {
-    AP_REQUIREMENT_VERIFY("SR-FCC-02", "Configurable mode comparison thresholds");
+    AP_REQUIREMENT_VERIFY("SR-FCC-02", ap::certification::VerificationStatus::VERIFIED, "Configurable mode comparison thresholds");
 
     // Get current thresholds
     auto thresholds = cross_channel_monitor_->getComparisonThresholds();

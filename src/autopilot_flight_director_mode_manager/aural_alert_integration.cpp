@@ -144,6 +144,22 @@ void AutopilotFlightDirector::configureDefaultModeAlerts() {
     approach_vnav_config.repeat_interval_ms = 0;
     approach_vnav_config.max_latency = std::chrono::milliseconds(150);
     aural_alert_system_->registerModeAlert(approach_vnav_config);
+
+    AuralAlertConfig flight_level_change_config;
+    flight_level_change_config.mode = AutopilotMode::FLIGHT_LEVEL_CHANGE;
+    flight_level_change_config.type = AuralAlertType::VOICE;
+    flight_level_change_config.priority = AuralAlertPriority::STATUS;
+    flight_level_change_config.voice_message = "Flight level change engaged";
+    flight_level_change_config.frequency_hz = 0;
+    flight_level_change_config.duration_ms = 1200;
+    flight_level_change_config.pattern_count = 1;
+    flight_level_change_config.pattern_interval_ms = 0;
+    flight_level_change_config.volume_level = 0.7;
+    flight_level_change_config.interruptible = true;
+    flight_level_change_config.repeatable = false;
+    flight_level_change_config.repeat_interval_ms = 0;
+    flight_level_change_config.max_latency = std::chrono::milliseconds(400);
+    aural_alert_system_->registerModeAlert(flight_level_change_config);
 }
 
 void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode) {

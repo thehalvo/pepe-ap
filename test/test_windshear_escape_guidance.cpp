@@ -7,7 +7,6 @@
 #include "weather_radar_interface.h"
 #include "aural_alert_system.h"
 #include "windshear_escape_integration.h"
-#include "test_utilities.h"
 #include <chrono>
 #include <thread>
 
@@ -41,9 +40,9 @@ protected:
         // Create mock systems
         aircraft_config_ = createTestAircraftConfig();
         afd_ = std::make_shared<AutopilotFlightDirector>(aircraft_config_);
-        fcc_ = std::make_shared<FlightControlComputer>(aircraft_config_);
-        fep_ = std::make_shared<StandardFlightEnvelopeProtection>(aircraft_config_);
-        sps_ = std::make_shared<StandardStallProtection>(aircraft_config_);
+        fcc_ = std::make_shared<FlightControlComputer>();
+        fep_ = std::make_shared<StandardFEP>(aircraft_config_);
+        sps_ = std::make_shared<StandardSPS>(aircraft_config_);
         
         // Initialize systems
         windshear_escape_->initialize();
@@ -68,14 +67,12 @@ protected:
     AircraftConfiguration createTestAircraftConfig() {
         AircraftConfiguration config;
         config.name = "Test Aircraft";
-        config.manufacturer = "Test Manufacturer";
-        config.model = "Test Model";
         config.max_speed = 350.0;  // knots
-        config.stall_speed = 120.0;  // knots
+        config.stall_params.base_stall_speed_kts = 120.0;  // knots
         config.max_altitude = 41000.0;  // feet
         config.max_bank_angle = 30.0;  // degrees
         config.max_pitch_angle = 25.0;  // degrees
-        config.critical_aoa = 18.0;  // degrees
+        config.stall_params.base_stall_aoa_deg = 18.0;  // degrees
         return config;
     }
     
@@ -83,10 +80,10 @@ protected:
     SensorData createWindshearSensorData(WindshearSeverity severity, double intensity_knots) {
         SensorData data;
         data.state.altitude = 1000.0;
-        data.state.altitude_agl = 1000.0;
+        data.state.radar_altitude = 1000.0;
         data.state.airspeed = 150.0;
-        data.state.pitch = 5.0;
-        data.state.roll = 0.0;
+        data.state.attitude.pitch = 5.0;
+        data.state.attitude.roll = 0.0;
         data.state.heading = 90.0;
         data.state.angle_of_attack = 8.0;
         data.state.vertical_speed = -500.0;
@@ -94,7 +91,7 @@ protected:
         data.windshear_detection.severity = severity;
         data.windshear_detection.intensity_knots = intensity_knots;
         data.windshear_detection.gradient_per_100ft = intensity_knots / 5.0;
-        data.windshear_detection.wind_direction_deg = 270.0;
+        data.windshear_detection.wind_direction = 270.0;
         data.windshear_detection.distance_nm = 0.5;
         data.windshear_detection.altitude_agl_ft = 1000.0;
         data.windshear_detection.microburst_detected = (severity >= WindshearSeverity::WARNING);
@@ -110,7 +107,7 @@ protected:
     std::shared_ptr<AutopilotFlightDirector> afd_;
     std::shared_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
-    std::shared_ptr<StallProtection> sps_;
+    std::shared_ptr<StallProtectionSystem> sps_;
     AircraftConfiguration aircraft_config_;
 };
 
@@ -347,6 +344,7 @@ TEST_F(WindshearEscapeGuidanceTest, TimingRequirementsValidation) {
     // Execute updates at required rate
     auto sensor_data = createWindshearSensorData(WindshearSeverity::WARNING, 30.0);
     
+    auto next_update = std::chrono::steady_clock::now();
     for (int i = 0; i < 100; i++) {
         auto start = std::chrono::steady_clock::now();
         
@@ -358,14 +356,23 @@ TEST_F(WindshearEscapeGuidanceTest, TimingRequirementsValidation) {
         // Verify update completes within required time (20ms for 50Hz)
         EXPECT_LT(elapsed_us, 20000);
         
-        // Sleep to maintain 50Hz rate
-        if (elapsed_us < 20000) {
-            std::this_thread::sleep_for(std::chrono::microseconds(20000 - elapsed_us));
-        }
+        next_update += std::chrono::milliseconds(20);
+        std::this_thread::sleep_until(next_update);
     }
     
     // Verify timing requirements are met
     EXPECT_TRUE(windshear_escape_->validateTimingRequirements());
+}
+
+TEST_F(WindshearEscapeGuidanceTest, RejectsSlowUpdateRate) {
+    auto sensor_data = createWindshearSensorData(WindshearSeverity::WARNING, 30.0);
+
+    for (int i = 0; i < 20; i++) {
+        windshear_escape_->update(sensor_data.state, sensor_data);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    EXPECT_FALSE(windshear_escape_->validateTimingRequirements());
 }
 
 // Test 11: Integration with autopilot mode transitions
@@ -481,7 +488,7 @@ TEST_F(WindshearEscapeGuidanceTest, AFDWindshearEscapeModeControlLaw) {
     // Create aircraft state during windshear encounter
     AircraftState state;
     state.altitude = 1000.0;
-    state.altitude_agl = 1000.0;
+    state.radar_altitude = 1000.0;
     state.airspeed = 150.0;
     state.attitude.pitch = 5.0;
     state.attitude.roll = 0.0;

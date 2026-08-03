@@ -124,20 +124,26 @@ StatusCode StandardMaintenanceComputerInterface::initialize(const MaintenanceCom
 }
 
 StatusCode StandardMaintenanceComputerInterface::shutdown() {
-    std::lock_guard<std::mutex> lock(faults_mutex_);
-    
-    if (!initialized_) {
-        return StatusCode::NOT_INITIALIZED;
+    {
+        std::lock_guard<std::mutex> lock(faults_mutex_);
+
+        if (!initialized_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        initialized_ = false;
+        communication_active_ = false;
     }
-    
-    communication_active_ = false;
-    
+
     // Generate final maintenance report
     generateMaintenanceReport("maintenance_final_report.txt", true);
-    
+
     // Clear active faults
-    active_faults_.clear();
-    
+    {
+        std::lock_guard<std::mutex> lock(faults_mutex_);
+        active_faults_.clear();
+    }
+
     // Shutdown bus interfaces
     if (arinc629_) {
         arinc629_->shutdown();
@@ -149,8 +155,12 @@ StatusCode StandardMaintenanceComputerInterface::shutdown() {
         arinc429_.reset();
     }
     
-    initialized_ = false;
-    
+    healthy_ = false;
+    {
+        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        metrics_.communication_healthy = false;
+    }
+
     Logger::info("Maintenance computer interface shut down");
     return StatusCode::SUCCESS;
 }

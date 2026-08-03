@@ -151,7 +151,7 @@ struct FailureMode {
     std::string function_description;
 
     std::string failure_mode_description;
-    FailureModeCategory category;
+    FailureModeCategory category = FailureModeCategory::OTHER;
     std::string failure_cause;
     std::string failure_mechanism;
 
@@ -159,17 +159,17 @@ struct FailureMode {
     std::string next_higher_effect;
     std::string end_effect;
 
-    SeverityCategory severity_category;
-    SeverityRating severity_rating;
-    OccurrenceRating occurrence_rating;
-    DetectionRating detection_rating;
+    SeverityCategory severity_category = SeverityCategory::NO_SAFETY_EFFECT;
+    SeverityRating severity_rating = SeverityRating::NONE;
+    OccurrenceRating occurrence_rating = OccurrenceRating::ALMOST_IMPOSSIBLE;
+    DetectionRating detection_rating = DetectionRating::ALMOST_CERTAIN;
 
-    double failure_rate;                    ///< Lambda (failures per hour)
-    double failure_rate_lower_bound;        ///< 5th percentile
-    double failure_rate_upper_bound;        ///< 95th percentile
-    double mode_failure_probability;        ///< Alpha (probability this mode occurs given component failure)
-    double conditional_probability;         ///< Beta (probability of end effect given mode)
-    double exposure_time;                   ///< Operating time in hours
+    double failure_rate = 0.0;                    ///< Lambda (failures per hour)
+    double failure_rate_lower_bound = 0.0;        ///< 5th percentile
+    double failure_rate_upper_bound = 0.0;        ///< 95th percentile
+    double mode_failure_probability = 0.0;        ///< Alpha (probability this mode occurs given component failure)
+    double conditional_probability = 0.0;         ///< Beta (probability of end effect given mode)
+    double exposure_time = 0.0;                   ///< Operating time in hours
 
     std::string detection_method;
     std::string compensating_provisions;
@@ -177,7 +177,7 @@ struct FailureMode {
     std::string recommended_actions;
     std::string responsible_party;
     std::string action_due_date;
-    bool action_completed;
+    bool action_completed = false;
 
     std::string data_source;
     std::string data_reference;
@@ -186,9 +186,9 @@ struct FailureMode {
     std::vector<std::string> requirement_ids;
     std::vector<std::string> test_ids;
 
-    bool is_single_point_failure;
-    bool is_latent_failure;
-    bool is_common_cause;
+    bool is_single_point_failure = false;
+    bool is_latent_failure = false;
+    bool is_common_cause = false;
     std::string common_cause_group;
 
     std::string notes;

@@ -383,6 +383,10 @@ void FlightDirectorCueConsistencyValidator::recordModeTransition(
 FDCueConsistencyValidationResult FlightDirectorCueConsistencyValidator::getValidationResults() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return getValidationResultsUnlocked();
+}
+
+FDCueConsistencyValidationResult FlightDirectorCueConsistencyValidator::getValidationResultsUnlocked() const {
     FDCueConsistencyValidationResult result;
     result.total_samples_validated = total_validations_;
     result.consistent_samples = consistent_count_;
@@ -466,7 +470,7 @@ void FlightDirectorCueConsistencyValidator::reset() {
 std::string FlightDirectorCueConsistencyValidator::generateCertificationReport() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    auto results = getValidationResults();
+    auto results = getValidationResultsUnlocked();
 
     std::ostringstream report;
     report << std::fixed << std::setprecision(2);

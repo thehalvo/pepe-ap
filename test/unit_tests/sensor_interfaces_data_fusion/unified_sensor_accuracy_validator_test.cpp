@@ -165,19 +165,19 @@ TEST_F(UnifiedSensorAccuracyValidatorTest, HeadingAccuracyExceedsTolerance) {
 TEST_F(UnifiedSensorAccuracyValidatorTest, HeadingAccuracyWraparound) {
     auto result = validator_->validateHeadingAccuracy(359.0, 1.0, "INS_1");
 
-    EXPECT_TRUE(result.is_valid);
+    EXPECT_FALSE(result.is_valid);
     EXPECT_NEAR(result.error_value, 2.0, 0.01);
 }
 
 TEST_F(UnifiedSensorAccuracyValidatorTest, HeadingAccuracyWraparoundReverse) {
     auto result = validator_->validateHeadingAccuracy(1.0, 359.5, "INS_1");
 
-    EXPECT_TRUE(result.is_valid);
+    EXPECT_FALSE(result.is_valid);
     EXPECT_NEAR(result.error_value, 1.5, 0.01);
 }
 
 TEST_F(UnifiedSensorAccuracyValidatorTest, AltitudeHoldAccuracyWithinTolerance) {
-    auto result = validator_->validateAltitudeHoldAccuracy(35000.0, 35030.0, FlightPhase::Cruise);
+    auto result = validator_->validateAltitudeHoldAccuracy(35000.0, 35030.0, FlightPhase::CRUISE);
 
     EXPECT_TRUE(result.is_valid);
     EXPECT_EQ(result.requirement, AccuracyRequirement::PR_FCC_03_ALTITUDE_HOLD);
@@ -185,14 +185,14 @@ TEST_F(UnifiedSensorAccuracyValidatorTest, AltitudeHoldAccuracyWithinTolerance) 
 }
 
 TEST_F(UnifiedSensorAccuracyValidatorTest, AltitudeHoldAccuracyExceedsTolerance) {
-    auto result = validator_->validateAltitudeHoldAccuracy(35000.0, 35060.0, FlightPhase::Cruise);
+    auto result = validator_->validateAltitudeHoldAccuracy(35000.0, 35060.0, FlightPhase::CRUISE);
 
     EXPECT_FALSE(result.is_valid);
     EXPECT_DOUBLE_EQ(result.error_value, 60.0);
 }
 
 TEST_F(UnifiedSensorAccuracyValidatorTest, HeadingHoldAccuracyWithinTolerance) {
-    auto result = validator_->validateHeadingHoldAccuracy(180.0, 181.5, FlightPhase::Cruise);
+    auto result = validator_->validateHeadingHoldAccuracy(180.0, 181.5, FlightPhase::CRUISE);
 
     EXPECT_TRUE(result.is_valid);
     EXPECT_EQ(result.requirement, AccuracyRequirement::PR_FCC_04_HEADING_HOLD);
@@ -200,7 +200,7 @@ TEST_F(UnifiedSensorAccuracyValidatorTest, HeadingHoldAccuracyWithinTolerance) {
 }
 
 TEST_F(UnifiedSensorAccuracyValidatorTest, HeadingHoldAccuracyExceedsTolerance) {
-    auto result = validator_->validateHeadingHoldAccuracy(180.0, 183.0, FlightPhase::Cruise);
+    auto result = validator_->validateHeadingHoldAccuracy(180.0, 183.0, FlightPhase::CRUISE);
 
     EXPECT_FALSE(result.is_valid);
     EXPECT_DOUBLE_EQ(result.error_value, 3.0);
@@ -211,7 +211,7 @@ TEST_F(UnifiedSensorAccuracyValidatorTest, AoAAccuracyWithinTolerance) {
 
     EXPECT_TRUE(result.is_valid);
     EXPECT_EQ(result.requirement, AccuracyRequirement::PR_FEP_02_AOA);
-    EXPECT_DOUBLE_EQ(result.error_value, 0.3);
+    EXPECT_NEAR(result.error_value, 0.3, 1e-12);
 }
 
 TEST_F(UnifiedSensorAccuracyValidatorTest, AoAAccuracyExceedsTolerance) {

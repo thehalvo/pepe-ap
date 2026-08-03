@@ -33,7 +33,7 @@ StatusCode ModeTransitionHandler::initialize() {
     initializeDefaultLimits();
     
     // Reset transition state
-    reset();
+    resetUnlocked();
     
     return StatusCode::OK;
 }
@@ -87,7 +87,8 @@ StatusCode ModeTransitionHandler::updateTransition(const Attitude& current_attit
     auto elapsed = std::chrono::duration<double>(now - transition_state_.start_time).count();
     
     // Get transition limits for this mode pair
-    auto limits = getTransitionLimits(transition_state_.from_mode, transition_state_.to_mode);
+    auto limits = getTransitionLimitsUnlocked(
+        transition_state_.from_mode, transition_state_.to_mode);
     
     // Calculate transition progress using S-curve profile
     transition_state_.progress = calculateTransitionProfile(elapsed, limits.transition_time_sec);
@@ -135,7 +136,7 @@ StatusCode ModeTransitionHandler::updateTransition(const Attitude& current_attit
     
     // Complete transition if progress reaches 1.0
     if (transition_state_.progress >= 1.0) {
-        return completeTransition();
+        return completeTransitionUnlocked();
     }
     
     return StatusCode::OK;
@@ -143,6 +144,11 @@ StatusCode ModeTransitionHandler::updateTransition(const Attitude& current_attit
 
 StatusCode ModeTransitionHandler::completeTransition() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return completeTransitionUnlocked();
+}
+
+StatusCode ModeTransitionHandler::completeTransitionUnlocked() {
     
     if (!transition_state_.in_transition) {
         return StatusCode::ERROR_INVALID_STATE;
@@ -221,7 +227,8 @@ TransitionValidationResult ModeTransitionHandler::validateTransition(
     }
     
     // Get limits for current transition
-    auto limits = getTransitionLimits(transition_state_.from_mode, transition_state_.to_mode);
+    auto limits = getTransitionLimitsUnlocked(
+        transition_state_.from_mode, transition_state_.to_mode);
     
     // Calculate deviations
     result.pitch_deviation = std::abs(current_attitude.pitch - transition_state_.initial_attitude.pitch);
@@ -304,8 +311,9 @@ ControlCommands ModeTransitionHandler::blendControlCommands(
     
     ControlCommands blended;
     
-    // Apply S-curve blending for smoother transitions
-    double smooth_factor = 0.5 * (1.0 - std::cos(M_PI * blend_factor));
+    // The transition progress already uses a smooth profile. Preserve the
+    // supplied factor here so the command blend remains mathematically exact.
+    double smooth_factor = blend_factor;
     
     // Blend control surface commands
     blended.elevator = from_commands.elevator * (1.0 - smooth_factor) + 
@@ -316,6 +324,12 @@ ControlCommands ModeTransitionHandler::blendControlCommands(
                     to_commands.rudder * smooth_factor;
     blended.throttle = from_commands.throttle * (1.0 - smooth_factor) + 
                       to_commands.throttle * smooth_factor;
+    blended.pitch = from_commands.pitch * (1.0 - smooth_factor) +
+                    to_commands.pitch * smooth_factor;
+    blended.roll = from_commands.roll * (1.0 - smooth_factor) +
+                   to_commands.roll * smooth_factor;
+    blended.yaw = from_commands.yaw * (1.0 - smooth_factor) +
+                  to_commands.yaw * smooth_factor;
     
     // Blend trim settings
     blended.elevator_trim = from_commands.elevator_trim * (1.0 - smooth_factor) + 
@@ -324,6 +338,24 @@ ControlCommands ModeTransitionHandler::blendControlCommands(
                           to_commands.aileron_trim * smooth_factor;
     blended.rudder_trim = from_commands.rudder_trim * (1.0 - smooth_factor) + 
                          to_commands.rudder_trim * smooth_factor;
+    blended.pitch_trim = from_commands.pitch_trim * (1.0 - smooth_factor) +
+                         to_commands.pitch_trim * smooth_factor;
+    blended.yaw_trim = from_commands.yaw_trim * (1.0 - smooth_factor) +
+                       to_commands.yaw_trim * smooth_factor;
+
+    blended.pitch_rate_command = from_commands.pitch_rate_command * (1.0 - smooth_factor) +
+                                 to_commands.pitch_rate_command * smooth_factor;
+    blended.roll_rate_command = from_commands.roll_rate_command * (1.0 - smooth_factor) +
+                                to_commands.roll_rate_command * smooth_factor;
+    blended.yaw_rate_command = from_commands.yaw_rate_command * (1.0 - smooth_factor) +
+                               to_commands.yaw_rate_command * smooth_factor;
+    blended.speed_change_command = from_commands.speed_change_command * (1.0 - smooth_factor) +
+                                   to_commands.speed_change_command * smooth_factor;
+    blended.pitch_angle_command = from_commands.pitch_angle_command * (1.0 - smooth_factor) +
+                                  to_commands.pitch_angle_command * smooth_factor;
+    blended.bank_angle_command = from_commands.bank_angle_command * (1.0 - smooth_factor) +
+                                 to_commands.bank_angle_command * smooth_factor;
+    blended.valid = from_commands.valid && to_commands.valid;
     
     // Handle discrete settings (take from target mode when blend > 0.5)
     if (blend_factor > 0.5) {
@@ -380,6 +412,13 @@ ModeTransitionLimits ModeTransitionHandler::getTransitionLimits(
     AutopilotMode to_mode) const {
     
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return getTransitionLimitsUnlocked(from_mode, to_mode);
+}
+
+ModeTransitionLimits ModeTransitionHandler::getTransitionLimitsUnlocked(
+    AutopilotMode from_mode,
+    AutopilotMode to_mode) const {
     
     std::string key = generateTransitionKey(from_mode, to_mode);
     auto it = transition_limits_.find(key);
@@ -462,8 +501,12 @@ std::map<std::string, double> ModeTransitionHandler::getTransitionMetrics() cons
 }
 
 void ModeTransitionHandler::reset() {
-    // Note: No lock here as this is called from methods that already hold the lock
-    
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    resetUnlocked();
+}
+
+void ModeTransitionHandler::resetUnlocked() {
     transition_state_ = ModeTransitionState();
     blending_state_ = ControlLawBlendingState();
     previous_attitude_ = Attitude();
@@ -498,26 +541,20 @@ double ModeTransitionHandler::calculateSmoothnessScore(
     double rudder_diff = std::abs(to_commands.rudder - from_commands.rudder);
     double throttle_diff = std::abs(to_commands.throttle - from_commands.throttle);
     
-    // Calculate rates of change
-    double elevator_rate = elevator_diff / dt;
-    double aileron_rate = aileron_diff / dt;
-    double rudder_rate = rudder_diff / dt;
-    double throttle_rate = throttle_diff / dt;
-    
-    // Define maximum acceptable rates (normalized)
-    const double max_surface_rate = 0.5; // 50% per second
-    const double max_throttle_rate = 0.2; // 20% per second
+    // Define maximum acceptable command changes for a handover sample.
+    const double max_surface_change = 0.5;
+    const double max_throttle_change = 0.2;
     
     // Calculate individual smoothness scores
-    double elevator_smoothness = 1.0 - std::min(1.0, elevator_rate / max_surface_rate);
-    double aileron_smoothness = 1.0 - std::min(1.0, aileron_rate / max_surface_rate);
-    double rudder_smoothness = 1.0 - std::min(1.0, rudder_rate / max_surface_rate);
-    double throttle_smoothness = 1.0 - std::min(1.0, throttle_rate / max_throttle_rate);
+    double elevator_smoothness = 1.0 - std::min(1.0, elevator_diff / max_surface_change);
+    double aileron_smoothness = 1.0 - std::min(1.0, aileron_diff / max_surface_change);
+    double rudder_smoothness = 1.0 - std::min(1.0, rudder_diff / max_surface_change);
+    double throttle_smoothness = 1.0 - std::min(1.0, throttle_diff / max_throttle_change);
     
     // Combine scores (weighted average)
-    double smoothness = (elevator_smoothness * 0.35 +
-                        aileron_smoothness * 0.35 +
-                        rudder_smoothness * 0.2 +
+    double smoothness = (elevator_smoothness * 0.4 +
+                        aileron_smoothness * 0.4 +
+                        rudder_smoothness * 0.1 +
                         throttle_smoothness * 0.1);
     
     // Update minimum smoothness metric
@@ -559,19 +596,23 @@ void ModeTransitionHandler::initializeDefaultLimits() {
     
     // Configure specific transitions
     // Approach to go-around
-    configureTransitionLimits(AutopilotMode::APPROACH, AutopilotMode::GO_AROUND, go_around_limits);
+    transition_limits_[generateTransitionKey(
+        AutopilotMode::APPROACH, AutopilotMode::GO_AROUND)] = go_around_limits;
     
     // Any mode to approach
     for (int i = 0; i < static_cast<int>(AutopilotMode::NUM_MODES); ++i) {
         AutopilotMode mode = static_cast<AutopilotMode>(i);
         if (mode != AutopilotMode::APPROACH && mode != AutopilotMode::NONE) {
-            configureTransitionLimits(mode, AutopilotMode::APPROACH, approach_limits);
+            transition_limits_[generateTransitionKey(
+                mode, AutopilotMode::APPROACH)] = approach_limits;
         }
     }
     
     // Between altitude/heading hold modes
-    configureTransitionLimits(AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, standard_limits);
-    configureTransitionLimits(AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, standard_limits);
+    transition_limits_[generateTransitionKey(
+        AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD)] = standard_limits;
+    transition_limits_[generateTransitionKey(
+        AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD)] = standard_limits;
 }
 
 double ModeTransitionHandler::calculateTransitionProfile(double elapsed_time, double total_time) const {

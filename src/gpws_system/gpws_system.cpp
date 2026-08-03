@@ -247,6 +247,8 @@ GPWSStatusCode GPWSSystemImpl::update(const AircraftState& state) {
         // Clean up expired alerts
         cleanupExpiredAlerts();
         
+        bool callback_sent = false;
+
         // Process new alerts
         for (auto& alert : new_alerts) {
             GPWSAlert complete_alert = generateAlert(alert);
@@ -259,8 +261,9 @@ GPWSStatusCode GPWSSystemImpl::update(const AircraftState& state) {
             }
             
             // Invoke callback if registered
-            if (alert_callback_) {
+            if (alert_callback_ && !callback_sent) {
                 alert_callback_(complete_alert);
+                callback_sent = true;
             }
             
             alert_count_++;
@@ -372,7 +375,7 @@ GPWSStatusCode GPWSSystemImpl::runBuiltInTests() {
     
     // Test navigation database
     if (nav_database_) {
-        Position test_pos;
+        Position test_pos(40.0, -74.0);
         Feet elevation;
         if (nav_database_->getTerrainElevation(test_pos, elevation) != StatusCode::SUCCESS) {
             performance_metrics_.database_errors++;

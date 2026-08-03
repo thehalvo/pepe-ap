@@ -22,10 +22,25 @@
 
 #include "avionics_types.h"
 #include "sensor_interface.h"
-#include "certification_manager.h"
 
 namespace autopilot {
 namespace datalink {
+
+using ap::Position;
+using ap::Feet;
+using ap::Knots;
+using ap::Degrees;
+using ap::StatusCode;
+
+enum class ACARSSensorType : uint8_t {
+    DATALINK = 0
+};
+
+struct ACARSHealthStatus {
+    bool operational;
+    double health_percentage;
+    std::string status_message;
+};
 
 /**
  * @brief ACARS message types
@@ -204,7 +219,7 @@ struct ACARSStatus {
  * Main interface for ACARS datalink communications with
  * DO-178C DAL B compliance.
  */
-class ACARSInterface : public SensorInterface {
+class ACARSInterface {
 public:
     virtual ~ACARSInterface() = default;
     
@@ -296,11 +311,10 @@ public:
      */
     virtual StatusCode setAutomaticReporting(bool enable) = 0;
     
-    // SensorInterface implementation
-    StatusCode performSelfTest() override = 0;
-    StatusCode getHealthStatus(HealthStatus& status) const override = 0;
-    SensorType getSensorType() const override {
-        return SensorType::DATALINK;
+    virtual StatusCode performSelfTest() = 0;
+    virtual StatusCode getHealthStatus(ACARSHealthStatus& status) const = 0;
+    virtual ACARSSensorType getSensorType() const {
+        return ACARSSensorType::DATALINK;
     }
 };
 

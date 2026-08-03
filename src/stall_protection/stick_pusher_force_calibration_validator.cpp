@@ -283,12 +283,9 @@ StickPusherForceCalibrationValidator::performDriftTest(
     int num_samples = static_cast<int>(duration_sec / sample_interval_sec);
     for (int i = 0; i < num_samples; ++i) {
         ForceFeedbackMeasurement measurement = measureForceFeedback(
-            calibration, conditions, commanded_force);
+            calibration, conditions, commanded_force, false);
         result.drift_samples.push_back(measurement.measured_force);
 
-        // Simulate time passage (in real HIL test, this would be actual elapsed time)
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(static_cast<int>(sample_interval_sec * 10))); // 10x faster for simulation
     }
 
     // Calculate drift metrics
@@ -735,7 +732,8 @@ StickPusherForceCalibrationValidator::ForceFeedbackMeasurement
 StickPusherForceCalibrationValidator::measureForceFeedback(
     StickPusherForceCalibration* calibration,
     const FlightConditionParameters& conditions,
-    double commanded_force) {
+    double commanded_force,
+    bool include_measurement_noise) {
 
     ForceFeedbackMeasurement measurement;
     measurement.commanded_force = commanded_force;
@@ -747,7 +745,9 @@ StickPusherForceCalibrationValidator::measureForceFeedback(
     double noise_level = 0.005;       // 0.5% RMS noise
 
     // Add random noise
-    double noise = (std::rand() % 1000 - 500) / 500.0 * noise_level;
+    double noise = include_measurement_noise
+        ? (std::rand() % 1000 - 500) / 500.0 * noise_level
+        : 0.0;
 
     // Simulate systematic error based on force level (non-linearity)
     double non_linearity_error = 0.01 * commanded_force * (1.0 - commanded_force);
@@ -770,25 +770,9 @@ double StickPusherForceCalibrationValidator::validateForceApplicationTiming(
     // Simulate force application timing
     // In real HIL test, this would measure actual hardware response time
 
-    auto start_time = std::chrono::steady_clock::now();
-
-    // Simulate progressive force application
-    double current_force = 0.0;
-    double force_rate = 0.5; // 50% per second
-    double dt = 0.01; // 10ms timestep
-
-    while (current_force < 0.9 * target_force) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        current_force += force_rate * dt;
-        if (current_force > target_force) {
-            current_force = target_force;
-        }
-    }
-
-    auto end_time = std::chrono::steady_clock::now();
-    double elapsed_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
-
-    return elapsed_ms;
+    double force_rate = 1.0; // 100% per second
+    double required_force = std::max(0.0, target_force) * 0.9;
+    return (required_force / force_rate) * 1000.0;
 }
 
 double StickPusherForceCalibrationValidator::validateRampLinearity(

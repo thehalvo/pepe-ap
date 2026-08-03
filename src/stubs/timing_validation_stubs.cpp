@@ -1,52 +1,110 @@
-#include "sensor_timing_validation.h"
-#include "cross_sensor_reasonableness_validator.h"
-#include "multi_sensor_correlation_framework.h"
-#include "sensor_anomaly_detection_engine.h"
-#include "mode_annunciation_timing_validator.h"
-#include "transient_disruption_validator.h"
+// Timing validation stubs for classes without full implementations
+
 #include "transient_disruption_certification_reporter.h"
 #include "failover_transient_metrics_collector.h"
+#include "timing_certification_evidence.h"
 
 namespace ap {
 
-SensorTimingValidation& SensorTimingValidation::getInstance() {
-    static SensorTimingValidation instance;
-    return instance;
+// TimingCertificationEvidence stubs
+TimingCertificationEvidence::TimingCertificationEvidence(CertificationLevel) {}
+
+StatusCode TimingCertificationEvidence::registerConstraint(const TimingConstraint&) {
+    return StatusCode::OK;
 }
 
-StatusCode SensorTimingValidation::initialize() { return StatusCode::OK; }
-StatusCode SensorTimingValidation::registerSensor(const std::string&, const std::string&) { return StatusCode::OK; }
-void SensorTimingValidation::enableRealTimeMonitoring(bool) {}
-void SensorTimingValidation::setViolationCallback(std::function<void(const TimingViolationEvent&)>) {}
-bool SensorTimingValidation::enforceNominalUpdateRate(const std::string&) { return true; }
-bool SensorTimingValidation::validateFaultDetectionTiming(double) { return true; }
-std::unique_ptr<SensorTimingValidation::RealTimeSensorMonitor> SensorTimingValidation::createMonitor(const std::string&) { return nullptr; }
-bool SensorTimingValidation::isSystemCompliant() const { return true; }
-bool SensorTimingValidation::isSensorCompliant(const std::string&) const { return true; }
-std::unordered_map<std::string, double> SensorTimingValidation::getTimingMargins(const std::string&) const { return {}; }
-SensorTimingValidation::SensorTimingStatistics SensorTimingValidation::getSensorStatistics(const std::string&) const { return {}; }
-std::vector<SensorTimingValidation::TimingViolationEvent> SensorTimingValidation::getRecentViolations(const std::string&, size_t) const { return {}; }
-SensorTimingValidation::SystemSensorTimingHealth SensorTimingValidation::getSystemHealth() const { return {}; }
-bool SensorTimingValidation::generateComplianceReport(const std::string&) const { return true; }
-bool SensorTimingValidation::exportTimingData(const std::string&, const std::string&) const { return true; }
+StatusCode TimingCertificationEvidence::recordMeasurement(const TimingMeasurement&) {
+    return StatusCode::OK;
+}
 
-SensorTimingValidation::RealTimeSensorMonitor::~RealTimeSensorMonitor() = default;
-void SensorTimingValidation::RealTimeSensorMonitor::recordReadStart() {}
-void SensorTimingValidation::RealTimeSensorMonitor::recordValidationStart() {}
-void SensorTimingValidation::RealTimeSensorMonitor::recordProcessingEnd() {}
+StatusCode TimingCertificationEvidence::addStatistics(const TimingStatistics&) {
+    return StatusCode::OK;
+}
 
-void BasicSensorTimingValidation::validateProcessingTime(const std::string&, double) {}
-void BasicSensorTimingValidation::validateLatency(const std::string&, double) {}
-void BasicSensorTimingValidation::validateFaultDetection(const std::string&, double) {}
+void TimingCertificationEvidence::setAnalysisMethod(TimingAnalysisMethod) {}
 
-ModeAnnunciationTimingValidator::ModeAnnunciationTimingValidator(const TimingValidationConfig&) {}
-StatusCode ModeAnnunciationTimingValidator::initialize() { return StatusCode::OK; }
-uint64_t ModeAnnunciationTimingValidator::recordAnnunciationRequest(AutopilotMode, AnnunciationType, AnnunciationPriority, const std::string&) { return 0; }
-bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(uint64_t) { return true; }
-void ModeAnnunciationTimingValidator::registerViolationCallback(TimingViolationCallback) {}
-bool ModeAnnunciationTimingValidator::meetsDoRequirements() const { return true; }
-ComprehensiveTimingMetrics ModeAnnunciationTimingValidator::getComprehensiveMetrics() const { return {}; }
-std::string ModeAnnunciationTimingValidator::generateCertificationReport() const { return ""; }
+StatusCode TimingCertificationEvidence::addTestScenario(const TimingTestScenario&) {
+    return StatusCode::OK;
+}
+
+TimingStatistics TimingCertificationEvidence::performWCETAnalysis(const std::string&) {
+    return {};
+}
+
+TimingStatistics TimingCertificationEvidence::performResponseTimeAnalysis(const std::string&) {
+    return {};
+}
+
+bool TimingCertificationEvidence::verifyAllConstraints() {
+    return true;
+}
+
+TimingCertificationReport TimingCertificationEvidence::generateReport() {
+    return {};
+}
+
+StatusCode TimingCertificationEvidence::exportReport(const std::string&, const std::string&) {
+    return StatusCode::OK;
+}
+
+bool TimingCertificationEvidence::isConstraintMet(const std::string&) const {
+    return true;
+}
+
+double TimingCertificationEvidence::getTimingMargin(const std::string&, TimingRequirementType) const {
+    return 10.0;
+}
+
+StatusCode TimingCertificationEvidence::addInterferenceAnalysis(const std::string&, double) {
+    return StatusCode::OK;
+}
+
+bool TimingCertificationEvidence::validateCompleteness() const {
+    return true;
+}
+
+std::vector<std::string> TimingCertificationEvidence::getMissingEvidence() const {
+    return {};
+}
+
+// RealTimeTimingMonitor stubs
+RealTimeTimingMonitor::RealTimeTimingMonitor(std::shared_ptr<TimingCertificationEvidence>)
+    : monitoring_active_(false) {}
+
+RealTimeTimingMonitor::~RealTimeTimingMonitor() {
+    if (monitoring_active_) {
+        stopMonitoring();
+    }
+}
+
+StatusCode RealTimeTimingMonitor::startMonitoring() {
+    monitoring_active_ = true;
+    return StatusCode::OK;
+}
+
+StatusCode RealTimeTimingMonitor::stopMonitoring() {
+    monitoring_active_ = false;
+    return StatusCode::OK;
+}
+
+void RealTimeTimingMonitor::recordTaskStart(const std::string&,
+                                            const std::chrono::steady_clock::time_point&) {}
+
+void RealTimeTimingMonitor::recordTaskEnd(const std::string&,
+                                          const std::chrono::steady_clock::time_point&) {}
+
+void RealTimeTimingMonitor::recordEvent(const std::string&,
+                                        const std::chrono::steady_clock::time_point&) {}
+
+std::vector<std::string> RealTimeTimingMonitor::getTimingViolations() const {
+    return {};
+}
+
+void RealTimeTimingMonitor::monitoringThreadFunction() {}
+
+void RealTimeTimingMonitor::checkTimingViolations() {}
+
+void RealTimeTimingMonitor::updateStatistics() {}
 
 TransientDisruptionCertificationReporter::TransientDisruptionCertificationReporter() = default;
 StatusCode TransientDisruptionCertificationReporter::initialize(const ReportConfiguration&) { return StatusCode::OK; }
@@ -66,22 +124,3 @@ bool FailoverTransientMetricsCollector::collectSample(const ControlCommands&) { 
 FailoverEventMetrics FailoverTransientMetricsCollector::endCollection(const ControlCommands&) { return {}; }
 
 } // namespace ap
-
-namespace autopilot {
-
-SensorAnomalyDetectionEngine::SensorAnomalyDetectionEngine() = default;
-void SensorAnomalyDetectionEngine::trainModels(const std::shared_ptr<ap::Sensor>&, const std::vector<double>&) {}
-SensorAnomalyDetectionEngine::AnomalyResult SensorAnomalyDetectionEngine::detectAnomaly(const std::shared_ptr<ap::Sensor>&, const std::vector<std::shared_ptr<ap::Sensor>>&) { return {}; }
-std::string SensorAnomalyDetectionEngine::generateAnomalyReport() const { return ""; }
-
-MultiSensorCorrelationFramework::MultiSensorCorrelationFramework() = default;
-void MultiSensorCorrelationFramework::addExpectedRelationship(const ExpectedRelationship&) {}
-MultiSensorCorrelationFramework::CorrelationResult MultiSensorCorrelationFramework::analyzeSensorPair(const std::shared_ptr<ap::Sensor>&, const std::shared_ptr<ap::Sensor>&, const std::vector<std::shared_ptr<ap::Sensor>>&) { return {}; }
-std::string MultiSensorCorrelationFramework::generateCorrelationReport() const { return ""; }
-
-CrossSensorReasonablenessValidator::CrossSensorReasonablenessValidator() = default;
-void CrossSensorReasonablenessValidator::setPhysicsRelationshipEnabled(PhysicsRelationship, bool) {}
-CrossSensorReasonablenessValidator::ValidationResult CrossSensorReasonablenessValidator::validateCrossSensorConsistency(const std::vector<std::shared_ptr<ap::Sensor>>&, ap::FlightPhase) { return {}; }
-std::string CrossSensorReasonablenessValidator::generateValidationReport() const { return ""; }
-
-} // namespace autopilot

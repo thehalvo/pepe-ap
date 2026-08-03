@@ -19,30 +19,30 @@ public:
 
     HardwareType get_hardware_type() const { return hardware_type_; }
 
-protected:
-    HardwareType hardware_type_ = HardwareType::GENERIC;
-    
     virtual HALResult initialize() = 0;
     virtual HALResult shutdown() = 0;
     virtual HALResult reset() = 0;
-    
+
     virtual HALState get_state() const = 0;
     virtual HardwarePlatform get_platform() const = 0;
     virtual BoardType get_board_type() const = 0;
     virtual HardwareVersion get_hardware_version() const = 0;
     virtual HardwareCapabilities get_capabilities() const = 0;
-    
+
     virtual HALResult perform_self_test() = 0;
     virtual HALResult get_last_error() const = 0;
     virtual std::string get_error_description() const = 0;
-    
+
     virtual bool is_initialized() const {
         return get_state() == HALState::READY || get_state() == HALState::ACTIVE;
     }
-    
+
     virtual bool is_error() const {
         return get_state() == HALState::ERROR || get_state() == HALState::FAULT;
     }
+
+protected:
+    HardwareType hardware_type_ = HardwareType::GENERIC;
 };
 
 class HALFactory {

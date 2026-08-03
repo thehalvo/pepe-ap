@@ -180,7 +180,7 @@ StatusCode RadioAltimeterDriver::read() {
 
 bool RadioAltimeterDriver::isValid() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    return valid_ && initialized_ && current_data_.data_valid;
+    return valid_ && initialized_;
 }
 
 std::string RadioAltimeterDriver::getName() const {
@@ -217,7 +217,7 @@ bool RadioAltimeterDriver::isAtDecisionHeight(Feet decision_height) const {
     if (!current_data_.data_valid || !current_data_.in_valid_range) {
         return false;
     }
-    return current_data_.filtered_altitude_ft <= decision_height;
+    return current_data_.radio_altitude_ft <= decision_height;
 }
 
 bool RadioAltimeterDriver::getGroundProximityWarning() const {
@@ -559,15 +559,40 @@ bool RadioAltimeterDriver::readUnit(uint8_t unit_id, ComputedRadioAltData& data)
         return true;
     }
 
-    uint32_t raw_word = 0;
-    auto result = interface->read_word(raw_word);
-    if (result != autopilot::hal::HALResult::SUCCESS) {
-        return false;
+    bool altitude_updated = false;
+    bool rate_updated = false;
+    constexpr size_t MAX_WORDS_PER_UPDATE = 8;
+
+    for (size_t word_index = 0; word_index < MAX_WORDS_PER_UPDATE; ++word_index) {
+        if (!interface->is_data_available()) {
+            break;
+        }
+
+        uint32_t raw_word = 0;
+        auto result = interface->read_word(raw_word);
+        if (result != autopilot::hal::HALResult::SUCCESS) {
+            return false;
+        }
+
+        avionics::ARINC429Word word(raw_word);
+        const uint8_t label = word.getLabel();
+        if (!processARINCWord(word, unit_id)) {
+            continue;
+        }
+
+        if (label == arinc429_labels::RADIO_ALTITUDE_BNR ||
+            label == arinc429_labels::RADIO_ALTITUDE_BCD) {
+            altitude_updated = true;
+        } else if (label == arinc429_labels::RADIO_ALTITUDE_RATE) {
+            rate_updated = true;
+        }
+
+        if (altitude_updated && rate_updated) {
+            break;
+        }
     }
 
-    avionics::ARINC429Word word(raw_word);
-
-    if (!processARINCWord(word, unit_id)) {
+    if (!altitude_updated) {
         return false;
     }
 
@@ -648,8 +673,8 @@ bool RadioAltimeterDriver::decodeRadioAltitudeRate(const avionics::ARINC429Word&
     uint32_t data = word.getData();
 
     int32_t signed_data = static_cast<int32_t>(data);
-    if (signed_data & 0x80000) {
-        signed_data |= 0xFFF00000;
+    if (signed_data & 0x8000) {
+        signed_data |= 0xFFFF0000;
     }
 
     float scale_factor = 8.0f;
@@ -1017,7 +1042,8 @@ void RadioAltimeterDriver::updateKalmanFilter(Feet measurement, double rate_meas
 void RadioAltimeterDriver::checkDecisionHeight() {
     static bool was_above_dh = true;
 
-    bool at_dh = isAtDecisionHeight(decision_height_setting_);
+    bool at_dh = current_data_.data_valid && current_data_.in_valid_range &&
+                 current_data_.radio_altitude_ft <= decision_height_setting_;
 
     if (was_above_dh && at_dh && current_data_.data_valid) {
         performance_.decision_height_alerts++;
@@ -1040,6 +1066,7 @@ void RadioAltimeterDriver::checkGroundProximity() {
             warning_condition = true;
         }
     }
+
 
     if (warning_condition && !current_data_.ground_proximity_warning) {
         performance_.ground_proximity_warnings++;

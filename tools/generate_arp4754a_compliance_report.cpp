@@ -563,7 +563,8 @@ int main(int argc, char* argv[]) {
     }
     
     // Initialize logging
-    ap::Logger::setLogLevel(ap::LogLevel::INFO);
+    ap::Logger::getInstance().setMinLogLevel(ap::LogDestination::CONSOLE,
+                                             ap::LogLevel::INFO);
     
     std::cout << "Generating ARP4754A Compliance Report for: " << system_name << std::endl;
     std::cout << "Design Assurance Level: " << dal_level << std::endl;

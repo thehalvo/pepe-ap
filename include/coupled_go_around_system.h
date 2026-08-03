@@ -283,6 +283,7 @@ private:
     // Control computation
     ControlCommands computeControlCommands(const AircraftState& state);
     avionics::systems::FADECCommand computeFADECCommand(const AircraftState& state);
+    void applyFADECCommand();
     
     // Thrust management
     double computeTargetThrust(const AircraftState& state);

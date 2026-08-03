@@ -180,6 +180,13 @@ public:
     std::string generateComplianceReport() const;
 
 private:
+    StatusCode registerSubsystemUnlocked(const SubsystemAllocation& allocation);
+    StatusCode logSafetyEventUnlocked(const SafetyEvent& event);
+    ComplianceStatus checkComplianceStatusUnlocked() const;
+    ComplianceStatus checkSubsystemComplianceUnlocked(uint32_t subsystem_id) const;
+    SafetyRequirements getSafetyRequirementsUnlocked(uint32_t subsystem_id) const;
+    std::vector<SafetyEvent> getRecentSafetyEventsUnlocked(uint32_t max_events) const;
+
     /**
      * @brief Get subsystem name by ID
      * @param subsystem_id Subsystem identifier
@@ -231,7 +238,8 @@ public:
      * @brief Constructor
      * @param config Aircraft configuration
      */
-    explicit SafetyAllocatedFEP(const AircraftConfiguration& config);
+    explicit SafetyAllocatedFEP(const AircraftConfiguration& config,
+                                WarningSystem* warning_system = nullptr);
     
     ~SafetyAllocatedFEP() override = default;
     
@@ -305,6 +313,7 @@ private:
         const AircraftState& state
     );
     
+    AircraftConfiguration aircraft_config_;
     std::unique_ptr<FlightEnvelopeProtection> base_fep_;
     std::unique_ptr<FEPSafetyAllocationManager> safety_manager_;
     mutable std::mutex mutex_;
@@ -324,7 +333,9 @@ private:
  * @param config Aircraft configuration
  * @return Unique pointer to safety-allocated FEP instance
  */
-std::unique_ptr<SafetyAllocatedFEP> createSafetyAllocatedFEP(const AircraftConfiguration& config);
+std::unique_ptr<SafetyAllocatedFEP> createSafetyAllocatedFEP(
+    const AircraftConfiguration& config,
+    WarningSystem* warning_system = nullptr);
 
 } // namespace ap
 

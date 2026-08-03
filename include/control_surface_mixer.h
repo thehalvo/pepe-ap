@@ -320,6 +320,7 @@ private:
 
     // Previous deflections for rate limiting
     std::map<ControlSurfaceType, Degrees> previous_deflections_;
+    std::map<ControlSurfaceType, bool> has_previous_deflection_;
 
     // Previous timestamp for dt calculation
     TimePoint last_update_time_;

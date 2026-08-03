@@ -101,15 +101,15 @@ struct IssueRecord {
     std::string issue_id;
     std::string title;
     std::string description;
-    IssueCategory category;
-    IssueSeverity severity;
-    IssueStatus status;
+    IssueCategory category = IssueCategory::SOFTWARE_DEFECT;
+    IssueSeverity severity = IssueSeverity::NO_EFFECT;
+    IssueStatus status = IssueStatus::OPEN;
     
     // Traceability
     std::string requirement_id;     ///< Related requirement (if applicable)
     std::string component;          ///< Affected system component
     std::string source_file;        ///< Source file where issue found
-    int source_line;                ///< Line number in source file
+    int source_line = 0;            ///< Line number in source file
     
     // Lifecycle tracking
     std::string found_date;
@@ -126,9 +126,9 @@ struct IssueRecord {
     std::vector<std::string> related_test_cases;
     
     // Certification impact
-    DesignAssuranceLevel dal_impact;
-    bool requires_regression_testing;
-    bool affects_certification_artifacts;
+    DesignAssuranceLevel dal_impact = DesignAssuranceLevel::DAL_D;
+    bool requires_regression_testing = false;
+    bool affects_certification_artifacts = false;
     std::string certification_impact_assessment;
     
     // Action history

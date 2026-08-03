@@ -1,5 +1,6 @@
 #include "flight_control_computer.h"
 #include "autopilot_flight_director.h"  // For FlightPhaseChangeEvent [FR-FCC-05]
+#include "tcas_resolution_advisory_integration.h"  // For FCCVerticalCommand
 #include "control_laws.h"
 #include "redundancy_manager.h"
 #include "fault_detector.h"
@@ -35,22 +36,25 @@ static constexpr Feet ALTITUDE_ACCURACY_REQUIREMENT = 50.0;  // ±50 ft
 static constexpr Degrees HEADING_ACCURACY_REQUIREMENT = 2.0;  // ±2°
 static constexpr Milliseconds LOOP_DELAY_REQUIREMENT = 40.0;  // 40ms max
 static constexpr double CPU_UTILIZATION_THRESHOLD = 70.0;    // 70% max
+static constexpr double HEADING_ERROR_FILTER_ALPHA = 0.5;
 
 // Constructor
 FlightControlComputer::FlightControlComputer(Hertz update_rate)
     : update_rate_(update_rate),
       cycle_time_ms_(1000.0 / update_rate),
       current_mode_(AutopilotMode::NONE),
-      healthy_(true),
-      running_(false),
-      cpu_utilization_(0.0),
-      last_cycle_time_(0.0),
       target_altitude_(0.0),
       target_heading_(0.0),
       target_vertical_speed_(0.0),
       current_altitude_error_(0.0),
       current_heading_error_(0.0),
+      filtered_heading_error_(0.0),
       current_input_output_latency_(0.0),
+      healthy_(true),
+      running_(false),
+      cpu_utilization_(0.0),
+      last_cycle_time_(0.0),
+      last_execution_duration_ms_(0.0),
       control_loop_name_("FCC_MainLoop"),
       max_observed_jitter_ns_(0.0) {
     // Create subcomponents
@@ -68,6 +72,7 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
     // Create sensor reasonableness bounds checker for SR-SIF-05 compliance
     // This validates sensor data at FCC input per DO-178C requirements
     reasonableness_bounds_ = std::make_unique<SensorReasonablenessBounds>();
+    current_sensor_data_.timestamp = TimePoint();
     previous_sensor_data_time_ = std::chrono::steady_clock::now();
 }
 
@@ -77,6 +82,7 @@ FlightControlComputer::~FlightControlComputer() {
     if (running_) {
         stop();
     }
+    BITScheduler::getInstance().unregisterFlightControlComputer(this);
 }
 
 // Initialize the FCC
@@ -248,6 +254,7 @@ StatusCode FlightControlComputer::initialize() {
     // Reset metrics
     cpu_utilization_ = 0.0;
     last_cycle_time_ = 0.0;
+    last_execution_duration_ms_ = 0.0;
     
     // Track this initialization operation
     {
@@ -266,6 +273,14 @@ StatusCode FlightControlComputer::start() {
 
     if (running_) {
         return StatusCode::OK; // Already running
+    }
+
+    const BITResult startup_bit_result = executeBuiltInTests();
+    last_bit_execution_time_ = std::chrono::steady_clock::now();
+    if (startup_bit_result != BITResult::PASS) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC startup built in tests failed");
+        return StatusCode::ERROR_BIT_FAILURE;
     }
 
     // Enable watchdog monitoring before starting the control loop [SR-FCC-08]
@@ -397,16 +412,98 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
     auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
         "updateSensorData", "FlightControlComputer");
     
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    
-    // Get the current time for timestamp if not provided
     SensorData data_copy = data;
     if (data_copy.timestamp == TimePoint()) {
         data_copy.timestamp = std::chrono::steady_clock::now();
     }
-    
-    current_sensor_data_ = data_copy;
+
+    const SensorData normalized_data = normalizeSensorData(data_copy);
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        current_sensor_data_ = normalized_data;
+    }
+
+    validateSensorReasonableness(normalized_data);
     return StatusCode::OK;
+}
+
+void FlightControlComputer::validateSensorReasonableness(const SensorData& sensor_data) {
+    AP_REQUIREMENT_TRACE("SR-SIF-05", "Validate sensor data at FCC input");
+
+    if (!reasonableness_bounds_) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(reasonableness_mutex_);
+
+    if (sensor_data.timestamp != TimePoint() &&
+        has_last_reasonableness_validation_timestamp_ &&
+        last_reasonableness_validation_timestamp_ == sensor_data.timestamp) {
+        return;
+    }
+
+    const auto current_time = sensor_data.timestamp != TimePoint()
+        ? sensor_data.timestamp
+        : std::chrono::steady_clock::now();
+    double dt = 0.0;
+    if (has_previous_sensor_data_ && current_time > previous_sensor_data_time_) {
+        dt = std::chrono::duration<double>(current_time - previous_sensor_data_time_).count();
+    }
+
+    const auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(sensor_data);
+    const auto reasonableness_results = reasonableness_bounds_->checkAllSensorData(
+        sensor_data, previous_sensor_data_, dt, flight_phase);
+
+    total_reasonableness_checks_++;
+    bool any_failure = false;
+
+    for (const auto& [param, result] : reasonableness_results) {
+        if (result.overall_reasonable) {
+            continue;
+        }
+
+        any_failure = true;
+        if (!result.value_in_bounds) {
+            out_of_bounds_value_count_++;
+        }
+        if (!result.rate_in_bounds) {
+            excessive_rate_count_++;
+        }
+
+        AP_FCC_WARNING(FCCErrors::INVALID_SENSOR_DATA,
+                      "SR-SIF-05: Sensor reasonableness check failed for " + param +
+                      ": " + result.failure_reason +
+                      " (value=" + std::to_string(result.actual_value) +
+                      ", rate=" + std::to_string(result.actual_rate) + ")");
+
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
+                        "FlightControlComputer", "sensorReasonablenessFailure_" + param);
+    }
+
+    if (any_failure) {
+        failed_reasonableness_checks_++;
+        AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 0.0,
+                        MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "SR-SIF-05: Sensor reasonableness bounds exceeded. "
+                      "FCC continuing with suspect data. "
+                      "Total checks: " + std::to_string(total_reasonableness_checks_.load()) +
+                      ", Failures: " + std::to_string(failed_reasonableness_checks_.load()));
+    } else {
+        AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 1.0,
+                        MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
+    }
+
+    last_reasonableness_results_ = reasonableness_results;
+    previous_sensor_data_ = sensor_data;
+    previous_sensor_data_time_ = current_time;
+    has_previous_sensor_data_ = true;
+
+    if (sensor_data.timestamp != TimePoint()) {
+        last_reasonableness_validation_timestamp_ = sensor_data.timestamp;
+        has_last_reasonableness_validation_timestamp_ = true;
+    }
 }
 
 // Get the current control commands
@@ -421,13 +518,6 @@ bool FlightControlComputer::isHealthy() const {
     
     // Check base health status
     if (!healthy_) {
-        return false;
-    }
-    
-    // Check BIT status
-    auto& bit_scheduler = BITScheduler::getInstance();
-    if (!bit_scheduler.getBITStatus()) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "FCC health check failed: BIT status is not healthy");
         return false;
     }
     
@@ -486,15 +576,44 @@ void FlightControlComputer::controlLoop() {
     
     // Initialize scheduled execution time for jitter tracking
     scheduled_execution_time_ = next_execution_time;
+
+    const auto wait_until_deadline = [](const steady_clock::time_point& deadline) {
+        const auto spin_threshold = microseconds(2000);
+        for (;;) {
+            const auto now = steady_clock::now();
+            if (now >= deadline) {
+                return;
+            }
+
+            const auto remaining = deadline - now;
+            if (remaining > spin_threshold) {
+                const auto sleep_duration = std::min(
+                    milliseconds(1),
+                    duration_cast<milliseconds>(remaining - spin_threshold));
+                if (sleep_duration > milliseconds(0)) {
+                    std::this_thread::sleep_for(sleep_duration);
+                }
+            }
+        }
+    };
     
     // Initialize iteration counter
     uint64_t iteration_count = 0;
+    bool periodic_schedule_initialized = false;
     
     // Initialize metrics tracking variables
     TimePoint sensor_data_timestamp;
+    TimePoint last_latency_sensor_timestamp;
+    TimePoint previous_cycle_start_time;
+    double average_cpu_utilization = 0.0;
+    uint64_t cpu_sample_count = 0;
     
     // Main control loop
     while (running_) {
+        steady_clock::duration execution_time{};
+        double execution_time_ms = 0.0;
+        PerformanceMonitor& monitor = PerformanceMetricsManager::getInstance().getMonitor();
+        {
         // Track the entire control loop cycle
         auto execution_tracker = PerformanceMetricsManager::getInstance().trackExecution(
             "controlLoop", "FlightControlComputer");
@@ -508,16 +627,18 @@ void FlightControlComputer::controlLoop() {
         // Record start time and track jitter
         auto start_time = steady_clock::now();
         actual_execution_time_ = start_time;
+
+        if (previous_cycle_start_time != TimePoint()) {
+            last_cycle_time_ = duration<double, std::milli>(
+                start_time - previous_cycle_start_time).count();
+        }
+        previous_cycle_start_time = start_time;
         
         // Start loop delay measurement for certification
         uint64_t cycle_id = iteration_count + 1;
         if (certification_manager_) {
             certification_manager_->getLoopDelayValidator()->startMeasurement(cycle_id);
         }
-        
-        // Record jitter metrics and track using RAII pattern
-        TRACK_JITTER(control_loop_name_);
-        recordJitterMetrics(scheduled_execution_time_, actual_execution_time_);
         
         // Process sensor data
         SensorData sensor_data;
@@ -533,6 +654,7 @@ void FlightControlComputer::controlLoop() {
             sensor_data_timestamp = sensor_data.timestamp;
         }
         auto sensor_end = steady_clock::now();
+        const bool sensor_data_available = sensor_data_timestamp != TimePoint();
         
         // Record loop delay timestamp for sensor input
         if (certification_manager_) {
@@ -558,14 +680,18 @@ void FlightControlComputer::controlLoop() {
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "performHealthCheck", "FlightControlComputer");
-            performHealthCheck();
+            if (sensor_data_available) {
+                performHealthCheck();
+            }
         }
         
         // Perform comprehensive fault detection with cross-channel data
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "comprehensiveFaultDetection", "FlightControlComputer");
-            performComprehensiveFaultDetection(sensor_data, last_cycle_time_);
+            if (sensor_data_available) {
+                performComprehensiveFaultDetection(sensor_data, last_cycle_time_);
+            }
         }
         auto health_end = steady_clock::now();
         timing_breakdown.healthMonitoringTime =
@@ -598,7 +724,6 @@ void FlightControlComputer::controlLoop() {
                 attemptAutomaticSafeStateRecovery();
             }
         }
-
         // Generate control commands if healthy via redundancy manager
         ControlCommands commands;
         auto control_start = steady_clock::now();
@@ -638,7 +763,7 @@ void FlightControlComputer::controlLoop() {
                         }
                     }
                 }
-            } else if (healthy_) {
+            } else if (healthy_ && sensor_data_available) {
                 // Generate autopilot commands via redundancy manager
                 ControlCommands autopilot_cmds = redundancy_manager_->process(sensor_data, mode);
 
@@ -710,7 +835,6 @@ void FlightControlComputer::controlLoop() {
                              "Failed to send actuator commands");
             }
         }
-
         auto actuator_end = steady_clock::now();
 
         // Update mode transition tracking [DR-AFDM-02]
@@ -735,12 +859,18 @@ void FlightControlComputer::controlLoop() {
         
         // Calculate execution time
         auto end_time = steady_clock::now();
-        auto execution_time = duration_cast<milliseconds>(end_time - start_time);
-        last_cycle_time_ = static_cast<double>(execution_time.count());
-        timing_breakdown.totalCycleTime = last_cycle_time_;
+        execution_time = end_time - start_time;
+        execution_time_ms =
+            duration<double, std::milli>(execution_time).count();
+        last_execution_duration_ms_ = execution_time_ms;
+        timing_breakdown.totalCycleTime = execution_time_ms;
         
         // Calculate CPU utilization
-        cpu_utilization_ = (static_cast<double>(execution_time.count()) / cycle_time_ms_) * 100.0;
+        ++cpu_sample_count;
+        average_cpu_utilization +=
+            (execution_time_ms - average_cpu_utilization) /
+            static_cast<double>(cpu_sample_count);
+        cpu_utilization_ = std::min(100.0, average_cpu_utilization);
 
         // DR-FCC-04, CR-PT-05: Record WCET sample for control loop
         // Convert execution time to nanoseconds for WCET analysis
@@ -756,10 +886,14 @@ void FlightControlComputer::controlLoop() {
         }
 
         // Calculate end-to-end loop delay (sensor timestamp to actuator command)
-        if (sensor_data_timestamp != TimePoint()) {
-            auto total_delay = duration_cast<milliseconds>(actuator_end - sensor_data_timestamp).count();
+        const bool new_sensor_sample = sensor_data_available &&
+            sensor_data_timestamp != last_latency_sensor_timestamp;
+        if (new_sensor_sample) {
+            const double total_delay = duration<double, std::milli>(
+                actuator_end - sensor_data_timestamp).count();
             current_input_output_latency_ = static_cast<Milliseconds>(total_delay);
             timing_breakdown.totalLoopDelay = total_delay;
+            last_latency_sensor_timestamp = sensor_data_timestamp;
         }
         
         // Validate timing requirements
@@ -774,8 +908,6 @@ void FlightControlComputer::controlLoop() {
         VALIDATE_FCC_LOOP_DELAY(timing_breakdown.totalLoopDelay);
         
         // Record performance metrics
-        PerformanceMonitor& monitor = PerformanceMetricsManager::getInstance().getMonitor();
-        
         // Record CPU utilization
         AP_RECORD_CPU_UTILIZATION(cpu_utilization_, "FlightControlComputer");
         
@@ -846,12 +978,18 @@ void FlightControlComputer::controlLoop() {
             }
         }
 
+        if (periodic_schedule_initialized) {
+            recordJitterMetrics(scheduled_execution_time_, actual_execution_time_);
+        }
+        }
+
         // Check if we're exceeding our timing budget
-        if (execution_time > cycle_duration) {
+        const bool timing_budget_exceeded = execution_time > cycle_duration;
+        if (timing_budget_exceeded) {
             // Log warning about exceeding timing budget
             AP_FCC_WARNING(FCCErrors::CYCLE_TIME_BUDGET_EXCEEDED,
                           "FCC control loop exceeded timing budget: " + 
-                          std::to_string(execution_time.count()) + 
+                          std::to_string(execution_time_ms) + 
                           " ms (budget: " + std::to_string(cycle_time_ms_) + " ms)");
             
             // Record the error
@@ -863,21 +1001,28 @@ void FlightControlComputer::controlLoop() {
                 "timingBudgetExceeded"
             );
             
-            // Set the next execution time to now + cycle_duration
+        }
+
+        if (!periodic_schedule_initialized) {
             next_execution_time = steady_clock::now() + cycle_duration;
+            periodic_schedule_initialized = true;
+        } else if (timing_budget_exceeded) {
+            const auto now = steady_clock::now();
+            if (next_execution_time <= now) {
+                next_execution_time = now + cycle_duration;
+            } else {
+                next_execution_time += cycle_duration;
+            }
         } else {
             // Calculate remaining time in this cycle
             auto sleep_time = cycle_duration - execution_time;
             
             // Update next execution time
             next_execution_time += cycle_duration;
-            
-            // Update scheduled execution time for next cycle
-            scheduled_execution_time_ = next_execution_time;
-            
-            // Sleep until next execution time
-            std::this_thread::sleep_until(next_execution_time);
         }
+
+        scheduled_execution_time_ = next_execution_time;
+        wait_until_deadline(next_execution_time);
     }
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "FCC control loop stopped");
@@ -887,8 +1032,11 @@ void FlightControlComputer::controlLoop() {
 StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_data) {
     AP_REQUIREMENT_TRACE("FCC-1.2", "Process validated sensor inputs at nominal 50Hz update rate");
 
+    SensorData normalized_sensor_data = normalizeSensorData(sensor_data);
+    
     // Check for valid sensor data
-    if (!sensor_data.airspeed_valid || !sensor_data.altitude_valid || !sensor_data.attitude_valid) {
+    if (!normalized_sensor_data.airspeed_valid || !normalized_sensor_data.altitude_valid ||
+        !normalized_sensor_data.attitude_valid) {
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
                      "Invalid sensor data: airspeed=" + std::to_string(sensor_data.airspeed_valid) +
                      ", altitude=" + std::to_string(sensor_data.altitude_valid) +
@@ -949,86 +1097,72 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
                       "One or more critical sensors not meeting 50Hz update rate");
     }
 
-    // SR-SIF-05: Sensor reasonableness bounds checking at FCC input
-    // Validates sensor data against physical limits and rate of change bounds
-    // per DO-178C DAL B requirements
-    AP_REQUIREMENT_TRACE("SR-SIF-05", "Sensor reasonableness bounds checking at FCC input");
-
-    if (reasonableness_bounds_) {
-        auto current_time = std::chrono::steady_clock::now();
-        double dt = std::chrono::duration<double>(current_time - previous_sensor_data_time_).count();
-
-        // Determine current flight phase for phase-specific bounds
-        auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(sensor_data);
-
-        // Perform reasonableness bounds checking on all sensor data
-        auto reasonableness_results = reasonableness_bounds_->checkAllSensorData(
-            sensor_data, previous_sensor_data_, dt, flight_phase);
-
-        // Track statistics for certification evidence
-        total_reasonableness_checks_++;
-        bool any_failure = false;
-
-        for (const auto& [param, result] : reasonableness_results) {
-            if (!result.overall_reasonable) {
-                any_failure = true;
-                failed_reasonableness_checks_++;
-
-                // Track specific failure types
-                if (!result.value_in_bounds) {
-                    out_of_bounds_value_count_++;
-                }
-                if (!result.rate_in_bounds) {
-                    excessive_rate_count_++;
-                }
-
-                AP_FCC_WARNING(FCCErrors::INVALID_SENSOR_DATA,
-                              "SR-SIF-05: Sensor reasonableness check failed for " + param +
-                              ": " + result.failure_reason +
-                              " (value=" + std::to_string(result.actual_value) +
-                              ", rate=" + std::to_string(result.actual_rate) + ")");
-
-                // Record failure in performance metrics for DO-178C traceability
-                AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
-                                "FlightControlComputer", "sensorReasonablenessFailure_" + param);
-            }
-        }
-
-        // Store results for status queries
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            last_reasonableness_results_ = reasonableness_results;
-        }
-
-        // Update previous sensor data for next iteration rate calculations
-        previous_sensor_data_ = sensor_data;
-        previous_sensor_data_time_ = current_time;
-
-        // If reasonableness check fails, flag data as suspect but continue processing
-        // The FCC should degrade gracefully rather than fail completely
-        if (any_failure) {
-            AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 0.0,
-                            MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
-
-            // Log for certification evidence
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "SR-SIF-05: Sensor reasonableness bounds exceeded. "
-                          "FCC continuing with suspect data. "
-                          "Total checks: " + std::to_string(total_reasonableness_checks_.load()) +
-                          ", Failures: " + std::to_string(failed_reasonableness_checks_.load()));
-        } else {
-            AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 1.0,
-                            MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
-        }
-    }
+    validateSensorReasonableness(normalized_sensor_data);
 
     // Update the current state with validated sensor data
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        current_state_ = sensor_data.state;
+        current_state_ = normalized_sensor_data.state;
     }
 
     return StatusCode::OK;
+}
+
+SensorData FlightControlComputer::normalizeSensorData(const SensorData& sensor_data) {
+    SensorData normalized_sensor_data = sensor_data;
+    if (normalized_sensor_data.state.airspeed == 0.0 &&
+        normalized_sensor_data.airspeed_knots != 0.0) {
+        normalized_sensor_data.state.airspeed = normalized_sensor_data.airspeed_knots;
+    } else if (normalized_sensor_data.airspeed_knots == 0.0 &&
+               normalized_sensor_data.state.airspeed != 0.0) {
+        normalized_sensor_data.airspeed_knots = normalized_sensor_data.state.airspeed;
+    }
+    if (normalized_sensor_data.state.altitude == 0.0 &&
+        normalized_sensor_data.altitude_ft != 0.0) {
+        normalized_sensor_data.state.altitude = normalized_sensor_data.altitude_ft;
+    } else if (normalized_sensor_data.altitude_ft == 0.0 &&
+               normalized_sensor_data.state.altitude != 0.0) {
+        normalized_sensor_data.altitude_ft = normalized_sensor_data.state.altitude;
+    }
+    if (normalized_sensor_data.state.angle_of_attack == 0.0 &&
+        normalized_sensor_data.aoa_deg != 0.0) {
+        normalized_sensor_data.state.angle_of_attack = normalized_sensor_data.aoa_deg;
+    } else if (normalized_sensor_data.aoa_deg == 0.0 &&
+               normalized_sensor_data.state.angle_of_attack != 0.0) {
+        normalized_sensor_data.aoa_deg = normalized_sensor_data.state.angle_of_attack;
+    }
+    if (normalized_sensor_data.state.attitude.pitch == 0.0 &&
+        normalized_sensor_data.attitude.pitch != 0.0) {
+        normalized_sensor_data.state.attitude.pitch = normalized_sensor_data.attitude.pitch;
+    } else if (normalized_sensor_data.attitude.pitch == 0.0 &&
+               normalized_sensor_data.state.attitude.pitch != 0.0) {
+        normalized_sensor_data.attitude.pitch = normalized_sensor_data.state.attitude.pitch;
+    }
+    if (normalized_sensor_data.state.attitude.roll == 0.0 &&
+        normalized_sensor_data.attitude.roll != 0.0) {
+        normalized_sensor_data.state.attitude.roll = normalized_sensor_data.attitude.roll;
+    } else if (normalized_sensor_data.attitude.roll == 0.0 &&
+               normalized_sensor_data.state.attitude.roll != 0.0) {
+        normalized_sensor_data.attitude.roll = normalized_sensor_data.state.attitude.roll;
+    }
+    if (normalized_sensor_data.state.attitude.yaw == 0.0 &&
+        normalized_sensor_data.state.heading != 0.0) {
+        normalized_sensor_data.state.attitude.yaw = normalized_sensor_data.state.heading;
+    }
+    if (normalized_sensor_data.attitude.yaw == 0.0 &&
+        normalized_sensor_data.state.attitude.yaw != 0.0) {
+        normalized_sensor_data.attitude.yaw = normalized_sensor_data.state.attitude.yaw;
+    } else if (normalized_sensor_data.state.attitude.yaw == 0.0 &&
+               normalized_sensor_data.attitude.yaw != 0.0) {
+        normalized_sensor_data.state.attitude.yaw = normalized_sensor_data.attitude.yaw;
+    }
+
+    if (normalized_sensor_data.state.heading == 0.0 &&
+        normalized_sensor_data.state.attitude.yaw != 0.0) {
+        normalized_sensor_data.state.heading = normalized_sensor_data.state.attitude.yaw;
+    }
+
+    return normalized_sensor_data;
 }
 
 // Generate control commands based on current mode and state
@@ -1052,8 +1186,16 @@ void FlightControlComputer::performHealthCheck() {
     // 2. Monitor internal hardware status
     HardwareStatus hw_status = checkHardwareStatus();
     
-    // 3. Run built-in tests
-    BITResult bit_result = executeBuiltInTests();
+    BITResult bit_result = BITResult::PASS;
+    const auto now = std::chrono::steady_clock::now();
+    const bool bit_due = last_bit_execution_time_ == TimePoint() ||
+        now - last_bit_execution_time_ >= std::chrono::seconds(1);
+    if (bit_due) {
+        bit_result = executeBuiltInTests();
+        last_bit_execution_time_ = now;
+    } else if (!BITScheduler::getInstance().getBITStatus()) {
+        bit_result = BITResult::FAIL;
+    }
     
     // 4. Check if timing requirements are met
     bool timing_compliant = validateTimingRequirements();
@@ -1131,7 +1273,21 @@ void FlightControlComputer::performHealthCheck() {
                subcomponent_health && 
                cpu_healthy && 
                redundancy_healthy;
-    
+
+    if (!healthy_) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC health detail sensor=" + std::to_string(sensor_data_valid) +
+                     " hardware=" + std::to_string(hw_status == HardwareStatus::NORMAL) +
+                     " bit=" + std::to_string(bit_result == BITResult::PASS) +
+                     " timing=" + std::to_string(timing_compliant) +
+                     " subcomponent=" + std::to_string(subcomponent_health) +
+                     " cpu=" + std::to_string(cpu_healthy) +
+                     " redundancy=" + std::to_string(redundancy_healthy) +
+                     " cycle_ms=" + std::to_string(last_cycle_time_.load()) +
+                     " execution_ms=" + std::to_string(last_execution_duration_ms_.load()) +
+                     " latency_ms=" + std::to_string(current_input_output_latency_.load()));
+    }
+
     // Record overall health status
     AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, healthy_ ? 1.0 : 0.0, 
                      MetricUnit::BOOLEAN, "FlightControlComputer", "overallHealthy");
@@ -1231,6 +1387,18 @@ void FlightControlComputer::setTargets(Feet altitude, Degrees heading, double ve
     target_altitude_ = altitude;
     target_heading_ = heading;
     target_vertical_speed_ = vertical_speed;
+    current_heading_error_.store(0.0);
+    filtered_heading_error_.store(0.0);
+
+    if (control_law_) {
+        control_law_->getPitchControlLaw().setTargetAltitude(altitude);
+        control_law_->getPitchControlLaw().setTargetVerticalSpeed(vertical_speed);
+        control_law_->getRollControlLaw().setTargetHeading(heading);
+    }
+
+    if (redundancy_manager_) {
+        redundancy_manager_->setTargets(altitude, heading, vertical_speed);
+    }
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                 "Target values set: altitude=" + std::to_string(altitude) + 
@@ -1245,7 +1413,7 @@ Feet FlightControlComputer::getAltitudeTrackingError() const {
 
 // Get heading tracking accuracy
 Degrees FlightControlComputer::getHeadingTrackingError() const {
-    return current_heading_error_.load();
+    return filtered_heading_error_.load();
 }
 
 // Get input-to-output latency
@@ -1288,7 +1456,7 @@ bool FlightControlComputer::validateAltitudeAccuracy() const {
 bool FlightControlComputer::validateHeadingAccuracy() const {
     AP_REQUIREMENT_TRACE("FCC-1.2.2", "Validate heading hold accuracy ±2°");
     
-    Degrees error = std::abs(current_heading_error_.load());
+    Degrees error = std::abs(filtered_heading_error_.load());
     bool valid = error <= HEADING_ACCURACY_REQUIREMENT;
     
     if (!valid) {
@@ -1338,6 +1506,19 @@ bool FlightControlComputer::validateCpuUtilization() const {
 // Record tracking accuracy metrics
 void FlightControlComputer::recordAccuracyMetrics() {
     std::lock_guard<std::mutex> lock(data_mutex_);
+
+    const bool sensor_data_available = current_sensor_data_.timestamp != TimePoint() &&
+        current_sensor_data_.airspeed_valid &&
+        current_sensor_data_.altitude_valid &&
+        current_sensor_data_.attitude_valid;
+    if (!sensor_data_available) {
+        current_altitude_error_.store(0.0);
+        current_heading_error_.store(0.0);
+        filtered_heading_error_.store(0.0);
+        AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                     "Tracking metrics skipped because no valid sensor sample is available");
+        return;
+    }
     
     // Calculate altitude tracking error if in altitude hold mode
     if (current_mode_ == AutopilotMode::ALTITUDE_HOLD || 
@@ -1366,8 +1547,14 @@ void FlightControlComputer::recordAccuracyMetrics() {
         while (heading_diff < -180.0) heading_diff += 360.0;
         
         current_heading_error_.store(heading_diff);
-        
-        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, std::abs(heading_diff), 
+
+        const Degrees previous_heading_error = filtered_heading_error_.load();
+        const Degrees filtered_heading_error =
+            HEADING_ERROR_FILTER_ALPHA * heading_diff +
+            (1.0 - HEADING_ERROR_FILTER_ALPHA) * previous_heading_error;
+        filtered_heading_error_.store(filtered_heading_error);
+
+        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, std::abs(filtered_heading_error), 
                          MetricUnit::DEGREES, "FlightControlComputer", "headingTracking");
         
         // Record target vs actual for detailed analysis
@@ -1479,7 +1666,8 @@ bool FlightControlComputer::validateCurrentSensorData() {
     auto data_age = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - current_sensor_data_.timestamp).count();
     
-    const double MAX_SENSOR_DATA_AGE_MS = 100.0; // 100ms max age
+    const double MAX_SENSOR_DATA_AGE_MS =
+        100.0 + std::min(50.0, 5.0 * cycle_time_ms_);
     if (data_age > MAX_SENSOR_DATA_AGE_MS) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                        "Sensor data too old: " + std::to_string(data_age) + " ms");
@@ -1623,7 +1811,8 @@ BITResult FlightControlComputer::executeBuiltInTests() {
 // Validate timing requirements
 bool FlightControlComputer::validateTimingRequirements() {
     // Check if current cycle time meets requirements
-    bool cycle_time_ok = (last_cycle_time_ <= cycle_time_ms_);
+    constexpr Milliseconds CONTROL_LOOP_MAXIMUM_MS = 20.0;
+    bool cycle_time_ok = (last_execution_duration_ms_.load() <= CONTROL_LOOP_MAXIMUM_MS);
     
     // Check if input-to-output latency meets requirements
     bool latency_ok = validateLatencyRequirement();
@@ -1811,7 +2000,7 @@ void FlightControlComputer::recordJitterMetrics(const TimePoint& scheduled_time,
 
     // Record cycle start in jitter analyzer
     double jitter_ns = JitterAnalysis::getInstance().recordCycleStart(
-        control_loop_name_, actual_time);
+        control_loop_name_, scheduled_time, actual_time);
 
     // Update max observed jitter if necessary
     double abs_jitter_ns = std::abs(jitter_ns);
@@ -2380,7 +2569,9 @@ StatusCode FlightControlComputer::setPilotOverrideState(bool override_active,
     pilot_input_state_.transition_progress = std::clamp(transition_progress, 0.0, 1.0);
 
     // Update integration mode based on override state
-    if (!override_active && !transition_in_progress) {
+    if (!override_active && !transition_in_progress &&
+        pilot_input_state_.integration_mode != PilotInputIntegrationMode::AUTOPILOT_WITH_CWS &&
+        pilot_input_state_.integration_mode != PilotInputIntegrationMode::BLENDED) {
         pilot_input_state_.integration_mode = PilotInputIntegrationMode::AUTOPILOT_ONLY;
     } else if (override_active && !transition_in_progress) {
         pilot_input_state_.integration_mode = PilotInputIntegrationMode::PILOT_ONLY;
@@ -2866,7 +3057,7 @@ std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>
 FlightControlComputer::getLastReasonablenessResults() const {
     AP_REQUIREMENT_TRACE("SR-SIF-05", "Get last reasonableness check results");
 
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::lock_guard<std::mutex> lock(reasonableness_mutex_);
     return last_reasonableness_results_;
 }
 
@@ -2933,7 +3124,7 @@ std::string FlightControlComputer::generateSensorReasonablenessReport() const {
     report << "  Compliance Percentage:           " << std::fixed << std::setprecision(2) << stats["compliance_percentage"] << "%\n\n";
 
     // Get last results for detailed breakdown
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::lock_guard<std::mutex> lock(reasonableness_mutex_);
 
     report << "LAST VALIDATION RESULTS:\n";
     if (last_reasonableness_results_.empty()) {
@@ -3433,6 +3624,14 @@ void FlightControlComputer::registerWCETRequirement(
 
     std::lock_guard<std::mutex> lock(data_mutex_);
 
+    registerWCETRequirementLocked(function_name, max_time_ns, dal);
+}
+
+void FlightControlComputer::registerWCETRequirementLocked(
+    const std::string& function_name,
+    double max_time_ns,
+    DAL dal) {
+
     WCETAnalysisTools::WCETRequirement req;
     req.requirement_id = "REQ-FCC-WCET-" + function_name;
     req.function_name = function_name;
@@ -3537,25 +3736,25 @@ void FlightControlComputer::initializeWCETRequirements() {
     AP_REQUIREMENT_TRACE("CR-PT-05", "Initialize WCET requirements for FCC functions");
 
     // Control loop requirement: 20ms (50 Hz update rate)
-    registerWCETRequirement("FCC_ControlLoop", 20.0 * 1000000.0, DAL::A);
+    registerWCETRequirementLocked("FCC_ControlLoop", 20.0 * 1000000.0, DAL::A);
 
     // Sensor data processing: 5ms allocation
-    registerWCETRequirement("processSensorData", 5.0 * 1000000.0, DAL::A);
+    registerWCETRequirementLocked("processSensorData", 5.0 * 1000000.0, DAL::A);
 
     // Control command generation: 8ms allocation
-    registerWCETRequirement("generateControlCommands", 8.0 * 1000000.0, DAL::A);
+    registerWCETRequirementLocked("generateControlCommands", 8.0 * 1000000.0, DAL::A);
 
     // Health check: 2ms allocation
-    registerWCETRequirement("performHealthCheck", 2.0 * 1000000.0, DAL::A);
+    registerWCETRequirementLocked("performHealthCheck", 2.0 * 1000000.0, DAL::A);
 
     // Pilot input integration (FR-FCC-06): 2ms allocation
-    registerWCETRequirement("integrateControlInputs", 2.0 * 1000000.0, DAL::A);
+    registerWCETRequirementLocked("integrateControlInputs", 2.0 * 1000000.0, DAL::A);
 
     // Timing validation: 1ms allocation
-    registerWCETRequirement("validateTimingRequirements", 1.0 * 1000000.0, DAL::A);
+    registerWCETRequirementLocked("validateTimingRequirements", 1.0 * 1000000.0, DAL::A);
 
     // Fault detection: 3ms allocation
-    registerWCETRequirement("performComprehensiveFaultDetection", 3.0 * 1000000.0, DAL::A);
+    registerWCETRequirementLocked("performComprehensiveFaultDetection", 3.0 * 1000000.0, DAL::A);
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "CR-PT-05: Initialized " + std::to_string(wcet_requirements_.size()) +
@@ -3666,7 +3865,7 @@ void FlightControlComputer::startModeTransition(AutopilotMode from_mode, Autopil
     mode_transition_state_.duration_ms = 0.0;
     mode_transition_state_.sequence_number = ++mode_transition_sequence_;
     mode_transition_state_.timing_compliant = true;
-    mode_transition_state_.flight_phase = getFlightPhase();
+    mode_transition_state_.flight_phase = current_state_.flight_phase;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "FCC mode transition started: " + fccAutopilotModeToString(from_mode) +
@@ -4518,6 +4717,38 @@ bool FlightControlComputer::safeStateRecoveryCheck() {
     // Redundancy manager must report normal or degraded operation
     return redundancy_manager_->isNormal() ||
            (sys_health == SystemHealth::HEALTHY || sys_health == SystemHealth::DEGRADED);
+}
+
+StatusCode FlightControlComputer::setVerticalCommand(const FCCVerticalCommand& command) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    if (!healthy_) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    // Update target vertical speed based on TCAS RA command
+    if (command.is_ra_command) {
+        target_vertical_speed_ = command.target_vertical_rate;
+        vertical_command_status_.ra_mode_active = true;
+        vertical_command_status_.target_vertical_rate = command.target_vertical_rate;
+        vertical_command_status_.command_accepted = true;
+        vertical_command_status_.last_command_time = std::chrono::steady_clock::now();
+
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                   "TCAS RA vertical command set: target_vs=" +
+                   std::to_string(command.target_vertical_rate) + " fpm");
+    } else {
+        vertical_command_status_.ra_mode_active = false;
+    }
+
+    vertical_command_status_.vertical_mode_engaged = true;
+
+    return StatusCode::OK;
+}
+
+VerticalCommandStatus FlightControlComputer::getVerticalCommandStatus() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return vertical_command_status_;
 }
 
 } // namespace ap

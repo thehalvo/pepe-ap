@@ -575,7 +575,8 @@ void SensorFaultInjectionEngine::generateDO178CEvidence(const std::string& outpu
     Json::Value root;
     root["test_framework"] = "Sensor Fault Injection Framework";
     root["version"] = "1.0";
-    root["timestamp"] = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    root["timestamp"] = static_cast<Json::Int64>(
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
 
     // Test coverage
     Json::Value coverage;

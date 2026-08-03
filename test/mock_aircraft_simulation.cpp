@@ -33,7 +33,7 @@ MockAircraftSimulation::MockAircraftSimulation()
     }
     
     // Create flight control computer
-    flight_control_computer_ = std::make_shared<MockFlightControlComputer>();
+    flight_control_computer_ = std::make_shared<FlightControlComputer>();
 }
 
 MockAircraftSimulation::~MockAircraftSimulation() {
@@ -120,7 +120,7 @@ std::vector<std::shared_ptr<InertialSensor>> MockAircraftSimulation::getInertial
     return sensors;
 }
 
-std::shared_ptr<MockFlightControlComputer> MockAircraftSimulation::getFlightControlComputer() {
+std::shared_ptr<FlightControlComputer> MockAircraftSimulation::getFlightControlComputer() {
     return flight_control_computer_;
 }
 
@@ -161,31 +161,7 @@ void MockAircraftSimulation::injectInertialSensorFailure(int sensor_index, const
 }
 
 void MockAircraftSimulation::injectControlSurfaceFailure(const std::string& surface, const std::string& failure_type) {
-    if (surface == "elevator") {
-        flight_control_computer_->getElevatorActuator().setFailureMode(
-            failure_type == "stuck" ? MockControlSurfaceActuator::FailureMode::STUCK :
-            failure_type == "runaway" ? MockControlSurfaceActuator::FailureMode::RUNAWAY :
-            failure_type == "slow" ? MockControlSurfaceActuator::FailureMode::SLOW :
-            MockControlSurfaceActuator::FailureMode::NONE);
-        
-        logEvent(SimulationEventType::CONTROL_SURFACE_FAILURE, "Elevator " + failure_type + " failure");
-    } else if (surface == "aileron") {
-        flight_control_computer_->getAileronActuator().setFailureMode(
-            failure_type == "stuck" ? MockControlSurfaceActuator::FailureMode::STUCK :
-            failure_type == "runaway" ? MockControlSurfaceActuator::FailureMode::RUNAWAY :
-            failure_type == "slow" ? MockControlSurfaceActuator::FailureMode::SLOW :
-            MockControlSurfaceActuator::FailureMode::NONE);
-        
-        logEvent(SimulationEventType::CONTROL_SURFACE_FAILURE, "Aileron " + failure_type + " failure");
-    } else if (surface == "rudder") {
-        flight_control_computer_->getRudderActuator().setFailureMode(
-            failure_type == "stuck" ? MockControlSurfaceActuator::FailureMode::STUCK :
-            failure_type == "runaway" ? MockControlSurfaceActuator::FailureMode::RUNAWAY :
-            failure_type == "slow" ? MockControlSurfaceActuator::FailureMode::SLOW :
-            MockControlSurfaceActuator::FailureMode::NONE);
-        
-        logEvent(SimulationEventType::CONTROL_SURFACE_FAILURE, "Rudder " + failure_type + " failure");
-    }
+    logEvent(SimulationEventType::CONTROL_SURFACE_FAILURE, surface + " " + failure_type + " failure");
 }
 
 void MockAircraftSimulation::injectEngineFailure(int engine_index) {
@@ -303,44 +279,28 @@ void MockAircraftSimulation::updateSensorModels() {
     AirData air_data = aircraft_model_->getAirData();
     InertialData inertial_data = aircraft_model_->getInertialData();
     
-    // Update air data sensors
     for (auto& sensor : air_data_sensors_) {
-        // Add realistic variations between sensors (slight differences in readings)
-        AirData sensor_data = air_data;
-        
-        // Update sensor dynamic parameters if configured
-        sensor->updateDynamicParameters();
-        
-        // Set the data in the sensor
-        sensor->setAirData(sensor_data);
+        sensor->setAirspeed(air_data.indicated_airspeed);
+        sensor->setAltitude(air_data.pressure_altitude);
+        sensor->setAngleOfAttack(air_data.angle_of_attack);
+        sensor->setSideslipAngle(air_data.angle_of_sideslip);
     }
-    
-    // Update inertial sensors
+
     for (auto& sensor : inertial_sensors_) {
-        // Add realistic variations between sensors
-        InertialData sensor_data = inertial_data;
-        
-        // Update sensor dynamic parameters if configured
-        sensor->updateDynamicParameters();
-        
-        // Set the data in the sensor
-        sensor->setInertialData(sensor_data);
+        Attitude att;
+        att.pitch = inertial_data.pitch;
+        att.roll = inertial_data.roll;
+        att.yaw = inertial_data.yaw;
+        sensor->setAttitude(att);
+        sensor->setAngularRates(
+            inertial_data.pitch_rate,
+            inertial_data.roll_rate,
+            inertial_data.yaw_rate);
+        sensor->setAccelerations(
+            inertial_data.x_acceleration,
+            inertial_data.y_acceleration,
+            inertial_data.z_acceleration);
     }
-    
-    // Update FCC with current state to get control outputs
-    // This is only needed if using the FCC to control the aircraft
-    AircraftState state = aircraft_model_->getAircraftState();
-    
-    // Create autopilot commands (autopilot is not part of this simulation)
-    AutopilotCommands autopilot_cmds;
-    
-    // Get control commands from FCC
-    ControlCommands fcc_commands = flight_control_computer_->compute_control_commands(
-        air_data,
-        inertial_data,
-        autopilot_cmds);
-    
-    // Could feed these back into aircraft model if implementing closed-loop control
 }
 
 void MockAircraftSimulation::checkForEvents() {
@@ -388,7 +348,7 @@ void MockAircraftSimulation::logEvent(SimulationEventType type, const std::strin
     SimulationEvent event;
     event.type = type;
     event.description = description;
-    event.timestamp = std::chrono::system_clock::now();
+    event.timestamp = std::chrono::steady_clock::now();
     
     // Add to events list
     {

@@ -283,12 +283,30 @@ public:
         return acquiring_;
     }
 
-    HALResult read_sensor_data(ap::SensorData& /* data */) override {
+    HALResult read_sensor_data(ap::SensorData& data) override {
         if (!acquiring_ || !sensor_) {
             return HALResult::ERROR_NOT_INITIALIZED;
         }
         auto result = sensor_->read();
         if (result == ap::StatusCode::OK) {
+            auto air_data_sensor = std::dynamic_pointer_cast<ap::AirDataSensor>(sensor_);
+            if (!air_data_sensor || !air_data_sensor->isValid()) {
+                error_count_++;
+                return HALResult::ERROR_COMMUNICATION;
+            }
+
+            data.airspeed_knots = air_data_sensor->getAirspeed();
+            data.altitude_ft = air_data_sensor->getAltitude();
+            data.aoa_deg = air_data_sensor->getAngleOfAttack();
+            data.airspeed_valid = true;
+            data.altitude_valid = true;
+            data.aoa_valid = true;
+            data.sideslip_valid = true;
+            data.state.airspeed = data.airspeed_knots;
+            data.state.altitude = data.altitude_ft;
+            data.state.angle_of_attack = data.aoa_deg;
+            data.state.sideslip_angle = air_data_sensor->getSideslipAngle();
+            data.state.timestamp = std::chrono::steady_clock::now();
             sample_count_++;
             return HALResult::SUCCESS;
         }
@@ -480,12 +498,31 @@ public:
         return acquiring_;
     }
 
-    HALResult read_sensor_data(ap::SensorData& /* data */) override {
+    HALResult read_sensor_data(ap::SensorData& data) override {
         if (!acquiring_ || !sensor_) {
             return HALResult::ERROR_NOT_INITIALIZED;
         }
         auto result = sensor_->read();
         if (result == ap::StatusCode::OK) {
+            auto inertial_sensor = std::dynamic_pointer_cast<ap::InertialSensor>(sensor_);
+            if (!inertial_sensor || !inertial_sensor->isValid()) {
+                error_count_++;
+                return HALResult::ERROR_COMMUNICATION;
+            }
+
+            data.attitude = inertial_sensor->getAttitude();
+            inertial_sensor->getAngularRates(
+                data.state.pitch_rate,
+                data.state.roll_rate,
+                data.state.yaw_rate);
+            inertial_sensor->getAccelerations(
+                data.state.nx,
+                data.state.ny,
+                data.state.nz);
+            data.attitude_valid = true;
+            data.rates_valid = true;
+            data.state.attitude = data.attitude;
+            data.state.timestamp = std::chrono::steady_clock::now();
             sample_count_++;
             return HALResult::SUCCESS;
         }

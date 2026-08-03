@@ -31,6 +31,7 @@ namespace ap {
 ChannelSynchronization::ChannelSynchronization(int num_channels, const TimeSyncConfig& config)
     : num_channels_(num_channels),
       config_(config),
+      initialized_(false),
       sync_active_(false),
       global_sync_state_(SyncState::NOT_SYNCHRONIZED),
       master_channel_id_(0),
@@ -67,7 +68,7 @@ ChannelSynchronization::~ChannelSynchronization() {
 StatusCode ChannelSynchronization::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (sync_active_) {
+    if (initialized_) {
         return StatusCode::ALREADY_INITIALIZED;
     }
 
@@ -90,6 +91,7 @@ StatusCode ChannelSynchronization::initialize() {
     }
 
     sync_quality_.sync_confidence = 0.5;
+    initialized_ = true;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Channel synchronization initialized");
 
@@ -290,7 +292,15 @@ StatusCode ChannelSynchronization::syncToNextMajorFrame() {
         data.cycle_counter = 0;
     }
 
-    frame_sync_data_.frame_synchronized = areChannelsSynchronized();
+    int synchronized_count = 0;
+    for (const auto& [channel_id, data] : channel_sync_data_) {
+        if (data.sync_state == SyncState::SYNCHRONIZED) {
+            synchronized_count++;
+        }
+    }
+    frame_sync_data_.frame_synchronized =
+        global_sync_state_ == SyncState::SYNCHRONIZED &&
+        synchronized_count >= config_.min_channels_for_sync;
 
     return StatusCode::OK;
 }
@@ -391,8 +401,6 @@ void ChannelSynchronization::syncThreadFunction() {
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Sync thread started");
 
     while (sync_active_) {
-        auto cycle_start = std::chrono::steady_clock::now();
-
         switch (config_.sync_method) {
             case SyncMethod::HARDWARE_CLOCK:
                 performHardwareClockSync();
@@ -447,13 +455,10 @@ void ChannelSynchronization::performHardwareClockSync() {
     for (auto& [channel_id, data] : channel_sync_data_) {
         auto simulated_hw_time = reference_time;
 
-        auto offset = std::chrono::duration<double, std::micro>(
-            simulated_hw_time - data.local_time).count();
-
         data.local_time = simulated_hw_time;
         data.global_time = reference_time;
 
-        data.phase_offset_us = offset * 0.1 + data.phase_offset_us * 0.9;
+        data.phase_offset_us = 0.0;
 
         if (std::abs(data.phase_offset_us) <= config_.max_allowed_skew_us) {
             data.sync_state = SyncState::SYNCHRONIZED;
@@ -474,6 +479,7 @@ void ChannelSynchronization::performHardwareClockSync() {
     if (synchronized_count >= config_.min_channels_for_sync) {
         global_sync_state_ = SyncState::SYNCHRONIZED;
     }
+
 }
 
 void ChannelSynchronization::performSoftwarePTPSync() {

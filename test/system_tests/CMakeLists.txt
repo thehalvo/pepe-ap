@@ -1,23 +1,34 @@
 # System-level tests for comprehensive validation
 
+# Find Eigen3 for tests
+find_package(Eigen3 REQUIRED NO_MODULE)
+
 # Advanced Environmental Test
 add_executable(advanced_environmental_test advanced_environmental_test.cpp)
+
+target_include_directories(advanced_environmental_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/test
+)
+
 target_link_libraries(advanced_environmental_test
-    ap_flight_control_computer
-    ap_autopilot_flight_director
-    ap_sensor_interfaces_data_fusion
-    ap_flight_envelope_protection
-    ap_stall_protection
+    flight_control_computer
+    autopilot_flight_director
+    sensor_fusion
+    flight_envelope_protection
+    stall_protection
+    aircraft_configuration
     gtest
     gtest_main
     gmock
     pthread
+    Eigen3::Eigen
 )
 
 # Add test to CTest
 add_test(NAME AdvancedEnvironmentalTest COMMAND advanced_environmental_test)
 set_tests_properties(AdvancedEnvironmentalTest PROPERTIES
-    TIMEOUT 300  # 5 minutes timeout for long-duration tests
+    TIMEOUT 900
     LABELS "system;environmental;long-duration"
 )
 

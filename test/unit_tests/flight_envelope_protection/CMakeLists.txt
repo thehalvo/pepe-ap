@@ -3,7 +3,8 @@ add_executable(fep_test fep_test.cpp)
 target_link_libraries(fep_test PRIVATE 
     gtest 
     gtest_main
-    fep_lib
+    flight_envelope_protection
+    autopilot_system
 )
 
 # FEP Safety Allocation unit tests
@@ -11,7 +12,8 @@ add_executable(fep_safety_allocation_test fep_safety_allocation_test.cpp)
 target_link_libraries(fep_safety_allocation_test PRIVATE 
     gtest 
     gtest_main
-    fep_lib
+    flight_envelope_protection
+    autopilot_system
 )
 
 # FEP Performance Metrics unit tests
@@ -19,24 +21,28 @@ add_executable(fep_performance_metrics_test fep_performance_metrics_test.cpp)
 target_link_libraries(fep_performance_metrics_test PRIVATE 
     gtest 
     gtest_main
-    fep_lib
+    flight_envelope_protection
+    autopilot_system
 )
 
 # FEP Warning Integration unit tests
 add_executable(fep_warning_integration_test fep_warning_integration_test.cpp)
-target_link_libraries(fep_warning_integration_test PRIVATE 
-    gtest 
+target_link_libraries(fep_warning_integration_test PRIVATE
+    gtest
     gtest_main
-    fep_lib
-    warning_system_lib
+    enhanced_fep_with_metrics
+    flight_envelope_protection
+    autopilot_system
+    warning_system
 )
 
 # Flight Envelope Calculator unit tests
 add_executable(test_flight_envelope_calculator test_flight_envelope_calculator.cpp)
-target_link_libraries(test_flight_envelope_calculator PRIVATE 
-    gtest 
+target_link_libraries(test_flight_envelope_calculator PRIVATE
+    gtest
     gtest_main
     flight_envelope_protection
+    autopilot_system
 )
 
 # FEP Dynamic Timing Compliance tests (DO-178C)

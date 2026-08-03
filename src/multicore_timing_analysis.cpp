@@ -652,7 +652,7 @@ std::chrono::nanoseconds MultiCoreTimingAnalyzer::computeIPIWorstCaseLatency(
 MultiCoreWCETResult MultiCoreTimingAnalyzer::analyzeTaskWCET(
     const std::string& task_name) {
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::unique_lock<std::mutex> lock(impl_->mutex);
 
     // Check cache first
     auto cached_it = impl_->cached_results.find(task_name);
@@ -660,7 +660,7 @@ MultiCoreWCETResult MultiCoreTimingAnalyzer::analyzeTaskWCET(
         return cached_it->second;
     }
 
-    MultiCoreWCETResult result;
+    MultiCoreWCETResult result{};
     result.task_name = task_name;
 
     auto task_it = impl_->task_profiles.find(task_name);
@@ -668,17 +668,18 @@ MultiCoreWCETResult MultiCoreTimingAnalyzer::analyzeTaskWCET(
         return result;
     }
 
-    const auto& task = task_it->second;
+    const TaskMultiCoreProfile task = task_it->second;
     result.assigned_core = task.assigned_core;
     result.solo_wcet = task.solo_wcet;
     result.deadline = task.deadline;
     result.dal = impl_->config.target_dal;
+    const auto analysis_config = impl_->config;
 
     // Unlock for nested analysis calls
-    impl_->mutex.unlock();
+    lock.unlock();
 
     // Analyze each interference type
-    if (impl_->config.analyze_memory_bus_interference) {
+    if (analysis_config.analyze_memory_bus_interference) {
         result.memory_bus_interference = analyzeMemoryBusInterference(task_name);
 
         InterferenceBound bus_bound;
@@ -691,7 +692,7 @@ MultiCoreWCETResult MultiCoreTimingAnalyzer::analyzeTaskWCET(
         result.interference_breakdown.push_back(bus_bound);
     }
 
-    if (impl_->config.analyze_cache_coherence) {
+    if (analysis_config.analyze_cache_coherence) {
         result.coherence_interference = analyzeCacheCoherenceInterference(task_name);
 
         InterferenceBound coherence_bound;
@@ -704,11 +705,11 @@ MultiCoreWCETResult MultiCoreTimingAnalyzer::analyzeTaskWCET(
         result.interference_breakdown.push_back(coherence_bound);
     }
 
-    if (impl_->config.analyze_synchronization) {
+    if (analysis_config.analyze_synchronization) {
         // Analyze all spinlocks used by this task
-        impl_->mutex.lock();
+        lock.lock();
         auto spinlocks = task.accessed_spinlocks;
-        impl_->mutex.unlock();
+        lock.unlock();
 
         for (const auto& spinlock : spinlocks) {
             auto sync_result = analyzeSynchronizationTiming(spinlock, "SPINLOCK");
@@ -726,7 +727,7 @@ MultiCoreWCETResult MultiCoreTimingAnalyzer::analyzeTaskWCET(
     }
 
     // Re-acquire lock
-    impl_->mutex.lock();
+    lock.lock();
 
     // Calculate total interference
     std::chrono::nanoseconds total_interference{0};
@@ -734,13 +735,12 @@ MultiCoreWCETResult MultiCoreTimingAnalyzer::analyzeTaskWCET(
         total_interference += bound.worst_case_delay;
     }
 
-    result.interference_delta = total_interference;
-
     // Apply safety factor
     total_interference = std::chrono::nanoseconds(
         static_cast<int64_t>(total_interference.count() *
-            impl_->config.wcet_safety_factor));
+            analysis_config.wcet_safety_factor));
 
+    result.interference_delta = total_interference;
     result.multicore_wcet = result.solo_wcet + total_interference;
 
     // Check deadline
@@ -1635,6 +1635,14 @@ void AutopilotMultiCoreTimingAnalysis::configureForFCCDualCore(
     MultiCoreTimingAnalyzer& analyzer) {
 
     // Configure for typical FCC dual-core setup
+    auto config = analyzer.getConfiguration();
+    config.analyze_memory_bus_interference = true;
+    config.analyze_cache_coherence = true;
+    config.analyze_synchronization = true;
+    config.analyze_ipi_timing = true;
+    config.generate_certification_evidence = true;
+    analyzer.configure(config);
+
     CoreConfiguration core0;
     core0.core_id = 0;
     core0.core_name = "FCC_Primary";

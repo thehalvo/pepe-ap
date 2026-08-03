@@ -23,7 +23,9 @@ public:
         std::string outputFormat = "text"; // text, csv, json
     };
 
-    PerformanceReportGenerator(const ReportConfiguration& config = ReportConfiguration())
+    PerformanceReportGenerator() = default;
+
+    explicit PerformanceReportGenerator(const ReportConfiguration& config)
         : config_(config) {}
 
     void generateComprehensiveReport(const std::string& outputFile) {
@@ -94,7 +96,7 @@ private:
         report << "EXECUTIVE SUMMARY\n";
         report << "=================\n\n";
 
-        auto& perfMetrics = AutopilotPerformanceMetrics();
+        ap::AutopilotPerformanceMetrics perfMetrics;
         auto systemProfile = perfMetrics.getCurrentProfile();
 
         report << "Overall System Status: ";
@@ -347,7 +349,7 @@ private:
     }
 
     void generateComplianceMatrixFile(const std::string& filename) {
-        auto& perfMetrics = AutopilotPerformanceMetrics();
+        ap::AutopilotPerformanceMetrics perfMetrics;
         perfMetrics.generateComplianceMatrix(filename);
     }
 

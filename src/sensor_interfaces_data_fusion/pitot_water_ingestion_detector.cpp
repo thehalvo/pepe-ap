@@ -70,7 +70,7 @@ WaterIngestionDetectionResult PitotWaterIngestionDetector::detect(
     if (moisture_triggered) {
         detection_sources++;
         float moisture_confidence = std::min(1.0f, aggregate_moisture / config_.moisture_critical_threshold);
-        weighted_confidence += moisture_confidence * 0.35f;
+        weighted_confidence += moisture_confidence * 0.40f;
     }
 
     if (drain_anomaly) {
@@ -80,17 +80,17 @@ WaterIngestionDetectionResult PitotWaterIngestionDetector::detect(
 
     if (accumulation_exceeded) {
         detection_sources++;
-        weighted_confidence += 0.15f;
+        weighted_confidence += 0.10f;
     }
 
     if (result.sources.temperature_moisture_correlation) {
         detection_sources++;
-        weighted_confidence += temp_correlation * 0.10f;
+        weighted_confidence += temp_correlation * 0.15f;
     }
 
     if (cross_probe_anomaly) {
         detection_sources++;
-        weighted_confidence += 0.10f;
+        weighted_confidence += 0.05f;
     }
 
     if (pressure_anomaly) {
@@ -539,7 +539,7 @@ float PitotWaterIngestionDetector::correlateMoistureWithTemperature(
 
     float correlation = 0.0f;
     if (expected_moisture_risk > 0.3f && moisture_level > config_.moisture_detection_threshold) {
-        correlation = std::min(expected_moisture_risk, moisture_level);
+        correlation = expected_moisture_risk;
     } else if (expected_moisture_risk < 0.1f && moisture_level > config_.moisture_warning_threshold) {
         correlation = 0.3f;
     }

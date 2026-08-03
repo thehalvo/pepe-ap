@@ -250,6 +250,8 @@ public:
     void reset();
 
 private:
+    StatusCode registerModeAlertUnlocked(const AuralAlertConfig& config);
+
     /**
      * @brief Initialize default mode alert configurations
      */

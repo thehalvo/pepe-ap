@@ -5,6 +5,7 @@
 #include "error_management.h"
 #include "arinc_429_interface.h"
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <string>
 #include <vector>
@@ -507,6 +508,8 @@ private:
     // Session monitoring thread
     std::thread monitor_thread_;
     std::atomic<bool> monitoring_active_{false};
+    std::condition_variable monitoring_condition_;
+    std::mutex monitoring_mutex_;
 };
 
 /**

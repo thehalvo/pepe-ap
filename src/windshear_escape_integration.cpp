@@ -1,3 +1,4 @@
+#include "windshear_escape_integration.h"
 #include "windshear_escape_guidance.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
@@ -21,8 +22,6 @@ namespace ap {
  * 
  * DAL: A (catastrophic failure condition)
  */
-class WindshearEscapeIntegration {
-public:
     /**
      * @brief Initialize windshear escape integration
      * @param windshear_escape Windshear escape guidance system
@@ -30,7 +29,7 @@ public:
      * @param fcc Flight control computer
      * @return Status code indicating success or failure
      */
-    static StatusCode initializeIntegration(
+StatusCode WindshearEscapeIntegration::initializeIntegration(
         std::shared_ptr<WindshearEscapeGuidance> windshear_escape,
         std::shared_ptr<AutopilotFlightDirector> afd,
         std::shared_ptr<FlightControlComputer> fcc) {
@@ -71,10 +70,10 @@ public:
      * @param sps Stall protection system
      * @return Status code indicating success or failure
      */
-    static StatusCode connectEnvelopeProtection(
+StatusCode WindshearEscapeIntegration::connectEnvelopeProtection(
         std::shared_ptr<WindshearEscapeGuidance> windshear_escape,
         std::shared_ptr<FlightEnvelopeProtection> fep,
-        std::shared_ptr<StallProtection> sps) {
+        std::shared_ptr<StallProtectionSystem> sps) {
         
         if (!windshear_escape) {
             return StatusCode::ERROR_INVALID_PARAMETER;
@@ -102,7 +101,7 @@ public:
      * @param aural_alerts Aural alert system
      * @return Status code indicating success or failure
      */
-    static StatusCode connectSensorSystems(
+StatusCode WindshearEscapeIntegration::connectSensorSystems(
         std::shared_ptr<WindshearEscapeGuidance> windshear_escape,
         std::shared_ptr<WeatherRadarInterface> weather_radar,
         std::shared_ptr<AuralAlertSystem> aural_alerts) {
@@ -133,10 +132,10 @@ public:
      * @param update_rate_hz Update rate in Hz (default 50Hz)
      * @return Unique pointer to monitoring thread
      */
-    static std::unique_ptr<std::thread> createMonitoringThread(
+std::unique_ptr<std::thread> WindshearEscapeIntegration::createMonitoringThread(
         std::shared_ptr<WindshearEscapeGuidance> windshear_escape,
         std::shared_ptr<SensorInterface> sensor_interface,
-        double update_rate_hz = 50.0) {
+        double update_rate_hz) {
         
         return std::make_unique<std::thread>([windshear_escape, sensor_interface, update_rate_hz]() {
             Logger::info("WindshearEscapeIntegration: Starting monitoring thread at " + 
@@ -187,7 +186,7 @@ public:
      * @param mode_logic Mode logic instance to configure
      * @return Status code indicating success or failure
      */
-    static StatusCode configureModeLogic(ModeLogic* mode_logic) {
+StatusCode WindshearEscapeIntegration::configureModeLogic(ModeLogic* mode_logic) {
         if (!mode_logic) {
             return StatusCode::ERROR_INVALID_PARAMETER;
         }
@@ -207,7 +206,7 @@ public:
      * @param fcc Flight control computer
      * @return True if all tests pass
      */
-    static bool performIntegratedTest(
+bool WindshearEscapeIntegration::performIntegratedTest(
         std::shared_ptr<WindshearEscapeGuidance> windshear_escape,
         std::shared_ptr<AutopilotFlightDirector> afd,
         std::shared_ptr<FlightControlComputer> fcc) {
@@ -273,7 +272,7 @@ public:
      * @param windshear_escape Windshear escape guidance system
      * @return Map of certification evidence
      */
-    static std::map<std::string, std::string> generateCertificationEvidence(
+std::map<std::string, std::string> WindshearEscapeIntegration::generateCertificationEvidence(
         std::shared_ptr<WindshearEscapeGuidance> windshear_escape) {
         
         std::map<std::string, std::string> evidence;
@@ -292,6 +291,5 @@ public:
         
         return evidence;
     }
-};
 
 } // namespace ap

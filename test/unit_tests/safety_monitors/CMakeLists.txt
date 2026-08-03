@@ -16,6 +16,9 @@ target_include_directories(safety_monitors_tests
 target_link_libraries(safety_monitors_tests
     PRIVATE
     safety_monitors
+    autopilot_system
+    fcc
+    hal
     gtest
     gtest_main
     pthread
@@ -29,6 +32,6 @@ add_test(
 
 # DO-178C DAL A - full coverage required for safety-critical tests
 set_target_properties(safety_monitors_tests PROPERTIES
-    CXX_STANDARD 14
+    CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
 )

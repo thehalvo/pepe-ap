@@ -18,12 +18,12 @@ struct EnvelopeLimit;
  * @brief Recovery trajectory waypoint
  */
 struct RecoveryWaypoint {
-    double time_sec;                    // Time from recovery initiation
+    double time_sec = 0.0;              // Time from recovery initiation
     AircraftState target_state;         // Target aircraft state
     ControlCommands required_commands;  // Required control inputs
-    double energy_state;                // Total energy (kinetic + potential)
-    double safety_margin;               // Minimum margin to all limits
-    double control_authority_used;      // Control authority utilization (0-1)
+    double energy_state = 0.0;          // Total energy (kinetic + potential)
+    double safety_margin = 1.0;         // Minimum margin to all limits
+    double control_authority_used = 0.0; // Control authority utilization (0-1)
 };
 
 /**
@@ -31,15 +31,15 @@ struct RecoveryWaypoint {
  */
 struct RecoveryTrajectory {
     std::vector<RecoveryWaypoint> waypoints;
-    double total_time_sec;              // Total recovery time
-    double altitude_loss_ft;            // Total altitude loss
-    double max_g_load;                  // Maximum g-load during recovery
-    double max_bank_angle;              // Maximum bank angle during recovery
-    double min_safety_margin;           // Minimum safety margin achieved
-    double energy_efficiency;           // Energy efficiency metric (0-1)
-    double passenger_comfort_metric;    // Comfort metric based on accelerations
-    double trajectory_cost;             // Total trajectory cost (lower is better)
-    bool feasible;                      // Trajectory is physically feasible
+    double total_time_sec = 0.0;        // Total recovery time
+    double altitude_loss_ft = 0.0;      // Total altitude loss
+    double max_g_load = 0.0;            // Maximum g-load during recovery
+    double max_bank_angle = 0.0;        // Maximum bank angle during recovery
+    double min_safety_margin = 1.0;     // Minimum safety margin achieved
+    double energy_efficiency = 0.0;     // Energy efficiency metric (0-1)
+    double passenger_comfort_metric = 0.0; // Comfort metric based on accelerations
+    double trajectory_cost = 0.0;       // Total trajectory cost (lower is better)
+    bool feasible = false;              // Trajectory is physically feasible
     std::string recovery_strategy;      // Description of recovery strategy
 };
 
@@ -47,28 +47,28 @@ struct RecoveryTrajectory {
  * @brief Recovery optimization objective weights
  */
 struct RecoveryObjectives {
-    double minimize_altitude_loss;      // Weight for altitude loss (0-1)
-    double minimize_time;               // Weight for recovery time (0-1)
-    double maximize_safety_margin;      // Weight for safety margins (0-1)
-    double minimize_energy_loss;        // Weight for energy preservation (0-1)
-    double maximize_comfort;            // Weight for passenger comfort (0-1)
-    double minimize_control_effort;     // Weight for control effort (0-1)
+    double minimize_altitude_loss = 0.25; // Weight for altitude loss (0-1)
+    double minimize_time = 0.20;          // Weight for recovery time (0-1)
+    double maximize_safety_margin = 0.30; // Weight for safety margins (0-1)
+    double minimize_energy_loss = 0.10;  // Weight for energy preservation (0-1)
+    double maximize_comfort = 0.10;      // Weight for passenger comfort (0-1)
+    double minimize_control_effort = 0.05; // Weight for control effort (0-1)
 };
 
 /**
  * @brief Recovery trajectory constraints
  */
 struct RecoveryConstraints {
-    double max_recovery_time_sec;       // Maximum allowable recovery time
-    double max_altitude_loss_ft;        // Maximum allowable altitude loss
-    double max_g_load;                  // Maximum allowable g-load
-    double max_bank_angle_deg;          // Maximum allowable bank angle
-    double min_safety_margin;           // Minimum required safety margin
-    double max_pitch_rate_deg_sec;      // Maximum pitch rate
-    double max_roll_rate_deg_sec;       // Maximum roll rate
-    double max_yaw_rate_deg_sec;        // Maximum yaw rate
-    bool allow_negative_g;              // Allow negative g maneuvers
-    bool allow_speed_excursion;         // Allow temporary speed excursions
+    double max_recovery_time_sec = 5.0; // Maximum allowable recovery time
+    double max_altitude_loss_ft = 1000.0; // Maximum allowable altitude loss
+    double max_g_load = 2.5;            // Maximum allowable g-load
+    double max_bank_angle_deg = 45.0;   // Maximum allowable bank angle
+    double min_safety_margin = 0.0;     // Minimum required safety margin
+    double max_pitch_rate_deg_sec = 10.0; // Maximum pitch rate
+    double max_roll_rate_deg_sec = 15.0; // Maximum roll rate
+    double max_yaw_rate_deg_sec = 5.0;  // Maximum yaw rate
+    bool allow_negative_g = false;      // Allow negative g maneuvers
+    bool allow_speed_excursion = true;  // Allow temporary speed excursions
 };
 
 /**
@@ -81,10 +81,10 @@ struct RecoveryScenario {
     std::vector<EnvelopeLimit> approaching_limits;  // Limits being approached
     RecoveryConstraints constraints;    // Recovery constraints
     RecoveryObjectives objectives;      // Optimization objectives
-    double ambient_temperature_c;       // Ambient temperature
-    double wind_speed_kts;              // Wind speed
-    double wind_direction_deg;          // Wind direction
-    double turbulence_intensity;        // Turbulence intensity (0-1)
+    double ambient_temperature_c = 15.0; // Ambient temperature
+    double wind_speed_kts = 0.0;         // Wind speed
+    double wind_direction_deg = 0.0;     // Wind direction
+    double turbulence_intensity = 0.0;   // Turbulence intensity (0-1)
 };
 
 /**
@@ -93,8 +93,8 @@ struct RecoveryScenario {
 struct TrajectoryCandidate {
     RecoveryTrajectory trajectory;
     std::vector<double> objective_values;  // Values for each objective
-    double pareto_rank;                 // Pareto ranking (lower is better)
-    bool dominated;                     // Is dominated by another solution
+    double pareto_rank = 0.0;            // Pareto ranking (lower is better)
+    bool dominated = false;              // Is dominated by another solution
 };
 
 /**
@@ -424,6 +424,8 @@ private:
     // Previous trajectory for continuity
     RecoveryTrajectory previous_trajectory_;
     bool has_previous_trajectory_;
+    AircraftState last_computation_state_;
+    bool has_last_computation_state_;
 };
 
 /**

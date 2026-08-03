@@ -157,25 +157,56 @@ StatusCode StandardFlightDataRecorderInterface::initialize(const FDRInterfaceCon
         }
     }
     
+    {
+        std::lock_guard<std::mutex> params_lock(params_mutex_);
+        registered_params_.clear();
+        current_values_.clear();
+    }
+
+    initialized_ = true;
+    recording_ = false;
+    healthy_ = true;
+
+    bool parameter_registration_succeeded = true;
+    const auto register_standard_parameter =
+        [this, &parameter_registration_succeeded](const FDRParameter& parameter) {
+            if (registerParameter(parameter) != StatusCode::SUCCESS) {
+                parameter_registration_succeeded = false;
+            }
+        };
+
     // Register standard autopilot parameters
     if (config.enable_mandatory_params) {
-        registerParameter(FDRStandardParameters::ALTITUDE);
-        registerParameter(FDRStandardParameters::AIRSPEED);
-        registerParameter(FDRStandardParameters::HEADING);
-        registerParameter(FDRStandardParameters::PITCH_ATTITUDE);
-        registerParameter(FDRStandardParameters::ROLL_ATTITUDE);
-        registerParameter(FDRStandardParameters::VERTICAL_ACCELERATION);
-        registerParameter(FDRStandardParameters::AUTOPILOT_ENGAGED);
+        register_standard_parameter(FDRStandardParameters::ALTITUDE);
+        register_standard_parameter(FDRStandardParameters::AIRSPEED);
+        register_standard_parameter(FDRStandardParameters::HEADING);
+        register_standard_parameter(FDRStandardParameters::PITCH_ATTITUDE);
+        register_standard_parameter(FDRStandardParameters::ROLL_ATTITUDE);
+        register_standard_parameter(FDRStandardParameters::VERTICAL_ACCELERATION);
+        register_standard_parameter(FDRStandardParameters::AUTOPILOT_ENGAGED);
     }
     
     if (config.enable_supplemental_params) {
-        registerParameter(FDRStandardParameters::AP_MODE);
-        registerParameter(FDRStandardParameters::AP_COMMAND_PITCH);
-        registerParameter(FDRStandardParameters::ENVELOPE_PROTECTION_ACTIVE);
+        register_standard_parameter(FDRStandardParameters::AP_MODE);
+        register_standard_parameter(FDRStandardParameters::AP_COMMAND_PITCH);
+        register_standard_parameter(FDRStandardParameters::ENVELOPE_PROTECTION_ACTIVE);
     }
     
     if (config.enable_certification_data) {
-        registerParameter(FDRStandardParameters::TIMING_MARGIN);
+        register_standard_parameter(FDRStandardParameters::TIMING_MARGIN);
+    }
+
+    if (!parameter_registration_succeeded) {
+        initialized_ = false;
+        if (arinc629_) {
+            arinc629_->shutdown();
+            arinc629_.reset();
+        }
+        if (arinc429_) {
+            arinc429_->shutdown();
+            arinc429_.reset();
+        }
+        return StatusCode::FAILURE;
     }
     
     // Initialize performance metrics
@@ -184,35 +215,42 @@ StatusCode StandardFlightDataRecorderInterface::initialize(const FDRInterfaceCon
     metrics_.do178c_compliant = true;
     
     // Initialize current frame
+    frame_counter_ = 0;
+    current_subframe_ = 0;
     current_frame_ = FDRFrame();
     current_frame_.sync_word_valid = true;
+    current_word_ = 2;
+    frame_queue_ = {};
+    last_frame_time_ = std::chrono::steady_clock::now();
     
     // Set sync word pattern (ARINC 767 standard)
     current_frame_.data[0] = 0x5A5A5A5A; // Sync pattern
     current_frame_.data[1] = frame_counter_;
     
-    initialized_ = true;
     recording_ = true;
-    healthy_ = true;
     
     Logger::info("FDR interface initialized successfully with " + config.fdr_bus_type);
     return StatusCode::SUCCESS;
 }
 
 StatusCode StandardFlightDataRecorderInterface::shutdown() {
-    std::lock_guard<std::mutex> lock(frame_mutex_);
-    
-    if (!initialized_) {
-        return StatusCode::NOT_INITIALIZED;
+    bool transmit_remaining_frame = false;
+    {
+        std::lock_guard<std::mutex> lock(frame_mutex_);
+
+        if (!initialized_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        recording_ = false;
+        transmit_remaining_frame = current_word_ > 2;
     }
-    
-    recording_ = false;
-    
+
     // Transmit any remaining data
-    if (current_word_ > 2) { // More than sync words
+    if (transmit_remaining_frame) {
         transmitFrame();
     }
-    
+
     // Generate final compliance report if required
     if (config_.enable_do178c_compliance) {
         generateComplianceReport("fdr_final_report.txt");
@@ -364,21 +402,21 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
     
     // Measure recording latency
     auto end_time = std::chrono::steady_clock::now();
-    auto latency = std::chrono::duration_cast<std::chrono::microseconds>(
-        end_time - record_time);
-    
+    const double latency_us = std::chrono::duration<double, std::micro>(
+        end_time - record_time).count();
+
     {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         metrics_.average_latency_us = (metrics_.average_latency_us * 
-            (metrics_.parameters_recorded - 1) + latency.count()) / 
+            (metrics_.parameters_recorded - 1) + latency_us) /
             metrics_.parameters_recorded;
         metrics_.max_latency_us = std::max(metrics_.max_latency_us, 
-                                         static_cast<double>(latency.count()));
+                                         latency_us);
         
-        if (latency > config_.max_latency) {
+        if (latency_us > static_cast<double>(config_.max_latency.count())) {
             metrics_.timing_compliant = false;
             Logger::warning("FDR recording latency exceeded maximum: " + 
-                       std::to_string(latency.count()) + "us");
+                       std::to_string(latency_us) + "us");
         }
     }
     
@@ -393,6 +431,8 @@ StatusCode StandardFlightDataRecorderInterface::recordParameters(
         return StatusCode::NOT_INITIALIZED;
     }
     
+    size_t recorded_parameter_count = 0;
+
     // Record all parameters atomically
     std::lock_guard<std::mutex> lock(params_mutex_);
     
@@ -406,9 +446,19 @@ StatusCode StandardFlightDataRecorderInterface::recordParameters(
             Logger::warning("Skipping unregistered parameter: " + std::to_string(param_id));
             continue;
         }
+
+        double value_to_record = value;
+        const FDRParameter& parameter = param_it->second;
+        if (value_to_record < parameter.min_value || value_to_record > parameter.max_value) {
+            Logger::warning("Parameter value out of range: " + parameter.name +
+                       " = " + std::to_string(value_to_record));
+            value_to_record = std::clamp(value_to_record,
+                                         static_cast<double>(parameter.min_value),
+                                         static_cast<double>(parameter.max_value));
+        }
         
         // Store value with same timestamp
-        current_values_[param_id] = {value, record_time};
+        current_values_[param_id] = {value_to_record, record_time};
     }
     
     // Build frame with atomic update
@@ -420,10 +470,36 @@ StatusCode StandardFlightDataRecorderInterface::recordParameters(
             continue;
         }
         
+        double value_to_record = std::clamp(value,
+                                            static_cast<double>(param_it->second.min_value),
+                                            static_cast<double>(param_it->second.max_value));
         uint32_t encoded_value;
-        StatusCode status = encodeParameter(param_it->second, value, encoded_value);
-        if (status == StatusCode::SUCCESS && current_word_ < FDRFrame::FRAME_SIZE - 1) {
-            current_frame_.data[current_word_++] = encoded_value;
+        StatusCode status = encodeParameter(param_it->second, value_to_record, encoded_value);
+        if (status != StatusCode::SUCCESS) {
+            return status;
+        }
+        if (current_word_ >= FDRFrame::FRAME_SIZE - 1) {
+            return StatusCode::ERROR_QUEUE_FULL;
+        }
+
+        current_frame_.data[current_word_++] = encoded_value;
+        recorded_parameter_count++;
+    }
+
+    const auto end_time = std::chrono::steady_clock::now();
+    if (recorded_parameter_count > 0) {
+        const auto latency = std::chrono::duration<double, std::micro>(end_time - record_time).count();
+        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        const uint64_t previous_count = metrics_.parameters_recorded;
+        metrics_.parameters_recorded += recorded_parameter_count;
+        metrics_.average_latency_us =
+            (metrics_.average_latency_us * static_cast<double>(previous_count) + latency) /
+            static_cast<double>(metrics_.parameters_recorded);
+        metrics_.max_latency_us = std::max(metrics_.max_latency_us, latency);
+        if (std::chrono::duration_cast<std::chrono::microseconds>(end_time - record_time) > config_.max_latency) {
+            metrics_.timing_compliant = false;
+            Logger::warning("FDR recording latency exceeded maximum: " +
+                       std::to_string(static_cast<long long>(latency)) + "us");
         }
     }
     
@@ -538,6 +614,7 @@ StatusCode StandardFlightDataRecorderInterface::transmitFrame() {
             static_cast<size_t>(avionics::ARINC629Message::MAX_DATA_LENGTH)));
         std::memcpy(message.data.data(), current_frame_.data.data(),
                    message.header.data_length);
+        message.calculateCRC();
 
         status = arinc629_->transmitMessage(message);
     } else if (arinc429_) {

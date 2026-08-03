@@ -35,10 +35,22 @@ class MockAFDXHAL : public AFDXHAL {
 public:
     MockAFDXHAL() : AFDXHAL() {}
 
+    HALStatus initialize() override {
+        return HALStatus::success();
+    }
+
+    HALStatus deinitialize() override {
+        return HALStatus::success();
+    }
+
+    HALStatus run_self_test() override {
+        return HALStatus::success();
+    }
+
     // End System configuration
     HALStatus configure_end_system(const AFDXEndSystemConfig& config) override {
         es_config_ = config;
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     AFDXEndSystemConfig get_end_system_config() const override {
@@ -48,12 +60,12 @@ public:
     // Virtual Link management
     HALStatus create_virtual_link(const VirtualLinkConfig& config) override {
         vl_configs_[config.vl_id] = config;
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus delete_virtual_link(uint16_t vl_id) override {
         vl_configs_.erase(vl_id);
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     std::optional<VirtualLinkConfig> get_virtual_link_config(uint16_t vl_id) const override {
@@ -75,12 +87,12 @@ public:
     // Port management
     HALStatus create_port(const AFDXPortConfig& config) override {
         port_configs_[config.port_id] = config;
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus delete_port(uint16_t port_id) override {
         port_configs_.erase(port_id);
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     std::optional<AFDXPortConfig> get_port_config(uint16_t port_id) const override {
@@ -105,7 +117,7 @@ public:
         messages_sent_++;
         bytes_sent_ += data.size();
         last_message_ = data;
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus send_queuing_message(uint16_t port_id,
@@ -113,7 +125,7 @@ public:
         messages_sent_++;
         bytes_sent_ += data.size();
         last_message_ = data;
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     // Data reception (with injection support for CR-HW-01 testing)
@@ -142,7 +154,7 @@ public:
 
     // Frame operations
     HALStatus send_frame(const AFDXFrame& frame) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     std::optional<AFDXFrame> receive_frame(
@@ -153,12 +165,12 @@ public:
     // Network control
     HALStatus start_network() override {
         network_active_ = true;
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus stop_network() override {
         network_active_ = false;
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     bool is_network_active() const override {
@@ -172,7 +184,7 @@ public:
         } else {
             network_b_enabled_ = enable;
         }
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     bool is_network_enabled(bool network_a) const override {
@@ -180,7 +192,7 @@ public:
     }
 
     HALStatus reset_redundancy_state(uint16_t vl_id) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     // Statistics
@@ -189,7 +201,7 @@ public:
     }
 
     HALStatus reset_vl_statistics(uint16_t vl_id) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     std::unordered_map<uint16_t, AFDXVLStatistics> get_all_vl_statistics() const override {
@@ -215,32 +227,32 @@ public:
 
     // Callbacks
     HALStatus register_frame_callback(uint16_t vl_id, FrameCallback callback) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus unregister_frame_callback(uint16_t vl_id) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus register_error_callback(ErrorCallback callback) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus unregister_error_callback() override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     // Built-in tests
     HALStatus run_loopback_test(uint16_t vl_id) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus run_redundancy_test(uint16_t vl_id) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus run_integrity_test() override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     // Configuration export/import
@@ -249,24 +261,24 @@ public:
     }
 
     HALStatus import_configuration(const std::string& config) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     // Error injection
     HALStatus inject_frame_loss(uint16_t vl_id, float loss_rate) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus inject_sequence_error(uint16_t vl_id, bool enable) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus inject_bag_violation(uint16_t vl_id, bool enable) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     HALStatus inject_integrity_error(uint16_t vl_id, bool enable) override {
-        return HALStatus::SUCCESS;
+        return HALStatus::success();
     }
 
     // Test helpers

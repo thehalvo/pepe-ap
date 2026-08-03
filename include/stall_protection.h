@@ -576,6 +576,8 @@ public:
                          WarningSystem* warning_system = nullptr);
     
     ~StandardSPS() override = default;
+
+    static constexpr double WARNING_THRESHOLD_ACCURACY_TOLERANCE_DEG = 1.0;
     
     /**
      * @brief Initialize the stall protection system
@@ -1222,6 +1224,11 @@ public:
      */
     bool isBayesianLearningEnabled() const;
 
+    // Public static constants for testing and external reference
+    // PR-SP-05: Nuisance activation AoA margin
+    static constexpr double NUISANCE_AOA_MARGIN_DEG_PUBLIC = 5.0;  // degrees below stall AoA
+    static constexpr double NUISANCE_AOA_RATE_THRESHOLD_PUBLIC = 5.0;    // deg/sec
+
 protected:
     /**
      * @brief Calculate the stall AoA based on current flight conditions
@@ -1337,12 +1344,16 @@ protected:
     double warning_margin_;       // Warning margin in degrees before stall
     double protection_margin_;    // Protection margin in degrees before stall
     double aoa_margin_;           // Current AoA margin to stall
+    bool stall_aoa_overridden_{false};
+    bool warning_margin_overridden_{false};
+    bool protection_margin_overridden_{false};
     
     StickShakerStatus stick_shaker_;
     StickPusherStatus stick_pusher_;
     
     // Filter for AoA margin to prevent flapping
     double filtered_aoa_margin_;
+    bool filtered_margin_initialized_{false};
     
     // Predictive stall detection
     bool predicted_stall_;
@@ -1474,13 +1485,13 @@ protected:
     
     // Enforcement violation tracking
     mutable size_t margin_violations_;
+    mutable bool warning_margin_violation_logged_{false};
     mutable size_t warning_timing_violations_;
     mutable size_t pusher_timing_violations_;
     mutable size_t aoa_rate_violations_;
 
     // PR-SP-06: Runtime warning threshold accuracy enforcement
     // Continuously monitors that stall warnings activate within +/- 1 degree of specified threshold
-    static constexpr double WARNING_THRESHOLD_ACCURACY_TOLERANCE_DEG = 1.0;
     mutable size_t warning_threshold_accuracy_violations_;
     mutable double last_computed_warning_threshold_deg_;
     mutable double last_specified_warning_threshold_deg_;
@@ -1508,7 +1519,9 @@ protected:
         double turbulence_level;           // g-force variation
         double activation_confidence;      // 0.0 to 1.0
         std::chrono::steady_clock::time_point last_activation_time;
+        std::chrono::steady_clock::time_point last_turbulence_time;
         size_t rapid_activation_count;
+        bool warning_candidate_active;
         bool in_turbulence;
     } nuisance_prevention_;
     
@@ -1701,7 +1714,12 @@ private:
     // Hardware interface members
     std::unique_ptr<class StickPusherInterface> stick_pusher_hw_;
     std::unique_ptr<class StickShakerInterface> stick_shaker_hw_;
+    std::unique_ptr<StickShaker> stick_shaker_controller_;
+    bool stick_shaker_initialized_{false};
     bool hardware_interfaces_initialized_;
+
+    bool aoa_degraded_mode_logged_{false};
+    int aoa_degraded_sensor_count_{-1};
 
     // AoA sensor voting members per SR-SP-05
     // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
@@ -1741,6 +1759,8 @@ private:
      * @return true if sensors pass cross-check validation
      */
     bool validateAoASensorCrossCheck(const AircraftState& state) const;
+
+    AircraftState normalizeAoASensorState(const AircraftState& state) const;
 
     /**
      * @brief Build sensor measurements from aircraft state for voting
@@ -1803,6 +1823,10 @@ private:
     
     std::vector<ConfigurationStallData> configuration_data_;
     ConfigurationStallData current_config_data_;
+    ForceGradient base_force_gradient_;
+    double last_force_gradient_flap_position_{0.0};
+    bool last_force_gradient_gear_extended_{false};
+    bool force_gradient_configuration_valid_{false};
     
     /**
      * @brief Initialize hardware interfaces

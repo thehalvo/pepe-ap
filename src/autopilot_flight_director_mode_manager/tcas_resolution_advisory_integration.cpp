@@ -31,6 +31,8 @@ TCASResolutionAdvisoryIntegration::TCASResolutionAdvisoryIntegration(
     ra_compliance_active_(false),
     ra_inhibited_(false),
     pilot_override_detected_(false),
+    previous_ap_mode_(AutopilotMode::NONE),
+    previous_ap_target_(0.0),
     ra_sequence_number_(0),
     total_ra_count_(0),
     successful_ra_count_(0),
@@ -157,6 +159,8 @@ StatusCode TCASResolutionAdvisoryIntegration::handleRAChange(
 
     if (status != StatusCode::OK) {
         event.compliance_result = ComplianceResult::FAILED;
+        active_ra_.is_active = false;
+        ra_compliance_active_ = false;
         ra_history_.push_back(event);
         return status;
     }
@@ -167,6 +171,8 @@ StatusCode TCASResolutionAdvisoryIntegration::handleRAChange(
 
     if (status != StatusCode::OK) {
         event.compliance_result = ComplianceResult::FAILED;
+        active_ra_.is_active = false;
+        ra_compliance_active_ = false;
         ra_history_.push_back(event);
         return status;
     }
@@ -221,18 +227,30 @@ StatusCode TCASResolutionAdvisoryIntegration::handleRAClear(
     active_ra_.is_active = false;
     ra_compliance_active_ = false;
 
-    // Restore previous autopilot mode if appropriate
-    if (autopilot.isModeActive(AutopilotMode::ALTITUDE_HOLD)) {
-        // Resume altitude hold at current altitude
-        autopilot.setModeTarget(AutopilotMode::ALTITUDE_HOLD, aircraft_state.altitude);
-    } else if (autopilot.isModeActive(AutopilotMode::VERTICAL_SPEED)) {
-        // Resume previous vertical speed mode
-        autopilot.setModeTarget(AutopilotMode::VERTICAL_SPEED, 0.0);
+    FCCVerticalCommand clear_command;
+    clear_command.mode = VerticalControlMode::NORMAL;
+    clear_command.is_ra_command = false;
+    clear_command.priority = CommandPriority::CRITICAL;
+
+    auto status = fcc_ ? fcc_->setVerticalCommand(clear_command)
+                       : StatusCode::ERROR_NOT_INITIALIZED;
+    if (status != StatusCode::OK) {
+        event.compliance_result = ComplianceResult::FAILED;
+        ra_history_.push_back(event);
+        return status;
     }
 
-    // Clear FCC RA mode
-    // FCC vertical command would be sent through control commands interface
-    auto status = StatusCode::OK;
+    if (previous_ap_mode_ != AutopilotMode::NONE) {
+        autopilot.setModeTarget(previous_ap_mode_, previous_ap_target_);
+        status = autopilot.engageMode(previous_ap_mode_);
+        previous_ap_mode_ = AutopilotMode::NONE;
+        previous_ap_target_ = 0.0;
+        if (status != StatusCode::OK) {
+            event.compliance_result = ComplianceResult::FAILED;
+            ra_history_.push_back(event);
+            return status;
+        }
+    }
 
     // Update event
     event.compliance_result = ComplianceResult::COMPLETED;
@@ -392,23 +410,43 @@ StatusCode TCASResolutionAdvisoryIntegration::sendCommandToFCC(
     const FCCVerticalCommand& command,
     AutopilotFlightDirector& autopilot) {
 
-    // Disengage conflicting autopilot modes
+    if (!fcc_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
     if (autopilot.isModeActive(AutopilotMode::ALTITUDE_HOLD) ||
         autopilot.isModeActive(AutopilotMode::VERTICAL_SPEED) ||
         autopilot.isModeActive(AutopilotMode::VNAV)) {
-
-        // Store current mode for later restoration
         previous_ap_mode_ = autopilot.getActiveMode();
+        previous_ap_target_ = autopilot.getModeTarget(previous_ap_mode_);
+        auto status = autopilot.disengageAll();
+        if (status != StatusCode::OK) {
+            return status;
+        }
+    } else {
+        previous_ap_mode_ = AutopilotMode::NONE;
+        previous_ap_target_ = 0.0;
     }
 
-    // FCC vertical command would be sent through control commands interface
-    (void)command; // Suppress unused parameter warning
+    auto status = fcc_->setVerticalCommand(command);
+    if (status != StatusCode::OK) {
+        return status;
+    }
+
+    const auto command_status = fcc_->getVerticalCommandStatus();
+    if (!command_status.ra_mode_active) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
 
     return StatusCode::OK;
 }
 
 bool TCASResolutionAdvisoryIntegration::isRAInhibited(
     const AircraftState& aircraft_state) const {
+
+    if (ra_inhibited_) {
+        return true;
+    }
 
     // Check altitude-based inhibitions
     if (aircraft_state.altitude < 1000.0) {
@@ -438,10 +476,10 @@ bool TCASResolutionAdvisoryIntegration::isRAInhibited(
 bool TCASResolutionAdvisoryIntegration::detectPilotOverride(
     const AircraftState& aircraft_state) const {
 
-    // Pilot override detection would use control input sensors
-    // Check for significant pitch or roll rate changes indicating pilot input
     if (std::abs(aircraft_state.pitch_rate) > 5.0 ||
-        std::abs(aircraft_state.roll_rate) > 5.0) {
+        std::abs(aircraft_state.roll_rate) > 5.0 ||
+        std::abs(aircraft_state.control_column_position) > 0.1 ||
+        std::abs(aircraft_state.control_wheel_position) > 0.1) {
         return true;
     }
 

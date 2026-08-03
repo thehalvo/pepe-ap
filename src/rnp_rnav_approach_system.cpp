@@ -88,7 +88,7 @@ namespace {
         double bearing13 = calculateBearing(gstart, current) * M_PI / 180.0;
         double bearing12 = calculateBearing(gstart, gend) * M_PI / 180.0;
 
-        double xtk = asin(sin(d13/3440.065) * sin(bearing13 - bearing12)) * 3440.065;
+        double xtk = asin(sin(d13/3440.065) * sin(bearing12 - bearing13)) * 3440.065;
         return xtk;
     }
 }
@@ -649,10 +649,22 @@ StatusCode RNPRNAVApproachSystem::calculateLateralGuidance(
     guidance.desired_track = calculateBearing(prev_geo, waypoint_geo);
     guidance.active_waypoint_id = waypoint.identifier;
 
-    double d13 = calculateDistance(prev_geo, current_pos);
-    double bearing13 = calculateBearing(prev_geo, current_pos) * M_PI / 180.0;
-    double bearing12 = calculateBearing(prev_geo, waypoint_geo) * M_PI / 180.0;
-    guidance.cross_track_error_nm = asin(sin(d13/3440.065) * sin(bearing13 - bearing12)) * 3440.065;
+    GeoPosition path_start = prev_geo;
+    GeoPosition path_end = waypoint_geo;
+    if (active_waypoint_index_ == 0 && segment.waypoints.size() > 1) {
+        const auto& next_waypoint = segment.waypoints[1];
+        path_start = waypoint_geo;
+        path_end = GeoPosition{
+            next_waypoint.position.latitude_degrees,
+            next_waypoint.position.longitude_degrees,
+            next_waypoint.position.altitude_msl
+        };
+    }
+
+    double d13 = calculateDistance(path_start, current_pos);
+    double bearing13 = calculateBearing(path_start, current_pos) * M_PI / 180.0;
+    double bearing12 = calculateBearing(path_start, path_end) * M_PI / 180.0;
+    guidance.cross_track_error_nm = asin(sin(d13/3440.065) * sin(bearing12 - bearing13)) * 3440.065;
     
     // Calculate track angle error
     double current_track = state.track;

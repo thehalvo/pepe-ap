@@ -24,6 +24,17 @@ TimingValidation& TimingValidation::getInstance() {
     return instance;
 }
 
+void TimingValidation::reset() {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    requirements_.clear();
+    measurements_.clear();
+    componentStats_.clear();
+    violations_.clear();
+    violationCallback_ = {};
+    realTimeMonitoringEnabled_ = false;
+    monitoringPeriod_ = std::chrono::milliseconds(100);
+}
+
 void TimingValidation::registerRequirement(const TimingRequirement& requirement) {
     std::lock_guard<std::mutex> lock(dataMutex_);
     requirements_[requirement.requirementId] = requirement;
@@ -61,7 +72,7 @@ TimingValidation::FunctionTimingValidator::~FunctionTimingValidator() {
         endTime - startTime_).count() / 1000.0;
     
     if (validator_) {
-        TimingMeasurement measurement;
+        TimingMeasurement measurement{};
         measurement.startTime = startTime_;
         measurement.endTime = endTime;
         measurement.executionTimeMs = duration;
@@ -99,13 +110,13 @@ TimingValidation::FunctionTimingValidator TimingValidation::createValidator(
 
 void TimingValidation::recordTiming(const TimingMeasurement& measurement) {
     std::lock_guard<std::mutex> lock(dataMutex_);
-    
-    std::string key = measurement.componentName + "::" + measurement.functionName;
-    measurements_[key].push_back(measurement);
-    
-    // Check against requirements
+
     TimingMeasurement mutableMeasurement = measurement;
+    mutableMeasurement.withinRequirement = true;
     checkRequirement(mutableMeasurement);
+
+    std::string key = mutableMeasurement.componentName + "::" + mutableMeasurement.functionName;
+    measurements_[key].push_back(mutableMeasurement);
     
     // Update statistics
     updateStatistics(mutableMeasurement);
@@ -136,6 +147,8 @@ bool TimingValidation::validateTiming(const std::string& componentName,
 }
 
 void TimingValidation::checkRequirement(TimingMeasurement& measurement) {
+    measurement.withinRequirement = true;
+
     // Find matching requirement
     for (const auto& [reqId, req] : requirements_) {
         if (req.componentName == measurement.componentName && 
@@ -410,6 +423,10 @@ bool FCCTimingValidation::isLoopDelayCompliant() {
     return latestBreakdown_.loopDelayCompliant;
 }
 
+void FCCTimingValidation::enableContinuousMonitoring(bool enable) {
+    continuousMonitoringEnabled_ = enable;
+}
+
 // =============================================================================
 // AFD Timing Validation Implementation
 // =============================================================================
@@ -507,7 +524,7 @@ void BasicSensorTimingValidation::initialize() {
     TimingValidation::TimingRequirement processingReq;
     processingReq.requirementId = "SENS-TIME-001";
     processingReq.componentName = "SensorInterface";
-    processingReq.functionName = "processSensorData";
+    processingReq.functionName = "update";
     processingReq.maxTimeMs = 25.0; // 40Hz = 25ms period
     processingReq.warningThresholdMs = 20.0;
     processingReq.dal = DesignAssuranceLevel::DAL_A;
@@ -572,6 +589,355 @@ void TimingValidation::initializeAFDRequirements(TimingValidation& validator) {
 
 void TimingValidation::initializeSensorRequirements(TimingValidation& validator) {
     BasicSensorTimingValidation::initialize();
+}
+
+void TimingValidation::initializeFEPRequirements(TimingValidation& validator) {
+    FEPTimingValidation::initialize();
+}
+
+void TimingValidation::initializeStallProtectionRequirements(TimingValidation& validator) {
+    StallProtectionTimingValidation::initialize();
+}
+
+void TimingValidation::enableRequirement(const std::string& requirementId, bool enable) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    auto it = requirements_.find(requirementId);
+    if (it != requirements_.end()) {
+        it->second.enabled = enable;
+    }
+}
+
+void TimingValidation::setViolationCallback(std::function<void(const TimingViolation&)> callback) {
+    violationCallback_ = callback;
+}
+
+std::vector<TimingValidation::TimingViolation> TimingValidation::getViolations(const std::string& componentName) const {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    if (componentName.empty()) {
+        return violations_;
+    }
+    std::vector<TimingViolation> filtered;
+    for (const auto& v : violations_) {
+        if (v.componentName == componentName) {
+            filtered.push_back(v);
+        }
+    }
+    return filtered;
+}
+
+bool TimingValidation::isSystemCompliant() const {
+    return getSystemHealth().systemHealthy;
+}
+
+void TimingValidation::generateTimingReport(const std::string& filename) const {
+    generateComplianceReport(filename);
+}
+
+void TimingValidation::exportViolationLog(const std::string& filename) const {
+    std::ofstream log(filename);
+    if (!log.is_open()) {
+        Logger::error("Failed to open violation log file: " + filename);
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    for (const auto& v : violations_) {
+        log << v.timestamp.time_since_epoch().count() << ","
+            << v.requirementId << ","
+            << v.componentName << ","
+            << v.functionName << ","
+            << v.measuredTimeMs << ","
+            << v.requiredTimeMs << ","
+            << v.excessTimeMs << ","
+            << (v.critical ? "CRITICAL" : "WARNING") << "\n";
+    }
+    log.close();
+}
+
+void TimingValidation::enableRealTimeMonitoring(bool enable) {
+    realTimeMonitoringEnabled_ = enable;
+}
+
+void TimingValidation::setMonitoringPeriod(std::chrono::milliseconds period) {
+    monitoringPeriod_ = period;
+}
+
+size_t FCCTimingValidation::getViolationCount() {
+    return cycleTimeViolations_ + loopDelayViolations_;
+}
+
+void FCCTimingValidation::resetViolationCount() {
+    cycleTimeViolations_ = 0;
+    loopDelayViolations_ = 0;
+}
+
+std::vector<AFDTimingValidation::ModeTransitionTiming> AFDTimingValidation::getTransitionHistory() {
+    std::lock_guard<std::mutex> lock(transitionMutex_);
+    return transitionHistory_;
+}
+
+std::vector<AFDTimingValidation::PilotOverrideTiming> AFDTimingValidation::getOverrideHistory() {
+    std::lock_guard<std::mutex> lock(transitionMutex_);
+    return overrideHistory_;
+}
+
+bool AFDTimingValidation::isTransitionTimingCompliant() {
+    return transitionViolations_ == 0;
+}
+
+bool AFDTimingValidation::isOverrideTimingCompliant() {
+    return overrideViolations_ == 0;
+}
+
+void AFDTimingValidation::validateAnnunciation(double annunciationTimeMs) {
+    if (annunciationTimeMs > 500.0) {
+        Logger::error("AFD annunciation timing violation: " +
+                 std::to_string(annunciationTimeMs) + "ms > 500ms limit");
+    }
+}
+
+static std::map<std::string, bool> s_processingCompliant;
+static std::map<std::string, bool> s_latencyCompliant;
+static std::map<std::string, bool> s_faultDetectionCompliant;
+
+void BasicSensorTimingValidation::validateProcessingTime(const std::string& sensorType, double processingTimeMs) {
+    std::lock_guard<std::mutex> lock(sensorMutex_);
+    if (processingTimeMs > 25.0) {
+        processingViolations_++;
+        s_processingCompliant[sensorType] = false;
+        Logger::error("Sensor processing time violation for " + sensorType + ": " +
+                 std::to_string(processingTimeMs) + "ms > 25ms limit");
+    } else {
+        if (s_processingCompliant.find(sensorType) == s_processingCompliant.end()) {
+            s_processingCompliant[sensorType] = true;
+        }
+    }
+}
+
+void BasicSensorTimingValidation::validateLatency(const std::string& sensorType, double latencyMs) {
+    std::lock_guard<std::mutex> lock(sensorMutex_);
+    if (latencyMs > 50.0) {
+        latencyViolations_++;
+        s_latencyCompliant[sensorType] = false;
+        Logger::error("Sensor latency violation for " + sensorType + ": " +
+                 std::to_string(latencyMs) + "ms > 50ms limit");
+    } else {
+        if (s_latencyCompliant.find(sensorType) == s_latencyCompliant.end()) {
+            s_latencyCompliant[sensorType] = true;
+        }
+    }
+}
+
+void BasicSensorTimingValidation::validateFaultDetection(const std::string& sensorType, double faultDetectionTimeMs) {
+    std::lock_guard<std::mutex> lock(sensorMutex_);
+    if (faultDetectionTimeMs > 200.0) {
+        faultDetectionViolations_++;
+        s_faultDetectionCompliant[sensorType] = false;
+        Logger::error("Sensor fault detection time violation for " + sensorType + ": " +
+                 std::to_string(faultDetectionTimeMs) + "ms > 200ms limit");
+    } else {
+        if (s_faultDetectionCompliant.find(sensorType) == s_faultDetectionCompliant.end()) {
+            s_faultDetectionCompliant[sensorType] = true;
+        }
+    }
+}
+
+void BasicSensorTimingValidation::recordSensorTiming(const SensorProcessingTiming& timing) {
+    std::lock_guard<std::mutex> lock(sensorMutex_);
+    sensorTimingHistory_[timing.sensorType].push_back(timing);
+}
+
+std::vector<BasicSensorTimingValidation::SensorProcessingTiming> BasicSensorTimingValidation::getSensorTimingHistory(const std::string& sensorType) {
+    std::lock_guard<std::mutex> lock(sensorMutex_);
+    if (sensorType.empty()) {
+        std::vector<SensorProcessingTiming> all;
+        for (const auto& [type, history] : sensorTimingHistory_) {
+            all.insert(all.end(), history.begin(), history.end());
+        }
+        return all;
+    }
+    auto it = sensorTimingHistory_.find(sensorType);
+    if (it != sensorTimingHistory_.end()) {
+        return it->second;
+    }
+    return {};
+}
+
+bool BasicSensorTimingValidation::isProcessingCompliant(const std::string& sensorType) {
+    auto it = s_processingCompliant.find(sensorType);
+    if (it != s_processingCompliant.end()) {
+        return it->second;
+    }
+    return true;
+}
+
+bool BasicSensorTimingValidation::isLatencyCompliant(const std::string& sensorType) {
+    auto it = s_latencyCompliant.find(sensorType);
+    if (it != s_latencyCompliant.end()) {
+        return it->second;
+    }
+    return true;
+}
+
+bool BasicSensorTimingValidation::isFaultDetectionCompliant(const std::string& sensorType) {
+    auto it = s_faultDetectionCompliant.find(sensorType);
+    if (it != s_faultDetectionCompliant.end()) {
+        return it->second;
+    }
+    return true;
+}
+
+std::mutex FEPTimingValidation::fepMutex_;
+std::vector<FEPTimingValidation::FEPInterventionTiming> FEPTimingValidation::interventionHistory_;
+std::atomic<size_t> FEPTimingValidation::interventionViolations_{0};
+
+void FEPTimingValidation::initialize() {
+    auto& validator = TimingValidation::getInstance();
+
+    TimingValidation::TimingRequirement interventionReq;
+    interventionReq.requirementId = "FEP-TIME-001";
+    interventionReq.componentName = "FlightEnvelopeProtection";
+    interventionReq.functionName = "protectCommands";
+    interventionReq.maxTimeMs = 200.0;
+    interventionReq.warningThresholdMs = 160.0;
+    interventionReq.dal = DesignAssuranceLevel::DAL_A;
+    interventionReq.description = "FEP intervention from detection to override within 200ms";
+    interventionReq.enabled = true;
+    validator.registerRequirement(interventionReq);
+
+    TimingValidation::TimingRequirement monitoringReq;
+    monitoringReq.requirementId = "FEP-TIME-002";
+    monitoringReq.componentName = "FlightEnvelopeProtection";
+    monitoringReq.functionName = "update";
+    monitoringReq.maxTimeMs = 50.0;
+    monitoringReq.warningThresholdMs = 40.0;
+    monitoringReq.dal = DesignAssuranceLevel::DAL_A;
+    monitoringReq.description = "Continuous envelope monitoring within 50ms";
+    monitoringReq.enabled = true;
+    validator.registerRequirement(monitoringReq);
+
+    interventionViolations_ = 0;
+    Logger::info("FEPTimingValidation initialized with DO-178C requirements");
+}
+
+void FEPTimingValidation::validateIntervention(const FEPInterventionTiming& timing) {
+    std::lock_guard<std::mutex> lock(fepMutex_);
+    interventionHistory_.push_back(timing);
+
+    if (timing.totalResponseTimeMs > 200.0) {
+        interventionViolations_++;
+        Logger::error("FEP intervention timing violation: " +
+                 std::to_string(timing.totalResponseTimeMs) + "ms > 200ms limit");
+    }
+}
+
+void FEPTimingValidation::recordDetectionTime(const std::string& parameter, double detectionTimeMs) {
+    Logger::info("FEP detection time for " + parameter + ": " + std::to_string(detectionTimeMs) + "ms");
+}
+
+void FEPTimingValidation::recordInterventionTime(const std::string& parameter, double interventionTimeMs) {
+    Logger::info("FEP intervention time for " + parameter + ": " + std::to_string(interventionTimeMs) + "ms");
+}
+
+std::vector<FEPTimingValidation::FEPInterventionTiming> FEPTimingValidation::getInterventionHistory() {
+    std::lock_guard<std::mutex> lock(fepMutex_);
+    return interventionHistory_;
+}
+
+bool FEPTimingValidation::isInterventionTimingCompliant() {
+    return interventionViolations_ == 0;
+}
+
+double FEPTimingValidation::getAverageInterventionTime() {
+    std::lock_guard<std::mutex> lock(fepMutex_);
+    if (interventionHistory_.empty()) {
+        return 0.0;
+    }
+    double sum = 0.0;
+    for (const auto& t : interventionHistory_) {
+        sum += t.totalResponseTimeMs;
+    }
+    return sum / interventionHistory_.size();
+}
+
+std::mutex StallProtectionTimingValidation::stallMutex_;
+std::vector<StallProtectionTimingValidation::StallProtectionTiming> StallProtectionTimingValidation::timingHistory_;
+std::atomic<size_t> StallProtectionTimingValidation::warningViolations_{0};
+std::atomic<size_t> StallProtectionTimingValidation::pusherViolations_{0};
+
+void StallProtectionTimingValidation::initialize() {
+    auto& validator = TimingValidation::getInstance();
+
+    TimingValidation::TimingRequirement warningReq;
+    warningReq.requirementId = "SPS-TIME-001";
+    warningReq.componentName = "StallProtectionSystem";
+    warningReq.functionName = "updateStickShaker";
+    warningReq.maxTimeMs = 100.0;
+    warningReq.warningThresholdMs = 80.0;
+    warningReq.dal = DesignAssuranceLevel::DAL_A;
+    warningReq.description = "Stall warning activation within 100ms";
+    warningReq.enabled = true;
+    validator.registerRequirement(warningReq);
+
+    TimingValidation::TimingRequirement pusherReq;
+    pusherReq.requirementId = "SPS-TIME-002";
+    pusherReq.componentName = "StallProtectionSystem";
+    pusherReq.functionName = "updateStickPusher";
+    pusherReq.maxTimeMs = 1000.0;
+    pusherReq.warningThresholdMs = 800.0;
+    pusherReq.dal = DesignAssuranceLevel::DAL_A;
+    pusherReq.description = "Stick pusher activation within 1 second of sustained critical AoA";
+    pusherReq.enabled = true;
+    validator.registerRequirement(pusherReq);
+
+    TimingValidation::TimingRequirement detectionReq;
+    detectionReq.requirementId = "SPS-TIME-003";
+    detectionReq.componentName = "StallProtectionSystem";
+    detectionReq.functionName = "update";
+    detectionReq.maxTimeMs = 50.0;
+    detectionReq.warningThresholdMs = 40.0;
+    detectionReq.dal = DesignAssuranceLevel::DAL_A;
+    detectionReq.description = "Stall detection and state update within 50ms";
+    detectionReq.enabled = true;
+    validator.registerRequirement(detectionReq);
+
+    warningViolations_ = 0;
+    pusherViolations_ = 0;
+    Logger::info("StallProtectionTimingValidation initialized with DO-178C requirements");
+}
+
+void StallProtectionTimingValidation::validateWarningTime(double warningTimeMs) {
+    if (warningTimeMs > 100.0) {
+        warningViolations_++;
+        Logger::error("Stall warning timing violation: " +
+                 std::to_string(warningTimeMs) + "ms > 100ms limit");
+    }
+}
+
+void StallProtectionTimingValidation::validatePusherActivation(double pusherActivationTimeMs) {
+    if (pusherActivationTimeMs > 1000.0) {
+        pusherViolations_++;
+        Logger::error("Stick pusher timing violation: " +
+                 std::to_string(pusherActivationTimeMs) + "ms > 1000ms limit");
+    }
+}
+
+void StallProtectionTimingValidation::recordStallProtectionTiming(const StallProtectionTiming& timing) {
+    std::lock_guard<std::mutex> lock(stallMutex_);
+    timingHistory_.push_back(timing);
+}
+
+std::vector<StallProtectionTimingValidation::StallProtectionTiming> StallProtectionTimingValidation::getTimingHistory() {
+    std::lock_guard<std::mutex> lock(stallMutex_);
+    return timingHistory_;
+}
+
+bool StallProtectionTimingValidation::isWarningTimingCompliant() {
+    return warningViolations_ == 0;
+}
+
+bool StallProtectionTimingValidation::isPusherTimingCompliant() {
+    return pusherViolations_ == 0;
 }
 
 } // namespace ap

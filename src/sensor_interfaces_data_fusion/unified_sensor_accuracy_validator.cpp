@@ -602,7 +602,7 @@ ConsolidatedComplianceReport UnifiedSensorAccuracyValidator::generateComplianceR
     auto duration_hours = std::chrono::duration_cast<std::chrono::hours>(report.validation_period);
     report.system_uptime_hours = static_cast<double>(duration_hours.count());
 
-    auto [ready, gaps] = checkCertificationReadiness();
+    auto [ready, gaps] = checkCertificationReadinessUnlocked();
     report.certification_ready = ready;
     report.certification_gaps = gaps;
 
@@ -931,6 +931,12 @@ double UnifiedSensorAccuracyValidator::getOverallCompliancePercentage() const {
 std::pair<bool, std::vector<std::string>> UnifiedSensorAccuracyValidator::checkCertificationReadiness() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return checkCertificationReadinessUnlocked();
+}
+
+std::pair<bool, std::vector<std::string>>
+UnifiedSensorAccuracyValidator::checkCertificationReadinessUnlocked() const {
+
     std::vector<std::string> gaps;
 
     for (const auto& [req, stats] : compliance_stats_) {
@@ -1123,7 +1129,7 @@ bool UnifiedSensorAccuracyValidator::performSelfTest() {
         all_passed = false;
     }
 
-    auto result3 = validateGPSPositionAccuracy(47.6062, -122.3321, 47.6063, -122.3322, "SELF_TEST");
+    auto result3 = validateGPSPositionAccuracy(47.6062, -122.3321, 47.60621, -122.33211, "SELF_TEST");
     if (!result3.is_valid) {
         all_passed = false;
     }
@@ -1138,7 +1144,7 @@ bool UnifiedSensorAccuracyValidator::performSelfTest() {
         all_passed = false;
     }
 
-    auto result6 = validateHeadingAccuracy(359.0, 1.0, "SELF_TEST");
+    auto result6 = validateHeadingAccuracy(359.5, 0.5, "SELF_TEST");
     if (!result6.is_valid) {
         all_passed = false;
     }

@@ -50,7 +50,7 @@ namespace arinc429_labels {
 class RadioAltimeterDriver : public RadioAltimeterSensor {
 public:
     struct DriverConfig {
-        uint8_t num_units = 2;
+        uint8_t num_units = 1;
         uint8_t update_rate_hz = 50;
         bool enable_cross_check = true;
         bool enable_self_test = true;
@@ -71,7 +71,7 @@ public:
             DUAL_WITH_VOTING,
             TRIPLE_WITH_VOTING,
             SINGLE_WITH_MONITOR
-        } redundancy_mode = RedundancyMode::DUAL_INDEPENDENT;
+        } redundancy_mode = RedundancyMode::SINGLE_WITH_MONITOR;
     };
 
     struct UnitCalibration {

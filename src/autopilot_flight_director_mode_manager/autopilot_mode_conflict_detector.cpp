@@ -40,7 +40,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     // These are logically contradictory modes that cannot coexist
 
     // CLIMB vs DESCENT: Contradictory vertical intentions
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::CLIMB,
         AutopilotMode::DESCENT,
         ConflictType::LOGICAL_CONFLICT,
@@ -50,7 +50,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // ALTITUDE_HOLD vs CLIMB: Level off conflicts with climbing
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::ALTITUDE_HOLD,
         AutopilotMode::CLIMB,
         ConflictType::VERTICAL_AXIS_CONFLICT,
@@ -60,7 +60,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // ALTITUDE_HOLD vs DESCENT: Level off conflicts with descending
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::ALTITUDE_HOLD,
         AutopilotMode::DESCENT,
         ConflictType::VERTICAL_AXIS_CONFLICT,
@@ -70,7 +70,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // APPROACH vs CLIMB: Approach requires descent profile
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::APPROACH,
         AutopilotMode::CLIMB,
         ConflictType::LOGICAL_CONFLICT,
@@ -80,7 +80,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // GO_AROUND vs APPROACH: Go around terminates approach
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::GO_AROUND,
         AutopilotMode::APPROACH,
         ConflictType::LOGICAL_CONFLICT,
@@ -90,7 +90,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // GO_AROUND vs DESCENT: Go around requires climb
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::GO_AROUND,
         AutopilotMode::DESCENT,
         ConflictType::LOGICAL_CONFLICT,
@@ -100,7 +100,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // GO_AROUND vs LANDING: Go around aborts landing
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::GO_AROUND,
         AutopilotMode::LANDING,
         ConflictType::LOGICAL_CONFLICT,
@@ -110,7 +110,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // GO_AROUND vs AUTOLAND: Go around aborts autoland
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::GO_AROUND,
         AutopilotMode::AUTOLAND,
         ConflictType::LOGICAL_CONFLICT,
@@ -120,7 +120,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // EMERGENCY_DESCENT vs CLIMB: Emergency descent overrides
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::EMERGENCY_DESCENT,
         AutopilotMode::CLIMB,
         ConflictType::LOGICAL_CONFLICT,
@@ -130,7 +130,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // EMERGENCY_DESCENT vs ALTITUDE_HOLD: Emergency descent overrides
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::EMERGENCY_DESCENT,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictType::LOGICAL_CONFLICT,
@@ -140,7 +140,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // WINDSHEAR_ESCAPE conflicts with most modes
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::WINDSHEAR_ESCAPE,
         AutopilotMode::DESCENT,
         ConflictType::LOGICAL_CONFLICT,
@@ -149,7 +149,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
         true
     });
 
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::WINDSHEAR_ESCAPE,
         AutopilotMode::APPROACH,
         ConflictType::LOGICAL_CONFLICT,
@@ -158,7 +158,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
         true
     });
 
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::WINDSHEAR_ESCAPE,
         AutopilotMode::AUTOLAND,
         ConflictType::LOGICAL_CONFLICT,
@@ -168,7 +168,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // AUTOLAND vs other vertical modes
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::AUTOLAND,
         AutopilotMode::CLIMB,
         ConflictType::LOGICAL_CONFLICT,
@@ -177,7 +177,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
         true
     });
 
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::AUTOLAND,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictType::VERTICAL_AXIS_CONFLICT,
@@ -187,7 +187,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // LANDING mode conflicts
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::LANDING,
         AutopilotMode::CLIMB,
         ConflictType::LOGICAL_CONFLICT,
@@ -197,7 +197,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // VNAV conflicts
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::VNAV,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictType::GUIDANCE_SOURCE_CONFLICT,
@@ -206,7 +206,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
         true
     });
 
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::VNAV,
         AutopilotMode::VERTICAL_SPEED,
         ConflictType::GUIDANCE_SOURCE_CONFLICT,
@@ -216,7 +216,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // LNAV conflicts
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::LNAV,
         AutopilotMode::HEADING_HOLD,
         ConflictType::GUIDANCE_SOURCE_CONFLICT,
@@ -226,7 +226,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // LNAV_VNAV combined mode conflicts
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::LNAV_VNAV,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictType::GUIDANCE_SOURCE_CONFLICT,
@@ -235,7 +235,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
         true
     });
 
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::LNAV_VNAV,
         AutopilotMode::HEADING_HOLD,
         ConflictType::GUIDANCE_SOURCE_CONFLICT,
@@ -245,7 +245,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // FLIGHT_LEVEL_CHANGE conflicts
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::FLIGHT_LEVEL_CHANGE,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictType::VERTICAL_AXIS_CONFLICT,
@@ -254,7 +254,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
         true
     });
 
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::FLIGHT_LEVEL_CHANGE,
         AutopilotMode::VERTICAL_SPEED,
         ConflictType::CONTROL_AUTHORITY_CONFLICT,
@@ -264,7 +264,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
     });
 
     // ROLLOUT mode conflicts (only valid after landing)
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::ROLLOUT,
         AutopilotMode::CLIMB,
         ConflictType::FLIGHT_PHASE_CONFLICT,
@@ -273,7 +273,7 @@ void AutopilotModeConflictDetector::initializeStandardConflicts() {
         true
     });
 
-    addConflictDefinition({
+    addConflictDefinitionUnlocked({
         AutopilotMode::ROLLOUT,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictType::FLIGHT_PHASE_CONFLICT,
@@ -988,6 +988,12 @@ StatusCode AutopilotModeConflictDetector::addConflictDefinition(
     const ModeConflictDefinition& conflict
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return addConflictDefinitionUnlocked(conflict);
+}
+
+StatusCode AutopilotModeConflictDetector::addConflictDefinitionUnlocked(
+    const ModeConflictDefinition& conflict) {
 
     uint32_t key = createConflictKey(conflict.mode_a, conflict.mode_b);
     autopilot_conflicts_[key] = conflict;

@@ -47,6 +47,7 @@ StatusCode TemperatureCompensator::shutdown() {
     statistics_.clear();
     filtered_temperatures_.clear();
     last_update_times_.clear();
+    has_temperature_sample_.clear();
 
     initialized_.store(false);
 
@@ -76,6 +77,7 @@ StatusCode TemperatureCompensator::registerSensor(const TemperatureCoefficients&
 
     filtered_temperatures_[coefficients.sensor_id] = config_.default_temperature_c;
     last_update_times_[coefficients.sensor_id] = std::chrono::steady_clock::now();
+    has_temperature_sample_[coefficients.sensor_id] = false;
 
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
                 "TemperatureCompensator: Registered sensor " + coefficients.sensor_id +
@@ -101,6 +103,7 @@ StatusCode TemperatureCompensator::unregisterSensor(const std::string& sensor_id
     statistics_.erase(sensor_id);
     filtered_temperatures_.erase(sensor_id);
     last_update_times_.erase(sensor_id);
+    has_temperature_sample_.erase(sensor_id);
 
     return StatusCode::SUCCESS;
 }
@@ -582,10 +585,13 @@ double TemperatureCompensator::filterTemperature(const std::string& sensor_id, d
 
     auto time_it = last_update_times_.find(sensor_id);
     auto temp_it = filtered_temperatures_.find(sensor_id);
+    auto sample_it = has_temperature_sample_.find(sensor_id);
 
-    if (time_it == last_update_times_.end() || temp_it == filtered_temperatures_.end()) {
+    if (time_it == last_update_times_.end() || temp_it == filtered_temperatures_.end() ||
+        sample_it == has_temperature_sample_.end() || !sample_it->second) {
         filtered_temperatures_[sensor_id] = raw_temp_c;
         last_update_times_[sensor_id] = now;
+        has_temperature_sample_[sensor_id] = true;
         return raw_temp_c;
     }
 
@@ -594,6 +600,11 @@ double TemperatureCompensator::filterTemperature(const std::string& sensor_id, d
 
     if (dt < config_.min_update_interval_ms / 1000.0) {
         return temp_it->second;
+    }
+
+    if (config_.temperature_filter_tau_s <= 0.0) {
+        filtered_temperatures_[sensor_id] = raw_temp_c;
+        return raw_temp_c;
     }
 
     double alpha = dt / (config_.temperature_filter_tau_s + dt);

@@ -297,7 +297,7 @@ struct ConflictResolutionStatistics {
 struct CriticalConflictResolutionConstants {
     static constexpr double COFFIN_CORNER_BASE_ADJUSTMENT_DEG = -8.0;
     static constexpr double COFFIN_CORNER_SEVERITY_FACTOR_DEG = -0.5;
-    static constexpr double COFFIN_CORNER_ACTIVATION_FACTOR_DEG = -2.0;
+    static constexpr double COFFIN_CORNER_ACTIVATION_FACTOR_DEG = -4.0;
     static constexpr double COFFIN_CORNER_MIN_ADJUSTMENT_DEG = -15.0;
     static constexpr double COFFIN_CORNER_MAX_ADJUSTMENT_DEG = -5.0;
 
@@ -555,6 +555,15 @@ public:
 
 private:
     void updateStatistics(const ConflictResolutionResult& result);
+
+    double computeAdjustmentUnlocked(
+        ConflictType conflict_type,
+        ConflictSeverityLevel severity,
+        double activation_level,
+        double margin_to_limit) const;
+
+    bool meetsCertificationCriteriaUnlocked() const;
+    std::string generateCertificationReportUnlocked() const;
 
     std::string generateSpecificationKey(
         ConflictType conflict_type,

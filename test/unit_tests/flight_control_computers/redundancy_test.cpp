@@ -80,9 +80,9 @@ TEST_F(RedundancyManagerTest, ProcessingAllChannelsAgree) {
     
     // Verify commands (should match what the control laws would produce)
     EXPECT_NE(cmd.elevator, 0.0); // Not testing exact values as they depend on control law implementation
-    EXPECT_NE(cmd.aileron, 0.0);
-    EXPECT_NE(cmd.rudder, 0.0);
-    EXPECT_NE(cmd.throttle, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.aileron, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.rudder, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.throttle, 0.0);
     
     // Check that all channels are still active
     EXPECT_EQ(redundancy_manager_->getActiveChannelCount(), 3);

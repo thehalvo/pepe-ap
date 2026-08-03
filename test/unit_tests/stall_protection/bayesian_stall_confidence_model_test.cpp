@@ -12,7 +12,7 @@ namespace test {
 class BayesianStallConfidenceModelTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        config_ = TestHelpers::createDefaultAircraftConfiguration();
+        config_ = createTestAircraftConfig();
         hyperparams_ = BayesianModelHyperparams();
         hyperparams_.num_particles = 100;
         hyperparams_.monte_carlo_samples = 200;
@@ -37,10 +37,10 @@ protected:
         state.attitude.roll = 0.0;
         state.flap_position = 0.0;
         state.gear_extended = false;
-        state.mass = 50000.0;
-        state.center_of_gravity_mac = 25.0;
-        state.load_factor = 1.0;
-        state.throttle_position = 0.7;
+        state.weight_kg = 50000.0;
+        state.center_of_gravity_pct = 25.0;
+        state.load_factor_g = 1.0;
+        state.thrust_setting_pct = 70.0;
         return state;
     }
 
@@ -73,8 +73,8 @@ protected:
         data.degraded_mode = false;
         data.flap_position_deg = state.flap_position;
         data.gear_down = state.gear_extended;
-        data.weight_lbs = state.mass * 2.20462;
-        data.cg_percent_mac = state.center_of_gravity_mac;
+        data.weight_lbs = state.weight_kg * 2.20462;
+        data.cg_percent_mac = state.center_of_gravity_pct;
         data.altitude_ft = state.altitude;
         return data;
     }
@@ -447,9 +447,9 @@ TEST_F(BayesianStallConfidenceModelTest, StallProbabilityScalesWithTimeWindow) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
-    double prob_3sec = model_->getBayesianStallProbability(3.0);
-    double prob_5sec = model_->getBayesianStallProbability(5.0);
-    double prob_10sec = model_->getBayesianStallProbability(10.0);
+    double prob_3sec = model_->getStallProbability(3.0);
+    double prob_5sec = model_->getStallProbability(5.0);
+    double prob_10sec = model_->getStallProbability(10.0);
 
     EXPECT_LE(prob_3sec, prob_5sec);
     EXPECT_LE(prob_5sec, prob_10sec);
@@ -515,7 +515,7 @@ TEST_F(BayesianStallConfidenceModelTest, FactoryFunctionWithHyperparamsCreatesMo
 class StandardSPSBayesianIntegrationTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        config_ = TestHelpers::createDefaultAircraftConfiguration();
+        config_ = createTestAircraftConfig();
         sps_ = std::make_unique<StandardSPS>(config_, nullptr);
         sps_->initialize();
     }
@@ -537,10 +537,10 @@ protected:
         state.attitude.roll = 0.0;
         state.flap_position = 0.0;
         state.gear_extended = false;
-        state.mass = 50000.0;
-        state.center_of_gravity_mac = 25.0;
-        state.load_factor = 1.0;
-        state.throttle_position = 0.7;
+        state.weight_kg = 50000.0;
+        state.center_of_gravity_pct = 25.0;
+        state.load_factor_g = 1.0;
+        state.thrust_setting_pct = 70.0;
         return state;
     }
 };
@@ -635,8 +635,9 @@ TEST_F(StandardSPSBayesianIntegrationTest, FlightConditionPriorCanBeSet) {
 
     StochasticStallPrediction prediction = sps_->getStochasticStallPrediction();
 
-    EXPECT_FALSE(prediction.uncertainty_sources.empty() ||
-                 prediction.stall_probability >= 0.0);
+    EXPECT_FALSE(prediction.uncertainty_sources.empty());
+    EXPECT_GE(prediction.stall_probability, 0.0);
+    EXPECT_LE(prediction.stall_probability, 1.0);
 }
 
 TEST_F(StandardSPSBayesianIntegrationTest, StallEventRecordedForLearning) {

@@ -61,7 +61,7 @@ Json::Value ConfigurationVersion::toJson() const {
     Json::Value json;
     json["version_id"] = version_id_;
     json["description"] = description_;
-    json["created_time"] = std::chrono::system_clock::to_time_t(created_time_);
+    json["created_time"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(created_time_));
     json["created_by"] = created_by_;
     json["parent_version"] = parent_version_;
 
@@ -182,7 +182,7 @@ Json::Value ConfigurationProfile::toJson() const {
             }
         }, value.value);
 
-        param_json["timestamp"] = std::chrono::system_clock::to_time_t(value.timestamp);
+        param_json["timestamp"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(value.timestamp));
         param_json["modified_by"] = value.modified_by;
         param_json["change_reason"] = value.change_reason;
         param_json["validated"] = value.validated;
@@ -683,7 +683,7 @@ Json::Value ConfigurationAuditor::getAuditTrailJson() const {
         Json::Value change_json;
         change_json["change_id"] = change.change_id;
         change_json["parameter_path"] = change.parameter_path;
-        change_json["change_time"] = std::chrono::system_clock::to_time_t(change.change_time);
+        change_json["change_time"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(change.change_time));
         change_json["changed_by"] = change.changed_by;
         change_json["change_reason"] = change.change_reason;
         change_json["approval_status"] = change.approval_status;
@@ -1423,8 +1423,8 @@ Json::Value ConfigurationManagementSystem::configurationToJson() const {
 
     // Metadata
     root["version"] = current_version_->toJson();
-    root["timestamp"] = std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now());
+    root["timestamp"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(
+        std::chrono::system_clock::now()));
 
     // Parameters
     Json::Value params;
@@ -1461,7 +1461,7 @@ Json::Value ConfigurationManagementSystem::configurationToJson() const {
         param_json["modified_by"] = value.modified_by;
         param_json["change_reason"] = value.change_reason;
         param_json["validated"] = value.validated;
-        param_json["timestamp"] = std::chrono::system_clock::to_time_t(value.timestamp);
+        param_json["timestamp"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(value.timestamp));
 
         params[path] = param_json;
     }

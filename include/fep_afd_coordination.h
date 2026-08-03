@@ -230,6 +230,8 @@ public:
      * @return Map of coordination performance metrics
      */
     std::map<std::string, double> getCoordinationMetrics() const;
+
+    std::map<std::string, double> getCoordinationMetricsUnlocked() const;
     
     /**
      * @brief Check if coordination system meets all timing requirements
@@ -295,6 +297,8 @@ private:
      * @param mode Current autopilot mode
      */
     void applyModeSpecificLimits(AutopilotMode mode);
+
+    void applyModeSpecificFEPConfiguration(const ModeSpecificFEPConfig& config);
     
     /**
      * @brief Detect if FEP intervention is needed
@@ -366,6 +370,8 @@ private:
      * @param current_transition Current mode transition state
      */
     void handleModeTransition(const AircraftState& state, const ModeTransitionState& current_transition);
+
+    StatusCode completeModeTransitionUnlocked();
     
     /**
      * @brief Calculate interpolated envelope limits during mode transitions
@@ -411,6 +417,7 @@ private:
     bool intervention_active_;
     std::vector<FEPInterventionEvent> intervention_history_;
     uint64_t next_event_id_;
+    AircraftState current_state_;
     
     // Callbacks
     FEPInterventionCallback fep_intervention_callback_;

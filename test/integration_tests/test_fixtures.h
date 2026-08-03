@@ -2,6 +2,7 @@
 #define TEST_FIXTURES_H
 
 #include "ap_types.h"
+#include "aircraft_configuration.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
 #include "sensor_interface.h"
@@ -119,33 +120,36 @@ class FCCFlightDirectorFixture : public IntegrationTestFixture {
 protected:
     void SetUp() override {
         IntegrationTestFixture::SetUp();
-        
+
+        config_ = ap::AircraftConfiguration(ap::AircraftType::GENERIC_NARROW_BODY);
+
         // Create FCC with faster update rate for testing
         fcc = std::make_unique<FlightControlComputer>(100.0);
         ASSERT_TRUE(fcc != nullptr);
-        
-        // Create Flight Director
-        flight_director = std::make_unique<AutopilotFlightDirector>();
+
+        // Create Flight Director with configuration
+        flight_director = std::make_unique<AutopilotFlightDirector>(config_);
         ASSERT_TRUE(flight_director != nullptr);
-        
+
         // Initialize both components
         ASSERT_EQ(fcc->initialize(), StatusCode::OK);
         ASSERT_EQ(flight_director->initialize(), StatusCode::OK);
     }
-    
+
     void TearDown() override {
         // Stop FCC if running
         if (fcc) {
             fcc->stop();
         }
-        
+
         // Clean up
         flight_director.reset();
         fcc.reset();
-        
+
         IntegrationTestFixture::TearDown();
     }
-    
+
+    ap::AircraftConfiguration config_;
     std::unique_ptr<FlightControlComputer> fcc;
     std::unique_ptr<AutopilotFlightDirector> flight_director;
 };
@@ -190,28 +194,31 @@ class FEPStallProtectionFixture : public IntegrationTestFixture {
 protected:
     void SetUp() override {
         IntegrationTestFixture::SetUp();
-        
+
+        config_ = ap::AircraftConfiguration(ap::AircraftType::GENERIC_NARROW_BODY);
+
         // Create Flight Envelope Protection
-        fep = std::make_unique<StandardFEP>();
+        fep = std::make_unique<StandardFEP>(config_);
         ASSERT_TRUE(fep != nullptr);
-        
+
         // Create Stall Protection System
-        sps = std::make_unique<StandardSPS>();
+        sps = std::make_unique<StandardSPS>(config_);
         ASSERT_TRUE(sps != nullptr);
-        
+
         // Initialize both components
         ASSERT_EQ(fep->initialize(), StatusCode::OK);
         ASSERT_EQ(sps->initialize(), StatusCode::OK);
     }
-    
+
     void TearDown() override {
         // Clean up
         sps.reset();
         fep.reset();
-        
+
         IntegrationTestFixture::TearDown();
     }
-    
+
+    ap::AircraftConfiguration config_;
     std::unique_ptr<StandardFEP> fep;
     std::unique_ptr<StandardSPS> sps;
 };

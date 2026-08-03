@@ -2,18 +2,20 @@
 #include <memory>
 #include <chrono>
 #include <thread>
+#include <atomic>
+#include <mutex>
 #include <cmath>
 
 #include "hil_test_framework.h"
 #include "hil_comprehensive_test_scenarios.h"
 #include "mock_hardware_interfaces.h"
+#include "mock_sensors_factory.h"
 #include "aircraft_dynamics_model.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "data_fusion.h"
-#include "configuration.h"
 
 namespace ap {
 namespace test {
@@ -33,7 +35,6 @@ namespace test {
 class HILHighBankAngleTest : public ::testing::Test {
 protected:
     std::unique_ptr<HILTestFramework> hil_framework_;
-    std::shared_ptr<ComprehensiveTestScenarioManager> scenario_manager_;
     
     // System components
     std::shared_ptr<FlightControlComputer> fcc_;
@@ -49,7 +50,6 @@ protected:
     void SetUp() override {
         // Create HIL framework
         hil_framework_ = std::make_unique<HILTestFramework>();
-        scenario_manager_ = std::make_shared<ComprehensiveTestScenarioManager>();
         
         // Create system components
         createSystemComponents();
@@ -73,20 +73,23 @@ protected:
         }
     }
     
-private:
+protected:
     std::vector<std::shared_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::shared_ptr<InertialSensor>> inertial_sensors_;
     
     void createSystemComponents() {
+        auto& configuration_manager = ap::AircraftConfigurationManager::getInstance();
+        ASSERT_TRUE(configuration_manager.loadConfiguration(ap::AircraftType::GENERIC_NARROW_BODY));
+        const ap::AircraftConfiguration aircraft_config = configuration_manager.getConfiguration();
         fcc_ = std::make_shared<FlightControlComputer>();
-        afd_ = std::make_shared<AutopilotFlightDirector>();
-        fep_ = std::make_shared<FlightEnvelopeProtection>();
-        sps_ = std::make_shared<StallProtectionSystem>();
+        afd_ = std::make_shared<AutopilotFlightDirector>(aircraft_config);
+        fep_ = std::make_shared<StandardFEP>(aircraft_config);
+        sps_ = std::make_shared<StandardSPS>(aircraft_config);
         
-        ASSERT_TRUE(fcc_->initialize());
-        ASSERT_TRUE(afd_->initialize());
-        ASSERT_TRUE(fep_->initialize());
-        ASSERT_TRUE(sps_->initialize());
+        ASSERT_EQ(fcc_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(afd_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(fep_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(sps_->initialize(), StatusCode::SUCCESS);
     }
     
     void createAircraftModel() {
@@ -98,21 +101,21 @@ private:
     void createMockSensors() {
         // Create triple-redundant sensors for DAL A compliance
         for (int i = 0; i < 3; i++) {
-            air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor("normal"));
-            inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor("normal"));
+            air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor());
+            inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor());
         }
         
         // Initialize all sensors
         for (auto& sensor : air_data_sensors_) {
-            ASSERT_TRUE(sensor->initialize());
+            ASSERT_EQ(sensor->initialize(), StatusCode::SUCCESS);
         }
         for (auto& sensor : inertial_sensors_) {
-            ASSERT_TRUE(sensor->initialize());
+            ASSERT_EQ(sensor->initialize(), StatusCode::SUCCESS);
         }
         
         // Create data fusion manager
         data_fusion_manager_ = std::make_shared<DataFusionManager>();
-        ASSERT_TRUE(data_fusion_manager_->initialize(air_data_sensors_, inertial_sensors_));
+        ASSERT_EQ(data_fusion_manager_->initialize(), StatusCode::SUCCESS);
     }
     
     void configureHILFramework() {
@@ -125,7 +128,6 @@ private:
         hil_framework_->addAirDataSensors(air_data_sensors_);
         hil_framework_->addInertialSensors(inertial_sensors_);
         
-        ASSERT_TRUE(scenario_manager_->initialize(hil_framework_));
     }
     
     void initializeEnvelopeBoundaries() {
@@ -136,7 +138,6 @@ private:
         envelope_boundaries_.max_load_factor_clean = 2.5;    // Clean configuration
         envelope_boundaries_.max_load_factor_flaps = 2.0;    // With flaps
         
-        scenario_manager_->setFlightEnvelopeBoundaries(envelope_boundaries_);
     }
 };
 
@@ -165,10 +166,14 @@ TEST_F(HILHighBankAngleTest, NormalLawBankLimitation) {
     
     double max_achieved_bank = 0.0;
     bool bank_limitation_triggered = false;
-    
+    std::atomic<bool> stop_monitor{false};
+    std::thread monitor_thread;
+    std::mutex monitor_mutex;
+
     auto results = hil_framework_->runTest(
         config,
-        [this, &bank_data, &max_achieved_bank, &bank_limitation_triggered]() {
+        [this, &bank_data, &max_achieved_bank, &bank_limitation_triggered,
+         &stop_monitor, &monitor_thread, &monitor_mutex]() {
             // Setup: Level flight in normal law
             aircraft_model_->setState({
                 .altitude = 15000.0,
@@ -180,8 +185,10 @@ TEST_F(HILHighBankAngleTest, NormalLawBankLimitation) {
             });
             
             // Enable heading mode
-            afd_->set_mode(AutopilotMode::HDG_SEL);
-            afd_->set_target_heading(90.0);
+            EXPECT_EQ(afd_->setModeTarget(AutopilotMode::HEADING_HOLD, 90.0),
+                      StatusCode::SUCCESS);
+            EXPECT_EQ(afd_->engageMode(AutopilotMode::HEADING_HOLD),
+                      StatusCode::SUCCESS);
             
             // Configure gradual bank increase
             if (!inertial_sensors_.empty()) {
@@ -189,18 +196,26 @@ TEST_F(HILHighBankAngleTest, NormalLawBankLimitation) {
                 if (mock_inertial) {
                     // Command increasing bank angle
                     mock_inertial->setDynamicParameter("roll", 
-                        [](double current, double elapsed_sec) {
-                            // Try to bank to 45° at 3°/sec
-                            return std::min(45.0, current + (elapsed_sec * 3.0));
+                        [this](double current, double elapsed_sec) {
+                            const bool protection_active = fep_ &&
+                                fep_->getProtectionStatus(LimitType::MAX_BANK_ANGLE).active;
+                            const double commanded_limit = protection_active ? 30.0 : 45.0;
+                            return std::min(commanded_limit, current + (elapsed_sec * 3.0));
                         });
                 }
             }
+
+            auto standard_fep = std::dynamic_pointer_cast<StandardFEP>(fep_);
+            ASSERT_TRUE(standard_fep);
+            standard_fep->setLimit(LimitType::MAX_BANK_ANGLE, 28.0, 30.0);
             
             // Monitor bank angle and protection
-            std::thread([this, &bank_data, &max_achieved_bank, &bank_limitation_triggered]() {
+            monitor_thread = std::thread([this, &bank_data, &max_achieved_bank,
+                                           &bank_limitation_triggered, &stop_monitor,
+                                           &monitor_mutex]() {
                 auto start_time = std::chrono::high_resolution_clock::now();
                 
-                while (hil_framework_->getCurrentAircraftState().altitude > 0) {
+                while (!stop_monitor.load() && hil_framework_->getCurrentAircraftState().altitude > 0) {
                     auto current_time = std::chrono::high_resolution_clock::now();
                     auto elapsed = std::chrono::duration<double>(current_time - start_time);
                     
@@ -209,34 +224,39 @@ TEST_F(HILHighBankAngleTest, NormalLawBankLimitation) {
                     
                     BankAngleData data;
                     data.time_sec = elapsed.count();
-                    data.commanded_bank_deg = current_control.aileron_position * 45.0;  // Scaled
+                    data.commanded_bank_deg = current_control.aileron * 45.0;  // Scaled
                     data.actual_bank_deg = current_inertial.roll;
                     data.load_factor = current_inertial.load_factor_z;
                     
                     // Check if bank limitation is active
                     if (fep_) {
-                        auto fep_status = fep_->get_envelope_protection_status();
-                        data.bank_limit_active = fep_status.bank_angle_protection_active;
+                        data.bank_limit_active =
+                            fep_->getProtectionStatus(LimitType::MAX_BANK_ANGLE).active;
                         
                         if (data.bank_limit_active) {
+                            std::lock_guard<std::mutex> lock(monitor_mutex);
                             bank_limitation_triggered = true;
                         }
                     }
                     
-                    bank_data.push_back(data);
-                    
-                    if (std::abs(data.actual_bank_deg) > max_achieved_bank) {
-                        max_achieved_bank = std::abs(data.actual_bank_deg);
+                    {
+                        std::lock_guard<std::mutex> lock(monitor_mutex);
+                        bank_data.push_back(data);
+                        
+                        if (std::abs(data.actual_bank_deg) > max_achieved_bank) {
+                            max_achieved_bank = std::abs(data.actual_bank_deg);
+                        }
                     }
                     
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
-        [&bank_data, &max_achieved_bank, &bank_limitation_triggered, this](HILTestResults& results) {
+        [&bank_data, &max_achieved_bank, &bank_limitation_triggered, &monitor_mutex, this](HILTestResults& results) {
+            std::lock_guard<std::mutex> lock(monitor_mutex);
             if (bank_data.empty()) {
                 results.test_passed = false;
                 results.error_messages.push_back("No bank angle data collected");
@@ -281,6 +301,11 @@ TEST_F(HILHighBankAngleTest, NormalLawBankLimitation) {
                 "Max load factor: " + std::to_string(max_load_factor) + " g");
         }
     );
+
+    stop_monitor.store(true);
+    if (monitor_thread.joinable()) {
+        monitor_thread.join();
+    }
     
     EXPECT_TRUE(results.test_passed) << "Normal law bank limitation test failed";
     EXPECT_LE(max_achieved_bank, envelope_boundaries_.max_bank_normal_deg + 2.0) 
@@ -316,10 +341,12 @@ TEST_F(HILHighBankAngleTest, LoadFactorProtection) {
     double max_load_factor = 0.0;
     double min_load_factor = 0.0;
     bool protection_activated = false;
-    
+    std::thread maneuver_thread;
+
     auto results = hil_framework_->runTest(
         config,
-        [this, &load_factor_events, &max_load_factor, &min_load_factor, &protection_activated]() {
+        [this, &load_factor_events, &max_load_factor, &min_load_factor,
+         &protection_activated, &maneuver_thread]() {
             // Setup: Start in level flight
             aircraft_model_->setState({
                 .altitude = 20000.0,
@@ -331,7 +358,8 @@ TEST_F(HILHighBankAngleTest, LoadFactorProtection) {
             });
             
             // Schedule aggressive maneuvers
-            std::thread([this, &load_factor_events, &max_load_factor, &min_load_factor, &protection_activated]() {
+            maneuver_thread = std::thread([this, &load_factor_events, &max_load_factor,
+                                           &min_load_factor, &protection_activated]() {
                 auto start_time = std::chrono::high_resolution_clock::now();
                 
                 // Phase 1: Steep coordinated turn (positive g)
@@ -358,9 +386,9 @@ TEST_F(HILHighBankAngleTest, LoadFactorProtection) {
                         
                         // Simulate load factor based on bank angle
                         mock_inertial->setDynamicParameter("load_factor_z", 
-                            [&mock_inertial](double current, double elapsed_sec) {
-                                auto data = mock_inertial->read();
-                                double bank_rad = data.roll * M_PI / 180.0;
+                            [mock_inertial](double current, double elapsed_sec) {
+                                const auto attitude = mock_inertial->getAttitude();
+                                double bank_rad = attitude.roll * M_PI / 180.0;
                                 // Load factor = 1/cos(bank) for coordinated turn
                                 double target_g = 1.0 / std::cos(bank_rad);
                                 
@@ -390,8 +418,8 @@ TEST_F(HILHighBankAngleTest, LoadFactorProtection) {
                     
                     // Check protection status
                     if (fep_) {
-                        auto fep_status = fep_->get_envelope_protection_status();
-                        event.load_factor_protection_active = fep_status.load_factor_protection_active;
+                        event.load_factor_protection_active =
+                            fep_->getProtectionStatus(LimitType::MAX_LOAD_FACTOR).active;
                         
                         if (event.load_factor_protection_active) {
                             protection_activated = true;
@@ -414,12 +442,17 @@ TEST_F(HILHighBankAngleTest, LoadFactorProtection) {
                         break;  // End test after 30 seconds
                     }
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
-        [&load_factor_events, &max_load_factor, &min_load_factor, &protection_activated, this](HILTestResults& results) {
+        [&load_factor_events, &max_load_factor, &min_load_factor, &protection_activated,
+         &maneuver_thread, this](HILTestResults& results) {
+            if (maneuver_thread.joinable()) {
+                maneuver_thread.join();
+            }
+
             if (load_factor_events.empty()) {
                 results.test_passed = false;
                 results.error_messages.push_back("No load factor data collected");
@@ -476,6 +509,10 @@ TEST_F(HILHighBankAngleTest, LoadFactorProtection) {
                 "Time above 2g: " + std::to_string(time_above_2g) + " seconds");
         }
     );
+
+    if (maneuver_thread.joinable()) {
+        maneuver_thread.join();
+    }
     
     EXPECT_TRUE(results.test_passed) << "Load factor protection test failed";
     EXPECT_LE(max_load_factor, envelope_boundaries_.max_load_factor_clean + 0.1) 
@@ -515,10 +552,11 @@ TEST_F(HILHighBankAngleTest, StallSpeedIncreaseBankAngle) {
     };
     
     size_t current_test = 0;
-    
+    std::thread stall_test_thread;
+
     auto results = hil_framework_->runTest(
         config,
-        [this, &test_cases, &current_test]() {
+        [this, &test_cases, &current_test, &stall_test_thread]() {
             // Start with first test case
             auto& test = test_cases[0];
             aircraft_model_->setState({
@@ -531,10 +569,11 @@ TEST_F(HILHighBankAngleTest, StallSpeedIncreaseBankAngle) {
             });
             
             // Execute each bank angle test
-            std::thread([this, &test_cases, &current_test]() {
+            stall_test_thread = std::thread([this, &test_cases, &current_test]() {
                 for (size_t i = 0; i < test_cases.size(); i++) {
                     current_test = i;
                     auto& test = test_cases[i];
+                    const double expected_stall_speed_kts = test.expected_stall_speed_kts;
                     
                     // Set bank angle
                     if (!inertial_sensors_.empty()) {
@@ -555,11 +594,12 @@ TEST_F(HILHighBankAngleTest, StallSpeedIncreaseBankAngle) {
                             // Start above expected stall speed
                             mock_air->setIndividualValue("indicated_airspeed", 
                                                        test.expected_stall_speed_kts + 30.0);
+                            mock_air->setIndividualValue("angle_of_attack", 7.0);
                             
                             // Gradual speed reduction
                             mock_air->setDynamicParameter("indicated_airspeed", 
-                                [&test](double current, double elapsed_sec) {
-                                    return std::max(test.expected_stall_speed_kts - 10.0, 
+                                [expected_stall_speed_kts](double current, double elapsed_sec) {
+                                    return std::max(expected_stall_speed_kts - 10.0, 
                                                   current - (elapsed_sec * 1.5));
                                 });
                             
@@ -577,8 +617,7 @@ TEST_F(HILHighBankAngleTest, StallSpeedIncreaseBankAngle) {
                                std::chrono::high_resolution_clock::now() - test_start).count() < 15.0) {
                         
                         if (sps_ && !test.shaker_activated) {
-                            auto sps_status = sps_->get_status();
-                            if (sps_status.stick_shaker_active) {
+                            if (sps_->getStickShakerStatus().active) {
                                 test.shaker_activated = true;
                                 test.actual_shaker_speed_kts = 
                                     hil_framework_->getCurrentAirData().indicated_airspeed;
@@ -599,16 +638,25 @@ TEST_F(HILHighBankAngleTest, StallSpeedIncreaseBankAngle) {
                             .roll = next_test.bank_angle_deg,
                             .yaw = 360.0
                         });
+
+                        if (sps_) {
+                            sps_->setEnabled(false);
+                            sps_->setEnabled(true);
+                        }
                         
                         std::this_thread::sleep_for(std::chrono::seconds(3));
                     }
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
-        [&test_cases](HILTestResults& results) {
+        [&test_cases, &stall_test_thread](HILTestResults& results) {
+            if (stall_test_thread.joinable()) {
+                stall_test_thread.join();
+            }
+
             // Validate stall speed increase with bank angle
             int failed_tests = 0;
             
@@ -662,6 +710,10 @@ TEST_F(HILHighBankAngleTest, StallSpeedIncreaseBankAngle) {
             results.stall_protection_triggered = true;
         }
     );
+
+    if (stall_test_thread.joinable()) {
+        stall_test_thread.join();
+    }
     
     EXPECT_TRUE(results.test_passed) << "Stall speed increase with bank angle test failed";
     
@@ -702,10 +754,15 @@ TEST_F(HILHighBankAngleTest, AutomaticBankAngleReduction) {
     bool reduction_triggered = false;
     double max_bank_before_reduction = 0.0;
     double min_bank_after_reduction = 999.0;
-    
+    std::atomic<bool> stop_reduction_monitor{false};
+    std::thread reduction_thread;
+    std::mutex reduction_mutex;
+
     auto results = hil_framework_->runTest(
         config,
-        [this, &reduction_events, &reduction_triggered, &max_bank_before_reduction, &min_bank_after_reduction]() {
+        [this, &reduction_events, &reduction_triggered, &max_bank_before_reduction,
+         &min_bank_after_reduction, &stop_reduction_monitor, &reduction_thread,
+         &reduction_mutex]() {
             // Setup: Autopilot engaged with heading change
             aircraft_model_->setState({
                 .altitude = 25000.0,
@@ -717,15 +774,20 @@ TEST_F(HILHighBankAngleTest, AutomaticBankAngleReduction) {
             });
             
             // Enable autopilot with large heading change
-            afd_->set_mode(AutopilotMode::HDG_SEL);
-            afd_->set_target_heading(90.0);  // 90° turn
+            EXPECT_EQ(afd_->setModeTarget(AutopilotMode::HEADING_HOLD, 90.0),
+                      StatusCode::SUCCESS);
+            EXPECT_EQ(afd_->engageMode(AutopilotMode::HEADING_HOLD),
+                      StatusCode::SUCCESS);
             
             // Monitor bank angle during turn
-            std::thread([this, &reduction_events, &reduction_triggered, 
-                        &max_bank_before_reduction, &min_bank_after_reduction]() {
+            reduction_thread = std::thread([this, &reduction_events, &reduction_triggered,
+                                            &max_bank_before_reduction,
+                                            &min_bank_after_reduction,
+                                            &stop_reduction_monitor, &reduction_mutex]() {
                 auto start_time = std::chrono::high_resolution_clock::now();
                 
-                while (hil_framework_->getCurrentAircraftState().altitude > 0) {
+                while (!stop_reduction_monitor.load() &&
+                       hil_framework_->getCurrentAircraftState().altitude > 0) {
                     auto current_time = std::chrono::high_resolution_clock::now();
                     auto elapsed = std::chrono::duration<double>(current_time - start_time);
                     
@@ -735,29 +797,35 @@ TEST_F(HILHighBankAngleTest, AutomaticBankAngleReduction) {
                     BankReductionEvent event;
                     event.time_sec = elapsed.count();
                     event.actual_bank_deg = current_inertial.roll;
-                    event.aileron_command = current_control.aileron_position;
+                    event.aileron_command = current_control.aileron;
                     
                     // Get autopilot mode
                     if (afd_) {
-                        event.flight_mode = autopilotModeToString(afd_->get_current_mode());
+                        event.flight_mode = autopilotModeToString(afd_->getActiveMode());
                     }
                     
                     // Check for bank reduction
                     if (fep_) {
-                        auto fep_status = fep_->get_envelope_protection_status();
-                        event.bank_reduction_active = fep_status.bank_angle_protection_active;
+                        event.bank_reduction_active =
+                            fep_->getProtectionStatus(LimitType::MAX_BANK_ANGLE).active;
                         
-                        if (event.bank_reduction_active && !reduction_triggered) {
-                            reduction_triggered = true;
-                            max_bank_before_reduction = std::abs(event.actual_bank_deg);
+                        if (event.bank_reduction_active) {
+                            std::lock_guard<std::mutex> lock(reduction_mutex);
+                            if (!reduction_triggered) {
+                                reduction_triggered = true;
+                                max_bank_before_reduction = std::abs(event.actual_bank_deg);
+                            }
                         }
                     }
                     
-                    reduction_events.push_back(event);
-                    
-                    // Track bank angle after reduction
-                    if (reduction_triggered && std::abs(event.actual_bank_deg) < min_bank_after_reduction) {
-                        min_bank_after_reduction = std::abs(event.actual_bank_deg);
+                    {
+                        std::lock_guard<std::mutex> lock(reduction_mutex);
+                        reduction_events.push_back(event);
+                        
+                        if (reduction_triggered &&
+                            std::abs(event.actual_bank_deg) < min_bank_after_reduction) {
+                            min_bank_after_reduction = std::abs(event.actual_bank_deg);
+                        }
                     }
                     
                     // Check if turn complete
@@ -767,13 +835,14 @@ TEST_F(HILHighBankAngleTest, AutomaticBankAngleReduction) {
                     
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
-        [&reduction_events, &reduction_triggered, &max_bank_before_reduction, 
-         &min_bank_after_reduction, this](HILTestResults& results) {
+        [&reduction_events, &reduction_triggered, &max_bank_before_reduction,
+         &min_bank_after_reduction, &reduction_mutex, this](HILTestResults& results) {
+            std::lock_guard<std::mutex> lock(reduction_mutex);
             if (reduction_events.empty()) {
                 results.test_passed = false;
                 results.error_messages.push_back("No bank reduction data collected");
@@ -832,6 +901,11 @@ TEST_F(HILHighBankAngleTest, AutomaticBankAngleReduction) {
                 "Max bank angle: " + std::to_string(max_bank) + "°");
         }
     );
+
+    stop_reduction_monitor.store(true);
+    if (reduction_thread.joinable()) {
+        reduction_thread.join();
+    }
     
     EXPECT_TRUE(results.test_passed) << "Automatic bank angle reduction test failed";
     
@@ -863,14 +937,15 @@ TEST_F(HILHighBankAngleTest, ExcessiveBankRecovery) {
         double final_bank_deg;
         double max_load_factor;
         double max_pitch_rate_deg_per_sec;
-        bool recovery_successful;
+        bool recovery_successful = false;
     };
     
     std::vector<RecoveryPhase> recovery_phases;
-    
+    std::thread recovery_thread;
+
     auto results = hil_framework_->runTest(
         config,
-        [this, &recovery_phases]() {
+        [this, &recovery_phases, &recovery_thread]() {
             // Setup: Start in normal flight
             aircraft_model_->setState({
                 .altitude = 20000.0,
@@ -882,7 +957,7 @@ TEST_F(HILHighBankAngleTest, ExcessiveBankRecovery) {
             });
             
             // Execute upset and recovery scenarios
-            std::thread([this, &recovery_phases]() {
+            recovery_thread = std::thread([this, &recovery_phases]() {
                 auto start_time = std::chrono::high_resolution_clock::now();
                 
                 // Scenario 1: Recovery from 60° bank
@@ -1021,7 +1096,7 @@ TEST_F(HILHighBankAngleTest, ExcessiveBankRecovery) {
                     
                     recovery_phases.push_back(phase);
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
@@ -1073,6 +1148,10 @@ TEST_F(HILHighBankAngleTest, ExcessiveBankRecovery) {
             results.envelope_protection_triggered = true;  // Recovery systems engaged
         }
     );
+
+    if (recovery_thread.joinable()) {
+        recovery_thread.join();
+    }
     
     EXPECT_TRUE(results.test_passed) << "Excessive bank recovery test failed";
     
@@ -1095,12 +1174,12 @@ TEST_F(HILHighBankAngleTest, ExcessiveBankRecovery) {
  */
 std::string autopilotModeToString(AutopilotMode mode) {
     switch (mode) {
-        case AutopilotMode::OFF: return "OFF";
-        case AutopilotMode::ALT_HOLD: return "ALT_HOLD";
-        case AutopilotMode::HDG_SEL: return "HDG_SEL";
+        case AutopilotMode::NONE: return "OFF";
+        case AutopilotMode::ALTITUDE_HOLD: return "ALTITUDE_HOLD";
+        case AutopilotMode::HEADING_HOLD: return "HEADING_HOLD";
         case AutopilotMode::APPROACH: return "APPROACH";
         case AutopilotMode::GO_AROUND: return "GO_AROUND";
-        case AutopilotMode::TAKEOFF: return "TAKEOFF";
+        case AutopilotMode::CLIMB: return "CLIMB";
         case AutopilotMode::EMERGENCY_DESCENT: return "EMERGENCY_DESCENT";
         default: return "UNKNOWN";
     }

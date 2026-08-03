@@ -245,13 +245,14 @@ struct SensorStatus {
  * @brief Aircraft state including attitude, angular rates, accelerations, position, and velocity
  */
 struct AircraftState {
+    TimePoint timestamp = std::chrono::steady_clock::now(); // State sample timestamp
     Attitude attitude;                  // Current aircraft attitude
     DegreesPerSecond pitch_rate = 0.0;  // Pitch rate in degrees per second
     DegreesPerSecond roll_rate = 0.0;   // Roll rate in degrees per second
     DegreesPerSecond yaw_rate = 0.0;    // Yaw rate in degrees per second
     double nx = 0.0;                    // Acceleration in x-axis (g)
     double ny = 0.0;                    // Acceleration in y-axis (g)
-    double nz = 0.0;                    // Acceleration in z-axis (g)
+    double nz = 1.0;                    // Acceleration in z-axis (g)
     Knots airspeed = 0.0;               // Indicated airspeed in knots
     Feet altitude = 0.0;                // Barometric altitude in feet
     Degrees angle_of_attack = 0.0;      // Angle of attack in degrees
@@ -336,6 +337,10 @@ struct AircraftState {
     bool envelope_protection_active = false;    // Flight envelope protection currently active
     uint32_t sensor_validity_flags = 0xFFFF;    // Bitfield of valid sensors
     Feet radio_altitude = 0.0;                  // Radio altimeter reading in feet AGL
+
+    // Pilot control input positions for override detection
+    double control_column_position = 0.0;       // Control column position (normalized: -1.0 to 1.0)
+    double control_wheel_position = 0.0;        // Control wheel position (normalized: -1.0 to 1.0)
 };
 
 /**
@@ -460,6 +465,7 @@ struct SensorData {
     bool altitude_valid = false;
     bool attitude_valid = false;
     bool aoa_valid = false;
+    bool sideslip_valid = false;
     bool rates_valid = false;
     bool gps_valid = false;
 
@@ -583,7 +589,11 @@ enum class StatusCode {
     ERROR_INVALID_SOURCE,         // Invalid source system
     ERROR_INVALID_MODE,           // Invalid mode value
     ERROR_MODE_MISMATCH,          // Mode status mismatch between systems
-    ERROR_QUEUE_FULL              // Message queue is full
+    ERROR_QUEUE_FULL,             // Message queue is full
+    NO_CONNECTION,                // No connection available
+    ALREADY_STARTED,              // Already started
+    NOT_STARTED,                  // Not started
+    QUEUE_FULL                    // Queue is full
 };
 
 } // namespace ap

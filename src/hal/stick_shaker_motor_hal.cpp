@@ -135,34 +135,44 @@ HALResult StickShakerMotorHALImpl::initialize(const StickShakerMotorConfig& conf
 }
 
 HALResult StickShakerMotorHALImpl::shutdown() {
-    std::lock_guard<std::mutex> lock(pImpl_->mutex_);
+    std::thread monitoring_thread;
+    {
+        std::lock_guard<std::mutex> lock(pImpl_->mutex_);
 
-    if (!pImpl_->initialized_.load()) {
-        return HALResult::ERROR_NOT_INITIALIZED;
+        if (!pImpl_->initialized_.load()) {
+            return HALResult::ERROR_NOT_INITIALIZED;
+        }
+
+        if (pImpl_->monitoring_thread_running_.load()) {
+            pImpl_->monitoring_thread_running_ = false;
+            monitoring_thread = std::move(pImpl_->monitoring_thread_);
+        }
+        pImpl_->monitoring_active_ = false;
     }
 
-    if (pImpl_->monitoring_thread_running_.load()) {
-        pImpl_->monitoring_thread_running_ = false;
-        if (pImpl_->monitoring_thread_.joinable()) {
-            pImpl_->monitoring_thread_.join();
-        }
+    if (monitoring_thread.joinable()) {
+        monitoring_thread.join();
     }
 
     if (pImpl_->motor_enabled_.load()) {
         disableMotorDriver();
     }
 
-    if (!pImpl_->simulation_mode_.load() && pImpl_->motor_regs_) {
-        pImpl_->motor_regs_->CTRL = 0;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+    {
+        std::lock_guard<std::mutex> lock(pImpl_->mutex_);
+
+        if (!pImpl_->simulation_mode_.load() && pImpl_->motor_regs_) {
+            pImpl_->motor_regs_->CTRL = 0;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+
+        pImpl_->fault_callback_ = nullptr;
+        pImpl_->vibration_callback_ = nullptr;
+        pImpl_->interlock_callback_ = nullptr;
+
+        pImpl_->initialized_ = false;
+        pImpl_->state_ = HALState::SHUTDOWN;
     }
-
-    pImpl_->fault_callback_ = nullptr;
-    pImpl_->vibration_callback_ = nullptr;
-    pImpl_->interlock_callback_ = nullptr;
-
-    pImpl_->initialized_ = false;
-    pImpl_->state_ = HALState::SHUTDOWN;
 
     return HALResult::SUCCESS;
 }
@@ -206,11 +216,24 @@ HALResult StickShakerMotorHALImpl::enableMotorDriver() {
         return HALResult::ERROR_NOT_INITIALIZED;
     }
 
-    if (!isInterlockClosed()) {
+    bool interlock_closed = false;
+    if (pImpl_->simulation_mode_.load()) {
+        interlock_closed = pImpl_->simulated_interlock_;
+    } else if (pImpl_->motor_regs_) {
+        volatile MotorControllerRegisters* regs = pImpl_->redundant_active_.load() ?
+            pImpl_->redundant_regs_ : pImpl_->motor_regs_;
+        if (regs) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            interlock_closed = (regs->INTERLOCK == 0);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+    }
+
+    if (!interlock_closed) {
         return HALResult::ERROR_INVALID_MODE;
     }
 
-    if (getFaultCode() != 0) {
+    if (pImpl_->fault_code_ != 0) {
         return HALResult::ERROR_HARDWARE_FAULT;
     }
 
@@ -726,8 +749,10 @@ HALResult StickShakerMotorHALImpl::executePowerOnSelfTest(StickShakerBITResult& 
     }
 
     auto test_end = std::chrono::steady_clock::now();
+    const auto duration_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        test_end - test_start).count();
     result.test_duration_us = static_cast<uint32_t>(
-        std::chrono::duration<float, std::micro>(test_end - test_start).count());
+        std::max<int64_t>(1, duration_us));
 
     pImpl_->post_count_++;
     pImpl_->last_self_test_time_ = test_end;

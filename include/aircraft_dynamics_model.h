@@ -6,6 +6,7 @@
 #include <Eigen/Dense>
 #include <chrono>
 #include <random>
+#include <mutex>
 #include "ap_types.h"
 
 namespace ap {
@@ -50,22 +51,28 @@ struct AirData {
     double total_temperature = 0.0;
     double static_temperature = 0.0;
     std::chrono::system_clock::time_point timestamp;
+    bool valid = true;
 };
 
 /**
  * @brief Inertial data structure for simulation
  */
 struct InertialData {
-    double pitch_deg = 0.0;
-    double roll_deg = 0.0;
-    double heading_deg = 0.0;
-    double pitch_rate_dps = 0.0;
-    double roll_rate_dps = 0.0;
-    double yaw_rate_dps = 0.0;
-    double ax_g = 0.0;
-    double ay_g = 0.0;
-    double az_g = 0.0;
+    union { double pitch_deg = 0.0; double pitch; };
+    union { double roll_deg = 0.0; double roll; };
+    union { double heading_deg = 0.0; double yaw; double heading; };
+    union { double pitch_rate_dps = 0.0; double pitch_rate; };
+    union { double roll_rate_dps = 0.0; double roll_rate; };
+    union { double yaw_rate_dps = 0.0; double yaw_rate; };
+    union { double ax_g = 0.0; double x_acceleration; };
+    union { double ay_g = 0.0; double y_acceleration; };
+    union { double az_g = 0.0; double z_acceleration; double load_factor_z; };
+    double latitude = 0.0;
+    double longitude = 0.0;
+    double ground_speed = 0.0;
+    double ground_track = 0.0;
     std::chrono::system_clock::time_point timestamp;
+    bool valid = true;
 };
 
 /**
@@ -93,8 +100,8 @@ struct GPSData {
 struct AircraftConfiguration {
     // Aircraft mass properties
     double mass_kg = 50000.0;                // Mass in kg
-    Eigen::Matrix3d inertia_tensor;          // Inertia tensor in kg-m^2
-    Eigen::Vector3d center_of_gravity_m;     // CG location in m from reference point
+    Eigen::Matrix3d inertia_tensor = Eigen::Matrix3d::Zero();
+    Eigen::Vector3d center_of_gravity_m = Eigen::Vector3d::Zero();
 
     // Aircraft geometry
     double wing_area_m2 = 120.0;             // Wing area in m^2
@@ -133,6 +140,17 @@ struct AerodynamicCoefficients {
     double Cn = 0.0;       // Yawing moment coefficient
 };
 
+struct AircraftModelState {
+    double altitude = 10000.0;
+    double airspeed = 250.0;
+    double heading = 0.0;
+    double pitch = 0.0;
+    double roll = 0.0;
+    double yaw = 0.0;
+    double flap_position_deg = 0.0;
+    bool gear_extended = false;
+};
+
 /**
  * @brief Aircraft dynamics model for realistic flight dynamics simulation
  * 
@@ -155,6 +173,9 @@ public:
     
     // Get current aircraft state
     AircraftState getAircraftState() const;
+
+    // Set deterministic initial conditions for a HIL scenario
+    void setState(const AircraftModelState& state);
     
     // Get comprehensive air data
     AirData getAirData() const;
@@ -197,6 +218,8 @@ private:
     
     Eigen::Quaterniond orientation_;         // Orientation quaternion
     Eigen::Vector3d angular_velocity_rps_;   // Angular velocity (rad/s)
+    double flap_position_deg_ = 0.0;
+    bool gear_extended_ = false;
     
     // External forces and moments for testing
     Eigen::Vector3d external_force_N_;       // External force in body coordinates (N)
@@ -210,9 +233,9 @@ private:
     
     // Compute forces and moments
     void computeForcesAndMoments(
-        Eigen::Vector3d& total_force, 
+        Eigen::Vector3d& total_force,
         Eigen::Vector3d& total_moment,
-        const AerodynamicCoefficients& aero_coeffs);
+        const AerodynamicCoefficients& aero_coeffs) const;
     
     // Compute air properties at current altitude
     void computeAtmosphereProperties();
@@ -229,6 +252,11 @@ private:
     // Random number generation for turbulence
     std::mt19937 gen_{std::random_device{}()};
     std::normal_distribution<> normal_dist_{0.0, 1.0};
+
+    mutable std::mutex state_mutex_;
+    bool numerical_fault_reported_ = false;
+
+    void sanitizeState();
 };
 
 } // namespace test

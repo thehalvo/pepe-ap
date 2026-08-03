@@ -1,8 +1,10 @@
 #include "runaway_mitigation_controller.h"
 #include "logger.h"
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 
 namespace ap {
@@ -64,15 +66,19 @@ void RunawayMitigationController::setRunawayAnalyzer(
     }
 }
 
-void RunawayMitigationController::update(double /* dt */) {
+void RunawayMitigationController::update(double dt) {
     if (!initialized_) {
         return;
+    }
+
+    if (!std::isfinite(dt) || dt < 0.0) {
+        std::cerr << "Invalid mitigation update interval " << dt << std::endl;
     }
 
     auto now = std::chrono::steady_clock::now();
 
     // Execute any pending mitigations that have passed their delay
-    executePendingMitigations();
+    executePendingMitigations(dt);
 
     // Update active mitigations
     {
@@ -270,65 +276,78 @@ std::vector<MitigationActionType> RunawayMitigationController::determineMitigati
     return mitigations;
 }
 
-void RunawayMitigationController::executePendingMitigations() {
-    auto now = std::chrono::steady_clock::now();
+void RunawayMitigationController::executePendingMitigations(double dt) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool valid_dt = std::isfinite(dt) && dt > 0.0;
+    const double update_interval_ms = valid_dt ? dt * 1000.0 : 0.0;
+    std::vector<MitigationRecord> due_mitigations;
 
-    std::lock_guard<std::mutex> lock(mitigations_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mitigations_mutex_);
 
-    auto it = pending_mitigations_.begin();
-    while (it != pending_mitigations_.end()) {
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - it->activation_time).count();
+        auto it = pending_mitigations_.begin();
+        while (it != pending_mitigations_.end()) {
+            double elapsed_ms = it->duration_ms;
+            if (valid_dt) {
+                it->duration_ms += update_interval_ms;
+                elapsed_ms = it->duration_ms;
+            } else {
+                elapsed_ms = std::chrono::duration<double, std::milli>(
+                    now - it->activation_time).count();
+            }
 
-        double delay = 0.0;
-        switch (it->action_type) {
+            double delay = 0.0;
+            switch (it->action_type) {
+                case MitigationActionType::TRIM_CUTOUT:
+                    delay = config_.trim_cutout_delay_ms;
+                    break;
+                case MitigationActionType::SERVO_DISCONNECT:
+                    delay = config_.servo_disconnect_delay_ms;
+                    break;
+                case MitigationActionType::AUTOPILOT_DISCONNECT:
+                    delay = config_.ap_disconnect_delay_ms;
+                    break;
+                default:
+                    delay = 0.0;
+                    break;
+            }
+
+            if (elapsed_ms >= delay) {
+                due_mitigations.push_back(*it);
+                it = pending_mitigations_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    for (auto& mitigation : due_mitigations) {
+        bool success = false;
+
+        switch (mitigation.action_type) {
             case MitigationActionType::TRIM_CUTOUT:
-                delay = config_.trim_cutout_delay_ms;
+                success = requestTrimCutout(mitigation.affected_surface, mitigation.automatic);
                 break;
             case MitigationActionType::SERVO_DISCONNECT:
-                delay = config_.servo_disconnect_delay_ms;
+                success = requestServoDisconnect(mitigation.affected_surface, mitigation.automatic);
                 break;
             case MitigationActionType::AUTOPILOT_DISCONNECT:
-                delay = config_.ap_disconnect_delay_ms;
+                success = requestAutopilotDisconnect(mitigation.automatic);
+                break;
+            case MitigationActionType::CONTROL_LAW_REVERSION:
+                success = requestControlLawReversion(
+                    mitigation.axis, "direct", mitigation.automatic);
                 break;
             default:
-                delay = 0.0;
+                success = true;
                 break;
         }
 
-        if (elapsed >= delay) {
-            // Execute the mitigation
-            bool success = false;
-
-            switch (it->action_type) {
-                case MitigationActionType::TRIM_CUTOUT:
-                    success = requestTrimCutout(it->affected_surface, it->automatic);
-                    break;
-                case MitigationActionType::SERVO_DISCONNECT:
-                    success = requestServoDisconnect(it->affected_surface, it->automatic);
-                    break;
-                case MitigationActionType::AUTOPILOT_DISCONNECT:
-                    success = requestAutopilotDisconnect(it->automatic);
-                    break;
-                case MitigationActionType::CONTROL_LAW_REVERSION:
-                    success = requestControlLawReversion(it->axis, "direct", it->automatic);
-                    break;
-                default:
-                    success = true;
-                    break;
-            }
-
-            it->state = success ? MitigationState::ACTIVE : MitigationState::FAILED;
-            if (success) {
-                active_mitigations_.push_back(*it);
-            } else {
-                stats_.failed_mitigations++;
-                mitigation_history_.push_back(*it);
-            }
-
-            it = pending_mitigations_.erase(it);
-        } else {
-            ++it;
+        mitigation.state = success ? MitigationState::ACTIVE : MitigationState::FAILED;
+        if (!success) {
+            std::lock_guard<std::mutex> lock(mitigations_mutex_);
+            stats_.failed_mitigations++;
+            mitigation_history_.push_back(mitigation);
         }
     }
 }

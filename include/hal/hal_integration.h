@@ -21,10 +21,13 @@ public:
     };
     
     HALIntegration() = default;
-    ~HALIntegration() = default;
+    ~HALIntegration() {
+        shutdown();
+    }
     
     HALResult initialize(const IntegrationConfig& config) {
         config_ = config;
+        monitoring_enabled_.store(true);
         
         hal_ = HALFactory::create_hal(config.platform, config.board_type);
         if (!hal_) {
@@ -58,6 +61,11 @@ public:
     }
     
     HALResult shutdown() {
+        monitoring_enabled_.store(false);
+        if (monitoring_thread_.joinable()) {
+            monitoring_thread_.join();
+        }
+
         if (!initialized_) {
             return HALResult::ERROR_NOT_INITIALIZED;
         }
@@ -68,6 +76,7 @@ public:
         sensor_interfaces_.clear();
         
         if (bsp_) {
+            bsp_->disable_hardware_watchdog();
             bsp_->shutdown();
         }
         
@@ -83,6 +92,10 @@ public:
         if (!initialized_) {
             return HALResult::ERROR_NOT_INITIALIZED;
         }
+
+        if (!sensor) {
+            return HALResult::ERROR_INVALID_PARAMETER;
+        }
         
         auto connector = bsp_->get_sensor_connector(channel_id);
         if (!connector) {
@@ -90,16 +103,23 @@ public:
         }
         
         SensorHALInterface::SensorHardwareConfig hal_config;
-        hal_config.sensor_id = sensor->get_sensor_id();
+        hal_config.sensor_id = sensor->getName();
         hal_config.channel_id = channel_id;
         hal_config.sampling_rate_hz = 40;
         hal_config.enable_hardware_filtering = true;
         hal_config.enable_redundancy = config_.enable_redundancy;
         hal_config.timeout = std::chrono::milliseconds(50);
         hal_config.interrupt_priority = InterruptPriority::HIGH;
-        
-        auto sensor_type = sensor->get_sensor_type();
-        auto sensor_hal = SensorHALFactory::create_sensor_hal(sensor_type, hal_config);
+
+        // Convert sensor type string to enum
+        SensorType sensor_type_enum = SensorType::UNKNOWN;
+        auto sensor_type_str = sensor->getType();
+        if (sensor_type_str == "AIR_DATA" || sensor_type_str == "air_data") {
+            sensor_type_enum = SensorType::AIR_DATA;
+        } else if (sensor_type_str == "INERTIAL" || sensor_type_str == "inertial") {
+            sensor_type_enum = SensorType::INERTIAL;
+        }
+        auto sensor_hal = SensorHALFactory::create_sensor_hal(sensor_type_enum, hal_config);
         if (!sensor_hal) {
             return HALResult::ERROR_NOT_SUPPORTED;
         }
@@ -119,7 +139,7 @@ public:
             return result;
         }
         
-        sensor_interfaces_[channel_id] = sensor_hal;
+        sensor_interfaces_[channel_id] = std::shared_ptr<SensorHALInterface>(std::move(sensor_hal));
         connected_sensors_[channel_id] = sensor;
         
         return HALResult::SUCCESS;
@@ -157,7 +177,7 @@ public:
         return it->second->stop_data_acquisition();
     }
     
-    HALResult read_sensor_data(uint32_t channel_id, SensorData& data) {
+    HALResult read_sensor_data(uint32_t channel_id, ap::SensorData& data) {
         auto it = sensor_interfaces_.find(channel_id);
         if (it == sensor_interfaces_.end()) {
             return HALResult::ERROR_INVALID_PARAMETER;

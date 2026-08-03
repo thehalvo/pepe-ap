@@ -61,7 +61,7 @@ public:
     MOCK_METHOD(StatusCode, initialize, (), (override));
     MOCK_METHOD(StatusCode, registerWarning, (const WarningConfig&), (override));
     MOCK_METHOD(StatusCode, activateWarning,
-                (const std::string&, const std::unordered_map<std::string, std::string>&),
+                (const std::string&, (const std::unordered_map<std::string, std::string>&)),
                 (override));
     MOCK_METHOD(StatusCode, deactivateWarning, (const std::string&), (override));
     MOCK_METHOD(StatusCode, silenceWarning, (const std::string&), (override));
@@ -958,7 +958,11 @@ TEST_F(SPSFailureAnnunciationTest, WarningSystemActivation) {
     // Expect warning activation call
     EXPECT_CALL(*mock_warning_system_, activateWarning(_, _))
         .Times(AtLeast(1))
-        .WillRepeatedly(Return(StatusCode::OK));
+        .WillRepeatedly([this](const std::string& id,
+                               const std::unordered_map<std::string, std::string>&) {
+            mock_warning_system_->activated_warning_ids.push_back(id);
+            return StatusCode::OK;
+        });
 
     controller_->reportFailure(SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE);
 
@@ -976,7 +980,10 @@ TEST_F(SPSFailureAnnunciationTest, WarningSystemActivation) {
 TEST_F(SPSFailureAnnunciationTest, WarningSystemDeactivation) {
     EXPECT_CALL(*mock_warning_system_, deactivateWarning(_))
         .Times(AtLeast(1))
-        .WillRepeatedly(Return(StatusCode::OK));
+        .WillRepeatedly([this](const std::string& id) {
+            mock_warning_system_->deactivated_warning_ids.push_back(id);
+            return StatusCode::OK;
+        });
 
     controller_->reportFailure(SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE);
     controller_->clearFailure(SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE);

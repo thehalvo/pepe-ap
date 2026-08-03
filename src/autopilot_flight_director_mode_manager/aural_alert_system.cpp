@@ -81,9 +81,13 @@ StatusCode AuralAlertSystem::initialize(std::shared_ptr<WarningSystem> warning_s
 
 StatusCode AuralAlertSystem::registerModeAlert(const AuralAlertConfig& config) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
+    return registerModeAlertUnlocked(config);
+}
+
+StatusCode AuralAlertSystem::registerModeAlertUnlocked(const AuralAlertConfig& config) {
     mode_alert_configs_[config.mode] = config;
-    
+
     return StatusCode::OK;
 }
 
@@ -493,7 +497,7 @@ void AuralAlertSystem::initializeDefaultAlerts() {
     alt_hold_config.interruptible = true;
     alt_hold_config.repeatable = false;
     alt_hold_config.max_latency = std::chrono::milliseconds(500);
-    registerModeAlert(alt_hold_config);
+    registerModeAlertUnlocked(alt_hold_config);
     
     // Heading Hold
     AuralAlertConfig hdg_hold_config;
@@ -509,7 +513,7 @@ void AuralAlertSystem::initializeDefaultAlerts() {
     hdg_hold_config.interruptible = true;
     hdg_hold_config.repeatable = false;
     hdg_hold_config.max_latency = std::chrono::milliseconds(500);
-    registerModeAlert(hdg_hold_config);
+    registerModeAlertUnlocked(hdg_hold_config);
     
     // Approach Mode
     AuralAlertConfig approach_config;
@@ -525,7 +529,7 @@ void AuralAlertSystem::initializeDefaultAlerts() {
     approach_config.interruptible = true;
     approach_config.repeatable = false;
     approach_config.max_latency = std::chrono::milliseconds(300);
-    registerModeAlert(approach_config);
+    registerModeAlertUnlocked(approach_config);
     
     // Go-Around Mode (Critical)
     AuralAlertConfig go_around_config;
@@ -542,7 +546,7 @@ void AuralAlertSystem::initializeDefaultAlerts() {
     go_around_config.repeatable = true;
     go_around_config.repeat_interval_ms = 3000;
     go_around_config.max_latency = std::chrono::milliseconds(100); // DO-178C critical: 100ms
-    registerModeAlert(go_around_config);
+    registerModeAlertUnlocked(go_around_config);
     
     // Climb Mode
     AuralAlertConfig climb_config;
@@ -558,7 +562,7 @@ void AuralAlertSystem::initializeDefaultAlerts() {
     climb_config.interruptible = true;
     climb_config.repeatable = false;
     climb_config.max_latency = std::chrono::milliseconds(500);
-    registerModeAlert(climb_config);
+    registerModeAlertUnlocked(climb_config);
     
     // Descent Mode
     AuralAlertConfig descent_config;
@@ -574,7 +578,7 @@ void AuralAlertSystem::initializeDefaultAlerts() {
     descent_config.interruptible = true;
     descent_config.repeatable = false;
     descent_config.max_latency = std::chrono::milliseconds(500);
-    registerModeAlert(descent_config);
+    registerModeAlertUnlocked(descent_config);
 }
 
 bool AuralAlertSystem::processNextAlert() {

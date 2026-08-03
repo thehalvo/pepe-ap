@@ -14,7 +14,7 @@ add_library(hal STATIC
     # afdx_hal_interface.cpp
     # afdx_hardware_drivers.cpp
     # can_hal_interface.cpp
-    # canfd_hal_interface.cpp
+    canfd_hal_interface.cpp
     adc_driver.cpp
     pressure_sensor_adc_interface.cpp
     gpio_controller.cpp

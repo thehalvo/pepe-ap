@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include <chrono>
 #include <thread>
+#include <fstream>
 
 namespace ap {
 namespace test {
@@ -37,7 +38,7 @@ protected:
     AircraftConfiguration createTestAircraftConfiguration() {
         AircraftConfiguration config;
         config.mass_kg = 75000.0;
-        config.stall_speed = 120.0;
+        config.stall_params.base_stall_speed_kts = 120.0;
         config.max_speed = 350.0;
         config.wing_area_m2 = 125.0;
         config.envelope_limits.max_pitch_up_deg.hard_limit = 30.0;
@@ -104,7 +105,7 @@ TEST_F(PitchAuthorityReserveEnforcerTest, InitializesWithDefaultPhaseRequirement
     std::vector<FlightPhase> phases = {
         FlightPhase::CRUISE, FlightPhase::CLIMB, FlightPhase::DESCENT,
         FlightPhase::APPROACH, FlightPhase::LANDING, FlightPhase::GO_AROUND,
-        FlightPhase::TAKEOFF
+        FlightPhase::TAKEOFF_ROLL
     };
 
     for (const auto& phase : phases) {
@@ -250,7 +251,7 @@ TEST_F(PitchAuthorityReserveEnforcerTest, NoEnforcementDuringDynamicFlight) {
 TEST_F(PitchAuthorityReserveEnforcerTest, GraduatedResponseAdvisoryLevel) {
     // 0 to 5% deficit should be advisory only (no command reduction)
     // Per Section 5: Advisory only when deficit is 0 to 5%
-    auto [action, reduction] = enforcer_->getCurrentEnforcementAction();
+    EnforcementAction action = enforcer_->getCurrentEnforcementAction();
 
     // Test at 3% deficit
     // This would be triggered internally during enforcement

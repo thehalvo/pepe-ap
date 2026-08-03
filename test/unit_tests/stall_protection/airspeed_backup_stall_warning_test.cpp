@@ -42,7 +42,7 @@ protected:
         config_ = createTestAircraftConfig();
 
         // Create warning system mock
-        warning_system_ = std::make_unique<WarningSystem>();
+        warning_system_ = createWarningSystem();
         warning_system_->initialize();
 
         // Create SPS instance

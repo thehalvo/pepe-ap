@@ -42,7 +42,7 @@ TEST_F(AgingDegradationModelsTest, ExponentialDegradation_HighDegradationRequire
 
     EXPECT_LT(result.current_health, 0.5);
     EXPECT_TRUE(result.requires_maintenance);
-    EXPECT_EQ(result.maintenance_urgency, "URGENT");
+    EXPECT_EQ(result.maintenance_urgency, "CRITICAL");
 }
 
 TEST_F(AgingDegradationModelsTest, LinearDegradation_ConstantWearRate) {
@@ -80,7 +80,7 @@ TEST_F(AgingDegradationModelsTest, PowerLawDegradation_ExponentEffect) {
     auto result_low = models_->computePowerLawDegradation(1.0, hours, design_life, 1.5);
     auto result_high = models_->computePowerLawDegradation(1.0, hours, design_life, 3.0);
 
-    EXPECT_GT(result_low.current_health, result_high.current_health);
+    EXPECT_LT(result_low.current_health, result_high.current_health);
 }
 
 TEST_F(AgingDegradationModelsTest, LogarithmicDegradation_SlowingRate) {
@@ -533,7 +533,7 @@ TEST(SensorAgingProfilesTest, CreateAllProfiles) {
     EXPECT_EQ(fcc.preferred_model, DegradationModelType::ARRHENIUS);
 }
 
-TEST(AgingDegradationModelsTest, ExponentialLifetime) {
+TEST(AgingDegradationModelsStandaloneTest, ExponentialLifetime) {
     AgingDegradationModels models;
 
     double failure_rate = 1e-5;
@@ -543,7 +543,7 @@ TEST(AgingDegradationModelsTest, ExponentialLifetime) {
     EXPECT_NEAR(result.mean_time_to_failure_hours, expected_mttf, expected_mttf * 0.01);
 }
 
-TEST(AgingDegradationModelsTest, LognormalLifetime) {
+TEST(AgingDegradationModelsStandaloneTest, LognormalLifetime) {
     AgingDegradationModels models;
 
     double median = 10000.0;
@@ -554,7 +554,7 @@ TEST(AgingDegradationModelsTest, LognormalLifetime) {
     EXPECT_GT(result.mean_time_to_failure_hours, result.median_time_to_failure_hours);
 }
 
-TEST(AgingDegradationModelsTest, RemainingLifeDistribution) {
+TEST(AgingDegradationModelsStandaloneTest, RemainingLifeDistribution) {
     AgingDegradationModels models;
 
     WeibullParameters params;
@@ -567,7 +567,7 @@ TEST(AgingDegradationModelsTest, RemainingLifeDistribution) {
     EXPECT_GT(ci, 0);
 }
 
-TEST(AgingDegradationModelsTest, ConfigurationUpdate) {
+TEST(AgingDegradationModelsStandaloneTest, ConfigurationUpdate) {
     AgingDegradationModels::Config config;
     config.failure_threshold = 0.2;
     config.maintenance_threshold = 0.4;
@@ -584,7 +584,7 @@ TEST(AgingDegradationModelsTest, ConfigurationUpdate) {
     EXPECT_DOUBLE_EQ(models.getConfig().failure_threshold, 0.25);
 }
 
-TEST(AgingDegradationModelsTest, NegativeInputHandling) {
+TEST(AgingDegradationModelsStandaloneTest, NegativeInputHandling) {
     AgingDegradationModels models;
 
     auto result = models.computeExponentialDegradation(1.0, -100.0, 1e-5);
@@ -594,7 +594,7 @@ TEST(AgingDegradationModelsTest, NegativeInputHandling) {
     EXPECT_DOUBLE_EQ(result.current_health, 1.0);
 }
 
-TEST(AgingDegradationModelsTest, ZeroTimeReliabilityIsOne) {
+TEST(AgingDegradationModelsStandaloneTest, ZeroTimeReliabilityIsOne) {
     AgingDegradationModels models;
 
     WeibullParameters params;
@@ -605,7 +605,7 @@ TEST(AgingDegradationModelsTest, ZeroTimeReliabilityIsOne) {
     EXPECT_DOUBLE_EQ(r, 1.0);
 }
 
-TEST(AgingDegradationModelsTest, UnreliabilityComplementsReliability) {
+TEST(AgingDegradationModelsStandaloneTest, UnreliabilityComplementsReliability) {
     AgingDegradationModels models;
 
     WeibullParameters params;

@@ -35,7 +35,7 @@ public:
 
     autopilot::hal::HALResult initialize(const SensorHardwareConfig& config) override {
         if (init_should_fail) {
-            return autopilot::hal::HALResult::ERROR_HARDWARE;
+            return autopilot::hal::HALResult::ERROR_HARDWARE_FAULT;
         }
         return autopilot::hal::HALResult::SUCCESS;
     }
@@ -85,7 +85,7 @@ public:
         return true;
     }
 
-    autopilot::hal::HALResult read_sensor_data(autopilot::SensorData& data) override {
+    autopilot::hal::HALResult read_sensor_data(ap::SensorData& data) override {
         read_count++;
 
         if (read_should_fail) {
@@ -133,7 +133,7 @@ public:
 
     autopilot::hal::HALResult perform_hardware_self_test() override {
         if (self_test_should_fail) {
-            return autopilot::hal::HALResult::ERROR_HARDWARE;
+            return autopilot::hal::HALResult::ERROR_HARDWARE_FAULT;
         }
         return autopilot::hal::HALResult::SUCCESS;
     }

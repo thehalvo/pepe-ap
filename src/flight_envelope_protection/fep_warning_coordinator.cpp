@@ -99,14 +99,14 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
     }
 
     // Coordinate stick shaker activation
-    StatusCode shaker_status = coordinateStickShaker(limits, state);
+    StatusCode shaker_status = coordinateStickShakerUnlocked(limits, state);
     if (shaker_status != StatusCode::OK) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                      "Stick shaker coordination issue");
     }
 
     // Update caution lights
-    StatusCode lights_status = updateCautionLights(limits);
+    StatusCode lights_status = updateCautionLightsUnlocked(limits);
     if (lights_status != StatusCode::OK) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                      "Caution light update issue");
@@ -120,6 +120,13 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
     const AircraftState& state) {
 
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return coordinateStickShakerUnlocked(limits, state);
+}
+
+StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
+    const std::vector<EnvelopeLimit>& limits,
+    const AircraftState& state) {
 
     if (!stick_shaker_) {
         return StatusCode::NOT_INITIALIZED;
@@ -321,6 +328,12 @@ StatusCode FEPWarningCoordinator::coordinateStickShaker(
 
 StatusCode FEPWarningCoordinator::updateCautionLights(const std::vector<EnvelopeLimit>& limits) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return updateCautionLightsUnlocked(limits);
+}
+
+StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
+    const std::vector<EnvelopeLimit>& limits) {
 
     if (!external_warning_) {
         return StatusCode::NOT_INITIALIZED;

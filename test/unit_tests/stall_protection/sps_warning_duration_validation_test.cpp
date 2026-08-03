@@ -40,10 +40,10 @@ class SPSWarningDurationValidationTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Initialize aircraft configuration
-        config_.aircraft_type = "Test Aircraft";
+        config_.name = "Test Aircraft";
         config_.mass_kg = 2500.0;
         config_.wing_area_m2 = 16.0;
-        config_.max_altitude_ft = 40000.0;
+        config_.max_altitude = 40000.0;
 
         // Create SPS
         sps_ = std::make_unique<StandardSPS>(config_);

@@ -380,6 +380,8 @@ private:
      */
     double calculateStdDev(const std::vector<double>& values, double mean);
 
+    bool isSensorCompliantUnlocked(const std::string& sensor_id) const;
+
     // Data storage
     mutable std::mutex mutex_;
     std::unordered_map<std::string, SensorTimingStatistics> sensor_stats_;

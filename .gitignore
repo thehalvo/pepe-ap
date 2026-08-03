@@ -87,6 +87,11 @@ src/autopilot_app
 *.log
 *.sql
 *.sqlite
+hil_logs/
+fdr_final_report.txt
+gse_final_activity_report.txt
+maintenance_final_report.txt
+test_compliance_report.txt
 
 # User-specific files
 *.user

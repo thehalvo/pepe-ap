@@ -77,29 +77,23 @@ protected:
         state.temperature_c = 15.0;
         state.load_factor_g = 1.0;
         state.bank_angle = 0.0;
-        state.sensors.aoa_primary_deg = 5.0;
-        state.sensors.aoa_secondary_deg = 5.0;
-        state.sensors.aoa_tertiary_deg = 5.0;
+        state.angle_of_attack = 5.0;
         return state;
     }
 
     AircraftState createApproachingStallState() {
         AircraftState state = createNormalState();
-        state.angle_of_attack = 11.0;  // Close to stall warning threshold
+        state.angle_of_attack = 9.0;  // Close to stall warning threshold
         state.airspeed = 130.0;
-        state.sensors.aoa_primary_deg = 11.0;
-        state.sensors.aoa_secondary_deg = 11.0;
-        state.sensors.aoa_tertiary_deg = 11.0;
+        state.angle_of_attack = 9.0;
         return state;
     }
 
     AircraftState createStallWarningState() {
         AircraftState state = createNormalState();
-        state.angle_of_attack = 13.0;  // In stall warning range
+        state.angle_of_attack = 12.0;  // In stall warning range
         state.airspeed = 120.0;
-        state.sensors.aoa_primary_deg = 13.0;
-        state.sensors.aoa_secondary_deg = 13.0;
-        state.sensors.aoa_tertiary_deg = 13.0;
+        state.angle_of_attack = 12.0;
         return state;
     }
 
@@ -107,9 +101,7 @@ protected:
         AircraftState state = createNormalState();
         state.angle_of_attack = 14.0;  // In stall protection range
         state.airspeed = 115.0;
-        state.sensors.aoa_primary_deg = 14.0;
-        state.sensors.aoa_secondary_deg = 14.0;
-        state.sensors.aoa_tertiary_deg = 14.0;
+        state.angle_of_attack = 14.0;
         return state;
     }
 
@@ -470,4 +462,3 @@ TEST_F(SPSAutopilotCoordinationTest, FullPitchControlDuringPusher) {
     // Elevator should be commanded nose down by SPS
     EXPECT_GT(protected_commands.elevator, 0.0);
 }
-

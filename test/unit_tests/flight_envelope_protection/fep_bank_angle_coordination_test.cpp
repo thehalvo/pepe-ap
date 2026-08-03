@@ -32,6 +32,7 @@ protected:
         // Create test aircraft configuration
         config_ = createTestAircraftConfig();
         config_.envelope_limits.max_bank_angle_deg = {35.0, 45.0};  // soft, hard limits
+        config_.stall_params.base_stall_aoa_deg = 18.0;
         
         // Create coordinator
         coordinator_ = std::make_unique<FEPBankAngleCoordinator>(config_);
@@ -49,7 +50,6 @@ protected:
         AircraftState state;
         state.attitude.roll = bank_angle;
         state.angle_of_attack = aoa;
-        state.angle_of_attack_critical = 18.0;  // Typical critical AoA
         state.airspeed = airspeed;
         state.vmo = 350.0;  // VMO
         state.nz = nz;
@@ -236,13 +236,13 @@ TEST_F(FEPBankAngleCoordinationTest, FEPIntegrationTest) {
     AircraftState state = createTestState(50.0, 14.0, 340.0, 1.7);
     
     // Update FEP state
-    fep_->updateState(state);
+    ASSERT_EQ(fep_->update(state), StatusCode::OK);
     
     // Apply protections
     ControlCommands commands;
     commands.aileron = 0.5;  // Pilot trying to increase bank
     
-    auto protected_commands = fep_->protectControlCommands(commands);
+    auto protected_commands = fep_->protectCommands(commands);
     
     // Should limit aileron command due to coordinated protections
     EXPECT_LT(protected_commands.aileron, commands.aileron);

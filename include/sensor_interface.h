@@ -72,6 +72,17 @@ public:
      */
     virtual std::chrono::steady_clock::time_point getLastUpdateTime() const = 0;
 
+    /**
+     * @brief Get generic sensor data for anomaly detection
+     * @return SensorData with current value populated
+     */
+    virtual autopilot::SensorData getSensorData() const {
+        autopilot::SensorData data;
+        data.value = 0.0;
+        data.timestamp = std::chrono::steady_clock::now();
+        return data;
+    }
+
 protected:
     std::string sensor_name_;
     std::string sensor_type_;
@@ -107,6 +118,8 @@ public:
      * @return Sideslip angle in degrees
      */
     virtual Degrees getSideslipAngle() const = 0;
+
+    virtual double getMach() const { return 0.0; }
 };
 
 /**
@@ -340,6 +353,13 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode update();
+
+    /**
+     * @brief Process an externally supplied sensor sample
+     * @param sensor_data Complete sensor sample to publish
+     * @return Status code indicating success or failure
+     */
+    StatusCode update(const SensorData& sensor_data);
     
     /**
      * @brief Get the current sensor data
@@ -784,6 +804,27 @@ public:
      */
     std::vector<std::shared_ptr<autopilot::Sensor>> getAllSensorsAsSharedPtrs() const;
 
+    /**
+     * @brief Timing compliance report structure for certification
+     */
+    struct TimingComplianceReport {
+        bool rate_compliant;
+        bool latency_compliant;
+        bool overall_compliant;
+        double min_achieved_rate_hz;
+        double max_achieved_latency_ms;
+        int total_rate_violations;
+        int total_latency_violations;
+        double monitoring_duration_seconds;
+        std::chrono::steady_clock::time_point report_timestamp;
+    };
+
+    /**
+     * @brief Generate formal timing compliance report for certification
+     * @return Detailed timing compliance status
+     */
+    TimingComplianceReport generateTimingComplianceReport() const;
+
 private:
     /**
      * @brief Validate sensor data
@@ -805,7 +846,7 @@ private:
      * @param current_time Current timestamp for rate calculation
      * @return true if rate requirement is met
      */
-    bool validate40HzProcessingRate(std::chrono::steady_clock::time_point current_time);
+    bool validate40HzProcessingRate(double processing_time_ms);
     
     /**
      * @brief Perform end-to-end pipeline latency verification
@@ -813,24 +854,6 @@ private:
      * @return true if latency requirement (<50ms) is met
      */
     bool verifyPipelineLatency(const PipelineLatencyMonitor::LatencyMeasurement& measurement);
-    
-    /**
-     * @brief Generate formal timing compliance report for certification
-     * @return Detailed timing compliance status
-     */
-    struct TimingComplianceReport {
-        bool rate_compliant;
-        bool latency_compliant;
-        bool overall_compliant;
-        double min_achieved_rate_hz;
-        double max_achieved_latency_ms;
-        int total_rate_violations;
-        int total_latency_violations;
-        double monitoring_duration_seconds;
-        std::chrono::steady_clock::time_point report_timestamp;
-    };
-    
-    TimingComplianceReport generateTimingComplianceReport() const;
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;

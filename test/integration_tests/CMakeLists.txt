@@ -387,7 +387,6 @@ target_link_libraries(test_sps_fep_coordination_verification
     pthread
     stall_protection
     flight_envelope_protection
-    certification
 )
 
 add_test(NAME SPSFEPCoordinationVerificationTest COMMAND test_sps_fep_coordination_verification)

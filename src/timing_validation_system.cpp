@@ -17,6 +17,9 @@ public:
      */
     static void initializeComprehensiveTimingValidation() {
         auto& validator = TimingValidation::getInstance();
+
+        validator.reset();
+        FCCTimingValidation::resetViolationCount();
         
         Logger::info("Initializing comprehensive timing validation system per DO-178C requirements...");
         

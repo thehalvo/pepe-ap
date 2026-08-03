@@ -727,7 +727,7 @@ void FaultReport::generateJSONReport(const std::string& filename) {
 
     // Basic information
     root["test_name"] = test_name_;
-    root["timestamp"] = std::time(nullptr);
+    root["timestamp"] = static_cast<Json::Int64>(std::time(nullptr));
 
     // Summary
     Json::Value summary_json;

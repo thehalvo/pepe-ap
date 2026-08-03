@@ -126,25 +126,25 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
     };
     
     // Register all subsystems
-    StatusCode status = registerSubsystem(limit_detection);
+    StatusCode status = registerSubsystemUnlocked(limit_detection);
     if (status != StatusCode::OK) return status;
     
-    status = registerSubsystem(override_logic);
+    status = registerSubsystemUnlocked(override_logic);
     if (status != StatusCode::OK) return status;
     
-    status = registerSubsystem(airspeed_protection);
+    status = registerSubsystemUnlocked(airspeed_protection);
     if (status != StatusCode::OK) return status;
     
-    status = registerSubsystem(aoa_protection);
+    status = registerSubsystemUnlocked(aoa_protection);
     if (status != StatusCode::OK) return status;
     
-    status = registerSubsystem(bank_protection);
+    status = registerSubsystemUnlocked(bank_protection);
     if (status != StatusCode::OK) return status;
     
-    status = registerSubsystem(pitch_protection);
+    status = registerSubsystemUnlocked(pitch_protection);
     if (status != StatusCode::OK) return status;
     
-    status = registerSubsystem(load_factor_protection);
+    status = registerSubsystemUnlocked(load_factor_protection);
     if (status != StatusCode::OK) return status;
     
     initialized_ = true;
@@ -157,6 +157,11 @@ StatusCode FEPSafetyAllocationManager::initialize(const AircraftConfiguration& c
 }
 
 StatusCode FEPSafetyAllocationManager::registerSubsystem(const SubsystemAllocation& allocation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return registerSubsystemUnlocked(allocation);
+}
+
+StatusCode FEPSafetyAllocationManager::registerSubsystemUnlocked(const SubsystemAllocation& allocation) {
     if (!validateSubsystemAllocation(allocation)) {
         return StatusCode::INVALID_PARAMETER;
     }
@@ -236,7 +241,7 @@ StatusCode FEPSafetyAllocationManager::updateSafetyMetrics(uint32_t subsystem_id
             static_cast<double>(validated_metrics.response_time_ms),
             ComplianceStatus::NON_COMPLIANT
         };
-        logSafetyEvent(event);
+        logSafetyEventUnlocked(event);
     }
     
     if (!validated_metrics.functional_compliance) {
@@ -250,7 +255,7 @@ StatusCode FEPSafetyAllocationManager::updateSafetyMetrics(uint32_t subsystem_id
             validated_metrics.current_false_positive_rate,
             ComplianceStatus::NON_COMPLIANT
         };
-        logSafetyEvent(event);
+        logSafetyEventUnlocked(event);
     }
     
     return StatusCode::OK;
@@ -258,6 +263,10 @@ StatusCode FEPSafetyAllocationManager::updateSafetyMetrics(uint32_t subsystem_id
 
 StatusCode FEPSafetyAllocationManager::logSafetyEvent(const SafetyEvent& event) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return logSafetyEventUnlocked(event);
+}
+
+StatusCode FEPSafetyAllocationManager::logSafetyEventUnlocked(const SafetyEvent& event) {
     
     safety_events_.push_back(event);
     
@@ -280,6 +289,10 @@ StatusCode FEPSafetyAllocationManager::logSafetyEvent(const SafetyEvent& event) 
 
 ComplianceStatus FEPSafetyAllocationManager::checkComplianceStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return checkComplianceStatusUnlocked();
+}
+
+ComplianceStatus FEPSafetyAllocationManager::checkComplianceStatusUnlocked() const {
     
     if (!initialized_) {
         return ComplianceStatus::UNKNOWN;
@@ -288,7 +301,7 @@ ComplianceStatus FEPSafetyAllocationManager::checkComplianceStatus() const {
     ComplianceStatus overall_status = ComplianceStatus::COMPLIANT;
     
     for (const auto& subsystem : subsystems_) {
-        ComplianceStatus subsystem_status = checkSubsystemCompliance(subsystem.subsystem_id);
+        ComplianceStatus subsystem_status = checkSubsystemComplianceUnlocked(subsystem.subsystem_id);
         
         if (subsystem_status == ComplianceStatus::NON_COMPLIANT) {
             return ComplianceStatus::NON_COMPLIANT; // Any non-compliant subsystem fails overall
@@ -301,6 +314,11 @@ ComplianceStatus FEPSafetyAllocationManager::checkComplianceStatus() const {
 }
 
 ComplianceStatus FEPSafetyAllocationManager::checkSubsystemCompliance(uint32_t subsystem_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return checkSubsystemComplianceUnlocked(subsystem_id);
+}
+
+ComplianceStatus FEPSafetyAllocationManager::checkSubsystemComplianceUnlocked(uint32_t subsystem_id) const {
     auto metrics_it = current_metrics_.find(subsystem_id);
     if (metrics_it == current_metrics_.end()) {
         return ComplianceStatus::UNKNOWN;
@@ -314,7 +332,7 @@ ComplianceStatus FEPSafetyAllocationManager::checkSubsystemCompliance(uint32_t s
     }
     
     // Get safety requirements for this subsystem
-    SafetyRequirements requirements = getSafetyRequirements(subsystem_id);
+    SafetyRequirements requirements = getSafetyRequirementsUnlocked(subsystem_id);
     
     // Check false positive/negative rates
     if (metrics.current_false_positive_rate > requirements.max_false_positive_rate ||
@@ -327,6 +345,10 @@ ComplianceStatus FEPSafetyAllocationManager::checkSubsystemCompliance(uint32_t s
 
 SafetyRequirements FEPSafetyAllocationManager::getSafetyRequirements(uint32_t subsystem_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return getSafetyRequirementsUnlocked(subsystem_id);
+}
+
+SafetyRequirements FEPSafetyAllocationManager::getSafetyRequirementsUnlocked(uint32_t subsystem_id) const {
     
     auto it = std::find_if(subsystems_.begin(), subsystems_.end(),
         [subsystem_id](const SubsystemAllocation& subsystem) {
@@ -356,6 +378,10 @@ std::vector<SubsystemAllocation> FEPSafetyAllocationManager::getSubsystems() con
 
 std::vector<SafetyEvent> FEPSafetyAllocationManager::getRecentSafetyEvents(uint32_t max_events) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return getRecentSafetyEventsUnlocked(max_events);
+}
+
+std::vector<SafetyEvent> FEPSafetyAllocationManager::getRecentSafetyEventsUnlocked(uint32_t max_events) const {
     
     if (safety_events_.size() <= max_events) {
         return safety_events_;
@@ -420,7 +446,7 @@ std::string FEPSafetyAllocationManager::generateComplianceReport() const {
         std::chrono::steady_clock::now().time_since_epoch()).count() << "\n\n";
     
     // Overall compliance status
-    ComplianceStatus overall_status = checkComplianceStatus();
+    ComplianceStatus overall_status = checkComplianceStatusUnlocked();
     report << "OVERALL COMPLIANCE STATUS: ";
     switch (overall_status) {
         case ComplianceStatus::COMPLIANT:
@@ -459,7 +485,7 @@ std::string FEPSafetyAllocationManager::generateComplianceReport() const {
             report << "  Total Activations: " << metrics.total_activations << "\n";
         }
         
-        ComplianceStatus subsystem_status = checkSubsystemCompliance(subsystem.subsystem_id);
+        ComplianceStatus subsystem_status = checkSubsystemComplianceUnlocked(subsystem.subsystem_id);
         report << "  Compliance Status: ";
         switch (subsystem_status) {
             case ComplianceStatus::COMPLIANT:
@@ -479,7 +505,7 @@ std::string FEPSafetyAllocationManager::generateComplianceReport() const {
     
     // Recent safety events
     report << "\n========== RECENT SAFETY EVENTS ==========\n";
-    auto recent_events = getRecentSafetyEvents(10);
+    auto recent_events = getRecentSafetyEventsUnlocked(10);
     if (recent_events.empty()) {
         report << "No recent safety events\n";
     } else {
@@ -529,12 +555,12 @@ bool FEPSafetyAllocationManager::validateSubsystemAllocation(const SubsystemAllo
 }
 
 bool FEPSafetyAllocationManager::checkTimingCompliance(uint32_t subsystem_id, const SafetyMetrics& metrics) const {
-    SafetyRequirements requirements = getSafetyRequirements(subsystem_id);
+    SafetyRequirements requirements = getSafetyRequirementsUnlocked(subsystem_id);
     return metrics.response_time_ms <= requirements.max_response_time_ms;
 }
 
 bool FEPSafetyAllocationManager::checkFunctionalCompliance(uint32_t subsystem_id, const SafetyMetrics& metrics) const {
-    SafetyRequirements requirements = getSafetyRequirements(subsystem_id);
+    SafetyRequirements requirements = getSafetyRequirementsUnlocked(subsystem_id);
     
     return (metrics.current_false_positive_rate <= requirements.max_false_positive_rate) &&
            (metrics.current_false_negative_rate <= requirements.max_false_negative_rate);
@@ -555,8 +581,10 @@ std::string FEPSafetyAllocationManager::getSubsystemName(uint32_t subsystem_id) 
 
 // SafetyAllocatedFEP Implementation
 
-SafetyAllocatedFEP::SafetyAllocatedFEP(const AircraftConfiguration& config)
-    : base_fep_(std::make_unique<StandardFEP>(config)),
+SafetyAllocatedFEP::SafetyAllocatedFEP(const AircraftConfiguration& config,
+                                       WarningSystem* warning_system)
+    : aircraft_config_(config),
+      base_fep_(std::make_unique<StandardFEP>(config, warning_system)),
       safety_manager_(std::make_unique<FEPSafetyAllocationManager>()) {
 }
 
@@ -570,9 +598,7 @@ StatusCode SafetyAllocatedFEP::initialize() {
     }
     
     // Initialize safety allocation manager
-    // Note: aircraft_config_ would need to be stored from constructor
-    AircraftConfiguration default_config; // Placeholder - should use actual config
-    status = safety_manager_->initialize(default_config);
+    status = safety_manager_->initialize(aircraft_config_);
     if (status != StatusCode::OK) {
         return status;
     }
@@ -769,8 +795,10 @@ bool SafetyAllocatedFEP::isConfigurationChangeInterfaceActive() const {
     return base_fep_->isConfigurationChangeInterfaceActive();
 }
 
-std::unique_ptr<SafetyAllocatedFEP> createSafetyAllocatedFEP(const AircraftConfiguration& config) {
-    return std::make_unique<SafetyAllocatedFEP>(config);
+std::unique_ptr<SafetyAllocatedFEP> createSafetyAllocatedFEP(
+    const AircraftConfiguration& config,
+    WarningSystem* warning_system) {
+    return std::make_unique<SafetyAllocatedFEP>(config, warning_system);
 }
 
 } // namespace ap

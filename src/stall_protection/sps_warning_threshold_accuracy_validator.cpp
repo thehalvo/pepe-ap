@@ -316,7 +316,6 @@ double SPSWarningThresholdAccuracyValidator::detectWarningActivationAoA(
         // Check for warning activation
         StallProtectionState sps_state = sps->getState();
         if (sps_state == StallProtectionState::STALL_WARNING ||
-            sps_state == StallProtectionState::APPROACHING_STALL ||
             sps_state == StallProtectionState::STALL_PROTECTION) {
             return current_aoa;
         }
@@ -391,6 +390,7 @@ AircraftState SPSWarningThresholdAccuracyValidator::createStateFromConfig(
     double temp_ratio = 1.0 - 0.0000068756 * condition.altitude_ft;
     double sound_speed = sea_level_sound_speed * std::sqrt(temp_ratio);
     state.airspeed = condition.mach_number * sound_speed;
+    state.mach_number = condition.mach_number;
 
     // Set altitude
     state.altitude = condition.altitude_ft;
@@ -412,7 +412,13 @@ AircraftState SPSWarningThresholdAccuracyValidator::createStateFromConfig(
 
     // Set configuration
     state.flap_position = flight_config.flap_position_deg;
+    state.flap_position_deg = flight_config.flap_position_deg;
     state.gear_extended = flight_config.gear_extended;
+    state.weight_kg = aircraft_config_.mtow_kg * flight_config.weight_fraction;
+    state.center_of_gravity_pct = flight_config.cg_position_mac * 100.0;
+    state.cg_mac = state.center_of_gravity_pct;
+    state.load_factor_g = condition.load_factor_g;
+    state.bank_angle = condition.bank_angle_deg;
 
     return state;
 }

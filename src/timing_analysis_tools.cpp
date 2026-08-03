@@ -80,6 +80,9 @@ TimingAnalysisTools::TimingMeasurement TimingAnalysisTools::TimingProfiler::getM
 
 // StaticAnalyzer implementation
 void TimingAnalysisTools::StaticAnalyzer::addCodeBlock(const CodeBlock& block) {
+    if (cfg_.blocks.empty()) {
+        cfg_.entryBlock = block.blockId;
+    }
     cfg_.blocks[block.blockId] = block;
 }
 
@@ -136,9 +139,46 @@ double TimingAnalysisTools::StaticAnalyzer::calculateWCET() const {
 }
 
 std::vector<std::string> TimingAnalysisTools::StaticAnalyzer::findCriticalPath() const {
-    // Simplified critical path finding
     std::vector<std::string> criticalPath;
     std::string current = cfg_.entryBlock;
+
+    if (current.empty() || cfg_.blocks.find(current) == cfg_.blocks.end()) {
+        return criticalPath;
+    }
+
+    const auto calculateFrom = [this](const std::string& start) {
+        std::function<double(const std::string&, std::set<std::string>&)> calculatePath;
+        calculatePath = [&](const std::string& blockId, std::set<std::string>& visited) -> double {
+            if (visited.find(blockId) != visited.end()) {
+                return 0.0;
+            }
+
+            const auto block = cfg_.blocks.find(blockId);
+            if (block == cfg_.blocks.end()) {
+                return 0.0;
+            }
+
+            visited.insert(blockId);
+            double blockTime = block->second.worstCaseTime;
+            if (block->second.hasLoop) {
+                blockTime *= block->second.maxIterations;
+            }
+
+            double successorTime = 0.0;
+            const auto edges = cfg_.edges.find(blockId);
+            if (edges != cfg_.edges.end()) {
+                for (const auto& successor : edges->second) {
+                    successorTime = std::max(successorTime, calculatePath(successor, visited));
+                }
+            }
+
+            visited.erase(blockId);
+            return blockTime + successorTime;
+        };
+
+        std::set<std::string> visited;
+        return calculatePath(start, visited);
+    };
     
     while (true) {
         criticalPath.push_back(current);
@@ -153,8 +193,7 @@ std::vector<std::string> TimingAnalysisTools::StaticAnalyzer::findCriticalPath()
         double maxTime = 0.0;
         
         for (const auto& successor : edgeIt->second) {
-            std::set<std::string> visited;
-            double time = calculateWCET(); // Simplified
+            const double time = calculateFrom(successor);
             if (time > maxTime) {
                 maxTime = time;
                 maxSuccessor = successor;
@@ -198,12 +237,29 @@ TimingAnalysisTools::getRequirements(const std::string& functionName) const {
 
 void TimingAnalysisTools::recordTiming(const std::string& functionName, 
                                      const TimingMeasurement& measurement) {
-    std::lock_guard<std::mutex> lock(dataMutex_);
-    measurements_[functionName].push_back(measurement);
-    
-    // Check deadlines if monitoring is enabled
-    if (deadlineMonitoringEnabled_) {
-        checkDeadlines(functionName, measurement.executionTime);
+    std::function<void(const std::string&, double)> deadline_callback;
+    double deadline_overrun = 0.0;
+
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        measurements_[functionName].push_back(measurement);
+
+        if (deadlineMonitoringEnabled_) {
+            const auto deadline = deadlineAnalyses_.find(functionName);
+            const bool deadline_missed = deadline != deadlineAnalyses_.end() &&
+                measurement.executionTime > deadline->second.deadline;
+
+            checkDeadlines(functionName, measurement.executionTime);
+
+            if (deadline_missed && deadlineMissCallback_) {
+                deadline_callback = deadlineMissCallback_;
+                deadline_overrun = measurement.executionTime - deadline->second.deadline;
+            }
+        }
+    }
+
+    if (deadline_callback) {
+        deadline_callback(functionName, deadline_overrun);
     }
 }
 
@@ -230,20 +286,31 @@ TimingAnalysisTools::analyzeFunction(const std::string& functionName, AnalysisMe
 
 TimingAnalysisTools::TimingAnalysisResult 
 TimingAnalysisTools::performDynamicAnalysis(const std::string& functionName) {
-    std::lock_guard<std::mutex> lock(dataMutex_);
-    
     TimingAnalysisResult result;
     result.functionName = functionName;
     result.method = AnalysisMethod::DYNAMIC_MEASUREMENT;
-    
-    auto it = measurements_.find(functionName);
-    if (it == measurements_.end() || it->second.empty()) {
+
+    std::vector<TimingMeasurement> measurements;
+    std::vector<TimingRequirement> requirements;
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        const auto measurement_it = measurements_.find(functionName);
+        if (measurement_it != measurements_.end()) {
+            measurements = measurement_it->second;
+        }
+
+        const auto requirement_it = requirements_.find(functionName);
+        if (requirement_it != requirements_.end()) {
+            requirements = requirement_it->second;
+        }
+    }
+
+    if (measurements.empty()) {
         result.meetsRequirements = false;
         result.violations.push_back("No measurements available");
         return result;
     }
-    
-    const auto& measurements = it->second;
+
     result.sampleSize = measurements.size();
     
     // Extract execution times
@@ -305,8 +372,7 @@ TimingAnalysisTools::performDynamicAnalysis(const std::string& functionName) {
     
     // Check requirements
     result.meetsRequirements = true;
-    auto reqs = getRequirements(functionName);
-    for (const auto& req : reqs) {
+    for (const auto& req : requirements) {
         bool met = true;
         double measured = 0.0;
         
@@ -335,7 +401,10 @@ TimingAnalysisTools::performDynamicAnalysis(const std::string& functionName) {
         }
     }
     
-    analysisResults_[functionName] = result;
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        analysisResults_[functionName] = result;
+    }
     return result;
 }
 
@@ -434,9 +503,6 @@ void TimingAnalysisTools::checkDeadlines(const std::string& taskName, double exe
         
         if (executionTime > analysis.deadline) {
             analysis.missedDeadlines++;
-            if (deadlineMissCallback_) {
-                deadlineMissCallback_(taskName, executionTime - analysis.deadline);
-            }
         }
         
         analysis.responseTime = std::max(analysis.responseTime, executionTime);
@@ -618,20 +684,68 @@ void TimingAnalysisTools::generateWCETReport(const std::string& filename) const 
     Logger::info("WCET report generated: " + filename);
 }
 
+void TimingAnalysisTools::exportTimingData(const std::string& filename) const {
+    std::ofstream output(filename);
+    if (!output.is_open()) {
+        Logger::error("Failed to open timing data export file: " + filename);
+        return;
+    }
+
+    const auto quote = [](const std::string& value) {
+        std::string escaped = "\"";
+        for (const char character : value) {
+            if (character == '"') {
+                escaped.push_back('"');
+            }
+            escaped.push_back(character);
+        }
+        escaped.push_back('"');
+        return escaped;
+    };
+
+    output << "function,timestamp_ns,execution_time_ms,cpu_time_ms,wait_time_ms,"
+              "context_switches,cache_stats,execution_path\n";
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    for (const auto& [function_name, measurements] : measurements_) {
+        for (const auto& measurement : measurements) {
+            const auto timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                measurement.timestamp.time_since_epoch()).count();
+            output << quote(function_name) << ','
+                   << timestamp_ns << ','
+                   << measurement.executionTime << ','
+                   << measurement.cpuTime << ','
+                   << measurement.waitTime << ','
+                   << measurement.contextSwitches << ','
+                   << measurement.cacheStats << ','
+                   << quote(measurement.executionPath) << '\n';
+        }
+    }
+
+    if (!output.good()) {
+        Logger::error("Failed while writing timing data export file: " + filename);
+        return;
+    }
+    Logger::info("Timing data exported: " + filename);
+}
+
 void TimingAnalysisTools::enableDeadlineMonitoring(bool enable) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
     deadlineMonitoringEnabled_ = enable;
 }
 
 void TimingAnalysisTools::setDeadlineMissCallback(
     std::function<void(const std::string&, double)> callback) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
     deadlineMissCallback_ = callback;
 }
 
 void TimingAnalysisTools::setConfidenceLevel(double confidence) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
     confidenceLevel_ = confidence;
 }
 
 void TimingAnalysisTools::setSafetyMargin(double margin) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
     globalSafetyMargin_ = margin;
 }
 

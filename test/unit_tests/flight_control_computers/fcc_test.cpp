@@ -312,6 +312,7 @@ TEST_F(FlightControlComputerTest, ComprehensiveFaultDetection_TrendAnalysis) {
     consistent_data.state.airspeed = 250.0;
     
     for (int i = 0; i < 15; ++i) {
+        consistent_data.timestamp = std::chrono::steady_clock::now();
         fcc->updateSensorData(consistent_data);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
@@ -611,9 +612,3 @@ TEST_F(FlightControlComputerTest, ComprehensivePerformanceMonitoring) {
 
 } // namespace test
 } // namespace ap
-
-// Main function to run the tests
-int main(int argc, char **argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}

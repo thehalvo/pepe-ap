@@ -1,10 +1,10 @@
 #ifndef NAVIGATION_DISPLAY_H
 #define NAVIGATION_DISPLAY_H
 
-#include "../fms/fms_interface.h"
-#include "../navigation_database/navigation_database.h"
-#include "../tcas_system/tcas_interface.h"
-#include "../weather_radar_interface.h"
+#include "fms_interface.h"
+#include "navigation_database.h"
+#include "tcas_interface.h"
+#include "weather_radar_interface.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -12,6 +12,13 @@
 #include <mutex>
 
 namespace pilot_interfaces {
+
+using ap::FMSInterface;
+using ap::NavigationDatabaseManager;
+using ap::TCASInterface;
+using ap::TrafficAdvisoryType;
+using ap::WeatherHazardSeverity;
+using ap::WeatherRadarInterface;
 
 enum class NDMode {
     MAP,        // Moving map mode
@@ -126,7 +133,7 @@ struct TrafficTarget {
     float track;  // degrees
     float bearing;  // degrees from own aircraft
     float range;  // nautical miles
-    TCASAlertLevel alert_level;
+    TrafficAdvisoryType alert_level;
     bool is_proximate;
     bool is_threat;
 };
@@ -136,7 +143,7 @@ struct WeatherCell {
     double longitude;
     float intensity;  // 0.0-1.0
     float top_altitude;  // feet
-    WeatherLevel level;
+    WeatherHazardSeverity level;
 };
 
 struct NDDisplayData {
@@ -214,7 +221,7 @@ public:
     
     // Initialize with system references
     void initialize(FMSInterface* fms,
-                   NavigationDatabase* nav_db,
+                   NavigationDatabaseManager* nav_db,
                    TCASInterface* tcas,
                    WeatherRadarInterface* weather_radar);
     
@@ -268,7 +275,7 @@ public:
 private:
     // System references
     FMSInterface* fms_{nullptr};
-    NavigationDatabase* nav_db_{nullptr};
+    NavigationDatabaseManager* nav_db_{nullptr};
     TCASInterface* tcas_{nullptr};
     WeatherRadarInterface* weather_radar_{nullptr};
     

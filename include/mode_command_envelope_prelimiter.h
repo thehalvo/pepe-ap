@@ -333,6 +333,10 @@ private:
     double previous_roll_rate_command_ = 0.0;
     double previous_vs_command_ = 0.0;
     double previous_speed_command_ = 0.0;
+    bool has_previous_pitch_command_ = false;
+    bool has_previous_bank_command_ = false;
+    bool has_previous_vs_command_ = false;
+    bool has_previous_speed_command_ = false;
 
     std::chrono::steady_clock::time_point last_update_time_;
     uint32_t sequence_counter_ = 0;

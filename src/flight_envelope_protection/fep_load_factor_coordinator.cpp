@@ -16,8 +16,12 @@ FEPLoadFactorCoordinator::FEPLoadFactorCoordinator(
       fep_(fep),
       max_positive_g_(config.envelope_limits.max_load_factor_g.hard_limit),
       max_negative_g_(config.envelope_limits.min_load_factor_g.hard_limit),
-      positive_margin_(0.3),  // Default 0.3g margin
-      negative_margin_(0.3),
+      positive_margin_(std::max(0.01,
+                                config.envelope_limits.max_load_factor_g.hard_limit -
+                                config.envelope_limits.max_load_factor_g.soft_limit)),
+      negative_margin_(std::max(0.01,
+                                config.envelope_limits.min_load_factor_g.soft_limit -
+                                config.envelope_limits.min_load_factor_g.hard_limit)),
       enabled_(false),
       protection_active_(false),
       current_intervention_(LoadFactorInterventionType::NONE),
@@ -131,7 +135,8 @@ StatusCode FEPLoadFactorCoordinator::update(const AircraftState& state, double d
     last_trigger_ = trigger;
 
     bool should_activate = !protection_active_ &&
-        (trigger.positive_limit_exceeded || trigger.negative_limit_exceeded);
+        (trigger.positive_limit_approaching || trigger.positive_limit_exceeded ||
+         trigger.negative_limit_approaching || trigger.negative_limit_exceeded);
 
     bool should_deactivate = protection_active_ && checkRecoveryConditions(state);
 
@@ -187,14 +192,7 @@ LoadFactorTrigger FEPLoadFactorCoordinator::checkInterventionRequired(
     trigger.margin_to_limit = std::min(pos_margin, neg_margin);
 
     if (!load_factor_history_.empty()) {
-        auto& last = load_factor_history_.back();
-        auto time_diff = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - last.timestamp).count();
-        if (time_diff > 0.001) {
-            trigger.rate_of_change = (state.nz - last.load_factor) / time_diff;
-        } else {
-            trigger.rate_of_change = 0.0;
-        }
+        trigger.rate_of_change = load_factor_history_.back().rate_of_change;
     } else {
         trigger.rate_of_change = 0.0;
     }
@@ -218,11 +216,17 @@ StatusCode FEPLoadFactorCoordinator::activateProtection(const LoadFactorTrigger&
                  std::to_string(trigger.current_load_factor) + "g > " +
                  std::to_string(trigger.positive_limit) + "g";
         positive_g_interventions_++;
+    } else if (trigger.positive_limit_approaching) {
+        reason = "Positive load factor limit approaching: " +
+                 std::to_string(trigger.current_load_factor) + "g";
     } else if (trigger.negative_limit_exceeded) {
         reason = "Negative load factor limit exceeded: " +
                  std::to_string(trigger.current_load_factor) + "g < " +
                  std::to_string(trigger.negative_limit) + "g";
         negative_g_interventions_++;
+    } else if (trigger.negative_limit_approaching) {
+        reason = "Negative load factor limit approaching: " +
+                 std::to_string(trigger.current_load_factor) + "g";
     }
 
     protection_active_ = true;
@@ -235,7 +239,10 @@ StatusCode FEPLoadFactorCoordinator::activateProtection(const LoadFactorTrigger&
     current_status_.target_load_factor = 1.0;
     current_status_.protection_reason = reason;
     current_status_.activation_time = protection_start_time_;
-    current_status_.priority = ProtectionPriority::HIGH;
+    current_status_.priority =
+        (trigger.positive_limit_exceeded || trigger.negative_limit_exceeded)
+            ? ProtectionPriority::HIGH
+            : ProtectionPriority::MEDIUM;
 
     total_activations_++;
 
@@ -253,7 +260,7 @@ StatusCode FEPLoadFactorCoordinator::activateProtection(const LoadFactorTrigger&
     if (fep_) {
         ProtectionStatus fep_status;
         fep_status.system = ProtectionSystem::LOAD_FACTOR_PROTECTION;
-        fep_status.priority = ProtectionPriority::HIGH;
+        fep_status.priority = current_status_.priority;
         fep_status.active = true;
         fep_status.activation_time = protection_start_time_;
         fep_status.reason = reason;
@@ -318,19 +325,23 @@ double FEPLoadFactorCoordinator::applyProtection(double commanded_pitch, const A
 
     AP_REQUIREMENT_TRACE("PR-FEP-05", "Protection response within structural limits");
 
-    double pitch_limit = getPitchLimit(state);
-
     double protected_pitch = commanded_pitch;
 
     if (state.nz > max_positive_g_ - positive_margin_) {
-        if (commanded_pitch > 0) {
-            protected_pitch = std::min(commanded_pitch, pitch_limit);
+        if (commanded_pitch < 0.0) {
+            const double margin_fraction = std::clamp(
+                (max_positive_g_ - state.nz) / positive_margin_, 0.0, 1.0);
+            const double allowed_pull_up = 0.5 * margin_fraction;
+            protected_pitch = std::max(commanded_pitch, -allowed_pull_up);
         }
     }
 
     if (state.nz < max_negative_g_ + negative_margin_) {
-        if (commanded_pitch < 0) {
-            protected_pitch = std::max(commanded_pitch, -pitch_limit);
+        if (commanded_pitch > 0.0) {
+            const double margin_fraction = std::clamp(
+                (state.nz - max_negative_g_) / negative_margin_, 0.0, 1.0);
+            const double allowed_push_down = 0.5 * margin_fraction;
+            protected_pitch = std::min(commanded_pitch, allowed_push_down);
         }
     }
 

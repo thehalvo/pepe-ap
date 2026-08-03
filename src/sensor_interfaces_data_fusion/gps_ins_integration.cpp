@@ -12,10 +12,10 @@ public:
         : config_(config), 
           filter_(config),
           integration_state_(GPSINSIntegrationState::UNINITIALIZED),
-          imu_buffer_size_(100),
+          last_gps_time_(std::chrono::steady_clock::now()),
           gps_outage_time_(0.0),
-          total_imu_samples_(0),
-          last_gps_time_(std::chrono::steady_clock::now()) {
+          imu_buffer_size_(100),
+          total_imu_samples_(0) {
         
         // Initialize navigation solution
         nav_solution_ = {};
@@ -62,7 +62,14 @@ public:
         // Start in coarse alignment mode
         integration_state_ = GPSINSIntegrationState::COARSE_ALIGNMENT;
         alignment_start_time_ = std::chrono::steady_clock::now();
-        
+        last_imu_time_ = alignment_start_time_;
+        last_gps_time_ = alignment_start_time_;
+        nav_solution_.timestamp = alignment_start_time_;
+        nav_solution_.time_since_last_gps_s = 0.0;
+        gps_outage_time_ = 0.0;
+        total_imu_samples_ = 0;
+        imu_buffer_.clear();
+
         return true;
     }
     
@@ -112,7 +119,8 @@ public:
         INSMechanization::mechanize(nav_solution_, calibrated_imu, dt);
         
         // Kalman filter prediction
-        filter_.predict(calibrated_imu, dt);
+        filter_.predict(calibrated_imu, nav_solution_, dt);
+        updateNavigationUncertainties();
         
         // Update timing
         last_imu_time_ = current_time;
@@ -153,8 +161,6 @@ public:
             return false;
         }
         
-        last_gps_time_ = std::chrono::steady_clock::now();
-        
         // Validate measurements
         std::vector<GPSRawMeasurement> valid_measurements;
         for (const auto& meas : measurements) {
@@ -166,17 +172,33 @@ public:
         if (valid_measurements.size() < 4) {  // Need at least 4 satellites
             return false;
         }
+
+        const auto empty_timestamp = std::chrono::steady_clock::time_point{};
+        auto gps_timestamp = empty_timestamp;
+        for (const auto& measurement : valid_measurements) {
+            if (measurement.timestamp != empty_timestamp &&
+                (gps_timestamp == empty_timestamp || measurement.timestamp > gps_timestamp)) {
+                gps_timestamp = measurement.timestamp;
+            }
+        }
+        if (gps_timestamp == empty_timestamp) {
+            gps_timestamp = std::chrono::steady_clock::now();
+        }
+        last_gps_time_ = gps_timestamp;
+        nav_solution_.timestamp = gps_timestamp;
         
         nav_solution_.num_satellites_used = valid_measurements.size();
         
         // Handle different integration states
         switch (integration_state_) {
             case GPSINSIntegrationState::COARSE_ALIGNMENT:
+                performFineAlignment(gps_solution);
+                integration_state_ = GPSINSIntegrationState::FINE_ALIGNMENT;
+                break;
+
             case GPSINSIntegrationState::FINE_ALIGNMENT:
                 performFineAlignment(gps_solution);
-                if (integration_state_ == GPSINSIntegrationState::FINE_ALIGNMENT) {
-                    integration_state_ = GPSINSIntegrationState::NAVIGATION;
-                }
+                integration_state_ = GPSINSIntegrationState::NAVIGATION;
                 break;
                 
             case GPSINSIntegrationState::GPS_OUTAGE:
@@ -214,7 +236,7 @@ public:
         
         // Innovation monitoring
         nav_solution_.innovation_chi_squared = filter_.getInnovationChiSquared();
-        
+
         if (!filter_.isInnovationConsistent()) {
             integration_state_ = GPSINSIntegrationState::DEGRADED;
         }
@@ -229,7 +251,9 @@ public:
     }
     
     GPSINSNavigationSolution getNavigationSolution() const {
-        return nav_solution_;
+        auto solution = nav_solution_;
+        solution.integration_state = integration_state_;
+        return solution;
     }
     
     bool isHealthy() const {
@@ -320,8 +344,7 @@ private:
         P0(15,15) = 100.0;  // 10m clock bias uncertainty
         P0(16,16) = 1.0;    // 1m/s clock drift uncertainty
         
-        // Set in filter (would need setter method)
-        // filter_.setCovariance(P0);
+        filter_.setCovariance(P0);
     }
     
     void performCoarseAlignment() {
@@ -340,7 +363,6 @@ private:
         double pitch = std::atan2(avg_specific_force.x(), 
             std::sqrt(avg_specific_force.y() * avg_specific_force.y() + 
                      avg_specific_force.z() * avg_specific_force.z()));
-        
         // Initial yaw is unknown - use current value or magnetic heading if available
         double yaw = 0.0;  // Would use magnetometer if available
         
@@ -409,19 +431,13 @@ private:
         
         double position_error = (nav_solution_.position_ecef_m - gps_position_ecef).norm();
         
-        // If error is large, reset to GPS solution
         if (position_error > 100.0 || gps_outage_time_ > 60.0) {
             performFineAlignment(gps_solution);
-            
-            // Increase uncertainties based on outage time
-            double uncertainty_scale = 1.0 + gps_outage_time_ / 10.0;
-            nav_solution_.position_uncertainty_m *= uncertainty_scale;
-            nav_solution_.velocity_uncertainty_ms *= uncertainty_scale;
-            
-            return true;
         }
-        
-        // Otherwise, let filter handle the update
+
+        initializeFilterCovariance();
+        filter_.resetErrorState();
+
         return true;
     }
     
@@ -483,23 +499,24 @@ private:
     
     void updateSolutionValidity() {
         // Check against DO-178C requirements
-        bool position_ok = nav_solution_.position_uncertainty_m.norm() < 
+        bool position_ok = nav_solution_.position_uncertainty_m.cwiseAbs().maxCoeff() <
                           GPSINSConfig::MAX_POSITION_ERROR_M;
         
-        bool velocity_ok = nav_solution_.velocity_uncertainty_ms.norm() < 
+        bool velocity_ok = nav_solution_.velocity_uncertainty_ms.cwiseAbs().maxCoeff() <
                           GPSINSConfig::MAX_VELOCITY_ERROR_MS;
         
-        bool attitude_ok = nav_solution_.attitude_uncertainty_rad.norm() * 180.0 / M_PI < 
-                          GPSINSConfig::MAX_ATTITUDE_ERROR_DEG;
+        bool attitude_ok = nav_solution_.attitude_uncertainty_rad.cwiseAbs().maxCoeff() *
+                           180.0 / M_PI < 1.0;
         
         bool state_ok = integration_state_ == GPSINSIntegrationState::NAVIGATION ||
-                       integration_state_ == GPSINSIntegrationState::DEGRADED;
+                       integration_state_ == GPSINSIntegrationState::DEGRADED ||
+                       integration_state_ == GPSINSIntegrationState::GPS_OUTAGE;
         
-        bool innovation_ok = nav_solution_.innovation_chi_squared < 10.0;  // Chi-squared threshold
+        bool innovation_ok = filter_.isInnovationConsistent();
         
         nav_solution_.solution_valid = position_ok && velocity_ok && 
                                      attitude_ok && state_ok && innovation_ok;
-        
+
         // Additional checks for GPS outage
         if (integration_state_ == GPSINSIntegrationState::GPS_OUTAGE) {
             // Degrade validity based on outage duration
@@ -641,10 +658,13 @@ ErrorStateKalmanFilter::ErrorStateKalmanFilter(const GPSINSConfig& config)
     innovation_history_.clear();
 }
 
-void ErrorStateKalmanFilter::predict(const IMUData& imu_data, double dt) {
-    // Get current nominal state (would be passed in)
-    GPSINSNavigationSolution nominal_state;  // Placeholder
-    
+void ErrorStateKalmanFilter::setCovariance(const StateCovariance& covariance) {
+    P_ = covariance;
+}
+
+void ErrorStateKalmanFilter::predict(const IMUData& imu_data,
+                                     const GPSINSNavigationSolution& nominal_state,
+                                     double dt) {
     // Compute state transition matrix
     Eigen::MatrixXd F = Eigen::MatrixXd::Identity(STATE_DIM, STATE_DIM);
     computeStateTransition(F, imu_data, nominal_state, dt);
@@ -659,7 +679,10 @@ void ErrorStateKalmanFilter::predict(const IMUData& imu_data, double dt) {
     G.block<3,3>(9,6) = Eigen::Matrix3d::Identity();  // Gyro bias noise
     G.block<3,3>(12,9) = Eigen::Matrix3d::Identity(); // Accel bias noise
     
-    Q = G * Q_imu_ * G.transpose() * dt;
+    Eigen::MatrixXd discrete_imu_noise = Q_imu_;
+    discrete_imu_noise.block<3,3>(0,0) *= dt;
+    discrete_imu_noise.block<3,3>(3,3) *= dt;
+    Q = G * discrete_imu_noise * G.transpose() * dt;
     
     // Add clock noise
     Q(15,15) = 0.01 * dt;  // Clock bias noise
@@ -694,6 +717,7 @@ void ErrorStateKalmanFilter::update(const std::vector<GPSRawMeasurement>& measur
     
     // Kalman gain
     Eigen::MatrixXd K = P_ * H.transpose() * S.inverse();
+    K.block(6, 0, 3, num_measurements).setZero();
     
     // Update error state
     error_state_ = K * innovation;
@@ -704,7 +728,8 @@ void ErrorStateKalmanFilter::update(const std::vector<GPSRawMeasurement>& measur
     
     // Innovation monitoring
     innovation_chi_squared_ = innovation.transpose() * S.inverse() * innovation;
-    innovation_history_.push_back(innovation_chi_squared_);
+    innovation_history_.push_back(
+        innovation_chi_squared_ / static_cast<double>(std::max(1, num_measurements)));
     if (innovation_history_.size() > 100) {
         innovation_history_.pop_front();
     }
@@ -842,14 +867,16 @@ void INSMechanization::mechanize(GPSINSNavigationSolution& state,
     // Get rotation matrix
     Eigen::Matrix3d C_b_n = computeRotationMatrix(state.attitude_quaternion);
     
-    // Transform specific force to navigation frame
-    Eigen::Vector3d f_n = C_b_n * imu_data.specific_force_mps2;
-    
-    // Add gravity
-    Eigen::Vector3d gravity_ecef = gravity(state.position_ecef_m);
-    
+    // Transform specific force to the local north east down frame
+    Eigen::Vector3d specific_force_ned = C_b_n * imu_data.specific_force_mps2;
+    Eigen::Vector3d gravity_ned(0.0, 0.0, 9.80665);
+    Eigen::Vector3d acceleration_ecef = nedToEcef(
+        specific_force_ned + gravity_ned,
+        state.latitude_rad,
+        state.longitude_rad);
+
     // Update velocity
-    state.velocity_ecef_ms += (f_n + gravity_ecef) * dt;
+    state.velocity_ecef_ms += acceleration_ecef * dt;
     
     // Update position
     state.position_ecef_m += state.velocity_ecef_ms * dt;

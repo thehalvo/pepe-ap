@@ -55,13 +55,24 @@ SPSWarningDurationValidator::validateScenario(
     sps->setEnabled(true);
 
     // Run approach-to-stall simulation
-    double elapsed_time = 0.0;
+    int simulation_step = 0;
     bool warning_started = false;
     bool stall_entered = false;
+    double warning_start_elapsed_time = -1.0;
+    double stall_entry_elapsed_time = -1.0;
+    const auto simulation_epoch = std::chrono::steady_clock::now();
 
-    while (elapsed_time < max_simulation_time_sec_ && !stall_entered) {
+    while ((static_cast<double>(simulation_step) * time_step_sec_) <
+               max_simulation_time_sec_ &&
+           !stall_entered) {
+        const double elapsed_time =
+            static_cast<double>(simulation_step) * time_step_sec_;
+
         // Create current state
         AircraftState state = createStateFromScenario(scenario, elapsed_time);
+        state.timestamp = simulation_epoch +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(elapsed_time));
 
         // Update SPS
         StatusCode status = sps->update(state);
@@ -75,7 +86,10 @@ SPSWarningDurationValidator::validateScenario(
         if (!warning_started && isWarningActive(sps)) {
             warning_started = true;
             result.warning_activated = true;
-            result.warning_start = std::chrono::steady_clock::now();
+            warning_start_elapsed_time = elapsed_time;
+            result.warning_start = simulation_epoch +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(elapsed_time));
             result.warning_airspeed_kts = state.airspeed;
             result.warning_aoa_deg = state.angle_of_attack;
 
@@ -87,7 +101,10 @@ SPSWarningDurationValidator::validateScenario(
         // Check for stall entry
         if (isStalled(sps, state)) {
             stall_entered = true;
-            result.stall_entry = std::chrono::steady_clock::now();
+            stall_entry_elapsed_time = elapsed_time;
+            result.stall_entry = simulation_epoch +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(elapsed_time));
             result.stall_airspeed_kts = state.airspeed;
             result.stall_aoa_deg = state.angle_of_attack;
 
@@ -96,13 +113,12 @@ SPSWarningDurationValidator::validateScenario(
                 " kts, AoA=" + std::to_string(state.angle_of_attack) + " deg");
         }
 
-        elapsed_time += time_step_sec_;
+        ++simulation_step;
     }
 
     // Calculate warning duration if both warning and stall occurred
     if (result.warning_activated && stall_entered) {
-        result.warning_duration_sec = std::chrono::duration<double>(
-            result.stall_entry - result.warning_start).count();
+        result.warning_duration_sec = stall_entry_elapsed_time - warning_start_elapsed_time;
 
         result.meets_requirement = (result.warning_duration_sec >= required_duration_sec_);
         result.margin_sec = result.warning_duration_sec - required_duration_sec_;
@@ -455,6 +471,7 @@ AircraftState SPSWarningDurationValidator::createStateFromScenario(
     state.nx = 0.0;
     state.ny = 0.0;
     state.nz = 1.0;  // 1g vertical
+    state.vertical_acceleration = 1.0;
 
     // Position
     state.position.latitude = 0.0;

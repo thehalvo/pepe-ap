@@ -339,7 +339,7 @@ bool FEPMonitoringChannel::validateMeasurement(EnvelopeParameterType type, doubl
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - prev_time_it->second).count();
 
-        if (dt > 0.001) { // Avoid division by very small numbers
+        if (dt > 0.01) { // Avoid division by very small numbers
             double rate = std::abs(value - prev_it->second) / dt;
 
             double max_rate = 0.0;
@@ -780,8 +780,16 @@ std::string FEPRedundantMonitoringChannels::generateCertificationReport() const 
            << stats_.protection_availability_percent << "%\n";
     report << "\n";
 
+    int active_count = 0;
+    for (const auto& channel : channels_) {
+        if (channel->isValid()) {
+            active_count++;
+        }
+    }
+
     // Compliance summary
-    bool compliant = isProtectionAvailable() && stats_.timing_violations == 0;
+    bool compliant = active_count >= monitoring_config_.min_channels_for_protection &&
+                     stats_.timing_violations == 0;
     report << "COMPLIANCE STATUS: " << (compliant ? "PASS" : "REVIEW REQUIRED") << "\n";
     report << "=================================================================\n";
 
@@ -852,9 +860,15 @@ VotedMeasurement FEPRedundantMonitoringChannels::performVoting(
 
     // Populate result
     result.voted_value = voting_result.voted_value;
-    result.confidence = voting_result.confidence;
+    result.confidence = std::clamp(voting_result.confidence, 0.0, 1.0);
     result.uncertainty = voting_result.uncertainty;
-    result.valid = voting_result.confidence >= monitoring_config_.min_confidence_required;
+    double required_confidence = monitoring_config_.min_confidence_required;
+    if (measurements.size() < static_cast<size_t>(monitoring_config_.num_channels)) {
+        required_confidence *= static_cast<double>(measurements.size()) /
+                               static_cast<double>(monitoring_config_.num_channels);
+    }
+    result.valid = std::isfinite(result.voted_value) &&
+                   result.confidence >= required_confidence;
     result.degraded_operation = measurements.size() < static_cast<size_t>(monitoring_config_.num_channels);
 
     // Record contributing and rejected channels

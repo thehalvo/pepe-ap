@@ -154,7 +154,7 @@ TEST_F(RadioAltimeterDriverTest, InitializationFailureOnHALError) {
     using namespace ::testing;
 
     EXPECT_CALL(*mock_hal_primary_, initialize(_))
-        .WillOnce(Return(autopilot::hal::HALResult::ERROR_INITIALIZATION));
+        .WillOnce(Return(autopilot::hal::HALResult::HARDWARE_INIT_ERROR));
 
     RadioAltimeterDriver driver(mock_hal_primary_.get(), "TestRadAlt");
 
@@ -373,7 +373,7 @@ TEST_F(RadioAltimeterDriverTest, BuiltInTestFailure) {
 
     EXPECT_CALL(*mock_hal_primary_, perform_bit_test())
         .Times(AtLeast(1))
-        .WillRepeatedly(Return(autopilot::hal::HALResult::ERROR_DEVICE_NOT_RESPONDING));
+        .WillRepeatedly(Return(autopilot::hal::HALResult::BIT_TEST_FAILED));
 
     RadioAltimeterDriver driver(mock_hal_primary_.get(), "TestRadAlt");
     ASSERT_EQ(driver.initialize(), StatusCode::OK);
@@ -503,7 +503,7 @@ TEST_F(RadioAltimeterDriverTest, MaxUnitLimit) {
 
     EXPECT_EQ(driver.addUnit(mock_hal_2.get()), StatusCode::OK);
     EXPECT_EQ(driver.addUnit(mock_hal_3.get()), StatusCode::OK);
-    EXPECT_EQ(driver.addUnit(mock_hal_4.get()), StatusCode::ERROR_BUFFER_FULL);
+    EXPECT_EQ(driver.addUnit(mock_hal_4.get()), StatusCode::ERROR_QUEUE_FULL);
 }
 
 

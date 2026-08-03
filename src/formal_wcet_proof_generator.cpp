@@ -245,9 +245,10 @@ std::string FormalWCETProofGenerator::generateZ3LoopConstraints(const FormalCFGM
     std::ostringstream smt;
 
     for (const auto& [loop_header, max_iterations] : cfg_model.loop_bounds) {
+        smt << "; Loop limit <= " << max_iterations << "\n";
         smt << "; Loop bound for " << loop_header << ": max " << max_iterations << " iterations\n";
         smt << "(assert (<= x_" << loop_header << " "
-            << static_cast<double>(max_iterations) << ".0))\n";
+            << max_iterations << "))\n";
     }
 
     return smt.str();
@@ -722,6 +723,10 @@ FormalWCETProofGenerator::MachineVerifiableProof FormalWCETProofGenerator::gener
 
     proof.status = ProofStatus::PENDING;
     if (std::find(config_.enabled_provers.begin(),
+                  config_.enabled_provers.end(),
+                  ProverBackend::INTERNAL) != config_.enabled_provers.end()) {
+        proof.status = verifyWithProver(proof, ProverBackend::INTERNAL);
+    } else if (std::find(config_.enabled_provers.begin(),
                   config_.enabled_provers.end(),
                   ProverBackend::Z3_SMT) != config_.enabled_provers.end() &&
         proof.z3_proof.has_value()) {

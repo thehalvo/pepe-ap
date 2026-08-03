@@ -12,6 +12,7 @@
 #include <functional>
 #include <unordered_map>
 #include <memory>
+#include <optional>
 
 namespace ap {
 
@@ -87,6 +88,7 @@ struct FailureCombinationPattern {
     std::vector<SensorId> failed_sensors;
     std::string pattern_id;                    // Unique identifier for tracing
     std::string description;                   // Human readable description
+    std::optional<SensorFallbackManager::FailureMode> required_failure_mode;
 };
 
 /**
@@ -395,6 +397,10 @@ private:
     std::string generatePatternKey(
         CriticalSensorType sensor_type,
         const std::vector<SensorId>& failed_sensors) const;
+
+    const FallbackProcedure* getProcedureForFailure(
+        CriticalSensorType sensor_type,
+        const std::vector<SensorFailureState>& failed_sensors) const;
 
     /**
      * @brief Register AoA sensor failure procedures

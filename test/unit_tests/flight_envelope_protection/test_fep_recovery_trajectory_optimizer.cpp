@@ -1,4 +1,5 @@
 #include "fep_recovery_trajectory_optimizer.h"
+#include "flight_envelope_protection.h"
 #include "aircraft_configuration.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -47,9 +48,7 @@ protected:
         scenario.initial_state.attitude.roll = 0.0;
         scenario.initial_state.vertical_speed = -500.0;
         scenario.initial_state.nz = 1.0;
-        scenario.initial_state.throttle = 0.8;
-        scenario.initial_state.angle_of_attack_critical = 16.0;
-        scenario.initial_state.vmo = 350.0;
+        scenario.initial_state.thrust_setting_pct = 80.0;
 
         // Target state: safe flight
         scenario.target_state = scenario.initial_state;
@@ -96,8 +95,7 @@ protected:
         scenario.initial_state.attitude.roll = 0.0;
         scenario.initial_state.vertical_speed = -2000.0;
         scenario.initial_state.nz = 1.1;
-        scenario.initial_state.throttle = 0.5;
-        scenario.initial_state.vmo = 350.0;
+        scenario.initial_state.thrust_setting_pct = 50.0;
 
         // Target state: safe flight
         scenario.target_state = scenario.initial_state;

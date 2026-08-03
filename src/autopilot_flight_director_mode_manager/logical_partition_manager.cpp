@@ -41,17 +41,17 @@ StatusCode LogicalPartitionManager::initialize() {
     critical_limits.max_execution_time = std::chrono::milliseconds(20);
     critical_limits.max_queue_depth = 10;
     
-    StatusCode result = createPartition(FLIGHT_CRITICAL_CONTROL, 
-                                       PartitionCriticality::DAL_A, 
-                                       critical_limits);
+    StatusCode result = createPartitionUnlocked(FLIGHT_CRITICAL_CONTROL,
+                                                PartitionCriticality::DAL_A,
+                                                critical_limits);
     if (result != StatusCode::OK) {
         return result;
     }
     
     // Envelope Protection Partition (DAL A)
-    result = createPartition(ENVELOPE_PROTECTION, 
-                            PartitionCriticality::DAL_A, 
-                            critical_limits);
+    result = createPartitionUnlocked(ENVELOPE_PROTECTION,
+                                    PartitionCriticality::DAL_A,
+                                    critical_limits);
     if (result != StatusCode::OK) {
         return result;
     }
@@ -64,9 +64,9 @@ StatusCode LogicalPartitionManager::initialize() {
     mode_limits.max_execution_time = std::chrono::milliseconds(10);
     mode_limits.max_queue_depth = 20;
     
-    result = createPartition(MODE_MANAGEMENT, 
-                            PartitionCriticality::DAL_B, 
-                            mode_limits);
+    result = createPartitionUnlocked(MODE_MANAGEMENT,
+                                    PartitionCriticality::DAL_B,
+                                    mode_limits);
     if (result != StatusCode::OK) {
         return result;
     }
@@ -79,9 +79,9 @@ StatusCode LogicalPartitionManager::initialize() {
     annunciation_limits.max_execution_time = std::chrono::milliseconds(5);
     annunciation_limits.max_queue_depth = 50;
     
-    result = createPartition(ANNUNCIATION, 
-                            PartitionCriticality::DAL_C, 
-                            annunciation_limits);
+    result = createPartitionUnlocked(ANNUNCIATION,
+                                    PartitionCriticality::DAL_C,
+                                    annunciation_limits);
     if (result != StatusCode::OK) {
         return result;
     }
@@ -94,9 +94,9 @@ StatusCode LogicalPartitionManager::initialize() {
     monitoring_limits.max_execution_time = std::chrono::milliseconds(2);
     monitoring_limits.max_queue_depth = 100;
     
-    result = createPartition(PERFORMANCE_MONITORING, 
-                            PartitionCriticality::DAL_D, 
-                            monitoring_limits);
+    result = createPartitionUnlocked(PERFORMANCE_MONITORING,
+                                    PartitionCriticality::DAL_D,
+                                    monitoring_limits);
     if (result != StatusCode::OK) {
         return result;
     }
@@ -109,9 +109,9 @@ StatusCode LogicalPartitionManager::initialize() {
     ui_limits.max_execution_time = std::chrono::milliseconds(1);
     ui_limits.max_queue_depth = 200;
     
-    result = createPartition(USER_INTERFACE, 
-                            PartitionCriticality::DAL_E, 
-                            ui_limits);
+    result = createPartitionUnlocked(USER_INTERFACE,
+                                    PartitionCriticality::DAL_E,
+                                    ui_limits);
     if (result != StatusCode::OK) {
         return result;
     }
@@ -139,6 +139,14 @@ StatusCode LogicalPartitionManager::createPartition(uint32_t partition_id,
                                                    PartitionCriticality criticality,
                                                    const PartitionResourceLimits& resource_limits) {
     std::lock_guard<std::mutex> lock(partition_mutex_);
+
+    return createPartitionUnlocked(partition_id, criticality, resource_limits);
+}
+
+StatusCode LogicalPartitionManager::createPartitionUnlocked(
+    uint32_t partition_id,
+    PartitionCriticality criticality,
+    const PartitionResourceLimits& resource_limits) {
     
     // Check if partition already exists
     if (partitions_.find(partition_id) != partitions_.end()) {
@@ -561,32 +569,35 @@ bool LogicalPartitionManager::verifyMessageIntegrity(const InterPartitionMessage
 
 void LogicalPartitionManager::resourceMonitoringLoop() {
     while (monitoring_active_) {
-        std::unique_lock<std::mutex> lock(partition_mutex_);
-        
-        // Monitor each partition's resource usage
-        for (auto& pair : partitions_) {
-            uint32_t partition_id = pair.first;
-            PartitionContext& context = pair.second;
-            
-            if (context.is_healthy) {
-                // Enforce resource limits
-                if (!enforceResourceLimits(partition_id)) {
-                    std::cerr << "Resource limit violation detected for partition " 
-                              << partition_id << std::endl;
-                }
-                
-                // Check for responsiveness (simplified)
-                auto now = std::chrono::steady_clock::now();
-                auto time_since_last_execution = now - context.last_execution_time;
-                if (time_since_last_execution > std::chrono::seconds(10)) {
-                    context.is_healthy = false;
-                    context.violation_reason = "Partition unresponsive";
-                    handleResourceViolation(partition_id, "RESPONSIVENESS_VIOLATION");
-                }
+        std::vector<uint32_t> partition_ids;
+        {
+            std::lock_guard<std::mutex> lock(partition_mutex_);
+            partition_ids.reserve(partitions_.size());
+            for (const auto& pair : partitions_) {
+                partition_ids.push_back(pair.first);
             }
         }
-        
-        lock.unlock();
+
+        for (uint32_t partition_id : partition_ids) {
+            if (!enforceResourceLimits(partition_id)) {
+                std::cerr << "Resource limit violation detected for partition "
+                          << partition_id << std::endl;
+            }
+
+            std::lock_guard<std::mutex> lock(partition_mutex_);
+            auto partition = partitions_.find(partition_id);
+            if (partition == partitions_.end() || !partition->second.is_healthy) {
+                continue;
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            auto time_since_last_execution = now - partition->second.last_execution_time;
+            if (time_since_last_execution > std::chrono::seconds(10)) {
+                partition->second.is_healthy = false;
+                partition->second.violation_reason = "Partition unresponsive";
+                handleResourceViolation(partition_id, "RESPONSIVENESS_VIOLATION");
+            }
+        }
         
         // Wait before next monitoring cycle
         std::unique_lock<std::mutex> cv_lock(partition_mutex_);

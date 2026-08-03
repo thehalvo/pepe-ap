@@ -79,6 +79,9 @@ void FaultTreeAnalysisGenerator::setTopEvent(const std::string& event_id,
 
 void FaultTreeAnalysisGenerator::addGateEvent(const GateEvent& event) {
     impl_->gate_events_[event.event_id] = event;
+    if (event.event_type == EventType::TOP) {
+        impl_->top_event_id_ = event.event_id;
+    }
     impl_->cut_sets_valid_ = false;
 
     for (const auto& hazard_id : event.hazard_ids) {
@@ -427,28 +430,36 @@ double FaultTreeAnalysisGenerator::calculateEventProbability(const std::string& 
         case GateType::VOTING: {
             uint32_t k = gate.voting_k;
             size_t n = gate.input_ids.size();
+            if (k == 0) {
+                result = 1.0;
+                break;
+            }
+            if (k > n) {
+                result = 0.0;
+                break;
+            }
+
             std::vector<double> probs;
             for (const auto& input_id : gate.input_ids) {
                 probs.push_back(calculateEventProbability(input_id));
             }
 
+            std::vector<double> failure_distribution(n + 1, 0.0);
+            failure_distribution[0] = 1.0;
+            size_t processed = 0;
+            for (double probability : probs) {
+                ++processed;
+                for (size_t failures = processed; failures > 0; --failures) {
+                    failure_distribution[failures] =
+                        failure_distribution[failures] * (1.0 - probability) +
+                        failure_distribution[failures - 1] * probability;
+                }
+                failure_distribution[0] *= (1.0 - probability);
+            }
+
             result = 0.0;
-            std::vector<size_t> indices(n);
-            std::iota(indices.begin(), indices.end(), 0);
-
-            std::function<void(size_t, size_t, double)> sumCombinations;
-            sumCombinations = [&](size_t start, size_t remaining, double current_prob) {
-                if (remaining == 0) {
-                    result += current_prob;
-                    return;
-                }
-                for (size_t i = start; i <= n - remaining; ++i) {
-                    sumCombinations(i + 1, remaining - 1, current_prob * probs[i]);
-                }
-            };
-
-            for (uint32_t m = k; m <= n; ++m) {
-                sumCombinations(0, m, 1.0);
+            for (size_t failures = k; failures <= n; ++failures) {
+                result += failure_distribution[failures];
             }
             break;
         }
@@ -473,7 +484,7 @@ double FaultTreeAnalysisGenerator::calculateEventProbability(const std::string& 
 }
 
 double FaultTreeAnalysisGenerator::computeTopEventProbability() const {
-    return computeTopEventProbabilityRareEvent();
+    return computeTopEventProbabilityExact();
 }
 
 double FaultTreeAnalysisGenerator::computeTopEventProbabilityRareEvent() const {

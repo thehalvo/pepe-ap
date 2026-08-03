@@ -59,6 +59,8 @@ target_link_libraries(fep_afd_coordination
 target_link_libraries(flight_envelope_protection
     PUBLIC
     sensor_fusion
+    stall_protection
+    autopilot_flight_director
 )
 
 # Add include paths for all FEP components

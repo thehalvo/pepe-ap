@@ -670,6 +670,10 @@ public:
     StatusCode resetInterferenceMetrics(const FunctionAuthorizationToken& authorization_token);
 
 private:
+    StatusCode createPartitionUnlocked(uint32_t partition_id,
+                                       PartitionCriticality criticality,
+                                       const PartitionResourceLimits& resource_limits);
+
     /**
      * @brief Initialize memory protection regions
      */
@@ -846,7 +850,7 @@ public:
      */
     explicit AutopilotFlightDirector(const AircraftConfiguration& config);
     
-    ~AutopilotFlightDirector();
+    virtual ~AutopilotFlightDirector();
     
     /**
      * @brief Initialize the autopilot flight director
@@ -867,6 +871,8 @@ public:
      * @return Current active autopilot mode
      */
     AutopilotMode getActiveMode() const;
+
+    virtual AutopilotMode getCurrentMode() const;
     
     /**
      * @brief Attempt to engage a specific mode with timing enforcement
@@ -874,6 +880,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode engageMode(AutopilotMode mode);
+
+    virtual StatusCode requestModeChange(AutopilotMode mode);
     
     /**
      * @brief Request mode engagement - initiates timing-controlled process
@@ -1029,12 +1037,6 @@ public:
     StatusCode disengage() { return disengageAll(); }
 
     /**
-     * @brief Engage autopilot (engages current mode)
-     * @return Status code indicating success or failure
-     */
-    StatusCode engage();
-
-    /**
      * @brief Select a mode for engagement
      * @param mode Mode to select
      * @return Status code indicating success or failure
@@ -1066,6 +1068,10 @@ public:
      * @return Reference to the annunciation manager
      */
     ModeAnnunciationManager& getAnnunciationManager();
+
+    AuralAlertSystem* getAuralAlertSystem() const {
+        return aural_alert_system_.get();
+    }
     
     /**
      * @brief Process pilot override of autopilot with advanced detection and graceful transitions
@@ -1158,7 +1164,13 @@ public:
      * @return true if override is active, false otherwise
      */
     bool isPilotOverrideActive() const;
-    
+
+    /**
+     * @brief Check if autopilot can be re engaged after pilot override
+     * @return true if re engagement is permitted, false otherwise
+     */
+    bool canReengageAutopilot() const;
+
     /**
      * @brief Check if graceful transition is in progress
      * @return true if transition is in progress, false otherwise
@@ -1412,6 +1424,7 @@ public:
      * @return Status code indicating final validation result
      */
     StatusCode completeHandoverValidation();
+    StatusCode completeHandoverValidationUnlocked();
 
     /**
      * @brief Get current handover validation state
@@ -2179,6 +2192,16 @@ private:
      * @return true if criteria are met, false otherwise
      */
     bool meetsTransitionCriteria(const AircraftState& state, const FlightPhaseTransition& transition) const;
+
+    StatusCode validateEnvelopeConstraintsUnlocked(
+        AutopilotMode mode,
+        const AircraftState& current_state,
+        double target_value);
+
+    StatusCode validateModeCommandIntegrityUnlocked(
+        AutopilotMode mode,
+        const ControlCommands& command,
+        const AircraftState& current_state);
     
     /**
      * @brief Update autopilot mode availability based on flight phase
@@ -2193,6 +2216,8 @@ private:
      * @return true if mode is valid for phase, false otherwise
      */
     bool isModeValidForPhase(AutopilotMode mode, FlightPhase phase) const;
+
+    FlightPhase getEngagementValidationPhase(AutopilotMode mode) const;
     
     /**
      * @brief Generate autopilot control commands based on current mode and state
@@ -2213,6 +2238,7 @@ private:
     
     // Mode targets
     std::map<AutopilotMode, double> mode_targets_;
+    std::map<AutopilotMode, bool> explicit_mode_targets_;
     
     // Mode annunciations
     std::map<AutopilotMode, ModeAnnunciation> mode_annunciations_;
@@ -2232,6 +2258,8 @@ private:
     std::unique_ptr<FlightPhaseStateMachine> formal_state_machine_;
     bool use_formal_state_machine_{false};
     AircraftState previous_aircraft_state_{};  // For event detection
+    bool flight_phase_state_received_{false};
+    bool flight_phase_context_authoritative_{false};
 
     // Automatic mode transition state for FR-AFDM-04
     AltitudeCaptureConfig altitude_capture_config_;     // Configuration for altitude capture
@@ -2250,6 +2278,7 @@ private:
 
     // Timing
     std::chrono::steady_clock::time_point last_mode_change_time_;
+    bool mode_transition_has_occurred_{false};
     
     // Mode engagement timing enforcement
     ModeEngagementRequest pending_mode_request_;
@@ -2257,6 +2286,7 @@ private:
     
     // Pilot override state
     bool pilot_override_active_;
+    AutopilotMode pilot_override_source_mode_{AutopilotMode::NONE};
     
     // Advanced pilot override manager
     std::unique_ptr<PilotOverrideManager> override_manager_;
@@ -2309,6 +2339,7 @@ private:
 
     // Last sensor validation result for quick access
     AFDMSensorInputValidator::ValidationResult last_sensor_validation_;
+    bool sensor_validation_failure_logged_{false};
 
     // Certification Test Manager
     std::unique_ptr<CertificationTestModeManager> certification_test_manager_;
@@ -2524,25 +2555,6 @@ public:
      */
     bool meetsDoTimingRequirements() const;
 
-    /**
-     * @brief Add a text annunciation to the display
-     * @param message The message to display
-     * @param type Annunciation type
-     * @param priority Priority level
-     * @param requires_ack Whether acknowledgment is required
-     * @return Status code indicating success or failure
-     */
-    StatusCode addAnnunciation(const std::string& message, AnnunciationType type,
-                              AnnunciationPriority priority, bool requires_ack = false);
-
-    /**
-     * @brief Update mode annunciation based on autopilot state
-     * @param mode The mode that changed
-     * @param state Current autopilot state
-     * @return Status code indicating success or failure
-     */
-    StatusCode updateModeAnnunciation(AutopilotMode mode, const AutopilotState& state);
-
 private:
     /**
      * @brief Initialize default mode annunciation configurations
@@ -2596,6 +2608,8 @@ private:
      * @return Compliance rate as percentage (0.0-100.0)
      */
     double calculatePriorityComplianceRate(AnnunciationPriority priority) const;
+
+    bool meetsDoTimingRequirementsUnlocked() const;
 
     // Annunciation state
     std::map<AutopilotMode, ModeAnnunciation> mode_annunciations_;

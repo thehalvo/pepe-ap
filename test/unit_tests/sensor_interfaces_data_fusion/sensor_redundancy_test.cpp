@@ -31,7 +31,7 @@ protected:
 };
 
 TEST_F(SensorRedundancyTest, BasicRedundancyConfiguration) {
-    AP_REQUIREMENT_VERIFY("SENSORS-1.1", "Sensor redundancy configuration successful");
+    AP_REQUIREMENT_VERIFY("SENSORS-1.1", ap::certification::VerificationStatus::VERIFIED, "Sensor redundancy configuration successful");
     
     // Verify sensor group was configured
     EXPECT_TRUE(redundancy_manager_->isMinimumRedundancyAvailable("test_airspeed"));
@@ -43,7 +43,7 @@ TEST_F(SensorRedundancyTest, BasicRedundancyConfiguration) {
 }
 
 TEST_F(SensorRedundancyTest, MedianVotingAlgorithm) {
-    AP_REQUIREMENT_VERIFY("SENSORS-1.2", "Median voting algorithm for triple redundant sensors");
+    AP_REQUIREMENT_VERIFY("SENSORS-1.2", ap::certification::VerificationStatus::VERIFIED, "Median voting algorithm for triple redundant sensors");
     
     // Add three sensor measurements with different values
     SensorMeasurement m1;
@@ -85,7 +85,7 @@ TEST_F(SensorRedundancyTest, MedianVotingAlgorithm) {
 }
 
 TEST_F(SensorRedundancyTest, CrossChannelFaultDetection) {
-    AP_REQUIREMENT_VERIFY("SENSORS-3.1", "Cross-channel fault detection within 200ms");
+    AP_REQUIREMENT_VERIFY("SENSORS-3.1", ap::certification::VerificationStatus::VERIFIED, "Cross-channel fault detection within 200ms");
     
     auto fault_detection_start = std::chrono::steady_clock::now();
     
@@ -148,7 +148,7 @@ TEST_F(SensorRedundancyTest, CrossChannelFaultDetection) {
 }
 
 TEST_F(SensorRedundancyTest, RangeFaultDetection) {
-    AP_REQUIREMENT_VERIFY("SENSORS-3.1", "Range check fault detection for invalid sensor values");
+    AP_REQUIREMENT_VERIFY("SENSORS-3.1", ap::certification::VerificationStatus::VERIFIED, "Range check fault detection for invalid sensor values");
     
     // Add measurement with invalid range
     SensorMeasurement invalid_measurement;
@@ -184,7 +184,7 @@ TEST_F(SensorRedundancyTest, RangeFaultDetection) {
 }
 
 TEST_F(SensorRedundancyTest, RateFaultDetection) {
-    AP_REQUIREMENT_VERIFY("SENSORS-3.1", "Rate check fault detection for rapid sensor changes");
+    AP_REQUIREMENT_VERIFY("SENSORS-3.1", ap::certification::VerificationStatus::VERIFIED, "Rate check fault detection for rapid sensor changes");
     
     // Add initial measurement
     SensorMeasurement initial_measurement;
@@ -232,7 +232,7 @@ TEST_F(SensorRedundancyTest, RateFaultDetection) {
 }
 
 TEST_F(SensorRedundancyTest, BuiltInTests) {
-    AP_REQUIREMENT_VERIFY("SENSORS-3.1", "Built-in self-tests for sensor validation");
+    AP_REQUIREMENT_VERIFY("SENSORS-3.1", ap::certification::VerificationStatus::VERIFIED, "Built-in self-tests for sensor validation");
     
     // Run built-in tests
     StatusCode bit_result = redundancy_manager_->runBuiltInTests();
@@ -247,7 +247,7 @@ TEST_F(SensorRedundancyTest, BuiltInTests) {
 }
 
 TEST_F(SensorRedundancyTest, FaultIsolationAndFailover) {
-    AP_REQUIREMENT_VERIFY("SENSORS-3.2", "Fault isolation and failover to healthy sensors");
+    AP_REQUIREMENT_VERIFY("SENSORS-3.2", ap::certification::VerificationStatus::VERIFIED, "Fault isolation and failover to healthy sensors");
     
     // Add normal measurements from all three sensors
     auto timestamp = std::chrono::steady_clock::now();
@@ -302,7 +302,7 @@ TEST_F(SensorRedundancyTest, FaultIsolationAndFailover) {
 }
 
 TEST_F(SensorRedundancyTest, PerformanceMetrics) {
-    AP_REQUIREMENT_VERIFY("SENSORS-2.1", "Performance metrics for DO-178C certification compliance");
+    AP_REQUIREMENT_VERIFY("SENSORS-2.1", ap::certification::VerificationStatus::VERIFIED, "Performance metrics for DO-178C certification compliance");
     
     // Add some measurements and faults to generate metrics
     SensorMeasurement m1;
@@ -344,7 +344,7 @@ protected:
 };
 
 TEST_F(EnhancedSensorInterfaceTest, MinimumRedundancyRequirements) {
-    AP_REQUIREMENT_VERIFY("SENSORS-1.1", "Critical sensors meet minimum redundancy requirements");
+    AP_REQUIREMENT_VERIFY("SENSORS-1.1", ap::certification::VerificationStatus::VERIFIED, "Critical sensors meet minimum redundancy requirements");
     
     // Check that critical sensor types are configured for redundancy
     // Note: In a real test environment, we would need to mock sensor hardware
@@ -360,7 +360,7 @@ TEST_F(EnhancedSensorInterfaceTest, MinimumRedundancyRequirements) {
 }
 
 TEST_F(EnhancedSensorInterfaceTest, LegacyCompatibility) {
-    AP_REQUIREMENT_VERIFY("SENSORS-2.1", "Legacy interface compatibility maintained");
+    AP_REQUIREMENT_VERIFY("SENSORS-2.1", ap::certification::VerificationStatus::VERIFIED, "Legacy interface compatibility maintained");
     
     // Test that the legacy getSensorData() interface still works
     SensorData legacy_data = enhanced_interface_->getSensorData();
@@ -372,7 +372,7 @@ TEST_F(EnhancedSensorInterfaceTest, LegacyCompatibility) {
 }
 
 TEST_F(EnhancedSensorInterfaceTest, FaultReporting) {
-    AP_REQUIREMENT_VERIFY("SENSORS-3.1", "Comprehensive fault reporting for all sensor types");
+    AP_REQUIREMENT_VERIFY("SENSORS-3.1", ap::certification::VerificationStatus::VERIFIED, "Comprehensive fault reporting for all sensor types");
     
     // Get comprehensive fault report
     auto fault_report = enhanced_interface_->getComprehensiveFaultReport();

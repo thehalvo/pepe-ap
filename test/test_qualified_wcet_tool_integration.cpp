@@ -319,7 +319,7 @@ TEST_F(QualifiedWCETToolIntegrationTest, IntegrateWithFormalProofTest) {
     auto proof = tool_integration.integrateWithFormalProof(qualified_result, timing_bound);
 
     EXPECT_EQ(proof.function_name, "FlightControlComputer_executeCycle");
-    EXPECT_EQ(proof.dal_level, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(proof.dal_level, DesignAssuranceLevel::DAL_A);
     EXPECT_EQ(proof.status, FormalWCETProofGenerator::ProofStatus::VERIFIED);
     EXPECT_FALSE(proof.certifier_signature.empty());
     EXPECT_NE(proof.verification_output.find("aiT"), std::string::npos);
@@ -563,7 +563,7 @@ TEST_F(QualifiedWCETToolIntegrationTest, QualifiedToolFormalProofBridgeTest) {
     auto package = bridge.generateCombinedEvidence(qualified_results, formal_proofs, "TestSystem");
 
     EXPECT_EQ(package.system_name, "TestSystem");
-    EXPECT_EQ(package.dal_level, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(package.dal_level, DesignAssuranceLevel::DAL_A);
     EXPECT_FALSE(package.assumptions.empty());
     EXPECT_TRUE(package.requirement_coverage["CR-PT-05"]);
 }

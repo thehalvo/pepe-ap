@@ -6,11 +6,162 @@
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
 #include "sensors/gps_ins_integration.h"
+#include <cmath>
+#include <iostream>
 #include <thread>
 #include <chrono>
+#include <vector>
 
 namespace ap {
 namespace test {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+std::vector<autopilot::sensors::GPSRawMeasurement> createHealthyGpsMeasurements(
+    const Eigen::Vector3d& receiver_position,
+    const Eigen::Vector3d& receiver_velocity) {
+    std::vector<autopilot::sensors::GPSRawMeasurement> measurements;
+    constexpr int satellite_count = 8;
+    constexpr double orbital_range_m = 20200000.0;
+    const double elevation_rad = 45.0 * kPi / 180.0;
+
+    for (int index = 0; index < satellite_count; ++index) {
+        autopilot::sensors::GPSRawMeasurement measurement{};
+        const double azimuth_rad = static_cast<double>(index) * 2.0 * kPi /
+                                   static_cast<double>(satellite_count);
+        measurement.satellite_prn = static_cast<uint8_t>(index + 1);
+        measurement.satellite_position_ecef_m = receiver_position + Eigen::Vector3d(
+            orbital_range_m * std::cos(elevation_rad) * std::cos(azimuth_rad),
+            orbital_range_m * std::cos(elevation_rad) * std::sin(azimuth_rad),
+            orbital_range_m * std::sin(elevation_rad));
+        measurement.satellite_velocity_ecef_ms = Eigen::Vector3d(0.0, 3880.0, 0.0);
+
+        const Eigen::Vector3d line_of_sight =
+            measurement.satellite_position_ecef_m - receiver_position;
+        measurement.pseudorange_m = line_of_sight.norm() +
+            autopilot::sensors::GPSMeasurementPredictor::sagnacCorrection(
+                receiver_position, measurement.satellite_position_ecef_m);
+        measurement.pseudorange_rate_ms =
+            (measurement.satellite_velocity_ecef_ms - receiver_velocity).dot(
+                line_of_sight.normalized());
+        measurement.cnr_db_hz = 45.0;
+        measurement.cycle_slip_detected = false;
+        measurement.half_cycle_resolved = true;
+        measurement.lock_time_s = 100;
+        measurement.timestamp = std::chrono::steady_clock::now();
+        measurements.push_back(measurement);
+    }
+
+    return measurements;
+}
+
+bool initializeHealthyGps(
+    const std::shared_ptr<autopilot::sensors::GPSINSTightlyCoupledIntegration>& gps_ins) {
+    if (!gps_ins->initialize(Eigen::Vector3d(-2706174.0, -4261066.0, 3885731.0),
+                             Eigen::Vector3d::Zero(),
+                             Eigen::Quaterniond::Identity())) {
+        std::cerr << "gps test initialization failed" << std::endl;
+        return false;
+    }
+
+    for (int epoch = 0; epoch < 2; ++epoch) {
+        auto navigation = gps_ins->getNavigationSolution();
+        autopilot::sensors::GPSData gps_solution{};
+        gps_solution.latitude_deg = navigation.latitude_rad * 180.0 / kPi;
+        gps_solution.longitude_deg = navigation.longitude_rad * 180.0 / kPi;
+        gps_solution.altitude_msl_m = navigation.altitude_m;
+        gps_solution.velocity_north_ms = navigation.velocity_ned_ms.x();
+        gps_solution.velocity_east_ms = navigation.velocity_ned_ms.y();
+        gps_solution.velocity_down_ms = navigation.velocity_ned_ms.z();
+
+        if (!gps_ins->processGPSMeasurements(
+                createHealthyGpsMeasurements(navigation.position_ecef_m,
+                                             navigation.velocity_ecef_ms),
+                gps_solution)) {
+            std::cerr << "gps test measurement epoch failed: " << epoch << std::endl;
+            return false;
+        }
+    }
+
+    auto navigation = gps_ins->getNavigationSolution();
+    std::cerr << "gps test state " << static_cast<int>(navigation.integration_state)
+              << " valid " << navigation.solution_valid
+              << " position " << navigation.position_uncertainty_m.norm()
+              << " velocity " << navigation.velocity_uncertainty_ms.norm()
+              << " attitude " << navigation.attitude_uncertainty_rad.norm() * 180.0 / kPi
+              << " innovation " << navigation.innovation_chi_squared << std::endl;
+    return gps_ins->isHealthy();
+}
+
+RNPApproachProcedure createIntegrationProcedure() {
+    RNPApproachProcedure procedure;
+    procedure.procedure_id = "TEST01";
+    procedure.airport_icao = "KSEA";
+    procedure.runway_id = "01";
+    procedure.approach_type = RNAVApproachType::LNAV_VNAV;
+    procedure.effective_date = std::chrono::steady_clock::now() - std::chrono::hours(1);
+    procedure.expiry_date = std::chrono::steady_clock::now() + std::chrono::hours(24);
+    procedure.vertical_path_angle = 3.0;
+
+    RNPApproachProcedure::ApproachSegment final_segment;
+    final_segment.segment_name = "FINAL";
+    final_segment.required_rnp = RNPValue::RNP_0_3;
+
+    Waypoint final_waypoint;
+    final_waypoint.identifier = "FIN01";
+    final_waypoint.position = Position{47.4, -122.3, 1000.0, true};
+    final_segment.waypoints.push_back(final_waypoint);
+    procedure.segments.push_back(final_segment);
+
+    procedure.final_approach_point = GeoPosition{47.4, -122.3, 1000.0};
+    procedure.missed_approach_point = GeoPosition{47.35, -122.25, 800.0};
+    return procedure;
+}
+
+bool prepareAutopilotForApproach(AutopilotFlightDirector& autopilot) {
+    if (autopilot.requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL) !=
+        StatusCode::OK) {
+        return false;
+    }
+
+    AircraftState state{};
+    ControlCommands pilot_input{};
+
+    state.altitude = 100.0;
+    state.airspeed = 120.0;
+    if (autopilot.processInputs(state, pilot_input) != StatusCode::OK ||
+        autopilot.getCurrentFlightPhase() != FlightPhase::INITIAL_CLIMB) {
+        return false;
+    }
+
+    state.altitude = 5000.0;
+    state.airspeed = 180.0;
+    if (autopilot.processInputs(state, pilot_input) != StatusCode::OK ||
+        autopilot.getCurrentFlightPhase() != FlightPhase::CLIMB) {
+        return false;
+    }
+
+    state.altitude = 35000.0;
+    state.airspeed = 280.0;
+    if (autopilot.processInputs(state, pilot_input) != StatusCode::OK ||
+        autopilot.getCurrentFlightPhase() != FlightPhase::CRUISE) {
+        return false;
+    }
+
+    if (autopilot.requestFlightPhaseTransition(FlightPhase::DESCENT) != StatusCode::OK ||
+        autopilot.requestFlightPhaseTransition(FlightPhase::APPROACH) != StatusCode::OK) {
+        return false;
+    }
+
+    state.altitude = 3000.0;
+    state.airspeed = 180.0;
+    return autopilot.processInputs(state, pilot_input) == StatusCode::OK &&
+           autopilot.getCurrentFlightPhase() == FlightPhase::APPROACH;
+}
+
+}
 
 class RNPRNAVApproachSystemTest : public ::testing::Test {
 protected:
@@ -31,15 +182,20 @@ protected:
         fms_interface_ = std::make_shared<FMSInterface>(aircraft_config);
         
         autopilot::sensors::GPSINSConfig gps_config;
+        gps_config.initial_position_uncertainty_m = 1.0;
+        gps_config.initial_velocity_uncertainty_ms = 0.1;
+        gps_config.initial_attitude_uncertainty_deg = 0.1;
         gps_ins_ = std::make_shared<autopilot::sensors::GPSINSTightlyCoupledIntegration>(gps_config);
         
         // Create RNP system
         rnp_system_ = std::make_unique<RNPRNAVApproachSystem>(config_);
         
         // Initialize systems
-        nav_database_->initialize();
-        fms_interface_->initialize();
-        rnp_system_->initialize(nav_database_, fms_interface_, gps_ins_);
+        ASSERT_EQ(nav_database_->initialize(), StatusCode::OK);
+        ASSERT_EQ(fms_interface_->initialize(), StatusCode::OK);
+        ASSERT_TRUE(initializeHealthyGps(gps_ins_));
+        ASSERT_EQ(rnp_system_->initialize(nav_database_, fms_interface_, gps_ins_),
+                  StatusCode::SUCCESS);
     }
     
     void TearDown() override {
@@ -96,8 +252,8 @@ protected:
         procedure.segments.push_back(final_segment);
         
         // Set approach parameters
-        procedure.final_approach_point = faf.position;
-        procedure.missed_approach_point = map.position;
+        procedure.final_approach_point = GeoPosition{faf.position.latitude_degrees, faf.position.longitude_degrees, faf.position.altitude_msl};
+        procedure.missed_approach_point = GeoPosition{map.position.latitude_degrees, map.position.longitude_degrees, map.position.altitude_msl};
         procedure.vertical_path_angle = 3.0;
         procedure.threshold_crossing_height = 50.0;
         procedure.decision_altitude = 250.0;
@@ -353,6 +509,9 @@ TEST_F(RNPRNAVApproachSystemTest, AutopilotCouplingTest) {
     AircraftConfiguration aircraft_config;
     auto autopilot = std::make_shared<AutopilotFlightDirector>(aircraft_config);
     autopilot->initialize();
+    ASSERT_EQ(autopilot->initializeFMSIntegration(fms_interface_, nav_database_),
+              StatusCode::OK);
+    ASSERT_TRUE(prepareAutopilotForApproach(*autopilot));
     
     auto procedure = createTestProcedure();
     ASSERT_EQ(rnp_system_->loadApproachProcedure(procedure), StatusCode::SUCCESS);
@@ -362,9 +521,9 @@ TEST_F(RNPRNAVApproachSystemTest, AutopilotCouplingTest) {
     auto result = rnp_system_->coupleToAutopilot(*autopilot);
     EXPECT_EQ(result, StatusCode::SUCCESS);
     
-    auto mode = autopilot->getCurrentMode();
-    EXPECT_TRUE(mode == AutopilotMode::APPROACH_VNAV || 
-                mode == AutopilotMode::APPROACH);
+    auto state = autopilot->getCurrentState();
+    EXPECT_TRUE(state.current_mode == AutopilotMode::APPROACH_VNAV ||
+                state.current_mode == AutopilotMode::APPROACH);
 }
 
 TEST_F(RNPRNAVApproachSystemTest, DeviationDisplayTest) {
@@ -488,14 +647,13 @@ protected:
         
         // Create system components
         RNPApproachConfig rnp_config;
+        rnp_config.rf_leg_capable = true;
+        rnp_config.vnav_capable = true;
         rnp_system_ = std::make_shared<RNPRNAVApproachSystem>(rnp_config);
         
         autopilot_ = std::make_shared<AutopilotFlightDirector>(aircraft_config_);
-        fms_integration_ = std::make_shared<FMSAutopilotIntegration>(
-            std::make_shared<FMSInterface>(aircraft_config_),
-            std::make_shared<NavigationDatabaseManager>(aircraft_config_));
         
-        fcc_ = std::make_shared<FlightControlComputer>(DAL::A, aircraft_config_);
+        fcc_ = std::make_shared<FlightControlComputer>();
         
         // Create integration manager
         integration_ = std::make_unique<RNPRNAVAutopilotIntegration>();
@@ -504,15 +662,26 @@ protected:
         nav_database_ = std::make_shared<NavigationDatabaseManager>(aircraft_config_);
         fms_interface_ = std::make_shared<FMSInterface>(aircraft_config_);
         autopilot::sensors::GPSINSConfig gps_config;
+        gps_config.initial_position_uncertainty_m = 1.0;
+        gps_config.initial_velocity_uncertainty_ms = 0.1;
+        gps_config.initial_attitude_uncertainty_deg = 0.1;
         gps_ins_ = std::make_shared<autopilot::sensors::GPSINSTightlyCoupledIntegration>(gps_config);
         
-        nav_database_->initialize();
-        fms_interface_->initialize();
-        rnp_system_->initialize(nav_database_, fms_interface_, gps_ins_);
-        autopilot_->initialize();
-        fcc_->initialize();
+        ASSERT_EQ(nav_database_->initialize(), StatusCode::OK);
+        ASSERT_EQ(fms_interface_->initialize(), StatusCode::OK);
+        ASSERT_TRUE(initializeHealthyGps(gps_ins_));
+        fms_integration_ = std::make_shared<FMSAutopilotIntegration>(
+            fms_interface_, nav_database_);
+        ASSERT_EQ(fms_integration_->initialize(), StatusCode::OK);
+        ASSERT_EQ(rnp_system_->initialize(nav_database_, fms_interface_, gps_ins_),
+                  StatusCode::SUCCESS);
+        ASSERT_EQ(autopilot_->initialize(), StatusCode::OK);
+        ASSERT_EQ(autopilot_->initializeFMSIntegration(fms_interface_, nav_database_),
+                  StatusCode::OK);
+        ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
         
-        integration_->initialize(rnp_system_, autopilot_, fms_integration_, fcc_);
+        ASSERT_EQ(integration_->initialize(rnp_system_, autopilot_, fms_integration_, fcc_),
+                  StatusCode::SUCCESS);
     }
     
     AircraftConfiguration aircraft_config_;
@@ -538,27 +707,7 @@ TEST_F(RNPAutopilotIntegrationTest, ModeSelectionTest) {
     mode_selection.selected_approach_type = RNAVApproachType::LNAV_VNAV;
     mode_selection.auto_sequencing_enabled = true;
     
-    // Need to load procedure first
-    RNPApproachProcedure procedure;
-    procedure.procedure_id = "TEST01";
-    procedure.airport_icao = "KTEST";
-    procedure.runway_id = "01";
-    procedure.approach_type = RNAVApproachType::LNAV_VNAV;
-    procedure.effective_date = std::chrono::steady_clock::now() - std::chrono::hours(1);
-    procedure.expiry_date = std::chrono::steady_clock::now() + std::chrono::hours(24);
-    
-    // Add minimal segments
-    RNPApproachProcedure::ApproachSegment segment;
-    segment.segment_name = "FINAL";
-    Waypoint wp;
-    wp.identifier = "TEST";
-    wp.position = Position{0.0, 0.0, 1000.0, true};
-    segment.waypoints.push_back(wp);
-    procedure.segments.push_back(segment);
-    
-    procedure.final_approach_point = Position{0.0, 0.0, 1000.0, true};
-    procedure.missed_approach_point = Position{0.0, 0.0, 0.0, true};
-    procedure.vertical_path_angle = 3.0;
+    auto procedure = createIntegrationProcedure();
     
     ASSERT_EQ(rnp_system_->loadApproachProcedure(procedure), StatusCode::SUCCESS);
     
@@ -568,28 +717,35 @@ TEST_F(RNPAutopilotIntegrationTest, ModeSelectionTest) {
 }
 
 TEST_F(RNPAutopilotIntegrationTest, GuidanceConversionTest) {
-    // Set up and activate approach
-    RNPApproachProcedure procedure;
-    procedure.procedure_id = "TEST01";
-    procedure.airport_icao = "KTEST";
-    procedure.runway_id = "01";
-    procedure.approach_type = RNAVApproachType::LNAV_VNAV;
-    procedure.effective_date = std::chrono::steady_clock::now() - std::chrono::hours(1);
-    procedure.expiry_date = std::chrono::steady_clock::now() + std::chrono::hours(24);
-    
-    RNPApproachProcedure::ApproachSegment segment;
-    segment.segment_name = "FINAL";
-    Waypoint wp;
-    wp.identifier = "TEST";
-    wp.position = Position{0.0, 0.0, 1000.0, true};
-    segment.waypoints.push_back(wp);
-    procedure.segments.push_back(segment);
-    
-    procedure.final_approach_point = Position{0.0, 0.0, 1000.0, true};
-    procedure.missed_approach_point = Position{0.0, 0.0, 0.0, true};
-    procedure.vertical_path_angle = 3.0;
+    auto procedure = createIntegrationProcedure();
     
     ASSERT_EQ(rnp_system_->loadApproachProcedure(procedure), StatusCode::SUCCESS);
+
+    AircraftState state;
+    state.position.latitude = 0.01;
+    state.position.longitude = 0.01;
+    state.altitude = 1500.0;
+    state.airspeed = 150.0;
+    state.ground_speed = 150.0;
+    state.track = 270.0;
+    state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
+    state.approach_captured = true;
+
+    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+              StatusCode::OK);
+    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB),
+              StatusCode::OK);
+    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::CLIMB),
+              StatusCode::OK);
+    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::CRUISE),
+              StatusCode::OK);
+    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::DESCENT),
+              StatusCode::OK);
+    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH),
+              StatusCode::OK);
+    ControlCommands pilot_input;
+    ASSERT_EQ(autopilot_->processInputs(state, pilot_input), StatusCode::OK);
     
     RNPModeSelection mode_selection;
     mode_selection.selected_approach_type = RNAVApproachType::LNAV_VNAV;
@@ -597,13 +753,6 @@ TEST_F(RNPAutopilotIntegrationTest, GuidanceConversionTest) {
     ASSERT_EQ(integration_->activateRNPApproach(), StatusCode::SUCCESS);
     
     // Process integration
-    AircraftState state;
-    state.position.latitude = 0.01;
-    state.position.longitude = 0.01;
-    state.altitude = 1500.0;
-    state.ground_speed = 150.0;
-    state.track = 270.0;
-    
     auto result = integration_->processIntegration(state);
     EXPECT_EQ(result, StatusCode::SUCCESS);
     

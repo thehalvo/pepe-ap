@@ -2,6 +2,7 @@
 #include <gmock/gmock.h>
 #include "data_fusion.h"
 #include <chrono>
+#include <numeric>
 #include <thread>
 
 namespace ap {
@@ -292,8 +293,10 @@ TEST_F(DynamicFilterTest, TimingCompliance) {
         double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
         latencies.push_back(latency);
         
-        // Maintain 40Hz rate
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        // Maintain a fixed 40Hz schedule
+        const auto next_sample_time =
+            test_start + std::chrono::milliseconds(25 * (i + 1));
+        std::this_thread::sleep_until(next_sample_time);
     }
     
     auto test_end = std::chrono::steady_clock::now();

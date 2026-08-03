@@ -55,9 +55,10 @@ protected:
         aircraft_config_.max_bank_angle = 35.0;
         aircraft_config_.max_pitch_angle = 20.0;
         aircraft_config_.min_speed = 60.0;
-        aircraft_config_.stall_speed = 55.0;
-        aircraft_config_.max_vertical_speed = 6000.0;
-        aircraft_config_.max_acceleration = 2.5;
+        aircraft_config_.stall_params.base_stall_speed_kts = 55.0;
+        aircraft_config_.max_climb_rate = 6000.0;
+        aircraft_config_.max_descent_rate = 6000.0;
+        aircraft_config_.envelope_limits.max_load_factor_g = {2.5, 2.5};
 
         // Create autopilot flight director
         autopilot_ = std::make_unique<AutopilotFlightDirector>(aircraft_config_);
@@ -120,9 +121,9 @@ protected:
         state.heading = 180.0;
         state.airspeed = 250.0;
         state.vertical_speed = 0.0;
-        state.pitch = 2.0;
-        state.roll = 0.0;
-        state.yaw = 0.0;
+        state.attitude.pitch = 2.0;
+        state.attitude.roll = 0.0;
+        state.attitude.yaw = 0.0;
         state.position.latitude = 40.0;
         state.position.longitude = -74.0;
         state.position.altitude = 10000.0;
@@ -472,16 +473,16 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, HeadingSelectButtonPressToAnnuncia
     // Simulate HDG_SEL button press
     double latency_ms = simulateMCPButtonPressChain(
         pilot_interfaces::MCPButton::HDG_SEL,
-        AutopilotMode::HEADING_SELECT
+        AutopilotMode::HEADING_HOLD
     );
 
     // Verify mode is engaged
-    EXPECT_EQ(autopilot_->getActiveMode(), AutopilotMode::HEADING_SELECT)
+    EXPECT_EQ(autopilot_->getActiveMode(), AutopilotMode::HEADING_HOLD)
         << "HEADING_SELECT mode should be active after button press";
 
     // Verify timing compliance
     EXPECT_LE(latency_ms, 1000.0);
-    EXPECT_TRUE(verifyAnnunciationTiming(AutopilotMode::HEADING_SELECT, 500.0));
+    EXPECT_TRUE(verifyAnnunciationTiming(AutopilotMode::HEADING_HOLD, 500.0));
 
     // Verify MCP state includes selected heading
     EXPECT_EQ(mcp_->getState().selected_heading.load(), 270);
@@ -751,7 +752,7 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, AllModeAnnunciationTiming) {
 
     std::vector<std::pair<pilot_interfaces::MCPButton, AutopilotMode>> modes_to_test = {
         {pilot_interfaces::MCPButton::ALT_HOLD, AutopilotMode::ALTITUDE_HOLD},
-        {pilot_interfaces::MCPButton::HDG_SEL, AutopilotMode::HEADING_SELECT},
+        {pilot_interfaces::MCPButton::HDG_SEL, AutopilotMode::HEADING_HOLD},
         {pilot_interfaces::MCPButton::HDG_HOLD, AutopilotMode::HEADING_HOLD},
         {pilot_interfaces::MCPButton::V_S, AutopilotMode::VERTICAL_SPEED},
         {pilot_interfaces::MCPButton::APP, AutopilotMode::APPROACH},

@@ -112,11 +112,6 @@ bool JitterAnalysis::registerControlLoop(const std::string& name,
                                        DesignAssuranceLevel dal) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
-    if (loop_data_.find(name) != loop_data_.end()) {
-        AP_LOG_WARNING(Subsystem::RTOS, "Control loop already registered: " + name);
-        return false;
-    }
-    
     ControlLoopConfig config;
     config.name = name;
     config.nominal_period_ns = nominal_period_ns;
@@ -129,8 +124,7 @@ bool JitterAnalysis::registerControlLoop(const std::string& name,
     
     LoopData data;
     data.config = config;
-    
-    loop_data_[name] = data;
+    loop_data_[name] = std::move(data);
     
     AP_LOG_INFO(Subsystem::RTOS, "Registered control loop for jitter analysis: " + name + 
                 ", period: " + std::to_string(nominal_period_ns / 1000000.0) + " ms, " +
@@ -140,8 +134,17 @@ bool JitterAnalysis::registerControlLoop(const std::string& name,
     return true;
 }
 
-double JitterAnalysis::recordCycleStart(const std::string& loop_name, 
+double JitterAnalysis::recordCycleStart(const std::string& loop_name,
                                        const std::chrono::high_resolution_clock::time_point& timestamp) {
+    return recordCycleStart(loop_name,
+                            std::chrono::high_resolution_clock::time_point{},
+                            timestamp);
+}
+
+double JitterAnalysis::recordCycleStart(
+    const std::string& loop_name,
+    const std::chrono::high_resolution_clock::time_point& scheduled_timestamp,
+    const std::chrono::high_resolution_clock::time_point& timestamp) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     auto it = loop_data_.find(loop_name);
@@ -165,8 +168,16 @@ double JitterAnalysis::recordCycleStart(const std::string& loop_name,
     auto time_since_last_cycle = std::chrono::duration_cast<std::chrono::nanoseconds>(
         timestamp - config.last_cycle_time).count();
     
-    // Calculate absolute jitter (deviation from nominal period)
-    double absolute_jitter_ns = std::abs(time_since_last_cycle - config.nominal_period_ns);
+    const bool scheduled_timestamp_available =
+        scheduled_timestamp != std::chrono::high_resolution_clock::time_point{};
+
+    double absolute_jitter_ns = 0.0;
+    if (scheduled_timestamp_available) {
+        absolute_jitter_ns = std::abs(
+            std::chrono::duration<double, std::nano>(timestamp - scheduled_timestamp).count());
+    } else {
+        absolute_jitter_ns = std::abs(time_since_last_cycle - config.nominal_period_ns);
+    }
     
     // Calculate relative jitter (variation between consecutive cycles)
     auto expected_cycle_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -274,7 +285,7 @@ JitterStats JitterAnalysis::getJitterStats(const std::string& loop_name,
 
 JitterStats JitterAnalysis::calculateStatistics(const std::vector<JitterMeasurement>& measurements,
                                               JitterType jitter_type) const {
-    JitterStats stats;
+    JitterStats stats{};
     
     if (measurements.empty()) {
         return stats;

@@ -28,7 +28,6 @@ protected:
         valid_sensor_data_.attitude_valid = true;
         valid_sensor_data_.rates_valid = true;
         valid_sensor_data_.aoa_valid = true;
-        valid_sensor_data_.sideslip_valid = true;
         valid_sensor_data_.gps_valid = true;
         
         valid_sensor_data_.state.attitude.pitch = 5.0;    // degrees

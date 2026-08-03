@@ -219,6 +219,14 @@ public:
     void exportMetricsToCSV(const std::string& filename) const;
 
 private:
+    StatusCode updateEngagementPhaseUnlocked(
+        uint64_t event_id,
+        EngagementPhase phase,
+        const AircraftState& current_state
+    );
+    bool meets200msRequirementUnlocked() const;
+    bool meetsAccuracyRequirementsUnlocked() const;
+    bool meetsSafetyRequirementsUnlocked() const;
     StatusCode validateEngagementEvent(const FEPEngagementEvent& event) const;
     uint64_t generateEventId();
     void updateStatistics();

@@ -8,9 +8,9 @@
 namespace ap {
 
 AutopilotPerformanceMetrics::AutopilotPerformanceMetrics()
-    : measuring_(false)
-    , realTimeAlertsEnabled_(false)
-    , perfTools_(PerformanceMeasurementTools::getInstance()) {
+    : perfTools_(PerformanceMeasurementTools::getInstance())
+    , measuring_(false)
+    , realTimeAlertsEnabled_(false) {
     
     // Register all autopilot components with performance measurement tools
     perfTools_.registerComponent(PerformanceMeasurementTools::ComponentType::FCC, 
@@ -110,7 +110,7 @@ void AutopilotPerformanceMetrics::stopMeasurement() {
 void AutopilotPerformanceMetrics::recordCycle() {
     if (!measuring_) return;
     
-    auto now = std::chrono::high_resolution_clock::now();
+    const auto cycle_start = std::chrono::high_resolution_clock::now();
     
     std::lock_guard<std::mutex> lock(metricsMutex_);
     
@@ -124,14 +124,20 @@ void AutopilotPerformanceMetrics::recordCycle() {
     measureFEPPerformance();
     measureStallProtectionPerformance();
     measureEndToEndLatency();
+
+    if (!fcc_) {
+        const auto cycle_end = std::chrono::high_resolution_clock::now();
+        currentProfile_.fccMetrics.cycleTime = std::max(
+            0.001,
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                cycle_end - cycle_start).count() / 1000.0);
+    }
     
     // Check DO-178C compliance
     currentProfile_.meetsDO178CRequirements = checkDO178CCompliance();
     currentProfile_.violations = getDO178CViolations();
     
-    // Record cycle time
-    auto cycleTime = std::chrono::duration_cast<std::chrono::microseconds>(now - lastCycleTime_).count() / 1000.0;
-    lastCycleTime_ = now;
+    lastCycleTime_ = cycle_start;
     
     // Alert on violations if enabled
     if (realTimeAlertsEnabled_ && !currentProfile_.violations.empty()) {

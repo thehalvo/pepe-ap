@@ -100,103 +100,86 @@ protected:
         }
     }
 
+    void setFlightData(SensorData& data,
+                       double altitude_ft,
+                       double airspeed_knots,
+                       double pitch_deg,
+                       double roll_deg,
+                       double yaw_deg,
+                       double angle_of_attack_deg,
+                       double vertical_speed_ft_min) {
+        data.altitude_ft = altitude_ft;
+        data.airspeed_knots = airspeed_knots;
+        data.attitude = {pitch_deg, roll_deg, yaw_deg};
+        data.aoa_deg = angle_of_attack_deg;
+
+        data.state.altitude = altitude_ft;
+        data.state.airspeed = airspeed_knots;
+        data.state.attitude = data.attitude;
+        data.state.angle_of_attack = angle_of_attack_deg;
+        data.state.vertical_speed = vertical_speed_ft_min;
+        data.state.ground_speed = airspeed_knots * 1.1;
+        data.state.mach_number = airspeed_knots / 600.0;
+    }
+
     SensorData createSensorDataForPhase(FlightScenarioPhase phase,
                                         double altitude_offset = 0.0,
                                         double speed_offset = 0.0) {
         SensorData data;
-        data.validity_flags = 0xFFFFFFFF;
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.aoa_valid = true;
+        data.sideslip_valid = true;
+        data.rates_valid = true;
+        data.gps_valid = true;
         data.timestamp = std::chrono::steady_clock::now();
 
         switch (phase) {
             case FlightScenarioPhase::PREFLIGHT:
-                data.altitude_ft = 0.0 + altitude_offset;
-                data.indicated_airspeed_kt = 0.0 + speed_offset;
-                data.pitch_deg = 0.0;
-                data.roll_deg = 0.0;
-                data.yaw_deg = 0.0;
-                data.angle_of_attack_deg = 0.0;
-                data.vertical_speed_ft_min = 0.0;
+                setFlightData(data, 0.0 + altitude_offset, 0.0 + speed_offset,
+                              0.0, 0.0, 0.0, 0.0, 0.0);
                 break;
 
             case FlightScenarioPhase::TAKEOFF:
-                data.altitude_ft = 500.0 + altitude_offset;
-                data.indicated_airspeed_kt = 130.0 + speed_offset;
-                data.pitch_deg = 12.0;
-                data.roll_deg = 0.0;
-                data.yaw_deg = 0.0;
-                data.angle_of_attack_deg = 8.0;
-                data.vertical_speed_ft_min = 2500.0;
+                setFlightData(data, 500.0 + altitude_offset, 130.0 + speed_offset,
+                              12.0, 0.0, 0.0, 8.0, 2500.0);
                 break;
 
             case FlightScenarioPhase::INITIAL_CLIMB:
-                data.altitude_ft = 3000.0 + altitude_offset;
-                data.indicated_airspeed_kt = 180.0 + speed_offset;
-                data.pitch_deg = 8.0;
-                data.roll_deg = 0.0;
-                data.yaw_deg = 45.0;
-                data.angle_of_attack_deg = 5.0;
-                data.vertical_speed_ft_min = 1500.0;
+                setFlightData(data, 3000.0 + altitude_offset, 180.0 + speed_offset,
+                              8.0, 0.0, 45.0, 5.0, 1500.0);
                 break;
 
             case FlightScenarioPhase::CRUISE:
-                data.altitude_ft = 10000.0 + altitude_offset;
-                data.indicated_airspeed_kt = 250.0 + speed_offset;
-                data.pitch_deg = 2.5;
-                data.roll_deg = 0.0;
-                data.yaw_deg = 90.0;
-                data.angle_of_attack_deg = 2.0;
-                data.vertical_speed_ft_min = 0.0;
+                setFlightData(data, 10000.0 + altitude_offset, 250.0 + speed_offset,
+                              2.5, 0.0, 90.0, 2.0, 0.0);
                 break;
 
             case FlightScenarioPhase::DESCENT:
-                data.altitude_ft = 6000.0 + altitude_offset;
-                data.indicated_airspeed_kt = 220.0 + speed_offset;
-                data.pitch_deg = -3.0;
-                data.roll_deg = 0.0;
-                data.yaw_deg = 180.0;
-                data.angle_of_attack_deg = 1.0;
-                data.vertical_speed_ft_min = -1200.0;
+                setFlightData(data, 6000.0 + altitude_offset, 220.0 + speed_offset,
+                              -3.0, 0.0, 180.0, 1.0, -1200.0);
                 break;
 
             case FlightScenarioPhase::APPROACH:
-                data.altitude_ft = 2000.0 + altitude_offset;
-                data.indicated_airspeed_kt = 150.0 + speed_offset;
-                data.pitch_deg = -2.5;
-                data.roll_deg = 5.0;
-                data.yaw_deg = 270.0;
-                data.angle_of_attack_deg = 4.0;
-                data.vertical_speed_ft_min = -700.0;
+                setFlightData(data, 2000.0 + altitude_offset, 150.0 + speed_offset,
+                              -2.5, 5.0, -90.0, 4.0, -700.0);
                 break;
 
             case FlightScenarioPhase::GO_AROUND:
-                data.altitude_ft = 800.0 + altitude_offset;
-                data.indicated_airspeed_kt = 140.0 + speed_offset;
-                data.pitch_deg = 15.0;
-                data.roll_deg = 0.0;
-                data.yaw_deg = 270.0;
-                data.angle_of_attack_deg = 10.0;
-                data.vertical_speed_ft_min = 2000.0;
+                setFlightData(data, 800.0 + altitude_offset, 140.0 + speed_offset,
+                              15.0, 0.0, -90.0, 10.0, 2000.0);
                 break;
 
             case FlightScenarioPhase::LANDING:
-                data.altitude_ft = 50.0 + altitude_offset;
-                data.indicated_airspeed_kt = 120.0 + speed_offset;
-                data.pitch_deg = 3.0;
-                data.roll_deg = 0.0;
-                data.yaw_deg = 270.0;
-                data.angle_of_attack_deg = 6.0;
-                data.vertical_speed_ft_min = -400.0;
+                setFlightData(data, 50.0 + altitude_offset, 120.0 + speed_offset,
+                              3.0, 0.0, -90.0, 6.0, -400.0);
                 break;
         }
 
-        data.pitch_rate_deg_s = 0.0;
-        data.roll_rate_deg_s = 0.0;
-        data.yaw_rate_deg_s = 0.0;
-        data.ground_speed_kt = data.indicated_airspeed_kt * 1.1;
-        data.true_airspeed_kt = data.indicated_airspeed_kt * 1.15;
-        data.mach_number = data.indicated_airspeed_kt / 600.0;
-        data.static_pressure_mbar = 1013.25 - (data.altitude_ft / 30.0);
-        data.total_pressure_mbar = data.static_pressure_mbar * 1.1;
+        data.state.pitch_rate = 0.0;
+        data.state.roll_rate = 0.0;
+        data.state.yaw_rate = 0.0;
 
         return data;
     }
@@ -360,7 +343,9 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, CompleteFlightScenarioWithBothChan
             data.timestamp = std::chrono::steady_clock::now();
 
             data.altitude_ft += (std::rand() % 20 - 10) * 0.1;
-            data.indicated_airspeed_kt += (std::rand() % 10 - 5) * 0.1;
+            data.airspeed_knots += (std::rand() % 10 - 5) * 0.1;
+            data.state.altitude = data.altitude_ft;
+            data.state.airspeed = data.airspeed_knots;
 
             ControlCommands commands = fcc_architecture_->processSensorData(data, point.expected_mode);
 
@@ -480,7 +465,8 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, CrossChannelMonitoringDetectsDiscr
     EXPECT_LT(detection_time.count(), 100.0) << "Discrepancy detection exceeded 100ms requirement";
 
     SensorData nan_data = valid_data;
-    nan_data.pitch_deg = std::numeric_limits<double>::quiet_NaN();
+    nan_data.attitude.pitch = std::numeric_limits<double>::quiet_NaN();
+    nan_data.state.attitude.pitch = nan_data.attitude.pitch;
 
     InputValidationResult nan_result = fcc_architecture_->validateInputData(nan_data);
     EXPECT_FALSE(nan_result.valid);
@@ -709,7 +695,9 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, SynchronizationQualityUnderLoad) {
 
         double variation = std::sin(cycle * 0.1) * 10.0;
         data.altitude_ft = 10000.0 + variation;
-        data.indicated_airspeed_kt = 250.0 + variation * 0.1;
+        data.airspeed_knots = 250.0 + variation * 0.1;
+        data.state.altitude = data.altitude_ft;
+        data.state.airspeed = data.airspeed_knots;
 
         fcc_architecture_->processSensorData(data, mode);
 
@@ -779,7 +767,9 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, ExtendedOperationStability) {
 
         double drift = cycle * 0.01;
         data.altitude_ft = 10000.0 + drift;
-        data.pitch_deg = 2.5 + std::sin(cycle * 0.02) * 0.5;
+        data.attitude.pitch = 2.5 + std::sin(cycle * 0.02) * 0.5;
+        data.state.altitude = data.altitude_ft;
+        data.state.attitude.pitch = data.attitude.pitch;
 
         ControlCommands commands = fcc_architecture_->processSensorData(data, mode);
 

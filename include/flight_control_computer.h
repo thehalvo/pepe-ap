@@ -41,6 +41,7 @@ class PilotOverrideManager;
 class AutopilotFlightDirector;
 class FCCMemoryProtectionController;
 struct FlightPhaseChangeEvent;
+struct FCCVerticalCommand;  // Forward declaration for TCAS RA integration
 
 // Hardware status enumeration
 enum class HardwareStatus {
@@ -188,6 +189,21 @@ struct FCCModeTransitionMetrics {
 };
 
 /**
+ * @brief Vertical command status for TCAS RA integration
+ *
+ * Provides status information about the current vertical control
+ * command state, including TCAS Resolution Advisory mode status.
+ */
+struct VerticalCommandStatus {
+    bool ra_mode_active = false;                 // True if TCAS RA mode is active
+    bool vertical_mode_engaged = false;          // True if any vertical mode is engaged
+    double current_vertical_rate = 0.0;          // Current commanded vertical rate (fpm)
+    double target_vertical_rate = 0.0;           // Target vertical rate (fpm)
+    bool command_accepted = false;               // True if last command was accepted
+    std::chrono::steady_clock::time_point last_command_time;  // Time of last command
+};
+
+/**
  * @brief Flight Control Computer (FCC) class
  *
  * Implements the main real-time control loop for the autopilot system.
@@ -208,25 +224,25 @@ public:
     /**
      * @brief Destructor
      */
-    ~FlightControlComputer();
+    virtual ~FlightControlComputer();
     
     /**
      * @brief Initialize the FCC
      * @return Status code indicating success or failure
      */
-    StatusCode initialize();
-    
+    virtual StatusCode initialize();
+
     /**
      * @brief Start the FCC control loop
      * @return Status code indicating success or failure
      */
-    StatusCode start();
-    
+    virtual StatusCode start();
+
     /**
      * @brief Stop the FCC control loop
      * @return Status code indicating success or failure
      */
-    StatusCode stop();
+    virtual StatusCode stop();
     
     /**
      * @brief Set the active autopilot mode
@@ -272,7 +288,7 @@ public:
      * @brief Get the FCC health status
      * @return true if FCC is healthy, false otherwise
      */
-    bool isHealthy() const;
+    virtual bool isHealthy() const;
 
     /**
      * @brief Enter failsafe mode for fault injection testing
@@ -459,7 +475,24 @@ public:
      * @return true if CPU utilization is within specification
      */
     bool validateCpuUtilization() const;
-    
+
+    // =====================================================================
+    // TCAS Resolution Advisory Vertical Control Commands
+    // =====================================================================
+
+    /**
+     * @brief Set vertical command for TCAS RA mode
+     * @param command FCCVerticalCommand containing target vertical rate and mode
+     * @return StatusCode indicating success or failure
+     */
+    virtual StatusCode setVerticalCommand(const FCCVerticalCommand& command);
+
+    /**
+     * @brief Get current vertical command status
+     * @return VerticalCommandStatus with current vertical control state
+     */
+    virtual VerticalCommandStatus getVerticalCommandStatus() const;
+
     /**
      * @brief Get jitter statistics for the control loop
      * @param jitter_type Type of jitter to analyze
@@ -1211,6 +1244,10 @@ private:
      * @return Status code indicating success or failure
      */
     StatusCode processSensorData(const SensorData& sensor_data);
+
+    static SensorData normalizeSensorData(const SensorData& sensor_data);
+
+    void validateSensorReasonableness(const SensorData& sensor_data);
     
     /**
      * @brief Generate control commands based on current mode and state
@@ -1319,6 +1356,7 @@ private:
     // Tracking accuracy metrics
     std::atomic<Feet> current_altitude_error_;
     std::atomic<Degrees> current_heading_error_;
+    std::atomic<Degrees> filtered_heading_error_;
     std::atomic<Milliseconds> current_input_output_latency_;
     
     // Aircraft configuration
@@ -1348,6 +1386,7 @@ private:
     std::atomic<bool> failsafe_mode_{false};  // VR-FCC-04: fault injection test support
     std::atomic<double> cpu_utilization_;
     std::atomic<Milliseconds> last_cycle_time_;
+    std::atomic<Milliseconds> last_execution_duration_ms_{0.0};
     
     // Thread and synchronization
     std::unique_ptr<std::thread> control_thread_;
@@ -1372,6 +1411,7 @@ private:
     std::atomic<double> max_observed_jitter_ns_;
     TimePoint scheduled_execution_time_;
     TimePoint actual_execution_time_;
+    TimePoint last_bit_execution_time_{};
 
     // DR-FCC-04, CR-PT-05: WCET analysis integration
     std::atomic<bool> wcet_analysis_enabled_{false};
@@ -1418,6 +1458,11 @@ private:
      * @requirement CR-PT-05 WCET requirement initialization
      */
     void initializeWCETRequirements();
+
+    void registerWCETRequirementLocked(
+        const std::string& function_name,
+        double max_time_ns,
+        DAL dal);
 
     // Performance validation helpers
     void validatePerformanceRequirements();
@@ -1523,6 +1568,9 @@ private:
      */
     bool safeStateRecoveryCheck();
 
+    // TCAS RA vertical command status
+    VerticalCommandStatus vertical_command_status_;
+
     // Certification manager
     std::shared_ptr<class FCCCertificationManager> certification_manager_;
 
@@ -1543,8 +1591,12 @@ private:
 
     // SR-SIF-05: Sensor reasonableness bounds checking at FCC input
     std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
+    mutable std::mutex reasonableness_mutex_;
     SensorData previous_sensor_data_;
     std::chrono::steady_clock::time_point previous_sensor_data_time_;
+    bool has_previous_sensor_data_{false};
+    TimePoint last_reasonableness_validation_timestamp_{};
+    bool has_last_reasonableness_validation_timestamp_{false};
     mutable std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>
         last_reasonableness_results_;
     mutable std::atomic<uint64_t> total_reasonableness_checks_{0};

@@ -236,10 +236,12 @@ void ModeControlPanel::update(double dt) {
 
         // Update annunciator
         if (annunciator_) {
-            annunciator_->updateModeAnnunciation(
+            const auto& autopilot_state = afd_->getCurrentState();
+            annunciator_->requestModeAnnunciation(
                 state_.requested_mode,
-                afd_->getCurrentState()
-            );
+                autopilot_state.current_mode == state_.requested_mode,
+                false,
+                AnnunciationPriority::STATUS);
         }
     }
 
@@ -265,8 +267,9 @@ AutopilotMode ModeControlPanel::mapButtonToMode(MCPButton button) const {
         case MCPButton::HDG_HOLD:
             return AutopilotMode::HEADING_HOLD;
         case MCPButton::NAV:
-        case MCPButton::LNAV:
             return AutopilotMode::NAVIGATION;
+        case MCPButton::LNAV:
+            return AutopilotMode::LNAV;
         case MCPButton::LOC:
         case MCPButton::APP:
             return AutopilotMode::APPROACH;
@@ -316,7 +319,18 @@ bool ModeControlPanel::isVerticalMode(MCPButton button) const {
 
 void ModeControlPanel::handleAutopilotEngage(bool is_captain) {
     if (!afd_) return;
-    
+
+    AutopilotMode mode = afd_->getActiveMode();
+    if (mode == AutopilotMode::NONE) {
+        mode = state_.lateral_mode != AutopilotMode::NONE
+            ? state_.lateral_mode
+            : state_.vertical_mode;
+        if (mode == AutopilotMode::NONE ||
+            afd_->engageMode(mode) != ap::StatusCode::OK) {
+            return;
+        }
+    }
+
     if (is_captain) {
         state_.cmd_a_engaged = true;
         state_.cmd_b_engaged = false;
@@ -325,33 +339,26 @@ void ModeControlPanel::handleAutopilotEngage(bool is_captain) {
         state_.cmd_b_engaged = true;
     }
     
-    afd_->engage();
-    
     if (annunciator_) {
-        annunciator_->addAnnunciation(
-            "AP ENGAGED",
-            AnnunciationType::STATUS,
-            AnnunciationPriority::STATUS,
-            true // requires acknowledgment
-        );
+        annunciator_->requestModeAnnunciation(
+            mode, true, false, AnnunciationPriority::STATUS);
     }
 }
 
 void ModeControlPanel::handleAutopilotDisengage() {
     if (!afd_) return;
-    
+
+    const AutopilotMode previous_mode = afd_->getActiveMode();
+    if (afd_->disengage() != ap::StatusCode::OK) {
+        return;
+    }
+
     state_.cmd_a_engaged = false;
     state_.cmd_b_engaged = false;
-    
-    afd_->disengage();
-    
-    if (annunciator_) {
-        annunciator_->addAnnunciation(
-            "AP DISENGAGED",
-            AnnunciationType::AURAL,
-            AnnunciationPriority::WARNING,
-            true
-        );
+
+    if (annunciator_ && previous_mode != AutopilotMode::NONE) {
+        annunciator_->requestModeAnnunciation(
+            previous_mode, false, false, AnnunciationPriority::WARNING);
     }
 }
 
@@ -411,14 +418,6 @@ void ModeControlPanel::handleTOGA() {
     state_.selected_speed = state_.speed_is_mach ? 350 : 250; // Mach 0.35 or 250 kts
     state_.selected_vertical_speed = 2000; // 2000 fpm climb
     
-    if (annunciator_) {
-        annunciator_->addAnnunciation(
-            "TO/GA",
-            AnnunciationType::AURAL,
-            AnnunciationPriority::CRITICAL,
-            false
-        );
-    }
 }
 
 void ModeControlPanel::handleHeadingChange(int16_t delta) {

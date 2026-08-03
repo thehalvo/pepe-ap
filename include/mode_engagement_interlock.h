@@ -308,6 +308,8 @@ public:
     std::vector<std::string> getEvaluationLog(size_t max_entries = 100) const;
 
 private:
+    StatusCode addDangerousCombinationUnlocked(const DangerousCombination& combination);
+
     /**
      * @brief Initialize dangerous mode combinations
      */

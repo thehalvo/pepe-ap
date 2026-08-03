@@ -8,35 +8,34 @@
 #include <chrono>
 #include <thread>
 
+using namespace ap::safety;
+using namespace ap::certification;
 using namespace autopilot::safety;
-using namespace autopilot::certification;
 
 class CatastrophicDefectTrackerTest : public ::testing::Test {
 protected:
     void SetUp() override {
         base_tracker_ = std::make_shared<IssueAnomalyTracker>();
-        ssa_ = std::make_shared<SystemSafetyAssessment>();
+        auto ssa_ptr = AutopilotSafetyAssessmentFactory::createAutopilotSSA();
+        ssa_ = std::shared_ptr<SystemSafetyAssessment>(std::move(ssa_ptr));
         cert_integration_ = std::make_shared<CertificationIntegration>();
-        
-        factory_ = std::make_unique<AutopilotSafetyAssessmentFactory>();
-        factory_->createStandardSSA(*ssa_);
-        
+
         hazard_mapper_ = std::make_shared<HazardAnalysisMapper>(ssa_, base_tracker_, cert_integration_);
-        
+
         tracker_ = std::make_shared<CatastrophicDefectTracker>(
             base_tracker_, hazard_mapper_, ssa_, cert_integration_);
     }
-    
-    std::string createTestDefect(const std::string& title, 
-                                IssueAnomalyTracker::Severity severity) {
-        return base_tracker_->createIssue(
-            title,
-            "Test defect description",
-            severity,
-            IssueAnomalyTracker::Priority::CRITICAL,
-            "TestComponent",
-            {"safety-critical", "test"}
-        );
+
+    std::string createTestDefect(const std::string& title,
+                                IssueSeverity severity) {
+        IssueRecord issue;
+        issue.title = title;
+        issue.description = "Test defect description";
+        issue.severity = severity;
+        issue.category = IssueCategory::SAFETY_CONCERN;
+        issue.component = "TestComponent";
+        issue.status = IssueStatus::OPEN;
+        return base_tracker_->createIssue(issue);
     }
     
     CatastrophicDefectTracker::CatastrophicDefect::ImpactAssessment createTestImpact(
@@ -61,12 +60,11 @@ protected:
     std::shared_ptr<CertificationIntegration> cert_integration_;
     std::shared_ptr<HazardAnalysisMapper> hazard_mapper_;
     std::shared_ptr<CatastrophicDefectTracker> tracker_;
-    std::unique_ptr<AutopilotSafetyAssessmentFactory> factory_;
 };
 
 TEST_F(CatastrophicDefectTrackerTest, RegisterCatastrophicDefect) {
     std::string defect_id = createTestDefect("Critical FCC Error", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, false, false);
     
@@ -90,7 +88,7 @@ TEST_F(CatastrophicDefectTrackerTest, RegisterCatastrophicDefect) {
 
 TEST_F(CatastrophicDefectTrackerTest, RegisterHazardousDefect) {
     std::string defect_id = createTestDefect("Hazardous Sensor Issue", 
-        IssueAnomalyTracker::Severity::HAZARDOUS);
+        IssueSeverity::HAZARDOUS);
     
     auto impact = createTestImpact(false, true, false);
     
@@ -104,14 +102,14 @@ TEST_F(CatastrophicDefectTrackerTest, RegisterHazardousDefect) {
     
     auto defect = tracker_->getDefect(defect_id);
     ASSERT_NE(defect, nullptr);
-    EXPECT_EQ(defect->severity, IssueAnomalyTracker::Severity::HAZARDOUS);
+    EXPECT_EQ(defect->severity, IssueSeverity::HAZARDOUS);
     EXPECT_FALSE(defect->is_blocking_certification);  
     EXPECT_TRUE(defect->requires_faa_notification);   
 }
 
 TEST_F(CatastrophicDefectTrackerTest, RejectNonCriticalDefect) {
     std::string defect_id = createTestDefect("Minor Issue", 
-        IssueAnomalyTracker::Severity::MINOR);
+        IssueSeverity::MINOR);
     
     auto impact = createTestImpact();
     
@@ -126,7 +124,7 @@ TEST_F(CatastrophicDefectTrackerTest, RejectNonCriticalDefect) {
 
 TEST_F(CatastrophicDefectTrackerTest, UpdateDefectImpactAssessment) {
     std::string defect_id = createTestDefect("Test Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto initial_impact = createTestImpact(false, false, false);
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, initial_impact);
@@ -149,7 +147,7 @@ TEST_F(CatastrophicDefectTrackerTest, UpdateDefectImpactAssessment) {
 
 TEST_F(CatastrophicDefectTrackerTest, UpdateMitigationStatus) {
     std::string defect_id = createTestDefect("Test Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, false, false);
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, impact);
@@ -175,7 +173,7 @@ TEST_F(CatastrophicDefectTrackerTest, UpdateMitigationStatus) {
 
 TEST_F(CatastrophicDefectTrackerTest, UpdateVerificationStatus) {
     std::string defect_id = createTestDefect("Test Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, false, false);
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, impact);
@@ -199,11 +197,11 @@ TEST_F(CatastrophicDefectTrackerTest, UpdateVerificationStatus) {
 
 TEST_F(CatastrophicDefectTrackerTest, GetOpenCatastrophicDefects) {
     std::string defect1 = createTestDefect("Open Defect 1", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     std::string defect2 = createTestDefect("Open Defect 2", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     std::string defect3 = createTestDefect("Closed Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, false, false);
     
@@ -211,27 +209,25 @@ TEST_F(CatastrophicDefectTrackerTest, GetOpenCatastrophicDefects) {
     tracker_->registerCatastrophicDefect(defect2, {"HAZ-002"}, impact);
     tracker_->registerCatastrophicDefect(defect3, {"HAZ-003"}, impact);
     
-    base_tracker_->updateIssue(defect3, "", "", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC,
-        IssueAnomalyTracker::Priority::CRITICAL,
-        IssueAnomalyTracker::Status::CLOSED);
-    
-    tracker_->syncWithDefectTracker();
-    
+    IssueRecord closeUpdate;
+    closeUpdate.severity = IssueSeverity::CATASTROPHIC;
+    closeUpdate.status = IssueStatus::CLOSED;
+    base_tracker_->updateIssue(defect3, closeUpdate);
+
     auto open_defects = tracker_->getOpenCatastrophicDefects();
     
     EXPECT_EQ(open_defects.size(), 2);
     
     for (const auto& defect : open_defects) {
-        EXPECT_NE(defect.current_status, IssueAnomalyTracker::Status::CLOSED);
+        EXPECT_NE(defect.current_status, IssueStatus::CLOSED);
     }
 }
 
 TEST_F(CatastrophicDefectTrackerTest, GetDefectsBlockingCertification) {
     std::string blocking = createTestDefect("Blocking Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     std::string non_blocking = createTestDefect("Non-blocking Defect", 
-        IssueAnomalyTracker::Severity::HAZARDOUS);
+        IssueSeverity::HAZARDOUS);
     
     auto high_impact = createTestImpact(true, true, true);
     auto low_impact = createTestImpact(false, false, false);
@@ -257,7 +253,7 @@ TEST_F(CatastrophicDefectTrackerTest, GetOverdueDefects) {
     tracker_->setSLAThresholds(std::chrono::hours(1), std::chrono::hours(2));
     
     std::string defect_id = createTestDefect("Overdue Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, false, false);
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, impact);
@@ -269,11 +265,11 @@ TEST_F(CatastrophicDefectTrackerTest, GetOverdueDefects) {
 
 TEST_F(CatastrophicDefectTrackerTest, CalculateMetrics) {
     std::string cat1 = createTestDefect("Cat 1", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     std::string cat2 = createTestDefect("Cat 2", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     std::string haz1 = createTestDefect("Haz 1", 
-        IssueAnomalyTracker::Severity::HAZARDOUS);
+        IssueSeverity::HAZARDOUS);
     
     auto impact = createTestImpact(true, false, false);
     
@@ -281,11 +277,11 @@ TEST_F(CatastrophicDefectTrackerTest, CalculateMetrics) {
     tracker_->registerCatastrophicDefect(cat2, {"HAZ-002"}, impact);
     tracker_->registerCatastrophicDefect(haz1, {"HAZ-003"}, impact);
     
-    base_tracker_->updateIssue(cat2, "", "", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC,
-        IssueAnomalyTracker::Priority::CRITICAL,
-        IssueAnomalyTracker::Status::CLOSED);
-    
+    IssueRecord closeCat2;
+    closeCat2.severity = IssueSeverity::CATASTROPHIC;
+    closeCat2.status = IssueStatus::CLOSED;
+    base_tracker_->updateIssue(cat2, closeCat2);
+
     auto metrics = tracker_->calculateMetrics();
     
     EXPECT_EQ(metrics.total_catastrophic_defects, 2);
@@ -296,7 +292,7 @@ TEST_F(CatastrophicDefectTrackerTest, CalculateMetrics) {
 
 TEST_F(CatastrophicDefectTrackerTest, PerformSafetyImpactAnalysis) {
     std::string defect_id = createTestDefect("FCC Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact();
     
@@ -321,7 +317,7 @@ TEST_F(CatastrophicDefectTrackerTest, PerformSafetyImpactAnalysis) {
 
 TEST_F(CatastrophicDefectTrackerTest, CalculateDefectRiskScore) {
     std::string defect_id = createTestDefect("High Risk Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, true, true);
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, impact);
@@ -338,9 +334,9 @@ TEST_F(CatastrophicDefectTrackerTest, CalculateDefectRiskScore) {
 
 TEST_F(CatastrophicDefectTrackerTest, ValidateCompliance) {
     std::string compliant = createTestDefect("Compliant Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     std::string non_compliant = createTestDefect("Non-compliant Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, false, false);
     
@@ -364,7 +360,7 @@ TEST_F(CatastrophicDefectTrackerTest, ValidateCompliance) {
 
 TEST_F(CatastrophicDefectTrackerTest, GenerateReports) {
     std::string defect_id = createTestDefect("Report Test Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, true, false);
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001", "HAZ-002"}, impact);
@@ -381,7 +377,7 @@ TEST_F(CatastrophicDefectTrackerTest, GenerateReports) {
 
 TEST_F(CatastrophicDefectTrackerTest, ExportImportJSON) {
     std::string defect_id = createTestDefect("JSON Test Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, false, false);
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, impact);
@@ -408,7 +404,7 @@ TEST_F(CatastrophicDefectTrackerTest, RealTimeMonitoring) {
     tracker_->enableRealTimeMonitoring(true);
     
     std::string defect_id = createTestDefect("Monitored Defect", 
-        IssueAnomalyTracker::Severity::CATASTROPHIC);
+        IssueSeverity::CATASTROPHIC);
     
     auto impact = createTestImpact(true, true, true);
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, impact);
@@ -424,17 +420,15 @@ class CatastrophicDefectAnalyzerTest : public ::testing::Test {
 protected:
     void SetUp() override {
         base_tracker_ = std::make_shared<IssueAnomalyTracker>();
-        ssa_ = std::make_shared<SystemSafetyAssessment>();
+        auto ssa_ptr = AutopilotSafetyAssessmentFactory::createAutopilotSSA();
+        ssa_ = std::shared_ptr<SystemSafetyAssessment>(std::move(ssa_ptr));
         cert_integration_ = std::make_shared<CertificationIntegration>();
-        
-        factory_ = std::make_unique<AutopilotSafetyAssessmentFactory>();
-        factory_->createStandardSSA(*ssa_);
-        
+
         hazard_mapper_ = std::make_shared<HazardAnalysisMapper>(ssa_, base_tracker_, cert_integration_);
-        
+
         tracker_ = std::make_shared<CatastrophicDefectTracker>(
             base_tracker_, hazard_mapper_, ssa_, cert_integration_);
-        
+
         analyzer_ = std::make_unique<CatastrophicDefectAnalyzer>(tracker_, ssa_);
     }
     
@@ -443,22 +437,22 @@ protected:
         impact.affects_flight_control = true;
         
         for (int i = 0; i < 5; ++i) {
-            std::string defect_id = base_tracker_->createIssue(
-                "Test Defect " + std::to_string(i),
-                "Description",
-                IssueAnomalyTracker::Severity::CATASTROPHIC,
-                IssueAnomalyTracker::Priority::CRITICAL,
-                "FlightControlComputer",
-                {"test"}
-            );
-            
+            IssueRecord testIssue;
+            testIssue.title = "Test Defect " + std::to_string(i);
+            testIssue.description = "Description";
+            testIssue.severity = IssueSeverity::CATASTROPHIC;
+            testIssue.category = IssueCategory::SAFETY_CONCERN;
+            testIssue.component = "FlightControlComputer";
+            testIssue.status = IssueStatus::OPEN;
+            std::string defect_id = base_tracker_->createIssue(testIssue);
+
             tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, impact);
-            
+
             if (i % 2 == 0) {
-                base_tracker_->updateIssue(defect_id, "", "",
-                    IssueAnomalyTracker::Severity::CATASTROPHIC,
-                    IssueAnomalyTracker::Priority::CRITICAL,
-                    IssueAnomalyTracker::Status::CLOSED);
+                IssueRecord closeIt;
+                closeIt.severity = IssueSeverity::CATASTROPHIC;
+                closeIt.status = IssueStatus::CLOSED;
+                base_tracker_->updateIssue(defect_id, closeIt);
             }
         }
     }
@@ -469,7 +463,6 @@ protected:
     std::shared_ptr<HazardAnalysisMapper> hazard_mapper_;
     std::shared_ptr<CatastrophicDefectTracker> tracker_;
     std::unique_ptr<CatastrophicDefectAnalyzer> analyzer_;
-    std::unique_ptr<AutopilotSafetyAssessmentFactory> factory_;
 };
 
 TEST_F(CatastrophicDefectAnalyzerTest, AnalyzeTrends) {
@@ -489,15 +482,15 @@ TEST_F(CatastrophicDefectAnalyzerTest, PerformRootCauseAnalysis) {
     auto impact = CatastrophicDefectTracker::CatastrophicDefect::ImpactAssessment();
     impact.affects_sensor_fusion = true;
     impact.affects_flight_control = true;
-    
-    std::string defect_id = base_tracker_->createIssue(
-        "RCA Test Defect",
-        "Complex defect for RCA",
-        IssueAnomalyTracker::Severity::CATASTROPHIC,
-        IssueAnomalyTracker::Priority::CRITICAL,
-        "SensorFusion",
-        {"test"}
-    );
+
+    IssueRecord rcaIssue;
+    rcaIssue.title = "RCA Test Defect";
+    rcaIssue.description = "Complex defect for RCA";
+    rcaIssue.severity = IssueSeverity::CATASTROPHIC;
+    rcaIssue.category = IssueCategory::SAFETY_CONCERN;
+    rcaIssue.component = "SensorFusion";
+    rcaIssue.status = IssueStatus::OPEN;
+    std::string defect_id = base_tracker_->createIssue(rcaIssue);
     
     tracker_->registerCatastrophicDefect(defect_id, {"HAZ-001"}, impact);
     
@@ -563,44 +556,41 @@ class SSADefectIntegrationTest : public ::testing::Test {
 protected:
     void SetUp() override {
         base_tracker_ = std::make_shared<IssueAnomalyTracker>();
-        ssa_ = std::make_shared<SystemSafetyAssessment>();
+        auto ssa_ptr = AutopilotSafetyAssessmentFactory::createAutopilotSSA();
+        ssa_ = std::shared_ptr<SystemSafetyAssessment>(std::move(ssa_ptr));
         cert_integration_ = std::make_shared<CertificationIntegration>();
-        
-        factory_ = std::make_unique<AutopilotSafetyAssessmentFactory>();
-        factory_->createStandardSSA(*ssa_);
-        
+
         hazard_mapper_ = std::make_shared<HazardAnalysisMapper>(ssa_, base_tracker_, cert_integration_);
-        
+
         catastrophic_tracker_ = std::make_shared<CatastrophicDefectTracker>(
             base_tracker_, hazard_mapper_, ssa_, cert_integration_);
-        
+
         monitor_ = std::make_unique<CatastrophicHazardMonitor>(hazard_mapper_);
     }
-    
+
     std::shared_ptr<IssueAnomalyTracker> base_tracker_;
     std::shared_ptr<SystemSafetyAssessment> ssa_;
     std::shared_ptr<CertificationIntegration> cert_integration_;
     std::shared_ptr<HazardAnalysisMapper> hazard_mapper_;
     std::shared_ptr<CatastrophicDefectTracker> catastrophic_tracker_;
     std::unique_ptr<CatastrophicHazardMonitor> monitor_;
-    std::unique_ptr<AutopilotSafetyAssessmentFactory> factory_;
 };
 
 TEST_F(SSADefectIntegrationTest, EndToEndSSADefectTracking) {
     auto catastrophic_hazards = hazard_mapper_->getCatastrophicHazards();
     ASSERT_FALSE(catastrophic_hazards.empty());
-    
+
     std::string hazard_id = catastrophic_hazards[0].hazard_id;
-    
-    std::string defect_id = base_tracker_->createIssue(
-        "Critical defect related to " + hazard_id,
-        "This defect can trigger the hazard condition",
-        IssueAnomalyTracker::Severity::CATASTROPHIC,
-        IssueAnomalyTracker::Priority::CRITICAL,
-        "FlightControlComputer",
-        {"safety-critical", "hazard-related"}
-    );
-    
+
+    IssueRecord e2eIssue;
+    e2eIssue.title = "Critical defect related to " + hazard_id;
+    e2eIssue.description = "This defect can trigger the hazard condition";
+    e2eIssue.severity = IssueSeverity::CATASTROPHIC;
+    e2eIssue.category = IssueCategory::SAFETY_CONCERN;
+    e2eIssue.component = "FlightControlComputer";
+    e2eIssue.status = IssueStatus::OPEN;
+    std::string defect_id = base_tracker_->createIssue(e2eIssue);
+
     CatastrophicDefectTracker::CatastrophicDefect::ImpactAssessment impact;
     impact.affects_flight_control = true;
     impact.affects_envelope_protection = true;
@@ -628,11 +618,11 @@ TEST_F(SSADefectIntegrationTest, EndToEndSSADefectTracking) {
     mitigation.mitigation_effectiveness = 0.9;
     catastrophic_tracker_->updateMitigationStatus(defect_id, mitigation);
     
-    base_tracker_->updateIssue(defect_id, "", "",
-        IssueAnomalyTracker::Severity::CATASTROPHIC,
-        IssueAnomalyTracker::Priority::CRITICAL,
-        IssueAnomalyTracker::Status::CLOSED);
-    
+    IssueRecord closeE2e;
+    closeE2e.severity = IssueSeverity::CATASTROPHIC;
+    closeE2e.status = IssueStatus::CLOSED;
+    base_tracker_->updateIssue(defect_id, closeE2e);
+
     hazard_mapper_->syncWithDefectTracker();
     
     auto final_tracking = hazard_mapper_->getHazardTrackingStatus(hazard_id);

@@ -23,7 +23,7 @@ void CockpitDisplayCoordinator::initialize(
     SensorInterface* sensors,
     FlightEnvelopeProtection* fep,
     FMSInterface* fms,
-    NavigationDatabase* nav_db,
+    NavigationDatabaseManager* nav_db,
     TCASInterface* tcas,
     WeatherRadarInterface* weather_radar,
     WarningSystem* warning_system) {
@@ -33,8 +33,8 @@ void CockpitDisplayCoordinator::initialize(
 
     // Initialize MCP
     if (afd) {
-        auto annunciator = afd->getModeAnnunciationManager();
-        mcp_->initialize(afd, annunciator);
+        auto& annunciator = afd->getAnnunciationManager();
+        mcp_->initialize(afd, &annunciator);
 
         // Initialize MCP lamp driver for button illumination
         // Requirement: IR-AFDM-01, SR-AFDM-05, PR-AFDM-03
@@ -61,11 +61,6 @@ void CockpitDisplayCoordinator::initialize(
         aural_system_ = afd->getAuralAlertSystem();
     }
 
-    // Create external warning interface if needed
-    if (!external_warnings_) {
-        external_warnings_ = new ExternalWarningInterface();
-        external_warnings_->initialize();
-    }
 }
 
 void CockpitDisplayCoordinator::update(double dt) {
@@ -218,8 +213,20 @@ void CockpitDisplayCoordinator::processAuralQueue() {
         
         // Play the aural
         if (aural_system_) {
-            aural_system_->playAlert(next.callout);
-            aural_playing_ = true;
+            ap::AuralAlertPriority priority = ap::AuralAlertPriority::ADVISORY;
+            const float alert_priority = getAuralPriority(next.callout);
+            if (alert_priority >= AuralPriority::TCAS_RA) {
+                priority = ap::AuralAlertPriority::CRITICAL;
+            } else if (alert_priority >= AuralPriority::STALL) {
+                priority = ap::AuralAlertPriority::WARNING;
+            } else if (alert_priority >= AuralPriority::AUTOPILOT) {
+                priority = ap::AuralAlertPriority::CAUTION;
+            }
+
+            const auto result = aural_system_->triggerCustomAlert(
+                next.callout, priority, next.callout);
+            aural_playing_ = result == ap::StatusCode::SUCCESS ||
+                             result == ap::StatusCode::OK;
             
             // Estimate duration (simplified - real system would know actual duration)
             uint32_t estimated_duration = 2000; // 2 seconds default
@@ -313,7 +320,6 @@ void CockpitDisplayCoordinator::registerAlertCallback(AlertCallback callback) {
 void CockpitDisplayCoordinator::coordinateModeChanges() {
     if (!afd_ || !mcp_) return;
     
-    const MCPState& mcp_state = mcp_->getState();
     const AutopilotState& ap_state = afd_->getCurrentState();
     
     // Check for mode changes
@@ -401,25 +407,28 @@ void CockpitDisplayCoordinator::processWarningSystemAlerts() {
     for (const auto& warning : warnings) {
         DisplayPriority priority = DisplayPriority::ADVISORY;
         
-        switch (warning.priority) {
-            case WarningPriority::EMERGENCY:
+        switch (warning.config.priority) {
+            case ap::WarningPriority::EMERGENCY:
                 priority = DisplayPriority::CRITICAL;
                 break;
-            case WarningPriority::HIGH:
+            case ap::WarningPriority::HIGH:
                 priority = DisplayPriority::WARNING;
                 break;
-            case WarningPriority::MEDIUM:
+            case ap::WarningPriority::MEDIUM:
                 priority = DisplayPriority::CAUTION;
                 break;
-            case WarningPriority::LOW:
+            case ap::WarningPriority::LOW:
                 priority = DisplayPriority::ADVISORY;
                 break;
         }
         
-        addAlert(warning.message, priority, warning.requires_acknowledgment);
+        const bool requires_acknowledgment =
+            warning.config.priority != ap::WarningPriority::LOW;
+        addAlert(warning.config.message, priority, requires_acknowledgment);
         
-        if (warning.aural_alert && !warning.aural_message.empty()) {
-            queueAuralAlert(warning.aural_message, 1.0f, 
+        if (warning.config.type == ap::WarningType::AURAL ||
+            warning.config.type == ap::WarningType::COMBINED) {
+            queueAuralAlert(warning.config.message, 1.0f,
                            priority == DisplayPriority::CRITICAL);
         }
     }
@@ -441,12 +450,14 @@ void CockpitDisplayCoordinator::processTCASAlerts() {
     const NDDisplayData& nd_data = nd_->getDisplayData();
     
     for (const auto& target : nd_data.traffic_targets) {
-        if (target.alert_level == TCASAlertLevel::RESOLUTION_ADVISORY) {
+        if (target.alert_level == TrafficAdvisoryType::RESOLUTION ||
+            target.alert_level == TrafficAdvisoryType::CORRECTIVE ||
+            target.alert_level == TrafficAdvisoryType::PREVENTIVE) {
             std::string message = "TCAS RA";
             addAlert(message, DisplayPriority::CRITICAL, true);
             queueAuralAlert("TRAFFIC TRAFFIC", 1.0f, true);
             break; // Only one RA alert needed
-        } else if (target.alert_level == TCASAlertLevel::TRAFFIC_ADVISORY) {
+        } else if (target.alert_level == TrafficAdvisoryType::TRAFFIC) {
             if (!target.is_threat) continue;
             addAlert("TCAS TA", DisplayPriority::WARNING, false, 10000);
             break; // Only one TA alert needed

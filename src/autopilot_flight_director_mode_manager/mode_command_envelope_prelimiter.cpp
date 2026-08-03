@@ -43,8 +43,8 @@ ModeCommandEnvelopePrelimiter::ModeCommandEnvelopePrelimiter(const AircraftConfi
     vertical_speed_config_.parameter_name = "vertical_speed";
     vertical_speed_config_.soft_limit_positive = DEFAULT_VS_LIMIT_FPM;
     vertical_speed_config_.soft_limit_negative = -DEFAULT_VS_LIMIT_FPM;
-    vertical_speed_config_.hard_limit_positive = DEFAULT_VS_LIMIT_FPM * 1.1;
-    vertical_speed_config_.hard_limit_negative = -DEFAULT_VS_LIMIT_FPM * 1.1;
+    vertical_speed_config_.hard_limit_positive = 3300.0;
+    vertical_speed_config_.hard_limit_negative = -3300.0;
     vertical_speed_config_.rate_limit_positive = 500.0;
     vertical_speed_config_.rate_limit_negative = 500.0;
     vertical_speed_config_.margin_percent = DEFAULT_SAFETY_MARGIN_PCT;
@@ -76,6 +76,15 @@ StatusCode ModeCommandEnvelopePrelimiter::initialize() {
     limits_applied_count_ = 0;
     commands_processed_count_ = 0;
     sequence_counter_ = 0;
+    previous_pitch_command_ = 0.0;
+    previous_bank_command_ = 0.0;
+    previous_roll_rate_command_ = 0.0;
+    previous_vs_command_ = 0.0;
+    previous_speed_command_ = 0.0;
+    has_previous_pitch_command_ = false;
+    has_previous_bank_command_ = false;
+    has_previous_vs_command_ = false;
+    has_previous_speed_command_ = false;
     last_update_time_ = std::chrono::steady_clock::now();
 
     return StatusCode::SUCCESS;
@@ -189,14 +198,18 @@ LateralModeCommand ModeCommandEnvelopePrelimiter::preLimitLateralCommand(
     double dt = std::chrono::duration<double>(now - last_update_time_).count();
     if (dt < 0.001) dt = 0.02;
 
+    const double previous_bank_command = has_previous_bank_command_
+        ? previous_bank_command_
+        : command.target_bank_angle_deg;
     results.bank_result = preLimitValue(
         command.target_bank_angle_deg,
         bank_config_,
-        previous_bank_command_,
+        previous_bank_command,
         dt);
 
     limited_command.target_bank_angle_deg = results.bank_result.limited_value;
     previous_bank_command_ = results.bank_result.limited_value;
+    has_previous_bank_command_ = true;
 
     if (results.bank_result.limit_active) {
         results.any_limit_applied = true;
@@ -244,10 +257,13 @@ VerticalModeCommand ModeCommandEnvelopePrelimiter::preLimitVerticalCommand(
         implied_pitch = std::atan(command.target_vertical_speed_fpm / ground_speed_fpm) * 180.0 / M_PI;
     }
 
+    const double previous_pitch_command = has_previous_pitch_command_
+        ? previous_pitch_command_
+        : implied_pitch;
     results.pitch_result = preLimitValue(
         implied_pitch,
         pitch_config_,
-        previous_pitch_command_,
+        previous_pitch_command,
         dt);
 
     if (results.pitch_result.limit_active) {
@@ -260,15 +276,20 @@ VerticalModeCommand ModeCommandEnvelopePrelimiter::preLimitVerticalCommand(
         limits_applied_count_++;
     }
     previous_pitch_command_ = results.pitch_result.limited_value;
+    has_previous_pitch_command_ = true;
 
+    const double previous_vs_command = has_previous_vs_command_
+        ? previous_vs_command_
+        : limited_command.target_vertical_speed_fpm;
     results.vertical_speed_result = preLimitValue(
         limited_command.target_vertical_speed_fpm,
         vertical_speed_config_,
-        previous_vs_command_,
+        previous_vs_command,
         dt);
 
     limited_command.target_vertical_speed_fpm = results.vertical_speed_result.limited_value;
     previous_vs_command_ = results.vertical_speed_result.limited_value;
+    has_previous_vs_command_ = true;
 
     if (results.vertical_speed_result.limit_active) {
         results.any_limit_applied = true;
@@ -323,14 +344,18 @@ SpeedModeCommand ModeCommandEnvelopePrelimiter::preLimitSpeedCommand(
         speed_config_.hard_limit_negative,
         current_envelope_limits_.min_speed + 5.0);
 
+    const double previous_speed_command = has_previous_speed_command_
+        ? previous_speed_command_
+        : command.target_airspeed_kts;
     results.speed_result = preLimitValue(
         command.target_airspeed_kts,
         speed_config_with_dynamic,
-        previous_speed_command_,
+        previous_speed_command,
         dt);
 
     limited_command.target_airspeed_kts = results.speed_result.limited_value;
     previous_speed_command_ = results.speed_result.limited_value;
+    has_previous_speed_command_ = true;
 
     if (results.speed_result.limit_active) {
         results.any_limit_applied = true;
@@ -383,14 +408,18 @@ GoAroundCommand ModeCommandEnvelopePrelimiter::preLimitGoAroundCommand(
     ga_pitch_config.soft_limit_positive = 17.0;
     ga_pitch_config.rate_limit_positive = 8.0;
 
+    const double previous_pitch_command = has_previous_pitch_command_
+        ? previous_pitch_command_
+        : command.target_pitch_deg;
     results.pitch_result = preLimitValue(
         command.target_pitch_deg,
         ga_pitch_config,
-        previous_pitch_command_,
+        previous_pitch_command,
         dt);
 
     limited_command.target_pitch_deg = results.pitch_result.limited_value;
     previous_pitch_command_ = results.pitch_result.limited_value;
+    has_previous_pitch_command_ = true;
 
     if (results.pitch_result.limit_active) {
         results.any_limit_applied = true;

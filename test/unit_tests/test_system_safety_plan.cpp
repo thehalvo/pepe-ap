@@ -268,7 +268,7 @@ TEST_F(SystemSafetyPlanTest, DefineIndependenceRequirementAddsRequirement) {
     IndependenceRequirement req;
     req.requirement_id = "IND-001";
     req.activity_type = "DAL A Software Review";
-    req.applicable_dal = DesignAssuranceLevel::A;
+    req.applicable_dal = DesignAssuranceLevel::DAL_A;
     req.independence_level = "separation";
     req.is_satisfied = false;
 
@@ -585,7 +585,7 @@ TEST(SystemSafetyPlanRequirementsTest, MeetsCRSYS01_DALAllocationConsistency) {
 
     bool has_dal_a_requirement = std::any_of(independence_reqs.begin(), independence_reqs.end(),
         [](const IndependenceRequirement& r) {
-            return r.applicable_dal == DesignAssuranceLevel::A;
+            return r.applicable_dal == DesignAssuranceLevel::DAL_A;
         });
 
     EXPECT_TRUE(has_dal_a_requirement);

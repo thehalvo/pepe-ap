@@ -50,36 +50,43 @@ class MCDCFEPTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Configure aircraft for envelope protection testing
-        config_ = createTestAircraftConfiguration();
-        config_.envelope_limits.max_speed_kts = 250.0;
-        config_.envelope_limits.min_speed_kts = 80.0;
-        config_.envelope_limits.max_aoa_deg = 18.0;
-        config_.envelope_limits.max_bank_deg = 60.0;
-        config_.envelope_limits.max_pitch_up_deg = 25.0;
-        config_.envelope_limits.max_pitch_down_deg = -15.0;
-        
+        config_ = AircraftConfiguration(AircraftType::GENERIC_NARROW_BODY);
+        config_.envelope_limits.max_speed_knots.soft_limit = 240.0;
+        config_.envelope_limits.max_speed_knots.hard_limit = 250.0;
+        config_.envelope_limits.min_speed_knots.soft_limit = 90.0;
+        config_.envelope_limits.min_speed_knots.hard_limit = 80.0;
+        config_.envelope_limits.max_aoa_deg.soft_limit = 15.0;
+        config_.envelope_limits.max_aoa_deg.hard_limit = 18.0;
+        config_.envelope_limits.max_bank_angle_deg.soft_limit = 55.0;
+        config_.envelope_limits.max_bank_angle_deg.hard_limit = 60.0;
+        config_.envelope_limits.max_pitch_up_deg.soft_limit = 20.0;
+        config_.envelope_limits.max_pitch_up_deg.hard_limit = 25.0;
+        config_.envelope_limits.max_pitch_down_deg.soft_limit = 12.0;
+        config_.envelope_limits.max_pitch_down_deg.hard_limit = 15.0;
+
         // Create FEP instance
-        fep_ = std::make_unique<FlightEnvelopeProtection>(config_);
-        
+        fep_ = createFEP(config_);
+        ASSERT_NE(fep_, nullptr);
+        ASSERT_EQ(fep_->initialize(), StatusCode::OK);
+
         // Initialize mock aircraft state
         initializeNominalFlightState();
     }
-    
+
     void initializeNominalFlightState() {
-        state_.airspeed_kts = 150.0;
-        state_.altitude_ft = 10000.0;
-        state_.pitch_deg = 5.0;
-        state_.roll_deg = 0.0;
-        state_.yaw_deg = 0.0;
-        state_.aoa_deg = 8.0;
-        state_.vertical_speed_fpm = 0.0;
-        state_.bank_angle_deg = 0.0;
-        state_.timestamp_ms = getCurrentTimeMs();
+        state_.airspeed = 150.0;
+        state_.altitude = 10000.0;
+        state_.attitude.pitch = 5.0;
+        state_.attitude.roll = 0.0;
+        state_.attitude.yaw = 0.0;
+        state_.angle_of_attack = 8.0;
+        state_.vertical_speed = 0.0;
+        state_.bank_angle = 0.0;
     }
-    
+
     AircraftConfiguration config_;
     std::unique_ptr<FlightEnvelopeProtection> fep_;
-    FlightState state_;
+    AircraftState state_;
 };
 
 /**

@@ -445,6 +445,16 @@ public:
     void reset();
 
 private:
+    StatusCode processGPWSAlertUnlocked(
+        const autopilot::gpws::GPWSAlert& alert,
+        const AircraftState& state);
+
+    StatusCode endInterventionUnlocked(const std::string& reason);
+
+    StatusCode requestTerrainAvoidanceModeUnlocked(
+        TerrainAvoidanceMode mode,
+        const std::string& reason);
+
     /**
      * @brief Determine intervention type from GPWS mode
      * @param mode GPWS mode

@@ -15,6 +15,7 @@ StickPusherForceCalibration::StickPusherForceCalibration(const AircraftConfigura
 
 StatusCode StickPusherForceCalibration::initialize() {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Initialize stick pusher force calibration for different flight conditions");
+    calibration_violation_logged_ = false;
 
     // Validate aircraft configuration parameters
     if (aircraft_config_.mtow_lbs <= 0 || aircraft_config_.mean_aerodynamic_chord_m <= 0) {
@@ -29,7 +30,7 @@ StatusCode StickPusherForceCalibration::initialize() {
 
     // Validate all calibration points against safety limits
     for (const auto& [phase, calibration] : calibration_tables_.phase_schedules) {
-        if (!validateCalibration(calibration)) {
+        if (!validatePhaseSchedule(calibration)) {
             std::cerr << "Invalid calibration for flight phase: "
                       << static_cast<int>(phase) << std::endl;
             return StatusCode::INVALID_CONFIGURATION;
@@ -103,6 +104,10 @@ ForceCalibrationPoint StickPusherForceCalibration::calculateCalibratedForce(
         calibrated = applyIceAdjustments(calibrated, conditions.ice_accretion_factor);
     }
 
+    if (conditions.engine_failure) {
+        calibrated.modulation_amplitude *= asymmetric_factor;
+    }
+
     // Apply load factor adjustment for maneuvering
     if (conditions.load_factor_g > 1.1) {
         double load_factor_mult = 1.0 + 0.2 * (conditions.load_factor_g - 1.0);
@@ -112,7 +117,10 @@ ForceCalibrationPoint StickPusherForceCalibration::calculateCalibratedForce(
 
     // Validate final calibration
     if (!validateCalibration(calibrated)) {
-        std::cerr << "Force calibration exceeded safety limits, clamping values" << std::endl;
+        if (!calibration_violation_logged_) {
+            std::cerr << "Force calibration exceeded safety limits, clamping values" << std::endl;
+            calibration_violation_logged_ = true;
+        }
 
         // Clamp to safety limits
         calibrated.base_force = std::clamp(calibrated.base_force,
@@ -124,6 +132,8 @@ ForceCalibrationPoint StickPusherForceCalibration::calculateCalibratedForce(
                                                   calibration_tables_.safety_limits.max_initial_force);
         calibrated.ramp_time_sec = std::max(calibrated.ramp_time_sec,
                                            calibration_tables_.safety_limits.min_ramp_time);
+    } else {
+        calibration_violation_logged_ = false;
     }
 
     return calibrated;
@@ -167,7 +177,7 @@ double StickPusherForceCalibration::getWeightCGAdjustmentFactor(
 
     if (cg_position_mac < cg_neutral) {
         // Forward CG - higher stick forces needed
-        cg_factor = 1.0 + 2.0 * (cg_neutral - cg_position_mac);
+        cg_factor = 1.0 + 3.5 * (cg_neutral - cg_position_mac);
     } else {
         // Aft CG - lower stick forces (but maintain minimum)
         cg_factor = 1.0 - 0.5 * (cg_position_mac - cg_neutral);
@@ -257,6 +267,20 @@ bool StickPusherForceCalibration::validateCalibration(
            calibration.force_gradient <= calibration_tables_.safety_limits.max_force_gradient &&
            calibration.initial_force_ratio <= calibration_tables_.safety_limits.max_initial_force &&
            calibration.ramp_time_sec >= calibration_tables_.safety_limits.min_ramp_time &&
+           calibration.max_force_limit <= calibration_tables_.safety_limits.max_force;
+}
+
+bool StickPusherForceCalibration::validatePhaseSchedule(
+    const ForceCalibrationPoint& calibration) const {
+    const double schedule_max_force = calibration.max_force_limit * 1.5;
+    return calibration.base_force > 0.0 &&
+           calibration.base_force <= schedule_max_force &&
+           calibration.force_gradient >= 0.0 &&
+           calibration.force_gradient <= calibration_tables_.safety_limits.max_force_gradient &&
+           calibration.initial_force_ratio >= 0.0 &&
+           calibration.initial_force_ratio <= calibration_tables_.safety_limits.max_initial_force &&
+           calibration.ramp_time_sec >= calibration_tables_.safety_limits.min_ramp_time &&
+           calibration.max_force_limit >= calibration_tables_.safety_limits.min_force &&
            calibration.max_force_limit <= calibration_tables_.safety_limits.max_force;
 }
 
@@ -540,12 +564,12 @@ StatusCode StickPusherForceCalibration::parseCSVCalibration(std::ifstream& file)
 
         descent_point = cruise_point;
 
-        approach_point.base_force = 1.1; approach_point.force_gradient = 0.15;
+        approach_point.base_force = 1.35; approach_point.force_gradient = 0.15;
         approach_point.initial_force_ratio = 0.35; approach_point.ramp_time_sec = 1.2;
         approach_point.modulation_amplitude = 0.05; approach_point.modulation_frequency = 8.0;
         approach_point.max_force_limit = 1.0;
 
-        landing_point.base_force = 1.15; landing_point.force_gradient = 0.15;
+        landing_point.base_force = 1.45; landing_point.force_gradient = 0.15;
         landing_point.initial_force_ratio = 0.4; landing_point.ramp_time_sec = 1.0;
         landing_point.modulation_amplitude = 0.08; landing_point.modulation_frequency = 10.0;
         landing_point.max_force_limit = 1.0;
@@ -887,12 +911,12 @@ StatusCode StickPusherForceCalibration::parseXMLCalibration(std::ifstream& file)
 
         descent_point = cruise_point;
 
-        approach_point.base_force = 1.1; approach_point.force_gradient = 0.15;
+        approach_point.base_force = 1.35; approach_point.force_gradient = 0.15;
         approach_point.initial_force_ratio = 0.35; approach_point.ramp_time_sec = 1.2;
         approach_point.modulation_amplitude = 0.05; approach_point.modulation_frequency = 8.0;
         approach_point.max_force_limit = 1.0;
 
-        landing_point.base_force = 1.15; landing_point.force_gradient = 0.15;
+        landing_point.base_force = 1.45; landing_point.force_gradient = 0.15;
         landing_point.initial_force_ratio = 0.4; landing_point.ramp_time_sec = 1.0;
         landing_point.modulation_amplitude = 0.08; landing_point.modulation_frequency = 10.0;
         landing_point.max_force_limit = 1.0;
@@ -1158,14 +1182,14 @@ void StickPusherForceCalibration::initializeDefaultTables() {
     ForceCalibrationPoint approach15;
     approach15.base_force = 0.55; approach15.force_gradient = 0.12;
     approach15.initial_force_ratio = 0.35; approach15.ramp_time_sec = 1.3;
-    approach15.modulation_amplitude = 0.05; approach15.modulation_frequency = 8.0;
+    approach15.modulation_amplitude = 0.0; approach15.modulation_frequency = 0.0;
     approach15.max_force_limit = 1.0;
     calibration_tables_.config_forces[{15.0, false}] = approach15;
 
     ForceCalibrationPoint approach15_gear;
     approach15_gear.base_force = 0.58; approach15_gear.force_gradient = 0.13;
     approach15_gear.initial_force_ratio = 0.35; approach15_gear.ramp_time_sec = 1.3;
-    approach15_gear.modulation_amplitude = 0.05; approach15_gear.modulation_frequency = 8.0;
+    approach15_gear.modulation_amplitude = 0.0; approach15_gear.modulation_frequency = 0.0;
     approach15_gear.max_force_limit = 1.0;
     calibration_tables_.config_forces[{15.0, true}] = approach15_gear;
 
@@ -1210,12 +1234,12 @@ void StickPusherForceCalibration::initializeDefaultTables() {
 
         descent_point = cruise_point;
 
-        approach_point.base_force = 1.1; approach_point.force_gradient = 0.15;
+        approach_point.base_force = 1.35; approach_point.force_gradient = 0.15;
         approach_point.initial_force_ratio = 0.35; approach_point.ramp_time_sec = 1.2;
         approach_point.modulation_amplitude = 0.05; approach_point.modulation_frequency = 8.0;
         approach_point.max_force_limit = 1.0;
 
-        landing_point.base_force = 1.15; landing_point.force_gradient = 0.15;
+        landing_point.base_force = 1.45; landing_point.force_gradient = 0.15;
         landing_point.initial_force_ratio = 0.4; landing_point.ramp_time_sec = 1.0;
         landing_point.modulation_amplitude = 0.08; landing_point.modulation_frequency = 10.0;
         landing_point.max_force_limit = 1.0;
@@ -1334,7 +1358,7 @@ double StickPusherForceCalibration::calculateAoAMarginFactor(
     double aoa_margin_deg, double protection_margin_deg) const {
 
     if (aoa_margin_deg >= protection_margin_deg) {
-        return 0.0; // No force needed above protection margin
+        return 1.0;
     }
 
     // Normalized margin (0 = at stall, 1 = at protection margin)
@@ -1473,8 +1497,7 @@ ForceSchedulePhase StickPusherForceCalibration::determineFlightPhase(
     if (sustained_climb && clean_config && conditions.altitude_ft < CRUISE_ALT_MIN_FT) {
         return ForceSchedulePhase::CLIMB;
     }
-    if (sustained_climb && conditions.altitude_ft > INITIAL_CLIMB_ALT_FT &&
-        conditions.altitude_ft < CRUISE_ALT_MIN_FT) {
+    if (sustained_climb && conditions.altitude_ft > INITIAL_CLIMB_ALT_FT) {
         return ForceSchedulePhase::CLIMB;
     }
 

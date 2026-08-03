@@ -293,8 +293,8 @@ TEST_F(FEPLoadFactorCoordinatorTest, ConfigureLoadFactorLimits) {
  * @test Verify invalid limits rejected
  */
 TEST_F(FEPLoadFactorCoordinatorTest, InvalidLimitsRejected) {
-    EXPECT_EQ(coordinator_->setLoadFactorLimits(-1.0, 0.5), StatusCode::ERROR);
-    EXPECT_EQ(coordinator_->setLoadFactorLimits(15.0, -1.0), StatusCode::ERROR);
+    EXPECT_EQ(coordinator_->setLoadFactorLimits(-1.0, 0.5), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(coordinator_->setLoadFactorLimits(15.0, -1.0), StatusCode::ERROR_INVALID_PARAMETER);
 }
 
 /**
@@ -311,7 +311,7 @@ TEST_F(FEPLoadFactorCoordinatorTest, ConfigureProtectionMargins) {
  * @test Verify invalid margins rejected
  */
 TEST_F(FEPLoadFactorCoordinatorTest, InvalidMarginsRejected) {
-    EXPECT_EQ(coordinator_->setProtectionMargins(-0.1, 0.3), StatusCode::ERROR);
+    EXPECT_EQ(coordinator_->setProtectionMargins(-0.1, 0.3), StatusCode::ERROR_INVALID_PARAMETER);
 }
 
 /**
@@ -342,7 +342,7 @@ TEST_F(FEPLoadFactorCoordinatorTest, InvalidHysteresisRejected) {
     invalid_config.min_protection_duration_ms = 100.0;
     invalid_config.rate_limit_g_per_sec = 1.0;
 
-    EXPECT_EQ(coordinator_->setHysteresisConfig(invalid_config), StatusCode::ERROR);
+    EXPECT_EQ(coordinator_->setHysteresisConfig(invalid_config), StatusCode::ERROR_INVALID_PARAMETER);
 }
 
 /**

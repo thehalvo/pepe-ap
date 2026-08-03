@@ -787,8 +787,14 @@ public:
         }
     }
 
+    struct SingleTrialResult {
+        bool failed = false;
+        double failure_time = std::numeric_limits<double>::max();
+        std::string failure_component_id;
+    };
+
     // Run single simulation trial
-    std::pair<bool, double> runSingleTrial(double mission_duration) {
+    SingleTrialResult runSingleTrial(double mission_duration) {
         std::map<std::string, bool> component_states;
         std::map<std::string, double> failure_times;
 
@@ -818,7 +824,7 @@ public:
         }
 
         // Find first system failure time
-        double system_failure_time = std::numeric_limits<double>::max();
+        SingleTrialResult result;
 
         // Process events in time order
         std::vector<std::pair<double, std::string>> events;
@@ -833,13 +839,14 @@ public:
             component_states[comp_id] = false;
 
             if (systemFailed(component_states)) {
-                system_failure_time = time;
+                result.failed = true;
+                result.failure_time = time;
+                result.failure_component_id = comp_id;
                 break;
             }
         }
 
-        bool failed = system_failure_time <= mission_duration;
-        return {failed, system_failure_time};
+        return result;
     }
 };
 
@@ -922,6 +929,20 @@ MonteCarloFailureResults MonteCarloFailureSimulator::simulateWithMission(
     std::vector<double> failure_times;
     std::map<std::string, uint64_t> component_failure_counts;
 
+    impl_->cancelled_ = false;
+
+    if (num_sims == 0) {
+        results.total_simulations = 0;
+        results.failure_count = 0;
+        results.failure_probability_estimate = 0.0;
+        results.failure_probability_lower_bound = 0.0;
+        results.failure_probability_upper_bound = 1.0;
+        results.confidence_level = impl_->config_.confidence_level;
+        results.relative_error_achieved = 1.0;
+        results.converged = false;
+        return results;
+    }
+
     // Initialize component failure counts
     for (const auto& [comp_id, comp] : impl_->components_) {
         component_failure_counts[comp_id] = 0;
@@ -933,6 +954,7 @@ MonteCarloFailureResults MonteCarloFailureSimulator::simulateWithMission(
         num_threads = std::thread::hardware_concurrency();
     }
     if (num_threads == 0) num_threads = 1;
+    num_threads = std::min<uint32_t>(num_threads, static_cast<uint32_t>(num_sims));
 
     // Thread local results
     struct ThreadResults {
@@ -944,24 +966,31 @@ MonteCarloFailureResults MonteCarloFailureSimulator::simulateWithMission(
 
     // Run simulations in parallel
     std::vector<std::thread> threads;
-    uint64_t sims_per_thread = num_sims / num_threads;
+    uint64_t base_sims_per_thread = num_sims / num_threads;
+    uint64_t remainder = num_sims % num_threads;
+    std::atomic<uint64_t> completed_simulations{0};
 
     for (uint32_t t = 0; t < num_threads; ++t) {
-        threads.emplace_back([this, t, sims_per_thread, mission_duration_hours,
-                             &thread_results, num_sims, num_threads]() {
+        uint64_t thread_simulations = base_sims_per_thread + (t < remainder ? 1 : 0);
+        threads.emplace_back([this, t, thread_simulations, mission_duration_hours,
+                             &thread_results, num_sims, &completed_simulations]() {
             ThreadResults& tr = thread_results[t];
 
-            for (uint64_t i = 0; i < sims_per_thread; ++i) {
+            for (uint64_t i = 0; i < thread_simulations; ++i) {
                 if (impl_->cancelled_) break;
 
-                auto [failed, fail_time] = impl_->runSingleTrial(mission_duration_hours);
-                if (failed) {
+                auto trial = impl_->runSingleTrial(mission_duration_hours);
+                if (trial.failed) {
                     tr.failures++;
-                    tr.failure_times.push_back(fail_time);
+                    tr.failure_times.push_back(trial.failure_time);
+                    if (!trial.failure_component_id.empty()) {
+                        tr.component_failures[trial.failure_component_id]++;
+                    }
                 }
 
-                if (t == 0 && i % 10000 == 0) {
-                    impl_->progress_ = static_cast<double>(i * num_threads) / num_sims;
+                uint64_t completed = completed_simulations.fetch_add(1) + 1;
+                if (t == 0 && (i % 10000 == 0 || completed == num_sims)) {
+                    impl_->progress_ = static_cast<double>(completed) / num_sims;
                     if (impl_->progress_callback_) {
                         impl_->progress_callback_(impl_->progress_);
                     }
@@ -1048,12 +1077,15 @@ MonteCarloFailureResults MonteCarloFailureSimulator::simulateWithMission(
     // Component criticality
     for (const auto& [comp_id, count] : component_failure_counts) {
         results.component_failure_counts[comp_id] = count;
-        results.component_criticality[comp_id] =
-            static_cast<double>(count) / failure_count;
+        results.component_criticality[comp_id] = failure_count == 0
+            ? 0.0
+            : static_cast<double>(count) / failure_count;
     }
 
     // Convergence check
-    results.relative_error_achieved = margin / (p + 1e-10);
+    results.relative_error_achieved = p > 0.0
+        ? margin / p
+        : results.failure_probability_upper_bound;
     results.converged = results.relative_error_achieved <=
                        impl_->config_.relative_error_target;
 
@@ -1073,7 +1105,9 @@ MonteCarloFailureResults MonteCarloFailureSimulator::simulateWithMission(
     auto end_time = std::chrono::steady_clock::now();
     results.computation_time_seconds =
         std::chrono::duration<double>(end_time - start_time).count();
-    results.simulations_per_second = num_sims / results.computation_time_seconds;
+    results.simulations_per_second = results.computation_time_seconds > 0.0
+        ? num_sims / results.computation_time_seconds
+        : 0.0;
 
     AP_LOG_INFO(Subsystem::GENERAL,"Monte Carlo simulation completed: " +
                 std::to_string(failure_count) + "/" + std::to_string(num_sims) +

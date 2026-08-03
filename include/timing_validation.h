@@ -112,6 +112,7 @@ public:
 
     // Configuration
     void registerRequirement(const TimingRequirement& requirement);
+    void reset();
     void enableRequirement(const std::string& requirementId, bool enable = true);
     void setViolationCallback(std::function<void(const TimingViolation&)> callback);
 

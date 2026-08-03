@@ -201,10 +201,11 @@ bool SensorAccuracyValidation::validateAttitudeAccuracy(const Attitude& measured
 
 SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAccuracy(
     const SensorData& sensor_data, const SensorData* reference_data) {
-    
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    current_status_.last_validation_time = std::chrono::steady_clock::now();
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current_status_.last_validation_time = std::chrono::steady_clock::now();
+    }
     
     // If reference data is provided, validate against it
     if (reference_data) {
@@ -221,7 +222,7 @@ SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAc
         }
     }
     
-    // Update overall accuracy status including attitude per PR-SIF-06
+    std::lock_guard<std::mutex> lock(mutex_);
     current_status_.overall_accurate = current_status_.airspeed_accurate &&
                                      current_status_.gps_position_accurate &&
                                      current_status_.altitude_accurate &&

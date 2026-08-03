@@ -887,7 +887,8 @@ double SensorVotingAlgorithms::calculateConfidence(const std::vector<SensorMeasu
     variance /= valid_measurements.size();
     double std_dev = std::sqrt(variance);
     
-    double agreement_factor = 1.0 / (1.0 + std_dev / std::abs(voted_value));
+    double reference_value = std::max(1.0, std::abs(voted_value));
+    double agreement_factor = 1.0 / (1.0 + std_dev / reference_value);
     confidence *= agreement_factor;
     
     // Factor 3: Sensor health
@@ -1055,10 +1056,14 @@ void SensorVotingAlgorithms::setOutlierDetector(
 SensorVotingAlgorithms::VotingResult 
 SpecializedSensorVoting::airDataVoting(const std::vector<SensorMeasurement>& airspeed_measurements,
                                       const std::vector<SensorMeasurement>& altitude_measurements) {
-    SensorVotingAlgorithms voter;
-    SensorVotingAlgorithms::VotingConfiguration config;
-    config.threshold_percent = 3.0; // Tighter threshold for air data
-    voter.initialize(config);
+    thread_local SensorVotingAlgorithms voter;
+    thread_local bool initialized = false;
+    if (!initialized) {
+        SensorVotingAlgorithms::VotingConfiguration config;
+        config.threshold_percent = 3.0;
+        voter.initialize(config);
+        initialized = true;
+    }
 
     // Vote on airspeed
     auto airspeed_result = voter.majorityVoting(airspeed_measurements);
@@ -1082,11 +1087,15 @@ SpecializedSensorVoting::airDataVoting(const std::vector<SensorMeasurement>& air
 SensorVotingAlgorithms::VotingResult 
 SpecializedSensorVoting::aoaVoting(const std::vector<SensorMeasurement>& aoa_measurements,
                                   bool near_stall_condition) {
-    SensorVotingAlgorithms voter;
-    SensorVotingAlgorithms::VotingConfiguration config;
-    config.threshold_percent = 2.0; // Very tight threshold for AoA
-    config.min_valid_sensors = 2;   // Require at least 2 sensors
-    voter.initialize(config);
+    thread_local SensorVotingAlgorithms voter;
+    thread_local bool initialized = false;
+    if (!initialized) {
+        SensorVotingAlgorithms::VotingConfiguration config;
+        config.threshold_percent = 2.0;
+        config.min_valid_sensors = 2;
+        voter.initialize(config);
+        initialized = true;
+    }
 
     SensorVotingAlgorithms::VotingResult result;
     

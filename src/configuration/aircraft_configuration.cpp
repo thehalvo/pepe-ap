@@ -70,11 +70,13 @@ void AircraftConfigurationManager::initializeDefaultConfigurations() {
     // Set envelope limits
     narrow_body.envelope_limits.min_speed_knots = {1.3 * 120.0, 1.2 * 120.0}; // 1.3Vs, 1.2Vs
     narrow_body.envelope_limits.max_speed_knots = {330.0, 340.0}; // VMO
+    narrow_body.envelope_limits.max_operating_speed = 340.0;
     narrow_body.envelope_limits.max_aoa_deg = {8.0, 10.0};
     narrow_body.envelope_limits.max_bank_angle_deg = {30.0, 35.0};
     
     // Set stall protection parameters
     narrow_body.stall_params.base_stall_aoa_deg = 14.5;
+    narrow_body.stall_params.base_stall_speed_kts = 135.0;
     narrow_body.stall_params.warning_margin_deg = 3.0;
     narrow_body.stall_params.protection_margin_deg = 2.0;
     
@@ -98,6 +100,7 @@ void AircraftConfigurationManager::initializeDefaultConfigurations() {
     // Set envelope limits
     wide_body.envelope_limits.min_speed_knots = {1.3 * 140.0, 1.2 * 140.0}; // 1.3Vs, 1.2Vs
     wide_body.envelope_limits.max_speed_knots = {330.0, 340.0}; // VMO
+    wide_body.envelope_limits.max_operating_speed = 340.0;
     wide_body.envelope_limits.max_aoa_deg = {7.5, 9.5};
     wide_body.envelope_limits.max_bank_angle_deg = {25.0, 30.0};
     
@@ -126,6 +129,7 @@ void AircraftConfigurationManager::initializeDefaultConfigurations() {
     // Set envelope limits
     regional.envelope_limits.min_speed_knots = {1.3 * 110.0, 1.2 * 110.0}; // 1.3Vs, 1.2Vs
     regional.envelope_limits.max_speed_knots = {320.0, 330.0}; // VMO
+    regional.envelope_limits.max_operating_speed = 330.0;
     regional.envelope_limits.max_aoa_deg = {9.0, 11.0};
     regional.envelope_limits.max_bank_angle_deg = {35.0, 40.0};
     
@@ -154,6 +158,7 @@ void AircraftConfigurationManager::initializeDefaultConfigurations() {
     // Set envelope limits
     business.envelope_limits.min_speed_knots = {1.3 * 100.0, 1.2 * 100.0}; // 1.3Vs, 1.2Vs
     business.envelope_limits.max_speed_knots = {340.0, 350.0}; // VMO
+    business.envelope_limits.max_operating_speed = 350.0;
     business.envelope_limits.max_aoa_deg = {10.0, 12.0};
     business.envelope_limits.max_bank_angle_deg = {40.0, 45.0};
     
@@ -182,6 +187,7 @@ void AircraftConfigurationManager::initializeDefaultConfigurations() {
     // Set envelope limits
     commuter.envelope_limits.min_speed_knots = {1.3 * 90.0, 1.2 * 90.0}; // 1.3Vs, 1.2Vs
     commuter.envelope_limits.max_speed_knots = {270.0, 280.0}; // VMO
+    commuter.envelope_limits.max_operating_speed = 280.0;
     commuter.envelope_limits.max_aoa_deg = {11.0, 13.0};
     commuter.envelope_limits.max_bank_angle_deg = {30.0, 35.0};
     

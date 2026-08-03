@@ -852,6 +852,7 @@ private:
      */
     StatusCode transmitFEPStatusWords(const FEPDetailedDisplayStatus& fep_status);
 
+public:
     /**
      * @brief Encode FEP speed margins to ARINC 429 word
      * @param margins Speed margins data
@@ -943,6 +944,7 @@ private:
      */
     avionics::ARINC429Word encodeFEPLoadFactorMargins(const FEPLoadFactorMargins& margins);
 
+private:
     /**
      * @brief Update performance metrics after transmission
      * @param transmission_time Time taken for transmission

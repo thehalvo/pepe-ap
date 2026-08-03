@@ -1,6 +1,10 @@
 #ifndef JSON_JSON_H_STUB
 #define JSON_JSON_H_STUB
 
+#include_next <json/json.h>
+
+#if 0
+
 #include <string>
 #include <map>
 #include <vector>
@@ -214,5 +218,7 @@ inline std::istream& operator>>(std::istream& is, Value& value) {
 }
 
 } // namespace Json
+
+#endif
 
 #endif // JSON_JSON_H_STUB

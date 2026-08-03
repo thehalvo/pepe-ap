@@ -158,6 +158,15 @@ StatusCode SensorRedundancyManager::addMeasurement(const std::string& group_name
     // Store measurement
     auto& measurements = sensor_measurements_[group_name];
     
+    auto previous_it = std::find_if(
+        measurements.begin(), measurements.end(),
+        [&measurement](const SensorMeasurement& existing) {
+            return existing.sensor_id == measurement.sensor_id;
+        });
+    if (previous_it != measurements.end()) {
+        previous_measurements_[measurement.sensor_id] = *previous_it;
+    }
+
     // Remove old measurement from the same sensor
     measurements.erase(
         std::remove_if(measurements.begin(), measurements.end(),
@@ -168,9 +177,6 @@ StatusCode SensorRedundancyManager::addMeasurement(const std::string& group_name
     
     // Add new measurement
     measurements.push_back(measurement);
-    
-    // Store for rate checking
-    previous_measurements_[measurement.sensor_id] = measurement;
     
     return StatusCode::OK;
 }
@@ -234,23 +240,29 @@ FusedSensorData SensorRedundancyManager::getFusedData(const std::string& group_n
     }
     
     // Set fused sensor data based on group type
-    if (group_name == "airspeed") {
+    if (group_name.find("airspeed") != std::string::npos) {
         fused_data.data.state.airspeed = fused_measurement.value;
+        fused_data.data.airspeed_knots = fused_measurement.value;
         fused_data.data.airspeed_valid = true;
-    } else if (group_name == "altitude") {
+    } else if (group_name.find("altitude") != std::string::npos) {
         fused_data.data.state.altitude = fused_measurement.value;
+        fused_data.data.altitude_ft = fused_measurement.value;
         fused_data.data.altitude_valid = true;
-    } else if (group_name == "attitude_pitch") {
+    } else if (group_name.find("attitude_pitch") != std::string::npos) {
         fused_data.data.state.attitude.pitch = fused_measurement.value;
+        fused_data.data.attitude.pitch = fused_measurement.value;
         fused_data.data.attitude_valid = true;
-    } else if (group_name == "attitude_roll") {
+    } else if (group_name.find("attitude_roll") != std::string::npos) {
         fused_data.data.state.attitude.roll = fused_measurement.value;
+        fused_data.data.attitude.roll = fused_measurement.value;
         fused_data.data.attitude_valid = true;
-    } else if (group_name == "attitude_yaw") {
+    } else if (group_name.find("attitude_yaw") != std::string::npos) {
         fused_data.data.state.attitude.yaw = fused_measurement.value;
+        fused_data.data.attitude.yaw = fused_measurement.value;
         fused_data.data.attitude_valid = true;
-    } else if (group_name == "angle_of_attack") {
+    } else if (group_name.find("angle_of_attack") != std::string::npos) {
         fused_data.data.state.angle_of_attack = fused_measurement.value;
+        fused_data.data.aoa_deg = fused_measurement.value;
         fused_data.data.aoa_valid = true;
     }
     
@@ -828,10 +840,26 @@ void SensorRedundancyManager::updateSensorHealth(const std::string& sensor_id) {
         return;
     }
     
-    // Determine worst health status from active faults
+    auto health_severity = [](SensorHealth health) {
+        switch (health) {
+            case SensorHealth::FAILED:
+            case SensorHealth::NOT_AVAILABLE:
+                return 5;
+            case SensorHealth::MAINTENANCE_REQUIRED:
+                return 4;
+            case SensorHealth::QUESTIONABLE:
+                return 3;
+            case SensorHealth::DEGRADED:
+                return 2;
+            case SensorHealth::HEALTHY:
+            default:
+                return 1;
+        }
+    };
+
     SensorHealth worst_health = SensorHealth::HEALTHY;
     for (const auto& fault : faults_it->second) {
-        if (fault.fault_type > worst_health) {
+        if (health_severity(fault.fault_type) > health_severity(worst_health)) {
             worst_health = fault.fault_type;
         }
     }
@@ -1158,7 +1186,14 @@ std::unordered_map<std::string, double> EnhancedSensorInterface::getCertificatio
     
     // Add additional certification-specific metrics
     base_metrics["critical_sensor_types_count"] = critical_sensor_types_.size();
-    base_metrics["minimum_redundancy_met"] = meetsMinimumRedundancyRequirements() ? 1.0 : 0.0;
+    bool minimum_redundancy_met = true;
+    for (const auto& sensor_type : critical_sensor_types_) {
+        if (!redundancy_manager_->isMinimumRedundancyAvailable(sensor_type)) {
+            minimum_redundancy_met = false;
+            break;
+        }
+    }
+    base_metrics["minimum_redundancy_met"] = minimum_redundancy_met ? 1.0 : 0.0;
     
     // Calculate overall system health
     int healthy_groups = 0;

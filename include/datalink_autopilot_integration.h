@@ -23,10 +23,26 @@
 #include "cpdlc_interface.h"
 #include "autopilot_interface.h"
 #include "flight_control_computer.h"
-#include "certification_manager.h"
+#include "certification.h"
+
+namespace gpws {
+class TAWSSystem;
+}
+
+namespace tcas {
+class TCASInterface;
+}
 
 namespace autopilot {
 namespace integration {
+
+using ap::StatusCode;
+using ap::AircraftState;
+using ap::Feet;
+using ap::Knots;
+using ap::Degrees;
+using ap::FeetPerMinute;
+using ap::certification::CertificationManager;
 
 /**
  * @brief Clearance execution status
@@ -260,7 +276,7 @@ private:
     std::function<void(const ActiveClearance&)> clearance_callback_;
     
     // Certification
-    std::unique_ptr<CertificationManager> certification_manager_;
+    ap::certification::CertificationManager* certification_manager_ = nullptr;
     
     // Internal methods
     void processingThreadMain();

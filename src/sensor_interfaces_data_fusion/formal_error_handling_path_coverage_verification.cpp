@@ -499,8 +499,8 @@ void ErrorHandlingVerificationEngine::generateDO178CComplianceReport(
 
     Json::Value root;
     root["report_type"] = "DO-178C Error Handling Compliance";
-    root["generation_time"] = std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now());
+    root["generation_time"] = static_cast<Json::Int64>(
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
 
     // Overall coverage
     ErrorPathCoverage coverage;

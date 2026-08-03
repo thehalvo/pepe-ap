@@ -223,7 +223,7 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     // Rate of Change Validation per DR-SIF-01
     // =========================================================================
 
-    if (!state_history_.empty()) {
+    if (!state_history_.empty() && last_result_.all_valid) {
         // Airspeed rate validation
         auto airspeed_rate_result = validateRateOfChange(
             "airspeed",
@@ -288,7 +288,7 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     }
 
     // Attitude vs angular rate consistency
-    if (!state_history_.empty()) {
+    if (!state_history_.empty() && last_result_.all_valid) {
         result.attitude_rate_consistent = validateAttitudeRateConsistency(
             state.attitude,
             state.pitch_rate,
@@ -330,7 +330,7 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     }
 
     // Energy balance validation
-    if (!state_history_.empty() && state.airspeed > 80.0) {
+    if (!state_history_.empty() && last_result_.all_valid && state.airspeed > 80.0) {
         result.energy_balance_valid = validateEnergyBalance(
             state.airspeed,
             state.altitude,

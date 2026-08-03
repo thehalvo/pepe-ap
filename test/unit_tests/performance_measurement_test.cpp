@@ -16,13 +16,13 @@ protected:
         perfTools_->registerComponent(
             PerformanceMeasurementTools::ComponentType::FCC,
             "Test_FCC",
-            DevelopmentAssuranceLevel::A
+            ap::DesignAssuranceLevel::DAL_A
         );
         
         perfTools_->registerComponent(
             PerformanceMeasurementTools::ComponentType::AFD_MODE_MANAGER,
             "Test_AFD",
-            DevelopmentAssuranceLevel::B
+            ap::DesignAssuranceLevel::DAL_B
         );
     }
 
@@ -67,7 +67,7 @@ TEST_F(PerformanceMeasurementTest, BasicExecutionTimeTracking) {
     );
     
     EXPECT_EQ(profile.componentName, "Test_FCC");
-    EXPECT_EQ(profile.assignedDAL, DevelopmentAssuranceLevel::A);
+    EXPECT_EQ(profile.assignedDAL, ap::DesignAssuranceLevel::DAL_A);
 }
 
 // Test latency analysis
@@ -101,7 +101,7 @@ TEST_F(PerformanceMeasurementTest, TimingRequirementsVerification) {
         PerformanceMeasurementTools::MeasurementType::EXECUTION_TIME,
         20.0, // 20ms threshold
         "ms",
-        DevelopmentAssuranceLevel::A,
+        ap::DesignAssuranceLevel::DAL_A,
         "Test execution time requirement"
     };
     
@@ -282,7 +282,7 @@ TEST_F(PerformanceMeasurementTest, DeadlineMonitoring) {
 
 // Test autopilot-specific performance metrics
 TEST_F(PerformanceMeasurementTest, AutopilotPerformanceMetrics) {
-    AutopilotPerformanceMetrics apMetrics;
+    ap::AutopilotPerformanceMetrics apMetrics;
     
     // Start measurement
     apMetrics.startMeasurement();
@@ -405,7 +405,7 @@ TEST_F(PerformanceMeasurementTest, RealTimeAlerts) {
         PerformanceMeasurementTools::MeasurementType::EXECUTION_TIME,
         5.0, // Very strict 5ms threshold
         "ms",
-        DevelopmentAssuranceLevel::A,
+        ap::DesignAssuranceLevel::DAL_A,
         "Strict timing requirement"
     };
     perfTools_->registerRequirement(strictReq);
@@ -437,8 +437,8 @@ TEST_F(PerformanceMeasurementTest, DO178CRequirements) {
     // Verify requirements are properly categorized by DAL
     int dalACount = 0, dalBCount = 0;
     for (const auto& req : requirements) {
-        if (req.dal == DevelopmentAssuranceLevel::A) dalACount++;
-        if (req.dal == DevelopmentAssuranceLevel::B) dalBCount++;
+        if (req.dal == ap::DesignAssuranceLevel::DAL_A) dalACount++;
+        if (req.dal == ap::DesignAssuranceLevel::DAL_B) dalBCount++;
     }
     
     EXPECT_GT(dalACount, 0);
@@ -447,7 +447,7 @@ TEST_F(PerformanceMeasurementTest, DO178CRequirements) {
 
 // Performance test harness integration test
 TEST_F(PerformanceMeasurementTest, PerformanceTestHarness) {
-    PerformanceTestHarness harness;
+    PerformanceTestHarness harness(*perfTools_);
     
     // Add test scenario
     PerformanceTestHarness::TestScenario scenario{
@@ -459,7 +459,7 @@ TEST_F(PerformanceMeasurementTest, PerformanceTestHarness) {
         },
         []() { /* teardown */ },
         {{"execution_time_ms", 100.0}}, // Expected < 100ms
-        DevelopmentAssuranceLevel::A
+        ap::DesignAssuranceLevel::DAL_A
     };
     
     harness.addScenario(scenario);

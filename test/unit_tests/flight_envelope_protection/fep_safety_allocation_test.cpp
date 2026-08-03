@@ -61,7 +61,7 @@ protected:
      */
     AircraftState createNormalFlightState() {
         AircraftState state{};
-        state.airspeed = 150.0;         // Normal cruise speed
+        state.airspeed = 220.0;         // Normal cruise speed
         state.angle_of_attack = 5.0;    // Normal AoA
         state.attitude.roll = 0.0;      // Wings level
         state.attitude.pitch = 2.0;     // Slight nose up
@@ -116,7 +116,7 @@ TEST_F(FEPSafetyAllocationTest, SafetyAllocationManagerInitialization) {
     
     // Verify each subsystem has DAL A allocation
     for (const auto& subsystem : subsystems) {
-        EXPECT_EQ(DevelopmentAssuranceLevel::DAL_A, subsystem.safety_requirements.dal_level);
+        EXPECT_EQ(ap::DAL::A, subsystem.safety_requirements.dal_level);
         EXPECT_LE(subsystem.safety_requirements.max_response_time_ms, 200U); // 200ms requirement
         EXPECT_LE(subsystem.safety_requirements.max_false_positive_rate, 0.001); // 0.1%
         EXPECT_LE(subsystem.safety_requirements.max_false_negative_rate, 0.0001); // 0.01%

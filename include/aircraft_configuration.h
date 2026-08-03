@@ -153,6 +153,10 @@ struct AircraftConfiguration {
     // Flight performance parameters
     Feet cruise_altitude = 35000.0;           // Typical cruise altitude
     Feet max_altitude = 43000.0;              // Maximum operating altitude
+    Knots max_speed = 350.0;                  // Maximum operating speed
+    Knots min_speed = 100.0;                  // Minimum operating speed
+    Degrees max_bank_angle = 30.0;            // Maximum bank angle
+    Degrees max_pitch_angle = 25.0;           // Maximum pitch angle
     Knots cruise_speed = 280.0;               // Typical cruise speed
     Knots climb_speed = 250.0;                // Typical climb speed
     Knots descent_speed = 280.0;              // Typical descent speed

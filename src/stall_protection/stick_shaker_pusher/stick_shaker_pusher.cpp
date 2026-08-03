@@ -1,4 +1,5 @@
 #include "stick_shaker.h"
+#include "stick_pusher.h"
 #include "stall_protection.h"
 #include <cmath>
 #include <iostream>
@@ -7,6 +8,7 @@
 #include <array>
 #include <functional>
 #include <algorithm>
+#include <sstream>
 
 namespace ap {
 
@@ -25,20 +27,25 @@ StickShaker::StickShaker()
       vibration_phase_(0.0),
       monitoring_enabled_(true),
       last_update_time_(std::chrono::steady_clock::now()),
-      hardware_feedback_(0.0) {
+      hardware_feedback_(0.0),
+      threshold_margin_violations_(0) {
     for (auto& count : fault_counts_) {
         count = 0;
     }
 }
 
 StatusCode StickShaker::activate(double intensity, double airspeed, double stall_speed) {
+    if (health_status_ == HealthStatus::FAILED) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
     if (!active_) {
         activation_count_++;
         last_activation_time_ = std::chrono::steady_clock::now();
     }
 
-    if (health_status_ == HealthStatus::FAILED) {
-        return StatusCode::ERROR_HARDWARE_FAILURE;
+    if (stall_speed > 0.0 && airspeed - stall_speed < threshold_margin_knots_) {
+        ++threshold_margin_violations_;
     }
 
     active_ = true;
@@ -113,11 +120,16 @@ void StickShaker::update() {
     }
     last_update_time_ = current_time;
 
-    if (!active_) {
-        return;
+    update(dt);
+}
+
+double StickShaker::update(double delta_time_seconds) {
+    if (delta_time_seconds <= 0.0 || !active_) {
+        hardware_feedback_ = 0.0;
+        return 0.0;
     }
 
-    vibration_phase_ += 2.0 * M_PI * vibration_freq_hz_ * dt;
+    vibration_phase_ += 2.0 * M_PI * vibration_freq_hz_ * delta_time_seconds;
     vibration_phase_ = std::fmod(vibration_phase_, 2.0 * M_PI);
 
     double deterministic = sin(vibration_phase_);
@@ -126,6 +138,15 @@ void StickShaker::update() {
     vibration *= intensity_;
 
     hardware_feedback_ = vibration * (health_status_ == HealthStatus::HEALTHY ? 0.95 : 0.7);
+    return vibration;
+}
+
+std::string StickShaker::getActivationStatistics() const {
+    std::ostringstream statistics;
+    statistics << "activations: " << activation_count_
+               << ", violations: " << threshold_margin_violations_
+               << ", cumulative time: " << cumulative_activation_time_;
+    return statistics.str();
 }
 
 void StickShaker::setThresholdMargin(double margin_knots) {
@@ -159,58 +180,42 @@ std::unique_ptr<StickShaker> createStickShaker() {
  *
  * DAL: A (catastrophic failure condition)
  */
-class StickPusher {
-public:
-    StickPusher()
-        : active_(false),
-          force_(0.0),
-          activation_count_(0),
-          last_update_time_(std::chrono::steady_clock::now()) {
+StickPusher::StickPusher()
+    : active_(false),
+      force_(0.0),
+      activation_count_(0),
+      last_update_time_(std::chrono::steady_clock::now()) {}
+
+void StickPusher::activate(double force) {
+    if (!active_) {
+        activation_count_++;
     }
 
-    void activate(double force) {
-        if (!active_) {
-            activation_count_++;
-        }
+    active_ = true;
+    force_ = std::max(0.0, std::min(1.0, force));
+}
 
-        active_ = true;
-        force_ = std::max(0.0, std::min(1.0, force));
-    }
+void StickPusher::deactivate() {
+    active_ = false;
+    force_ = 0.0;
+}
 
-    void deactivate() {
-        active_ = false;
-        force_ = 0.0;
-    }
+bool StickPusher::isActive() const {
+    return active_;
+}
 
-    bool isActive() const {
-        return active_;
-    }
+double StickPusher::getForce() const {
+    return force_;
+}
 
-    double getForce() const {
-        return force_;
-    }
+int StickPusher::getActivationCount() const {
+    return activation_count_;
+}
 
-    int getActivationCount() const {
-        return activation_count_;
-    }
-
-    double update() {
-        auto current_time = std::chrono::steady_clock::now();
-        last_update_time_ = current_time;
-
-        if (!active_) {
-            return 0.0;
-        }
-
-        return force_;
-    }
-
-private:
-    bool active_;
-    double force_;
-    int activation_count_;
-    std::chrono::steady_clock::time_point last_update_time_;
-};
+double StickPusher::update() {
+    last_update_time_ = std::chrono::steady_clock::now();
+    return active_ ? force_ : 0.0;
+}
 
 std::unique_ptr<StickPusher> createStickPusher() {
     return std::make_unique<StickPusher>();

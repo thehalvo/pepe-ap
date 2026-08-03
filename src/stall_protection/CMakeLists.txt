@@ -38,6 +38,7 @@ target_include_directories(stall_protection
 # Link Eigen for Bayesian model matrix operations
 target_link_libraries(stall_protection
     PUBLIC
+    aircraft_configuration
     Eigen3::Eigen
 )
 

@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 
+using namespace ap;
 using namespace ap::certification;
 
 /**
@@ -20,7 +21,7 @@ protected:
         config_.project_name = "Test Autopilot System";
         config_.project_version = "1.0.0";
         config_.system_name = "Flight Control Computer";
-        config_.dal_level = DesignAssuranceLevel::A;
+        config_.dal_level = DesignAssuranceLevel::DAL_A;
         config_.certification_authority = "FAA";
         config_.applicant_organization = "Test Aviation Inc.";
         config_.document_number = "SAS-TEST-001";
@@ -33,7 +34,7 @@ protected:
         config_.software_id.version = "1.0.0";
         config_.software_id.build_id = "BUILD-20250205";
         config_.software_id.baseline_id = "BL-1.0.0";
-        config_.software_id.dal_level = DesignAssuranceLevel::A;
+        config_.software_id.dal_level = DesignAssuranceLevel::DAL_A;
         config_.software_id.aircraft_type = "Transport Category";
         config_.software_id.ata_chapter = "22-34";
         config_.software_id.function_description = "Primary Flight Control";
@@ -499,13 +500,13 @@ TEST_F(SoftwareAccomplishmentSummaryGeneratorTest, FactoryMethods) {
 
     // Test certification basis factory
     auto faa_basis = SASEntryFactory::createFAACertificationBasis(
-        "Test Project", "TC-12345", DesignAssuranceLevel::A);
+        "Test Project", "TC-12345", DesignAssuranceLevel::DAL_A);
 
     EXPECT_EQ(faa_basis.certification_authority, "FAA");
     EXPECT_EQ(faa_basis.compliance_document, "DO-178C");
 
     auto easa_basis = SASEntryFactory::createEASACertificationBasis(
-        "Test Project", "TC-12345", DesignAssuranceLevel::A);
+        "Test Project", "TC-12345", DesignAssuranceLevel::DAL_A);
 
     EXPECT_EQ(easa_basis.certification_authority, "EASA");
     EXPECT_EQ(easa_basis.compliance_document, "ED-12C");
@@ -567,7 +568,7 @@ TEST_F(SoftwareAccomplishmentSummaryGeneratorTest, StringConversions) {
  */
 TEST_F(SoftwareAccomplishmentSummaryGeneratorTest, DALBHasFewerObjectives) {
     // Initialize for DAL A
-    config_.dal_level = DesignAssuranceLevel::A;
+    config_.dal_level = DesignAssuranceLevel::DAL_A;
     generator_->initialize(config_);
     auto dal_a_objs = generator_->getAllObjectives();
 
@@ -580,7 +581,7 @@ TEST_F(SoftwareAccomplishmentSummaryGeneratorTest, DALBHasFewerObjectives) {
 
     // Create new generator for DAL B
     auto dal_b_generator = std::make_unique<SoftwareAccomplishmentSummaryGenerator>();
-    config_.dal_level = DesignAssuranceLevel::B;
+    config_.dal_level = DesignAssuranceLevel::DAL_B;
     dal_b_generator->initialize(config_);
     auto dal_b_objs = dal_b_generator->getAllObjectives();
 
@@ -683,14 +684,14 @@ class SASFormatValidatorTest : public ::testing::Test {
 protected:
     void SetUp() override {
         validator_ = std::make_unique<SASFormatValidator>();
-        validator_->initialize(DesignAssuranceLevel::A);
+        validator_->initialize(DesignAssuranceLevel::DAL_A);
 
         generator_ = std::make_unique<SoftwareAccomplishmentSummaryGenerator>();
 
         config_.project_name = "Test Autopilot System";
         config_.project_version = "1.0.0";
         config_.system_name = "Flight Control Computer";
-        config_.dal_level = DesignAssuranceLevel::A;
+        config_.dal_level = DesignAssuranceLevel::DAL_A;
         config_.certification_authority = "FAA";
         config_.applicant_organization = "Test Aviation Inc.";
 
@@ -699,7 +700,7 @@ protected:
         config_.software_id.version = "1.0.0";
         config_.software_id.build_id = "BUILD-20250528";
         config_.software_id.baseline_id = "BL-1.0.0";
-        config_.software_id.dal_level = DesignAssuranceLevel::A;
+        config_.software_id.dal_level = DesignAssuranceLevel::DAL_A;
         config_.software_id.aircraft_type = "Transport Category";
         config_.software_id.ata_chapter = "22-34";
         config_.software_id.function_description = "Primary Flight Control";
@@ -732,7 +733,7 @@ TEST_F(SASFormatValidatorTest, InitializeValidator) {
     auto requirements = validator_->getSectionRequirements();
     EXPECT_GT(requirements.size(), 0);
 
-    auto required_sections = validator_->getRequiredSectionsForDAL(DesignAssuranceLevel::A);
+    auto required_sections = validator_->getRequiredSectionsForDAL(DesignAssuranceLevel::DAL_A);
     EXPECT_EQ(required_sections.size(), 12);
 }
 
@@ -900,7 +901,7 @@ protected:
         config_.project_name = "Autopilot Flight Control System";
         config_.project_version = "2.0.0";
         config_.system_name = "Primary Flight Control Computer";
-        config_.dal_level = DesignAssuranceLevel::A;
+        config_.dal_level = DesignAssuranceLevel::DAL_A;
         config_.certification_authority = "FAA";
         config_.applicant_organization = "Aerospace Systems Inc.";
         config_.document_number = "SAS-FCC-002";
@@ -911,7 +912,7 @@ protected:
         config_.software_id.version = "2.0.0";
         config_.software_id.build_id = "BUILD-20250528";
         config_.software_id.baseline_id = "BL-2.0.0";
-        config_.software_id.dal_level = DesignAssuranceLevel::A;
+        config_.software_id.dal_level = DesignAssuranceLevel::DAL_A;
         config_.software_id.aircraft_type = "Transport Category";
         config_.software_id.ata_chapter = "22-34";
         config_.software_id.function_description = "Primary Flight Control Laws";

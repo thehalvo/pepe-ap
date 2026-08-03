@@ -1151,6 +1151,67 @@ StatusCode PerformanceBoundsVerificationManager::generateBoundsComplianceReport(
     return StatusCode::OK;
 }
 
+StatusCode PerformanceBoundsVerificationManager::exportViolationsToCSV(
+    const std::string& file_path) const {
+    std::ofstream output(file_path);
+    if (!output.is_open()) {
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to create bounds violations CSV: " + file_path);
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    const auto quote = [](const std::string& value) {
+        std::string escaped;
+        escaped.reserve(value.size() + 2);
+        escaped.push_back('"');
+        for (const char character : value) {
+            if (character == '"') {
+                escaped.push_back('"');
+            }
+            escaped.push_back(character);
+        }
+        escaped.push_back('"');
+        return escaped;
+    };
+
+    const auto severityName = [](ViolationSeverity severity) {
+        switch (severity) {
+            case ViolationSeverity::MINOR: return "MINOR";
+            case ViolationSeverity::MAJOR: return "MAJOR";
+            case ViolationSeverity::CRITICAL: return "CRITICAL";
+            case ViolationSeverity::CATASTROPHIC: return "CATASTROPHIC";
+        }
+        return "UNKNOWN";
+    };
+
+    output << "timestamp_ns,bound_id,subsystem,operation,measured_value,bound_limit,"
+              "severity,context,under_fault_conditions,recovery_time\n";
+
+    std::lock_guard<std::mutex> lock(violation_history_mutex_);
+    for (const auto& violation : violation_history_) {
+        const auto timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            violation.timestamp.time_since_epoch()).count();
+        output << timestamp_ns << ','
+               << quote(violation.bound_id) << ','
+               << quote(violation.subsystem) << ','
+               << quote(violation.operation) << ','
+               << violation.measured_value << ','
+               << violation.bound_limit << ','
+               << severityName(violation.severity) << ','
+               << quote(violation.context) << ','
+               << (violation.under_fault_conditions ? "true" : "false") << ','
+               << violation.recovery_time << '\n';
+    }
+
+    if (!output.good()) {
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed while writing bounds violations CSV: " + file_path);
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    return StatusCode::OK;
+}
+
 PerformanceBoundsVerificationManager::SystemPerformanceStats 
 PerformanceBoundsVerificationManager::getSystemStats() const {
     std::lock_guard<std::mutex> stats_lock(stats_mutex_);

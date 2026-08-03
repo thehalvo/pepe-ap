@@ -10,6 +10,9 @@
 namespace ap {
 namespace test {
 
+using ParameterValueMap = std::map<uint16_t, double>;
+using MetadataMap = std::map<std::string, std::string>;
+
 /**
  * @brief Mock Flight Data Recorder interface for testing
  */
@@ -18,15 +21,10 @@ public:
     MOCK_METHOD(StatusCode, initialize, (const FDRInterfaceConfig& config), (override));
     MOCK_METHOD(StatusCode, shutdown, (), (override));
     MOCK_METHOD(StatusCode, registerParameter, (const FDRParameter& parameter), (override));
-    MOCK_METHOD(StatusCode, recordParameter, (uint16_t parameter_id, double value,
-                                             const TimePoint& timestamp), (override));
-    MOCK_METHOD(StatusCode, recordParameters, (const std::map<uint16_t, double>& values,
-                                              const TimePoint& timestamp), (override));
+    MOCK_METHOD(StatusCode, recordParameter, (uint16_t parameter_id, double value, const TimePoint& timestamp), (override));
+    MOCK_METHOD(StatusCode, recordParameters, (const ParameterValueMap& values, const TimePoint& timestamp), (override));
     MOCK_METHOD(StatusCode, recordCertificationData, (const FDRCertificationData& cert_data), (override));
-    MOCK_METHOD(StatusCode, recordEvent, (const std::string& event_type,
-                                         const std::string& description,
-                                         uint8_t severity,
-                                         const std::map<std::string, std::string>& metadata), (override));
+    MOCK_METHOD(StatusCode, recordEvent, (const std::string& event_type, const std::string& description, uint8_t severity, const MetadataMap& metadata), (override));
     MOCK_METHOD(StatusCode, transmitFrame, (), (override));
     MOCK_METHOD(double, getFrameFillStatus, (), (const, override));
     MOCK_METHOD(StatusCode, performBuiltInTest, (), (override));
@@ -58,9 +56,7 @@ protected:
     }
 
     void TearDown() override {
-        if (logger_) {
-            logger_->shutdown();
-        }
+        logger_.reset();
     }
 
     AircraftState createTestAircraftState() {
@@ -539,7 +535,7 @@ TEST_F(FEPFlightDataLoggerTest, TracksRecordingErrors) {
 
     // Make recordEvent fail
     ON_CALL(*mock_fdr_, recordEvent(::testing::_, ::testing::_, ::testing::_, ::testing::_))
-        .WillByDefault(::testing::Return(StatusCode::TRANSMISSION_ERROR));
+        .WillByDefault(::testing::Return(StatusCode::ERROR_GENERAL));
 
     AircraftState state = createTestAircraftState();
     ControlCommands commands = createTestControlCommands();

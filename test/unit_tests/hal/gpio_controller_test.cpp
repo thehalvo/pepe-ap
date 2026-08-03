@@ -350,7 +350,8 @@ TEST_F(SimulationGPIOControllerTest, InvalidParameters) {
     bool level;
     EXPECT_EQ(controller_->get_pin(GPIOPort::PORT_K, 20, level), HALResult::ERROR_INVALID_PARAMETER);
 
-    EXPECT_EQ(controller_->read_port(static_cast<GPIOPort>(99), level), HALResult::ERROR_INVALID_PARAMETER);
+    uint16_t port_value;
+    EXPECT_EQ(controller_->read_port(static_cast<GPIOPort>(99), port_value), HALResult::ERROR_INVALID_PARAMETER);
 }
 
 // ============================================================================

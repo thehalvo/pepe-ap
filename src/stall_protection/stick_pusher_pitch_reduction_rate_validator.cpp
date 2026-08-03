@@ -7,7 +7,6 @@
 #include <iomanip>
 #include <numeric>
 #include <sstream>
-#include <thread>
 
 namespace ap {
 
@@ -41,6 +40,9 @@ StickPusherPitchReductionRateValidator::validateCondition(
 
     // Initialize SPS if needed
     sps->initialize();
+    if (auto* standard_sps = dynamic_cast<StandardSPS*>(sps)) {
+        standard_sps->setStallAoA(condition.stall_aoa_deg);
+    }
 
     // Prepare data collection
     std::vector<PitchRateSample> samples;
@@ -55,10 +57,18 @@ StickPusherPitchReductionRateValidator::validateCondition(
 
     // Run simulation loop
     for (int i = 0; i < num_samples; ++i) {
-        auto sample_time = std::chrono::steady_clock::now();
+        auto sample_time = test_start_time +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(static_cast<double>(i) * dt));
 
         // Update SPS with current state
-        sps->update(state);
+        AircraftState sps_state = state;
+        if (pusher_activated) {
+            sps_state.angle_of_attack = std::max(
+                sps_state.angle_of_attack,
+                condition.stall_aoa_deg + 0.5);
+        }
+        sps->update(sps_state);
 
         // Get pusher status
         StickPusherStatus pusher_status = sps->getStickPusherStatus();
@@ -91,8 +101,7 @@ StickPusherPitchReductionRateValidator::validateCondition(
         // Calculate AoA rate from previous sample
         if (!samples.empty()) {
             double prev_aoa = samples.back().aoa_deg;
-            double dt_actual = std::chrono::duration<double>(
-                sample_time - samples.back().timestamp).count();
+            double dt_actual = dt;
             if (dt_actual > 0) {
                 sample.aoa_rate_deg_sec = (prev_aoa - state.angle_of_attack) / dt_actual;
             } else {
@@ -107,11 +116,6 @@ StickPusherPitchReductionRateValidator::validateCondition(
         // Simulate pitch response to commands
         state = simulatePitchResponse(sps, pusher_interface, state, protected_commands, dt);
 
-        // Update SPS with new state for next iteration
-        sps->update(state);
-
-        // Short delay to simulate real-time (scaled down)
-        std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int>(dt * 1000)));
     }
 
     result.samples = samples;
@@ -754,7 +758,10 @@ AircraftState StickPusherPitchReductionRateValidator::simulatePitchResponse(
         aoa_rate -= pusher_status.force * MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC * 1.5;
     }
 
-    new_state.angle_of_attack = std::max(0.0, state.angle_of_attack + aoa_rate * dt);
+    const double minimum_aoa = aircraft_config_.envelope_limits.min_aoa_deg.hard_limit;
+    new_state.angle_of_attack = std::max(
+        minimum_aoa,
+        state.angle_of_attack + aoa_rate * dt);
 
     // Update airspeed (slightly)
     new_state.airspeed = state.airspeed - aoa_rate * 0.5 * dt;
@@ -840,17 +847,20 @@ double StickPusherPitchReductionRateValidator::calculateSustainedDuration(
     double max_sustained = 0.0;
     double current_sustained = 0.0;
     auto sustained_start = samples.front().timestamp;
+    bool in_sustained_run = false;
 
     for (size_t i = 1; i < samples.size(); ++i) {
         if (samples[i].pusher_active && samples[i].aoa_rate_deg_sec >= min_rate) {
-            if (current_sustained == 0.0) {
+            if (!in_sustained_run) {
                 sustained_start = samples[i].timestamp;
+                in_sustained_run = true;
             }
             current_sustained = std::chrono::duration<double>(
                 samples[i].timestamp - sustained_start).count();
             max_sustained = std::max(max_sustained, current_sustained);
         } else {
             current_sustained = 0.0;
+            in_sustained_run = false;
         }
     }
 

@@ -448,6 +448,8 @@ private:
     // Previous state for change detection
     FEPDegradedModeState previous_state_;
     bool previous_protection_available_;
+    AircraftState last_state_;
+    bool has_last_state_{false};
 
     // Statistics
     FEPDegradedModeStatistics statistics_;

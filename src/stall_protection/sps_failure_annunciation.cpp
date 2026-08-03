@@ -833,7 +833,7 @@ void SPSFailureAnnunciationController::initializeFailureConfigs() {
         "Stall protection system failed to initialize - system inoperative",
         MAX_ALERT_ANNUNCIATION_LATENCY,
         true,
-        true,  // Inhibit during takeoff to allow dispatch decision
+        false,
         false,
         {}
     };

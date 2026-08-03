@@ -46,7 +46,7 @@ StatusCode FCCChannelFailoverTestScenarios::initialize(
     std::shared_ptr<ChannelFailoverTransientAnalyzer> transient_analyzer) {
 
     if (!redundancy_mgr || !transient_analyzer) {
-        return StatusCode::INVALID_PARAMETER;
+        return StatusCode::INVALID_ARGUMENT;
     }
 
     redundancy_manager_ = redundancy_mgr;
@@ -895,6 +895,7 @@ void FCCChannelFailoverTestScenarios::injectPowerInterruption(int channel_id) {
     // Power interruption: abrupt loss of power to channel
     if (redundancy_manager_) {
         redundancy_manager_->reportChannelFailure(channel_id, "Power interruption injected");
+        redundancy_manager_->forceChannelFailover(channel_id, (channel_id + 1) % 3);
     }
 
     if (fcc_channels_.count(channel_id) > 0) {

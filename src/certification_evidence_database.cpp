@@ -120,10 +120,10 @@ Json::Value EvidenceItem::toJson() const {
     meta["file_size"] = static_cast<Json::UInt64>(metadata_.file_size);
 
     // Dates
-    meta["created_date"] = std::chrono::system_clock::to_time_t(metadata_.created_date);
-    meta["modified_date"] = std::chrono::system_clock::to_time_t(metadata_.modified_date);
+    meta["created_date"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(metadata_.created_date));
+    meta["modified_date"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(metadata_.modified_date));
     if (metadata_.status == EvidenceStatus::APPROVED) {
-        meta["approved_date"] = std::chrono::system_clock::to_time_t(metadata_.approved_date);
+        meta["approved_date"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(metadata_.approved_date));
     }
 
     // Objectives
@@ -167,7 +167,7 @@ Json::Value EvidenceItem::toJson() const {
     Json::Value hist(Json::arrayValue);
     for (const auto& [timestamp, action, user, comment] : history_) {
         Json::Value entry;
-        entry["timestamp"] = std::chrono::system_clock::to_time_t(timestamp);
+        entry["timestamp"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(timestamp));
         entry["action"] = action;
         entry["user"] = user;
         entry["comment"] = comment;

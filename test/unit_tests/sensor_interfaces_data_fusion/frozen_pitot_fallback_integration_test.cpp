@@ -52,12 +52,12 @@ protected:
         return air_data;
     }
 
-    AircraftState createAircraftState() {
-        AircraftState state;
+    ap::AircraftState createAircraftState() {
+        ap::AircraftState state;
         state.altitude = 35000.0f;
         state.airspeed = 250.0f;
-        state.pitch = 2.0f;
-        state.roll = 0.0f;
+        state.attitude.pitch = 2.0f;
+        state.attitude.roll = 0.0f;
         return state;
     }
 

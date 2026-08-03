@@ -1456,7 +1456,7 @@ bool AutomatedTimingBoundVerificationReporter::generateJSONReport(
         Json::Value root;
         root["report_id"] = report.report_id;
         root["test_name"] = report.test_name;
-        root["generation_time"] = std::chrono::system_clock::to_time_t(report.generation_time);
+        root["generation_time"] = static_cast<Json::Int64>(std::chrono::system_clock::to_time_t(report.generation_time));
 
         // Summary
         Json::Value summary;

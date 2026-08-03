@@ -117,7 +117,8 @@ StatusCode CascadingSensorFailureProcedures::registerProcedure(
 
     std::string key = generatePatternKey(
         procedure.trigger_pattern.sensor_type,
-        procedure.trigger_pattern.failed_sensors);
+        procedure.trigger_pattern.failed_sensors) +
+        procedure.trigger_pattern.pattern_id;
 
     procedures_[key] = procedure;
 
@@ -160,7 +161,7 @@ ProcedureExecutionResult CascadingSensorFailureProcedures::executeProcedure(
     }
 
     // Find matching procedure
-    const FallbackProcedure* procedure = getProcedureForFailure(sensor_type, failed_ids);
+    const FallbackProcedure* procedure = getProcedureForFailure(sensor_type, failed_sensors);
 
     if (!procedure) {
         result.procedure_found = false;
@@ -283,14 +284,86 @@ const FallbackProcedure* CascadingSensorFailureProcedures::getProcedureForFailur
     CriticalSensorType sensor_type,
     const std::vector<SensorId>& failed_sensors) const {
 
-    std::string key = generatePatternKey(sensor_type, failed_sensors);
+    std::vector<SensorId> sorted_failed_sensors = failed_sensors;
+    std::sort(sorted_failed_sensors.begin(), sorted_failed_sensors.end());
 
-    auto it = procedures_.find(key);
-    if (it != procedures_.end()) {
-        return &it->second;
+    const FallbackProcedure* selected = nullptr;
+    for (const auto& pair : procedures_) {
+        const auto& pattern = pair.second.trigger_pattern;
+        if (pattern.sensor_type != sensor_type ||
+            pattern.required_failure_mode.has_value()) {
+            continue;
+        }
+
+        std::vector<SensorId> sorted_pattern_sensors = pattern.failed_sensors;
+        std::sort(sorted_pattern_sensors.begin(), sorted_pattern_sensors.end());
+        if (sorted_pattern_sensors != sorted_failed_sensors) {
+            continue;
+        }
+
+        if (selected == nullptr ||
+            pair.second.procedure_id < selected->procedure_id) {
+            selected = &pair.second;
+        }
     }
 
-    return nullptr;
+    return selected;
+}
+
+const FallbackProcedure* CascadingSensorFailureProcedures::getProcedureForFailure(
+    CriticalSensorType sensor_type,
+    const std::vector<SensorFailureState>& failed_sensors) const {
+
+    std::vector<SensorId> failed_ids;
+    failed_ids.reserve(failed_sensors.size());
+    for (const auto& failure : failed_sensors) {
+        if (failure.is_failed) {
+            failed_ids.push_back(failure.sensor_role);
+        }
+    }
+
+    std::vector<SensorId> sorted_failed_ids = failed_ids;
+    std::sort(sorted_failed_ids.begin(), sorted_failed_ids.end());
+
+    const FallbackProcedure* selected_specific = nullptr;
+    const FallbackProcedure* selected_generic = nullptr;
+    for (const auto& pair : procedures_) {
+        const auto& pattern = pair.second.trigger_pattern;
+        if (pattern.sensor_type != sensor_type) {
+            continue;
+        }
+
+        std::vector<SensorId> sorted_pattern_sensors = pattern.failed_sensors;
+        std::sort(sorted_pattern_sensors.begin(), sorted_pattern_sensors.end());
+        if (sorted_pattern_sensors != sorted_failed_ids) {
+            continue;
+        }
+
+        if (!pattern.required_failure_mode.has_value()) {
+            if (selected_generic == nullptr ||
+                pair.second.procedure_id < selected_generic->procedure_id) {
+                selected_generic = &pair.second;
+            }
+            continue;
+        }
+
+        bool mode_matches = true;
+        for (const auto& failure : failed_sensors) {
+            if (failure.is_failed &&
+                failure.failure_mode != pattern.required_failure_mode.value()) {
+                mode_matches = false;
+                break;
+            }
+        }
+
+        if (mode_matches &&
+            (selected_specific == nullptr ||
+             pair.second.procedure_id < selected_specific->procedure_id)) {
+            selected_specific = &pair.second;
+        }
+    }
+
+    return selected_specific != nullptr ? selected_specific : selected_generic;
 }
 
 std::vector<FallbackProcedure> CascadingSensorFailureProcedures::getProceduresForSensorType(
@@ -1277,6 +1350,8 @@ FallbackProcedure AirspeedCascadingFailureProcedureBuilder::buildFrozenPitotCond
     proc.trigger_pattern.sensor_type = CriticalSensorType::AIRSPEED;
     proc.trigger_pattern.failed_sensors = {SensorId::PRIMARY, SensorId::SECONDARY};
     proc.trigger_pattern.pattern_id = "IAS-FROZEN";
+    proc.trigger_pattern.required_failure_mode =
+        SensorFallbackManager::FailureMode::FROZEN_VALUE;
     proc.trigger_pattern.description =
         "Primary and secondary pitot tubes frozen (icing condition)";
 

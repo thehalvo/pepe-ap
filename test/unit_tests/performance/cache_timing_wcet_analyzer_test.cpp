@@ -18,8 +18,8 @@ protected:
         l1d.associativity = 4;
         l1d.replacement_policy = CacheReplacementPolicy::LRU;
         l1d.write_policy = CacheWritePolicy::WRITE_THROUGH;
-        l1d.hit_latency = std::chrono::nanoseconds{2};
-        l1d.miss_latency = std::chrono::nanoseconds{20};
+        l1d.hit_latency = std::chrono::microseconds{1};
+        l1d.miss_latency = std::chrono::microseconds{1};
         l1d.is_inclusive = false;
         l1d.is_write_allocate = true;
         cache_hierarchy_.push_back(l1d);
@@ -31,8 +31,8 @@ protected:
         l1i.associativity = 4;
         l1i.replacement_policy = CacheReplacementPolicy::LRU;
         l1i.write_policy = CacheWritePolicy::WRITE_THROUGH;
-        l1i.hit_latency = std::chrono::nanoseconds{2};
-        l1i.miss_latency = std::chrono::nanoseconds{20};
+        l1i.hit_latency = std::chrono::microseconds{1};
+        l1i.miss_latency = std::chrono::microseconds{1};
         l1i.is_inclusive = false;
         l1i.is_write_allocate = false;
         cache_hierarchy_.push_back(l1i);
@@ -44,8 +44,8 @@ protected:
         l2.associativity = 8;
         l2.replacement_policy = CacheReplacementPolicy::LRU;
         l2.write_policy = CacheWritePolicy::WRITE_BACK;
-        l2.hit_latency = std::chrono::nanoseconds{10};
-        l2.miss_latency = std::chrono::nanoseconds{100};
+        l2.hit_latency = std::chrono::microseconds{1};
+        l2.miss_latency = std::chrono::microseconds{10};
         l2.is_inclusive = true;
         l2.is_write_allocate = true;
         cache_hierarchy_.push_back(l2);

@@ -77,6 +77,21 @@ struct ForceCalibrationPoint {
           modulation_amplitude(0.0),
           modulation_frequency(0.0),
           max_force_limit(1.0) {}
+
+    ForceCalibrationPoint(double base_force_value,
+                          double force_gradient_value,
+                          double initial_force_ratio_value,
+                          double ramp_time_sec_value,
+                          double modulation_amplitude_value,
+                          double modulation_frequency_value,
+                          double max_force_limit_value)
+        : base_force(base_force_value),
+          force_gradient(force_gradient_value),
+          initial_force_ratio(initial_force_ratio_value),
+          ramp_time_sec(ramp_time_sec_value),
+          modulation_amplitude(modulation_amplitude_value),
+          modulation_frequency(modulation_frequency_value),
+          max_force_limit(max_force_limit_value) {}
 };
 
 /**
@@ -281,6 +296,7 @@ private:
             double min_ramp_time;          // Minimum ramp time
         } safety_limits;
     } calibration_tables_;
+    mutable bool calibration_violation_logged_{false};
 
     /**
      * @brief Initialize default calibration tables
@@ -308,6 +324,8 @@ private:
      * @brief Calculate AoA margin factor for force scaling
      */
     double calculateAoAMarginFactor(double aoa_margin_deg, double protection_margin_deg) const;
+
+    bool validatePhaseSchedule(const ForceCalibrationPoint& calibration) const;
 
     /**
      * @brief Determine current flight phase from conditions

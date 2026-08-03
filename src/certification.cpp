@@ -1162,4 +1162,16 @@ std::string getCurrentDateTime() {
 }
 
 } // namespace certification
+
+std::string developmentAssuranceLevelToString(DesignAssuranceLevel dal) {
+    switch (dal) {
+        case DesignAssuranceLevel::DAL_A: return "DAL A";
+        case DesignAssuranceLevel::DAL_B: return "DAL B";
+        case DesignAssuranceLevel::DAL_C: return "DAL C";
+        case DesignAssuranceLevel::DAL_D: return "DAL D";
+        case DesignAssuranceLevel::DAL_E: return "DAL E";
+        default: return "UNKNOWN";
+    }
+}
+
 } // namespace ap

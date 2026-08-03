@@ -670,6 +670,10 @@ StatusCode SoftwareAccomplishmentSummaryGenerator::approveDeviation(
 SASStatistics SoftwareAccomplishmentSummaryGenerator::calculateStatistics() const {
     std::lock_guard<std::mutex> lock(pImpl_->mutex_);
 
+    return calculateStatisticsUnlocked();
+}
+
+SASStatistics SoftwareAccomplishmentSummaryGenerator::calculateStatisticsUnlocked() const {
     SASStatistics stats = {};
     stats.generated_at = std::chrono::system_clock::now();
 
@@ -749,12 +753,16 @@ SASStatistics SoftwareAccomplishmentSummaryGenerator::calculateStatistics() cons
 SASComplianceResult SoftwareAccomplishmentSummaryGenerator::assessCompliance() const {
     std::lock_guard<std::mutex> lock(pImpl_->mutex_);
 
+    return assessComplianceUnlocked();
+}
+
+SASComplianceResult SoftwareAccomplishmentSummaryGenerator::assessComplianceUnlocked() const {
     SASComplianceResult result;
     result.assessment_date = pImpl_->getCurrentTimestamp();
     result.assessor_name = pImpl_->der_name_;
     result.assessor_organization = pImpl_->der_organization_;
 
-    auto stats = calculateStatistics();
+    auto stats = calculateStatisticsUnlocked();
 
     // Calculate compliance percentage
     size_t effective_satisfied = stats.satisfied_objectives + stats.alternative_means;
@@ -835,7 +843,7 @@ bool SoftwareAccomplishmentSummaryGenerator::validateCertificationReadiness() co
 }
 
 std::vector<std::string> SoftwareAccomplishmentSummaryGenerator::getUnsatisfiedObjectives() const {
-    auto compliance = assessCompliance();
+    auto compliance = assessComplianceUnlocked();
     return compliance.unsatisfied_objectives;
 }
 
@@ -1243,10 +1251,10 @@ std::string SoftwareAccomplishmentSummaryGenerator::generateHTMLSummary() const 
 
     // Section 4: Compliance Assessment
     html << "<h2 id=\"section4\">4. Compliance Assessment</h2>\n";
-    auto compliance = assessCompliance();
+    auto compliance = assessComplianceUnlocked();
     html << generateComplianceStatementHTML(compliance);
 
-    auto stats = calculateStatistics();
+    auto stats = calculateStatisticsUnlocked();
     html << "<h3>4.1 Compliance Statistics</h3>\n";
     html << generateStatisticsHTML(stats);
 
@@ -1338,8 +1346,8 @@ std::string SoftwareAccomplishmentSummaryGenerator::generateHTMLSummary() const 
 
 std::string SoftwareAccomplishmentSummaryGenerator::generateXMLSummary() const {
     std::stringstream xml;
-    auto stats = calculateStatistics();
-    auto compliance = assessCompliance();
+    auto stats = calculateStatisticsUnlocked();
+    auto compliance = assessComplianceUnlocked();
 
     xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
     xml << "<SoftwareAccomplishmentSummary xmlns=\"urn:do178c:sas\">\n";
@@ -1425,8 +1433,8 @@ std::string SoftwareAccomplishmentSummaryGenerator::generateXMLSummary() const {
 
 std::string SoftwareAccomplishmentSummaryGenerator::generateJSONSummary() const {
     std::stringstream json;
-    auto stats = calculateStatistics();
-    auto compliance = assessCompliance();
+    auto stats = calculateStatisticsUnlocked();
+    auto compliance = assessComplianceUnlocked();
 
     json << "{\n";
     json << "  \"documentInfo\": {\n";
@@ -1540,8 +1548,8 @@ StatusCode SoftwareAccomplishmentSummaryGenerator::generateExecutiveSummary(
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    auto stats = calculateStatistics();
-    auto compliance = assessCompliance();
+    auto stats = calculateStatisticsUnlocked();
+    auto compliance = assessComplianceUnlocked();
 
     std::stringstream html;
     html << generateHTMLHeader("Software Accomplishment Summary - Executive Summary");
@@ -1898,6 +1906,11 @@ std::vector<ComplianceDeviation> SoftwareAccomplishmentSummaryGenerator::getAllD
 
 const SASGeneratorConfig& SoftwareAccomplishmentSummaryGenerator::getConfig() const {
     return pImpl_->config_;
+}
+
+std::optional<double> SoftwareAccomplishmentSummaryGenerator::getCustomSectionCompleteness(
+    SASRequiredSection) const {
+    return std::nullopt;
 }
 
 void SoftwareAccomplishmentSummaryGenerator::setDER(
@@ -2424,6 +2437,11 @@ double SASFormatValidator::checkSectionCompleteness(
     const SoftwareAccomplishmentSummaryGenerator& sas_generator,
     SASRequiredSection section) const {
 
+    const auto custom_completeness = sas_generator.getCustomSectionCompleteness(section);
+    if (custom_completeness.has_value()) {
+        return std::max(0.0, std::min(1.0, custom_completeness.value()));
+    }
+
     switch (section) {
         case SASRequiredSection::SYSTEM_OVERVIEW: {
             auto config = sas_generator.getConfig();
@@ -2822,6 +2840,14 @@ SASTableA10CompliantGenerator::SASTableA10CompliantGenerator()
       validator_(std::make_unique<SASFormatValidator>()) {}
 
 SASTableA10CompliantGenerator::~SASTableA10CompliantGenerator() = default;
+
+StatusCode SASTableA10CompliantGenerator::initialize(const SASGeneratorConfig& config) {
+    const StatusCode status = SoftwareAccomplishmentSummaryGenerator::initialize(config);
+    if (status == StatusCode::SUCCESS) {
+        validator_->initialize(config.dal_level);
+    }
+    return status;
+}
 
 void SASTableA10CompliantGenerator::setVerificationSummary(
     size_t test_procedures_count,
@@ -3331,6 +3357,32 @@ StatusCode SASTableA10CompliantGenerator::generateTableA10CompliantSAS(
 SASFormatValidationResult SASTableA10CompliantGenerator::validateTableA10Compliance() const {
     validator_->initialize(getConfig().dal_level);
     return validator_->validateFormat(*this);
+}
+
+std::optional<double> SASTableA10CompliantGenerator::getCustomSectionCompleteness(
+    SASRequiredSection section) const {
+    if (section != SASRequiredSection::SOFTWARE_VERIFICATION_SUMMARY) {
+        return std::nullopt;
+    }
+
+    size_t populated_elements = 0;
+    if (tableA10Data_->test_procedures_count > 0) {
+        ++populated_elements;
+    }
+    if (tableA10Data_->test_cases_executed > 0) {
+        ++populated_elements;
+    }
+    if (tableA10Data_->test_cases_passed <= tableA10Data_->test_cases_executed) {
+        ++populated_elements;
+    }
+    if (tableA10Data_->requirements_tested > 0) {
+        ++populated_elements;
+    }
+    if (!tableA10Data_->coverage_summary.empty()) {
+        ++populated_elements;
+    }
+
+    return static_cast<double>(populated_elements) / 5.0;
 }
 
 const SASFormatValidator& SASTableA10CompliantGenerator::getValidator() const {

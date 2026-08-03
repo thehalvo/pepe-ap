@@ -139,7 +139,7 @@ PitchCoordinationResult FEPPitchCoordinator::coordinatePitchProtection(
     const ProtectionStates& protection_states,
     double requested_pitch_command) {
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     auto start_time = std::chrono::steady_clock::now();
     total_coordination_cycles_++;
@@ -252,6 +252,7 @@ PitchCoordinationResult FEPPitchCoordinator::coordinatePitchProtection(
     current_status_.current_pitch_limit = coordinated_limit;
     current_status_.time_in_protection = time_in_coordination_;
 
+    lock.unlock();
     notifyStatusChange();
 
     return result;
@@ -433,6 +434,10 @@ void FEPPitchCoordinator::setProtectionPriority(PitchProtectionType type, int pr
 
 int FEPPitchCoordinator::getProtectionPriority(PitchProtectionType type) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return getProtectionPriorityUnlocked(type);
+}
+
+int FEPPitchCoordinator::getProtectionPriorityUnlocked(PitchProtectionType type) const {
     auto it = protection_priorities_.find(type);
     if (it != protection_priorities_.end()) {
         return it->second;
@@ -455,6 +460,10 @@ void FEPPitchCoordinator::setProtectionTypeEnabled(PitchProtectionType type, boo
 
 bool FEPPitchCoordinator::isProtectionTypeEnabled(PitchProtectionType type) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return isProtectionTypeEnabledUnlocked(type);
+}
+
+bool FEPPitchCoordinator::isProtectionTypeEnabledUnlocked(PitchProtectionType type) const {
     auto it = protection_type_enabled_.find(type);
     if (it != protection_type_enabled_.end()) {
         return it->second;
@@ -654,11 +663,11 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
     std::vector<ActivePitchProtection> active;
 
     if (protection_states.stall_protection_active &&
-        isProtectionTypeEnabled(PitchProtectionType::STALL)) {
+        isProtectionTypeEnabledUnlocked(PitchProtectionType::STALL)) {
         ActivePitchProtection ap;
         ap.type = PitchProtectionType::STALL;
         ap.activation_level = calculateStallActivationLevel(state);
-        ap.priority = getProtectionPriority(PitchProtectionType::STALL);
+        ap.priority = getProtectionPriorityUnlocked(PitchProtectionType::STALL);
         ap.commanded_limit = calculateStallPitchLimit(
             state, aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack);
         ap.reason = "AoA approaching critical limit";
@@ -666,22 +675,22 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
     }
 
     if (protection_states.overspeed_protection_active &&
-        isProtectionTypeEnabled(PitchProtectionType::OVERSPEED)) {
+        isProtectionTypeEnabledUnlocked(PitchProtectionType::OVERSPEED)) {
         ActivePitchProtection ap;
         ap.type = PitchProtectionType::OVERSPEED;
         ap.activation_level = calculateOverspeedActivationLevel(state);
-        ap.priority = getProtectionPriority(PitchProtectionType::OVERSPEED);
+        ap.priority = getProtectionPriorityUnlocked(PitchProtectionType::OVERSPEED);
         ap.commanded_limit = calculateOverspeedPitchLimit(state, aircraft_config_.envelope_limits.max_operating_speed - state.airspeed);
         ap.reason = "Airspeed approaching VMO";
         active.push_back(ap);
     }
 
     if (protection_states.load_factor_protection_active &&
-        isProtectionTypeEnabled(PitchProtectionType::LOAD_FACTOR)) {
+        isProtectionTypeEnabledUnlocked(PitchProtectionType::LOAD_FACTOR)) {
         ActivePitchProtection ap;
         ap.type = PitchProtectionType::LOAD_FACTOR;
         ap.activation_level = calculateLoadFactorActivationLevel(state);
-        ap.priority = getProtectionPriority(PitchProtectionType::LOAD_FACTOR);
+        ap.priority = getProtectionPriorityUnlocked(PitchProtectionType::LOAD_FACTOR);
         double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
         ap.commanded_limit = calculateLoadFactorPitchLimit(state, g_margin);
         ap.reason = "Load factor approaching limit";
@@ -690,11 +699,11 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
 
     double pitch_activation = calculatePitchAttitudeActivationLevel(state);
     if (pitch_activation > 0.0 &&
-        isProtectionTypeEnabled(PitchProtectionType::PITCH_ATTITUDE)) {
+        isProtectionTypeEnabledUnlocked(PitchProtectionType::PITCH_ATTITUDE)) {
         ActivePitchProtection ap;
         ap.type = PitchProtectionType::PITCH_ATTITUDE;
         ap.activation_level = pitch_activation;
-        ap.priority = getProtectionPriority(PitchProtectionType::PITCH_ATTITUDE);
+        ap.priority = getProtectionPriorityUnlocked(PitchProtectionType::PITCH_ATTITUDE);
         double pitch_margin = max_pitch_up_deg_ - state.attitude.pitch;
         ap.commanded_limit = max_pitch_rate_deg_sec_ * (pitch_margin / pitch_margin_deg_);
         ap.commanded_limit = std::max(ap.commanded_limit, 1.0);
@@ -704,11 +713,11 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
 
     double aoa_activation = calculateAoAActivationLevel(state);
     if (aoa_activation > 0.0 &&
-        isProtectionTypeEnabled(PitchProtectionType::ANGLE_OF_ATTACK)) {
+        isProtectionTypeEnabledUnlocked(PitchProtectionType::ANGLE_OF_ATTACK)) {
         ActivePitchProtection ap;
         ap.type = PitchProtectionType::ANGLE_OF_ATTACK;
         ap.activation_level = aoa_activation;
-        ap.priority = getProtectionPriority(PitchProtectionType::ANGLE_OF_ATTACK);
+        ap.priority = getProtectionPriorityUnlocked(PitchProtectionType::ANGLE_OF_ATTACK);
         double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
         ap.commanded_limit = calculateStallPitchLimit(state, aoa_margin);
         ap.reason = "AoA protection engaged";
@@ -1042,8 +1051,16 @@ void FEPPitchCoordinator::addToHistory(const PitchCoordinationResult& result) {
 }
 
 void FEPPitchCoordinator::notifyStatusChange() {
-    for (const auto& callback : status_callbacks_) {
-        callback(current_status_);
+    std::vector<std::function<void(const CoordinatorStatus&)>> callbacks;
+    CoordinatorStatus status;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        callbacks = status_callbacks_;
+        status = current_status_;
+    }
+
+    for (const auto& callback : callbacks) {
+        callback(status);
     }
 }
 

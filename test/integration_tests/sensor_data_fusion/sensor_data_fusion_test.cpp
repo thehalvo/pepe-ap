@@ -229,6 +229,9 @@ protected:
         ASSERT_EQ(backup_air_data_->initialize(), StatusCode::OK);
         ASSERT_EQ(primary_inertial_->initialize(), StatusCode::OK);
         ASSERT_EQ(backup_inertial_->initialize(), StatusCode::OK);
+
+        primary_air_data_ptr_ = primary_air_data_.get();
+        backup_air_data_ptr_ = backup_air_data_.get();
         
         // Create a Kalman filter for data fusion
         kalman_filter_ = std::make_unique<KalmanFilter>();
@@ -276,6 +279,8 @@ protected:
 
     std::unique_ptr<MockAirDataSensor> primary_air_data_;
     std::unique_ptr<MockAirDataSensor> backup_air_data_;
+    MockAirDataSensor* primary_air_data_ptr_ = nullptr;
+    MockAirDataSensor* backup_air_data_ptr_ = nullptr;
     std::unique_ptr<MockInertialSensor> primary_inertial_;
     std::unique_ptr<MockInertialSensor> backup_inertial_;
     std::unique_ptr<KalmanFilter> kalman_filter_;
@@ -473,11 +478,11 @@ TEST_F(SensorDataFusionIntegrationTest, SensorFailureDetection) {
     EXPECT_TRUE(data_fusion->isValid());
     
     // Now simulate failure of ALL air data sensors
-    addStubAirDataSensor(false);
-    addStubAirDataSensor(false);
-    
+    primary_air_data_ptr_->setValid(false);
+    backup_air_data_ptr_->setValid(false);
+
     // Update again
-    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    ASSERT_EQ(sensor_interface->update(), StatusCode::ERROR_SENSOR_FAILURE);
     
     // Get updated sensor data
     updated_data = sensor_interface->getSensorData();

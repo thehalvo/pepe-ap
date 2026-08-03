@@ -12,16 +12,13 @@ protected:
     void SetUp() override {
         // Create test aircraft configuration
         config_.mtow_lbs = 180000.0;
-        config_.mzfw_lbs = 150000.0;
-        config_.mlw_lbs = 165000.0;
-        config_.mac_feet = 25.0;
+        config_.mean_aerodynamic_chord_m = 7.62;
         config_.num_engines = 2;
 
         // Set stall parameters
         config_.stall_params.base_stall_aoa_deg = 14.0;
         config_.stall_params.warning_margin_deg = 3.0;
         config_.stall_params.protection_margin_deg = 2.0;
-        config_.stall_params.pusher_margin_deg = 1.0;
 
         // Create calibration system
         calibration_ = createForceCalibration(config_);
@@ -445,15 +442,12 @@ class StickPusherForceCalibrationFileParsingTest : public ::testing::Test {
 protected:
     void SetUp() override {
         config_.mtow_lbs = 180000.0;
-        config_.mzfw_lbs = 150000.0;
-        config_.mlw_lbs = 165000.0;
-        config_.mac_feet = 25.0;
+        config_.mean_aerodynamic_chord_m = 7.62;
         config_.num_engines = 2;
 
         config_.stall_params.base_stall_aoa_deg = 14.0;
         config_.stall_params.warning_margin_deg = 3.0;
         config_.stall_params.protection_margin_deg = 2.0;
-        config_.stall_params.pusher_margin_deg = 1.0;
 
         test_dir_ = "/tmp/stick_pusher_calibration_test";
         std::filesystem::create_directories(test_dir_);
@@ -782,9 +776,7 @@ class StickPusherPhaseDetectionTest : public ::testing::Test {
 protected:
     void SetUp() override {
         config_.mtow_lbs = 180000.0;
-        config_.mzfw_lbs = 150000.0;
-        config_.mlw_lbs = 165000.0;
-        config_.mac_feet = 25.0;
+        config_.mean_aerodynamic_chord_m = 7.62;
         config_.num_engines = 2;
         config_.stall_params.base_stall_aoa_deg = 14.0;
 

@@ -6,6 +6,7 @@
 #include <regex>
 #include <iomanip>
 #include <ctime>
+#include <cctype>
 
 namespace ap {
 namespace cm {
@@ -890,15 +891,36 @@ certification::RequirementRecord CMRequirementConverter::toRTMRecord(
 certification::DesignAssuranceLevel CMRequirementConverter::parseDAL(
     const std::string& dal_string) {
 
-    if (dal_string.find('A') != std::string::npos || dal_string.find('a') != std::string::npos) {
-        return certification::DesignAssuranceLevel::DAL_A;
-    } else if (dal_string.find('B') != std::string::npos || dal_string.find('b') != std::string::npos) {
-        return certification::DesignAssuranceLevel::DAL_B;
-    } else if (dal_string.find('C') != std::string::npos || dal_string.find('c') != std::string::npos) {
-        return certification::DesignAssuranceLevel::DAL_C;
-    } else if (dal_string.find('D') != std::string::npos || dal_string.find('d') != std::string::npos) {
-        return certification::DesignAssuranceLevel::DAL_D;
+    std::string normalized;
+    normalized.reserve(dal_string.size());
+    for (unsigned char character : dal_string) {
+        if (std::isalpha(character) != 0) {
+            normalized.push_back(static_cast<char>(std::toupper(character)));
+        } else {
+            normalized.push_back(' ');
+        }
     }
+
+    std::istringstream tokens(normalized);
+    std::string token;
+    while (tokens >> token) {
+        if (token == "A") {
+            return certification::DesignAssuranceLevel::DAL_A;
+        }
+        if (token == "B") {
+            return certification::DesignAssuranceLevel::DAL_B;
+        }
+        if (token == "C") {
+            return certification::DesignAssuranceLevel::DAL_C;
+        }
+        if (token == "D") {
+            return certification::DesignAssuranceLevel::DAL_D;
+        }
+        if (token == "E") {
+            return certification::DesignAssuranceLevel::DAL_E;
+        }
+    }
+
     return certification::DesignAssuranceLevel::DAL_E;
 }
 
@@ -2550,4 +2572,3 @@ bool CMCertificationEvidenceGenerator::exportEvidencePackage(
 
 } // namespace cm
 } // namespace ap
-

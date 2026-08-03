@@ -23,7 +23,7 @@ class SPSFEPCoordinationVerificationTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Create test configuration
-        config_ = createTestAircraftConfiguration();
+        config_ = TestUtils::createTestAircraftConfiguration();
 
         // Create SPS instance
         sps_ = createSPS(config_);
@@ -63,7 +63,6 @@ protected:
         normal_state_.angle_of_attack = 5.0;
         normal_state_.attitude.roll = 0.0;
         normal_state_.attitude.pitch = 2.5;
-        normal_state_.timestamp_ms = getCurrentTimeMs();
 
         // Approaching stall state
         stall_state_ = normal_state_;
@@ -130,8 +129,12 @@ TEST_F(SPSFEPCoordinationVerificationTest, CommandConflictDetection) {
     conflict_state.angle_of_attack = 15.0;   // High AoA (SPS wants nose down)
     conflict_state.airspeed = 350.0;         // Overspeed (FEP wants nose up)
 
+    auto standard_fep = dynamic_cast<StandardFEP*>(fep_.get());
+    ASSERT_NE(standard_fep, nullptr);
+    standard_fep->setLimit(LimitType::MAX_AOA, 18.0, 20.0);
+
     ControlCommands input_commands;
-    input_commands.elevator = 0.5;  // Pilot pulling up
+    input_commands.elevator = -0.5;  // Pilot pulling up
 
     // Update both systems
     ASSERT_EQ(sps_->update(conflict_state), StatusCode::OK);
@@ -333,7 +336,7 @@ TEST_F(SPSFEPCoordinationVerificationTest, CombinedThreatCoordination) {
         << "FEP should be active with multiple threats";
 
     ControlCommands dangerous_commands;
-    dangerous_commands.elevator = 0.7;   // Strong pull-up
+    dangerous_commands.elevator = -0.7;  // Strong nose up input
     dangerous_commands.aileron = 0.4;    // Additional bank
 
     ASSERT_EQ(verifier_->verifyCoordinationCycle(combined_threat_state_,
@@ -345,7 +348,7 @@ TEST_F(SPSFEPCoordinationVerificationTest, CombinedThreatCoordination) {
     ControlCommands final_protected = sps_->protectCommands(fep_protected);
 
     // Verify protection was applied
-    EXPECT_LT(final_protected.elevator, dangerous_commands.elevator)
+    EXPECT_GT(final_protected.elevator, dangerous_commands.elevator)
         << "Elevator should be limited";
     EXPECT_LT(std::abs(final_protected.aileron), std::abs(dangerous_commands.aileron))
         << "Aileron should be limited";

@@ -83,6 +83,9 @@ ap::StatusCode MCPFaultHandler::initialize() {
     fault_status_.power.supply_voltage_v = 5.0;
     fault_status_.power.total_current_ma = 0.0;
     fault_status_.power.power_stable = true;
+    fault_status_.power.min_operating_voltage = config_.min_voltage_v;
+    fault_status_.power.max_operating_voltage = config_.max_voltage_v;
+    fault_status_.power.max_current_ma = config_.max_current_ma;
 
     // Set initial operational status
     fault_status_.mcp_operational = true;
@@ -320,7 +323,10 @@ void MCPFaultHandler::updateButtonState(uint8_t button_id, bool pressed,
             timestamp - button.state_change_time);
 
         // Check for debounce (contact bounce)
-        if (static_cast<uint32_t>(time_since_last_change.count()) < config_.button_debounce_window_ms) {
+        if (button.state_observed &&
+            time_since_last_change.count() >= 0 &&
+            static_cast<uint32_t>(time_since_last_change.count()) <
+                config_.button_debounce_window_ms) {
             button.bounce_count++;
 
             // Excessive bouncing indicates hardware issue
@@ -348,6 +354,11 @@ void MCPFaultHandler::updateButtonState(uint8_t button_id, bool pressed,
         }
 
         button.current_state = pressed;
+        button.state_observed = true;
+    }
+
+    if (!button.state_observed) {
+        button.state_observed = true;
     }
 
     button.last_activity_time = timestamp;
@@ -373,16 +384,15 @@ std::vector<uint8_t> MCPFaultHandler::checkForStuckButtons() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     std::vector<uint8_t> stuck_buttons;
-    auto now = std::chrono::steady_clock::now();
-
     for (auto& pair : fault_status_.button_states) {
         MCPButtonHardwareState& button = pair.second;
 
         // Check if button has been in same state too long
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - button.state_change_time);
+        const uint32_t duration_ms = button.current_state
+            ? button.press_duration_ms
+            : button.release_duration_ms;
 
-        if (static_cast<uint32_t>(duration.count()) > config_.stuck_button_threshold_ms) {
+        if (duration_ms > config_.stuck_button_threshold_ms) {
             if (button.current_state) {
                 // Button stuck pressed
                 button.is_stuck = true;
@@ -572,10 +582,20 @@ void MCPFaultHandler::updatePowerMeasurements(double supply_voltage_v, double to
     // Check for power faults
     MCPFaultType detected = detectPowerFault();
     if (detected != MCPFaultType::NONE) {
+        const bool new_fault = !power.has_fault || power.active_fault != detected;
         power.has_fault = true;
         power.active_fault = detected;
         power.fault_onset_time = now;
+        power.power_stable = false;
+        if (new_fault) {
+            recordFault(detected, "MCP power fault detected");
+        }
+    } else {
+        power.has_fault = false;
+        power.active_fault = MCPFaultType::NONE;
     }
+
+    updateFaultStatus();
 }
 
 void MCPFaultHandler::updateDetailedPowerMeasurements(double supply_v, double ref_v,
@@ -597,9 +617,19 @@ void MCPFaultHandler::updateDetailedPowerMeasurements(double supply_v, double re
     // Detect faults
     MCPFaultType detected = detectPowerFault();
     if (detected != MCPFaultType::NONE) {
+        const bool new_fault = !power.has_fault || power.active_fault != detected;
         power.has_fault = true;
         power.active_fault = detected;
+        power.power_stable = false;
+        if (new_fault) {
+            recordFault(detected, "MCP power fault detected");
+        }
+    } else {
+        power.has_fault = false;
+        power.active_fault = MCPFaultType::NONE;
     }
+
+    updateFaultStatus();
 }
 
 MCPPowerStatus MCPFaultHandler::getPowerStatus() const {
@@ -618,7 +648,7 @@ bool MCPFaultHandler::isPowerHealthy() const {
 
 ap::StatusCode MCPFaultHandler::update(double dt) {
     (void)dt;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     if (!initialized_) {
         return ap::StatusCode::ERROR_NOT_INITIALIZED;
@@ -640,15 +670,19 @@ ap::StatusCode MCPFaultHandler::update(double dt) {
     }
 
     // Run CBIT if active and interval elapsed
+    bool run_cbit = false;
     if (cbit_active_) {
         auto cbit_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             now - last_cbit_time_);
         if (static_cast<uint32_t>(cbit_elapsed.count()) >= config_.cbit_interval_ms) {
-            // Release lock temporarily for CBIT execution
-            mutex_.unlock();
-            executeCBITCycle();
-            mutex_.lock();
+            run_cbit = true;
         }
+    }
+
+    if (run_cbit) {
+        lock.unlock();
+        executeCBITCycle();
+        lock.lock();
     }
 
     // Update overall fault status
@@ -1012,12 +1046,11 @@ std::string MCPFaultHandler::getFaultSeverityName(MCPFaultSeverity severity) {
 // =========================================================================
 
 MCPFaultType MCPFaultHandler::detectStuckButton(MCPButtonHardwareState& button_state) {
-    auto now = std::chrono::steady_clock::now();
+    const uint32_t duration_ms = button_state.current_state
+        ? button_state.press_duration_ms
+        : button_state.release_duration_ms;
 
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - button_state.state_change_time);
-
-    if (static_cast<uint32_t>(duration.count()) > config_.stuck_button_threshold_ms) {
+    if (duration_ms > config_.stuck_button_threshold_ms) {
         if (button_state.current_state) {
             button_state.is_stuck = true;
             button_state.has_hardware_fault = true;
@@ -1228,14 +1261,23 @@ MCPBITResult MCPFaultHandler::executeCommunicationTest() {
 
     const MCPCommunicationStatus& comm = fault_status_.communication;
 
-    bool passed = comm.link_active && comm.watchdog_healthy && !comm.has_fault;
+    const bool link_startup_state = !comm.link_active &&
+                                    comm.messages_received == 0 &&
+                                    !comm.data_valid &&
+                                    comm.crc_errors == 0 &&
+                                    comm.framing_errors == 0 &&
+                                    comm.overrun_errors == 0;
+    const bool passed = comm.watchdog_healthy && !comm.has_fault &&
+                        (comm.link_active || link_startup_state);
 
     auto end = std::chrono::steady_clock::now();
     result.execution_time_us = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
 
     result.passed = passed;
-    result.confidence = passed ? calculateCommunicationQuality() : 0.0;
+    result.confidence = passed
+        ? (comm.link_active ? calculateCommunicationQuality() : 0.95)
+        : 0.0;
     result.test_metrics["link_active"] = comm.link_active ? 1.0 : 0.0;
     result.test_metrics["watchdog_healthy"] = comm.watchdog_healthy ? 1.0 : 0.0;
     result.test_metrics["crc_errors"] = static_cast<double>(comm.crc_errors);
@@ -1244,7 +1286,11 @@ MCPBITResult MCPFaultHandler::executeCommunicationTest() {
     if (!passed) {
         result.detected_fault = comm.active_fault;
         if (result.detected_fault == MCPFaultType::NONE) {
-            result.detected_fault = MCPFaultType::COMMUNICATION_TIMEOUT;
+            if (comm.crc_errors > 0) {
+                result.detected_fault = MCPFaultType::COMMUNICATION_CRC_ERROR;
+            } else {
+                result.detected_fault = MCPFaultType::COMMUNICATION_TIMEOUT;
+            }
         }
         result.failure_description = "Communication test failed: " +
                                     getFaultTypeName(result.detected_fault);

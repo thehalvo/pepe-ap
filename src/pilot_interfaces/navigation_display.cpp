@@ -6,6 +6,41 @@
 
 namespace pilot_interfaces {
 
+namespace {
+
+Waypoint toDisplayWaypoint(const ap::Waypoint& source) {
+    Waypoint waypoint{};
+    waypoint.identifier = source.identifier;
+    waypoint.latitude = source.position.latitude_degrees;
+    waypoint.longitude = source.position.longitude_degrees;
+    waypoint.altitude = static_cast<float>(source.position.altitude_msl);
+    waypoint.type = std::to_string(static_cast<int>(source.type));
+    waypoint.distance_nm = static_cast<float>(source.distance_nm);
+    return waypoint;
+}
+
+ap::Waypoint toFMSWaypoint(const Waypoint& source) {
+    ap::Waypoint waypoint{};
+    waypoint.identifier = source.identifier;
+    waypoint.position = ap::Position(source.latitude, source.longitude, source.altitude);
+    waypoint.type = ap::WaypointType::USER_DEFINED;
+    waypoint.leg_type = ap::LegType::DIRECT_TO_FIX;
+    waypoint.distance_nm = source.distance_nm;
+    return waypoint;
+}
+
+void projectRelativePosition(double latitude, double longitude, double range_nm,
+                             double bearing_deg, double& projected_latitude,
+                             double& projected_longitude) {
+    const double bearing_rad = bearing_deg * M_PI / 180.0;
+    projected_latitude = latitude + range_nm * std::cos(bearing_rad) / 60.0;
+    const double longitude_scale = std::max(0.01, std::cos(latitude * M_PI / 180.0));
+    projected_longitude = longitude + range_nm * std::sin(bearing_rad) /
+                                      (60.0 * longitude_scale);
+}
+
+} // namespace
+
 NavigationDisplay::NavigationDisplay() {
     // Initialize symbol visibility defaults
     symbol_visibility_[NDSymbology::AIRCRAFT_SYMBOL] = true;
@@ -42,7 +77,7 @@ NavigationDisplay::NavigationDisplay() {
 }
 
 void NavigationDisplay::initialize(FMSInterface* fms,
-                                 NavigationDatabase* nav_db,
+                                 NavigationDatabaseManager* nav_db,
                                  TCASInterface* tcas,
                                  WeatherRadarInterface* weather_radar) {
     fms_ = fms;
@@ -90,6 +125,7 @@ bool NavigationDisplay::isSymbolVisible(NDSymbology symbol) const {
 }
 
 void NavigationDisplay::update(double dt) {
+    (void)dt;
     if (test_pattern_active_) {
         return; // Don't update data during test pattern
     }
@@ -205,8 +241,13 @@ void NavigationDisplay::removeModifiedWaypoint(size_t index) {
 
 void NavigationDisplay::acceptModifiedPlan() {
     if (display_data_.modified_plan.active && fms_) {
-        // Send modified plan to FMS
-        fms_->loadFlightPlan(display_data_.modified_plan.waypoints);
+        ap::FlightPlan flight_plan = fms_->getActiveFlightPlan();
+        flight_plan.waypoints.clear();
+        for (const auto& waypoint : display_data_.modified_plan.waypoints) {
+            flight_plan.waypoints.push_back(toFMSWaypoint(waypoint));
+        }
+        flight_plan.modification_time = std::chrono::steady_clock::now();
+        fms_->loadFlightPlan(flight_plan);
         display_data_.modified_plan.active = false;
         display_data_.modified_plan.waypoints.clear();
     }
@@ -274,23 +315,10 @@ std::string NavigationDisplay::getRangeString(NDRange range) {
 
 void NavigationDisplay::updateMapData() {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    
-    // Update aircraft position and orientation
+
     if (fms_) {
-        FMSState fms_state = fms_->getState();
-        display_data_.aircraft.latitude = fms_state.position.latitude;
-        display_data_.aircraft.longitude = fms_state.position.longitude;
-        display_data_.aircraft.altitude = fms_state.position.altitude;
-        display_data_.aircraft.heading = fms_state.heading;
-        display_data_.aircraft.track = fms_state.track;
-        display_data_.aircraft.ground_speed = fms_state.ground_speed;
-        display_data_.aircraft.true_airspeed = fms_state.true_airspeed;
-        
-        display_data_.wind.direction = fms_state.wind_direction;
-        display_data_.wind.speed = fms_state.wind_speed;
-        display_data_.wind.valid = true;
-        
-        display_data_.status.fms_valid = true;
+        const ap::FMSStatus status = fms_->getFMSStatus();
+        display_data_.status.fms_valid = status.system_operational && status.position_valid;
     }
     
     updateFlightPlanData();
@@ -308,7 +336,7 @@ void NavigationDisplay::updateTrafficData() {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     // Get TCAS targets
-    std::vector<TCASTarget> tcas_targets = tcas_->getTargets();
+    std::vector<ap::TrafficTarget> tcas_targets = tcas_->getTrafficTargets();
     
     // Convert to display format
     display_data_.traffic_targets.clear();
@@ -316,25 +344,22 @@ void NavigationDisplay::updateTrafficData() {
         if (display_data_.traffic_targets.size() >= MAX_TRAFFIC_TARGETS) break;
         
         TrafficTarget target;
-        target.id = tcas_target.id;
-        target.latitude = tcas_target.position.latitude;
-        target.longitude = tcas_target.position.longitude;
-        target.altitude = tcas_target.position.altitude;
-        target.relative_altitude = tcas_target.position.altitude - 
-                                  display_data_.aircraft.altitude;
-        target.ground_speed = tcas_target.ground_speed;
-        target.track = tcas_target.track;
-        target.bearing = calculateBearing(display_data_.aircraft.latitude,
-                                        display_data_.aircraft.longitude,
-                                        target.latitude,
-                                        target.longitude);
-        target.range = calculateDistance(display_data_.aircraft.latitude,
-                                       display_data_.aircraft.longitude,
-                                       target.latitude,
-                                       target.longitude);
-        target.alert_level = tcas_target.alert_level;
-        target.is_proximate = tcas_target.is_proximate_traffic;
-        target.is_threat = tcas_target.is_threat;
+        target.id = std::to_string(tcas_target.transponder_code);
+        target.relative_altitude = static_cast<float>(tcas_target.relative_altitude_ft);
+        target.altitude = display_data_.aircraft.altitude + target.relative_altitude;
+        target.ground_speed = static_cast<float>(tcas_target.closure_rate_kts);
+        target.track = static_cast<float>(tcas_target.relative_bearing_deg);
+        target.bearing = static_cast<float>(tcas_target.relative_bearing_deg);
+        target.range = static_cast<float>(tcas_target.range_nm);
+        target.alert_level = tcas_target.advisory_type;
+        target.is_proximate = tcas_target.advisory_type != ap::TrafficAdvisoryType::NONE;
+        target.is_threat = tcas_target.advisory_type == ap::TrafficAdvisoryType::RESOLUTION ||
+                           tcas_target.advisory_type == ap::TrafficAdvisoryType::CORRECTIVE ||
+                           tcas_target.advisory_type == ap::TrafficAdvisoryType::PREVENTIVE;
+        projectRelativePosition(display_data_.aircraft.latitude,
+                                display_data_.aircraft.longitude,
+                                target.range, target.bearing,
+                                target.latitude, target.longitude);
         
         // Only add targets within display range
         if (target.range <= getRangeInNM(config_.range)) {
@@ -354,7 +379,7 @@ void NavigationDisplay::updateWeatherData() {
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     // Get weather radar data
-    std::vector<WeatherRadarReturn> radar_returns = weather_radar_->getReturns();
+    std::vector<ap::EnhancedWeatherCell> radar_returns = weather_radar_->getWeatherThreats();
     
     // Convert to display format
     display_data_.weather_cells.clear();
@@ -362,11 +387,14 @@ void NavigationDisplay::updateWeatherData() {
         if (display_data_.weather_cells.size() >= MAX_WEATHER_CELLS) break;
         
         WeatherCell cell;
-        cell.latitude = radar_return.latitude;
-        cell.longitude = radar_return.longitude;
-        cell.intensity = radar_return.reflectivity / 100.0f; // Normalize
-        cell.top_altitude = radar_return.cell_top;
-        cell.level = radar_return.weather_level;
+        projectRelativePosition(display_data_.aircraft.latitude,
+                                display_data_.aircraft.longitude,
+                                radar_return.base_cell.range_nm,
+                                radar_return.base_cell.azimuth_deg,
+                                cell.latitude, cell.longitude);
+        cell.intensity = static_cast<float>(radar_return.base_cell.intensity_level) / 7.0f;
+        cell.top_altitude = static_cast<float>(radar_return.base_cell.cell_top_altitude_ft);
+        cell.level = radar_return.threat_level;
         
         // Only add cells within display range
         float range = calculateDistance(display_data_.aircraft.latitude,
@@ -387,12 +415,15 @@ void NavigationDisplay::updateFlightPlanData() {
         return;
     }
     
-    // Get active flight plan
-    display_data_.flight_plan.waypoints = fms_->getActiveRoute();
-    display_data_.flight_plan.active_waypoint_index = fms_->getActiveWaypointIndex();
+    const ap::FlightPlan flight_plan = fms_->getActiveFlightPlan();
+    display_data_.flight_plan.waypoints.clear();
+    for (const auto& waypoint : flight_plan.waypoints) {
+        display_data_.flight_plan.waypoints.push_back(toDisplayWaypoint(waypoint));
+    }
+    display_data_.flight_plan.active_waypoint_index = flight_plan.active_waypoint_index;
     display_data_.flight_plan.cross_track_error = fms_->getCrossTrackError();
-    display_data_.flight_plan.track_angle_error = fms_->getTrackAngleError();
-    display_data_.flight_plan.valid = true;
+    display_data_.flight_plan.track_angle_error = 0.0f;
+    display_data_.flight_plan.valid = flight_plan.is_valid;
     
     // Process waypoints (calculate distances, bearings, ETAs)
     processWaypoints(display_data_.flight_plan.waypoints);
@@ -410,17 +441,19 @@ void NavigationDisplay::updateNavigationAids() {
     
     // Get airports
     if (isSymbolVisible(NDSymbology::AIRPORTS)) {
-        auto airports = nav_db_->queryAirportsInRange(
-            display_data_.aircraft.latitude,
-            display_data_.aircraft.longitude,
-            range_nm);
+        std::vector<ap::NavigationWaypoint> airports;
+        nav_db_->findWaypoints(
+            ap::Position(display_data_.aircraft.latitude,
+                         display_data_.aircraft.longitude,
+                         display_data_.aircraft.altitude),
+            range_nm, ap::WaypointType::AIRPORT, airports);
         
         for (const auto& airport : airports) {
             Waypoint wpt;
             wpt.identifier = airport.identifier;
-            wpt.latitude = airport.latitude;
-            wpt.longitude = airport.longitude;
-            wpt.altitude = airport.elevation;
+            wpt.latitude = airport.position.latitude_degrees;
+            wpt.longitude = airport.position.longitude_degrees;
+            wpt.altitude = static_cast<float>(airport.position.altitude_msl);
             wpt.type = "AIRPORT";
             display_data_.navigation_aids.push_back(wpt);
         }
@@ -428,16 +461,18 @@ void NavigationDisplay::updateNavigationAids() {
     
     // Get VORs
     if (isSymbolVisible(NDSymbology::VORS)) {
-        auto vors = nav_db_->queryVORsInRange(
-            display_data_.aircraft.latitude,
-            display_data_.aircraft.longitude,
-            range_nm);
+        std::vector<ap::NavigationWaypoint> vors;
+        nav_db_->findWaypoints(
+            ap::Position(display_data_.aircraft.latitude,
+                         display_data_.aircraft.longitude,
+                         display_data_.aircraft.altitude),
+            range_nm, ap::WaypointType::VOR, vors);
         
         for (const auto& vor : vors) {
             Waypoint wpt;
             wpt.identifier = vor.identifier;
-            wpt.latitude = vor.latitude;
-            wpt.longitude = vor.longitude;
+            wpt.latitude = vor.position.latitude_degrees;
+            wpt.longitude = vor.position.longitude_degrees;
             wpt.altitude = 0;
             wpt.type = "VOR";
             display_data_.navigation_aids.push_back(wpt);

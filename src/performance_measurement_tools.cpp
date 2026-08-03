@@ -734,7 +734,42 @@ void PerformanceTestHarness::generateTestReport(const std::string& filename) con
     }
     
     report << "Summary: " << passed << "/" << results_.size() << " passed\n";
-    
+
     report.close();
     Logger::info("Test report generated: " + filename);
+}
+
+void PerformanceMeasurementTools::startMemoryProfiling() {
+    MemoryTracker::startTracking();
+}
+
+void PerformanceMeasurementTools::stopMemoryProfiling() {
+    MemoryTracker::stopTracking();
+}
+
+PerformanceMeasurementTools::MemoryProfile PerformanceMeasurementTools::getMemoryProfile(ComponentType component) const {
+    (void)component;
+    return MemoryTracker::getProfile();
+}
+
+void PerformanceMeasurementTools::startCPUProfiling() {
+}
+
+void PerformanceMeasurementTools::stopCPUProfiling() {
+}
+
+PerformanceMeasurementTools::CPUProfile PerformanceMeasurementTools::getCPUProfile(ComponentType component) const {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    CPUProfile profile;
+    profile.peakUtilization = 0.0;
+    profile.avgUtilization = 0.0;
+    profile.idleTime = 0.0;
+    profile.contextSwitches = 0;
+
+    auto it = componentProfiles_.find(component);
+    if (it != componentProfiles_.end()) {
+        profile = it->second.cpuProfile;
+    }
+
+    return profile;
 }

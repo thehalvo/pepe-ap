@@ -1986,6 +1986,25 @@ void AutopilotSafetyAssessmentFactory::addFCCHazards(SystemSafetyAssessment& ssa
     
     ssa.addFailureCondition(fcc_loss_control);
     ssa.addFailureCondition(fcc_erroneous_output);
+
+    ssa.addFunctionalHazard({
+        "HAZ-001",
+        "Flight control function",
+        "Loss of aircraft control",
+        FailureConditionCategory::CATASTROPHIC,
+        "Aircraft control may be lost",
+        "Assume manual control and land as soon as practical",
+        {"Redundant flight control computers are available"}
+    });
+    ssa.addFunctionalHazard({
+        "HAZ-002",
+        "Flight control function",
+        "Erroneous flight control commands",
+        FailureConditionCategory::HAZARDOUS,
+        "Uncommanded aircraft motion and increased crew workload",
+        "Disconnect automation and recover manually",
+        {"Pilot override capability is available"}
+    });
 }
 
 void AutopilotSafetyAssessmentFactory::addFEPHazards(SystemSafetyAssessment& ssa) {
@@ -2024,6 +2043,25 @@ void AutopilotSafetyAssessmentFactory::addFEPHazards(SystemSafetyAssessment& ssa
     
     ssa.addFailureCondition(fep_no_protection);
     ssa.addFailureCondition(fep_false_activation);
+
+    ssa.addFunctionalHazard({
+        "HAZ-003",
+        "Flight envelope protection function",
+        "Loss of flight envelope protection",
+        FailureConditionCategory::HAZARDOUS,
+        "The aircraft may exceed a protected flight envelope limit",
+        "Avoid the limit manually and land as soon as practical",
+        {"Flight crew can monitor the primary flight display"}
+    });
+    ssa.addFunctionalHazard({
+        "HAZ-004",
+        "Flight envelope protection function",
+        "False flight envelope protection activation",
+        FailureConditionCategory::MAJOR,
+        "Unwanted control input and flight path deviation",
+        "Override the protection and stabilize the aircraft",
+        {"Validated sensor data is available"}
+    });
 }
 
 void AutopilotSafetyAssessmentFactory::addSPSHazards(SystemSafetyAssessment& ssa) {
@@ -2045,6 +2083,16 @@ void AutopilotSafetyAssessmentFactory::addSPSHazards(SystemSafetyAssessment& ssa
     };
     
     ssa.addFailureCondition(sps_no_warning);
+
+    ssa.addFunctionalHazard({
+        "HAZ-005",
+        "Stall protection function",
+        "Loss of stall warning capability",
+        FailureConditionCategory::HAZARDOUS,
+        "The crew may not receive timely stall warning",
+        "Use redundant flight references and recover before stall",
+        {"Multiple angle of attack sources are available"}
+    });
 }
 
 void AutopilotSafetyAssessmentFactory::addCommonHazards(SystemSafetyAssessment& ssa) {

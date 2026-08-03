@@ -67,6 +67,12 @@ struct Position {
     double longitude_degrees = 0.0;    // Longitude in decimal degrees (WGS-84)
     Feet altitude_msl = 0.0;           // Altitude above mean sea level in feet
     bool position_valid = false;       // True if position data is valid
+
+    Position() = default;
+    Position(double lat, double lon, Feet alt = 0.0)
+        : latitude_degrees(lat), longitude_degrees(lon), altitude_msl(alt), position_valid(true) {}
+    Position(double lat, double lon, Feet alt, bool valid)
+        : latitude_degrees(lat), longitude_degrees(lon), altitude_msl(alt), position_valid(valid) {}
 };
 
 /**
@@ -211,80 +217,80 @@ public:
      */
     explicit FMSInterface(const AircraftConfiguration& config);
     
-    ~FMSInterface();
+    virtual ~FMSInterface();
     
     /**
      * @brief Initialize the FMS interface
      * @return Status code indicating success or failure
      */
-    StatusCode initialize();
+    virtual StatusCode initialize();
     
     /**
      * @brief Load and validate a flight plan
      * @param flight_plan Flight plan to load
      * @return Status code indicating success or failure
      */
-    StatusCode loadFlightPlan(const FlightPlan& flight_plan);
+    virtual StatusCode loadFlightPlan(const FlightPlan& flight_plan);
     
     /**
      * @brief Get the currently active flight plan
      * @return Current flight plan (empty if none active)
      */
-    FlightPlan getActiveFlightPlan() const;
+    virtual FlightPlan getActiveFlightPlan() const;
     
     /**
      * @brief Update current aircraft position for navigation calculations
      * @param current_position Current aircraft position
      * @return Status code indicating success or failure
      */
-    StatusCode updateCurrentPosition(const Position& current_position);
+    virtual StatusCode updateCurrentPosition(const Position& current_position);
     
     /**
      * @brief Compute lateral guidance for LNAV mode
      * @param current_state Current aircraft state
      * @return Lateral guidance command for autopilot
      */
-    LateralGuidanceCommand computeLateralGuidance(const AircraftState& current_state);
+    virtual LateralGuidanceCommand computeLateralGuidance(const AircraftState& current_state);
     
     /**
      * @brief Compute vertical guidance for VNAV mode
      * @param current_state Current aircraft state
      * @return Vertical guidance command for autopilot
      */
-    VerticalGuidanceCommand computeVerticalGuidance(const AircraftState& current_state);
+    virtual VerticalGuidanceCommand computeVerticalGuidance(const AircraftState& current_state);
     
     /**
      * @brief Activate FMS navigation mode
      * @param mode Navigation mode to activate (LNAV, VNAV, or both)
      * @return Status code indicating success or failure
      */
-    StatusCode activateNavigationMode(FMSNavigationMode mode);
+    virtual StatusCode activateNavigationMode(FMSNavigationMode mode);
     
     /**
      * @brief Deactivate FMS navigation mode
      * @param mode Navigation mode to deactivate
      * @return Status code indicating success or failure
      */
-    StatusCode deactivateNavigationMode(FMSNavigationMode mode);
+    virtual StatusCode deactivateNavigationMode(FMSNavigationMode mode);
     
     /**
      * @brief Check if specific navigation mode is active
      * @param mode Navigation mode to check
      * @return True if mode is active, false otherwise
      */
-    bool isNavigationModeActive(FMSNavigationMode mode) const;
+    virtual bool isNavigationModeActive(FMSNavigationMode mode) const;
     
     /**
      * @brief Get current active waypoint information
      * @return Active waypoint, or empty waypoint if none active
      */
-    Waypoint getActiveWaypoint() const;
+    virtual Waypoint getActiveWaypoint() const;
     
     /**
      * @brief Proceed to next waypoint in flight plan
      * @return Status code indicating success or failure
      */
-    StatusCode proceedToNextWaypoint();
+    virtual StatusCode proceedToNextWaypoint();
     
     /**
      * @brief Insert new waypoint into active flight plan
@@ -292,33 +298,33 @@ public:
      * @param insert_index Index where to insert waypoint
      * @return Status code indicating success or failure
      */
-    StatusCode insertWaypoint(const Waypoint& waypoint, uint32_t insert_index);
+    virtual StatusCode insertWaypoint(const Waypoint& waypoint, uint32_t insert_index);
     
     /**
      * @brief Delete waypoint from active flight plan
      * @param waypoint_index Index of waypoint to delete
      * @return Status code indicating success or failure
      */
-    StatusCode deleteWaypoint(uint32_t waypoint_index);
+    virtual StatusCode deleteWaypoint(uint32_t waypoint_index);
     
     /**
      * @brief Validate flight plan against aircraft performance and regulatory constraints
      * @param flight_plan Flight plan to validate
      * @return Status code indicating validation result
      */
-    StatusCode validateFlightPlan(const FlightPlan& flight_plan);
+    virtual StatusCode validateFlightPlan(const FlightPlan& flight_plan);
     
     /**
      * @brief Get current FMS system status
      * @return Current FMS status and health information
      */
-    FMSStatus getFMSStatus() const;
+    virtual FMSStatus getFMSStatus() const;
     
     /**
      * @brief Get current performance data and estimates
      * @return Performance data including fuel, time, and distance information
      */
-    PerformanceData getPerformanceData() const;
+    virtual PerformanceData getPerformanceData() const;
     
     /**
      * @brief Update navigation database
@@ -326,65 +332,65 @@ public:
      * @param cycle_number Database cycle number
      * @return Status code indicating success or failure
      */
-    StatusCode updateNavigationDatabase(const std::string& database_path, uint32_t cycle_number);
+    virtual StatusCode updateNavigationDatabase(const std::string& database_path, uint32_t cycle_number);
     
     /**
      * @brief Validate navigation database currency and integrity
      * @return Status code indicating validation result
      */
-    StatusCode validateNavigationDatabase();
+    virtual StatusCode validateNavigationDatabase();
     
     /**
      * @brief Process FMS updates and guidance computations
      * @param current_state Current aircraft state
      * @return Status code indicating success or failure
      */
-    StatusCode processUpdates(const AircraftState& current_state);
+    virtual StatusCode processUpdates(const AircraftState& current_state);
     
     /**
      * @brief Get timing performance metrics for certification
      * @return Map of timing metrics for validation
      */
-    std::map<std::string, double> getTimingMetrics() const;
+    virtual std::map<std::string, double> getTimingMetrics() const;
     
     /**
      * @brief Generate certification evidence for FMS operations
      * @return Map of certification evidence and compliance data
      */
-    std::map<std::string, std::string> generateCertificationEvidence() const;
+    virtual std::map<std::string, std::string> generateCertificationEvidence() const;
     
     /**
      * @brief Handle emergency navigation mode (direct-to-nearest)
      * @param emergency_airport Target emergency airport ICAO code
      * @return Status code indicating success or failure
      */
-    StatusCode activateEmergencyNavigation(const std::string& emergency_airport);
+    virtual StatusCode activateEmergencyNavigation(const std::string& emergency_airport);
     
     /**
      * @brief Calculate direct-to navigation to specified waypoint
      * @param target_waypoint Target waypoint for direct navigation
      * @return Status code indicating success or failure
      */
-    StatusCode activateDirectToNavigation(const Waypoint& target_waypoint);
+    virtual StatusCode activateDirectToNavigation(const Waypoint& target_waypoint);
     
     /**
      * @brief Get cross-track error for current navigation
      * @return Cross-track error in nautical miles (positive = right of course)
      */
-    double getCrossTrackError() const;
+    virtual double getCrossTrackError() const;
     
     /**
      * @brief Get along-track distance to active waypoint
      * @return Along-track distance in nautical miles
      */
-    double getAlongTrackDistance() const;
+    virtual double getAlongTrackDistance() const;
     
     /**
      * @brief Check if flight plan modification is allowed in current phase
      * @param current_phase Current flight phase
      * @return True if modification is allowed, false otherwise
      */
-    bool isFlightPlanModificationAllowed(FlightPhase current_phase) const;
+    virtual bool isFlightPlanModificationAllowed(FlightPhase current_phase) const;
 
 private:
     /**
@@ -451,6 +457,9 @@ private:
      * @param flight_plan Flight plan to compute profile for
      */
     void computeVerticalProfile(FlightPlan& flight_plan);
+
+    StatusCode updateCurrentPositionUnlocked(const Position& current_position);
+    StatusCode proceedToNextWaypointUnlocked();
     
     /**
      * @brief Handle navigation source failure

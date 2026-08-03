@@ -357,6 +357,12 @@ private:
         const std::string& pairKey,
         const CorrelationResult& result);
 
+    void initializeExpectedRelationships();
+
+    double computeKernelCorrelation(
+        const std::vector<double>& x,
+        const std::vector<double>& y) const;
+
     bool detectCorrelationChangePoint(
         const std::deque<CorrelationResult>& history) const;
 

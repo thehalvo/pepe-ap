@@ -57,22 +57,26 @@ protected:
 
         data.airspeed_knots = 250.0;
         data.altitude_ft = 10000.0;
-        data.angle_of_attack_deg = 5.0;
-        data.sideslip_angle_deg = 0.0;
+        data.aoa_deg = 5.0;
+        data.state.sideslip_angle = 0.0;
 
-        data.attitude.pitch_deg = 3.0;
-        data.attitude.roll_deg = 0.0;
-        data.attitude.yaw_deg = 90.0;
+        data.attitude.pitch = 3.0;
+        data.attitude.roll = 0.0;
+        data.attitude.yaw = 90.0;
 
-        data.pitch_rate_dps = 0.0;
-        data.roll_rate_dps = 0.0;
-        data.yaw_rate_dps = 0.0;
+        data.state.pitch_rate = 0.0;
+        data.state.roll_rate = 0.0;
+        data.state.yaw_rate = 0.0;
 
-        data.state.position = {0.0, 0.0, -10000.0};
-        data.state.velocity = {250.0, 0.0, 0.0};
-        data.state.attitude.pitch = data.attitude.pitch_deg;
-        data.state.attitude.roll = data.attitude.roll_deg;
-        data.state.attitude.yaw = data.attitude.yaw_deg;
+        data.state.position_x = 0.0;
+        data.state.position_y = 0.0;
+        data.state.position_z = -10000.0;
+        data.state.velocity_x = 250.0;
+        data.state.velocity_y = 0.0;
+        data.state.velocity_z = 0.0;
+        data.state.attitude.pitch = data.attitude.pitch;
+        data.state.attitude.roll = data.attitude.roll;
+        data.state.attitude.yaw = data.attitude.yaw;
 
         return data;
     }
@@ -117,6 +121,28 @@ TEST_F(FCCSensorReasonablenessTest, NominalDataPassesReasonablenessChecks) {
         << "SR-SIF-05: Nominal data should have zero failed checks";
     EXPECT_EQ(stats["compliance_percentage"], 100.0)
         << "SR-SIF-05: Compliance percentage should be 100% for nominal data";
+}
+
+TEST_F(FCCSensorReasonablenessTest, StateFieldsAreNormalizedBeforeValidation) {
+    SensorData data;
+    data.airspeed_valid = true;
+    data.altitude_valid = true;
+    data.attitude_valid = true;
+    data.aoa_valid = true;
+    data.rates_valid = true;
+    data.state.airspeed = 250.0;
+    data.state.altitude = 10000.0;
+    data.state.attitude.pitch = 3.0;
+    data.state.attitude.roll = 0.0;
+    data.state.attitude.yaw = 90.0;
+    data.state.heading = 90.0;
+    data.state.angle_of_attack = 5.0;
+
+    EXPECT_EQ(fcc_->updateSensorData(data), StatusCode::OK);
+
+    const auto stats = fcc_->getSensorReasonablenessStatistics();
+    EXPECT_EQ(stats.at("failed_checks"), 0.0);
+    EXPECT_EQ(stats.at("compliance_percentage"), 100.0);
 }
 
 // =====================================================================
@@ -259,7 +285,7 @@ TEST_F(FCCSensorReasonablenessTest, PitchAboveMaximumDetected) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
     SensorData data = createNominalSensorData();
-    data.attitude.pitch_deg = 45.0;  // Above 30 degree maximum
+    data.attitude.pitch = 45.0;  // Above 30 degree maximum
     data.state.attitude.pitch = 45.0;
 
     fcc_->updateSensorData(data);
@@ -281,7 +307,7 @@ TEST_F(FCCSensorReasonablenessTest, RollAboveMaximumDetected) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
     SensorData data = createNominalSensorData();
-    data.attitude.roll_deg = 75.0;  // Above 60 degree maximum
+    data.attitude.roll = 75.0;  // Above 60 degree maximum
     data.state.attitude.roll = 75.0;
 
     fcc_->updateSensorData(data);
@@ -307,7 +333,7 @@ TEST_F(FCCSensorReasonablenessTest, AoAAboveCriticalDetected) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
     SensorData data = createNominalSensorData();
-    data.angle_of_attack_deg = 30.0;  // Above 25 degree maximum
+    data.aoa_deg = 30.0;  // Above 25 degree maximum
 
     fcc_->updateSensorData(data);
 
@@ -328,7 +354,7 @@ TEST_F(FCCSensorReasonablenessTest, AoABelowMinimumDetected) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
     SensorData data = createNominalSensorData();
-    data.angle_of_attack_deg = -15.0;  // Below -10 degree minimum
+    data.aoa_deg = -15.0;  // Below -10 degree minimum
 
     fcc_->updateSensorData(data);
 
@@ -489,7 +515,7 @@ TEST_F(FCCSensorReasonablenessTest, MultipleParameterFailuresTracked) {
     SensorData multi_fail = createNominalSensorData();
     multi_fail.airspeed_knots = 600.0;   // Invalid airspeed
     multi_fail.altitude_ft = 60000.0;     // Invalid altitude
-    multi_fail.attitude.pitch_deg = 50.0; // Invalid pitch
+    multi_fail.attitude.pitch = 50.0; // Invalid pitch
     multi_fail.state.attitude.pitch = 50.0;
 
     fcc_->updateSensorData(multi_fail);
@@ -552,7 +578,7 @@ TEST_F(FCCSensorReasonablenessTest, BoundaryValuesAccepted) {
     SensorData boundary = createNominalSensorData();
     boundary.airspeed_knots = 40.0;   // Exact minimum
     boundary.altitude_ft = 50000.0;    // Exact maximum
-    boundary.attitude.pitch_deg = 30.0; // Exact maximum
+    boundary.attitude.pitch = 30.0; // Exact maximum
     boundary.state.attitude.pitch = 30.0;
 
     fcc_->updateSensorData(boundary);
@@ -589,5 +615,3 @@ TEST_F(FCCSensorReasonablenessTest, FirstUpdateHandledCorrectly) {
 
     fresh_fcc->stop();
 }
-
-} // namespace

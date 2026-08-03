@@ -211,13 +211,11 @@ StatusCode ModeStatusIntegrityValidator::prepareMessageForTransmission(ModeStatu
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    // Set timestamp if not already set
-    if (message.timestamp_ms == 0) {
-        message.timestamp_ms = getCurrentTimestampMs();
-    }
+    message.timestamp_ms = getCurrentTimestampMs();
 
-    // Assign sequence number
-    message.sequence_number = message_counter_.fetch_add(1);
+    if (message.sequence_number == 0) {
+        message.sequence_number = message_counter_.fetch_add(1);
+    }
 
     // Ensure version is set
     message.message_version = 1;

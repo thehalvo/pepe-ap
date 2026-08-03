@@ -12,17 +12,30 @@ namespace test {
 
 class FCCFlightDirectorIntegrationTest : public FCCFlightDirectorFixture {
 protected:
-    // Additional setup specific to the integration tests
+    SensorData valid_data;
+
+    void feedSensorData(const SensorData& data, int duration_ms) {
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(duration_ms);
+
+        do {
+            SensorData sample = data;
+            sample.timestamp = std::chrono::steady_clock::now();
+            ASSERT_EQ(fcc->updateSensorData(sample), StatusCode::OK);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now() < deadline);
+    }
+
     void SetUp() override {
         FCCFlightDirectorFixture::SetUp();
-        
+
         // Start the FCC
         ASSERT_EQ(fcc->start(), StatusCode::OK);
-        
+
         // Provide initial sensor data
         valid_data = createValidSensorData();
         fcc->updateSensorData(valid_data);
-        
+
         // Ensure both components are in a known state
         fcc->setMode(AutopilotMode::NONE);
         flight_director->disengageAll();
@@ -283,32 +296,27 @@ TEST_F(FCCFlightDirectorIntegrationTest, AltitudeHoldAccuracy) {
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude), StatusCode::OK);
     ASSERT_EQ(fcc->setMode(flight_director->getActiveMode()), StatusCode::OK);
+    fcc->setTargets(target_altitude, valid_data.state.attitude.yaw);
     
     // Create a new sensor reading with the aircraft approaching the target altitude
     SensorData approaching_data = valid_data;
     approaching_data.state.altitude = 10030.0;  // 20 ft below target
     
     // Update the FCC with this data
-    fcc->updateSensorData(approaching_data);
-    
-    // Let the control system adjust
-    waitFor(500.0);
+    feedSensorData(approaching_data, 500);
     
     // Get the control commands
     ControlCommands cmds = fcc->getControlCommands();
     
-    // The elevator command should be slightly positive to climb to target
-    EXPECT_GT(cmds.elevator, 0.0) << "Elevator command not positive when below target altitude";
+    // The elevator command should be slightly negative to climb to target
+    EXPECT_LT(cmds.elevator, 0.0) << "Elevator command not nose up when below target altitude";
     
     // Now simulate reaching the target altitude
     SensorData at_target_data = valid_data;
     at_target_data.state.altitude = target_altitude;
     
     // Update the FCC with this data
-    fcc->updateSensorData(at_target_data);
-    
-    // Let the control system adjust
-    waitFor(500.0);
+    feedSensorData(at_target_data, 500);
     
     // Get the control commands
     cmds = fcc->getControlCommands();
@@ -335,17 +343,16 @@ TEST_F(FCCFlightDirectorIntegrationTest, HeadingHoldAccuracy) {
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
     ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::HEADING_HOLD, target_heading), StatusCode::OK);
     ASSERT_EQ(fcc->setMode(flight_director->getActiveMode()), StatusCode::OK);
+    fcc->setTargets(valid_data.state.altitude, target_heading);
     
     // Create a new sensor reading with the aircraft turning toward the target heading
     SensorData turning_data = valid_data;
     turning_data.state.attitude.yaw = 60.0;  // 30° left of target
+    turning_data.state.heading = 60.0;
     turning_data.state.attitude.roll = 10.0; // Some bank angle
     
     // Update the FCC with this data
-    fcc->updateSensorData(turning_data);
-    
-    // Let the control system adjust
-    waitFor(500.0);
+    feedSensorData(turning_data, 500);
     
     // Get the control commands
     ControlCommands cmds = fcc->getControlCommands();
@@ -356,13 +363,11 @@ TEST_F(FCCFlightDirectorIntegrationTest, HeadingHoldAccuracy) {
     // Now simulate reaching the target heading
     SensorData at_target_data = valid_data;
     at_target_data.state.attitude.yaw = target_heading;
+    at_target_data.state.heading = target_heading;
     at_target_data.state.attitude.roll = 0.0; // Wings level
     
     // Update the FCC with this data
-    fcc->updateSensorData(at_target_data);
-    
-    // Let the control system adjust
-    waitFor(500.0);
+    feedSensorData(at_target_data, 500);
     
     // Get the control commands
     cmds = fcc->getControlCommands();
@@ -385,13 +390,15 @@ TEST_F(FCCFlightDirectorIntegrationTest, InvalidSensorDataHandling) {
     // Engage altitude hold mode
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(fcc->setMode(flight_director->getActiveMode()), StatusCode::OK);
+    fcc->setTargets(valid_data.state.altitude + 500.0, valid_data.state.attitude.yaw);
     
     // Let the mode stabilize with valid data
-    fcc->updateSensorData(valid_data);
-    waitFor(100.0);
+    feedSensorData(valid_data, 200);
     
     // Record the control commands with valid data
     ControlCommands valid_cmds = fcc->getControlCommands();
+    ASSERT_GT(std::abs(valid_cmds.elevator), 0.01)
+        << "Valid sensor data did not produce a non neutral control command";
     
     // Create invalid sensor data
     SensorData invalid_data = createInvalidSensorData();
@@ -402,20 +409,34 @@ TEST_F(FCCFlightDirectorIntegrationTest, InvalidSensorDataHandling) {
     // Update the FCC with invalid data
     fcc->updateSensorData(invalid_data);
     
-    // Let the FCC process the invalid data
-    waitFor(150.0);
-    
-    // Record the time after detection should have occurred
-    auto end_time = std::chrono::steady_clock::now();
-    
-    // Get the control commands after invalid data
-    ControlCommands invalid_cmds = fcc->getControlCommands();
+    ControlCommands invalid_cmds;
+    auto end_time = start_time;
+    bool safe_commands_active = false;
+    while (std::chrono::steady_clock::now() - start_time <
+           std::chrono::milliseconds(100)) {
+        invalid_cmds = fcc->getControlCommands();
+        if (std::abs(invalid_cmds.elevator) <= 0.01 &&
+            std::abs(invalid_cmds.aileron) <= 0.01 &&
+            std::abs(invalid_cmds.rudder) <= 0.01) {
+            safe_commands_active = true;
+            end_time = std::chrono::steady_clock::now();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    if (!safe_commands_active) {
+        end_time = std::chrono::steady_clock::now();
+        invalid_cmds = fcc->getControlCommands();
+    }
     
     // Requirement 1.3: The FCCs shall detect input data discrepancies within 100 ms
-    auto detect_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+    const auto detect_time = std::chrono::duration<double, std::milli>(
         end_time - start_time).count();
-    
-    EXPECT_LT(detect_time, 100) 
+
+    EXPECT_TRUE(safe_commands_active)
+        << "FCC did not enter neutral control output within 100ms";
+    EXPECT_LT(detect_time, 100.0)
         << "Invalid data detection took longer than 100ms requirement";
     
     // With invalid sensor data, the FCC should revert to safe control commands (neutral)

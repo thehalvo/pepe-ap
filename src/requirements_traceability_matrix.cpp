@@ -756,5 +756,96 @@ bool RTMReportGenerator::generateExecutiveSummary(
     }
 }
 
+void RequirementsTraceabilityMatrix::parseCodeFile(const std::string& file_path) {
+    std::ifstream file(file_path);
+    if (!file.is_open()) {
+        return;
+    }
+
+    std::string line;
+    std::regex req_pattern(R"(@requirement\s*\[([^\]]+)\])");
+    std::regex derived_pattern(R"(@derived_from\s*\[([^\]]+)\])");
+
+    size_t line_num = 0;
+    while (std::getline(file, line)) {
+        ++line_num;
+        std::smatch match;
+
+        if (std::regex_search(line, match, req_pattern)) {
+            std::string req_id = match[1].str();
+            auto it = requirements_.find(req_id);
+            if (it != requirements_.end()) {
+                it->second.implementation_files[file_path] = std::to_string(line_num);
+            }
+        }
+
+        if (std::regex_search(line, match, derived_pattern)) {
+            std::string parent_id = match[1].str();
+            (void)parent_id;
+        }
+    }
+}
+
+std::string RequirementsTraceabilityMatrix::generateMarkdownReport() const {
+    std::ostringstream oss;
+    auto stats = calculateCoverageStatistics();
+
+    oss << "# Requirements Traceability Matrix Report\n\n";
+    oss << "## Summary\n\n";
+    oss << "| Metric | Value |\n";
+    oss << "|--------|-------|\n";
+    oss << "| Total Requirements | " << stats.total_requirements << " |\n";
+    oss << "| Implementation Coverage | " << std::fixed << std::setprecision(1)
+        << stats.implementation_coverage << "% |\n";
+    oss << "| Verification Coverage | " << stats.verification_coverage << "% |\n\n";
+
+    oss << "## Requirements\n\n";
+    for (const auto& [req_id, entry] : requirements_) {
+        oss << "### " << req_id << "\n\n";
+        oss << "**Description:** " << entry.description << "\n\n";
+        oss << "**DAL:** " << static_cast<char>('A' + static_cast<int>(entry.dal)) << "\n\n";
+        if (!entry.implementation_files.empty()) {
+            oss << "**Implementations:**\n";
+            for (const auto& [filepath, linenum] : entry.implementation_files) {
+                oss << "- " << filepath << ":" << linenum << "\n";
+            }
+            oss << "\n";
+        }
+    }
+
+    return oss.str();
+}
+
+std::string RequirementsTraceabilityMatrix::generateJSONReport() const {
+    std::ostringstream oss;
+    auto stats = calculateCoverageStatistics();
+
+    oss << "{\n";
+    oss << "  \"summary\": {\n";
+    oss << "    \"total_requirements\": " << stats.total_requirements << ",\n";
+    oss << "    \"implementation_coverage\": " << std::fixed << std::setprecision(1)
+        << stats.implementation_coverage << ",\n";
+    oss << "    \"verification_coverage\": " << stats.verification_coverage << "\n";
+    oss << "  },\n";
+    oss << "  \"requirements\": [\n";
+
+    bool first = true;
+    for (const auto& [req_id, entry] : requirements_) {
+        if (!first) oss << ",\n";
+        first = false;
+        oss << "    {\n";
+        oss << "      \"id\": \"" << req_id << "\",\n";
+        oss << "      \"description\": \"" << entry.description << "\",\n";
+        oss << "      \"dal\": \"" << static_cast<char>('A' + static_cast<int>(entry.dal)) << "\",\n";
+        oss << "      \"implementations\": " << entry.implementation_files.size() << "\n";
+        oss << "    }";
+    }
+
+    oss << "\n  ]\n";
+    oss << "}\n";
+
+    return oss.str();
+}
+
 } // namespace certification
 } // namespace ap

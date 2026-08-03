@@ -22,6 +22,13 @@ namespace test {
  */
 class MockFlightDataRecorderInterface : public FlightDataRecorderInterface {
 public:
+    struct EventRecord {
+        std::string event_type;
+        std::string description;
+        uint8_t severity;
+        std::map<std::string, std::string> metadata;
+    };
+
     MockFlightDataRecorderInterface() : healthy_(true), initialized_(true) {}
 
     StatusCode initialize(const FDRInterfaceConfig& config) override {
@@ -136,13 +143,6 @@ public:
         certification_records_.clear();
         parameter_record_count_ = 0;
     }
-
-    struct EventRecord {
-        std::string event_type;
-        std::string description;
-        uint8_t severity;
-        std::map<std::string, std::string> metadata;
-    };
 
 private:
     bool healthy_;
@@ -359,7 +359,7 @@ TEST_F(ModeTransitionFDRLoggerTest, RecordsTransitionAbort) {
 
     StatusCode status = logger_->recordTransitionAbort(
         AutopilotMode::CLIMB,
-        AutopilotMode::CRUISE,
+        AutopilotMode::ALTITUDE_HOLD,
         "Altitude capture criteria not met",
         0.75,  // 75% progress
         state);

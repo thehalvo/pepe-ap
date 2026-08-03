@@ -187,6 +187,8 @@ protected:
         config.max_correction_magnitude = 0.1;
         config.enable_extrapolation = false;
         config.fail_safe_on_temp_invalid = true;
+        config.min_update_interval_ms = 0.0;
+        config.temperature_filter_tau_s = 0.0;
         compensator_.initialize(config);
     }
 };

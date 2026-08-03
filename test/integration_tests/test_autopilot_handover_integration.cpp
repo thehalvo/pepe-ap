@@ -37,10 +37,10 @@ protected:
         aircraft_state_.vertical_speed = 0.0;
 
         // Set up neutral pilot input
-        pilot_input_.pitch_command = 0.0;
-        pilot_input_.roll_command = 0.0;
-        pilot_input_.yaw_command = 0.0;
-        pilot_input_.throttle_command = 0.5;
+        pilot_input_.pitch = 0.0;
+        pilot_input_.roll = 0.0;
+        pilot_input_.yaw = 0.0;
+        pilot_input_.throttle = 0.5;
     }
 
     void simulateSmoothModeTransition(AutopilotMode from_mode, AutopilotMode to_mode,
@@ -190,8 +190,8 @@ TEST_F(AutopilotHandoverIntegrationTest, PilotOverrideDuringHandoverTest) {
 
     // Simulate pilot control input during handover
     std::this_thread::sleep_for(200ms);
-    pilot_input_.pitch_command = 0.8;  // Significant pilot input
-    pilot_input_.roll_command = -0.5;
+    pilot_input_.pitch = 0.8;  // Significant pilot input
+    pilot_input_.roll = -0.5;
 
     autopilot->processAdvancedPilotOverride(pilot_input_, aircraft_state_);
 

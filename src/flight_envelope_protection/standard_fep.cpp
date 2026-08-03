@@ -23,6 +23,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 namespace ap {
@@ -42,6 +43,8 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       pitch_authority_enforcer_(std::make_unique<PitchAuthorityReserveEnforcer>(config)),
       pitch_authority_enforcement_enabled_(true),
       stick_shaker_active_(false), visual_warnings_active_(false),
+      overspeed_warning_active_(false),
+      vmo_protection_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0),
       recovery_trajectory_active_(false), dynamic_margins_enabled_(true),
       recovery_timeout_occurred_(false) {
@@ -113,13 +116,15 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
 StandardFEP::~StandardFEP() = default;
 
 StatusCode StandardFEP::initialize() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     
     // Reset all limit flags
     for (auto& limit : limits_) {
         limit.approaching = false;
         limit.exceeding = false;
     }
+    bank_coordination_log_active_ = false;
+    aoa_accuracy_log_active_ = false;
     
     // Initialize bank angle coordinator
     if (bank_angle_coordinator_) {
@@ -133,7 +138,9 @@ StatusCode StandardFEP::initialize() {
 
     // Initialize load factor coordinator
     if (load_factor_coordinator_) {
+        lock.unlock();
         StatusCode load_factor_status = load_factor_coordinator_->initialize();
+        lock.lock();
         if (load_factor_status != StatusCode::OK) {
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to initialize load factor coordinator");
@@ -173,6 +180,8 @@ StatusCode StandardFEP::initialize() {
     // Reset timing tracking
     last_update_time_ = std::chrono::steady_clock::now();
     max_response_time_ms_ = 0;
+    overspeed_warning_active_ = false;
+    vmo_protection_active_ = false;
     
     // Initialize envelope calculator
     StatusCode calc_status = envelope_calculator_->initialize();
@@ -209,7 +218,6 @@ StatusCode StandardFEP::initialize() {
         // Register callback to track recovery trajectory updates
         recovery_trajectory_optimizer_->registerTrajectoryCallback(
             [this](const RecoveryTrajectory& trajectory) {
-                std::lock_guard<std::mutex> lock(mutex_);
                 current_recovery_trajectory_ = trajectory;
 
                 AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
@@ -403,13 +411,27 @@ StatusCode StandardFEP::initialize() {
 }
 
 StatusCode StandardFEP::update(const AircraftState& state) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     // Record update time for timing certification
-    last_update_time_ = std::chrono::steady_clock::now();
+    const auto update_start_time = std::chrono::steady_clock::now();
+    const double elapsed_since_last_update = std::chrono::duration<double>(
+        update_start_time - last_update_time_).count();
+    last_update_time_ = update_start_time;
 
     // Store the current state
     current_state_ = state;
+    const bool load_factor_field_is_authoritative =
+        std::isfinite(current_state_.load_factor_g) &&
+        std::abs(current_state_.load_factor_g - 1.0) >
+            std::numeric_limits<double>::epsilon() &&
+        (!std::isfinite(current_state_.nz) ||
+         std::abs(current_state_.nz - 1.0) <= std::numeric_limits<double>::epsilon());
+    if (load_factor_field_is_authoritative) {
+        current_state_.nz = current_state_.load_factor_g;
+    } else if (std::isfinite(current_state_.nz)) {
+        current_state_.load_factor_g = current_state_.nz;
+    }
 
     // SR-FEP-06: Update degraded mode controller with sensor status
     // This enables FEP to continue protection with single sensor failures
@@ -499,49 +521,55 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Update limit values with dynamic calculations and adaptive margins
     for (auto& limit : limits_) {
-        switch (limit.type) {
-            case LimitType::MIN_SPEED:
-                limit.soft_limit = dynamic_limits.min_speed - adaptive_margins.min_speed_warning_margin_kts;
-                limit.hard_limit = dynamic_limits.min_speed;
-                break;
-            case LimitType::MAX_SPEED:
-                limit.soft_limit = dynamic_limits.max_speed - adaptive_margins.max_speed_warning_margin_kts;
-                limit.hard_limit = dynamic_limits.max_speed;
-                break;
-            case LimitType::MAX_AOA:
-                limit.soft_limit = dynamic_limits.stick_shaker_aoa - adaptive_margins.max_aoa_warning_margin_deg;
-                limit.hard_limit = dynamic_limits.max_aoa;
-                break;
-            case LimitType::MIN_AOA:
-                limit.soft_limit = dynamic_limits.min_aoa + adaptive_margins.min_aoa_warning_margin_deg;
-                limit.hard_limit = dynamic_limits.min_aoa;
-                break;
-            case LimitType::MAX_BANK_ANGLE:
-                limit.soft_limit = dynamic_limits.max_bank_angle - adaptive_margins.max_bank_warning_margin_deg;
-                limit.hard_limit = dynamic_limits.max_bank_angle;
-                break;
-            case LimitType::MAX_PITCH_UP:
-                limit.soft_limit = dynamic_limits.max_pitch_up - adaptive_margins.max_pitch_up_warning_margin_deg;
-                limit.hard_limit = dynamic_limits.max_pitch_up;
-                break;
-            case LimitType::MAX_PITCH_DOWN:
-                limit.soft_limit = dynamic_limits.max_pitch_down - adaptive_margins.max_pitch_down_warning_margin_deg;
-                limit.hard_limit = dynamic_limits.max_pitch_down;
-                break;
-            case LimitType::MAX_LOAD_FACTOR:
-                limit.soft_limit = dynamic_limits.max_load_factor - adaptive_margins.max_load_factor_warning_margin;
-                limit.hard_limit = dynamic_limits.max_load_factor;
-                break;
-            case LimitType::MIN_LOAD_FACTOR:
-                limit.soft_limit = dynamic_limits.min_load_factor + adaptive_margins.min_load_factor_warning_margin;
-                limit.hard_limit = dynamic_limits.min_load_factor;
-                break;
+        auto custom_limit = custom_limit_overrides_.find(limit.type);
+        if (custom_limit != custom_limit_overrides_.end()) {
+            limit.soft_limit = custom_limit->second.soft_limit;
+            limit.hard_limit = custom_limit->second.hard_limit;
+        } else {
+            switch (limit.type) {
+                case LimitType::MIN_SPEED:
+                    limit.soft_limit = dynamic_limits.min_speed - adaptive_margins.min_speed_warning_margin_kts;
+                    limit.hard_limit = dynamic_limits.min_speed;
+                    break;
+                case LimitType::MAX_SPEED:
+                    limit.soft_limit = dynamic_limits.max_speed - adaptive_margins.max_speed_warning_margin_kts;
+                    limit.hard_limit = dynamic_limits.max_speed;
+                    break;
+                case LimitType::MAX_AOA:
+                    limit.soft_limit = dynamic_limits.stick_shaker_aoa - adaptive_margins.max_aoa_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.max_aoa;
+                    break;
+                case LimitType::MIN_AOA:
+                    limit.soft_limit = dynamic_limits.min_aoa + adaptive_margins.min_aoa_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.min_aoa;
+                    break;
+                case LimitType::MAX_BANK_ANGLE:
+                    limit.soft_limit = dynamic_limits.max_bank_angle - adaptive_margins.max_bank_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.max_bank_angle;
+                    break;
+                case LimitType::MAX_PITCH_UP:
+                    limit.soft_limit = dynamic_limits.max_pitch_up - adaptive_margins.max_pitch_up_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.max_pitch_up;
+                    break;
+                case LimitType::MAX_PITCH_DOWN:
+                    limit.soft_limit = dynamic_limits.max_pitch_down - adaptive_margins.max_pitch_down_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.max_pitch_down;
+                    break;
+                case LimitType::MAX_LOAD_FACTOR:
+                    limit.soft_limit = dynamic_limits.max_load_factor - adaptive_margins.max_load_factor_warning_margin;
+                    limit.hard_limit = dynamic_limits.max_load_factor;
+                    break;
+                case LimitType::MIN_LOAD_FACTOR:
+                    limit.soft_limit = dynamic_limits.min_load_factor + adaptive_margins.min_load_factor_warning_margin;
+                    limit.hard_limit = dynamic_limits.min_load_factor;
+                    break;
+            }
         }
         
         bool was_approaching = limit.approaching;
         bool was_exceeding = limit.exceeding;
         
-        updateLimit(limit, state);
+        updateLimit(limit, current_state_);
         
         // If limit state changed, update protection status
         if (was_approaching != limit.approaching || was_exceeding != limit.exceeding) {
@@ -551,7 +579,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Update intervention strategies
     if (intervention_logic_) {
-        StatusCode strategy_status = intervention_logic_->updateStrategies(state, limits_);
+        StatusCode strategy_status = intervention_logic_->updateStrategies(current_state_, limits_);
         if (strategy_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "Failed to update intervention strategies");
@@ -560,11 +588,11 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Update load factor coordinator with current state
     if (load_factor_coordinator_) {
-        auto time_since_last = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - last_update_time_).count();
-        double dt = std::max(0.001, std::min(time_since_last, 0.1));
+        double dt = std::max(0.001, std::min(elapsed_since_last_update, 0.1));
 
-        StatusCode load_factor_status = load_factor_coordinator_->update(state, dt);
+        lock.unlock();
+        StatusCode load_factor_status = load_factor_coordinator_->update(current_state_, dt);
+        lock.lock();
         if (load_factor_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "Failed to update load factor coordinator");
@@ -599,21 +627,25 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "FEP intervention timing violations: " + std::to_string(stats.first) + "/" + std::to_string(stats.second));
         }
-    } else {
-        // Fallback to basic protection (legacy code path)
-        bool protection_needed = isProtectionActive();
-
-        // First, coordinate with other protection systems
-        protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
-
-        // Apply all protections in sequence
-        applyAirspeedProtections(protected_commands, current_state_);
-        applyConfigurableVMOPrevention(protected_commands, current_state_);
-        applyAoAProtections(protected_commands, current_state_);
-        applyCoordinatedBankProtection(protected_commands, current_state_);
-        applyPitchAngleProtections(protected_commands, current_state_);
-        applyLoadFactorProtections(protected_commands, current_state_);
     }
+
+    // Coordinate all protection layers before applying hard safety limits.
+    protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
+
+    // Apply the deterministic limit safeguards after graduated intervention logic.
+    // These safeguards remain authoritative when intervention logic is enabled.
+    applyAirspeedProtections(protected_commands, current_state_);
+    applyAoAProtections(protected_commands, current_state_);
+    applyCoordinatedBankProtection(protected_commands, current_state_);
+    applyPitchAngleProtections(protected_commands, current_state_);
+    applyLoadFactorProtections(protected_commands, current_state_);
+
+    applyConfigurableVMOPrevention(protected_commands, current_state_);
+
+    // Reapply the pitch related hard safeguards after trajectory processing.
+    // Later envelope assistance must not reverse a required recovery command.
+    applyAirspeedProtections(protected_commands, current_state_);
+    applyAoAProtections(protected_commands, current_state_);
 
     // Compute optimal recovery trajectory if any limits are being approached or exceeded
     if (recovery_trajectory_optimizer_) {
@@ -769,7 +801,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         }
     } else {
         // Legacy timing tracking
-        if (protection_applied || isProtectionActive()) {
+        if (protection_applied || isProtectionActiveUnlocked()) {
             total_interventions_++;
 
             // DO-178C Section 4.2: 200ms intervention timing requirement enforcement
@@ -817,6 +849,10 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     if (pilot_override_manager_ && pilot_override_manager_->isOverrideActive()) {
         protected_commands = processPilotOverrideCoordination(protected_commands, commands);
     }
+
+    protected_commands.elevator = std::max(-1.0, std::min(1.0, protected_commands.elevator));
+    protected_commands.aileron = std::max(-1.0, std::min(1.0, protected_commands.aileron));
+    protected_commands.rudder = std::max(-1.0, std::min(1.0, protected_commands.rudder));
     
     return protected_commands;
 }
@@ -833,10 +869,13 @@ bool StandardFEP::isEnabled() const {
 
 bool StandardFEP::isProtectionActive() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Check if any limit is exceeding
+    return isProtectionActiveUnlocked();
+}
+
+bool StandardFEP::isProtectionActiveUnlocked() const {
+    // Check if any limit requires active protection
     return std::any_of(limits_.begin(), limits_.end(),
-                      [](const auto& limit) { return limit.exceeding; });
+                      [](const auto& limit) { return limit.approaching || limit.exceeding; });
 }
 
 std::vector<EnvelopeLimit> StandardFEP::getLimits() const {
@@ -855,6 +894,7 @@ void StandardFEP::setLimit(LimitType type, double soft_limit, double hard_limit)
         // Update the limits
         it->soft_limit = soft_limit;
         it->hard_limit = hard_limit;
+        custom_limit_overrides_[type] = {soft_limit, hard_limit};
     }
 }
 
@@ -1117,7 +1157,6 @@ void StandardFEP::applyBankAngleProtections(ControlCommands& commands, const Air
             double factor = std::max(0.0, 1.0 - bank_ratio * 3.0);
             commands.aileron *= factor;
             
-            // Add protective command
             commands.aileron += protection;
         } else {
             // Pilot is already trying to reduce bank angle, help them
@@ -1328,6 +1367,14 @@ void StandardFEP::updateProtectionStatus(const EnvelopeLimit& limit) {
     
     // Only update if there's been a change
     if (it->second.priority != priority || it->second.active != active) {
+        if (limit.type == LimitType::MAX_SPEED) {
+            AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                        "Maximum speed status transition: current=" +
+                        std::to_string(limit.current_value) +
+                        " soft=" + std::to_string(limit.soft_limit) +
+                        " hard=" + std::to_string(limit.hard_limit) +
+                        " active=" + (active ? "true" : "false"));
+        }
         // Update status
         it->second.priority = priority;
         it->second.active = active;
@@ -1564,6 +1611,7 @@ void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, co
     // Check if AoA protection was likely applied (elevator change suggests pitch control)
     const double elevator_change = std::abs(original.elevator - protected_cmds.elevator);
     if (elevator_change < 0.001) {
+        aoa_accuracy_log_active_ = false;
         return; // No significant elevator change, likely no AoA protection
     }
 
@@ -1574,7 +1622,13 @@ void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, co
     auto max_aoa_it = std::find_if(limits_.begin(), limits_.end(),
                                   [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
 
-    if (max_aoa_it != limits_.end() && (max_aoa_it->approaching || max_aoa_it->exceeding)) {
+    if (max_aoa_it == limits_.end() ||
+        (!max_aoa_it->approaching && !max_aoa_it->exceeding)) {
+        aoa_accuracy_log_active_ = false;
+        return;
+    }
+
+    if (!aoa_accuracy_log_active_) {
         // Calculate expected AoA change based on elevator command
         // This is a simplified calculation: in practice would use flight dynamics model
         double expected_aoa_change = -protected_cmds.elevator * 5.0;
@@ -1592,6 +1646,7 @@ void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, co
             std::cout << "AoA control accuracy validated: " << aoa_error 
                       << "° within ±" << aoa_accuracy_requirement << "° requirement" << std::endl;
         }
+        aoa_accuracy_log_active_ = true;
     }
 }
 
@@ -1600,6 +1655,7 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
     const double vmo = aircraft_config_.envelope_limits.max_operating_speed;
     const double margin = aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
     const double speed_threshold = vmo - margin;
+    const bool protection_was_active = vmo_protection_active_;
 
     // EXPLICIT NOSE-UP PITCH COMMAND GENERATION AT VMO-5 KNOTS (DO-178C Section 4.2)
     // Calculate speed relative to VMO threshold
@@ -1629,8 +1685,10 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             nose_up_command = -0.1 - (zone_ratio * 0.1);  // -0.1 to -0.2 elevator units
             apply_command = true;
 
-            AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                       "VMO " + std::to_string(margin) + " protection ACTIVE: Initiating nose up pitch command");
+            if (!protection_was_active) {
+                AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                           "VMO " + std::to_string(margin) + " protection ACTIVE: Initiating nose up pitch command");
+            }
 
         } else if (speed_to_threshold >= WARNING_ZONE && speed_to_threshold < CRITICAL_ZONE) {
             // Warning zone: Stronger nose-up command
@@ -1638,9 +1696,11 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             nose_up_command = -0.2 - (zone_ratio * 0.2);  // -0.2 to -0.4 elevator units
             apply_command = true;
 
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                          "VMO protection WARNING: Speed " + std::to_string(state.airspeed)
-                          + " knots, applying nose up command: " + std::to_string(nose_up_command));
+            if (!protection_was_active) {
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                              "VMO protection WARNING: Speed " + std::to_string(state.airspeed)
+                              + " knots, applying nose up command: " + std::to_string(nose_up_command));
+            }
 
         } else if (speed_to_threshold >= CRITICAL_ZONE) {
             // Critical zone: Maximum nose-up command
@@ -1648,9 +1708,11 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             nose_up_command = -0.4 - (excess_ratio * 0.1);  // -0.4 to -0.5 elevator units
             apply_command = true;
 
-            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
-                        "VMO protection CRITICAL: At or exceeding VMO! Speed " + std::to_string(state.airspeed)
-                        + " knots, maximum nose up command: " + std::to_string(nose_up_command));
+            if (!protection_was_active) {
+                AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                            "VMO protection CRITICAL: At or exceeding VMO! Speed " + std::to_string(state.airspeed)
+                            + " knots, maximum nose up command: " + std::to_string(nose_up_command));
+            }
         }
 
         // Apply the nose-up command if needed
@@ -1660,8 +1722,10 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
                 // Pilot commanding nose-down - override completely
                 commands.elevator = nose_up_command;
 
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                              "VMO protection overriding pilot nose-down input");
+                if (!protection_was_active) {
+                    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                                  "VMO protection overriding pilot nose down input");
+                }
 
             } else if (commands.elevator > nose_up_command) {
                 // Pilot command is less nose-up than protection requires
@@ -1677,27 +1741,41 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
                     if (pitch_result.command_valid && pitch_result.pitch_command < commands.elevator) {
                         commands.elevator = pitch_result.pitch_command;
 
-                        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                                   "VMO protection using calculated optimal command: "
-                                   + std::to_string(pitch_result.pitch_command));
+                        if (!protection_was_active) {
+                            AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                                       "VMO protection using calculated optimal command: "
+                                       + std::to_string(pitch_result.pitch_command));
+                        }
                     }
                 }
             }
 
-            // Record VMO protection activation for certification
-            std::cout << "VMO-" << margin << " overspeed prevention ACTIVE: "
-                      << "Speed=" << state.airspeed << " knots (VMO=" << vmo << "), "
-                      << "Elevator command=" << commands.elevator << std::endl;
+            vmo_protection_active_ = true;
+
+            if (!protection_was_active) {
+                std::cout << "VMO " << margin << " overspeed prevention active: "
+                          << "Speed=" << state.airspeed << " knots, VMO=" << vmo
+                          << ", Elevator command=" << commands.elevator << std::endl;
+            }
 
             // Update external warnings if available
-            if (external_warning_) {
-                external_warning_->activateWarning("FEP_OVERSPEED_WARNING");
+            if (external_warning_ && !overspeed_warning_active_) {
+                StatusCode warning_status = external_warning_->activateWarning("FEP_OVERSPEED_WARNING");
+                if (warning_status == StatusCode::OK) {
+                    overspeed_warning_active_ = true;
+                }
             }
+        } else {
+            vmo_protection_active_ = false;
         }
     } else {
+        vmo_protection_active_ = false;
         // Below pre threshold zone: ensure warnings are cleared
-        if (external_warning_) {
-            external_warning_->deactivateWarning("FEP_OVERSPEED_WARNING");
+        if (external_warning_ && overspeed_warning_active_) {
+            StatusCode warning_status = external_warning_->deactivateWarning("FEP_OVERSPEED_WARNING");
+            if (warning_status == StatusCode::OK || warning_status == StatusCode::ERROR_INVALID_STATE) {
+                overspeed_warning_active_ = false;
+            }
         }
     }
 }
@@ -1937,13 +2015,22 @@ void StandardFEP::applyCoordinatedBankProtection(ControlCommands& commands, cons
         state, protection_states, requested_bank_limit);
     
     // Apply coordinated bank limit
-    if (coordination_result.coordination_applied) {
+    if (coordination_result.coordination_applied || bank_limit_it != limits_.end()) {
         double current_bank = std::abs(state.attitude.roll);
-        
-        if (current_bank > coordination_result.coordinated_bank_limit) {
+        const double soft_bank_limit = bank_limit_it != limits_.end()
+            ? bank_limit_it->soft_limit
+            : coordination_result.coordinated_bank_limit;
+        const double effective_bank_limit = std::max(
+            soft_bank_limit + 0.001,
+            coordination_result.coordinated_bank_limit);
+        const double transition_span = std::max(
+            0.001,
+            effective_bank_limit - soft_bank_limit);
+        const double bank_error = current_bank - soft_bank_limit;
+
+        if (bank_error > 0.0) {
             // Calculate bank ratio for protection intensity
-            double bank_ratio = (current_bank - coordination_result.coordinated_bank_limit) / 
-                               coordination_result.coordinated_bank_limit;
+            double bank_ratio = std::clamp(bank_error / transition_span, 0.0, 1.0);
             
             // Direction of bank (positive or negative)
             int bank_direction = (state.attitude.roll > 0.0) ? 1 : -1;
@@ -1955,28 +2042,42 @@ void StandardFEP::applyCoordinatedBankProtection(ControlCommands& commands, cons
             if (!coordination_result.conflicts_detected.empty()) {
                 protection *= 1.5;  // Stronger protection when conflicts exist
             }
+            protection = std::clamp(protection, -0.5, 0.5);
             
             // Check pilot input direction
             if ((bank_direction > 0 && commands.aileron > 0.0) || 
                 (bank_direction < 0 && commands.aileron < 0.0)) {
                 // Pilot trying to increase bank - apply coordinated limiting
-                double factor = std::max(0.0, 1.0 - bank_ratio * 3.0);
+                double factor = std::max(0.0, 1.0 - bank_ratio);
                 commands.aileron *= factor;
             }
-            
-            // Add protective command
-            commands.aileron += protection;
+
+            if (current_bank > coordination_result.coordinated_bank_limit) {
+                if (bank_direction > 0) {
+                    commands.aileron = std::min(commands.aileron, protection);
+                } else {
+                    commands.aileron = std::max(commands.aileron, protection);
+                }
+            }
             
             // Limit to valid range
             commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
             
-            // Log coordination activity
             if (coordination_result.active_protections.size() > 1) {
+                if (!bank_coordination_log_active_) {
+                    bank_coordination_log_active_ = true;
                 AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                            "Bank angle coordinated with " + std::to_string(coordination_result.active_protections.size())
                            + " active protections, limit: " + std::to_string(coordination_result.coordinated_bank_limit) + " deg");
+                }
+            } else {
+                bank_coordination_log_active_ = false;
             }
+        } else {
+            bank_coordination_log_active_ = false;
         }
+    } else {
+        bank_coordination_log_active_ = false;
     }
 }
 
@@ -2439,6 +2540,13 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
         DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(current_state_);
 
         for (auto& limit : limits_) {
+            auto custom_limit = custom_limit_overrides_.find(limit.type);
+            if (custom_limit != custom_limit_overrides_.end()) {
+                limit.soft_limit = custom_limit->second.soft_limit;
+                limit.hard_limit = custom_limit->second.hard_limit;
+                continue;
+            }
+
             switch (limit.type) {
                 case LimitType::MIN_SPEED:
                     limit.hard_limit = dynamic_limits.min_speed;

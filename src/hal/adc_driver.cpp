@@ -23,6 +23,8 @@ ADCDriverImpl::ADCDriverImpl(uint8_t adc_peripheral_id)
 
     // Initialize with default maximum channels (16 typical for most ADC peripherals)
     channel_configs_.resize(16);
+    conversion_range_min_v_.assign(16, 0.0f);
+    conversion_range_max_v_.assign(16, 5.0f);
     calibration_data_.resize(16);
     simulated_values_.resize(16, 0);
 
@@ -126,12 +128,26 @@ HALResult ADCDriverImpl::initialize(const ADCDriverConfig& config) {
 
     // Configure channels
     channel_configs_.resize(config.num_channels);
+    conversion_range_min_v_.assign(config.num_channels, 0.0f);
+    conversion_range_max_v_.assign(config.num_channels, 5.0f);
     calibration_data_.resize(config.num_channels);
     simulated_values_.resize(config.num_channels, 0);
 
     // Apply channel configurations
     for (size_t i = 0; i < config.channels.size() && i < channel_configs_.size(); ++i) {
         channel_configs_[i] = config.channels[i];
+        if (channel_configs_[i].input_range == ADCInputRange::RANGE_CUSTOM) {
+            conversion_range_min_v_[i] = channel_configs_[i].custom_range_min_v;
+            conversion_range_max_v_[i] = channel_configs_[i].custom_range_max_v;
+        } else {
+            float min_v;
+            float max_v;
+            getStandardRange(channel_configs_[i].input_range, min_v, max_v);
+            conversion_range_min_v_[i] = min_v;
+            conversion_range_max_v_[i] = max_v;
+            channel_configs_[i].custom_range_min_v = min_v;
+            channel_configs_[i].custom_range_max_v = max_v;
+        }
     }
 
     // Initialize calibration data
@@ -168,7 +184,7 @@ HALResult ADCDriverImpl::initialize(const ADCDriverConfig& config) {
 
     // Perform auto calibration if enabled
     if (config.enable_auto_calibration) {
-        HALResult cal_result = performAutoCalibration();
+        HALResult cal_result = performAutoCalibrationUnlocked();
         if (cal_result != HALResult::SUCCESS) {
             // Log warning but continue
         }
@@ -176,14 +192,14 @@ HALResult ADCDriverImpl::initialize(const ADCDriverConfig& config) {
 
     // Run power on self test
     ADCSelfTestResult post_result;
-    HALResult post_status = executePowerOnSelfTest(post_result);
+    HALResult post_status = executePowerOnSelfTestUnlocked(post_result);
     if (post_status != HALResult::SUCCESS || !post_result.passed) {
         driver_state_ = HALState::ERROR;
         return HALResult::ERROR_SELF_TEST_FAILED;
     }
 
     // Reset statistics
-    resetPerformanceStats();
+    resetPerformanceStatsUnlocked();
 
     initialized_ = true;
     driver_state_ = HALState::READY;
@@ -378,6 +394,8 @@ HALResult ADCDriverImpl::setInputRange(uint8_t channel_id, ADCInputRange range) 
     // Set standard voltage range based on selection
     float min_v, max_v;
     getStandardRange(range, min_v, max_v);
+    conversion_range_min_v_[channel_id] = min_v;
+    conversion_range_max_v_[channel_id] = max_v;
     channel_configs_[channel_id].custom_range_min_v = min_v;
     channel_configs_[channel_id].custom_range_max_v = max_v;
 
@@ -418,7 +436,10 @@ ADCInputRange ADCDriverImpl::getInputRange(uint8_t channel_id) const {
 
 HALResult ADCDriverImpl::getVoltageRange(uint8_t channel_id, float& min_v, float& max_v) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return getVoltageRangeUnlocked(channel_id, min_v, max_v);
+}
 
+HALResult ADCDriverImpl::getVoltageRangeUnlocked(uint8_t channel_id, float& min_v, float& max_v) const {
     if (channel_id >= channel_configs_.size()) {
         return HALResult::ERROR_INVALID_PARAMETER;
     }
@@ -455,6 +476,18 @@ HALResult ADCDriverImpl::configureChannel(const ADCChannelConfig& config) {
     }
 
     channel_configs_[config.channel_id] = config;
+    if (config.input_range == ADCInputRange::RANGE_CUSTOM) {
+        conversion_range_min_v_[config.channel_id] = config.custom_range_min_v;
+        conversion_range_max_v_[config.channel_id] = config.custom_range_max_v;
+    } else {
+        float min_v;
+        float max_v;
+        getStandardRange(config.input_range, min_v, max_v);
+        conversion_range_min_v_[config.channel_id] = min_v;
+        conversion_range_max_v_[config.channel_id] = max_v;
+        channel_configs_[config.channel_id].custom_range_min_v = min_v;
+        channel_configs_[config.channel_id].custom_range_max_v = max_v;
+    }
 
     // Update scan sequence if channel enabled state changed
     if (config.enabled) {
@@ -626,7 +659,7 @@ HALResult ADCDriverImpl::readChannel(uint8_t channel_id, ADCConversionResult& re
 
     // Check range validity
     float min_v, max_v;
-    getVoltageRange(channel_id, min_v, max_v);
+    getVoltageRangeUnlocked(channel_id, min_v, max_v);
 
     result.overrange = voltage > max_v;
     result.underrange = voltage < min_v;
@@ -694,7 +727,7 @@ HALResult ADCDriverImpl::readAllChannels(std::vector<ADCConversionResult>& resul
             result.sample_count = channel_configs_[channel_id].oversampling_ratio;
 
             float min_v, max_v;
-            getVoltageRange(channel_id, min_v, max_v);
+            getVoltageRangeUnlocked(channel_id, min_v, max_v);
             result.overrange = voltage > max_v;
             result.underrange = voltage < min_v;
             result.valid = !result.overrange && !result.underrange;
@@ -733,8 +766,8 @@ float ADCDriverImpl::convertToVoltage(uint8_t channel_id, uint32_t raw_value) co
         return 0.0f;
     }
 
-    float min_v = channel_configs_[channel_id].custom_range_min_v;
-    float max_v = channel_configs_[channel_id].custom_range_max_v;
+    float min_v = conversion_range_min_v_[channel_id];
+    float max_v = conversion_range_max_v_[channel_id];
     float range = max_v - min_v;
 
     uint32_t full_scale = (1U << static_cast<uint8_t>(config_.resolution)) - 1;
@@ -751,7 +784,10 @@ float ADCDriverImpl::convertToVoltage(uint8_t channel_id, uint32_t raw_value) co
 
 HALResult ADCDriverImpl::executePowerOnSelfTest(ADCSelfTestResult& result) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return executePowerOnSelfTestUnlocked(result);
+}
 
+HALResult ADCDriverImpl::executePowerOnSelfTestUnlocked(ADCSelfTestResult& result) {
     if (self_test_running_) {
         return HALResult::ERROR_BUSY;
     }
@@ -954,7 +990,10 @@ bool ADCDriverImpl::isSelfTestInProgress() const {
 
 HALResult ADCDriverImpl::performAutoCalibration() {
     std::lock_guard<std::mutex> lock(mutex_);
+    return performAutoCalibrationUnlocked();
+}
 
+HALResult ADCDriverImpl::performAutoCalibrationUnlocked() {
     // For each channel, determine offset and gain correction
     for (size_t i = 0; i < calibration_data_.size(); ++i) {
         // In simulation mode, use ideal calibration
@@ -1069,6 +1108,10 @@ ADCPerformanceStats ADCDriverImpl::getPerformanceStats() const {
 
 void ADCDriverImpl::resetPerformanceStats() {
     std::lock_guard<std::mutex> lock(mutex_);
+    resetPerformanceStatsUnlocked();
+}
+
+void ADCDriverImpl::resetPerformanceStatsUnlocked() {
     stats_ = ADCPerformanceStats();
     stats_.stats_reset_time = std::chrono::steady_clock::now();
 }

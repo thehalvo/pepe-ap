@@ -41,16 +41,16 @@ public:
     };
     
     struct TransceiverStatus {
-        bool tx_ready;
-        bool rx_ready;
-        bool tx_fifo_full;
-        bool rx_fifo_empty;
-        bool parity_error;
-        bool framing_error;
-        bool overflow_error;
-        uint32_t rx_message_count;
-        uint32_t tx_message_count;
-        float signal_strength_dbm;
+        bool tx_ready = false;
+        bool rx_ready = false;
+        bool tx_fifo_full = false;
+        bool rx_fifo_empty = true;
+        bool parity_error = false;
+        bool framing_error = false;
+        bool overflow_error = false;
+        uint32_t rx_message_count = 0;
+        uint32_t tx_message_count = 0;
+        float signal_strength_dbm = 0.0f;
     };
     
     virtual ~ARINC429HAL() = default;

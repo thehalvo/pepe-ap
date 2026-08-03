@@ -370,6 +370,7 @@ private:
     // Filtered temperature values per sensor
     std::unordered_map<std::string, double> filtered_temperatures_;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_update_times_;
+    std::unordered_map<std::string, bool> has_temperature_sample_;
 
     // Callbacks
     std::function<void(const std::string&, double, double, double)> out_of_range_callback_;

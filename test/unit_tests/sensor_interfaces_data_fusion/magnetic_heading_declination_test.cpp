@@ -275,11 +275,11 @@ TEST_F(MagneticHeadingDeclinationTest, RunwayAlignmentDeclination) {
 
     std::vector<RunwayTest> runway_tests = {
         // Runway 27L at airport with west variation
-        {"27L", 270.0, -14.0, 284.0},
+        {"27L", 270.0, -14.0, 256.0},
         // Runway 09R at airport with east variation
         {"09R", 90.0, 12.0, 102.0},
         // Runway 36 at airport with small west variation
-        {"36", 360.0, -3.0, 3.0},
+        {"36", 360.0, -3.0, 357.0},
         // Runway 18 at airport with small east variation
         {"18", 180.0, 2.0, 182.0},
     };

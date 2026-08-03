@@ -23,6 +23,13 @@ AutopilotRTOSScheduler& AutopilotRTOSScheduler::getInstance() {
 }
 
 bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
+    rtos_ = nullptr;
+    initialized_ = false;
+    tasks_configured_ = false;
+    task_configs_.clear();
+    task_wcets_ms_.clear();
+    task_functions_.clear();
+
     if (!rtos_interface) {
         AP_LOG_CRITICAL(Subsystem::RTOS,
             "DR-AFDM-03 VIOLATION: Cannot initialize scheduler without external RTOS interface. "
@@ -41,6 +48,7 @@ bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
             ss << missing << " ";
         }
         AP_LOG_CRITICAL(Subsystem::RTOS, ss.str());
+        rtos_ = nullptr;
         return false;
     }
 
@@ -189,6 +197,8 @@ bool AutopilotRTOSScheduler::configureTasks() {
     AP_LOG_INFO(Subsystem::RTOS, "Configuring autopilot tasks for deterministic scheduling");
 
     task_configs_.clear();
+    task_wcets_ms_.clear();
+    task_functions_.clear();
 
     createFCCTasks();
     createSensorTasks();
@@ -220,7 +230,7 @@ void AutopilotRTOSScheduler::createFCCTasks() {
     pitch_task.stack_size = 4096;
     pitch_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
     pitch_task.period_ms = 20;
-    pitch_task.max_execution_time_ms = 2;
+    pitch_task.max_execution_time_ms = 1;
     pitch_task.is_periodic = true;
     task_configs_.push_back(pitch_task);
     task_wcets_ms_[pitch_task.name] = pitch_task.max_execution_time_ms;
@@ -231,7 +241,7 @@ void AutopilotRTOSScheduler::createFCCTasks() {
     roll_task.stack_size = 4096;
     roll_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
     roll_task.period_ms = 20;
-    roll_task.max_execution_time_ms = 2;
+    roll_task.max_execution_time_ms = 1;
     roll_task.is_periodic = true;
     task_configs_.push_back(roll_task);
     task_wcets_ms_[roll_task.name] = roll_task.max_execution_time_ms;
@@ -242,7 +252,7 @@ void AutopilotRTOSScheduler::createFCCTasks() {
     yaw_task.stack_size = 4096;
     yaw_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
     yaw_task.period_ms = 20;
-    yaw_task.max_execution_time_ms = 2;
+    yaw_task.max_execution_time_ms = 1;
     yaw_task.is_periodic = true;
     task_configs_.push_back(yaw_task);
     task_wcets_ms_[yaw_task.name] = yaw_task.max_execution_time_ms;
@@ -253,7 +263,7 @@ void AutopilotRTOSScheduler::createFCCTasks() {
     actuator_cmd_task.stack_size = 4096;
     actuator_cmd_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
     actuator_cmd_task.period_ms = 20;
-    actuator_cmd_task.max_execution_time_ms = 3;
+    actuator_cmd_task.max_execution_time_ms = 1;
     actuator_cmd_task.is_periodic = true;
     task_configs_.push_back(actuator_cmd_task);
     task_wcets_ms_[actuator_cmd_task.name] = actuator_cmd_task.max_execution_time_ms;
@@ -269,7 +279,7 @@ void AutopilotRTOSScheduler::createSensorTasks() {
     air_data_task.stack_size = 4096;
     air_data_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
     air_data_task.period_ms = 25;
-    air_data_task.max_execution_time_ms = 4;
+    air_data_task.max_execution_time_ms = 1;
     air_data_task.is_periodic = true;
     task_configs_.push_back(air_data_task);
     task_wcets_ms_[air_data_task.name] = air_data_task.max_execution_time_ms;
@@ -280,7 +290,7 @@ void AutopilotRTOSScheduler::createSensorTasks() {
     inertial_task.stack_size = 4096;
     inertial_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
     inertial_task.period_ms = 25;
-    inertial_task.max_execution_time_ms = 4;
+    inertial_task.max_execution_time_ms = 1;
     inertial_task.is_periodic = true;
     task_configs_.push_back(inertial_task);
     task_wcets_ms_[inertial_task.name] = inertial_task.max_execution_time_ms;
@@ -291,7 +301,7 @@ void AutopilotRTOSScheduler::createSensorTasks() {
     aoa_task.stack_size = 2048;
     aoa_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
     aoa_task.period_ms = 25;
-    aoa_task.max_execution_time_ms = 2;
+    aoa_task.max_execution_time_ms = 1;
     aoa_task.is_periodic = true;
     task_configs_.push_back(aoa_task);
     task_wcets_ms_[aoa_task.name] = aoa_task.max_execution_time_ms;
@@ -302,7 +312,7 @@ void AutopilotRTOSScheduler::createSensorTasks() {
     data_fusion_task.stack_size = 8192;
     data_fusion_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
     data_fusion_task.period_ms = 25;
-    data_fusion_task.max_execution_time_ms = 8;
+    data_fusion_task.max_execution_time_ms = 2;
     data_fusion_task.is_periodic = true;
     task_configs_.push_back(data_fusion_task);
     task_wcets_ms_[data_fusion_task.name] = data_fusion_task.max_execution_time_ms;
@@ -318,7 +328,7 @@ void AutopilotRTOSScheduler::createProtectionTasks() {
     fep_task.stack_size = 4096;
     fep_task.timing_category = RTOSTimingCategory::PROTECTION_SYSTEMS;
     fep_task.period_ms = 50;
-    fep_task.max_execution_time_ms = 5;
+    fep_task.max_execution_time_ms = 1;
     fep_task.is_periodic = true;
     task_configs_.push_back(fep_task);
     task_wcets_ms_[fep_task.name] = fep_task.max_execution_time_ms;
@@ -329,7 +339,7 @@ void AutopilotRTOSScheduler::createProtectionTasks() {
     stall_task.stack_size = 4096;
     stall_task.timing_category = RTOSTimingCategory::PROTECTION_SYSTEMS;
     stall_task.period_ms = 50;
-    stall_task.max_execution_time_ms = 5;
+    stall_task.max_execution_time_ms = 1;
     stall_task.is_periodic = true;
     task_configs_.push_back(stall_task);
     task_wcets_ms_[stall_task.name] = stall_task.max_execution_time_ms;
@@ -340,7 +350,7 @@ void AutopilotRTOSScheduler::createProtectionTasks() {
     overspeed_task.stack_size = 2048;
     overspeed_task.timing_category = RTOSTimingCategory::PROTECTION_SYSTEMS;
     overspeed_task.period_ms = 50;
-    overspeed_task.max_execution_time_ms = 3;
+    overspeed_task.max_execution_time_ms = 1;
     overspeed_task.is_periodic = true;
     task_configs_.push_back(overspeed_task);
     task_wcets_ms_[overspeed_task.name] = overspeed_task.max_execution_time_ms;
@@ -356,7 +366,7 @@ void AutopilotRTOSScheduler::createModeManagementTasks() {
     mode_manager_task.stack_size = 4096;
     mode_manager_task.timing_category = RTOSTimingCategory::MODE_MANAGEMENT;
     mode_manager_task.period_ms = 100;
-    mode_manager_task.max_execution_time_ms = 10;
+    mode_manager_task.max_execution_time_ms = 2;
     mode_manager_task.is_periodic = true;
     task_configs_.push_back(mode_manager_task);
     task_wcets_ms_[mode_manager_task.name] = mode_manager_task.max_execution_time_ms;
@@ -367,7 +377,7 @@ void AutopilotRTOSScheduler::createModeManagementTasks() {
     flight_director_task.stack_size = 4096;
     flight_director_task.timing_category = RTOSTimingCategory::MODE_MANAGEMENT;
     flight_director_task.period_ms = 100;
-    flight_director_task.max_execution_time_ms = 10;
+    flight_director_task.max_execution_time_ms = 2;
     flight_director_task.is_periodic = true;
     task_configs_.push_back(flight_director_task);
     task_wcets_ms_[flight_director_task.name] = flight_director_task.max_execution_time_ms;
@@ -378,7 +388,7 @@ void AutopilotRTOSScheduler::createModeManagementTasks() {
     pilot_input_task.stack_size = 2048;
     pilot_input_task.timing_category = RTOSTimingCategory::MODE_MANAGEMENT;
     pilot_input_task.period_ms = 50;
-    pilot_input_task.max_execution_time_ms = 5;
+    pilot_input_task.max_execution_time_ms = 2;
     pilot_input_task.is_periodic = true;
     task_configs_.push_back(pilot_input_task);
     task_wcets_ms_[pilot_input_task.name] = pilot_input_task.max_execution_time_ms;
@@ -389,7 +399,7 @@ void AutopilotRTOSScheduler::createModeManagementTasks() {
     mode_transition_task.stack_size = 4096;
     mode_transition_task.timing_category = RTOSTimingCategory::MODE_MANAGEMENT;
     mode_transition_task.period_ms = 100;
-    mode_transition_task.max_execution_time_ms = 8;
+    mode_transition_task.max_execution_time_ms = 2;
     mode_transition_task.is_periodic = true;
     task_configs_.push_back(mode_transition_task);
     task_wcets_ms_[mode_transition_task.name] = mode_transition_task.max_execution_time_ms;
@@ -405,7 +415,7 @@ void AutopilotRTOSScheduler::createMonitoringTasks() {
     health_monitor_task.stack_size = 4096;
     health_monitor_task.timing_category = RTOSTimingCategory::MONITORING;
     health_monitor_task.period_ms = 200;
-    health_monitor_task.max_execution_time_ms = 10;
+    health_monitor_task.max_execution_time_ms = 2;
     health_monitor_task.is_periodic = true;
     task_configs_.push_back(health_monitor_task);
     task_wcets_ms_[health_monitor_task.name] = health_monitor_task.max_execution_time_ms;
@@ -416,7 +426,7 @@ void AutopilotRTOSScheduler::createMonitoringTasks() {
     watchdog_task.stack_size = 2048;
     watchdog_task.timing_category = RTOSTimingCategory::MONITORING;
     watchdog_task.period_ms = 50;
-    watchdog_task.max_execution_time_ms = 2;
+    watchdog_task.max_execution_time_ms = 1;
     watchdog_task.is_periodic = true;
     task_configs_.push_back(watchdog_task);
     task_wcets_ms_[watchdog_task.name] = watchdog_task.max_execution_time_ms;
@@ -427,7 +437,7 @@ void AutopilotRTOSScheduler::createMonitoringTasks() {
     display_status_task.stack_size = 4096;
     display_status_task.timing_category = RTOSTimingCategory::MONITORING;
     display_status_task.period_ms = 100;
-    display_status_task.max_execution_time_ms = 8;
+    display_status_task.max_execution_time_ms = 2;
     display_status_task.is_periodic = true;
     task_configs_.push_back(display_status_task);
     task_wcets_ms_[display_status_task.name] = display_status_task.max_execution_time_ms;
@@ -443,7 +453,7 @@ void AutopilotRTOSScheduler::createBackgroundTasks() {
     data_recording_task.stack_size = 8192;
     data_recording_task.timing_category = RTOSTimingCategory::BACKGROUND;
     data_recording_task.period_ms = 1000;
-    data_recording_task.max_execution_time_ms = 50;
+    data_recording_task.max_execution_time_ms = 10;
     data_recording_task.is_periodic = true;
     task_configs_.push_back(data_recording_task);
     task_wcets_ms_[data_recording_task.name] = data_recording_task.max_execution_time_ms;
@@ -454,7 +464,7 @@ void AutopilotRTOSScheduler::createBackgroundTasks() {
     logging_task.stack_size = 8192;
     logging_task.timing_category = RTOSTimingCategory::BACKGROUND;
     logging_task.period_ms = 500;
-    logging_task.max_execution_time_ms = 20;
+    logging_task.max_execution_time_ms = 5;
     logging_task.is_periodic = true;
     task_configs_.push_back(logging_task);
     task_wcets_ms_[logging_task.name] = logging_task.max_execution_time_ms;
@@ -465,7 +475,7 @@ void AutopilotRTOSScheduler::createBackgroundTasks() {
     bit_task.stack_size = 4096;
     bit_task.timing_category = RTOSTimingCategory::BACKGROUND;
     bit_task.period_ms = 1000;
-    bit_task.max_execution_time_ms = 30;
+    bit_task.max_execution_time_ms = 10;
     bit_task.is_periodic = true;
     task_configs_.push_back(bit_task);
     task_wcets_ms_[bit_task.name] = bit_task.max_execution_time_ms;

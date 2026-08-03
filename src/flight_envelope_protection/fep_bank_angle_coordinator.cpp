@@ -81,7 +81,6 @@ FEPBankAngleCoordinator::BankCoordinationResult FEPBankAngleCoordinator::coordin
     double coordinated_limit = applyCoordinationLogic(
         requested_bank_limit, protection_limits, active_protections);
     
-    result.coordinated_bank_limit = coordinated_limit;
     result.active_protections = active_protections;
     result.applied_limits = protection_limits;
     
@@ -90,7 +89,32 @@ FEPBankAngleCoordinator::BankCoordinationResult FEPBankAngleCoordinator::coordin
     if (!result.conflicts_detected.empty()) {
         conflict_resolutions_++;
         result.conflict_resolution = resolveConflicts(result.conflicts_detected, state);
+
+        double conflict_base_limit = coordinated_limit;
+        for (const auto& conflict : result.conflicts_detected) {
+            if (conflict.type1 == ProtectionType::STALL ||
+                conflict.type2 == ProtectionType::STALL) {
+                conflict_base_limit = std::min(conflict_base_limit, stall_bank_limit_);
+            }
+            if (conflict.type1 == ProtectionType::OVERSPEED ||
+                conflict.type2 == ProtectionType::OVERSPEED) {
+                conflict_base_limit = std::min(conflict_base_limit, overspeed_bank_limit_);
+            }
+            if (conflict.type1 == ProtectionType::LOAD_FACTOR ||
+                conflict.type2 == ProtectionType::LOAD_FACTOR) {
+                conflict_base_limit = std::min(conflict_base_limit, high_g_bank_limit_);
+            }
+        }
+
+        coordinated_limit = conflict_base_limit +
+                            result.conflict_resolution.bank_limit_adjustment;
+        coordinated_limit = applySmoothTransition(coordinated_limit);
+        coordinated_limit = std::max(
+            coordinated_limit,
+            CriticalConflictResolutionConstants::ABSOLUTE_MINIMUM_BANK_LIMIT_DEG);
     }
+
+    result.coordinated_bank_limit = coordinated_limit;
     
     // Step 5: Calculate coordination effectiveness
     result.coordination_effectiveness = calculateEffectiveness(
@@ -171,10 +195,12 @@ FEPBankAngleCoordinator::calculateProtectionLimits(
         double aoa_margin = aircraft_config_.envelope_limits.max_aoa_deg.hard_limit - state.angle_of_attack;
         if (aoa_margin < 10.0) {  // Within 10° of critical AoA
             double reduction_factor = aoa_margin / 10.0;
-            limits[ProtectionType::STALL] = stall_bank_limit_ + 
-                (normal_bank_limit_ - stall_bank_limit_) * reduction_factor;
+            limits[ProtectionType::STALL] = std::min(
+                stall_bank_limit_,
+                stall_bank_limit_ +
+                    (normal_bank_limit_ - stall_bank_limit_) * reduction_factor);
         } else {
-            limits[ProtectionType::STALL] = normal_bank_limit_;
+            limits[ProtectionType::STALL] = stall_bank_limit_;
         }
     }
     
@@ -184,10 +210,12 @@ FEPBankAngleCoordinator::calculateProtectionLimits(
         double speed_margin = state.vmo - state.airspeed;
         if (speed_margin < 10.0) {  // Within 10 knots of VMO
             double reduction_factor = speed_margin / 10.0;
-            limits[ProtectionType::OVERSPEED] = overspeed_bank_limit_ + 
-                (normal_bank_limit_ - overspeed_bank_limit_) * reduction_factor;
+            limits[ProtectionType::OVERSPEED] = std::min(
+                overspeed_bank_limit_,
+                overspeed_bank_limit_ +
+                    (normal_bank_limit_ - overspeed_bank_limit_) * reduction_factor);
         } else {
-            limits[ProtectionType::OVERSPEED] = normal_bank_limit_;
+            limits[ProtectionType::OVERSPEED] = overspeed_bank_limit_;
         }
     }
     
@@ -222,7 +250,14 @@ double FEPBankAngleCoordinator::applyCoordinationLogic(
         double blended_limit = conflict_resolution_spec_->computeBlendedLimit(
             limit_map, activation_map, priority_map);
 
-        if (blended_limit > 0.0) {
+        const bool has_eligible_protection = std::any_of(
+            active_protections.begin(), active_protections.end(),
+            [](const ActiveProtection& protection) {
+                return protection.activation_level >=
+                       CriticalConflictResolutionConstants::ACTIVATION_THRESHOLD;
+            });
+
+        if (has_eligible_protection && blended_limit >= 0.0) {
             coordinated_limit = std::min(requested_limit, blended_limit);
         }
     } else {
@@ -441,7 +476,7 @@ double FEPBankAngleCoordinator::calculateEffectiveness(
     double capability_retained = coordinated_limit / original_limit;
     
     // Penalize for number of active protections
-    double complexity_factor = 1.0 - (active_count - 1) * 0.1;
+    double complexity_factor = 1.0 - active_count * 0.1;
     complexity_factor = std::max(0.5, complexity_factor);
     
     return capability_retained * complexity_factor;
@@ -506,6 +541,20 @@ bool FEPBankAngleCoordinator::generateCoordinationReport(const std::string& file
     report << "| Stall | 2 | " << stall_bank_limit_ << "° | Loss of control prevention |\n";
     report << "| Overspeed | 3 | " << overspeed_bank_limit_ << "° | Speed control in turns |\n";
     report << "| Bank Angle | 4 | " << normal_bank_limit_ << "° | Baseline protection |\n\n";
+
+    report << "Protection Activation Rules\n";
+    report << "---------------------------\n";
+    report << "Stall activation uses the angle of attack margin\n";
+    report << "Overspeed activation uses the VMO margin\n";
+    report << "Load factor activation uses the remaining g margin\n";
+    report << "Bank angle activation begins beyond eighty percent of the normal limit\n\n";
+
+    report << "Safety Constraints\n";
+    report << "------------------\n";
+    report << "Absolute minimum bank limit: "
+           << CriticalConflictResolutionConstants::ABSOLUTE_MINIMUM_BANK_LIMIT_DEG << "°\n";
+    report << "Smooth transition rate: 5 degrees per second\n";
+    report << "Coordination history capacity: 1000 records\n\n";
     
     // Conflict analysis
     if (!conflict_events_.empty()) {

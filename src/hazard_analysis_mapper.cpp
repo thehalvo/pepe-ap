@@ -44,8 +44,14 @@ bool HazardAnalysisMapper::mapHazardToDefect(
         return false;
     }
     
-    // Defect lookup stubbed pending IssueData type availability
-    (void)defect_tracker_;
+    if (!defect_tracker_ || defect_id.empty()) {
+        return false;
+    }
+
+    const auto defect = defect_tracker_->getIssue(defect_id);
+    if (defect.issue_id.empty()) {
+        return false;
+    }
     
     HazardDefectMapping mapping(hazard_id, defect_id, rationale, mitigation_strategy);
     
@@ -58,9 +64,6 @@ bool HazardAnalysisMapper::mapHazardToDefect(
     if (auto_mapping_callback_) {
         auto_mapping_callback_(hazard_id, defect_id);
     }
-    
-    // Traceability recording stubbed pending interface update
-    (void)cert_integration_;
     
     return true;
 }
@@ -79,9 +82,6 @@ bool HazardAnalysisMapper::mapHazardToRequirement(
     hazard_it->second.mitigation_requirement_ids.push_back(requirement_id);
     
     updateHazardTrackingStatus(hazard_id);
-    
-    // Traceability recording stubbed pending interface update
-    (void)cert_integration_;
     
     return true;
 }
@@ -463,9 +463,15 @@ bool HazardAnalysisMapper::syncWithSSA() {
 }
 
 bool HazardAnalysisMapper::syncWithDefectTracker() {
-    // Syncing with defect tracker stubbed pending interface availability
-    (void)defect_tracker_;
-    (void)automatic_detection_enabled_;
+    if (!defect_tracker_) return false;
+
+    for (const auto& [hazard_id, status] : hazard_tracking_) {
+        updateHazardTrackingStatus(hazard_id);
+    }
+
+    if (automatic_detection_enabled_) {
+        detectUnmappedCriticalHazards();
+    }
     return true;
 }
 
@@ -611,8 +617,20 @@ void HazardAnalysisMapper::updateHazardTrackingStatus(const std::string& hazard_
     bool has_requirements = !status.mitigation_requirement_ids.empty();
     bool all_defects_closed = true;
     
-    // Defect status check stubbed pending interface availability
-    (void)defect_tracker_;
+    if (defect_tracker_) {
+        for (const auto& defect_id : status.associated_defect_ids) {
+            const auto defect = defect_tracker_->getIssue(defect_id);
+            if (defect.issue_id.empty() ||
+                (defect.status != ap::certification::IssueStatus::CLOSED &&
+                 defect.status != ap::certification::IssueStatus::RESOLVED &&
+                 defect.status != ap::certification::IssueStatus::VERIFIED)) {
+                all_defects_closed = false;
+                break;
+            }
+        }
+    } else if (has_defects) {
+        all_defects_closed = false;
+    }
     
     if (!has_defects && !has_requirements) {
         status.state = HazardTrackingStatus::UNTRACKED;
@@ -635,9 +653,7 @@ double HazardAnalysisMapper::calculateHazardCoverage(const std::string& hazard_i
     
     double requirement_coverage = status.mitigation_requirement_ids.empty() ? 0.0 : 50.0;
     
-    // Defect coverage calculation stubbed pending interface availability
-    double defect_coverage = status.associated_defect_ids.empty() ? 0.0 : 25.0;
-    (void)defect_tracker_;
+    double defect_coverage = status.associated_defect_ids.empty() ? 0.0 : 50.0;
     
     return requirement_coverage + defect_coverage;
 }

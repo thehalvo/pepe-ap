@@ -139,7 +139,7 @@ StatusCode AutomaticGoAroundTrigger::update(const AircraftState& state,
         GoAroundTriggerReason reason = evaluateTriggerConditions(state);
 
         if (reason != GoAroundTriggerReason::NONE) {
-            executeGoAroundTrigger(reason, state);
+            executeGoAroundTrigger(reason, state, sensor_data);
         }
     }
 
@@ -238,7 +238,8 @@ ApproachStabilityStatus AutomaticGoAroundTrigger::evaluateApproachStability(
         status.instability_reason = reason.str();
 
         // Mark instability start time if transitioning from stable
-        if (stability_status_.is_stable) {
+        if (stability_status_.is_stable ||
+            stability_status_.instability_start_time == std::chrono::steady_clock::time_point{}) {
             status.instability_start_time = now;
         }
     }
@@ -728,7 +729,8 @@ bool AutomaticGoAroundTrigger::checkUnstableApproach() {
 
 void AutomaticGoAroundTrigger::executeGoAroundTrigger(
     GoAroundTriggerReason reason,
-    const AircraftState& state) {
+    const AircraftState& state,
+    const SensorData& sensor_data) {
 
     auto now = std::chrono::steady_clock::now();
 
@@ -779,6 +781,7 @@ void AutomaticGoAroundTrigger::executeGoAroundTrigger(
 
     // Activate coupled go-around system
     if (coupled_go_around_) {
+        coupled_go_around_->update(state, sensor_data);
         coupled_go_around_->activateGoAround(false); // Automatic, not pilot initiated
     }
 

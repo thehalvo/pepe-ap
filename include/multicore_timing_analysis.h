@@ -342,41 +342,41 @@ struct MultiCoreCertificationEvidence {
  * @brief Configuration for multi-core timing analysis
  */
 struct MultiCoreAnalysisConfig {
-    MultiCoreAnalysisDAL target_dal;
-    uint32_t num_cores;
+    MultiCoreAnalysisDAL target_dal = MultiCoreAnalysisDAL::DAL_B;
+    uint32_t num_cores = 2;
 
     // Analysis method selection
-    bool analyze_memory_bus_interference;
-    bool analyze_cache_coherence;
-    bool analyze_synchronization;
-    bool analyze_ipi_timing;
-    bool analyze_dma_interference;
-    bool analyze_power_throttling;
+    bool analyze_memory_bus_interference = true;
+    bool analyze_cache_coherence = true;
+    bool analyze_synchronization = true;
+    bool analyze_ipi_timing = true;
+    bool analyze_dma_interference = false;
+    bool analyze_power_throttling = false;
 
     // Core configuration
     std::vector<CoreConfiguration> cores;
     std::vector<SharedResourceConfig> shared_resources;
 
     // Memory subsystem
-    double memory_bandwidth_bytes_per_second;
-    uint32_t memory_latency_cycles;
-    std::string memory_arbitration_policy;
+    double memory_bandwidth_bytes_per_second = 4e9;
+    uint32_t memory_latency_cycles = 100;
+    std::string memory_arbitration_policy = "ROUND_ROBIN";
 
     // Cache configuration
     std::vector<autopilot::performance::CacheConfiguration> cache_hierarchy;
-    std::string coherence_protocol;  // "MESI", "MOESI", "MESIF"
+    std::string coherence_protocol = "MESI";  // "MESI", "MOESI", "MESIF"
 
     // Analysis precision
-    double wcet_safety_factor;
-    double interference_safety_factor;
-    bool use_formal_methods;
-    bool use_measurement_based_analysis;
-    size_t measurement_sample_count;
+    double wcet_safety_factor = 1.2;
+    double interference_safety_factor = 1.3;
+    bool use_formal_methods = false;
+    bool use_measurement_based_analysis = true;
+    size_t measurement_sample_count = 1000;
 
     // Output
-    bool generate_certification_evidence;
-    bool generate_detailed_traces;
-    std::string output_directory;
+    bool generate_certification_evidence = true;
+    bool generate_detailed_traces = false;
+    std::string output_directory = "./multicore_timing_reports";
 };
 
 /**

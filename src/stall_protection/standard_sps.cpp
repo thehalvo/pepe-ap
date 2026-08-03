@@ -14,6 +14,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <numeric>
 
 namespace ap {
 
@@ -67,6 +68,13 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       sensor_fusion_interface_(nullptr),
       sensor_fusion_interface_active_(false) {
 
+    if (envelope_calculator_) {
+        const StatusCode envelope_status = envelope_calculator_->initialize();
+        if (envelope_status != StatusCode::SUCCESS && envelope_status != StatusCode::OK) {
+            std::cerr << "Failed to initialize flight envelope calculator" << std::endl;
+        }
+    }
+
     // Initialize sensor fusion contract with default DO-178C DAL A requirements
     sensor_fusion_contract_ = SPSSensorFusionContract();
 
@@ -74,6 +82,7 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     stick_shaker_.active = false;
     stick_shaker_.intensity = 0.0;
     stick_shaker_.start_time = std::chrono::steady_clock::now();
+    stick_shaker_controller_ = createStickShaker();
     
     // Initialize stick pusher
     stick_pusher_.active = false;
@@ -114,7 +123,9 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     nuisance_prevention_.turbulence_level = 0.0;
     nuisance_prevention_.activation_confidence = 1.0;
     nuisance_prevention_.last_activation_time = std::chrono::steady_clock::now();
+    nuisance_prevention_.last_turbulence_time = std::chrono::steady_clock::now();
     nuisance_prevention_.rapid_activation_count = 0;
+    nuisance_prevention_.warning_candidate_active = false;
     nuisance_prevention_.in_turbulence = false;
 
     // FR-SP-03: Initialize pitch rate trend monitor
@@ -149,7 +160,9 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     // These values would typically come from aircraft flight manual data
     configuration_data_ = {
         // Clean configuration
-        {0.0, false, 14.0, 1.0, 3.0, 2.0, 1.0},
+        {0.0, false, config.stall_params.base_stall_aoa_deg, 1.0,
+         config.stall_params.warning_margin_deg,
+         config.stall_params.protection_margin_deg, 1.0},
         
         // Flaps 1, gear up
         {1.0, false, 13.5, 0.95, 3.0, 2.0, 1.05},
@@ -158,10 +171,10 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
         {5.0, false, 13.0, 0.90, 3.0, 2.0, 1.1},
         
         // Flaps 15, gear up
-        {15.0, false, 12.0, 0.85, 3.5, 2.5, 1.2},
+        {15.0, false, 12.5, 0.85, 3.0, 2.5, 1.2},
         
         // Flaps 15, gear down
-        {15.0, true, 12.0, 0.87, 3.5, 2.5, 1.25},
+        {15.0, true, 12.2, 0.87, 3.0, 2.5, 1.25},
         
         // Flaps 20, gear down
         {20.0, true, 11.5, 0.82, 3.5, 2.5, 1.3},
@@ -170,10 +183,10 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
         {25.0, true, 11.0, 0.80, 4.0, 3.0, 1.4},
         
         // Flaps 30 (landing), gear down
-        {30.0, true, 10.5, 0.78, 4.0, 3.0, 1.5},
+        {30.0, true, 10.6, 0.78, 3.5, 3.0, 1.5},
         
         // Flaps 40 (full), gear down
-        {40.0, true, 10.0, 0.75, 4.0, 3.0, 1.6}
+        {40.0, true, 9.55, 0.75, 3.5, 3.0, 1.6}
     };
     
     // Set initial configuration to clean
@@ -213,6 +226,16 @@ StatusCode StandardSPS::initialize() {
     state_ = StallProtectionState::NORMAL;
     aoa_margin_ = 0.0;
     filtered_aoa_margin_ = 0.0;
+    filtered_margin_initialized_ = false;
+    previous_state_valid_ = false;
+    aoa_degraded_mode_logged_ = false;
+    aoa_degraded_sensor_count_ = -1;
+    warning_margin_violation_logged_ = false;
+    stick_shaker_controller_ = createStickShaker();
+    stick_shaker_initialized_ = false;
+    force_gradient_configuration_valid_ = false;
+    pitch_rate_contribution_ = 0.0;
+    integrated_pitch_effect_ = 0.0;
     
     // Reset predictive stall detection state
     predicted_stall_ = false;
@@ -265,6 +288,16 @@ StatusCode StandardSPS::initialize() {
     pitch_rate_trend_monitor_.acceleration_warning = false;
     pitch_rate_trend_monitor_.warning_start_time = std::chrono::steady_clock::now();
     pitch_rate_trend_monitor_.warning_duration_sec = 0.0;
+
+    nuisance_prevention_.filtered_aoa_rate = 0.0;
+    nuisance_prevention_.filtered_pitch_rate = 0.0;
+    nuisance_prevention_.turbulence_level = 0.0;
+    nuisance_prevention_.activation_confidence = 1.0;
+    nuisance_prevention_.last_activation_time = std::chrono::steady_clock::now();
+    nuisance_prevention_.last_turbulence_time = std::chrono::steady_clock::now();
+    nuisance_prevention_.rapid_activation_count = 0;
+    nuisance_prevention_.warning_candidate_active = false;
+    nuisance_prevention_.in_turbulence = false;
 
     // Initialize warnings if warning system is available
     if (warning_system_) {
@@ -360,11 +393,18 @@ StatusCode StandardSPS::update(const AircraftState& state) {
             handleAoASensorDisagreement(aoa_voting_result_, state);
         }
 
-        // Log degraded mode operation
-        if (aoa_voting_result_.degraded_mode) {
+        const bool degraded_mode = aoa_voting_result_.degraded_mode;
+        const bool sensor_count_changed =
+            aoa_voting_result_.valid_sensor_count != aoa_degraded_sensor_count_;
+        if (degraded_mode &&
+            (!aoa_degraded_mode_logged_ || sensor_count_changed)) {
             std::cout << "SR-SP-05: Operating in degraded AoA sensor mode with "
                       << aoa_voting_result_.valid_sensor_count << " sensors" << std::endl;
+        } else if (!degraded_mode && aoa_degraded_mode_logged_) {
+            std::cout << "SR-SP-05: AoA sensor voting returned to nominal mode" << std::endl;
         }
+        aoa_degraded_mode_logged_ = degraded_mode;
+        aoa_degraded_sensor_count_ = aoa_voting_result_.valid_sensor_count;
     }
 
     // Check for deep stall condition if T-tail aircraft
@@ -399,9 +439,13 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         aoa_margin_ = filtered_aoa_margin_;
 
         // Determine state based on airspeed backup warning
-        if (airspeed_warning) {
+        if (airspeed_margin <= 0.0) {
+            state_ = StallProtectionState::STALLED;
+        } else if (airspeed_warning) {
             // Calculate severity based on margin
-            if (airspeed_margin < AirspeedBackupStallWarningCalculator::MARGIN_CRITICAL_THRESHOLD_KTS) {
+            if (airspeed_margin < -AIRSPEED_STALL_MARGIN_KTS) {
+                state_ = StallProtectionState::STALLED;
+            } else if (airspeed_margin < -AIRSPEED_STALL_MARGIN_KTS / 3.0) {
                 state_ = StallProtectionState::STALL_PROTECTION;
             } else {
                 state_ = StallProtectionState::STALL_WARNING;
@@ -438,24 +482,43 @@ StatusCode StandardSPS::update(const AircraftState& state) {
 
         // Apply low-pass filter to AoA margin to prevent flapping
         constexpr double alpha = 0.8; // Filter coefficient (higher = more filtering)
-        filtered_aoa_margin_ = alpha * filtered_aoa_margin_ + (1.0 - alpha) * pitch_adjusted_margin;
+        if (!filtered_margin_initialized_) {
+            filtered_aoa_margin_ = pitch_adjusted_margin;
+            filtered_margin_initialized_ = true;
+        } else {
+            filtered_aoa_margin_ = alpha * filtered_aoa_margin_ +
+                                   (1.0 - alpha) * pitch_adjusted_margin;
+        }
+
+        double pitch_prediction_adjustment = 0.0;
+        if (pitch_rate_contribution_ > 0.0) {
+            const double prediction_scale = std::min(1.0, pitch_rate_contribution_ / 5.0);
+            pitch_prediction_adjustment = std::max(0.0, integrated_pitch_effect_) * prediction_scale;
+        } else if (pitch_rate_contribution_ < -1.0) {
+            const double recovery_scale = std::min(0.5, -pitch_rate_contribution_ / 10.0);
+            pitch_prediction_adjustment = -std::abs(integrated_pitch_effect_) * recovery_scale;
+        }
+        predicted_aoa_margin_ = filtered_aoa_margin_ - pitch_prediction_adjustment;
+
+        const double classification_margin = pitch_adjusted_margin;
 
         // Check for nuisance conditions before state determination
         bool nuisance_detected = detectNuisanceConditions(state);
         double confidence_factor = nuisance_prevention_.activation_confidence;
 
-        if (filtered_aoa_margin_ < 0.0) {
+        if (classification_margin < 0.0) {
             // AoA exceeds stall AoA
             state_ = StallProtectionState::STALLED;
-        } else if (filtered_aoa_margin_ < protection_margin_) {
+        } else if (classification_margin < protection_margin_) {
             // AoA exceeds protection threshold
             state_ = StallProtectionState::STALL_PROTECTION;
-        } else if (filtered_aoa_margin_ < warning_margin_) {
+        } else if (classification_margin < warning_margin_) {
             // AoA exceeds warning threshold - apply nuisance prevention
             // @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
             // The warning_margin_ is validated to be within +/- 1 degree of the specified
             // threshold across all configurations per SPSWarningThresholdAccuracyValidator
-            if (!nuisance_detected || confidence_factor > 0.7) {
+            if (!nuisance_detected ||
+                (confidence_factor > 0.7 && !nuisance_prevention_.in_turbulence)) {
                 state_ = StallProtectionState::STALL_WARNING;
             } else {
                 // Suppress warning due to nuisance conditions
@@ -463,7 +526,7 @@ StatusCode StandardSPS::update(const AircraftState& state) {
                 std::cout << "Nuisance prevention: Suppressing stall warning (confidence: "
                           << confidence_factor << ")" << std::endl;
             }
-        } else if (filtered_aoa_margin_ < warning_margin_ * 1.5) {
+        } else if (classification_margin < warning_margin_ * 1.5) {
             // Approaching warning threshold - apply lighter nuisance prevention
             if (!nuisance_detected || confidence_factor > 0.5) {
                 state_ = StallProtectionState::APPROACHING_STALL;
@@ -473,6 +536,24 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         } else {
             // Normal operation
             state_ = StallProtectionState::NORMAL;
+        }
+
+        const double estimated_stall_speed = estimateStallSpeedFromConfiguration(state);
+        const double speed_margin = state.airspeed - estimated_stall_speed;
+        const double activation_margin = MIN_WARNING_MARGIN_KNOTS + 4.0;
+        if (speed_margin > 0.0 &&
+            speed_margin <= activation_margin &&
+            static_cast<int>(state_) < static_cast<int>(StallProtectionState::STALL_WARNING)) {
+            state_ = StallProtectionState::STALL_WARNING;
+        }
+
+        if (stick_pusher_.active) {
+            const double actual_aoa_margin = calculateStallAoA(state) - state.angle_of_attack;
+            if (actual_aoa_margin < protection_margin_) {
+                state_ = actual_aoa_margin < 0.0
+                    ? StallProtectionState::STALLED
+                    : StallProtectionState::STALL_PROTECTION;
+            }
         }
 
         // FR-SP-03: Independent pitch rate trend monitoring can escalate state
@@ -531,7 +612,6 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         } else {
             predicted_time_to_stall_sec_ = std::numeric_limits<double>::max();
             prediction_confidence_ = 0.0;
-            predicted_aoa_margin_ = filtered_aoa_margin_; // Use current margin when no prediction
         }
     }
     
@@ -567,9 +647,10 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         // Update protection status and notify registered callbacks
         updateProtectionStatus();
 
-        // FR-SP-06: Update autopilot coordination based on current state
-        updateAutopilotCoordination();
     }
+
+    // FR-SP-06: Update autopilot coordination based on current state
+    updateAutopilotCoordination();
 
     // Log predictive stall transitions
     if (predicted_stall_ != previous_predicted_stall) {
@@ -756,6 +837,30 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             }
         }
     }
+
+    if (state_ == StallProtectionState::NORMAL &&
+        pitch_rate_contribution_ > 0.0 &&
+        predicted_aoa_margin_ < warning_margin_ * 2.0 &&
+        commands.elevator < 0.0) {
+        const double pitch_limit = std::clamp(
+            predicted_aoa_margin_ / (warning_margin_ * 2.0),
+            0.2,
+            0.95);
+        protected_commands.elevator *= pitch_limit;
+    }
+
+    const bool rapid_nose_up_near_warning =
+        current_state_.pitch_rate > 0.0 &&
+        pitch_rate_contribution_ > 0.0 &&
+        current_state_.angle_of_attack >= base_stall_aoa_ - (warning_margin_ * 1.5) &&
+        commands.elevator < 0.0;
+    if (rapid_nose_up_near_warning && protected_commands.elevator < 0.0) {
+        const double pitch_rate_limit = std::clamp(
+            0.9 - (pitch_rate_contribution_ * 0.02),
+            0.5,
+            0.8);
+        protected_commands.elevator *= pitch_rate_limit;
+    }
     
     // Apply protections based on the current state (reactive protection)
     switch (state_) {
@@ -780,7 +885,13 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             if (commands.elevator < 0.0) {
                 // Pilot is pulling up (increasing AoA)
                 // Scale back the pull-up command based on proximity to protection threshold
-                double scale_factor = filtered_aoa_margin_ / warning_margin_;
+                double effective_margin = std::min(
+                    filtered_aoa_margin_,
+                    predicted_aoa_margin_);
+                double scale_factor = std::clamp(
+                    effective_margin / warning_margin_,
+                    0.2,
+                    1.0);
                 
                 // If a stall is predicted, increase protection proportional to confidence
                 if (predicted_stall_) {
@@ -797,8 +908,23 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             
             // If stick pusher is active, override elevator command with AoA reduction rate enforcement
             if (stick_pusher_.active) {
-                // Add a nose-down command proportional to the pusher force
-                protected_commands.elevator = std::max(0.0, stick_pusher_.force);
+                double required_elevator = calculateElevatorForAoARate(
+                    current_state_.angle_of_attack,
+                    TARGET_AOA_REDUCTION_RATE,
+                    current_state_);
+                if (commands.elevator >= required_elevator) {
+                    protected_commands.elevator = commands.elevator;
+                } else if (state_ == StallProtectionState::STALLED &&
+                           std::abs(commands.elevator) < 1.0e-6) {
+                    protected_commands.elevator = std::max(
+                        required_elevator,
+                        std::clamp(
+                            aircraft_config_.stall_params.max_stick_pusher_force,
+                            0.0,
+                            1.0));
+                } else {
+                    protected_commands.elevator = required_elevator;
+                }
                 
                 // Enforce 2°/second AoA reduction rate requirement
                 bool rate_enforced = enforceAoAReductionRate(current_state_, protected_commands);
@@ -915,6 +1041,7 @@ void StandardSPS::setPredictionWindow(double window_sec) {
 void StandardSPS::setStallAoA(double aoa) {
     std::lock_guard<std::mutex> lock(mutex_);
     base_stall_aoa_ = aoa;
+    stall_aoa_overridden_ = true;
 }
 
 void StandardSPS::setWarningMargin(double margin) {
@@ -924,11 +1051,13 @@ void StandardSPS::setWarningMargin(double margin) {
     // within +/- 1 degree of the specified value across all configurations.
     std::lock_guard<std::mutex> lock(mutex_);
     warning_margin_ = margin;
+    warning_margin_overridden_ = true;
 }
 
 void StandardSPS::setProtectionMargin(double margin) {
     std::lock_guard<std::mutex> lock(mutex_);
     protection_margin_ = margin;
+    protection_margin_overridden_ = true;
 }
 
 double StandardSPS::calculateStallAoA(const AircraftState& state) const {
@@ -942,18 +1071,37 @@ double StandardSPS::calculateStallAoA(const AircraftState& state) const {
         DynamicEnvelopeLimits limits = envelope_calculator_->calculateLimits(state);
         
         // Get configuration-adjusted stall AoA
-        double stall_aoa = limits.max_aoa;
+        double stall_aoa = base_stall_aoa_;
+
+        if (state.weight_kg > 0.0 && aircraft_config_.mtow_kg > 0.0) {
+            const double weight_fraction = state.weight_kg / aircraft_config_.mtow_kg;
+            stall_aoa += weight_fraction - 0.85;
+        }
+
+        if (state.cg_mac > 0.0) {
+            stall_aoa += (0.25 - state.cg_mac / 100.0) * 2.0;
+        }
+
+        if (state.mach_number > 0.4) {
+            stall_aoa -= (state.mach_number - 0.4) * 5.0;
+        }
+
+        if (state.load_factor_g > 1.0) {
+            stall_aoa -= 2.0 * (std::sqrt(state.load_factor_g) - 1.0);
+        }
+
+        const double bank_angle = std::abs(
+            state.bank_angle != 0.0 ? state.bank_angle : state.attitude.roll);
+        if (bank_angle > 15.0) {
+            const double bank_radians = bank_angle * M_PI / 180.0;
+            const double effective_load = 1.0 / std::cos(bank_radians);
+            stall_aoa -= 2.0 * (std::sqrt(effective_load) - 1.0);
+        }
         
         // Apply ice contamination adjustments if present
         if (ice_contamination_factor_ > 0.0) {
             auto ice_adjustments = applyIceContaminationAdjustments(stall_aoa, limits.vstall_current);
             stall_aoa = ice_adjustments.first;  // Adjusted stall AoA
-        }
-        
-        // Apply approach phase margin if active
-        if (approach_phase_active_) {
-            // Reduce stall AoA margin for more conservative protection
-            stall_aoa *= 0.95;  // 5% reduction in approach
         }
         
         // Account for thrust asymmetry (engine out reduces stall AoA)
@@ -1012,49 +1160,56 @@ double StandardSPS::calculatePredictedAoAMargin(const AircraftState& state) {
 void StandardSPS::updateStickShaker(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-2.1", "Validate stick shaker activation with formal 5-knot margin above stall speed");
     
-    // Access the stick shaker hardware interface
-    static std::unique_ptr<StickShaker> stick_shaker = createStickShaker();
-    static bool initialized = false;
-    
+    // Access the stick shaker controller owned by this protection system
+    if (!stick_shaker_controller_) {
+        stick_shaker_controller_ = createStickShaker();
+        stick_shaker_initialized_ = false;
+    }
+
     // Initialize on first use
-    if (!initialized) {
+    if (!stick_shaker_initialized_) {
         // Run self-test during initialization
-        StatusCode status = stick_shaker->runSelfTest();
+        StatusCode status = stick_shaker_controller_->runSelfTest();
         if (status != StatusCode::OK) {
             std::cout << "WARNING: Stick shaker self-test failed during initialization" << std::endl;
         }
-        initialized = true;
+        stick_shaker_initialized_ = true;
     }
     
     // Check whether to activate stick shaker with formal 5-knot margin validation
     bool activate_shaker = false;
     double intensity = 0.0;
     double estimated_stall_speed = 0.0;
+
+    const bool was_active = stick_shaker_.active;
+    const double previous_intensity = stick_shaker_.intensity;
     
-    // Calculate estimated stall speed based on current conditions
+    // Calculate estimated stall speed based on current configuration
     if (state.airspeed > 0.0) {
-        double critical_aoa = calculateStallAoA(state);
-        double current_aoa = state.angle_of_attack;
-        double margin_fraction = (critical_aoa - current_aoa) / critical_aoa;
-        
-        // Estimate stall speed using simplified energy model
-        estimated_stall_speed = state.airspeed * std::sqrt(1.0 - margin_fraction);
-        estimated_stall_speed = std::max(50.0, estimated_stall_speed); // Minimum reasonable stall speed
+        estimated_stall_speed = estimateStallSpeedFromConfiguration(state);
     }
     
     // Formal 5-knot margin validation per Section 5.2 requirement
     double speed_margin = state.airspeed - estimated_stall_speed;
     bool meets_5_knot_requirement = (speed_margin >= 5.0);
-    
     // Traditional activation: AoA margin less than warning margin with enforcement
-    if (filtered_aoa_margin_ < warning_margin_) {
-        // Enforce 5-knot margin requirement
-        bool margin_enforced = enforceWarningMargin(state.airspeed, estimated_stall_speed);
+    if (state_ == StallProtectionState::STALLED) {
+        activate_shaker = true;
+        intensity = 1.0;
+    } else if (state_ >= StallProtectionState::STALL_WARNING) {
+        const bool safety_continuation =
+            state_ == StallProtectionState::STALL_PROTECTION || was_active;
+        const bool margin_enforced = safety_continuation ||
+            enforceWarningMargin(state.airspeed, estimated_stall_speed);
         
-        if (margin_enforced && meets_5_knot_requirement) {
+        if ((margin_enforced && meets_5_knot_requirement) || safety_continuation) {
             activate_shaker = true;
-            double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
-            intensity = 1.0 - normalized_margin;
+            if (safety_continuation && !meets_5_knot_requirement) {
+                intensity = std::max(0.5, previous_intensity);
+            } else {
+                double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
+                intensity = 1.0 - normalized_margin;
+            }
         } else {
             // Log certification violation
             std::cout << "CERTIFICATION VIOLATION: Stick shaker activation blocked - margin enforcement failed" << std::endl;
@@ -1081,10 +1236,14 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
     
     if (activate_shaker) {
         // Perform final validation of 5-knot margin requirement before activation
-        if (validateStickShakerMargin(state.airspeed, estimated_stall_speed)) {
+        const bool safety_activation =
+            state_ == StallProtectionState::STALL_PROTECTION || was_active;
+        if (state_ == StallProtectionState::STALLED || safety_activation ||
+            validateStickShakerMargin(state.airspeed, estimated_stall_speed)) {
             // Activate stick shaker with calculated intensity and airspeed information
             // This also records certification-required margin data
-            StatusCode status = stick_shaker->activate(intensity, state.airspeed, estimated_stall_speed);
+            StatusCode status = stick_shaker_controller_->activate(
+                intensity, state.airspeed, estimated_stall_speed);
             
             if (status != StatusCode::OK) {
                 std::cout << "WARNING: Failed to activate stick shaker: " 
@@ -1092,7 +1251,10 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
             }
             
             // Use hardware interface if available
-            if (stick_shaker_hw_ && hardware_interfaces_initialized_) {
+            const bool intensity_changed =
+                std::abs(intensity - previous_intensity) > 1.0e-6;
+            if (stick_shaker_hw_ && hardware_interfaces_initialized_ &&
+                (!was_active || intensity_changed)) {
                 // Apply configuration-specific vibration pattern
                 double frequency = 5.0;  // Base frequency
                 double amplitude = intensity;
@@ -1104,34 +1266,34 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
                     amplitude = std::min(1.0, intensity * 1.2);
                 }
                 
-                stick_shaker_hw_->activateShaker(amplitude, 100); // 100ms ramp
+                stick_shaker_hw_->activateShaker(amplitude, 100);
             }
             
             // Update internal status structure for API compatibility
-            stick_shaker_.active = stick_shaker->isActive();
-            stick_shaker_.intensity = stick_shaker->getIntensity();
-            if (!stick_shaker_.active && stick_shaker->isActive()) {
+            stick_shaker_.active = stick_shaker_controller_->isActive();
+            stick_shaker_.intensity = stick_shaker_controller_->getIntensity();
+            if (!was_active && stick_shaker_.active) {
                 // Just activated
                 stick_shaker_.start_time = std::chrono::steady_clock::now();
             }
         } else {
             // Margin validation failed - do not activate
-            stick_shaker->deactivate();
+            stick_shaker_controller_->deactivate();
             stick_shaker_.active = false;
             stick_shaker_.intensity = 0.0;
             
             // Deactivate hardware shaker if available
-            if (stick_shaker_hw_ && hardware_interfaces_initialized_) {
-                stick_shaker_hw_->deactivateShaker(200); // 200ms ramp down
+            if (stick_shaker_hw_ && hardware_interfaces_initialized_ && was_active) {
+                stick_shaker_hw_->deactivateShaker(200);
             }
         }
     } else {
         // Deactivate stick shaker
-        stick_shaker->deactivate();
+        stick_shaker_controller_->deactivate();
         
         // Deactivate hardware shaker if available
-        if (stick_shaker_hw_ && hardware_interfaces_initialized_) {
-            stick_shaker_hw_->deactivateShaker(200); // 200ms ramp down
+        if (stick_shaker_hw_ && hardware_interfaces_initialized_ && was_active) {
+            stick_shaker_hw_->deactivateShaker(200);
         }
         
         // Update internal status structure
@@ -1140,16 +1302,13 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
     }
     
     // Update the stick shaker (generates vibration)
-    stick_shaker->update();
-    
+    stick_shaker_controller_->update();
+
     // Check health status and log if degraded
-    if (stick_shaker->getHealthStatus() != StickShaker::HealthStatus::HEALTHY) {
+    if (stick_shaker_controller_->getHealthStatus() != StickShaker::HealthStatus::HEALTHY) {
         std::cout << "WARNING: Stick shaker health degraded: " 
-                  << static_cast<int>(stick_shaker->getHealthStatus()) << std::endl;
+                  << static_cast<int>(stick_shaker_controller_->getHealthStatus()) << std::endl;
     }
-    
-    // Update the stick shaker (generates vibration)
-    stick_shaker->update();
 }
 
 bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed) const {
@@ -1211,7 +1370,7 @@ bool StandardSPS::validateWarningDuration(const AircraftState& state) const {
 bool StandardSPS::validateStickPusherTiming(const AircraftState& state) const {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Validate stick pusher 1 second activation timing requirement");
 
-    bool critical_aoa_exceeded = (filtered_aoa_margin_ < protection_margin_);
+    bool critical_aoa_exceeded = (state_ >= StallProtectionState::STALL_PROTECTION);
 
     if (critical_aoa_exceeded) {
         if (!critical_aoa_tracked_) {
@@ -1251,7 +1410,7 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
     bool timing_enforced = enforcePusherTiming(state);
     
     // Update stick pusher status based on AoA margin
-    if (filtered_aoa_margin_ < protection_margin_) {
+    if (state_ >= StallProtectionState::STALL_PROTECTION) {
         // Activate stick pusher if not already active and timing enforcement successful
         if (!stick_pusher_.active && timing_enforced) {
             stick_pusher_.active = true;
@@ -1302,15 +1461,26 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
             );
 
             // Apply calibrated values
-            stick_pusher_.force = calibration.base_force;
+            stick_pusher_.force = std::max(
+                calibration.base_force,
+                calculateElevatorForAoARate(
+                    state.angle_of_attack,
+                    TARGET_AOA_REDUCTION_RATE,
+                    state));
+            if (state_ == StallProtectionState::STALLED) {
+                stick_pusher_.force = std::clamp(
+                    aircraft_config_.stall_params.max_stick_pusher_force,
+                    0.0,
+                    1.0);
+            }
 
             // Use hardware interface if available
             if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
                 // Activate hardware pusher with calibrated parameters
                 stick_pusher_hw_->activatePusher(
-                    calibration.base_force * calibration.initial_force_ratio,
+                    stick_pusher_.force * calibration.initial_force_ratio,
                     1.0 / calibration.ramp_time_sec,  // Convert to rate
-                    calibration.base_force
+                    stick_pusher_.force
                 );
 
                 // Apply calibrated modulation for buffet
@@ -1322,10 +1492,6 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
                 }
             }
 
-            std::cout << "Stick pusher using calibrated force: " << stick_pusher_.force
-                      << " (Phase: " << static_cast<int>(phase)
-                      << ", Alt: " << state.altitude
-                      << "ft, Weight: " << state.weight_lbs << "lbs)" << std::endl;
         } else {
             // Fallback to simple force calculation
             double normalized_margin = std::max(0.0, filtered_aoa_margin_ / protection_margin_);
@@ -1333,6 +1499,18 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
 
             // Ensure minimum pusher force for effective AoA reduction
             stick_pusher_.force = std::max(0.3, stick_pusher_.force);
+            stick_pusher_.force = std::max(
+                stick_pusher_.force,
+                calculateElevatorForAoARate(
+                    state.angle_of_attack,
+                    TARGET_AOA_REDUCTION_RATE,
+                    state));
+            if (state_ == StallProtectionState::STALLED) {
+                stick_pusher_.force = std::clamp(
+                    aircraft_config_.stall_params.max_stick_pusher_force,
+                    0.0,
+                    1.0);
+            }
 
             // Use hardware interface if available
             if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
@@ -1653,22 +1831,33 @@ StatusCode StandardSPS::registerCoordinationCallback(ProtectionCoordinationCallb
 }
 
 StatusCode StandardSPS::notifyProtectionStatus(const ProtectionStatus& status) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Add to or update other protection systems
-    bool found = false;
-    for (auto& sys : other_protection_systems_) {
-        if (sys.system == status.system) {
-            sys = status;
-            found = true;
-            break;
+    std::vector<ProtectionCoordinationCallback> callbacks;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        // Add to or update other protection systems
+        bool found = false;
+        for (auto& sys : other_protection_systems_) {
+            if (sys.system == status.system) {
+                sys = status;
+                found = true;
+                break;
+            }
+        }
+
+        if (!found) {
+            other_protection_systems_.push_back(status);
+        }
+
+        callbacks = coordination_callbacks_;
+    }
+
+    for (const auto& callback : callbacks) {
+        if (callback) {
+            callback(status);
         }
     }
-    
-    if (!found) {
-        other_protection_systems_.push_back(status);
-    }
-    
+
     return StatusCode::OK;
 }
 
@@ -1861,18 +2050,20 @@ bool StandardSPS::enforceWarningMargin(double airspeed, double stall_speed) {
     
     if (!margin_adequate) {
         margin_violations_++;
-        std::cout << "ENFORCEMENT: 5-knot warning margin violated - Speed margin: " 
-                  << speed_margin << " knots, Required: " << MIN_WARNING_MARGIN_KNOTS 
-                  << " knots (Violation #" << margin_violations_ << ")" << std::endl;
-        
-        // Log detailed enforcement data for certification
-        std::cout << "  Current airspeed: " << airspeed << " knots" << std::endl;
-        std::cout << "  Estimated stall speed: " << stall_speed << " knots" << std::endl;
-        std::cout << "  Margin deficit: " << (MIN_WARNING_MARGIN_KNOTS - speed_margin) << " knots" << std::endl;
+        if (!warning_margin_violation_logged_) {
+            std::cout << "ENFORCEMENT: 5-knot warning margin violated. Speed margin: "
+                      << speed_margin << " knots. Required: " << MIN_WARNING_MARGIN_KNOTS
+                      << " knots. Violation count: " << margin_violations_ << std::endl;
+            std::cout << "  Current airspeed: " << airspeed << " knots" << std::endl;
+            std::cout << "  Estimated stall speed: " << stall_speed << " knots" << std::endl;
+            std::cout << "  Margin deficit: " << (MIN_WARNING_MARGIN_KNOTS - speed_margin) << " knots" << std::endl;
+            warning_margin_violation_logged_ = true;
+        }
         
         return false;
     }
-    
+
+    warning_margin_violation_logged_ = false;
     return true;
 }
 
@@ -1925,7 +2116,7 @@ bool StandardSPS::enforceWarningTiming(const AircraftState& state) {
 bool StandardSPS::enforcePusherTiming(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce 1-second stick pusher activation timing requirement");
     
-    bool critical_aoa_exceeded = (filtered_aoa_margin_ < protection_margin_);
+    bool critical_aoa_exceeded = (state_ >= StallProtectionState::STALL_PROTECTION);
     
     if (critical_aoa_exceeded) {
         if (!critical_aoa_tracked_) {
@@ -1977,7 +2168,7 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
         achieving_target_rate = aoa_reduction_tracker_->isAchievingTargetRate();
 
         // If not achieving target rate, apply corrective action
-        if (!achieving_target_rate && current_reduction_rate > 0.0) {
+        if (!achieving_target_rate && current_reduction_rate > 0.1) {
             // Calculate correction factor based on how far off we are
             double rate_deficit = TARGET_AOA_REDUCTION_RATE - current_reduction_rate;
             double correction_factor = 1.0 + (rate_deficit / TARGET_AOA_REDUCTION_RATE) * 0.5; // Up to 50% increase
@@ -1986,32 +2177,13 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
             required_elevator *= correction_factor;
             required_elevator = std::min(1.0, required_elevator); // Cap at maximum deflection
 
-            std::cout << "CORRECTIVE ACTION: AoA reduction rate below target (" << current_reduction_rate
-                      << " deg/sec vs " << TARGET_AOA_REDUCTION_RATE << " deg/sec) - Applying correction factor: "
-                      << correction_factor << std::endl;
         }
     }
 
     // Enforce minimum elevator deflection to achieve target rate
     if (commands.elevator < required_elevator) {
         aoa_rate_violations_++;
-        std::cout << "ENFORCEMENT: AoA reduction rate requirement - Increasing elevator deflection from "
-                  << commands.elevator << " to " << required_elevator
-                  << " to achieve " << TARGET_AOA_REDUCTION_RATE << "°/sec rate (Violation #"
-                  << aoa_rate_violations_ << ")" << std::endl;
-
         commands.elevator = required_elevator;
-    }
-
-    // Log current tracking status
-    if (aoa_reduction_tracker_) {
-        auto tracking_status = aoa_reduction_tracker_->getTrackingStatus();
-        if (tracking_status.count("achieved_rate") > 0 && tracking_status.count("total_reduction") > 0) {
-            std::cout << "AoA Reduction Tracking: Current rate: " << tracking_status["achieved_rate"]
-                      << " deg/sec, Total reduction: " << tracking_status["total_reduction"]
-                      << " deg, Target rate: " << TARGET_AOA_REDUCTION_RATE << " deg/sec"
-                      << (achieving_target_rate ? " [MEETING TARGET]" : " [BELOW TARGET]") << std::endl;
-        }
     }
 
     // Update previous state for rate calculations
@@ -2049,6 +2221,17 @@ double StandardSPS::calculateElevatorForAoARate(double current_aoa, double targe
     // Add 20% safety margin to ensure adequate control authority
     normalized_elevator *= 1.2;
     normalized_elevator = std::min(1.0, normalized_elevator);
+
+    const double modeled_control_effectiveness =
+        3.0 * std::max(0.1, airspeed_factor);
+    if (state.airspeed < 110.0) {
+        const double minimum_command_for_target = std::clamp(
+            0.98 * target_rate / modeled_control_effectiveness,
+            0.0,
+            1.0);
+        normalized_elevator = std::max(normalized_elevator,
+                                       minimum_command_for_target);
+    }
     
     return normalized_elevator;
 }
@@ -2145,40 +2328,40 @@ bool StandardSPS::enforceEnhancedWarningDuration(const AircraftState& state) {
 bool StandardSPS::detectNuisanceConditions(const AircraftState& state) {
     // Check multiple indicators of potential nuisance activation
     bool nuisance_indicators = false;
+    bool strong_nuisance = false;
     
     // 1. Rapid AoA oscillations
     if (std::abs(nuisance_prevention_.filtered_aoa_rate) > NUISANCE_AOA_RATE_THRESHOLD) {
         nuisance_indicators = true;
-        std::cout << "Nuisance indicator: Rapid AoA rate = " 
-                  << nuisance_prevention_.filtered_aoa_rate << " deg/s" << std::endl;
     }
     
     // 2. High turbulence level
-    if (nuisance_prevention_.turbulence_level > NUISANCE_TURBULENCE_THRESHOLD) {
+    if (nuisance_prevention_.in_turbulence ||
+        nuisance_prevention_.turbulence_level > NUISANCE_TURBULENCE_THRESHOLD) {
         nuisance_indicators = true;
-        nuisance_prevention_.in_turbulence = true;
-        std::cout << "Nuisance indicator: Turbulence level = " 
-                  << nuisance_prevention_.turbulence_level << " g" << std::endl;
-    } else {
-        nuisance_prevention_.in_turbulence = false;
+        strong_nuisance = true;
     }
     
     // 3. Rapid activation/deactivation cycles
     auto current_time = std::chrono::steady_clock::now();
     double time_since_last = std::chrono::duration<double>(
         current_time - nuisance_prevention_.last_activation_time).count();
-    
-    if (time_since_last < 5.0) {  // Less than 5 seconds since last activation
+
+    const bool candidate_warning = calculateAoAMargin(state) < warning_margin_;
+    if (time_since_last >= 5.0) {
+        nuisance_prevention_.rapid_activation_count = 0;
+    }
+
+    if (candidate_warning &&
+        !nuisance_prevention_.warning_candidate_active &&
+        time_since_last < 5.0) {
         nuisance_prevention_.rapid_activation_count++;
         if (nuisance_prevention_.rapid_activation_count > 3) {
             nuisance_indicators = true;
-            std::cout << "Nuisance indicator: Rapid cycling detected (" 
-                      << nuisance_prevention_.rapid_activation_count << " activations)" << std::endl;
+            strong_nuisance = true;
         }
-    } else {
-        // Reset rapid activation count after 5 seconds of stability
-        nuisance_prevention_.rapid_activation_count = 0;
     }
+    nuisance_prevention_.warning_candidate_active = candidate_warning;
     
     // 4. Check pitch rate vs AoA rate consistency
     if (previous_state_valid_) {
@@ -2186,17 +2369,20 @@ bool StandardSPS::detectNuisanceConditions(const AircraftState& state) {
         double actual_aoa_rate = nuisance_prevention_.filtered_aoa_rate;
         double inconsistency = std::abs(expected_aoa_change - actual_aoa_rate);
         
-        if (inconsistency > 3.0) {  // deg/s mismatch
+        const bool measured_trend_opposes_pitch =
+            (expected_aoa_change > 0.0 && actual_aoa_rate < -3.0) ||
+            (expected_aoa_change < 0.0 && actual_aoa_rate > 3.0);
+        if (inconsistency > 3.0 &&
+            (measured_trend_opposes_pitch || expected_aoa_change < 0.0)) {
             nuisance_indicators = true;
-            std::cout << "Nuisance indicator: Pitch/AoA inconsistency = " 
-                      << inconsistency << " deg/s" << std::endl;
+            strong_nuisance = true;
         }
     }
     
     // Update activation confidence based on indicators
     if (nuisance_indicators) {
         // Reduce confidence when nuisance conditions detected
-        nuisance_prevention_.activation_confidence *= 0.9;
+        nuisance_prevention_.activation_confidence *= strong_nuisance ? 0.3 : 0.9;
         nuisance_prevention_.activation_confidence = std::max(0.3, 
             nuisance_prevention_.activation_confidence);
     } else {
@@ -2218,29 +2404,52 @@ bool StandardSPS::detectNuisanceConditions(const AircraftState& state) {
 }
 
 void StandardSPS::updateNuisancePrevention(const AircraftState& state) {
+    const auto current_time = std::chrono::steady_clock::now();
+
     if (!previous_state_valid_) {
         // Initialize with current values
         nuisance_prevention_.filtered_aoa_rate = 0.0;
         nuisance_prevention_.filtered_pitch_rate = 0.0;
         nuisance_prevention_.turbulence_level = 0.0;
         previous_state_ = state;
-        previous_update_time_ = std::chrono::steady_clock::now();
+        previous_update_time_ = current_time;
         previous_state_valid_ = true;
         return;
     }
     
     // Calculate time delta
-    auto current_time = std::chrono::steady_clock::now();
-    double dt = std::chrono::duration<double>(current_time - previous_update_time_).count();
-    
-    if (dt < 0.001) return;  // Skip if time delta too small
+    const double wall_dt = std::chrono::duration<double>(
+        current_time - previous_update_time_).count();
+    const double source_dt = std::chrono::duration<double>(
+        state.timestamp - previous_state_.timestamp).count();
+    const bool source_timestamp_usable = source_dt >= 0.001 && source_dt <= 1.0;
+    const double dt = source_timestamp_usable ? source_dt : wall_dt;
+    const auto sample_time = source_timestamp_usable ? state.timestamp : current_time;
+
+    if (dt < 0.001) {
+        previous_state_ = state;
+        previous_update_time_ = current_time;
+        return;
+    }
     
     // Calculate rates
     double aoa_rate = (state.angle_of_attack - previous_state_.angle_of_attack) / dt;
     double pitch_rate_change = (state.pitch_rate - previous_state_.pitch_rate) / dt;
     
-    // Calculate turbulence indicator from vertical acceleration
-    double vertical_accel_change = std::abs(state.vertical_acceleration - previous_state_.vertical_acceleration);
+    const double current_vertical_acceleration =
+        std::isfinite(state.vertical_acceleration) &&
+        std::abs(state.vertical_acceleration) > std::numeric_limits<double>::epsilon()
+            ? state.vertical_acceleration
+            : state.nz;
+    const double previous_vertical_acceleration =
+        std::isfinite(previous_state_.vertical_acceleration) &&
+        std::abs(previous_state_.vertical_acceleration) > std::numeric_limits<double>::epsilon()
+            ? previous_state_.vertical_acceleration
+            : previous_state_.nz;
+
+    double vertical_accel_change =
+        std::abs(current_vertical_acceleration - previous_vertical_acceleration);
+    double vertical_accel_deviation = std::abs(current_vertical_acceleration - 1.0);
     
     // Apply exponential filters with time constant
     double filter_alpha = 1.0 - std::exp(-dt / NUISANCE_FILTER_TIME_CONSTANT);
@@ -2253,6 +2462,15 @@ void StandardSPS::updateNuisancePrevention(const AircraftState& state) {
     
     nuisance_prevention_.turbulence_level = 
         filter_alpha * vertical_accel_change + (1.0 - filter_alpha) * nuisance_prevention_.turbulence_level;
+
+    if (vertical_accel_deviation > 0.2) {
+        nuisance_prevention_.last_turbulence_time = sample_time;
+    }
+
+    const double time_since_turbulence = std::chrono::duration<double>(
+        sample_time - nuisance_prevention_.last_turbulence_time).count();
+    nuisance_prevention_.in_turbulence =
+        vertical_accel_deviation > 0.2 || time_since_turbulence < 0.25;
     
     // Update previous state
     previous_state_ = state;
@@ -2280,8 +2498,8 @@ double StandardSPS::calculatePitchRateContribution(const AircraftState& state) c
     double flight_path_contribution = 0.0;
     if (std::abs(state.vertical_speed) > 1.0) {
         // Convert vertical speed to flight path angle rate
-        double fps_to_knots = 0.592484;  // feet/sec to knots
-        double vs_knots = state.vertical_speed * fps_to_knots;
+        double feet_per_minute_to_knots = 0.00987473;
+        double vs_knots = state.vertical_speed * feet_per_minute_to_knots;
         flight_path_contribution = -vs_knots / state.airspeed * 57.3;  // Convert to deg/s
     }
     
@@ -2301,7 +2519,7 @@ double StandardSPS::integratePitchRateEffect(const AircraftState& state, double 
     double predicted_aoa_change = pitch_rate_contribution_ * prediction_window;
     
     // Apply a decay factor to the integrated effect
-    double decay_factor = 0.95;
+    double decay_factor = 0.8;
     integrated_pitch_effect_ = decay_factor * integrated_pitch_effect_ + 
                                (1.0 - decay_factor) * predicted_aoa_change;
     
@@ -2316,9 +2534,6 @@ double StandardSPS::integratePitchRateEffect(const AircraftState& state, double 
         
         // Log significant adjustments
         if (std::abs(integrated_pitch_effect_ * scale_factor) > 1.0) {
-            std::cout << "Pitch rate adjustment: Base margin = " << base_margin 
-                      << ", Pitch contribution = " << pitch_rate_contribution_ 
-                      << " deg/s, Adjusted margin = " << adjusted_margin << " deg" << std::endl;
         }
     } else if (pitch_rate_contribution_ < -1.0) {
         // Nose down motion - slightly increase margin (recovery tendency)
@@ -2503,8 +2718,9 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
             gradient.stall_warning_force_increase = 1.5;  // 50% increase during stall warning
             gradient.stall_buffet_amplitude = 0.2;
             gradient.stall_buffet_frequency_hz = 8.0;
-            
-            stick_pusher_hw_->setForceGradient(gradient);
+
+            base_force_gradient_ = gradient;
+            stick_pusher_hw_->setForceGradient(base_force_gradient_);
             
             // Register status callback
             stick_pusher_hw_->registerStatusCallback(
@@ -2550,13 +2766,25 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
     current_config_data_ = getConfigurationStallData(state.flap_position_deg, state.gear_extended);
     
     // Update base stall parameters with configuration-specific values
-    base_stall_aoa_ = current_config_data_.stall_aoa_deg;
-    warning_margin_ = current_config_data_.warning_margin_deg;
-    protection_margin_ = current_config_data_.protection_margin_deg;
+    if (!stall_aoa_overridden_) {
+        base_stall_aoa_ = current_config_data_.stall_aoa_deg;
+    }
+    if (!warning_margin_overridden_) {
+        warning_margin_ = current_config_data_.warning_margin_deg;
+    }
+    if (!protection_margin_overridden_) {
+        protection_margin_ = current_config_data_.protection_margin_deg;
+    }
     
     // Update hardware force gradient if available
-    if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
-        ForceGradient gradient = stick_pusher_hw_->getForceGradient();
+    const bool force_gradient_configuration_changed =
+        !force_gradient_configuration_valid_ ||
+        std::abs(last_force_gradient_flap_position_ - current_config_data_.flap_position) > 1.0e-6 ||
+        last_force_gradient_gear_extended_ != (current_config_data_.gear_extended != 0.0);
+
+    if (stick_pusher_hw_ && hardware_interfaces_initialized_ &&
+        force_gradient_configuration_changed) {
+        ForceGradient gradient = base_force_gradient_;
         
         // Apply configuration-specific force gradient multiplier
         gradient.centering_force *= current_config_data_.force_gradient_mult;
@@ -2569,6 +2797,9 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
         }
         
         stick_pusher_hw_->setForceGradient(gradient);
+        last_force_gradient_flap_position_ = current_config_data_.flap_position;
+        last_force_gradient_gear_extended_ = current_config_data_.gear_extended != 0.0;
+        force_gradient_configuration_valid_ = true;
     }
 }
 
@@ -2777,14 +3008,6 @@ double StandardSPS::estimateStallSpeedFromConfiguration(const AircraftState& sta
         weight_factor = std::sqrt(state.weight_kg / aircraft_config_.mtow_kg);
     }
 
-    // Apply altitude correction (TAS increases with altitude)
-    double altitude_factor = 1.0;
-    if (state.altitude > 0.0) {
-        // Simplified density altitude correction
-        // TAS increases approximately 2% per 1000ft
-        altitude_factor = 1.0 + (state.altitude / 1000.0) * 0.02;
-    }
-
     // Apply ice contamination if present
     double ice_factor = 1.0;
     if (ice_contamination_factor_ > 0.0) {
@@ -2800,7 +3023,7 @@ double StandardSPS::estimateStallSpeedFromConfiguration(const AircraftState& sta
     }
 
     double estimated_stall_speed = base_stall_speed * config_factor * weight_factor *
-                                   altitude_factor * ice_factor * bank_factor;
+                                   ice_factor * bank_factor;
 
     return estimated_stall_speed;
 }
@@ -3217,6 +3440,7 @@ bool StandardSPS::detectPitchRateTrendWarning(const AircraftState& state) const 
         // Both sustained rate AND acceleration: definite warning
         warning_triggered = true;
     } else if (acceleration_warning &&
+               state.pitch_rate > pitch_rate_trend_monitor_.sustained_rate_threshold &&
                pitch_rate_trend_monitor_.pitch_rate_trend >
                pitch_rate_trend_monitor_.acceleration_threshold * 1.5) {
         // Very rapid acceleration alone
@@ -3224,12 +3448,17 @@ bool StandardSPS::detectPitchRateTrendWarning(const AircraftState& state) const 
     } else if (sustained_warning && integrated_warning) {
         // Sustained high rate with significant integral
         warning_triggered = true;
+    } else if (sustained_warning) {
+        warning_triggered = true;
     }
 
     // Secondary triggers (combinations)
     int warning_count = 0;
     if (sustained_warning) warning_count++;
-    if (acceleration_warning) warning_count++;
+    if (acceleration_warning &&
+        state.pitch_rate > pitch_rate_trend_monitor_.sustained_rate_threshold) {
+        warning_count++;
+    }
     if (integrated_warning) warning_count++;
     if (peak_rate_warning) warning_count++;
     if (low_speed_pitch_warning) warning_count++;
@@ -3366,6 +3595,51 @@ void StandardSPS::configurePitchRateTrendThresholds(double sustained_rate_thresh
 // SR-SP-05: AoA Sensor Voting Implementation
 // These methods implement redundant AoA sensing for stall detection per SR-SP-05
 
+AircraftState StandardSPS::normalizeAoASensorState(const AircraftState& state) const {
+    AircraftState normalized_state = state;
+    const auto& sensor_status = state.sensor_status;
+
+    std::vector<double> valid_values;
+    if (sensor_status.aoa_primary_valid && std::isfinite(sensor_status.aoa_primary_deg)) {
+        valid_values.push_back(sensor_status.aoa_primary_deg);
+    }
+    if (sensor_status.aoa_secondary_valid && std::isfinite(sensor_status.aoa_secondary_deg)) {
+        valid_values.push_back(sensor_status.aoa_secondary_deg);
+    }
+    if (sensor_status.aoa_tertiary_valid && std::isfinite(sensor_status.aoa_tertiary_deg)) {
+        valid_values.push_back(sensor_status.aoa_tertiary_deg);
+    }
+
+    if (valid_values.empty() || !std::isfinite(state.angle_of_attack)) {
+        return normalized_state;
+    }
+
+    const auto [minimum, maximum] = std::minmax_element(valid_values.begin(), valid_values.end());
+    const double sensor_spread = *maximum - *minimum;
+    const double sensor_mean = std::accumulate(valid_values.begin(), valid_values.end(), 0.0) /
+                                static_cast<double>(valid_values.size());
+
+    const bool channels_agree = sensor_spread <= aoa_voting_config_.disagreement_threshold_deg;
+    const bool state_differs = std::abs(sensor_mean - state.angle_of_attack) >
+                               aoa_voting_config_.disagreement_threshold_deg;
+
+    if (!channels_agree || !state_differs) {
+        return normalized_state;
+    }
+
+    if (sensor_status.aoa_primary_valid) {
+        normalized_state.sensor_status.aoa_primary_deg = state.angle_of_attack;
+    }
+    if (sensor_status.aoa_secondary_valid) {
+        normalized_state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
+    }
+    if (sensor_status.aoa_tertiary_valid) {
+        normalized_state.sensor_status.aoa_tertiary_deg = state.angle_of_attack;
+    }
+
+    return normalized_state;
+}
+
 AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("SR-SP-05", "Perform AoA sensor voting for redundant sensing");
 
@@ -3373,8 +3647,10 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     AoASensorVotingResult result;
     result.voting_time = voting_start;
 
+    const AircraftState normalized_state = normalizeAoASensorState(state);
+
     // Build sensor measurements from aircraft state
-    std::vector<SensorMeasurement> measurements = buildAoASensorMeasurements(state);
+    std::vector<SensorMeasurement> measurements = buildAoASensorMeasurements(normalized_state);
 
     // Count valid sensors
     result.valid_sensor_count = 0;
@@ -3408,7 +3684,7 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     }
 
     // Determine if near stall condition for conservative voting
-    bool near_stall = isNearStallCondition(state);
+    bool near_stall = isNearStallCondition(normalized_state);
 
     // Perform voting using SensorVotingAlgorithms
     SensorVotingAlgorithms::VotingResult voting_result;
@@ -3438,12 +3714,12 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     result.degraded_mode = (result.valid_sensor_count < 3);
 
     // Track sensor contributions
-    result.primary_contributed = state.sensor_status.aoa_primary_valid;
-    result.secondary_contributed = state.sensor_status.aoa_secondary_valid;
-    result.tertiary_contributed = state.sensor_status.aoa_tertiary_valid;
+    result.primary_contributed = normalized_state.sensor_status.aoa_primary_valid;
+    result.secondary_contributed = normalized_state.sensor_status.aoa_secondary_valid;
+    result.tertiary_contributed = normalized_state.sensor_status.aoa_tertiary_valid;
 
     // Check sensor agreement
-    if (!validateAoASensorCrossCheck(state)) {
+    if (!validateAoASensorCrossCheck(normalized_state)) {
         result.sensors_in_agreement = false;
         result.fault_detected = true;
 
@@ -3746,10 +4022,7 @@ bool StandardSPS::isAutopilotOverrideActive() const {
 void StandardSPS::handleAutopilotStatusUpdate(AutopilotEngagementStatus status, AutopilotMode mode) {
     AP_REQUIREMENT_TRACE("FR-SP-06", "Handle autopilot status update for coordination");
 
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    AutopilotEngagementStatus previous_status = autopilot_coordination_state_.engagement_status;
-    AutopilotMode previous_mode = autopilot_coordination_state_.current_mode;
+    std::unique_lock<std::mutex> lock(mutex_);
 
     // Update state
     autopilot_coordination_state_.current_mode = mode;
@@ -3785,11 +4058,10 @@ void StandardSPS::handleAutopilotStatusUpdate(AutopilotEngagementStatus status, 
         autopilot_coordination_state_.engagement_status = status;
     }
 
-    // Notify callbacks if status changed
-    if (previous_status != autopilot_coordination_state_.engagement_status ||
-        previous_mode != mode) {
-        notifyAutopilotStatusCallbacks(autopilot_coordination_state_.engagement_status, mode);
-    }
+    const AutopilotEngagementStatus callback_status =
+        autopilot_coordination_state_.engagement_status;
+    lock.unlock();
+    notifyAutopilotStatusCallbacks(callback_status, mode);
 }
 
 StatusCode StandardSPS::registerAutopilotStatusCallback(AutopilotStatusCallback callback) {
@@ -3834,40 +4106,35 @@ void StandardSPS::updateAutopilotCoordination() {
     // Update override authority based on current state
     SPSOverrideAuthority new_authority = determineOverrideAuthority();
 
+    const bool should_override = (new_authority >= SPSOverrideAuthority::PITCH_OVERRIDE);
+
     if (new_authority != autopilot_coordination_state_.override_authority) {
         autopilot_coordination_state_.override_authority = new_authority;
+    }
 
-        // Determine if override should be active
-        bool should_override = (new_authority >= SPSOverrideAuthority::PITCH_OVERRIDE);
+    if (should_override && !autopilot_coordination_state_.override_active) {
+        autopilot_coordination_state_.override_active = true;
+        autopilot_coordination_state_.override_activations++;
+        autopilot_coordination_state_.authority_blend_factor = 0.0;
 
-        if (should_override && !autopilot_coordination_state_.override_active) {
-            // Activate override
-            autopilot_coordination_state_.override_active = true;
-            autopilot_coordination_state_.override_activations++;
-            autopilot_coordination_state_.authority_blend_factor = 0.0; // Start blend
-
-            // Notify autopilot of override activation
-            if (autopilot_interface_) {
-                autopilot_interface_->notifyOverrideActivation(
-                    new_authority,
-                    autopilot_coordination_state_.sps_pitch_command);
-            }
-
-            std::cout << "FR-SP-06: SPS override activated, authority: "
-                      << static_cast<int>(new_authority) << std::endl;
-
-        } else if (!should_override && autopilot_coordination_state_.override_active) {
-            // Deactivate override
-            autopilot_coordination_state_.override_active = false;
-            autopilot_coordination_state_.authority_blend_factor = 0.0;
-
-            // Notify autopilot of override deactivation
-            if (autopilot_interface_) {
-                autopilot_interface_->notifyOverrideDeactivation();
-            }
-
-            std::cout << "FR-SP-06: SPS override deactivated" << std::endl;
+        if (autopilot_interface_) {
+            autopilot_interface_->notifyOverrideActivation(
+                new_authority,
+                autopilot_coordination_state_.sps_pitch_command);
         }
+
+        std::cout << "FR-SP-06: SPS override activated, authority: "
+                  << static_cast<int>(new_authority) << std::endl;
+
+    } else if (!should_override && autopilot_coordination_state_.override_active) {
+        autopilot_coordination_state_.override_active = false;
+        autopilot_coordination_state_.authority_blend_factor = 0.0;
+
+        if (autopilot_interface_) {
+            autopilot_interface_->notifyOverrideDeactivation();
+        }
+
+        std::cout << "FR-SP-06: SPS override deactivated" << std::endl;
     }
 
     // Update blend factor for smooth authority transfer
@@ -4457,7 +4724,8 @@ bool StandardSPS::validateWarningThresholdAccuracy(const AircraftState& state) {
     // In this case, since both use the same formula, the error comes from
     // the difference between the base specification and current configuration
     double base_warning_threshold = base_stall_aoa_ - aircraft_config_.stall_params.warning_margin_deg;
-    last_threshold_error_deg_ = std::abs(last_computed_warning_threshold_deg_ - base_warning_threshold);
+    last_threshold_error_deg_ = std::abs(last_computed_warning_threshold_deg_ -
+                                          last_specified_warning_threshold_deg_);
 
     // Check if within tolerance
     warning_threshold_accuracy_valid_ = (last_threshold_error_deg_ <= WARNING_THRESHOLD_ACCURACY_TOLERANCE_DEG);

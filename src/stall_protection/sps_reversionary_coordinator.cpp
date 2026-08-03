@@ -102,8 +102,13 @@ StatusCode SPSReversionaryCoordinator::coordinate(
     if (config_.enable_smooth_transitions) {
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - last_update_time_).count();
-        current_state_.sps_blend_factor = applySmoothTransition(
-            target_blend, current_state_.sps_blend_factor, dt);
+        if (new_sps_state >= StallProtectionState::STALL_WARNING &&
+            new_sps_state != current_state_.sps_state) {
+            current_state_.sps_blend_factor = target_blend;
+        } else {
+            current_state_.sps_blend_factor = applySmoothTransition(
+                target_blend, current_state_.sps_blend_factor, dt);
+        }
         last_update_time_ = now;
     } else {
         current_state_.sps_blend_factor = target_blend;

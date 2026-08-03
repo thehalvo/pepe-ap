@@ -290,7 +290,7 @@ class GPSDeniedConditionTestingFrameworkTest : public ::testing::Test {
 protected:
     void SetUp() override {
         framework_ = std::make_unique<GPSDeniedConditionTestingFramework>();
-        ASSERT_EQ(framework_->initialize(), StatusCode::OK);
+        ASSERT_EQ(framework_->initialize(), ap::StatusCode::OK);
 
         // Configure test execution for faster tests
         config_.simulation_timestep = 10ms;

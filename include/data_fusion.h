@@ -237,6 +237,7 @@ private:
     
     // Last measured angular rates for prediction step
     double last_wx_, last_wy_, last_wz_;
+    bool gps_available_;
     
     // Private methods
     void initializeMatrices();
@@ -247,6 +248,7 @@ private:
     void detectSensorFaults(const Eigen::VectorXd& innovation, const Eigen::MatrixXd& innovation_cov);
     Eigen::VectorXd createMeasurementVector(const SensorData& sensor_data);
     void updateStateFromVector();
+    void reconcileStateWithMeasurements(const SensorData& sensor_data);
     Eigen::MatrixXd createStateTransitionMatrix(double dt);
     Eigen::MatrixXd createObservationMatrix();
     

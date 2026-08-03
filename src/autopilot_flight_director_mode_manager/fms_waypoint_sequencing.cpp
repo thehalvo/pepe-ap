@@ -461,7 +461,7 @@ void FMSWaypointSequencing::updateSequenceState(
             break;
 
         case SequenceState::TURN_ANTICIPATION:
-            if (params.distance_to_waypoint < WAYPOINT_CAPTURE_RADIUS_NM / 2.0) {
+            if (params.distance_to_waypoint < WAYPOINT_CAPTURE_RADIUS_NM) {
                 current_sequence_state_ = SequenceState::CAPTURING_WAYPOINT;
             }
             break;

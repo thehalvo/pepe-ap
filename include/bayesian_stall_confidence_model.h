@@ -571,6 +571,7 @@ private:
     // Model state
     bool initialized_;
     bool learning_enabled_;
+    bool state_estimate_valid_;
     std::chrono::steady_clock::time_point last_update_time_;
     double dt_;  // Time step
 

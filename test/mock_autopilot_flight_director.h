@@ -6,16 +6,14 @@
 
 class MockAutopilotFlightDirector : public ap::AutopilotFlightDirector {
 public:
-    MOCK_METHOD(ap::StatusCode, initialize, (), (override));
-    MOCK_METHOD(ap::StatusCode, setMode, (ap::AutopilotMode), (override));
-    MOCK_METHOD(ap::AutopilotMode, getCurrentMode, (), (const, override));
-    MOCK_METHOD(ap::StatusCode, updateState, (const ap::AircraftState&, const ap::SensorData&), (override));
-    MOCK_METHOD(ap::ControlCommands, getControlCommands, (), (const, override));
-    MOCK_METHOD(bool, isEngaged, (), (const, override));
-    MOCK_METHOD(bool, isHealthy, (), (const, override));
-    MOCK_METHOD(ap::StatusCode, requestModeChange, (ap::AutopilotMode), (override));
-    
-    // Add other required mock methods as needed
+    MockAutopilotFlightDirector() : ap::AutopilotFlightDirector(ap::AircraftConfiguration{}) {}
+
+    MOCK_METHOD(ap::AutopilotMode, getCurrentMode, (), (const));
+    MOCK_METHOD(ap::StatusCode, requestModeChange, (ap::AutopilotMode));
+    MOCK_METHOD(bool, isEngaged, (), (const));
+    MOCK_METHOD(bool, isHealthy, (), (const));
+    MOCK_METHOD(ap::AutopilotState, getCurrentState, (), (const));
+    MOCK_METHOD(bool, isSystemHealthy, (), (const));
 };
 
 #endif // MOCK_AUTOPILOT_FLIGHT_DIRECTOR_H

@@ -15,6 +15,10 @@ DataFusionManager::~DataFusionManager() {
 
 StatusCode DataFusionManager::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (filters_.empty()) {
+        filters_.push_back(std::make_unique<KalmanFilter>());
+    }
     
     // Initialize all filters
     bool all_initialized = true;
@@ -37,6 +41,7 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     // Update all filters
     std::vector<AircraftState> states;
     std::vector<StatusCode> filter_results;
+    StatusCode first_filter_error = StatusCode::ERROR_GENERAL;
     
     for (auto& filter : filters_) {
         StatusCode result = filter->update(sensor_data);
@@ -44,12 +49,15 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
         
         if (result == StatusCode::OK && filter->isValid()) {
             states.push_back(filter->getFilteredState());
+        } else if (result != StatusCode::OK &&
+                   first_filter_error == StatusCode::ERROR_GENERAL) {
+            first_filter_error = result;
         }
     }
     
     // Check if we have any valid states
     if (states.empty()) {
-        return StatusCode::ERROR_GENERAL;
+        return first_filter_error;
     }
     
     // Combine states from all valid filters
@@ -172,10 +180,13 @@ StatusCode DataFusionManager::addFilter(std::unique_ptr<DataFusionFilter> filter
     if (!filter) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    
+
     std::lock_guard<std::mutex> lock(mutex_);
+    if (initialized_ && filter->initialize() != StatusCode::OK) {
+        return StatusCode::ERROR_GENERAL;
+    }
     filters_.push_back(std::move(filter));
-    
+
     return StatusCode::OK;
 }
 

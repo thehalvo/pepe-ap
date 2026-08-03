@@ -24,12 +24,15 @@ using namespace testing;
 /**
  * @brief Mock Navigation Database for Mode Testing
  */
-class MockNavigationDatabase : public NavigationDatabaseManager {
+class MockNavigationDatabase : public ap::NavigationDatabaseManager {
 public:
-    MOCK_METHOD(StatusCode, getTerrainElevation, (const Position&, Feet&), (const, override));
-    MOCK_METHOD(StatusCode, assessTerrainThreats, (const Position&, Feet, Degrees, Knots, std::vector<TerrainAlert>&), (const, override));
-    MOCK_METHOD(bool, isInitialized, (), (const, override));
-    MOCK_METHOD(std::string, getPerformanceMetrics, (), (const, override));
+    MockNavigationDatabase() : ap::NavigationDatabaseManager(ap::AircraftConfiguration()) {}
+
+    MOCK_METHOD(ap::StatusCode, getTerrainElevation, (const ap::Position&, ap::Feet&), (const, override));
+    MOCK_METHOD(ap::StatusCode, assessTerrainThreats, (const ap::Position&, ap::Feet, ap::Degrees, ap::Knots, std::vector<ap::TerrainAlert>&), (const, override));
+
+    bool isInitialized() const { return true; }
+    std::string getPerformanceMetrics() const { return "mock"; }
 };
 
 /**
@@ -39,13 +42,10 @@ class GPWSModeTest : public Test {
 protected:
     void SetUp() override {
         mock_nav_database_ = std::make_shared<MockNavigationDatabase>();
-        
-        // Setup default mock behavior
+
         EXPECT_CALL(*mock_nav_database_, getTerrainElevation(_, _))
-            .WillRepeatedly(DoAll(SetArgReferee<1>(1000), Return(StatusCode::SUCCESS)));
-        EXPECT_CALL(*mock_nav_database_, isInitialized())
-            .WillRepeatedly(Return(true));
-        
+            .WillRepeatedly(DoAll(SetArgReferee<1>(1000), Return(ap::StatusCode::SUCCESS)));
+
         config_ = GPWSConfiguration();
         setupTestAircraftState();
     }

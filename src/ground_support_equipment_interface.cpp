@@ -82,29 +82,36 @@ StatusCode StandardGroundSupportEquipmentInterface::initialize(const GSEInterfac
 }
 
 StatusCode StandardGroundSupportEquipmentInterface::shutdown() {
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
-    
-    if (!initialized_) {
-        return StatusCode::NOT_INITIALIZED;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+
+        if (!initialized_) {
+            return StatusCode::NOT_INITIALIZED;
+        }
+
+        initialized_ = false;
+        monitoring_active_ = false;
     }
-    
-    // Stop monitoring thread
-    monitoring_active_ = false;
+
+    monitoring_condition_.notify_all();
     if (monitor_thread_.joinable()) {
         monitor_thread_.join();
     }
-    
+
     // End all active sessions
-    for (auto& [session_id, session] : active_sessions_) {
-        if (session.session_active) {
-            session.session_active = false;
-            session.end_time = std::chrono::steady_clock::now();
-            
-            logActivity(session_id, "SESSION_TERMINATED", 
-                       {{"reason", "system_shutdown"}});
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        for (auto& [session_id, session] : active_sessions_) {
+            if (session.session_active) {
+                session.session_active = false;
+                session.end_time = std::chrono::steady_clock::now();
+
+                logActivity(session_id, "SESSION_TERMINATED",
+                           {{"reason", "system_shutdown"}});
+            }
         }
     }
-    
+
     // Generate final activity report
     generateActivityReport("gse_final_activity_report.txt");
     
@@ -114,7 +121,11 @@ StatusCode StandardGroundSupportEquipmentInterface::shutdown() {
         arinc429_.reset();
     }
     
-    initialized_ = false;
+    healthy_ = false;
+    {
+        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        metrics_.interface_healthy = false;
+    }
     
     Logger::info("GSE interface shut down");
     return StatusCode::SUCCESS;
@@ -1151,9 +1162,18 @@ StatusCode StandardGroundSupportEquipmentInterface::executeSystemCommand(
 }
 
 void StandardGroundSupportEquipmentInterface::monitorSessionTimeouts() {
-    while (monitoring_active_) {
-        std::this_thread::sleep_for(std::chrono::seconds(30)); // Check every 30 seconds
-        
+    while (true) {
+        std::unique_lock<std::mutex> monitoring_lock(monitoring_mutex_);
+        const bool shutdown_requested = monitoring_condition_.wait_for(
+            monitoring_lock,
+            std::chrono::seconds(30),
+            [this] { return !monitoring_active_.load(); });
+        monitoring_lock.unlock();
+
+        if (shutdown_requested || !monitoring_active_.load()) {
+            return;
+        }
+
         auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(sessions_mutex_);
         

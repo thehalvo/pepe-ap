@@ -32,6 +32,8 @@
  */
 
 #include "stall_protection.h"
+#include "stick_pusher.h"
+#include "stick_shaker.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -40,14 +42,6 @@
 
 namespace ap {
 namespace test {
-
-// Import necessary types from the implementation
-// Note: These are declared in stick_shaker_pusher.cpp, so we need to declare them here
-class StickShaker;
-std::unique_ptr<StickShaker> createStickShaker();
-
-class StickPusher;
-std::unique_ptr<StickPusher> createStickPusher();
 
 // Test fixture for Stick Shaker/Pusher tests
 class StickShakerPusherTest : public ::testing::Test {

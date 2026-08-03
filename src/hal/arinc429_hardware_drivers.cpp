@@ -136,9 +136,13 @@ HALResult HoltHI3593Driver::shutdown() {
         return HALResult::ERROR_NOT_INITIALIZED;
     }
 
-    // Disable transmitter and receivers
-    disable_transmitter();
-    disable_receiver();
+    uint32_t control = read_register(hi3593::REG_CONTROL);
+    control &= ~(hi3593::CTRL_TX_ENABLE |
+                 hi3593::CTRL_RX1_ENABLE |
+                 hi3593::CTRL_RX2_ENABLE);
+    write_register(hi3593::REG_CONTROL, control);
+    tx_enabled_.store(false);
+    rx_enabled_.store(false);
 
     // Disable all interrupts
     write_register(hi3593::REG_INTERRUPT_ENABLE, 0);
@@ -179,16 +183,15 @@ HALResult HoltHI3593Driver::reset() {
     // Reapply label filters
     apply_label_filters();
 
-    // Restore previous enable states
-    tx_enabled_.store(false);
-    rx_enabled_.store(false);
-
     if (was_tx_enabled) {
-        enable_transmitter();
+        control |= hi3593::CTRL_TX_ENABLE;
     }
     if (was_rx_enabled) {
-        enable_receiver();
+        control |= hi3593::CTRL_RX1_ENABLE | hi3593::CTRL_RX2_ENABLE;
     }
+    write_register(hi3593::REG_CONTROL, control);
+    tx_enabled_.store(was_tx_enabled);
+    rx_enabled_.store(was_rx_enabled);
 
     diagnostics_.reset();
     log_compliance_event("HI-3593", "Reset complete");

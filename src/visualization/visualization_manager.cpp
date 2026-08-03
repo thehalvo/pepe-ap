@@ -211,10 +211,6 @@ StatusCode VisualizationManager::update(
 }
 
 StatusCode VisualizationManager::generateOutputs(const std::string& output_path) {
-    if (!enabled_) {
-        return StatusCode::OK;
-    }
-    
     std::lock_guard<std::mutex> lock(mutex_);
     
     try {

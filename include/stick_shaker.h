@@ -6,6 +6,7 @@
 #include <memory>
 #include <array>
 #include <random>
+#include <string>
 
 namespace ap {
 
@@ -50,6 +51,8 @@ public:
     SelfTestStatus getSelfTestStatus() const;
     HealthStatus getHealthStatus() const;
     void update();
+    double update(double delta_time_seconds);
+    std::string getActivationStatistics() const;
 
     void setThresholdMargin(double margin_knots);
     double getThresholdMargin() const;
@@ -74,6 +77,7 @@ protected:
     std::chrono::steady_clock::time_point last_update_time_;
     double hardware_feedback_;
     std::array<int, 4> fault_counts_;
+    int threshold_margin_violations_;
 };
 
 std::unique_ptr<StickShaker> createStickShaker();

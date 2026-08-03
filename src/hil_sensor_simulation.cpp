@@ -1,8 +1,12 @@
 #include "hil_test_framework.h"
+#include "hil_realtime_sensor_simulation.h"
 #include "mock_hardware_interfaces.h"
 #include "aircraft_dynamics_model.h"
+#include <algorithm>
 #include <random>
 #include <cmath>
+#include <filesystem>
+#include <limits>
 
 namespace ap {
 namespace test {
@@ -457,6 +461,891 @@ public:
         }
     }
 };
+
+namespace {
+
+double getFaultParameter(const FaultInjectionConfig& fault,
+                         const std::string& name,
+                         double default_value) {
+    const auto parameter = fault.parameters.find(name);
+    return parameter == fault.parameters.end() ? default_value : parameter->second;
+}
+
+} // namespace
+
+RealtimeSensorSimulator::SimulatedSensor::SimulatedSensor(
+    const std::string& sensor_id, const std::string& sensor_type)
+    : sensor_id_(sensor_id), sensor_type_(sensor_type),
+      fault_rng_(std::random_device{}()) {}
+
+void RealtimeSensorSimulator::SimulatedSensor::setUpdateRate(double rate_hz) {
+    if (std::isfinite(rate_hz) && rate_hz > 0.0) {
+        update_rate_hz_ = rate_hz;
+    }
+}
+
+void RealtimeSensorSimulator::SimulatedSensor::setNoisePower(double noise_power) {
+    if (std::isfinite(noise_power) && noise_power >= 0.0) {
+        noise_power_ = noise_power;
+    }
+}
+
+void RealtimeSensorSimulator::SimulatedSensor::setLatency(double latency_ms) {
+    if (std::isfinite(latency_ms) && latency_ms >= 0.0) {
+        latency_ms_ = latency_ms;
+    }
+}
+
+void RealtimeSensorSimulator::SimulatedSensor::setQuantization(double step_size) {
+    if (std::isfinite(step_size) && step_size >= 0.0) {
+        quantization_step_ = step_size;
+    }
+}
+
+void RealtimeSensorSimulator::SimulatedSensor::injectFault(
+    const FaultInjectionConfig& fault_config) {
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    active_faults_.push_back(fault_config);
+}
+
+void RealtimeSensorSimulator::SimulatedSensor::clearFault() {
+    clearAllFaults();
+}
+
+void RealtimeSensorSimulator::SimulatedSensor::clearAllFaults() {
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    active_faults_.clear();
+    valid_ = true;
+    while (!value_history_.empty()) {
+        value_history_.pop();
+    }
+}
+
+std::vector<SensorFaultType>
+RealtimeSensorSimulator::SimulatedSensor::getActiveFaults() const {
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    std::vector<SensorFaultType> faults;
+    faults.reserve(active_faults_.size());
+    for (const auto& fault : active_faults_) {
+        faults.push_back(fault.fault_type);
+    }
+    return faults;
+}
+
+double RealtimeSensorSimulator::SimulatedSensor::applyFaults(
+    double true_value, double current_time) {
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    active_faults_.erase(
+        std::remove_if(active_faults_.begin(), active_faults_.end(),
+            [current_time](const FaultInjectionConfig& fault) {
+                return fault.duration_sec >= 0.0 &&
+                       current_time > fault.start_time_sec + fault.duration_sec;
+            }),
+        active_faults_.end());
+
+    double value = true_value;
+    std::uniform_real_distribution<double> probability(0.0, 1.0);
+    std::normal_distribution<double> noise(0.0, 1.0);
+
+    for (const auto& fault : active_faults_) {
+        if (fault.fault_type == SensorFaultType::NONE ||
+            current_time < fault.start_time_sec) {
+            continue;
+        }
+
+        const double elapsed = current_time - fault.start_time_sec;
+        switch (fault.fault_type) {
+            case SensorFaultType::FAILURE:
+                valid_ = false;
+                break;
+            case SensorFaultType::STUCK:
+                if (!value_history_.empty()) {
+                    value = value_history_.back();
+                }
+                break;
+            case SensorFaultType::DRIFT:
+                value += getFaultParameter(fault, "drift_rate_per_sec", 1.0) *
+                         elapsed * fault.severity;
+                break;
+            case SensorFaultType::NOISE:
+                value += noise(fault_rng_) *
+                         getFaultParameter(fault, "noise_amplitude", noise_power_) *
+                         fault.severity;
+                break;
+            case SensorFaultType::SPIKE:
+                if (probability(fault_rng_) < fault.probability) {
+                    value += getFaultParameter(fault, "spike_magnitude", 10.0) *
+                             fault.severity;
+                }
+                break;
+            case SensorFaultType::DROPOUT:
+                if (probability(fault_rng_) < fault.probability) {
+                    valid_ = false;
+                }
+                break;
+            case SensorFaultType::BIAS:
+                value += getFaultParameter(fault, "bias", fault.severity);
+                break;
+            case SensorFaultType::SATURATION:
+                value = std::clamp(
+                    value,
+                    getFaultParameter(fault, "minimum", -std::numeric_limits<double>::max()),
+                    getFaultParameter(fault, "maximum", std::numeric_limits<double>::max()));
+                break;
+            case SensorFaultType::LATENCY:
+                break;
+            case SensorFaultType::QUANTIZATION: {
+                const double step = getFaultParameter(fault, "step_size", quantization_step_);
+                if (step > 0.0) {
+                    value = std::round(value / step) * step;
+                }
+                break;
+            }
+            case SensorFaultType::NONE:
+                break;
+        }
+    }
+
+    if (quantization_step_ > 0.0) {
+        value = std::round(value / quantization_step_) * quantization_step_;
+    }
+    value_history_.push(value);
+    if (value_history_.size() > MAX_HISTORY_SIZE) {
+        value_history_.pop();
+    }
+    return value;
+}
+
+bool RealtimeSensorSimulator::SimulatedSensor::shouldTriggerIntermittentFault(
+    const FaultInjectionConfig& fault, double dt) {
+    if (fault.probability <= 0.0 || dt <= 0.0) {
+        return false;
+    }
+    const double cycle_probability = std::clamp(fault.probability * dt * update_rate_hz_, 0.0, 1.0);
+    std::uniform_real_distribution<double> probability(0.0, 1.0);
+    return probability(fault_rng_) < cycle_probability;
+}
+
+void RealtimeSensorSimulator::SimulatedSensor::updateFaultStates(double current_time) {
+    std::lock_guard<std::mutex> lock(fault_mutex_);
+    active_faults_.erase(
+        std::remove_if(active_faults_.begin(), active_faults_.end(),
+            [current_time](const FaultInjectionConfig& fault) {
+                return fault.duration_sec >= 0.0 &&
+                       current_time > fault.start_time_sec + fault.duration_sec;
+            }),
+        active_faults_.end());
+}
+
+RealtimeSensorSimulator::SimulatedAirDataSensor::SimulatedAirDataSensor(
+    const std::string& sensor_id)
+    : SimulatedSensor(sensor_id, "air_data") {}
+
+StatusCode RealtimeSensorSimulator::SimulatedAirDataSensor::initialize() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    valid_ = true;
+    last_read_time_ = std::chrono::steady_clock::now();
+    return StatusCode::SUCCESS;
+}
+
+StatusCode RealtimeSensorSimulator::SimulatedAirDataSensor::read() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    last_read_time_ = std::chrono::steady_clock::now();
+    return valid_ ? StatusCode::SUCCESS : StatusCode::ERROR_SENSOR_FAILURE;
+}
+
+void RealtimeSensorSimulator::SimulatedAirDataSensor::updateFromTruthData(
+    const AirData& truth_air_data, const InertialData&) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    truth_data_ = truth_air_data;
+}
+
+void RealtimeSensorSimulator::SimulatedAirDataSensor::processRealtimeUpdate() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    valid_ = true;
+    const double current_time = last_update_time_.load();
+    current_data_ = truth_data_;
+    current_data_.indicated_airspeed = applyFaults(truth_data_.indicated_airspeed, current_time);
+    current_data_.calibrated_airspeed = applyFaults(truth_data_.calibrated_airspeed, current_time);
+    current_data_.true_airspeed = applyFaults(truth_data_.true_airspeed, current_time);
+    current_data_.pressure_altitude = applyFaults(truth_data_.pressure_altitude, current_time);
+    current_data_.barometric_altitude = applyFaults(truth_data_.barometric_altitude, current_time);
+    current_data_.angle_of_attack = applyFaults(truth_data_.angle_of_attack, current_time);
+    current_data_.angle_of_sideslip = applyFaults(truth_data_.angle_of_sideslip, current_time);
+    current_data_.static_pressure = applyFaults(truth_data_.static_pressure, current_time);
+    current_data_.dynamic_pressure = applyFaults(truth_data_.dynamic_pressure, current_time);
+    current_data_.valid = valid_;
+    current_data_.timestamp = std::chrono::system_clock::now();
+    last_read_time_ = std::chrono::steady_clock::now();
+}
+
+std::chrono::steady_clock::time_point
+RealtimeSensorSimulator::SimulatedAirDataSensor::getLastUpdateTime() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return last_read_time_;
+}
+
+Knots RealtimeSensorSimulator::SimulatedAirDataSensor::getAirspeed() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return current_data_.indicated_airspeed;
+}
+
+Feet RealtimeSensorSimulator::SimulatedAirDataSensor::getAltitude() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return current_data_.pressure_altitude;
+}
+
+Degrees RealtimeSensorSimulator::SimulatedAirDataSensor::getAngleOfAttack() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return current_data_.angle_of_attack;
+}
+
+Degrees RealtimeSensorSimulator::SimulatedAirDataSensor::getSideslipAngle() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return current_data_.angle_of_sideslip;
+}
+
+AirData RealtimeSensorSimulator::SimulatedAirDataSensor::getData() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return current_data_;
+}
+
+void RealtimeSensorSimulator::SimulatedAirDataSensor::setStaticPressureNoise(double noise_pa) {
+    static_pressure_noise_ = std::max(0.0, noise_pa);
+}
+
+void RealtimeSensorSimulator::SimulatedAirDataSensor::setDynamicPressureNoise(double noise_pa) {
+    dynamic_pressure_noise_ = std::max(0.0, noise_pa);
+}
+
+void RealtimeSensorSimulator::SimulatedAirDataSensor::setTemperatureNoise(double noise_k) {
+    temperature_noise_ = std::max(0.0, noise_k);
+}
+
+RealtimeSensorSimulator::SimulatedInertialSensor::SimulatedInertialSensor(
+    const std::string& sensor_id)
+    : SimulatedSensor(sensor_id, "inertial") {}
+
+StatusCode RealtimeSensorSimulator::SimulatedInertialSensor::initialize() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    valid_ = true;
+    last_read_time_ = std::chrono::steady_clock::now();
+    return StatusCode::SUCCESS;
+}
+
+StatusCode RealtimeSensorSimulator::SimulatedInertialSensor::read() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    last_read_time_ = std::chrono::steady_clock::now();
+    return valid_ ? StatusCode::SUCCESS : StatusCode::ERROR_SENSOR_FAILURE;
+}
+
+void RealtimeSensorSimulator::SimulatedInertialSensor::updateFromTruthData(
+    const AirData&, const InertialData& truth_inertial_data) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    truth_data_ = truth_inertial_data;
+}
+
+void RealtimeSensorSimulator::SimulatedInertialSensor::processRealtimeUpdate() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    valid_ = true;
+    const double current_time = last_update_time_.load();
+    current_data_ = truth_data_;
+    current_data_.pitch = applyFaults(truth_data_.pitch, current_time);
+    current_data_.roll = applyFaults(truth_data_.roll, current_time);
+    current_data_.yaw = applyFaults(truth_data_.yaw, current_time);
+    current_data_.pitch_rate = applyFaults(truth_data_.pitch_rate, current_time);
+    current_data_.roll_rate = applyFaults(truth_data_.roll_rate, current_time);
+    current_data_.yaw_rate = applyFaults(truth_data_.yaw_rate, current_time);
+    current_data_.x_acceleration = applyFaults(truth_data_.x_acceleration, current_time);
+    current_data_.y_acceleration = applyFaults(truth_data_.y_acceleration, current_time);
+    current_data_.z_acceleration = applyFaults(truth_data_.z_acceleration, current_time);
+    current_data_.valid = valid_;
+    current_data_.timestamp = std::chrono::system_clock::now();
+    last_read_time_ = std::chrono::steady_clock::now();
+}
+
+std::chrono::steady_clock::time_point
+RealtimeSensorSimulator::SimulatedInertialSensor::getLastUpdateTime() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return last_read_time_;
+}
+
+Attitude RealtimeSensorSimulator::SimulatedInertialSensor::getAttitude() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return {current_data_.pitch, current_data_.roll, current_data_.yaw};
+}
+
+void RealtimeSensorSimulator::SimulatedInertialSensor::getAngularRates(
+    DegreesPerSecond& pitch_rate, DegreesPerSecond& roll_rate,
+    DegreesPerSecond& yaw_rate) const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    pitch_rate = current_data_.pitch_rate;
+    roll_rate = current_data_.roll_rate;
+    yaw_rate = current_data_.yaw_rate;
+}
+
+void RealtimeSensorSimulator::SimulatedInertialSensor::getAccelerations(
+    double& nx, double& ny, double& nz) const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    nx = current_data_.x_acceleration;
+    ny = current_data_.y_acceleration;
+    nz = current_data_.z_acceleration;
+}
+
+InertialData RealtimeSensorSimulator::SimulatedInertialSensor::getData() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return current_data_;
+}
+
+void RealtimeSensorSimulator::SimulatedInertialSensor::setAccelerometerNoise(double noise_mps2) {
+    accelerometer_noise_ = std::max(0.0, noise_mps2);
+}
+
+void RealtimeSensorSimulator::SimulatedInertialSensor::setGyroscopeNoise(double noise_rps) {
+    gyroscope_noise_ = std::max(0.0, noise_rps);
+}
+
+void RealtimeSensorSimulator::SimulatedInertialSensor::setAttitudeNoise(double noise_rad) {
+    attitude_noise_ = std::max(0.0, noise_rad);
+}
+
+RealtimeSensorSimulator::RealtimeSensorSimulator()
+    : rng_(std::random_device{}()) {}
+
+RealtimeSensorSimulator::~RealtimeSensorSimulator() {
+    stop();
+}
+
+bool RealtimeSensorSimulator::initialize(
+    std::shared_ptr<AircraftDynamicsModel> aircraft_model) {
+    if (!aircraft_model || running_) {
+        return false;
+    }
+    aircraft_model_ = std::move(aircraft_model);
+    simulation_time_ = 0.0;
+    return true;
+}
+
+void RealtimeSensorSimulator::setSimulationRate(double rate_hz) {
+    if (std::isfinite(rate_hz) && rate_hz > 0.0) {
+        simulation_rate_hz_ = rate_hz;
+    }
+}
+
+void RealtimeSensorSimulator::setRealTimeFactor(double factor) {
+    if (std::isfinite(factor) && factor > 0.0) {
+        real_time_factor_ = factor;
+    }
+}
+
+void RealtimeSensorSimulator::addAirDataSensor(const std::string& sensor_id) {
+    if (sensor_id.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    auto sensor = std::make_shared<SimulatedAirDataSensor>(sensor_id);
+    sensor->initialize();
+    air_data_sensors_[sensor_id] = sensor;
+    sensor_statistics_[sensor_id].sensor_id = sensor_id;
+}
+
+void RealtimeSensorSimulator::addInertialSensor(const std::string& sensor_id) {
+    if (sensor_id.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    auto sensor = std::make_shared<SimulatedInertialSensor>(sensor_id);
+    sensor->initialize();
+    inertial_sensors_[sensor_id] = sensor;
+    sensor_statistics_[sensor_id].sensor_id = sensor_id;
+}
+
+void RealtimeSensorSimulator::removeSensor(const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    air_data_sensors_.erase(sensor_id);
+    inertial_sensors_.erase(sensor_id);
+    sensor_statistics_.erase(sensor_id);
+}
+
+std::shared_ptr<RealtimeSensorSimulator::SimulatedAirDataSensor>
+RealtimeSensorSimulator::getAirDataSensor(const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    const auto sensor = air_data_sensors_.find(sensor_id);
+    return sensor == air_data_sensors_.end() ? nullptr : sensor->second;
+}
+
+std::shared_ptr<RealtimeSensorSimulator::SimulatedInertialSensor>
+RealtimeSensorSimulator::getInertialSensor(const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    const auto sensor = inertial_sensors_.find(sensor_id);
+    return sensor == inertial_sensors_.end() ? nullptr : sensor->second;
+}
+
+std::vector<std::shared_ptr<RealtimeSensorSimulator::SimulatedSensor>>
+RealtimeSensorSimulator::getAllSensors() {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    std::vector<std::shared_ptr<SimulatedSensor>> sensors;
+    sensors.reserve(air_data_sensors_.size() + inertial_sensors_.size());
+    for (const auto& [id, sensor] : air_data_sensors_) {
+        (void)id;
+        sensors.push_back(sensor);
+    }
+    for (const auto& [id, sensor] : inertial_sensors_) {
+        (void)id;
+        sensors.push_back(sensor);
+    }
+    return sensors;
+}
+
+void RealtimeSensorSimulator::injectSensorFault(
+    const std::string& sensor_id, const FaultInjectionConfig& fault_config) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    if (const auto sensor = air_data_sensors_.find(sensor_id);
+        sensor != air_data_sensors_.end()) {
+        sensor->second->injectFault(fault_config);
+        sensor_statistics_[sensor_id].fault_count++;
+        return;
+    }
+    if (const auto sensor = inertial_sensors_.find(sensor_id);
+        sensor != inertial_sensors_.end()) {
+        sensor->second->injectFault(fault_config);
+        sensor_statistics_[sensor_id].fault_count++;
+    }
+}
+
+void RealtimeSensorSimulator::clearSensorFault(const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    if (const auto sensor = air_data_sensors_.find(sensor_id);
+        sensor != air_data_sensors_.end()) {
+        sensor->second->clearAllFaults();
+    }
+    if (const auto sensor = inertial_sensors_.find(sensor_id);
+        sensor != inertial_sensors_.end()) {
+        sensor->second->clearAllFaults();
+    }
+}
+
+void RealtimeSensorSimulator::clearAllFaults() {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    for (auto& [id, sensor] : air_data_sensors_) {
+        (void)id;
+        sensor->clearAllFaults();
+    }
+    for (auto& [id, sensor] : inertial_sensors_) {
+        (void)id;
+        sensor->clearAllFaults();
+    }
+}
+
+void RealtimeSensorSimulator::simulateStaticPressureBlockage(
+    const std::string& sensor_id, double severity) {
+    injectSensorFault(sensor_id, createStaticPressureBlockageFault(severity));
+}
+
+void RealtimeSensorSimulator::simulatePitotTubeIcing(
+    const std::string& sensor_id, double severity) {
+    injectSensorFault(sensor_id, createPitotTubeIcingFault(severity));
+}
+
+void RealtimeSensorSimulator::simulateIMUDrift(
+    const std::string& sensor_id, double drift_rate_deg_per_hour) {
+    injectSensorFault(sensor_id, createIMUDriftFault(drift_rate_deg_per_hour));
+}
+
+void RealtimeSensorSimulator::simulateGPSJamming(
+    const std::string& sensor_id, double severity) {
+    injectSensorFault(sensor_id, createGPSJammingFault(severity));
+}
+
+void RealtimeSensorSimulator::simulateElectronicNoise(
+    const std::string& sensor_id, double noise_level) {
+    injectSensorFault(sensor_id, createElectronicNoiseFault(noise_level));
+}
+
+void RealtimeSensorSimulator::simulateTemperatureEffect(
+    const std::string& sensor_id, double temperature_c) {
+    injectSensorFault(sensor_id, createTemperatureFault(temperature_c));
+}
+
+void RealtimeSensorSimulator::simulateVibrationEffect(
+    const std::string& sensor_id, double frequency_hz, double amplitude) {
+    auto fault = createVibrationFault(frequency_hz, amplitude);
+    injectSensorFault(sensor_id, fault);
+}
+
+void RealtimeSensorSimulator::setTurbulenceLevel(double intensity) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    environmental_conditions_.turbulence_intensity = std::max(0.0, intensity);
+}
+
+void RealtimeSensorSimulator::setWindConditions(
+    double wind_speed_mps, double wind_direction_deg) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    environmental_conditions_.wind_speed_mps = wind_speed_mps;
+    environmental_conditions_.wind_direction_deg = wind_direction_deg;
+}
+
+void RealtimeSensorSimulator::setTemperatureGradient(double gradient_k_per_m) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    environmental_conditions_.temperature_gradient_k_per_m = gradient_k_per_m;
+}
+
+void RealtimeSensorSimulator::setPressureAltitudeError(double error_ft) {
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    environmental_conditions_.pressure_altitude_error_ft = error_ft;
+}
+
+void RealtimeSensorSimulator::start() {
+    if (!aircraft_model_ || running_.exchange(true)) {
+        return;
+    }
+    paused_ = false;
+    simulation_start_ = std::chrono::high_resolution_clock::now();
+    last_update_ = simulation_start_;
+    updateAllSensors();
+    simulation_thread_ = std::thread(&RealtimeSensorSimulator::simulationLoop, this);
+}
+
+void RealtimeSensorSimulator::stop() {
+    running_ = false;
+    paused_ = false;
+    if (simulation_thread_.joinable()) {
+        simulation_thread_.join();
+    }
+}
+
+void RealtimeSensorSimulator::pause() {
+    paused_ = true;
+}
+
+void RealtimeSensorSimulator::resume() {
+    paused_ = false;
+    last_update_ = std::chrono::high_resolution_clock::now();
+}
+
+void RealtimeSensorSimulator::enableDataLogging(const std::string& log_directory) {
+    std::lock_guard<std::mutex> lock(logging_mutex_);
+    std::error_code error;
+    std::filesystem::create_directories(log_directory, error);
+    if (error) {
+        logging_enabled_ = false;
+        return;
+    }
+    log_directory_ = log_directory;
+    logging_enabled_ = true;
+}
+
+void RealtimeSensorSimulator::disableDataLogging() {
+    std::lock_guard<std::mutex> lock(logging_mutex_);
+    logging_enabled_ = false;
+    sensor_logs_.clear();
+}
+
+RealtimeSensorSimulator::SensorStatistics
+RealtimeSensorSimulator::getSensorStatistics(const std::string& sensor_id) const {
+    std::lock_guard<std::mutex> lock(statistics_mutex_);
+    const auto statistics = sensor_statistics_.find(sensor_id);
+    return statistics == sensor_statistics_.end() ? SensorStatistics{} : statistics->second;
+}
+
+std::vector<RealtimeSensorSimulator::SensorStatistics>
+RealtimeSensorSimulator::getAllSensorStatistics() const {
+    std::lock_guard<std::mutex> lock(statistics_mutex_);
+    std::vector<SensorStatistics> statistics;
+    statistics.reserve(sensor_statistics_.size());
+    for (const auto& [id, sensor_statistics] : sensor_statistics_) {
+        (void)id;
+        statistics.push_back(sensor_statistics);
+    }
+    return statistics;
+}
+
+void RealtimeSensorSimulator::synchronizeWith(
+    std::shared_ptr<RealtimeSensorSimulator> other_simulator) {
+    if (other_simulator) {
+        simulation_time_ = other_simulator->simulation_time_.load();
+        simulation_start_ = other_simulator->simulation_start_;
+    }
+}
+
+void RealtimeSensorSimulator::setTimeReference(
+    std::chrono::high_resolution_clock::time_point reference) {
+    simulation_start_ = reference;
+    last_update_ = reference;
+}
+
+void RealtimeSensorSimulator::simulationLoop() {
+    while (running_) {
+        if (paused_) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+
+        const auto cycle_start = std::chrono::high_resolution_clock::now();
+        simulation_time_ = std::chrono::duration<double>(cycle_start - simulation_start_).count() *
+                           real_time_factor_;
+        updateAllSensors();
+        updateStatistics();
+        if (logging_enabled_) {
+            logSensorData();
+        }
+
+        const auto cycle_period = std::chrono::duration<double>(
+            1.0 / (simulation_rate_hz_ * real_time_factor_));
+        std::this_thread::sleep_until(cycle_start +
+            std::chrono::duration_cast<std::chrono::high_resolution_clock::duration>(cycle_period));
+        last_update_ = cycle_start;
+    }
+}
+
+void RealtimeSensorSimulator::updateAllSensors() {
+    if (!aircraft_model_) {
+        return;
+    }
+    const AirData air_data = applyEnvironmentalEffects(aircraft_model_->getAirData());
+    const InertialData inertial_data = applyEnvironmentalEffects(aircraft_model_->getInertialData());
+
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    for (auto& [id, sensor] : air_data_sensors_) {
+        (void)id;
+        sensor->setCurrentSimulationTime(simulation_time_.load());
+        sensor->updateFromTruthData(air_data, inertial_data);
+        sensor->processRealtimeUpdate();
+    }
+    for (auto& [id, sensor] : inertial_sensors_) {
+        (void)id;
+        sensor->setCurrentSimulationTime(simulation_time_.load());
+        sensor->updateFromTruthData(air_data, inertial_data);
+        sensor->processRealtimeUpdate();
+    }
+}
+
+void RealtimeSensorSimulator::updateEnvironmentalEffects() {}
+
+void RealtimeSensorSimulator::logSensorData() {
+    std::lock_guard<std::mutex> lock(logging_mutex_);
+    if (!logging_enabled_) {
+        return;
+    }
+    for (const auto& [id, sensor] : air_data_sensors_) {
+        auto& stream = sensor_logs_[id];
+        if (!stream.is_open()) {
+            stream.open(log_directory_ + "/" + id + ".csv", std::ios::app);
+        }
+        if (stream) {
+            const auto data = sensor->getData();
+            stream << simulation_time_.load() << ',' << data.indicated_airspeed << ','
+                   << data.pressure_altitude << ',' << data.angle_of_attack << ','
+                   << data.valid << '\n';
+        }
+    }
+}
+
+void RealtimeSensorSimulator::updateStatistics() {
+    std::lock_guard<std::mutex> sensor_lock(sensors_mutex_);
+    std::lock_guard<std::mutex> statistics_lock(statistics_mutex_);
+    for (const auto& [id, sensor] : air_data_sensors_) {
+        auto& statistics = sensor_statistics_[id];
+        statistics.sensor_id = id;
+        statistics.update_rate_hz = simulation_rate_hz_;
+        statistics.data_availability_percent = sensor->isValid() ? 100.0 : 0.0;
+        statistics.mean_latency_ms = sensor->getConfiguredLatencyMs();
+        statistics.max_latency_ms = std::max(
+            statistics.max_latency_ms, sensor->getConfiguredLatencyMs());
+        statistics.noise_level = sensor->getConfiguredNoisePower();
+    }
+    for (const auto& [id, sensor] : inertial_sensors_) {
+        auto& statistics = sensor_statistics_[id];
+        statistics.sensor_id = id;
+        statistics.update_rate_hz = simulation_rate_hz_;
+        statistics.data_availability_percent = sensor->isValid() ? 100.0 : 0.0;
+        statistics.mean_latency_ms = sensor->getConfiguredLatencyMs();
+        statistics.max_latency_ms = std::max(
+            statistics.max_latency_ms, sensor->getConfiguredLatencyMs());
+        statistics.noise_level = sensor->getConfiguredNoisePower();
+    }
+}
+
+AirData RealtimeSensorSimulator::applyEnvironmentalEffects(const AirData& truth_data) const {
+    AirData data = truth_data;
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    data.indicated_airspeed = addTurbulence(
+        data.indicated_airspeed, environmental_conditions_.turbulence_intensity);
+    data.pressure_altitude += environmental_conditions_.pressure_altitude_error_ft;
+    data.barometric_altitude += environmental_conditions_.pressure_altitude_error_ft;
+    return data;
+}
+
+InertialData RealtimeSensorSimulator::applyEnvironmentalEffects(
+    const InertialData& truth_data) const {
+    InertialData data = truth_data;
+    std::lock_guard<std::mutex> lock(sensors_mutex_);
+    data.roll += addTurbulence(0.0, environmental_conditions_.turbulence_intensity * 0.05);
+    data.pitch += addTurbulence(0.0, environmental_conditions_.turbulence_intensity * 0.03);
+    return data;
+}
+
+double RealtimeSensorSimulator::addTurbulence(double base_value, double intensity) const {
+    if (intensity <= 0.0) {
+        return base_value;
+    }
+    std::normal_distribution<double> turbulence(0.0, intensity);
+    return base_value + turbulence(rng_);
+}
+
+FaultInjectionConfig RealtimeSensorSimulator::createStaticPressureBlockageFault(double severity) {
+    FaultInjectionConfig fault;
+    fault.fault_type = SensorFaultType::STUCK;
+    fault.severity = std::clamp(severity, 0.0, 1.0);
+    return fault;
+}
+
+FaultInjectionConfig RealtimeSensorSimulator::createPitotTubeIcingFault(double severity) {
+    FaultInjectionConfig fault;
+    fault.fault_type = SensorFaultType::DRIFT;
+    fault.severity = std::clamp(severity, 0.0, 1.0);
+    fault.parameters["drift_rate_per_sec"] = -0.5;
+    return fault;
+}
+
+FaultInjectionConfig RealtimeSensorSimulator::createIMUDriftFault(double drift_rate) {
+    FaultInjectionConfig fault;
+    fault.fault_type = SensorFaultType::DRIFT;
+    fault.parameters["drift_rate_per_sec"] = drift_rate / 3600.0;
+    return fault;
+}
+
+FaultInjectionConfig RealtimeSensorSimulator::createGPSJammingFault(double severity) {
+    FaultInjectionConfig fault;
+    fault.fault_type = SensorFaultType::DROPOUT;
+    fault.severity = std::clamp(severity, 0.0, 1.0);
+    fault.probability = fault.severity;
+    return fault;
+}
+
+FaultInjectionConfig RealtimeSensorSimulator::createElectronicNoiseFault(double noise_level) {
+    FaultInjectionConfig fault;
+    fault.fault_type = SensorFaultType::NOISE;
+    fault.severity = 1.0;
+    fault.parameters["noise_amplitude"] = std::max(0.0, noise_level);
+    return fault;
+}
+
+FaultInjectionConfig RealtimeSensorSimulator::createTemperatureFault(double temperature) {
+    FaultInjectionConfig fault;
+    fault.fault_type = SensorFaultType::BIAS;
+    fault.parameters["bias"] = (temperature - 20.0) * 0.01;
+    return fault;
+}
+
+FaultInjectionConfig RealtimeSensorSimulator::createVibrationFault(
+    double frequency, double amplitude) {
+    FaultInjectionConfig fault;
+    fault.fault_type = SensorFaultType::NOISE;
+    fault.parameters["frequency_hz"] = std::max(0.0, frequency);
+    fault.parameters["noise_amplitude"] = std::max(0.0, amplitude);
+    return fault;
+}
+
+std::shared_ptr<RealtimeSensorSimulator>
+SensorSimulationFactory::createStandardConfiguration(
+    std::shared_ptr<AircraftDynamicsModel> aircraft_model) {
+    auto simulator = std::make_shared<RealtimeSensorSimulator>();
+    if (!simulator->initialize(std::move(aircraft_model))) {
+        return nullptr;
+    }
+    simulator->addAirDataSensor("air_data_1");
+    simulator->addInertialSensor("inertial_1");
+    return simulator;
+}
+
+std::shared_ptr<RealtimeSensorSimulator>
+SensorSimulationFactory::createRedundantConfiguration(
+    std::shared_ptr<AircraftDynamicsModel> aircraft_model) {
+    auto simulator = std::make_shared<RealtimeSensorSimulator>();
+    if (!simulator->initialize(std::move(aircraft_model))) {
+        return nullptr;
+    }
+    for (int channel = 1; channel <= 3; ++channel) {
+        simulator->addAirDataSensor("air_data_" + std::to_string(channel));
+        simulator->addInertialSensor("inertial_" + std::to_string(channel));
+    }
+    return simulator;
+}
+
+std::shared_ptr<RealtimeSensorSimulator>
+SensorSimulationFactory::createHighFidelityConfiguration(
+    std::shared_ptr<AircraftDynamicsModel> aircraft_model) {
+    auto simulator = createRedundantConfiguration(std::move(aircraft_model));
+    if (simulator) {
+        simulator->setSimulationRate(200.0);
+    }
+    return simulator;
+}
+
+std::shared_ptr<RealtimeSensorSimulator>
+SensorSimulationFactory::createDO178CTestConfiguration(
+    std::shared_ptr<AircraftDynamicsModel> aircraft_model) {
+    return createHighFidelityConfiguration(std::move(aircraft_model));
+}
+
+std::shared_ptr<RealtimeSensorSimulator>
+SensorSimulationFactory::createARP4754ATestConfiguration(
+    std::shared_ptr<AircraftDynamicsModel> aircraft_model) {
+    return createHighFidelityConfiguration(std::move(aircraft_model));
+}
+
+void SensorSimulationFactory::setupTurbulentWeatherScenario(
+    std::shared_ptr<RealtimeSensorSimulator> simulator) {
+    if (simulator) simulator->setTurbulenceLevel(4.0);
+}
+
+void SensorSimulationFactory::setupIcingConditionsScenario(
+    std::shared_ptr<RealtimeSensorSimulator> simulator) {
+    if (simulator) simulator->simulatePitotTubeIcing("air_data_1", 0.8);
+}
+
+void SensorSimulationFactory::setupHighAltitudeScenario(
+    std::shared_ptr<RealtimeSensorSimulator> simulator) {
+    if (simulator) simulator->setPressureAltitudeError(100.0);
+}
+
+void SensorSimulationFactory::setupElectromagneticInterferenceScenario(
+    std::shared_ptr<RealtimeSensorSimulator> simulator) {
+    if (simulator) simulator->simulateElectronicNoise("inertial_1", 0.5);
+}
+
+void SensorSimulationFactory::setupSensorFailureScenario(
+    std::shared_ptr<RealtimeSensorSimulator> simulator) {
+    if (simulator) {
+        FaultInjectionConfig fault;
+        fault.fault_type = SensorFaultType::FAILURE;
+        simulator->injectSensorFault("air_data_1", fault);
+    }
+}
+
+void SensorSimulationFactory::setupMultipleFaultScenario(
+    std::shared_ptr<RealtimeSensorSimulator> simulator) {
+    if (simulator) {
+        setupSensorFailureScenario(simulator);
+        simulator->simulateIMUDrift("inertial_1", 2.0);
+    }
+}
+
+void SensorSimulationFactory::setupIntermittentFaultScenario(
+    std::shared_ptr<RealtimeSensorSimulator> simulator) {
+    if (simulator) {
+        FaultInjectionConfig fault;
+        fault.fault_type = SensorFaultType::DROPOUT;
+        fault.probability = 0.2;
+        simulator->injectSensorFault("air_data_1", fault);
+    }
+}
+
+void SensorSimulationFactory::setupGradualDegradationScenario(
+    std::shared_ptr<RealtimeSensorSimulator> simulator) {
+    if (simulator) simulator->simulatePitotTubeIcing("air_data_1", 0.5);
+}
 
 } // namespace test
 } // namespace ap

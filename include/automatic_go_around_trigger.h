@@ -433,7 +433,10 @@ private:
     bool checkUnstableApproach();
 
     // Trigger execution
-    void executeGoAroundTrigger(GoAroundTriggerReason reason, const AircraftState& state);
+    void executeGoAroundTrigger(
+        GoAroundTriggerReason reason,
+        const AircraftState& state,
+        const SensorData& sensor_data);
     void recordTriggerEvent(GoAroundTriggerReason reason, const AircraftState& state);
 
     // Timing validation

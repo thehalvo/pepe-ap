@@ -26,6 +26,15 @@ StatusCode FaultDetector::initialize() {
     // Clear any existing faults
     faults_.clear();
     highest_severity_ = FaultSeverity::NONE;
+    isolated_sensors_.clear();
+    sensor_value_history_.clear();
+    last_sensor_update_.clear();
+    frozen_value_count_.clear();
+    drift_value_count_.clear();
+    sensor_running_mean_.clear();
+    sensor_running_variance_.clear();
+    sensor_sample_count_.clear();
+    statistics_ = FaultStatistics{};
     
     // Initialize timing variables
     last_check_time_ = std::chrono::steady_clock::now();
@@ -459,7 +468,7 @@ bool FaultDetector::detectFaultsComprehensive(const std::vector<SensorData>& sen
     
     // Update statistics
     auto end_time = std::chrono::steady_clock::now();
-    auto detection_time = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+    double detection_time = std::chrono::duration<double, std::milli>(end_time - start_time).count();
     updateStatistics(static_cast<Milliseconds>(detection_time), faults_detected, highest_severity_);
     
     return faults_detected;
@@ -831,7 +840,9 @@ std::pair<double, double> FaultDetector::calculateStatistics(const std::vector<d
     for (double value : values) {
         variance += (value - mean) * (value - mean);
     }
-    variance /= values.size();
+    if (values.size() > 1) {
+        variance /= values.size() - 1;
+    }
     double stddev = std::sqrt(variance);
     
     return {mean, stddev};
@@ -1035,12 +1046,22 @@ bool FaultDetector::detectSensorFaultsAdvanced(const std::vector<SensorData>& se
     if (faults_detected) {
         statistics_.sensor_faults++;
     }
-    
+
+    updateStatistics(detection_time, faults_detected, highest_severity_);
+
     return faults_detected;
 }
 
 StatusCode FaultDetector::isolateSensor(const std::string& sensor_id, FaultSeverity fault_type) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_id.empty()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    if (isolated_sensors_.find(sensor_id) != isolated_sensors_.end()) {
+        return StatusCode::OK;
+    }
     
     // Extract sensor type from sensor_id
     std::string sensor_type;
@@ -1052,12 +1073,13 @@ StatusCode FaultDetector::isolateSensor(const std::string& sensor_id, FaultSever
                sensor_id.find("roll") != std::string::npos || 
                sensor_id.find("yaw") != std::string::npos) {
         sensor_type = "attitude";
-    } else {
+    } else if (sensor_id.find("_ch") == std::string::npos) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    
+
     // Check if isolation is safe (redundancy available)
-    if (!checkRedundancyAfterIsolation(sensor_type, sensor_id)) {
+    bool known_sensor_type = sensor_redundancy_map_.find(sensor_type) != sensor_redundancy_map_.end();
+    if (known_sensor_type && !checkRedundancyAfterIsolation(sensor_type, sensor_id)) {
         setFault(2000, FaultSeverity::CRITICAL, 
                 "Cannot isolate sensor - insufficient redundancy: " + sensor_id);
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
@@ -1099,6 +1121,8 @@ bool FaultDetector::hasRedundancy(const std::string& sensor_type) const {
 
 FaultDetector::ValidationResult FaultDetector::validateSensorAdvanced(const SensorData& sensor_data, 
                                                                       const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
     ValidationResult result;
     result.is_valid = true;
     result.confidence = 1.0;
@@ -1194,46 +1218,58 @@ bool FaultDetector::detectFrozenValue(const std::string& sensor_id, double curre
         return false;
     }
     
-    // Check if recent values are essentially identical
-    bool all_same = true;
-    size_t check_size = std::min(static_cast<size_t>(MAX_FROZEN_SAMPLES), history.size());
-    
-    for (size_t i = history.size() - check_size; i < history.size() - 1; ++i) {
-        if (std::abs(history[i] - history[i + 1]) > FROZEN_VALUE_THRESHOLD) {
-            all_same = false;
+    size_t consecutive_samples = 1;
+    for (size_t index = history.size() - 1; index > 0; --index) {
+        if (std::abs(history[index] - history[index - 1]) > FROZEN_VALUE_THRESHOLD) {
             break;
         }
+        ++consecutive_samples;
+        if (consecutive_samples >= static_cast<size_t>(MAX_FROZEN_SAMPLES)) {
+            frozen_count = MAX_FROZEN_SAMPLES;
+            return true;
+        }
     }
-    
-    if (all_same) {
-        frozen_count++;
-        return frozen_count >= MAX_FROZEN_SAMPLES;
-    } else {
-        frozen_count = 0;
-        return false;
-    }
+
+    frozen_count = 0;
+    return false;
 }
 
 bool FaultDetector::detectSensorDrift(const std::string& sensor_id, double current_value) {
     auto& sample_count = sensor_sample_count_[sensor_id];
-    
-    // Need sufficient samples for drift detection
+    auto& drift_count = drift_value_count_[sensor_id];
+
     if (sample_count < MIN_SAMPLES_FOR_DETECTION) {
         return false;
     }
-    
-    // Check if current value is outside expected range based on running statistics
-    if (sensor_running_mean_.count(sensor_id) > 0 && sensor_running_variance_.count(sensor_id) > 0) {
-        double mean = sensor_running_mean_[sensor_id];
-        double variance = sensor_running_variance_[sensor_id];
-        double stddev = std::sqrt(variance);
-        
-        if (stddev > 0) {
-            double z_score = std::abs(current_value - mean) / stddev;
-            return z_score > DRIFT_DETECTION_THRESHOLD;
-        }
+
+    const auto& history = sensor_value_history_[sensor_id];
+    if (history.size() < 4) {
+        return false;
     }
-    
+
+    const size_t prior_count = history.size() - 1;
+    const size_t local_window = std::min(static_cast<size_t>(10), prior_count);
+    std::vector<double> prior_values(history.end() - local_window - 1, history.end() - 1);
+    auto [mean, stddev] = calculateStatistics(prior_values);
+
+    const double first_delta = history[history.size() - 1] - history[history.size() - 2];
+    const double second_delta = history[history.size() - 2] - history[history.size() - 3];
+    const double trend_change = std::abs(history[history.size() - 1] - history[history.size() - 3]);
+    const double minimum_trend = sensor_id.find("altitude") != std::string::npos ? 100.0 :
+        (sensor_id.find("airspeed") != std::string::npos ? 10.0 : 2.0);
+    const bool sustained_direction = std::abs(first_delta) > FROZEN_VALUE_THRESHOLD &&
+        std::abs(second_delta) > FROZEN_VALUE_THRESHOLD &&
+        first_delta * second_delta > 0.0;
+    const bool outside_expected_range =
+        (stddev > 0.0 && std::abs(current_value - mean) / stddev > DRIFT_DETECTION_THRESHOLD) ||
+        (stddev == 0.0 && std::abs(current_value - mean) > minimum_trend);
+
+    if (sustained_direction && outside_expected_range && trend_change > minimum_trend) {
+        ++drift_count;
+        return true;
+    }
+
+    drift_count = 0;
     return false;
 }
 
@@ -1245,18 +1281,27 @@ bool FaultDetector::detectSensorSpike(const std::string& sensor_id, double curre
         return false;
     }
     
-    // Calculate local statistics (recent history)
-    size_t local_window = std::min(static_cast<size_t>(10), history.size());
-    std::vector<double> recent_values(history.end() - local_window, history.end());
-    
+    // Calculate local statistics without including the current sample
+    size_t prior_count = history.size() - 1;
+    size_t local_window = std::min(static_cast<size_t>(10), prior_count);
+    std::vector<double> recent_values(history.end() - local_window - 1, history.end() - 1);
+
     auto [mean, stddev] = calculateStatistics(recent_values);
-    
-    if (stddev > 0) {
-        double z_score = std::abs(current_value - mean) / stddev;
-        return z_score > SPIKE_DETECTION_THRESHOLD;
+    double minimum_deviation = 5.0;
+    if (sensor_id.find("airspeed") != std::string::npos) {
+        minimum_deviation = 10.0;
+    } else if (sensor_id.find("altitude") != std::string::npos) {
+        minimum_deviation = 100.0;
     }
-    
-    return false;
+
+    const double deviation = std::abs(current_value - mean);
+
+    if (stddev > 0) {
+        double z_score = deviation / stddev;
+        return deviation > minimum_deviation && z_score > SPIKE_DETECTION_THRESHOLD;
+    }
+
+    return deviation > minimum_deviation;
 }
 
 bool FaultDetector::detectInnovationFaults(const std::vector<Eigen::VectorXd>& innovations) {
@@ -1281,46 +1326,67 @@ bool FaultDetector::detectInnovationFaults(const std::vector<Eigen::VectorXd>& i
 }
 
 bool FaultDetector::detectCrossSensorFaults(const std::vector<SensorData>& sensor_data) {
-    bool faults_detected = false;
-    
     if (sensor_data.size() < 2) {
         return false;
     }
-    
-    // Enhanced cross-sensor validation with statistical analysis
-    const double ENHANCED_AIRSPEED_TOLERANCE = 3.0;  // knots
-    const double ENHANCED_ALTITUDE_TOLERANCE = 50.0; // feet
-    const double ENHANCED_ATTITUDE_TOLERANCE = 1.0;  // degrees
-    
-    // Compare airspeed across all channels
-    std::vector<double> valid_airspeeds;
-    for (const auto& data : sensor_data) {
-        if (data.airspeed_valid) {
-            valid_airspeeds.push_back(data.state.airspeed);
-        }
-    }
-    
-    if (valid_airspeeds.size() >= 2) {
-        auto [mean, stddev] = calculateStatistics(valid_airspeeds);
-        
-        for (size_t i = 0; i < sensor_data.size(); ++i) {
-            if (sensor_data[i].airspeed_valid) {
-                double deviation = std::abs(sensor_data[i].state.airspeed - mean);
-                if (deviation > ENHANCED_AIRSPEED_TOLERANCE && stddev > 0 && deviation > 2.0 * stddev) {
-                    setFault(1600 + static_cast<int>(i), FaultSeverity::MAJOR,
-                            "Enhanced airspeed cross-validation failure: channel " + std::to_string(i) + 
-                            " deviation = " + std::to_string(deviation) + " knots");
+
+    bool faults_detected = false;
+    auto compare_channels = [&](const std::string& label,
+                                 int fault_base,
+                                 double tolerance,
+                                 const auto& is_valid,
+                                 const auto& value) {
+        std::vector<bool> discrepant(sensor_data.size(), false);
+
+        for (size_t first = 0; first < sensor_data.size(); ++first) {
+            if (!is_valid(sensor_data[first])) {
+                continue;
+            }
+            for (size_t second = first + 1; second < sensor_data.size(); ++second) {
+                if (!is_valid(sensor_data[second])) {
+                    continue;
+                }
+
+                if (std::abs(value(sensor_data[first]) - value(sensor_data[second])) > tolerance) {
+                    discrepant[first] = true;
+                    discrepant[second] = true;
+                    setFault(fault_base + static_cast<int>(first), FaultSeverity::MAJOR,
+                             label + " cross validation failure for channel " + std::to_string(first));
+                    setFault(fault_base + static_cast<int>(second), FaultSeverity::MAJOR,
+                             label + " cross validation failure for channel " + std::to_string(second));
                     faults_detected = true;
-                } else {
-                    clearFault(1600 + static_cast<int>(i));
                 }
             }
         }
-    }
-    
-    // Similar enhanced validation for altitude and attitude...
-    // (Implementation continues with same pattern for other sensor types)
-    
+
+        for (size_t channel = 0; channel < sensor_data.size(); ++channel) {
+            if (is_valid(sensor_data[channel]) && !discrepant[channel]) {
+                clearFault(fault_base + static_cast<int>(channel));
+            }
+        }
+    };
+
+    compare_channels(
+        "Airspeed", 1600, 10.0,
+        [](const SensorData& data) { return data.airspeed_valid; },
+        [](const SensorData& data) { return data.state.airspeed; });
+    compare_channels(
+        "Altitude", 1610, 200.0,
+        [](const SensorData& data) { return data.altitude_valid; },
+        [](const SensorData& data) { return data.state.altitude; });
+    compare_channels(
+        "Pitch", 1620, 5.0,
+        [](const SensorData& data) { return data.attitude_valid; },
+        [](const SensorData& data) { return data.state.attitude.pitch; });
+    compare_channels(
+        "Roll", 1630, 5.0,
+        [](const SensorData& data) { return data.attitude_valid; },
+        [](const SensorData& data) { return data.state.attitude.roll; });
+    compare_channels(
+        "Yaw", 1640, 10.0,
+        [](const SensorData& data) { return data.attitude_valid; },
+        [](const SensorData& data) { return data.state.attitude.yaw; });
+
     return faults_detected;
 }
 
@@ -1335,15 +1401,12 @@ void FaultDetector::updateRunningStatistics(const std::string& sensor_id, double
         mean = value;
         variance = 0.0;
     } else {
-        // Online algorithm for mean and variance computation
         double delta = value - mean;
         mean += delta / count;
         double delta2 = value - mean;
-        variance += delta * delta2;
-        
-        if (count > 1) {
-            variance /= (count - 1);
-        }
+        double previous_m2 = variance * static_cast<double>(count - 2);
+        double current_m2 = previous_m2 + delta * delta2;
+        variance = current_m2 / static_cast<double>(count - 1);
     }
     
     // Update last sensor update time

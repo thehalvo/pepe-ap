@@ -34,6 +34,9 @@
 #include "certification.h"
 #include <chrono>
 #include <vector>
+#include <numeric>
+#include <random>
+#include <thread>
 
 namespace ap {
 namespace test {
@@ -41,21 +44,18 @@ namespace test {
 class StallProtectionPerformanceTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        // Create standard aircraft configuration
         config_ = createTestAircraftConfig();
-        
-        // Create SPS and FEP instances
-        sps_ = createSPS(config_, nullptr);
-        fep_ = createFEP(config_, nullptr);
-        
-        // Initialize systems
+
+        sps_ = std::make_unique<StandardSPS>(config_);
+        fep_ = std::make_unique<StandardFEP>(config_);
+
         sps_->initialize();
         fep_->initialize();
     }
-    
+
     AircraftConfiguration config_;
-    std::unique_ptr<StallProtectionSystem> sps_;
-    std::unique_ptr<FlightEnvelopeProtection> fep_;
+    std::unique_ptr<StandardSPS> sps_;
+    std::unique_ptr<StandardFEP> fep_;
 };
 
 // Integration test for pitch rate monitoring improving AoA prediction
@@ -176,7 +176,10 @@ TEST_F(StallProtectionPerformanceTest, AoAReductionRatePerformance) {
         double airspeed_factor = state.airspeed / 150.0;
         double aoa_rate = -k * protected_commands.elevator * airspeed_factor;
         
-        state.angle_of_attack += aoa_rate * 0.1;  // 100ms update
+        const double simulation_dt = i == 0
+            ? 0.1
+            : elapsed - time_history[i - 1];
+        state.angle_of_attack += aoa_rate * simulation_dt;
         state.angle_of_attack = std::max(0.0, state.angle_of_attack);  // Limit to positive
         
         // Update SPS with new state
@@ -291,7 +294,7 @@ TEST_F(StallProtectionPerformanceTest, TimingRequirements) {
     commands.elevator = -0.2;  // Pilot pulling up
     
     auto protect_start = std::chrono::high_resolution_clock::now();
-    ControlCommands protected = sps_->protectCommands(commands);
+    ControlCommands protected_commands = sps_->protectCommands(commands);
     auto protect_end = std::chrono::high_resolution_clock::now();
     
     double update_time_ms = std::chrono::duration<double, std::milli>(update_end - start).count();
@@ -320,7 +323,7 @@ TEST_F(StallProtectionPerformanceTest, RobustnessToNoise) {
     
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
-    state.angle_of_attack = 13.0;  // Near warning threshold
+    state.angle_of_attack = 9.0;  // Five degrees below the configured stall angle
     
     std::random_device rd;
     std::mt19937 gen(rd());
@@ -333,7 +336,7 @@ TEST_F(StallProtectionPerformanceTest, RobustnessToNoise) {
     for (int i = 0; i < total_updates; i++) {
         // Add noise to measurements
         state.pitch_rate = 2.0 + pitch_noise(gen);
-        state.angle_of_attack = 13.0 + aoa_noise(gen);
+        state.angle_of_attack = 9.0 + aoa_noise(gen);
         
         sps_->update(state);
         

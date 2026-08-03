@@ -383,11 +383,18 @@ public:
             return HALResult::ERROR_NOT_INITIALIZED;
         }
 
+        size_t port_idx = static_cast<size_t>(port);
+        if (port_idx >= MAX_PORTS || input_pin >= MAX_PINS_PER_PORT) {
+            return HALResult::ERROR_INVALID_PARAMETER;
+        }
+
         // Set output high
         auto result = set_pin(port, output_pin, true);
         if (result != HALResult::SUCCESS) {
             return result;
         }
+
+        port_states_[port_idx][input_pin].input_level = true;
 
         // Small delay for signal propagation
         std::this_thread::sleep_for(std::chrono::microseconds(10));
@@ -408,6 +415,8 @@ public:
         if (result != HALResult::SUCCESS) {
             return result;
         }
+
+        port_states_[port_idx][input_pin].input_level = false;
 
         std::this_thread::sleep_for(std::chrono::microseconds(10));
 

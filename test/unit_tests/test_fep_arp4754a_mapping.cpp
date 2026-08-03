@@ -4,6 +4,7 @@
 #include "hazard_analysis_mapper.h"
 #include "system_safety_assessment.h"
 #include "flight_envelope_protection.h"
+#include "aircraft_configuration.h"
 #include <memory>
 
 using namespace ap;
@@ -12,14 +13,19 @@ using namespace ap::safety;
 class FEP_ARP4754A_MappingTest : public ::testing::Test {
 protected:
     void SetUp() override {
+        // Create test aircraft configuration
+        AircraftConfiguration config;
+
+        // Create FEP using factory function and convert to shared_ptr
+        fep_ = std::shared_ptr<FlightEnvelopeProtection>(createFEP(config).release());
+
         // Create mock dependencies
         auto hazard_mapper = std::make_shared<autopilot::safety::HazardAnalysisMapper>(
             nullptr, nullptr, nullptr);
-        auto fep = std::make_shared<FlightEnvelopeProtection>();
-        ssa_ = std::make_shared<SystemSafetyAssessment>();
+        ssa_ = std::make_shared<SystemSafetyAssessment>("FEP Test System");
 
         // Create FEP hazard mapper
-        fep_hazard_mapper_ = std::make_shared<FEPHazardMapper>(hazard_mapper, fep);
+        fep_hazard_mapper_ = std::make_shared<FEPHazardMapper>(hazard_mapper, fep_);
         fep_hazard_mapper_->initialize();
 
         // Create ARP4754A mapper
@@ -27,6 +33,7 @@ protected:
             fep_hazard_mapper_, hazard_mapper, ssa_);
     }
 
+    std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<SystemSafetyAssessment> ssa_;
     std::shared_ptr<FEPHazardMapper> fep_hazard_mapper_;
     std::unique_ptr<FEP_ARP4754A_Mapping> arp4754a_mapper_;

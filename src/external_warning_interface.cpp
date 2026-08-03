@@ -648,6 +648,7 @@ StatusCode StandardExternalWarningInterface::transmitWarningStatus(const MasterW
     // Transmit redundant copy if enabled
     if (config_.enable_redundant_transmission) {
         word.setSDI(1); // Mark as redundant copy
+        word.calculateParity();
         status = arinc429_->transmitWord(word);
         if (status != StatusCode::SUCCESS) {
             Logger::warning("Failed to transmit redundant warning status: " + toString(status));
@@ -662,8 +663,6 @@ StatusCode StandardExternalWarningInterface::updateMasterLights() {
     if (!arinc429_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    std::lock_guard<std::mutex> lock(discrete_mutex_);
     
     // Update discrete word with current state
     return updateDiscreteWord(current_discrete_);

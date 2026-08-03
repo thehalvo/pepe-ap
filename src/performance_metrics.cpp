@@ -43,7 +43,9 @@ MetricsStatistics& MetricsStatistics::operator=(MetricsStatistics&& other) noexc
 
 void MetricsStatistics::addSample(double value) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
+    bool removed_extreme = false;
+
     // Add the sample to the queue
     samples_.push_back(value);
     
@@ -54,12 +56,22 @@ void MetricsStatistics::addSample(double value) {
         
         // Adjust the sum
         sum_ -= old_value;
+        removed_extreme = old_value == min_ || old_value == max_;
     }
     
     // Update statistics
     sum_ += value;
-    min_ = std::min(min_, value);
-    max_ = std::max(max_, value);
+
+    if (samples_.empty()) {
+        min_ = std::numeric_limits<double>::max();
+        max_ = std::numeric_limits<double>::lowest();
+    } else if (removed_extreme) {
+        min_ = *std::min_element(samples_.begin(), samples_.end());
+        max_ = *std::max_element(samples_.begin(), samples_.end());
+    } else {
+        min_ = std::min(min_, value);
+        max_ = std::max(max_, value);
+    }
 }
 
 double MetricsStatistics::getAverage() const {
@@ -268,125 +280,127 @@ StatusCode PerformanceMonitorImpl::recordMetric(
 }
 
 StatusCode PerformanceMonitorImpl::checkThresholds() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
+    struct ThresholdBreach {
+        ErrorSeverity severity;
+        std::string message;
+    };
+
+    std::vector<ThresholdBreach> breaches;
     bool any_threshold_breached = false;
-    
-    for (const auto& threshold_info : thresholds_) {
-        // Create key for statistics lookup
-        MetricKey key = {
-            threshold_info.threshold.type,
-            threshold_info.component,
-            threshold_info.operation
-        };
-        
-        // Find statistics for this metric
-        auto it = statistics_.find(key);
-        if (it == statistics_.end()) {
-            continue;  // No data for this metric yet
-        }
-        
-        const MetricsStatistics& stats = it->second;
-        double value_to_check = 0.0;
-        
-        // Determine which value to check based on threshold type
-        switch (threshold_info.threshold.threshold_type) {
-            case ThresholdType::MAXIMUM:
-                value_to_check = stats.getMaximum();
-                break;
-                
-            case ThresholdType::MINIMUM:
-                value_to_check = stats.getMinimum();
-                break;
-                
-            case ThresholdType::AVERAGE:
-                value_to_check = stats.getAverage();
-                break;
-                
-            case ThresholdType::VARIANCE:
-                value_to_check = stats.getStandardDeviation();
-                break;
-        }
-        
-        // Check if the threshold is breached
-        bool threshold_breached = false;
-        switch (threshold_info.threshold.threshold_type) {
-            case ThresholdType::MAXIMUM:
-                threshold_breached = value_to_check > threshold_info.threshold.value;
-                break;
-                
-            case ThresholdType::MINIMUM:
-                threshold_breached = value_to_check < threshold_info.threshold.value;
-                break;
-                
-            case ThresholdType::AVERAGE:
-            case ThresholdType::VARIANCE:
-                threshold_breached = value_to_check > threshold_info.threshold.value;
-                break;
-        }
-        
-        if (threshold_breached) {
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        for (const auto& threshold_info : thresholds_) {
+            MetricKey key = {
+                threshold_info.threshold.type,
+                threshold_info.component,
+                threshold_info.operation
+            };
+
+            auto it = statistics_.find(key);
+            if (it == statistics_.end()) {
+                continue;
+            }
+
+            const MetricsStatistics& stats = it->second;
+            double value_to_check = 0.0;
+
+            switch (threshold_info.threshold.threshold_type) {
+                case ThresholdType::MAXIMUM:
+                    value_to_check = stats.getMaximum();
+                    break;
+
+                case ThresholdType::MINIMUM:
+                    value_to_check = stats.getMinimum();
+                    break;
+
+                case ThresholdType::AVERAGE:
+                    value_to_check = stats.getAverage();
+                    break;
+
+                case ThresholdType::VARIANCE:
+                    value_to_check = stats.getStandardDeviation();
+                    break;
+            }
+
+            bool threshold_breached = false;
+            switch (threshold_info.threshold.threshold_type) {
+                case ThresholdType::MAXIMUM:
+                    threshold_breached = value_to_check > threshold_info.threshold.value;
+                    break;
+
+                case ThresholdType::MINIMUM:
+                    threshold_breached = value_to_check < threshold_info.threshold.value;
+                    break;
+
+                case ThresholdType::AVERAGE:
+                case ThresholdType::VARIANCE:
+                    threshold_breached = value_to_check > threshold_info.threshold.value;
+                    break;
+            }
+
+            if (!threshold_breached) {
+                continue;
+            }
+
             any_threshold_breached = true;
-            
-            // Report the breach to the error manager
             std::string message = threshold_info.threshold.message;
             if (message.empty()) {
-                message = "Performance threshold breached for " + 
-                          threshold_info.component + "::" + 
+                message = "Performance threshold breached for " +
+                          threshold_info.component + "::" +
                           threshold_info.operation;
             }
-            
-            // Add details to the message
+
             std::stringstream details;
-            details << " - " << getStatistics(threshold_info.threshold.type, 
-                                             threshold_info.component, 
-                                             threshold_info.operation)->getSampleCount()
-                    << " samples, current value: " << std::fixed << std::setprecision(3)
-                    << value_to_check 
+            details << " samples: " << stats.getSampleCount()
+                    << ", current value: " << std::fixed << std::setprecision(3)
+                    << value_to_check
                     << ", threshold: " << threshold_info.threshold.value;
-            
-            message += details.str();
-            
-            // Report error based on severity
-            switch (threshold_info.threshold.severity) {
-                case ErrorSeverity::DEBUG:
-                case ErrorSeverity::INFO:
-                case ErrorSeverity::NOTICE:
-                    AP_LOG_INFO(Subsystem::GENERAL, message);
-                    break;
-                    
-                case ErrorSeverity::WARNING:
-                    AP_WARNING(
-                        ErrorCode::TIMING_CONSTRAINT_VIOLATED,
-                        Subsystem::GENERAL,
-                        ErrorCategory::TIMING,
-                        message
-                    );
-                    break;
-                    
-                case ErrorSeverity::ERROR:
-                    AP_ERROR(
-                        ErrorCode::TIMING_CONSTRAINT_VIOLATED,
-                        Subsystem::GENERAL,
-                        ErrorCategory::TIMING,
-                        message
-                    );
-                    break;
-                    
-                case ErrorSeverity::CRITICAL:
-                case ErrorSeverity::ALERT:
-                case ErrorSeverity::EMERGENCY:
-                    AP_CRITICAL(
-                        ErrorCode::TIMING_CONSTRAINT_VIOLATED,
-                        Subsystem::GENERAL,
-                        ErrorCategory::TIMING,
-                        message
-                    );
-                    break;
-            }
+
+            breaches.push_back({threshold_info.threshold.severity, message + details.str()});
         }
     }
-    
+
+    for (const auto& breach : breaches) {
+        switch (breach.severity) {
+            case ErrorSeverity::DEBUG:
+            case ErrorSeverity::INFO:
+            case ErrorSeverity::NOTICE:
+                AP_LOG_INFO(Subsystem::GENERAL, breach.message);
+                break;
+
+            case ErrorSeverity::WARNING:
+                AP_WARNING(
+                    ErrorCode::TIMING_CONSTRAINT_VIOLATED,
+                    Subsystem::GENERAL,
+                    ErrorCategory::TIMING,
+                    breach.message
+                );
+                break;
+
+            case ErrorSeverity::ERROR:
+                AP_ERROR(
+                    ErrorCode::TIMING_CONSTRAINT_VIOLATED,
+                    Subsystem::GENERAL,
+                    ErrorCategory::TIMING,
+                    breach.message
+                );
+                break;
+
+            case ErrorSeverity::CRITICAL:
+            case ErrorSeverity::ALERT:
+            case ErrorSeverity::EMERGENCY:
+                AP_CRITICAL(
+                    ErrorCode::TIMING_CONSTRAINT_VIOLATED,
+                    Subsystem::GENERAL,
+                    ErrorCategory::TIMING,
+                    breach.message
+                );
+                break;
+        }
+    }
+
     return any_threshold_breached ? StatusCode::ERROR_TIMEOUT : StatusCode::OK;
 }
 
@@ -634,20 +648,6 @@ std::string PerformanceMetricsManager::generateReport() const {
     report << "====================================================\n";
     report << "\n";
     
-    // Get metrics for key components
-    auto fcc_metrics = monitor_->getComponentMetrics("FlightControlComputer");
-    
-    // Define a helper function to filter metrics by type
-    auto filterByType = [](const std::vector<MetricDataPoint>& metrics, MetricType type) {
-        std::vector<MetricDataPoint> filtered;
-        for (const auto& metric : metrics) {
-            if (metric.type == type) {
-                filtered.push_back(metric);
-            }
-        }
-        return filtered;
-    };
-    
     // Define a helper function to summarize metrics
     auto summarizeMetrics = [this](const std::string& name, MetricType type, 
                                   const std::string& component, 
@@ -674,12 +674,12 @@ std::string PerformanceMetricsManager::generateReport() const {
     // FCC Metrics
     report << "FLIGHT CONTROL COMPUTER METRICS:\n";
     report << "--------------------------------\n";
-    report << summarizeMetrics("Control Loop Execution Time (ms)", 
+    report << summarizeMetrics("controlLoop Control Loop Execution Time (ms)", 
                              MetricType::EXECUTION_TIME, 
                              "FlightControlComputer", 
                              "controlLoop");
     
-    report << summarizeMetrics("End-to-End Latency (ms)", 
+    report << summarizeMetrics("inputToOutput End-to-End Latency (ms)", 
                              MetricType::LATENCY, 
                              "FlightControlComputer", 
                              "inputToOutput");
@@ -731,7 +731,21 @@ std::string PerformanceMetricsManager::generateReport() const {
                              MetricType::TRACKING_ACCURACY, 
                              "FlightControlComputer", 
                              "headingTracking");
-    
+
+    report << "\nFCC PERFORMANCE VALIDATION METRICS:\n";
+    report << "-----------------------------------\n";
+    report << summarizeMetrics("FCCPerformanceValidation AltitudeError",
+                             MetricType::TRACKING_ACCURACY,
+                             "FCCPerformanceValidation",
+                             "AltitudeError");
+    report << summarizeMetrics("FCCPerformanceValidation HeadingError",
+                             MetricType::TRACKING_ACCURACY,
+                             "FCCPerformanceValidation",
+                             "HeadingError");
+    report << summarizeMetrics("FCCPerformanceValidation CPU Utilization",
+                             MetricType::CPU_UTILIZATION,
+                             "FCCPerformanceValidation");
+
     report << "\n====================================================\n";
     
     return report.str();

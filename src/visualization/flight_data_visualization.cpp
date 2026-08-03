@@ -25,9 +25,6 @@ FlightDataVisualization::FlightDataVisualization(size_t max_data_points)
 }
 
 StatusCode FlightDataVisualization::initialize() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Initialize with common flight data series
     addDataSeries("Altitude", "ft");
     addDataSeries("Airspeed", "kts");
     addDataSeries("Angle of Attack", "deg");

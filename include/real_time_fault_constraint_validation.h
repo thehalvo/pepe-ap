@@ -178,6 +178,7 @@ public:
     static RealTimeFaultConstraintValidation& getInstance();
 
     // Configuration
+    void reset();
     void registerFaultRequirement(const FaultTimingRequirement& requirement);
     void enableFaultRequirement(const std::string& requirementId, bool enable = true);
     void setViolationCallback(std::function<void(const FaultTimingViolation&)> callback);

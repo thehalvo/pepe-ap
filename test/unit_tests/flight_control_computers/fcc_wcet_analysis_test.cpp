@@ -101,7 +101,7 @@ TEST_F(FCCWCETAnalysisTest, RegisterWCETRequirement) {
     fcc_->enableWCETAnalysis();
 
     // Register a custom requirement
-    fcc_->registerWCETRequirement("testFunction", 5.0 * 1000000.0, DevelopmentAssuranceLevel::DAL_A);
+    fcc_->registerWCETRequirement("testFunction", 5.0 * 1000000.0, DAL::A);
 
     // Verify the requirement is registered by checking violations map initialization
     auto violations = fcc_->getWCETViolations();
@@ -196,7 +196,7 @@ TEST_F(FCCWCETAnalysisTest, GenerateWCETReport) {
 
     // Check report structure
     EXPECT_FALSE(report.report_id.empty());
-    EXPECT_EQ(report.dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(report.dal, DesignAssuranceLevel::DAL_A);
     EXPECT_EQ(report.control_loop_wcet.function_name, "FCC_ControlLoop");
     EXPECT_GT(report.control_loop_wcet.requirement_ns, 0.0);
 }
@@ -345,7 +345,7 @@ TEST_F(FCCWCETAnalysisTest, WCETDALAssignment) {
     auto report = fcc_->generateWCETReport();
 
     // FCC is DAL A (catastrophic failure condition)
-    EXPECT_EQ(report.dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(report.dal, DesignAssuranceLevel::DAL_A);
 }
 
 /**

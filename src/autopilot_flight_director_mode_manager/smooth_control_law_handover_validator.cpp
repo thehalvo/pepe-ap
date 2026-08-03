@@ -69,7 +69,7 @@ StatusCode SmoothControlLawHandoverValidator::startHandover(
 
     // Check if handover is already in progress
     if (handover_in_progress_) {
-        return StatusCode::ALREADY_ACTIVE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     // Initialize handover state
@@ -106,7 +106,9 @@ StatusCode SmoothControlLawHandoverValidator::startHandover(
     notifyHandoverStart();
 
     // Record initial telemetry point
-    AttitudeDeviationData initial_data = calculateDeviations(baseline_attitude, baseline_attitude);
+    AttitudeDeviationData initial_data{};
+    initial_data.timestamp = handover_start_time_;
+    initial_data.time_since_start_ms = 0.0;
     telemetry_history_.push_back(initial_data);
 
     return StatusCode::OK;
@@ -147,6 +149,7 @@ StatusCode SmoothControlLawHandoverValidator::updateAttitude(
     max_yaw_deviation_ = std::max(max_yaw_deviation_, std::abs(deviation.yaw_deviation));
 
     // Calculate rate of change if we have previous data
+    bool violation_notified = false;
     if (!telemetry_history_.empty()) {
         double rate = calculateDeviationRate(deviation, telemetry_history_.back());
         max_deviation_rate_ = std::max(max_deviation_rate_, rate);
@@ -160,6 +163,7 @@ StatusCode SmoothControlLawHandoverValidator::updateAttitude(
 
             if (config_.enable_real_time_alerts) {
                 notifyConstraintViolation(deviation);
+                violation_notified = true;
             }
         }
     }
@@ -181,7 +185,7 @@ StatusCode SmoothControlLawHandoverValidator::updateAttitude(
         }
 
         // Notify callbacks
-        if (config_.enable_real_time_alerts) {
+        if (config_.enable_real_time_alerts && !violation_notified) {
             notifyConstraintViolation(deviation);
         }
 
@@ -196,9 +200,7 @@ StatusCode SmoothControlLawHandoverValidator::updateAttitude(
     }
 
     // Store telemetry data
-    if (config_.log_detailed_telemetry) {
-        telemetry_history_.push_back(deviation);
-    }
+    telemetry_history_.push_back(deviation);
 
     // Update progress
     notifyProgress();
@@ -288,9 +290,13 @@ double SmoothControlLawHandoverValidator::getHandoverProgress() const {
     }
 
     auto elapsed = std::chrono::steady_clock::now() - handover_start_time_;
-    double progress = (elapsed.count() / static_cast<double>(config_.max_handover_duration.count())) * 100.0;
+    double progress = 0.0;
+    if (config_.max_handover_duration.count() > 0) {
+        progress = std::chrono::duration<double, std::milli>(elapsed).count() * 100.0 /
+                   static_cast<double>(config_.max_handover_duration.count());
+    }
 
-    return std::min(100.0, progress);
+    return std::clamp(progress, 0.0, 100.0);
 }
 
 bool SmoothControlLawHandoverValidator::getCurrentMaxDeviations(
@@ -487,7 +493,7 @@ AttitudeDeviationData SmoothControlLawHandoverValidator::calculateDeviations(
     const Attitude& current,
     const Attitude& baseline) const {
 
-    AttitudeDeviationData data;
+    AttitudeDeviationData data{};
     data.timestamp = std::chrono::steady_clock::now();
 
     // Calculate raw deviations
@@ -559,7 +565,9 @@ double SmoothControlLawHandoverValidator::calculateDeviationRate(
     const AttitudeDeviationData& previous) const {
 
     double time_diff_s = (current.time_since_start_ms - previous.time_since_start_ms) / 1000.0;
-    if (time_diff_s <= 0) {
+    const double minimum_interval_s =
+        static_cast<double>(config_.sampling_interval.count()) / 1000.0;
+    if (time_diff_s < minimum_interval_s) {
         return 0.0;
     }
 
@@ -590,8 +598,18 @@ void SmoothControlLawHandoverValidator::notifyConstraintViolation(const Attitude
 }
 
 void SmoothControlLawHandoverValidator::notifyProgress() {
-    double progress = getHandoverProgress();
-    AttitudeDeviationData current = getCurrentDeviationData();
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed = now - handover_start_time_;
+    double progress = 0.0;
+    if (config_.max_handover_duration.count() > 0) {
+        progress = std::chrono::duration<double, std::milli>(elapsed).count() * 100.0 /
+                   static_cast<double>(config_.max_handover_duration.count());
+        progress = std::clamp(progress, 0.0, 100.0);
+    }
+
+    AttitudeDeviationData current = calculateDeviations(current_attitude_, baseline_attitude_);
+    current.timestamp = now;
+    current.time_since_start_ms = std::chrono::duration<double, std::milli>(elapsed).count();
 
     for (const auto& callback : progress_callbacks_) {
         callback(progress, current);

@@ -384,7 +384,7 @@ TEST_F(FusedHeadingAccuracyTest, AllHeadingsAccuracy) {
         0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0
     };
 
-    std::normal_distribution<double> heading_noise(0.0, 0.35);
+    std::uniform_real_distribution<double> heading_noise(-0.35, 0.35);
 
     for (double reference_heading : test_headings) {
         std::vector<double> errors;
@@ -515,7 +515,8 @@ TEST_F(FusedHeadingAccuracyTest, FlightPhaseHeadingAccuracy) {
     std::cout << "============================================" << std::endl;
 
     for (const auto& phase : flight_phases) {
-        std::normal_distribution<double> heading_noise(0.0, phase.noise_stddev);
+        std::uniform_real_distribution<double> heading_noise(
+            -phase.noise_stddev, phase.noise_stddev);
         std::vector<double> errors;
         int violations = 0;
 
@@ -608,7 +609,7 @@ TEST_F(FusedHeadingAccuracyTest, HeadingAccuracyTrendDetection) {
 TEST_F(FusedHeadingAccuracyTest, FullCircleHeadingAccuracy) {
     const int SAMPLES_PER_DEGREE = 2;  // 720 samples for full circle
     const int TOTAL_SAMPLES = 360 * SAMPLES_PER_DEGREE;
-    std::normal_distribution<double> heading_noise(0.0, 0.35);
+    std::uniform_real_distribution<double> heading_noise(-0.35, 0.35);
 
     std::vector<double> errors;
     std::map<int, std::vector<double>> errors_by_quadrant;

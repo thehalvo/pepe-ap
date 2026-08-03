@@ -376,6 +376,11 @@ Waypoint FMSInterface::getActiveWaypoint() const {
 
 StatusCode FMSInterface::proceedToNextWaypoint() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return proceedToNextWaypointUnlocked();
+}
+
+StatusCode FMSInterface::proceedToNextWaypointUnlocked() {
     
     if (!system_status_.flight_plan_active) {
         return StatusCode::ERROR_NOT_FOUND;
@@ -449,7 +454,7 @@ StatusCode FMSInterface::processUpdates(const AircraftState& current_state) {
     
     // Check for waypoint sequencing
     if (current_position_.position_valid && checkWaypointSequencing(current_position_)) {
-        proceedToNextWaypoint();
+        proceedToNextWaypointUnlocked();
     }
     
     // Update performance data

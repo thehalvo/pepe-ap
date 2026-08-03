@@ -1,12 +1,14 @@
 #pragma once
 
 #include "ap_types.h"
+#include "aircraft_configuration.h"
 #include <chrono>
 #include <vector>
 #include <array>
 #include <mutex>
 #include <atomic>
 #include <functional>
+#include <random>
 
 namespace ap {
 
@@ -140,6 +142,9 @@ private:
     bool matchSuddenPullPattern(const std::vector<ForceSensorData>& history) const;
     bool matchSmoothOverridePattern(const std::vector<ForceSensorData>& history) const;
     bool matchEmergencyPattern(const std::vector<ForceSensorData>& history) const;
+
+    // Register default force patterns
+    void registerDefaultPatterns();
     
     // Member variables
     ForceThresholdConfig base_config_;

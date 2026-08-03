@@ -123,8 +123,8 @@ protected:
         state.airspeed = 250.0;
         state.altitude = 10000.0;
         state.angle_of_attack = 5.0;
-        state.pitch = 3.0;
-        state.roll = 0.0;
+        state.attitude.pitch = 3.0;
+        state.attitude.roll = 0.0;
         state.vertical_speed = 0.0;
         state.sensor_status.aoa_primary_deg = 5.0;
         state.sensor_status.aoa_secondary_deg = 5.1;
@@ -137,11 +137,13 @@ protected:
 
     SensorData createDefaultSensorData() {
         SensorData data;
-        data.airspeed = 250.0;
-        data.altitude = 10000.0;
+        data.state.airspeed = 250.0;
+        data.state.altitude = 10000.0;
         data.attitude.pitch = 3.0;
         data.attitude.roll = 0.0;
-        data.valid = true;
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
         return data;
     }
 
@@ -500,7 +502,7 @@ TEST_F(CascadingSensorFailureProceduresTest, DualPitotFailureProcedure) {
         CriticalSensorType::AIRSPEED, failed_sensors, state, sensor_data);
 
     EXPECT_TRUE(result.procedure_found);
-    EXPECT_EQ(result.procedure_id, "IAS-CASCADE-01");
+    EXPECT_EQ(result.procedure_id, "IAS-CASCADE-03");
     EXPECT_TRUE(result.pilot_notification_required);
 }
 
@@ -630,7 +632,7 @@ TEST_F(CascadingSensorFailureProceduresTest, AoAProcedureBuilderValidity) {
     EXPECT_FALSE(proc1.requirement_trace.empty());
     EXPECT_FALSE(proc1.fallback_sequence.empty());
     EXPECT_FALSE(proc1.rationale.empty());
-    EXPECT_EQ(proc1.dal_level, DevelopmentAssuranceLevel::A);
+    EXPECT_EQ(proc1.dal_level, DesignAssuranceLevel::DAL_A);
 
     auto proc2 = AoACascadingFailureProcedureBuilder::buildAllSensorsFailure();
     EXPECT_EQ(proc2.procedure_id, "AOA-CASCADE-04");

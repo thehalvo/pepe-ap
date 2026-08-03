@@ -58,9 +58,50 @@ std::string warningStateToString(WarningState state) {
 
 StandardWarningSystem::StandardWarningSystem() 
     : next_callback_id_(0), 
+      error_callback_id_(-1),
       viz_manager_(nullptr),
       initialized_(false),
-      timing_validation_enabled_(true) {
+      timing_validation_enabled_(true),
+      error_callback_shutting_down_(false),
+      active_error_callbacks_(0) {
+}
+
+StandardWarningSystem::~StandardWarningSystem() {
+    int callback_id = -1;
+    {
+        std::lock_guard<std::mutex> lock(error_callback_mutex_);
+        error_callback_shutting_down_ = true;
+        callback_id = error_callback_id_;
+        error_callback_id_ = -1;
+    }
+
+    if (callback_id >= 0) {
+        ErrorManager::getInstance().unregisterErrorCallback(callback_id);
+    }
+
+    std::unique_lock<std::mutex> lock(error_callback_mutex_);
+    error_callback_condition_.wait(lock, [this]() {
+        return active_error_callbacks_ == 0;
+    });
+}
+
+bool StandardWarningSystem::beginErrorCallback() {
+    std::lock_guard<std::mutex> lock(error_callback_mutex_);
+    if (error_callback_shutting_down_) {
+        return false;
+    }
+    ++active_error_callbacks_;
+    return true;
+}
+
+void StandardWarningSystem::endErrorCallback() {
+    std::lock_guard<std::mutex> lock(error_callback_mutex_);
+    if (active_error_callbacks_ > 0) {
+        --active_error_callbacks_;
+    }
+    if (active_error_callbacks_ == 0) {
+        error_callback_condition_.notify_all();
+    }
 }
 
 StatusCode StandardWarningSystem::initialize() {
@@ -77,8 +118,13 @@ StatusCode StandardWarningSystem::initialize() {
     }
     
     // Register with error manager to receive error notifications
-    ErrorManager::getInstance().registerErrorCallback(
+    const int callback_id = ErrorManager::getInstance().registerErrorCallback(
         [this](const ErrorInfo& error) {
+            if (!beginErrorCallback()) {
+                return;
+            }
+
+            try {
             // Create a warning context with error information
             std::unordered_map<std::string, std::string> context;
             context["error_code"] = std::to_string(static_cast<int>(error.code));
@@ -142,9 +188,20 @@ StatusCode StandardWarningSystem::initialize() {
                 // Activate the warning
                 activateWarning(warning_id, context);
             }
+            } catch (...) {
+                endErrorCallback();
+                throw;
+            }
+            endErrorCallback();
         },
         ErrorSeverity::WARNING  // Listen for warnings and above
     );
+
+    {
+        std::lock_guard<std::mutex> callback_lock(error_callback_mutex_);
+        error_callback_id_ = callback_id;
+        error_callback_shutting_down_ = false;
+    }
     
     AP_LOG_INFO(Subsystem::GENERAL, "Warning system initialized");
     initialized_ = true;

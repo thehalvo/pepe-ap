@@ -529,52 +529,50 @@ double WCETAnalysisTools::computeSafetyMargin(const std::string& function_name,
 // Analyze a function's WCET
 WCETAnalysisTools::WCETResult WCETAnalysisTools::analyzeFunction(
     const std::string& function_name, AnalysisMethod method) {
-    
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    
-    // If method is not specified, use the configured method
-    if (method == AnalysisMethod::HYBRID && options_.method != AnalysisMethod::HYBRID) {
-        method = options_.method;
-    }
-    
-    // Check if result is cached and valid
-    auto it = results_cache_.find(function_name);
-    if (it != results_cache_.end()) {
-        return it->second;
-    }
-    
-    // Build code model
-    CodeStructureModel model = buildCodeModel(function_name);
-    
-    // Apply user annotations
-    applyUserAnnotations(model);
-    
-    // Analyze loop bounds
-    analyzeLoopBounds(model);
-    
-    // Resolve infeasible paths
-    resolveInfeasiblePaths(model);
-    
-    // Create the appropriate analyzer
-    std::unique_ptr<WCETAnalyzerInterface> analyzer = createAnalyzer(method);
-    analyzer->initialize(options_);
-    
-    // Perform analysis
-    WCETResult result = analyzer->analyze(function_name, model);
-    
-    // Check requirements
-    for (const auto& req_pair : requirements_) {
-        const auto& req = req_pair.second;
-        if (req.function_name == function_name) {
-            result.requirement_id = req.requirement_id;
-            result.passes_requirement = (result.wcet_bound_ns <= req.max_allowed_time_ns);
-            break;
+    AnalysisOptions analysis_options;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+
+        if (method == AnalysisMethod::HYBRID && options_.method != AnalysisMethod::HYBRID) {
+            method = options_.method;
         }
+
+        auto it = results_cache_.find(function_name);
+        if (it != results_cache_.end()) {
+            return it->second;
+        }
+
+        analysis_options = options_;
     }
-    
-    // Cache the result
-    results_cache_[function_name] = result;
-    
+
+    CodeStructureModel model = buildCodeModel(function_name);
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        applyUserAnnotations(model);
+        analyzeLoopBounds(model);
+        resolveInfeasiblePaths(model);
+    }
+
+    std::unique_ptr<WCETAnalyzerInterface> analyzer = createAnalyzer(method);
+    analyzer->initialize(analysis_options);
+
+    WCETResult result = analyzer->analyze(function_name, model);
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        for (const auto& req_pair : requirements_) {
+            const auto& req = req_pair.second;
+            if (req.function_name == function_name) {
+                result.requirement_id = req.requirement_id;
+                result.passes_requirement = (result.wcet_bound_ns <= req.max_allowed_time_ns);
+                break;
+            }
+        }
+
+        results_cache_[function_name] = result;
+    }
+
     return result;
 }
 
@@ -646,45 +644,39 @@ void WCETAnalysisTools::resolveInfeasiblePaths(CodeStructureModel& model) {
 
 // Verify a function meets its WCET requirement
 bool WCETAnalysisTools::verifyWCETRequirement(const std::string& function_name) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    
-    // Find requirement for function
     bool found = false;
     WCETRequirement req;
-    for (const auto& req_pair : requirements_) {
-        if (req_pair.second.function_name == function_name) {
-            req = req_pair.second;
-            found = true;
-            break;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        for (const auto& req_pair : requirements_) {
+            if (req_pair.second.function_name == function_name) {
+                req = req_pair.second;
+                found = true;
+                break;
+            }
         }
     }
-    
+
     if (!found) {
-        // No requirement found
         return false;
     }
-    
-    // Analyze function
+
     WCETResult result = analyzeFunction(function_name);
-    
-    // Check if WCET bound is within requirement
     return result.wcet_bound_ns <= req.max_allowed_time_ns;
 }
 
 // Verify all functions meet their WCET requirements
 bool WCETAnalysisTools::verifyAllWCETRequirements() {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    
     bool all_passed = true;
-    
-    // Create a map of function names to requirements
     std::map<std::string, WCETRequirement> function_requirements;
-    for (const auto& req_pair : requirements_) {
-        const auto& req = req_pair.second;
-        function_requirements[req.function_name] = req;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        for (const auto& req_pair : requirements_) {
+            const auto& req = req_pair.second;
+            function_requirements[req.function_name] = req;
+        }
     }
-    
-    // Verify each function
+
     for (const auto& req_pair : function_requirements) {
         const auto& function_name = req_pair.first;
         const auto& req = req_pair.second;
@@ -702,17 +694,8 @@ bool WCETAnalysisTools::verifyAllWCETRequirements() {
 
 // Find execution time bottlenecks in a function
 std::vector<std::string> WCETAnalysisTools::findBottlenecks(const std::string& function_name) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    
-    std::vector<std::string> bottlenecks;
-    
-    // Analyze function
     WCETResult result = analyzeFunction(function_name);
-    
-    // Extract bottlenecks from analysis result
-    bottlenecks = result.bottlenecks;
-    
-    return bottlenecks;
+    return result.bottlenecks;
 }
 
 // Generate optimization recommendations for a function

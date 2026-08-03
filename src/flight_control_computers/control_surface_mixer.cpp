@@ -29,7 +29,14 @@ StatusCode ControlSurfaceMixer::initialize() {
 
     // Reset all tracking structures
     previous_deflections_.clear();
+    has_previous_deflection_.clear();
     saturation_status_.clear();
+
+    for (const auto& [surface_type, config] : surface_configs_) {
+        previous_deflections_[surface_type] = config.limits.neutral_position;
+        has_previous_deflection_[surface_type] = false;
+        saturation_status_[surface_type] = false;
+    }
 
     // Initialize metrics
     total_mix_calls_ = 0;
@@ -84,10 +91,13 @@ ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& comman
 
         // Step 4: Get previous deflection for rate limiting
         Degrees previous_deflection = getPreviousDeflection(surface_type);
+        const bool has_previous_deflection =
+            has_previous_deflection_[surface_type];
 
         // Step 5: Apply rate limiting if enabled
         Degrees rate_limited_deflection = trimmed_deflection;
-        if (rate_limiting_enabled_ && config.limits.rate_limiting_enabled) {
+        if (has_previous_deflection && rate_limiting_enabled_ &&
+            config.limits.rate_limiting_enabled) {
             rate_limited_deflection = applyRateLimiting(
                 surface_type,
                 trimmed_deflection,
@@ -124,6 +134,7 @@ ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& comman
 
         // Step 10: Store for next iteration
         storePreviousDeflection(surface_type, final_deflection);
+        has_previous_deflection_[surface_type] = true;
 
         // Step 11: Map to output structure
         mapToOutput(surface_type, deflections, final_deflection);
@@ -195,10 +206,14 @@ Degrees ControlSurfaceMixer::applyGainScheduling(const ControlSurfaceConfig& con
                           config.max_effectiveness_speed);
 
     // Calculate effectiveness factor (linear interpolation)
-    // At min speed: factor = 0.5 (reduced effectiveness)
-    // At max speed: factor = 1.0 (full effectiveness)
+    // At min speed: factor = 0.8 for reduced authority
+    // At max speed: factor = 1.0 for full authority
     double speed_range = config.max_effectiveness_speed - config.min_effectiveness_speed;
-    double speed_factor = 0.5 + 0.5 * (airspeed - config.min_effectiveness_speed) / speed_range;
+    double normalized_speed =
+        (airspeed - config.min_effectiveness_speed) / speed_range;
+    double speed_factor = normalized_speed < 0.5
+        ? 0.8 + 0.4 * normalized_speed
+        : 1.0;
 
     return deflection * speed_factor;
 }
@@ -327,6 +342,7 @@ void ControlSurfaceMixer::storePreviousDeflection(ControlSurfaceType type, Degre
 StatusCode ControlSurfaceMixer::addSurface(const ControlSurfaceConfig& config) {
     surface_configs_[config.type] = config;
     previous_deflections_[config.type] = config.limits.neutral_position;
+    has_previous_deflection_[config.type] = false;
     saturation_status_[config.type] = false;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -339,6 +355,7 @@ StatusCode ControlSurfaceMixer::addSurface(const ControlSurfaceConfig& config) {
 StatusCode ControlSurfaceMixer::removeSurface(ControlSurfaceType type) {
     surface_configs_.erase(type);
     previous_deflections_.erase(type);
+    has_previous_deflection_.erase(type);
     saturation_status_.erase(type);
     return StatusCode::OK;
 }
@@ -367,6 +384,7 @@ Degrees ControlSurfaceMixer::getTrim(ControlSurfaceType type) const {
 void ControlSurfaceMixer::reset() {
     for (auto& [type, config] : surface_configs_) {
         previous_deflections_[type] = config.limits.neutral_position;
+        has_previous_deflection_[type] = false;
         saturation_status_[type] = false;
     }
 
@@ -461,6 +479,7 @@ std::unique_ptr<ControlSurfaceMixer> ControlSurfaceMixerFactory::createConventio
     aileron_left.type = ControlSurfaceType::AILERON_LEFT;
     aileron_left.name = "Aileron Left";
     aileron_left.roll_coefficient = -20.0;  // Negative for left aileron (down on left roll)
+    aileron_left.pitch_roll_coupling = 0.01;
     aileron_left.limits.max_deflection_up = 20.0;
     aileron_left.limits.max_deflection_down = -20.0;
     aileron_left.limits.max_rate_deg_per_sec = 20.0;
@@ -500,7 +519,7 @@ std::unique_ptr<ControlSurfaceMixer> ControlSurfaceMixerFactory::createFlyingWin
     elevon_left.type = ControlSurfaceType::ELEVON_LEFT;
     elevon_left.name = "Elevon Left";
     elevon_left.pitch_coefficient = 20.0;   // Pitch contribution
-    elevon_left.roll_coefficient = -15.0;   // Roll contribution (negative for left)
+    elevon_left.roll_coefficient = 15.0;
     elevon_left.pitch_roll_coupling = 0.1;  // Small coupling term
     elevon_left.limits.max_deflection_up = 30.0;
     elevon_left.limits.max_deflection_down = -30.0;
@@ -512,7 +531,7 @@ std::unique_ptr<ControlSurfaceMixer> ControlSurfaceMixerFactory::createFlyingWin
     ControlSurfaceConfig elevon_right = elevon_left;
     elevon_right.type = ControlSurfaceType::ELEVON_RIGHT;
     elevon_right.name = "Elevon Right";
-    elevon_right.roll_coefficient = 15.0;   // Positive for right
+    elevon_right.roll_coefficient = -15.0;
     mixer->addSurface(elevon_right);
 
     mixer->initialize();

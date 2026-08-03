@@ -12,18 +12,18 @@ EnhancedFEPWithMetrics::EnhancedFEPWithMetrics(const AircraftConfiguration& conf
                                                WarningSystem* warning_system)
     : aircraft_config_(config), warning_system_(warning_system) {
 
-    // Create the base FEP with safety allocation
-    base_fep_ = createSafetyAllocatedFEP(config);
-
-    // Create performance metrics system
-    metrics_collector_ = createFEPPerformanceCollector();
-    performance_monitor_ = createFEPPerformanceMonitor(metrics_collector_);
-
     // Create our own warning system if none provided
     if (!warning_system_) {
         owned_warning_system_ = createWarningSystem();
         warning_system_ = owned_warning_system_.get();
     }
+
+    // Create the base FEP with safety allocation
+    base_fep_ = createSafetyAllocatedFEP(config, warning_system_);
+
+    // Create performance metrics system
+    metrics_collector_ = createFEPPerformanceCollector();
+    performance_monitor_ = createFEPPerformanceMonitor(metrics_collector_);
 }
 
 StatusCode EnhancedFEPWithMetrics::initialize() {

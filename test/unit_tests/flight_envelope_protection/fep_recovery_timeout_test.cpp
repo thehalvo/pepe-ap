@@ -71,7 +71,6 @@ protected:
         state.ny = 0.0;
         state.nz = 1.0;
         state.vmo = 350.0;
-        state.angle_of_attack_critical = 16.0;
         return state;
     }
 

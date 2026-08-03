@@ -1,4 +1,5 @@
 #include "multi_sensor_correlation_framework.h"
+#include "sensor_interface.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -8,7 +9,9 @@
 #include <thread>
 #include <future>
 #include <random>
+#ifdef FFTW3_AVAILABLE
 #include <fftw3.h>
+#endif
 
 namespace autopilot {
 
@@ -78,6 +81,10 @@ MultiSensorCorrelationFramework::MultiSensorCorrelationFramework()
 MultiSensorCorrelationFramework::MultiSensorCorrelationFramework(const Config& config)
     : config_(config) {
     initializeExpectedRelationships();
+}
+
+void MultiSensorCorrelationFramework::addExpectedRelationship(const ExpectedRelationship& relationship) {
+    expectedRelationships_.push_back(relationship);
 }
 
 void MultiSensorCorrelationFramework::initializeExpectedRelationships() {
@@ -640,6 +647,7 @@ MultiSensorCorrelationFramework::analyzeCoherence(
         data2[i] *= window;
     }
 
+#ifdef FFTW3_AVAILABLE
     // Compute FFT using FFTW
     fftw_complex* fft1 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * config_.fftSize);
     fftw_complex* fft2 = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * config_.fftSize);
@@ -680,6 +688,10 @@ MultiSensorCorrelationFramework::analyzeCoherence(
     fftw_free(fft2);
 
     return {coherence, phase};
+#else
+    // FFTW not available, return empty results
+    return {{}, {}};
+#endif
 }
 
 std::string MultiSensorCorrelationFramework::detectRelationshipType(
@@ -781,17 +793,17 @@ std::vector<size_t> MultiSensorCorrelationFramework::detectOutliers(
 
     // Convert covariance matrix to Eigen
     Eigen::Matrix2d cov;
-    cov(0, 0) = covMatrix[0][0];
-    cov(0, 1) = covMatrix[0][1];
-    cov(1, 0) = covMatrix[1][0];
-    cov(1, 1) = covMatrix[1][1];
+    cov(0, 0) = covMatrix(0, 0);
+    cov(0, 1) = covMatrix(0, 1);
+    cov(1, 0) = covMatrix(1, 0);
+    cov(1, 1) = covMatrix(1, 1);
 
     // Check if covariance matrix is invertible
     if (cov.determinant() < EPSILON) {
         // Fallback to univariate outlier detection
         for (size_t i = 0; i < x.size(); ++i) {
-            double zX = std::abs((x[i] - meanX) / std::sqrt(covMatrix[0][0] + EPSILON));
-            double zY = std::abs((y[i] - meanY) / std::sqrt(covMatrix[1][1] + EPSILON));
+            double zX = std::abs((x[i] - meanX) / std::sqrt(covMatrix(0, 0) + EPSILON));
+            double zY = std::abs((y[i] - meanY) / std::sqrt(covMatrix(1, 1) + EPSILON));
 
             if (zX > config_.outlierThreshold || zY > config_.outlierThreshold) {
                 outliers.push_back(i);
@@ -979,6 +991,151 @@ void MultiSensorCorrelationFramework::SensorDataBuffer::updateStatistics() {
     if (stddev < EPSILON) stddev = 1.0;
 
     statsValid = true;
+}
+
+double MultiSensorCorrelationFramework::computeMaximalInformationCoefficient(
+    const std::vector<double>& x,
+    const std::vector<double>& y) const {
+
+    // Simplified MIC approximation using mutual information
+    return computeMutualInformation(x, y, 10);
+}
+
+std::vector<std::pair<double, double>> MultiSensorCorrelationFramework::computeResiduals(
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::function<double(double)>& model) const {
+
+    std::vector<std::pair<double, double>> residuals;
+    if (x.size() != y.size()) return residuals;
+
+    for (size_t i = 0; i < x.size(); ++i) {
+        double predicted = model(x[i]);
+        double residual = y[i] - predicted;
+        residuals.push_back({x[i], residual});
+    }
+
+    return residuals;
+}
+
+bool MultiSensorCorrelationFramework::testHeteroscedasticity(
+    const std::vector<std::pair<double, double>>& residuals) const {
+
+    if (residuals.size() < 10) return false;
+
+    // Simplified Breusch-Pagan test: compare variance in first and second half
+    size_t half = residuals.size() / 2;
+    double var1 = 0.0, var2 = 0.0;
+
+    for (size_t i = 0; i < half; ++i) {
+        var1 += residuals[i].second * residuals[i].second;
+    }
+    for (size_t i = half; i < residuals.size(); ++i) {
+        var2 += residuals[i].second * residuals[i].second;
+    }
+
+    var1 /= half;
+    var2 /= (residuals.size() - half);
+
+    double ratio = std::max(var1, var2) / (std::min(var1, var2) + EPSILON);
+    return ratio > 2.0;
+}
+
+bool MultiSensorCorrelationFramework::testAutocorrelation(
+    const std::vector<double>& residuals) const {
+
+    if (residuals.size() < 10) return false;
+
+    // Simplified Durbin-Watson test
+    double sumDiff = 0.0, sumSq = 0.0;
+
+    for (size_t i = 1; i < residuals.size(); ++i) {
+        double diff = residuals[i] - residuals[i-1];
+        sumDiff += diff * diff;
+        sumSq += residuals[i] * residuals[i];
+    }
+    sumSq += residuals[0] * residuals[0];
+
+    double dw = sumDiff / (sumSq + EPSILON);
+    // DW close to 2 means no autocorrelation
+    return std::abs(dw - 2.0) > 0.5;
+}
+
+std::string MultiSensorCorrelationFramework::makeSensorPairKey(
+    const std::string& sensor1,
+    const std::string& sensor2) const {
+
+    // Create a consistent key regardless of order
+    if (sensor1 < sensor2) {
+        return sensor1 + "_" + sensor2;
+    }
+    return sensor2 + "_" + sensor1;
+}
+
+bool MultiSensorCorrelationFramework::detectCorrelationChangePoint(
+    const std::deque<CorrelationResult>& history) const {
+
+    if (history.size() < 10) return false;
+
+    // Simple change point detection using CUSUM
+    double mean = 0.0;
+    for (const auto& result : history) {
+        mean += result.correlationCoefficient;
+    }
+    mean /= history.size();
+
+    double cusum = 0.0;
+    double maxCusum = 0.0;
+
+    for (const auto& result : history) {
+        cusum += (result.correlationCoefficient - mean);
+        maxCusum = std::max(maxCusum, std::abs(cusum));
+    }
+
+    // Significant change if CUSUM exceeds threshold
+    return maxCusum > config_.changePointThreshold * history.size();
+}
+
+Eigen::MatrixXd MultiSensorCorrelationFramework::computeCorrelationMatrix(
+    const std::vector<std::vector<double>>& data) const {
+
+    size_t n = data.size();
+    if (n == 0) return Eigen::MatrixXd();
+
+    size_t samples = data[0].size();
+    for (const auto& series : data) {
+        samples = std::min(samples, series.size());
+    }
+
+    // Compute means
+    std::vector<double> means(n, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < samples; ++j) {
+            means[i] += data[i][j];
+        }
+        means[i] /= samples;
+    }
+
+    // Compute covariance matrix
+    Eigen::MatrixXd cov(n, n);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+            double covariance = 0.0;
+            for (size_t k = 0; k < samples; ++k) {
+                covariance += (data[i][k] - means[i]) * (data[j][k] - means[j]);
+            }
+            cov(i, j) = covariance / samples;
+        }
+    }
+
+    return cov;
+}
+
+std::pair<Eigen::MatrixXd, Eigen::MatrixXd> MultiSensorCorrelationFramework::computeSVD(
+    const Eigen::MatrixXd& matrix) const {
+
+    Eigen::JacobiSVD<Eigen::MatrixXd> svd(matrix, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    return {svd.matrixU(), svd.matrixV()};
 }
 
 } // namespace autopilot

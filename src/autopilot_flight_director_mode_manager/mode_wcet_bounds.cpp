@@ -28,16 +28,27 @@ ModeWCETBoundsSpecification::ModeWCETBoundsSpecification()
 }
 
 StatusCode ModeWCETBoundsSpecification::initialize(const ModeWCETBoundsConfig& config) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        config_ = config;
+        initialized_ = false;
+        runtime_monitoring_enabled_.store(config.enable_runtime_monitoring);
+        mode_bounds_.clear();
+        transition_bounds_.clear();
+        execution_samples_.clear();
+        active_measurements_.clear();
+        wcet_violations_.clear();
+        violation_callback_ = nullptr;
+        measurement_sequence_.store(0);
+    }
 
-    config_ = config;
-    initialized_ = true;
-
-    // Register default bounds
     registerDefaultModeBounds();
     registerDefaultTransitionBounds();
 
-    runtime_monitoring_enabled_.store(config.enable_runtime_monitoring);
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        initialized_ = true;
+    }
 
     return StatusCode::SUCCESS;
 }

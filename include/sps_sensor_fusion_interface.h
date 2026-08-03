@@ -502,6 +502,7 @@ private:
     void notifyCallbacks();
     void addToHistory();
     double computeOverallConfidence() const;
+    SPSContractValidationResult validateContractUnlocked() const;
     bool checkContractViolations(SPSContractValidationResult& result) const;
     SPSSensorSource determineSourceType(const std::string& sensor_id) const;
 };

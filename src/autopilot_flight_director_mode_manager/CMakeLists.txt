@@ -9,7 +9,7 @@ add_library(autopilot_flight_director STATIC
     mode_annunciation_timing_validator.cpp
     aural_alert_system.cpp
     aural_alert_timing_validator.cpp
-    # aural_alert_integration.cpp  # Temporarily disabled due to duplicate symbols
+    aural_alert_integration.cpp
     aural_alert_certification_evidence.cpp
     mode_reversion_manager.cpp
     certification_test_mode_manager.cpp
@@ -48,6 +48,7 @@ target_link_libraries(autopilot_flight_director
     navigation_database
     tcas_interface
     advanced_fault_handling
+    autopilot_system
 )
 
 # Link enhanced AFD with dependencies

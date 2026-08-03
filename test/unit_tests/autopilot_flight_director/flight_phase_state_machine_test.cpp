@@ -21,11 +21,11 @@ class FlightPhaseStateMachineTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Initialize aircraft configuration
-        config_.aircraft_type = "Test Aircraft";
+        config_.name = "Test Aircraft";
         config_.max_altitude = 45000.0;
-        config_.max_airspeed = 350.0;
-        config_.stall_speed = 65.0;
-        
+        config_.envelope_limits.max_speed_knots = {350.0, 365.0};
+        config_.stall_params.base_stall_speed_kts = 65.0;
+
         // Create autopilot flight director
         afd_ = std::make_unique<AutopilotFlightDirector>(config_);
         afd_->initialize();
@@ -52,7 +52,7 @@ protected:
                 state.airspeed = 80.0;
                 break;
             case FlightPhase::INITIAL_CLIMB:
-                state.altitude = 500.0;
+                state.altitude = 100.0;
                 state.airspeed = 120.0;
                 break;
             case FlightPhase::CLIMB:
@@ -86,6 +86,19 @@ protected:
         }
         
         return state;
+    }
+
+    void transitionToCruise() {
+        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB), StatusCode::OK);
+        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CLIMB), StatusCode::OK);
+        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::OK);
+    }
+
+    void transitionToApproach() {
+        transitionToCruise();
+        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::DESCENT), StatusCode::OK);
+        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
     }
 };
 
@@ -165,11 +178,12 @@ TEST_F(FlightPhaseStateMachineTest, ModeAvailabilityByPhase) {
  */
 TEST_F(FlightPhaseStateMachineTest, ModeDisengagementOnPhaseChange) {
     // Transition to cruise and engage altitude hold
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::OK);
+    transitionToCruise();
     EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     
     // Transition to approach phase - altitude hold should be disengaged
+    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::DESCENT), StatusCode::OK);
     EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
 }
@@ -180,7 +194,7 @@ TEST_F(FlightPhaseStateMachineTest, ModeDisengagementOnPhaseChange) {
  */
 TEST_F(FlightPhaseStateMachineTest, EmergencyTransitions) {
     // Test go-around from approach phase
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+    transitionToApproach();
     EXPECT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     
     // Engage go-around mode (should trigger emergency phase transition)
@@ -226,7 +240,7 @@ TEST_F(FlightPhaseStateMachineTest, FlightPhaseContext) {
  */
 TEST_F(FlightPhaseStateMachineTest, ModeEngagementTiming) {
     // Transition to cruise phase where modes are available
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::OK);
+    transitionToCruise();
     
     auto start_time = std::chrono::steady_clock::now();
     EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
@@ -247,7 +261,7 @@ TEST_F(FlightPhaseStateMachineTest, ModeEngagementTiming) {
  */
 TEST_F(FlightPhaseStateMachineTest, PilotOverrideWithPhaseAwareness) {
     // Transition to approach phase and engage approach mode
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+    transitionToApproach();
     EXPECT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     
     // Create pilot input that exceeds approach phase thresholds

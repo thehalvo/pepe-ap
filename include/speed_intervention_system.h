@@ -317,6 +317,8 @@ private:
     SpeedTargetSource target_source_;
     Knots target_speed_;
     Knots fms_speed_;
+    Knots current_speed_;
+    bool capture_hold_speed_;
     
     // Control state
     ControlCommands current_commands_;

@@ -340,6 +340,7 @@ private:
         TimePoint high_deflection_start;
         bool at_high_deflection = false;
         double peak_position = 0.0;
+        double accumulated_high_deflection_ms = 0.0;
 
         // Oscillation state
         std::deque<double> oscillation_peaks;
@@ -347,6 +348,7 @@ private:
         uint32_t zero_crossing_count = 0;
         double last_zero_crossing_position = 0.0;
         TimePoint last_zero_crossing_time;
+        double zero_crossing_elapsed_sec = 0.0;
         double estimated_frequency = 0.0;
         double estimated_amplitude = 0.0;
         double estimated_damping = 1.0;

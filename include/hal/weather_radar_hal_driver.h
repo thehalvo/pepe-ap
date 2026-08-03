@@ -49,7 +49,7 @@ namespace wxr2100 {
     constexpr uint32_t REG_CELL_ALTITUDE_TOP = 0x114;
     constexpr uint32_t REG_CELL_ALTITUDE_BASE = 0x118;
     constexpr uint32_t REG_TURBULENCE_FLAG   = 0x11C;
-    constexpr uint32_t REG_CELL_COUNT        = 0x120;
+    constexpr uint32_t REG_CELL_COUNT        = 0x0FC;
 
     // Windshear Detection Registers
     constexpr uint32_t REG_WINDSHEAR_STATUS  = 0x200;
@@ -372,6 +372,7 @@ private:
     void writeRegisterBits(uint32_t offset, uint32_t mask, uint32_t value);
 
     HALResult waitForStatus(uint32_t mask, uint32_t expected, uint32_t timeout_ms);
+    HALResult performPowerOnBITUnlocked();
     void handleInterrupt();
     void processWeatherData();
 
@@ -457,6 +458,7 @@ private:
 
     HALResult initializeDMA();
     HALResult startDMATransfer();
+    HALResult performPowerOnBITUnlocked();
     void processDMAComplete();
     void processVolumetricData();
 

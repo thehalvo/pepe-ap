@@ -63,6 +63,12 @@ struct CacheTimingWCETAnalyzer::Impl {
     }
 };
 
+struct CacheTimingWCETAnalyzer::AccessHistory {
+    size_t access_count{0};
+    std::unordered_map<uintptr_t, size_t> last_access_positions;
+    std::unordered_map<size_t, std::set<size_t>> latest_positions_by_set;
+};
+
 CacheTimingWCETAnalyzer::CacheTimingWCETAnalyzer()
     : impl_(std::make_unique<Impl>()) {
 
@@ -249,26 +255,24 @@ PathCacheTimingResult CacheTimingWCETAnalyzer::analyzePath(
     const std::vector<std::string>& basic_blocks,
     const std::vector<MemoryAccessPattern>& memory_accesses) {
 
-    PathCacheTimingResult result;
+    PathCacheTimingResult result{};
     result.path_id = path_id;
     result.basic_blocks = basic_blocks;
     result.total_accesses = memory_accesses.size();
-
-    // Perform must/may analysis
-    auto must_state = performMustAnalysis(memory_accesses);
-    auto may_state = performMayAnalysis(memory_accesses);
 
     // Analyze each access
     std::chrono::microseconds total_wcet{0};
     std::chrono::microseconds total_bcet{0};
     std::chrono::microseconds total_average{0};
 
-    std::vector<MemoryAccessPattern> preceding_accesses;
+    AccessHistory access_history;
+    access_history.last_access_positions.reserve(memory_accesses.size());
+    access_history.latest_positions_by_set.reserve(impl_->cache_hierarchy.size());
 
     for (size_t i = 0; i < memory_accesses.size(); ++i) {
         const auto& access = memory_accesses[i];
 
-        auto timing_bound = classifyAccess(access, preceding_accesses);
+        auto timing_bound = classifyAccess(access, access_history);
         result.access_timing_bounds.push_back(timing_bound);
 
         total_wcet += timing_bound.worst_case_time;
@@ -293,8 +297,6 @@ PathCacheTimingResult CacheTimingWCETAnalyzer::analyzePath(
                 result.unclassified_accesses++;
                 break;
         }
-
-        preceding_accesses.push_back(access);
     }
 
     result.cache_wcet_contribution = total_wcet;
@@ -344,7 +346,7 @@ CacheAccessTimingBound CacheTimingWCETAnalyzer::classifyAccess(
     const MemoryAccessPattern& access,
     const std::vector<MemoryAccessPattern>& preceding_accesses) {
 
-    CacheAccessTimingBound bound;
+    CacheAccessTimingBound bound{};
     bound.address = access.address;
     bound.access_size = access.size;
     bound.is_read = access.is_read;
@@ -390,14 +392,7 @@ CacheAccessTimingBound CacheTimingWCETAnalyzer::classifyAccess(
     }
 
     // Classification logic
-    if (!previously_accessed) {
-        // First access is always a miss (compulsory miss)
-        bound.classification = MemoryAccessClassification::FIRST_MISS;
-        bound.best_case_time = l1_cache->miss_latency;
-        bound.worst_case_time = l1_cache->miss_latency;
-        bound.proof_annotation = "First access (compulsory miss)";
-        bound.confidence_level = 1.0;
-    } else if (conflicts_in_set >= l1_cache->associativity) {
+    if (conflicts_in_set >= l1_cache->associativity) {
         // More conflicts than ways, definitely evicted
         bound.classification = MemoryAccessClassification::ALWAYS_MISS;
         bound.best_case_time = l1_cache->miss_latency;
@@ -405,6 +400,13 @@ CacheAccessTimingBound CacheTimingWCETAnalyzer::classifyAccess(
         bound.proof_annotation = "Capacity/conflict miss: " +
             std::to_string(conflicts_in_set) + " conflicts >= " +
             std::to_string(l1_cache->associativity) + " ways";
+        bound.confidence_level = 1.0;
+    } else if (!previously_accessed) {
+        // First access is always a miss (compulsory miss)
+        bound.classification = MemoryAccessClassification::FIRST_MISS;
+        bound.best_case_time = l1_cache->miss_latency;
+        bound.worst_case_time = l1_cache->miss_latency;
+        bound.proof_annotation = "First access (compulsory miss)";
         bound.confidence_level = 1.0;
     } else if (conflicts_in_set == 0 && last_access_distance <= l1_cache->associativity) {
         // No conflicts and recent access, guaranteed hit
@@ -443,6 +445,135 @@ CacheAccessTimingBound CacheTimingWCETAnalyzer::classifyAccess(
         CacheTimingContribution::DATA_READ : CacheTimingContribution::DATA_WRITE;
 
     // Add secondary contributions for writes
+    if (!access.is_read && l1_cache->write_policy == CacheWritePolicy::WRITE_THROUGH) {
+        bound.secondary_contributions.push_back(CacheTimingContribution::WRITE_BUFFER_DRAIN);
+        bound.worst_case_time += Impl::DEFAULT_WRITE_BUFFER_DRAIN;
+    }
+
+    return bound;
+}
+
+CacheAccessTimingBound CacheTimingWCETAnalyzer::classifyAccess(
+    const MemoryAccessPattern& access,
+    AccessHistory& history) {
+
+    const auto* l1_cache = impl_->getL1DataCache();
+    if (l1_cache == nullptr) {
+        return buildAccessTimingBound(access, nullptr, false, 0, 0);
+    }
+
+    const size_t target_set = computeCacheSetIndex(access.address, *l1_cache);
+    const auto last_position = history.last_access_positions.find(access.address);
+    const bool previously_accessed = last_position != history.last_access_positions.end();
+    const size_t previous_position = previously_accessed ? last_position->second : 0;
+    const size_t last_access_distance = previously_accessed
+        ? history.access_count - previous_position
+        : 0;
+
+    size_t conflicts_in_set = 0;
+    const auto positions_it = history.latest_positions_by_set.find(target_set);
+    if (positions_it != history.latest_positions_by_set.end()) {
+        if (!previously_accessed) {
+            conflicts_in_set = std::min(
+                positions_it->second.size(), l1_cache->associativity);
+        } else {
+            for (auto position = positions_it->second.rbegin();
+                 position != positions_it->second.rend() &&
+                 *position > previous_position &&
+                 conflicts_in_set < l1_cache->associativity;
+                 ++position) {
+                ++conflicts_in_set;
+            }
+        }
+    }
+
+    auto bound = buildAccessTimingBound(
+        access,
+        l1_cache,
+        previously_accessed,
+        last_access_distance,
+        conflicts_in_set);
+
+    auto& positions = history.latest_positions_by_set[target_set];
+    if (previously_accessed) {
+        positions.erase(previous_position);
+    }
+    positions.insert(history.access_count);
+    history.last_access_positions[access.address] = history.access_count;
+    ++history.access_count;
+
+    return bound;
+}
+
+CacheAccessTimingBound CacheTimingWCETAnalyzer::buildAccessTimingBound(
+    const MemoryAccessPattern& access,
+    const CacheConfiguration* l1_cache,
+    bool previously_accessed,
+    size_t last_access_distance,
+    size_t conflicts_in_set) const {
+
+    CacheAccessTimingBound bound{};
+    bound.address = access.address;
+    bound.access_size = access.size;
+    bound.is_read = access.is_read;
+
+    if (l1_cache == nullptr) {
+        bound.classification = MemoryAccessClassification::ALWAYS_MISS;
+        bound.best_case_time = Impl::DEFAULT_MEMORY_LATENCY;
+        bound.worst_case_time = Impl::DEFAULT_MEMORY_LATENCY;
+        bound.primary_contribution = access.is_read
+            ? CacheTimingContribution::DATA_READ
+            : CacheTimingContribution::DATA_WRITE;
+        bound.confidence_level = 1.0;
+        bound.proof_annotation = "No cache configured";
+        return bound;
+    }
+
+    if (conflicts_in_set >= l1_cache->associativity) {
+        bound.classification = MemoryAccessClassification::ALWAYS_MISS;
+        bound.best_case_time = l1_cache->miss_latency;
+        bound.worst_case_time = l1_cache->miss_latency;
+        bound.proof_annotation = "Capacity/conflict miss: " +
+            std::to_string(conflicts_in_set) + " conflicts >= " +
+            std::to_string(l1_cache->associativity) + " ways";
+        bound.confidence_level = 1.0;
+    } else if (!previously_accessed) {
+        bound.classification = MemoryAccessClassification::FIRST_MISS;
+        bound.best_case_time = l1_cache->miss_latency;
+        bound.worst_case_time = l1_cache->miss_latency;
+        bound.proof_annotation = "First access (compulsory miss)";
+        bound.confidence_level = 1.0;
+    } else if (conflicts_in_set == 0 && last_access_distance <= l1_cache->associativity) {
+        bound.classification = MemoryAccessClassification::ALWAYS_HIT;
+        bound.best_case_time = l1_cache->hit_latency;
+        bound.worst_case_time = l1_cache->hit_latency;
+        bound.proof_annotation = "No conflicts, recent access";
+        bound.confidence_level = 1.0;
+    } else if (conflicts_in_set < l1_cache->associativity / 2) {
+        bound.classification = MemoryAccessClassification::PERSISTENT;
+        bound.best_case_time = l1_cache->hit_latency;
+        bound.worst_case_time = l1_cache->miss_latency;
+        bound.proof_annotation = "Likely persistent: " +
+            std::to_string(conflicts_in_set) + " conflicts < " +
+            std::to_string(l1_cache->associativity / 2) + " threshold";
+        bound.confidence_level = 0.8;
+    } else {
+        bound.classification = MemoryAccessClassification::UNKNOWN;
+        bound.best_case_time = l1_cache->hit_latency;
+        bound.worst_case_time = l1_cache->miss_latency;
+        bound.worst_case_time = std::chrono::microseconds(
+            static_cast<int64_t>(bound.worst_case_time.count() *
+                                 impl_->config.unknown_access_penalty));
+        bound.proof_annotation = "Unclassified: " +
+            std::to_string(conflicts_in_set) + " conflicts, distance " +
+            std::to_string(last_access_distance);
+        bound.confidence_level = 0.5;
+    }
+
+    bound.primary_contribution = access.is_read
+        ? CacheTimingContribution::DATA_READ
+        : CacheTimingContribution::DATA_WRITE;
+
     if (!access.is_read && l1_cache->write_policy == CacheWritePolicy::WRITE_THROUGH) {
         bound.secondary_contributions.push_back(CacheTimingContribution::WRITE_BUFFER_DRAIN);
         bound.worst_case_time += Impl::DEFAULT_WRITE_BUFFER_DRAIN;

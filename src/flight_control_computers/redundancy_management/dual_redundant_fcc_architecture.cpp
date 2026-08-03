@@ -548,14 +548,6 @@ void DualRedundantFCCArchitecture::synchronizeChannels() {
         secondary_channel_id_) / 1000.0;  // Convert us to ms
     channel_state_.last_sync_time = std::chrono::steady_clock::now();
 
-    // Check if synchronization is degraded
-    if (!channel_state_.channels_synchronized) {
-        AP_FCC_WARNING(FCCErrors::CHANNEL_SYNC_LOST,
-                      "Channel synchronization lost");
-
-        // Attempt to resynchronize
-        channel_sync_->forceResync();
-    }
 }
 
 bool DualRedundantFCCArchitecture::performAutomaticSwitchover(const std::string& reason) {

@@ -56,7 +56,7 @@ class MockFADECSystemManager : public FADECSystemManager {
 public:
     MOCK_METHOD(bool, setAllEnginesMode, (EngineMode), (override));
     MOCK_METHOD(bool, setSymmetricThrust, (float), (override));
-    MOCK_METHOD(std::map<EnginePosition, EngineParameters>, getAllEngineParameters, (), (const, override));
+    MOCK_METHOD((std::map<EnginePosition, EngineParameters>), getAllEngineParameters, (), (const, override));
     MOCK_METHOD(bool, isSystemHealthy, (), (const, override));
     MOCK_METHOD(bool, enableThrustAsymmetryProtection, (bool), (override));
     
@@ -79,7 +79,7 @@ class CoupledGoAroundSystemTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Create system under test
-        go_around_system_ = std::make_unique<CoupledGoAroundSystem>();
+        go_around_system_ = std::make_shared<CoupledGoAroundSystem>();
         integration_ = std::make_unique<CoupledGoAroundAutopilotIntegration>();
         
         // Create mocks
@@ -132,7 +132,7 @@ protected:
     }
     
     // Test objects
-    std::unique_ptr<CoupledGoAroundSystem> go_around_system_;
+    std::shared_ptr<CoupledGoAroundSystem> go_around_system_;
     std::unique_ptr<CoupledGoAroundAutopilotIntegration> integration_;
     std::shared_ptr<MockFADECSystemManager> mock_fadec_;
     std::shared_ptr<MockAutopilotFlightDirector> mock_autopilot_;
@@ -272,7 +272,8 @@ TEST_F(CoupledGoAroundSystemTest, ConfigurationManagementTest) {
     state.altitude = 600.0;
     state.radar_altitude = 550.0;
     state.vertical_speed = 1200.0;
-    state.attitude.pitch = 12.0;
+    state.attitude.pitch = 15.0;
+    state.thrust_setting_pct = config_.toga_thrust_pct;
     sensor_data = createValidSensorData(state);
     
     // Update until gear retraction should occur
@@ -280,6 +281,7 @@ TEST_F(CoupledGoAroundSystemTest, ConfigurationManagementTest) {
         go_around_system_->update(state, sensor_data);
         state.altitude += 2.0; // Climbing
         state.radar_altitude += 2.0;
+        std::this_thread::sleep_for(20ms);
     }
     
     auto status = go_around_system_->getStatus();
@@ -430,12 +432,18 @@ TEST_F(CoupledGoAroundSystemTest, DeactivationTest) {
 
 // Test autopilot integration
 TEST_F(CoupledGoAroundSystemTest, AutopilotIntegrationTest) {
+    auto state = createApproachState();
+    auto sensor_data = createValidSensorData(state);
+    ASSERT_EQ(go_around_system_->update(state, sensor_data), StatusCode::SUCCESS);
+
     // Initialize integration
     ASSERT_EQ(integration_->initialize(go_around_system_, mock_autopilot_, 
                                      mock_fcc_, mock_fadec_), StatusCode::SUCCESS);
     
     // Set up mock expectations
     EXPECT_CALL(*mock_autopilot_, getCurrentMode())
+        .WillOnce(Return(AutopilotMode::APPROACH))
+        .WillOnce(Return(AutopilotMode::APPROACH))
         .WillOnce(Return(AutopilotMode::APPROACH))
         .WillRepeatedly(Return(AutopilotMode::GO_AROUND));
     

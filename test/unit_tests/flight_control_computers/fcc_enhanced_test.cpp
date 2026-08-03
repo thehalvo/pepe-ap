@@ -20,8 +20,7 @@ protected:
         FCCTimingValidation::initialize();
         
         // Initialize BIT scheduler
-        bit_scheduler_ = std::make_unique<BITScheduler>();
-        bit_scheduler_->initialize();
+        BITScheduler::getInstance().initialize();
         
         // Create FCC with 50Hz update rate
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
@@ -29,28 +28,27 @@ protected:
         
         // Set up test aircraft configuration
         AircraftConfiguration config;
-        config.max_speed = 250.0;
-        config.stall_speed = 65.0;
-        config.approach_category = "B";
+        config.envelope_limits.max_speed_knots.hard_limit = 250.0;
+        config.stall_params.base_stall_speed_kts = 65.0;
         fcc_->setAircraftConfiguration(config);
-        
+
         // Create test sensor data
-        test_sensor_data_.altitude = 10000.0;  // 10,000 ft
-        test_sensor_data_.airspeed = 200.0;    // 200 knots
-        test_sensor_data_.heading = 90.0;      // 90 degrees
-        test_sensor_data_.pitch = 0.0;
-        test_sensor_data_.roll = 0.0;
-        test_sensor_data_.angle_of_attack = 2.0;
-        test_sensor_data_.vertical_speed = 0.0;
-        test_sensor_data_.ground_speed = 200.0;
-        test_sensor_data_.gps_latitude = 37.7749;
-        test_sensor_data_.gps_longitude = -122.4194;
-        test_sensor_data_.pitch_rate = 0.0;
-        test_sensor_data_.roll_rate = 0.0;
-        test_sensor_data_.yaw_rate = 0.0;
-        test_sensor_data_.x_acceleration = 0.0;
-        test_sensor_data_.y_acceleration = 0.0;
-        test_sensor_data_.z_acceleration = -1.0;  // 1g down
+        test_sensor_data_.state.altitude = 10000.0;
+        test_sensor_data_.state.airspeed = 200.0;
+        test_sensor_data_.state.heading = 90.0;
+        test_sensor_data_.state.attitude.pitch = 0.0;
+        test_sensor_data_.state.attitude.roll = 0.0;
+        test_sensor_data_.state.angle_of_attack = 2.0;
+        test_sensor_data_.state.vertical_speed = 0.0;
+        test_sensor_data_.state.ground_speed = 200.0;
+        test_sensor_data_.gps_latitude_deg = 37.7749;
+        test_sensor_data_.gps_longitude_deg = -122.4194;
+        test_sensor_data_.state.pitch_rate = 0.0;
+        test_sensor_data_.state.roll_rate = 0.0;
+        test_sensor_data_.state.yaw_rate = 0.0;
+        test_sensor_data_.state.nx = 0.0;
+        test_sensor_data_.state.ny = 0.0;
+        test_sensor_data_.state.nz = 1.0;
         test_sensor_data_.timestamp = steady_clock::now();
         test_sensor_data_.airspeed_valid = true;
         test_sensor_data_.altitude_valid = true;
@@ -66,7 +64,6 @@ protected:
     }
     
     std::unique_ptr<FlightControlComputer> fcc_;
-    std::unique_ptr<BITScheduler> bit_scheduler_;
     SensorData test_sensor_data_;
 };
 
@@ -79,8 +76,8 @@ TEST_F(FCCEnhancedTest, TrackingAccuracyValidation) {
     ASSERT_EQ(fcc_->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     
     // Update sensor data to simulate tracking error
-    test_sensor_data_.altitude = 10030.0;  // 20 ft error (within ±50 ft)
-    test_sensor_data_.heading = 93.5;      // 1.5° error (within ±2°)
+    test_sensor_data_.state.altitude = 10030.0;  // 20 ft error (within ±50 ft)
+    test_sensor_data_.state.heading = 93.5;      // 1.5° error (within ±2°)
     
     ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
     
@@ -103,7 +100,7 @@ TEST_F(FCCEnhancedTest, TrackingAccuracyValidation) {
     EXPECT_LE(std::abs(fcc_->getHeadingTrackingError()), 2.0);
     
     // Test accuracy violation
-    test_sensor_data_.altitude = 10120.0;  // 70 ft error (exceeds ±50 ft)
+    test_sensor_data_.state.altitude = 10120.0;  // 70 ft error (exceeds ±50 ft)
     ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
     
     // Set altitude hold mode
@@ -113,7 +110,7 @@ TEST_F(FCCEnhancedTest, TrackingAccuracyValidation) {
     EXPECT_FALSE(fcc_->validateAltitudeAccuracy());
     
     // Test heading accuracy violation
-    test_sensor_data_.heading = 95.5;  // 3.5° error (exceeds ±2°)
+    test_sensor_data_.state.heading = 95.5;  // 3.5° error (exceeds ±2°)
     ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
     
     // Set heading hold mode
@@ -158,30 +155,30 @@ TEST_F(FCCEnhancedTest, ChannelVotingMechanism) {
 // Test 3: BIT Integration
 TEST_F(FCCEnhancedTest, BITIntegration) {
     // Register FCC with BIT scheduler
-    ASSERT_EQ(bit_scheduler_->registerFlightControlComputer(
+    ASSERT_EQ(BITScheduler::getInstance().registerFlightControlComputer(
         std::shared_ptr<FlightControlComputer>(fcc_.get(), [](FlightControlComputer*){})), 
         StatusCode::OK);
     
     // Start BIT scheduler
-    ASSERT_EQ(bit_scheduler_->start(), StatusCode::OK);
+    ASSERT_EQ(BITScheduler::getInstance().start(), StatusCode::OK);
     
     // Execute power-on self-test
-    BITResult post_result = bit_scheduler_->executePowerOnSelfTest();
+    BITResult post_result = BITScheduler::getInstance().executePowerOnSelfTest();
     EXPECT_EQ(post_result, BITResult::PASS);
     
     // Check FCC health includes BIT status
     EXPECT_TRUE(fcc_->isHealthy());
     
     // Execute periodic tests
-    BITResult periodic_result = bit_scheduler_->executePeriodicTests();
+    BITResult periodic_result = BITScheduler::getInstance().executePeriodicTests();
     EXPECT_EQ(periodic_result, BITResult::PASS);
     
     // Verify BIT status is reflected in FCC health
-    EXPECT_TRUE(bit_scheduler_->getBITStatus());
+    EXPECT_TRUE(BITScheduler::getInstance().getBITStatus());
     EXPECT_TRUE(fcc_->isHealthy());
     
     // Stop BIT scheduler
-    bit_scheduler_->stop();
+    BITScheduler::getInstance().stop();
 }
 
 // Test 4: End-to-End Loop Delay Validation
@@ -241,10 +238,15 @@ TEST_F(FCCEnhancedTest, ComprehensiveHealthCheck) {
     fcc_->setMode(AutopilotMode::ALTITUDE_HOLD);
     
     // Update sensor data
+    test_sensor_data_.timestamp = steady_clock::now();
     ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
     
-    // Let it stabilize
-    std::this_thread::sleep_for(milliseconds(200));
+    // Keep the sensor sample current while the loop runs
+    for (int sample = 0; sample < 4; ++sample) {
+        test_sensor_data_.timestamp = steady_clock::now();
+        ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
+        std::this_thread::sleep_for(milliseconds(50));
+    }
     
     // Check overall health includes all components
     bool healthy = fcc_->isHealthy();
@@ -253,7 +255,7 @@ TEST_F(FCCEnhancedTest, ComprehensiveHealthCheck) {
     // If not healthy, check individual components
     if (!healthy) {
         std::cout << "Health check failed. Individual checks:" << std::endl;
-        std::cout << "  BIT Status: " << (bit_scheduler_->getBITStatus() ? "OK" : "FAIL") << std::endl;
+        std::cout << "  BIT Status: " << (BITScheduler::getInstance().getBITStatus() ? "OK" : "FAIL") << std::endl;
         std::cout << "  Latency: " << (fcc_->validateLatencyRequirement() ? "OK" : "FAIL") 
                   << " (" << fcc_->getInputToOutputLatency() << " ms)" << std::endl;
         std::cout << "  CPU Util: " << (fcc_->validateCpuUtilization() ? "OK" : "FAIL")
@@ -341,11 +343,11 @@ TEST_F(FCCEnhancedTest, RedundancyManagerBIT) {
 // Test 10: Integration Test - Full System
 TEST_F(FCCEnhancedTest, FullSystemIntegration) {
     // Start all systems
-    ASSERT_EQ(bit_scheduler_->start(), StatusCode::OK);
+    ASSERT_EQ(BITScheduler::getInstance().start(), StatusCode::OK);
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
     
     // Register FCC with BIT scheduler
-    ASSERT_EQ(bit_scheduler_->registerFlightControlComputer(
+    ASSERT_EQ(BITScheduler::getInstance().registerFlightControlComputer(
         std::shared_ptr<FlightControlComputer>(fcc_.get(), [](FlightControlComputer*){})), 
         StatusCode::OK);
     
@@ -358,8 +360,8 @@ TEST_F(FCCEnhancedTest, FullSystemIntegration) {
     while (duration_cast<milliseconds>(steady_clock::now() - start_time).count() < 1000) {
         // Update sensor data
         test_sensor_data_.timestamp = steady_clock::now();
-        test_sensor_data_.altitude = 10000.0 + (rand() % 40 - 20);  // ±20 ft variation
-        test_sensor_data_.heading = 90.0 + (rand() % 20 - 10) / 10.0;  // ±1° variation
+        test_sensor_data_.state.altitude = 10000.0 + (rand() % 40 - 20);  // ±20 ft variation
+        test_sensor_data_.state.heading = 90.0 + (rand() % 20 - 10) / 10.0;  // ±1° variation
         
         fcc_->updateSensorData(test_sensor_data_);
         
@@ -374,7 +376,7 @@ TEST_F(FCCEnhancedTest, FullSystemIntegration) {
     EXPECT_TRUE(fcc_->validateLatencyRequirement());
     EXPECT_TRUE(fcc_->validateCpuUtilization());
     EXPECT_TRUE(fcc_->validateJitterRequirements());
-    EXPECT_TRUE(bit_scheduler_->getBITStatus());
+    EXPECT_TRUE(BITScheduler::getInstance().getBITStatus());
     
     // Check timing statistics
     auto timing_breakdown = FCCTimingValidation::getLatestBreakdown();
@@ -383,5 +385,5 @@ TEST_F(FCCEnhancedTest, FullSystemIntegration) {
     
     // Stop systems
     fcc_->stop();
-    bit_scheduler_->stop();
+    BITScheduler::getInstance().stop();
 }

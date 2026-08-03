@@ -102,7 +102,6 @@ target_include_directories(arinc664_display_driver_test PRIVATE
 target_link_libraries(arinc664_display_driver_test
     pilot_interfaces
     afdm
-    cockpit_display
     gtest
     gtest_main
     gmock

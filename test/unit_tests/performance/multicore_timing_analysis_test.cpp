@@ -34,7 +34,7 @@ protected:
         core0.has_private_l1 = true;
         core0.has_private_l2 = false;
         core0.is_safety_critical_core = true;
-        core0.dal = ap::DesignAssuranceLevel::A;
+        core0.dal = ap::DesignAssuranceLevel::DAL_A;
         analyzer_->registerCore(core0);
 
         CoreConfiguration core1;
@@ -44,7 +44,7 @@ protected:
         core1.has_private_l1 = true;
         core1.has_private_l2 = false;
         core1.is_safety_critical_core = true;
-        core1.dal = ap::DesignAssuranceLevel::A;
+        core1.dal = ap::DesignAssuranceLevel::DAL_A;
         analyzer_->registerCore(core1);
 
         // Register shared resources

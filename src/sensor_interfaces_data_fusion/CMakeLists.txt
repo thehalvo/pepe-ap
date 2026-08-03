@@ -1,6 +1,19 @@
 # Find required packages
 find_package(Eigen3 REQUIRED)
 
+# Find optional FFTW package for spectral analysis
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(FFTW3 fftw3)
+endif()
+
+if(FFTW3_FOUND)
+    message(STATUS "FFTW3 found, spectral analysis enabled")
+    add_compile_definitions(FFTW3_AVAILABLE)
+else()
+    message(STATUS "FFTW3 not found, spectral analysis disabled")
+endif()
+
 # Create the Sensor Interfaces & Data Fusion library
 add_library(sensor_fusion STATIC
     sensor_interface.cpp
@@ -36,10 +49,10 @@ add_library(sensor_fusion STATIC
     unified_sensor_accuracy_validator.cpp
     unified_temperature_envelope_validator.cpp
     gps_ins_integration.cpp
-    # sensor_timing_validation.cpp  # Temporarily disabled due to API mismatches
-    # sensor_anomaly_detection_engine.cpp  # Temporarily disabled due to API mismatches
-    # multi_sensor_correlation_framework.cpp  # Temporarily disabled due to API mismatches
-    # cross_sensor_reasonableness_validator.cpp  # Temporarily disabled due to API mismatches
+    sensor_timing_validation.cpp
+    sensor_anomaly_detection_engine.cpp
+    multi_sensor_correlation_framework.cpp
+    cross_sensor_reasonableness_validator.cpp
 )
 
 # Add include path for this component
@@ -50,10 +63,16 @@ target_include_directories(sensor_fusion
 )
 
 # Link required libraries
-target_link_libraries(sensor_fusion 
-    PUBLIC 
+target_link_libraries(sensor_fusion
+    PUBLIC
     Eigen3::Eigen
+    $<$<BOOL:${FFTW3_FOUND}>:${FFTW3_LIBRARIES}>
 )
+
+# Add FFTW3 include directories if available
+if(FFTW3_FOUND)
+    target_include_directories(sensor_fusion PUBLIC ${FFTW3_INCLUDE_DIRS})
+endif()
 
 # Add subdirectories for subcomponents
 add_subdirectory(sensor_drivers)

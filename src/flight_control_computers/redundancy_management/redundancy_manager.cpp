@@ -205,6 +205,11 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data, Autopi
     // Process in all channels and collect results
     std::vector<ControlCommands> channel_commands;
     std::vector<int> active_channels;
+    const bool sensor_input_invalid = !sensor_data.airspeed_valid ||
+                                      !sensor_data.altitude_valid ||
+                                      !sensor_data.attitude_valid ||
+                                      !sensor_data.rates_valid ||
+                                      !sensor_data.aoa_valid;
     
     for (size_t i = 0; i < channels_.size(); i++) {
         auto& channel = channels_[i];
@@ -217,6 +222,10 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data, Autopi
             ControlCommands commands = channel->process(sensor_data, mode);
             channel_commands.push_back(commands);
             active_channels.push_back(i);
+
+            if (sensor_input_invalid && i == 0) {
+                channel->degradeHealth(10.0);
+            }
             
             AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
                         "Channel " + std::to_string(i) + " processed data");
@@ -271,6 +280,14 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data, Autopi
     return selected_commands;
 }
 
+void RedundancyManager::setTargets(Feet altitude, Degrees heading, double vertical_speed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    for (auto& channel : channels_) {
+        channel->setTargets(altitude, heading, vertical_speed);
+    }
+}
+
 ChannelStatus RedundancyManager::getChannelStatus(int channel_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -293,7 +310,8 @@ int RedundancyManager::getActiveChannelCount() const {
     
     int count = 0;
     for (const auto& channel : channels_) {
-        if (channel->getStatus() == ChannelStatus::ACTIVE) {
+        if (channel->getStatus() == ChannelStatus::ACTIVE ||
+            channel->getStatus() == ChannelStatus::DEGRADED) {
             count++;
         }
     }

@@ -132,7 +132,7 @@ TEST_F(FlightTestTimingProcedureManagerTest, RecordMeasurementWithoutExecutionFa
     measurement.measurement_id = "TM-001";
 
     auto status = manager_->recordMeasurement(measurement);
-    EXPECT_EQ(status, ap::StatusCode::INVALID_STATE);
+    EXPECT_EQ(status, ap::StatusCode::ERROR_INVALID_STATE);
 }
 
 TEST_F(FlightTestTimingProcedureManagerTest, StartExecutionWithInvalidCardFails) {

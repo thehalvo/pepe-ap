@@ -65,7 +65,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     // These are hard interlocks that cannot be overridden
 
     // CLIMB + DESCENT: Opposing vertical intentions
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::CLIMB,
         AutopilotMode::DESCENT,
         ConflictSeverity::CRITICAL,
@@ -74,7 +74,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // GO_AROUND + APPROACH: Go around terminates approach
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::GO_AROUND,
         AutopilotMode::APPROACH,
         ConflictSeverity::CRITICAL,
@@ -83,7 +83,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // GO_AROUND + AUTOLAND: Go around aborts landing
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::GO_AROUND,
         AutopilotMode::AUTOLAND,
         ConflictSeverity::CRITICAL,
@@ -92,7 +92,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // GO_AROUND + LANDING: Go around aborts landing sequence
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::GO_AROUND,
         AutopilotMode::LANDING,
         ConflictSeverity::CRITICAL,
@@ -101,7 +101,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // GO_AROUND + DESCENT: Go around requires climb
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::GO_AROUND,
         AutopilotMode::DESCENT,
         ConflictSeverity::CRITICAL,
@@ -110,7 +110,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // EMERGENCY_DESCENT + CLIMB: Emergency descent priority
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::EMERGENCY_DESCENT,
         AutopilotMode::CLIMB,
         ConflictSeverity::CRITICAL,
@@ -119,7 +119,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // EMERGENCY_DESCENT + ALTITUDE_HOLD: Emergency descent overrides
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::EMERGENCY_DESCENT,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictSeverity::CRITICAL,
@@ -128,7 +128,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // WINDSHEAR_ESCAPE + DESCENT: Windshear escape requires climb
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::WINDSHEAR_ESCAPE,
         AutopilotMode::DESCENT,
         ConflictSeverity::CRITICAL,
@@ -137,7 +137,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // WINDSHEAR_ESCAPE + APPROACH: Windshear escape aborts approach
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::WINDSHEAR_ESCAPE,
         AutopilotMode::APPROACH,
         ConflictSeverity::CRITICAL,
@@ -146,7 +146,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // WINDSHEAR_ESCAPE + AUTOLAND: Windshear escape aborts landing
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::WINDSHEAR_ESCAPE,
         AutopilotMode::AUTOLAND,
         ConflictSeverity::CRITICAL,
@@ -155,7 +155,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // AUTOLAND + CLIMB: Autoland requires glideslope descent
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::AUTOLAND,
         AutopilotMode::CLIMB,
         ConflictSeverity::CRITICAL,
@@ -164,7 +164,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // AUTOLAND + ALTITUDE_HOLD: Autoland requires continuous descent
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::AUTOLAND,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictSeverity::HAZARDOUS,
@@ -173,7 +173,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // ROLLOUT + any airborne mode: Rollout is ground only
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::ROLLOUT,
         AutopilotMode::CLIMB,
         ConflictSeverity::CRITICAL,
@@ -181,7 +181,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
         true
     });
 
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::ROLLOUT,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictSeverity::CRITICAL,
@@ -189,7 +189,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
         true
     });
 
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::ROLLOUT,
         AutopilotMode::DESCENT,
         ConflictSeverity::CRITICAL,
@@ -198,7 +198,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // VNAV + ALTITUDE_HOLD: Conflicting vertical guidance sources
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::VNAV,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictSeverity::MAJOR,
@@ -207,7 +207,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // LNAV + HEADING_HOLD: Conflicting lateral guidance sources
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::LNAV,
         AutopilotMode::HEADING_HOLD,
         ConflictSeverity::MAJOR,
@@ -216,7 +216,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // LNAV_VNAV combined mode conflicts
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::LNAV_VNAV,
         AutopilotMode::ALTITUDE_HOLD,
         ConflictSeverity::MAJOR,
@@ -224,7 +224,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
         true
     });
 
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::LNAV_VNAV,
         AutopilotMode::HEADING_HOLD,
         ConflictSeverity::MAJOR,
@@ -233,7 +233,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // LANDING + CLIMB: Landing requires flare to touchdown
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::LANDING,
         AutopilotMode::CLIMB,
         ConflictSeverity::CRITICAL,
@@ -242,7 +242,7 @@ void ModeEngagementInterlock::initializeDangerousCombinations() {
     });
 
     // APPROACH + CLIMB: Approach requires descent profile
-    addDangerousCombination({
+    addDangerousCombinationUnlocked({
         AutopilotMode::APPROACH,
         AutopilotMode::CLIMB,
         ConflictSeverity::HAZARDOUS,
@@ -283,6 +283,10 @@ void ModeEngagementInterlock::initializeModePreconditions() {
         {PreconditionType::BANK_ANGLE_MAXIMUM, 0.0, 20.0, true,
          "Bank angle must be less than 20 degrees for approach engagement", nullptr}
     };
+    mode_preconditions_[AutopilotMode::APPROACH_LNAV] =
+        mode_preconditions_[AutopilotMode::APPROACH];
+    mode_preconditions_[AutopilotMode::APPROACH_VNAV] =
+        mode_preconditions_[AutopilotMode::APPROACH];
 
     // GO_AROUND preconditions (always allow but validate state)
     mode_preconditions_[AutopilotMode::GO_AROUND] = {
@@ -687,6 +691,12 @@ void ModeEngagementInterlock::registerViolationCallback(InterlockViolationCallba
 
 StatusCode ModeEngagementInterlock::addDangerousCombination(const DangerousCombination& combination) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return addDangerousCombinationUnlocked(combination);
+}
+
+StatusCode ModeEngagementInterlock::addDangerousCombinationUnlocked(
+    const DangerousCombination& combination) {
 
     uint32_t key = createCombinationKey(combination.mode_a, combination.mode_b);
     dangerous_combinations_[key] = combination;

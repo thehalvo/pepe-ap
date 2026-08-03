@@ -79,6 +79,7 @@ protected:
 
         // Initialize random number generator for sensor noise
         rng_.seed(12345);  // Fixed seed for reproducibility
+        simulated_time_ = std::chrono::steady_clock::now();
     }
 
     void TearDown() override {
@@ -99,7 +100,9 @@ protected:
      */
     IMUData createIMUData(double dt, bool add_noise = true) {
         IMUData imu;
-        imu.timestamp = std::chrono::steady_clock::now();
+        imu.timestamp = simulated_time_;
+        simulated_time_ += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(dt));
 
         // Nominal specific force (gravity compensation in level flight)
         imu.specific_force_mps2 = Eigen::Vector3d(0.0, 0.0, -9.81);
@@ -159,7 +162,10 @@ protected:
 
             // Add measurement noise
             std::normal_distribution<double> range_noise(0.0, config_.pseudorange_sigma_m);
-            meas.pseudorange_m = geometric_range + range_noise(rng_);
+            meas.pseudorange_m = geometric_range +
+                GPSMeasurementPredictor::sagnacCorrection(
+                    position_ecef, meas.satellite_position_ecef_m) +
+                range_noise(rng_);
 
             // Calculate pseudorange rate
             Eigen::Vector3d relative_vel = meas.satellite_velocity_ecef_ms - velocity_ecef;
@@ -178,7 +184,7 @@ protected:
             meas.troposphere_correction_m = 0.0;
             meas.satellite_clock_correction_s = 0.0;
 
-            meas.timestamp = std::chrono::steady_clock::now();
+            meas.timestamp = simulated_time_;
 
             measurements.push_back(meas);
         }
@@ -337,6 +343,7 @@ protected:
     Eigen::Quaterniond initial_attitude_;
 
     std::mt19937 rng_;
+    std::chrono::steady_clock::time_point simulated_time_;
 };
 
 // =============================================================================
@@ -447,6 +454,7 @@ TEST_F(GPSDeniedSensorFusionTest, PositionDriftRateExtendedOutage) {
 
     auto nav_initial = gps_ins_->getNavigationSolution();
     Eigen::Vector3d position_at_outage_start = nav_initial.position_ecef_m;
+    Eigen::Vector3d velocity_at_outage_start = nav_initial.velocity_ecef_ms;
 
     // Enter GPS outage
     gps_ins_->enterGPSOutageMode();
@@ -467,7 +475,7 @@ TEST_F(GPSDeniedSensorFusionTest, PositionDriftRateExtendedOutage) {
 
         // Calculate expected position based on dead reckoning
         Eigen::Vector3d expected_position = position_at_outage_start +
-            initial_velocity_ecef_ * total_time;
+            velocity_at_outage_start * total_time;
 
         // Calculate drift from expected position
         double drift = (nav.position_ecef_m - expected_position).norm();
@@ -480,12 +488,12 @@ TEST_F(GPSDeniedSensorFusionTest, PositionDriftRateExtendedOutage) {
     // For tactical-grade IMU: ~1-10 m/minute horizontal drift expected
     double final_drift = drift_samples.back();
     double drift_rate_per_minute = final_drift / (max_outage_time / 60.0);
+    auto nav_final = gps_ins_->getNavigationSolution();
 
     EXPECT_LT(drift_rate_per_minute, 50.0)  // 50 m/minute max for tactical grade
         << "Position drift rate exceeds tactical-grade IMU specifications";
 
     // Verify solution validity degrades appropriately after 30 seconds
-    auto nav_final = gps_ins_->getNavigationSolution();
     EXPECT_FALSE(nav_final.solution_valid)
         << "Solution should be invalid after 30-second GPS outage";
 }
@@ -824,6 +832,7 @@ TEST_F(GPSDeniedSensorFusionTest, CertificationEvidenceGeneration) {
         runFilterWithGPS(5.0);
         auto nav_before = gps_ins_->getNavigationSolution();
         auto pos_before = nav_before.position_ecef_m;
+        auto velocity_before = nav_before.velocity_ecef_ms;
         auto euler_before = nav_before.euler_angles_rad;
 
         gps_ins_->enterGPSOutageMode();
@@ -831,7 +840,7 @@ TEST_F(GPSDeniedSensorFusionTest, CertificationEvidenceGeneration) {
 
         auto nav_after = gps_ins_->getNavigationSolution();
         result.position_drift_m = (nav_after.position_ecef_m - pos_before -
-                                   initial_velocity_ecef_ * 10.0).norm();
+                                   velocity_before * 10.0).norm();
         result.attitude_drift_deg = (nav_after.euler_angles_rad - euler_before).norm() * 180.0 / M_PI;
         result.solution_valid_during_outage = nav_after.solution_valid;
 
@@ -859,6 +868,7 @@ TEST_F(GPSDeniedSensorFusionTest, CertificationEvidenceGeneration) {
         runFilterWithGPS(5.0);
         auto nav_before = gps_ins_->getNavigationSolution();
         auto pos_before = nav_before.position_ecef_m;
+        auto velocity_before = nav_before.velocity_ecef_ms;
         auto euler_before = nav_before.euler_angles_rad;
 
         gps_ins_->enterGPSOutageMode();
@@ -866,7 +876,7 @@ TEST_F(GPSDeniedSensorFusionTest, CertificationEvidenceGeneration) {
 
         auto nav_after = gps_ins_->getNavigationSolution();
         result.position_drift_m = (nav_after.position_ecef_m - pos_before -
-                                   initial_velocity_ecef_ * 30.0).norm();
+                                   velocity_before * 30.0).norm();
         result.attitude_drift_deg = (nav_after.euler_angles_rad - euler_before).norm() * 180.0 / M_PI;
         result.solution_valid_during_outage = nav_after.solution_valid;
 

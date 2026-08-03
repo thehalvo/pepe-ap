@@ -34,22 +34,22 @@ struct OverrideDetectionConfig {
     std::map<FlightPhase, double> rudder_force_thresholds;
     
     // Rate thresholds (change per second)
-    double elevator_rate_threshold;
-    double aileron_rate_threshold;
-    double rudder_rate_threshold;
+    double elevator_rate_threshold{0.5};
+    double aileron_rate_threshold{0.5};
+    double rudder_rate_threshold{0.4};
     
     // Timing constraints
-    std::chrono::milliseconds detection_timeout;      // Max time for detection
-    std::chrono::milliseconds confirmation_time;      // Time to confirm sustained input
-    std::chrono::milliseconds hysteresis_time;       // Prevent oscillation
+    std::chrono::milliseconds detection_timeout{100};
+    std::chrono::milliseconds confirmation_time{50};
+    std::chrono::milliseconds hysteresis_time{200};
     
     // Multi-input detection
-    bool require_multiple_axes;                      // Require input on multiple axes
-    double simultaneous_input_window_ms;             // Time window for simultaneous detection
+    bool require_multiple_axes{false};
+    double simultaneous_input_window_ms{100.0};
     
     // Advanced features
-    bool enable_predictive_detection;               // Predict override before it happens
-    bool enable_tactile_feedback;                   // Provide tactile cues to pilot
+    bool enable_predictive_detection{true};
+    bool enable_tactile_feedback{true};
 };
 
 /**
@@ -57,22 +57,22 @@ struct OverrideDetectionConfig {
  */
 struct OverrideTransitionConfig {
     // Transition timing
-    std::chrono::milliseconds fade_out_duration;    // Time to fade out autopilot
-    std::chrono::milliseconds ramp_down_duration;   // Time to ramp down commands
-    std::chrono::milliseconds hysteresis_duration;  // Prevent re-engagement too quickly
+    std::chrono::milliseconds fade_out_duration{500};
+    std::chrono::milliseconds ramp_down_duration{300};
+    std::chrono::milliseconds hysteresis_duration{2000};
     
     // Transition behavior
-    bool enable_smooth_handover;                    // Gradual vs instant transition
-    bool preserve_trim_state;                       // Maintain trim during transition
-    bool enable_command_blending;                   // Blend AP and pilot commands
+    bool enable_smooth_handover{true};
+    bool preserve_trim_state{true};
+    bool enable_command_blending{true};
     
     // Recovery behavior
-    bool auto_resume_capability;                    // Can autopilot resume automatically
-    std::chrono::milliseconds min_manual_time;     // Minimum time in manual mode
+    bool auto_resume_capability{false};
+    std::chrono::milliseconds min_manual_time{5000};
     
     // Safety limits during transition
-    double max_attitude_deviation_deg;             // Max attitude change during transition
-    double max_control_rate_change;                // Max rate of control surface change
+    double max_attitude_deviation_deg{5.0};
+    double max_control_rate_change{0.1};
 };
 
 /**
@@ -308,6 +308,8 @@ private:
      * @return Status code indicating success or failure
      */
     StatusCode completeTransition();
+
+    StatusCode clearOverrideUnlocked();
     
     /**
      * @brief Update control input history for rate detection

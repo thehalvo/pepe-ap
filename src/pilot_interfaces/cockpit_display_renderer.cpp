@@ -598,7 +598,8 @@ std::string CockpitDisplayRenderer::generateComplianceReport() const {
                                      static_cast<double>(total_count) * 100.0;
             report << "  Compliance Rate: " << compliance_rate << "%\n";
         }
-        report << "  Status: " << (isAnnunciationTimingCompliant() ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
+        const bool timing_compliant = compliant_count == total_count;
+        report << "  Status: " << (timing_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
     }
 
     // Mode integrity
@@ -646,6 +647,7 @@ std::pair<AutopilotMode, AutopilotMode> CockpitDisplayRenderer::getCurrentDispla
 StatusCode CockpitDisplayRenderer::initializeDisplayHardware(
     const DisplayHardwareConfig& config,
     DisplayType display_type) {
+    (void)display_type;
 
     // Validate configuration
     if (config.width_pixels == 0 || config.height_pixels == 0) {
@@ -662,11 +664,13 @@ StatusCode CockpitDisplayRenderer::initializeDisplayHardware(
 }
 
 StatusCode CockpitDisplayRenderer::renderFrame(DisplayType display_type) {
+    (void)display_type;
     // In a real system, this would trigger actual rendering
     return StatusCode::SUCCESS;
 }
 
 StatusCode CockpitDisplayRenderer::swapBuffers(DisplayType display_type) {
+    (void)display_type;
     // In a real system with double buffering, this would swap front/back buffers
     return StatusCode::SUCCESS;
 }

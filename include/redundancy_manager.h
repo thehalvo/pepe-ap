@@ -215,6 +215,8 @@ public:
      * @return Generated control commands
      */
     ControlCommands process(const SensorData& sensor_data, AutopilotMode mode);
+
+    void setTargets(Feet altitude, Degrees heading, double vertical_speed);
     
     /**
      * @brief Get the current channel status
@@ -277,6 +279,12 @@ public:
     void degradeHealth(double amount);
 
 private:
+    void setStatusUnlocked(ChannelStatus status);
+
+    void degradeHealthUnlocked(double amount);
+
+    void improveHealthUnlocked(double amount);
+
     /**
      * @brief Validate sensor data for reasonableness
      * @param sensor_data Sensor data to validate
@@ -352,6 +360,8 @@ public:
      * @return Selected control commands based on voting algorithm
      */
     ControlCommands process(const SensorData& sensor_data, AutopilotMode mode);
+
+    void setTargets(Feet altitude, Degrees heading, double vertical_speed);
     
     /**
      * @brief Get the status of a specific channel

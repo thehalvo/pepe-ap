@@ -437,6 +437,8 @@ public:
      */
     double getTolerance(AccuracyRequirement requirement) const;
 
+    std::pair<bool, std::vector<std::string>> checkCertificationReadinessUnlocked() const;
+
 private:
     UnifiedValidatorConfig config_;
     mutable std::mutex mutex_;

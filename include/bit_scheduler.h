@@ -113,6 +113,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode registerFlightControlComputer(std::shared_ptr<FlightControlComputer> fcc);
+
+    StatusCode unregisterFlightControlComputer(FlightControlComputer* fcc);
     
     /**
      * @brief Execute power-on self-test for all registered components

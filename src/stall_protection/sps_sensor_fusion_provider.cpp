@@ -123,6 +123,11 @@ StatusCode SPSSensorFusionProvider::updateContract(const SPSSensorFusionContract
 SPSContractValidationResult SPSSensorFusionProvider::validateContract() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return validateContractUnlocked();
+}
+
+SPSContractValidationResult SPSSensorFusionProvider::validateContractUnlocked() const {
+
     SPSContractValidationResult result;
     result.validation_time = std::chrono::steady_clock::now();
     result.contract_satisfied = true;
@@ -262,7 +267,7 @@ StatusCode SPSSensorFusionProvider::updateWithStatus(const SensorData& sensor_da
     updatePerformanceMetrics(update_duration_ms);
 
     // Validate contract and handle violations
-    SPSContractValidationResult validation = validateContract();
+    SPSContractValidationResult validation = validateContractUnlocked();
     if (!validation.contract_satisfied) {
         performance_metrics_["contract_violations"]++;
 

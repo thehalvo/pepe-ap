@@ -155,6 +155,11 @@ StatusCode ARINC664DisplayDriver::initialize(
     // Reset metrics
     metrics_.reset();
 
+    {
+        std::lock_guard<std::mutex> lock(receive_poll_mutex_);
+        pending_received_messages_.clear();
+    }
+
     initialized_ = true;
     return StatusCode::SUCCESS;
 }
@@ -193,7 +198,7 @@ StatusCode ARINC664DisplayDriver::start() {
     // Start AFDX network
     if (afdx_hal_) {
         auto hal_result = afdx_hal_->start_network();
-        if (hal_result != autopilot::hal::HALStatus::SUCCESS) {
+        if (hal_result != autopilot::hal::HALStatusCode::SUCCESS) {
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
     }
@@ -702,20 +707,20 @@ StatusCode ARINC664DisplayDriver::performBuiltInTest() {
     // Test 2: Run AFDX loopback test
     auto loopback_result = afdx_hal_->run_loopback_test(
         config_.vl_config.pfd_status_vl_id);
-    if (loopback_result != autopilot::hal::HALStatus::SUCCESS) {
+    if (loopback_result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_SELF_TEST_FAILURE;
     }
 
     // Test 3: Verify redundancy
     auto redundancy_result = afdx_hal_->run_redundancy_test(
         config_.vl_config.pfd_status_vl_id);
-    if (redundancy_result != autopilot::hal::HALStatus::SUCCESS) {
+    if (redundancy_result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_SELF_TEST_FAILURE;
     }
 
     // Test 4: Verify integrity checking
     auto integrity_result = afdx_hal_->run_integrity_test();
-    if (integrity_result != autopilot::hal::HALStatus::SUCCESS) {
+    if (integrity_result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_SELF_TEST_FAILURE;
     }
 
@@ -907,7 +912,7 @@ StatusCode ARINC664DisplayDriver::configureAFDXEndSystem() {
     es_config.max_memory_blocks = 1024;
 
     auto result = afdx_hal_->configure_end_system(es_config);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -929,7 +934,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     pfd_vl.priority = 6;  // High priority for flight data
 
     auto result = afdx_hal_->create_virtual_link(pfd_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -943,7 +948,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     nd_vl.priority = 5;
 
     result = afdx_hal_->create_virtual_link(nd_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -957,7 +962,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     annunciation_vl.priority = 7;  // Highest priority
 
     result = afdx_hal_->create_virtual_link(annunciation_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -971,7 +976,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     warning_vl.priority = 7;
 
     result = afdx_hal_->create_virtual_link(warning_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -985,7 +990,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     health_vl.priority = 4;
 
     result = afdx_hal_->create_virtual_link(health_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1001,7 +1006,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     pfd_rx_vl.priority = 5;
 
     result = afdx_hal_->create_virtual_link(pfd_rx_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1015,7 +1020,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     nd_rx_vl.priority = 5;
 
     result = afdx_hal_->create_virtual_link(nd_rx_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1029,7 +1034,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     mcp_vl.priority = 7;
 
     result = afdx_hal_->create_virtual_link(mcp_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1043,7 +1048,7 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     display_status_vl.priority = 4;
 
     result = afdx_hal_->create_virtual_link(display_status_vl);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1065,7 +1070,7 @@ StatusCode ARINC664DisplayDriver::createPorts() {
     pfd_tx_port.vl_ids = {config_.vl_config.pfd_status_vl_id};
 
     auto result = afdx_hal_->create_port(pfd_tx_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1079,7 +1084,7 @@ StatusCode ARINC664DisplayDriver::createPorts() {
     nd_tx_port.vl_ids = {config_.vl_config.nd_status_vl_id};
 
     result = afdx_hal_->create_port(nd_tx_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1093,7 +1098,7 @@ StatusCode ARINC664DisplayDriver::createPorts() {
     annunciation_port.vl_ids = {config_.vl_config.mode_annunciation_vl_id};
 
     result = afdx_hal_->create_port(annunciation_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1107,7 +1112,7 @@ StatusCode ARINC664DisplayDriver::createPorts() {
     warning_port.vl_ids = {config_.vl_config.warning_vl_id};
 
     result = afdx_hal_->create_port(warning_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1121,7 +1126,7 @@ StatusCode ARINC664DisplayDriver::createPorts() {
     health_port.vl_ids = {config_.vl_config.fcc_health_vl_id};
 
     result = afdx_hal_->create_port(health_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1149,7 +1154,7 @@ StatusCode ARINC664DisplayDriver::createReceivePorts() {
     pfd_rx_port.vl_ids = {config_.vl_config.pfd_response_vl_id};
 
     auto result = afdx_hal_->create_port(pfd_rx_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1163,7 +1168,7 @@ StatusCode ARINC664DisplayDriver::createReceivePorts() {
     nd_rx_port.vl_ids = {config_.vl_config.nd_response_vl_id};
 
     result = afdx_hal_->create_port(nd_rx_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1177,7 +1182,7 @@ StatusCode ARINC664DisplayDriver::createReceivePorts() {
     mcp_rx_port.vl_ids = {config_.vl_config.mcp_input_vl_id};
 
     result = afdx_hal_->create_port(mcp_rx_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1191,11 +1196,12 @@ StatusCode ARINC664DisplayDriver::createReceivePorts() {
     status_rx_port.vl_ids = {config_.vl_config.display_status_vl_id};
 
     result = afdx_hal_->create_port(status_rx_port);
-    if (result != autopilot::hal::HALStatus::SUCCESS) {
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     return StatusCode::SUCCESS;
+}
 
 void ARINC664DisplayDriver::serviceLoop() {
     while (!shutdown_requested_.load()) {
@@ -1217,7 +1223,24 @@ void ARINC664DisplayDriver::serviceLoop() {
 
         // Process incoming messages (CR-HW-01 deserialization)
         if (receive_enabled_.load()) {
-            auto received = receiveMessages(std::chrono::milliseconds(0));
+            std::lock_guard<std::mutex> lock(receive_poll_mutex_);
+            auto received = pollReceiveMessages(std::chrono::milliseconds(0));
+            const size_t maximum_pending_messages = std::max<size_t>(
+                1,
+                static_cast<size_t>(config_.port_config.receive_queue_depth) * 4);
+            while (pending_received_messages_.size() + received.size() >
+                       maximum_pending_messages &&
+                   !pending_received_messages_.empty()) {
+                pending_received_messages_.pop_front();
+            }
+            while (pending_received_messages_.size() + received.size() >
+                       maximum_pending_messages &&
+                   !received.empty()) {
+                received.erase(received.begin());
+            }
+            for (auto& message : received) {
+                pending_received_messages_.push_back(std::move(message));
+            }
             // Messages are already processed via callbacks in deserializeMessage()
         }
 
@@ -1292,11 +1315,13 @@ size_t ARINC664DisplayDriver::encodeMessage(
                     payload, payload_size);
     }
 
-    // Calculate CRC over entire message (excluding CRC field itself)
-    // CRC field is at offset 14 (bytes 14-15)
-    uint16_t crc = calculateCRC16(buffer.data(), 14);  // Header minus CRC
-    crc = calculateCRC16(buffer.data() + DisplayMessageHeader::HEADER_SIZE,
-                         payload_size);  // Continue with payload
+    std::vector<uint8_t> crc_data;
+    crc_data.reserve(14 + payload_size);
+    crc_data.insert(crc_data.end(), buffer.begin(), buffer.begin() + 14);
+    crc_data.insert(crc_data.end(),
+                    buffer.begin() + DisplayMessageHeader::HEADER_SIZE,
+                    buffer.end());
+    uint16_t crc = calculateCRC16(crc_data.data(), crc_data.size());
 
     // Write CRC to header
     buffer[14] = static_cast<uint8_t>(crc & 0xFF);
@@ -1323,14 +1348,14 @@ StatusCode ARINC664DisplayDriver::transmitMessage(
         return StatusCode::ERROR_NOT_FOUND;
     }
 
-    autopilot::hal::HALStatus result;
+    autopilot::hal::AFDXHALStatus result;
     if (port_config->port_type == autopilot::hal::AFDXPortType::SAMPLING) {
         result = afdx_hal_->send_sampling_message(port_id, buffer);
     } else {
         result = afdx_hal_->send_queuing_message(port_id, buffer);
     }
 
-    if (result == autopilot::hal::HALStatus::SUCCESS) {
+    if (result == autopilot::hal::HALStatusCode::SUCCESS) {
         metrics_.total_messages_sent++;
         metrics_.total_bytes_sent += buffer.size();
         return StatusCode::SUCCESS;
@@ -1449,7 +1474,30 @@ std::vector<ReceivedDisplayMessage> ARINC664DisplayDriver::receiveMessages(
         return messages;
     }
 
-    auto timeout_us = std::chrono::duration_cast<std::chrono::microseconds>(timeout);
+    std::lock_guard<std::mutex> lock(receive_poll_mutex_);
+
+    while (!pending_received_messages_.empty()) {
+        messages.push_back(std::move(pending_received_messages_.front()));
+        pending_received_messages_.pop_front();
+    }
+
+    auto polled_messages = pollReceiveMessages(timeout);
+    for (auto& message : polled_messages) {
+        messages.push_back(std::move(message));
+    }
+    return messages;
+}
+
+std::vector<ReceivedDisplayMessage> ARINC664DisplayDriver::pollReceiveMessages(
+    std::chrono::milliseconds timeout) {
+
+    std::vector<ReceivedDisplayMessage> messages;
+
+    if (!running_.load() || !receive_enabled_.load()) {
+        return messages;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
 
     // Poll all receive ports
     std::vector<uint16_t> receive_ports = {
@@ -1460,9 +1508,29 @@ std::vector<ReceivedDisplayMessage> ARINC664DisplayDriver::receiveMessages(
     };
 
     for (uint16_t port_id : receive_ports) {
-        auto msg = receiveMessage(port_id, std::chrono::milliseconds(0));
-        if (msg) {
+        bool drain_port = false;
+        if (afdx_hal_) {
+            const auto port_config = afdx_hal_->get_port_config(port_id);
+            drain_port = port_config &&
+                port_config->port_type == autopilot::hal::AFDXPortType::QUEUING;
+        }
+
+        bool first_attempt = true;
+        while (first_attempt || std::chrono::steady_clock::now() < deadline) {
+            first_attempt = false;
+            const auto now = std::chrono::steady_clock::now();
+            const auto remaining = now < deadline
+                ? std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                : std::chrono::milliseconds(0);
+            auto msg = receiveMessage(port_id, remaining);
+            if (!msg) {
+                break;
+            }
+
             messages.push_back(std::move(*msg));
+            if (!drain_port) {
+                break;
+            }
         }
     }
 
@@ -1634,12 +1702,12 @@ ReceivedDisplayMessage ARINC664DisplayDriver::deserializeMessage(
     if (decode_success) {
         metrics_.total_messages_received++;
         metrics_.total_bytes_received += buffer.size();
-        updateReceiveMetrics(processing_time, true, result.type);
+        updateReceiveMetrics(processing_time, true);
 
         // Notify callbacks
         notifyReceiveCallbacks(result);
     } else {
-        updateReceiveMetrics(processing_time, false, result.type);
+        updateReceiveMetrics(processing_time, false);
     }
 
     return result;
@@ -1664,13 +1732,13 @@ bool ARINC664DisplayDriver::verifyCRC16(const std::vector<uint8_t>& buffer) {
     uint16_t received_crc = static_cast<uint16_t>(buffer[14]) |
                            (static_cast<uint16_t>(buffer[15]) << 8);
 
-    // Calculate CRC over header (minus CRC field) and payload
-    uint16_t calculated_crc = calculateCRC16(buffer.data(), 14);
-    if (buffer.size() > DisplayMessageHeader::HEADER_SIZE) {
-        calculated_crc = calculateCRC16(
-            buffer.data() + DisplayMessageHeader::HEADER_SIZE,
-            buffer.size() - DisplayMessageHeader::HEADER_SIZE);
-    }
+    std::vector<uint8_t> crc_data;
+    crc_data.reserve(14 + buffer.size() - DisplayMessageHeader::HEADER_SIZE);
+    crc_data.insert(crc_data.end(), buffer.begin(), buffer.begin() + 14);
+    crc_data.insert(crc_data.end(),
+                    buffer.begin() + DisplayMessageHeader::HEADER_SIZE,
+                    buffer.end());
+    uint16_t calculated_crc = calculateCRC16(crc_data.data(), crc_data.size());
 
     return received_crc == calculated_crc;
 }
@@ -1757,13 +1825,13 @@ bool ARINC664DisplayDriver::checkSequenceNumber(uint16_t source_id, uint32_t seq
         return true;
     }
 
-    uint32_t expected = it->second + 1;
-    uint32_t gap = (sequence_number > it->second) ?
-                   (sequence_number - it->second) :
-                   (sequence_number + (UINT32_MAX - it->second) + 1);
+    const uint32_t expected = it->second + 1;
+    const uint32_t gap = sequence_number - it->second;
+    const uint32_t maximum_gap = config_.vl_config.max_skew_us / 100 + 1;
 
     // Allow for sequence number wrap-around and small gaps
-    bool valid = (gap <= config_.vl_config.max_skew_us / 100 + 1);
+    const bool valid = sequence_number == expected ||
+                       (gap > 1 && gap <= maximum_gap);
 
     it->second = sequence_number;
     return valid;
@@ -1786,6 +1854,9 @@ void ARINC664DisplayDriver::updateDisplayConnectionStatus(uint8_t display_id) {
 
 bool ARINC664DisplayDriver::isPFDConnected() const {
     std::lock_guard<std::mutex> lock(connection_mutex_);
+    if (!metrics_.pfd_connected.load()) {
+        return false;
+    }
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - last_pfd_heartbeat_);
@@ -1794,6 +1865,9 @@ bool ARINC664DisplayDriver::isPFDConnected() const {
 
 bool ARINC664DisplayDriver::isNDConnected() const {
     std::lock_guard<std::mutex> lock(connection_mutex_);
+    if (!metrics_.nd_connected.load()) {
+        return false;
+    }
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - last_nd_heartbeat_);
@@ -1813,8 +1887,7 @@ std::optional<DisplayStatusPayload> ARINC664DisplayDriver::getDisplayStatus(
 
 void ARINC664DisplayDriver::updateReceiveMetrics(
     std::chrono::microseconds processing_time,
-    bool success,
-    DisplayMessageType msg_type) {
+    bool success) {
 
     if (!success) {
         return;

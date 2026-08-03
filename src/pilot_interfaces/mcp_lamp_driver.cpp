@@ -46,37 +46,36 @@ MCPLampDriver::~MCPLampDriver() {
 }
 
 ap::StatusCode MCPLampDriver::initialize() {
+    std::lock_guard<std::mutex> initialization_lock(initialization_mutex_);
     if (initialized_.load()) {
         return ap::StatusCode::ALREADY_INITIALIZED;
     }
 
-    std::lock_guard<std::mutex> lock(lamp_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(lamp_mutex_);
 
-    // Reset all lamp states to OFF
-    for (auto& pair : lamp_states_) {
-        pair.second.state = LampState::OFF;
-        pair.second.brightness = config_.active_brightness;
-        pair.second.flash_on = true;
-        pair.second.flash_count = 0;
-        pair.second.last_state_change = std::chrono::steady_clock::now();
+        for (auto& pair : lamp_states_) {
+            pair.second.state = LampState::OFF;
+            pair.second.brightness = config_.active_brightness;
+            pair.second.flash_on = true;
+            pair.second.flash_count = 0;
+            pair.second.last_state_change = std::chrono::steady_clock::now();
+        }
+
+        metrics_.reset();
+        last_update_time_ = std::chrono::steady_clock::now();
+        initialized_ = true;
     }
 
-    // Reset metrics
-    metrics_.reset();
-
-    // Initialize timing
-    last_update_time_ = std::chrono::steady_clock::now();
-
-    // Run power on self test if BIT monitoring enabled
     if (config_.enable_bit_monitoring) {
         ap::StatusCode post_result = runInitiatedBIT();
         if (post_result != ap::StatusCode::SUCCESS) {
             std::cerr << "[MCP LAMP DRIVER] Power on self test failed" << std::endl;
+            initialized_ = false;
             return ap::StatusCode::ERROR_SELF_TEST_FAILURE;
         }
     }
 
-    initialized_ = true;
     return ap::StatusCode::SUCCESS;
 }
 

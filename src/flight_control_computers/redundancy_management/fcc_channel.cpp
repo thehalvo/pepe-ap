@@ -51,7 +51,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
     std::lock_guard<std::mutex> lock(mutex_);
     
     // Check channel status
-    if (status_ != ChannelStatus::ACTIVE) {
+    if (status_ != ChannelStatus::ACTIVE && status_ != ChannelStatus::DEGRADED) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                       "Skipping processing on inactive channel " + 
                       std::to_string(channel_id_));
@@ -66,7 +66,6 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
         AP_FCC_WARNING(FCCErrors::CHANNEL_SENSOR_VALIDATION_FAILED,
                       "Sensor validation failed on channel " + 
                       std::to_string(channel_id_));
-        degradeHealth(10.0);
         return last_commands_;
     }
 
@@ -81,7 +80,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
             AP_FCC_WARNING(FCCErrors::CHANNEL_COMMAND_VALIDATION_FAILED,
                           "Command validation failed on channel " + 
                           std::to_string(channel_id_));
-            degradeHealth(10.0);
+            degradeHealthUnlocked(10.0);
             return last_commands_;
         }
         
@@ -97,7 +96,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
         updateCrossChannelData(sensor_data, commands, start_time, end_time);
         
         // Improve health if processing was successful
-        improveHealth(1.0);
+        improveHealthUnlocked(1.0);
         
         return commands;
     }
@@ -105,9 +104,21 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
         AP_FCC_ERROR(FCCErrors::CHANNEL_PROCESSING_FAILED,
                     "Exception during channel " + std::to_string(channel_id_) + 
                     " processing: " + e.what());
-        degradeHealth(20.0);
+        degradeHealthUnlocked(20.0);
         return last_commands_;
     }
+}
+
+void FCCChannel::setTargets(Feet altitude, Degrees heading, double vertical_speed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!control_law_manager_) {
+        return;
+    }
+
+    control_law_manager_->getPitchControlLaw().setTargetAltitude(altitude);
+    control_law_manager_->getPitchControlLaw().setTargetVerticalSpeed(vertical_speed);
+    control_law_manager_->getRollControlLaw().setTargetHeading(heading);
 }
 
 ChannelStatus FCCChannel::getStatus() const {
@@ -117,7 +128,10 @@ ChannelStatus FCCChannel::getStatus() const {
 
 void FCCChannel::setStatus(ChannelStatus status) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    setStatusUnlocked(status);
+}
+
+void FCCChannel::setStatusUnlocked(ChannelStatus status) {
     // Only log if status is changing
     if (status_ != status) {
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -162,10 +176,10 @@ bool FCCChannel::validateSensorData(const SensorData& sensor_data) {
         return false;
     }
     
-    // Attitude reasonable range (-90 to 90 for pitch, -180 to 180 for roll and yaw)
+    // Attitude reasonable range with yaw represented as a heading
     if (std::abs(state.attitude.pitch) > 90.0 || 
         std::abs(state.attitude.roll) > 180.0 || 
-        std::abs(state.attitude.yaw) > 180.0) {
+        std::abs(state.attitude.yaw) > 360.0) {
         return false;
     }
     
@@ -286,28 +300,34 @@ void FCCChannel::updateCrossChannelData(const SensorData& sensor_data,
 
 void FCCChannel::degradeHealth(double amount) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    degradeHealthUnlocked(amount);
+}
+
+void FCCChannel::degradeHealthUnlocked(double amount) {
     health_percentage_ = std::max(0.0, health_percentage_ - amount);
     
     // If health drops below 50%, set to degraded state
     if (health_percentage_ < 50.0 && status_ == ChannelStatus::ACTIVE) {
-        setStatus(ChannelStatus::DEGRADED);
+        setStatusUnlocked(ChannelStatus::DEGRADED);
     }
     
     // If health drops to 0, set to failed state
     if (health_percentage_ <= 0.0) {
-        setStatus(ChannelStatus::FAILED);
+        setStatusUnlocked(ChannelStatus::FAILED);
     }
 }
 
 void FCCChannel::improveHealth(double amount) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    improveHealthUnlocked(amount);
+}
+
+void FCCChannel::improveHealthUnlocked(double amount) {
     health_percentage_ = std::min(100.0, health_percentage_ + amount);
     
     // If health improves above 90% and currently degraded, switch back to active
     if (health_percentage_ > 90.0 && status_ == ChannelStatus::DEGRADED) {
-        setStatus(ChannelStatus::ACTIVE);
+        setStatusUnlocked(ChannelStatus::ACTIVE);
     }
 }
 

@@ -23,14 +23,12 @@ target_include_directories(pilot_interfaces PUBLIC
 # Link required libraries
 target_link_libraries(pilot_interfaces PUBLIC
     afdm
-    sensor_interfaces
+    sensor_fusion
     flight_envelope_protection
-    fms
+    fms_interface
     navigation_database
-    tcas
-    weather_radar
-    warning_system
-    external_warning
+    tcas_interface
+    autopilot_system
     ${CMAKE_THREAD_LIBS_INIT}
 )
 

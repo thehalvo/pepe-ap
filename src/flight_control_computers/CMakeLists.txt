@@ -35,10 +35,14 @@ if(NOT JSONCPP_FOUND)
 endif()
 
 # Link Eigen for multi_sensor_correlation_framework.h
+target_link_directories(fcc PUBLIC ${JSONCPP_LIBRARY_DIRS})
 target_link_libraries(fcc PUBLIC Eigen3::Eigen ${JSONCPP_LIBRARIES})
 
 # Add jsoncpp include directories
 target_include_directories(fcc PUBLIC ${JSONCPP_INCLUDE_DIRS})
+
+# Add ALIAS target for backward compatibility with test files
+add_library(flight_control_computer ALIAS fcc)
 
 # Add subdirectories for subcomponents
 add_subdirectory(pitch_roll_yaw_control_laws)

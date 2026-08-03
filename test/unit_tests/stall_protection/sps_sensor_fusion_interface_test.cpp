@@ -88,9 +88,9 @@ TEST_F(SPSSensorFusionInterfaceTest, UpdateWithSensorDataPopulatesChannels) {
 
     // Create sensor data
     SensorData sensor_data;
-    sensor_data.airspeed = 150.0;
-    sensor_data.angle_of_attack = 5.0;
-    sensor_data.pitch_rate = 2.0;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.aoa_deg = 5.0;
+    sensor_data.state.pitch_rate = 2.0;
 
     // Create sensor status with triplex AoA
     SensorStatus status;
@@ -149,9 +149,9 @@ TEST_F(SPSSensorFusionInterfaceTest, FusedDataContainsProvenance) {
     provider_->initialize(contract);
 
     SensorData sensor_data;
-    sensor_data.airspeed = 150.0;
-    sensor_data.angle_of_attack = 5.0;
-    sensor_data.pitch_rate = 2.0;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.aoa_deg = 5.0;
+    sensor_data.state.pitch_rate = 2.0;
 
     SensorStatus status;
     status.aoa_primary_valid = true;
@@ -196,9 +196,9 @@ TEST_F(SPSSensorFusionInterfaceTest, SensorSelectionDecisionTracking) {
     provider_->initialize(contract);
 
     SensorData sensor_data;
-    sensor_data.airspeed = 150.0;
-    sensor_data.angle_of_attack = 5.0;
-    sensor_data.pitch_rate = 2.0;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.aoa_deg = 5.0;
+    sensor_data.state.pitch_rate = 2.0;
 
     SensorStatus status;
     status.aoa_primary_valid = true;
@@ -237,9 +237,9 @@ TEST_F(SPSSensorFusionInterfaceTest, DegradedModeDetection) {
     provider_->initialize(contract);
 
     SensorData sensor_data;
-    sensor_data.airspeed = 150.0;
-    sensor_data.angle_of_attack = 5.0;
-    sensor_data.pitch_rate = 2.0;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.aoa_deg = 5.0;
+    sensor_data.state.pitch_rate = 2.0;
 
     // Only one valid AoA sensor
     SensorStatus status;
@@ -273,8 +273,8 @@ TEST_F(SPSSensorFusionInterfaceTest, ContractValidationDetectsViolations) {
     provider_->initialize(contract);
 
     SensorData sensor_data;
-    sensor_data.airspeed = 150.0;
-    sensor_data.angle_of_attack = 5.0;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.aoa_deg = 5.0;
 
     // Only two valid AoA sensors (contract requires 3)
     SensorStatus status;
@@ -315,8 +315,8 @@ TEST_F(SPSSensorFusionInterfaceTest, ForcedSensorSourceSelection) {
 
     // Update with sensor data
     SensorData sensor_data;
-    sensor_data.airspeed = 150.0;
-    sensor_data.angle_of_attack = 5.0;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.aoa_deg = 5.0;
 
     SensorStatus sensor_status;
     sensor_status.aoa_primary_valid = true;
@@ -348,8 +348,8 @@ TEST_F(SPSSensorFusionInterfaceTest, AoAVotingResultAccess) {
     provider_->initialize(contract);
 
     SensorData sensor_data;
-    sensor_data.airspeed = 150.0;
-    sensor_data.angle_of_attack = 5.0;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.aoa_deg = 5.0;
 
     SensorStatus status;
     status.aoa_primary_valid = true;
@@ -393,8 +393,8 @@ TEST_F(SPSSensorFusionInterfaceTest, CallbackRegistrationAndNotification) {
     EXPECT_EQ(status, StatusCode::OK);
 
     SensorData sensor_data;
-    sensor_data.airspeed = 150.0;
-    sensor_data.angle_of_attack = 5.0;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.aoa_deg = 5.0;
 
     SensorStatus sensor_status;
     sensor_status.aoa_primary_valid = true;
@@ -441,8 +441,8 @@ TEST_F(SPSSensorFusionInterfaceTest, PerformanceMetricsTracking) {
     // Perform multiple updates
     for (int i = 0; i < 10; i++) {
         SensorData sensor_data;
-        sensor_data.airspeed = 150.0;
-        sensor_data.angle_of_attack = 5.0 + i * 0.1;
+        sensor_data.airspeed_knots = 150.0;
+        sensor_data.aoa_deg = 5.0 + i * 0.1;
 
         SensorStatus status;
         status.aoa_primary_valid = true;
@@ -474,8 +474,8 @@ TEST_F(SPSSensorFusionInterfaceTest, FusionHistoryRetention) {
     // Perform multiple updates
     for (int i = 0; i < 5; i++) {
         SensorData sensor_data;
-        sensor_data.airspeed = 150.0 + i;
-        sensor_data.angle_of_attack = 5.0 + i * 0.5;
+        sensor_data.airspeed_knots = 150.0 + i;
+        sensor_data.aoa_deg = 5.0 + i * 0.5;
 
         SensorStatus status;
         status.aoa_primary_valid = true;

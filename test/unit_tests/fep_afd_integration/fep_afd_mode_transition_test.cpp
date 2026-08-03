@@ -27,8 +27,7 @@ namespace test {
 class FEPAFDModeTransitionTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        // Initialize logger
-        Logger::getInstance().setLogLevel(LogLevel::DEBUG);
+        Logger::getInstance().initialize(LogLevel::DEBUG, LogLevel::DEBUG);
         
         // Create test aircraft configuration
         aircraft_config_ = std::make_shared<AircraftConfiguration>();
@@ -211,10 +210,10 @@ TEST_F(FEPAFDModeTransitionTest, TestCertificationTimingRequirements) {
     // Verify transition is in progress
     EXPECT_TRUE(coordinator_->isModeTransitionInProgress());
     
-    // Apply protection during transition
     ControlCommands commands = createTestCommands();
     ControlCommands protected_commands = coordinator_->applyCoordinatedProtection(
         commands, AutopilotMode::ALTITUDE_HOLD, createTestCommands());
+    (void)protected_commands;
     
     // Complete transition
     ASSERT_EQ(StatusCode::OK, coordinator_->completeModeTransition());

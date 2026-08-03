@@ -134,7 +134,7 @@ public:
 
         // Log decision
         if (decision.override_required) {
-            Logger::getInstance().log(LogLevel::INFO,
+            Logger::getInstance().log(LogLevel::INFO, Subsystem::STALL_PROTECTION,
                 "SPS mode override decision: " + decision.reason +
                 " Target: " + std::to_string(static_cast<int>(decision.target_mode)));
         }
@@ -174,7 +174,7 @@ public:
         // Verify timing requirement
         auto duration = std::chrono::steady_clock::now() - start_time;
         if (duration > decision.transition_deadline) {
-            Logger::getInstance().log(LogLevel::WARNING,
+            Logger::getInstance().log(LogLevel::WARNING, Subsystem::STALL_PROTECTION,
                 "Mode override exceeded deadline: " +
                 std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()) +
                 " ms");
@@ -309,7 +309,7 @@ private:
         }
 
         // Check energy state
-        if (state.true_airspeed_mps < state.reference_speeds.vs1 * 1.3) {
+        if (state.vstall_current > 0.0 && state.airspeed < state.vstall_current * 1.3) {
             assessment.safety_margin *= 0.7;
             assessment.risk_factors.push_back("Low energy state");
         }
@@ -354,7 +354,7 @@ private:
             auto assessment = assessModeSafety(mode, sps_state, state);
             if (assessment.safe_for_current_conditions) {
                 // Special case: GO_AROUND only if near ground
-                if (mode == AutopilotMode::GO_AROUND && state.altitude_agl_m > 300) {
+                if (mode == AutopilotMode::GO_AROUND && state.radar_altitude > 1000.0) {
                     continue;
                 }
                 return mode;

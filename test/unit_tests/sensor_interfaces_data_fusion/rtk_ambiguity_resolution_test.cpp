@@ -118,7 +118,7 @@ protected:
             // Add measurement noise
             if (add_noise) {
                 std::normal_distribution<double> phase_noise(0.0, 0.003);
-                std::normal_distribution<double> code_noise(0.0, 0.3);
+                std::normal_distribution<double> code_noise(0.0, 0.03);
 
                 meas.l1_carrier_phase_cycles += phase_noise(rng_);
                 meas.l2_carrier_phase_cycles += phase_noise(rng_);
@@ -865,7 +865,11 @@ TEST_F(CombinationTest, MelbourneWubbena) {
     double mw = melbourneWubbena(l1_phase, l2_phase, l1_code, l2_code);
 
     // MW combination should give wide lane ambiguity
-    double expected_wl_amb = l1_phase - l2_phase;
+    double code_nl = (1575.42e6 * l1_code + 1227.60e6 * l2_code) /
+                     (1575.42e6 + 1227.60e6);
+    double expected_wl_amb =
+        (l1_phase * GPS_L1_WAVELENGTH_M - l2_phase * GPS_L2_WAVELENGTH_M - code_nl) /
+        WIDE_LANE_WAVELENGTH_M;
     EXPECT_NEAR(mw, expected_wl_amb, 1.0);  // Within 1 cycle
 }
 

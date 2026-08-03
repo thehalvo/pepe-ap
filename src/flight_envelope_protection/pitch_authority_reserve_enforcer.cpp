@@ -80,7 +80,7 @@ StatusCode PitchAuthorityReserveEnforcer::initialize() {
     std::vector<FlightPhase> required_phases = {
         FlightPhase::CRUISE, FlightPhase::CLIMB, FlightPhase::DESCENT,
         FlightPhase::APPROACH, FlightPhase::LANDING, FlightPhase::INITIAL_CLIMB,
-        FlightPhase::TAKEOFF_ROLL
+        FlightPhase::TAKEOFF_ROLL, FlightPhase::GO_AROUND
     };
 
     for (const auto& phase : required_phases) {
@@ -188,7 +188,14 @@ void PitchAuthorityReserveEnforcer::initializeDefaultPhaseRequirements() {
         FlightPhase::INITIAL_CLIMB,
         15.0,   // Nose up reserve: lower, aggressive pitch up expected
         30.0,   // Nose down reserve: maximum for overspeed protection
-        "Go Around: High nose down reserve for subsequent speed management"
+        "Initial climb: High nose down reserve for subsequent speed management"
+    };
+
+    phase_requirements_[FlightPhase::GO_AROUND] = {
+        FlightPhase::GO_AROUND,
+        15.0,
+        30.0,
+        "Go around: High nose down reserve for subsequent speed management"
     };
 
     phase_requirements_[FlightPhase::TAKEOFF_ROLL] = {
@@ -198,7 +205,7 @@ void PitchAuthorityReserveEnforcer::initializeDefaultPhaseRequirements() {
         "Takeoff: Maintain nose down reserve for abort capability"
     };
 
-    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Initialized default phase authority requirements for 7 phases");
+    AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Initialized default phase authority requirements for 8 phases");
 }
 
 bool PitchAuthorityReserveEnforcer::evaluateSteadyState(const AircraftState& state) {

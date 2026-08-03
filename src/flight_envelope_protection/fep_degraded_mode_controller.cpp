@@ -130,6 +130,8 @@ StatusCode FEPDegradedModeController::updateSensorStatus(const AircraftState& st
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto update_start = std::chrono::steady_clock::now();
+    last_state_ = state;
+    has_last_state_ = true;
 
     // Store previous state for change detection
     previous_state_ = degraded_state_;
@@ -626,7 +628,7 @@ void FEPDegradedModeController::updateDegradedModeState() {
     for (const auto& [type, health] : sensor_health_) {
         if (!health.is_valid && health.is_primary) {
             degraded_state_.failed_sensors.push_back(type);
-        } else if (health.is_valid && health.confidence < 0.9) {
+        } else if (health.is_valid && health.is_in_use && health.confidence < 0.9) {
             degraded_state_.degraded_sensors.push_back(type);
         }
     }
@@ -896,7 +898,20 @@ void FEPDegradedModeController::setProtectionStatusCallback(ProtectionStatusCall
 void FEPDegradedModeController::forceSensorFailure(FEPSensorType sensor_type,
                                                     const std::string& reason) {
     std::lock_guard<std::mutex> lock(mutex_);
+    previous_state_ = degraded_state_;
+    previous_protection_available_ = protection_available_;
     markSensorFailed(sensor_type, reason);
+
+    selectBestAirspeedSource();
+    selectBestAOASource();
+    selectBestBankAngleSource();
+    if (has_last_state_) {
+        updateFusedSensorValues(last_state_);
+    }
+    updateDegradedModeState();
+    protection_available_ = degraded_state_.protection_available;
+    updateStatistics();
+    invokeCallbacks();
 }
 
 StatusCode FEPDegradedModeController::restoreSensor(FEPSensorType sensor_type) {

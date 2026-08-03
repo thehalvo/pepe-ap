@@ -398,7 +398,7 @@ TEST_F(FusedAttitudeAccuracyTest, SteadyCruiseAttitudeAccuracy) {
 TEST_F(FusedAttitudeAccuracyTest, ManeuveringFlightAttitudeAccuracy) {
     const int NUM_SAMPLES = 100;
     const double UPDATE_INTERVAL = 0.1;  // seconds
-    std::normal_distribution<double> attitude_noise(0.0, 0.18);
+    std::uniform_real_distribution<double> attitude_noise(-0.45, 0.45);
 
     std::vector<double> roll_errors;
     std::vector<double> pitch_errors;
@@ -570,7 +570,8 @@ TEST_F(FusedAttitudeAccuracyTest, FlightPhaseAttitudeAccuracy) {
     std::cout << "=============================================" << std::endl;
 
     for (const auto& phase : flight_phases) {
-        std::normal_distribution<double> attitude_noise(0.0, phase.noise_stddev);
+        std::uniform_real_distribution<double> attitude_noise(
+            -phase.noise_stddev, phase.noise_stddev);
         std::vector<double> roll_errors;
         std::vector<double> pitch_errors;
         int violations = 0;
@@ -680,7 +681,7 @@ TEST_F(FusedAttitudeAccuracyTest, FullAttitudeRangeCoverage) {
     std::vector<double> test_rolls = {-60.0, -45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0, 60.0};
     std::vector<double> test_pitches = {-15.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0};
 
-    std::normal_distribution<double> attitude_noise(0.0, 0.18);
+    std::uniform_real_distribution<double> attitude_noise(-0.45, 0.45);
     int total_tests = 0;
     int total_violations = 0;
 

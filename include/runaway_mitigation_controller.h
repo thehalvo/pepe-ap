@@ -387,7 +387,7 @@ private:
     /**
      * @brief Execute pending mitigations
      */
-    void executePendingMitigations();
+    void executePendingMitigations(double dt);
 
     /**
      * @brief Determine appropriate mitigation for detection

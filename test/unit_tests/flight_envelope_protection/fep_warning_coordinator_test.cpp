@@ -52,11 +52,8 @@ protected:
         // Setup test aircraft state
         state_ = {};
         state_.airspeed = 150.0;
-        state_.indicated_airspeed = 150.0;
         state_.altitude = 5000.0;
         state_.angle_of_attack = 5.0;
-        state_.stall_aoa = 15.0;
-        state_.stall_speed = 80.0;
         state_.attitude.roll = 0.0;
         state_.attitude.pitch = 5.0;
         state_.nz = 1.0;

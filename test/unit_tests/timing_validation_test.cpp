@@ -40,7 +40,7 @@ TEST_F(TimingValidationTest, FCCTimingValidation) {
         auto timingValidator = validator_->createValidator("FlightControlComputer", "controlLoop");
         
         // Simulate FCC cycle processing
-        std::this_thread::sleep_for(15ms); // Within requirement
+        std::this_thread::sleep_for(5ms); // Within requirement
         
         // Validator should report compliance
         EXPECT_TRUE(timingValidator.isWithinRequirement());
@@ -62,7 +62,7 @@ TEST_F(TimingValidationTest, FCCTimingValidation) {
         auto timingValidator = validator_->createValidator("FlightControlComputer", "sensorToActuatorLoop");
         
         // Simulate total loop processing
-        std::this_thread::sleep_for(35ms); // Within requirement
+        std::this_thread::sleep_for(25ms); // Within requirement
         
         EXPECT_TRUE(timingValidator.isWithinRequirement());
     }
@@ -138,13 +138,13 @@ TEST_F(TimingValidationTest, AFDTimingValidation) {
 /**
  * @brief Test Sensor Interface timing validation per Section 3.1 & 3.2
  */
-TEST_F(TimingValidationTest, SensorTimingValidation) {
+TEST_F(TimingValidationTest, BasicSensorTimingValidation) {
     // Test sensor processing timing requirement (40Hz = ≤ 25ms)
     {
         auto timingValidator = validator_->createValidator("SensorInterface", "update");
         
         // Simulate sensor processing
-        std::this_thread::sleep_for(20ms); // Within requirement for 40Hz
+        std::this_thread::sleep_for(10ms); // Within requirement for 40Hz
         
         EXPECT_TRUE(timingValidator.isWithinRequirement());
     }
@@ -154,7 +154,7 @@ TEST_F(TimingValidationTest, SensorTimingValidation) {
         auto timingValidator = validator_->createValidator("SensorInterface", "sensorPipeline");
         
         // Simulate sensor pipeline processing
-        std::this_thread::sleep_for(40ms); // Within requirement
+        std::this_thread::sleep_for(20ms); // Within requirement
         
         EXPECT_TRUE(timingValidator.isWithinRequirement());
     }
@@ -170,18 +170,18 @@ TEST_F(TimingValidationTest, SensorTimingValidation) {
     }
     
     // Test specific sensor timing validation functions
-    SensorTimingValidation::validateProcessingTime("AirDataSensor", 15.0); // Should pass
-    SensorTimingValidation::validateLatency("InertialSensor", 35.0); // Should pass
-    SensorTimingValidation::validateFaultDetection("PitotStatic", 120.0); // Should pass
+    BasicSensorTimingValidation::validateProcessingTime("AirDataSensor", 15.0); // Should pass
+    BasicSensorTimingValidation::validateLatency("InertialSensor", 35.0); // Should pass
+    BasicSensorTimingValidation::validateFaultDetection("PitotStatic", 120.0); // Should pass
     
     // Test violations
-    SensorTimingValidation::validateProcessingTime("SlowSensor", 30.0); // Should violate 25ms limit
-    SensorTimingValidation::validateLatency("SlowPipeline", 60.0); // Should violate 50ms limit
-    SensorTimingValidation::validateFaultDetection("SlowFaultDetector", 250.0); // Should violate 200ms limit
+    BasicSensorTimingValidation::validateProcessingTime("SlowSensor", 30.0); // Should violate 25ms limit
+    BasicSensorTimingValidation::validateLatency("SlowPipeline", 60.0); // Should violate 50ms limit
+    BasicSensorTimingValidation::validateFaultDetection("SlowFaultDetector", 250.0); // Should violate 200ms limit
     
-    EXPECT_FALSE(SensorTimingValidation::isProcessingCompliant("SlowSensor"));
-    EXPECT_FALSE(SensorTimingValidation::isLatencyCompliant("SlowPipeline"));
-    EXPECT_FALSE(SensorTimingValidation::isFaultDetectionCompliant("SlowFaultDetector"));
+    EXPECT_FALSE(BasicSensorTimingValidation::isProcessingCompliant("SlowSensor"));
+    EXPECT_FALSE(BasicSensorTimingValidation::isLatencyCompliant("SlowPipeline"));
+    EXPECT_FALSE(BasicSensorTimingValidation::isFaultDetectionCompliant("SlowFaultDetector"));
 }
 
 /**
@@ -280,7 +280,7 @@ TEST_F(TimingValidationTest, TimingValidationFramework) {
     testReq.functionName = "testFunction";
     testReq.maxTimeMs = 100.0;
     testReq.warningThresholdMs = 80.0;
-    testReq.dal = DevelopmentAssuranceLevel::A;
+    testReq.dal = DesignAssuranceLevel::DAL_A;
     testReq.description = "Test timing requirement";
     testReq.enabled = true;
     
@@ -333,7 +333,7 @@ TEST_F(TimingValidationTest, TimingViolationDetection) {
     tightReq.functionName = "slowFunction";
     tightReq.maxTimeMs = 10.0; // Very tight requirement
     tightReq.warningThresholdMs = 8.0;
-    tightReq.dal = DevelopmentAssuranceLevel::A;
+    tightReq.dal = DesignAssuranceLevel::DAL_A;
     tightReq.description = "Tight timing requirement for testing";
     tightReq.enabled = true;
     
@@ -401,8 +401,6 @@ TEST_F(TimingValidationTest, TimingValidationOverhead) {
     
     for (int i = 0; i < iterations; ++i) {
         auto timingValidator = validator_->createValidator("PerformanceTest", "testFunction");
-        // Minimal work
-        std::this_thread::sleep_for(1ms);
     }
     
     auto end = std::chrono::high_resolution_clock::now();

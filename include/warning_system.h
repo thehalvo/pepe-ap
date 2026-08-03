@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 #include <mutex>
+#include <condition_variable>
 #include <functional>
 
 namespace ap {
@@ -240,7 +241,7 @@ public:
 class StandardWarningSystem : public WarningSystem {
 public:
     StandardWarningSystem();
-    ~StandardWarningSystem() override = default;
+    ~StandardWarningSystem() override;
     
     /**
      * @brief Initialize the warning system
@@ -354,6 +355,9 @@ public:
     void setVisualizationManager(VisualizationManager* viz_manager);
 
 private:
+    bool beginErrorCallback();
+    void endErrorCallback();
+
     /**
      * @brief Play an aural warning
      * @param warning Active warning to play
@@ -414,10 +418,15 @@ private:
     std::unordered_map<int, std::pair<WarningCallback, WarningPriority>> callbacks_;
     std::unordered_map<std::string, std::function<void(const std::string&, bool)>> coordination_systems_;
     int next_callback_id_;
+    int error_callback_id_;
     VisualizationManager* viz_manager_;
     bool initialized_;
     bool timing_validation_enabled_;
+    bool error_callback_shutting_down_;
+    size_t active_error_callbacks_;
     mutable std::mutex mutex_;
+    mutable std::mutex error_callback_mutex_;
+    std::condition_variable error_callback_condition_;
 };
 
 /**

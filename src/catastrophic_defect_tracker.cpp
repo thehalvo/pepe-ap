@@ -45,7 +45,7 @@ bool CatastrophicDefectTracker::registerCatastrophicDefect(
     const std::string& defect_id,
     const std::vector<std::string>& linked_hazard_ids,
     const CatastrophicDefect::ImpactAssessment& impact) {
-    
+
     std::lock_guard<std::mutex> lock(defects_mutex_);
     
     auto base_issue = base_tracker_->getIssue(defect_id);
@@ -64,6 +64,13 @@ bool CatastrophicDefectTracker::registerCatastrophicDefect(
     defect.description = base_issue.description;
     defect.severity = base_issue.severity;
     defect.linked_hazard_ids = linked_hazard_ids;
+    if (!base_issue.component.empty()) {
+        if (base_issue.dal_impact == ap::DesignAssuranceLevel::DAL_B) {
+            defect.affected_dal_b_components.push_back(base_issue.component);
+        } else {
+            defect.affected_dal_a_components.push_back(base_issue.component);
+        }
+    }
     defect.impact = impact;
     defect.current_status = base_issue.status;
     defect.priority = ap::certification::IssuePriority::CRITICAL;
@@ -176,7 +183,12 @@ CatastrophicDefectTracker::getAllCatastrophicDefects() const {
     
     std::vector<CatastrophicDefect> defects;
     for (const auto& [id, defect] : catastrophic_defects_) {
-        defects.push_back(defect);
+        auto current = defect;
+        const auto base_issue = base_tracker_->getIssue(id);
+        if (!base_issue.issue_id.empty()) {
+            current.current_status = base_issue.status;
+        }
+        defects.push_back(current);
     }
     
     return defects;
@@ -188,9 +200,13 @@ CatastrophicDefectTracker::getOpenCatastrophicDefects() const {
     
     std::vector<CatastrophicDefect> open_defects;
     for (const auto& [id, defect] : catastrophic_defects_) {
-        if (defect.current_status != ap::certification::IssueStatus::CLOSED &&
-            defect.current_status != ap::certification::IssueStatus::RESOLVED) {
-            open_defects.push_back(defect);
+        auto current = defect;
+        const auto base_issue = base_tracker_->getIssue(id);
+        if (!base_issue.issue_id.empty()) {
+            current.current_status = base_issue.status;
+        }
+        if (!isDefectResolved(current)) {
+            open_defects.push_back(current);
         }
     }
     
@@ -275,35 +291,41 @@ CatastrophicDefectTracker::DefectMetrics CatastrophicDefectTracker::calculateMet
     auto now = std::chrono::system_clock::now();
     
     for (const auto& [id, defect] : catastrophic_defects_) {
-        if (defect.severity == ap::certification::IssueSeverity::CATASTROPHIC) {
+        auto current = defect;
+        const auto base_issue = base_tracker_->getIssue(id);
+        if (!base_issue.issue_id.empty()) {
+            current.current_status = base_issue.status;
+        }
+
+        if (current.severity == ap::certification::IssueSeverity::CATASTROPHIC) {
             metrics.total_catastrophic_defects++;
-            if (defect.current_status != ap::certification::IssueStatus::CLOSED) {
+            if (!isDefectResolved(current)) {
                 metrics.open_catastrophic_defects++;
             }
-        } else if (defect.severity == ap::certification::IssueSeverity::HAZARDOUS) {
+        } else if (current.severity == ap::certification::IssueSeverity::HAZARDOUS) {
             metrics.total_hazardous_defects++;
-            if (defect.current_status != ap::certification::IssueStatus::CLOSED) {
+            if (!isDefectResolved(current)) {
                 metrics.open_hazardous_defects++;
             }
         }
 
-        if (now > defect.sla_deadline && !isDefectResolved(defect)) {
+        if (now > current.sla_deadline && !isDefectResolved(current)) {
             metrics.overdue_defects++;
         }
 
-        if (defect.is_blocking_certification) {
+        if (current.is_blocking_certification && !isDefectResolved(current)) {
             metrics.defects_blocking_certification++;
         }
 
-        for (const auto& component : defect.affected_dal_a_components) {
+        for (const auto& component : current.affected_dal_a_components) {
             metrics.defects_by_component[component]++;
         }
-        for (const auto& component : defect.affected_dal_b_components) {
+        for (const auto& component : current.affected_dal_b_components) {
             metrics.defects_by_component[component]++;
         }
 
-        if (defect.current_status == ap::certification::IssueStatus::CLOSED) {
-            auto duration = defect.last_updated - defect.created_date;
+        if (isDefectResolved(current)) {
+            auto duration = current.last_updated - current.created_date;
             auto days = std::chrono::duration_cast<std::chrono::hours>(duration).count() / 24.0;
             resolution_times.push_back(days);
         }
@@ -704,6 +726,28 @@ CatastrophicDefectTracker::validateCompliance() const {
     validation.meets_sla_requirements = true;
     
     auto now = std::chrono::system_clock::now();
+
+    for (const auto& issue : base_tracker_->getAllIssues()) {
+        if (issue.severity == ap::certification::IssueSeverity::CATASTROPHIC &&
+            catastrophic_defects_.find(issue.issue_id) == catastrophic_defects_.end()) {
+            validation.all_catastrophic_tracked = false;
+            validation.compliance_gaps.push_back(
+                "Catastrophic issue " + issue.issue_id + " is not registered in the catastrophic defect tracker");
+        }
+    }
+
+    if (catastrophic_defects_.empty() && ssa_) {
+        const auto hazards = ssa_->getFunctionalHazards();
+        const auto has_catastrophic_hazard = std::any_of(
+            hazards.begin(), hazards.end(), [](const auto& hazard) {
+                return hazard.severity == ap::safety::FailureConditionCategory::CATASTROPHIC;
+            });
+        if (has_catastrophic_hazard) {
+            validation.all_catastrophic_tracked = false;
+            validation.compliance_gaps.push_back(
+                "No catastrophic defects are registered for the catastrophic hazards in the safety assessment");
+        }
+    }
     
     for (const auto& [id, defect] : catastrophic_defects_) {
         if (defect.severity == ap::certification::IssueSeverity::CATASTROPHIC) {
@@ -824,8 +868,8 @@ bool CatastrophicDefectTracker::exportToJSON(const std::string& output_path) con
     }
     
     root["catastrophic_defects"] = defects_array;
-    root["export_timestamp"] = std::chrono::system_clock::to_time_t(
-        std::chrono::system_clock::now());
+    root["export_timestamp"] = static_cast<Json::Int64>(
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
     
     Json::StreamWriterBuilder builder;
     std::unique_ptr<Json::StreamWriter> writer(builder.newStreamWriter());
@@ -897,6 +941,7 @@ void CatastrophicDefectTracker::updateDefectFromBaseTracker(const std::string& d
 
         if (base_issue.status == ap::certification::IssueStatus::CLOSED &&
             it->second.is_blocking_certification) {
+            it->second.is_blocking_certification = false;
             notifyStakeholders(it->second, "BLOCKING_DEFECT_CLOSED");
         }
     }

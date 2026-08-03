@@ -26,6 +26,17 @@ RealTimeFaultConstraintValidation& RealTimeFaultConstraintValidation::getInstanc
     return instance;
 }
 
+void RealTimeFaultConstraintValidation::reset() {
+    faultInjectionController_->deactivateAllScenarios();
+
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    faultRequirements_.clear();
+    faultMeasurements_.clear();
+    faultViolations_.clear();
+    currentSystemFaults_.clear();
+    faultViolationCallback_ = nullptr;
+}
+
 void RealTimeFaultConstraintValidation::registerFaultRequirement(const FaultTimingRequirement& requirement) {
     std::lock_guard<std::mutex> lock(dataMutex_);
     faultRequirements_[requirement.requirementId] = requirement;
@@ -110,7 +121,7 @@ RealTimeFaultConstraintValidation::FaultTimingValidator::~FaultTimingValidator()
         endTime - startTime_).count() / 1000.0;
     
     if (validator_) {
-        FaultTimingMeasurement measurement;
+        FaultTimingMeasurement measurement{};
         measurement.startTime = startTime_;
         measurement.endTime = endTime;
         measurement.executionTimeMs = duration;
@@ -185,11 +196,12 @@ void RealTimeFaultConstraintValidation::recordFaultTiming(const FaultTimingMeasu
     std::lock_guard<std::mutex> lock(dataMutex_);
     
     std::string key = measurement.componentName + "::" + measurement.functionName;
-    faultMeasurements_[key].push_back(measurement);
-    
-    // Check against fault requirements
     FaultTimingMeasurement mutableMeasurement = measurement;
+    mutableMeasurement.withinRequirement = true;
+    mutableMeasurement.withinDegradedRequirement = true;
     checkFaultRequirement(mutableMeasurement);
+
+    faultMeasurements_[key].push_back(mutableMeasurement);
     
     // Update statistics
     updateFaultStatistics(mutableMeasurement);
@@ -224,6 +236,10 @@ bool RealTimeFaultConstraintValidation::validateFaultTiming(
 }
 
 void RealTimeFaultConstraintValidation::checkFaultRequirement(FaultTimingMeasurement& measurement) {
+    measurement.withinRequirement = true;
+    measurement.withinDegradedRequirement = true;
+    measurement.violationReason.clear();
+
     // Find matching fault requirement
     for (const auto& [reqId, req] : faultRequirements_) {
         if (req.componentName == measurement.componentName && 
@@ -486,7 +502,177 @@ bool RealTimeFaultConstraintValidation::FaultInjectionController::isFaultActive(
     return false;
 }
 
-RealTimeFaultConstraintValidation::FaultInjectionController& 
+void RealTimeFaultConstraintValidation::FaultInjectionController::deactivateScenario(
+    const std::string& scenarioId) {
+    std::lock_guard<std::mutex> lock(scenarioMutex_);
+
+    auto it = scenarios_.find(scenarioId);
+    if (it == scenarios_.end()) {
+        Logger::warning("Unknown fault injection scenario: " + scenarioId);
+        return;
+    }
+
+    it->second.active = false;
+
+    auto& scenarioList = activeScenariosByType_[it->second.faultType];
+    scenarioList.erase(std::remove(scenarioList.begin(), scenarioList.end(), scenarioId),
+                       scenarioList.end());
+
+    Logger::info("Deactivated fault injection scenario: " + scenarioId);
+}
+
+void RealTimeFaultConstraintValidation::FaultInjectionController::deactivateAllScenarios() {
+    std::lock_guard<std::mutex> lock(scenarioMutex_);
+
+    for (auto& [id, scenario] : scenarios_) {
+        scenario.active = false;
+    }
+    activeScenariosByType_.clear();
+
+    Logger::info("Deactivated all fault injection scenarios");
+}
+
+double RealTimeFaultConstraintValidation::FaultInjectionController::getFaultSeverity(
+    FaultCondition faultType) const {
+    std::lock_guard<std::mutex> lock(scenarioMutex_);
+
+    auto it = activeScenariosByType_.find(faultType);
+    if (it == activeScenariosByType_.end() || it->second.empty()) {
+        return 0.0;
+    }
+
+    double maxSeverity = 0.0;
+    for (const std::string& scenarioId : it->second) {
+        auto scenarioIt = scenarios_.find(scenarioId);
+        if (scenarioIt != scenarios_.end() && scenarioIt->second.active) {
+            maxSeverity = std::max(maxSeverity, scenarioIt->second.severity);
+        }
+    }
+
+    return maxSeverity;
+}
+
+std::vector<RealTimeFaultConstraintValidation::FaultInjectionController::FaultInjectionScenario>
+RealTimeFaultConstraintValidation::FaultInjectionController::getActiveScenarios() const {
+    std::lock_guard<std::mutex> lock(scenarioMutex_);
+
+    std::vector<FaultInjectionScenario> activeScenarios;
+    for (const auto& [id, scenario] : scenarios_) {
+        if (scenario.active) {
+            activeScenarios.push_back(scenario);
+        }
+    }
+    return activeScenarios;
+}
+
+void RealTimeFaultConstraintValidation::setSystemFaultCondition(FaultCondition fault) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    currentSystemFaults_.clear();
+    if (fault != FaultCondition::NONE) {
+        currentSystemFaults_.push_back(fault);
+    }
+}
+
+void RealTimeFaultConstraintValidation::addSystemFaultCondition(FaultCondition fault) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    if (fault != FaultCondition::NONE &&
+        std::find(currentSystemFaults_.begin(), currentSystemFaults_.end(), fault) == currentSystemFaults_.end()) {
+        currentSystemFaults_.push_back(fault);
+    }
+}
+
+void RealTimeFaultConstraintValidation::clearSystemFaultCondition(FaultCondition fault) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    currentSystemFaults_.erase(
+        std::remove(currentSystemFaults_.begin(), currentSystemFaults_.end(), fault),
+        currentSystemFaults_.end());
+}
+
+void RealTimeFaultConstraintValidation::clearAllSystemFaultConditions() {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    currentSystemFaults_.clear();
+}
+
+std::vector<RealTimeFaultConstraintValidation::FaultCondition>
+RealTimeFaultConstraintValidation::getCurrentFaultConditions() const {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    return currentSystemFaults_;
+}
+
+RealTimeFaultConstraintValidation::FaultTimingValidator
+RealTimeFaultConstraintValidation::createFaultValidator(const std::string& componentName,
+                                                        const std::string& functionName) {
+    return FaultTimingValidator(componentName, functionName, this);
+}
+
+void RealTimeFaultConstraintValidation::enableFaultRequirement(const std::string& requirementId, bool enable) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    auto it = faultRequirements_.find(requirementId);
+    if (it != faultRequirements_.end()) {
+        it->second.enabled = enable;
+    }
+}
+
+void RealTimeFaultConstraintValidation::setViolationCallback(
+    std::function<void(const FaultTimingViolation&)> callback) {
+    faultViolationCallback_ = callback;
+}
+
+std::vector<RealTimeFaultConstraintValidation::FaultTimingViolation>
+RealTimeFaultConstraintValidation::getFaultViolations(FaultCondition faultCondition) const {
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    if (faultCondition == FaultCondition::NONE) {
+        return faultViolations_;
+    }
+    std::vector<FaultTimingViolation> filtered;
+    for (const auto& v : faultViolations_) {
+        if (v.faultCondition == faultCondition) {
+            filtered.push_back(v);
+        }
+    }
+    return filtered;
+}
+
+bool RealTimeFaultConstraintValidation::isSystemFaultRecoveryCapable() const {
+    return getFaultTimingHealth().faultRecoveryCapable;
+}
+
+bool RealTimeFaultConstraintValidation::isComponentFaultTolerant(const std::string& componentName) const {
+    auto health = getFaultTimingHealth();
+    auto it = health.violationsByComponent.find(componentName);
+    if (it == health.violationsByComponent.end()) {
+        return true;
+    }
+    return it->second < 5;
+}
+
+void RealTimeFaultConstraintValidation::generateFaultTimingReport(const std::string& filename) const {
+    generateFaultComplianceReport(filename);
+}
+
+void RealTimeFaultConstraintValidation::exportFaultViolationLog(const std::string& filename) const {
+    std::ofstream log(filename);
+    if (!log.is_open()) {
+        Logger::error("Failed to open fault violation log file: " + filename);
+        return;
+    }
+
+    for (const auto& v : faultViolations_) {
+        log << v.timestamp.time_since_epoch().count() << ","
+            << v.requirementId << ","
+            << v.componentName << ","
+            << v.functionName << ","
+            << faultConditionToString(v.faultCondition) << ","
+            << v.measuredTimeMs << ","
+            << v.requiredTimeMs << ","
+            << v.excessTimeMs << ","
+            << (v.critical ? "CRITICAL" : "WARNING") << ","
+            << (v.cascadingFailure ? "CASCADING" : "CONTAINED") << "\n";
+    }
+    log.close();
+}
+
+RealTimeFaultConstraintValidation::FaultInjectionController&
 RealTimeFaultConstraintValidation::getFaultInjectionController() {
     return *faultInjectionController_;
 }
@@ -510,6 +696,45 @@ std::atomic<size_t> FCCFaultTimingValidation::faultViolations_{0};
 
 void FCCFaultTimingValidation::initialize() {
     auto& validator = RealTimeFaultConstraintValidation::getInstance();
+
+    {
+        std::lock_guard<std::mutex> lock(faultBreakdownMutex_);
+        latestFaultBreakdown_ = {};
+        latestFaultBreakdown_.cycleTimeCompliant = true;
+        latestFaultBreakdown_.loopDelayCompliant = true;
+        latestFaultBreakdown_.degradedModeCompliant = true;
+    }
+    faultViolations_ = 0;
+
+    RealTimeFaultConstraintValidation::FaultTimingRequirement normalCycleReq{};
+    normalCycleReq.requirementId = "FCC-NORMAL-001";
+    normalCycleReq.componentName = "FlightControlComputer";
+    normalCycleReq.functionName = "controlLoop";
+    normalCycleReq.faultCondition = RealTimeFaultConstraintValidation::FaultCondition::NONE;
+    normalCycleReq.maxTimeMs = 20.0;
+    normalCycleReq.normalMaxTimeMs = 20.0;
+    normalCycleReq.degradationFactor = 1.0;
+    normalCycleReq.dal = DesignAssuranceLevel::DAL_A;
+    normalCycleReq.description = "FCC cycle time during normal operation shall not exceed 20ms";
+    normalCycleReq.maxRecoveryTimeMs = 0.0;
+    normalCycleReq.maxDetectionTimeMs = 0.0;
+    normalCycleReq.enabled = true;
+    validator.registerFaultRequirement(normalCycleReq);
+
+    RealTimeFaultConstraintValidation::FaultTimingRequirement normalLoopReq{};
+    normalLoopReq.requirementId = "FCC-NORMAL-002";
+    normalLoopReq.componentName = "FlightControlComputer";
+    normalLoopReq.functionName = "sensorToActuatorLoop";
+    normalLoopReq.faultCondition = RealTimeFaultConstraintValidation::FaultCondition::NONE;
+    normalLoopReq.maxTimeMs = 40.0;
+    normalLoopReq.normalMaxTimeMs = 40.0;
+    normalLoopReq.degradationFactor = 1.0;
+    normalLoopReq.dal = DesignAssuranceLevel::DAL_A;
+    normalLoopReq.description = "FCC sensor to actuator loop during normal operation shall not exceed 40ms";
+    normalLoopReq.maxRecoveryTimeMs = 0.0;
+    normalLoopReq.maxDetectionTimeMs = 0.0;
+    normalLoopReq.enabled = true;
+    validator.registerFaultRequirement(normalLoopReq);
     
     // FCC-FAULT-001: FCC cycle time under sensor failure (Section 1.2 + fault tolerance)
     RealTimeFaultConstraintValidation::FaultTimingRequirement sensorFailureReq;
@@ -582,6 +807,41 @@ void FCCFaultTimingValidation::validateFaultCycleTime(double cycleTimeMs,
     latestFaultBreakdown_.cycleTimeCompliant = cycleTimeMs <= limit;
 }
 
+void FCCFaultTimingValidation::validateFaultLoopDelay(double loopDelayMs,
+    RealTimeFaultConstraintValidation::FaultCondition fault) {
+
+    double limit = (fault == RealTimeFaultConstraintValidation::FaultCondition::NONE) ? 40.0 :
+                   (fault == RealTimeFaultConstraintValidation::FaultCondition::SENSOR_FAILURE) ? 48.0 : 52.0;
+
+    if (loopDelayMs > limit) {
+        faultViolations_++;
+        Logger::error("FCC fault loop delay violation: " + std::to_string(loopDelayMs) +
+                 "ms > " + std::to_string(limit) + "ms limit under " +
+                 RealTimeFaultConstraintValidation::getInstance().faultConditionToString(fault));
+    }
+
+    std::lock_guard<std::mutex> lock(faultBreakdownMutex_);
+    latestFaultBreakdown_.faultLoopDelay = loopDelayMs;
+    latestFaultBreakdown_.loopDelayCompliant = loopDelayMs <= limit;
+}
+
+void FCCFaultTimingValidation::recordChannelFailover(double failoverTimeMs) {
+    std::lock_guard<std::mutex> lock(faultBreakdownMutex_);
+    latestFaultBreakdown_.channelFailoverTimeMs = failoverTimeMs;
+}
+
+FCCFaultTimingValidation::FCCFaultTimingBreakdown FCCFaultTimingValidation::getLatestFaultBreakdown() {
+    std::lock_guard<std::mutex> lock(faultBreakdownMutex_);
+    return latestFaultBreakdown_;
+}
+
+bool FCCFaultTimingValidation::isFaultTimingCompliant() {
+    std::lock_guard<std::mutex> lock(faultBreakdownMutex_);
+    return latestFaultBreakdown_.cycleTimeCompliant &&
+           latestFaultBreakdown_.loopDelayCompliant &&
+           latestFaultBreakdown_.degradedModeCompliant;
+}
+
 // =============================================================================
 // FEPFaultTimingValidation Implementation
 // =============================================================================
@@ -592,6 +852,27 @@ std::atomic<size_t> FEPFaultTimingValidation::faultInterventionViolations_{0};
 
 void FEPFaultTimingValidation::initialize() {
     auto& validator = RealTimeFaultConstraintValidation::getInstance();
+
+    {
+        std::lock_guard<std::mutex> lock(fepFaultMutex_);
+        faultInterventionHistory_.clear();
+    }
+    faultInterventionViolations_ = 0;
+
+    RealTimeFaultConstraintValidation::FaultTimingRequirement normalInterventionReq{};
+    normalInterventionReq.requirementId = "FEP-NORMAL-001";
+    normalInterventionReq.componentName = "FlightEnvelopeProtection";
+    normalInterventionReq.functionName = "processEnvelopeViolation";
+    normalInterventionReq.faultCondition = RealTimeFaultConstraintValidation::FaultCondition::NONE;
+    normalInterventionReq.maxTimeMs = 200.0;
+    normalInterventionReq.normalMaxTimeMs = 200.0;
+    normalInterventionReq.degradationFactor = 1.0;
+    normalInterventionReq.dal = DesignAssuranceLevel::DAL_A;
+    normalInterventionReq.description = "FEP intervention during normal operation shall not exceed 200ms";
+    normalInterventionReq.maxRecoveryTimeMs = 0.0;
+    normalInterventionReq.maxDetectionTimeMs = 0.0;
+    normalInterventionReq.enabled = true;
+    validator.registerFaultRequirement(normalInterventionReq);
     
     // FEP-FAULT-001: FEP intervention under sensor failure (Section 4.2)
     RealTimeFaultConstraintValidation::FaultTimingRequirement fepSensorFailureReq;
@@ -630,18 +911,28 @@ void FEPFaultTimingValidation::initialize() {
 
 void FEPFaultTimingValidation::validateFaultIntervention(const FEPFaultInterventionTiming& timing) {
     std::lock_guard<std::mutex> lock(fepFaultMutex_);
-    faultInterventionHistory_.push_back(timing);
+
+    FEPFaultInterventionTiming validatedTiming = timing;
+    double requirementLimit = 200.0;
+    if (timing.activeFault == FaultCondition::SENSOR_FAILURE) {
+        requirementLimit = 240.0;
+    } else if (timing.activeFault == FaultCondition::PROCESSING_OVERLOAD) {
+        requirementLimit = 300.0;
+    }
+    validatedTiming.interventionCompliant = timing.faultInterventionTimeMs <= requirementLimit;
+    validatedTiming.degradedModeCompliant = timing.faultInterventionTimeMs <= requirementLimit;
+    faultInterventionHistory_.push_back(validatedTiming);
     
-    if (!timing.interventionCompliant) {
+    if (!validatedTiming.interventionCompliant) {
         faultInterventionViolations_++;
         Logger::error("FEP fault intervention timing violation: " + 
-                 std::to_string(timing.faultInterventionTimeMs) + "ms for " + 
-                 timing.envelopeParameter + " under fault condition");
+                 std::to_string(validatedTiming.faultInterventionTimeMs) + "ms for " + 
+                 validatedTiming.envelopeParameter + " under fault condition");
     }
     
-    if (!timing.degradedModeCompliant) {
+    if (!validatedTiming.degradedModeCompliant) {
         Logger::warning("FEP degraded mode timing concern: " + 
-                   std::to_string(timing.faultInterventionTimeMs) + "ms exceeds preferred degraded timing");
+                   std::to_string(validatedTiming.faultInterventionTimeMs) + "ms exceeds preferred degraded timing");
     }
 }
 
@@ -682,6 +973,27 @@ std::atomic<size_t> SensorFaultTimingValidation::sensorFaultViolations_{0};
 
 void SensorFaultTimingValidation::initialize() {
     auto& validator = RealTimeFaultConstraintValidation::getInstance();
+
+    {
+        std::lock_guard<std::mutex> lock(sensorFaultMutex_);
+        sensorFaultHistory_.clear();
+    }
+    sensorFaultViolations_ = 0;
+
+    RealTimeFaultConstraintValidation::FaultTimingRequirement normalProcessingReq{};
+    normalProcessingReq.requirementId = "SENS-NORMAL-001";
+    normalProcessingReq.componentName = "SensorInterface";
+    normalProcessingReq.functionName = "processSensorData";
+    normalProcessingReq.faultCondition = RealTimeFaultConstraintValidation::FaultCondition::NONE;
+    normalProcessingReq.maxTimeMs = 25.0;
+    normalProcessingReq.normalMaxTimeMs = 25.0;
+    normalProcessingReq.degradationFactor = 1.0;
+    normalProcessingReq.dal = DesignAssuranceLevel::DAL_A;
+    normalProcessingReq.description = "Sensor processing during normal operation shall not exceed 25ms";
+    normalProcessingReq.maxRecoveryTimeMs = 0.0;
+    normalProcessingReq.maxDetectionTimeMs = 0.0;
+    normalProcessingReq.enabled = true;
+    validator.registerFaultRequirement(normalProcessingReq);
     
     // SENS-FAULT-001: Sensor processing under primary sensor failure (Section 3.2)
     RealTimeFaultConstraintValidation::FaultTimingRequirement sensorProcessingFailureReq;
@@ -808,6 +1120,27 @@ std::atomic<size_t> StallProtectionFaultTimingValidation::stallFaultViolations_{
 
 void StallProtectionFaultTimingValidation::initialize() {
     auto& validator = RealTimeFaultConstraintValidation::getInstance();
+
+    {
+        std::lock_guard<std::mutex> lock(stallFaultMutex_);
+        stallFaultHistory_.clear();
+    }
+    stallFaultViolations_ = 0;
+
+    RealTimeFaultConstraintValidation::FaultTimingRequirement normalWarningReq{};
+    normalWarningReq.requirementId = "STALL-NORMAL-001";
+    normalWarningReq.componentName = "StallProtection";
+    normalWarningReq.functionName = "processStallWarning";
+    normalWarningReq.faultCondition = RealTimeFaultConstraintValidation::FaultCondition::NONE;
+    normalWarningReq.maxTimeMs = 5000.0;
+    normalWarningReq.normalMaxTimeMs = 5000.0;
+    normalWarningReq.degradationFactor = 1.0;
+    normalWarningReq.dal = DesignAssuranceLevel::DAL_A;
+    normalWarningReq.description = "Stall warning during normal operation shall not exceed 5000ms";
+    normalWarningReq.maxRecoveryTimeMs = 0.0;
+    normalWarningReq.maxDetectionTimeMs = 0.0;
+    normalWarningReq.enabled = true;
+    validator.registerFaultRequirement(normalWarningReq);
     
     // STALL-FAULT-001: Stall warning under AoA sensor failure (Section 5.2)
     RealTimeFaultConstraintValidation::FaultTimingRequirement stallWarningFailureReq;
@@ -911,6 +1244,8 @@ StallProtectionFaultTimingValidation::getStallFaultHistory() {
 
 void RealTimeFaultConstraintValidation::initializeAllFaultRequirements(
     RealTimeFaultConstraintValidation& validator) {
+
+    validator.reset();
     
     FCCFaultTimingValidation::initialize();
     FEPFaultTimingValidation::initialize();

@@ -628,9 +628,21 @@ public:
 
 private:
     struct Impl;
+    struct AccessHistory;
     std::unique_ptr<Impl> impl_;
 
     // Internal analysis helpers
+    CacheAccessTimingBound classifyAccess(
+        const MemoryAccessPattern& access,
+        AccessHistory& history);
+
+    CacheAccessTimingBound buildAccessTimingBound(
+        const MemoryAccessPattern& access,
+        const CacheConfiguration* l1_cache,
+        bool previously_accessed,
+        size_t last_access_distance,
+        size_t conflicts_in_set) const;
+
     std::chrono::microseconds computeAccessTiming(
         const MemoryAccessPattern& access,
         MemoryAccessClassification classification) const;

@@ -48,24 +48,19 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     // Calculate temperature adjustment factors per FR-FEP-01/FR-FEP-05
     limits.temperature_adjustment = calculateTemperatureAdjustment(state.altitude, state.temperature_c);
 
-    // Calculate stall speeds with temperature correction
+    // Calculate indicated stall speeds with temperature correction
     double weight_kg = state.weight_kg > 0 ? state.weight_kg : aircraft_config_.mass_kg;
+    limits.vstall_current = calculateStallSpeed(weight_kg, state.flap_position_deg,
+                                                state.attitude.roll, state.center_of_gravity_pct);
+    limits.vs = calculateStallSpeed(weight_kg, 0.0, 0.0, state.center_of_gravity_pct);
+    limits.vs0 = calculateStallSpeed(weight_kg, 30.0, 0.0, state.center_of_gravity_pct);
+    limits.vs1 = calculateStallSpeed(weight_kg, 5.0, 0.0, state.center_of_gravity_pct);
     if (limits.temperature_adjustment.temperature_data_valid) {
-        limits.vstall_current = calculateStallSpeedWithTemperature(
-            weight_kg, state.flap_position_deg, state.attitude.roll,
-            state.center_of_gravity_pct, state.altitude, state.temperature_c);
-        limits.vs = calculateStallSpeedWithTemperature(
-            weight_kg, 0.0, 0.0, state.center_of_gravity_pct, state.altitude, state.temperature_c);
-        limits.vs0 = calculateStallSpeedWithTemperature(
-            weight_kg, 30.0, 0.0, state.center_of_gravity_pct, state.altitude, state.temperature_c);
-        limits.vs1 = calculateStallSpeedWithTemperature(
-            weight_kg, 5.0, 0.0, state.center_of_gravity_pct, state.altitude, state.temperature_c);
-    } else {
-        limits.vstall_current = calculateStallSpeed(weight_kg, state.flap_position_deg,
-                                                    state.attitude.roll, state.center_of_gravity_pct);
-        limits.vs = calculateStallSpeed(weight_kg, 0.0, 0.0, state.center_of_gravity_pct);
-        limits.vs0 = calculateStallSpeed(weight_kg, 30.0, 0.0, state.center_of_gravity_pct);
-        limits.vs1 = calculateStallSpeed(weight_kg, 5.0, 0.0, state.center_of_gravity_pct);
+        const double stall_speed_factor = limits.temperature_adjustment.stall_speed_factor;
+        limits.vstall_current *= stall_speed_factor;
+        limits.vs *= stall_speed_factor;
+        limits.vs0 *= stall_speed_factor;
+        limits.vs1 *= stall_speed_factor;
     }
 
     // Minimum speed with margin
@@ -93,7 +88,8 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
         limits.max_bank_angle = aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit;
     }
     // Reduce bank angle limits when control effectiveness is degraded due to hot/thin air
-    if (control_factor < 1.0 && limits.temperature_adjustment.temperature_data_valid) {
+    if (state.flap_position_deg <= 0.0 &&
+        control_factor < 1.0 && limits.temperature_adjustment.temperature_data_valid) {
         limits.max_bank_angle *= control_factor;
         limits.max_bank_angle = std::max(limits.max_bank_angle, 20.0);  // Floor at 20 degrees
     }
@@ -108,13 +104,13 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
 
     // Pitch limits (adjusted for CG and temperature effects on control effectiveness)
     limits.max_pitch_up = aircraft_config_.envelope_limits.max_pitch_up_deg.hard_limit;
-    limits.max_pitch_down = aircraft_config_.envelope_limits.max_pitch_down_deg.hard_limit;
+    limits.max_pitch_down = -std::abs(aircraft_config_.envelope_limits.max_pitch_down_deg.hard_limit);
     // Reduce pitch authority when control effectiveness is degraded
     if (control_factor < 1.0 && limits.temperature_adjustment.temperature_data_valid) {
         limits.max_pitch_up *= control_factor;
         limits.max_pitch_down *= control_factor;
         limits.max_pitch_up = std::max(limits.max_pitch_up, 15.0);   // Floor at 15 degrees
-        limits.max_pitch_down = std::max(limits.max_pitch_down, 10.0); // Floor at 10 degrees
+        limits.max_pitch_down = std::min(limits.max_pitch_down, -10.0); // Floor at 10 degrees
     }
     
     // Adjust all limits for CG position
@@ -208,10 +204,6 @@ std::pair<double, double> FlightEnvelopeCalculator::calculateLoadFactorLimits(
     }
     // Above Va - full structural limits apply
     
-    // Apply safety margin
-    max_g -= LOAD_FACTOR_MARGIN;
-    min_g += LOAD_FACTOR_MARGIN;
-    
     return std::make_pair(min_g, max_g);
 }
 
@@ -275,18 +267,8 @@ Knots FlightEnvelopeCalculator::machToIAS(double mach, Feet altitude_ft) const {
 }
 
 double FlightEnvelopeCalculator::calculateDensityRatio(Feet altitude_ft) const {
-    // Standard atmosphere density ratio calculation
-    double altitude_m = altitude_ft * FEET_TO_METERS;
-    
-    if (altitude_m > 11000.0) {
-        // Above tropopause - different calculation
-        return 0.2234;  // Simplified for now
-    }
-    
-    double temp_ratio = 1.0 + TEMP_LAPSE_RATE_K_PER_M * altitude_m / SEA_LEVEL_TEMP_K;
-    double pressure_ratio = std::pow(temp_ratio, -GRAVITY_M_S2 / (TEMP_LAPSE_RATE_K_PER_M * GAS_CONSTANT_R));
-    
-    return pressure_ratio * temp_ratio;  // rho/rho0 = (p/p0) * (T0/T)
+    return calculateDensityRatioWithTemperature(altitude_ft,
+                                                calculateISATemperature(altitude_ft));
 }
 
 double FlightEnvelopeCalculator::calculateLiftCoefficient(double flap_position_deg, Degrees aoa_deg) const {
@@ -438,13 +420,7 @@ Knots FlightEnvelopeCalculator::calculateStallSpeedWithTemperature(
     double vs_ms = std::sqrt(2.0 * weight_kg * GRAVITY_M_S2 * load_factor /
                              (rho * aircraft_config_.wing_area_m2 * cl_max));
 
-    // Convert to equivalent airspeed (EAS) then to indicated airspeed
-    // For stall speed, we use CAS/IAS which requires density ratio sqrt correction
-    double vs_eas = vs_ms;
-    double vs_ias = vs_eas / std::sqrt(rho_ratio);
-
-    // Convert to knots
-    Knots vs_knots = vs_ias / KNOTS_TO_M_S;
+    Knots vs_knots = vs_ms / KNOTS_TO_M_S;
 
     // CG adjustment (aft CG reduces stall speed slightly)
     double cg_factor = 1.0 - (cg_percent - 25.0) * 0.002;

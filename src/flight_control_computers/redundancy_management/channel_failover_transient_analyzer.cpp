@@ -214,12 +214,20 @@ TransientAnalysisResult ChannelFailoverTransientAnalyzer::predictTransient(
     Milliseconds optimal_duration = calculateOptimalTransferDuration(from_commands, to_commands);
     double transition_time_sec = optimal_duration / 1000.0;
     
-    // Calculate predicted rates
+    // Calculate rates after the failover slew limiter applies each axis limit.
     if (transition_time_sec > 0) {
-        result.peak_elevator_rate_deg_per_sec = delta_elevator / transition_time_sec;
-        result.peak_aileron_rate_deg_per_sec = delta_aileron / transition_time_sec;
-        result.peak_rudder_rate_deg_per_sec = delta_rudder / transition_time_sec;
-        result.peak_throttle_rate_percent_per_sec = delta_throttle / transition_time_sec;
+        result.peak_elevator_rate_deg_per_sec = std::min(
+            delta_elevator / transition_time_sec,
+            MAX_ELEVATOR_RATE_DEG_PER_SEC);
+        result.peak_aileron_rate_deg_per_sec = std::min(
+            delta_aileron / transition_time_sec,
+            MAX_AILERON_RATE_DEG_PER_SEC);
+        result.peak_rudder_rate_deg_per_sec = std::min(
+            delta_rudder / transition_time_sec,
+            MAX_RUDDER_RATE_DEG_PER_SEC);
+        result.peak_throttle_rate_percent_per_sec = std::min(
+            delta_throttle / transition_time_sec,
+            MAX_THROTTLE_RATE_PERCENT_PER_SEC);
     }
     
     // Predict attitude change

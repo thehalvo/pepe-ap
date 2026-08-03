@@ -27,14 +27,13 @@ protected:
     void SetUp() override {
         // Create aircraft configuration
         aircraft_config_ = AircraftConfiguration{};
-        aircraft_config_.aircraft_type = "Test Aircraft";
+        aircraft_config_.aircraft_id = "Test Aircraft";
         aircraft_config_.max_altitude = 50000.0;
-        aircraft_config_.max_airspeed = 350.0;
-        aircraft_config_.min_airspeed = 60.0;
+        aircraft_config_.max_speed = 350.0;
+        aircraft_config_.min_speed = 60.0;
         aircraft_config_.max_bank_angle = 60.0;
-        aircraft_config_.max_pitch_up = 30.0;
-        aircraft_config_.max_pitch_down = -20.0;
-        aircraft_config_.max_aoa = 18.0;
+        aircraft_config_.max_pitch_angle = 30.0;
+        aircraft_config_.envelope_limits.max_aoa_deg = {18.0, 20.0};
         
         // Create FEP and AFD instances
         fep_ = createEnhancedFEPWithMetrics(aircraft_config_);
@@ -153,6 +152,8 @@ TEST_F(FEPAFDIntegrationTest, ModeAwareEnvelopeProtection) {
     // Test control commands with normal conditions
     ControlCommands normal_commands = {};
     normal_commands.elevator = 0.1;
+
+    EXPECT_EQ(coordinator_->update(test_state_), StatusCode::OK);
     
     ControlCommands protected_commands = coordinator_->applyCoordinatedProtection(
         normal_commands, AutopilotMode::ALTITUDE_HOLD, test_pilot_input_);
@@ -483,8 +484,8 @@ TEST_F(FEPAFDIntegrationTest, CallbackFunctionality) {
         received_intervention = event;
     });
     
-    // Set coordination callback
     coordinator_->setAFDCoordinationCallback([&](const FEPInterventionEvent& event) {
+        (void)event;
         return coordination_response;
     });
     

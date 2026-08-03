@@ -28,7 +28,7 @@ StatusCode MCDCCoverageToolAdapter::initialize(const CoverageToolConfig& config)
         config.tool_path.empty()) {
         AP_LOG_ERROR(Subsystem::CERTIFICATION,
             "Custom tool specified but no tool path provided");
-        return StatusCode::ERROR_INVALID_CONFIG;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
     // Check tool qualification
@@ -164,7 +164,7 @@ StatusCode MCDCCoverageToolAdapter::parseCoverageData(
 StatusCode MCDCCoverageToolAdapter::parseGCOVData(const std::string& gcda_file) {
     std::ifstream file(gcda_file);
     if (!file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     
     std::string line;
@@ -211,7 +211,7 @@ StatusCode MCDCCoverageToolAdapter::parseLLVMCovData(const std::string& profdata
     std::string cmd = "llvm-profdata merge -sparse " + profdata_file + 
                      " -o " + profdata_file + ".profdata";
     if (std::system(cmd.c_str()) != 0) {
-        return StatusCode::ERROR_SYSTEM_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Export to text format for parsing
@@ -220,13 +220,13 @@ StatusCode MCDCCoverageToolAdapter::parseLLVMCovData(const std::string& profdata
           profdata_file + ".json";
     
     if (std::system(cmd.c_str()) != 0) {
-        return StatusCode::ERROR_SYSTEM_ERROR;
+        return StatusCode::ERROR_GENERAL;
     }
     
     // Parse JSON output (simplified - would use JSON library in production)
     std::ifstream json_file(profdata_file + ".json");
     if (!json_file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     
     // Parse decision/condition coverage from LLVM output
@@ -239,7 +239,7 @@ StatusCode MCDCCoverageToolAdapter::parseVectorCASTData(const std::string& vcast
     // VectorCAST produces XML output for DO-178C compliance
     std::ifstream file(vcast_file);
     if (!file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     
     std::string line;
@@ -295,7 +295,7 @@ StatusCode MCDCCoverageToolAdapter::parseLDRAData(const std::string& ldra_file) 
     
     std::ifstream file(ldra_file);
     if (!file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     
     // LDRA specific parsing logic
@@ -308,7 +308,7 @@ StatusCode MCDCCoverageToolAdapter::parseCantataData(const std::string& cantata_
     // Cantata++ produces XML reports for aviation compliance
     std::ifstream file(cantata_file);
     if (!file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     
     // Cantata specific parsing logic
@@ -537,7 +537,7 @@ StatusCode MCDCCoverageToolAdapter::exportDO178CFormat(const std::string& export
     // Export tool qualification data
     std::ofstream qual_file(export_path + "/tool_qualification.xml");
     if (!qual_file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     
     auto qual_data = getToolQualificationData();
@@ -561,7 +561,7 @@ StatusCode MCDCCoverageToolAdapter::exportDO178CFormat(const std::string& export
     // Export coverage data in DO-178C format
     std::ofstream coverage_file(export_path + "/mcdc_coverage_data.xml");
     if (!coverage_file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     
     coverage_file << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";

@@ -136,16 +136,32 @@ InterventionCommand FEPInterventionLogic::applyIntervention(const ControlCommand
     result.max_intervention_level = InterventionLevel::NONE;
     result.total_intervention_authority = 0.0;
 
+    for (const auto& limit : limits) {
+        auto strategy_it = strategies_.find(limit.type);
+        if (strategy_it == strategies_.end()) {
+            continue;
+        }
+
+        const InterventionLevel target_level = calculateInterventionLevel(limit, state);
+        updateStrategyTransition(strategy_it->second, target_level);
+    }
+
     // Collect active strategies
     std::vector<InterventionStrategy> active_strategies;
     for (const auto& limit : limits) {
         auto it = strategies_.find(limit.type);
-        if (it != strategies_.end() && it->second.current_level != InterventionLevel::NONE) {
+        if (it != strategies_.end() &&
+            (it->second.current_level != InterventionLevel::NONE ||
+             it->second.target_level != InterventionLevel::NONE)) {
             active_strategies.push_back(it->second);
 
             // Track maximum intervention level
-            if (it->second.current_level > result.max_intervention_level) {
-                result.max_intervention_level = it->second.current_level;
+            const InterventionLevel effective_level =
+                it->second.current_level != InterventionLevel::NONE
+                    ? it->second.current_level
+                    : it->second.target_level;
+            if (effective_level > result.max_intervention_level) {
+                result.max_intervention_level = effective_level;
             }
 
             // Track limits being enforced
@@ -189,11 +205,18 @@ InterventionCommand FEPInterventionLogic::applyIntervention(const ControlCommand
         result.total_intervention_authority = total_authority;
     }
 
-    // Apply control smoothing
+    const bool control_modification_requested =
+        std::abs(result.modified.elevator - commands.elevator) > 1.0e-12 ||
+        std::abs(result.modified.aileron - commands.aileron) > 1.0e-12 ||
+        std::abs(result.modified.rudder - commands.rudder) > 1.0e-12;
+
     auto now = std::chrono::steady_clock::now();
     auto dt = std::chrono::duration<double>(now - previous_time_).count();
 
-    if (dt > 0.0 && dt < 1.0) { // Reasonable time step
+    if (!active_strategies.empty() &&
+        control_modification_requested &&
+        dt > 0.0 && dt < 1.0 &&
+        result.max_intervention_level != InterventionLevel::FULL_OVERRIDE) { // Reasonable time step
         // Smooth elevator
         double elevator_rate_limit = 0.2; // Default rate limit
         if (!result.limits_enforced.empty()) {
@@ -244,8 +267,24 @@ InterventionCommand FEPInterventionLogic::applyIntervention(const ControlCommand
 
 InterventionLevel FEPInterventionLogic::calculateInterventionLevel(const EnvelopeLimit& limit,
                                                                  const AircraftState& state) {
-    // No intervention if limit not approached
     if (!limit.approaching && !limit.exceeding) {
+        const auto strategy_it = strategies_.find(limit.type);
+        if (strategy_it != strategies_.end() &&
+            strategy_it->second.predictive_enabled &&
+            strategy_it->second.prediction_horizon_sec > 0.0) {
+            const double predicted_value = predictFutureValue(
+                state, strategy_it->second.prediction_horizon_sec, limit.type);
+            const bool will_exceed =
+                limit.type == LimitType::MIN_SPEED ||
+                limit.type == LimitType::MIN_AOA ||
+                limit.type == LimitType::MIN_LOAD_FACTOR ||
+                limit.type == LimitType::MAX_PITCH_DOWN
+                    ? predicted_value < limit.hard_limit
+                    : predicted_value > limit.hard_limit;
+            if (will_exceed) {
+                return InterventionLevel::ADVISORY;
+            }
+        }
         return InterventionLevel::NONE;
     }
 
@@ -261,10 +300,10 @@ InterventionLevel FEPInterventionLogic::calculateInterventionLevel(const Envelop
     if (limit.exceeding) {
         // Hard limit exceeded - full override
         return InterventionLevel::FULL_OVERRIDE;
-    } else if (limit_margin > 0.8) {
+    } else if (limit_margin >= 0.8) {
         // Very close to hard limit
         return InterventionLevel::HARD_LIMIT;
-    } else if (limit_margin > 0.5) {
+    } else if (limit_margin >= 0.5) {
         // Approaching hard limit
         return InterventionLevel::SOFT_LIMIT;
     } else if (limit.approaching) {
@@ -280,15 +319,18 @@ void FEPInterventionLogic::applyGraduatedLimiting(ControlCommands& commands,
                                                  const EnvelopeLimit& limit,
                                                  const AircraftState& state) {
     // Calculate intervention authority based on level and transition
-    double authority = calculateControlAuthority(strategy.current_level,
-                                               strategy.transition_progress);
+    double authority = strategy.intervention_authority;
 
     // Apply limit-specific intervention
     switch (limit.type) {
         case LimitType::MAX_SPEED:
         case LimitType::MIN_SPEED: {
             // Speed protection via pitch control
-            double speed_error = limit.current_value - limit.hard_limit;
+            const double speed_reference =
+                limit.type == LimitType::MAX_SPEED
+                    ? (limit.current_value > limit.hard_limit ? limit.hard_limit : limit.soft_limit)
+                    : (limit.current_value < limit.hard_limit ? limit.hard_limit : limit.soft_limit);
+            double speed_error = limit.current_value - speed_reference;
             double pitch_correction = 0.0;
 
             if (limit.type == LimitType::MAX_SPEED && speed_error > 0) {
@@ -314,7 +356,7 @@ void FEPInterventionLogic::applyGraduatedLimiting(ControlCommands& commands,
         case LimitType::MAX_AOA:
         case LimitType::MIN_AOA: {
             // AoA protection via pitch control
-            double aoa_error = limit.current_value - limit.hard_limit;
+            double aoa_error = limit.current_value - limit.soft_limit;
             double pitch_correction = 0.0;
 
             if (limit.type == LimitType::MAX_AOA && aoa_error > 0) {
@@ -329,23 +371,51 @@ void FEPInterventionLogic::applyGraduatedLimiting(ControlCommands& commands,
             double safety_boost = 1.2;
             double boosted_authority = std::min(1.0, authority * safety_boost);
 
-            double limited_elevator = commands.elevator * (1.0 - boosted_authority) +
-                                    pitch_correction * boosted_authority;
+            if (pitch_correction != 0.0) {
+                double limited_elevator = commands.elevator * (1.0 - boosted_authority) +
+                                        pitch_correction * boosted_authority;
 
-            commands.elevator = std::max(-1.0, std::min(1.0, limited_elevator));
+                if (limit.type == LimitType::MAX_AOA && commands.elevator >= 0.0) {
+                    limited_elevator = commands.elevator;
+                }
+
+                commands.elevator = std::max(-1.0, std::min(1.0, limited_elevator));
+            }
             break;
         }
 
         case LimitType::MAX_BANK_ANGLE: {
             // Bank angle protection
-            double bank_error = std::abs(state.attitude.roll) - limit.hard_limit;
+            const double bank_angle = std::abs(state.attitude.roll);
+            const double transition_span = std::max(0.001, limit.hard_limit - limit.soft_limit);
+            double bank_error = bank_angle - limit.soft_limit;
             if (bank_error > 0) {
                 int bank_sign = (state.attitude.roll > 0) ? 1 : -1;
-                double aileron_correction = -bank_sign * std::min(0.8, bank_error / 30.0);
+                const double bank_protection_factor =
+                    std::clamp(bank_error / transition_span, 0.0, 1.0);
+                double aileron_correction = 0.0;
+                if (bank_angle > limit.hard_limit) {
+                    aileron_correction = -bank_sign *
+                        std::min(0.8, (bank_angle - limit.hard_limit) / 30.0);
+                }
 
                 // Apply graduated limiting
-                double limited_aileron = commands.aileron * (1.0 - authority) +
-                                       aileron_correction * authority;
+                double limited_aileron = commands.aileron;
+                const bool pilot_increases_bank =
+                    (bank_sign > 0 && commands.aileron > 0.0) ||
+                    (bank_sign < 0 && commands.aileron < 0.0);
+                if (pilot_increases_bank) {
+                    limited_aileron *= 1.0 - bank_protection_factor * authority;
+                }
+                if (aileron_correction != 0.0) {
+                    limited_aileron = limited_aileron * (1.0 - authority) +
+                                      aileron_correction * authority;
+                }
+
+                if (std::abs(limited_aileron) >= std::abs(commands.aileron) &&
+                    std::abs(commands.aileron) > 0.0) {
+                    limited_aileron = commands.aileron * (1.0 - authority);
+                }
 
                 commands.aileron = std::max(-1.0, std::min(1.0, limited_aileron));
             }
@@ -385,18 +455,24 @@ void FEPInterventionLogic::applyGraduatedLimiting(ControlCommands& commands,
             double elevator_correction = 0.0;
 
             if (limit.type == LimitType::MAX_LOAD_FACTOR) {
-                g_error = state.nz - limit.hard_limit;
+                g_error = state.nz - limit.soft_limit;
                 if (g_error > 0) {
                     elevator_correction = std::min(0.6, g_error / 2.0); // Reduce g
                 }
             } else {
-                g_error = limit.hard_limit - state.nz;
+                g_error = limit.soft_limit - state.nz;
                 if (g_error > 0) {
                     elevator_correction = -std::min(0.6, g_error / 2.0); // Increase g
                 }
             }
 
-            if (elevator_correction != 0.0) {
+            const bool command_can_increase_positive_g =
+                limit.type == LimitType::MAX_LOAD_FACTOR && commands.elevator < 0.0;
+            const bool command_can_increase_negative_g =
+                limit.type == LimitType::MIN_LOAD_FACTOR && commands.elevator > 0.0;
+
+            if (elevator_correction != 0.0 &&
+                (command_can_increase_positive_g || command_can_increase_negative_g)) {
                 double limited_elevator = commands.elevator * (1.0 - authority) +
                                         elevator_correction * authority;
                 commands.elevator = std::max(-1.0, std::min(1.0, limited_elevator));
@@ -417,7 +493,8 @@ void FEPInterventionLogic::applyPredictiveIntervention(ControlCommands& commands
     // Check if predicted value will exceed limit
     bool will_exceed = false;
     if (limit.type == LimitType::MIN_SPEED || limit.type == LimitType::MIN_AOA ||
-        limit.type == LimitType::MIN_LOAD_FACTOR) {
+        limit.type == LimitType::MIN_LOAD_FACTOR ||
+        limit.type == LimitType::MAX_PITCH_DOWN) {
         will_exceed = predicted_value < limit.hard_limit;
     } else {
         will_exceed = predicted_value > limit.hard_limit;
@@ -505,6 +582,13 @@ void FEPInterventionLogic::updateStrategyTransition(InterventionStrategy& strate
         strategy.transition_progress = 0.0;
     }
 
+    if (target_level == InterventionLevel::FULL_OVERRIDE) {
+        strategy.current_level = target_level;
+        strategy.transition_progress = 1.0;
+        strategy.intervention_authority = calculateControlAuthority(target_level, 1.0);
+        return;
+    }
+
     // Update transition progress
     if (strategy.current_level != strategy.target_level) {
         auto now = std::chrono::steady_clock::now();
@@ -516,15 +600,33 @@ void FEPInterventionLogic::updateStrategyTransition(InterventionStrategy& strate
 
         strategy.transition_progress = std::min(1.0, progress);
 
+        if (strategy.current_level == InterventionLevel::NONE &&
+            strategy.target_level != InterventionLevel::NONE) {
+            strategy.transition_progress = std::max(strategy.transition_progress, 0.1);
+        }
+
+        const double current_authority =
+            calculateControlAuthority(strategy.current_level, 1.0);
+        const double target_authority =
+            calculateControlAuthority(strategy.target_level, 1.0);
+
+        if (strategy.target_level == InterventionLevel::NONE) {
+            strategy.intervention_authority =
+                current_authority * (1.0 - strategy.transition_progress);
+        } else if (strategy.current_level == InterventionLevel::NONE) {
+            strategy.intervention_authority =
+                target_authority * strategy.transition_progress;
+        } else {
+            strategy.intervention_authority = current_authority +
+                (target_authority - current_authority) * strategy.transition_progress;
+        }
+
         // Complete transition
         if (strategy.transition_progress >= 1.0) {
             strategy.current_level = strategy.target_level;
             strategy.transition_progress = 1.0;
+            strategy.intervention_authority = target_authority;
         }
-
-        // Update intervention authority
-        strategy.intervention_authority = calculateControlAuthority(
-            strategy.current_level, strategy.transition_progress);
     }
 }
 
@@ -537,7 +639,7 @@ double FEPInterventionLogic::calculateControlAuthority(InterventionLevel level,
             base_authority = 0.0;
             break;
         case InterventionLevel::ADVISORY:
-            base_authority = 0.0; // No control authority, just warnings
+            base_authority = 0.15;
             break;
         case InterventionLevel::SOFT_LIMIT:
             base_authority = 0.3; // 30% FEP authority

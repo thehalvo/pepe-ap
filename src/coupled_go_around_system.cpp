@@ -60,6 +60,9 @@ StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const Senso
     std::lock_guard<std::mutex> lock(status_mutex_);
     
     auto now = std::chrono::steady_clock::now();
+    current_state_ = state;
+    current_sensor_data_ = sensor_data;
+
     if (last_update_time_.time_since_epoch().count() > 0) {
         auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update_time_);
         if (delta.count() < (1000.0 / config_.control_update_rate_hz)) {
@@ -68,8 +71,6 @@ StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const Senso
     }
     
     last_update_time_ = now;
-    current_state_ = state;
-    current_sensor_data_ = sensor_data;
     
     if (!active_) {
         return StatusCode::SUCCESS;
@@ -110,6 +111,7 @@ StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const Senso
     // Compute control outputs
     current_control_commands_ = computeControlCommands(state);
     current_fadec_command_ = computeFADECCommand(state);
+    applyFADECCommand();
     
     // Update performance metrics
     updatePerformanceMetrics(state);
@@ -154,6 +156,11 @@ StatusCode CoupledGoAroundSystem::activateGoAround(bool pilot_initiated) {
     status_.target_thrust_pct = config_.toga_thrust_pct;
     status_.target_pitch_deg = config_.initial_pitch_target_deg;
     status_.target_airspeed_kts = current_state_.airspeed_reference + config_.vref_increment_kts;
+    status_.current_thrust_pct = current_state_.thrust_setting_pct;
+
+    current_fadec_command_ = computeFADECCommand(current_state_);
+    current_control_commands_ = computeControlCommands(current_state_);
+    applyFADECCommand();
     
     // Transition to initiation phase
     transitionToPhase(CoupledGoAroundPhase::INITIATION);
@@ -525,6 +532,15 @@ avionics::systems::FADECCommand CoupledGoAroundSystem::computeFADECCommand(const
     }
     
     return fadec_cmd;
+}
+
+void CoupledGoAroundSystem::applyFADECCommand() {
+    if (!fadec_manager_) {
+        return;
+    }
+
+    fadec_manager_->setAllEnginesMode(current_fadec_command_.requested_mode);
+    fadec_manager_->setSymmetricThrust(current_fadec_command_.thrust_command_percent);
 }
 
 double CoupledGoAroundSystem::computeTargetThrust(const AircraftState& state) {

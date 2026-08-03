@@ -65,40 +65,43 @@ protected:
 private:
     void createSystemComponents() {
         // Create real system components for testing
+        auto& configuration_manager = ap::AircraftConfigurationManager::getInstance();
+        ASSERT_TRUE(configuration_manager.loadConfiguration(ap::AircraftType::GENERIC_NARROW_BODY));
+        const ap::AircraftConfiguration aircraft_config = configuration_manager.getConfiguration();
         fcc_ = std::make_shared<FlightControlComputer>();
-        afd_ = std::make_shared<AutopilotFlightDirector>();
-        fep_ = std::make_shared<FlightEnvelopeProtection>();
-        sps_ = std::make_shared<StallProtectionSystem>();
+        afd_ = std::make_shared<AutopilotFlightDirector>(aircraft_config);
+        fep_ = std::make_shared<StandardFEP>(aircraft_config);
+        sps_ = std::make_shared<StandardSPS>(aircraft_config);
         
         // Initialize components
-        ASSERT_TRUE(fcc_->initialize());
-        ASSERT_TRUE(afd_->initialize());
-        ASSERT_TRUE(fep_->initialize());
-        ASSERT_TRUE(sps_->initialize());
+        ASSERT_EQ(fcc_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(afd_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(fep_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(sps_->initialize(), StatusCode::SUCCESS);
     }
     
     void createMockHardware() {
         // Create redundant air data sensors (DAL A requirement)
-        air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor("normal"));
-        air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor("normal"));
-        air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor("normal"));
+        air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor());
+        air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor());
+        air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor());
         
         // Create redundant inertial sensors
-        inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor("normal"));
-        inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor("normal"));
-        inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor("normal"));
+        inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor());
+        inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor());
+        inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor());
         
         // Initialize all sensors
         for (auto& sensor : air_data_sensors_) {
-            ASSERT_TRUE(sensor->initialize());
+            ASSERT_EQ(sensor->initialize(), StatusCode::SUCCESS);
         }
         for (auto& sensor : inertial_sensors_) {
-            ASSERT_TRUE(sensor->initialize());
+            ASSERT_EQ(sensor->initialize(), StatusCode::SUCCESS);
         }
         
         // Create data fusion manager with sensors
         data_fusion_manager_ = std::make_shared<DataFusionManager>();
-        ASSERT_TRUE(data_fusion_manager_->initialize(air_data_sensors_, inertial_sensors_));
+        ASSERT_EQ(data_fusion_manager_->initialize(), StatusCode::SUCCESS);
     }
     
     void createAircraftModel() {
@@ -316,15 +319,16 @@ TEST_F(HILComprehensiveTest, PerformanceRequirements) {
         config,
         [this]() {
             // Setup: Configure for altitude and heading hold
-            auto current_air = hil_framework_->getCurrentAirData();
-            auto current_inertial = hil_framework_->getCurrentInertialData();
-            
             // Set autopilot targets
             if (afd_) {
-                afd_->set_mode(AutopilotMode::ALT_HOLD);
-                afd_->set_target_altitude(20000.0);
-                afd_->set_mode(AutopilotMode::HDG_SEL);
-                afd_->set_target_heading(90.0);
+                EXPECT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 20000.0),
+                          StatusCode::SUCCESS);
+                EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD),
+                          StatusCode::SUCCESS);
+                EXPECT_EQ(afd_->setModeTarget(AutopilotMode::HEADING_HOLD, 90.0),
+                          StatusCode::SUCCESS);
+                EXPECT_EQ(afd_->engageMode(AutopilotMode::HEADING_HOLD),
+                          StatusCode::SUCCESS);
             }
         },
         []() {

@@ -16,6 +16,7 @@ BayesianStallConfidenceModel::BayesianStallConfidenceModel(
       hyperparams_(hyperparams),
       initialized_(false),
       learning_enabled_(true),
+      state_estimate_valid_(false),
       last_update_time_(std::chrono::steady_clock::now()),
       dt_(0.02),  // 50 Hz default
       rng_(std::random_device{}()),
@@ -45,6 +46,7 @@ StatusCode BayesianStallConfidenceModel::initialize() {
     computeStateEstimates();
 
     initialized_ = true;
+    state_estimate_valid_ = false;
     last_update_time_ = std::chrono::steady_clock::now();
 
     AP_LOG_INFO(Subsystem::STALL_PROTECTION,
@@ -64,7 +66,7 @@ void BayesianStallConfidenceModel::initializeParticles() {
         particle.aoa = learned_stall_aoa_mean_ / 2.0 +
                        std::sqrt(learned_stall_aoa_variance_) * normal_dist_(rng_) * 0.5;
         particle.aoa_rate = normal_dist_(rng_) * 0.5;
-        particle.airspeed = learned_stall_speed_mean_ * 1.5 +
+        particle.airspeed = learned_stall_speed_mean_ +
                             std::sqrt(learned_stall_speed_variance_) * normal_dist_(rng_);
         particle.airspeed_rate = normal_dist_(rng_) * 0.5;
         particle.pitch_rate = normal_dist_(rng_) * 0.5;
@@ -104,6 +106,37 @@ StatusCode BayesianStallConfidenceModel::updateWithUncertainty(
     }
 
     current_sensor_uncertainty_ = sensor_params;
+
+    if (!state_estimate_valid_) {
+        const auto [expected_stall_aoa, expected_stall_speed] = computeStallParameters(state);
+        const double aoa_noise = std::sqrt(std::max(0.0, sensor_params.aoa_measurement_variance));
+        const double airspeed_noise = std::sqrt(std::max(0.0, sensor_params.airspeed_measurement_variance));
+        const double pitch_rate_noise = std::sqrt(std::max(0.0, sensor_params.pitch_rate_variance));
+        const double measured_aoa_rate = std::abs(state.aoa_rate_deg_per_sec) > 1.0e-9
+            ? state.aoa_rate_deg_per_sec
+            : state.pitch_rate;
+
+        for (auto& particle : particles_) {
+            particle.aoa = state.angle_of_attack + aoa_noise * normal_dist_(rng_);
+            particle.aoa_rate = measured_aoa_rate +
+                                std::sqrt(std::max(0.0, hyperparams_.process_noise_rate)) *
+                                normal_dist_(rng_);
+            particle.airspeed = state.airspeed + airspeed_noise * normal_dist_(rng_);
+            particle.airspeed_rate = 0.0;
+            particle.pitch_rate = state.pitch_rate + pitch_rate_noise * normal_dist_(rng_);
+            particle.stall_aoa = expected_stall_aoa +
+                                 std::sqrt(std::max(0.0, learned_stall_aoa_variance_)) *
+                                 normal_dist_(rng_);
+            particle.stall_speed = expected_stall_speed +
+                                   std::sqrt(std::max(0.0, learned_stall_speed_variance_)) *
+                                   normal_dist_(rng_);
+            particle.aoa = std::clamp(particle.aoa, -10.0, 30.0);
+            particle.airspeed = std::max(particle.airspeed, 50.0);
+            particle.stall_aoa = std::clamp(particle.stall_aoa, 8.0, 25.0);
+            particle.stall_speed = std::clamp(particle.stall_speed, 60.0, 200.0);
+        }
+        state_estimate_valid_ = true;
+    }
 
     propagateParticles(state, dt_);
     updateParticleWeights(state, sensor_params);
@@ -236,7 +269,7 @@ double BayesianStallConfidenceModel::computeEffectiveSampleSize() const {
     }
 
     if (sum_weights_squared > 0.0) {
-        return 1.0 / sum_weights_squared;
+        return std::min(static_cast<double>(particles_.size()), 1.0 / sum_weights_squared);
     }
     return 0.0;
 }
@@ -282,6 +315,18 @@ void BayesianStallConfidenceModel::addProcessNoise() {
 
 void BayesianStallConfidenceModel::computeStateEstimates() {
     current_state_ = BayesianStallState();
+    current_state_.aoa_mean = 0.0;
+    current_state_.aoa_variance = 0.0;
+    current_state_.aoa_rate_mean = 0.0;
+    current_state_.aoa_rate_variance = 0.0;
+    current_state_.airspeed_mean = 0.0;
+    current_state_.airspeed_variance = 0.0;
+    current_state_.airspeed_rate_mean = 0.0;
+    current_state_.airspeed_rate_variance = 0.0;
+    current_state_.stall_aoa_mean = 0.0;
+    current_state_.stall_aoa_variance = 0.0;
+    current_state_.stall_speed_mean = 0.0;
+    current_state_.stall_speed_variance = 0.0;
     current_state_.timestamp = std::chrono::steady_clock::now();
 
     for (const auto& particle : particles_) {
@@ -356,7 +401,9 @@ void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_se
     double dt_sim = 0.1;
     int max_steps = static_cast<int>(horizon_sec / dt_sim);
 
-    double turbulence_noise = flight_condition_prior_.turbulence_intensity * 2.0;
+    double turbulence_noise = flight_condition_prior_.turbulence_intensity *
+                              std::sqrt(std::max(0.0, flight_condition_prior_.turbulence_variance_factor)) *
+                              2.0;
 
     for (int sample = 0; sample < hyperparams_.monte_carlo_samples; ++sample) {
         int particle_idx = static_cast<int>(uniform_dist_(rng_) * particles_.size());
@@ -364,7 +411,11 @@ void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_se
 
         StallStateParticle sim_particle = particles_[particle_idx];
 
-        margin_samples.push_back(sim_particle.stall_aoa - sim_particle.aoa);
+        double initial_margin = sim_particle.stall_aoa - sim_particle.aoa;
+        if (turbulence_noise > 0.0) {
+            initial_margin += turbulence_noise * normal_dist_(rng_);
+        }
+        margin_samples.push_back(initial_margin);
 
         bool stall_occurred = false;
         double time_to_stall = horizon_sec;
@@ -434,8 +485,9 @@ void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_se
             ++warning_count;
         }
     }
-    current_prediction_.warning_activation_probability =
-        static_cast<double>(warning_count) / margin_samples.size();
+    current_prediction_.warning_activation_probability = margin_samples.empty()
+        ? 0.0
+        : static_cast<double>(warning_count) / margin_samples.size();
 
     double protection_threshold = 2.0;
     int protection_count = 0;
@@ -444,8 +496,9 @@ void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_se
             ++protection_count;
         }
     }
-    current_prediction_.protection_activation_probability =
-        static_cast<double>(protection_count) / margin_samples.size();
+    current_prediction_.protection_activation_probability = margin_samples.empty()
+        ? 0.0
+        : static_cast<double>(protection_count) / margin_samples.size();
 
     double ess = computeEffectiveSampleSize();
     double ess_factor = std::min(1.0, ess / (hyperparams_.num_particles * 0.5));
@@ -586,7 +639,10 @@ std::pair<double, double> BayesianStallConfidenceModel::computeStallParameters(
         base_stall_speed *= 1.02;
     }
 
-    double weight_factor = std::sqrt(state.weight_kg / aircraft_config_.mtow_kg);
+    double weight_factor = 1.0;
+    if (state.weight_kg > 0.0 && aircraft_config_.mtow_kg > 0.0) {
+        weight_factor = std::sqrt(state.weight_kg / aircraft_config_.mtow_kg);
+    }
     base_stall_speed *= weight_factor;
 
     if (std::abs(state.attitude.roll) > 5.0) {
@@ -800,6 +856,7 @@ bool BayesianStallConfidenceModel::isLearningEnabled() const {
 void BayesianStallConfidenceModel::resetParticleFilter() {
     std::lock_guard<std::mutex> lock(mutex_);
     initializeParticles();
+    state_estimate_valid_ = false;
     computeStateEstimates();
 }
 

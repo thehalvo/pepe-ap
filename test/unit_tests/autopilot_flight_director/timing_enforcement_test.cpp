@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <chrono>
+#include <numeric>
 #include <thread>
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
@@ -11,11 +12,11 @@ class TimingEnforcementTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Initialize aircraft configuration
-        aircraft_config_.aircraft_type = "Test Aircraft";
-        aircraft_config_.max_roll_angle = 30.0;
-        aircraft_config_.max_pitch_angle = 20.0;
-        aircraft_config_.max_yaw_rate = 10.0;
-        
+        aircraft_config_.name = "Test Aircraft";
+        aircraft_config_.envelope_limits.max_bank_angle_deg = {30.0, 35.0};
+        aircraft_config_.envelope_limits.max_pitch_up_deg = {20.0, 25.0};
+        aircraft_config_.control_law_params.max_yaw_rate_deg_s = 10.0;
+
         // Create autopilot flight director
         afd_ = std::make_unique<AutopilotFlightDirector>(aircraft_config_);
         ASSERT_EQ(afd_->initialize(), StatusCode::OK);

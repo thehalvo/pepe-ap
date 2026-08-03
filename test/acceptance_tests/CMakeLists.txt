@@ -33,8 +33,8 @@ target_link_libraries(autopilot_acceptance_tests
     certification_test_lib
     hil_test_framework_lib
     comprehensive_fault_injection_lib
-    ${GTEST_LIBRARIES}
-    ${GMOCK_LIBRARIES}
+    gtest
+    gmock
     pthread
 )
 

@@ -11,17 +11,14 @@ protected:
     void SetUp() override {
         // Create test aircraft configuration
         config_.mtow_lbs = 180000.0;
-        config_.mzfw_lbs = 150000.0;
-        config_.mlw_lbs = 165000.0;
-        config_.mac_feet = 25.0;
+        config_.mean_aerodynamic_chord_m = 7.62;
         config_.num_engines = 2;
-        config_.aircraft_type = "Test Aircraft";
+        config_.name = "Test Aircraft";
 
         // Set stall parameters
         config_.stall_params.base_stall_aoa_deg = 14.0;
         config_.stall_params.warning_margin_deg = 3.0;
         config_.stall_params.protection_margin_deg = 2.0;
-        config_.stall_params.pusher_margin_deg = 1.0;
 
         // Create calibration system
         calibration_ = createForceCalibration(config_);

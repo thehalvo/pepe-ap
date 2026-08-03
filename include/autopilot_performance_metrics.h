@@ -151,7 +151,7 @@ private:
 
     // Current metrics
     mutable std::mutex metricsMutex_;
-    SystemPerformanceProfile currentProfile_;
+    SystemPerformanceProfile currentProfile_{};
     
     // Historical data for analysis
     std::vector<FCCPerformanceData> fccHistory_;

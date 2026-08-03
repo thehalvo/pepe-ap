@@ -118,7 +118,9 @@ StatusCode ModeAnnunciationManager::requestModeAnnunciation(AutopilotMode mode, 
     auto current_time = std::chrono::steady_clock::now();
     
     // Check if this is a state change that requires annunciation update
-    bool state_changed = (annunciation.active != active) || (annunciation.armed != armed);
+    const bool was_active = annunciation.active;
+    const bool was_armed = annunciation.armed;
+    const bool state_changed = (was_active != active) || (was_armed != armed);
     
     if (state_changed) {
         // Update state
@@ -160,9 +162,9 @@ StatusCode ModeAnnunciationManager::requestModeAnnunciation(AutopilotMode mode, 
         }
         
         // Set activation or deactivation time
-        if (active && !annunciation.active) {
+        if (active && !was_active) {
             annunciation.activation_time = current_time;
-        } else if (!active && annunciation.active) {
+        } else if (!active && was_active) {
             annunciation.deactivation_time = current_time;
         }
         
@@ -191,7 +193,8 @@ std::vector<ModeAnnunciation> ModeAnnunciationManager::getActiveAnnunciations() 
     std::vector<ModeAnnunciation> active_annunciations;
     
     for (const auto& pair : mode_annunciations_) {
-        if (pair.second.active || pair.second.armed || pair.second.annunciation_pending) {
+        if (pair.first != AutopilotMode::NONE &&
+            (pair.second.active || pair.second.armed)) {
             active_annunciations.push_back(pair.second);
         }
     }
@@ -354,6 +357,16 @@ std::vector<std::string> ModeAnnunciationManager::getTimingViolationReport() con
 
 void ModeAnnunciationManager::initializeDefaultConfigurations() {
     // Note: No mutex lock here as this is called from methods that already have the lock
+
+    mode_configs_[AutopilotMode::NONE] = {
+        AutopilotMode::NONE,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(500),
+        false,
+        "AUTOPILOT OFF",
+        "Autopilot Disconnected"
+    };
     
     // Configure ALTITUDE_HOLD mode annunciation
     mode_configs_[AutopilotMode::ALTITUDE_HOLD] = {
@@ -376,6 +389,36 @@ void ModeAnnunciationManager::initializeDefaultConfigurations() {
         "HDG HOLD",
         "Heading Hold Engaged"
     };
+
+    mode_configs_[AutopilotMode::LNAV] = {
+        AutopilotMode::LNAV,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "LNAV",
+        "LNAV Engaged"
+    };
+
+    mode_configs_[AutopilotMode::VNAV] = {
+        AutopilotMode::VNAV,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "VNAV",
+        "VNAV Engaged"
+    };
+
+    mode_configs_[AutopilotMode::LNAV_VNAV] = {
+        AutopilotMode::LNAV_VNAV,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "LNAV VNAV",
+        "LNAV VNAV Engaged"
+    };
     
     // Configure APPROACH mode annunciation (higher priority)
     mode_configs_[AutopilotMode::APPROACH] = {
@@ -386,6 +429,66 @@ void ModeAnnunciationManager::initializeDefaultConfigurations() {
         true,   // Requires pilot acknowledgment
         "APPROACH",
         "Approach Mode Active"
+    };
+
+    mode_configs_[AutopilotMode::APPROACH_LNAV] = {
+        AutopilotMode::APPROACH_LNAV,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::CAUTION,
+        std::chrono::milliseconds(200),
+        true,
+        "APP LNAV",
+        "Approach LNAV Active"
+    };
+
+    mode_configs_[AutopilotMode::APPROACH_VNAV] = {
+        AutopilotMode::APPROACH_VNAV,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::CAUTION,
+        std::chrono::milliseconds(200),
+        true,
+        "APP VNAV",
+        "Approach VNAV Active"
+    };
+
+    mode_configs_[AutopilotMode::AUTOLAND] = {
+        AutopilotMode::AUTOLAND,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::CAUTION,
+        std::chrono::milliseconds(200),
+        true,
+        "AUTOLAND",
+        "Autoland Active"
+    };
+
+    mode_configs_[AutopilotMode::LANDING] = {
+        AutopilotMode::LANDING,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::CAUTION,
+        std::chrono::milliseconds(200),
+        true,
+        "LANDING",
+        "Landing Active"
+    };
+
+    mode_configs_[AutopilotMode::ROLLOUT] = {
+        AutopilotMode::ROLLOUT,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "ROLLOUT",
+        "Rollout Active"
+    };
+
+    mode_configs_[AutopilotMode::EMERGENCY_DESCENT] = {
+        AutopilotMode::EMERGENCY_DESCENT,
+        AnnunciationType::AURAL_ALERT,
+        AnnunciationPriority::CRITICAL,
+        std::chrono::milliseconds(100),
+        true,
+        "EMERGENCY DESCENT",
+        "Emergency Descent Active"
     };
     
     // Configure GO_AROUND mode annunciation (critical priority)
@@ -420,6 +523,76 @@ void ModeAnnunciationManager::initializeDefaultConfigurations() {
         "DESCENT",
         "Descent Mode Active"
     };
+
+    mode_configs_[AutopilotMode::WINDSHEAR_ESCAPE] = {
+        AutopilotMode::WINDSHEAR_ESCAPE,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::CRITICAL,
+        std::chrono::milliseconds(100),
+        true,
+        "WINDSHEAR ESC",
+        "Windshear Escape Active"
+    };
+
+    mode_configs_[AutopilotMode::VERTICAL_SPEED] = {
+        AutopilotMode::VERTICAL_SPEED,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "V S",
+        "Vertical Speed Engaged"
+    };
+
+    mode_configs_[AutopilotMode::FLIGHT_LEVEL_CHANGE] = {
+        AutopilotMode::FLIGHT_LEVEL_CHANGE,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "F L C",
+        "Flight Level Change Engaged"
+    };
+
+    mode_configs_[AutopilotMode::NAVIGATION] = {
+        AutopilotMode::NAVIGATION,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "NAV",
+        "Navigation Engaged"
+    };
+
+    mode_configs_[AutopilotMode::FPA] = {
+        AutopilotMode::FPA,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "FPA",
+        "Flight Path Angle Engaged"
+    };
+
+    mode_configs_[AutopilotMode::IAS_MACH_HOLD] = {
+        AutopilotMode::IAS_MACH_HOLD,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "IAS MACH",
+        "Indicated Airspeed Mach Hold Engaged"
+    };
+
+    mode_configs_[AutopilotMode::SPEED] = {
+        AutopilotMode::SPEED,
+        AnnunciationType::VISUAL_DISPLAY,
+        AnnunciationPriority::STATUS,
+        std::chrono::milliseconds(300),
+        false,
+        "SPEED",
+        "Speed Hold Engaged"
+    };
 }
 
 StatusCode ModeAnnunciationManager::processPendingUpdates() {
@@ -439,9 +612,9 @@ StatusCode ModeAnnunciationManager::processPendingUpdates() {
             // Get the maximum allowed time for this annunciation priority
             auto max_time = getPriorityTimeout(annunciation.priority);
             
-            // Check if we need to update the display
-            if (time_since_request >= std::chrono::milliseconds(10)) {  // Minimum processing time
-                StatusCode display_result = updateDisplay(annunciation);
+            // Update the display on the first processing cycle. The elapsed time
+            // is measured from the request and validated against the deadline.
+            StatusCode display_result = updateDisplay(annunciation);
                 
                 if (display_result == StatusCode::OK) {
                     // Display update successful
@@ -537,7 +710,6 @@ StatusCode ModeAnnunciationManager::processPendingUpdates() {
                     // Display update failed
                     result = display_result;
                 }
-            }
         }
     }
     
@@ -755,7 +927,7 @@ std::string ModeAnnunciationManager::generateDO178CCertificationReport() const {
     // Add compliance summary
     report << "\nCOMPLIANCE SUMMARY\n";
     report << "------------------\n";
-    bool meets_requirements = meetsDoTimingRequirements();
+    bool meets_requirements = meetsDoTimingRequirementsUnlocked();
     report << "DO-178C Section 2.2 Compliance: " << (meets_requirements ? "PASS" : "FAIL") << "\n";
 
     if (!meets_requirements) {
@@ -777,6 +949,11 @@ std::string ModeAnnunciationManager::generateDO178CCertificationReport() const {
 
 bool ModeAnnunciationManager::meetsDoTimingRequirements() const {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return meetsDoTimingRequirementsUnlocked();
+}
+
+bool ModeAnnunciationManager::meetsDoTimingRequirementsUnlocked() const {
 
     if (!timing_validator_) {
         return false;  // Cannot meet requirements without validator

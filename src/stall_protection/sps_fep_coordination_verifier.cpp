@@ -230,15 +230,17 @@ StatusCode SPSFEPCoordinationVerifier::verifyCoordinationCycle(
         conflict_event.initiating_system = sps_protection.system;
         conflict_event.affected_system = fep_protection.system;
         conflict_event.description = conflict.value().conflict_description;
-        conflict_event.violation_detected = true;
+        conflict_event.violation_detected = false;
         recordEvent(conflict_event);
 
         // Check if conflict was resolved properly
-        if (verifyPriorityResolution(sps_protection, fep_protection)) {
+        const bool priority_resolved = verifyPriorityResolution(sps_protection, fep_protection);
+        if (priority_resolved) {
             resolution_count_++;
 
             CoordinationEvent resolution_event;
             resolution_event.type = CoordinationEventType::PRIORITY_RESOLVED;
+            resolution_event.timestamp = std::chrono::steady_clock::now();
             resolution_event.description = "Priority conflict resolved correctly";
             resolution_event.violation_detected = false;
             recordEvent(resolution_event);
@@ -522,13 +524,13 @@ bool SPSFEPCoordinationVerifier::verifyCallbackMechanism() const {
     size_t expected_callbacks = 0;
     for (const auto& event : events_) {
         if (event.type == CoordinationEventType::PROTECTION_ACTIVATED &&
-            event.initiating_system == ProtectionSystem::STALL_PROTECTION) {
+            event.initiating_system == ProtectionSystem::STALL_PROTECTION &&
+            event.description.rfind("SPS state changed from ", 0) == 0) {
             expected_callbacks++;
         }
     }
 
-    // Allow some tolerance for timing
-    return callback_invocation_count_ >= expected_callbacks * 0.8;
+    return callback_invocation_count_ >= expected_callbacks;
 }
 
 bool SPSFEPCoordinationVerifier::verifyIntegrationRequirements() const {

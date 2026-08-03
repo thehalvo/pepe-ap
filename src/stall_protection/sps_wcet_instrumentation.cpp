@@ -575,6 +575,10 @@ SPSWorstCaseMetrics SPSWCETInstrumentation::getWorstCaseMetrics() const {
 SPSWCETStatistics SPSWCETInstrumentation::getStatistics() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return getStatisticsUnlocked();
+}
+
+SPSWCETStatistics SPSWCETInstrumentation::getStatisticsUnlocked() const {
     SPSWCETStatistics stats = {};
     stats.total_update_cycles = total_cycles_;
     stats.total_violations = total_violations_;
@@ -626,7 +630,7 @@ SPSWCETAnalysis SPSWCETInstrumentation::performAnalysis() const {
     SPSWCETAnalysis analysis;
     analysis.analysis_timestamp = std::chrono::system_clock::now();
     analysis.worst_case_metrics = worst_case_metrics_;
-    analysis.statistics = getStatistics();
+    analysis.statistics = getStatisticsUnlocked();
     analysis.all_requirements_met = (total_violations_ == 0);
 
     // Analyze trends

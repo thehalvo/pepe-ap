@@ -123,7 +123,7 @@ TEST_F(SmoothControlLawHandoverValidatorTest, StartHandoverTest) {
         AutopilotMode::DESCENT,
         baseline_attitude);
 
-    EXPECT_EQ(result, StatusCode::ERROR_ALREADY_IN_PROGRESS);
+    EXPECT_EQ(result, StatusCode::ERROR_INVALID_STATE);
 }
 
 TEST_F(SmoothControlLawHandoverValidatorTest, SmoothTransitionWithinLimitsTest) {
@@ -276,7 +276,7 @@ TEST_F(SmoothControlLawHandoverValidatorTest, TimeoutTest) {
 
     // Any update should trigger timeout
     StatusCode result = validator->updateAttitude(baseline_attitude);
-    EXPECT_EQ(result, StatusCode::TIMEOUT);
+    EXPECT_EQ(result, StatusCode::ERROR_TIMEOUT);
 }
 
 TEST_F(SmoothControlLawHandoverValidatorTest, AbortHandoverTest) {

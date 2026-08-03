@@ -213,8 +213,6 @@ TEST_F(MCPFaultHandlerTest, ButtonOperationalAfterRecovery) {
 
 TEST_F(MCPFaultHandlerTest, CommunicationMessageProcessing) {
     uint8_t test_data[] = {0x01, 0x02, 0x03, 0x04};
-    uint32_t calculated_crc = 0;
-
     // First call with incorrect CRC will fail
     bool valid = fault_handler_->processReceivedMessage(test_data, sizeof(test_data), 0x12345678);
 
@@ -226,7 +224,7 @@ TEST_F(MCPFaultHandlerTest, CommunicationMessageProcessing) {
 TEST_F(MCPFaultHandlerTest, CommunicationWatchdogHealthy) {
     // Send a valid message
     uint8_t test_data[] = {0x01};
-    fault_handler_->processReceivedMessage(test_data, 1, 0);
+    fault_handler_->processReceivedMessage(test_data, 1, 0xA505DF1B);
 
     bool watchdog_ok = fault_handler_->updateCommunicationWatchdog();
     EXPECT_TRUE(watchdog_ok);
@@ -253,7 +251,7 @@ TEST_F(MCPFaultHandlerTest, CommunicationHealthCheck) {
 
     // Send a valid message
     uint8_t test_data[] = {0x01};
-    fault_handler_->processReceivedMessage(test_data, 1, 0);
+    fault_handler_->processReceivedMessage(test_data, 1, 0xA505DF1B);
 
     // Should now report link active
     auto status = fault_handler_->getCommunicationStatus();
@@ -621,4 +619,3 @@ TEST_F(MCPFaultHandlerTest, ConcurrentUpdates) {
     // Should complete without crashes
     EXPECT_TRUE(true);
 }
-

@@ -255,7 +255,7 @@ ap::StatusCode ADSBSystemImpl::startTransmission() {
         logCertificationEvent("TX_START_FAILED",
             "Navigation quality insufficient for ADS-B Out transmission");
         system_status_ = ADSBSystemStatus::GPS_NOT_AVAILABLE;
-        return ap::StatusCode::INVALID_STATE;
+        return ap::StatusCode::ERROR_INVALID_STATE;
     }
 
     transmission_active_ = true;
@@ -738,7 +738,7 @@ void ADSBSystemImpl::receptionThreadMain() {
 
 ap::StatusCode ADSBSystemImpl::transmitPositionSquitter() {
     if (!validateOwnStateForTransmission()) {
-        return ap::StatusCode::INVALID_STATE;
+        return ap::StatusCode::ERROR_INVALID_STATE;
     }
 
     ExtendedSquitterMessage message;
@@ -767,7 +767,7 @@ ap::StatusCode ADSBSystemImpl::transmitPositionSquitter() {
 
 ap::StatusCode ADSBSystemImpl::transmitVelocitySquitter() {
     if (!validateOwnStateForTransmission()) {
-        return ap::StatusCode::INVALID_STATE;
+        return ap::StatusCode::ERROR_INVALID_STATE;
     }
 
     ExtendedSquitterMessage message;
@@ -1630,7 +1630,8 @@ ap::StatusCode ADSBMessageCodec::encodeCPRPosition(
     double d_lat = odd_frame ? (360.0 / 59.0) : (360.0 / 60.0);
 
     // Calculate latitude zone
-    double yz = std::floor(CPR_MAX * std::fmod(latitude, d_lat) / d_lat + 0.5);
+    double latitude_remainder = std::fmod(std::fmod(latitude, d_lat) + d_lat, d_lat);
+    double yz = std::floor(CPR_MAX * latitude_remainder / d_lat + 0.5);
     lat_cpr = static_cast<uint32_t>(std::fmod(yz, CPR_MAX));
 
     // Calculate number of longitude zones
@@ -1648,7 +1649,8 @@ ap::StatusCode ADSBMessageCodec::encodeCPRPosition(
     double d_lon = (ni > 0) ? (360.0 / ni) : 360.0;
 
     // Calculate longitude
-    double xz = std::floor(CPR_MAX * std::fmod(longitude, d_lon) / d_lon + 0.5);
+    double normalized_longitude = std::fmod(std::fmod(longitude, 360.0) + 360.0, 360.0);
+    double xz = std::floor(CPR_MAX * std::fmod(normalized_longitude, d_lon) / d_lon + 0.5);
     lon_cpr = static_cast<uint32_t>(std::fmod(xz, CPR_MAX));
 
     return ap::StatusCode::SUCCESS;

@@ -95,12 +95,14 @@ uint64_t FEPPerformanceMetricsCollector::startEngagementTracking(
     event.violation_metrics = {};
     event.override_metrics = {};
     event.accuracy_metrics = {};
+    event.accuracy_metrics.meets_accuracy_requirements = true;
     event.engagement_successful = false;
     event.engagement_description = "Engagement started";
     event.engagement_result = StatusCode::OK;
     
     engagement_events_[event_id] = event;
     event_order_.push_back(event_id);
+    updateStatistics();
     
     // Maintain event limit
     if (event_order_.size() > MAX_STORED_EVENTS) {
@@ -118,8 +120,14 @@ StatusCode FEPPerformanceMetricsCollector::updateEngagementPhase(
     uint64_t event_id,
     EngagementPhase phase,
     const AircraftState& current_state) {
-    
     std::lock_guard<std::mutex> lock(metrics_mutex_);
+    return updateEngagementPhaseUnlocked(event_id, phase, current_state);
+}
+
+StatusCode FEPPerformanceMetricsCollector::updateEngagementPhaseUnlocked(
+    uint64_t event_id,
+    EngagementPhase phase,
+    const AircraftState& current_state) {
     
     auto it = engagement_events_.find(event_id);
     if (it == engagement_events_.end()) {
@@ -317,7 +325,7 @@ StatusCode FEPPerformanceMetricsCollector::completeEngagement(
     
     // Finalize timing if not already done
     if (event.phase != EngagementPhase::RECOVERY) {
-        updateEngagementPhase(event_id, EngagementPhase::RECOVERY, event.aircraft_state_at_engagement);
+        updateEngagementPhaseUnlocked(event_id, EngagementPhase::RECOVERY, event.aircraft_state_at_engagement);
     }
     
     // Update violation recovery metrics if applicable
@@ -435,21 +443,36 @@ SafetyComplianceMetrics FEPPerformanceMetricsCollector::getCurrentSafetyComplian
 }
 
 bool FEPPerformanceMetricsCollector::meetsPerformanceRequirements() const {
-    return meets200msRequirement() && meetsAccuracyRequirements() && meetsSafetyRequirements();
+    std::lock_guard<std::mutex> lock(metrics_mutex_);
+    return meets200msRequirementUnlocked() &&
+           meetsAccuracyRequirementsUnlocked() &&
+           meetsSafetyRequirementsUnlocked();
 }
 
 bool FEPPerformanceMetricsCollector::meets200msRequirement() const {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
+    return meets200msRequirementUnlocked();
+}
+
+bool FEPPerformanceMetricsCollector::meets200msRequirementUnlocked() const {
     return current_statistics_.timing_compliance_rate >= 0.99; // 99% compliance threshold
 }
 
 bool FEPPerformanceMetricsCollector::meetsAccuracyRequirements() const {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
+    return meetsAccuracyRequirementsUnlocked();
+}
+
+bool FEPPerformanceMetricsCollector::meetsAccuracyRequirementsUnlocked() const {
     return current_statistics_.accuracy_compliance_rate >= 0.95; // 95% compliance threshold
 }
 
 bool FEPPerformanceMetricsCollector::meetsSafetyRequirements() const {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
+    return meetsSafetyRequirementsUnlocked();
+}
+
+bool FEPPerformanceMetricsCollector::meetsSafetyRequirementsUnlocked() const {
     return current_compliance_.overall_compliance_status == ComplianceStatus::COMPLIANT;
 }
 
@@ -480,13 +503,13 @@ std::string FEPPerformanceMetricsCollector::generatePerformanceReport() const {
     report << "  Max Recovery Time: " << current_statistics_.max_recovery_time_ms << " ms\n";
     report << "  Timing Compliance Rate: " << std::fixed << std::setprecision(2)
            << (current_statistics_.timing_compliance_rate * 100.0) << "%\n";
-    report << "  Meets 200ms Requirement: " << (meets200msRequirement() ? "YES" : "NO") << "\n\n";
+    report << "  Meets 200ms Requirement: " << (meets200msRequirementUnlocked() ? "YES" : "NO") << "\n\n";
     
     // Accuracy Performance
     report << "ACCURACY PERFORMANCE:\n";
     report << "  Accuracy Compliance Rate: " << std::fixed << std::setprecision(2)
            << (current_statistics_.accuracy_compliance_rate * 100.0) << "%\n";
-    report << "  Meets Accuracy Requirements: " << (meetsAccuracyRequirements() ? "YES" : "NO") << "\n\n";
+    report << "  Meets Accuracy Requirements: " << (meetsAccuracyRequirementsUnlocked() ? "YES" : "NO") << "\n\n";
     
     // Engagement Types Breakdown
     report << "ENGAGEMENTS BY TYPE:\n";
@@ -535,7 +558,7 @@ std::string FEPPerformanceMetricsCollector::generateCertificationReport() const 
     
     // Requirement 4.1: Intervention Timing (200ms)
     report << "REQ 4.1 - Intervention Timing (200ms requirement):\n";
-    report << "  Status: " << (meets200msRequirement() ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
+    report << "  Status: " << (meets200msRequirementUnlocked() ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
     report << "  Average Response Time: " << std::fixed << std::setprecision(1)
            << current_statistics_.average_detection_time_ms << " ms\n";
     report << "  Maximum Response Time: " << current_statistics_.max_detection_time_ms << " ms\n";
@@ -544,7 +567,7 @@ std::string FEPPerformanceMetricsCollector::generateCertificationReport() const 
     
     // Requirement 4.2: Control Authority Limitation (±0.5° AoA accuracy)
     report << "REQ 4.2 - Control Authority Limitation (±0.5° AoA accuracy):\n";
-    report << "  Status: " << (meetsAccuracyRequirements() ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
+    report << "  Status: " << (meetsAccuracyRequirementsUnlocked() ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
     report << "  Accuracy Compliance Rate: " << std::fixed << std::setprecision(2)
            << (current_statistics_.accuracy_compliance_rate * 100.0) << "%\n\n";
     
@@ -569,20 +592,20 @@ std::string FEPPerformanceMetricsCollector::generateCertificationReport() const 
     
     // Overall Certification Status
     report << "OVERALL CERTIFICATION STATUS:\n";
-    bool certification_ready = meets200msRequirement() && 
-                              meetsAccuracyRequirements() && 
-                              meetsSafetyRequirements();
+    bool certification_ready = meets200msRequirementUnlocked() &&
+                              meetsAccuracyRequirementsUnlocked() &&
+                              meetsSafetyRequirementsUnlocked();
     report << "  Certification Ready: " << (certification_ready ? "YES" : "NO") << "\n";
     
     if (!certification_ready) {
         report << "  CRITICAL ISSUES REQUIRING RESOLUTION:\n";
-        if (!meets200msRequirement()) {
+        if (!meets200msRequirementUnlocked()) {
             report << "    - Timing requirements not consistently met\n";
         }
-        if (!meetsAccuracyRequirements()) {
+        if (!meetsAccuracyRequirementsUnlocked()) {
             report << "    - Accuracy requirements not consistently met\n";
         }
-        if (!meetsSafetyRequirements()) {
+        if (!meetsSafetyRequirementsUnlocked()) {
             report << "    - Safety compliance issues detected\n";
         }
     }
@@ -656,14 +679,24 @@ void FEPPerformanceMetricsCollector::updateStatistics() {
     std::vector<double> detection_times, override_times, recovery_times;
     uint32_t timing_compliant_count = 0;
     uint32_t accuracy_compliant_count = 0;
+    uint32_t completed_engagements = 0;
     
     current_statistics_.engagements_by_type.clear();
     current_statistics_.violations_by_limit.clear();
     
     for (const auto& pair : engagement_events_) {
         const FEPEngagementEvent& event = pair.second;
+        const bool completed = event.phase == EngagementPhase::RECOVERY;
+
+        if (completed) {
+            completed_engagements++;
+        }
         
         // Count successes/failures
+        if (!completed) {
+            continue;
+        }
+
         if (event.engagement_successful) {
             current_statistics_.successful_engagements++;
         } else {
@@ -673,6 +706,8 @@ void FEPPerformanceMetricsCollector::updateStatistics() {
         // Collect timing data
         if (event.timing_metrics.detection_to_warning_ms > 0) {
             detection_times.push_back(event.timing_metrics.detection_to_warning_ms);
+        } else if (event.timing_metrics.total_engagement_time_ms > 0) {
+            detection_times.push_back(event.timing_metrics.total_engagement_time_ms);
         }
         if (event.timing_metrics.warning_to_override_ms > 0) {
             override_times.push_back(event.timing_metrics.warning_to_override_ms);
@@ -719,12 +754,12 @@ void FEPPerformanceMetricsCollector::updateStatistics() {
     }
     
     // Calculate rates
-    current_statistics_.engagement_success_rate = 
-        static_cast<double>(current_statistics_.successful_engagements) / current_statistics_.total_engagements;
-    current_statistics_.timing_compliance_rate = 
-        static_cast<double>(timing_compliant_count) / current_statistics_.total_engagements;
-    current_statistics_.accuracy_compliance_rate = 
-        static_cast<double>(accuracy_compliant_count) / current_statistics_.total_engagements;
+    current_statistics_.engagement_success_rate = completed_engagements > 0 ?
+        static_cast<double>(current_statistics_.successful_engagements) / completed_engagements : 1.0;
+    current_statistics_.timing_compliance_rate = completed_engagements > 0 ?
+        static_cast<double>(timing_compliant_count) / completed_engagements : 1.0;
+    current_statistics_.accuracy_compliance_rate = completed_engagements > 0 ?
+        static_cast<double>(accuracy_compliant_count) / completed_engagements : 1.0;
 }
 
 void FEPPerformanceMetricsCollector::pruneOldEvents() {

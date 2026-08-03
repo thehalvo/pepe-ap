@@ -191,7 +191,7 @@ TEST_F(AoAReductionRateTest, ElevatorDeflectionLimits) {
 TEST_F(AoAReductionRateTest, RateEnforcementOnlyWhenPusherActive) {
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
-    state.angle_of_attack = 14.0;  // Near stall but pusher not active
+    state.angle_of_attack = 11.5;  // Warning range but pusher not active
     sps_->update(state);
     
     ASSERT_FALSE(sps_->getStickPusherStatus().active);
@@ -247,8 +247,8 @@ TEST_F(AoAReductionRateTest, TemporalRateEnforcement) {
     
     for (int i = 0; i < 10; i++) {
         sps_->update(state);
-        ControlCommands protected = sps_->protectCommands(commands);
-        elevator_history.push_back(protected.elevator);
+        ControlCommands protected_commands = sps_->protectCommands(commands);
+        elevator_history.push_back(protected_commands.elevator);
         
         // Simulate AoA reduction due to elevator input
         state.angle_of_attack -= 0.2;  // 2°/s over 100ms
@@ -311,7 +311,7 @@ TEST_F(AoAReductionRateTest, SequentialUpdateConsistency) {
     
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
-    state.angle_of_attack = 17.0;
+    state.angle_of_attack = 18.0;
     
     ControlCommands commands;
     commands.elevator = 0.1;
@@ -320,8 +320,8 @@ TEST_F(AoAReductionRateTest, SequentialUpdateConsistency) {
     std::vector<double> enforced_elevators;
     for (int i = 0; i < 5; i++) {
         sps_->update(state);
-        ControlCommands protected = sps_->protectCommands(commands);
-        enforced_elevators.push_back(protected.elevator);
+        ControlCommands protected_commands = sps_->protectCommands(commands);
+        enforced_elevators.push_back(protected_commands.elevator);
     }
     
     // Enforcement should be consistent across updates
@@ -387,13 +387,14 @@ TEST_F(AoAReductionRateTest, MeasuredAoAReductionRateValidation) {
 
         // Update SPS and get protected commands
         sps_->update(state);
-        ControlCommands protected = sps_->protectCommands(commands);
+        ControlCommands protected_commands = sps_->protectCommands(commands);
 
         // Simulate AoA reduction based on elevator deflection
-        // Using simplified aerodynamic model: AoA_rate = elevator * effectiveness * airspeed_factor
+        // Use the normalized command and the full elevator travel in the aerodynamic model
         double airspeed_factor = state.airspeed / 150.0;
-        double elevator_effectiveness = 0.8 * airspeed_factor;
-        double aoa_reduction_rate = protected.elevator * elevator_effectiveness * 2.0; // deg/sec
+        double aoa_factor = std::max(0.3, 1.0 - state.angle_of_attack / 30.0);
+        double aoa_reduction_rate = protected_commands.elevator * 25.0 * 0.8 *
+                                    airspeed_factor * aoa_factor;
 
         // Update AoA for next iteration
         double dt = update_interval_ms / 1000.0; // Convert to seconds
@@ -442,11 +443,13 @@ TEST_F(AoAReductionRateTest, RealTimeAoAReductionTracking) {
 
     for (int i = 0; i < num_updates; i++) {
         sps_->update(state);
-        ControlCommands protected = sps_->protectCommands(commands);
+        ControlCommands protected_commands = sps_->protectCommands(commands);
 
         // Simulate AoA reduction
         double airspeed_factor = state.airspeed / 150.0;
-        double aoa_reduction_rate = protected.elevator * 0.8 * airspeed_factor * 2.5;
+        double aoa_factor = std::max(0.3, 1.0 - state.angle_of_attack / 30.0);
+        double aoa_reduction_rate = protected_commands.elevator * 25.0 * 0.8 *
+                                    airspeed_factor * aoa_factor;
         state.angle_of_attack -= aoa_reduction_rate * 0.05; // 50ms update
 
         measured_rates.push_back(aoa_reduction_rate);
@@ -554,11 +557,13 @@ TEST_F(AoAReductionRateTest, SustainedAoAReductionRate) {
 
     for (int i = 0; i < 30; i++) {
         sps_->update(state);
-        ControlCommands protected = sps_->protectCommands(commands);
+        ControlCommands protected_commands = sps_->protectCommands(commands);
 
         // Simulate AoA reduction
         double airspeed_factor = state.airspeed / 150.0;
-        double aoa_rate = protected.elevator * 0.8 * airspeed_factor * 2.5;
+        double aoa_factor = std::max(0.3, 1.0 - state.angle_of_attack / 30.0);
+        double aoa_rate = protected_commands.elevator * 25.0 * 0.8 *
+                          airspeed_factor * aoa_factor;
         state.angle_of_attack -= aoa_rate * 0.05;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -600,16 +605,18 @@ TEST_F(AoAReductionRateTest, LowAirspeedRateValidation) {
 
     // System should significantly increase elevator at low airspeed
     sps_->update(state);
-    ControlCommands protected = sps_->protectCommands(commands);
+    ControlCommands protected_commands = sps_->protectCommands(commands);
 
-    std::cout << "Low airspeed protected elevator: " << protected.elevator << std::endl;
+    std::cout << "Low airspeed protected elevator: " << protected_commands.elevator << std::endl;
 
     // Expect very high elevator deflection at low airspeed
-    EXPECT_GE(protected.elevator, 0.5) << "Low airspeed requires high elevator authority for 2 deg/sec";
+    EXPECT_GE(protected_commands.elevator, 0.5) << "Low airspeed requires high elevator authority for 2 deg/sec";
 
     // Verify rate can still be achieved
     double airspeed_factor = state.airspeed / 150.0;
-    double expected_rate = protected.elevator * 0.8 * airspeed_factor * 2.5;
+    double aoa_factor = std::max(0.3, 1.0 - state.angle_of_attack / 30.0);
+    double expected_rate = protected_commands.elevator * 25.0 * 0.8 *
+                           airspeed_factor * aoa_factor;
     std::cout << "Expected rate at low airspeed: " << expected_rate << " deg/sec" << std::endl;
 
     // Rate should still approach target even at low airspeed

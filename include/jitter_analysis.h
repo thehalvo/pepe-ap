@@ -165,6 +165,10 @@ public:
      */
     double recordCycleStart(const std::string& loop_name, 
                            const std::chrono::high_resolution_clock::time_point& timestamp);
+
+    double recordCycleStart(const std::string& loop_name,
+                           const std::chrono::high_resolution_clock::time_point& scheduled_timestamp,
+                           const std::chrono::high_resolution_clock::time_point& timestamp);
     
     /**
      * @brief Record actual execution duration

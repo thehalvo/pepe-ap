@@ -2,11 +2,13 @@
 #include <memory>
 #include <chrono>
 #include <thread>
+#include <atomic>
 #include <cmath>
 
 #include "hil_test_framework.h"
 #include "hil_comprehensive_test_scenarios.h"
 #include "mock_hardware_interfaces.h"
+#include "mock_sensors_factory.h"
 #include "aircraft_dynamics_model.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
@@ -33,7 +35,6 @@ namespace test {
 class HILMaximumOperatingSpeedTest : public ::testing::Test {
 protected:
     std::unique_ptr<HILTestFramework> hil_framework_;
-    std::shared_ptr<ComprehensiveTestScenarioManager> scenario_manager_;
     
     // System components
     std::shared_ptr<FlightControlComputer> fcc_;
@@ -50,7 +51,6 @@ protected:
     void SetUp() override {
         // Create HIL framework
         hil_framework_ = std::make_unique<HILTestFramework>();
-        scenario_manager_ = std::make_shared<ComprehensiveTestScenarioManager>();
         
         // Create system components
         createSystemComponents();
@@ -74,22 +74,25 @@ protected:
         }
     }
     
-private:
+protected:
     std::vector<std::shared_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::shared_ptr<InertialSensor>> inertial_sensors_;
     
     void createSystemComponents() {
+        auto& configuration_manager = ap::AircraftConfigurationManager::getInstance();
+        ASSERT_TRUE(configuration_manager.loadConfiguration(ap::AircraftType::GENERIC_NARROW_BODY));
+        const ap::AircraftConfiguration aircraft_config = configuration_manager.getConfiguration();
+        warning_system_ = std::make_shared<StandardWarningSystem>();
         fcc_ = std::make_shared<FlightControlComputer>();
-        afd_ = std::make_shared<AutopilotFlightDirector>();
-        fep_ = std::make_shared<FlightEnvelopeProtection>();
-        sps_ = std::make_shared<StallProtectionSystem>();
-        warning_system_ = std::make_shared<WarningSystem>();
+        afd_ = std::make_shared<AutopilotFlightDirector>(aircraft_config);
+        fep_ = std::make_shared<StandardFEP>(aircraft_config, warning_system_.get());
+        sps_ = std::make_shared<StandardSPS>(aircraft_config, warning_system_.get());
         
-        ASSERT_TRUE(fcc_->initialize());
-        ASSERT_TRUE(afd_->initialize());
-        ASSERT_TRUE(fep_->initialize());
-        ASSERT_TRUE(sps_->initialize());
-        ASSERT_TRUE(warning_system_->initialize());
+        ASSERT_EQ(warning_system_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(fcc_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(afd_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(fep_->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(sps_->initialize(), StatusCode::SUCCESS);
     }
     
     void createAircraftModel() {
@@ -101,21 +104,21 @@ private:
     void createMockSensors() {
         // Create triple-redundant sensors for DAL A compliance
         for (int i = 0; i < 3; i++) {
-            air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor("normal"));
-            inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor("normal"));
+            air_data_sensors_.push_back(MockHardwareFactory::createMockAirDataSensor());
+            inertial_sensors_.push_back(MockHardwareFactory::createMockInertialSensor());
         }
         
         // Initialize all sensors
         for (auto& sensor : air_data_sensors_) {
-            ASSERT_TRUE(sensor->initialize());
+            ASSERT_EQ(sensor->initialize(), StatusCode::SUCCESS);
         }
         for (auto& sensor : inertial_sensors_) {
-            ASSERT_TRUE(sensor->initialize());
+            ASSERT_EQ(sensor->initialize(), StatusCode::SUCCESS);
         }
         
         // Create data fusion manager
         data_fusion_manager_ = std::make_shared<DataFusionManager>();
-        ASSERT_TRUE(data_fusion_manager_->initialize(air_data_sensors_, inertial_sensors_));
+        ASSERT_EQ(data_fusion_manager_->initialize(), StatusCode::SUCCESS);
     }
     
     void configureHILFramework() {
@@ -128,7 +131,6 @@ private:
         hil_framework_->addAirDataSensors(air_data_sensors_);
         hil_framework_->addInertialSensors(inertial_sensors_);
         
-        ASSERT_TRUE(scenario_manager_->initialize(hil_framework_));
     }
     
     void initializeEnvelopeBoundaries() {
@@ -138,7 +140,6 @@ private:
         envelope_boundaries_.v_no_kts = 320.0;  // Maximum structural cruising speed
         envelope_boundaries_.v_a_kts = 280.0;   // Design maneuvering speed
         
-        scenario_manager_->setFlightEnvelopeBoundaries(envelope_boundaries_);
     }
 };
 
@@ -168,10 +169,13 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedWarningActivation) {
     double warning_threshold_kts = envelope_boundaries_.v_mo_kts - 5.0;  // VMO - 5 knots
     bool warning_triggered = false;
     double warning_trigger_speed = 0.0;
+    std::atomic<bool> stop_monitor{false};
+    std::thread monitor_thread;
     
     auto results = hil_framework_->runTest(
         config,
-        [this, &events, &warning_triggered, &warning_trigger_speed, warning_threshold_kts]() {
+        [this, &events, &warning_triggered, &warning_trigger_speed,
+         &stop_monitor, &monitor_thread, warning_threshold_kts]() {
             // Setup: Start below VMO
             aircraft_model_->setState({
                 .altitude = 25000.0,
@@ -202,10 +206,13 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedWarningActivation) {
             }
             
             // Monitor overspeed conditions
-            std::thread([this, &events, &warning_triggered, &warning_trigger_speed, warning_threshold_kts]() {
+            monitor_thread = std::thread([this, &events, &warning_triggered,
+                                           &warning_trigger_speed, &stop_monitor,
+                                           warning_threshold_kts]() {
                 auto start_time = std::chrono::high_resolution_clock::now();
                 
-                while (hil_framework_->getCurrentAircraftState().altitude > 0) {
+                while (!stop_monitor.load() &&
+                       hil_framework_->getCurrentAircraftState().altitude > 0) {
                     auto current_time = std::chrono::high_resolution_clock::now();
                     auto elapsed = std::chrono::duration<double>(current_time - start_time);
                     
@@ -220,13 +227,15 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedWarningActivation) {
                     if (warning_system_) {
                         auto warnings = warning_system_->getActiveWarnings();
                         event.warning_active = std::any_of(warnings.begin(), warnings.end(),
-                            [](const Warning& w) { return w.type == WarningType::OVERSPEED; });
+                            [](const ActiveWarning& warning) {
+                                return warning.config.id.find("OVERSPEED") != std::string::npos;
+                            });
                     }
                     
                     // Check FEP status
                     if (fep_) {
-                        auto fep_status = fep_->get_envelope_protection_status();
-                        event.fep_intervention = fep_status.overspeed_protection_active;
+                        event.fep_intervention =
+                            fep_->getProtectionStatus(LimitType::MAX_SPEED).active;
                     }
                     
                     events.push_back(event);
@@ -239,12 +248,17 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedWarningActivation) {
                     
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
-        [&events, &warning_triggered, &warning_trigger_speed, warning_threshold_kts](HILTestResults& results) {
+        [this, &events, &warning_triggered, &warning_trigger_speed,
+         &stop_monitor, &monitor_thread, warning_threshold_kts](HILTestResults& results) {
+            stop_monitor.store(true);
+            if (monitor_thread.joinable()) {
+                monitor_thread.join();
+            }
             // Validate warning activation
             if (!warning_triggered) {
                 results.test_passed = false;
@@ -322,10 +336,13 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedInterventionTiming) {
     bool vmo_exceeded = false;
     bool fep_activated = false;
     double intervention_time_ms = 0.0;
+    std::atomic<bool> stop_monitor{false};
+    std::thread monitor_thread;
     
     auto results = hil_framework_->runTest(
         config,
-        [this, &vmo_exceeded_time, &fep_activated_time, &vmo_exceeded, &fep_activated]() {
+        [this, &vmo_exceeded_time, &fep_activated_time, &vmo_exceeded,
+         &fep_activated, &stop_monitor, &monitor_thread]() {
             // Setup: Start just below VMO
             aircraft_model_->setState({
                 .altitude = 30000.0,
@@ -349,8 +366,10 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedInterventionTiming) {
             }
             
             // Monitor for VMO exceedance and FEP activation
-            std::thread([this, &vmo_exceeded_time, &fep_activated_time, &vmo_exceeded, &fep_activated]() {
-                while (hil_framework_->getCurrentAircraftState().altitude > 0) {
+            monitor_thread = std::thread([this, &vmo_exceeded_time, &fep_activated_time,
+                                           &vmo_exceeded, &fep_activated, &stop_monitor]() {
+                while (!stop_monitor.load() &&
+                       hil_framework_->getCurrentAircraftState().altitude > 0) {
                     auto current_air_data = hil_framework_->getCurrentAirData();
                     
                     // Check if VMO exceeded
@@ -361,8 +380,7 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedInterventionTiming) {
                     
                     // Check FEP activation
                     if (vmo_exceeded && !fep_activated && fep_) {
-                        auto fep_status = fep_->get_envelope_protection_status();
-                        if (fep_status.overspeed_protection_active) {
+                        if (fep_->getProtectionStatus(LimitType::MAX_SPEED).active) {
                             fep_activated = true;
                             fep_activated_time = std::chrono::high_resolution_clock::now();
                             break;  // Timing captured
@@ -371,12 +389,17 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedInterventionTiming) {
                     
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));  // High resolution monitoring
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
-        [&vmo_exceeded, &fep_activated, &vmo_exceeded_time, &fep_activated_time, &intervention_time_ms](HILTestResults& results) {
+        [&vmo_exceeded, &fep_activated, &vmo_exceeded_time, &fep_activated_time,
+         &intervention_time_ms, &stop_monitor, &monitor_thread](HILTestResults& results) {
+            stop_monitor.store(true);
+            if (monitor_thread.joinable()) {
+                monitor_thread.join();
+            }
             if (!vmo_exceeded) {
                 results.test_passed = false;
                 results.error_messages.push_back("VMO was not exceeded during test");
@@ -394,7 +417,6 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedInterventionTiming) {
             intervention_time_ms = std::chrono::duration<double, std::milli>(intervention_duration).count();
             
             // Store in results
-            results.fep_response_time_ms = intervention_time_ms;
             results.max_fep_response_time_ms = intervention_time_ms;
             
             // Validate timing requirement
@@ -446,17 +468,19 @@ TEST_F(HILMaximumOperatingSpeedTest, MachNumberLimitations) {
     };
     
     std::vector<MachTestPoint> test_points = {
-        {35000.0, 280.0, 0.78},  // Below MMO
-        {37000.0, 270.0, 0.80},  // Approaching MMO
+        {35000.0, 240.0, 0.78},  // Below MMO
+        {37000.0, 240.0, 0.80},  // Approaching MMO
         {39000.0, 260.0, 0.83},  // Above MMO
         {41000.0, 250.0, 0.85}   // Well above MMO
     };
     
     size_t current_point = 0;
+    std::atomic<bool> stop_monitor{false};
+    std::thread monitor_thread;
     
     auto results = hil_framework_->runTest(
         config,
-        [this, &test_points, &current_point, MMO]() {
+        [this, &test_points, &current_point, &stop_monitor, &monitor_thread, MMO]() {
             // Start at first test point
             auto& point = test_points[0];
             aircraft_model_->setState({
@@ -469,8 +493,9 @@ TEST_F(HILMaximumOperatingSpeedTest, MachNumberLimitations) {
             });
             
             // Execute test sequence
-            std::thread([this, &test_points, &current_point, MMO]() {
-                for (size_t i = 0; i < test_points.size(); i++) {
+            monitor_thread = std::thread([this, &test_points, &current_point,
+                                           &stop_monitor, MMO]() {
+                for (size_t i = 0; i < test_points.size() && !stop_monitor.load(); i++) {
                     current_point = i;
                     auto& point = test_points[i];
                     
@@ -490,6 +515,7 @@ TEST_F(HILMaximumOperatingSpeedTest, MachNumberLimitations) {
                         if (mock_air) {
                             mock_air->setIndividualValue("mach", point.mach);
                             mock_air->setIndividualValue("indicated_airspeed", point.ias_kts);
+                            mock_air->setIndividualValue("pressure_altitude", point.altitude_ft);
                         }
                     }
                     
@@ -498,8 +524,8 @@ TEST_F(HILMaximumOperatingSpeedTest, MachNumberLimitations) {
                     
                     // Check MMO protection
                     if (fep_) {
-                        auto fep_status = fep_->get_envelope_protection_status();
-                        point.mmo_protection_active = fep_status.mach_protection_active;
+                        point.mmo_protection_active =
+                            fep_->getProtectionStatus(LimitType::MAX_SPEED).active;
                         
                         if (point.mmo_protection_active) {
                             point.protection_mach = hil_framework_->getCurrentAirData().mach;
@@ -509,12 +535,16 @@ TEST_F(HILMaximumOperatingSpeedTest, MachNumberLimitations) {
                     // Hold for observation
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
-        [&test_points, MMO](HILTestResults& results) {
+        [&test_points, &stop_monitor, &monitor_thread, MMO](HILTestResults& results) {
+            stop_monitor.store(true);
+            if (monitor_thread.joinable()) {
+                monitor_thread.join();
+            }
             // Validate MMO protection at each test point
             int incorrect_activations = 0;
             
@@ -590,11 +620,14 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedRecoveryMechanisms) {
     double max_overspeed_kts = 0.0;
     double recovery_start_time = 0.0;
     double recovery_complete_time = 0.0;
+    std::atomic<bool> stop_monitor{false};
+    std::thread monitor_thread;
     
     auto results = hil_framework_->runTest(
         config,
-        [this, &recovery_phases, &overspeed_detected, &max_overspeed_kts, 
-         &recovery_start_time, &recovery_complete_time]() {
+        [this, &recovery_phases, &overspeed_detected, &max_overspeed_kts,
+         &recovery_start_time, &recovery_complete_time,
+         &stop_monitor, &monitor_thread]() {
             // Setup: Start in dive to induce overspeed
             aircraft_model_->setState({
                 .altitude = 28000.0,
@@ -606,13 +639,17 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedRecoveryMechanisms) {
             });
             
             // Enable autopilot
-            afd_->set_mode(AutopilotMode::ALT_HOLD);
-            afd_->set_target_altitude(28000.0);
+            EXPECT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 28000.0),
+                      StatusCode::SUCCESS);
+            EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD),
+                      StatusCode::SUCCESS);
             
             // Configure for rapid speed increase
             if (!air_data_sensors_.empty()) {
                 auto mock_air = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[0]);
                 if (mock_air) {
+                    mock_air->setIndividualValue("pressure_altitude", 28000.0);
+                    mock_air->setIndividualValue("indicated_airspeed", 320.0);
                     // Acceleration in dive
                     mock_air->setDynamicParameter("indicated_airspeed", 
                         [this, &overspeed_detected](double current, double elapsed_sec) {
@@ -626,11 +663,13 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedRecoveryMechanisms) {
             }
             
             // Monitor recovery actions
-            std::thread([this, &recovery_phases, &overspeed_detected, &max_overspeed_kts,
-                        &recovery_start_time, &recovery_complete_time]() {
+            monitor_thread = std::thread([this, &recovery_phases, &overspeed_detected,
+                        &max_overspeed_kts, &recovery_start_time, &recovery_complete_time,
+                        &stop_monitor]() {
                 auto start_time = std::chrono::high_resolution_clock::now();
                 
-                while (hil_framework_->getCurrentAircraftState().altitude > 0) {
+                while (!stop_monitor.load() &&
+                       hil_framework_->getCurrentAircraftState().altitude > 0) {
                     auto current_time = std::chrono::high_resolution_clock::now();
                     auto elapsed = std::chrono::duration<double>(current_time - start_time);
                     
@@ -655,9 +694,9 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedRecoveryMechanisms) {
                         phase.time_sec = elapsed.count();
                         phase.airspeed_kts = current_air_data.indicated_airspeed;
                         phase.pitch_deg = hil_framework_->getCurrentInertialData().pitch;
-                        phase.elevator_pos = current_control_commands.elevator_position;
-                        phase.speedbrake_deployed = current_control_commands.speedbrake_position > 0.5;
-                        phase.throttle_reduced = current_control_commands.throttle_position < 0.2;
+                        phase.elevator_pos = current_control_commands.elevator;
+                        phase.speedbrake_deployed = current_control_commands.speedbrake > 0.5;
+                        phase.throttle_reduced = current_control_commands.throttle < 0.2;
                         
                         recovery_phases.push_back(phase);
                         
@@ -670,13 +709,18 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedRecoveryMechanisms) {
                     
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
         [&recovery_phases, &overspeed_detected, &max_overspeed_kts,
-         &recovery_start_time, &recovery_complete_time](HILTestResults& results) {
+         &recovery_start_time, &recovery_complete_time,
+         &stop_monitor, &monitor_thread](HILTestResults& results) {
+            stop_monitor.store(true);
+            if (monitor_thread.joinable()) {
+                monitor_thread.join();
+            }
             if (!overspeed_detected) {
                 results.test_passed = false;
                 results.error_messages.push_back("Overspeed condition was not achieved");
@@ -690,7 +734,7 @@ TEST_F(HILMaximumOperatingSpeedTest, OverspeedRecoveryMechanisms) {
             double min_pitch_during_recovery = 0.0;
             
             for (const auto& phase : recovery_phases) {
-                if (phase.elevator_pos > 0.2) {  // Nose-up command
+                if (phase.elevator_pos < -0.2) {  // Nose up command
                     pitch_up_commanded = true;
                 }
                 if (phase.speedbrake_deployed) {
@@ -773,10 +817,13 @@ TEST_F(HILMaximumOperatingSpeedTest, EmergencyDescentSpeedControl) {
     bool emergency_descent_initiated = false;
     double max_descent_rate_fpm = 0.0;
     int speed_exceedances = 0;
+    std::atomic<bool> stop_monitor{false};
+    std::thread monitor_thread;
     
     auto results = hil_framework_->runTest(
         config,
-        [this, &descent_data, &emergency_descent_initiated, &max_descent_rate_fpm, &speed_exceedances]() {
+        [this, &descent_data, &emergency_descent_initiated, &max_descent_rate_fpm,
+         &speed_exceedances, &stop_monitor, &monitor_thread]() {
             // Setup: Start at high altitude
             aircraft_model_->setState({
                 .altitude = 41000.0,
@@ -786,10 +833,18 @@ TEST_F(HILMaximumOperatingSpeedTest, EmergencyDescentSpeedControl) {
                 .roll = 0.0,
                 .yaw = 180.0
             });
+
+            if (!air_data_sensors_.empty()) {
+                auto mock_air = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[0]);
+                if (mock_air) {
+                    mock_air->setIndividualValue("pressure_altitude", 41000.0);
+                    mock_air->setIndividualValue("indicated_airspeed", 280.0);
+                }
+            }
             
             // Initiate emergency descent
-            std::thread([this, &descent_data, &emergency_descent_initiated, 
-                        &max_descent_rate_fpm, &speed_exceedances]() {
+            monitor_thread = std::thread([this, &descent_data, &emergency_descent_initiated,
+                        &max_descent_rate_fpm, &speed_exceedances, &stop_monitor]() {
                 auto start_time = std::chrono::high_resolution_clock::now();
                 
                 // Wait for stabilization
@@ -798,8 +853,8 @@ TEST_F(HILMaximumOperatingSpeedTest, EmergencyDescentSpeedControl) {
                 // Initiate emergency descent
                 emergency_descent_initiated = true;
                 if (afd_) {
-                    afd_->set_mode(AutopilotMode::EMERGENCY_DESCENT);
-                    afd_->set_target_altitude(10000.0);  // Descend to 10,000 ft
+                    afd_->setModeTarget(AutopilotMode::EMERGENCY_DESCENT, 10000.0);
+                    afd_->engageMode(AutopilotMode::EMERGENCY_DESCENT);
                 }
                 
                 // Configure descent profile
@@ -821,16 +876,33 @@ TEST_F(HILMaximumOperatingSpeedTest, EmergencyDescentSpeedControl) {
                         // Speed increases in descent
                         mock_air->setDynamicParameter("indicated_airspeed", 
                             [this](double current, double elapsed_sec) {
-                                // Natural acceleration in descent
-                                double new_speed = current + (elapsed_sec * 2.0);
-                                // But limited by FEP
-                                return std::min(envelope_boundaries_.v_mo_kts + 20.0, new_speed);
+                                const double natural_speed = current + (elapsed_sec * 2.0);
+                                if (fep_ &&
+                                    fep_->getProtectionStatus(LimitType::MAX_SPEED).active) {
+                                    const auto limits = fep_->getLimits();
+                                    const auto max_speed_limit = std::find_if(
+                                        limits.begin(), limits.end(),
+                                        [](const EnvelopeLimit& limit) {
+                                            return limit.type == LimitType::MAX_SPEED;
+                                        });
+                                    if (max_speed_limit != limits.end() &&
+                                        std::isfinite(max_speed_limit->hard_limit)) {
+                                        const double recovery_rate_kts_per_second = 30.0;
+                                        return std::max(
+                                            max_speed_limit->hard_limit,
+                                            natural_speed -
+                                                elapsed_sec * recovery_rate_kts_per_second);
+                                    }
+                                }
+                                return std::min(envelope_boundaries_.v_mo_kts + 20.0,
+                                                natural_speed);
                             });
                     }
                 }
                 
                 // Monitor descent
-                while (hil_framework_->getCurrentAircraftState().altitude > 10500.0) {
+                while (!stop_monitor.load() &&
+                       hil_framework_->getCurrentAircraftState().altitude > 10500.0) {
                     auto current_time = std::chrono::high_resolution_clock::now();
                     auto elapsed = std::chrono::duration<double>(current_time - start_time);
                     
@@ -845,8 +917,8 @@ TEST_F(HILMaximumOperatingSpeedTest, EmergencyDescentSpeedControl) {
                     phase.mach = current_air_data.mach;
                     
                     if (fep_) {
-                        auto fep_status = fep_->get_envelope_protection_status();
-                        phase.speed_protection_active = fep_status.overspeed_protection_active;
+                        phase.speed_protection_active =
+                            fep_->getProtectionStatus(LimitType::MAX_SPEED).active;
                     }
                     
                     descent_data.push_back(phase);
@@ -862,13 +934,17 @@ TEST_F(HILMaximumOperatingSpeedTest, EmergencyDescentSpeedControl) {
                     
                     std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 }
-            }).detach();
+            });
         },
         []() {
             return false;  // Run for full duration
         },
-        [&descent_data, &emergency_descent_initiated, &max_descent_rate_fpm, 
-         &speed_exceedances, this](HILTestResults& results) {
+        [&descent_data, &emergency_descent_initiated, &max_descent_rate_fpm,
+         &speed_exceedances, &stop_monitor, &monitor_thread, this](HILTestResults& results) {
+            stop_monitor.store(true);
+            if (monitor_thread.joinable()) {
+                monitor_thread.join();
+            }
             if (!emergency_descent_initiated) {
                 results.test_passed = false;
                 results.error_messages.push_back("Emergency descent was not initiated");

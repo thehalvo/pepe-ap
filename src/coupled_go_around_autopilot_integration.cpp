@@ -124,7 +124,7 @@ StatusCode CoupledGoAroundAutopilotIntegration::activateCoupledGoAround(bool pil
     }
     
     // Store initial mode
-    initial_autopilot_mode_ = autopilot_->getActiveMode();
+    initial_autopilot_mode_ = autopilot_->getCurrentMode();
     
     // Transition to arming
     transitionState(GoAroundIntegrationState::ARMING);
@@ -164,7 +164,7 @@ bool CoupledGoAroundAutopilotIntegration::isReadyForGoAround() const {
     }
     
     // Check autopilot is in valid mode
-    auto current_mode = autopilot_->getActiveMode();
+    auto current_mode = autopilot_->getCurrentMode();
     if (current_mode != AutopilotMode::APPROACH &&
         current_mode != AutopilotMode::APPROACH_LNAV &&
         current_mode != AutopilotMode::APPROACH_VNAV &&
@@ -362,14 +362,14 @@ ControlCommands CoupledGoAroundAutopilotIntegration::blendCommands(
 
 StatusCode CoupledGoAroundAutopilotIntegration::coordinateAutopilotMode() {
     // Request mode change to GO_AROUND
-    auto status = autopilot_->engageMode(AutopilotMode::GO_AROUND);
+    auto status = autopilot_->requestModeChange(AutopilotMode::GO_AROUND);
     if (status != StatusCode::SUCCESS) {
         return status;
     }
     
     // Verify mode change occurred
     auto start_time = std::chrono::steady_clock::now();
-    while (autopilot_->getActiveMode() != AutopilotMode::GO_AROUND) {
+    while (autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND) {
         auto elapsed = std::chrono::steady_clock::now() - start_time;
         if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() > max_transition_time_) {
             return StatusCode::ERROR_TIMEOUT;

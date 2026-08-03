@@ -33,41 +33,67 @@ using namespace ap;
 // Mock Warning System for testing
 class MockWarningSystem : public WarningSystem {
 public:
+    StatusCode initialize() override { return StatusCode::OK; }
+
     StatusCode registerWarning(const WarningConfig& config) override {
         return StatusCode::OK;
     }
-    
-    StatusCode activateWarning(const std::string& id, 
+
+    StatusCode activateWarning(const std::string& id,
                               const std::unordered_map<std::string, std::string>& context = {}) override {
-        active_warnings_.insert(id);
+        ActiveWarning warning;
+        warning.config.id = id;
+        warning.state = WarningState::ACTIVE;
+        active_warnings_[id] = warning;
         return StatusCode::OK;
     }
-    
+
     StatusCode deactivateWarning(const std::string& id) override {
         active_warnings_.erase(id);
         return StatusCode::OK;
     }
-    
+
+    StatusCode silenceWarning(const std::string& id) override {
+        return StatusCode::OK;
+    }
+
     bool isWarningActive(const std::string& id) const override {
         return active_warnings_.count(id) > 0;
     }
-    
-    std::vector<std::string> getActiveWarnings() const override {
-        return std::vector<std::string>(active_warnings_.begin(), active_warnings_.end());
+
+    std::vector<ActiveWarning> getActiveWarnings() const override {
+        std::vector<ActiveWarning> result;
+        for (const auto& pair : active_warnings_) {
+            result.push_back(pair.second);
+        }
+        return result;
     }
-    
-    StatusCode updateWarningStatus(const std::string& id, const WarningStatus& status) override {
+
+    StatusCode update(double dt) override { return StatusCode::OK; }
+
+    int registerWarningCallback(WarningCallback callback, WarningPriority min_priority = WarningPriority::MEDIUM) override {
+        return 0;
+    }
+
+    bool unregisterWarningCallback(int callback_id) override { return true; }
+
+    StatusCode selfTest() override { return StatusCode::OK; }
+
+    bool isTimingCompliant() const override { return true; }
+
+    std::vector<WarningTimingMetrics> getTimingMetrics() const override {
+        return {};
+    }
+
+    StatusCode updateCoordination() override { return StatusCode::OK; }
+
+    StatusCode registerCoordinationSystem(const std::string& system_id,
+                                         std::function<void(const std::string&, bool)> callback) override {
         return StatusCode::OK;
-    }
-    
-    WarningStatus getWarningStatus(const std::string& id) const override {
-        WarningStatus status;
-        status.active = isWarningActive(id);
-        return status;
     }
 
 private:
-    std::set<std::string> active_warnings_;
+    std::unordered_map<std::string, ActiveWarning> active_warnings_;
 };
 
 // Create test aircraft configuration
@@ -99,10 +125,9 @@ protected:
         state_.airspeed = 120.0;
         state_.altitude = 5000.0;
         state_.angle_of_attack = 8.0;  // Well below stall
-        state_.pitch_angle = 5.0;
-        state_.roll_angle = 0.0;
-        state_.load_factor = 1.0;
-        state_.timestamp = std::chrono::steady_clock::now();
+        state_.attitude.pitch = 5.0;
+        state_.attitude.roll = 0.0;
+        state_.load_factor_g = 1.0;
     }
     
     AircraftConfiguration config_;
@@ -321,8 +346,7 @@ TEST_F(MCDCStallProtectionComprehensiveTest, PredictiveStallShakerLogic_MCDC) {
     // Simulate approaching stall with high confidence prediction
     for (int i = 0; i < 5; ++i) {
         test_state.angle_of_attack += 0.4;  // Gradual increase
-        test_state.timestamp = std::chrono::steady_clock::now() + 
-                              std::chrono::milliseconds(i * 100);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         ASSERT_EQ(sps_->update(test_state), StatusCode::OK);
     }
     
@@ -372,8 +396,8 @@ TEST_F(MCDCStallProtectionComprehensiveTest, ProtectionCommandLogic_MCDC) {
     
     // Simulate high-confidence prediction
     if (sps_->isPredictedStall()) {
-        ControlCommands protected = sps_->protectCommands(test_commands);
-        EXPECT_LT(protected.elevator, test_commands.elevator);  // Should limit pull-up
+        ControlCommands protected_cmds = sps_->protectCommands(test_commands);
+        EXPECT_LT(protected_cmds.elevator, test_commands.elevator);  // Should limit pull-up
     }
     
     // Test case 2: STALL_WARNING state with elevator < 0.0
@@ -382,8 +406,8 @@ TEST_F(MCDCStallProtectionComprehensiveTest, ProtectionCommandLogic_MCDC) {
     ASSERT_EQ(sps_->update(test_state), StatusCode::OK);
     EXPECT_EQ(sps_->getState(), StallProtectionState::STALL_WARNING);
     
-    ControlCommands protected = sps_->protectCommands(test_commands);
-    EXPECT_LT(protected.elevator, test_commands.elevator);  // Should scale back pull-up
+    ControlCommands protected_cmds = sps_->protectCommands(test_commands);
+    EXPECT_LT(protected_cmds.elevator, test_commands.elevator);  // Should scale back pull-up
     
     // Test case 3: STALL_PROTECTION state with stick pusher active
     test_state.angle_of_attack = 15.5;  // Protection threshold
@@ -396,14 +420,14 @@ TEST_F(MCDCStallProtectionComprehensiveTest, ProtectionCommandLogic_MCDC) {
     
     StickPusherStatus pusher_status = sps_->getStickPusherStatus();
     if (pusher_status.active) {
-        protected = sps_->protectCommands(test_commands);
-        EXPECT_GT(protected.elevator, 0.0);  // Should override with nose-down
+        protected_cmds = sps_->protectCommands(test_commands);
+        EXPECT_GT(protected_cmds.elevator, 0.0);  // Should override with nose-down
     }
     
     // Test case 4: Nose-down commands enhancement
     test_commands.elevator = 0.3;  // Nose-down command
-    protected = sps_->protectCommands(test_commands);
-    EXPECT_GE(protected.elevator, test_commands.elevator);  // Should enhance or maintain
+    protected_cmds = sps_->protectCommands(test_commands);
+    EXPECT_GE(protected_cmds.elevator, test_commands.elevator);  // Should enhance or maintain
 }
 
 /**
@@ -570,7 +594,6 @@ TEST_F(MCDCStallProtectionComprehensiveTest, CertificationTimingValidation_MCDC)
     // Simulate high-frequency updates
     for (int i = 0; i < 50; ++i) {
         test_state.angle_of_attack = 14.0 + (i % 3);  // Varying AoA
-        test_state.timestamp = std::chrono::steady_clock::now();
         ASSERT_EQ(sps_->update(test_state), StatusCode::OK);
     }
     
@@ -599,7 +622,7 @@ TEST_F(MCDCStallProtectionComprehensiveTest, CertificationTimingValidation_MCDC)
     test_commands.elevator = -0.5;
     
     start_time = std::chrono::high_resolution_clock::now();
-    ControlCommands protected = sps_->protectCommands(test_commands);
+    ControlCommands protected_cmds = sps_->protectCommands(test_commands);
     end_time = std::chrono::high_resolution_clock::now();
     
     auto protection_duration = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -622,15 +645,14 @@ TEST_F(MCDCStallProtectionComprehensiveTest, ResourceManagement_MCDC) {
     for (int i = 0; i < 1000; ++i) {
         test_state.angle_of_attack = 8.0 + (i % 10);  // Varying conditions
         test_state.airspeed = 80.0 + (i % 50);
-        test_state.timestamp = std::chrono::steady_clock::now();
-        
+
         ASSERT_EQ(sps_->update(test_state), StatusCode::OK);
         
         // Periodically test command protection
         if (i % 100 == 0) {
             ControlCommands test_commands;
             test_commands.elevator = -0.3;
-            ControlCommands protected = sps_->protectCommands(test_commands);
+            ControlCommands protected_cmds = sps_->protectCommands(test_commands);
             // Should continue working after many iterations
         }
     }

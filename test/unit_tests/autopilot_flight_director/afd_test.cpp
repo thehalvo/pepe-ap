@@ -1,4 +1,5 @@
 #include "autopilot_flight_director.h"
+#include "aircraft_configuration.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -11,10 +12,17 @@ namespace test {
 class AutopilotFlightDirectorTest : public ::testing::Test {
 protected:
     void SetUp() override {
+        // Create aircraft configuration
+        AircraftConfiguration config;
+        config.name = "Test Aircraft";
+        config.max_altitude = 45000.0;
+        config.envelope_limits.max_speed_knots = {350.0, 365.0};
+        config.stall_params.base_stall_speed_kts = 65.0;
+
         // Create flight director
-        flight_director = std::make_unique<AutopilotFlightDirector>();
+        flight_director = std::make_unique<AutopilotFlightDirector>(config);
         ASSERT_TRUE(flight_director != nullptr);
-        
+
         // Initialize the flight director
         StatusCode status = flight_director->initialize();
         ASSERT_EQ(status, StatusCode::OK);

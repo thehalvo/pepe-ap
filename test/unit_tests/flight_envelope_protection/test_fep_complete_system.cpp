@@ -12,7 +12,7 @@ class FEPCompleteSystemTest : public ::testing::Test {
 protected:
     void SetUp() override {
         config_ = createTestAircraftConfiguration();
-        warning_system_ = std::make_unique<WarningSystem>();
+        warning_system_ = createWarningSystem();
         fep_ = std::make_unique<StandardFEP>(config_, warning_system_.get());
         ASSERT_EQ(StatusCode::OK, fep_->initialize());
     }

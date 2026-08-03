@@ -2,6 +2,7 @@
 #define ENHANCED_SENSOR_MODELS_H
 
 #include "mock_hardware_interfaces.h"
+#include "aircraft_dynamics_model.h"
 #include <random>
 #include <map>
 #include <deque>
@@ -37,9 +38,15 @@ public:
     
     /**
      * @brief Read sensor data with enhanced error models
-     * @return AirData with realistic errors applied
+     * @return StatusCode indicating success or failure
      */
-    AirData read() override;
+    StatusCode read() override;
+
+    /**
+     * @brief Get air data with realistic errors applied
+     * @return AirData structure with applied error models
+     */
+    AirData getAirData() const;
     
     /**
      * @brief Configure error models for a specific parameter
@@ -82,11 +89,14 @@ private:
     // Environmental factors
     double environmental_temperature_C_ = 15.0;
     
+    // Processed data storage
+    AirData processed_air_data_;
+
     // Latency simulation
     double latency_ms_ = 0.0;
     double jitter_ms_ = 0.0;
     std::deque<std::pair<AirData, std::chrono::steady_clock::time_point>> data_queue_;
-    std::mutex queue_mutex_;
+    mutable std::mutex queue_mutex_;
     
     // Random number generation
     std::random_device rd_;
@@ -141,9 +151,15 @@ public:
     
     /**
      * @brief Read sensor data with enhanced error models
-     * @return InertialData with realistic errors applied
+     * @return StatusCode indicating success or failure
      */
-    InertialData read() override;
+    StatusCode read() override;
+
+    /**
+     * @brief Get inertial data with realistic errors applied
+     * @return InertialData structure with applied error models
+     */
+    InertialData getInertialData() const;
     
     /**
      * @brief Configure error models for a specific parameter
@@ -204,11 +220,14 @@ private:
     // Alignment errors
     Eigen::Matrix3d alignment_matrix_ = Eigen::Matrix3d::Identity();
     
+    // Processed data storage
+    InertialData processed_inertial_data_;
+
     // Latency simulation
     double latency_ms_ = 0.0;
     double jitter_ms_ = 0.0;
     std::deque<std::pair<InertialData, std::chrono::steady_clock::time_point>> data_queue_;
-    std::mutex queue_mutex_;
+    mutable std::mutex queue_mutex_;
     
     // Random number generation
     std::random_device rd_;

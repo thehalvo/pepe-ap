@@ -75,6 +75,7 @@ struct MCPButtonHardwareState {
     uint8_t button_id = 0;          // Button identifier
     bool current_state = false;     // Current pressed state
     bool last_valid_state = false;  // Last known good state
+    bool state_observed = false;
 
     // Timing for stuck detection
     std::chrono::steady_clock::time_point state_change_time;

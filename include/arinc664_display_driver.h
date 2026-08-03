@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,11 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+namespace pilot_interfaces {
+struct PFDData;
+struct NDDisplayData;
+}
 
 namespace ap {
 
@@ -368,6 +374,54 @@ struct ARINC664DisplayConfig {
  * @brief Performance metrics for ARINC 664 display communication
  */
 struct ARINC664DisplayMetrics {
+    ARINC664DisplayMetrics() = default;
+
+    ARINC664DisplayMetrics(const ARINC664DisplayMetrics& other) {
+        *this = other;
+    }
+
+    ARINC664DisplayMetrics& operator=(const ARINC664DisplayMetrics& other) {
+        total_messages_sent.store(other.total_messages_sent.load());
+        total_bytes_sent.store(other.total_bytes_sent.load());
+        failed_transmissions.store(other.failed_transmissions.load());
+        sequence_errors.store(other.sequence_errors.load());
+        crc_errors.store(other.crc_errors.load());
+        total_messages_received.store(other.total_messages_received.load());
+        total_bytes_received.store(other.total_bytes_received.load());
+        failed_receptions.store(other.failed_receptions.load());
+        receive_crc_errors.store(other.receive_crc_errors.load());
+        receive_sequence_errors.store(other.receive_sequence_errors.load());
+        receive_parse_errors.store(other.receive_parse_errors.load());
+        receive_timeout_count.store(other.receive_timeout_count.load());
+        display_acks_received.store(other.display_acks_received.load());
+        pilot_inputs_received.store(other.pilot_inputs_received.load());
+        mode_select_requests_received.store(other.mode_select_requests_received.load());
+        warning_acks_received.store(other.warning_acks_received.load());
+        display_status_reports_received.store(other.display_status_reports_received.load());
+        average_transmission_time_us.store(other.average_transmission_time_us.load());
+        max_transmission_time_us.store(other.max_transmission_time_us.load());
+        average_jitter_us.store(other.average_jitter_us.load());
+        max_jitter_us.store(other.max_jitter_us.load());
+        average_reception_time_us.store(other.average_reception_time_us.load());
+        max_reception_time_us.store(other.max_reception_time_us.load());
+        average_receive_latency_us.store(other.average_receive_latency_us.load());
+        max_receive_latency_us.store(other.max_receive_latency_us.load());
+        actual_update_rate_hz.store(other.actual_update_rate_hz.load());
+        rate_compliant.store(other.rate_compliant.load());
+        annunciations_within_limit.store(other.annunciations_within_limit.load());
+        annunciations_exceeded_limit.store(other.annunciations_exceeded_limit.load());
+        annunciation_timing_compliant.store(other.annunciation_timing_compliant.load());
+        network_a_healthy.store(other.network_a_healthy.load());
+        network_b_healthy.store(other.network_b_healthy.load());
+        redundancy_switchovers.store(other.redundancy_switchovers.load());
+        pfd_connected.store(other.pfd_connected.load());
+        nd_connected.store(other.nd_connected.load());
+        pfd_heartbeats_received.store(other.pfd_heartbeats_received.load());
+        nd_heartbeats_received.store(other.nd_heartbeats_received.load());
+        connection_timeouts.store(other.connection_timeouts.load());
+        return *this;
+    }
+
     // Transmission statistics
     std::atomic<uint64_t> total_messages_sent{0};
     std::atomic<uint64_t> total_bytes_sent{0};
@@ -744,6 +798,9 @@ private:
      */
     void serviceLoop();
 
+    std::vector<ReceivedDisplayMessage> pollReceiveMessages(
+        std::chrono::milliseconds timeout);
+
     /**
      * @brief Encode message with header and CRC
      * @param type Message type
@@ -879,8 +936,7 @@ private:
      * @param msg_type Type of message received
      */
     void updateReceiveMetrics(std::chrono::microseconds processing_time,
-                             bool success,
-                             DisplayMessageType msg_type);
+                             bool success);
 
     /**
      * @brief Check sequence number continuity
@@ -988,6 +1044,8 @@ private:
     // Receive state
     std::atomic<bool> receive_enabled_{true};
     mutable std::mutex receive_mutex_;
+    mutable std::mutex receive_poll_mutex_;
+    std::deque<ReceivedDisplayMessage> pending_received_messages_;
 
     // Sequence number tracking for receive
     std::unordered_map<uint16_t, uint32_t> last_sequence_numbers_;
@@ -1028,11 +1086,5 @@ private:
 std::unique_ptr<ARINC664DisplayDriver> createARINC664DisplayDriver();
 
 } // namespace ap
-
-// Forward declarations for pilot_interfaces types
-namespace pilot_interfaces {
-struct PFDData;
-struct NDDisplayData;
-} // namespace pilot_interfaces
 
 #endif // ARINC664_DISPLAY_DRIVER_H

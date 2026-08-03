@@ -583,7 +583,7 @@ private:
 int main(int argc, char* argv[]) {
     try {
         // Initialize logging
-        Logger::initialize(LogLevel::INFO);
+        Logger::getInstance().initialize(LogLevel::INFO);
         
         // Initialize performance systems
         PerformanceMetricsManager::getInstance().initialize();

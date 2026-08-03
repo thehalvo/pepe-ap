@@ -24,45 +24,45 @@ public:
         std::string defect_id;
         std::string title;
         std::string description;
-        ap::certification::IssueSeverity severity;
+        ap::certification::IssueSeverity severity = ap::certification::IssueSeverity::NO_EFFECT;
         std::vector<std::string> linked_hazard_ids;
         std::vector<std::string> affected_dal_a_components;
         std::vector<std::string> affected_dal_b_components;
         
         struct ImpactAssessment {
-            bool affects_flight_control;
-            bool affects_envelope_protection;
-            bool affects_stall_protection;
-            bool affects_sensor_fusion;
-            bool affects_mode_management;
-            double safety_impact_score;  
+            bool affects_flight_control = false;
+            bool affects_envelope_protection = false;
+            bool affects_stall_protection = false;
+            bool affects_sensor_fusion = false;
+            bool affects_mode_management = false;
+            double safety_impact_score = 0.0;
             std::string worst_case_scenario;
         } impact;
         
         struct MitigationStatus {
             std::vector<std::string> active_mitigations;
             std::vector<std::string> planned_mitigations;
-            double mitigation_effectiveness;  
+            double mitigation_effectiveness = 0.0;
             std::chrono::system_clock::time_point target_resolution_date;
-            bool has_workaround;
+            bool has_workaround = false;
             std::string workaround_description;
         } mitigation;
         
         struct VerificationStatus {
-            bool test_case_exists;
-            bool test_passed;
-            bool regression_test_added;
-            double mc_dc_coverage;  
+            bool test_case_exists = false;
+            bool test_passed = false;
+            bool regression_test_added = false;
+            double mc_dc_coverage = 0.0;
             std::vector<std::string> verification_evidence;
         } verification;
         
-        ap::certification::IssueStatus current_status;
-        ap::certification::IssuePriority priority;
+        ap::certification::IssueStatus current_status = ap::certification::IssueStatus::OPEN;
+        ap::certification::IssuePriority priority = ap::certification::IssuePriority::NONE;
         std::chrono::system_clock::time_point created_date;
         std::chrono::system_clock::time_point last_updated;
         std::chrono::system_clock::time_point sla_deadline;
-        bool is_blocking_certification;
-        bool requires_faa_notification;
+        bool is_blocking_certification = false;
+        bool requires_faa_notification = false;
     };
     
     struct DefectMetrics {

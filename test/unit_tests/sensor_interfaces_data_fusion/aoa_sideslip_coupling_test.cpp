@@ -37,7 +37,6 @@ protected:
         sensor_data_.attitude_valid = true;
         sensor_data_.rates_valid = true;
         sensor_data_.aoa_valid = true;
-        sensor_data_.sideslip_valid = true;
         sensor_data_.gps_valid = true;
         sensor_data_.timestamp = std::chrono::steady_clock::now();
 
@@ -391,7 +390,9 @@ TEST_F(AoaSideslipCouplingTest, CouplingMetricsTracking) {
         sensor_data_.timestamp = std::chrono::steady_clock::now();
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         kalman_filter_->update(sensor_data_);
-        expected_adjustments++;
+        if (i > 0) {
+            expected_adjustments++;
+        }
     }
 
     auto metrics = kalman_filter_->getDynamicAdjustmentMetrics();

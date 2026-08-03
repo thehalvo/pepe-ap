@@ -39,31 +39,31 @@ protected:
         // Create FCC with 50Hz update rate (20ms cycle time)
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
         fcc_->initialize();
+        turbulence_generator_.seed(0x5EEDU);
         
         // Set up standard aircraft configuration
         AircraftConfiguration config;
         config.max_speed = 250.0;
-        config.stall_speed = 65.0;
-        config.approach_category = "B";
+        config.min_speed = 65.0;
         fcc_->setAircraftConfiguration(config);
-        
+
         // Initialize nominal sensor data
-        nominal_sensor_data_.altitude = 10000.0;  // 10,000 ft
-        nominal_sensor_data_.airspeed = 200.0;    // 200 knots
-        nominal_sensor_data_.heading = 90.0;      // 90 degrees
-        nominal_sensor_data_.pitch = 2.5;         // 2.5 degrees
-        nominal_sensor_data_.roll = 0.0;
-        nominal_sensor_data_.angle_of_attack = 3.0;
-        nominal_sensor_data_.vertical_speed = 0.0;
-        nominal_sensor_data_.ground_speed = 200.0;
-        nominal_sensor_data_.gps_latitude = 37.7749;
-        nominal_sensor_data_.gps_longitude = -122.4194;
-        nominal_sensor_data_.pitch_rate = 0.0;
-        nominal_sensor_data_.roll_rate = 0.0;
-        nominal_sensor_data_.yaw_rate = 0.0;
-        nominal_sensor_data_.x_acceleration = 0.0;
-        nominal_sensor_data_.y_acceleration = 0.0;
-        nominal_sensor_data_.z_acceleration = -1.0;  // 1g down
+        nominal_sensor_data_.state.altitude = 10000.0;  // 10,000 ft
+        nominal_sensor_data_.state.airspeed = 200.0;    // 200 knots
+        nominal_sensor_data_.state.heading = 90.0;      // 90 degrees
+        nominal_sensor_data_.state.attitude.pitch = 2.5;         // 2.5 degrees
+        nominal_sensor_data_.state.attitude.roll = 0.0;
+        nominal_sensor_data_.state.angle_of_attack = 3.0;
+        nominal_sensor_data_.state.vertical_speed = 0.0;
+        nominal_sensor_data_.state.ground_speed = 200.0;
+        nominal_sensor_data_.gps_latitude_deg = 37.7749;
+        nominal_sensor_data_.gps_longitude_deg = -122.4194;
+        nominal_sensor_data_.state.pitch_rate = 0.0;
+        nominal_sensor_data_.state.roll_rate = 0.0;
+        nominal_sensor_data_.state.yaw_rate = 0.0;
+        nominal_sensor_data_.state.nx = 0.0;
+        nominal_sensor_data_.state.ny = 0.0;
+        nominal_sensor_data_.state.nz = -1.0;  // 1g down
         nominal_sensor_data_.timestamp = steady_clock::now();
         nominal_sensor_data_.airspeed_valid = true;
         nominal_sensor_data_.altitude_valid = true;
@@ -87,25 +87,22 @@ protected:
      * @brief Simulate moderate turbulence by adding noise to sensor data
      */
     void addTurbulenceNoise(SensorData& data, double turbulence_intensity = 1.0) {
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        
-        // Altitude noise: ±20 ft in moderate turbulence
+        // Altitude noise: +/- 20 ft in moderate turbulence
         std::normal_distribution<> alt_dist(0.0, 20.0 * turbulence_intensity);
-        data.altitude += alt_dist(gen);
-        
-        // Heading noise: ±1° in moderate turbulence
+        data.state.altitude += alt_dist(turbulence_generator_);
+
+        // Heading noise: +/- 1 degree in moderate turbulence
         std::normal_distribution<> hdg_dist(0.0, 1.0 * turbulence_intensity);
-        data.heading += hdg_dist(gen);
-        
-        // Vertical speed noise: ±500 ft/min in moderate turbulence
+        data.state.heading += hdg_dist(turbulence_generator_);
+
+        // Vertical speed noise: +/- 500 ft/min in moderate turbulence
         std::normal_distribution<> vs_dist(0.0, 500.0 * turbulence_intensity);
-        data.vertical_speed = vs_dist(gen);
-        
+        data.state.vertical_speed = vs_dist(turbulence_generator_);
+
         // Attitude noise
         std::normal_distribution<> att_dist(0.0, 2.0 * turbulence_intensity);
-        data.pitch += att_dist(gen);
-        data.roll += att_dist(gen);
+        data.state.attitude.pitch += att_dist(turbulence_generator_);
+        data.state.attitude.roll += att_dist(turbulence_generator_);
     }
     
     /**
@@ -244,6 +241,7 @@ protected:
     std::vector<double> altitude_errors_;
     std::vector<double> heading_errors_;
     std::vector<double> cpu_utilization_samples_;
+    std::mt19937 turbulence_generator_;
 };
 
 /**
@@ -490,13 +488,14 @@ TEST_F(FCCPerformanceValidationTest, PerformanceThresholdMonitoring) {
     
     // Set altitude hold mode
     ASSERT_EQ(fcc_->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc_->setTargets(10000.0, 90.0, 0.0);
     
     // Start FCC
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
     
     // Test nominal operation - should not breach thresholds
-    nominal_sensor_data_.altitude = 10020.0;  // 20 ft error
-    nominal_sensor_data_.heading = 91.0;     // 1° error
+    nominal_sensor_data_.state.altitude = 10020.0;  // 20 ft error
+    nominal_sensor_data_.state.heading = 91.0;     // 1 degree error
     fcc_->updateSensorData(nominal_sensor_data_);
     
     std::this_thread::sleep_for(milliseconds(100));
@@ -524,7 +523,7 @@ TEST_F(FCCPerformanceValidationTest, PerformanceThresholdMonitoring) {
     EXPECT_EQ(monitor.checkThresholds(), StatusCode::OK);
     
     // Test threshold violation
-    nominal_sensor_data_.altitude = 10080.0;  // 80 ft error (exceeds ±50 ft)
+    nominal_sensor_data_.state.altitude = 10080.0;  // 80 ft error (exceeds +/- 50 ft)
     fcc_->updateSensorData(nominal_sensor_data_);
     
     std::this_thread::sleep_for(milliseconds(100));

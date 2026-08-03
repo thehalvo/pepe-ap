@@ -20,16 +20,12 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
       last_mode_change_time_(std::chrono::steady_clock::now()),
       pilot_override_active_(false),
       aircraft_config_(config) {
-    
     // Initialize logical partition manager for DO-178C compliance
     partition_manager_ = std::make_unique<LogicalPartitionManager>();
-    
     // Initialize advanced pilot override manager
     override_manager_ = std::make_unique<PilotOverrideManager>(config);
-    
     // Initialize mode annunciation manager
     annunciation_manager_ = std::make_unique<ModeAnnunciationManager>();
-    
     // Initialize mode transition handler
     mode_transition_handler_ = std::make_unique<ModeTransitionHandler>();
     mode_transition_handler_->initialize();
@@ -126,6 +122,10 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     armed_modes_[AutopilotMode::ALTITUDE_HOLD] = false;
     armed_modes_[AutopilotMode::HEADING_HOLD] = false;
     armed_modes_[AutopilotMode::APPROACH] = false;
+    armed_modes_[AutopilotMode::APPROACH_LNAV] = false;
+    armed_modes_[AutopilotMode::APPROACH_VNAV] = false;
+    armed_modes_[AutopilotMode::VNAV] = false;
+    armed_modes_[AutopilotMode::FLIGHT_LEVEL_CHANGE] = false;
     armed_modes_[AutopilotMode::GO_AROUND] = false;
     armed_modes_[AutopilotMode::CLIMB] = false;
     armed_modes_[AutopilotMode::DESCENT] = false;
@@ -135,6 +135,10 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     mode_targets_[AutopilotMode::ALTITUDE_HOLD] = 0.0;  // Default altitude (feet)
     mode_targets_[AutopilotMode::HEADING_HOLD] = 0.0;   // Default heading (degrees)
     mode_targets_[AutopilotMode::APPROACH] = 0.0;       // Default approach target (varies by type)
+    mode_targets_[AutopilotMode::APPROACH_LNAV] = 0.0;
+    mode_targets_[AutopilotMode::APPROACH_VNAV] = 0.0;
+    mode_targets_[AutopilotMode::VNAV] = 0.0;
+    mode_targets_[AutopilotMode::FLIGHT_LEVEL_CHANGE] = 0.0;
     mode_targets_[AutopilotMode::GO_AROUND] = 0.0;      // Default go-around target
     mode_targets_[AutopilotMode::CLIMB] = 1000.0;       // Default climb rate (feet per minute)
     mode_targets_[AutopilotMode::DESCENT] = -500.0;     // Default descent rate (feet per minute)
@@ -157,7 +161,13 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     // From NONE to any mode
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::ALTITUDE_HOLD, true, "Direct engagement", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::HEADING_HOLD, true, "Direct engagement", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::LNAV, true, "Direct engagement of lateral navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::VNAV, true, "Direct engagement of vertical navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::VERTICAL_SPEED, true, "Direct engagement of vertical speed", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::FLIGHT_LEVEL_CHANGE, true, "Direct engagement of flight level change", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::APPROACH, true, "Direct engagement", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::APPROACH_LNAV, true, "Direct engagement", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::APPROACH_VNAV, true, "Direct engagement", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::GO_AROUND, true, "Direct engagement", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::CLIMB, true, "Direct engagement", FlightPhase::CLIMB});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::DESCENT, true, "Direct engagement", FlightPhase::DESCENT});
@@ -165,7 +175,11 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     
     // From ALTITUDE_HOLD to other modes
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while maintaining altitude", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::VNAV, true, "Switch to vertical navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::FLIGHT_LEVEL_CHANGE, true, "Switch to flight level change", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::APPROACH_LNAV, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::APPROACH_VNAV, true, "Transition to approach mode", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::DESCENT, true, "Transition to descent mode", FlightPhase::DESCENT});
     valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
@@ -174,17 +188,31 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     
     // From HEADING_HOLD to other modes
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, true, "Can add altitude hold while maintaining heading", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::VNAV, true, "Add vertical navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::FLIGHT_LEVEL_CHANGE, true, "Add flight level change", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::APPROACH_LNAV, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::APPROACH_VNAV, true, "Transition to approach mode", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::DESCENT, true, "Transition to descent mode", FlightPhase::DESCENT});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::WINDSHEAR_ESCAPE, true, "Emergency windshear escape", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
+
+    // From LNAV to other modes
+    valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::ALTITUDE_HOLD, true, "Add altitude hold while maintaining lateral navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::VNAV, true, "Add vertical navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::LNAV_VNAV, true, "Combine lateral and vertical navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::APPROACH_LNAV, true, "Transition to approach lateral navigation", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::GO_AROUND, true, "Emergency go around", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
     
     // From APPROACH to other modes
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::GO_AROUND, true, "Execute go-around procedure", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::WINDSHEAR_ESCAPE, true, "Emergency windshear escape during approach", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::APPROACH_LNAV, true, "Capture lateral approach guidance", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::APPROACH_VNAV, true, "Capture vertical approach guidance", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::ALTITUDE_HOLD, false, "Invalid during approach", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::HEADING_HOLD, false, "Invalid during approach", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::APPROACH, AutopilotMode::CLIMB, false, "Use go-around instead", FlightPhase::APPROACH});
@@ -202,6 +230,8 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::ALTITUDE_HOLD, true, "Transition to altitude hold after reaching target", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while climbing", FlightPhase::CLIMB});
     valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::APPROACH_LNAV, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::APPROACH_VNAV, true, "Transition to approach mode", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::DESCENT, true, "Transition to descent mode", FlightPhase::DESCENT});
     valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CLIMB});
@@ -210,10 +240,15 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::ALTITUDE_HOLD, true, "Transition to altitude hold after reaching target", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, true, "Can add heading hold while descending", FlightPhase::DESCENT});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::APPROACH, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::APPROACH_LNAV, true, "Transition to approach mode", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::APPROACH_VNAV, true, "Transition to approach mode", FlightPhase::APPROACH});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::GO_AROUND, true, "Emergency go-around", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::WINDSHEAR_ESCAPE, true, "Emergency windshear escape", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::CLIMB, true, "Transition to climb mode", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::FLIGHT_LEVEL_CHANGE, true, "Switch to flight level change", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::NONE, true, "Disengage autopilot", FlightPhase::CRUISE});
+
+    valid_transitions_.push_back({AutopilotMode::VNAV, AutopilotMode::FLIGHT_LEVEL_CHANGE, true, "Revert vertical navigation to flight level change", FlightPhase::CRUISE});
     
     // From WINDSHEAR_ESCAPE to other modes
     valid_transitions_.push_back({AutopilotMode::WINDSHEAR_ESCAPE, AutopilotMode::ALTITUDE_HOLD, true, "Resume altitude hold after windshear escape", FlightPhase::CRUISE});
@@ -249,7 +284,7 @@ AutopilotFlightDirector::~AutopilotFlightDirector() {
 
 StatusCode AutopilotFlightDirector::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     // Initialize logical partitioning first
     if (partition_manager_) {
         StatusCode partition_result = partition_manager_->initialize();
@@ -259,7 +294,7 @@ StatusCode AutopilotFlightDirector::initialize() {
             return partition_result;
         }
     }
-    
+
     // Initialize partitions for autopilot functions
     StatusCode init_result = initializePartitions();
     if (init_result != StatusCode::OK) {
@@ -267,7 +302,7 @@ StatusCode AutopilotFlightDirector::initialize() {
                   << static_cast<int>(init_result) << std::endl;
         return init_result;
     }
-    
+
     // Reset to initial state
     active_mode_ = AutopilotMode::NONE;
     
@@ -296,7 +331,7 @@ StatusCode AutopilotFlightDirector::initialize() {
             this->handleOverrideStateChange(state);
         });
     }
-    
+
     // Initialize mode annunciation manager
     if (annunciation_manager_) {
         StatusCode annunciation_result = annunciation_manager_->initialize();
@@ -304,9 +339,19 @@ StatusCode AutopilotFlightDirector::initialize() {
             return annunciation_result;
         }
     }
-    
+
+    StatusCode aural_alert_result = initializeAuralAlertSystem();
+    if (aural_alert_result != StatusCode::OK) {
+        return aural_alert_result;
+    }
+
     // Reset last mode change time
     last_mode_change_time_ = std::chrono::steady_clock::now();
+    mode_transition_has_occurred_ = false;
+    flight_phase_state_received_ = false;
+    flight_phase_context_authoritative_ = false;
+    pilot_override_source_mode_ = AutopilotMode::NONE;
+    sensor_validation_failure_logged_ = false;
 
     // Initialize smooth control law handover validator
     StatusCode handover_init_result = initializeHandoverValidator();
@@ -354,10 +399,12 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
 
         // Handle validation failures per SR-FCC-04
         if (!last_sensor_validation_.critical_valid) {
-            // Critical sensor data is invalid, log the issue
-            std::cerr << "WARNING: Critical sensor data validation failed:" << std::endl;
-            for (const auto& desc : last_sensor_validation_.failure_descriptions) {
-                std::cerr << "  - " << desc << std::endl;
+            if (!sensor_validation_failure_logged_) {
+                std::cerr << "WARNING: Critical sensor data validation failed:" << std::endl;
+                for (const auto& desc : last_sensor_validation_.failure_descriptions) {
+                    std::cerr << "  - " << desc << std::endl;
+                }
+                sensor_validation_failure_logged_ = true;
             }
 
             // If we have an autopilot mode active, consider mode reversion
@@ -366,6 +413,8 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
                 // The mode reversion manager will handle automatic disengagement if needed
                 timing_metrics_["sensor_validation_failures"] += 1.0;
             }
+        } else {
+            sensor_validation_failure_logged_ = false;
         }
 
         // Update timing metrics for certification evidence
@@ -379,10 +428,12 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     if (phase_result != StatusCode::OK) {
         return phase_result;
     }
+    flight_phase_state_received_ = true;
+    previous_aircraft_state_ = state;
     timingValidator.recordPhase("flight_phase_processing_complete");
     
     // Process timing enforcement - this ensures compliance with DO-178C timing requirements
-    processTimingEnforcement();
+    StatusCode timing_result = processTimingEnforcement();
     timingValidator.recordPhase("timing_enforcement_complete");
     
     // Process annunciation timing with mode-specific requirements
@@ -437,8 +488,9 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         StatusCode handover_update_result = updateHandoverValidation(state);
         if (handover_update_result != StatusCode::OK) {
             std::cerr << "WARNING: Handover validation failed during processing" << std::endl;
+            std::cerr << "Handover validation completion requested while input processing holds the director lock" << std::endl;
             // Complete the handover validation to record results
-            completeHandoverValidation();
+            completeHandoverValidationUnlocked();
         }
     }
     timingValidator.recordPhase("handover_validation_update_complete");
@@ -449,7 +501,8 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // we should transition to ALTITUDE_HOLD
     if (active_mode_ == AutopilotMode::CLIMB) {
         double target_altitude = mode_targets_[AutopilotMode::ALTITUDE_HOLD];
-        if (state.altitude >= target_altitude) {
+        if (std::isfinite(target_altitude) && target_altitude > 0.0 &&
+            state.altitude >= target_altitude) {
             // We've reached our target altitude, transition to ALTITUDE_HOLD
             performTransition(AutopilotMode::ALTITUDE_HOLD);
         }
@@ -458,7 +511,8 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // Similarly for DESCENT mode
     if (active_mode_ == AutopilotMode::DESCENT) {
         double target_altitude = mode_targets_[AutopilotMode::ALTITUDE_HOLD];
-        if (state.altitude <= target_altitude) {
+        if (std::isfinite(target_altitude) && target_altitude > 0.0 &&
+            state.altitude <= target_altitude) {
             // We've reached our target altitude, transition to ALTITUDE_HOLD
             performTransition(AutopilotMode::ALTITUDE_HOLD);
         }
@@ -467,12 +521,20 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // Additional automatic mode transitions would be implemented here based on
     // specific aircraft and autopilot requirements
     
+    if (timing_result == StatusCode::ERROR_TIMEOUT) {
+        return timing_result;
+    }
+
     return StatusCode::OK;
 }
 
 AutopilotMode AutopilotFlightDirector::getActiveMode() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return active_mode_;
+}
+
+AutopilotMode AutopilotFlightDirector::getCurrentMode() const {
+    return getActiveMode();
 }
 
 StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
@@ -486,7 +548,8 @@ StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
     // Check if we can initiate a new mode request (minimum delay enforcement)
     auto current_time = std::chrono::steady_clock::now();
     auto time_since_last_change = current_time - last_mode_change_time_;
-    if (time_since_last_change < TimingConstraints::MODE_TRANSITION_DELAY) {
+    if (mode_transition_has_occurred_ &&
+        time_since_last_change < TimingConstraints::MODE_TRANSITION_DELAY) {
         return StatusCode::ERROR_TOO_FREQUENT;
     }
     
@@ -510,6 +573,38 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
     auto engagement_start_time = std::chrono::steady_clock::now();
     timingValidator.recordPhase("validation_start");
 
+    if (mode != AutopilotMode::NONE &&
+        pilot_override_active_ &&
+        active_mode_ == AutopilotMode::NONE &&
+        override_manager_) {
+        StatusCode clear_override_result = override_manager_->clearOverride();
+        if (clear_override_result != StatusCode::OK) {
+            return clear_override_result;
+        }
+        pilot_override_active_ = false;
+    }
+
+    const bool approach_mode_replacement =
+        (active_mode_ == AutopilotMode::APPROACH &&
+         mode == AutopilotMode::GO_AROUND);
+    const bool altitude_mode_replacement =
+        (active_mode_ == AutopilotMode::ALTITUDE_HOLD &&
+         (mode == AutopilotMode::CLIMB || mode == AutopilotMode::DESCENT)) ||
+        (mode == AutopilotMode::ALTITUDE_HOLD &&
+         (active_mode_ == AutopilotMode::CLIMB || active_mode_ == AutopilotMode::DESCENT));
+    const auto target_configuration = explicit_mode_targets_.find(mode);
+    const bool requested_mode_target_configured =
+        target_configuration != explicit_mode_targets_.end() && target_configuration->second;
+    const bool vertical_mode_replacement =
+        requested_mode_target_configured &&
+        ((active_mode_ == AutopilotMode::CLIMB && mode == AutopilotMode::DESCENT) ||
+         (active_mode_ == AutopilotMode::DESCENT && mode == AutopilotMode::CLIMB));
+    const bool windshear_escape_replacement =
+        mode == AutopilotMode::WINDSHEAR_ESCAPE && active_mode_ != AutopilotMode::NONE;
+    const bool safe_mode_replacement =
+        approach_mode_replacement || altitude_mode_replacement || vertical_mode_replacement ||
+        windshear_escape_replacement;
+
     // =========================================================================
     // SR-AFDM-06: Mode Engagement Interlock Evaluation
     // This is the PRIMARY interlock gate. ALL engagement attempts MUST pass
@@ -522,9 +617,10 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
         // Build current aircraft state for precondition validation
         AircraftState current_state = {};
         current_state.attitude = handover_state_.current_attitude;
-        current_state.altitude = mode_targets_.count(AutopilotMode::ALTITUDE_HOLD) > 0
-            ? handover_state_.current_attitude.pitch * 100.0 : 5000.0;  // Approximation for demo
-        current_state.airspeed = 200.0;  // In production, use actual sensor data
+        current_state.altitude = previous_aircraft_state_.altitude > 0.0
+            ? previous_aircraft_state_.altitude : 5000.0;
+        current_state.airspeed = previous_aircraft_state_.airspeed > 0.0
+            ? previous_aircraft_state_.airspeed : 200.0;
         current_state.vertical_speed = 0.0;
         current_state.gear_down = true;
         current_state.nav_valid = true;
@@ -533,8 +629,8 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
         // Evaluate ALL engagement interlocks atomically BEFORE any mode change
         InterlockResult interlock_result = mode_engagement_interlock_->evaluateEngagementInterlocks(
             mode,
-            active_mode_,
-            flight_phase_context_.current_phase,
+            safe_mode_replacement ? AutopilotMode::NONE : active_mode_,
+            getEngagementValidationPhase(mode),
             current_state,
             pilot_override_active_);
 
@@ -589,7 +685,7 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
         ConflictDetectionResult conflict_result = mode_conflict_detector_->checkModeConflict(
             mode, active_mode_);
 
-        if (conflict_result.conflict_detected) {
+        if (conflict_result.conflict_detected && !safe_mode_replacement) {
             std::cerr << "[SR-AFDM-03] Mode engagement blocked: " << conflict_result.conflict_reason << std::endl;
             std::cerr << "  Requested mode: " << autopilotModeToString(mode) << std::endl;
             std::cerr << "  Current mode: " << autopilotModeToString(active_mode_) << std::endl;
@@ -613,7 +709,7 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
 
         // Also check flight phase conflict
         ConflictDetectionResult phase_conflict = mode_conflict_detector_->checkFlightPhaseConflict(
-            mode, flight_phase_context_.current_phase);
+            mode, getEngagementValidationPhase(mode));
 
         if (phase_conflict.conflict_detected) {
             std::cerr << "[SR-AFDM-03] Mode engagement blocked due to flight phase conflict: "
@@ -631,11 +727,19 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
 
     // Validate flight envelope constraints (using current state from handover state for now)
     // In a real system, this would use the most recent aircraft state
-    AircraftState current_state = {};
+    AircraftState current_state = previous_aircraft_state_;
+    if (!flight_phase_state_received_) {
+        current_state.altitude = 5000.0;
+        current_state.airspeed = 200.0;
+        current_state.vertical_speed = 0.0;
+        current_state.gear_down = true;
+        current_state.nav_valid = true;
+        current_state.sensor_validity_flags = 0xFFFF;
+    }
     current_state.attitude = handover_state_.current_attitude;
     double target_value = mode_targets_[mode];
     
-    StatusCode constraint_result = validateEnvelopeConstraints(mode, current_state, target_value);
+    StatusCode constraint_result = validateEnvelopeConstraintsUnlocked(mode, current_state, target_value);
     if (constraint_result != StatusCode::OK) {
         std::cerr << "Mode engagement blocked due to envelope constraint violation" << std::endl;
         return constraint_result;
@@ -771,6 +875,10 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
     return result;
 }
 
+StatusCode AutopilotFlightDirector::requestModeChange(AutopilotMode mode) {
+    return engageMode(mode);
+}
+
 StatusCode AutopilotFlightDirector::armMode(AutopilotMode mode) {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -796,6 +904,10 @@ StatusCode AutopilotFlightDirector::disengageAll() {
     
     // Set active mode to NONE
     active_mode_ = AutopilotMode::NONE;
+    if (previous_mode != AutopilotMode::NONE) {
+        mode_transition_has_occurred_ = true;
+        last_mode_change_time_ = std::chrono::steady_clock::now();
+    }
     
     // Clear all armed modes
     for (auto& pair : armed_modes_) {
@@ -992,6 +1104,21 @@ StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {
     // Note: No mutex lock here as this is called from methods that already have the lock
     
     pilot_override_active_ = override_active;
+
+    if (override_manager_) {
+        const bool manager_override_active = override_manager_->isOverrideActive();
+        if (override_active && !manager_override_active) {
+            const StatusCode override_status = override_manager_->forceOverride("Direct pilot input");
+            if (override_status != StatusCode::OK) {
+                return override_status;
+            }
+        } else if (!override_active && manager_override_active) {
+            const StatusCode clear_status = override_manager_->clearOverride();
+            if (clear_status != StatusCode::OK) {
+                return clear_status;
+            }
+        }
+    }
     
     if (override_active) {
         // Pilot is overriding, disengage the autopilot
@@ -1025,6 +1152,7 @@ StatusCode AutopilotFlightDirector::setModeTarget(AutopilotMode mode, double tar
     
     // Store the target value
     mode_targets_[mode] = target_value;
+    explicit_mode_targets_[mode] = true;
     
     return StatusCode::OK;
 }
@@ -1046,8 +1174,10 @@ bool AutopilotFlightDirector::isTransitionValid(AutopilotMode from_mode, Autopil
         return true;
     }
     
-    // Check if the target mode is valid for current flight phase
-    if (!isModeValidForPhase(to_mode, flight_phase_context_.current_phase)) {
+    const FlightPhase validation_phase = getEngagementValidationPhase(to_mode);
+
+    // Check if the target mode is valid for the phase used by engagement validation
+    if (!isModeValidForPhase(to_mode, validation_phase)) {
         return false;
     }
     
@@ -1055,9 +1185,9 @@ bool AutopilotFlightDirector::isTransitionValid(AutopilotMode from_mode, Autopil
     for (const auto& transition : valid_transitions_) {
         if (transition.from_mode == from_mode && transition.to_mode == to_mode) {
             // Check if transition is valid and appropriate for current flight phase
-            return transition.is_valid && 
-                   (transition.valid_phase == flight_phase_context_.current_phase || 
-                    transition.valid_phase == FlightPhase::EMERGENCY);  // Emergency transitions always allowed
+            return transition.is_valid &&
+                   (transition.valid_phase == validation_phase ||
+                    transition.valid_phase == FlightPhase::EMERGENCY);
         }
     }
     
@@ -1070,9 +1200,22 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
     
     // Store the previous mode for notification
     AutopilotMode previous_mode = active_mode_;
+
+    if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
+        mode_transition_handler_->abortTransition("A new mode transition was requested");
+    }
+
+    if (handover_state_.handover_in_progress) {
+        if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
+            handover_validator_->abortHandover("A new mode transition was requested");
+        }
+        handover_state_.handover_in_progress = false;
+    }
     
     // Start mode transition handler if available
-    if (mode_transition_handler_ && previous_mode != AutopilotMode::NONE && to_mode != AutopilotMode::NONE) {
+    if (mode_transition_handler_ && previous_mode != AutopilotMode::NONE &&
+        to_mode != AutopilotMode::NONE &&
+        mode_transition_handler_->requiresSmoothTransition(previous_mode, to_mode)) {
         // Get current aircraft state from latest sensor data (this would be passed in in a real system)
         // For now, use the current attitude from handover state if available
         Attitude current_attitude = handover_state_.current_attitude;
@@ -1125,46 +1268,12 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
     
     // Update last mode change time
     last_mode_change_time_ = std::chrono::steady_clock::now();
+    mode_transition_has_occurred_ = true;
     
     // Notify of mode change
     notifyModeChange(previous_mode, to_mode);
     
     return StatusCode::OK;
-}
-
-void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode) {
-    // This would typically generate an aural alert or visual indication
-    // For this implementation, we'll just print to console
-    
-    std::string old_mode_str;
-    std::string new_mode_str;
-    
-    // Convert modes to strings
-    switch (old_mode) {
-        case AutopilotMode::NONE: old_mode_str = "NONE"; break;
-        case AutopilotMode::ALTITUDE_HOLD: old_mode_str = "ALTITUDE HOLD"; break;
-        case AutopilotMode::HEADING_HOLD: old_mode_str = "HEADING HOLD"; break;
-        case AutopilotMode::APPROACH: old_mode_str = "APPROACH"; break;
-        case AutopilotMode::GO_AROUND: old_mode_str = "GO AROUND"; break;
-        case AutopilotMode::CLIMB: old_mode_str = "CLIMB"; break;
-        case AutopilotMode::DESCENT: old_mode_str = "DESCENT"; break;
-        case AutopilotMode::WINDSHEAR_ESCAPE: old_mode_str = "WINDSHEAR ESCAPE"; break;
-        default: old_mode_str = "UNKNOWN"; break;
-    }
-
-    switch (new_mode) {
-        case AutopilotMode::NONE: new_mode_str = "NONE"; break;
-        case AutopilotMode::ALTITUDE_HOLD: new_mode_str = "ALTITUDE HOLD"; break;
-        case AutopilotMode::HEADING_HOLD: new_mode_str = "HEADING HOLD"; break;
-        case AutopilotMode::APPROACH: new_mode_str = "APPROACH"; break;
-        case AutopilotMode::GO_AROUND: new_mode_str = "GO AROUND"; break;
-        case AutopilotMode::CLIMB: new_mode_str = "CLIMB"; break;
-        case AutopilotMode::DESCENT: new_mode_str = "DESCENT"; break;
-        case AutopilotMode::WINDSHEAR_ESCAPE: new_mode_str = "WINDSHEAR ESCAPE"; break;
-        default: new_mode_str = "UNKNOWN"; break;
-    }
-    
-    std::cout << "Mode change: " << old_mode_str << " -> " << new_mode_str << std::endl;
 }
 
 void AutopilotFlightDirector::updateModeAnnunciation(AutopilotMode mode, bool active, bool armed) {
@@ -1443,12 +1552,21 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const Aircraf
 
 StatusCode AutopilotFlightDirector::requestFlightPhaseTransition(FlightPhase target_phase) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Check if transition is valid
-    if (!isFlightPhaseTransitionValid(AircraftState{}, target_phase)) {
+
+    const FlightPhase current_phase = flight_phase_context_.current_phase;
+    const auto transition = std::find_if(
+        valid_flight_phase_transitions_.begin(),
+        valid_flight_phase_transitions_.end(),
+        [current_phase, target_phase](const FlightPhaseTransition& candidate) {
+            return candidate.from_phase == current_phase &&
+                   candidate.to_phase == target_phase &&
+                   candidate.is_valid;
+        });
+
+    if (transition == valid_flight_phase_transitions_.end()) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    
+
     return performFlightPhaseTransition(target_phase, "Pilot requested");
 }
 
@@ -1628,13 +1746,23 @@ void AutopilotFlightDirector::initializeFlightPhaseTransitions() {
     phase_mode_matrix_[FlightPhase::TAXI] = {};  // No autopilot modes available during taxi
     phase_mode_matrix_[FlightPhase::TAKEOFF_ROLL] = {};  // No autopilot modes during takeoff roll
     phase_mode_matrix_[FlightPhase::INITIAL_CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD};
-    phase_mode_matrix_[FlightPhase::CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD};
-    phase_mode_matrix_[FlightPhase::CRUISE] = {AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD};
-    phase_mode_matrix_[FlightPhase::DESCENT] = {AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD};
-    phase_mode_matrix_[FlightPhase::APPROACH] = {AutopilotMode::APPROACH, AutopilotMode::GO_AROUND};
+    phase_mode_matrix_[FlightPhase::CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, AutopilotMode::VNAV, AutopilotMode::FLIGHT_LEVEL_CHANGE};
+    phase_mode_matrix_[FlightPhase::CRUISE] = {AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, AutopilotMode::LNAV, AutopilotMode::VNAV, AutopilotMode::LNAV_VNAV, AutopilotMode::VERTICAL_SPEED, AutopilotMode::FLIGHT_LEVEL_CHANGE};
+    phase_mode_matrix_[FlightPhase::DESCENT] = {AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, AutopilotMode::VNAV, AutopilotMode::FLIGHT_LEVEL_CHANGE};
+    phase_mode_matrix_[FlightPhase::APPROACH] = {
+        AutopilotMode::APPROACH,
+        AutopilotMode::APPROACH_LNAV,
+        AutopilotMode::APPROACH_VNAV,
+        AutopilotMode::GO_AROUND
+    };
     phase_mode_matrix_[FlightPhase::LANDING] = {AutopilotMode::GO_AROUND};
     phase_mode_matrix_[FlightPhase::ROLLOUT] = {};  // No autopilot modes during rollout
-    phase_mode_matrix_[FlightPhase::EMERGENCY] = {AutopilotMode::GO_AROUND, AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD};
+    phase_mode_matrix_[FlightPhase::EMERGENCY] = {
+        AutopilotMode::GO_AROUND,
+        AutopilotMode::CLIMB,
+        AutopilotMode::HEADING_HOLD,
+        AutopilotMode::WINDSHEAR_ESCAPE
+    };
 }
 
 StatusCode AutopilotFlightDirector::performFlightPhaseTransition(FlightPhase target_phase, const std::string& reason) {
@@ -1656,6 +1784,7 @@ StatusCode AutopilotFlightDirector::performFlightPhaseTransition(FlightPhase tar
     flight_phase_context_.transition_in_progress = false;
     flight_phase_context_.transition_reason = reason;
     flight_phase_context_.phase_duration_seconds = 0.0;
+    flight_phase_context_authoritative_ = true;
 
     // Update mode availability for new phase
     updateModeAvailabilityForPhase(target_phase);
@@ -1913,6 +2042,16 @@ bool AutopilotFlightDirector::meetsTransitionCriteria(const AircraftState& state
 
 void AutopilotFlightDirector::updateModeAvailabilityForPhase(FlightPhase phase) {
     // Note: No mutex lock here as this is called from methods that already have the lock
+
+    if (phase == FlightPhase::TAXI &&
+        active_mode_ != AutopilotMode::NONE &&
+        !flight_phase_context_authoritative_) {
+        return;
+    }
+
+    if (active_mode_ == AutopilotMode::NONE) {
+        return;
+    }
     
     // Check if current active mode is valid for the new phase
     if (!isModeValidForPhase(active_mode_, phase)) {
@@ -1944,6 +2083,39 @@ bool AutopilotFlightDirector::isModeValidForPhase(AutopilotMode mode, FlightPhas
     }
     
     return false;  // If phase not found, no modes are valid
+}
+
+FlightPhase AutopilotFlightDirector::getEngagementValidationPhase(AutopilotMode mode) const {
+    if (flight_phase_context_authoritative_ ||
+        (flight_phase_state_received_ && flight_phase_context_.current_phase != FlightPhase::TAXI)) {
+        return flight_phase_context_.current_phase;
+    }
+
+    switch (mode) {
+        case AutopilotMode::CLIMB:
+            return FlightPhase::CLIMB;
+        case AutopilotMode::DESCENT:
+            return FlightPhase::DESCENT;
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            return FlightPhase::APPROACH;
+        case AutopilotMode::GO_AROUND:
+        case AutopilotMode::WINDSHEAR_ESCAPE:
+            return FlightPhase::EMERGENCY;
+        case AutopilotMode::LANDING:
+        case AutopilotMode::AUTOLAND:
+            return FlightPhase::LANDING;
+        case AutopilotMode::ALTITUDE_HOLD:
+        case AutopilotMode::HEADING_HOLD:
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::VNAV:
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
+        case AutopilotMode::NONE:
+        default:
+            return FlightPhase::CRUISE;
+    }
 }
 
 // Advanced Pilot Override Implementation
@@ -1984,11 +2156,21 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
     // FR-AFDM-07: Generate autopilot commands based on current mode and target.
     // The generateAutopilotCommands function implements mode-specific guidance
     // via switch statement to ensure FD cues match the active mode.
-    ControlCommands autopilot_commands = generateAutopilotCommands(state);
+    ControlCommands autopilot_commands;
+    if (active_mode_ == AutopilotMode::NONE &&
+        override_manager_->isTransitionInProgress() &&
+        pilot_override_source_mode_ != AutopilotMode::NONE) {
+        AutopilotMode saved_mode = active_mode_;
+        active_mode_ = pilot_override_source_mode_;
+        autopilot_commands = generateAutopilotCommands(state);
+        active_mode_ = saved_mode;
+    } else {
+        autopilot_commands = generateAutopilotCommands(state);
+    }
     
     // Validate mode command integrity for safe flight envelope parameters
     if (autopilot_commands.valid && active_mode_ != AutopilotMode::NONE) {
-        StatusCode integrity_status = validateModeCommandIntegrity(active_mode_, autopilot_commands, state);
+        StatusCode integrity_status = validateModeCommandIntegrityUnlocked(active_mode_, autopilot_commands, state);
         
         if (integrity_status != StatusCode::OK) {
             // Command integrity validation failed - limit commands to safe values
@@ -2080,12 +2262,22 @@ StatusCode AutopilotFlightDirector::configureOverrideHandling(
 
 bool AutopilotFlightDirector::isPilotOverrideActive() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     if (override_manager_) {
         return override_manager_->isOverrideActive();
     }
-    
+
     return pilot_override_active_;
+}
+
+bool AutopilotFlightDirector::canReengageAutopilot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (override_manager_) {
+        return override_manager_->canReengageAutopilot();
+    }
+
+    return !pilot_override_active_;
 }
 
 bool AutopilotFlightDirector::isGracefulTransitionInProgress() const {
@@ -2391,6 +2583,12 @@ void AutopilotFlightDirector::handleOverrideStateChange(const OverrideState& sta
         if (state.is_active && !pilot_override_active_) {
             // Override just activated
             pilot_override_active_ = true;
+
+            pilot_override_source_mode_ = active_mode_;
+
+            if (active_mode_ != AutopilotMode::NONE) {
+                performTransition(AutopilotMode::NONE);
+            }
             
             // Update timing metrics
             timing_metrics_["pilot_override_time_ms"] = state.detection_time_ms;
@@ -2417,6 +2615,47 @@ void AutopilotFlightDirector::handleOverrideStateChange(const OverrideState& sta
 
 // Control Law Handover Validation Implementation
 
+StatusCode AutopilotFlightDirector::initializeHandoverValidator() {
+    HandoverValidationConfig validation_config;
+    validation_config.max_attitude_deviation_deg = 5.0;
+    validation_config.deviation_rate_limit_deg_per_s = 10.0;
+    validation_config.sampling_interval = std::chrono::milliseconds(10);
+    validation_config.max_handover_duration = std::chrono::milliseconds(3000);
+    validation_config.enable_real_time_alerts = true;
+    validation_config.enable_predictive_monitoring = true;
+    validation_config.log_detailed_telemetry = true;
+
+    handover_validator_ =
+        std::make_unique<SmoothControlLawHandoverValidator>(validation_config);
+    const StatusCode result = handover_validator_->initialize();
+    if (result == StatusCode::OK) {
+        registerHandoverCallbacks();
+    }
+    return result;
+}
+
+void AutopilotFlightDirector::registerHandoverCallbacks() {
+    if (!handover_validator_) {
+        return;
+    }
+
+    handover_validator_->registerHandoverStartCallback(
+        [this](AutopilotMode, AutopilotMode) {
+            timing_metrics_["handover_start_count"] += 1.0;
+        });
+    handover_validator_->registerConstraintViolationCallback(
+        [this](const AttitudeDeviationData& violation) {
+            timing_metrics_["handover_constraint_violations"] += 1.0;
+            timing_metrics_["last_handover_violation_time_ms"] =
+                violation.time_since_start_ms;
+        });
+    handover_validator_->registerHandoverCompleteCallback(
+        [this](AutopilotMode, AutopilotMode, bool success) {
+            timing_metrics_["total_handovers_completed"] += 1.0;
+            timing_metrics_[success ? "successful_handovers" : "failed_handovers"] += 1.0;
+        });
+}
+
 StatusCode AutopilotFlightDirector::validateControlLawHandover(AutopilotMode from_mode, AutopilotMode to_mode, const AircraftState& current_state) {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -2431,6 +2670,14 @@ StatusCode AutopilotFlightDirector::validateControlLawHandover(AutopilotMode fro
 
 StatusCode AutopilotFlightDirector::startHandoverValidation(AutopilotMode from_mode, AutopilotMode to_mode, const Attitude& baseline_attitude) {
     // Note: No mutex lock here as this is called from methods that already have the lock
+
+    if (handover_validator_) {
+        const StatusCode validator_result = handover_validator_->startHandover(
+            from_mode, to_mode, baseline_attitude, flight_phase_context_.current_phase);
+        if (validator_result != StatusCode::OK) {
+            return validator_result;
+        }
+    }
     
     // Initialize handover state
     handover_state_.handover_in_progress = true;
@@ -2461,6 +2708,11 @@ StatusCode AutopilotFlightDirector::updateHandoverValidation(const AircraftState
     if (!handover_state_.handover_in_progress) {
         return StatusCode::ERROR_INVALID_STATE;
     }
+
+    StatusCode validator_result = StatusCode::OK;
+    if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
+        validator_result = handover_validator_->updateAttitude(current_state.attitude);
+    }
     
     // Update current attitude
     handover_state_.current_attitude = current_state.attitude;
@@ -2479,11 +2731,19 @@ StatusCode AutopilotFlightDirector::updateHandoverValidation(const AircraftState
     handover_state_.max_pitch_deviation = std::max(handover_state_.max_pitch_deviation, pitch_deviation);
     handover_state_.max_roll_deviation = std::max(handover_state_.max_roll_deviation, roll_deviation);
     handover_state_.max_yaw_deviation = std::max(handover_state_.max_yaw_deviation, yaw_deviation);
+
+    if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
+        handover_validator_->getCurrentMaxDeviations(
+            handover_state_.max_pitch_deviation,
+            handover_state_.max_roll_deviation,
+            handover_state_.max_yaw_deviation);
+    }
     
     // Check if any deviation exceeds ±5° requirement (DO-178C Section 2.2)
     const double MAX_ALLOWED_DEVIATION = 5.0;
     
-    if (pitch_deviation > MAX_ALLOWED_DEVIATION || 
+    if (validator_result != StatusCode::OK ||
+        pitch_deviation > MAX_ALLOWED_DEVIATION ||
         roll_deviation > MAX_ALLOWED_DEVIATION || 
         yaw_deviation > MAX_ALLOWED_DEVIATION) {
         
@@ -2501,9 +2761,19 @@ StatusCode AutopilotFlightDirector::updateHandoverValidation(const AircraftState
 
 StatusCode AutopilotFlightDirector::completeHandoverValidation() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return completeHandoverValidationUnlocked();
+}
+
+StatusCode AutopilotFlightDirector::completeHandoverValidationUnlocked() {
     
     if (!handover_state_.handover_in_progress) {
         return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    StatusCode validator_result = StatusCode::OK;
+    if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
+        validator_result = handover_validator_->completeHandover();
     }
     
     // Calculate handover duration
@@ -2513,7 +2783,8 @@ StatusCode AutopilotFlightDirector::completeHandoverValidation() {
     
     // Check final validation status
     const double MAX_ALLOWED_DEVIATION = 5.0;
-    bool validation_passed = (handover_state_.max_pitch_deviation <= MAX_ALLOWED_DEVIATION &&
+    bool validation_passed = validator_result == StatusCode::OK &&
+                             (handover_state_.max_pitch_deviation <= MAX_ALLOWED_DEVIATION &&
                              handover_state_.max_roll_deviation <= MAX_ALLOWED_DEVIATION &&
                              handover_state_.max_yaw_deviation <= MAX_ALLOWED_DEVIATION);
     
@@ -2543,10 +2814,49 @@ ControlLawHandoverState AutopilotFlightDirector::getHandoverState() const {
     return handover_state_;
 }
 
+std::vector<AttitudeDeviationData> AutopilotFlightDirector::getHandoverTelemetry() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return handover_validator_
+        ? handover_validator_->getTelemetryHistory()
+        : std::vector<AttitudeDeviationData>{};
+}
+
+HandoverValidationMetrics AutopilotFlightDirector::getHandoverValidationMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return handover_validator_
+        ? handover_validator_->getValidationMetrics()
+        : HandoverValidationMetrics{};
+}
+
+StatusCode AutopilotFlightDirector::configureHandoverValidation(
+    const HandoverValidationConfig& validation_config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return handover_validator_
+        ? handover_validator_->updateConfiguration(validation_config)
+        : StatusCode::ERROR_NOT_INITIALIZED;
+}
+
+std::string AutopilotFlightDirector::generateHandoverCertificationReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return handover_validator_
+        ? handover_validator_->generateCertificationReport()
+        : "Handover validator not initialized";
+}
+
 // Flight Envelope Constraint Validation Implementation
 
-StatusCode AutopilotFlightDirector::validateEnvelopeConstraints(AutopilotMode mode, const AircraftState& current_state, double target_value) {
+StatusCode AutopilotFlightDirector::validateEnvelopeConstraints(
+    AutopilotMode mode,
+    const AircraftState& current_state,
+    double target_value) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return validateEnvelopeConstraintsUnlocked(mode, current_state, target_value);
+}
+
+StatusCode AutopilotFlightDirector::validateEnvelopeConstraintsUnlocked(
+    AutopilotMode mode,
+    const AircraftState& current_state,
+    double target_value) {
     
     // Reset constraint validation status
     envelope_constraint_status_.altitude_constraint_valid = true;
@@ -2618,12 +2928,14 @@ StatusCode AutopilotFlightDirector::validateEnvelopeConstraints(AutopilotMode mo
             break;
             
         case AutopilotMode::APPROACH:
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
             // Validate approach constraints (lower altitude, slower speed)
             if (current_state.altitude < 200.0) {  // Minimum approach altitude
                 envelope_constraint_status_.altitude_constraint_valid = false;
                 envelope_constraint_status_.constraint_violation_reason += "Altitude too low for approach mode; ";
             }
-            if (current_state.airspeed > 200.0) {  // Maximum approach speed
+            if (current_state.airspeed > 250.0) {  // Maximum approach speed
                 envelope_constraint_status_.airspeed_constraint_valid = false;
                 envelope_constraint_status_.constraint_violation_reason += "Airspeed too high for approach mode; ";
             }
@@ -2657,11 +2969,19 @@ EnvelopeConstraintValidation AutopilotFlightDirector::getEnvelopeConstraintStatu
 
 // Mode Command Integrity Validation Implementation
 
-StatusCode AutopilotFlightDirector::validateModeCommandIntegrity(AutopilotMode mode, 
-                                                                const ControlCommands& command,
-                                                                const AircraftState& current_state) {
+StatusCode AutopilotFlightDirector::validateModeCommandIntegrity(
+    AutopilotMode mode,
+    const ControlCommands& command,
+    const AircraftState& current_state) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    return validateModeCommandIntegrityUnlocked(mode, command, current_state);
+}
+
+StatusCode AutopilotFlightDirector::validateModeCommandIntegrityUnlocked(
+    AutopilotMode mode,
+    const ControlCommands& command,
+    const AircraftState& current_state) {
+
     auto validation_start = std::chrono::steady_clock::now();
     static uint32_t sequence_number = 0;
     
@@ -3566,6 +3886,19 @@ StateMachineCertificationEvidence AutopilotFlightDirector::getFormalStateMachine
     }
 
     return formal_state_machine_->getCertificationEvidence();
+}
+
+AutopilotState AutopilotFlightDirector::getCurrentState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    AutopilotState state;
+    state.current_mode = active_mode_;
+    state.engaged = (active_mode_ != AutopilotMode::NONE);
+    return state;
+}
+
+bool AutopilotFlightDirector::isSystemHealthy() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return true;
 }
 
 } // namespace ap

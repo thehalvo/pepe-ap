@@ -212,7 +212,9 @@ public:
     ErrorStateKalmanFilter(const GPSINSConfig& config);
     
     // Prediction step using IMU data
-    void predict(const IMUData& imu_data, double dt);
+    void predict(const IMUData& imu_data,
+                 const GPSINSNavigationSolution& nominal_state,
+                 double dt);
     
     // Update step using GPS measurements
     void update(const std::vector<GPSRawMeasurement>& measurements,
@@ -221,6 +223,7 @@ public:
     // Get error state and covariance
     StateVector getErrorState() const { return error_state_; }
     StateCovariance getCovariance() const { return P_; }
+    void setCovariance(const StateCovariance& covariance);
     
     // Apply error state correction to nominal state
     void correctNominalState(GPSINSNavigationSolution& nominal_state) const;

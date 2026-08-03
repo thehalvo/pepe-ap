@@ -1153,7 +1153,7 @@ void GPSDeniedConditionTestingFramework::generateCertificationReport(
 
     Json::Value report;
     report["report_type"] = "GPS_DENIAL_CERTIFICATION_REPORT";
-    report["generation_date"] = std::chrono::system_clock::now().time_since_epoch().count();
+    report["generation_date"] = static_cast<Json::Int64>(std::chrono::system_clock::now().time_since_epoch().count());
     report["dal_requirements"] = "DO-178C Section 6.4.3";
 
     // Summary

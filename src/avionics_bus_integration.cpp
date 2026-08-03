@@ -818,8 +818,119 @@ bool AvionicsBusManager::isDataWithinTolerance(double value1, double value2, dou
     return std::abs(value1 - value2) <= tolerance;
 }
 
+StatusCode AvionicsBusManager::readARINC429(uint32_t channel, std::vector<ARINC429Word>& words, uint32_t timeout_ms) {
+    std::lock_guard<std::mutex> lock(interfaces_mutex_);
+
+    std::string interface_name = "arinc429_" + std::to_string(channel);
+    auto it = arinc429_interfaces_.find(interface_name);
+
+    if (it == arinc429_interfaces_.end()) {
+        if (!arinc429_interfaces_.empty()) {
+            it = arinc429_interfaces_.begin();
+        } else {
+            return StatusCode::NOT_INITIALIZED;
+        }
+    }
+
+    ARINC429Word word;
+    StatusCode status = it->second->receiveWord(word, std::chrono::milliseconds(timeout_ms));
+    if (status == StatusCode::SUCCESS) {
+        words.push_back(word);
+    }
+
+    return status;
+}
+
+StatusCode AvionicsBusManager::transmitARINC429(uint32_t channel, const std::vector<ARINC429Word>& words) {
+    std::lock_guard<std::mutex> lock(interfaces_mutex_);
+
+    std::string interface_name = "arinc429_" + std::to_string(channel);
+    auto it = arinc429_interfaces_.find(interface_name);
+
+    if (it == arinc429_interfaces_.end()) {
+        if (!arinc429_interfaces_.empty()) {
+            it = arinc429_interfaces_.begin();
+        } else {
+            return StatusCode::NOT_INITIALIZED;
+        }
+    }
+
+    for (const auto& word : words) {
+        StatusCode status = it->second->transmitWord(word);
+        if (status != StatusCode::SUCCESS) {
+            return status;
+        }
+    }
+
+    return StatusCode::SUCCESS;
+}
+
 std::unique_ptr<AvionicsBusManager> createAvionicsBusManager(const AvionicsBusManager::Config& config) {
     return std::make_unique<AvionicsBusManager>(config);
+}
+
+StatusCode AvionicsBusManager::routeData(const std::string& source_interface,
+                                         const std::string& destination_interface,
+                                         const std::vector<uint8_t>& data) {
+    if (!initialized_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    std::lock_guard<std::mutex> lock(interfaces_mutex_);
+
+    auto filter_it = message_filters_.find(source_interface);
+    if (filter_it != message_filters_.end() && filter_it->second) {
+        if (!filter_it->second(data)) {
+            return StatusCode::SUCCESS;
+        }
+    }
+
+    auto src_429 = arinc429_interfaces_.find(source_interface);
+    auto src_629 = arinc629_interfaces_.find(source_interface);
+    auto dst_429 = arinc429_interfaces_.find(destination_interface);
+    auto dst_629 = arinc629_interfaces_.find(destination_interface);
+
+    if (dst_429 != arinc429_interfaces_.end()) {
+        if (data.size() >= 4) {
+            ARINC429Word word;
+            word.raw_word = (static_cast<uint32_t>(data[0]) << 24) |
+                           (static_cast<uint32_t>(data[1]) << 16) |
+                           (static_cast<uint32_t>(data[2]) << 8) |
+                           static_cast<uint32_t>(data[3]);
+            return dst_429->second->transmitWord(word);
+        }
+    }
+
+    if (dst_629 != arinc629_interfaces_.end()) {
+        ARINC629Message msg;
+        msg.setData(data);
+        return dst_629->second->transmitMessage(msg);
+    }
+
+    system_metrics_.total_messages_processed.fetch_add(1);
+    return StatusCode::SUCCESS;
+}
+
+StatusCode AvionicsBusManager::setMessageFilter(const std::string& interface_name,
+                                                std::function<bool(const std::vector<uint8_t>&)> filter) {
+    if (!initialized_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    std::lock_guard<std::mutex> lock(interfaces_mutex_);
+    message_filters_[interface_name] = std::move(filter);
+    return StatusCode::SUCCESS;
+}
+
+StatusCode AvionicsBusManager::setPriorityHandler(const std::string& interface_name,
+                                                  std::function<int(const std::vector<uint8_t>&)> priority_func) {
+    if (!initialized_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    std::lock_guard<std::mutex> lock(interfaces_mutex_);
+    priority_handlers_[interface_name] = std::move(priority_func);
+    return StatusCode::SUCCESS;
 }
 
 } // namespace avionics

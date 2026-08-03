@@ -13,7 +13,6 @@ target_link_libraries(fep_performance_validation_test
     flight_envelope_protection
     configuration
     warning_system
-    test_utils
     gtest
     gtest_main
     Threads::Threads

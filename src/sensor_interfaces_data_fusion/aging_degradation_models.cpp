@@ -976,6 +976,21 @@ DegradationModelResult ComponentAgingTracker::assessComponent(
                 1.0, state.operational_hours, state.degradation_rate_per_hour);
     }
 
+    result.current_health = std::min(result.current_health, state.current_health);
+    const auto& config = models_->getConfig();
+    result.requires_maintenance =
+        result.current_health < config.maintenance_threshold ||
+        result.remaining_useful_life_hours < 168.0;
+    if (result.current_health < config.failure_threshold) {
+        result.maintenance_urgency = "CRITICAL";
+    } else if (result.current_health < config.maintenance_threshold) {
+        result.maintenance_urgency = "URGENT";
+    } else if (result.current_health < config.warning_threshold) {
+        result.maintenance_urgency = "SOON";
+    } else {
+        result.maintenance_urgency = "ROUTINE";
+    }
+
     return result;
 }
 

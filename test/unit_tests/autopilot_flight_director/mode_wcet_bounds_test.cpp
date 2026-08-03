@@ -126,23 +126,23 @@ TEST_F(ModeWCETBoundsTest, SafetyCriticalModesHaveDAL_A) {
     // Safety critical modes must have DAL A
     auto go_around = spec.getModeBound(AutopilotMode::GO_AROUND);
     ASSERT_TRUE(go_around.has_value());
-    EXPECT_EQ(go_around->dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(go_around->dal, DesignAssuranceLevel::DAL_A);
 
     auto autoland = spec.getModeBound(AutopilotMode::AUTOLAND);
     ASSERT_TRUE(autoland.has_value());
-    EXPECT_EQ(autoland->dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(autoland->dal, DesignAssuranceLevel::DAL_A);
 
     auto landing = spec.getModeBound(AutopilotMode::LANDING);
     ASSERT_TRUE(landing.has_value());
-    EXPECT_EQ(landing->dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(landing->dal, DesignAssuranceLevel::DAL_A);
 
     auto emergency = spec.getModeBound(AutopilotMode::EMERGENCY_DESCENT);
     ASSERT_TRUE(emergency.has_value());
-    EXPECT_EQ(emergency->dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(emergency->dal, DesignAssuranceLevel::DAL_A);
 
     auto windshear = spec.getModeBound(AutopilotMode::WINDSHEAR_ESCAPE);
     ASSERT_TRUE(windshear.has_value());
-    EXPECT_EQ(windshear->dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(windshear->dal, DesignAssuranceLevel::DAL_A);
 }
 
 /**
@@ -205,7 +205,7 @@ TEST_F(ModeWCETBoundsTest, GoAroundTransitionIsFast) {
     ASSERT_TRUE(ga_transition.has_value());
 
     // Go around transition must be DAL A
-    EXPECT_EQ(ga_transition->dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(ga_transition->dal, DesignAssuranceLevel::DAL_A);
 
     // Total transition time must be fast (less than 2ms)
     EXPECT_LT(ga_transition->total_transition_wcet_ns, 2.0 * 1e6);
@@ -225,7 +225,7 @@ TEST_F(ModeWCETBoundsTest, WindshearTransitionIsImmediate) {
 
     // Total transition must be under 1ms for windshear
     EXPECT_LT(ws_from_approach->total_transition_wcet_ns, 1.0 * 1e6);
-    EXPECT_EQ(ws_from_approach->dal, DevelopmentAssuranceLevel::DAL_A);
+    EXPECT_EQ(ws_from_approach->dal, DesignAssuranceLevel::DAL_A);
 }
 
 /**

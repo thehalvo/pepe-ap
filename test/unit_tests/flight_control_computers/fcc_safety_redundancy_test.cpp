@@ -52,13 +52,16 @@ protected:
 TEST_F(FCCSafetyRedundancyTest, CrossCheckLogicValidation) {
     // Create test sensor data
     SensorData sensor_data;
-    sensor_data.airspeed = 250.0;
-    sensor_data.altitude = 35000.0;
-    sensor_data.pitch = 2.5;
-    sensor_data.roll = 0.0;
-    sensor_data.yaw = 90.0;
-    sensor_data.angle_of_attack = 4.0;
-    sensor_data.valid_flags = 0xFFFF; // All valid
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 35000.0;
+    sensor_data.state.attitude.pitch = 2.5;
+    sensor_data.state.attitude.roll = 0.0;
+    sensor_data.state.attitude.yaw = 90.0;
+    sensor_data.state.angle_of_attack = 4.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
 
     // Process data through all channels
     ControlCommands commands1 = redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
@@ -85,16 +88,19 @@ TEST_F(FCCSafetyRedundancyTest, CrossCheckLogicValidation) {
 // Test 2: 100ms fault detection timing requirement
 TEST_F(FCCSafetyRedundancyTest, FaultDetectionTimingRequirement) {
     const FaultDetectionTimingMonitor& timing_monitor = redundancy_manager_->getTimingMonitor();
-    
+
     // Create test sensor data
     SensorData sensor_data;
-    sensor_data.airspeed = 250.0;
-    sensor_data.altitude = 35000.0;
-    sensor_data.pitch = 2.5;
-    sensor_data.roll = 0.0;
-    sensor_data.yaw = 90.0;
-    sensor_data.angle_of_attack = 4.0;
-    sensor_data.valid_flags = 0xFFFF;
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 35000.0;
+    sensor_data.state.attitude.pitch = 2.5;
+    sensor_data.state.attitude.roll = 0.0;
+    sensor_data.state.attitude.yaw = 90.0;
+    sensor_data.state.angle_of_attack = 4.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
 
     // Process multiple times to gather timing data
     for (int i = 0; i < 10; i++) {
@@ -160,13 +166,16 @@ TEST_F(FCCSafetyRedundancyTest, ChannelFailoverTransientAnalysis) {
 TEST_F(FCCSafetyRedundancyTest, ForcedChannelFailoverValidation) {
     // Process some data first to establish channel states
     SensorData sensor_data;
-    sensor_data.airspeed = 250.0;
-    sensor_data.altitude = 35000.0;
-    sensor_data.pitch = 2.5;
-    sensor_data.roll = 0.0;
-    sensor_data.yaw = 90.0;
-    sensor_data.angle_of_attack = 4.0;
-    sensor_data.valid_flags = 0xFFFF;
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 35000.0;
+    sensor_data.state.attitude.pitch = 2.5;
+    sensor_data.state.attitude.roll = 0.0;
+    sensor_data.state.attitude.yaw = 90.0;
+    sensor_data.state.angle_of_attack = 4.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
     
     redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
     
@@ -207,13 +216,16 @@ TEST_F(FCCSafetyRedundancyTest, ForcedChannelFailoverValidation) {
  */
 TEST_F(FCCSafetyRedundancyTest, RapidFailoverStressTest) {
     SensorData sensor_data;
-    sensor_data.airspeed = 250.0;
-    sensor_data.altitude = 35000.0;
-    sensor_data.pitch = 2.5;
-    sensor_data.roll = 0.0;
-    sensor_data.yaw = 90.0;
-    sensor_data.angle_of_attack = 4.0;
-    sensor_data.valid_flags = 0xFFFF;
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 35000.0;
+    sensor_data.state.attitude.pitch = 2.5;
+    sensor_data.state.attitude.roll = 0.0;
+    sensor_data.state.attitude.yaw = 90.0;
+    sensor_data.state.angle_of_attack = 4.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
     
     // Process initial data
     redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
@@ -248,14 +260,17 @@ TEST_F(FCCSafetyRedundancyTest, EnhancedCrossChannelComparison) {
     // that compares not just control outputs but also intermediate values
     
     SensorData sensor_data;
-    sensor_data.airspeed = 250.0;
-    sensor_data.altitude = 35000.0;
-    sensor_data.pitch = 2.5;
-    sensor_data.roll = 1.0;
-    sensor_data.yaw = 90.0;
-    sensor_data.angle_of_attack = 4.0;
-    sensor_data.vertical_speed = -500.0; // Descending
-    sensor_data.valid_flags = 0xFFFF;
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 35000.0;
+    sensor_data.state.attitude.pitch = 2.5;
+    sensor_data.state.attitude.roll = 1.0;
+    sensor_data.state.attitude.yaw = 90.0;
+    sensor_data.state.angle_of_attack = 4.0;
+    sensor_data.state.vertical_speed = -500.0; // Descending
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
     
     // Process with different modes to generate different intermediate values
     redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
@@ -281,14 +296,17 @@ TEST_F(FCCSafetyRedundancyTest, TimingReportGeneration) {
     
     // Process some data to generate timing measurements
     SensorData sensor_data;
-    sensor_data.airspeed = 250.0;
-    sensor_data.altitude = 35000.0;
-    sensor_data.pitch = 2.5;
-    sensor_data.roll = 0.0;
-    sensor_data.yaw = 90.0;
-    sensor_data.angle_of_attack = 4.0;
-    sensor_data.valid_flags = 0xFFFF;
-    
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 35000.0;
+    sensor_data.state.attitude.pitch = 2.5;
+    sensor_data.state.attitude.roll = 0.0;
+    sensor_data.state.attitude.yaw = 90.0;
+    sensor_data.state.angle_of_attack = 4.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
+
     for (int i = 0; i < 20; i++) {
         redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
     }
@@ -310,14 +328,17 @@ TEST_F(FCCSafetyRedundancyTest, TransientReportGeneration) {
     
     // Generate some failover events
     SensorData sensor_data;
-    sensor_data.airspeed = 250.0;
-    sensor_data.altitude = 35000.0;
-    sensor_data.pitch = 2.5;
-    sensor_data.roll = 0.0;
-    sensor_data.yaw = 90.0;
-    sensor_data.angle_of_attack = 4.0;
-    sensor_data.valid_flags = 0xFFFF;
-    
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 35000.0;
+    sensor_data.state.attitude.pitch = 2.5;
+    sensor_data.state.attitude.roll = 0.0;
+    sensor_data.state.attitude.yaw = 90.0;
+    sensor_data.state.angle_of_attack = 4.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
+
     redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
     redundancy_manager_->forceChannelFailover(0, 1);
     redundancy_manager_->forceChannelFailover(1, 2);
@@ -349,13 +370,4 @@ TEST_F(FCCSafetyRedundancyTest, DO178CComplianceVerification) {
     // Verify no catastrophic failures
     EXPECT_TRUE(redundancy_manager_->isNormal());
     EXPECT_EQ(metrics.timing_violations, 0);
-}
-
-int main(int argc, char **argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    
-    // Initialize logger for test output
-    Logger::setLogLevel(LogLevel::INFO);
-    
-    return RUN_ALL_TESTS();
 }

@@ -1,4 +1,5 @@
 #include "flight_envelope_protection.h"
+#include "enhanced_fep_with_metrics.h"
 #include "warning_system.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
@@ -12,10 +13,6 @@
 namespace ap {
 namespace test {
 
-// External function from enhanced_fep_with_metrics.cpp
-std::unique_ptr<class EnhancedFEPWithMetrics> createEnhancedFEPWithMetrics(
-    const AircraftConfiguration& config, WarningSystem* warning_system = nullptr);
-
 /**
  * @brief Test class for Flight Envelope Protection warning integration
  * 
@@ -26,9 +23,9 @@ class FEPWarningIntegrationTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Create aircraft configuration
-        aircraft_config_.aircraft_type = "Test Aircraft";
-        aircraft_config_.max_takeoff_weight = 50000.0;
-        aircraft_config_.wing_area = 100.0;
+        aircraft_config_.name = "Test Aircraft";
+        aircraft_config_.mtow_kg = 50000.0;
+        aircraft_config_.wing_area_m2 = 100.0;
         
         // Create warning system
         warning_system_ = createWarningSystem();
@@ -67,7 +64,7 @@ protected:
     // Helper to create normal aircraft state
     AircraftState createNormalAircraftState() {
         AircraftState state;
-        state.airspeed = 250.0;        // Normal cruise speed
+        state.airspeed = aircraft_config_.envelope_limits.max_speed_knots.soft_limit - 10.0;
         state.altitude = 10000.0;      // Normal cruise altitude
         state.attitude.pitch = 2.5;    // Slight nose up
         state.attitude.roll = 0.0;     // Wings level
@@ -137,7 +134,7 @@ protected:
 
     AircraftConfiguration aircraft_config_;
     std::unique_ptr<WarningSystem> warning_system_;
-    std::unique_ptr<class EnhancedFEPWithMetrics> enhanced_fep_;
+    std::unique_ptr<EnhancedFEPWithMetrics> enhanced_fep_;
     int warning_callback_id_ = -1;
     mutable std::mutex callback_mutex_;
     std::vector<ActiveWarning> activated_warnings_;
@@ -170,7 +167,7 @@ TEST_F(FEPWarningIntegrationTest, MaximumAirspeedVisualWarning) {
     
     // Create state that exceeds maximum airspeed
     AircraftState state = createNormalAircraftState();
-    state.airspeed = 280.0;  // Above maximum limit
+    state.airspeed = aircraft_config_.envelope_limits.max_speed_knots.hard_limit + 10.0;
     
     auto start_time = std::chrono::steady_clock::now();
     
@@ -200,7 +197,7 @@ TEST_F(FEPWarningIntegrationTest, MaximumAirspeedVisualWarning) {
     EXPECT_EQ(warning->config.type, WarningType::COMBINED);  // Both visual and aural
     EXPECT_EQ(warning->config.priority, WarningPriority::HIGH);
     EXPECT_EQ(warning->config.visual_color, "red");
-    EXPECT_EQ(warning->config.source, Subsystem::FLIGHT_ENVELOPE_PROTECTION);
+    EXPECT_EQ(warning->config.source, Subsystem::ENVELOPE_PROTECTION);
     EXPECT_TRUE(warning->config.dal_b_required);
     
     // Verify timing compliance for visual warning
@@ -323,7 +320,7 @@ TEST_F(FEPWarningIntegrationTest, WarningDeactivation) {
     }
     
     // Now fix the airspeed violation
-    state.airspeed = 150.0;  // Back to normal
+    state.airspeed = createNormalAircraftState().airspeed;
     
     // Update FEP state - should deactivate warning
     EXPECT_EQ(enhanced_fep_->update(state), StatusCode::OK);
@@ -345,7 +342,7 @@ TEST_F(FEPWarningIntegrationTest, WarningTimingCompliance) {
     std::vector<std::pair<std::string, std::function<AircraftState()>>> test_cases = {
         {"FEP_MAX_SPEED", [this]() {
             auto state = createNormalAircraftState();
-            state.airspeed = 300.0;  // Overspeed
+            state.airspeed = aircraft_config_.envelope_limits.max_speed_knots.hard_limit + 10.0;
             return state;
         }},
         {"FEP_MIN_SPEED", [this]() {
@@ -442,7 +439,7 @@ TEST_F(FEPWarningIntegrationTest, MultipleSimultaneousViolations) {
     
     // Create state that violates multiple limits simultaneously
     AircraftState state = createNormalAircraftState();
-    state.airspeed = 300.0;          // Overspeed
+    state.airspeed = aircraft_config_.envelope_limits.max_speed_knots.hard_limit + 10.0;
     state.angle_of_attack = 17.0;    // High AoA
     state.attitude.roll = 60.0;      // Excessive bank
     state.nz = 3.5;                  // High G

@@ -107,7 +107,7 @@ SPSThresholdAdjustments SPSFlightConditionThresholdMapper::calculateAdjustments(
     adjustments = applySafetyConstraints(adjustments);
 
     // Apply rate limiting to prevent rapid threshold changes
-    if (mapping_config_.enable_rate_limiting) {
+    if (mapping_config_.enable_rate_limiting && calculation_count_ > 0) {
         auto now = std::chrono::steady_clock::now();
         double delta_time = std::chrono::duration<double>(now - last_calculation_time_).count();
         adjustments = applyRateLimiting(adjustments, previous_adjustments_, delta_time);
@@ -123,7 +123,14 @@ SPSThresholdAdjustments SPSFlightConditionThresholdMapper::calculateAdjustments(
 
     // Build rationale and requirements traceability
     adjustments.adjustment_rationale = buildRationale(conditions, adjustments);
-    adjustments.applicable_requirements = getApplicableRequirements(conditions);
+    auto condition_requirements = getApplicableRequirements(conditions);
+    for (const auto& requirement : condition_requirements) {
+        if (std::find(adjustments.applicable_requirements.begin(),
+                      adjustments.applicable_requirements.end(),
+                      requirement) == adjustments.applicable_requirements.end()) {
+            adjustments.applicable_requirements.push_back(requirement);
+        }
+    }
 
     // Store for next iteration
     previous_adjustments_ = adjustments;
@@ -352,9 +359,14 @@ SPSThresholdAdjustments SPSFlightConditionThresholdMapper::calculateDensityAltit
 
     SPSThresholdAdjustments adjusted = baseline;
 
+    constexpr double cruise_density_mapping_limit_ft = 20000.0;
+    bool apply_density_mapping = conditions.phase != FlightPhase::CRUISE ||
+        conditions.density_altitude_ft < cruise_density_mapping_limit_ft;
+
     // High density altitude affects aerodynamic performance
     // TAS is higher than IAS, stall characteristics change
-    if (conditions.density_altitude_ft > mapping_config_.very_high_density_altitude_threshold_ft) {
+    if (apply_density_mapping &&
+        conditions.density_altitude_ft > mapping_config_.very_high_density_altitude_threshold_ft) {
         double altitude_factor = mapping_config_.very_high_altitude_sensitivity_factor;
         adjusted.overall_sensitivity_factor *= altitude_factor;
 
@@ -366,7 +378,8 @@ SPSThresholdAdjustments SPSFlightConditionThresholdMapper::calculateDensityAltit
 
         adjusted.applicable_requirements.push_back("PR-SP-05:DENSITY_ALT_VERY_HIGH");
     }
-    else if (conditions.density_altitude_ft > mapping_config_.high_density_altitude_threshold_ft) {
+    else if (apply_density_mapping &&
+             conditions.density_altitude_ft > mapping_config_.high_density_altitude_threshold_ft) {
         double altitude_factor = mapping_config_.high_altitude_sensitivity_factor;
         adjusted.overall_sensitivity_factor *= altitude_factor;
 
@@ -919,11 +932,14 @@ std::string SPSFlightConditionThresholdMapper::generateMappingReport() const {
 
     // Timing statistics
     report << "Timing Compliance (PR-FCC-01):\n";
-    auto [max_time, avg_time] = getTimingStatistics();
+    double max_time = max_calculation_time_us_ / 1000.0;
+    double avg_time = (calculation_count_ > 0) ?
+        (total_calculation_time_us_ / calculation_count_) / 1000.0 : 0.0;
+    bool timing_compliant = max_time <= mapping_config_.max_calculation_time_ms;
     report << "  Max calculation time: " << std::fixed << std::setprecision(3) << max_time << " ms\n";
     report << "  Avg calculation time: " << avg_time << " ms\n";
     report << "  Timing limit: " << mapping_config_.max_calculation_time_ms << " ms\n";
-    report << "  Compliance: " << (meetsTimingRequirement() ? "PASS" : "FAIL") << "\n\n";
+    report << "  Compliance: " << (timing_compliant ? "PASS" : "FAIL") << "\n\n";
 
     // Current adjustments
     if (!previous_adjustments_.adjustment_rationale.empty()) {
@@ -938,7 +954,7 @@ std::string SPSFlightConditionThresholdMapper::generateMappingReport() const {
     report << "Requirement Traceability:\n";
     report << "  PR-SP-05: Nuisance prevention mapping [IMPLEMENTED]\n";
     report << "  DR-SP-01: Configurable thresholds [IMPLEMENTED]\n";
-    report << "  PR-FCC-01: Timing compliance [" << (meetsTimingRequirement() ? "PASS" : "FAIL") << "]\n";
+    report << "  PR-FCC-01: Timing compliance [" << (timing_compliant ? "PASS" : "FAIL") << "]\n";
 
     return report.str();
 }
@@ -953,11 +969,14 @@ std::string SPSFlightConditionThresholdMapper::generateCertificationEvidence() c
     json << "  \"requirements\": [\n";
     json << "    {\"id\": \"PR-SP-05\", \"status\": \"COMPLIANT\", \"description\": \"Nuisance prevention threshold mapping\"},\n";
     json << "    {\"id\": \"DR-SP-01\", \"status\": \"COMPLIANT\", \"description\": \"Configurable thresholds based on configuration\"},\n";
-    json << "    {\"id\": \"PR-FCC-01\", \"status\": \"" << (meetsTimingRequirement() ? "COMPLIANT" : "NON_COMPLIANT")
+    double max_time = max_calculation_time_us_ / 1000.0;
+    double avg_time = (calculation_count_ > 0) ?
+        (total_calculation_time_us_ / calculation_count_) / 1000.0 : 0.0;
+    bool timing_compliant = max_time <= mapping_config_.max_calculation_time_ms;
+    json << "    {\"id\": \"PR-FCC-01\", \"status\": \"" << (timing_compliant ? "COMPLIANT" : "NON_COMPLIANT")
          << "\", \"description\": \"20ms cycle time\"}\n";
     json << "  ],\n";
 
-    auto [max_time, avg_time] = getTimingStatistics();
     json << "  \"timing_metrics\": {\n";
     json << "    \"max_calculation_time_ms\": " << std::fixed << std::setprecision(3) << max_time << ",\n";
     json << "    \"avg_calculation_time_ms\": " << avg_time << ",\n";

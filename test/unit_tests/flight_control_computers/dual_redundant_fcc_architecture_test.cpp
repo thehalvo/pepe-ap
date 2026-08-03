@@ -1,6 +1,7 @@
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 #include "dual_redundant_fcc_architecture.h"
+#include "input_data_mismatch_detector.h"
 #include "test_utils.h"
 #include <thread>
 #include <chrono>
@@ -40,22 +41,29 @@ protected:
                                    double roll = 0.0) {
         SensorData data;
         data.altitude_ft = altitude;
-        data.indicated_airspeed_kt = airspeed;
-        data.pitch_deg = pitch;
-        data.roll_deg = roll;
-        data.yaw_deg = 0.0;
-        data.angle_of_attack_deg = 2.5;
-        data.pitch_rate_deg_s = 0.0;
-        data.roll_rate_deg_s = 0.0;
-        data.yaw_rate_deg_s = 0.0;
-        data.vertical_speed_ft_min = 0.0;
-        data.ground_speed_kt = 250.0;
-        data.true_airspeed_kt = 280.0;
-        data.mach_number = 0.42;
-        data.static_pressure_mbar = 696.0;
-        data.total_pressure_mbar = 850.0;
+        data.airspeed_knots = airspeed;
+        data.state.airspeed = airspeed;
+        data.state.altitude = altitude;
+        data.attitude.pitch = pitch;
+        data.attitude.roll = roll;
+        data.attitude.yaw = 0.0;
+        data.state.attitude.pitch = pitch;
+        data.state.attitude.roll = roll;
+        data.state.attitude.yaw = 0.0;
+        data.aoa_deg = 2.5;
+        data.state.angle_of_attack = 2.5;
+        data.state.pitch_rate = 0.0;
+        data.state.roll_rate = 0.0;
+        data.state.yaw_rate = 0.0;
+        data.state.vertical_speed = 0.0;
+        data.state.ground_speed = 250.0;
+        data.state.mach_number = 0.42;
         data.timestamp = std::chrono::steady_clock::now();
-        data.validity_flags = 0xFFFFFFFF;  // All valid
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.aoa_valid = true;
+        data.rates_valid = true;
         return data;
     }
 
@@ -109,7 +117,8 @@ TEST_F(DualRedundantFCCArchitectureTest, InputDataValidation) {
 
     // Test NaN values
     SensorData nan_data = createTestSensorData();
-    nan_data.pitch_deg = std::numeric_limits<double>::quiet_NaN();
+    nan_data.attitude.pitch = std::numeric_limits<double>::quiet_NaN();
+    nan_data.state.attitude.pitch = std::numeric_limits<double>::quiet_NaN();
     result = fcc_architecture_->validateInputData(nan_data);
     EXPECT_FALSE(result.valid);
     EXPECT_EQ(result.confidence_score, 0.0);
@@ -313,11 +322,17 @@ protected:
         ChannelSensorSnapshot snapshot;
         snapshot.channel_id = channel_id;
         snapshot.sensor_data.altitude_ft = altitude;
-        snapshot.sensor_data.indicated_airspeed_kt = airspeed;
-        snapshot.sensor_data.pitch_deg = pitch;
-        snapshot.sensor_data.roll_deg = 0.0;
-        snapshot.sensor_data.yaw_deg = 0.0;
-        snapshot.sensor_data.angle_of_attack_deg = 2.5;
+        snapshot.sensor_data.airspeed_knots = airspeed;
+        snapshot.sensor_data.state.altitude = altitude;
+        snapshot.sensor_data.state.airspeed = airspeed;
+        snapshot.sensor_data.attitude.pitch = pitch;
+        snapshot.sensor_data.attitude.roll = 0.0;
+        snapshot.sensor_data.attitude.yaw = 0.0;
+        snapshot.sensor_data.state.attitude.pitch = pitch;
+        snapshot.sensor_data.state.attitude.roll = 0.0;
+        snapshot.sensor_data.state.attitude.yaw = 0.0;
+        snapshot.sensor_data.aoa_deg = 2.5;
+        snapshot.sensor_data.state.angle_of_attack = 2.5;
         snapshot.timestamp = std::chrono::steady_clock::now();
         snapshot.data_valid = true;
         return snapshot;

@@ -364,7 +364,7 @@ TEST_F(ConflictResolutionSpecificationTest, InvalidSpecificationRejection) {
     invalid_spec.max_adjustment_deg = -10.0;
 
     auto status = spec_->registerAdjustmentSpecification(invalid_spec);
-    EXPECT_EQ(status, StatusCode::INVALID_INPUT);
+    EXPECT_EQ(status, StatusCode::INVALID_ARGUMENT);
 }
 
 /**
