@@ -20,13 +20,12 @@ YawControlLaw::YawControlLaw(const AircraftConfiguration& config)
     , current_wind_yaw_compensation_(0.0)
     , wind_compensation_active_(false) {
 
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {1.2, 0.06, 0.4, 0.1, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {1.0, 0.05, 0.3, 0.05, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {0.8, 0.04, 0.25, 0.0, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {0.9, 0.045, 0.28, 0.0, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {1.1, 0.055, 0.35, 0.05, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {1.3, 0.07, 0.4, 0.1, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {1.2, 0.06, 0.35, 0.1, 10.0};
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
+            ? aircraft_config_.control_law_params.phase_gains[index].yaw_damper
+            : aircraft_config_.control_law_params.yaw_damper;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
 
     limits_.max_command = 1.0;
     limits_.min_command = -1.0;

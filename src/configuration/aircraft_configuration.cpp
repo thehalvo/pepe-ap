@@ -1,9 +1,362 @@
 #include "aircraft_configuration.h"
-#include <iostream>
+#include <cctype>
+#include <cmath>
 #include <fstream>
-#include <stdexcept>
+#include <initializer_list>
+#include <json/json.h>
 
 namespace ap {
+
+namespace {
+
+constexpr double MAX_GAIN_MAGNITUDE = 1000.0;
+constexpr double MAX_INTEGRAL_LIMIT = 1000000.0;
+
+const Json::Value* findMember(const Json::Value& object,
+                              std::initializer_list<const char*> names) {
+    if (!object.isObject()) {
+        return nullptr;
+    }
+
+    for (const char* name : names) {
+        if (object.isMember(name)) {
+            return &object[name];
+        }
+    }
+
+    return nullptr;
+}
+
+std::string normalizeName(const std::string& value) {
+    std::string normalized;
+    normalized.reserve(value.size());
+    for (unsigned char character : value) {
+        if (std::isalnum(character) != 0) {
+            normalized.push_back(static_cast<char>(std::tolower(character)));
+        }
+    }
+    return normalized;
+}
+
+bool readNumber(const Json::Value& object,
+                std::initializer_list<const char*> names,
+                double& destination,
+                const std::string& path,
+                std::string& error,
+                bool required) {
+    const Json::Value* value = findMember(object, names);
+    if (value == nullptr) {
+        if (required) {
+            error = path + " is required";
+            return false;
+        }
+        return true;
+    }
+
+    if (!value->isNumeric() || !std::isfinite(value->asDouble())) {
+        error = path + " must be a finite number";
+        return false;
+    }
+
+    destination = value->asDouble();
+    return true;
+}
+
+bool readBoolean(const Json::Value& object,
+                 std::initializer_list<const char*> names,
+                 bool& destination,
+                 const std::string& path,
+                 std::string& error) {
+    const Json::Value* value = findMember(object, names);
+    if (value == nullptr) {
+        return true;
+    }
+
+    if (!value->isBool()) {
+        error = path + " must be a boolean";
+        return false;
+    }
+
+    destination = value->asBool();
+    return true;
+}
+
+bool readString(const Json::Value& object,
+                std::initializer_list<const char*> names,
+                std::string& destination,
+                const std::string& path,
+                std::string& error) {
+    const Json::Value* value = findMember(object, names);
+    if (value == nullptr) {
+        return true;
+    }
+
+    if (!value->isString() || value->asString().empty()) {
+        error = path + " must be a nonempty string";
+        return false;
+    }
+
+    destination = value->asString();
+    return true;
+}
+
+bool readPidGains(const Json::Value& object,
+                  PIDGains& destination,
+                  const std::string& path,
+                  std::string& error,
+                  bool required,
+                  bool& present) {
+    if (!object.isObject()) {
+        error = path + " must be an object";
+        return false;
+    }
+
+    const bool has_gain_member = findMember(
+        object, {"p_gain", "proportional", "kp", "Kp", "p"}) != nullptr;
+    present = has_gain_member || findMember(
+        object, {"i_gain", "integral", "ki", "Ki", "i"}) != nullptr ||
+        findMember(object, {"d_gain", "derivative", "kd", "Kd", "d"}) != nullptr ||
+        findMember(object, {"feed_forward", "feedforward", "ff"}) != nullptr ||
+        findMember(object, {"max_integral", "integral_limit"}) != nullptr;
+
+    if (!present && !required) {
+        return true;
+    }
+
+    if (!present && required) {
+        error = path + " is required";
+        return false;
+    }
+
+    if (!readNumber(object, {"p_gain", "proportional", "kp", "Kp", "p"},
+                    destination.p_gain, path + ".p_gain", error, true) ||
+        !readNumber(object, {"i_gain", "integral", "ki", "Ki", "i"},
+                     destination.i_gain, path + ".i_gain", error, true) ||
+        !readNumber(object, {"d_gain", "derivative", "kd", "Kd", "d"},
+                     destination.d_gain, path + ".d_gain", error, true) ||
+        !readNumber(object, {"feed_forward", "feedforward", "ff"},
+                     destination.feed_forward, path + ".feed_forward", error, false) ||
+        !readNumber(object, {"max_integral", "integral_limit"},
+                     destination.max_integral, path + ".max_integral", error, false)) {
+        return false;
+    }
+
+    return true;
+}
+
+bool validatePidGains(const PIDGains& gains,
+                      const std::string& path,
+                      std::string& error) {
+    const bool finite = std::isfinite(gains.p_gain) &&
+                        std::isfinite(gains.i_gain) &&
+                        std::isfinite(gains.d_gain) &&
+                        std::isfinite(gains.feed_forward) &&
+                        std::isfinite(gains.max_integral);
+    if (!finite) {
+        error = path + " contains a nonfinite value";
+        return false;
+    }
+
+    if (gains.p_gain < 0.0 || gains.i_gain < 0.0 || gains.d_gain < 0.0 ||
+        gains.p_gain > MAX_GAIN_MAGNITUDE || gains.i_gain > MAX_GAIN_MAGNITUDE ||
+        gains.d_gain > MAX_GAIN_MAGNITUDE ||
+        std::abs(gains.feed_forward) > MAX_GAIN_MAGNITUDE ||
+        gains.max_integral < 0.0 || gains.max_integral > MAX_INTEGRAL_LIMIT) {
+        error = path + " is outside the permitted range";
+        return false;
+    }
+
+    return true;
+}
+
+bool validateControlLawParameters(const ControlLawParameters& parameters,
+                                  std::string& error) {
+    if (!validatePidGains(parameters.pitch_attitude, "pitch_attitude", error) ||
+        !validatePidGains(parameters.roll_attitude, "roll_attitude", error) ||
+        !validatePidGains(parameters.yaw_damper, "yaw_damper", error) ||
+        !validatePidGains(parameters.altitude_hold, "altitude_hold", error) ||
+        !validatePidGains(parameters.heading_hold, "heading_hold", error)) {
+        return false;
+    }
+
+    if (!parameters.phase_gains_valid) {
+        return true;
+    }
+
+    for (std::size_t index = 0; index < parameters.phase_gains.size(); ++index) {
+        const ControlLawPhaseGains& phase = parameters.phase_gains[index];
+        const std::string prefix = "phase_gains[" + std::to_string(index) + "]";
+        if (!validatePidGains(phase.pitch_attitude, prefix + ".pitch_attitude", error) ||
+            !validatePidGains(phase.roll_attitude, prefix + ".roll_attitude", error) ||
+            !validatePidGains(phase.yaw_damper, prefix + ".yaw_damper", error) ||
+            !validatePidGains(phase.altitude_hold, prefix + ".altitude_hold", error) ||
+            !validatePidGains(phase.heading_hold, prefix + ".heading_hold", error)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool parseAircraftType(const Json::Value& value, AircraftType& type) {
+    if (!value.isString()) {
+        return false;
+    }
+
+    const std::string normalized = normalizeName(value.asString());
+    if (normalized == "genericnarrowbody") {
+        type = AircraftType::GENERIC_NARROW_BODY;
+    } else if (normalized == "genericwidebody") {
+        type = AircraftType::GENERIC_WIDE_BODY;
+    } else if (normalized == "genericregional" || normalized == "genericregionaljet") {
+        type = AircraftType::GENERIC_REGIONAL;
+    } else if (normalized == "genericbusiness" || normalized == "genericbusinessjet") {
+        type = AircraftType::GENERIC_BUSINESS;
+    } else if (normalized == "genericcommuter" || normalized == "genericcommuterturboprop") {
+        type = AircraftType::GENERIC_COMMUTER;
+    } else if (normalized == "custom") {
+        type = AircraftType::CUSTOM;
+    } else if (normalized == "boeing737800" || normalized == "b737800" ||
+               normalized == "airbusa320200" || normalized == "a320200" ||
+               normalized == "boeing777300er" || normalized == "b777300er" ||
+               normalized == "airbusa350900" || normalized == "a350900" ||
+               normalized == "embraer175" || normalized == "e175" ||
+               normalized == "crj900" || normalized == "gulfstreamg550" ||
+               normalized == "atr72") {
+        type = AircraftType::CUSTOM;
+    } else {
+        return false;
+    }
+
+    return true;
+}
+
+const Json::Value* phaseMember(const Json::Value& phase_values, std::size_t index) {
+    if (phase_values.isArray()) {
+        return index < phase_values.size()
+            ? &phase_values[static_cast<Json::ArrayIndex>(index)]
+            : nullptr;
+    }
+
+    if (!phase_values.isObject()) {
+        return nullptr;
+    }
+
+    static constexpr const char* PHASE_NAMES[CONTROL_LAW_PHASE_COUNT] = {
+        "takeoff", "climb", "cruise", "descent", "approach", "landing", "go_around"
+    };
+    const Json::Value* direct_value = findMember(phase_values, {PHASE_NAMES[index]});
+    if (direct_value != nullptr) {
+        return direct_value;
+    }
+
+    for (const std::string& member_name : phase_values.getMemberNames()) {
+        if (normalizeName(member_name) == normalizeName(PHASE_NAMES[index])) {
+            return &phase_values[member_name];
+        }
+    }
+
+    return nullptr;
+}
+
+bool parsePhaseGains(const Json::Value& phase_values,
+                     ControlLawParameters& parameters,
+                     std::string& error) {
+    if (!phase_values.isArray() && !phase_values.isObject()) {
+        error = "phase_gains must be an array or an object";
+        return false;
+    }
+
+    for (std::size_t index = 0; index < parameters.phase_gains.size(); ++index) {
+        ControlLawPhaseGains& phase = parameters.phase_gains[index];
+        phase.pitch_attitude = parameters.pitch_attitude;
+        phase.roll_attitude = parameters.roll_attitude;
+        phase.yaw_damper = parameters.yaw_damper;
+        phase.altitude_hold = parameters.altitude_hold;
+        phase.heading_hold = parameters.heading_hold;
+
+        const Json::Value* phase_value = phaseMember(phase_values, index);
+        if (phase_value == nullptr) {
+            continue;
+        }
+        if (!phase_value->isObject()) {
+            error = "phase_gains entry must be an object";
+            return false;
+        }
+
+        bool present = false;
+        const Json::Value* pitch_value = findMember(*phase_value, {"pitch_attitude", "pitch"});
+        if (pitch_value != nullptr &&
+            !readPidGains(*pitch_value, phase.pitch_attitude,
+                          "phase_gains entry pitch_attitude", error, false, present)) {
+            return false;
+        }
+
+        const Json::Value* roll_value = findMember(*phase_value, {"roll_attitude", "roll"});
+        if (roll_value != nullptr &&
+            !readPidGains(*roll_value, phase.roll_attitude, "phase_gains entry roll_attitude",
+                          error, false, present)) {
+            return false;
+        }
+
+        const Json::Value* yaw_value = findMember(*phase_value, {"yaw_damper", "yaw"});
+        if (yaw_value != nullptr &&
+            !readPidGains(*yaw_value, phase.yaw_damper, "phase_gains entry yaw_damper",
+                          error, false, present)) {
+            return false;
+        }
+
+        const Json::Value* altitude_value = findMember(*phase_value, {"altitude_hold", "altitude"});
+        if (altitude_value != nullptr &&
+            !readPidGains(*altitude_value, phase.altitude_hold, "phase_gains entry altitude_hold",
+                          error, false, present)) {
+            return false;
+        }
+
+        const Json::Value* heading_value = findMember(*phase_value, {"heading_hold", "heading"});
+        if (heading_value != nullptr &&
+            !readPidGains(*heading_value, phase.heading_hold, "phase_gains entry heading_hold",
+                          error, false, present)) {
+            return false;
+        }
+    }
+
+    parameters.phase_gains_valid = true;
+    return true;
+}
+
+bool validateConfiguration(const AircraftConfiguration& config, std::string& error) {
+    if (config.name.empty() || config.aircraft_id.empty()) {
+        error = "aircraft name and aircraft id are required";
+        return false;
+    }
+
+    if (!std::isfinite(config.mass_kg) || config.mass_kg <= 0.0 ||
+        !std::isfinite(config.wing_area_m2) || config.wing_area_m2 <= 0.0 ||
+        !std::isfinite(config.wing_span_m) || config.wing_span_m <= 0.0 ||
+        !std::isfinite(config.mean_aerodynamic_chord_m) ||
+        config.mean_aerodynamic_chord_m <= 0.0) {
+        error = "aircraft physical parameters are invalid";
+        return false;
+    }
+
+    if (!validateControlLawParameters(config.control_law_params, error)) {
+        return false;
+    }
+
+    if (config.gain_calibration.flight_test_validated &&
+        (config.gain_calibration.aerodynamic_data_reference.empty() ||
+         config.gain_calibration.flight_test_data_reference.empty() ||
+         config.gain_calibration.validation_report_reference.empty() ||
+         config.gain_calibration.configuration_revision.empty())) {
+        error = "validated gains require calibration references and a revision";
+        return false;
+    }
+
+    return true;
+}
+
+}
 
 // AircraftConfiguration constructor based on type
 AircraftConfiguration::AircraftConfiguration(AircraftType aircraft_type) : 
@@ -49,6 +402,7 @@ AircraftConfigurationManager::AircraftConfigurationManager() {
     initializeDefaultConfigurations();
     // Set default configuration
     current_config_ = configurations_[AircraftType::GENERIC_NARROW_BODY];
+    last_error_.clear();
 }
 
 // Initialize default configurations for supported aircraft types
@@ -203,19 +557,211 @@ void AircraftConfigurationManager::initializeDefaultConfigurations() {
 // Load configuration for a specific aircraft type
 bool AircraftConfigurationManager::loadConfiguration(AircraftType type) {
     auto it = configurations_.find(type);
-    if (it != configurations_.end()) {
-        current_config_ = it->second;
-        return true;
+    if (it == configurations_.end()) {
+        last_error_ = "aircraft configuration is not registered";
+        return false;
     }
-    return false;
+
+    std::string validation_error;
+    if (!validateConfiguration(it->second, validation_error)) {
+        last_error_ = validation_error;
+        return false;
+    }
+
+    current_config_ = it->second;
+    last_error_.clear();
+    return true;
 }
 
-// Load configuration from a file (future implementation)
 bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& filename) {
-    // TODO: Implement configuration loading from JSON/XML file
-    // This is a placeholder for future implementation
-    std::cerr << "Loading from file not yet implemented: " << filename << std::endl;
-    return false;
+    last_error_.clear();
+
+    if (filename.empty()) {
+        last_error_ = "configuration filename is empty";
+        return false;
+    }
+
+    std::ifstream input(filename);
+    if (!input.is_open()) {
+        last_error_ = "configuration file could not be opened";
+        return false;
+    }
+
+    Json::CharReaderBuilder reader_builder;
+    reader_builder["collectComments"] = false;
+    Json::Value root;
+    std::string parse_errors;
+    if (!Json::parseFromStream(reader_builder, input, &root, &parse_errors)) {
+        last_error_ = "configuration file is not valid JSON: " + parse_errors;
+        return false;
+    }
+
+    if (!root.isObject()) {
+        last_error_ = "configuration root must be an object";
+        return false;
+    }
+
+    AircraftType requested_type = current_config_.type;
+    const Json::Value* type_value = findMember(root, {"aircraft_type", "type"});
+    if (type_value != nullptr) {
+        if (!parseAircraftType(*type_value, requested_type)) {
+            last_error_ = "aircraft_type is not recognized";
+            return false;
+        }
+    }
+
+    AircraftConfiguration loaded = current_config_;
+    const auto predefined = configurations_.find(requested_type);
+    if (requested_type != AircraftType::CUSTOM && predefined != configurations_.end()) {
+        loaded = predefined->second;
+    }
+    loaded.type = requested_type;
+
+    if (type_value != nullptr && requested_type == AircraftType::CUSTOM &&
+        !root.isMember("name") && !root.isMember("aircraft_name")) {
+        loaded.name = type_value->asString();
+    }
+
+    std::string parse_error;
+    if (!readString(root, {"name", "aircraft_name"}, loaded.name, "name", parse_error) ||
+        !readString(root, {"aircraft_id", "tail_number", "tail_id"}, loaded.aircraft_id,
+                    "aircraft_id", parse_error)) {
+        last_error_ = parse_error;
+        return false;
+    }
+
+    const Json::Value* physical_values = findMember(
+        root, {"physical_parameters", "aircraft_parameters"});
+    if (physical_values != nullptr && !physical_values->isObject()) {
+        last_error_ = "physical_parameters must be an object";
+        return false;
+    }
+    const Json::Value& physical = physical_values != nullptr ? *physical_values : root;
+
+    const auto readPhysical = [&](std::initializer_list<const char*> names,
+                                  double& destination,
+                                  const std::string& path) {
+        return readNumber(physical, names, destination, path, parse_error, false);
+    };
+
+    if (!readPhysical({"mass_kg"}, loaded.mass_kg, "mass_kg") ||
+        !readPhysical({"mtow_kg"}, loaded.mtow_kg, "mtow_kg") ||
+        !readPhysical({"mtow_lbs"}, loaded.mtow_lbs, "mtow_lbs") ||
+        !readPhysical({"num_engines"}, loaded.num_engines, "num_engines") ||
+        !readPhysical({"wing_area_m2"}, loaded.wing_area_m2, "wing_area_m2") ||
+        !readPhysical({"wing_span_m"}, loaded.wing_span_m, "wing_span_m") ||
+        !readPhysical({"mean_aerodynamic_chord_m"}, loaded.mean_aerodynamic_chord_m,
+                      "mean_aerodynamic_chord_m")) {
+        last_error_ = parse_error;
+        return false;
+    }
+
+    const Json::Value* control_values = findMember(
+        root, {"control_law_params", "control_law_parameters", "control_law",
+               "control_law_gains", "gains"});
+    if (control_values == nullptr) {
+        control_values = findMember(root, {"pitch_attitude", "pitch", "roll_attitude", "roll",
+                                           "yaw_damper", "yaw"});
+        if (control_values == nullptr) {
+            last_error_ = "control_law_params is required";
+            return false;
+        }
+        control_values = &root;
+    }
+    if (!control_values->isObject()) {
+        last_error_ = "control_law_params must be an object";
+        return false;
+    }
+
+    const auto readRequiredGains = [&](std::initializer_list<const char*> names,
+                                       PIDGains& destination,
+                                       const std::string& path) {
+        const Json::Value* value = findMember(*control_values, names);
+        if (value == nullptr) {
+            parse_error = path + " is required";
+            return false;
+        }
+        bool present = false;
+        return readPidGains(*value, destination, path, parse_error, true, present);
+    };
+
+    const auto readOptionalGains = [&](std::initializer_list<const char*> names,
+                                       PIDGains& destination,
+                                       const std::string& path) {
+        const Json::Value* value = findMember(*control_values, names);
+        if (value == nullptr) {
+            return true;
+        }
+        bool present = false;
+        return readPidGains(*value, destination, path, parse_error, false, present);
+    };
+
+    if (!readRequiredGains({"pitch_attitude", "pitch"},
+                           loaded.control_law_params.pitch_attitude, "pitch_attitude") ||
+        !readRequiredGains({"roll_attitude", "roll"},
+                           loaded.control_law_params.roll_attitude, "roll_attitude") ||
+        !readRequiredGains({"yaw_damper", "yaw"},
+                           loaded.control_law_params.yaw_damper, "yaw_damper") ||
+        !readOptionalGains({"altitude_hold", "altitude"},
+                           loaded.control_law_params.altitude_hold, "altitude_hold") ||
+        !readOptionalGains({"heading_hold", "heading"},
+                           loaded.control_law_params.heading_hold, "heading_hold")) {
+        last_error_ = parse_error;
+        return false;
+    }
+
+    const Json::Value* phase_values = findMember(
+        *control_values, {"phase_gains", "phase_gain_schedule"});
+    if (phase_values == nullptr) {
+        phase_values = findMember(root, {"phase_gains", "phase_gain_schedule"});
+    }
+    if (phase_values != nullptr &&
+        !parsePhaseGains(*phase_values, loaded.control_law_params, parse_error)) {
+        last_error_ = parse_error;
+        return false;
+    }
+
+    const Json::Value* calibration_values = findMember(
+        root, {"gain_calibration", "calibration"});
+    if (calibration_values != nullptr && !calibration_values->isObject()) {
+        last_error_ = "gain_calibration must be an object";
+        return false;
+    }
+    if (calibration_values != nullptr &&
+        (!readString(*calibration_values,
+                     {"aerodynamic_data_reference", "aerodynamic_reference"},
+                     loaded.gain_calibration.aerodynamic_data_reference,
+                     "gain_calibration.aerodynamic_data_reference", parse_error) ||
+         !readString(*calibration_values,
+                     {"flight_test_data_reference", "flight_test_reference"},
+                     loaded.gain_calibration.flight_test_data_reference,
+                     "gain_calibration.flight_test_data_reference", parse_error) ||
+         !readString(*calibration_values,
+                     {"validation_report_reference", "validation_reference"},
+                     loaded.gain_calibration.validation_report_reference,
+                     "gain_calibration.validation_report_reference", parse_error) ||
+         !readString(*calibration_values,
+                     {"configuration_revision", "revision"},
+                     loaded.gain_calibration.configuration_revision,
+                     "gain_calibration.configuration_revision", parse_error) ||
+         !readBoolean(*calibration_values,
+                      {"flight_test_validated", "validated"},
+                      loaded.gain_calibration.flight_test_validated,
+                      "gain_calibration.flight_test_validated", parse_error))) {
+        last_error_ = parse_error;
+        return false;
+    }
+
+    std::string validation_error;
+    if (!validateConfiguration(loaded, validation_error)) {
+        last_error_ = validation_error;
+        return false;
+    }
+
+    configurations_[loaded.type] = loaded;
+    current_config_ = loaded;
+    last_error_.clear();
+    return true;
 }
 
 // Get the current aircraft configuration
@@ -223,20 +769,28 @@ const AircraftConfiguration& AircraftConfigurationManager::getConfiguration() co
     return current_config_;
 }
 
+const std::string& AircraftConfigurationManager::getLastError() const noexcept {
+    return last_error_;
+}
+
 // Set a custom aircraft configuration
 void AircraftConfigurationManager::setCustomConfiguration(const AircraftConfiguration& config) {
     // Make a copy and ensure it's marked as custom
     current_config_ = config;
     current_config_.type = AircraftType::CUSTOM;
-    current_config_.name = "Custom Aircraft";
+    if (current_config_.name.empty()) {
+        current_config_.name = "Custom Aircraft";
+    }
     
     // Also store in configurations map
     configurations_[AircraftType::CUSTOM] = current_config_;
+    last_error_.clear();
 }
 
 // Register a new aircraft configuration
 void AircraftConfigurationManager::registerConfiguration(AircraftType type, const AircraftConfiguration& config) {
     configurations_[type] = config;
+    last_error_.clear();
 }
 
 } // namespace ap

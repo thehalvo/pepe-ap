@@ -9,7 +9,7 @@ target_include_directories(fms_interface PUBLIC
 )
 
 target_link_libraries(fms_interface
-    PRIVATE
+    PUBLIC
         aircraft_configuration
         ${CMAKE_THREAD_LIBS_INIT}
 )

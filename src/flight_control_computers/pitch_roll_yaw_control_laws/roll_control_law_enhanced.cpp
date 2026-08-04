@@ -30,41 +30,12 @@ RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
     limits_.max_rate = 3.0;  // Maximum 3 units/second rate of change
     limits_.max_integral = 8.0;
     
-    // Initialize phase-specific gains
-    // TAKEOFF: Moderate response to maintain runway heading
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {
-        .proportional = 1.8, .integral = 0.12, .derivative = 0.6, .feed_forward = 0.05
-    };
-    
-    // CLIMB: Gentle response for efficient climb
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {
-        .proportional = 1.5, .integral = 0.08, .derivative = 0.4, .feed_forward = 0.02
-    };
-    
-    // CRUISE: Smooth response for passenger comfort
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {
-        .proportional = 1.2, .integral = 0.06, .derivative = 0.3, .feed_forward = 0.01
-    };
-    
-    // DESCENT: Moderate response for controlled turns
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {
-        .proportional = 1.4, .integral = 0.07, .derivative = 0.35, .feed_forward = 0.015
-    };
-    
-    // APPROACH: Precise response for localizer tracking
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {
-        .proportional = 2.2, .integral = 0.15, .derivative = 0.8, .feed_forward = 0.08
-    };
-    
-    // LANDING: Very precise response for final approach
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {
-        .proportional = 2.8, .integral = 0.2, .derivative = 1.0, .feed_forward = 0.12
-    };
-    
-    // GO_AROUND: Quick response for go-around maneuver
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {
-        .proportional = 2.5, .integral = 0.18, .derivative = 0.9, .feed_forward = 0.1
-    };
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
+            ? aircraft_config_.control_law_params.phase_gains[index].roll_attitude
+            : aircraft_config_.control_law_params.roll_attitude;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
 }
 
 ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode,

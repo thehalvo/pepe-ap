@@ -52,6 +52,16 @@ struct ControlGains {
     double max_integral = 10.0;
 };
 
+inline ControlGains makeControlGains(const PIDGains& gains) noexcept {
+    ControlGains result;
+    result.proportional = gains.p_gain;
+    result.integral = gains.i_gain;
+    result.derivative = gains.d_gain;
+    result.feed_forward = gains.feed_forward;
+    result.max_integral = gains.max_integral;
+    return result;
+}
+
 /**
  * @brief Control law limits for safety
  */
@@ -209,6 +219,8 @@ private:
      * @return Control gains
      */
     ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
+
+    ControlGains getAltitudeHoldGainsForPhase(ControlLawFlightPhase phase) const;
     
     /**
      * @brief Apply rate limiting to control command
@@ -359,6 +371,8 @@ private:
      * @return Control gains
      */
     ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
+
+    ControlGains getHeadingHoldGainsForPhase(ControlLawFlightPhase phase) const;
     
     /**
      * @brief Apply rate limiting to control command

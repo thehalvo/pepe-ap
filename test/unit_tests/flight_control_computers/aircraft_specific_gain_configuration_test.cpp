@@ -1,0 +1,211 @@
+#include <gtest/gtest.h>
+
+#include "aircraft_configuration.h"
+#include "control_laws.h"
+
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace ap {
+namespace {
+
+AircraftState makeValidState() {
+    AircraftState state;
+    state.airspeed = 200.0;
+    state.altitude = 10000.0;
+    state.attitude.pitch = 0.0;
+    state.attitude.roll = 0.0;
+    state.attitude.yaw = 0.0;
+    state.sideslip_angle = 1.0;
+    state.vertical_speed = 0.0;
+    return state;
+}
+
+std::filesystem::path makeConfigurationPath() {
+    const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    return std::filesystem::temp_directory_path() /
+           ("ap_gain_configuration_" + std::to_string(timestamp) + ".json");
+}
+
+bool writeConfiguration(const std::filesystem::path& path, const std::string& content) {
+    std::ofstream output(path);
+    if (!output.is_open()) {
+        return false;
+    }
+    output << content;
+    return output.good();
+}
+
+class AircraftSpecificGainConfigurationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(AircraftConfigurationManager::getInstance().loadConfiguration(
+            AircraftType::GENERIC_NARROW_BODY));
+    }
+
+    void TearDown() override {
+        EXPECT_TRUE(AircraftConfigurationManager::getInstance().loadConfiguration(
+            AircraftType::GENERIC_NARROW_BODY));
+    }
+};
+
+TEST_F(AircraftSpecificGainConfigurationTest, PitchLawUsesConfiguredAttitudeGains) {
+    AircraftConfiguration low_config;
+    low_config.control_law_params.pitch_attitude = {0.05, 0.0, 0.0};
+    AircraftConfiguration high_config = low_config;
+    high_config.control_law_params.pitch_attitude = {0.2, 0.0, 0.0};
+
+    PitchControlLaw low_law(low_config);
+    PitchControlLaw high_law(high_config);
+    const AircraftState state = makeValidState();
+    const ControlCommands low_command = low_law.execute(
+        state, AutopilotMode::GO_AROUND, ControlLawFlightPhase::CRUISE, 0.1);
+    const ControlCommands high_command = high_law.execute(
+        state, AutopilotMode::GO_AROUND, ControlLawFlightPhase::CRUISE, 0.1);
+
+    EXPECT_LT(high_command.elevator, low_command.elevator);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, RollAndYawLawsUseConfiguredAxisGains) {
+    AircraftConfiguration low_config;
+    low_config.control_law_params.roll_attitude = {0.4, 0.0, 0.0};
+    low_config.control_law_params.yaw_damper = {0.2, 0.0, 0.0};
+    AircraftConfiguration high_config = low_config;
+    high_config.control_law_params.roll_attitude = {1.8, 0.0, 0.0};
+    high_config.control_law_params.yaw_damper = {0.6, 0.0, 0.0};
+
+    RollControlLaw low_roll(low_config);
+    RollControlLaw high_roll(high_config);
+    low_roll.setTargetBankAngle(1.0);
+    high_roll.setTargetBankAngle(1.0);
+
+    YawControlLaw low_yaw(low_config);
+    YawControlLaw high_yaw(high_config);
+    low_yaw.setTurnCoordination(false);
+    high_yaw.setTurnCoordination(false);
+    low_yaw.setTargetSideslip(1.0);
+    high_yaw.setTargetSideslip(1.0);
+
+    AircraftState state = makeValidState();
+    state.sideslip_angle = 0.0;
+    const ControlCommands low_roll_command = low_roll.execute(
+        state, AutopilotMode::NONE, ControlLawFlightPhase::CRUISE, 0.1);
+    const ControlCommands high_roll_command = high_roll.execute(
+        state, AutopilotMode::NONE, ControlLawFlightPhase::CRUISE, 0.1);
+    const ControlCommands low_yaw_command = low_yaw.execute(
+        state, AutopilotMode::NONE, ControlLawFlightPhase::CRUISE, 0.1);
+    const ControlCommands high_yaw_command = high_yaw.execute(
+        state, AutopilotMode::NONE, ControlLawFlightPhase::CRUISE, 0.1);
+
+    EXPECT_GT(high_roll_command.aileron, low_roll_command.aileron);
+    EXPECT_GT(high_yaw_command.rudder, low_yaw_command.rudder);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, UsesConfiguredOuterLoopGains) {
+    AircraftConfiguration low_config;
+    low_config.control_law_params.altitude_hold = {0.1, 0.0, 0.0};
+    AircraftConfiguration high_config = low_config;
+    high_config.control_law_params.altitude_hold = {1.0, 0.0, 0.0};
+
+    PitchControlLaw low_law(low_config);
+    PitchControlLaw high_law(high_config);
+    low_law.setTargetAltitude(10020.0);
+    high_law.setTargetAltitude(10020.0);
+
+    const AircraftState state = makeValidState();
+    const ControlCommands low_command = low_law.execute(
+        state, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.1);
+    const ControlCommands high_command = high_law.execute(
+        state, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.1);
+
+    EXPECT_LT(high_command.elevator, low_command.elevator);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, LoadsSpecificAircraftGainProfileFromJson) {
+    const std::filesystem::path path = makeConfigurationPath();
+    const std::string content = R"json({
+        "aircraft_type": "BOEING_737_800",
+        "name": "Boeing 737 800 Flight Test Profile",
+        "aircraft_id": "B737800_TEST",
+        "physical_parameters": {
+            "mass_kg": 64100.0,
+            "wing_area_m2": 124.6,
+            "wing_span_m": 35.8,
+            "mean_aerodynamic_chord_m": 4.29
+        },
+        "control_law_params": {
+            "pitch_attitude": {"p_gain": 1.173, "i_gain": 0.047, "d_gain": 0.286},
+            "roll_attitude": {"p_gain": 1.684, "i_gain": 0.039, "d_gain": 0.331},
+            "yaw_damper": {"p_gain": 0.913, "i_gain": 0.021, "d_gain": 0.247},
+            "altitude_hold": {"p_gain": 0.462, "i_gain": 0.031, "d_gain": 0.086},
+            "heading_hold": {"p_gain": 0.731, "i_gain": 0.028, "d_gain": 0.094},
+            "phase_gains": {
+                "cruise": {
+                    "pitch_attitude": {"p_gain": 1.041, "i_gain": 0.032, "d_gain": 0.219},
+                    "roll_attitude": {"p_gain": 1.492, "i_gain": 0.029, "d_gain": 0.274},
+                    "yaw_damper": {"p_gain": 0.842, "i_gain": 0.017, "d_gain": 0.201}
+                }
+            }
+        },
+        "gain_calibration": {
+            "aerodynamic_data_reference": "aero_database_revision_17",
+            "flight_test_data_reference": "flight_test_campaign_42",
+            "validation_report_reference": "control_law_validation_report_42",
+            "configuration_revision": "cfg_2026_08_04_01",
+            "flight_test_validated": true
+        }
+    })json";
+
+    ASSERT_TRUE(writeConfiguration(path, content));
+    AircraftConfigurationManager& manager = AircraftConfigurationManager::getInstance();
+    ASSERT_TRUE(manager.loadConfigurationFromFile(path.string())) << manager.getLastError();
+
+    const AircraftConfiguration& loaded = manager.getConfiguration();
+    EXPECT_EQ(loaded.type, AircraftType::CUSTOM);
+    EXPECT_EQ(loaded.name, "Boeing 737 800 Flight Test Profile");
+    EXPECT_EQ(loaded.aircraft_id, "B737800_TEST");
+    EXPECT_DOUBLE_EQ(loaded.control_law_params.pitch_attitude.p_gain, 1.173);
+    EXPECT_TRUE(loaded.control_law_params.phase_gains_valid);
+    EXPECT_DOUBLE_EQ(
+        loaded.control_law_params.phase_gains[2].pitch_attitude.p_gain, 1.041);
+    EXPECT_TRUE(loaded.gain_calibration.flight_test_validated);
+    EXPECT_EQ(loaded.gain_calibration.flight_test_data_reference, "flight_test_campaign_42");
+
+    std::error_code remove_error;
+    std::filesystem::remove(path, remove_error);
+    EXPECT_FALSE(remove_error);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, RejectsInvalidProfileWithoutChangingActiveConfiguration) {
+    AircraftConfigurationManager& manager = AircraftConfigurationManager::getInstance();
+    const AircraftConfiguration before = manager.getConfiguration();
+    const std::filesystem::path path = makeConfigurationPath();
+    const std::string content = R"json({
+        "aircraft_type": "CUSTOM",
+        "name": "Invalid Profile",
+        "aircraft_id": "INVALID_TEST",
+        "control_law_params": {
+            "pitch_attitude": {"p_gain": 1001.0, "i_gain": 0.1, "d_gain": 0.1},
+            "roll_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "yaw_damper": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1}
+        }
+    })json";
+
+    ASSERT_TRUE(writeConfiguration(path, content));
+    EXPECT_FALSE(manager.loadConfigurationFromFile(path.string()));
+    EXPECT_FALSE(manager.getLastError().empty());
+    EXPECT_EQ(manager.getConfiguration().name, before.name);
+    EXPECT_EQ(manager.getConfiguration().aircraft_id, before.aircraft_id);
+    EXPECT_DOUBLE_EQ(manager.getConfiguration().control_law_params.pitch_attitude.p_gain,
+                     before.control_law_params.pitch_attitude.p_gain);
+
+    std::error_code remove_error;
+    std::filesystem::remove(path, remove_error);
+    EXPECT_FALSE(remove_error);
+}
+
+}
+}

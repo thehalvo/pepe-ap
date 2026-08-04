@@ -2,6 +2,8 @@
 #define AIRCRAFT_CONFIGURATION_H
 
 #include "ap_types.h"
+#include <array>
+#include <cstddef>
 #include <string>
 #include <memory>
 #include <map>
@@ -32,6 +34,26 @@ struct PIDGains {
     double p_gain = 1.0;  // Proportional gain
     double i_gain = 0.0;  // Integral gain
     double d_gain = 0.0;  // Derivative gain
+    double feed_forward = 0.0;
+    double max_integral = 10.0;
+};
+
+constexpr std::size_t CONTROL_LAW_PHASE_COUNT = 7U;
+
+struct ControlLawPhaseGains {
+    PIDGains pitch_attitude;
+    PIDGains roll_attitude;
+    PIDGains yaw_damper;
+    PIDGains altitude_hold;
+    PIDGains heading_hold;
+};
+
+struct GainCalibrationMetadata {
+    std::string aerodynamic_data_reference;
+    std::string flight_test_data_reference;
+    std::string validation_report_reference;
+    std::string configuration_revision;
+    bool flight_test_validated = false;
 };
 
 /**
@@ -77,6 +99,8 @@ struct ControlLawParameters {
     PIDGains yaw_damper;             // Yaw damper control gains
     PIDGains altitude_hold;          // Altitude hold control gains
     PIDGains heading_hold;           // Heading hold control gains
+    std::array<ControlLawPhaseGains, CONTROL_LAW_PHASE_COUNT> phase_gains{};
+    bool phase_gains_valid = false;
     double max_pitch_rate_deg_s = 5.0; // Maximum pitch rate in degrees/second
     double max_roll_rate_deg_s = 10.0; // Maximum roll rate in degrees/second
     double max_yaw_rate_deg_s = 5.0;   // Maximum yaw rate in degrees/second
@@ -146,6 +170,7 @@ struct AircraftConfiguration {
     // System parameters
     EnvelopeLimits envelope_limits;           // Flight envelope limits
     ControlLawParameters control_law_params;  // Control law parameters
+    GainCalibrationMetadata gain_calibration; // Gain calibration provenance
     StallProtectionParameters stall_params;   // Stall protection parameters
     AutopilotModeParameters mode_params;      // Autopilot mode parameters
     PerformanceRequirements performance_reqs; // Performance requirements
@@ -207,6 +232,12 @@ public:
      * @return Current aircraft configuration
      */
     const AircraftConfiguration& getConfiguration() const;
+
+    /**
+     * @brief Get the most recent configuration loading error
+     * @return Error description, or an empty string when no error exists
+     */
+    const std::string& getLastError() const noexcept;
     
     /**
      * @brief Set a custom aircraft configuration
@@ -236,6 +267,8 @@ private:
     
     // Map of predefined configurations
     std::map<AircraftType, AircraftConfiguration> configurations_;
+
+    std::string last_error_;
     
     // Initialize default configurations
     void initializeDefaultConfigurations();

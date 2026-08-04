@@ -19,13 +19,12 @@ RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
     , filtered_heading_error_(0.0)
     , filtered_bank_angle_(0.0) {
 
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {2.0, 0.1, 0.6, 0.1, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {1.8, 0.08, 0.5, 0.05, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {1.5, 0.05, 0.4, 0.0, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {1.6, 0.06, 0.45, 0.0, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {1.8, 0.08, 0.5, 0.05, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {2.0, 0.1, 0.55, 0.1, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {2.0, 0.12, 0.6, 0.15, 10.0};
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
+            ? aircraft_config_.control_law_params.phase_gains[index].roll_attitude
+            : aircraft_config_.control_law_params.roll_attitude;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
 
     limits_.max_command = 1.0;
     limits_.min_command = -1.0;
@@ -128,6 +127,20 @@ ControlGains RollControlLaw::getGainsForPhase(ControlLawFlightPhase phase) const
     return phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)];
 }
 
+ControlGains RollControlLaw::getHeadingHoldGainsForPhase(ControlLawFlightPhase phase) const {
+    size_t idx = static_cast<size_t>(phase);
+    if (idx >= phase_gains_.size()) {
+        idx = static_cast<size_t>(ControlLawFlightPhase::CRUISE);
+    }
+
+    if (aircraft_config_.control_law_params.phase_gains_valid) {
+        return makeControlGains(
+            aircraft_config_.control_law_params.phase_gains[idx].heading_hold);
+    }
+
+    return makeControlGains(aircraft_config_.control_law_params.heading_hold);
+}
+
 double RollControlLaw::applyRateLimiting(double command, double dt) {
     double max_delta = limits_.max_rate * dt;
     double delta = command - previous_command_;
@@ -137,7 +150,7 @@ double RollControlLaw::applyRateLimiting(double command, double dt) {
 
 double RollControlLaw::calculateHeadingHoldCommand(const AircraftState& state,
                                                    ControlLawFlightPhase phase, double dt) {
-    ControlGains gains = getGainsForPhase(phase);
+    ControlGains gains = getHeadingHoldGainsForPhase(phase);
 
     double heading_error = target_heading_ - state.attitude.yaw;
 
@@ -187,7 +200,7 @@ double RollControlLaw::calculateBankAttitudeCommand(const AircraftState& state,
 
 double RollControlLaw::calculateLocalizerCommand(const AircraftState& state,
                                                  ControlLawFlightPhase phase, double dt) {
-    ControlGains gains = getGainsForPhase(phase);
+    ControlGains gains = getHeadingHoldGainsForPhase(phase);
 
     double target_bank = std::clamp(localizer_deviation_ * -10.0, -15.0, 15.0);
 

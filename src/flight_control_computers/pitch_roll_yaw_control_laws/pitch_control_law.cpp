@@ -20,13 +20,12 @@ PitchControlLaw::PitchControlLaw(const AircraftConfiguration& config)
     , filtered_vertical_speed_(0.0)
     , vertical_speed_estimator_initialized_(false) {
 
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {1.5, 0.1, 0.5, 0.1, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {1.2, 0.08, 0.4, 0.05, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {1.0, 0.05, 0.3, 0.0, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {1.1, 0.06, 0.35, 0.0, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {1.3, 0.08, 0.4, 0.05, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {1.4, 0.1, 0.45, 0.1, 10.0};
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {1.5, 0.12, 0.5, 0.15, 10.0};
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
+            ? aircraft_config_.control_law_params.phase_gains[index].pitch_attitude
+            : aircraft_config_.control_law_params.pitch_attitude;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
 
     limits_.max_command = 1.0;
     limits_.min_command = -1.0;
@@ -154,6 +153,20 @@ ControlGains PitchControlLaw::getGainsForPhase(ControlLawFlightPhase phase) cons
     return phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)];
 }
 
+ControlGains PitchControlLaw::getAltitudeHoldGainsForPhase(ControlLawFlightPhase phase) const {
+    size_t idx = static_cast<size_t>(phase);
+    if (idx >= phase_gains_.size()) {
+        idx = static_cast<size_t>(ControlLawFlightPhase::CRUISE);
+    }
+
+    if (aircraft_config_.control_law_params.phase_gains_valid) {
+        return makeControlGains(
+            aircraft_config_.control_law_params.phase_gains[idx].altitude_hold);
+    }
+
+    return makeControlGains(aircraft_config_.control_law_params.altitude_hold);
+}
+
 double PitchControlLaw::applyRateLimiting(double command, double dt) {
     double max_delta = limits_.max_rate * dt;
     double delta = command - previous_command_;
@@ -163,7 +176,7 @@ double PitchControlLaw::applyRateLimiting(double command, double dt) {
 
 double PitchControlLaw::calculateAltitudeHoldCommand(const AircraftState& state,
                                                      ControlLawFlightPhase phase, double dt) {
-    ControlGains gains = getGainsForPhase(phase);
+    ControlGains gains = getAltitudeHoldGainsForPhase(phase);
 
     double altitude_error = target_altitude_ - state.altitude;
 
@@ -189,7 +202,7 @@ double PitchControlLaw::calculateAltitudeHoldCommand(const AircraftState& state,
 
 double PitchControlLaw::calculateVerticalSpeedCommand(const AircraftState& state,
                                                       ControlLawFlightPhase phase, double dt) {
-    ControlGains gains = getGainsForPhase(phase);
+    ControlGains gains = getAltitudeHoldGainsForPhase(phase);
 
     if (!vertical_speed_estimator_initialized_) {
         filtered_vertical_speed_ = state.vertical_speed;

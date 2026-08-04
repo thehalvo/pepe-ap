@@ -32,41 +32,12 @@ YawControlLaw::YawControlLaw(const AircraftConfiguration& config)
     limits_.max_rate = 2.5;  // Maximum 2.5 units/second rate of change
     limits_.max_integral = 5.0; // Smaller integral limit for yaw
     
-    // Initialize phase-specific gains
-    // TAKEOFF: Strong response for directional control on runway
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::TAKEOFF)] = {
-        .proportional = 1.5, .integral = 0.1, .derivative = 0.4, .feed_forward = 0.05
-    };
-    
-    // CLIMB: Moderate response for turn coordination
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CLIMB)] = {
-        .proportional = 1.2, .integral = 0.08, .derivative = 0.3, .feed_forward = 0.03
-    };
-    
-    // CRUISE: Gentle response for passenger comfort
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::CRUISE)] = {
-        .proportional = 1.0, .integral = 0.05, .derivative = 0.25, .feed_forward = 0.02
-    };
-    
-    // DESCENT: Moderate response for coordinated turns
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::DESCENT)] = {
-        .proportional = 1.1, .integral = 0.06, .derivative = 0.28, .feed_forward = 0.025
-    };
-    
-    // APPROACH: Precise response for final approach coordination
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::APPROACH)] = {
-        .proportional = 1.4, .integral = 0.12, .derivative = 0.5, .feed_forward = 0.08
-    };
-    
-    // LANDING: Very precise response for landing coordination
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::LANDING)] = {
-        .proportional = 1.6, .integral = 0.15, .derivative = 0.6, .feed_forward = 0.1
-    };
-    
-    // GO_AROUND: Strong response for go-around maneuver
-    phase_gains_[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)] = {
-        .proportional = 1.8, .integral = 0.18, .derivative = 0.7, .feed_forward = 0.12
-    };
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
+            ? aircraft_config_.control_law_params.phase_gains[index].yaw_damper
+            : aircraft_config_.control_law_params.yaw_damper;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
 }
 
 ControlCommands YawControlLaw::execute(const AircraftState& state, AutopilotMode mode,
