@@ -599,6 +599,27 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         }
     }
 
+    const auto warning_now = std::chrono::steady_clock::now();
+    const auto warning_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        warning_now - last_warning_update_);
+    if (warning_elapsed.count() >= 100) {
+        if (fep_warning_coordinator_) {
+            StatusCode warning_status = fep_warning_coordinator_->updateWarnings(
+                limits_, current_state_);
+            if (warning_status != StatusCode::OK) {
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                              "Failed to update FEP warning coordinator");
+            }
+        } else {
+            StatusCode warning_status = updateVisualWarnings(limits_);
+            if (warning_status != StatusCode::OK) {
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                              "Failed to update visual warnings");
+            }
+        }
+        last_warning_update_ = warning_now;
+    }
+
     return StatusCode::OK;
 }
 
@@ -817,32 +838,6 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
             // Validate AoA control accuracy if AoA protection was applied
             validateAoAControlAccuracy(commands, protected_commands);
         }
-    }
-    
-    // Update FEP Warning Coordinator for centralized warning management
-    // This handles stick shaker, caution lights, and all visual/aural warnings
-    // per DO-178C Section 4.2 timing requirements
-    auto now = std::chrono::steady_clock::now();
-    auto warning_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - last_warning_update_);
-
-    // Update warnings at 10Hz (100ms) rate to avoid excessive bus traffic
-    if (warning_elapsed.count() >= 100) {
-        if (fep_warning_coordinator_) {
-            StatusCode warning_status = fep_warning_coordinator_->updateWarnings(limits_, current_state_);
-            if (warning_status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                              "Failed to update FEP warning coordinator");
-            }
-        } else {
-            // Fallback to legacy warning logic if coordinator not available
-            StatusCode warning_status = updateVisualWarnings(limits_);
-            if (warning_status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                              "Failed to update visual warnings");
-            }
-        }
-        last_warning_update_ = now;
     }
     
     // Process pilot override coordination if enabled

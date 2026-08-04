@@ -29,6 +29,11 @@
 #include <sstream>
 #include <thread>
 
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
+
 namespace ap {
 
 // Tracking accuracy validation constants
@@ -255,6 +260,10 @@ StatusCode FlightControlComputer::initialize() {
     cpu_utilization_ = 0.0;
     last_cycle_time_ = 0.0;
     last_execution_duration_ms_ = 0.0;
+    max_observed_jitter_ns_ = 0.0;
+    jitter_requirement_violation_logged_ = false;
+    last_reasonableness_log_time_ = TimePoint();
+    has_last_reasonableness_log_time_ = false;
     
     // Track this initialization operation
     {
@@ -457,6 +466,10 @@ void FlightControlComputer::validateSensorReasonableness(const SensorData& senso
 
     total_reasonableness_checks_++;
     bool any_failure = false;
+    const auto log_time = std::chrono::steady_clock::now();
+    const bool periodic_failure_log_due =
+        !has_last_reasonableness_log_time_ ||
+        log_time - last_reasonableness_log_time_ >= std::chrono::seconds(1);
 
     for (const auto& [param, result] : reasonableness_results) {
         if (result.overall_reasonable) {
@@ -471,11 +484,20 @@ void FlightControlComputer::validateSensorReasonableness(const SensorData& senso
             excessive_rate_count_++;
         }
 
-        AP_FCC_WARNING(FCCErrors::INVALID_SENSOR_DATA,
-                      "SR-SIF-05: Sensor reasonableness check failed for " + param +
-                      ": " + result.failure_reason +
-                      " (value=" + std::to_string(result.actual_value) +
-                      ", rate=" + std::to_string(result.actual_rate) + ")");
+        const auto previous_result = last_reasonableness_results_.find(param);
+        const bool failure_state_changed =
+            previous_result == last_reasonableness_results_.end() ||
+            previous_result->second.overall_reasonable ||
+            previous_result->second.value_in_bounds != result.value_in_bounds ||
+            previous_result->second.rate_in_bounds != result.rate_in_bounds ||
+            previous_result->second.failure_reason != result.failure_reason;
+        if (periodic_failure_log_due || failure_state_changed) {
+            AP_FCC_WARNING(FCCErrors::INVALID_SENSOR_DATA,
+                          "SR-SIF-05: Sensor reasonableness check failed for " + param +
+                          ": " + result.failure_reason +
+                          " (value=" + std::to_string(result.actual_value) +
+                          ", rate=" + std::to_string(result.actual_rate) + ")");
+        }
 
         AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
                         "FlightControlComputer", "sensorReasonablenessFailure_" + param);
@@ -485,11 +507,15 @@ void FlightControlComputer::validateSensorReasonableness(const SensorData& senso
         failed_reasonableness_checks_++;
         AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 0.0,
                         MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "SR-SIF-05: Sensor reasonableness bounds exceeded. "
-                      "FCC continuing with suspect data. "
-                      "Total checks: " + std::to_string(total_reasonableness_checks_.load()) +
-                      ", Failures: " + std::to_string(failed_reasonableness_checks_.load()));
+        if (periodic_failure_log_due) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                          "SR-SIF-05: Sensor reasonableness bounds exceeded. "
+                          "FCC continuing with suspect data. "
+                          "Total checks: " + std::to_string(total_reasonableness_checks_.load()) +
+                          ", Failures: " + std::to_string(failed_reasonableness_checks_.load()));
+            last_reasonableness_log_time_ = log_time;
+            has_last_reasonableness_log_time_ = true;
+        }
     } else {
         AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 1.0,
                         MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
@@ -565,6 +591,10 @@ void FlightControlComputer::controlLoop() {
     AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
     
     using namespace std::chrono;
+
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                 "Starting FCC control loop with cycle time: " + 
@@ -578,7 +608,7 @@ void FlightControlComputer::controlLoop() {
     scheduled_execution_time_ = next_execution_time;
 
     const auto wait_until_deadline = [](const steady_clock::time_point& deadline) {
-        const auto spin_threshold = microseconds(2000);
+        const auto spin_threshold = microseconds(5000);
         for (;;) {
             const auto now = steady_clock::now();
             if (now >= deadline) {
@@ -1966,7 +1996,7 @@ bool FlightControlComputer::validateJitterRequirements() const {
     // Check if max jitter is within limits
     bool within_limits = stats.max_jitter_ns < jitter_threshold_ns;
     
-    if (!within_limits) {
+    if (!within_limits && !jitter_requirement_violation_logged_.exchange(true)) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                       "Jitter requirement violated: " + std::to_string(stats.max_jitter_ns) +
                       " ns (limit: " + std::to_string(jitter_threshold_ns) + " ns)");

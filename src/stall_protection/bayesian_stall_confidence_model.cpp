@@ -362,23 +362,22 @@ void BayesianStallConfidenceModel::computeStateEstimates() {
     current_state_.margin_variance = current_state_.aoa_variance + current_state_.stall_aoa_variance;
     current_state_.margin_variance = applyFlightConditionVariance(current_state_.margin_variance);
 
-    int approaching_count = 0;
-    int stall_count = 0;
+    double approaching_probability = 0.0;
+    double stall_probability = 0.0;
 
     for (const auto& particle : particles_) {
         double margin = particle.stall_aoa - particle.aoa;
+        const double particle_weight = std::max(0.0, particle.weight);
         if (margin < 5.0) {
-            ++approaching_count;
+            approaching_probability += particle_weight;
         }
         if (margin < 0.0) {
-            ++stall_count;
+            stall_probability += particle_weight;
         }
     }
 
-    current_state_.approaching_stall_probability =
-        static_cast<double>(approaching_count) / particles_.size();
-    current_state_.stall_probability =
-        static_cast<double>(stall_count) / particles_.size();
+    current_state_.approaching_stall_probability = std::clamp(approaching_probability, 0.0, 1.0);
+    current_state_.stall_probability = std::clamp(stall_probability, 0.0, 1.0);
 }
 
 void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_sec) {
@@ -478,27 +477,42 @@ void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_se
 
     current_prediction_.margin_to_stall = computeCredibleInterval(margin_samples);
 
-    double warning_threshold = 5.0;
-    int warning_count = 0;
-    for (double margin : margin_samples) {
-        if (margin < warning_threshold) {
-            ++warning_count;
-        }
-    }
-    current_prediction_.warning_activation_probability = margin_samples.empty()
-        ? 0.0
-        : static_cast<double>(warning_count) / margin_samples.size();
+    const double turbulence_standard_deviation = turbulence_noise;
+    double total_particle_weight = 0.0;
+    double warning_probability = 0.0;
+    double protection_probability = 0.0;
 
-    double protection_threshold = 2.0;
-    int protection_count = 0;
-    for (double margin : margin_samples) {
-        if (margin < protection_threshold) {
-            ++protection_count;
+    for (const auto& particle : particles_) {
+        const double particle_weight = std::max(0.0, particle.weight);
+        const double margin = particle.stall_aoa - particle.aoa;
+        total_particle_weight += particle_weight;
+
+        if (turbulence_standard_deviation > 0.0) {
+            const double warning_z = (5.0 - margin) / turbulence_standard_deviation;
+            const double protection_z = (2.0 - margin) / turbulence_standard_deviation;
+            warning_probability += particle_weight *
+                                   0.5 * (1.0 + std::erf(warning_z / std::sqrt(2.0)));
+            protection_probability += particle_weight *
+                                      0.5 * (1.0 + std::erf(protection_z / std::sqrt(2.0)));
+        } else {
+            if (margin < 5.0) {
+                warning_probability += particle_weight;
+            }
+            if (margin < 2.0) {
+                protection_probability += particle_weight;
+            }
         }
     }
-    current_prediction_.protection_activation_probability = margin_samples.empty()
-        ? 0.0
-        : static_cast<double>(protection_count) / margin_samples.size();
+
+    if (total_particle_weight > 0.0) {
+        current_prediction_.warning_activation_probability =
+            std::clamp(warning_probability / total_particle_weight, 0.0, 1.0);
+        current_prediction_.protection_activation_probability =
+            std::clamp(protection_probability / total_particle_weight, 0.0, 1.0);
+    } else {
+        current_prediction_.warning_activation_probability = 0.0;
+        current_prediction_.protection_activation_probability = 0.0;
+    }
 
     double ess = computeEffectiveSampleSize();
     double ess_factor = std::min(1.0, ess / (hyperparams_.num_particles * 0.5));

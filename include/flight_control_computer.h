@@ -1409,6 +1409,7 @@ private:
     // Jitter analysis parameters
     std::string control_loop_name_;
     std::atomic<double> max_observed_jitter_ns_;
+    mutable std::atomic<bool> jitter_requirement_violation_logged_{false};
     TimePoint scheduled_execution_time_;
     TimePoint actual_execution_time_;
     TimePoint last_bit_execution_time_{};
@@ -1597,6 +1598,8 @@ private:
     bool has_previous_sensor_data_{false};
     TimePoint last_reasonableness_validation_timestamp_{};
     bool has_last_reasonableness_validation_timestamp_{false};
+    TimePoint last_reasonableness_log_time_{};
+    bool has_last_reasonableness_log_time_{false};
     mutable std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>
         last_reasonableness_results_;
     mutable std::atomic<uint64_t> total_reasonableness_checks_{0};
