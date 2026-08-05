@@ -42,6 +42,10 @@ StatusCode FCCSafeStateMonitor::initialize(int num_channels) {
 
     disagreement_history_.clear();
     all_sensors_failed_ = false;
+    external_partition_health_.clear();
+    external_module_failed_ = false;
+    external_module_power_failure_ = false;
+    external_module_failure_reason_.clear();
 
     return StatusCode::SUCCESS;
 }
@@ -70,21 +74,114 @@ void FCCSafeStateMonitor::updateChannelStatus(int channel_id, const ChannelFailu
     }
 }
 
+void FCCSafeStateMonitor::updateExternalPartitionHealth(
+    uint32_t source_id,
+    int channel_id,
+    bool healthy,
+    const std::string& failure_reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (channel_id < 0 || channel_id >= num_channels_) {
+        return;
+    }
+
+    ExternalPartitionHealth external_status;
+    external_status.channel_id = channel_id;
+    external_status.status.channel_id = channel_id;
+    external_status.status.is_failed = !healthy;
+    external_status.status.is_degraded = false;
+    external_status.status.health_percentage = healthy ? 100.0 : 0.0;
+    external_status.status.failure_reason = failure_reason;
+    if (!healthy) {
+        external_status.status.failure_time = std::chrono::steady_clock::now();
+    }
+
+    external_partition_health_[source_id] = std::move(external_status);
+}
+
+void FCCSafeStateMonitor::updateExternalModuleHealth(
+    bool failed,
+    bool power_failure,
+    const std::string& failure_reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    external_module_failed_ = failed;
+    external_module_power_failure_ = failed && power_failure;
+    external_module_failure_reason_ = failed ? failure_reason : std::string{};
+}
+
+void FCCSafeStateMonitor::clearExternalHealthState() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    external_partition_health_.clear();
+    external_module_failed_ = false;
+    external_module_power_failure_ = false;
+    external_module_failure_reason_.clear();
+}
+
+std::vector<ChannelFailureStatus> FCCSafeStateMonitor::getChannelStatusesUnlocked() const {
+    std::vector<ChannelFailureStatus> merged_statuses = channel_statuses_;
+
+    for (const auto& [source_id, external_status] : external_partition_health_) {
+        (void)source_id;
+        if (external_status.channel_id < 0 ||
+            external_status.channel_id >= static_cast<int>(merged_statuses.size())) {
+            continue;
+        }
+
+        auto& merged_status = merged_statuses[external_status.channel_id];
+        const auto& source_status = external_status.status;
+        if (source_status.is_failed) {
+            merged_status.is_failed = true;
+            merged_status.is_degraded = false;
+            merged_status.health_percentage = 0.0;
+            merged_status.failure_time = source_status.failure_time;
+            if (!source_status.failure_reason.empty()) {
+                if (!merged_status.failure_reason.empty()) {
+                    merged_status.failure_reason += "; ";
+                }
+                merged_status.failure_reason += source_status.failure_reason;
+            }
+        } else if (!merged_status.is_failed && source_status.is_degraded) {
+            merged_status.is_degraded = true;
+            merged_status.health_percentage = std::min(
+                merged_status.health_percentage, source_status.health_percentage);
+        }
+    }
+
+    if (external_module_failed_) {
+        for (auto& status : merged_statuses) {
+            status.is_failed = true;
+            status.is_degraded = false;
+            status.health_percentage = 0.0;
+            if (!external_module_failure_reason_.empty()) {
+                if (!status.failure_reason.empty()) {
+                    status.failure_reason += "; ";
+                }
+                status.failure_reason += external_module_failure_reason_;
+            }
+        }
+    }
+
+    return merged_statuses;
+}
+
 SafeStateEntryCondition FCCSafeStateMonitor::checkEntryConditions() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (external_module_power_failure_) {
+        return SafeStateEntryCondition::POWER_CRITICAL_FAILURE;
+    }
+
+    const auto merged_statuses = getChannelStatusesUnlocked();
 
     // Check for multiple channel failures - highest priority
     int failed_count = 0;
     int degraded_count = 0;
-    int healthy_count = 0;
 
-    for (const auto& status : channel_statuses_) {
+    for (const auto& status : merged_statuses) {
         if (status.is_failed) {
             failed_count++;
         } else if (status.is_degraded) {
             degraded_count++;
-        } else {
-            healthy_count++;
         }
     }
 
@@ -116,7 +213,7 @@ SafeStateEntryCondition FCCSafeStateMonitor::checkEntryConditions() {
     }
 
     // Check for persistent cross-channel disagreement
-    if (hasPersistentDisagreement()) {
+    if (hasPersistentDisagreementUnlocked()) {
         return SafeStateEntryCondition::CROSS_CHANNEL_PERSISTENT_DISAGREEMENT;
     }
 
@@ -127,7 +224,7 @@ int FCCSafeStateMonitor::getFailedChannelCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     int count = 0;
-    for (const auto& status : channel_statuses_) {
+    for (const auto& status : getChannelStatusesUnlocked()) {
         if (status.is_failed) {
             count++;
         }
@@ -139,7 +236,7 @@ int FCCSafeStateMonitor::getHealthyChannelCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     int count = 0;
-    for (const auto& status : channel_statuses_) {
+    for (const auto& status : getChannelStatusesUnlocked()) {
         if (!status.is_failed && !status.is_degraded) {
             count++;
         }
@@ -150,11 +247,12 @@ int FCCSafeStateMonitor::getHealthyChannelCount() const {
 bool FCCSafeStateMonitor::areAllChannelsDegraded() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (channel_statuses_.empty()) {
+    const auto merged_statuses = getChannelStatusesUnlocked();
+    if (merged_statuses.empty()) {
         return false;
     }
 
-    for (const auto& status : channel_statuses_) {
+    for (const auto& status : merged_statuses) {
         if (status.is_failed || (!status.is_degraded && status.health_percentage > CHANNEL_DEGRADED_THRESHOLD)) {
             return false;
         }
@@ -180,7 +278,11 @@ void FCCSafeStateMonitor::recordCrossChannelDisagreement(int channel_a, int chan
 }
 
 bool FCCSafeStateMonitor::hasPersistentDisagreement() const {
-    // Check if there are persistent disagreements within the time window
+    std::lock_guard<std::mutex> lock(mutex_);
+    return hasPersistentDisagreementUnlocked();
+}
+
+bool FCCSafeStateMonitor::hasPersistentDisagreementUnlocked() const {
     auto now = std::chrono::steady_clock::now();
     auto window_start = now - std::chrono::milliseconds(static_cast<int64_t>(DISAGREEMENT_WINDOW_MS));
 
@@ -215,7 +317,7 @@ void FCCSafeStateMonitor::notifyWatchdogTimeout(int channel_id) {
 
 std::vector<ChannelFailureStatus> FCCSafeStateMonitor::getChannelStatuses() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return channel_statuses_;
+    return getChannelStatusesUnlocked();
 }
 
 void FCCSafeStateMonitor::reset() {

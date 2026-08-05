@@ -82,10 +82,12 @@ bool ActiveHealthMonitor::stop() {
     return true;
 }
 
-void ActiveHealthMonitor::registerPartitionHealthCallback(PartitionId partition_id,
-                                                         HealthCallback callback) {
+ActiveHealthMonitor::CallbackId ActiveHealthMonitor::registerPartitionHealthCallback(
+    PartitionId partition_id, HealthCallback callback) {
     std::lock_guard<std::mutex> lock(mutex_);
-    partition_callbacks_[partition_id] = std::move(callback);
+    const CallbackId callback_id = next_callback_id_++;
+    partition_callbacks_[partition_id][callback_id] = std::move(callback);
+    return callback_id;
 }
 
 void ActiveHealthMonitor::registerRecoveryCallback(PartitionId partition_id,
@@ -94,9 +96,33 @@ void ActiveHealthMonitor::registerRecoveryCallback(PartitionId partition_id,
     recovery_callbacks_[partition_id] = std::move(callback);
 }
 
-void ActiveHealthMonitor::registerModuleLevelCallback(ModuleLevelCallback callback) {
+ActiveHealthMonitor::CallbackId ActiveHealthMonitor::registerModuleLevelCallback(
+    ModuleLevelCallback callback) {
     std::lock_guard<std::mutex> lock(mutex_);
-    module_callbacks_.push_back(std::move(callback));
+    const CallbackId callback_id = next_callback_id_++;
+    module_callbacks_[callback_id] = std::move(callback);
+    return callback_id;
+}
+
+bool ActiveHealthMonitor::unregisterPartitionHealthCallback(PartitionId partition_id,
+                                                            CallbackId callback_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto partition_it = partition_callbacks_.find(partition_id);
+    if (partition_it == partition_callbacks_.end()) {
+        return false;
+    }
+
+    const bool removed = partition_it->second.erase(callback_id) > 0;
+    if (partition_it->second.empty()) {
+        partition_callbacks_.erase(partition_it);
+    }
+    return removed;
+}
+
+bool ActiveHealthMonitor::unregisterModuleLevelCallback(CallbackId callback_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return module_callbacks_.erase(callback_id) > 0;
 }
 
 void ActiveHealthMonitor::setRecoveryAction(HealthErrorLevel level,
@@ -119,7 +145,14 @@ RecoveryAction ActiveHealthMonitor::getRecoveryAction(HealthErrorLevel level,
 void ActiveHealthMonitor::reportPartitionHeartbeat(PartitionId partition_id) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    auto& status = partition_health_[partition_id];
+    auto [it, inserted] = partition_health_.try_emplace(partition_id);
+    auto& status = it->second;
+    if (inserted) {
+        status.partition_id = partition_id;
+        status.is_healthy = true;
+        status.last_error = HealthErrorCode::NO_ERROR;
+        status.pending_recovery = RecoveryAction::IGNORE;
+    }
     status.last_heartbeat = std::chrono::steady_clock::now();
     status.consecutive_deadline_misses = 0;
 }
@@ -144,7 +177,11 @@ void ActiveHealthMonitor::reportError(HealthErrorLevel level,
     event.recovery_successful = false;
 
     if (level == HealthErrorLevel::PARTITION || level == HealthErrorLevel::PROCESS) {
-        auto& status = partition_health_[partition_id];
+        auto [it, inserted] = partition_health_.try_emplace(partition_id);
+        auto& status = it->second;
+        if (inserted) {
+            status.partition_id = partition_id;
+        }
         status.last_error = error_code;
         status.is_healthy = false;
         status.pending_recovery = action;
@@ -156,7 +193,12 @@ void ActiveHealthMonitor::reportError(HealthErrorLevel level,
         executeRecoveryAction(partition_id, action);
     }
 
-    invokeHealthCallbacks(partition_id, error_code, description);
+    if (level == HealthErrorLevel::PARTITION || level == HealthErrorLevel::PROCESS) {
+        invokeHealthCallbacks(partition_id, error_code, description);
+    }
+    if (level == HealthErrorLevel::MODULE) {
+        invokeModuleLevelCallbacks(error_code, description);
+    }
 }
 
 PartitionHealthStatus ActiveHealthMonitor::getPartitionHealth(PartitionId partition_id) const {
@@ -204,7 +246,14 @@ void ActiveHealthMonitor::updatePartitionMetrics(PartitionId partition_id,
                                                 bool budget_exceeded) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    auto& status = partition_health_[partition_id];
+    auto [it, inserted] = partition_health_.try_emplace(partition_id);
+    auto& status = it->second;
+    if (inserted) {
+        status.partition_id = partition_id;
+        status.is_healthy = true;
+        status.last_error = HealthErrorCode::NO_ERROR;
+        status.pending_recovery = RecoveryAction::IGNORE;
+    }
     status.partition_id = partition_id;
     status.last_execution_time = execution_time;
     status.last_check_time = std::chrono::steady_clock::now();
@@ -263,6 +312,8 @@ void ActiveHealthMonitor::clearPartitionHealth(PartitionId partition_id) {
         it->second.budget_overruns = 0;
         it->second.last_error = HealthErrorCode::NO_ERROR;
         it->second.pending_recovery = RecoveryAction::IGNORE;
+        invokeHealthCallbacks(partition_id, HealthErrorCode::NO_ERROR,
+                              "Partition health cleared");
     }
 }
 
@@ -357,11 +408,6 @@ void ActiveHealthMonitor::executeRecoveryAction(PartitionId partition_id, Recove
 
         case RecoveryAction::MODULE_RESTART:
         case RecoveryAction::MODULE_SHUTDOWN:
-            for (const auto& callback : module_callbacks_) {
-                if (callback) {
-                    callback(HealthErrorCode::HARDWARE_FAULT, "Module level recovery triggered");
-                }
-            }
             break;
 
         default:
@@ -373,8 +419,25 @@ void ActiveHealthMonitor::invokeHealthCallbacks(PartitionId partition_id,
                                                HealthErrorCode error_code,
                                                const std::string& description) {
     auto it = partition_callbacks_.find(partition_id);
-    if (it != partition_callbacks_.end() && it->second) {
-        it->second(partition_id, error_code, description);
+    if (it == partition_callbacks_.end()) {
+        return;
+    }
+
+    for (const auto& [callback_id, callback] : it->second) {
+        (void)callback_id;
+        if (callback) {
+            callback(partition_id, error_code, description);
+        }
+    }
+}
+
+void ActiveHealthMonitor::invokeModuleLevelCallbacks(HealthErrorCode error_code,
+                                                     const std::string& description) {
+    for (const auto& [callback_id, callback] : module_callbacks_) {
+        (void)callback_id;
+        if (callback) {
+            callback(error_code, description);
+        }
     }
 }
 

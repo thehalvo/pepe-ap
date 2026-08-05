@@ -25,6 +25,12 @@
 #include <string>
 #include <thread>
 
+namespace autopilot {
+namespace arinc653 {
+class ActiveHealthMonitor;
+}
+}
+
 namespace ap {
 
 // Forward declarations
@@ -407,6 +413,14 @@ public:
      * @requirement [SR-FCC-05] Safe state command monitoring
      */
     SafeStateControlCommands getSafeStateCommands() const;
+
+    StatusCode connectARINC653HealthMonitor(
+        autopilot::arinc653::ActiveHealthMonitor& health_monitor,
+        const std::map<uint32_t, int>& partition_to_channel);
+
+    void disconnectARINC653HealthMonitor();
+
+    bool isARINC653HealthMonitorConnected() const;
 
     /**
      * @brief Get the current CPU utilization
@@ -1569,6 +1583,16 @@ private:
      */
     bool safeStateRecoveryCheck();
 
+    void handleARINC653PartitionHealth(uint32_t partition_id,
+                                       int channel_id,
+                                       uint32_t error_code,
+                                       const std::string& description);
+
+    void handleARINC653ModuleHealth(uint32_t error_code,
+                                    const std::string& description);
+
+    struct ARINC653HealthIntegrationState;
+
     // TCAS RA vertical command status
     VerticalCommandStatus vertical_command_status_;
 
@@ -1621,6 +1645,9 @@ private:
     std::atomic<bool> safe_state_initialized_{false};
     mutable std::atomic<uint64_t> safe_state_entry_count_{0};
     mutable std::atomic<uint64_t> safe_state_recovery_count_{0};
+    std::shared_ptr<ARINC653HealthIntegrationState> arinc653_health_integration_state_;
+    mutable std::mutex arinc653_integration_mutex_;
+    mutable std::mutex safe_state_transition_mutex_;
     static constexpr Milliseconds SAFE_STATE_CHECK_INTERVAL_MS = 20.0;  // Check every cycle
 
 public:

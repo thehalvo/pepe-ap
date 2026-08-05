@@ -7,6 +7,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -179,6 +180,17 @@ public:
      */
     void updateChannelStatus(int channel_id, const ChannelFailureStatus& status);
 
+    void updateExternalPartitionHealth(uint32_t source_id,
+                                       int channel_id,
+                                       bool healthy,
+                                       const std::string& failure_reason);
+
+    void updateExternalModuleHealth(bool failed,
+                                    bool power_failure,
+                                    const std::string& failure_reason);
+
+    void clearExternalHealthState();
+
     /**
      * @brief Check if safe state entry is required
      * @return SafeStateEntryCondition indicating the triggering condition
@@ -242,8 +254,20 @@ public:
     void reset();
 
 private:
+    struct ExternalPartitionHealth {
+        int channel_id = -1;
+        ChannelFailureStatus status;
+    };
+
+    std::vector<ChannelFailureStatus> getChannelStatusesUnlocked() const;
+    bool hasPersistentDisagreementUnlocked() const;
+
     int num_channels_;
     std::vector<ChannelFailureStatus> channel_statuses_;
+    std::map<uint32_t, ExternalPartitionHealth> external_partition_health_;
+    bool external_module_failed_ = false;
+    bool external_module_power_failure_ = false;
+    std::string external_module_failure_reason_;
 
     // Disagreement tracking
     struct DisagreementRecord {

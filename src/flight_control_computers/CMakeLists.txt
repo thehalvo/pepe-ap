@@ -25,6 +25,8 @@ target_include_directories(fcc
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/include
+    PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/advanced_fault_handling
 )
 
 # Find jsoncpp for requirements traceability matrix

@@ -4,6 +4,7 @@
 #include "data_fusion.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
+#include "advanced_fault_handling/arinc653_health_monitor.h"
 #include "aircraft_configuration.h"
 #include "warning_system.h"
 #include "visualization.h"
@@ -104,6 +105,8 @@ int main(int argc, char** argv) {
     // Create autopilot flight director
     auto afdm = std::make_unique<AutopilotFlightDirector>(aircraft_config);
 
+    autopilot::arinc653::ActiveHealthMonitor arinc653_health_monitor(nullptr);
+
     // Create flight control computer (50Hz nominal update rate)
     auto fcc = std::make_unique<FlightControlComputer>(50.0);
 
@@ -185,6 +188,34 @@ int main(int argc, char** argv) {
     fcc->setFlightPhase(afdm->getCurrentFlightPhase());
     std::cout << "Flight phase synchronization established between AFD and FCC" << std::endl;
 
+    autopilot::arinc653::HealthMonitoringConfig arinc653_health_config;
+    arinc653_health_config.enable_automatic_recovery = false;
+    if (!arinc653_health_monitor.initialize(arinc653_health_config)) {
+        std::cerr << "Failed to initialize ARINC 653 health monitor" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize ARINC 653 health monitor");
+        return 1;
+    }
+
+    const std::map<uint32_t, int> arinc653_partition_to_channel = {
+        {0, 0},
+        {1, 1},
+        {2, 2}
+    };
+    if (fcc->connectARINC653HealthMonitor(
+            arinc653_health_monitor, arinc653_partition_to_channel) != StatusCode::OK) {
+        std::cerr << "Failed to connect ARINC 653 health monitor to FCC" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to connect ARINC 653 health monitor to FCC");
+        return 1;
+    }
+
+    if (!arinc653_health_monitor.start()) {
+        std::cerr << "Failed to start ARINC 653 health monitor" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to start ARINC 653 health monitor");
+        fcc->disconnectARINC653HealthMonitor();
+        return 1;
+    }
+
     // Run self-tests
     std::cout << "Running self-tests..." << std::endl;
     AP_LOG_INFO(Subsystem::GENERAL, "Running self-tests");
@@ -198,6 +229,8 @@ int main(int argc, char** argv) {
     // Start the FCC
     if (fcc->start() != StatusCode::OK) {
         std::cerr << "Failed to start flight control computer" << std::endl;
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
         return 1;
     }
     
@@ -387,6 +420,8 @@ int main(int argc, char** argv) {
     
     // Stop the FCC
     fcc->stop();
+    fcc->disconnectARINC653HealthMonitor();
+    arinc653_health_monitor.stop();
     
     // Deactivate all warnings
     std::vector<ActiveWarning> active_warnings = warning_system->getActiveWarnings();

@@ -20,6 +20,7 @@
 #include "flight_envelope_protection.h"
 #include "fcc_memory_protection_controller.h"
 #include "sensor_reasonableness_bounds.h"
+#include "arinc653_health_monitor.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -35,6 +36,17 @@
 #endif
 
 namespace ap {
+
+struct FlightControlComputer::ARINC653HealthIntegrationState {
+    std::mutex mutex;
+    FlightControlComputer* owner = nullptr;
+    autopilot::arinc653::ActiveHealthMonitor* monitor = nullptr;
+    std::map<uint32_t, int> partition_to_channel;
+    std::map<uint32_t, autopilot::arinc653::ActiveHealthMonitor::CallbackId>
+        partition_callback_ids;
+    autopilot::arinc653::ActiveHealthMonitor::CallbackId module_callback_id = 0;
+    bool connected = false;
+};
 
 // Tracking accuracy validation constants
 static constexpr Feet ALTITUDE_ACCURACY_REQUIREMENT = 50.0;  // ±50 ft
@@ -83,6 +95,8 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
 
 // Destructor
 FlightControlComputer::~FlightControlComputer() {
+    disconnectARINC653HealthMonitor();
+
     // Ensure control loop is stopped before destruction
     if (running_) {
         stop();
@@ -4550,9 +4564,189 @@ SafeStateControlCommands FlightControlComputer::getSafeStateCommands() const {
     return safe_state_manager_->getCurrentCommands();
 }
 
+StatusCode FlightControlComputer::connectARINC653HealthMonitor(
+    autopilot::arinc653::ActiveHealthMonitor& health_monitor,
+    const std::map<uint32_t, int>& partition_to_channel) {
+    if (!safe_state_initialized_.load() || !safe_state_monitor_ || !safe_state_manager_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    if (partition_to_channel.empty()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    const auto current_statuses = safe_state_monitor_->getChannelStatuses();
+    for (const auto& [partition_id, channel_id] : partition_to_channel) {
+        (void)partition_id;
+        if (channel_id < 0 || channel_id >= static_cast<int>(current_statuses.size())) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+    }
+
+    disconnectARINC653HealthMonitor();
+
+    auto integration_state = std::make_shared<ARINC653HealthIntegrationState>();
+    integration_state->owner = this;
+    integration_state->monitor = &health_monitor;
+    integration_state->partition_to_channel = partition_to_channel;
+    integration_state->connected = true;
+
+    for (const auto& [partition_id, channel_id] : partition_to_channel) {
+        (void)channel_id;
+        auto callback_id = health_monitor.registerPartitionHealthCallback(
+            partition_id,
+            [integration_state](autopilot::arinc653::PartitionId callback_partition_id,
+                                autopilot::arinc653::HealthErrorCode error_code,
+                                const std::string& description) {
+                std::lock_guard<std::mutex> lock(integration_state->mutex);
+                if (!integration_state->connected || integration_state->owner == nullptr) {
+                    return;
+                }
+
+                auto mapping_it = integration_state->partition_to_channel.find(
+                    callback_partition_id);
+                if (mapping_it == integration_state->partition_to_channel.end()) {
+                    return;
+                }
+
+                integration_state->owner->handleARINC653PartitionHealth(
+                    callback_partition_id,
+                    mapping_it->second,
+                    static_cast<uint32_t>(error_code),
+                    description);
+            });
+        integration_state->partition_callback_ids[partition_id] = callback_id;
+    }
+
+    integration_state->module_callback_id = health_monitor.registerModuleLevelCallback(
+        [integration_state](autopilot::arinc653::HealthErrorCode error_code,
+                            const std::string& description) {
+            std::lock_guard<std::mutex> lock(integration_state->mutex);
+            if (!integration_state->connected || integration_state->owner == nullptr) {
+                return;
+            }
+
+            integration_state->owner->handleARINC653ModuleHealth(
+                static_cast<uint32_t>(error_code), description);
+        });
+
+    {
+        std::lock_guard<std::mutex> lock(arinc653_integration_mutex_);
+        arinc653_health_integration_state_ = integration_state;
+    }
+
+    for (const auto& [partition_id, channel_id] : partition_to_channel) {
+        auto health = health_monitor.getPartitionHealth(partition_id);
+        const bool healthy = health.is_healthy &&
+                             health.last_error == autopilot::arinc653::HealthErrorCode::NO_ERROR;
+        const uint32_t error_code = healthy ?
+            static_cast<uint32_t>(autopilot::arinc653::HealthErrorCode::NO_ERROR) :
+            static_cast<uint32_t>(health.last_error);
+        const std::string description = healthy ?
+            std::string{} : "ARINC 653 partition health is not healthy";
+        handleARINC653PartitionHealth(partition_id, channel_id, error_code, description);
+    }
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "ARINC 653 health monitor connected to FCC safe state");
+    return StatusCode::SUCCESS;
+}
+
+void FlightControlComputer::disconnectARINC653HealthMonitor() {
+    std::shared_ptr<ARINC653HealthIntegrationState> integration_state;
+    {
+        std::lock_guard<std::mutex> lock(arinc653_integration_mutex_);
+        integration_state = std::move(arinc653_health_integration_state_);
+    }
+
+    if (!integration_state) {
+        return;
+    }
+
+    autopilot::arinc653::ActiveHealthMonitor* health_monitor = nullptr;
+    std::map<uint32_t, autopilot::arinc653::ActiveHealthMonitor::CallbackId>
+        partition_callback_ids;
+    autopilot::arinc653::ActiveHealthMonitor::CallbackId module_callback_id = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(integration_state->mutex);
+        integration_state->connected = false;
+        integration_state->owner = nullptr;
+        health_monitor = integration_state->monitor;
+        partition_callback_ids = integration_state->partition_callback_ids;
+        module_callback_id = integration_state->module_callback_id;
+    }
+
+    if (health_monitor != nullptr) {
+        for (const auto& [partition_id, callback_id] : partition_callback_ids) {
+            health_monitor->unregisterPartitionHealthCallback(partition_id, callback_id);
+        }
+        if (module_callback_id != 0) {
+            health_monitor->unregisterModuleLevelCallback(module_callback_id);
+        }
+    }
+
+    if (safe_state_monitor_) {
+        safe_state_monitor_->clearExternalHealthState();
+    }
+}
+
+bool FlightControlComputer::isARINC653HealthMonitorConnected() const {
+    std::shared_ptr<ARINC653HealthIntegrationState> integration_state;
+    {
+        std::lock_guard<std::mutex> lock(arinc653_integration_mutex_);
+        integration_state = arinc653_health_integration_state_;
+    }
+
+    if (!integration_state) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(integration_state->mutex);
+    return integration_state->connected && integration_state->owner != nullptr;
+}
+
+void FlightControlComputer::handleARINC653PartitionHealth(
+    uint32_t partition_id,
+    int channel_id,
+    uint32_t error_code,
+    const std::string& description) {
+    if (!safe_state_monitor_) {
+        return;
+    }
+
+    const bool healthy = error_code ==
+        static_cast<uint32_t>(autopilot::arinc653::HealthErrorCode::NO_ERROR);
+    safe_state_monitor_->updateExternalPartitionHealth(
+        partition_id, channel_id, healthy, description);
+
+    if (!healthy) {
+        checkAndEnterSafeState();
+    }
+}
+
+void FlightControlComputer::handleARINC653ModuleHealth(
+    uint32_t error_code,
+    const std::string& description) {
+    if (!safe_state_monitor_) {
+        return;
+    }
+
+    const bool power_failure = error_code ==
+        static_cast<uint32_t>(autopilot::arinc653::HealthErrorCode::POWER_FAILURE);
+    const bool failed = error_code !=
+        static_cast<uint32_t>(autopilot::arinc653::HealthErrorCode::NO_ERROR);
+    safe_state_monitor_->updateExternalModuleHealth(failed, power_failure, description);
+
+    if (failed) {
+        checkAndEnterSafeState();
+    }
+}
+
 void FlightControlComputer::checkAndEnterSafeState() {
     AP_REQUIREMENT_TRACE("SR-FCC-05", "Automatic safe state entry check");
     AP_REQUIREMENT_TRACE("SR-FCC-09", "Multiple channel failure detection");
+
+    std::lock_guard<std::mutex> transition_lock(safe_state_transition_mutex_);
 
     if (!safe_state_monitor_ || !safe_state_manager_) {
         return;

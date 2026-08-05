@@ -92,6 +92,7 @@ class PartitionManager;
 
 class ActiveHealthMonitor {
 public:
+    using CallbackId = uint64_t;
     using HealthCallback = std::function<void(PartitionId, HealthErrorCode, const std::string&)>;
     using RecoveryCallback = std::function<bool(PartitionId, RecoveryAction)>;
     using ModuleLevelCallback = std::function<void(HealthErrorCode, const std::string&)>;
@@ -107,9 +108,11 @@ public:
     bool stop();
     bool isRunning() const { return running_.load(); }
 
-    void registerPartitionHealthCallback(PartitionId partition_id, HealthCallback callback);
+    CallbackId registerPartitionHealthCallback(PartitionId partition_id, HealthCallback callback);
     void registerRecoveryCallback(PartitionId partition_id, RecoveryCallback callback);
-    void registerModuleLevelCallback(ModuleLevelCallback callback);
+    CallbackId registerModuleLevelCallback(ModuleLevelCallback callback);
+    bool unregisterPartitionHealthCallback(PartitionId partition_id, CallbackId callback_id);
+    bool unregisterModuleLevelCallback(CallbackId callback_id);
 
     void setRecoveryAction(HealthErrorLevel level, HealthErrorCode error_code,
                           RecoveryAction action);
@@ -139,6 +142,8 @@ private:
     void executeRecoveryAction(PartitionId partition_id, RecoveryAction action);
     void invokeHealthCallbacks(PartitionId partition_id, HealthErrorCode error_code,
                               const std::string& description);
+    void invokeModuleLevelCallbacks(HealthErrorCode error_code,
+                                    const std::string& description);
     void logHealthEvent(const HealthEvent& event);
     RecoveryAction determineRecoveryAction(HealthErrorLevel level, HealthErrorCode error_code);
 
@@ -154,9 +159,10 @@ private:
     std::condition_variable cv_;
 
     std::map<PartitionId, PartitionHealthStatus> partition_health_;
-    std::map<PartitionId, HealthCallback> partition_callbacks_;
+    std::map<PartitionId, std::map<CallbackId, HealthCallback>> partition_callbacks_;
     std::map<PartitionId, RecoveryCallback> recovery_callbacks_;
-    std::vector<ModuleLevelCallback> module_callbacks_;
+    std::map<CallbackId, ModuleLevelCallback> module_callbacks_;
+    CallbackId next_callback_id_{1};
 
     using ErrorKey = std::pair<HealthErrorLevel, HealthErrorCode>;
     std::map<ErrorKey, RecoveryAction> recovery_actions_;
