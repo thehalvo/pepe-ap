@@ -8,6 +8,11 @@
 #include <chrono>
 #include <iomanip>
 #include <sstream>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <vector>
 #include <json/json.h>
 
 namespace fs = std::filesystem;
@@ -66,7 +71,12 @@ std::string getCurrentDateTime() {
 
 bool processTestResults(const fs::path& test_results_dir, ap::certification::CertificationVerifier& verifier) {
     if (!fs::exists(test_results_dir)) {
-        std::cerr << "Test results directory does not exist: " << test_results_dir << std::endl;
+        std::cerr << "Test results directory does not exist: " << test_results_dir
+                  << ". No test evidence was recorded." << std::endl;
+        return true;
+    }
+    if (!fs::is_directory(test_results_dir)) {
+        std::cerr << "Test results path is not a directory: " << test_results_dir << std::endl;
         return false;
     }
     
@@ -77,17 +87,140 @@ bool processTestResults(const fs::path& test_results_dir, ap::certification::Cer
         if (entry.is_regular_file() && entry.path().extension() == ".json") {
             std::cout << "  Processing " << entry.path().filename() << std::endl;
             
-            // In a real implementation, this would parse the JSON file and
-            // update the verification status for each requirement
-            
-            // For this example, we'll just set some dummy verification status
-            std::string req_id = entry.path().stem().string();
-            verifier.setVerificationStatus(req_id, ap::certification::VerificationStatus::VERIFIED,
-                                         "Verified by test: " + entry.path().filename().string());
+            std::ifstream result_file(entry.path());
+            Json::Value result;
+            Json::CharReaderBuilder reader_builder;
+            std::string parse_errors;
+            if (!Json::parseFromStream(reader_builder, result_file, &result, &parse_errors)) {
+                std::cerr << "Unable to parse test result " << entry.path()
+                          << ": " << parse_errors << std::endl;
+                return false;
+            }
+
+            const std::string req_id = result.get("requirement_id", entry.path().stem().string()).asString();
+            const std::string status = result.get("status", "").asString();
+            const bool passed = (result.isMember("passed") && result["passed"].isBool() &&
+                                 result["passed"].asBool()) ||
+                                (result.isMember("success") && result["success"].isBool() &&
+                                 result["success"].asBool()) ||
+                                status == "PASS" || status == "PASSED" ||
+                                status == "VERIFIED" || status == "COMPLIANT";
+            const auto verification_status = passed
+                ? ap::certification::VerificationStatus::VERIFIED
+                : ap::certification::VerificationStatus::NON_COMPLIANT;
+            verifier.setVerificationStatus(
+                req_id,
+                verification_status,
+                "Measured test result: " + entry.path().filename().string());
         }
     }
     
     return true;
+}
+
+struct CoverageTotals {
+    std::uint64_t lines_total = 0;
+    std::uint64_t lines_covered = 0;
+    std::uint64_t decisions_total = 0;
+    std::uint64_t decisions_covered = 0;
+    std::uint64_t mcdc_total = 0;
+    std::uint64_t mcdc_covered = 0;
+};
+
+std::string coverageComponentForSource(const std::string& source_file) {
+    if (source_file.find("flight_control_computers/") != std::string::npos) {
+        return "FCC";
+    }
+    if (source_file.find("autopilot_flight_director_mode_manager/") != std::string::npos) {
+        return "AFD";
+    }
+    if (source_file.find("sensor_interfaces_data_fusion/") != std::string::npos) {
+        return "SENSOR";
+    }
+    if (source_file.find("flight_envelope_protection/") != std::string::npos) {
+        return "FEP";
+    }
+    if (source_file.find("stall_protection/") != std::string::npos) {
+        return "STALL";
+    }
+    return {};
+}
+
+bool readCoverageNumber(const Json::Value& object, const char* name, std::uint64_t& value) {
+    if (!object.isMember(name) ||
+        !(object[name].isUInt64() || object[name].isUInt() ||
+          object[name].isInt64() || object[name].isInt())) {
+        return false;
+    }
+    const Json::Int64 number = object[name].asInt64();
+    if (number < 0) {
+        return false;
+    }
+    value = static_cast<std::uint64_t>(number);
+    return true;
+}
+
+bool readCoverageReport(const fs::path& report_path,
+                        std::map<std::string, CoverageTotals>& totals_by_component) {
+    std::ifstream report_file(report_path);
+    if (!report_file.is_open()) {
+        std::cerr << "Unable to open measured coverage report: " << report_path << std::endl;
+        return false;
+    }
+
+    Json::Value report;
+    Json::CharReaderBuilder reader_builder;
+    std::string parse_errors;
+    if (!Json::parseFromStream(reader_builder, report_file, &report, &parse_errors)) {
+        std::cerr << "Unable to parse measured coverage report " << report_path
+                  << ": " << parse_errors << std::endl;
+        return false;
+    }
+
+    const Json::Value& metadata = report["metadata"];
+    if (!metadata.isObject() || !metadata.get("measured", false).asBool()) {
+        std::cerr << "Coverage report is not marked as measured: " << report_path << std::endl;
+        return false;
+    }
+
+    bool found_component_data = false;
+    if (report.isMember("files") && report["files"].isArray()) {
+        for (const Json::Value& file : report["files"]) {
+            if (!file.isObject() || !file.isMember("source_file")) {
+                continue;
+            }
+            const std::string component = coverageComponentForSource(file["source_file"].asString());
+            if (component.empty()) {
+                continue;
+            }
+
+            std::uint64_t lines_total = 0;
+            std::uint64_t lines_covered = 0;
+            std::uint64_t decisions_total = 0;
+            std::uint64_t decisions_covered = 0;
+            std::uint64_t mcdc_total = 0;
+            std::uint64_t mcdc_covered = 0;
+            if (!readCoverageNumber(file, "lines_total", lines_total) ||
+                !readCoverageNumber(file, "lines_covered", lines_covered) ||
+                !readCoverageNumber(file, "branches_total", decisions_total) ||
+                !readCoverageNumber(file, "branches_covered", decisions_covered)) {
+                continue;
+            }
+            readCoverageNumber(file, "mcdc_total", mcdc_total);
+            readCoverageNumber(file, "mcdc_covered", mcdc_covered);
+
+            CoverageTotals& totals = totals_by_component[component];
+            totals.lines_total += lines_total;
+            totals.lines_covered += lines_covered;
+            totals.decisions_total += decisions_total;
+            totals.decisions_covered += decisions_covered;
+            totals.mcdc_total += mcdc_total;
+            totals.mcdc_covered += mcdc_covered;
+            found_component_data = true;
+        }
+    }
+
+    return found_component_data;
 }
 
 bool processCoverageData(const fs::path& coverage_dir, ap::certification::CertificationManager& manager) {
@@ -95,31 +228,59 @@ bool processCoverageData(const fs::path& coverage_dir, ap::certification::Certif
         std::cerr << "Coverage directory does not exist: " << coverage_dir << std::endl;
         return false;
     }
-    
+    if (!fs::is_directory(coverage_dir)) {
+        std::cerr << "Coverage path is not a directory: " << coverage_dir << std::endl;
+        return false;
+    }
+
     std::cout << "Processing coverage data from " << coverage_dir << std::endl;
-    
-    // Process each coverage report file
-    for (const auto& entry : fs::directory_iterator(coverage_dir)) {
-        if (entry.is_regular_file() && entry.path().extension() == ".xml") {
-            std::cout << "  Processing " << entry.path().filename() << std::endl;
-            
-            // In a real implementation, this would parse the XML file and
-            // update the coverage monitors for each component
-            
-            // For this example, we'll just set some dummy coverage data
-            std::string component = entry.path().stem().string();
-            auto monitor = manager.createCoverageMonitor(component);
-            
-            // Set mock coverage data (all 100% for DAL A components)
-            if (component == "FCC" || component == "FEP" || component == "STALL") {
-                monitor->setMeasuredCoverage(100.0, 100.0, 100.0);
-            } else {
-                // For DAL B components, set lower MC/DC coverage
-                monitor->setMeasuredCoverage(100.0, 100.0, 95.0);
+
+    std::vector<fs::path> reports;
+    for (const auto& entry : fs::recursive_directory_iterator(coverage_dir)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        if (entry.path().filename() == "coverage.json" ||
+            entry.path().filename() == "structural_coverage_report.json") {
+            reports.push_back(entry.path());
+        }
+    }
+    std::sort(reports.begin(), reports.end());
+
+    std::map<std::string, CoverageTotals> totals_by_component;
+    bool measured_report_found = false;
+    for (const auto& report : reports) {
+        std::cout << "  Processing " << report << std::endl;
+        if (readCoverageReport(report, totals_by_component)) {
+            measured_report_found = true;
+            if (report.filename() == "structural_coverage_report.json") {
+                break;
             }
         }
     }
-    
+
+    if (!measured_report_found || totals_by_component.empty()) {
+        std::cerr << "No measured component coverage data was found in " << coverage_dir << std::endl;
+        return false;
+    }
+
+    for (const auto& [component, totals] : totals_by_component) {
+        if (totals.lines_total == 0 || totals.decisions_total == 0) {
+            continue;
+        }
+        const double statement = static_cast<double>(totals.lines_covered) * 100.0 /
+                                 static_cast<double>(totals.lines_total);
+        const double decision = static_cast<double>(totals.decisions_covered) * 100.0 /
+                                static_cast<double>(totals.decisions_total);
+        const double mcdc = totals.mcdc_total == 0
+            ? 0.0
+            : static_cast<double>(totals.mcdc_covered) * 100.0 /
+              static_cast<double>(totals.mcdc_total);
+        std::cout << "  " << component << " measured statement " << statement
+                  << " decision " << decision << " MC/DC " << mcdc << std::endl;
+        manager.createCoverageMonitor(component)->setMeasuredCoverage(statement, decision, mcdc);
+    }
+
     return true;
 }
 
@@ -386,6 +547,35 @@ bool processNewComplianceTools(const fs::path& mcdc_report, const fs::path& trac
 
 std::string generateDO178CComplianceSummary(ap::certification::CertificationManager& manager, const std::string& dal_level) {
     std::stringstream html;
+    const auto fcc = manager.createCoverageMonitor("FCC");
+    const auto afd = manager.createCoverageMonitor("AFD");
+    const auto sensor = manager.createCoverageMonitor("SENSOR");
+    const auto fep = manager.createCoverageMonitor("FEP");
+    const auto stall = manager.createCoverageMonitor("STALL");
+    const std::vector<std::pair<std::string, std::shared_ptr<ap::certification::CoverageMonitor>>> monitors = {
+        {"FCC", fcc}, {"AFD", afd}, {"SENSOR", sensor}, {"FEP", fep}, {"STALL", stall}
+    };
+    const bool all_coverage_verified = std::all_of(
+        monitors.begin(), monitors.end(),
+        [](const auto& item) {
+            return item.second->hasMeasuredCoverage() && item.second->verifyCoverage();
+        });
+    const bool all_requirements_verified = manager.getVerifier().allRequirementsVerified();
+    const auto status_class = [](bool verified) { return verified ? "pass" : "fail"; };
+    const auto status_text = [](const auto& monitor) {
+        if (!monitor->hasMeasuredCoverage()) {
+            return std::string("NOT MEASURED");
+        }
+        return monitor->verifyCoverage() ? std::string("COMPLIANT") : std::string("NON COMPLIANT");
+    };
+    const auto coverage_text = [](const auto& monitor, double value) {
+        if (!monitor->hasMeasuredCoverage()) {
+            return std::string("NOT MEASURED");
+        }
+        std::ostringstream value_stream;
+        value_stream << std::fixed << std::setprecision(2) << value << "%";
+        return value_stream.str();
+    };
     
     html << "<!DOCTYPE html>\n<html>\n<head>\n";
     html << "<title>DO-178C DAL " << dal_level << " Compliance Summary</title>\n";
@@ -413,15 +603,23 @@ std::string generateDO178CComplianceSummary(ap::certification::CertificationMana
     html << "<table>\n";
     html << "<tr><th>Objective</th><th>Description</th><th>Status</th><th>Evidence</th></tr>\n";
     
-    // Add specific DAL A objectives
     if (dal_level == "A") {
-        html << "<tr><td>A-1</td><td>High-Level Requirements</td><td class='pass'>VERIFIED</td><td>Requirements specification document</td></tr>\n";
-        html << "<tr><td>A-2</td><td>Low-Level Requirements</td><td class='pass'>VERIFIED</td><td>Software requirements data</td></tr>\n";
-        html << "<tr><td>A-3</td><td>Source Code</td><td class='pass'>VERIFIED</td><td>Source code complies with standards</td></tr>\n";
-        html << "<tr><td>A-4</td><td>Executable Object Code</td><td class='pass'>VERIFIED</td><td>Object code verification</td></tr>\n";
-        html << "<tr><td>A-5</td><td>Verification Cases and Procedures</td><td class='pass'>VERIFIED</td><td>Test cases and procedures</td></tr>\n";
-        html << "<tr><td>A-6</td><td>Verification Results</td><td class='pass'>VERIFIED</td><td>Test execution results</td></tr>\n";
-        html << "<tr><td>A-7</td><td>Verification Coverage Analysis</td><td class='pass'>VERIFIED</td><td>MC/DC and structural coverage</td></tr>\n";
+        const std::string objective_status = all_requirements_verified ? "VERIFIED" : "UNVERIFIED";
+        const char* objective_class = status_class(all_requirements_verified);
+        html << "<tr><td>A-1</td><td>High-Level Requirements</td><td class='" << objective_class << "'>"
+             << objective_status << "</td><td>Requirements specification document</td></tr>\n";
+        html << "<tr><td>A-2</td><td>Low-Level Requirements</td><td class='" << objective_class << "'>"
+             << objective_status << "</td><td>Software requirements data</td></tr>\n";
+        html << "<tr><td>A-3</td><td>Source Code</td><td class='" << objective_class << "'>"
+             << objective_status << "</td><td>Source code evidence</td></tr>\n";
+        html << "<tr><td>A-4</td><td>Executable Object Code</td><td class='" << objective_class << "'>"
+             << objective_status << "</td><td>Object code evidence</td></tr>\n";
+        html << "<tr><td>A-5</td><td>Verification Cases and Procedures</td><td class='" << objective_class << "'>"
+             << objective_status << "</td><td>Test case evidence</td></tr>\n";
+        html << "<tr><td>A-6</td><td>Verification Results</td><td class='" << objective_class << "'>"
+             << objective_status << "</td><td>Test execution evidence</td></tr>\n";
+        html << "<tr><td>A-7</td><td>Verification Coverage Analysis</td><td class='" << objective_class << "'>"
+             << objective_status << "</td><td>Measured structural coverage</td></tr>\n";
     }
     
     html << "</table>\n";
@@ -434,12 +632,27 @@ std::string generateDO178CComplianceSummary(ap::certification::CertificationMana
     html << "<tr><th>Coverage Type</th><th>Required</th><th>Achieved</th><th>Status</th></tr>\n";
     
     if (dal_level == "A") {
-        html << "<tr><td>Modified Condition/Decision Coverage (MC/DC)</td><td>100%</td><td>100%</td><td class='pass'>PASS</td></tr>\n";
-        html << "<tr><td>Decision Coverage</td><td>100%</td><td>100%</td><td class='pass'>PASS</td></tr>\n";
-        html << "<tr><td>Statement Coverage</td><td>100%</td><td>100%</td><td class='pass'>PASS</td></tr>\n";
+        html << "<tr><td>Modified Condition/Decision Coverage (MC/DC)</td><td>100%</td><td>"
+             << coverage_text(fep, fep->mcdcCoverage()) << "</td><td class='"
+             << status_class(all_coverage_verified) << "'>"
+             << (all_coverage_verified ? "PASS" : "FAIL") << "</td></tr>\n";
+        html << "<tr><td>Decision Coverage</td><td>100%</td><td>"
+             << coverage_text(fep, fep->decisionCoverage()) << "</td><td class='"
+             << status_class(all_coverage_verified) << "'>"
+             << (all_coverage_verified ? "PASS" : "FAIL") << "</td></tr>\n";
+        html << "<tr><td>Statement Coverage</td><td>100%</td><td>"
+             << coverage_text(fep, fep->statementCoverage()) << "</td><td class='"
+             << status_class(all_coverage_verified) << "'>"
+             << (all_coverage_verified ? "PASS" : "FAIL") << "</td></tr>\n";
     } else {
-        html << "<tr><td>Decision Coverage</td><td>100%</td><td>100%</td><td class='pass'>PASS</td></tr>\n";
-        html << "<tr><td>Statement Coverage</td><td>100%</td><td>100%</td><td class='pass'>PASS</td></tr>\n";
+        html << "<tr><td>Decision Coverage</td><td>100%</td><td>"
+             << coverage_text(fep, fep->decisionCoverage()) << "</td><td class='"
+             << status_class(all_coverage_verified) << "'>"
+             << (all_coverage_verified ? "PASS" : "FAIL") << "</td></tr>\n";
+        html << "<tr><td>Statement Coverage</td><td>100%</td><td>"
+             << coverage_text(fep, fep->statementCoverage()) << "</td><td class='"
+             << status_class(all_coverage_verified) << "'>"
+             << (all_coverage_verified ? "PASS" : "FAIL") << "</td></tr>\n";
     }
     
     html << "</table>\n";
@@ -448,9 +661,10 @@ std::string generateDO178CComplianceSummary(ap::certification::CertificationMana
     // Requirements traceability section
     html << "<div class='section'>\n";
     html << "<h2>Requirements Traceability</h2>\n";
-    html << "<p><strong>Bidirectional Traceability:</strong> <span class='pass'>VERIFIED</span></p>\n";
-    html << "<p>All high-level requirements trace to low-level requirements, design data, and verification cases.</p>\n";
-    html << "<p>All verification cases trace back to requirements.</p>\n";
+    html << "<p><strong>Verification status:</strong> <span class='"
+         << status_class(all_requirements_verified) << "'>"
+         << (all_requirements_verified ? "VERIFIED" : "INCOMPLETE") << "</span></p>\n";
+    html << "<p>Traceability status is based on the loaded verification evidence.</p>\n";
     html << "</div>\n";
     
     // Component compliance section
@@ -458,10 +672,21 @@ std::string generateDO178CComplianceSummary(ap::certification::CertificationMana
     html << "<h2>Component Compliance Status</h2>\n";
     html << "<table>\n";
     html << "<tr><th>Component</th><th>DAL Level</th><th>MC/DC Coverage</th><th>Status</th></tr>\n";
-    html << "<tr><td>Flight Envelope Protection</td><td>A</td><td>100%</td><td class='pass'>COMPLIANT</td></tr>\n";
-    html << "<tr><td>Stall Protection System</td><td>A</td><td>100%</td><td class='pass'>COMPLIANT</td></tr>\n";
-    html << "<tr><td>Flight Control Computers</td><td>A</td><td>100%</td><td class='pass'>COMPLIANT</td></tr>\n";
-    html << "<tr><td>Autopilot Flight Director</td><td>A</td><td>100%</td><td class='pass'>COMPLIANT</td></tr>\n";
+    html << "<tr><td>Flight Envelope Protection</td><td>A</td><td>"
+         << coverage_text(fep, fep->mcdcCoverage()) << "</td><td class='"
+         << status_class(fep->verifyCoverage()) << "'>" << status_text(fep) << "</td></tr>\n";
+    html << "<tr><td>Stall Protection System</td><td>A</td><td>"
+         << coverage_text(stall, stall->mcdcCoverage()) << "</td><td class='"
+         << status_class(stall->verifyCoverage()) << "'>" << status_text(stall) << "</td></tr>\n";
+    html << "<tr><td>Flight Control Computers</td><td>A</td><td>"
+         << coverage_text(fcc, fcc->mcdcCoverage()) << "</td><td class='"
+         << status_class(fcc->verifyCoverage()) << "'>" << status_text(fcc) << "</td></tr>\n";
+    html << "<tr><td>Autopilot Flight Director</td><td>B</td><td>"
+         << coverage_text(afd, afd->mcdcCoverage()) << "</td><td class='"
+         << status_class(afd->verifyCoverage()) << "'>" << status_text(afd) << "</td></tr>\n";
+    html << "<tr><td>Sensor Interfaces and Data Fusion</td><td>B</td><td>"
+         << coverage_text(sensor, sensor->mcdcCoverage()) << "</td><td class='"
+         << status_class(sensor->verifyCoverage()) << "'>" << status_text(sensor) << "</td></tr>\n";
     html << "</table>\n";
     html << "</div>\n";
     
@@ -486,7 +711,21 @@ std::string generateDO178CComplianceSummary(ap::certification::CertificationMana
 
 std::string generateExecutiveSummary(ap::certification::CertificationManager& manager, const std::string& dal_level) {
     std::stringstream summary;
-    
+    const std::vector<std::pair<std::string, std::shared_ptr<ap::certification::CoverageMonitor>>> monitors = {
+        {"Flight Control Computers", manager.createCoverageMonitor("FCC")},
+        {"Autopilot Flight Director", manager.createCoverageMonitor("AFD")},
+        {"Sensor Interfaces and Data Fusion", manager.createCoverageMonitor("SENSOR")},
+        {"Flight Envelope Protection", manager.createCoverageMonitor("FEP")},
+        {"Stall Protection System", manager.createCoverageMonitor("STALL")}
+    };
+    const bool coverage_ready = std::all_of(
+        monitors.begin(), monitors.end(),
+        [](const auto& item) {
+            return item.second->hasMeasuredCoverage() && item.second->verifyCoverage();
+        });
+    const bool requirements_ready = manager.getVerifier().allRequirementsVerified();
+    const bool certification_ready = coverage_ready && requirements_ready;
+
     summary << "DO-178C DAL " << dal_level << " CERTIFICATION EXECUTIVE SUMMARY\n";
     summary << "=" << std::string(60, '=') << "\n\n";
     
@@ -494,35 +733,32 @@ std::string generateExecutiveSummary(ap::certification::CertificationManager& ma
     summary << "Project: Autopilot System\n";
     summary << "Standard: DO-178C Design Assurance Level " << dal_level << "\n\n";
     
-    summary << "COMPLIANCE STATUS: CERTIFIED\n";
-    summary << "- All DAL " << dal_level << " objectives satisfied\n";
-    summary << "- MC/DC coverage requirement met (100%)\n";
-    summary << "- Requirements traceability verified\n";
-    summary << "- All verification activities completed\n\n";
-    
-    summary << "KEY COMPLIANCE ACHIEVEMENTS:\n";
-    summary << "1. Modified Condition/Decision Coverage (MC/DC): 100%\n";
-    summary << "2. Requirements Traceability Matrix: Complete\n";
-    summary << "3. Structural Coverage Analysis: All objectives met\n";
-    summary << "4. Verification Independence: Established\n";
-    summary << "5. Configuration Management: Implemented\n\n";
-    
-    summary << "CRITICAL COMPONENT STATUS:\n";
-    summary << "- Flight Envelope Protection: COMPLIANT\n";
-    summary << "- Stall Protection System: COMPLIANT\n";
-    summary << "- Flight Control Computers: COMPLIANT\n";
-    summary << "- Autopilot Flight Director: COMPLIANT\n\n";
-    
-    summary << "CERTIFICATION RECOMMENDATION:\n";
-    summary << "The autopilot system meets all DO-178C DAL " << dal_level << " requirements\n";
-    summary << "and is recommended for certification approval.\n\n";
-    
-    summary << "This certification evidence package includes:\n";
-    summary << "- Comprehensive test results\n";
-    summary << "- Complete coverage analysis\n";
-    summary << "- Requirements traceability verification\n";
-    summary << "- Independent verification evidence\n";
-    summary << "- Configuration management records\n";
-    
+    summary << "COMPLIANCE STATUS: " << (certification_ready ? "COMPLIANT" : "NON COMPLIANT") << "\n";
+    summary << "Measured coverage status: " << (coverage_ready ? "COMPLIANT" : "INCOMPLETE") << "\n";
+    summary << "Verification status: " << (requirements_ready ? "VERIFIED" : "INCOMPLETE") << "\n\n";
+
+    summary << "MEASURED COMPONENT COVERAGE:\n";
+    for (const auto& item : monitors) {
+        const auto& monitor = item.second;
+        summary << "  " << item.first << ": ";
+        if (!monitor->hasMeasuredCoverage()) {
+            summary << "NOT MEASURED\n";
+            continue;
+        }
+        summary << std::fixed << std::setprecision(2)
+                << "statement " << monitor->statementCoverage() << "%"
+                << ", decision " << monitor->decisionCoverage() << "%"
+                << ", MC/DC " << monitor->mcdcCoverage() << "%"
+                << ", status " << (monitor->verifyCoverage() ? "COMPLIANT" : "NON COMPLIANT")
+                << "\n";
+    }
+
+    summary << "\nCERTIFICATION RECOMMENDATION:\n";
+    if (certification_ready) {
+        summary << "Measured evidence supports certification review.\n";
+    } else {
+        summary << "Certification review is blocked by incomplete measured evidence.\n";
+    }
+
     return summary.str();
 }

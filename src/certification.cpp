@@ -543,6 +543,26 @@ void CoverageMonitor::setMeasuredCoverage(double statement_coverage,
     m_coverage_set = true;
 }
 
+const std::string& CoverageMonitor::component() const {
+    return m_component;
+}
+
+double CoverageMonitor::statementCoverage() const {
+    return m_statement_coverage;
+}
+
+double CoverageMonitor::decisionCoverage() const {
+    return m_decision_coverage;
+}
+
+double CoverageMonitor::mcdcCoverage() const {
+    return m_mcdc_coverage;
+}
+
+bool CoverageMonitor::hasMeasuredCoverage() const {
+    return m_coverage_set;
+}
+
 bool CoverageMonitor::verifyCoverage() const {
     if (!m_coverage_set) {
         return false;

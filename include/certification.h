@@ -369,6 +369,12 @@ public:
     void setMeasuredCoverage(double statement_coverage, 
                             double decision_coverage, 
                             double mcdc_coverage);
+
+    const std::string& component() const;
+    double statementCoverage() const;
+    double decisionCoverage() const;
+    double mcdcCoverage() const;
+    bool hasMeasuredCoverage() const;
     
     /**
      * @brief Check if coverage meets requirements

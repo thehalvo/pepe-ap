@@ -11,6 +11,49 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE "Debug" CACHE STRING "Choose the build type (Debug/Release)" FORCE)
 endif()
 
+option(ENABLE_COVERAGE "Build instrumented targets and collect measured coverage" ON)
+set(COVERAGE_OUTPUT_DIR "${CMAKE_SOURCE_DIR}/test/coverage/coverage_reports" CACHE PATH
+    "Directory for measured coverage artifacts")
+
+set(AP_COVERAGE_BACKEND "NONE")
+set(AP_COVERAGE_MCDC_ENABLED OFF)
+if(ENABLE_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  include(CheckCXXSourceCompiles)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options(-fprofile-instr-generate -fcoverage-mapping)
+    add_link_options(-fprofile-instr-generate)
+    set(CMAKE_REQUIRED_FLAGS "-fprofile-instr-generate -fcoverage-mapping -fcoverage-mcdc")
+    check_cxx_source_compiles(
+      "int main() { bool first = true; bool second = false; return first && second; }"
+      AP_COVERAGE_MCDC_PROBE)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(AP_COVERAGE_MCDC_PROBE)
+      add_compile_options(-fcoverage-mcdc)
+      set(AP_COVERAGE_MCDC_ENABLED ON)
+    endif()
+    set(AP_COVERAGE_BACKEND "LLVM")
+  else()
+    add_compile_options(--coverage -fprofile-update=atomic)
+    add_link_options(--coverage)
+    set(CMAKE_REQUIRED_FLAGS "--coverage -fcondition-coverage")
+    check_cxx_source_compiles(
+      "int main() { bool first = true; bool second = false; return first && second; }"
+      AP_COVERAGE_MCDC_PROBE)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(AP_COVERAGE_MCDC_PROBE)
+      add_compile_options(-fcondition-coverage)
+      set(AP_COVERAGE_MCDC_ENABLED ON)
+    endif()
+    set(AP_COVERAGE_BACKEND "GCOV")
+  endif()
+  message(STATUS "Measured coverage instrumentation enabled with ${AP_COVERAGE_BACKEND}")
+  if(AP_COVERAGE_MCDC_ENABLED)
+    message(STATUS "MC DC instrumentation enabled")
+  else()
+    message(WARNING "The selected compiler does not provide MC DC instrumentation")
+  endif()
+endif()
+
 # Enable warnings
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
@@ -22,6 +65,11 @@ endif()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 enable_testing()
+
+# Output directory setup
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Add subdirectories
 add_subdirectory(src)
@@ -91,11 +139,6 @@ if(BUILD_DOCUMENTATION)
     endif()
   endif()
 endif()
-
-# Output directory setup
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Print configuration info
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")

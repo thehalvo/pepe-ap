@@ -51,5 +51,12 @@ target_compile_options(hal
     $<$<CXX_COMPILER_ID:Clang>:-fno-rtti>
 )
 
+if(AP_COVERAGE_MCDC_ENABLED)
+    target_compile_options(hal
+        PRIVATE
+        $<$<CXX_COMPILER_ID:Clang>:-frtti>
+    )
+endif()
+
 # Add subdirectories for platform-specific implementations
 # add_subdirectory(platform)

@@ -31,6 +31,11 @@ from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass
 from datetime import datetime
 
+try:
+    from coverage_collection import CoverageCollectionError, collect_coverage
+except ImportError:
+    from tools.coverage_collection import CoverageCollectionError, collect_coverage
+
 @dataclass
 class MCDCMetrics:
     """MC/DC coverage metrics for a source file"""
@@ -129,26 +134,104 @@ class MCDCAnalyzer:
         }
     }
     
-    def __init__(self, build_dir: str):
+    def __init__(self, build_dir: str, coverage_dir: Optional[str] = None):
         self.build_dir = Path(build_dir)
+        self.source_dir = self.build_dir.parent / "src"
+        self.coverage_dir = Path(coverage_dir) if coverage_dir else (
+            self.build_dir.parent / "test" / "coverage" / "coverage_reports"
+        )
         self.coverage_data = {}
         self.component_metrics: Dict[str, ComponentMetrics] = {}
         self.stall_protection_analysis = {}
+        self.coverage_collection = None
+        self.coverage_error = None
         
     def analyze_coverage(self) -> Dict[str, ComponentMetrics]:
         """Analyze MC/DC coverage for all DAL A components"""
         print("Starting MC/DC coverage analysis for DAL A components...")
-        
+
+        try:
+            self.coverage_collection = collect_coverage(
+                self.build_dir,
+                self.source_dir,
+                self.coverage_dir,
+            )
+        except CoverageCollectionError as error:
+            self.coverage_error = str(error)
+            print(f"Measured coverage collection failed: {error}")
+
         for comp_key, comp_info in self.DAL_A_COMPONENTS.items():
             print(f"Analyzing {comp_info['name']}...")
-            component_metrics = self._analyze_component(comp_key, comp_info)
+            component_metrics = self._analyze_measured_component(comp_key, comp_info)
             self.component_metrics[comp_key] = component_metrics
             
             # Perform specialized analysis for stall protection
             if comp_key == 'stall_protection':
                 self.stall_protection_analysis = self._analyze_stall_protection_mcdc(component_metrics)
-            
+
         return self.component_metrics
+
+    def _analyze_measured_component(self, comp_key: str, comp_info: Dict) -> ComponentMetrics:
+        """Build MC DC metrics from collected execution data"""
+        prefixes = {
+            "flight_envelope_protection": "flight_envelope_protection/",
+            "stall_protection": "stall_protection/",
+            "flight_control_computers": "flight_control_computers/",
+        }
+        prefix = prefixes[comp_key]
+        records = []
+        if self.coverage_collection is not None:
+            records = [
+                record for name, record in self.coverage_collection.records.items()
+                if name.startswith(prefix)
+            ]
+
+        files: List[MCDCMetrics] = []
+        source_files = [self.source_dir / record.source_file for record in records]
+        for record in records:
+            mcdc_percentage = (
+                record.mcdc_covered * 100.0 / record.mcdc_total
+                if record.mcdc_total > 0 else 0.0
+            )
+            uncovered_lines = sorted(
+                line for line, hits in record.line_hits.items() if hits == 0
+            )
+            file_path = str(self.source_dir.parent / "src" / record.source_file)
+            files.append(MCDCMetrics(
+                file_path=file_path,
+                total_decisions=record.branches_total,
+                covered_decisions=record.branches_covered,
+                total_conditions=record.mcdc_total,
+                covered_conditions=record.mcdc_covered,
+                mcdc_percentage=mcdc_percentage,
+                uncovered_lines=uncovered_lines,
+                critical_paths=self._identify_critical_paths(
+                    self.source_dir / record.source_file,
+                    [],
+                ),
+            ))
+
+        total_mcdc = sum(record.mcdc_total for record in records)
+        covered_mcdc = sum(record.mcdc_covered for record in records)
+        overall_mcdc = covered_mcdc * 100.0 / total_mcdc if total_mcdc else 0.0
+        measured = self.coverage_collection is not None
+        compliant = bool(
+            measured and self.coverage_collection.mcdc_measured and
+            total_mcdc > 0 and overall_mcdc >= 100.0
+        )
+        requirements = self._extract_requirements(source_files, comp_info['requirement_prefix'])
+        component_metrics = ComponentMetrics(
+            component_name=comp_info['name'],
+            files=files,
+            overall_mcdc=overall_mcdc,
+            compliant=compliant,
+            requirements_traced=requirements,
+        )
+        if comp_key == 'stall_protection':
+            component_metrics.stall_protection_validation = (
+                self._validate_stall_protection_requirements(source_files, comp_info)
+            )
+        return component_metrics
     
     def _analyze_component(self, comp_key: str, comp_info: Dict) -> ComponentMetrics:
         """Analyze MC/DC coverage for a specific component"""
@@ -230,10 +313,10 @@ class MCDCAnalyzer:
             covered_conditions = sum(sum(1 for c in d['conditions'] if c['covered']) for d in decisions)
             
             if total_conditions == 0:
-                mcdc_percentage = 100.0
+                mcdc_percentage = 0.0
             else:
                 # MC/DC requires both decision and condition coverage
-                decision_coverage = (covered_decisions / total_decisions) * 100.0 if total_decisions > 0 else 100.0
+                decision_coverage = (covered_decisions / total_decisions) * 100.0 if total_decisions > 0 else 0.0
                 condition_coverage = (covered_conditions / total_conditions) * 100.0
                 # MC/DC percentage is the minimum of both
                 mcdc_percentage = min(decision_coverage, condition_coverage)
@@ -440,7 +523,13 @@ class MCDCAnalyzer:
                 'timestamp': datetime.now().isoformat(),
                 'standard': 'DO-178C DAL A',
                 'requirement': 'MC/DC Coverage (Section 6.4.4.2)',
-                'build_directory': str(self.build_dir),
+            'build_directory': str(self.build_dir),
+                'coverage_directory': str(self.coverage_dir),
+                'measured': self.coverage_collection is not None,
+                'mcdc_measured': bool(
+                    self.coverage_collection and self.coverage_collection.mcdc_measured
+                ),
+                'coverage_error': self.coverage_error,
                 'compliance_framework': 'ARP4754A System Safety Assessment',
                 'structural_coverage': 'Modified Condition/Decision Coverage (MC/DC)',
                 'verification_objectives': ['A-1 Software Requirements', 'A-2 Design Data', 'A-3 Verification Cases', 'A-4 Verification Procedures']
@@ -524,7 +613,18 @@ class MCDCAnalyzer:
             'compliance_percentage': (compliant_components / total_components * 100) if total_components > 0 else 0,
             'overall_mcdc_percentage': overall_mcdc,
             'total_files_analyzed': total_files,
-            'dal_a_compliant': compliant_components == total_components
+            'dal_a_compliant': bool(
+                self.coverage_collection and
+                self.coverage_collection.mcdc_measured and
+                total_components > 0 and
+                compliant_components == total_components
+            ),
+            'measured': self.coverage_collection is not None,
+            'mcdc_measured': bool(
+                self.coverage_collection and self.coverage_collection.mcdc_measured
+            ),
+            'mcdc_status': 'MEASURED' if self.coverage_collection and self.coverage_collection.mcdc_measured else 'NOT_MEASURED',
+            'coverage_error': self.coverage_error
         }
     
     def _generate_text_summary(self, summary_file: str) -> None:
@@ -889,7 +989,7 @@ class MCDCAnalyzer:
     def _generate_certification_evidence(self) -> Dict:
         """Generate certification evidence for DO-178C compliance"""
         evidence = {
-            'structural_coverage_met': True,
+            'structural_coverage_met': False,
             'verification_objectives': {
                 'A-1': 'Software Requirements Data verified against high-level requirements',
                 'A-2': 'Design Data verified against software requirements',
@@ -916,6 +1016,12 @@ class MCDCAnalyzer:
         total_components = len(self.component_metrics)
         compliant_components = sum(1 for m in self.component_metrics.values() if m.compliant)
         evidence['overall_compliance'] = compliant_components == total_components
+        evidence['structural_coverage_met'] = bool(
+            self.coverage_collection and
+            self.coverage_collection.mcdc_measured and
+            total_components > 0 and
+            compliant_components == total_components
+        )
         
         return evidence
     
@@ -984,8 +1090,8 @@ class MCDCAnalyzer:
             
             for file_metrics in metrics.files:
                 file_analysis = {
-                    'decision_coverage': (file_metrics.covered_decisions / file_metrics.total_decisions * 100) if file_metrics.total_decisions > 0 else 100,
-                    'condition_coverage': (file_metrics.covered_conditions / file_metrics.total_conditions * 100) if file_metrics.total_conditions > 0 else 100,
+                    'decision_coverage': (file_metrics.covered_decisions / file_metrics.total_decisions * 100) if file_metrics.total_decisions > 0 else 0,
+                    'condition_coverage': (file_metrics.covered_conditions / file_metrics.total_conditions * 100) if file_metrics.total_conditions > 0 else 0,
                     'mcdc_coverage': file_metrics.mcdc_percentage,
                     'uncovered_lines': file_metrics.uncovered_lines,
                     'critical_paths': file_metrics.critical_paths
@@ -1003,8 +1109,8 @@ class MCDCAnalyzer:
                 'covered_decisions': comp_covered_decisions,
                 'total_conditions': comp_conditions,
                 'covered_conditions': comp_covered_conditions,
-                'decision_coverage': (comp_covered_decisions / comp_decisions * 100) if comp_decisions > 0 else 100,
-                'condition_coverage': (comp_covered_conditions / comp_conditions * 100) if comp_conditions > 0 else 100,
+                'decision_coverage': (comp_covered_decisions / comp_decisions * 100) if comp_decisions > 0 else 0,
+                'condition_coverage': (comp_covered_conditions / comp_conditions * 100) if comp_conditions > 0 else 0,
                 'mcdc_coverage': metrics.overall_mcdc
             }
             
@@ -1020,8 +1126,8 @@ class MCDCAnalyzer:
             'covered_decisions': covered_decisions,
             'total_conditions': total_conditions,
             'covered_conditions': covered_conditions,
-            'overall_decision_coverage': (covered_decisions / total_decisions * 100) if total_decisions > 0 else 100,
-            'overall_condition_coverage': (covered_conditions / total_conditions * 100) if total_conditions > 0 else 100,
+            'overall_decision_coverage': (covered_decisions / total_decisions * 100) if total_decisions > 0 else 0,
+            'overall_condition_coverage': (covered_conditions / total_conditions * 100) if total_conditions > 0 else 0,
             'overall_mcdc_coverage': sum(m.overall_mcdc for m in self.component_metrics.values()) / len(self.component_metrics) if self.component_metrics else 0
         }
         
@@ -1203,6 +1309,11 @@ def main():
         default='mcdc_analysis_report.json',
         help='Output report file (default: mcdc_analysis_report.json)'
     )
+    parser.add_argument(
+        '--coverage-dir',
+        default=None,
+        help='Directory containing measured coverage artifacts'
+    )
     
     args = parser.parse_args()
     
@@ -1210,7 +1321,7 @@ def main():
         print(f"Error: Build directory '{args.build_dir}' does not exist")
         sys.exit(1)
     
-    analyzer = MCDCAnalyzer(args.build_dir)
+    analyzer = MCDCAnalyzer(args.build_dir, args.coverage_dir)
     analyzer.analyze_coverage()
     analyzer.generate_report(args.output)
     

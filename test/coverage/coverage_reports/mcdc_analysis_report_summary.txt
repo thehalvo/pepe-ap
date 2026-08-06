@@ -1,0 +1,100 @@
+DO-178C DAL A MC/DC Coverage Analysis Summary
+==================================================
+
+Analysis Date: 2026-08-05 11:34:54
+Standard: DO-178C Design Assurance Level A
+Requirement: Modified Condition/Decision Coverage (Section 6.4.4.2)
+
+Overall Results:
+  - Total DAL A Components: 3
+  - Compliant Components: 0
+  - Compliance Rate: 0.0%
+  - Overall MC/DC Coverage: 13.0%
+  - Files Analyzed: 64
+  - DAL A Compliant: NO
+
+Flight Envelope Protection:
+  - MC/DC Coverage: 19.5%
+  - Compliant: NO
+  - Requirements Traced: 7
+  - Files Analyzed: 21
+  - Non-compliant files:
+    - src/flight_envelope_protection/enhanced_fep_with_metrics.cpp: 14.9%
+    - src/flight_envelope_protection/fep_afd_coordination.cpp: 22.0%
+    - src/flight_envelope_protection/fep_bank_angle_accuracy_validator.cpp: 0.0%
+    - src/flight_envelope_protection/fep_bank_angle_coordinator.cpp: 40.6%
+    - src/flight_envelope_protection/fep_conflict_resolution_specification.cpp: 0.0%
+    - src/flight_envelope_protection/fep_degraded_mode_controller.cpp: 9.8%
+    - src/flight_envelope_protection/fep_dynamic_margin_adjuster.cpp: 4.8%
+    - src/flight_envelope_protection/fep_flight_data_logger.cpp: 0.0%
+    - src/flight_envelope_protection/fep_intervention_logic.cpp: 67.3%
+    - src/flight_envelope_protection/fep_load_factor_coordinator.cpp: 12.0%
+    - src/flight_envelope_protection/fep_overspeed_pitch_calculator.cpp: 0.0%
+    - src/flight_envelope_protection/fep_performance_metrics.cpp: 0.0%
+    - src/flight_envelope_protection/fep_pitch_coordinator.cpp: 0.0%
+    - src/flight_envelope_protection/fep_recovery_trajectory_optimizer.cpp: 71.4%
+    - src/flight_envelope_protection/fep_redundant_monitoring_channels.cpp: 0.0%
+    - src/flight_envelope_protection/fep_safety_allocation.cpp: 0.0%
+    - src/flight_envelope_protection/fep_speed_intervention_coordinator.cpp: 0.0%
+    - src/flight_envelope_protection/fep_warning_coordinator.cpp: 0.0%
+    - src/flight_envelope_protection/flight_envelope_calculator.cpp: 21.7%
+    - src/flight_envelope_protection/pitch_authority_reserve_enforcer.cpp: 0.0%
+    - src/flight_envelope_protection/standard_fep.cpp: 26.4%
+
+Stall Protection System:
+  - MC/DC Coverage: 9.5%
+  - Compliant: NO
+  - Requirements Traced: 8
+  - Files Analyzed: 18
+  - Non-compliant files:
+    - src/stall_protection/bayesian_stall_confidence_model.cpp: 0.0%
+    - src/stall_protection/sps_deep_stall_threshold_specification.cpp: 0.0%
+    - src/stall_protection/sps_failure_annunciation.cpp: 0.0%
+    - src/stall_protection/sps_fep_coordination_verifier.cpp: 0.0%
+    - src/stall_protection/sps_flight_condition_threshold_mapper.cpp: 0.0%
+    - src/stall_protection/sps_flight_data_recorder_integration.cpp: 0.0%
+    - src/stall_protection/sps_reversionary_coordinator.cpp: 0.0%
+    - src/stall_protection/sps_sensor_fusion_provider.cpp: 0.0%
+    - src/stall_protection/sps_timing_validator.cpp: 0.0%
+    - src/stall_protection/sps_warning_duration_validator.cpp: 25.0%
+    - src/stall_protection/sps_warning_threshold_accuracy_validator.cpp: 75.0%
+    - src/stall_protection/sps_wcet_instrumentation.cpp: 0.0%
+    - src/stall_protection/stall_protection_metrics.cpp: 0.0%
+    - src/stall_protection/standard_sps.cpp: 17.7%
+    - src/stall_protection/stick_pusher_force_calibration.cpp: 0.6%
+    - src/stall_protection/stick_pusher_force_calibration_validator.cpp: 0.0%
+    - src/stall_protection/stick_pusher_pitch_reduction_rate_validator.cpp: 0.0%
+    - src/stall_protection/stick_shaker_pusher/stick_shaker_pusher.cpp: 75.0%
+
+Flight Control Computers:
+  - MC/DC Coverage: 9.9%
+  - Compliant: NO
+  - Requirements Traced: 27
+  - Files Analyzed: 25
+  - Non-compliant files:
+    - src/flight_control_computers/actuator_deep_bit.cpp: 0.0%
+    - src/flight_control_computers/control_surface_actuator_manager.cpp: 0.0%
+    - src/flight_control_computers/control_surface_mixer.cpp: 7.7%
+    - src/flight_control_computers/fault_detection_and_isolation/fault_detector.cpp: 13.6%
+    - src/flight_control_computers/fcc_channel_failover_test_scenarios.cpp: 0.0%
+    - src/flight_control_computers/fcc_control_law_bit.cpp: 0.0%
+    - src/flight_control_computers/fcc_fms_navigation_interface.cpp: 0.0%
+    - src/flight_control_computers/fcc_memory_protection_controller.cpp: 0.0%
+    - src/flight_control_computers/fcc_safe_state.cpp: 0.0%
+    - src/flight_control_computers/flight_control_computer.cpp: 24.6%
+    - src/flight_control_computers/pitch_roll_yaw_control_laws/control_law_manager.cpp: 50.0%
+    - src/flight_control_computers/pitch_roll_yaw_control_laws/pitch_control_law.cpp: 0.0%
+    - src/flight_control_computers/pitch_roll_yaw_control_laws/roll_control_law.cpp: 0.0%
+    - src/flight_control_computers/pitch_roll_yaw_control_laws/yaw_control_law.cpp: 0.0%
+    - src/flight_control_computers/redundancy_management/automatic_channel_switching.cpp: 0.0%
+    - src/flight_control_computers/redundancy_management/channel_failover_transient_analyzer.cpp: 0.0%
+    - src/flight_control_computers/redundancy_management/channel_isolation_timing_monitor.cpp: 0.0%
+    - src/flight_control_computers/redundancy_management/channel_synchronization.cpp: 0.0%
+    - src/flight_control_computers/redundancy_management/cross_channel_monitor.cpp: 0.0%
+    - src/flight_control_computers/redundancy_management/dual_redundant_fcc_architecture.cpp: 12.5%
+    - src/flight_control_computers/redundancy_management/failover_deadline_enforcer.cpp: 5.9%
+    - src/flight_control_computers/redundancy_management/fault_detection_timing_monitor.cpp: 0.0%
+    - src/flight_control_computers/redundancy_management/fcc_channel.cpp: 3.0%
+    - src/flight_control_computers/redundancy_management/redundancy_manager.cpp: 0.0%
+    - src/flight_control_computers/redundancy_management/transient_disruption_validator.cpp: 0.0%
+

@@ -1,0 +1,76 @@
+DO-178C DAL A Structural Coverage Analysis Summary
+=======================================================
+
+Analysis Date: 2026-08-05 11:34:44
+Standard: DO-178C Design Assurance Level A
+Coverage Requirement: Modified Condition/Decision Coverage (MC/DC)
+
+Overall Results:
+  - Components Analyzed: 5
+  - Compliant Components: 0
+  - Overall MC/DC Coverage: 9.0%
+  - Overall Branch Coverage: 19.0%
+  - Overall Function Coverage: 24.9%
+  - Overall Line Coverage: 24.9%
+  - DAL A Compliant: NO
+  - Certification Ready: NO
+
+Component Analysis:
+  Flight Envelope Protection:
+    - MC/DC Coverage: 19.5%
+    - Branch Coverage: 34.4%
+    - Function Coverage: 42.5%
+    - Line Coverage: 42.6%
+    - DAL A Compliant: NO
+    - Compliance Gaps:
+      - MC/DC coverage is 19.5%, requires 100.0%
+      - Branch coverage is 34.4%, requires 100.0%
+      - Function coverage is 42.5%, requires 100.0%
+      - Line coverage is 42.6%, should be 100.0%
+
+  Stall Protection System:
+    - MC/DC Coverage: 9.5%
+    - Branch Coverage: 17.2%
+    - Function Coverage: 20.9%
+    - Line Coverage: 21.0%
+    - DAL A Compliant: NO
+    - Compliance Gaps:
+      - MC/DC coverage is 9.5%, requires 100.0%
+      - Branch coverage is 17.2%, requires 100.0%
+      - Function coverage is 20.9%, requires 100.0%
+      - Line coverage is 21.0%, should be 100.0%
+
+  Flight Control Computers:
+    - MC/DC Coverage: 9.9%
+    - Branch Coverage: 24.0%
+    - Function Coverage: 35.9%
+    - Line Coverage: 31.6%
+    - DAL A Compliant: NO
+    - Compliance Gaps:
+      - MC/DC coverage is 9.9%, requires 100.0%
+      - Branch coverage is 24.0%, requires 100.0%
+      - Function coverage is 35.9%, requires 100.0%
+      - Line coverage is 31.6%, should be 100.0%
+
+  Autopilot Flight Director:
+    - MC/DC Coverage: 7.9%
+    - Branch Coverage: 16.5%
+    - Function Coverage: 20.7%
+    - Line Coverage: 24.3%
+    - DAL A Compliant: NO
+    - Compliance Gaps:
+      - Line coverage is 24.3%, should be 100.0%
+
+  Sensor Interfaces and Data Fusion:
+    - MC/DC Coverage: 2.0%
+    - Branch Coverage: 8.0%
+    - Function Coverage: 11.1%
+    - Line Coverage: 11.6%
+    - DAL A Compliant: NO
+    - Compliance Gaps:
+      - Line coverage is 11.6%, should be 100.0%
+
+Recommendations:
+  1. Achieve 100% MC/DC coverage for all DAL A components
+  2. Increase DAL A MC/DC coverage from 12.7% to 100%
+  3. Increase branch coverage from 19.0% to 100%

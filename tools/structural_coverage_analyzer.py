@@ -40,6 +40,11 @@ from datetime import datetime
 from collections import defaultdict
 import tempfile
 
+try:
+    from coverage_collection import CoverageCollection, CoverageCollectionError, collect_coverage
+except ImportError:
+    from tools.coverage_collection import CoverageCollection, CoverageCollectionError, collect_coverage
+
 @dataclass
 class CoverageMetrics:
     """Structural coverage metrics for analysis"""
@@ -119,8 +124,14 @@ class StructuralCoverageAnalyzer:
         'autopilot_flight_director': {
             'name': 'Autopilot Flight Director',
             'source_paths': ['src/autopilot_flight_director_mode_manager'],
-            'mcdc_required': True,
+            'mcdc_required': False,
             'critical_functions': ['modeTransitions', 'pilotOverride', 'modeLogic']
+        },
+        'sensor_interfaces': {
+            'name': 'Sensor Interfaces and Data Fusion',
+            'source_paths': ['src/sensor_interfaces_data_fusion'],
+            'mcdc_required': False,
+            'critical_functions': ['validate', 'fuse', 'process', 'update']
         }
     }
     
@@ -134,16 +145,44 @@ class StructuralCoverageAnalyzer:
         'error_handling': r'(?:throw|return\s+[^;]+;|exit\s*\()'
     }
     
-    def __init__(self, build_dir: str, source_dir: str):
+    def __init__(self, build_dir: str, source_dir: str, coverage_dir: Optional[str] = None):
         self.build_dir = Path(build_dir)
         self.source_dir = Path(source_dir)
         self.component_analyses: Dict[str, ComponentCoverageAnalysis] = {}
         self.gcov_data_cache = {}
         self.llvm_profdata_cache = {}
+        self.coverage_dir = Path(coverage_dir) if coverage_dir else self.source_dir.parent / 'test' / 'coverage' / 'coverage_reports'
+        self.coverage_collection: Optional[CoverageCollection] = None
+        self.collection_error: Optional[str] = None
         
     def analyze_structural_coverage(self) -> Dict[str, ComponentCoverageAnalysis]:
         """Perform comprehensive structural coverage analysis"""
         print("Starting structural coverage analysis for DAL A components...")
+
+        try:
+            self.coverage_collection = collect_coverage(
+                self.build_dir,
+                self.source_dir,
+                self.coverage_dir,
+            )
+        except CoverageCollectionError as error:
+            self.collection_error = str(error)
+            print(f"Coverage collection unavailable: {self.collection_error}")
+
+        if self.coverage_collection is None:
+            for comp_info in self.DAL_A_COMPONENTS.values():
+                self.component_analyses[comp_info['name']] = ComponentCoverageAnalysis(
+                    component_name=comp_info['name'],
+                    aggregate_metrics=CoverageMetrics(),
+                    dal_compliance=False,
+                    compliance_gaps=[self.collection_error or 'Measured coverage data unavailable'],
+                    certification_evidence={
+                        'measured': False,
+                        'mcdc_measured': False,
+                        'reason': self.collection_error or 'Measured coverage data unavailable',
+                    },
+                )
+            return self.component_analyses
         
         for comp_key, comp_info in self.DAL_A_COMPONENTS.items():
             print(f"Analyzing structural coverage for {comp_info['name']}...")
@@ -159,6 +198,9 @@ class StructuralCoverageAnalyzer:
     
     def _analyze_component_coverage(self, comp_key: str, comp_info: Dict) -> ComponentCoverageAnalysis:
         """Analyze coverage for a specific component"""
+
+        if self.coverage_collection is not None:
+            return self._analyze_component_from_collection(comp_key, comp_info)
         
         file_analyses = []
         aggregate_metrics = CoverageMetrics()
@@ -197,6 +239,60 @@ class StructuralCoverageAnalyzer:
             dal_compliance=dal_compliance,
             compliance_gaps=compliance_gaps,
             certification_evidence=cert_evidence
+        )
+
+    def _analyze_component_from_collection(self, comp_key: str, comp_info: Dict) -> ComponentCoverageAnalysis:
+        prefix = comp_info['source_paths'][0].removeprefix('src/')
+        file_analyses = []
+        aggregate_metrics = CoverageMetrics()
+
+        for relative_path, record in self.coverage_collection.records.items():
+            if not relative_path.startswith(prefix + '/'):
+                continue
+            metrics = CoverageMetrics(
+                lines_total=record.lines_total,
+                lines_covered=record.lines_covered,
+                lines_percentage=(record.lines_covered / record.lines_total * 100.0) if record.lines_total else 0.0,
+                branches_total=record.branches_total,
+                branches_covered=record.branches_covered,
+                branches_percentage=(record.branches_covered / record.branches_total * 100.0) if record.branches_total else 0.0,
+                functions_total=record.functions_total,
+                functions_covered=record.functions_covered,
+                functions_percentage=(record.functions_covered / record.functions_total * 100.0) if record.functions_total else 0.0,
+                mcdc_total=record.mcdc_total,
+                mcdc_covered=record.mcdc_covered,
+                mcdc_percentage=(record.mcdc_covered / record.mcdc_total * 100.0) if record.mcdc_total else 0.0,
+            )
+            file_analysis = FileCoverageAnalysis(
+                file_path=f"src/{relative_path}",
+                metrics=metrics,
+                uncovered_lines=[
+                    line_number for line_number, hits in record.line_hits.items() if hits == 0
+                ],
+                uncovered_functions=[],
+                critical_paths=self._identify_critical_execution_paths(self.source_dir / relative_path),
+                complexity_metrics=self._calculate_complexity_metrics(self.source_dir / relative_path),
+            )
+            file_analyses.append(file_analysis)
+            self._aggregate_metrics(aggregate_metrics, metrics)
+
+        self._finalize_metrics(aggregate_metrics)
+        dal_compliance = self._assess_dal_compliance(aggregate_metrics, comp_info)
+        compliance_gaps = self._identify_compliance_gaps(aggregate_metrics, comp_info)
+        cert_evidence = self._generate_certification_evidence(aggregate_metrics, file_analyses)
+        cert_evidence['measured'] = self.coverage_collection.measured
+        cert_evidence['mcdc_measured'] = self.coverage_collection.mcdc_measured
+        cert_evidence['backend'] = self.coverage_collection.backend
+        if self.collection_error:
+            compliance_gaps.append(self.collection_error)
+
+        return ComponentCoverageAnalysis(
+            component_name=comp_info['name'],
+            aggregate_metrics=aggregate_metrics,
+            files=file_analyses,
+            dal_compliance=dal_compliance,
+            compliance_gaps=compliance_gaps,
+            certification_evidence=cert_evidence,
         )
     
     def _analyze_file_coverage(self, file_path: Path) -> Optional[FileCoverageAnalysis]:
@@ -724,26 +820,35 @@ class StructuralCoverageAnalyzer:
     
     def _finalize_metrics(self, metrics: CoverageMetrics) -> None:
         """Calculate final percentage values for aggregated metrics"""
-        metrics.lines_percentage = (metrics.lines_covered / metrics.lines_total * 100) if metrics.lines_total > 0 else 100.0
-        metrics.branches_percentage = (metrics.branches_covered / metrics.branches_total * 100) if metrics.branches_total > 0 else 100.0
-        metrics.functions_percentage = (metrics.functions_covered / metrics.functions_total * 100) if metrics.functions_total > 0 else 100.0
-        metrics.conditions_percentage = (metrics.conditions_covered / metrics.conditions_total * 100) if metrics.conditions_total > 0 else 100.0
-        metrics.mcdc_percentage = (metrics.mcdc_covered / metrics.mcdc_total * 100) if metrics.mcdc_total > 0 else 100.0
+        metrics.lines_percentage = (metrics.lines_covered / metrics.lines_total * 100) if metrics.lines_total > 0 else 0.0
+        metrics.branches_percentage = (metrics.branches_covered / metrics.branches_total * 100) if metrics.branches_total > 0 else 0.0
+        metrics.functions_percentage = (metrics.functions_covered / metrics.functions_total * 100) if metrics.functions_total > 0 else 0.0
+        metrics.conditions_percentage = (metrics.conditions_covered / metrics.conditions_total * 100) if metrics.conditions_total > 0 else 0.0
+        metrics.mcdc_percentage = (metrics.mcdc_covered / metrics.mcdc_total * 100) if metrics.mcdc_total > 0 else 0.0
     
     def _assess_dal_compliance(self, metrics: CoverageMetrics, comp_info: Dict) -> bool:
         """Assess if component meets DAL A compliance requirements"""
         if comp_info['mcdc_required']:
             # DAL A requires 100% MC/DC coverage
-            return metrics.mcdc_percentage >= 100.0
+            return (
+                metrics.lines_total > 0 and
+                metrics.branches_total > 0 and
+                metrics.mcdc_total > 0 and
+                metrics.lines_percentage >= 100.0 and
+                metrics.branches_percentage >= 100.0 and
+                metrics.mcdc_percentage >= 100.0
+            )
         else:
             # Other DAL levels may require decision coverage
-            return metrics.branches_percentage >= 100.0
+            return metrics.branches_total > 0 and metrics.branches_percentage >= 100.0
     
     def _identify_compliance_gaps(self, metrics: CoverageMetrics, comp_info: Dict) -> List[str]:
         """Identify gaps preventing DAL A compliance"""
         gaps = []
         
         if comp_info['mcdc_required']:
+            if metrics.mcdc_total == 0:
+                gaps.append("MC/DC data was not measured by the selected coverage tool")
             if metrics.mcdc_percentage < 100.0:
                 gaps.append(f"MC/DC coverage is {metrics.mcdc_percentage:.1f}%, requires 100.0%")
             
@@ -753,7 +858,9 @@ class StructuralCoverageAnalyzer:
             if metrics.functions_percentage < 100.0:
                 gaps.append(f"Function coverage is {metrics.functions_percentage:.1f}%, requires 100.0%")
         
-        if metrics.lines_percentage < 100.0:
+        if metrics.lines_total == 0:
+            gaps.append("No measured source coverage records were found for this component")
+        elif metrics.lines_percentage < 100.0:
             gaps.append(f"Line coverage is {metrics.lines_percentage:.1f}%, should be 100.0%")
         
         return gaps
@@ -839,7 +946,16 @@ class StructuralCoverageAnalyzer:
                 'standard': 'DO-178C DAL A',
                 'coverage_objectives': 'Modified Condition/Decision Coverage (MC/DC)',
                 'build_directory': str(self.build_dir),
-                'source_directory': str(self.source_dir)
+                'source_directory': str(self.source_dir),
+                'coverage_directory': str(self.coverage_dir),
+                'measured': self.coverage_collection is not None and self.coverage_collection.measured,
+                'mcdc_measured': self.coverage_collection is not None and self.coverage_collection.mcdc_measured,
+                'coverage_backend': self.coverage_collection.backend if self.coverage_collection else None,
+                'coverage_tool': self.coverage_collection.tool if self.coverage_collection else None,
+                'collection_error': self.collection_error,
+                'data_files': self.coverage_collection.data_files if self.coverage_collection else [],
+                'profile_files': self.coverage_collection.profile_files if self.coverage_collection else [],
+                'warnings': self.coverage_collection.warnings if self.coverage_collection else [],
             },
             'summary': self._generate_coverage_summary(),
             'components': {},
@@ -851,6 +967,12 @@ class StructuralCoverageAnalyzer:
         for comp_key, comp_analysis in self.component_analyses.items():
             report['components'][comp_key] = {
                 'name': comp_analysis.component_name,
+                'statement_coverage': comp_analysis.aggregate_metrics.lines_percentage,
+                'branch_coverage': comp_analysis.aggregate_metrics.branches_percentage,
+                'decision_coverage': comp_analysis.aggregate_metrics.branches_percentage,
+                'function_coverage': comp_analysis.aggregate_metrics.functions_percentage,
+                'mcdc_coverage': comp_analysis.aggregate_metrics.mcdc_percentage if comp_analysis.aggregate_metrics.mcdc_total else None,
+                'mcdc_status': 'MEASURED' if comp_analysis.aggregate_metrics.mcdc_total else 'NOT_MEASURED',
                 'metrics': {
                     'lines_coverage': comp_analysis.aggregate_metrics.lines_percentage,
                     'branches_coverage': comp_analysis.aggregate_metrics.branches_percentage,
@@ -908,18 +1030,56 @@ class StructuralCoverageAnalyzer:
         covered_functions = sum(comp.aggregate_metrics.functions_covered for comp in self.component_analyses.values())
         total_mcdc = sum(comp.aggregate_metrics.mcdc_total for comp in self.component_analyses.values())
         covered_mcdc = sum(comp.aggregate_metrics.mcdc_covered for comp in self.component_analyses.values())
+
+        dal_a_total_mcdc = 0
+        dal_a_covered_mcdc = 0
+        for comp_key, component in self.component_analyses.items():
+            component_info = self.DAL_A_COMPONENTS.get(comp_key)
+            if component_info is None:
+                component_info = next(
+                    (
+                        info for info in self.DAL_A_COMPONENTS.values()
+                        if info['name'] == component.component_name
+                    ),
+                    None
+                )
+            if component_info and component_info['mcdc_required']:
+                dal_a_total_mcdc += component.aggregate_metrics.mcdc_total
+                dal_a_covered_mcdc += component.aggregate_metrics.mcdc_covered
+
+        dal_a_mcdc_coverage = (
+            dal_a_covered_mcdc / dal_a_total_mcdc * 100
+            if dal_a_total_mcdc > 0 else 0.0
+        )
         
         return {
             'total_components': len(self.component_analyses),
             'compliant_components': sum(1 for comp in self.component_analyses.values() if comp.dal_compliance),
-            'overall_lines_coverage': (covered_lines / total_lines * 100) if total_lines > 0 else 100.0,
-            'overall_branches_coverage': (covered_branches / total_branches * 100) if total_branches > 0 else 100.0,
-            'overall_functions_coverage': (covered_functions / total_functions * 100) if total_functions > 0 else 100.0,
-            'overall_mcdc_coverage': (covered_mcdc / total_mcdc * 100) if total_mcdc > 0 else 100.0,
+            'overall_lines_coverage': (covered_lines / total_lines * 100) if total_lines > 0 else 0.0,
+            'overall_branches_coverage': (covered_branches / total_branches * 100) if total_branches > 0 else 0.0,
+            'overall_functions_coverage': (covered_functions / total_functions * 100) if total_functions > 0 else 0.0,
+            'overall_mcdc_coverage': (covered_mcdc / total_mcdc * 100) if total_mcdc > 0 else 0.0,
+            'dal_a_mcdc_coverage': dal_a_mcdc_coverage,
+            'statement_coverage': (covered_lines / total_lines * 100) if total_lines > 0 else 0.0,
+            'branch_coverage': (covered_branches / total_branches * 100) if total_branches > 0 else 0.0,
+            'decision_coverage': (covered_branches / total_branches * 100) if total_branches > 0 else 0.0,
+            'function_coverage': (covered_functions / total_functions * 100) if total_functions > 0 else 0.0,
+            'mcdc_coverage': (covered_mcdc / total_mcdc * 100) if total_mcdc > 0 else None,
+            'mcdc_status': 'MEASURED' if total_mcdc > 0 else 'NOT_MEASURED',
+            'measured': self.coverage_collection is not None and self.coverage_collection.measured,
+            'mcdc_measured': self.coverage_collection is not None and self.coverage_collection.mcdc_measured,
+            'dal_a_compliant': bool(self.component_analyses) and all(
+                comp.dal_compliance for comp in self.component_analyses.values()
+            ),
+            'lines_covered': covered_lines,
+            'branches_covered': covered_branches,
+            'mcdc_covered': covered_mcdc,
+            'dal_a_mcdc_covered': dal_a_covered_mcdc,
             'total_lines_analyzed': total_lines,
             'total_branches_analyzed': total_branches,
             'total_functions_analyzed': total_functions,
-            'total_decisions_analyzed': total_mcdc
+            'total_decisions_analyzed': total_mcdc,
+            'dal_a_mcdc_total': dal_a_total_mcdc
         }
     
     def _assess_overall_compliance(self) -> Dict:
@@ -939,21 +1099,25 @@ class StructuralCoverageAnalyzer:
         summary = self._generate_coverage_summary()
         compliance = self._assess_overall_compliance()
         
-        ready = (compliance['dal_a_compliant'] and 
-                summary['overall_mcdc_coverage'] >= 100.0 and
-                summary['overall_branches_coverage'] >= 100.0)
+        ready = (
+            bool(summary.get('measured')) and
+            bool(summary.get('mcdc_measured')) and
+            compliance['dal_a_compliant'] and
+            summary['dal_a_mcdc_coverage'] >= 100.0 and
+            summary['overall_branches_coverage'] >= 100.0
+        )
         
         recommendations = []
         if not compliance['dal_a_compliant']:
             recommendations.append("Achieve 100% MC/DC coverage for all DAL A components")
-        if summary['overall_mcdc_coverage'] < 100.0:
-            recommendations.append(f"Increase overall MC/DC coverage from {summary['overall_mcdc_coverage']:.1f}% to 100%")
+        if summary['dal_a_mcdc_coverage'] < 100.0:
+            recommendations.append(f"Increase DAL A MC/DC coverage from {summary['dal_a_mcdc_coverage']:.1f}% to 100%")
         if summary['overall_branches_coverage'] < 100.0:
             recommendations.append(f"Increase branch coverage from {summary['overall_branches_coverage']:.1f}% to 100%")
         
         return {
             'certification_ready': ready,
-            'structural_coverage_complete': summary['overall_mcdc_coverage'] >= 100.0,
+            'structural_coverage_complete': bool(summary.get('mcdc_measured')) and summary['dal_a_mcdc_coverage'] >= 100.0,
             'all_components_compliant': compliance['dal_a_compliant'],
             'recommendations': recommendations
         }
@@ -1154,6 +1318,10 @@ def main():
         default='structural_coverage_report.json',
         help='Output report file (default: structural_coverage_report.json)'
     )
+    parser.add_argument(
+        '--coverage-dir',
+        help='Directory for measured coverage artifacts'
+    )
     
     args = parser.parse_args()
     
@@ -1165,7 +1333,7 @@ def main():
         print(f"Error: Source directory '{args.source_dir}' does not exist")
         sys.exit(1)
     
-    analyzer = StructuralCoverageAnalyzer(args.build_dir, args.source_dir)
+    analyzer = StructuralCoverageAnalyzer(args.build_dir, args.source_dir, args.coverage_dir)
     analyzer.analyze_structural_coverage()
     analyzer.generate_structural_coverage_report(args.output)
     

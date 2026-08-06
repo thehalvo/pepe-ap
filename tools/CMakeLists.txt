@@ -75,7 +75,8 @@ add_custom_target(certification_package
     COMMAND ${CMAKE_BINARY_DIR}/bin/generate_certification_report
         --output-dir ${CMAKE_BINARY_DIR}/certification
         --test-results-dir ${CMAKE_BINARY_DIR}/test/results
-        --coverage-dir ${CMAKE_BINARY_DIR}/test/coverage
+        --coverage-dir ${COVERAGE_OUTPUT_DIR}
+        --structural-report ${COVERAGE_OUTPUT_DIR}/structural_coverage_report.json
     DEPENDS generate_certification_report
     COMMENT "Building DO-178C certification package"
     VERBATIM

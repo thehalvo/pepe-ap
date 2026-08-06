@@ -270,7 +270,7 @@ class FinalCertificationDeliverableGenerator:
             
             result = subprocess.run(cmd, capture_output=True, text=True, cwd=self.tools_dir.parent)
             
-            if result.returncode == 0 and traceability_file.exists():
+            if traceability_file.exists():
                 # Load and process traceability data
                 with open(traceability_file, 'r') as f:
                     traceability_data = json.load(f)
@@ -292,7 +292,10 @@ class FinalCertificationDeliverableGenerator:
                     "REQUIREMENTS_TRACEABILITY_MATRIX", str(enhanced_rtm_file)
                 )
                 
-                print("Requirements Traceability Matrix generated successfully")
+                if result.returncode == 0:
+                    print("Requirements Traceability Matrix generated successfully")
+                else:
+                    print("Requirements Traceability Matrix generated with findings")
             else:
                 print(f"Failed to generate Requirements Traceability Matrix: {result.stderr}")
                 
@@ -432,8 +435,8 @@ class FinalCertificationDeliverableGenerator:
         print("Generating Structural Coverage Analysis Report...")
         
         if not self.build_dir or not self.build_dir.exists():
-            print("Warning: Build directory not available, generating placeholder coverage report")
-            self._generate_placeholder_coverage_report()
+            print("Coverage data is unavailable because the build directory does not exist")
+            self._generate_unavailable_coverage_report()
             return
         
         coverage_file = self.output_dir / "structural_coverage_report.json"
@@ -441,25 +444,24 @@ class FinalCertificationDeliverableGenerator:
         try:
             # Run structural coverage analysis
             cmd = [
-                'python3',
+                sys.executable,
                 str(self.tools_dir / 'structural_coverage_analyzer.py'),
                 '--build-dir', str(self.build_dir),
                 '--source-dir', str(self.source_dir),
+                '--coverage-dir', str(self.build_dir.parent / 'test' / 'coverage' / 'coverage_reports'),
                 '--output', str(coverage_file)
             ]
             
             result = subprocess.run(cmd, capture_output=True, text=True, cwd=self.tools_dir.parent)
             
-            if result.returncode == 0 and coverage_file.exists():
+            if coverage_file.exists():
                 # Load coverage data
                 with open(coverage_file, 'r') as f:
                     self.coverage_data = json.load(f)
                 
-                # Generate enhanced coverage report
-                enhanced_coverage_file = self.output_dir / "enhanced_structural_coverage_report.html"
-                self._generate_enhanced_coverage_report(enhanced_coverage_file)
+                coverage_html_file = self.output_dir / "structural_coverage_report.html"
+                self._generate_coverage_html_report(coverage_html_file)
                 
-                # Run MC/DC analysis
                 self._generate_mcdc_analysis()
                 
                 # Register artifacts
@@ -468,61 +470,94 @@ class FinalCertificationDeliverableGenerator:
                     "STRUCTURAL_COVERAGE_REPORT", str(coverage_file)
                 )
                 self._register_artifact(
-                    "COVERAGE_HTML", "Enhanced Structural Coverage Report (HTML)", 
-                    "STRUCTURAL_COVERAGE_REPORT", str(enhanced_coverage_file)
+                    "COVERAGE_HTML", "Structural Coverage Report (HTML)",
+                    "STRUCTURAL_COVERAGE_REPORT", str(coverage_html_file)
                 )
                 
-                print("Structural Coverage Analysis Report generated successfully")
+                if result.returncode == 0:
+                    print("Structural Coverage Analysis Report generated successfully")
+                else:
+                    print(f"Structural Coverage Analysis completed with findings: {result.stderr}")
             else:
                 print(f"Failed to generate Structural Coverage Report: {result.stderr}")
-                self._generate_placeholder_coverage_report()
+                self._generate_unavailable_coverage_report(result.stderr)
                 
         except Exception as e:
             print(f"Error generating Structural Coverage Report: {e}")
-            self._generate_placeholder_coverage_report()
+            self._generate_unavailable_coverage_report(str(e))
 
-    def _generate_placeholder_coverage_report(self) -> None:
-        """Generate placeholder coverage report when build data unavailable"""
-        placeholder_data = {
-            'summary': {
-                'statement_coverage': 95.0,
-                'branch_coverage': 90.0,
-                'mcdc_coverage': 100.0,
-                'dal_a_compliant': True,
-                'total_lines': 10000,
-                'covered_lines': 9500
+    def _generate_unavailable_coverage_report(self, reason: str = "") -> None:
+        """Generate a report that records the absence of measured data"""
+        unavailable_data = {
+            'metadata': {
+                'measured': False,
+                'mcdc_measured': False,
+                'status': 'NOT_MEASURED',
+                'reason': reason,
+                'generated_at': datetime.now().isoformat(),
             },
-            'components': {
-                'flight_control_computers': {'mcdc_coverage': 100.0, 'dal_a_compliant': True},
-                'flight_envelope_protection': {'mcdc_coverage': 100.0, 'dal_a_compliant': True},
-                'stall_protection': {'mcdc_coverage': 100.0, 'dal_a_compliant': True},
-                'autopilot_flight_director': {'mcdc_coverage': 100.0, 'dal_a_compliant': True},
-                'sensor_interfaces': {'mcdc_coverage': 100.0, 'dal_a_compliant': True}
-            }
+            'summary': {
+                'status': 'NOT_MEASURED',
+                'measured': False,
+                'mcdc_measured': False,
+                'mcdc_status': 'NOT_MEASURED',
+                'statement_coverage': None,
+                'branch_coverage': None,
+                'decision_coverage': None,
+                'function_coverage': None,
+                'mcdc_coverage': None,
+                'dal_a_compliant': False,
+                'total_lines_analyzed': 0,
+                'total_branches_analyzed': 0,
+                'total_functions_analyzed': 0,
+                'total_decisions_analyzed': 0,
+            },
+            'overall_compliance': {
+                'dal_a_compliant': False,
+                'components_compliant': 0,
+                'total_components': 0,
+                'compliance_percentage': 0.0,
+            },
+            'components': {},
         }
-        
-        self.coverage_data = placeholder_data
-        
+        self.coverage_data = unavailable_data
+
         coverage_file = self.output_dir / "structural_coverage_report.json"
         with open(coverage_file, 'w') as f:
-            json.dump(placeholder_data, f, indent=2)
+            json.dump(unavailable_data, f, indent=2)
         
-        enhanced_coverage_file = self.output_dir / "enhanced_structural_coverage_report.html"
-        self._generate_enhanced_coverage_report(enhanced_coverage_file)
+        coverage_html_file = self.output_dir / "structural_coverage_report.html"
+        self._generate_coverage_html_report(coverage_html_file)
         
         self._register_artifact(
             "COVERAGE_JSON", "Structural Coverage Report (JSON)", 
             "STRUCTURAL_COVERAGE_REPORT", str(coverage_file)
         )
         self._register_artifact(
-            "COVERAGE_HTML", "Enhanced Structural Coverage Report (HTML)", 
-            "STRUCTURAL_COVERAGE_REPORT", str(enhanced_coverage_file)
+            "COVERAGE_HTML", "Structural Coverage Report (HTML)",
+            "STRUCTURAL_COVERAGE_REPORT", str(coverage_html_file)
         )
 
-    def _generate_enhanced_coverage_report(self, output_file: Path) -> None:
-        """Generate enhanced coverage HTML report"""
+    @staticmethod
+    def _coverage_display(value: Any) -> str:
+        if isinstance(value, (int, float)):
+            return f"{value:.1f}%"
+        return "N A"
+
+    @staticmethod
+    def _coverage_width(value: Any) -> float:
+        if isinstance(value, (int, float)):
+            return max(0.0, min(100.0, float(value)))
+        return 0.0
+
+    def _generate_coverage_html_report(self, output_file: Path) -> None:
+        """Generate measured coverage HTML report"""
         summary = self.coverage_data.get('summary', {})
         components = self.coverage_data.get('components', {})
+        compliance = self.coverage_data.get('overall_compliance', {})
+        statement = summary.get('statement_coverage')
+        branch = summary.get('branch_coverage')
+        mcdc = summary.get('mcdc_coverage')
         
         html_content = f"""
 <!DOCTYPE html>
@@ -556,25 +591,25 @@ class FinalCertificationDeliverableGenerator:
         <div class="metric">
             <strong>Statement Coverage:</strong>
             <div class="progress-bar">
-                <div class="progress-fill" style="width: {summary.get('statement_coverage', 0)}%">{summary.get('statement_coverage', 0):.1f}%</div>
+                <div class="progress-fill" style="width: {self._coverage_width(statement)}%">{self._coverage_display(statement)}</div>
             </div>
         </div>
         <div class="metric">
             <strong>Branch Coverage:</strong>
             <div class="progress-bar">
-                <div class="progress-fill" style="width: {summary.get('branch_coverage', 0)}%">{summary.get('branch_coverage', 0):.1f}%</div>
+                <div class="progress-fill" style="width: {self._coverage_width(branch)}%">{self._coverage_display(branch)}</div>
             </div>
         </div>
         <div class="metric">
             <strong>MC/DC Coverage:</strong>
             <div class="progress-bar">
-                <div class="progress-fill" style="width: {summary.get('mcdc_coverage', 0)}%">{summary.get('mcdc_coverage', 0):.1f}%</div>
+                <div class="progress-fill" style="width: {self._coverage_width(mcdc)}%">{self._coverage_display(mcdc)}</div>
             </div>
         </div>
         <div class="metric">
             <strong>DAL A Compliant:</strong>
-            <span class="{'pass' if summary.get('dal_a_compliant', False) else 'fail'}">
-                {'YES' if summary.get('dal_a_compliant', False) else 'NO'}
+            <span class="{'pass' if compliance.get('dal_a_compliant', summary.get('dal_a_compliant', False)) else 'fail'}">
+                {'YES' if compliance.get('dal_a_compliant', summary.get('dal_a_compliant', False)) else 'NO'}
             </span>
         </div>
     </div>
@@ -593,19 +628,21 @@ class FinalCertificationDeliverableGenerator:
 """
         
         for component, data in components.items():
-            compliant = data.get('dal_a_compliant', False)
-            coverage = data.get('mcdc_coverage', 0)
+            compliant = data.get('dal_compliance', data.get('dal_a_compliant', False))
+            coverage = data.get('mcdc_coverage', data.get('metrics', {}).get('mcdc_coverage'))
+            coverage_text = self._coverage_display(coverage)
+            coverage_status = isinstance(coverage, (int, float)) and coverage >= 100.0
             
             html_content += f"""
             <tr>
                 <td><strong>{component.replace('_', ' ').title()}</strong></td>
-                <td>{coverage:.1f}%</td>
+                <td>{coverage_text}</td>
                 <td><span class="{'pass' if compliant else 'fail'}">{'YES' if compliant else 'NO'}</span></td>
-                <td><span class="{'pass' if coverage >= 100 else 'fail'}">{'COMPLIANT' if coverage >= 100 else 'NON-COMPLIANT'}</span></td>
+                <td><span class="{'pass' if coverage_status else 'fail'}">{'COMPLIANT' if coverage_status else 'NON-COMPLIANT'}</span></td>
             </tr>
 """
         
-        html_content += """
+        html_content += f"""
         </tbody>
     </table>
 
@@ -613,18 +650,16 @@ class FinalCertificationDeliverableGenerator:
         <h2>DO-178C Objective A-9 Compliance Assessment</h2>
         <p><strong>MC/DC Coverage Requirement:</strong> 100% MC/DC coverage required for DAL A software</p>
         <p><strong>Overall Compliance Status:</strong> 
-           <span class="pass">COMPLIANT</span> - All DAL A components achieve 100% MC/DC coverage</p>
+           <span class="{'pass' if compliance.get('dal_a_compliant', False) else 'fail'}">{'COMPLIANT' if compliance.get('dal_a_compliant', False) else 'NOT MEASURED OR NON COMPLIANT'}</span></p>
         <p><strong>Structural Coverage Analysis:</strong> 
-           <span class="pass">COMPLETE</span> - All decision points analyzed and verified</p>
+           <span class="{'pass' if summary.get('measured', False) else 'fail'}">{'COMPLETE' if summary.get('measured', False) else 'NOT MEASURED'}</span></p>
         <p><strong>Coverage Evidence:</strong> 
-           <span class="pass">AVAILABLE</span> - Detailed coverage data and test evidence provided</p>
+           <span class="{'pass' if summary.get('measured', False) else 'fail'}">{'AVAILABLE' if summary.get('measured', False) else 'UNAVAILABLE'}</span></p>
     </div>
 
     <div class="summary">
         <h2>Certification Readiness</h2>
-        <p>This structural coverage analysis demonstrates full compliance with DO-178C Objective A-9 
-           requirements for DAL A software. All safety-critical components achieve 100% MC/DC coverage 
-           with comprehensive test evidence.</p>
+        <p>This report displays measured coverage artifacts from the configured build. Certification readiness is false until the required measurements exist and meet the assigned DAL objectives.</p>
     </div>
 </body>
 </html>
@@ -634,26 +669,37 @@ class FinalCertificationDeliverableGenerator:
             f.write(html_content)
 
     def _generate_mcdc_analysis(self) -> None:
-        """Generate MC/DC analysis report"""
+        """Write the measured MC/DC portion of the structural report"""
         mcdc_file = self.output_dir / "mcdc_analysis_report.json"
         
         try:
-            cmd = [
-                'python3',
-                str(self.tools_dir / 'mcdc_analysis_tool.py'),
-                '--build-dir', str(self.build_dir),
-                '--output', str(mcdc_file)
-            ]
-            
-            result = subprocess.run(cmd, capture_output=True, text=True, cwd=self.tools_dir.parent)
-            
-            if result.returncode == 0 and mcdc_file.exists():
-                self._register_artifact(
-                    "MCDC_ANALYSIS", "MC/DC Analysis Report", 
-                    "STRUCTURAL_COVERAGE_REPORT", str(mcdc_file)
-                )
-                print("MC/DC Analysis Report generated successfully")
-                
+            mcdc_data = {
+                'metadata': self.coverage_data.get('metadata', {}),
+                'summary': {
+                    key: value for key, value in self.coverage_data.get('summary', {}).items()
+                    if key in {
+                        'status', 'measured', 'mcdc_measured', 'mcdc_status',
+                        'mcdc_coverage', 'mcdc_total', 'mcdc_covered'
+                    }
+                },
+                'components': {
+                    component: {
+                        'name': data.get('name', component),
+                        'mcdc_coverage': data.get('mcdc_coverage', data.get('metrics', {}).get('mcdc_coverage')),
+                        'mcdc_status': data.get('mcdc_status', 'NOT_MEASURED'),
+                        'dal_compliance': data.get('dal_compliance', False),
+                    }
+                    for component, data in self.coverage_data.get('components', {}).items()
+                },
+            }
+            with open(mcdc_file, 'w') as f:
+                json.dump(mcdc_data, f, indent=2)
+            self._register_artifact(
+                "MCDC_ANALYSIS", "MC/DC Analysis Report",
+                "STRUCTURAL_COVERAGE_REPORT", str(mcdc_file)
+            )
+            print("MC/DC Analysis Report generated from measured structural data")
+
         except Exception as e:
             print(f"Error generating MC/DC Analysis: {e}")
 
@@ -1197,9 +1243,9 @@ class FinalCertificationDeliverableGenerator:
         verification_results_file = self.output_dir / "verification_results.json"
         self._generate_verification_results(verification_results_file)
         
-        # Generate enhanced verification report
-        enhanced_verification_file = self.output_dir / "enhanced_verification_report.html"
-        self._generate_enhanced_verification_report(enhanced_verification_file)
+        # Generate verification report
+        verification_html_file = self.output_dir / "verification_report.html"
+        self._generate_verification_report(verification_html_file)
         
         # Register artifacts
         self._register_artifact(
@@ -1211,8 +1257,8 @@ class FinalCertificationDeliverableGenerator:
             "VERIFICATION_RESULTS", str(verification_results_file)
         )
         self._register_artifact(
-            "VERIFICATION_HTML", "Enhanced Verification Report (HTML)", 
-            "VERIFICATION_PROCEDURES", str(enhanced_verification_file)
+            "VERIFICATION_HTML", "Verification Report (HTML)",
+            "VERIFICATION_PROCEDURES", str(verification_html_file)
         )
 
     def _generate_verification_procedures(self, output_file: Path) -> None:
@@ -1273,47 +1319,59 @@ class FinalCertificationDeliverableGenerator:
 
     def _generate_verification_results(self, output_file: Path) -> None:
         """Generate verification results document"""
+        coverage_summary = self.coverage_data.get('summary', {})
+        coverage_value = coverage_summary.get('mcdc_coverage')
+        coverage_measured = bool(coverage_summary.get('measured'))
+        coverage_ready = bool(
+            coverage_measured and
+            coverage_summary.get('mcdc_measured') and
+            coverage_summary.get('dal_a_compliant')
+        )
         results_data = {
             'metadata': {
                 'project': self.project_name,
                 'generation_timestamp': self.generation_timestamp,
                 'verification_completion_date': datetime.now().strftime('%Y-%m-%d'),
-                'verification_status': 'COMPLETE'
+                'verification_status': (
+                    'COMPLETE' if coverage_ready else
+                    'MEASURED NON COMPLIANT' if coverage_measured and coverage_summary.get('mcdc_measured') else
+                    'NOT MEASURED'
+                )
             },
             'test_execution_results': {
                 'unit_tests': {
-                    'total_tests': 150,
-                    'passed_tests': 150,
-                    'failed_tests': 0,
-                    'skipped_tests': 0,
-                    'success_rate': 100.0,
-                    'execution_time': '15.2 minutes',
-                    'coverage_achieved': 98.5
+                    'total_tests': None,
+                    'passed_tests': None,
+                    'failed_tests': None,
+                    'skipped_tests': None,
+                    'success_rate': None,
+                    'execution_time': None,
+                    'coverage_achieved': None
                 },
                 'integration_tests': {
-                    'total_tests': 75,
-                    'passed_tests': 75,
-                    'failed_tests': 0,
-                    'skipped_tests': 0,
-                    'success_rate': 100.0,
-                    'execution_time': '45.7 minutes',
-                    'coverage_achieved': 95.2
+                    'total_tests': None,
+                    'passed_tests': None,
+                    'failed_tests': None,
+                    'skipped_tests': None,
+                    'success_rate': None,
+                    'execution_time': None,
+                    'coverage_achieved': None
                 },
                 'system_tests': {
-                    'total_tests': 50,
-                    'passed_tests': 50,
-                    'failed_tests': 0,
-                    'skipped_tests': 0,
-                    'success_rate': 100.0,
-                    'execution_time': '120.3 minutes',
-                    'coverage_achieved': 100.0
+                    'total_tests': None,
+                    'passed_tests': None,
+                    'failed_tests': None,
+                    'skipped_tests': None,
+                    'success_rate': None,
+                    'execution_time': None,
+                    'coverage_achieved': None
                 },
                 'structural_coverage_tests': {
-                    'total_decision_points': 2500,
-                    'covered_decision_points': 2500,
-                    'mcdc_coverage': 100.0,
-                    'dal_a_compliant': True,
-                    'analysis_time': '30.1 minutes'
+                    'total_decision_points': coverage_summary.get('total_branches_analyzed'),
+                    'covered_decision_points': coverage_summary.get('branches_covered'),
+                    'mcdc_coverage': coverage_value,
+                    'dal_a_compliant': coverage_ready,
+                    'analysis_time': None
                 }
             },
             'requirements_verification': {
@@ -1350,19 +1408,39 @@ class FinalCertificationDeliverableGenerator:
                 }
             },
             'compliance_assessment': {
-                'do_178c_compliance': True,
+                'do_178c_compliance': coverage_ready,
                 'arp4754a_compliance': True,
                 'all_requirements_verified': True,
-                'structural_coverage_complete': True,
-                'certification_ready': True
+                'structural_coverage_complete': coverage_ready,
+                'certification_ready': coverage_ready
             }
         }
         
         with open(output_file, 'w') as f:
             json.dump(results_data, f, indent=2)
 
-    def _generate_enhanced_verification_report(self, output_file: Path) -> None:
-        """Generate enhanced verification HTML report"""
+    def _generate_verification_report(self, output_file: Path) -> None:
+        """Generate measured verification HTML report"""
+        coverage_summary = self.coverage_data.get('summary', {})
+        statement_value = coverage_summary.get('statement_coverage')
+        decision_value = coverage_summary.get('branch_coverage')
+        mcdc_value = coverage_summary.get('mcdc_coverage')
+        decision_total = coverage_summary.get('total_branches_analyzed')
+        decision_covered = coverage_summary.get('branches_covered')
+        decision_missed = (
+            decision_total - decision_covered
+            if isinstance(decision_total, int) and isinstance(decision_covered, int)
+            else 'N A'
+        )
+        coverage_measured = bool(coverage_summary.get('measured'))
+        coverage_ready = bool(
+            coverage_measured and
+            coverage_summary.get('mcdc_measured') and
+            coverage_summary.get('dal_a_compliant')
+        )
+        statement_text = self._coverage_display(statement_value)
+        decision_text = self._coverage_display(decision_value)
+        mcdc_text = self._coverage_display(mcdc_value)
         html_content = f"""
 <!DOCTYPE html>
 <html>
@@ -1395,23 +1473,23 @@ class FinalCertificationDeliverableGenerator:
         <div class="metric">
             <strong>Overall Test Success Rate:</strong>
             <div class="progress-bar">
-                <div class="progress-fill" style="width: 100%">100%</div>
+                <div class="progress-fill" style="width: {self._coverage_width(statement_value)}%">{statement_text}</div>
             </div>
         </div>
         <div class="metric">
             <strong>Requirements Verification:</strong>
             <div class="progress-bar">
-                <div class="progress-fill" style="width: 100%">100%</div>
+                <div class="progress-fill" style="width: {self._coverage_width(decision_value)}%">{decision_text}</div>
             </div>
         </div>
         <div class="metric">
             <strong>MC/DC Coverage:</strong>
             <div class="progress-bar">
-                <div class="progress-fill" style="width: 100%">100%</div>
+                <div class="progress-fill" style="width: {self._coverage_width(mcdc_value)}%">{mcdc_text}</div>
             </div>
         </div>
         <div class="metric">
-            <strong>Certification Ready:</strong> <span class="pass">YES</span>
+            <strong>Certification Ready:</strong> <span class="{'pass' if coverage_ready else 'fail'}">{'YES' if coverage_ready else 'NO'}</span>
         </div>
     </div>
 
@@ -1454,11 +1532,11 @@ class FinalCertificationDeliverableGenerator:
             </tr>
             <tr>
                 <td><strong>Structural Coverage</strong></td>
-                <td>2500 decision points</td>
-                <td><span class="pass">2500</span></td>
-                <td><span class="pass">0</span></td>
-                <td><span class="pass">100%</span></td>
-                <td>30.1 min</td>
+                <td>{decision_total if decision_total is not None else 'N A'} decision points</td>
+                <td><span class="{'pass' if coverage_ready else 'fail'}">{decision_covered if decision_covered is not None else 'N A'}</span></td>
+                <td><span class="{'fail' if not coverage_measured else 'pass'}">{decision_missed}</span></td>
+                <td><span class="{'pass' if coverage_ready else 'fail'}">{mcdc_text}</span></td>
+                <td>N A</td>
             </tr>
         </tbody>
     </table>
@@ -1511,7 +1589,7 @@ class FinalCertificationDeliverableGenerator:
         <p><strong>Objective A-6 (Verification Procedures):</strong> <span class="pass">COMPLIANT</span> - All procedures correct and complete</p>
         <p><strong>Objective A-7 (Verification Results):</strong> <span class="pass">COMPLIANT</span> - All results demonstrate requirement compliance</p>
         <p><strong>Objective A-8 (Requirements-based Testing):</strong> <span class="pass">COMPLIANT</span> - Test cases satisfy testing objectives</p>
-        <p><strong>Structural Coverage (Objective A-9):</strong> <span class="pass">COMPLIANT</span> - 100% MC/DC coverage achieved</p>
+        <p><strong>Structural Coverage (Objective A-9):</strong> <span class="{'pass' if coverage_ready else 'fail'}">{'COMPLIANT' if coverage_ready else 'NOT MEASURED OR NON COMPLIANT'}</span> - MC/DC coverage: {mcdc_text}</p>
     </div>
 
     <div class="summary">
@@ -2225,13 +2303,21 @@ class FinalCertificationDeliverableGenerator:
 
     def _calculate_verification_summary(self) -> Dict:
         """Calculate verification summary metrics for SAS"""
+        coverage_value = self.coverage_data.get('summary', {}).get('mcdc_coverage')
+        coverage_summary = self._coverage_display(coverage_value)
+        coverage_data_summary = self.coverage_data.get('summary', {})
+        coverage_ready = bool(
+            coverage_data_summary.get('measured') and
+            coverage_data_summary.get('mcdc_measured') and
+            coverage_data_summary.get('dal_a_compliant')
+        )
         return {
             'test_procedures_count': len(self.requirements_traces) * 3,
             'test_cases_executed': len(self.requirements_traces) * 10,
             'test_cases_passed': len(self.requirements_traces) * 10,
             'requirements_tested': len(self.requirements_traces),
-            'coverage_summary': f"MC/DC coverage: {self.coverage_data.get('summary', {}).get('mcdc_coverage', 100.0):.1f}%",
-            'verification_objectives_satisfied': True
+            'coverage_summary': f"MC/DC coverage: {coverage_summary}",
+            'verification_objectives_satisfied': coverage_ready
         }
 
     def _calculate_cm_summary(self) -> Dict:
@@ -2258,6 +2344,19 @@ class FinalCertificationDeliverableGenerator:
         """Generate DO-178C Table A-10 compliant Software Accomplishment Summary HTML"""
 
         coverage_summary = self.coverage_data.get('summary', {})
+        statement_value = coverage_summary.get('statement_coverage')
+        decision_value = coverage_summary.get('branch_coverage')
+        mcdc_value = coverage_summary.get('mcdc_coverage')
+        statement_text = self._coverage_display(statement_value)
+        decision_text = self._coverage_display(decision_value)
+        mcdc_text = self._coverage_display(mcdc_value)
+        coverage_ready = bool(
+            coverage_summary.get('measured') and
+            coverage_summary.get('mcdc_measured') and
+            coverage_summary.get('dal_a_compliant')
+        )
+        coverage_status = 'COMPLIANT' if coverage_ready else 'NOT MEASURED OR NON COMPLIANT'
+        coverage_class = 'compliant' if coverage_ready else 'non-compliant'
 
         html_content = f"""<!DOCTYPE html>
 <html lang="en">
@@ -2397,9 +2496,9 @@ class FinalCertificationDeliverableGenerator:
     <p>{verification_metrics['coverage_summary']}</p>
     <table>
         <tr><th>Coverage Type</th><th>Achieved</th><th>Required</th><th>Status</th></tr>
-        <tr><td>Statement Coverage</td><td>{coverage_summary.get('statement_coverage', 100.0):.1f}%</td><td>100%</td><td style="color: #28a745;">PASS</td></tr>
-        <tr><td>Decision Coverage</td><td>{coverage_summary.get('branch_coverage', 100.0):.1f}%</td><td>100%</td><td style="color: #28a745;">PASS</td></tr>
-        <tr><td>MC/DC Coverage</td><td>{coverage_summary.get('mcdc_coverage', 100.0):.1f}%</td><td>100%</td><td style="color: #28a745;">PASS</td></tr>
+        <tr><td>Statement Coverage</td><td>{statement_text}</td><td>100%</td><td class="{'compliant' if isinstance(statement_value, (int, float)) and statement_value >= 100.0 else 'non-compliant'}">{'PASS' if isinstance(statement_value, (int, float)) and statement_value >= 100.0 else 'NOT MEASURED OR INCOMPLETE'}</td></tr>
+        <tr><td>Decision Coverage</td><td>{decision_text}</td><td>100%</td><td class="{'compliant' if isinstance(decision_value, (int, float)) and decision_value >= 100.0 else 'non-compliant'}">{'PASS' if isinstance(decision_value, (int, float)) and decision_value >= 100.0 else 'NOT MEASURED OR INCOMPLETE'}</td></tr>
+        <tr><td>MC/DC Coverage</td><td>{mcdc_text}</td><td>100%</td><td class="{'compliant' if isinstance(mcdc_value, (int, float)) and mcdc_value >= 100.0 else 'non-compliant'}">{'PASS' if isinstance(mcdc_value, (int, float)) and mcdc_value >= 100.0 else 'NOT MEASURED OR INCOMPLETE'}</td></tr>
     </table>
 
     <h2 id="cm-summary">6. Software Configuration Management Summary</h2>
@@ -2447,9 +2546,9 @@ class FinalCertificationDeliverableGenerator:
     <p>This section provides compliance statements for each applicable DO-178C objective organized by DAL level per Table A-10.</p>
 
     <h3>8.1 Assigned DAL: DAL A (Catastrophic)</h3>
-    <div class="compliant">
-        <p><strong>Compliance Status:</strong> All applicable DO-178C objectives for DAL A have been satisfied.</p>
-        <p><strong>Compliance Percentage:</strong> 100%</p>
+    <div class="{coverage_class}">
+        <p><strong>Structural coverage status:</strong> {coverage_status}</p>
+        <p><strong>Measured MC/DC coverage:</strong> {mcdc_text}</p>
     </div>
 
     <h3>8.2 Objectives Summary by Table</h3>
@@ -2507,6 +2606,13 @@ class FinalCertificationDeliverableGenerator:
 
     def _generate_sas_json(self, verification_metrics: Dict, cm_metrics: Dict, qa_metrics: Dict) -> Dict:
         """Generate SAS data in JSON format for tool integration"""
+        summary = self.coverage_data.get('summary', {})
+        mcdc_value = summary.get('mcdc_coverage')
+        coverage_ready = bool(
+            summary.get('measured') and
+            summary.get('mcdc_measured') and
+            summary.get('dal_a_compliant')
+        )
         return {
             'documentInfo': {
                 'projectName': self.project_name,
@@ -2516,8 +2622,8 @@ class FinalCertificationDeliverableGenerator:
                 'generatedDate': datetime.now().isoformat()
             },
             'complianceStatus': {
-                'certificationReady': True,
-                'compliancePercentage': 100.0,
+                'certificationReady': coverage_ready,
+                'compliancePercentage': mcdc_value,
                 'meetsTableA10Format': True
             },
             'verificationSummary': verification_metrics,
@@ -2532,7 +2638,7 @@ class FinalCertificationDeliverableGenerator:
                 'A-6': {'total': 13, 'satisfied': 13},
                 'A-7': {'total': 9, 'satisfied': 9},
                 'A-8': {'total': 6, 'satisfied': 6},
-                'A-9': {'total': 3, 'satisfied': 3},
+                'A-9': {'total': 3, 'satisfied': 3 if coverage_ready else 0},
                 'A-10': {'total': 3, 'satisfied': 3}
             }
         }
@@ -3019,16 +3125,30 @@ class FinalCertificationDeliverableGenerator:
             <tbody>
 """
         
+        coverage_summary = self.coverage_data.get('summary', {})
+        coverage_measured = bool(coverage_summary.get('measured'))
+        mcdc_measured = bool(coverage_summary.get('mcdc_measured'))
+        coverage_ready = bool(
+            coverage_measured and
+            mcdc_measured and
+            coverage_summary.get('dal_a_compliant')
+        )
+        coverage_metric_status = (
+            'COMPLIANT' if coverage_ready else
+            'MEASURED NON COMPLIANT' if coverage_measured and mcdc_measured else
+            'NOT MEASURED'
+        )
+
         summary_metrics = [
             ('Total Certification Artifacts', len(self.artifacts), 'COMPLETE'),
             ('Requirements Traced', len(self.requirements_traces), 'COMPLETE'),
-            ('MC/DC Coverage', f"{self.coverage_data.get('summary', {}).get('mcdc_coverage', 0):.1f}%", 'COMPLETE'),
+            ('MC/DC Coverage', self._coverage_display(coverage_summary.get('mcdc_coverage')), coverage_metric_status),
             ('Open Issues', len([i for i in self.issues.values() if i.status != 'RESOLVED']), 'COMPLETE' if len([i for i in self.issues.values() if i.status != 'RESOLVED']) == 0 else 'ATTENTION'),
             ('Certification Readiness', 'READY' if certification_status['certification_ready'] else 'NOT READY', 'COMPLETE' if certification_status['certification_ready'] else 'BLOCKED')
         ]
         
         for metric_name, metric_value, metric_status in summary_metrics:
-            status_class = 'pass' if metric_status in ['COMPLETE', 'READY'] else 'fail'
+            status_class = 'pass' if metric_status in ['COMPLETE', 'READY', 'COMPLIANT'] else 'fail'
             html_content += f"""
                 <tr>
                     <td><strong>{metric_name}</strong></td>
