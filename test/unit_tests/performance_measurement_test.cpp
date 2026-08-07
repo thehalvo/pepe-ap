@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <cmath>
 #include <thread>
 #include <chrono>
 #include <random>
@@ -299,20 +300,15 @@ TEST_F(PerformanceMeasurementTest, AutopilotPerformanceMetrics) {
     // Get performance profile
     auto profile = apMetrics.getCurrentProfile();
     
-    // Check FCC metrics
-    EXPECT_GT(profile.fccMetrics.cycleTime, 0);
-    EXPECT_LT(profile.fccMetrics.cycleTime, 20.0); // Should meet requirement
+    EXPECT_FALSE(profile.fccMetrics.measurementAvailable);
+    EXPECT_FALSE(std::isfinite(profile.fccMetrics.cycleTime));
     
     // Check DO-178C compliance
     bool compliant = apMetrics.checkDO178CCompliance();
     auto violations = apMetrics.getDO178CViolations();
     
-    // If not compliant, print violations for debugging
-    if (!compliant) {
-        for (const auto& violation : violations) {
-            std::cout << "Violation: " << violation << std::endl;
-        }
-    }
+    EXPECT_FALSE(compliant);
+    EXPECT_FALSE(violations.empty());
 }
 
 // Test performance report generation

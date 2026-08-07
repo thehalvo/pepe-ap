@@ -17,6 +17,7 @@ protected:
         hyperparams_.num_particles = 100;
         hyperparams_.monte_carlo_samples = 200;
         hyperparams_.prediction_horizon_sec = 5.0;
+        hyperparams_.random_seed = 0x5EED1234u;
     }
 
     void TearDown() override {

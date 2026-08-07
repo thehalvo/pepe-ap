@@ -231,6 +231,12 @@ StatusCode StandardSPS::initialize() {
     aoa_degraded_mode_logged_ = false;
     aoa_degraded_sensor_count_ = -1;
     warning_margin_violation_logged_ = false;
+    last_warning_time_ms_ = std::numeric_limits<double>::quiet_NaN();
+    last_pusher_response_time_ms_ = std::numeric_limits<double>::quiet_NaN();
+    last_update_time_ms_ = std::numeric_limits<double>::quiet_NaN();
+    total_update_count_ = 0;
+    warning_activation_count_ = 0;
+    pusher_activation_count_ = 0;
     stick_shaker_controller_ = createStickShaker();
     stick_shaker_initialized_ = false;
     force_gradient_configuration_valid_ = false;
@@ -352,6 +358,7 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     auto update_start_time = std::chrono::steady_clock::now();
+    ++total_update_count_;
     timingValidator.recordPhase("stall_protection_start");
     
     if (!enabled_) {
@@ -359,6 +366,8 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         stick_shaker_.active = false;
         stick_pusher_.active = false;
         predicted_stall_ = false;
+        last_update_time_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - update_start_time).count();
         return StatusCode::OK;
     }
     
@@ -688,11 +697,17 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     }
     
     // Update stick shaker and pusher with timing validation per Section 5.2
+    const bool shaker_was_active = stick_shaker_.active;
     auto warning_start = std::chrono::steady_clock::now();
     updateStickShaker(state);
     auto warning_time = std::chrono::steady_clock::now() - warning_start;
     double warningTimeMs = std::chrono::duration<double, std::milli>(warning_time).count();
+    last_warning_time_ms_ = warningTimeMs;
+    if (!shaker_was_active && stick_shaker_.active) {
+        ++warning_activation_count_;
+    }
     
+    const bool pusher_was_active = stick_pusher_.active;
     auto pusher_start = std::chrono::steady_clock::now();
 
     // Validate stick pusher timing requirement before update
@@ -703,6 +718,10 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     updateStickPusher(state);
     auto pusher_time = std::chrono::steady_clock::now() - pusher_start;
     double pusherTimeMs = std::chrono::duration<double, std::milli>(pusher_time).count();
+    last_pusher_response_time_ms_ = pusherTimeMs;
+    if (!pusher_was_active && stick_pusher_.active) {
+        ++pusher_activation_count_;
+    }
     
     timingValidator.recordPhase("stick_shaker_update_complete");
     timingValidator.recordPhase("stick_pusher_update_complete");
@@ -718,6 +737,7 @@ StatusCode StandardSPS::update(const AircraftState& state) {
     // Calculate total update time
     auto total_time = std::chrono::steady_clock::now() - update_start_time;
     double totalTimeMs = std::chrono::duration<double, std::milli>(total_time).count();
+    last_update_time_ms_ = totalTimeMs;
     timingValidator.recordMetric("total_update_time_ms", totalTimeMs);
     
     // Warning: If stall warning timing > 100ms, system might not provide adequate warning
@@ -1007,6 +1027,30 @@ StickPusherStatus StandardSPS::getStickPusherStatus() const {
 double StandardSPS::getAoAMargin() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return filtered_aoa_margin_;
+}
+
+std::map<std::string, double> StandardSPS::getPerformanceMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::map<std::string, double> metrics;
+    if (metrics_) {
+        metrics = metrics_->getMetricsSummary();
+    }
+
+    metrics["total_updates"] = static_cast<double>(total_update_count_);
+    metrics["last_update_time_ms"] = last_update_time_ms_;
+    metrics["last_warning_time_ms"] = last_warning_time_ms_;
+    metrics["last_pusher_response_time_ms"] = last_pusher_response_time_ms_;
+    metrics["warning_activation_count"] = static_cast<double>(warning_activation_count_);
+    metrics["pusher_activation_count"] = static_cast<double>(pusher_activation_count_);
+    metrics["warning_margin_deg"] = warning_margin_;
+    if (metrics_) {
+        const auto recent_activations = metrics_->getRecentActivations(1);
+        if (!recent_activations.empty()) {
+            metrics["last_activation_margin"] = recent_activations.back().margin_at_activation;
+        }
+    }
+    return metrics;
 }
 
 bool StandardSPS::isPredictedStall() const {

@@ -433,6 +433,12 @@ public:
      * @return Last cycle execution time in milliseconds
      */
     Milliseconds getLastCycleTime() const;
+
+    /**
+     * @brief Get the execution duration of the most recently completed cycle
+     * @return Measured execution duration in milliseconds
+     */
+    Milliseconds getLastExecutionDuration() const;
     
     /**
      * @brief Set aircraft configuration
@@ -1426,7 +1432,6 @@ private:
     mutable std::atomic<bool> jitter_requirement_violation_logged_{false};
     TimePoint scheduled_execution_time_;
     TimePoint actual_execution_time_;
-    TimePoint last_bit_execution_time_{};
 
     // DR-FCC-04, CR-PT-05: WCET analysis integration
     std::atomic<bool> wcet_analysis_enabled_{false};

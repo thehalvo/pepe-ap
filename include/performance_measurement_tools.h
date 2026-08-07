@@ -77,6 +77,7 @@ public:
         double idleTime;
         std::map<std::thread::id, double> threadUtilization;
         size_t contextSwitches;
+        size_t sampleCount;
     };
 
     struct MemoryProfile {
@@ -170,6 +171,7 @@ public:
         mutable std::mutex dataMutex_;
         CPUProfile profile_;
         std::chrono::high_resolution_clock::time_point lastSampleTime_;
+        double lastProcessCpuTimeSeconds_;
     };
 
     class LatencyAnalyzer {
@@ -200,6 +202,7 @@ public:
 
     class ThroughputMonitor {
     public:
+        ThroughputMonitor();
         void recordMessage(size_t sizeBytes);
         void recordDroppedMessage();
         ThroughputMetrics getMetrics() const;

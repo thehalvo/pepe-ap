@@ -90,6 +90,7 @@ struct AiTConfiguration {
     bool enable_value_analysis;
     bool enable_loop_analysis;
     int max_loop_unrolling;
+    double processor_frequency_hz = 0.0;
 };
 
 /**
@@ -126,6 +127,7 @@ struct RapiTimeConfiguration {
     std::map<std::string, int> path_coverage_targets;
     bool generate_certification_evidence;
     std::string rtb_output_path;
+    double processor_frequency_hz = 0.0;
 };
 
 /**
@@ -159,6 +161,7 @@ struct BoundTConfiguration {
     std::string output_format;
     bool generate_call_graph;
     bool generate_cfg_visualization;
+    double processor_frequency_hz = 0.0;
 };
 
 /**
@@ -191,6 +194,7 @@ struct OTAWAConfiguration {
     std::string ffx_output_path;
     bool generate_cfg_output;
     bool generate_ilp_formulation;
+    double processor_frequency_hz = 0.0;
 };
 
 /**
@@ -212,19 +216,19 @@ struct QualifiedWCETResult {
     std::string analysis_id;
     std::string function_name;
     std::string qualified_tool_name;
-    DO330ToolQualificationLevel qualification_level;
+    DO330ToolQualificationLevel qualification_level = DO330ToolQualificationLevel::NOT_QUALIFIED;
     std::string qualification_kit_id;
 
-    double wcet_cycles;
-    double wcet_time_ns;
-    double bcet_cycles;
-    double bcet_time_ns;
+    double wcet_cycles = 0.0;
+    double wcet_time_ns = 0.0;
+    double bcet_cycles = 0.0;
+    double bcet_time_ns = 0.0;
 
     std::vector<std::string> critical_path;
     std::map<std::string, double> path_contributions;
 
-    bool analysis_successful;
-    bool bounds_proven_safe;
+    bool analysis_successful = false;
+    bool bounds_proven_safe = false;
     std::string analysis_warnings;
     std::string error_message;
 
@@ -258,7 +262,7 @@ struct ToolQualificationEvidence {
     std::vector<std::string> verification_test_results;
     std::map<std::string, bool> qualification_objectives;
 
-    bool qualification_valid;
+    bool qualification_valid = false;
     std::string certification_authority;
     std::chrono::system_clock::time_point approval_date;
 
@@ -273,12 +277,12 @@ struct MultiToolVerificationResult {
     std::string function_name;
     std::vector<QualifiedWCETResult> tool_results;
 
-    double consensus_wcet_ns;
-    double maximum_wcet_ns;
-    double minimum_wcet_ns;
-    double variation_percentage;
+    double consensus_wcet_ns = 0.0;
+    double maximum_wcet_ns = 0.0;
+    double minimum_wcet_ns = 0.0;
+    double variation_percentage = 0.0;
 
-    bool results_consistent;
+    bool results_consistent = false;
     std::string consistency_analysis;
 
     std::string recommended_wcet_bound;

@@ -6,6 +6,8 @@
 #include <thread>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 
 namespace ap {
 namespace test {
@@ -194,6 +196,24 @@ TEST_F(ModeWCETBoundsTest, ModeTransitionsHaveWCETBounds) {
     EXPECT_GE(transitions.size(), 10u);
 }
 
+TEST_F(ModeWCETBoundsTest, TransitionMeasurementRecording) {
+    auto& spec = ModeWCETBoundsSpecification::getInstance();
+
+    spec.recordTransitionExecutionSample(
+        AutopilotMode::CLIMB,
+        AutopilotMode::ALTITUDE_HOLD,
+        0.6 * 1e6,
+        "transition_measurement");
+
+    auto bound = spec.getTransitionBound(
+        AutopilotMode::CLIMB,
+        AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_TRUE(bound.has_value());
+    EXPECT_DOUBLE_EQ(bound->measured_max_ns, 0.6 * 1e6);
+    EXPECT_EQ(bound->measurement_sample_count, 1u);
+    EXPECT_FALSE(bound->validated);
+}
+
 /**
  * @test Verify go around transition is fast
  * @requirement FR-AFDM-04 Approach to go around transition
@@ -277,9 +297,9 @@ TEST_F(ModeWCETBoundsTest, TransitionWCETViolationDetection) {
 TEST_F(ModeWCETBoundsTest, ModeComplianceAssessment) {
     auto& spec = ModeWCETBoundsSpecification::getInstance();
 
-    // Without any samples, compliance should be true (no violations)
     auto result = spec.assessModeCompliance(AutopilotMode::ALTITUDE_HOLD);
-    EXPECT_TRUE(result.compliant);
+    EXPECT_FALSE(result.compliant);
+    EXPECT_FALSE(result.measurement_available);
     EXPECT_EQ(result.mode, AutopilotMode::ALTITUDE_HOLD);
     EXPECT_GT(result.wcet_bound_ns, 0.0);
     EXPECT_EQ(result.measured_max_ns, 0.0);
@@ -297,9 +317,9 @@ TEST_F(ModeWCETBoundsTest, AllModesComplianceAssessment) {
     // All modes should have compliance results
     EXPECT_GE(results.size(), 20u);
 
-    // Without runtime data, all should be compliant
     for (const auto& result : results) {
-        EXPECT_TRUE(result.compliant);
+        EXPECT_FALSE(result.compliant);
+        EXPECT_FALSE(result.measurement_available);
     }
 }
 
@@ -324,7 +344,9 @@ TEST_F(ModeWCETBoundsTest, WCETMeasurementRecording) {
 
     // Verify compliance assessment reflects the sample
     auto result = spec.assessModeCompliance(AutopilotMode::ALTITUDE_HOLD);
-    EXPECT_TRUE(result.compliant);
+    EXPECT_FALSE(result.compliant);
+    EXPECT_TRUE(result.measurement_available);
+    EXPECT_TRUE(result.observed_within_bound);
     EXPECT_GT(result.measured_max_ns, 0.0);
 }
 
@@ -470,11 +492,23 @@ TEST_F(ModeWCETBoundsTest, ValidatedBoundUpdate) {
     ASSERT_TRUE(bound.has_value());
     EXPECT_FALSE(bound->validated);
 
-    // Update as validated
+    ModeWCETSample sample;
+    sample.mode = AutopilotMode::ALTITUDE_HOLD;
+    sample.sample_time = std::chrono::steady_clock::now();
+    sample.execution_time_ns = 3.5 * 1e6;
+    sample.execution_path = "validation_sample";
+    spec.recordExecutionSample(sample);
+
+    const std::string evidence_path = "/tmp/wcet_test/altitude_hold_evidence.xml";
+    std::filesystem::create_directories("/tmp/wcet_test");
+    std::ofstream evidence(evidence_path);
+    evidence << "runtime timing evidence";
+    evidence.close();
+
     StatusCode status = spec.updateValidatedBound(
         AutopilotMode::ALTITUDE_HOLD,
-        3.5 * 1e6,  // 3.5ms measured max
-        "/path/to/evidence.xml");
+        3.5 * 1e6,
+        evidence_path);
 
     EXPECT_EQ(status, StatusCode::SUCCESS);
 
@@ -483,7 +517,7 @@ TEST_F(ModeWCETBoundsTest, ValidatedBoundUpdate) {
     ASSERT_TRUE(bound.has_value());
     EXPECT_TRUE(bound->validated);
     EXPECT_DOUBLE_EQ(bound->measured_max_ns, 3.5 * 1e6);
-    EXPECT_EQ(bound->validation_evidence_path, "/path/to/evidence.xml");
+    EXPECT_EQ(bound->validation_evidence_path, evidence_path);
 }
 
 /**
@@ -516,8 +550,7 @@ TEST_F(ModeWCETBoundsTest, ConfigurationRetrieval) {
  * @test Verify ModeWCETIntegration verification
  */
 TEST_F(ModeWCETBoundsTest, IntegrationVerification) {
-    // Without runtime violations, all bounds should verify
-    EXPECT_TRUE(ModeWCETIntegration::verifyAllModeBounds());
+    EXPECT_FALSE(ModeWCETIntegration::verifyAllModeBounds());
 }
 
 /**

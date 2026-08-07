@@ -125,22 +125,22 @@ public:
      */
     struct WCETResult {
         std::string function_name;           // Function name
-        double wcet_estimate_ns;             // WCET estimate in nanoseconds
-        double wcet_measured_ns;             // Maximum measured execution time in nanoseconds
-        double wcet_bound_ns;                // Safe upper bound (including safety margin)
-        double bcet_ns;                      // Best-case execution time in nanoseconds
-        double average_execution_ns;         // Average execution time in nanoseconds
-        double median_execution_ns;          // Median execution time in nanoseconds
-        double standard_deviation_ns;        // Standard deviation in nanoseconds
-        double safety_margin;                // Safety margin applied
-        double confidence_level;             // Confidence level for the estimate
-        AnalysisMethod method_used;          // Analysis method used
+        double wcet_estimate_ns = 0.0;       // WCET estimate in nanoseconds
+        double wcet_measured_ns = 0.0;       // Maximum measured execution time in nanoseconds
+        double wcet_bound_ns = 0.0;          // Safe upper bound (including safety margin)
+        double bcet_ns = 0.0;                // Best-case execution time in nanoseconds
+        double average_execution_ns = 0.0;   // Average execution time in nanoseconds
+        double median_execution_ns = 0.0;    // Median execution time in nanoseconds
+        double standard_deviation_ns = 0.0;  // Standard deviation in nanoseconds
+        double safety_margin = 0.0;          // Safety margin applied
+        double confidence_level = 0.0;       // Confidence level for the estimate
+        AnalysisMethod method_used = AnalysisMethod::HYBRID; // Analysis method used
         std::string worst_case_path;         // Description of the worst-case path
         std::map<std::string, double> path_wcets; // WCET for each analyzed path
-        size_t sample_count;                 // Number of samples analyzed
-        size_t path_count;                   // Number of unique paths analyzed
+        size_t sample_count = 0;             // Number of samples analyzed
+        size_t path_count = 0;               // Number of unique paths analyzed
         std::vector<std::string> bottlenecks; // Identified bottlenecks
-        bool passes_requirement;             // True if WCET meets requirements
+        bool passes_requirement = false;     // True if WCET meets requirements
         std::string requirement_id;          // Associated requirement ID
     };
     

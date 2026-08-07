@@ -30,6 +30,8 @@ namespace ap {
 
 StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system)
     : enabled_(true), aircraft_config_(config), max_response_time_ms_(0), warning_system_(warning_system),
+      last_response_time_ms_(std::numeric_limits<double>::quiet_NaN()),
+      last_aoa_control_error_deg_(std::numeric_limits<double>::quiet_NaN()),
       timing_violations_(0), total_interventions_(0),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
@@ -180,6 +182,8 @@ StatusCode StandardFEP::initialize() {
     // Reset timing tracking
     last_update_time_ = std::chrono::steady_clock::now();
     max_response_time_ms_ = 0;
+    last_response_time_ms_ = std::numeric_limits<double>::quiet_NaN();
+    last_aoa_control_error_deg_ = std::numeric_limits<double>::quiet_NaN();
     overspeed_warning_active_ = false;
     vmo_protection_active_ = false;
     
@@ -801,6 +805,9 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     // Record response time for DO-178C certification
     auto end_time = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+    const double response_time_ms =
+        std::chrono::duration<double, std::milli>(end_time - start_time).count();
+    last_response_time_ms_ = response_time_ms;
     
     // Update maximum response time
     if (duration.count() > max_response_time_ms_) {
@@ -1594,6 +1601,14 @@ std::pair<size_t, size_t> StandardFEP::getTimingComplianceStats() const {
     return std::make_pair(timing_violations_.load(), total_interventions_.load());
 }
 
+double StandardFEP::getLastResponseTimeMs() const {
+    return last_response_time_ms_.load();
+}
+
+double StandardFEP::getLastAoAControlErrorDegrees() const {
+    return last_aoa_control_error_deg_.load();
+}
+
 bool StandardFEP::isProtectionApplied(const ControlCommands& original, const ControlCommands& protected_cmds) const {
     const double threshold = 0.001; // Small threshold for floating point comparison
 
@@ -1632,6 +1647,7 @@ void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, co
         
         // Check if expected AoA will be within ±0.5° accuracy requirement
         double aoa_error = std::abs(expected_final_aoa - target_aoa);
+        last_aoa_control_error_deg_ = aoa_error;
         
         if (aoa_error > aoa_accuracy_requirement) {
             std::cout << "WARNING: AoA control accuracy concern - Expected error: " 

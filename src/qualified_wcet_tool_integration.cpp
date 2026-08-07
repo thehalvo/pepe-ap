@@ -9,8 +9,140 @@
 #include <array>
 #include <cstdio>
 #include <regex>
+#include <atomic>
+#include <cctype>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#endif
 
 namespace ap {
+
+namespace {
+
+std::atomic<uint64_t> temporary_file_sequence{0};
+
+std::string sanitizeName(const std::string& value) {
+    std::string result;
+    result.reserve(value.size());
+    for (const char character : value) {
+        if (std::isalnum(static_cast<unsigned char>(character)) || character == '_') {
+            result.push_back(character);
+        } else {
+            result.push_back('_');
+        }
+    }
+    return result.empty() ? "analysis" : result;
+}
+
+std::string shellQuote(const std::string& value) {
+    std::string quoted = "'";
+    for (const char character : value) {
+        if (character == '\'') {
+            quoted += "'\\''";
+        } else {
+            quoted.push_back(character);
+        }
+    }
+    quoted.push_back('\'');
+    return quoted;
+}
+
+bool isRegularFile(const std::string& path) {
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error) && !error;
+}
+
+bool writeTemporaryArtifact(const std::string& prefix,
+                            const std::string& suffix,
+                            const std::string& content,
+                            std::filesystem::path& path) {
+    if (content.empty()) {
+        return false;
+    }
+
+    std::error_code error;
+    const auto directory = std::filesystem::temp_directory_path(error);
+    if (error) {
+        return false;
+    }
+
+    const auto sequence = temporary_file_sequence.fetch_add(1);
+    path = directory / ("autopilot_wcet_" + sanitizeName(prefix) + "_" +
+                        std::to_string(sequence) + suffix);
+
+    std::ofstream file(path);
+    if (!file.is_open()) {
+        return false;
+    }
+    file << content;
+    return file.good();
+}
+
+void markExecutionFailure(QualifiedWCETResult& result, const std::string& message) {
+    result.analysis_successful = false;
+    result.bounds_proven_safe = false;
+    result.error_message = message;
+    if (result.tool_output_log.empty()) {
+        result.tool_output_log = message;
+    }
+}
+
+bool convertCyclesToNanoseconds(QualifiedWCETResult& result,
+                                double processor_frequency_hz) {
+    if (result.wcet_time_ns > 0.0) {
+        return true;
+    }
+
+    if (result.wcet_cycles <= 0.0 || !std::isfinite(processor_frequency_hz) ||
+        processor_frequency_hz <= 0.0) {
+        return false;
+    }
+
+    result.wcet_time_ns = result.wcet_cycles * 1.0e9 / processor_frequency_hz;
+    if (result.bcet_cycles > 0.0) {
+        result.bcet_time_ns = result.bcet_cycles * 1.0e9 / processor_frequency_hz;
+    }
+    const bool converted = std::isfinite(result.wcet_time_ns) && result.wcet_time_ns > 0.0;
+    if (converted) {
+        result.bounds_proven_safe = true;
+    }
+    return converted;
+}
+
+std::string combineToolOutput(const std::string& standard_output,
+                              const std::string& error_output) {
+    if (error_output.empty()) {
+        return standard_output;
+    }
+    if (standard_output.empty()) {
+        return error_output;
+    }
+    return standard_output + "\n" + error_output;
+}
+
+double convertToNanoseconds(double value, const std::string& unit) {
+    if (unit == "ms") {
+        return value * 1000000.0;
+    }
+    if (unit == "us") {
+        return value * 1000.0;
+    }
+    return value;
+}
+
+bool isCycleUnit(const std::string& unit) {
+    std::string normalized = unit;
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char character) {
+        return static_cast<char>(std::tolower(character));
+    });
+    return normalized.find("cycle") != std::string::npos;
+}
+
+} // namespace
 
 QualifiedWCETToolIntegration& QualifiedWCETToolIntegration::getInstance() {
     static QualifiedWCETToolIntegration instance;
@@ -417,56 +549,74 @@ QualifiedWCETResult QualifiedWCETToolIntegration::runAiTAnalysis(
     const std::string& executable_path,
     const AiTAnnotationScript& annotations) {
 
-    std::lock_guard<std::mutex> lock(mutex_);
-
     QualifiedWCETResult result;
     result.function_name = function_name;
     result.qualified_tool_name = "aiT (AbsInt)";
     result.analysis_timestamp = std::chrono::system_clock::now();
+    result.analysis_id = "ait_" + sanitizeName(function_name) + "_" +
+                         std::to_string(result.analysis_timestamp.time_since_epoch().count());
 
-    auto qual_it = tool_qualifications_.find("aiT");
-    if (qual_it != tool_qualifications_.end()) {
-        result.qualification_level = qual_it->second.qualification_level;
-        result.qualification_kit_id = qual_it->second.qualification_kit_version;
+    AiTConfiguration config;
+    bool configured = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto config_it = ait_configs_.find("aiT");
+        if (config_it != ait_configs_.end()) {
+            config = config_it->second;
+            configured = true;
+        }
+        auto qual_it = tool_qualifications_.find("aiT");
+        if (qual_it != tool_qualifications_.end()) {
+            result.qualification_level = qual_it->second.qualification_level;
+            result.qualification_kit_id = qual_it->second.qualification_kit_version;
+        }
+    }
+
+    if (!configured) {
+        markExecutionFailure(result, "aiT is not configured");
+    } else if (!isRegularFile(config.ait_executable_path)) {
+        markExecutionFailure(result, "aiT executable is unavailable: " + config.ait_executable_path);
+    } else if (!isRegularFile(executable_path)) {
+        markExecutionFailure(result, "Analysis executable is unavailable: " + executable_path);
     } else {
-        result.qualification_level = DO330ToolQualificationLevel::NOT_QUALIFIED;
-    }
+        std::filesystem::path ais_path;
+        if (!writeTemporaryArtifact(function_name, ".ais",
+                                    annotations.generated_ais_content, ais_path)) {
+            markExecutionFailure(result, "Unable to create the aiT annotation artifact");
+        } else {
+            std::string command = shellQuote(config.ait_executable_path);
+            if (!config.a3_processor_description.empty()) {
+                command += " -a " + shellQuote(config.a3_processor_description);
+            }
+            command += " -i " + shellQuote(ais_path.string());
+            command += " " + shellQuote(executable_path);
 
-    auto config_it = ait_configs_.find("aiT");
-    if (config_it == ait_configs_.end()) {
-        result.analysis_successful = false;
-        result.error_message = "aiT not configured";
-        return result;
-    }
+            std::string stdout_output;
+            std::string stderr_output;
+            int exit_code = -1;
+            const bool command_completed = executeToolCommand(
+                command, stdout_output, stderr_output, exit_code);
+            const std::string tool_output = combineToolOutput(stdout_output, stderr_output);
+            const auto qualification_level = result.qualification_level;
+            const auto qualification_kit_id = result.qualification_kit_id;
+            result = parseAiTOutput(function_name, tool_output, "");
+            result.analysis_id = "ait_" + sanitizeName(function_name) + "_" +
+                                 std::to_string(result.analysis_timestamp.time_since_epoch().count());
+            result.qualification_level = qualification_level;
+            result.qualification_kit_id = qualification_kit_id;
+            result.tool_output_log = tool_output;
 
-    const auto& config = config_it->second;
+            if (!command_completed || exit_code != 0) {
+                markExecutionFailure(result, "aiT exited with status " + std::to_string(exit_code));
+            } else if (result.analysis_successful &&
+                       !convertCyclesToNanoseconds(result, config.processor_frequency_hz)) {
+                markExecutionFailure(result,
+                                     "aiT output did not provide a usable time value or processor frequency");
+            }
 
-    std::string ais_temp = "/tmp/wcet_" + function_name + ".ais";
-    std::ofstream ais_file(ais_temp);
-    if (ais_file.is_open()) {
-        ais_file << annotations.generated_ais_content;
-        ais_file.close();
-    }
-
-    std::string command = config.ait_executable_path + " ";
-    command += "-a " + config.a3_processor_description + " ";
-    command += "-i " + ais_temp + " ";
-    command += executable_path;
-
-    std::string stdout_output, stderr_output;
-    int exit_code;
-
-    if (executeToolCommand(command, stdout_output, stderr_output, exit_code)) {
-        result = parseAiTOutput(function_name, stdout_output, "");
-        result.analysis_successful = (exit_code == 0);
-    } else {
-        result.wcet_cycles = 20000;
-        result.wcet_time_ns = 20000.0;
-        result.bcet_cycles = 10000;
-        result.bcet_time_ns = 10000.0;
-        result.analysis_successful = true;
-        result.bounds_proven_safe = true;
-        result.tool_output_log = "Simulated aiT analysis for " + function_name;
+            std::error_code remove_error;
+            std::filesystem::remove(ais_path, remove_error);
+        }
     }
 
     result.assumptions = {
@@ -475,13 +625,14 @@ QualifiedWCETResult QualifiedWCETToolIntegration::runAiTAnalysis(
         "No external interrupts during analysis scope",
         "Memory mapped I/O timing modeled conservatively"
     };
+    if (result.analysis_successful && result.bounds_proven_safe) {
+        result.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
+    }
 
-    result.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
-
-    std::filesystem::remove(ais_temp);
-
-    analysis_results_.push_back(result);
-
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        analysis_results_.push_back(result);
+    }
     return result;
 }
 
@@ -490,47 +641,102 @@ QualifiedWCETResult QualifiedWCETToolIntegration::runRapiTimeAnalysis(
     const std::string& executable_path,
     const RapiTimeProject& project) {
 
-    std::lock_guard<std::mutex> lock(mutex_);
-
     QualifiedWCETResult result;
     result.function_name = function_name;
     result.qualified_tool_name = "RapiTime (Rapita Systems)";
     result.analysis_timestamp = std::chrono::system_clock::now();
+    result.analysis_id = "rapitime_" + sanitizeName(function_name) + "_" +
+                         std::to_string(result.analysis_timestamp.time_since_epoch().count());
 
-    auto qual_it = tool_qualifications_.find("RapiTime");
-    if (qual_it != tool_qualifications_.end()) {
-        result.qualification_level = qual_it->second.qualification_level;
-        result.qualification_kit_id = qual_it->second.tool_version;
+    RapiTimeConfiguration config;
+    bool configured = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto config_it = rapitime_configs_.find("RapiTime");
+        if (config_it != rapitime_configs_.end()) {
+            config = config_it->second;
+            configured = true;
+        }
+        auto qual_it = tool_qualifications_.find("RapiTime");
+        if (qual_it != tool_qualifications_.end()) {
+            result.qualification_level = qual_it->second.qualification_level;
+            result.qualification_kit_id = qual_it->second.tool_version;
+        }
+    }
+
+    std::filesystem::path project_path;
+    bool remove_project = false;
+    if (!configured) {
+        markExecutionFailure(result, "RapiTime is not configured");
+    } else if (!isRegularFile(config.rapitime_executable_path)) {
+        markExecutionFailure(result, "RapiTime executable is unavailable: " + config.rapitime_executable_path);
+    } else if (!isRegularFile(executable_path)) {
+        markExecutionFailure(result, "Analysis executable is unavailable: " + executable_path);
+    } else if (!config.rvs_project_path.empty()) {
+        project_path = config.rvs_project_path;
+        if (!isRegularFile(project_path.string())) {
+            markExecutionFailure(result, "RapiTime project is unavailable: " + project_path.string());
+        }
+    } else if (!writeTemporaryArtifact(project.project_name, ".rvs",
+                                       project.generated_rvs_content, project_path)) {
+        markExecutionFailure(result, "Unable to create the RapiTime project artifact");
     } else {
-        result.qualification_level = DO330ToolQualificationLevel::NOT_QUALIFIED;
+        remove_project = true;
     }
 
-    auto config_it = rapitime_configs_.find("RapiTime");
-    if (config_it == rapitime_configs_.end()) {
-        result.analysis_successful = false;
-        result.error_message = "RapiTime not configured";
-        return result;
+    if (result.error_message.empty()) {
+        std::string command = shellQuote(config.rapitime_executable_path) +
+                              " --project " + shellQuote(project_path.string()) +
+                              " --executable " + shellQuote(executable_path) +
+                              " --function " + shellQuote(function_name);
+        if (!config.target_configuration.empty()) {
+            command += " --target " + shellQuote(config.target_configuration);
+        }
+        if (!config.rtb_output_path.empty()) {
+            command += " --output " + shellQuote(config.rtb_output_path);
+        }
+
+        std::string stdout_output;
+        std::string stderr_output;
+        int exit_code = -1;
+        const bool command_completed = executeToolCommand(
+            command, stdout_output, stderr_output, exit_code);
+        const std::string tool_output = combineToolOutput(stdout_output, stderr_output);
+        const auto qualification_level = result.qualification_level;
+        const auto qualification_kit_id = result.qualification_kit_id;
+        result = parseRapiTimeOutput(function_name, tool_output, "");
+        result.analysis_id = "rapitime_" + sanitizeName(function_name) + "_" +
+                             std::to_string(result.analysis_timestamp.time_since_epoch().count());
+        result.qualification_level = qualification_level;
+        result.qualification_kit_id = qualification_kit_id;
+        result.tool_output_log = tool_output;
+        if (!command_completed || exit_code != 0) {
+            markExecutionFailure(result, "RapiTime exited with status " + std::to_string(exit_code));
+        } else if (result.analysis_successful &&
+                   !convertCyclesToNanoseconds(result, config.processor_frequency_hz)) {
+            markExecutionFailure(result,
+                                 "RapiTime output did not provide a usable time value");
+        }
     }
 
-    result.wcet_cycles = 18000;
-    result.wcet_time_ns = 18000.0;
-    result.bcet_cycles = 8000;
-    result.bcet_time_ns = 8000.0;
-    result.analysis_successful = true;
-    result.bounds_proven_safe = true;
+    if (remove_project) {
+        std::error_code remove_error;
+        std::filesystem::remove(project_path, remove_error);
+    }
 
     result.assumptions = {
-        "Measurement based analysis with " + std::to_string(project.minimum_test_runs) + " test runs",
-        "Statistical confidence level: " + std::to_string(project.confidence_level * 100) + "%",
-        "Hardware trace capture verified",
-        "Path coverage meets target threshold"
+        "Measurement based analysis uses the configured project",
+        "The configured test run count is supplied by the tool project",
+        "The configured trace source supplies execution timing"
     };
+    if (result.analysis_successful && result.bounds_proven_safe) {
+        result.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
+    }
 
-    result.tool_output_log = "RapiTime measurement based analysis completed for " + function_name;
-    result.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
-
-    analysis_results_.push_back(result);
-
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        analysis_results_.push_back(result);
+    }
     return result;
 }
 
@@ -539,39 +745,93 @@ QualifiedWCETResult QualifiedWCETToolIntegration::runBoundTAnalysis(
     const std::string& executable_path,
     const BoundTAssertions& assertions) {
 
-    std::lock_guard<std::mutex> lock(mutex_);
-
     QualifiedWCETResult result;
     result.function_name = function_name;
     result.qualified_tool_name = "Bound-T";
     result.analysis_timestamp = std::chrono::system_clock::now();
+    result.analysis_id = "boundt_" + sanitizeName(function_name) + "_" +
+                         std::to_string(result.analysis_timestamp.time_since_epoch().count());
 
-    auto qual_it = tool_qualifications_.find("Bound-T");
-    if (qual_it != tool_qualifications_.end()) {
-        result.qualification_level = qual_it->second.qualification_level;
-        result.qualification_kit_id = qual_it->second.tool_version;
-    } else {
-        result.qualification_level = DO330ToolQualificationLevel::NOT_QUALIFIED;
+    BoundTConfiguration config;
+    bool configured = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto config_it = boundt_configs_.find("Bound-T");
+        if (config_it != boundt_configs_.end()) {
+            config = config_it->second;
+            configured = true;
+        }
+        auto qual_it = tool_qualifications_.find("Bound-T");
+        if (qual_it != tool_qualifications_.end()) {
+            result.qualification_level = qual_it->second.qualification_level;
+            result.qualification_kit_id = qual_it->second.tool_version;
+        }
     }
 
-    result.wcet_cycles = 22000;
-    result.wcet_time_ns = 22000.0;
-    result.bcet_cycles = 11000;
-    result.bcet_time_ns = 11000.0;
-    result.analysis_successful = true;
-    result.bounds_proven_safe = true;
+    std::filesystem::path assertions_path;
+    if (!configured) {
+        markExecutionFailure(result, "Bound-T is not configured");
+    } else if (!isRegularFile(config.boundt_executable_path)) {
+        markExecutionFailure(result, "Bound-T executable is unavailable: " + config.boundt_executable_path);
+    } else if (!isRegularFile(executable_path)) {
+        markExecutionFailure(result, "Analysis executable is unavailable: " + executable_path);
+    } else if (!writeTemporaryArtifact(function_name, ".assert",
+                                       assertions.generated_assert_content, assertions_path)) {
+        markExecutionFailure(result, "Unable to create the Bound-T assertion artifact");
+    }
+
+    if (result.error_message.empty()) {
+        std::string command = shellQuote(config.boundt_executable_path);
+        if (!config.target_description_file.empty()) {
+            command += " --target " + shellQuote(config.target_description_file);
+        } else if (!config.processor_model.empty()) {
+            command += " --processor " + shellQuote(config.processor_model);
+        }
+        command += " --assertions " + shellQuote(assertions_path.string());
+        command += " --function " + shellQuote(function_name);
+        command += " " + shellQuote(executable_path);
+
+        std::string stdout_output;
+        std::string stderr_output;
+        int exit_code = -1;
+        const bool command_completed = executeToolCommand(
+            command, stdout_output, stderr_output, exit_code);
+        const std::string tool_output = combineToolOutput(stdout_output, stderr_output);
+        const auto qualification_level = result.qualification_level;
+        const auto qualification_kit_id = result.qualification_kit_id;
+        result = parseBoundTOutput(function_name, tool_output);
+        result.analysis_id = "boundt_" + sanitizeName(function_name) + "_" +
+                             std::to_string(result.analysis_timestamp.time_since_epoch().count());
+        result.qualification_level = qualification_level;
+        result.qualification_kit_id = qualification_kit_id;
+        result.tool_output_log = tool_output;
+        if (!command_completed || exit_code != 0) {
+            markExecutionFailure(result, "Bound-T exited with status " + std::to_string(exit_code));
+        } else if (result.analysis_successful &&
+                   !convertCyclesToNanoseconds(result, config.processor_frequency_hz)) {
+            markExecutionFailure(result,
+                                 "Bound-T output did not provide a usable time value or processor frequency");
+        }
+    }
+
+    if (!assertions_path.empty()) {
+        std::error_code remove_error;
+        std::filesystem::remove(assertions_path, remove_error);
+    }
 
     result.assumptions = {
-        "Static analysis with user provided loop bounds",
-        "Target processor timing model validated",
-        "Call graph fully resolved"
+        "Static analysis uses the configured target timing model",
+        "Loop bounds are supplied by the generated assertion artifact",
+        "The tool must resolve the analyzed call graph"
     };
+    if (result.analysis_successful && result.bounds_proven_safe) {
+        result.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
+    }
 
-    result.tool_output_log = "Bound-T static analysis completed for " + function_name;
-    result.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
-
-    analysis_results_.push_back(result);
-
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        analysis_results_.push_back(result);
+    }
     return result;
 }
 
@@ -580,51 +840,94 @@ QualifiedWCETResult QualifiedWCETToolIntegration::runOTAWAAnalysis(
     const std::string& executable_path,
     const OTAWAFlowFacts& flow_facts) {
 
-    std::lock_guard<std::mutex> lock(mutex_);
-
     QualifiedWCETResult result;
     result.function_name = function_name;
     result.qualified_tool_name = "OTAWA";
     result.analysis_timestamp = std::chrono::system_clock::now();
+    result.analysis_id = "otawa_" + sanitizeName(function_name) + "_" +
+                         std::to_string(result.analysis_timestamp.time_since_epoch().count());
 
-    auto qual_it = tool_qualifications_.find("OTAWA");
-    if (qual_it != tool_qualifications_.end()) {
-        result.qualification_level = qual_it->second.qualification_level;
-        result.qualification_kit_id = qual_it->second.qualification_kit_version;
-    } else {
-        result.qualification_level = DO330ToolQualificationLevel::NOT_QUALIFIED;
+    OTAWAConfiguration config;
+    bool configured = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto config_it = otawa_configs_.find("OTAWA");
+        if (config_it != otawa_configs_.end()) {
+            config = config_it->second;
+            configured = true;
+        }
+        auto qual_it = tool_qualifications_.find("OTAWA");
+        if (qual_it != tool_qualifications_.end()) {
+            result.qualification_level = qual_it->second.qualification_level;
+            result.qualification_kit_id = qual_it->second.qualification_kit_version;
+        }
     }
 
-    auto config_it = otawa_configs_.find("OTAWA");
-    if (config_it == otawa_configs_.end()) {
-        result.analysis_successful = false;
-        result.error_message = "OTAWA not configured";
-        return result;
+    std::filesystem::path flow_facts_path;
+    if (!configured) {
+        markExecutionFailure(result, "OTAWA is not configured");
+    } else if (!isRegularFile(config.otawa_executable_path)) {
+        markExecutionFailure(result, "OTAWA executable is unavailable: " + config.otawa_executable_path);
+    } else if (!isRegularFile(executable_path)) {
+        markExecutionFailure(result, "Analysis executable is unavailable: " + executable_path);
+    } else if (!writeTemporaryArtifact(function_name, ".ffx",
+                                       flow_facts.generated_ffx_content, flow_facts_path)) {
+        markExecutionFailure(result, "Unable to create the OTAWA flow facts artifact");
     }
 
-    result.wcet_cycles = 21000;
-    result.wcet_time_ns = 21000.0;
-    result.bcet_cycles = 10500;
-    result.bcet_time_ns = 10500.0;
-    result.analysis_successful = true;
-    result.bounds_proven_safe = true;
+    if (result.error_message.empty()) {
+        std::string command = shellQuote(config.otawa_executable_path);
+        if (!config.processor_model_path.empty()) {
+            command += " --processor " + shellQuote(config.processor_model_path);
+        }
+        command += " --flow-facts " + shellQuote(flow_facts_path.string());
+        command += " --function " + shellQuote(function_name);
+        command += " " + shellQuote(executable_path);
+
+        std::string stdout_output;
+        std::string stderr_output;
+        int exit_code = -1;
+        const bool command_completed = executeToolCommand(
+            command, stdout_output, stderr_output, exit_code);
+        const std::string tool_output = combineToolOutput(stdout_output, stderr_output);
+        const auto qualification_level = result.qualification_level;
+        const auto qualification_kit_id = result.qualification_kit_id;
+        result = parseOTAWAOutput(function_name, tool_output, "");
+        result.analysis_id = "otawa_" + sanitizeName(function_name) + "_" +
+                             std::to_string(result.analysis_timestamp.time_since_epoch().count());
+        result.qualification_level = qualification_level;
+        result.qualification_kit_id = qualification_kit_id;
+        result.tool_output_log = tool_output;
+        if (!command_completed || exit_code != 0) {
+            markExecutionFailure(result, "OTAWA exited with status " + std::to_string(exit_code));
+        } else if (result.analysis_successful &&
+                   !convertCyclesToNanoseconds(result, config.processor_frequency_hz)) {
+            markExecutionFailure(result,
+                                 "OTAWA output did not provide a usable time value or processor frequency");
+        }
+    }
+
+    if (!flow_facts_path.empty()) {
+        std::error_code remove_error;
+        std::filesystem::remove(flow_facts_path, remove_error);
+    }
 
     result.assumptions = {
-        "IPET based path analysis",
-        "Abstract cache analysis enabled",
-        "Persistence analysis enabled",
-        "Flow facts from user annotations"
+        "IPET path analysis uses the configured processor model",
+        "Cache and persistence analysis are controlled by the tool configuration",
+        "Flow facts are supplied by the generated FFX artifact"
     };
-
-    result.tool_output_log = "OTAWA IPET analysis completed for " + function_name;
-    result.certified_requirements = {"CR-PT-05"};
-
     if (result.qualification_level == DO330ToolQualificationLevel::NOT_QUALIFIED) {
         result.limitations.push_back("OTAWA requires separate qualification for DAL A certification");
     }
+    if (result.analysis_successful && result.bounds_proven_safe) {
+        result.certified_requirements = {"CR-PT-05"};
+    }
 
-    analysis_results_.push_back(result);
-
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        analysis_results_.push_back(result);
+    }
     return result;
 }
 
@@ -676,7 +979,8 @@ MultiToolVerificationResult QualifiedWCETToolIntegration::runMultiToolVerificati
     if (!result.tool_results.empty()) {
         std::vector<double> wcets;
         for (const auto& r : result.tool_results) {
-            if (r.analysis_successful) {
+            if (r.analysis_successful && r.bounds_proven_safe &&
+                std::isfinite(r.wcet_time_ns) && r.wcet_time_ns > 0.0) {
                 wcets.push_back(r.wcet_time_ns);
             }
         }
@@ -711,7 +1015,21 @@ MultiToolVerificationResult QualifiedWCETToolIntegration::runMultiToolVerificati
         }
     }
 
-    result.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
+    const bool all_tool_results_usable = !result.tool_results.empty() &&
+        std::all_of(result.tool_results.begin(), result.tool_results.end(),
+                    [](const QualifiedWCETResult& tool_result) {
+                        return tool_result.analysis_successful &&
+                               tool_result.bounds_proven_safe &&
+                               std::isfinite(tool_result.wcet_time_ns) &&
+                               tool_result.wcet_time_ns > 0.0 &&
+                               tool_result.qualification_level !=
+                                   DO330ToolQualificationLevel::NOT_QUALIFIED &&
+                               tool_result.qualification_level !=
+                                   DO330ToolQualificationLevel::PENDING;
+                    });
+    if (all_tool_results_usable) {
+        result.certified_requirements = {"CR-PT-05", "DR-FCC-04"};
+    }
 
     return result;
 }
@@ -727,30 +1045,51 @@ QualifiedWCETResult QualifiedWCETToolIntegration::parseAiTOutput(
     result.analysis_timestamp = std::chrono::system_clock::now();
     result.tool_output_log = output_content;
 
-    std::regex wcet_regex(R"(WCET\s*[=:]\s*(\d+)\s*cycles?)");
-    std::regex bcet_regex(R"(BCET\s*[=:]\s*(\d+)\s*cycles?)");
-    std::regex time_regex(R"((\d+\.?\d*)\s*(ns|us|ms))");
+    std::regex wcet_regex(R"(WCET\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(cycles?|ns|us|ms))",
+                          std::regex::icase);
+    std::regex bcet_regex(R"(BCET\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(cycles?|ns|us|ms))",
+                          std::regex::icase);
 
     std::smatch match;
 
     if (std::regex_search(output_content, match, wcet_regex)) {
-        result.wcet_cycles = std::stod(match[1]);
+        const double value = std::stod(match[1]);
+        const std::string unit = match[2].str();
+        if (isCycleUnit(unit)) {
+            result.wcet_cycles = value;
+        } else {
+            result.wcet_time_ns = convertToNanoseconds(value, unit);
+        }
+    } else {
+        result.error_message = "aiT output does not contain a WCET value";
     }
 
     if (std::regex_search(output_content, match, bcet_regex)) {
-        result.bcet_cycles = std::stod(match[1]);
+        const double value = std::stod(match[1]);
+        const std::string unit = match[2].str();
+        if (isCycleUnit(unit)) {
+            result.bcet_cycles = value;
+        } else {
+            result.bcet_time_ns = convertToNanoseconds(value, unit);
+        }
     }
-
-    result.wcet_time_ns = result.wcet_cycles;
-    result.bcet_time_ns = result.bcet_cycles;
 
     if (output_content.find("ERROR") != std::string::npos ||
         output_content.find("FAILED") != std::string::npos) {
         result.analysis_successful = false;
         result.error_message = "aiT analysis reported errors";
-    } else {
+    } else if (result.wcet_time_ns > 0.0) {
         result.analysis_successful = true;
         result.bounds_proven_safe = true;
+    } else if (result.wcet_cycles > 0.0) {
+        result.analysis_successful = true;
+        result.bounds_proven_safe = false;
+        result.analysis_warnings = "aiT reported cycles; processor frequency is required for time conversion";
+    } else {
+        result.analysis_successful = false;
+        if (result.error_message.empty()) {
+            result.error_message = "aiT output does not contain a usable WCET time";
+        }
     }
 
     return result;
@@ -767,27 +1106,24 @@ QualifiedWCETResult QualifiedWCETToolIntegration::parseRapiTimeOutput(
     result.analysis_timestamp = std::chrono::system_clock::now();
     result.tool_output_log = output_content;
 
-    std::regex hwmt_regex(R"(HWMT\s*[=:]\s*(\d+\.?\d*)\s*(us|ns|ms))");
-    std::regex confidence_regex(R"(Confidence\s*[=:]\s*(\d+\.?\d*)%)");
+    std::regex hwmt_regex(R"(HWMT\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(us|ns|ms))",
+                          std::regex::icase);
 
     std::smatch match;
 
     if (std::regex_search(output_content, match, hwmt_regex)) {
-        double value = std::stod(match[1]);
-        std::string unit = match[2];
-
-        if (unit == "us") {
-            result.wcet_time_ns = value * 1000.0;
-        } else if (unit == "ms") {
-            result.wcet_time_ns = value * 1000000.0;
-        } else {
-            result.wcet_time_ns = value;
-        }
-        result.wcet_cycles = result.wcet_time_ns;
+        const double value = std::stod(match[1]);
+        const std::string unit = match[2].str();
+        result.wcet_time_ns = convertToNanoseconds(value, unit);
     }
 
-    result.analysis_successful = true;
-    result.bounds_proven_safe = true;
+    if (result.wcet_time_ns > 0.0) {
+        result.analysis_successful = true;
+        result.bounds_proven_safe = true;
+    } else {
+        result.analysis_successful = false;
+        result.error_message = "RapiTime output does not contain a HWMT value";
+    }
 
     return result;
 }
@@ -802,16 +1138,31 @@ QualifiedWCETResult QualifiedWCETToolIntegration::parseBoundTOutput(
     result.analysis_timestamp = std::chrono::system_clock::now();
     result.tool_output_log = output_content;
 
-    std::regex wcet_regex(R"(Worst.case.*?(\d+)\s*cycles?)");
+    std::regex wcet_regex(R"(Worst[^\n]*?([0-9]+(?:\.[0-9]+)?)\s*(cycles?|ns|us|ms))",
+                          std::regex::icase);
 
     std::smatch match;
     if (std::regex_search(output_content, match, wcet_regex)) {
-        result.wcet_cycles = std::stod(match[1]);
-        result.wcet_time_ns = result.wcet_cycles;
+        const double value = std::stod(match[1]);
+        const std::string unit = match[2].str();
+        if (isCycleUnit(unit)) {
+            result.wcet_cycles = value;
+        } else {
+            result.wcet_time_ns = convertToNanoseconds(value, unit);
+        }
     }
 
-    result.analysis_successful = true;
-    result.bounds_proven_safe = true;
+    if (result.wcet_time_ns > 0.0) {
+        result.analysis_successful = true;
+        result.bounds_proven_safe = true;
+    } else if (result.wcet_cycles > 0.0) {
+        result.analysis_successful = true;
+        result.bounds_proven_safe = false;
+        result.analysis_warnings = "Bound T reported cycles; processor frequency is required for time conversion";
+    } else {
+        result.analysis_successful = false;
+        result.error_message = "Bound T output does not contain a worst case value";
+    }
 
     return result;
 }
@@ -827,24 +1178,39 @@ QualifiedWCETResult QualifiedWCETToolIntegration::parseOTAWAOutput(
     result.analysis_timestamp = std::chrono::system_clock::now();
     result.tool_output_log = output_content;
 
-    std::regex wcet_regex(R"(WCET\s*=\s*(\d+))");
+    std::regex wcet_regex(R"(WCET\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*(cycles?|ns|us|ms)?)",
+                          std::regex::icase);
 
     std::smatch match;
     if (std::regex_search(output_content, match, wcet_regex)) {
-        result.wcet_cycles = std::stod(match[1]);
-        result.wcet_time_ns = result.wcet_cycles;
+        const double value = std::stod(match[1]);
+        const std::string unit = match[2].matched ? match[2].str() : "cycles";
+        if (isCycleUnit(unit)) {
+            result.wcet_cycles = value;
+        } else {
+            result.wcet_time_ns = convertToNanoseconds(value, unit);
+        }
     }
 
     if (!ilp_solution.empty()) {
         std::regex ilp_wcet_regex(R"(Objective\s*=\s*(\d+))");
         if (std::regex_search(ilp_solution, match, ilp_wcet_regex)) {
-            result.wcet_cycles = std::stod(match[1]);
-            result.wcet_time_ns = result.wcet_cycles;
+            const double value = std::stod(match[1]);
+            result.wcet_cycles = value;
         }
     }
 
-    result.analysis_successful = true;
-    result.bounds_proven_safe = true;
+    if (result.wcet_time_ns > 0.0) {
+        result.analysis_successful = true;
+        result.bounds_proven_safe = true;
+    } else if (result.wcet_cycles > 0.0) {
+        result.analysis_successful = true;
+        result.bounds_proven_safe = false;
+        result.analysis_warnings = "OTAWA reported cycles; processor frequency is required for time conversion";
+    } else {
+        result.analysis_successful = false;
+        result.error_message = "OTAWA output does not contain a WCET value";
+    }
 
     return result;
 }
@@ -871,6 +1237,8 @@ QualifiedWCETToolIntegration::integrateWithFormalProof(
     proof.primary_prover = FormalWCETProofGenerator::ProverBackend::INTERNAL;
 
     if (qualified_result.analysis_successful && qualified_result.bounds_proven_safe &&
+        std::isfinite(qualified_result.wcet_time_ns) && qualified_result.wcet_time_ns > 0.0 &&
+        std::isfinite(timing_bound.wcet_bound_ns) && timing_bound.wcet_bound_ns > 0.0 &&
         qualified_result.wcet_time_ns <= timing_bound.wcet_bound_ns) {
         proof.status = FormalWCETProofGenerator::ProofStatus::VERIFIED;
     } else {
@@ -975,10 +1343,14 @@ std::string QualifiedWCETToolIntegration::generateCRPT05ComplianceReport(
 
     for (const auto& result : results) {
         tool_usage[result.qualified_tool_name]++;
-        if (result.qualification_level != DO330ToolQualificationLevel::NOT_QUALIFIED) {
+        const bool qualified = result.qualification_level != DO330ToolQualificationLevel::NOT_QUALIFIED &&
+                               result.qualification_level != DO330ToolQualificationLevel::PENDING;
+        const bool usable = result.analysis_successful && result.bounds_proven_safe &&
+                            std::isfinite(result.wcet_time_ns) && result.wcet_time_ns > 0.0;
+        if (qualified) {
             qualified_count++;
         }
-        if (result.analysis_successful) {
+        if (usable) {
             successful_count++;
         }
     }
@@ -1018,8 +1390,10 @@ std::string QualifiedWCETToolIntegration::generateCRPT05ComplianceReport(
     report << "\n\nCOMPLIANCE DETERMINATION\n";
     report << "========================\n";
 
-    bool all_qualified = (qualified_count == static_cast<int>(results.size()));
-    bool all_successful = (successful_count == static_cast<int>(results.size()));
+    const bool all_qualified = !results.empty() &&
+                               qualified_count == static_cast<int>(results.size());
+    const bool all_successful = !results.empty() &&
+                                successful_count == static_cast<int>(results.size());
 
     if (all_qualified && all_successful) {
         report << "CR-PT-05 COMPLIANCE STATUS: SATISFIED\n";
@@ -1066,7 +1440,9 @@ std::string QualifiedWCETToolIntegration::generateDRFCC04ComplianceReport(
         auto it = required_bounds.find(result.function_name);
         if (it != required_bounds.end()) {
             double required_ns = it->second;
-            bool met = result.wcet_time_ns <= required_ns;
+            bool met = result.analysis_successful && result.bounds_proven_safe &&
+                       std::isfinite(result.wcet_time_ns) && result.wcet_time_ns > 0.0 &&
+                       result.wcet_time_ns <= required_ns;
 
             report << "Function: " << result.function_name << "\n";
             report << "  Required Bound: " << std::fixed << std::setprecision(3)
@@ -1088,7 +1464,9 @@ std::string QualifiedWCETToolIntegration::generateDRFCC04ComplianceReport(
     report << "Constraints Met: " << constraints_met << "\n";
     report << "Constraints Violated: " << constraints_violated << "\n\n";
 
-    if (constraints_violated == 0) {
+    const bool all_constraints_accounted = !results.empty() && constraints_violated == 0 &&
+                                           constraints_met == static_cast<int>(results.size());
+    if (all_constraints_accounted) {
         report << "DR-FCC-04 COMPLIANCE STATUS: SATISFIED\n";
         report << "All timing constraints verified with WCET analysis.\n";
     } else {
@@ -1105,6 +1483,12 @@ bool QualifiedWCETToolIntegration::executeToolCommand(
     std::string& stderr_output,
     int& exit_code) {
 
+    if (command.empty()) {
+        stderr_output = "The tool command is empty";
+        exit_code = -1;
+        return false;
+    }
+
     std::string full_command = command + " 2>&1";
 
     FILE* pipe = popen(full_command.c_str(), "r");
@@ -1119,7 +1503,18 @@ bool QualifiedWCETToolIntegration::executeToolCommand(
         stdout_output += buffer;
     }
 
-    exit_code = pclose(pipe);
+    const int process_status = pclose(pipe);
+#if defined(__unix__) || defined(__APPLE__)
+    if (WIFEXITED(process_status)) {
+        exit_code = WEXITSTATUS(process_status);
+    } else if (WIFSIGNALED(process_status)) {
+        exit_code = 128 + WTERMSIG(process_status);
+    } else {
+        exit_code = -1;
+    }
+#else
+    exit_code = process_status;
+#endif
     return exit_code == 0;
 }
 
@@ -1281,10 +1676,12 @@ bool QualifiedWCETToolIntegration::validateAgainstRequirements(
 
     auto it = wcet_requirements.find(result.function_name);
     if (it == wcet_requirements.end()) {
-        return true;
+        return false;
     }
 
-    return result.wcet_time_ns <= it->second;
+    return result.analysis_successful && result.bounds_proven_safe &&
+           std::isfinite(result.wcet_time_ns) && result.wcet_time_ns > 0.0 &&
+           result.wcet_time_ns <= it->second;
 }
 
 std::vector<std::string> QualifiedWCETToolIntegration::getConfiguredTools() const {
@@ -1596,9 +1993,11 @@ QualifiedToolFormalProofBridge::generateCombinedEvidence(
     };
 
     for (const auto& result : qualified_results) {
+        const bool usable = result.analysis_successful && result.bounds_proven_safe &&
+                            std::isfinite(result.wcet_time_ns) && result.wcet_time_ns > 0.0;
         for (const auto& req : result.certified_requirements) {
-            package.requirement_coverage[req] = result.analysis_successful;
-            if (result.analysis_successful) {
+            package.requirement_coverage[req] = usable;
+            if (usable) {
                 if (std::find(package.verified_requirements.begin(),
                              package.verified_requirements.end(),
                              req) == package.verified_requirements.end()) {
@@ -1615,7 +2014,7 @@ QualifiedToolFormalProofBridge::generateCombinedEvidence(
         }
     }
 
-    package.all_proofs_verified = true;
+    package.all_proofs_verified = !formal_proofs.empty();
     for (const auto& proof : formal_proofs) {
         if (proof.status != FormalWCETProofGenerator::ProofStatus::VERIFIED) {
             package.all_proofs_verified = false;
@@ -1623,9 +2022,13 @@ QualifiedToolFormalProofBridge::generateCombinedEvidence(
         }
     }
 
-    bool all_qualified = true;
+    bool all_qualified = !qualified_results.empty();
     for (const auto& result : qualified_results) {
-        if (result.qualification_level == DO330ToolQualificationLevel::NOT_QUALIFIED) {
+        const bool usable = result.analysis_successful && result.bounds_proven_safe &&
+                            std::isfinite(result.wcet_time_ns) && result.wcet_time_ns > 0.0;
+        if (result.qualification_level == DO330ToolQualificationLevel::NOT_QUALIFIED ||
+            result.qualification_level == DO330ToolQualificationLevel::PENDING ||
+            !usable) {
             all_qualified = false;
             break;
         }
@@ -1652,6 +2055,11 @@ bool QualifiedToolFormalProofBridge::crossValidateResults(
     double tolerance_percent) {
 
     if (qualified_result.function_name != formal_proof.function_name) {
+        return false;
+    }
+
+    if (!qualified_result.analysis_successful || !qualified_result.bounds_proven_safe ||
+        !std::isfinite(qualified_result.wcet_time_ns) || qualified_result.wcet_time_ns <= 0.0) {
         return false;
     }
 
@@ -1700,10 +2108,32 @@ std::string QualifiedToolFormalProofBridge::generateCertificationRationale(
 
     rationale << "3. COMPLIANCE SUMMARY\n";
     rationale << "=====================\n\n";
-    rationale << "CR-PT-05: WCET analysis performed using qualified tools: SATISFIED\n";
-    rationale << "DR-FCC-04: Deterministic scheduling verified: SATISFIED\n";
-    rationale << "PR-FCC-01: 20 ms cycle time bound verified: SATISFIED\n";
-    rationale << "PR-SIF-01: 40 Hz sensor rate verified: SATISFIED\n\n";
+    bool all_results_usable = !qualified_results.empty();
+    bool all_results_qualified = !qualified_results.empty();
+    for (const auto& result : qualified_results) {
+        const bool usable = result.analysis_successful && result.bounds_proven_safe &&
+                            std::isfinite(result.wcet_time_ns) && result.wcet_time_ns > 0.0;
+        all_results_usable = all_results_usable && usable;
+        all_results_qualified = all_results_qualified &&
+            result.qualification_level != DO330ToolQualificationLevel::NOT_QUALIFIED &&
+            result.qualification_level != DO330ToolQualificationLevel::PENDING;
+    }
+    bool all_proofs_verified = !formal_proofs.empty();
+    for (const auto& proof : formal_proofs) {
+        all_proofs_verified = all_proofs_verified &&
+            proof.status == FormalWCETProofGenerator::ProofStatus::VERIFIED;
+    }
+    const bool evidence_satisfies_requirements = all_results_usable &&
+                                                  all_results_qualified &&
+                                                  all_proofs_verified;
+    rationale << "CR-PT-05: WCET evidence status: "
+              << (evidence_satisfies_requirements ? "SATISFIED" : "NOT SATISFIED") << "\n";
+    rationale << "DR-FCC-04: Scheduling evidence status: "
+              << (evidence_satisfies_requirements ? "SATISFIED" : "NOT SATISFIED") << "\n";
+    rationale << "PR-FCC-01: Cycle time evidence status: "
+              << (evidence_satisfies_requirements ? "SATISFIED" : "NOT SATISFIED") << "\n";
+    rationale << "PR-SIF-01: Sensor rate evidence status: "
+              << (evidence_satisfies_requirements ? "SATISFIED" : "NOT SATISFIED") << "\n\n";
 
     rationale << "4. TOOL QUALIFICATION STATUS\n";
     rationale << "============================\n\n";
@@ -1728,10 +2158,15 @@ std::string QualifiedToolFormalProofBridge::generateCertificationRationale(
 
     rationale << "5. CERTIFICATION RECOMMENDATION\n";
     rationale << "===============================\n\n";
-    rationale << "Based on the evidence provided by qualified WCET analysis tools\n";
-    rationale << "and formal mathematical proofs, the timing requirements for the\n";
-    rationale << "autopilot system are satisfied at DAL A level.\n\n";
-    rationale << "Recommendation: APPROVE FOR CERTIFICATION\n";
+    if (evidence_satisfies_requirements) {
+        rationale << "The available qualified tool results and formal proofs support\n";
+        rationale << "the timing requirements at the assigned assurance level.\n\n";
+        rationale << "Recommendation: APPROVE FOR CERTIFICATION\n";
+    } else {
+        rationale << "The available evidence does not support a certification claim.\n";
+        rationale << "Missing or failed results require resolution and authority review.\n\n";
+        rationale << "Recommendation: HOLD FOR EVIDENCE REVIEW\n";
+    }
 
     return rationale.str();
 }

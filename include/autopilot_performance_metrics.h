@@ -22,6 +22,7 @@ public:
         double headingHoldAccuracy;  // degrees
         size_t missedDeadlines;
         bool meetsDALRequirements;
+        bool measurementAvailable = false;
     };
 
     // AFD Performance Metrics
@@ -32,6 +33,7 @@ public:
         size_t modeTransitionCount;
         size_t pilotOverrideCount;
         bool smoothTransitions;
+        bool measurementAvailable = false;
     };
 
     // Sensor Interface Performance Metrics
@@ -43,6 +45,7 @@ public:
         double positionAccuracy;     // meters
         size_t dataDropouts;
         size_t failoverEvents;
+        bool measurementAvailable = false;
     };
 
     // FEP Performance Metrics
@@ -53,6 +56,7 @@ public:
         size_t interventionCount;
         size_t falsePositives;
         bool meetsTimingRequirements;
+        bool measurementAvailable = false;
     };
 
     // Stall Protection Performance Metrics
@@ -63,6 +67,7 @@ public:
         size_t warningActivations;
         size_t pusherActivations;
         bool nuisanceWarnings;
+        bool measurementAvailable = false;
     };
 
     // System-wide performance metrics

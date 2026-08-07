@@ -3,10 +3,75 @@
 #include <iomanip>
 #include <sstream>
 #include <cmath>
+#include <cctype>
 #include <sys/resource.h>
 #include <unistd.h>
 
 using ap::Logger;
+
+namespace {
+
+double getProcessCpuTimeSeconds() {
+    struct rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) != 0) {
+        return 0.0;
+    }
+
+    return static_cast<double>(usage.ru_utime.tv_sec) +
+           static_cast<double>(usage.ru_utime.tv_usec) / 1000000.0 +
+           static_cast<double>(usage.ru_stime.tv_sec) +
+           static_cast<double>(usage.ru_stime.tv_usec) / 1000000.0;
+}
+
+std::string normalizedRequirementId(const std::string& requirement_id) {
+    std::string normalized;
+    normalized.reserve(requirement_id.size());
+    for (const char character : requirement_id) {
+        if (std::isalnum(static_cast<unsigned char>(character))) {
+            normalized.push_back(static_cast<char>(std::tolower(
+                static_cast<unsigned char>(character))));
+        }
+    }
+    return normalized;
+}
+
+bool startsWith(const std::string& value, const std::string& prefix) {
+    return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool requirementAppliesToComponent(
+    const std::string& requirement_id,
+    PerformanceMeasurementTools::ComponentType component) {
+    const std::string normalized = normalizedRequirementId(requirement_id);
+    if (startsWith(normalized, "test") || startsWith(normalized, "strict")) {
+        return true;
+    }
+
+    switch (component) {
+        case PerformanceMeasurementTools::ComponentType::FCC:
+            return startsWith(normalized, "fcc") ||
+                   startsWith(normalized, "prfcc") ||
+                   startsWith(normalized, "drfcc") ||
+                   startsWith(normalized, "crpt");
+        case PerformanceMeasurementTools::ComponentType::AFD_MODE_MANAGER:
+            return startsWith(normalized, "afd") || startsWith(normalized, "prafdm");
+        case PerformanceMeasurementTools::ComponentType::SENSOR_INTERFACE:
+        case PerformanceMeasurementTools::ComponentType::DATA_FUSION:
+            return startsWith(normalized, "sens") || startsWith(normalized, "sif") ||
+                   startsWith(normalized, "prsif");
+        case PerformanceMeasurementTools::ComponentType::FEP:
+            return startsWith(normalized, "fep") || startsWith(normalized, "prfep");
+        case PerformanceMeasurementTools::ComponentType::STALL_PROTECTION:
+            return startsWith(normalized, "sps") || startsWith(normalized, "sp") ||
+                   startsWith(normalized, "prsp");
+        case PerformanceMeasurementTools::ComponentType::CONTROL_LAW:
+            return startsWith(normalized, "control") || startsWith(normalized, "prcl");
+    }
+
+    return false;
+}
+
+}
 
 // Static member definitions for MemoryTracker
 std::atomic<bool> PerformanceMeasurementTools::MemoryTracker::tracking_{false};
@@ -116,16 +181,31 @@ void PerformanceMeasurementTools::MemoryTracker::recordDeallocation(size_t size)
 
 // CPUMonitor implementation
 PerformanceMeasurementTools::CPUMonitor::CPUMonitor()
-    : monitoring_(false) {
+    : monitoring_(false), lastProcessCpuTimeSeconds_(0.0) {
     profile_.peakUtilization = 0.0;
     profile_.avgUtilization = 0.0;
     profile_.idleTime = 0.0;
     profile_.contextSwitches = 0;
+    profile_.sampleCount = 0;
 }
 
 void PerformanceMeasurementTools::CPUMonitor::startMonitoring() {
-    monitoring_ = true;
+    if (monitoring_.exchange(true)) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        profile_.peakUtilization = 0.0;
+        profile_.avgUtilization = 0.0;
+        profile_.idleTime = 100.0;
+        profile_.threadUtilization.clear();
+        profile_.contextSwitches = 0;
+        profile_.sampleCount = 0;
+    }
+
     lastSampleTime_ = std::chrono::high_resolution_clock::now();
+    lastProcessCpuTimeSeconds_ = getProcessCpuTimeSeconds();
     monitorThread_ = std::thread(&CPUMonitor::monitoringThread, this);
 }
 
@@ -142,38 +222,50 @@ PerformanceMeasurementTools::CPUProfile PerformanceMeasurementTools::CPUMonitor:
 }
 
 void PerformanceMeasurementTools::CPUMonitor::monitoringThread() {
-    std::vector<double> samples;
-    
+    const unsigned int core_count = std::max(1u, std::thread::hardware_concurrency());
+
     while (monitoring_) {
         auto now = std::chrono::high_resolution_clock::now();
-        
-        // Simple CPU usage estimation based on thread activity
-        // In a real implementation, this would use system-specific APIs
-        double cpuUsage = 0.0; // Placeholder
-        
-        {
+
+        const double wall_seconds = std::chrono::duration<double>(now - lastSampleTime_).count();
+        const double cpu_seconds = getProcessCpuTimeSeconds();
+        const double cpu_delta = std::max(0.0, cpu_seconds - lastProcessCpuTimeSeconds_);
+
+        if (wall_seconds > 0.0) {
+            const double cpu_usage = std::clamp(
+                (cpu_delta / wall_seconds) * 100.0 / static_cast<double>(core_count),
+                0.0,
+                100.0);
+
             std::lock_guard<std::mutex> lock(dataMutex_);
-            samples.push_back(cpuUsage);
-            
-            profile_.peakUtilization = std::max(profile_.peakUtilization, cpuUsage);
-            if (!samples.empty()) {
-                profile_.avgUtilization = std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
-            }
+            const double previous_total = profile_.avgUtilization *
+                                          static_cast<double>(profile_.sampleCount);
+            ++profile_.sampleCount;
+            profile_.avgUtilization = (previous_total + cpu_usage) /
+                                      static_cast<double>(profile_.sampleCount);
+            profile_.peakUtilization = std::max(profile_.peakUtilization, cpu_usage);
+            profile_.idleTime = std::max(0.0, 100.0 - profile_.avgUtilization);
         }
-        
+
+        lastSampleTime_ = now;
+        lastProcessCpuTimeSeconds_ = cpu_seconds;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 
 // LatencyAnalyzer implementation
 void PerformanceMeasurementTools::LatencyAnalyzer::recordLatency(const std::string& operation, double latencyMs) {
+    if (!std::isfinite(latencyMs) || latencyMs < 0.0) {
+        return;
+    }
+
     std::lock_guard<std::mutex> lock(dataMutex_);
     latencyData_[operation].push_back(latencyMs);
     
     // Update profile
     auto& data = latencyData_[operation];
-    if (data.size() >= 10) { // Update profile every 10 samples
-        LatencyProfile profile;
+    if (!data.empty()) {
+        LatencyProfile profile{};
         profile.sampleCount = data.size();
         
         std::vector<double> sorted = data;
@@ -183,8 +275,10 @@ void PerformanceMeasurementTools::LatencyAnalyzer::recordLatency(const std::stri
         profile.maxLatency = sorted.back();
         profile.avgLatency = std::accumulate(sorted.begin(), sorted.end(), 0.0) / sorted.size();
         
-        size_t p95Index = static_cast<size_t>(sorted.size() * 0.95);
-        size_t p99Index = static_cast<size_t>(sorted.size() * 0.99);
+        size_t p95Index = std::min(
+            sorted.size() - 1, static_cast<size_t>(sorted.size() * 0.95));
+        size_t p99Index = std::min(
+            sorted.size() - 1, static_cast<size_t>(sorted.size() * 0.99));
         profile.p95Latency = sorted[p95Index];
         profile.p99Latency = sorted[p99Index];
         
@@ -197,6 +291,13 @@ void PerformanceMeasurementTools::LatencyAnalyzer::recordLatency(const std::stri
         
         profiles_[operation] = profile;
     }
+}
+
+PerformanceMeasurementTools::ThroughputMonitor::ThroughputMonitor()
+    : startTime_(std::chrono::high_resolution_clock::now())
+    , messageCount_(0)
+    , totalBytes_(0)
+    , droppedMessages_(0) {
 }
 
 PerformanceMeasurementTools::LatencyProfile 
@@ -291,7 +392,7 @@ void PerformanceMeasurementTools::ThroughputMonitor::recordDroppedMessage() {
 PerformanceMeasurementTools::ThroughputMetrics 
 PerformanceMeasurementTools::ThroughputMonitor::getMetrics() const {
     auto now = std::chrono::high_resolution_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - startTime_).count();
+    const double elapsed = std::chrono::duration<double>(now - startTime_).count();
     
     ThroughputMetrics metrics;
     metrics.messagesPerSecond = elapsed > 0 ? static_cast<double>(messageCount_) / elapsed : 0;
@@ -342,7 +443,7 @@ void PerformanceMeasurementTools::registerComponent(
     ComponentType component, const std::string& name, DesignAssuranceLevel dal) {
     std::lock_guard<std::mutex> lock(dataMutex_);
     
-    ComponentPerformanceProfile profile;
+    ComponentPerformanceProfile profile{};
     profile.component = component;
     profile.componentName = name;
     profile.assignedDAL = dal;
@@ -367,17 +468,28 @@ PerformanceMeasurementTools::trackExecution(const std::string& functionName, Com
 
 void PerformanceMeasurementTools::recordLatency(
     ComponentType component, const std::string& operation, double latencyMs) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
     auto it = latencyAnalyzers_.find(component);
-    if (it != latencyAnalyzers_.end()) {
-        it->second->recordLatency(operation, latencyMs);
+    if (it == latencyAnalyzers_.end() || !it->second) {
+        return;
     }
+
+    it->second->recordLatency(operation, latencyMs);
+    componentProfiles_[component].functionLatencies[operation] =
+        it->second->getProfile(operation);
+    componentProfiles_[component].timestamp = std::chrono::system_clock::now();
 }
 
 void PerformanceMeasurementTools::recordThroughput(ComponentType component, size_t messageSize) {
+    std::lock_guard<std::mutex> lock(dataMutex_);
     auto it = throughputMonitors_.find(component);
-    if (it != throughputMonitors_.end()) {
-        it->second->recordMessage(messageSize);
+    if (it == throughputMonitors_.end() || !it->second) {
+        return;
     }
+
+    it->second->recordMessage(messageSize);
+    componentProfiles_[component].throughput = it->second->getMetrics();
+    componentProfiles_[component].timestamp = std::chrono::system_clock::now();
 }
 
 PerformanceMeasurementTools::ComponentPerformanceProfile 
@@ -401,38 +513,77 @@ PerformanceMeasurementTools::getAllProfiles() const {
 }
 
 bool PerformanceMeasurementTools::verifyPerformanceRequirements(ComponentType component) const {
-    auto profile = getComponentProfile(component);
-    
-    // Check all requirements for this component
-    for (const auto& [reqId, req] : requirements_) {
-        // Component-specific requirement checking would go here
-        // This is a simplified version
-        bool requirementMet = true;
-        
-        switch (req.type) {
-            case MeasurementType::EXECUTION_TIME:
-            case MeasurementType::LATENCY: {
-                // Check latency requirements
-                break;
+    ComponentPerformanceProfile profile{};
+    std::vector<PerformanceRequirement> applicable_requirements;
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        const auto profile_it = componentProfiles_.find(component);
+        if (profile_it == componentProfiles_.end()) {
+            return false;
+        }
+        profile = profile_it->second;
+
+        for (const auto& requirement_entry : requirements_) {
+            if (requirementAppliesToComponent(requirement_entry.first, component)) {
+                applicable_requirements.push_back(requirement_entry.second);
             }
-            case MeasurementType::CPU_UTILIZATION: {
-                // Check CPU requirements
-                break;
-            }
-            case MeasurementType::MEMORY_USAGE: {
-                // Check memory requirements
-                break;
-            }
-            case MeasurementType::THROUGHPUT: {
-                // Check throughput requirements
-                break;
-            }
-            default:
-                break;
         }
     }
-    
-    return true; // Simplified for now
+
+    if (applicable_requirements.empty()) {
+        return false;
+    }
+
+    const CPUProfile cpu_profile = getCPUProfile(component);
+    const MemoryProfile memory_profile = getMemoryProfile(component);
+
+    for (const auto& requirement : applicable_requirements) {
+        bool measured = false;
+        double observed = 0.0;
+
+        switch (requirement.type) {
+            case MeasurementType::EXECUTION_TIME:
+            case MeasurementType::LATENCY:
+            case MeasurementType::JITTER: {
+                for (const auto& latency_entry : profile.functionLatencies) {
+                    const auto& latency = latency_entry.second;
+                    if (latency.sampleCount == 0) {
+                        continue;
+                    }
+                    measured = true;
+                    const double value = requirement.type == MeasurementType::JITTER
+                        ? latency.jitter
+                        : latency.maxLatency;
+                    observed = std::max(observed, value);
+                }
+                break;
+            }
+            case MeasurementType::CPU_UTILIZATION:
+                measured = cpu_profile.sampleCount > 0;
+                observed = cpu_profile.peakUtilization;
+                break;
+            case MeasurementType::MEMORY_USAGE:
+                measured = memory_profile.allocationCount > 0 ||
+                            memory_profile.deallocationCount > 0 ||
+                            memory_profile.peakHeapUsage > 0;
+                observed = static_cast<double>(memory_profile.peakHeapUsage);
+                break;
+            case MeasurementType::THROUGHPUT:
+                measured = profile.throughput.messagesPerSecond > 0.0;
+                observed = profile.throughput.messagesPerSecond;
+                break;
+            case MeasurementType::WCET_ANALYSIS:
+                measured = profile.wcetAnalysis.executionPaths > 0;
+                observed = profile.wcetAnalysis.estimatedWCET;
+                break;
+        }
+
+        if (!measured || !std::isfinite(observed) || observed > requirement.threshold) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void PerformanceMeasurementTools::checkThresholds(ComponentType component) {
@@ -753,22 +904,58 @@ PerformanceMeasurementTools::MemoryProfile PerformanceMeasurementTools::getMemor
 }
 
 void PerformanceMeasurementTools::startCPUProfiling() {
+    std::vector<CPUMonitor*> monitors;
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        for (auto& [component, monitor] : cpuMonitors_) {
+            (void)component;
+            if (monitor) {
+                monitors.push_back(monitor.get());
+            }
+        }
+    }
+
+    for (CPUMonitor* monitor : monitors) {
+        monitor->startMonitoring();
+    }
 }
 
 void PerformanceMeasurementTools::stopCPUProfiling() {
+    std::vector<CPUMonitor*> monitors;
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        for (auto& [component, monitor] : cpuMonitors_) {
+            (void)component;
+            if (monitor) {
+                monitors.push_back(monitor.get());
+            }
+        }
+    }
+
+    for (CPUMonitor* monitor : monitors) {
+        monitor->stopMonitoring();
+    }
 }
 
 PerformanceMeasurementTools::CPUProfile PerformanceMeasurementTools::getCPUProfile(ComponentType component) const {
-    std::lock_guard<std::mutex> lock(dataMutex_);
     CPUProfile profile;
     profile.peakUtilization = 0.0;
     profile.avgUtilization = 0.0;
-    profile.idleTime = 0.0;
+    profile.idleTime = 100.0;
     profile.contextSwitches = 0;
+    profile.sampleCount = 0;
 
-    auto it = componentProfiles_.find(component);
-    if (it != componentProfiles_.end()) {
-        profile = it->second.cpuProfile;
+    CPUMonitor* monitor = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        auto it = cpuMonitors_.find(component);
+        if (it != cpuMonitors_.end() && it->second) {
+            monitor = it->second.get();
+        }
+    }
+
+    if (monitor) {
+        return monitor->getProfile();
     }
 
     return profile;

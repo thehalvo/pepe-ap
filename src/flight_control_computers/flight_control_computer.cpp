@@ -299,7 +299,6 @@ StatusCode FlightControlComputer::start() {
     }
 
     const BITResult startup_bit_result = executeBuiltInTests();
-    last_bit_execution_time_ = std::chrono::steady_clock::now();
     if (startup_bit_result != BITResult::PASS) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "FCC startup built in tests failed");
@@ -596,6 +595,10 @@ double FlightControlComputer::getCpuUtilization() const {
 // Get the last cycle execution time
 Milliseconds FlightControlComputer::getLastCycleTime() const {
     return last_cycle_time_;
+}
+
+Milliseconds FlightControlComputer::getLastExecutionDuration() const {
+    return last_execution_duration_ms_.load();
 }
 
 // Main control loop function
@@ -908,6 +911,17 @@ void FlightControlComputer::controlLoop() {
             duration<double, std::milli>(execution_time).count();
         last_execution_duration_ms_ = execution_time_ms;
         timing_breakdown.totalCycleTime = execution_time_ms;
+
+        if (execution_time_ms > cycle_time_ms_) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                           "FCC timing sample exceeded budget: total=" +
+                           std::to_string(execution_time_ms) +
+                           " sensor=" + std::to_string(timing_breakdown.sensorReadTime) +
+                           " validation=" + std::to_string(timing_breakdown.dataValidationTime) +
+                           " health=" + std::to_string(timing_breakdown.healthMonitoringTime) +
+                           " control=" + std::to_string(timing_breakdown.controlLawComputationTime) +
+                           " actuator=" + std::to_string(timing_breakdown.actuatorCommandTime));
+        }
         
         // Calculate CPU utilization
         ++cpu_sample_count;
@@ -1230,16 +1244,9 @@ void FlightControlComputer::performHealthCheck() {
     // 2. Monitor internal hardware status
     HardwareStatus hw_status = checkHardwareStatus();
     
-    BITResult bit_result = BITResult::PASS;
-    const auto now = std::chrono::steady_clock::now();
-    const bool bit_due = last_bit_execution_time_ == TimePoint() ||
-        now - last_bit_execution_time_ >= std::chrono::seconds(1);
-    if (bit_due) {
-        bit_result = executeBuiltInTests();
-        last_bit_execution_time_ = now;
-    } else if (!BITScheduler::getInstance().getBITStatus()) {
-        bit_result = BITResult::FAIL;
-    }
+    const BITResult bit_result = BITScheduler::getInstance().getBITStatus()
+        ? BITResult::PASS
+        : BITResult::FAIL;
     
     // 4. Check if timing requirements are met
     bool timing_compliant = validateTimingRequirements();
@@ -1457,6 +1464,17 @@ Feet FlightControlComputer::getAltitudeTrackingError() const {
 
 // Get heading tracking accuracy
 Degrees FlightControlComputer::getHeadingTrackingError() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if ((current_mode_ == AutopilotMode::HEADING_HOLD ||
+         current_mode_ == AutopilotMode::APPROACH) &&
+        current_sensor_data_.attitude_valid &&
+        std::isfinite(current_sensor_data_.state.attitude.yaw) &&
+        std::isfinite(target_heading_)) {
+        Degrees heading_error = current_sensor_data_.state.attitude.yaw - target_heading_;
+        while (heading_error > 180.0) heading_error -= 360.0;
+        while (heading_error < -180.0) heading_error += 360.0;
+        return heading_error;
+    }
     return filtered_heading_error_.load();
 }
 
@@ -3325,7 +3343,8 @@ FlightControlComputer::FCCWCETResult FlightControlComputer::performWCETAnalysis(
 
     // Get the requirement for control loop (20ms = 20,000,000 ns)
     result.requirement_ns = 20.0 * 1000000.0;  // 20ms in nanoseconds
-    result.meets_requirement = (result.wcet_bound_ns <= result.requirement_ns);
+    result.meets_requirement = wcet_result.passes_requirement &&
+                               result.wcet_bound_ns <= result.requirement_ns;
 
     if (result.meets_requirement) {
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -3367,12 +3386,13 @@ FlightControlComputer::FCCWCETResult FlightControlComputer::analyzeFunction(
     // Look up requirement for this function
     std::lock_guard<std::mutex> lock(data_mutex_);
     result.requirement_ns = 0.0;
-    result.meets_requirement = true;
+    result.meets_requirement = false;
 
     for (const auto& [id, req] : wcet_requirements_) {
         if (req.function_name == function_name) {
             result.requirement_ns = req.max_allowed_time_ns;
-            result.meets_requirement = (result.wcet_bound_ns <= result.requirement_ns);
+            result.meets_requirement = wcet_result.passes_requirement &&
+                                       result.wcet_bound_ns <= result.requirement_ns;
             break;
         }
     }
@@ -3390,6 +3410,7 @@ std::map<std::string, double> FlightControlComputer::getWCETStatistics() const {
     stats["total_violations"] = static_cast<double>(total_wcet_violations_.load());
     stats["max_measured_cycle_time_ns"] = max_measured_cycle_time_ns_.load();
     stats["max_measured_cycle_time_ms"] = max_measured_cycle_time_ns_.load() / 1000000.0;
+    stats["measurement_available"] = total_wcet_samples_.load() > 0 ? 1.0 : 0.0;
     stats["wcet_analysis_enabled"] = wcet_analysis_enabled_.load() ? 1.0 : 0.0;
 
     // Calculate violation rate
@@ -3401,7 +3422,7 @@ std::map<std::string, double> FlightControlComputer::getWCETStatistics() const {
             100.0 - stats["violation_rate_percent"];
     } else {
         stats["violation_rate_percent"] = 0.0;
-        stats["compliance_percent"] = 100.0;
+        stats["compliance_percent"] = 0.0;
     }
 
     // Analysis duration
@@ -3460,7 +3481,8 @@ FlightControlComputer::FCCWCETReport FlightControlComputer::generateWCETReport()
     report.control_loop_wcet.measured_max_ns = max_measured_cycle_time_ns_.load();
     report.control_loop_wcet.requirement_ns = 20.0 * 1000000.0;  // 20ms
     report.control_loop_wcet.meets_requirement =
-        (loop_result.wcet_bound_ns <= report.control_loop_wcet.requirement_ns);
+        loop_result.passes_requirement &&
+        loop_result.wcet_bound_ns <= report.control_loop_wcet.requirement_ns;
     report.control_loop_wcet.sample_count = loop_result.sample_count;
     report.control_loop_wcet.analysis_timestamp = report.report_timestamp;
 
@@ -3491,7 +3513,7 @@ FlightControlComputer::FCCWCETReport FlightControlComputer::generateWCETReport()
 
         // Look up requirement
         fcc_result.requirement_ns = 0.0;
-        fcc_result.meets_requirement = true;
+        fcc_result.meets_requirement = false;
 
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
@@ -3499,7 +3521,8 @@ FlightControlComputer::FCCWCETReport FlightControlComputer::generateWCETReport()
                 if (req.function_name == func_name) {
                     fcc_result.requirement_ns = req.max_allowed_time_ns;
                     fcc_result.meets_requirement =
-                        (fcc_result.wcet_bound_ns <= fcc_result.requirement_ns);
+                        func_result.passes_requirement &&
+                        fcc_result.wcet_bound_ns <= fcc_result.requirement_ns;
                     break;
                 }
             }

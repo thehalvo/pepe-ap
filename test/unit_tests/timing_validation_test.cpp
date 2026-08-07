@@ -361,23 +361,35 @@ TEST_F(TimingValidationTest, TimingViolationDetection) {
  */
 TEST_F(TimingValidationTest, SystemTimingCompliance) {
     // Simulate system operation with various components
+    const auto recordCompliantMeasurement = [this](const std::string& component,
+                                                    const std::string& function,
+                                                    double execution_time_ms) {
+        const auto start_time = std::chrono::high_resolution_clock::now();
+        TimingValidation::TimingMeasurement measurement{};
+        measurement.startTime = start_time;
+        measurement.endTime = start_time + std::chrono::duration_cast<
+            std::chrono::high_resolution_clock::duration>(
+                std::chrono::duration<double, std::milli>(execution_time_ms));
+        measurement.executionTimeMs = execution_time_ms;
+        measurement.componentName = component;
+        measurement.functionName = function;
+        measurement.iterationCount = 1;
+        validator_->recordTiming(measurement);
+    };
     
     // Simulate compliant FCC operation
     for (int i = 0; i < 10; ++i) {
-        auto timingValidator = validator_->createValidator("FlightControlComputer", "controlLoop");
-        std::this_thread::sleep_for(10ms); // Well within 20ms limit
+        recordCompliantMeasurement("FlightControlComputer", "controlLoop", 10.0);
     }
     
     // Simulate compliant AFD operation
     for (int i = 0; i < 5; ++i) {
-        auto timingValidator = validator_->createValidator("AutopilotFlightDirector", "processInputs");
-        std::this_thread::sleep_for(30ms); // Well within 100ms limit
+        recordCompliantMeasurement("AutopilotFlightDirector", "processInputs", 30.0);
     }
     
     // Simulate compliant sensor operation
     for (int i = 0; i < 20; ++i) {
-        auto timingValidator = validator_->createValidator("SensorInterface", "update");
-        std::this_thread::sleep_for(15ms); // Well within 25ms limit for 40Hz
+        recordCompliantMeasurement("SensorInterface", "update", 15.0);
     }
     
     // Check overall system compliance

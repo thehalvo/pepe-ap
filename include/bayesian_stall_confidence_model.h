@@ -6,6 +6,7 @@
 #include "sps_sensor_fusion_interface.h"
 #include "sensor_voting_algorithms.h"
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -291,6 +292,7 @@ struct BayesianModelHyperparams {
 
     double prediction_horizon_sec;      // How far ahead to predict
     int monte_carlo_samples;            // Number of MC samples for prediction
+    std::uint32_t random_seed;
 
     BayesianModelHyperparams()
         : num_particles(500), effective_sample_size_threshold(0.5),
@@ -299,7 +301,8 @@ struct BayesianModelHyperparams {
           prior_stall_aoa_mean(16.0), prior_stall_aoa_variance(4.0),
           prior_stall_speed_mean(120.0), prior_stall_speed_variance(100.0),
           learning_rate(0.1), prior_weight(0.3),
-          prediction_horizon_sec(5.0), monte_carlo_samples(1000) {}
+          prediction_horizon_sec(5.0), monte_carlo_samples(1000),
+          random_seed(0) {}
 };
 
 /**

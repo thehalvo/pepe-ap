@@ -357,8 +357,9 @@ TEST_F(FCCWCETAnalysisTest, CompliancePercentageCalculation) {
 
     auto stats = fcc_->getWCETStatistics();
 
-    // With no samples, compliance should be 100%
-    EXPECT_DOUBLE_EQ(stats["compliance_percent"], 100.0);
+    // With no samples, compliance evidence is unavailable
+    EXPECT_DOUBLE_EQ(stats["compliance_percent"], 0.0);
+    EXPECT_DOUBLE_EQ(stats["measurement_available"], 0.0);
 }
 
 } // namespace test

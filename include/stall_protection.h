@@ -16,7 +16,9 @@
 #include "stick_shaker.h"
 #include <chrono>
 #include <memory>
+#include <map>
 #include <mutex>
+#include <limits>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -403,6 +405,10 @@ public:
      * @return Prediction confidence (0.0-1.0)
      */
     virtual double getPredictionConfidence() const = 0;
+
+    virtual std::map<std::string, double> getPerformanceMetrics() const {
+        return {};
+    }
     
     /**
      * @brief Set the prediction window
@@ -634,6 +640,8 @@ public:
      * @return AoA margin in degrees (negative means stalled)
      */
     double getAoAMargin() const override;
+
+    std::map<std::string, double> getPerformanceMetrics() const override;
     
     /**
      * @brief Check if a stall is predicted to occur within the prediction window
@@ -1792,6 +1800,12 @@ private:
 
     // Stall protection metrics for certification reporting
     std::shared_ptr<StallProtectionMetrics> metrics_;
+    double last_warning_time_ms_ = std::numeric_limits<double>::quiet_NaN();
+    double last_pusher_response_time_ms_ = std::numeric_limits<double>::quiet_NaN();
+    double last_update_time_ms_ = std::numeric_limits<double>::quiet_NaN();
+    size_t total_update_count_ = 0;
+    size_t warning_activation_count_ = 0;
+    size_t pusher_activation_count_ = 0;
 
     // FDR integration for direct telemetry recording per DR-SP-03
     std::unique_ptr<SPSFlightDataRecorderIntegration> fdr_integration_;

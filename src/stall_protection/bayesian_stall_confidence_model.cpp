@@ -9,6 +9,14 @@
 
 namespace ap {
 
+namespace {
+
+std::uint32_t resolveRandomSeed(std::uint32_t configured_seed) {
+    return configured_seed == 0 ? std::random_device{}() : configured_seed;
+}
+
+}
+
 BayesianStallConfidenceModel::BayesianStallConfidenceModel(
     const AircraftConfiguration& config,
     const BayesianModelHyperparams& hyperparams)
@@ -19,7 +27,7 @@ BayesianStallConfidenceModel::BayesianStallConfidenceModel(
       state_estimate_valid_(false),
       last_update_time_(std::chrono::steady_clock::now()),
       dt_(0.02),  // 50 Hz default
-      rng_(std::random_device{}()),
+      rng_(resolveRandomSeed(hyperparams_.random_seed)),
       normal_dist_(0.0, 1.0),
       uniform_dist_(0.0, 1.0) {
 

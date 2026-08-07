@@ -527,6 +527,11 @@ public:
         int latency_violations;
         bool timing_compliance;
         bool accuracy_compliance;
+        double max_airspeed_error_knots;
+        double max_position_error_m;
+        bool accuracy_measurement_available;
+        bool airspeed_accuracy_measurement_available;
+        bool position_accuracy_measurement_available;
         std::chrono::steady_clock::time_point last_update_time;
         
         // Enhanced metrics for formal validation

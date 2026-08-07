@@ -806,6 +806,7 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
         ASSERT_EQ(sensor_fusion_->update(cruise_data), StatusCode::OK);
         ASSERT_EQ(afd_->processInputs(cruise_data.state, pilot_input), StatusCode::OK);
         ASSERT_EQ(fcc_->updateSensorData(cruise_data), StatusCode::OK);
+        std::this_thread::yield();
 
         // Sample metrics periodically
         if (i % sample_interval == 0) {
@@ -814,7 +815,7 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
             drift_metrics.altitude_readings.push_back(cruise_data.state.altitude);
             drift_metrics.heading_readings.push_back(cruise_data.state.attitude.yaw);
             drift_metrics.cpu_utilization.push_back(fcc_->getCpuUtilization());
-            drift_metrics.cycle_times.push_back(fcc_->getLastCycleTime());
+            drift_metrics.cycle_times.push_back(fcc_->getLastExecutionDuration());
         }
 
         // Progress indicator every 10 minutes simulated

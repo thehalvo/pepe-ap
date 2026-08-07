@@ -53,6 +53,10 @@ struct ModeWCETBound {
     double measured_max_ns;                  // Maximum measured execution time
     double safety_margin;                    // Safety margin applied (0.0 to 1.0)
     std::string validation_evidence_path;   // Path to validation evidence artifact
+
+    // Runtime evidence collected by the live mode manager
+    uint64_t measurement_sample_count = 0;
+    std::string measurement_source = "none";
 };
 
 /**
@@ -80,6 +84,7 @@ struct ModeTransitionWCETBound {
     // Validation
     bool validated;
     double measured_max_ns;
+    uint64_t measurement_sample_count = 0;
 };
 
 /**
@@ -108,6 +113,10 @@ struct ModeWCETComplianceResult {
     std::string requirement_id;
     std::vector<std::string> violations;
     std::chrono::system_clock::time_point assessment_time;
+    bool measurement_available = false;
+    bool observed_within_bound = false;
+    bool evidence_validated = false;
+    size_t sample_count = 0;
 };
 
 /**
@@ -215,6 +224,12 @@ public:
      * @param sample WCET measurement sample
      */
     void recordExecutionSample(const ModeWCETSample& sample);
+
+    void recordTransitionExecutionSample(
+        AutopilotMode from_mode,
+        AutopilotMode to_mode,
+        double execution_time_ns,
+        const std::string& execution_path = "");
 
     /**
      * @brief Start WCET measurement for a mode
@@ -394,6 +409,7 @@ private:
 
     // Runtime measurement data
     std::map<AutopilotMode, std::vector<ModeWCETSample>> execution_samples_;
+    std::map<std::string, std::vector<ModeWCETSample>> transition_execution_samples_;
     std::map<uint64_t, MeasurementState> active_measurements_;
     std::atomic<uint64_t> measurement_sequence_{0};
 
@@ -438,6 +454,26 @@ public:
 
 private:
     uint64_t handle_;
+    std::string execution_path_;
+};
+
+class ScopedModeTransitionWCETMeasurement {
+public:
+    ScopedModeTransitionWCETMeasurement(
+        AutopilotMode from_mode,
+        AutopilotMode to_mode,
+        const std::string& execution_path = "");
+
+    ~ScopedModeTransitionWCETMeasurement();
+
+    ScopedModeTransitionWCETMeasurement(const ScopedModeTransitionWCETMeasurement&) = delete;
+    ScopedModeTransitionWCETMeasurement& operator=(
+        const ScopedModeTransitionWCETMeasurement&) = delete;
+
+private:
+    AutopilotMode from_mode_;
+    AutopilotMode to_mode_;
+    std::chrono::steady_clock::time_point start_time_;
     std::string execution_path_;
 };
 

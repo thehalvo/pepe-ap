@@ -4,6 +4,26 @@
 #include <iomanip>
 #include <sstream>
 #include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace {
+
+double unknownMetric() {
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
+double mapMetric(const std::map<std::string, double>& values,
+                 const std::string& name) {
+    const auto it = values.find(name);
+    return it == values.end() ? unknownMetric() : it->second;
+}
+
+bool finitePositive(double value) {
+    return std::isfinite(value) && value > 0.0;
+}
+
+}
 
 namespace ap {
 
@@ -90,6 +110,31 @@ void AutopilotPerformanceMetrics::startMeasurement() {
     sensorHistory_.clear();
     fepHistory_.clear();
     stallHistory_.clear();
+
+    currentProfile_ = SystemPerformanceProfile{};
+    currentProfile_.fccMetrics.cycleTime = unknownMetric();
+    currentProfile_.fccMetrics.sensorToActuatorLatency = unknownMetric();
+    currentProfile_.fccMetrics.cpuUtilization = unknownMetric();
+    currentProfile_.fccMetrics.altitudeHoldAccuracy = unknownMetric();
+    currentProfile_.fccMetrics.headingHoldAccuracy = unknownMetric();
+    currentProfile_.afdMetrics.modeTransitionTime = unknownMetric();
+    currentProfile_.afdMetrics.pilotOverrideResponseTime = unknownMetric();
+    currentProfile_.afdMetrics.annunciationUpdateTime = unknownMetric();
+    currentProfile_.sensorMetrics.updateRate = unknownMetric();
+    currentProfile_.sensorMetrics.invalidDataDetectionTime = unknownMetric();
+    currentProfile_.sensorMetrics.endToEndLatency = unknownMetric();
+    currentProfile_.sensorMetrics.airspeedAccuracy = unknownMetric();
+    currentProfile_.sensorMetrics.positionAccuracy = unknownMetric();
+    currentProfile_.fepMetrics.interventionTiming = unknownMetric();
+    currentProfile_.fepMetrics.aoaControlAccuracy = unknownMetric();
+    currentProfile_.fepMetrics.overspeedPreventionMargin = unknownMetric();
+    currentProfile_.stallMetrics.warningMargin = unknownMetric();
+    currentProfile_.stallMetrics.stickPusherResponseTime = unknownMetric();
+    currentProfile_.stallMetrics.warningToStallTime = unknownMetric();
+    currentProfile_.pilotInputToControlSurfaceLatency = unknownMetric();
+    currentProfile_.sensorToProtectionResponseLatency = unknownMetric();
+    currentProfile_.systemCpuUtilization = unknownMetric();
+    currentProfile_.systemMemoryUsage = unknownMetric();
     
     // Start component-specific monitoring
     perfTools_.startCPUProfiling();
@@ -109,9 +154,7 @@ void AutopilotPerformanceMetrics::stopMeasurement() {
 
 void AutopilotPerformanceMetrics::recordCycle() {
     if (!measuring_) return;
-    
-    const auto cycle_start = std::chrono::high_resolution_clock::now();
-    
+
     std::lock_guard<std::mutex> lock(metricsMutex_);
     
     // Update timestamp
@@ -124,20 +167,12 @@ void AutopilotPerformanceMetrics::recordCycle() {
     measureFEPPerformance();
     measureStallProtectionPerformance();
     measureEndToEndLatency();
-
-    if (!fcc_) {
-        const auto cycle_end = std::chrono::high_resolution_clock::now();
-        currentProfile_.fccMetrics.cycleTime = std::max(
-            0.001,
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                cycle_end - cycle_start).count() / 1000.0);
-    }
     
     // Check DO-178C compliance
     currentProfile_.meetsDO178CRequirements = checkDO178CCompliance();
     currentProfile_.violations = getDO178CViolations();
     
-    lastCycleTime_ = cycle_start;
+    lastCycleTime_ = std::chrono::high_resolution_clock::now();
     
     // Alert on violations if enabled
     if (realTimeAlertsEnabled_ && !currentProfile_.violations.empty()) {
@@ -150,134 +185,181 @@ void AutopilotPerformanceMetrics::recordCycle() {
 }
 
 void AutopilotPerformanceMetrics::measureFCCPerformance() {
-    if (!fcc_) return;
-    
     FCCPerformanceData& metrics = currentProfile_.fccMetrics;
-    
-    // Measure cycle time
-    auto tracker = perfTools_.trackExecution("FCC_ProcessCycle", 
-                                           PerformanceMeasurementTools::ComponentType::FCC);
-    
-    // Simulate FCC cycle measurement (in real implementation, this would hook into actual FCC)
-    metrics.cycleTime = 15.0; // Example: 15ms cycle time
-    
-    // Measure sensor-to-actuator latency
-    metrics.sensorToActuatorLatency = 35.0; // Example: 35ms latency
-    
-    // Get CPU utilization from performance tools
-    auto cpuProfile = perfTools_.getCPUProfile(PerformanceMeasurementTools::ComponentType::FCC);
-    metrics.cpuUtilization = cpuProfile.avgUtilization;
-    
-    // Measure control accuracy (would come from actual FCC in real implementation)
-    metrics.altitudeHoldAccuracy = 45.0; // Example: ±45 ft
-    metrics.headingHoldAccuracy = 1.8;   // Example: ±1.8 degrees
-    
-    // Check requirements
-    metrics.meetsDALRequirements = 
+
+    metrics.measurementAvailable = false;
+    if (!fcc_) {
+        metrics.meetsDALRequirements = false;
+        return;
+    }
+
+    metrics.cycleTime = fcc_->getLastExecutionDuration();
+    metrics.sensorToActuatorLatency = fcc_->getInputToOutputLatency();
+    metrics.cpuUtilization = fcc_->getCpuUtilization();
+    metrics.altitudeHoldAccuracy = std::abs(fcc_->getAltitudeTrackingError());
+    metrics.headingHoldAccuracy = std::abs(fcc_->getHeadingTrackingError());
+    metrics.missedDeadlines = metrics.cycleTime > RequirementThresholds::MAX_FCC_CYCLE_TIME_MS ? 1 : 0;
+
+    const auto cpuProfile = perfTools_.getCPUProfile(PerformanceMeasurementTools::ComponentType::FCC);
+    metrics.measurementAvailable = cpuProfile.sampleCount > 0 &&
+                                   finitePositive(metrics.cycleTime) &&
+                                   std::isfinite(metrics.sensorToActuatorLatency) &&
+                                   metrics.sensorToActuatorLatency >= 0.0 &&
+                                   std::isfinite(metrics.cpuUtilization) &&
+                                   std::isfinite(metrics.altitudeHoldAccuracy) &&
+                                   std::isfinite(metrics.headingHoldAccuracy);
+    metrics.meetsDALRequirements = metrics.measurementAvailable &&
         metrics.cycleTime <= RequirementThresholds::MAX_FCC_CYCLE_TIME_MS &&
         metrics.sensorToActuatorLatency <= RequirementThresholds::MAX_SENSOR_TO_ACTUATOR_LATENCY_MS &&
-        metrics.cpuUtilization <= RequirementThresholds::MAX_CPU_UTILIZATION_PERCENT;
+        metrics.cpuUtilization <= RequirementThresholds::MAX_CPU_UTILIZATION_PERCENT &&
+        metrics.altitudeHoldAccuracy <= RequirementThresholds::MAX_ALTITUDE_ERROR_FT &&
+        metrics.headingHoldAccuracy <= RequirementThresholds::MAX_HEADING_ERROR_DEG;
     
     fccHistory_.push_back(metrics);
 }
 
 void AutopilotPerformanceMetrics::measureAFDPerformance() {
-    if (!afd_) return;
-    
     AFDPerformanceData& metrics = currentProfile_.afdMetrics;
-    
-    // Measure mode transition time (example values)
-    metrics.modeTransitionTime = 850.0; // Example: 850ms
-    metrics.pilotOverrideResponseTime = 80.0; // Example: 80ms
-    metrics.annunciationUpdateTime = 450.0; // Example: 450ms
-    
-    // Count transitions and overrides
-    static size_t lastTransitionCount = 0;
-    static size_t lastOverrideCount = 0;
-    metrics.modeTransitionCount = lastTransitionCount++;
-    metrics.pilotOverrideCount = lastOverrideCount;
-    
-    // Check for smooth transitions
-    metrics.smoothTransitions = true; // Would check actual transition quality
+
+    metrics.measurementAvailable = false;
+    metrics.smoothTransitions = false;
+    if (!afd_) {
+        return;
+    }
+
+    const auto timing = afd_->getTimingMetrics();
+    const auto overrides = afd_->getOverrideMetrics();
+
+    metrics.modeTransitionTime = mapMetric(timing, "mode_engagement_time_ms");
+    metrics.pilotOverrideResponseTime = mapMetric(timing, "pilot_override_time_ms");
+    if (!finitePositive(metrics.pilotOverrideResponseTime)) {
+        metrics.pilotOverrideResponseTime = mapMetric(overrides, "detection_time_ms");
+    }
+    metrics.annunciationUpdateTime = mapMetric(timing, "annunciation_time_ms");
+    metrics.modeTransitionCount = static_cast<size_t>(std::max(
+        0.0, mapMetric(timing, "successful_transitions_count")));
+    metrics.pilotOverrideCount = static_cast<size_t>(std::max(
+        0.0, mapMetric(overrides, "override_count")));
+
+    const auto handover = timing.find("handover_validation_passed");
+    const auto transition_violations = timing.find("timing_violations_count");
+    metrics.smoothTransitions = handover != timing.end() && handover->second > 0.0 &&
+                                (transition_violations == timing.end() ||
+                                 transition_violations->second == 0.0);
+    metrics.measurementAvailable = finitePositive(metrics.modeTransitionTime) &&
+                                   finitePositive(metrics.pilotOverrideResponseTime) &&
+                                   finitePositive(metrics.annunciationUpdateTime);
     
     afdHistory_.push_back(metrics);
 }
 
 void AutopilotPerformanceMetrics::measureSensorPerformance() {
-    if (!sensors_) return;
-    
     SensorPerformanceData& metrics = currentProfile_.sensorMetrics;
-    
-    // Measure sensor update rate and latency
-    metrics.updateRate = 50.0; // Example: 50Hz
-    metrics.invalidDataDetectionTime = 150.0; // Example: 150ms
-    metrics.endToEndLatency = 40.0; // Example: 40ms
-    
-    // Measure accuracy
-    metrics.airspeedAccuracy = 2.5; // Example: ±2.5 knots
-    metrics.positionAccuracy = 8.0; // Example: ±8 meters
-    
-    // Track failures
-    metrics.dataDropouts = 0;
-    metrics.failoverEvents = 0;
+
+    metrics.measurementAvailable = false;
+    if (!sensors_) {
+        return;
+    }
+
+    const auto sensor_metrics = sensors_->getPerformanceMetrics();
+    metrics.updateRate = sensor_metrics.avg_update_rate_hz;
+    metrics.invalidDataDetectionTime = sensor_metrics.fault_detection_latency_ms;
+    metrics.endToEndLatency = sensor_metrics.max_pipeline_latency_ms;
+    metrics.airspeedAccuracy = sensor_metrics.max_airspeed_error_knots;
+    metrics.positionAccuracy = sensor_metrics.max_position_error_m;
+    metrics.dataDropouts = static_cast<size_t>(std::max(0, sensor_metrics.rate_violations));
+    metrics.failoverEvents = static_cast<size_t>(std::max(0, sensor_metrics.fault_detections));
+    metrics.measurementAvailable = sensor_metrics.total_updates > 0 &&
+                                   sensor_metrics.airspeed_accuracy_measurement_available &&
+                                   sensor_metrics.position_accuracy_measurement_available &&
+                                   finitePositive(metrics.updateRate) &&
+                                   finitePositive(metrics.invalidDataDetectionTime) &&
+                                   finitePositive(metrics.endToEndLatency);
     
     sensorHistory_.push_back(metrics);
 }
 
 void AutopilotPerformanceMetrics::measureFEPPerformance() {
-    if (!fep_) return;
-    
     FEPPerformanceData& metrics = currentProfile_.fepMetrics;
-    
-    // Measure FEP timing
-    metrics.interventionTiming = 180.0; // Example: 180ms
-    metrics.aoaControlAccuracy = 0.4; // Example: ±0.4 degrees
-    metrics.overspeedPreventionMargin = 6.0; // Example: 6 knots margin
-    
-    // Track interventions
-    static size_t interventionCount = 0;
-    metrics.interventionCount = interventionCount;
+
+    metrics.measurementAvailable = false;
+    metrics.meetsTimingRequirements = false;
+    if (!fep_) {
+        return;
+    }
+
+    const auto timing_stats = fep_->getTimingComplianceStats();
+    metrics.interventionTiming = fep_->getLastResponseTimeMs();
+    metrics.aoaControlAccuracy = fep_->getLastAoAControlErrorDegrees();
+    metrics.interventionCount = timing_stats.second;
     metrics.falsePositives = 0;
-    
-    // Check timing requirements
-    metrics.meetsTimingRequirements = 
+    metrics.overspeedPreventionMargin = unknownMetric();
+
+    for (const auto& limit : fep_->getLimits()) {
+        if (limit.type == LimitType::MAX_SPEED &&
+            std::isfinite(limit.current_value) && limit.current_value > 0.0 &&
+            std::isfinite(limit.hard_limit)) {
+            metrics.overspeedPreventionMargin = limit.hard_limit - limit.current_value;
+            break;
+        }
+    }
+
+    metrics.measurementAvailable = finitePositive(metrics.interventionTiming) &&
+                                   std::isfinite(metrics.aoaControlAccuracy) &&
+                                   std::isfinite(metrics.overspeedPreventionMargin);
+    metrics.meetsTimingRequirements = metrics.measurementAvailable &&
         metrics.interventionTiming <= RequirementThresholds::MAX_FEP_INTERVENTION_TIME_MS;
     
     fepHistory_.push_back(metrics);
 }
 
 void AutopilotPerformanceMetrics::measureStallProtectionPerformance() {
-    if (!sps_) return;
-    
     StallProtectionPerformanceData& metrics = currentProfile_.stallMetrics;
-    
-    // Measure stall protection metrics
-    metrics.warningMargin = 5.5; // Example: 5.5 knots margin
-    metrics.stickPusherResponseTime = 900.0; // Example: 900ms
-    metrics.warningToStallTime = 3.5; // Example: 3.5 seconds
-    
-    // Track activations
-    static size_t warningCount = 0;
-    static size_t pusherCount = 0;
-    metrics.warningActivations = warningCount;
-    metrics.pusherActivations = pusherCount;
+
+    metrics.measurementAvailable = false;
     metrics.nuisanceWarnings = false;
+    if (!sps_) {
+        return;
+    }
+
+    const auto stall_metrics = sps_->getPerformanceMetrics();
+    metrics.warningMargin = mapMetric(stall_metrics, "last_activation_margin");
+    metrics.stickPusherResponseTime = mapMetric(stall_metrics, "last_pusher_response_time_ms");
+    metrics.warningToStallTime = mapMetric(stall_metrics, "average_warning_lead_time_sec");
+    metrics.warningActivations = static_cast<size_t>(std::max(
+        0.0, mapMetric(stall_metrics, "warning_activation_count")));
+    metrics.pusherActivations = static_cast<size_t>(std::max(
+        0.0, mapMetric(stall_metrics, "pusher_activation_count")));
+    metrics.nuisanceWarnings = mapMetric(stall_metrics, "total_nuisance_activations") > 0.0;
+    metrics.measurementAvailable = finitePositive(mapMetric(stall_metrics, "total_updates")) &&
+                                   finitePositive(metrics.warningMargin) &&
+                                   finitePositive(metrics.stickPusherResponseTime) &&
+                                   finitePositive(metrics.warningToStallTime) &&
+                                   metrics.warningActivations > 0;
     
     stallHistory_.push_back(metrics);
 }
 
 void AutopilotPerformanceMetrics::measureEndToEndLatency() {
-    // Measure complete system latencies
-    currentProfile_.pilotInputToControlSurfaceLatency = 
-        currentProfile_.afdMetrics.pilotOverrideResponseTime +
-        currentProfile_.fccMetrics.cycleTime;
-    
-    currentProfile_.sensorToProtectionResponseLatency = 
-        currentProfile_.sensorMetrics.endToEndLatency +
-        currentProfile_.fepMetrics.interventionTiming;
-    
-    // System-wide metrics
-    currentProfile_.systemCpuUtilization = currentProfile_.fccMetrics.cpuUtilization;
+    currentProfile_.pilotInputToControlSurfaceLatency = unknownMetric();
+    if (currentProfile_.afdMetrics.measurementAvailable &&
+        currentProfile_.fccMetrics.measurementAvailable) {
+        currentProfile_.pilotInputToControlSurfaceLatency =
+            currentProfile_.afdMetrics.pilotOverrideResponseTime +
+            currentProfile_.fccMetrics.cycleTime;
+    }
+
+    currentProfile_.sensorToProtectionResponseLatency = unknownMetric();
+    if (currentProfile_.sensorMetrics.measurementAvailable &&
+        currentProfile_.fepMetrics.measurementAvailable) {
+        currentProfile_.sensorToProtectionResponseLatency =
+            currentProfile_.sensorMetrics.endToEndLatency +
+            currentProfile_.fepMetrics.interventionTiming;
+    }
+
+    currentProfile_.systemCpuUtilization = currentProfile_.fccMetrics.measurementAvailable
+        ? currentProfile_.fccMetrics.cpuUtilization
+        : unknownMetric();
     
     auto memProfile = perfTools_.getMemoryProfile(PerformanceMeasurementTools::ComponentType::FCC);
     currentProfile_.systemMemoryUsage = memProfile.currentHeapUsage / (1024.0 * 1024.0); // Convert to MB
@@ -332,6 +414,9 @@ std::vector<std::string> AutopilotPerformanceMetrics::getDO178CViolations() cons
     
     // Check FCC requirements
     if (!verifyFCCRequirements()) {
+        if (!currentProfile_.fccMetrics.measurementAvailable) {
+            violations.push_back("FCC timing measurement is unavailable");
+        }
         if (currentProfile_.fccMetrics.cycleTime > RequirementThresholds::MAX_FCC_CYCLE_TIME_MS) {
             violations.push_back("FCC cycle time exceeds 20ms limit: " + 
                                std::to_string(currentProfile_.fccMetrics.cycleTime) + "ms");
@@ -348,6 +433,9 @@ std::vector<std::string> AutopilotPerformanceMetrics::getDO178CViolations() cons
     
     // Check AFD requirements
     if (!verifyAFDRequirements()) {
+        if (!currentProfile_.afdMetrics.measurementAvailable) {
+            violations.push_back("AFD timing measurement is unavailable");
+        }
         if (currentProfile_.afdMetrics.modeTransitionTime > RequirementThresholds::MAX_MODE_TRANSITION_TIME_MS) {
             violations.push_back("AFD mode transition time exceeds 1s limit: " +
                                std::to_string(currentProfile_.afdMetrics.modeTransitionTime) + "ms");
@@ -360,6 +448,9 @@ std::vector<std::string> AutopilotPerformanceMetrics::getDO178CViolations() cons
     
     // Check sensor requirements
     if (!verifySensorRequirements()) {
+        if (!currentProfile_.sensorMetrics.measurementAvailable) {
+            violations.push_back("Sensor timing or accuracy measurement is unavailable");
+        }
         if (currentProfile_.sensorMetrics.updateRate < RequirementThresholds::MIN_SENSOR_UPDATE_RATE_HZ) {
             violations.push_back("Sensor update rate below 40Hz minimum: " +
                                std::to_string(currentProfile_.sensorMetrics.updateRate) + "Hz");
@@ -372,6 +463,9 @@ std::vector<std::string> AutopilotPerformanceMetrics::getDO178CViolations() cons
     
     // Check FEP requirements
     if (!verifyFEPRequirements()) {
+        if (!currentProfile_.fepMetrics.measurementAvailable) {
+            violations.push_back("FEP timing or accuracy measurement is unavailable");
+        }
         if (currentProfile_.fepMetrics.interventionTiming > RequirementThresholds::MAX_FEP_INTERVENTION_TIME_MS) {
             violations.push_back("FEP intervention timing exceeds 200ms limit: " +
                                std::to_string(currentProfile_.fepMetrics.interventionTiming) + "ms");
@@ -380,6 +474,9 @@ std::vector<std::string> AutopilotPerformanceMetrics::getDO178CViolations() cons
     
     // Check stall protection requirements
     if (!verifyStallProtectionRequirements()) {
+        if (!currentProfile_.stallMetrics.measurementAvailable) {
+            violations.push_back("Stall protection timing measurement is unavailable");
+        }
         if (currentProfile_.stallMetrics.warningMargin < RequirementThresholds::MIN_STALL_WARNING_MARGIN_KTS) {
             violations.push_back("Stall warning margin below 5 knot minimum: " +
                                std::to_string(currentProfile_.stallMetrics.warningMargin) + " knots");
@@ -394,7 +491,8 @@ std::vector<std::string> AutopilotPerformanceMetrics::getDO178CViolations() cons
 }
 
 bool AutopilotPerformanceMetrics::verifyFCCRequirements() const {
-    return currentProfile_.fccMetrics.cycleTime <= RequirementThresholds::MAX_FCC_CYCLE_TIME_MS &&
+    return currentProfile_.fccMetrics.measurementAvailable &&
+           currentProfile_.fccMetrics.cycleTime <= RequirementThresholds::MAX_FCC_CYCLE_TIME_MS &&
            currentProfile_.fccMetrics.sensorToActuatorLatency <= RequirementThresholds::MAX_SENSOR_TO_ACTUATOR_LATENCY_MS &&
            currentProfile_.fccMetrics.cpuUtilization <= RequirementThresholds::MAX_CPU_UTILIZATION_PERCENT &&
            currentProfile_.fccMetrics.altitudeHoldAccuracy <= RequirementThresholds::MAX_ALTITUDE_ERROR_FT &&
@@ -402,14 +500,16 @@ bool AutopilotPerformanceMetrics::verifyFCCRequirements() const {
 }
 
 bool AutopilotPerformanceMetrics::verifyAFDRequirements() const {
-    return currentProfile_.afdMetrics.modeTransitionTime <= RequirementThresholds::MAX_MODE_TRANSITION_TIME_MS &&
+    return currentProfile_.afdMetrics.measurementAvailable &&
+           currentProfile_.afdMetrics.modeTransitionTime <= RequirementThresholds::MAX_MODE_TRANSITION_TIME_MS &&
            currentProfile_.afdMetrics.pilotOverrideResponseTime <= RequirementThresholds::MAX_PILOT_OVERRIDE_RESPONSE_MS &&
            currentProfile_.afdMetrics.annunciationUpdateTime <= RequirementThresholds::MAX_ANNUNCIATION_UPDATE_MS &&
            currentProfile_.afdMetrics.smoothTransitions;
 }
 
 bool AutopilotPerformanceMetrics::verifySensorRequirements() const {
-    return currentProfile_.sensorMetrics.updateRate >= RequirementThresholds::MIN_SENSOR_UPDATE_RATE_HZ &&
+    return currentProfile_.sensorMetrics.measurementAvailable &&
+           currentProfile_.sensorMetrics.updateRate >= RequirementThresholds::MIN_SENSOR_UPDATE_RATE_HZ &&
            currentProfile_.sensorMetrics.invalidDataDetectionTime <= RequirementThresholds::MAX_INVALID_DATA_DETECTION_MS &&
            currentProfile_.sensorMetrics.endToEndLatency <= RequirementThresholds::MAX_SENSOR_PIPELINE_LATENCY_MS &&
            currentProfile_.sensorMetrics.airspeedAccuracy <= RequirementThresholds::MAX_AIRSPEED_ERROR_KTS &&
@@ -417,14 +517,16 @@ bool AutopilotPerformanceMetrics::verifySensorRequirements() const {
 }
 
 bool AutopilotPerformanceMetrics::verifyFEPRequirements() const {
-    return currentProfile_.fepMetrics.interventionTiming <= RequirementThresholds::MAX_FEP_INTERVENTION_TIME_MS &&
+    return currentProfile_.fepMetrics.measurementAvailable &&
+           currentProfile_.fepMetrics.interventionTiming <= RequirementThresholds::MAX_FEP_INTERVENTION_TIME_MS &&
            currentProfile_.fepMetrics.aoaControlAccuracy <= RequirementThresholds::MAX_AOA_CONTROL_ERROR_DEG &&
            currentProfile_.fepMetrics.overspeedPreventionMargin >= RequirementThresholds::MIN_OVERSPEED_PREVENTION_MARGIN_KTS &&
            currentProfile_.fepMetrics.meetsTimingRequirements;
 }
 
 bool AutopilotPerformanceMetrics::verifyStallProtectionRequirements() const {
-    return currentProfile_.stallMetrics.warningMargin >= RequirementThresholds::MIN_STALL_WARNING_MARGIN_KTS &&
+    return currentProfile_.stallMetrics.measurementAvailable &&
+           currentProfile_.stallMetrics.warningMargin >= RequirementThresholds::MIN_STALL_WARNING_MARGIN_KTS &&
            currentProfile_.stallMetrics.stickPusherResponseTime <= RequirementThresholds::MAX_STICK_PUSHER_RESPONSE_MS &&
            currentProfile_.stallMetrics.warningToStallTime >= RequirementThresholds::MIN_WARNING_TO_STALL_TIME_S &&
            !currentProfile_.stallMetrics.nuisanceWarnings;

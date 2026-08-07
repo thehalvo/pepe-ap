@@ -4,6 +4,7 @@
 #include <iomanip>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 
 namespace ap {
 
@@ -36,6 +37,7 @@ StatusCode ModeWCETBoundsSpecification::initialize(const ModeWCETBoundsConfig& c
         mode_bounds_.clear();
         transition_bounds_.clear();
         execution_samples_.clear();
+        transition_execution_samples_.clear();
         active_measurements_.clear();
         wcet_violations_.clear();
         violation_callback_ = nullptr;
@@ -615,6 +617,11 @@ StatusCode ModeWCETBoundsSpecification::registerModeBound(const ModeWCETBound& b
     ModeWCETBound safe_bound = bound;
     safe_bound.total_mode_cycle_wcet_ns = applyWCETSafetyMargin(
         bound.total_mode_cycle_wcet_ns, bound.dal);
+    safe_bound.validated = false;
+    safe_bound.measured_max_ns = 0.0;
+    safe_bound.measurement_sample_count = 0;
+    safe_bound.measurement_source = "none";
+    safe_bound.validation_evidence_path.clear();
 
     mode_bounds_[bound.mode] = safe_bound;
     return StatusCode::SUCCESS;
@@ -631,6 +638,9 @@ StatusCode ModeWCETBoundsSpecification::registerTransitionBound(
     ModeTransitionWCETBound safe_bound = bound;
     safe_bound.total_transition_wcet_ns = applyWCETSafetyMargin(
         bound.total_transition_wcet_ns, bound.dal);
+    safe_bound.validated = false;
+    safe_bound.measured_max_ns = 0.0;
+    safe_bound.measurement_sample_count = 0;
 
     transition_bounds_[key] = safe_bound;
     return StatusCode::SUCCESS;
@@ -678,24 +688,87 @@ std::vector<ModeTransitionWCETBound> ModeWCETBoundsSpecification::getAllTransiti
 }
 
 void ModeWCETBoundsSpecification::recordExecutionSample(const ModeWCETSample& sample) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (!std::isfinite(sample.execution_time_ns) || sample.execution_time_ns <= 0.0) {
+        return;
+    }
 
-    execution_samples_[sample.mode].push_back(sample);
+    std::function<void(AutopilotMode, double, double)> callback;
+    double bound_ns = 0.0;
+    bool violation = false;
 
-    // Check for WCET violation
-    if (runtime_monitoring_enabled_.load()) {
-        auto it = mode_bounds_.find(sample.mode);
-        if (it != mode_bounds_.end()) {
-            if (sample.execution_time_ns > it->second.total_mode_cycle_wcet_ns) {
-                wcet_violations_[sample.mode]++;
-                if (violation_callback_) {
-                    violation_callback_(sample.mode,
-                                        sample.execution_time_ns,
-                                        it->second.total_mode_cycle_wcet_ns);
-                }
-            }
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+
+        auto& samples = execution_samples_[sample.mode];
+        samples.push_back(sample);
+        constexpr size_t maximum_retained_samples = 100000;
+        if (samples.size() > maximum_retained_samples) {
+            samples.erase(samples.begin());
+        }
+
+        auto bound_it = mode_bounds_.find(sample.mode);
+        if (bound_it == mode_bounds_.end()) {
+            return;
+        }
+
+        auto& bound = bound_it->second;
+        bound.measured_max_ns = std::max(bound.measured_max_ns, sample.execution_time_ns);
+        bound.measurement_sample_count = samples.size();
+        bound.measurement_source = "runtime_steady_clock";
+        bound.validated = false;
+
+        if (runtime_monitoring_enabled_.load() &&
+            sample.execution_time_ns > bound.total_mode_cycle_wcet_ns) {
+            wcet_violations_[sample.mode]++;
+            bound_ns = bound.total_mode_cycle_wcet_ns;
+            callback = violation_callback_;
+            violation = true;
         }
     }
+
+    if (violation && callback) {
+        callback(sample.mode, sample.execution_time_ns, bound_ns);
+    }
+}
+
+void ModeWCETBoundsSpecification::recordTransitionExecutionSample(
+    AutopilotMode from_mode,
+    AutopilotMode to_mode,
+    double execution_time_ns,
+    const std::string& execution_path) {
+    if (!std::isfinite(execution_time_ns) || execution_time_ns <= 0.0) {
+        return;
+    }
+
+    const std::string key = std::to_string(static_cast<int>(from_mode)) + ":" +
+                            std::to_string(static_cast<int>(to_mode));
+    std::lock_guard<std::mutex> lock(data_mutex_);
+
+    auto bound_it = transition_bounds_.find(key);
+    if (bound_it == transition_bounds_.end()) {
+        return;
+    }
+
+    auto& samples = transition_execution_samples_[key];
+    samples.push_back({
+        to_mode,
+        std::chrono::steady_clock::now(),
+        execution_time_ns,
+        execution_path,
+        true,
+        from_mode,
+        measurement_sequence_.fetch_add(1)
+    });
+
+    constexpr size_t maximum_retained_samples = 100000;
+    if (samples.size() > maximum_retained_samples) {
+        samples.erase(samples.begin());
+    }
+
+    auto& bound = bound_it->second;
+    bound.measured_max_ns = std::max(bound.measured_max_ns, execution_time_ns);
+    bound.measurement_sample_count = samples.size();
+    bound.validated = false;
 }
 
 uint64_t ModeWCETBoundsSpecification::startModeMeasurement(AutopilotMode mode) {
@@ -718,14 +791,19 @@ void ModeWCETBoundsSpecification::stopModeMeasurement(
 
     auto end_time = std::chrono::steady_clock::now();
 
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::optional<ModeWCETSample> sample;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
 
-    auto it = active_measurements_.find(handle);
-    if (it != active_measurements_.end() && it->second.active) {
+        auto it = active_measurements_.find(handle);
+        if (it == active_measurements_.end() || !it->second.active) {
+            return;
+        }
+
         auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
             end_time - it->second.start_time);
 
-        ModeWCETSample sample{
+        sample = ModeWCETSample{
             it->second.mode,
             end_time,
             static_cast<double>(duration.count()),
@@ -735,14 +813,11 @@ void ModeWCETBoundsSpecification::stopModeMeasurement(
             it->second.sequence
         };
 
-        it->second.active = false;
-
-        // Record the sample (unlock first to avoid recursive lock)
-        data_mutex_.unlock();
-        recordExecutionSample(sample);
-        data_mutex_.lock();
-
         active_measurements_.erase(it);
+    }
+
+    if (sample.has_value()) {
+        recordExecutionSample(*sample);
     }
 }
 
@@ -791,13 +866,18 @@ ModeWCETComplianceResult ModeWCETBoundsSpecification::assessModeCompliance(
 
     result.wcet_bound_ns = bound_it->second.total_mode_cycle_wcet_ns;
     result.requirement_id = bound_it->second.requirement_id;
+    result.evidence_validated = bound_it->second.validated;
+    result.sample_count = bound_it->second.measurement_sample_count;
 
     auto samples_it = execution_samples_.find(mode);
     if (samples_it == execution_samples_.end() || samples_it->second.empty()) {
-        result.compliant = true;  // No violations recorded
+        result.compliant = false;
+        result.measurement_available = false;
+        result.observed_within_bound = false;
         result.measured_max_ns = 0.0;
-        result.margin_remaining_ns = result.wcet_bound_ns;
-        result.margin_percentage = 100.0;
+        result.margin_remaining_ns = 0.0;
+        result.margin_percentage = 0.0;
+        result.violations.push_back("No runtime timing samples are available");
         return result;
     }
 
@@ -809,15 +889,24 @@ ModeWCETComplianceResult ModeWCETBoundsSpecification::assessModeCompliance(
 
     result.measured_max_ns = max_measured;
     result.margin_remaining_ns = result.wcet_bound_ns - max_measured;
-    result.margin_percentage = (result.margin_remaining_ns / result.wcet_bound_ns) * 100.0;
-    result.compliant = max_measured <= result.wcet_bound_ns;
+    result.measurement_available = true;
+    result.sample_count = samples_it->second.size();
+    result.observed_within_bound = max_measured <= result.wcet_bound_ns;
+    result.margin_percentage = result.wcet_bound_ns > 0.0
+        ? (result.margin_remaining_ns / result.wcet_bound_ns) * 100.0
+        : 0.0;
+    result.compliant = result.observed_within_bound && result.evidence_validated;
 
-    if (!result.compliant) {
+    if (!result.observed_within_bound) {
         std::ostringstream oss;
         oss << "WCET violation: measured " << std::fixed << std::setprecision(2)
             << (max_measured / 1e6) << "ms exceeds bound "
             << (result.wcet_bound_ns / 1e6) << "ms";
         result.violations.push_back(oss.str());
+    }
+
+    if (!result.evidence_validated) {
+        result.violations.push_back("Runtime timing is not supported by validation evidence");
     }
 
     return result;
@@ -955,6 +1044,16 @@ void ModeWCETBoundsSpecification::registerWithFormalWCET(FormalWCETAnalysis& for
 
 StatusCode ModeWCETBoundsSpecification::generateCertificationEvidence(
     const std::string& output_path) {
+    if (output_path.empty()) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(output_path, filesystem_error);
+    if (filesystem_error) {
+        return StatusCode::FILE_ERROR;
+    }
+
     std::lock_guard<std::mutex> lock(data_mutex_);
 
     std::ofstream file(output_path + "/mode_wcet_bounds_evidence.xml");
@@ -1001,6 +1100,14 @@ StatusCode ModeWCETBoundsSpecification::generateCertificationEvidence(
         file << "      <SafetyMargin>" << std::fixed << std::setprecision(2)
              << (bound.safety_margin * 100) << "%</SafetyMargin>\n";
         file << "      <Validated>" << (bound.validated ? "true" : "false") << "</Validated>\n";
+        file << "      <MeasuredMax_ns>" << std::fixed << std::setprecision(3)
+             << bound.measured_max_ns << "</MeasuredMax_ns>\n";
+        file << "      <MeasurementSampleCount>" << bound.measurement_sample_count
+             << "</MeasurementSampleCount>\n";
+        file << "      <MeasurementSource>" << bound.measurement_source
+             << "</MeasurementSource>\n";
+        file << "      <ValidationEvidencePath>" << bound.validation_evidence_path
+             << "</ValidationEvidencePath>\n";
         file << "      <TracedRequirements>\n";
         for (const auto& req : bound.traced_requirements) {
             file << "        <Requirement>" << req << "</Requirement>\n";
@@ -1030,6 +1137,11 @@ StatusCode ModeWCETBoundsSpecification::generateCertificationEvidence(
         file << "      <TotalTransitionWCET_ms>"
              << std::fixed << std::setprecision(3) << (bound.total_transition_wcet_ns / 1e6)
              << "</TotalTransitionWCET_ms>\n";
+        file << "      <Validated>" << (bound.validated ? "true" : "false") << "</Validated>\n";
+        file << "      <MeasuredMax_ns>" << std::fixed << std::setprecision(3)
+             << bound.measured_max_ns << "</MeasuredMax_ns>\n";
+        file << "      <MeasurementSampleCount>" << bound.measurement_sample_count
+             << "</MeasurementSampleCount>\n";
         file << "      <RequirementID>" << bound.requirement_id << "</RequirementID>\n";
         file << "    </TransitionBound>\n";
     }
@@ -1120,6 +1232,17 @@ StatusCode ModeWCETBoundsSpecification::updateValidatedBound(
     AutopilotMode mode,
     double measured_max_ns,
     const std::string& evidence_path) {
+    if (!std::isfinite(measured_max_ns) || measured_max_ns <= 0.0 || evidence_path.empty()) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+
+    std::error_code filesystem_error;
+    const bool evidence_exists = std::filesystem::is_regular_file(evidence_path, filesystem_error) &&
+                                  std::filesystem::file_size(evidence_path, filesystem_error) > 0;
+    if (!evidence_exists || filesystem_error) {
+        return StatusCode::FILE_NOT_FOUND;
+    }
+
     std::lock_guard<std::mutex> lock(data_mutex_);
 
     auto it = mode_bounds_.find(mode);
@@ -1127,8 +1250,24 @@ StatusCode ModeWCETBoundsSpecification::updateValidatedBound(
         return StatusCode::INVALID_PARAMETER;
     }
 
+    auto samples_it = execution_samples_.find(mode);
+    if (samples_it == execution_samples_.end() || samples_it->second.empty()) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    double observed_max_ns = 0.0;
+    for (const auto& sample : samples_it->second) {
+        observed_max_ns = std::max(observed_max_ns, sample.execution_time_ns);
+    }
+
+    if (measured_max_ns < observed_max_ns || measured_max_ns > it->second.total_mode_cycle_wcet_ns) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+
     it->second.validated = true;
     it->second.measured_max_ns = measured_max_ns;
+    it->second.measurement_sample_count = samples_it->second.size();
+    it->second.measurement_source = "runtime_steady_clock_with_external_evidence";
     it->second.validation_evidence_path = evidence_path;
 
     return StatusCode::SUCCESS;
@@ -1199,6 +1338,23 @@ ScopedModeWCETMeasurement::~ScopedModeWCETMeasurement() {
 
 void ScopedModeWCETMeasurement::setExecutionPath(const std::string& path) {
     execution_path_ = path;
+}
+
+ScopedModeTransitionWCETMeasurement::ScopedModeTransitionWCETMeasurement(
+    AutopilotMode from_mode,
+    AutopilotMode to_mode,
+    const std::string& execution_path)
+    : from_mode_(from_mode)
+    , to_mode_(to_mode)
+    , start_time_(std::chrono::steady_clock::now())
+    , execution_path_(execution_path) {
+}
+
+ScopedModeTransitionWCETMeasurement::~ScopedModeTransitionWCETMeasurement() {
+    const auto elapsed = std::chrono::steady_clock::now() - start_time_;
+    const double elapsed_ns = std::chrono::duration<double, std::nano>(elapsed).count();
+    ModeWCETBoundsSpecification::getInstance().recordTransitionExecutionSample(
+        from_mode_, to_mode_, elapsed_ns, execution_path_);
 }
 
 // ModeWCETIntegration implementation

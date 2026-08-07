@@ -7,6 +7,7 @@
 #include "certification_test_mode_manager.h"
 #include "smooth_control_law_handover_validator.h"
 #include "windshear_escape_guidance.h"
+#include "mode_wcet_bounds.h"
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -369,7 +370,15 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "processInputs");
     auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "processInputs");
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    AutopilotMode measured_mode = AutopilotMode::NONE;
+    {
+        std::lock_guard<std::mutex> mode_lock(mutex_);
+        measured_mode = active_mode_;
+    }
+
+    {
+        MODE_WCET_MEASURE(measured_mode);
+        std::lock_guard<std::mutex> lock(mutex_);
 
     // Record processing start time for pilot override detection
     auto processing_start_time = std::chrono::steady_clock::now();
@@ -525,7 +534,8 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         return timing_result;
     }
 
-    return StatusCode::OK;
+        return StatusCode::OK;
+    }
 }
 
 AutopilotMode AutopilotFlightDirector::getActiveMode() const {
@@ -1200,6 +1210,8 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
     
     // Store the previous mode for notification
     AutopilotMode previous_mode = active_mode_;
+    ScopedModeTransitionWCETMeasurement transition_measurement(
+        previous_mode, to_mode, __FUNCTION__);
 
     if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
         mode_transition_handler_->abortTransition("A new mode transition was requested");

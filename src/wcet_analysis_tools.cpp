@@ -309,16 +309,12 @@ WCETAnalysisTools::CodeStructureModel WCETAnalysisTools::buildCodeModel(const st
 
     // Build blocks from measurement data for this function
     std::string function_prefix = function_name + "::";
-    bool has_measurements = false;
-
     for (const auto& timing_pair : block_timings) {
         const std::string& block_id = timing_pair.first;
         const auto& timing = timing_pair.second;
 
         // Check if this block belongs to the function being analyzed
         if (block_id.find(function_prefix) == 0 || block_id.find(function_name) == 0) {
-            has_measurements = true;
-
             CodeStructureModel::CodeBlock block;
             block.id = block_id;
             block.function_name = function_name;
@@ -397,63 +393,7 @@ WCETAnalysisTools::CodeStructureModel WCETAnalysisTools::buildCodeModel(const st
         }
     }
 
-    // If no measurements exist, create a structural model based on known autopilot function patterns
-    if (!has_measurements && model.blocks.empty()) {
-        // Create entry block
-        CodeStructureModel::CodeBlock entry_block;
-        entry_block.id = function_name + "_entry";
-        entry_block.function_name = function_name;
-
-        // Assign base WCET based on function criticality level
-        // These values are derived from DO-178C timing requirements
-        if (function_name.find("FlightControlComputer") != std::string::npos ||
-            function_name.find("controlLoop") != std::string::npos) {
-            // FCC functions: 20ms cycle budget per PR-FCC-01
-            entry_block.base_wcet = 2000000.0; // 2ms base estimate in ns
-        } else if (function_name.find("FlightEnvelopeProtection") != std::string::npos) {
-            // FEP functions: 200ms response per PR-FEP-01
-            entry_block.base_wcet = 5000000.0; // 5ms base estimate in ns
-        } else if (function_name.find("StallProtection") != std::string::npos) {
-            // Stall protection: critical timing per SR-SP-01
-            entry_block.base_wcet = 3000000.0; // 3ms base estimate in ns
-        } else if (function_name.find("SensorInterface") != std::string::npos ||
-                   function_name.find("DataFusion") != std::string::npos) {
-            // Sensor interface: 50ms pipeline per PR-SIF-04
-            entry_block.base_wcet = 1000000.0; // 1ms base estimate in ns
-        } else if (function_name.find("AutopilotFlightDirector") != std::string::npos ||
-                   function_name.find("ModeManager") != std::string::npos) {
-            // AFD: 1s mode engagement per PR-AFDM-01
-            entry_block.base_wcet = 10000000.0; // 10ms base estimate in ns
-        } else {
-            // Default conservative estimate
-            entry_block.base_wcet = 1000000.0; // 1ms in ns
-        }
-
-        model.blocks[entry_block.id] = entry_block;
-        model.entry_points.insert(entry_block.id);
-
-        // Create processing block
-        CodeStructureModel::CodeBlock process_block;
-        process_block.id = function_name + "_process";
-        process_block.function_name = function_name;
-        process_block.base_wcet = entry_block.base_wcet * 2.0; // Processing typically takes longer
-        entry_block.next_blocks.push_back(process_block.id);
-        model.blocks[process_block.id] = process_block;
-        model.blocks[entry_block.id] = entry_block;
-
-        // Create exit block
-        CodeStructureModel::CodeBlock exit_block;
-        exit_block.id = function_name + "_exit";
-        exit_block.function_name = function_name;
-        exit_block.base_wcet = entry_block.base_wcet * 0.5;
-        process_block.next_blocks.push_back(exit_block.id);
-        model.blocks[exit_block.id] = exit_block;
-        model.blocks[process_block.id] = process_block;
-
-        // Update edges map
-        model.edges[entry_block.id].insert(process_block.id);
-        model.edges[process_block.id].insert(exit_block.id);
-    } else {
+    if (!model.blocks.empty()) {
         // Build entry points from measured blocks
         for (const auto& block_pair : model.blocks) {
             if (block_pair.first.find("entry") != std::string::npos ||
@@ -561,11 +501,16 @@ WCETAnalysisTools::WCETResult WCETAnalysisTools::analyzeFunction(
 
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
+        const bool timing_evidence_available =
+            std::isfinite(result.wcet_bound_ns) &&
+            result.wcet_bound_ns > 0.0 &&
+            (result.sample_count > 0 || !model.blocks.empty());
         for (const auto& req_pair : requirements_) {
             const auto& req = req_pair.second;
             if (req.function_name == function_name) {
                 result.requirement_id = req.requirement_id;
-                result.passes_requirement = (result.wcet_bound_ns <= req.max_allowed_time_ns);
+                result.passes_requirement = timing_evidence_available &&
+                    result.wcet_bound_ns <= req.max_allowed_time_ns;
                 break;
             }
         }
@@ -662,7 +607,8 @@ bool WCETAnalysisTools::verifyWCETRequirement(const std::string& function_name) 
     }
 
     WCETResult result = analyzeFunction(function_name);
-    return result.wcet_bound_ns <= req.max_allowed_time_ns;
+    return result.passes_requirement &&
+           result.wcet_bound_ns <= req.max_allowed_time_ns;
 }
 
 // Verify all functions meet their WCET requirements
@@ -682,7 +628,8 @@ bool WCETAnalysisTools::verifyAllWCETRequirements() {
         const auto& req = req_pair.second;
         
         WCETResult result = analyzeFunction(function_name);
-        bool passed = result.wcet_bound_ns <= req.max_allowed_time_ns;
+        bool passed = result.passes_requirement &&
+                      result.wcet_bound_ns <= req.max_allowed_time_ns;
         
         if (!passed) {
             all_passed = false;
@@ -754,7 +701,8 @@ bool WCETAnalysisTools::checkDO178CCompliance() {
         // Check each requirement
         for (const auto& req : reqs) {
             WCETResult result = analyzeFunction(req.function_name);
-            if (result.wcet_bound_ns > req.max_allowed_time_ns) {
+            if (!result.passes_requirement ||
+                result.wcet_bound_ns > req.max_allowed_time_ns) {
                 all_compliant = false;
                 // In a real implementation, we would log this violation
             }

@@ -45,8 +45,13 @@ SensorInterface::SensorInterface()
     performance_metrics_.fault_detections = 0;
     performance_metrics_.rate_violations = 0;
     performance_metrics_.latency_violations = 0;
-    performance_metrics_.timing_compliance = true;
-    performance_metrics_.accuracy_compliance = true;
+    performance_metrics_.timing_compliance = false;
+    performance_metrics_.accuracy_compliance = false;
+    performance_metrics_.max_airspeed_error_knots = 0.0;
+    performance_metrics_.max_position_error_m = 0.0;
+    performance_metrics_.accuracy_measurement_available = false;
+    performance_metrics_.airspeed_accuracy_measurement_available = false;
+    performance_metrics_.position_accuracy_measurement_available = false;
     performance_metrics_.last_update_time = std::chrono::steady_clock::now();
     
     // Initialize enhanced timing monitoring structures
@@ -1276,6 +1281,10 @@ SensorInterface::SensorPerformanceMetrics SensorInterface::getPerformanceMetrics
 
 bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, const SensorData* reference_data) const {
     bool accuracy_ok = true;
+    bool airspeed_accuracy_measurement_available = false;
+    bool position_accuracy_measurement_available = false;
+    double max_airspeed_error_knots = 0.0;
+    double max_position_error_m = 0.0;
     auto fault_detection_start = std::chrono::steady_clock::now();
     
     // ENHANCED AIRSPEED ACCURACY VALIDATION per Section 3.2: ±3 knots requirement
@@ -1290,6 +1299,7 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
             }
             
             if (airspeed_readings.size() >= 2) {
+                airspeed_accuracy_measurement_available = true;
                 // Calculate statistical variance between sensors
                 double mean_airspeed = 0.0;
                 for (double speed : airspeed_readings) {
@@ -1301,6 +1311,7 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
                 bool airspeed_accuracy_violated = false;
                 for (size_t i = 0; i < airspeed_readings.size(); i++) {
                     double error = std::abs(airspeed_readings[i] - mean_airspeed);
+                    max_airspeed_error_knots = std::max(max_airspeed_error_knots, error);
                     if (error > MIN_AIRSPEED_ACCURACY_KNOTS) {
                         std::cerr << "CRITICAL: Airspeed accuracy violation on sensor " << i 
                                   << ": " << error << " knots exceeds ±" << MIN_AIRSPEED_ACCURACY_KNOTS 
@@ -1318,7 +1329,9 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
         
         // Validate against reference data if provided
         if (reference_data && reference_data->airspeed_valid) {
+            airspeed_accuracy_measurement_available = true;
             double airspeed_error = std::abs(sensor_data.state.airspeed - reference_data->state.airspeed);
+            max_airspeed_error_knots = std::max(max_airspeed_error_knots, airspeed_error);
             if (airspeed_error > MIN_AIRSPEED_ACCURACY_KNOTS) {
                 std::cerr << "CRITICAL: Airspeed accuracy violation against reference: " << airspeed_error 
                           << " knots exceeds ±" << MIN_AIRSPEED_ACCURACY_KNOTS << " knots requirement (Section 3.2)" << std::endl;
@@ -1340,6 +1353,7 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
             }
             
             if (altitude_readings.size() >= 2) {
+                position_accuracy_measurement_available = true;
                 // Calculate statistical variance between sensors
                 double mean_altitude = 0.0;
                 for (double alt : altitude_readings) {
@@ -1352,6 +1366,7 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
                 for (size_t i = 0; i < altitude_readings.size(); i++) {
                     double error_ft = std::abs(altitude_readings[i] - mean_altitude);
                     double error_m = error_ft * 0.3048; // Convert feet to meters
+                    max_position_error_m = std::max(max_position_error_m, error_m);
                     if (error_m > MIN_GPS_ACCURACY_METERS) {
                         std::cerr << "CRITICAL: GPS position accuracy violation on sensor " << i 
                                   << ": " << error_m << " meters exceeds ±" << MIN_GPS_ACCURACY_METERS 
@@ -1369,7 +1384,9 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
         
         // Validate against reference data if provided
         if (reference_data && reference_data->altitude_valid) {
+            position_accuracy_measurement_available = true;
             double altitude_error_m = std::abs(sensor_data.state.altitude - reference_data->state.altitude) * 0.3048; // Convert feet to meters
+            max_position_error_m = std::max(max_position_error_m, altitude_error_m);
             if (altitude_error_m > MIN_GPS_ACCURACY_METERS) {
                 std::cerr << "CRITICAL: GPS position accuracy violation against reference: " << altitude_error_m 
                           << " meters exceeds ±" << MIN_GPS_ACCURACY_METERS << " meters requirement (Section 3.2)" << std::endl;
@@ -1394,6 +1411,20 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
     // Record fault detection timing for metrics
     const_cast<SensorInterface*>(this)->performance_metrics_.fault_detection_latency_ms = fault_detection_ms;
     const_cast<SensorInterface*>(this)->fault_detection_times_.push_back(fault_detection_end);
+    if (airspeed_accuracy_measurement_available || position_accuracy_measurement_available) {
+        auto& metrics = const_cast<SensorInterface*>(this)->performance_metrics_;
+        if (airspeed_accuracy_measurement_available) {
+            metrics.max_airspeed_error_knots = std::max(metrics.max_airspeed_error_knots,
+                                                         max_airspeed_error_knots);
+            metrics.airspeed_accuracy_measurement_available = true;
+        }
+        if (position_accuracy_measurement_available) {
+            metrics.max_position_error_m = std::max(metrics.max_position_error_m,
+                                                    max_position_error_m);
+            metrics.position_accuracy_measurement_available = true;
+        }
+        metrics.accuracy_measurement_available = true;
+    }
     
     // Update accuracy compliance status
     const_cast<SensorInterface*>(this)->performance_metrics_.accuracy_compliance = accuracy_ok;

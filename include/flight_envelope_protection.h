@@ -12,10 +12,12 @@
 #include <chrono>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -196,6 +198,18 @@ public:
      * @return Vector of envelope limits
      */
     virtual std::vector<EnvelopeLimit> getLimits() const = 0;
+
+    virtual std::pair<size_t, size_t> getTimingComplianceStats() const {
+        return {0, 0};
+    }
+
+    virtual double getLastResponseTimeMs() const {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    virtual double getLastAoAControlErrorDegrees() const {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
     
     /**
      * @brief Get the protection status for a specific limit type
@@ -414,7 +428,11 @@ public:
      * @brief Get timing compliance statistics
      * @return Pair of (violations, total_interventions)
      */
-    std::pair<size_t, size_t> getTimingComplianceStats() const;
+    std::pair<size_t, size_t> getTimingComplianceStats() const override;
+
+    double getLastResponseTimeMs() const override;
+
+    double getLastAoAControlErrorDegrees() const override;
 
     /**
      * @brief Get optimal recovery trajectory from current state
@@ -858,6 +876,8 @@ private:
     // Timing measurements for certification
     std::chrono::steady_clock::time_point last_update_time_;
     uint32_t max_response_time_ms_;
+    std::atomic<double> last_response_time_ms_;
+    std::atomic<double> last_aoa_control_error_deg_;
     
     // DO-178C Section 4.2 compliance tracking
     std::atomic<size_t> timing_violations_;

@@ -340,8 +340,12 @@ TEST_F(FEPPerformanceValidationTest, TimingConsistencyAndDeterminism) {
     commands.rudder = 0.0;
     
     const int NUM_CONSISTENCY_TESTS = 100;
-    constexpr int CALLS_PER_SAMPLE = 5000;
+    constexpr int CALLS_PER_SAMPLE = 20000;
     std::vector<double> timing_samples;
+
+    for (int call = 0; call < CALLS_PER_SAMPLE; ++call) {
+        fep_->protectCommands(commands);
+    }
     
     for (int i = 0; i < NUM_CONSISTENCY_TESTS; i++) {
         auto start_time = std::chrono::high_resolution_clock::now();
