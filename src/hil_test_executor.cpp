@@ -67,96 +67,102 @@ HILTestExecutor::ExecutionStatistics
 HILTestExecutor::executeTest(HILTestFramework* test_framework,
                              const HILTestScenario& scenario) {
     ExecutionStatistics stats;
-    
-    // Setup real-time environment
+
+    stats.test_case_id = scenario.test_case_id.empty() ? scenario.name : scenario.test_case_id;
+    stats.requirement_ids = scenario.requirement_ids;
+
+    if (!test_framework) {
+        stats.failed_cycles = 1;
+        stats.hil_results.test_case_id = stats.test_case_id;
+        stats.hil_results.test_name = scenario.name;
+        stats.hil_results.requirement_ids = scenario.requirement_ids;
+        stats.hil_results.error_messages.push_back("HIL test framework is null");
+        stats.test_passed = false;
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        current_stats_ = stats;
+        return stats;
+    }
+
+    if (!std::isfinite(scenario.config.update_frequency_hz) ||
+        scenario.config.update_frequency_hz <= 0.0 ||
+        !std::isfinite(scenario.config.max_test_duration_sec) ||
+        scenario.config.max_test_duration_sec <= 0.0) {
+        stats.failed_cycles = 1;
+        stats.hil_results.test_case_id = stats.test_case_id;
+        stats.hil_results.test_name = scenario.name;
+        stats.hil_results.requirement_ids = scenario.requirement_ids;
+        stats.hil_results.error_messages.push_back("Invalid HIL timing configuration");
+        stats.test_passed = false;
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        current_stats_ = stats;
+        return stats;
+    }
+
     if (!setupRealTimeEnvironment()) {
         std::cerr << "Warning: Real-time setup incomplete" << std::endl;
     }
-    
-    // Initialize hardware interfaces
+
     if (!initializeHardwareInterfaces()) {
         std::cerr << "Warning: Hardware interface initialization incomplete" << std::endl;
     }
-    
-    auto start_time = std::chrono::high_resolution_clock::now();
-    
-    // Configure test framework
-    test_framework->initialize(scenario.config);
-    
-    // Setup test scenario
-    if (scenario.setup_function) {
-        scenario.setup_function();
-    }
-    
-    // Main execution loop
-    bool test_complete = false;
-    while (!test_complete) {
-        auto cycle_start = std::chrono::high_resolution_clock::now();
-        
-        // Execute test cycle with WCET monitoring
-        {
-            WCETProfiler cycle_profiler("HILTestCycle");
-            
-            // Run the test framework cycle
-            test_framework->executeSystemCycle();
-            
-            // Check completion criteria
-            if (scenario.completion_criteria) {
-                test_complete = scenario.completion_criteria();
-            }
-            
-            stats.total_cycles_executed++;
-            stats.successful_cycles++;
-        }
-        
-        auto cycle_end = std::chrono::high_resolution_clock::now();
-        double cycle_time_ms = std::chrono::duration<double, std::milli>(
-            cycle_end - cycle_start).count();
-        
-        // Update statistics
-        updateStatistics(cycle_time_ms);
-        
-        // Record CPU and memory statistics
-        if (stats.total_cycles_executed % 100 == 0) {
-            recordCPUStatistics();
-            recordMemoryStatistics();
-        }
-        
-        // Check for timeout
-        auto elapsed = std::chrono::duration<double>(
-            cycle_end - start_time).count();
-        if (elapsed > scenario.config.max_test_duration_sec) {
-            test_complete = true;
-        }
-        
-        // Maintain target frequency
-        double target_period_ms = 1000.0 / scenario.config.update_frequency_hz;
-        if (cycle_time_ms < target_period_ms) {
-            std::this_thread::sleep_for(
-                std::chrono::microseconds(
-                    static_cast<int>((target_period_ms - cycle_time_ms) * 1000)));
-        }
-    }
-    
-    auto end_time = std::chrono::high_resolution_clock::now();
-    stats.total_execution_time = end_time - start_time;
-    
-    // Run validation
-    if (scenario.validation_function) {
-        HILTestResults test_results;
-        scenario.validation_function(test_results);
-    }
-    
-    // Copy statistics
+
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
-        stats = current_stats_;
+        current_stats_ = ExecutionStatistics{};
+        current_stats_.test_case_id = stats.test_case_id;
+        current_stats_.requirement_ids = stats.requirement_ids;
     }
-    
-    // Shutdown
+
+    const auto start_time = std::chrono::high_resolution_clock::now();
+    HILTestResults hil_results;
+    try {
+        hil_results = test_framework->runScenario(scenario);
+    } catch (const std::exception& error) {
+        hil_results.test_case_id = stats.test_case_id;
+        hil_results.test_name = scenario.name;
+        hil_results.requirement_ids = scenario.requirement_ids;
+        hil_results.error_messages.push_back(
+            std::string("HIL scenario execution failed: ") + error.what());
+        hil_results.test_passed = false;
+    } catch (...) {
+        hil_results.test_case_id = stats.test_case_id;
+        hil_results.test_name = scenario.name;
+        hil_results.requirement_ids = scenario.requirement_ids;
+        hil_results.error_messages.push_back("HIL scenario execution failed with an unknown error");
+        hil_results.test_passed = false;
+    }
+    const auto end_time = std::chrono::high_resolution_clock::now();
+
+    stats.test_case_id = hil_results.test_case_id.empty()
+        ? stats.test_case_id
+        : hil_results.test_case_id;
+    stats.requirement_ids = hil_results.requirement_ids.empty()
+        ? scenario.requirement_ids
+        : hil_results.requirement_ids;
+    stats.hil_results = hil_results;
+    stats.test_passed = hil_results.test_passed;
+    stats.total_cycles_executed = hil_results.total_cycles;
+    stats.failed_cycles = hil_results.failed_cycles;
+    stats.successful_cycles = std::max(0, stats.total_cycles_executed - stats.failed_cycles);
+    stats.min_cycle_time_ms = hil_results.total_cycles > 0
+        ? hil_results.min_loop_latency_ms
+        : 0.0;
+    stats.max_cycle_time_ms = hil_results.max_loop_latency_ms;
+    stats.mean_cycle_time_ms = hil_results.avg_loop_latency_ms;
+    stats.jitter_ms = stats.max_cycle_time_ms >= stats.min_cycle_time_ms
+        ? stats.max_cycle_time_ms - stats.min_cycle_time_ms
+        : 0.0;
+    stats.cpu_utilization_percent = hil_results.max_cpu_utilization_percent;
+    stats.total_execution_time = end_time - start_time;
+
     test_framework->shutdown();
     shutdownHardwareInterfaces();
-    
+
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        current_stats_ = stats;
+    }
+
     return stats;
 }
 
@@ -300,11 +306,12 @@ bool HILTestExecutor::lockMemory(size_t size_mb) {
 // Statistics update
 void HILTestExecutor::updateStatistics(double cycle_time_ms) {
     std::lock_guard<std::mutex> lock(stats_mutex_);
-    
+
+    current_stats_.total_cycles_executed++;
+    current_stats_.successful_cycles++;
     current_stats_.min_cycle_time_ms = std::min(current_stats_.min_cycle_time_ms, cycle_time_ms);
     current_stats_.max_cycle_time_ms = std::max(current_stats_.max_cycle_time_ms, cycle_time_ms);
-    
-    // Update mean and standard deviation
+
     double n = current_stats_.total_cycles_executed;
     double delta = cycle_time_ms - current_stats_.mean_cycle_time_ms;
     current_stats_.mean_cycle_time_ms += delta / n;
@@ -326,12 +333,15 @@ HILTestExecutor::ExecutionStatistics HILTestExecutor::getCurrentStatistics() con
 // HIL Certification Scenario Builder implementations
 HILTestScenario HILCertificationScenarioBuilder::buildFCCLatencyScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_FCC_03_EXECUTOR";
     scenario.name = "FCC_Latency_Validation";
     scenario.description = "Validate FCC execution time meets 20ms requirement";
+    scenario.requirement_ids = {"VR-FCC-03", "PR-FCC-01", "CR-PT-03"};
     
     scenario.config.update_frequency_hz = 50.0; // 20ms period
     scenario.config.max_test_duration_sec = 60.0;
     scenario.config.enable_timing_validation = true;
+    scenario.config.max_loop_latency_ms = 20.0;
     scenario.config.max_fcc_execution_time_ms = 20.0;
     
     scenario.setup_function = []() {
@@ -345,7 +355,9 @@ HILTestScenario HILCertificationScenarioBuilder::buildFCCLatencyScenario() {
     
     scenario.validation_function = [](HILTestResults& results) {
         // Check FCC timing requirements
-        results.test_passed = results.max_fcc_execution_time_ms < 20.0 &&
+        results.test_passed = results.total_cycles > 0 &&
+                             results.fcc_samples > 0 &&
+                             results.max_fcc_execution_time_ms < 20.0 &&
                              results.fcc_timing_violations == 0;
     };
     
@@ -354,8 +366,10 @@ HILTestScenario HILCertificationScenarioBuilder::buildFCCLatencyScenario() {
 
 HILTestScenario HILCertificationScenarioBuilder::buildSensorFaultScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_SIF_01_EXECUTOR";
     scenario.name = "Sensor_Fault_Detection";
     scenario.description = "Validate sensor fault detection within 200ms";
+    scenario.requirement_ids = {"VR-SIF-01", "PR-SIF-05", "SR-SIF-06"};
     
     scenario.config.update_frequency_hz = 50.0;
     scenario.config.max_test_duration_sec = 120.0;
@@ -376,7 +390,9 @@ HILTestScenario HILCertificationScenarioBuilder::buildSensorFaultScenario() {
     };
     
     scenario.validation_function = [](HILTestResults& results) {
-        results.test_passed = results.sensor_faults_detected == results.sensor_faults_injected &&
+        results.test_passed = results.sensor_faults_injected > 0 &&
+                             results.sensor_faults_detected == results.sensor_faults_injected &&
+                             results.fault_detection_time_ms > 0.0 &&
                              results.fault_detection_time_ms < 200.0;
     };
     
@@ -385,8 +401,10 @@ HILTestScenario HILCertificationScenarioBuilder::buildSensorFaultScenario() {
 
 HILTestScenario HILCertificationScenarioBuilder::buildEnvelopeProtectionScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_FEP_01_EXECUTOR";
     scenario.name = "Flight_Envelope_Protection";
     scenario.description = "Validate FEP response within 200ms of envelope exceedance";
+    scenario.requirement_ids = {"VR-FEP-01", "PR-FEP-01", "FR-FEP-05"};
     
     scenario.config.update_frequency_hz = 50.0;
     scenario.config.max_test_duration_sec = 90.0;
@@ -403,6 +421,7 @@ HILTestScenario HILCertificationScenarioBuilder::buildEnvelopeProtectionScenario
     
     scenario.validation_function = [](HILTestResults& results) {
         results.test_passed = results.envelope_protection_triggered &&
+                             results.max_fep_response_time_ms > 0.0 &&
                              results.max_fep_response_time_ms < 200.0 &&
                              results.safety_intervention_count > 0;
     };
@@ -412,8 +431,10 @@ HILTestScenario HILCertificationScenarioBuilder::buildEnvelopeProtectionScenario
 
 HILTestScenario HILCertificationScenarioBuilder::buildStallProtectionScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_SP_01_EXECUTOR";
     scenario.name = "Stall_Protection_Timing";
     scenario.description = "Validate stall protection activation timing";
+    scenario.requirement_ids = {"VR-SP-01", "PR-SP-03", "PR-SP-04"};
     
     scenario.config.update_frequency_hz = 50.0;
     scenario.config.max_test_duration_sec = 60.0;
@@ -430,16 +451,56 @@ HILTestScenario HILCertificationScenarioBuilder::buildStallProtectionScenario() 
     
     scenario.validation_function = [](HILTestResults& results) {
         results.test_passed = results.stall_protection_triggered &&
+                             results.max_sps_response_time_ms > 0.0 &&
                              results.max_sps_response_time_ms < 1000.0;
     };
     
     return scenario;
 }
 
+HILTestScenario HILCertificationScenarioBuilder::buildModeTransitionScenario() {
+    HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_AFDM_02_EXECUTOR";
+    scenario.name = "Mode_Transition_Validation";
+    scenario.description = "Validate mode transition and pilot override timing";
+    scenario.requirement_ids = {"VR-AFDM-02", "VR-AFDM-03", "PR-AFDM-01", "PR-AFDM-05"};
+
+    scenario.config.update_frequency_hz = 50.0;
+    scenario.config.max_test_duration_sec = 60.0;
+    scenario.config.max_mode_transition_time_ms = 1000.0;
+    scenario.config.max_pilot_override_response_ms = 100.0;
+
+    scenario.setup_function = []() {
+        setupNominalFlightConditions();
+    };
+
+    scenario.completion_criteria = []() {
+        return false;
+    };
+
+    scenario.validation_function = [](HILTestResults& results) {
+        const bool transition_measured = results.max_mode_transition_time_ms > 0.0;
+        const bool override_measured = results.pilot_override_response_time_ms > 0.0;
+        results.test_passed = transition_measured && override_measured &&
+            results.max_mode_transition_time_ms <= 1000.0 &&
+            results.pilot_override_response_time_ms <= 100.0;
+        if (!transition_measured) {
+            results.error_messages.push_back("Mode transition timing was not measured");
+        }
+        if (!override_measured) {
+            results.error_messages.push_back("Pilot override timing was not measured");
+        }
+    };
+
+    return scenario;
+}
+
 HILTestScenario HILCertificationScenarioBuilder::buildCPUUtilizationScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_PR_FCC_05_EXECUTOR";
     scenario.name = "CPU_Utilization_Validation";
     scenario.description = "Validate CPU utilization remains below 70%";
+    scenario.requirement_ids = {"PR-FCC-05", "CR-PT-03"};
     
     scenario.config.update_frequency_hz = 50.0;
     scenario.config.max_test_duration_sec = 300.0; // 5 minute stress test
@@ -452,7 +513,9 @@ HILTestScenario HILCertificationScenarioBuilder::buildCPUUtilizationScenario() {
     };
     
     scenario.validation_function = [](HILTestResults& results) {
-        results.test_passed = results.max_cpu_utilization_percent < 70.0 &&
+        results.test_passed = results.total_cycles > 0 &&
+                             results.max_cpu_utilization_percent > 0.0 &&
+                             results.max_cpu_utilization_percent < 70.0 &&
                              results.cpu_utilization_violations == 0;
     };
     
@@ -470,11 +533,26 @@ std::vector<HILTestScenario> HILCertificationScenarioBuilder::buildCertification
     };
 }
 
+void HILCertificationScenarioBuilder::setupNominalFlightConditions() {
+}
+
+void HILCertificationScenarioBuilder::setupCriticalFlightConditions() {
+}
+
+void HILCertificationScenarioBuilder::injectSensorFaults() {
+}
+
+void HILCertificationScenarioBuilder::triggerEnvelopeExceedance() {
+}
+
+void HILCertificationScenarioBuilder::triggerStallCondition() {
+}
+
 // HIL Performance Analyzer implementations
 bool HILPerformanceAnalyzer::validateCertificationRequirements(
     const HILTestExecutor::ExecutionStatistics& stats) {
-    
-    // Check timing requirements
+    if (!stats.test_passed || stats.total_cycles_executed <= 0) return false;
+
     if (stats.max_cycle_time_ms > 20.0) return false;  // FCC 20ms requirement
     
     // Check CPU utilization

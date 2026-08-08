@@ -8,6 +8,8 @@
 #include <thread>
 #include <atomic>
 #include <map>
+#include <limits>
+#include <mutex>
 #include "hil_test_framework.h"
 #include "wcet_analysis_tools.h"
 #include "certification.h"
@@ -98,6 +100,11 @@ public:
         int successful_cycles = 0;
         int failed_cycles = 0;
         std::chrono::duration<double> total_execution_time;
+
+        bool test_passed = false;
+        std::string test_case_id;
+        std::vector<std::string> requirement_ids;
+        HILTestResults hil_results;
     };
 
 public:

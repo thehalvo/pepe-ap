@@ -37,6 +37,11 @@ struct HILTestConfig {
     bool enable_logging = true;                 // Enable data logging
     std::string log_directory = "hil_logs";    // Log directory
     std::string test_name = "hil_test";        // Test name prefix
+
+    bool enable_result_reporting = true;
+    std::string result_directory = "hil_certification_results";
+    std::string software_version = "unversioned";
+    std::string hardware_configuration = "host";
     
     // Performance monitoring
     bool enable_timing_validation = true;      // Enable timing requirement validation
@@ -72,15 +77,20 @@ struct HILTestConfig {
 struct HILTestResults {
     // Test execution metrics
     bool test_passed = false;
+    std::string test_case_id;
+    std::string test_name;
+    std::vector<std::string> requirement_ids;
     double actual_duration_sec = 0.0;
     int total_cycles = 0;
     int failed_cycles = 0;
     
     // Timing metrics
+    double min_loop_latency_ms = 0.0;
     double max_loop_latency_ms = 0.0;
     double avg_loop_latency_ms = 0.0;
     double max_fcc_execution_time_ms = 0.0;
     double avg_fcc_execution_time_ms = 0.0;
+    int fcc_samples = 0;
     
     // Extended timing metrics per requirements
     double max_sensor_pipeline_latency_ms = 0.0;
@@ -100,6 +110,7 @@ struct HILTestResults {
     double avg_cpu_utilization_percent = 0.0;
     
     // Detailed timing violation counts
+    int loop_timing_violations = 0;
     int fcc_timing_violations = 0;
     int sensor_timing_violations = 0;
     int fep_timing_violations = 0;
@@ -119,6 +130,15 @@ struct HILTestResults {
     int actuator_faults_injected = 0;
     int actuator_faults_detected = 0;
     double fault_detection_time_ms = 0.0;
+
+    int channel_failovers_injected = 0;
+    int channel_failovers_successful = 0;
+    double max_failover_transient_deg = 0.0;
+
+    int functional_modes_tested = 0;
+    int functional_modes_passed = 0;
+    bool normal_operation_validated = false;
+    bool fault_operation_validated = false;
     
     // Safety metrics
     bool envelope_protection_triggered = false;
@@ -135,8 +155,10 @@ struct HILTestResults {
  * @brief HIL test scenario definition
  */
 struct HILTestScenario {
+    std::string test_case_id;
     std::string name;
     std::string description;
+    std::vector<std::string> requirement_ids;
     std::function<void()> setup_function;
     std::function<bool()> completion_criteria;
     std::function<void(HILTestResults&)> validation_function;
@@ -350,6 +372,14 @@ private:
     void injectRandomFaults();
     void monitorCPUUtilization();
     void logCycleData(double timestamp);
+
+    bool recordResult(
+        const HILTestConfig& config,
+        const std::string& test_case_id,
+        const std::string& test_name,
+        const std::string& description,
+        const std::vector<std::string>& requirement_ids,
+        HILTestResults& results);
     
     // Timing measurement helpers
     template<typename Func>

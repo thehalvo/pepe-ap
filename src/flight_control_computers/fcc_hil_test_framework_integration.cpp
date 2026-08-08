@@ -1,4 +1,5 @@
 #include "fcc_hil_test_framework_integration.h"
+#include "hil_test_result_reporting.h"
 #include <algorithm>
 #include <cmath>
 #include <ctime>
@@ -197,19 +198,70 @@ FCCHILTestResults FCCHILTestFrameworkIntegration::runChannelFailoverTests() {
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
 
-    // Calculate averages
-    results.failover_metrics.avg_transient_duration_ms =
-        std::accumulate(results.failover_metrics.transient_analyses.begin(),
-                       results.failover_metrics.transient_analyses.end(), 0.0,
-                       [](double sum, const TransientAnalysisResult& r) {
-                           return sum + r.settling_time_ms;
-                       }) / results.failover_metrics.transient_analyses.size();
+    if (!results.failover_metrics.transient_analyses.empty()) {
+        results.failover_metrics.avg_transient_duration_ms =
+            std::accumulate(results.failover_metrics.transient_analyses.begin(),
+                           results.failover_metrics.transient_analyses.end(), 0.0,
+                           [](double sum, const TransientAnalysisResult& r) {
+                               return sum + r.settling_time_ms;
+                           }) / results.failover_metrics.transient_analyses.size();
+    } else {
+        results.error_messages.push_back("No channel failover sequences were executed");
+    }
 
     results.failover_metrics.all_failovers_successful =
         results.failover_metrics.successful_failovers == results.failover_metrics.total_failovers_tested;
 
-    results.test_passed = results.failover_metrics.all_failovers_successful &&
+    results.test_passed = results.failover_metrics.total_failovers_tested > 0 &&
+                         results.failover_metrics.all_failovers_successful &&
                          results.failover_metrics.max_transient_duration_ms <= config_.max_failover_transient_time_ms;
+
+    results.test_case_id = "HIL_VR_FCC_04_FCC_INTEGRATION";
+    results.test_name = "FCC Channel Failover Test";
+    results.requirement_ids = {"VR-FCC-04", "SR-FCC-05", "SR-FCC-06", "SR-FCC-07"};
+    results.channel_failovers_injected =
+        static_cast<int>(results.failover_metrics.total_failovers_tested);
+    results.channel_failovers_successful =
+        static_cast<int>(results.failover_metrics.successful_failovers);
+    results.max_failover_transient_deg =
+        results.failover_metrics.max_control_surface_deviation_deg;
+    results.fault_operation_validated = results.channel_failovers_injected > 0;
+
+    if (config_.enable_result_reporting) {
+        ap::test::HILResultReportingConfig reporting_config;
+        reporting_config.output_directory = config_.result_directory;
+        reporting_config.software_version = config_.software_version;
+        reporting_config.hardware_configuration = config_.hardware_configuration;
+
+        ap::test::HILTestResultReporter reporter;
+        const auto ended_at = std::chrono::system_clock::now();
+        const auto duration = std::chrono::duration<double>(
+            results.actual_duration_sec > 0.0 ? results.actual_duration_sec : 0.0);
+        const auto started_at = ended_at -
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(duration);
+
+        ap::test::HILTestResultRecord record;
+        record.run_id = "";
+        record.test_case_id = results.test_case_id;
+        record.test_name = results.test_name;
+        record.description = "Validate FCC channel failover transient behavior";
+        record.requirement_ids = results.requirement_ids;
+        record.results = static_cast<const ap::test::HILTestResults&>(results);
+        record.started_at = started_at;
+        record.ended_at = ended_at;
+        record.software_version = config_.software_version;
+        record.hardware_configuration = config_.hardware_configuration;
+        record.max_fcc_execution_time_ms = config_.max_fcc_execution_time_ms;
+        record.max_loop_latency_ms = config_.max_loop_latency_ms;
+        record.max_sensor_pipeline_latency_ms = config_.max_sensor_pipeline_latency_ms;
+        record.max_fep_response_time_ms = config_.max_fep_response_time_ms;
+        record.max_fault_detection_time_ms = config_.max_fault_detection_time_ms;
+
+        if (!reporter.initialize(reporting_config) || !reporter.record(record)) {
+            results.test_passed = false;
+            results.error_messages.push_back("Unable to write FCC failover result evidence");
+        }
+    }
 
     test_history_.push_back(results);
     return results;

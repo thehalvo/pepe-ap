@@ -12,11 +12,14 @@ namespace test {
 
 HILTestScenario HILTestFramework::createFCCLatencyScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_FCC_03_001";
     scenario.name = "FCC Latency Test";
     scenario.description = "Validate FCC execution time meets DO-178C DAL A/B requirements (< 20ms)";
+    scenario.requirement_ids = {"VR-FCC-03", "PR-FCC-01", "CR-PT-03"};
     scenario.config = HILTestUtils::createStandardTestConfig();
     scenario.config.test_name = "fcc_latency_test";
     scenario.config.max_test_duration_sec = 30.0;
+    scenario.config.max_loop_latency_ms = 20.0;
     
     scenario.setup_function = [this]() {
         // Configure for normal flight conditions
@@ -67,8 +70,10 @@ HILTestScenario HILTestFramework::createFCCLatencyScenario() {
 
 HILTestScenario HILTestFramework::createSensorFaultDetectionScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_SIF_01_001";
     scenario.name = "Sensor Fault Detection Test";
     scenario.description = "Validate sensor fault detection within 200ms requirement (FCC-1.3.3)";
+    scenario.requirement_ids = {"VR-SIF-01", "PR-SIF-05", "SR-SIF-06", "SR-SIF-07"};
     scenario.config = HILTestUtils::createFaultInjectionTestConfig();
     scenario.config.test_name = "sensor_fault_detection_test";
     scenario.config.max_test_duration_sec = 30.0;
@@ -109,8 +114,12 @@ HILTestScenario HILTestFramework::createSensorFaultDetectionScenario() {
     };
     
     scenario.completion_criteria = [state]() {
-        // Test completes after fault injection and some time for detection
-        return state->fault_injected.load(); // Will continue for remaining duration after fault
+        if (!state->fault_injected.load()) {
+            return false;
+        }
+        const auto elapsed = std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - state->fault_injection_time);
+        return elapsed.count() >= 0.25;
     };
     
     scenario.validation_function = [state](HILTestResults& results) {
@@ -124,17 +133,15 @@ HILTestScenario HILTestFramework::createSensorFaultDetectionScenario() {
             return;
         }
         
-        // For now, assume fault detection time is recorded during execution
-        // In a real implementation, this would check actual detection timing
-        if (results.fault_detection_time_ms > 200.0) {
+        const bool fault_exercised = results.sensor_faults_injected > 0;
+        const bool all_faults_detected =
+            results.sensor_faults_detected == results.sensor_faults_injected;
+        const bool detection_timed = results.fault_detection_time_ms > 0.0 &&
+                                     results.fault_detection_time_ms <= 200.0;
+        if (!fault_exercised || !all_faults_detected || !detection_timed) {
             results.test_passed = false;
-            results.error_messages.push_back(
-                "Sensor fault detection exceeded 200ms requirement: " + 
-                std::to_string(results.fault_detection_time_ms) + "ms");
+            results.error_messages.push_back("Sensor fault detection evidence was incomplete");
         }
-        
-        results.sensor_faults_injected = 1;
-        results.sensor_faults_detected = 1; // Assume detection for this test
     };
     
     return scenario;
@@ -142,8 +149,10 @@ HILTestScenario HILTestFramework::createSensorFaultDetectionScenario() {
 
 HILTestScenario HILTestFramework::createEnvelopeProtectionScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_FEP_01_001";
     scenario.name = "Flight Envelope Protection Test";
     scenario.description = "Validate FEP intervention timing (< 200ms) during overspeed and approach-to-stall";
+    scenario.requirement_ids = {"VR-FEP-01", "PR-FEP-01", "FR-FEP-05"};
     scenario.config = HILTestUtils::createStandardTestConfig();
     scenario.config.test_name = "envelope_protection_test";
     scenario.config.max_test_duration_sec = 45.0;
@@ -238,11 +247,12 @@ HILTestScenario HILTestFramework::createEnvelopeProtectionScenario() {
         }
         
         // Validate response timing (< 200ms requirement)
-        if (results.safety_response_time_ms > 200.0) {
+        if (results.max_fep_response_time_ms <= 0.0 ||
+            results.max_fep_response_time_ms > 200.0) {
             results.test_passed = false;
             results.error_messages.push_back(
                 "Envelope protection response exceeded 200ms requirement: " + 
-                std::to_string(results.safety_response_time_ms) + "ms");
+                std::to_string(results.max_fep_response_time_ms) + "ms");
         }
         
         // Validate intervention count
@@ -256,8 +266,10 @@ HILTestScenario HILTestFramework::createEnvelopeProtectionScenario() {
 
 HILTestScenario HILTestFramework::createStallProtectionScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_SP_01_001";
     scenario.name = "Stall Protection Test";
     scenario.description = "Validate stick shaker warning (3s minimum) and pusher activation timing";
+    scenario.requirement_ids = {"VR-SP-01", "PR-SP-01", "PR-SP-03"};
     scenario.config = HILTestUtils::createStandardTestConfig();
     scenario.config.test_name = "stall_protection_test";
     scenario.config.max_test_duration_sec = 30.0;
@@ -378,8 +390,10 @@ HILTestScenario HILTestFramework::createStallProtectionScenario() {
 
 HILTestScenario HILTestFramework::createModeTransitionScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_VR_AFDM_02_001";
     scenario.name = "Mode Transition Test";
     scenario.description = "Validate autopilot mode transitions within 1 second and pilot override < 100ms";
+    scenario.requirement_ids = {"VR-AFDM-02", "VR-AFDM-03", "PR-AFDM-01", "PR-AFDM-05"};
     scenario.config = HILTestUtils::createStandardTestConfig();
     scenario.config.test_name = "mode_transition_test";
     scenario.config.max_test_duration_sec = 30.0;
@@ -535,8 +549,12 @@ HILTestScenario HILTestFramework::createModeTransitionScenario() {
 
 HILTestScenario HILTestFramework::createCertificationScenario() {
     HILTestScenario scenario;
+    scenario.test_case_id = "HIL_CERTIFICATION_001";
     scenario.name = "DO-178C Certification Test";
     scenario.description = "Comprehensive test covering all DO-178C DAL A/B requirements";
+    scenario.requirement_ids = {
+        "VR-FCC-01", "VR-FCC-03", "VR-FCC-04", "VR-FEP-01", "VR-SIF-01"
+    };
     scenario.config = HILTestUtils::createCertificationTestConfig();
     scenario.config.test_name = "certification_test";
     scenario.config.max_test_duration_sec = 300.0; // 5 minutes
@@ -671,11 +689,17 @@ HILTestScenario HILTestFramework::createCertificationScenario() {
         }
         
         // 3. Fault Detection Requirements
-        if (results.sensor_faults_detected >= results.sensor_faults_injected * 0.8) { // 80% detection rate
+        if (results.sensor_faults_injected > 0 &&
+            results.sensor_faults_detected == results.sensor_faults_injected &&
+            results.fault_detection_time_ms > 0.0 &&
+            results.fault_detection_time_ms <= 200.0) {
             metrics->fault_detection_validated = true;
+            results.fault_operation_validated = true;
         } else {
             results.error_messages.push_back("Fault detection rate insufficient");
         }
+
+        results.normal_operation_validated = results.total_cycles > 0;
         
         // 4. Safety Requirements
         if (!results.envelope_protection_triggered && !results.stall_protection_triggered) {

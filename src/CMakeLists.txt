@@ -63,6 +63,7 @@ add_library(autopilot_system STATIC
     hil_certification_reports.cpp
     hil_hardware_interfaces.cpp
     hil_test_executor.cpp
+    hil_test_result_reporting.cpp
     # WCET analysis tools
     wcet_analysis_tools.cpp
     wcet_tool_integration.cpp

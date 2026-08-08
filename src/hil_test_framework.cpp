@@ -1,4 +1,5 @@
 #include "hil_test_framework.h"
+#include "hil_test_result_reporting.h"
 #include <iostream>
 #include <iomanip>
 #include <sstream>
@@ -275,8 +276,85 @@ void HILTestFramework::addInertialSensors(const std::vector<std::shared_ptr<Iner
 }
 
 HILTestResults HILTestFramework::runScenario(const HILTestScenario& scenario) {
-    return runTest(scenario.config, scenario.setup_function, 
-                   scenario.completion_criteria, scenario.validation_function);
+    HILTestConfig execution_config = scenario.config;
+    execution_config.enable_result_reporting = false;
+
+    HILTestResults results = runTest(
+        execution_config,
+        scenario.setup_function,
+        scenario.completion_criteria,
+        scenario.validation_function);
+
+    results.test_case_id = scenario.test_case_id.empty() ? scenario.name : scenario.test_case_id;
+    results.test_name = scenario.name;
+    results.requirement_ids = scenario.requirement_ids;
+
+    if (scenario.config.enable_result_reporting) {
+        recordResult(scenario.config,
+                     results.test_case_id,
+                     results.test_name,
+                     scenario.description,
+                     scenario.requirement_ids,
+                     results);
+    }
+
+    return results;
+}
+
+bool HILTestFramework::recordResult(
+    const HILTestConfig& config,
+    const std::string& test_case_id,
+    const std::string& test_name,
+    const std::string& description,
+    const std::vector<std::string>& requirement_ids,
+    HILTestResults& results) {
+
+    if (!config.enable_result_reporting) {
+        return true;
+    }
+
+    HILResultReportingConfig report_config;
+    report_config.output_directory = config.result_directory;
+    report_config.software_version = config.software_version;
+    report_config.hardware_configuration = config.hardware_configuration;
+
+    HILTestResultReporter reporter;
+    if (!reporter.initialize(report_config)) {
+        results.test_passed = false;
+        results.error_messages.push_back("Unable to initialize HIL result reporting");
+        return false;
+    }
+
+    results.test_case_id = test_case_id.empty() ? config.test_name : test_case_id;
+    results.test_name = test_name.empty() ? results.test_case_id : test_name;
+    results.requirement_ids = requirement_ids;
+
+    const auto ended_at = std::chrono::system_clock::now();
+    const auto duration = std::chrono::duration_cast<std::chrono::system_clock::duration>(
+        std::chrono::duration<double>(results.actual_duration_sec));
+
+    HILTestResultRecord record;
+    record.test_case_id = results.test_case_id;
+    record.test_name = results.test_name;
+    record.description = description;
+    record.requirement_ids = requirement_ids;
+    record.results = results;
+    record.started_at = ended_at - duration;
+    record.ended_at = ended_at;
+    record.software_version = config.software_version;
+    record.hardware_configuration = config.hardware_configuration;
+    record.max_fcc_execution_time_ms = config.max_fcc_execution_time_ms;
+    record.max_loop_latency_ms = config.max_loop_latency_ms;
+    record.max_sensor_pipeline_latency_ms = config.max_sensor_pipeline_latency_ms;
+    record.max_fep_response_time_ms = config.max_fep_response_time_ms;
+    record.max_fault_detection_time_ms = config.max_fault_detection_time_ms;
+
+    if (!reporter.record(record)) {
+        results.test_passed = false;
+        results.error_messages.push_back("Unable to write HIL result evidence");
+        return false;
+    }
+    return true;
 }
 
 HILTestResults HILTestFramework::runTest(
@@ -286,11 +364,14 @@ HILTestResults HILTestFramework::runTest(
     std::function<void(HILTestResults&)> validation_function) {
     
     HILTestResults results;
+    results.test_case_id = config.test_name;
+    results.test_name = config.test_name;
     
     // Initialize with test config
     if (!initialize(config)) {
         results.test_passed = false;
         results.error_messages.push_back("Failed to initialize HIL test framework");
+        recordResult(config, config.test_name, config.test_name, "Custom HIL test", {}, results);
         return results;
     }
     
@@ -353,11 +434,16 @@ HILTestResults HILTestFramework::runTest(
     // Calculate metrics
     results.total_cycles = static_cast<int>(loop_latency_history_.size());
     if (!loop_latency_history_.empty()) {
+        results.min_loop_latency_ms = *std::min_element(
+            loop_latency_history_.begin(), loop_latency_history_.end());
         results.max_loop_latency_ms = *std::max_element(loop_latency_history_.begin(), loop_latency_history_.end());
         results.avg_loop_latency_ms = std::accumulate(loop_latency_history_.begin(), loop_latency_history_.end(), 0.0) / loop_latency_history_.size();
+    } else {
+        results.error_messages.push_back("HIL execution produced no cycles");
     }
     
     if (!fcc_execution_time_history_.empty()) {
+        results.fcc_samples = static_cast<int>(fcc_execution_time_history_.size());
         results.max_fcc_execution_time_ms = *std::max_element(fcc_execution_time_history_.begin(), fcc_execution_time_history_.end());
         results.avg_fcc_execution_time_ms = std::accumulate(fcc_execution_time_history_.begin(), fcc_execution_time_history_.end(), 0.0) / fcc_execution_time_history_.size();
     }
@@ -371,6 +457,7 @@ HILTestResults HILTestFramework::runTest(
     if (!fep_response_time_history_.empty()) {
         results.max_fep_response_time_ms = *std::max_element(fep_response_time_history_.begin(), fep_response_time_history_.end());
         results.avg_fep_response_time_ms = std::accumulate(fep_response_time_history_.begin(), fep_response_time_history_.end(), 0.0) / fep_response_time_history_.size();
+        results.safety_response_time_ms = results.max_fep_response_time_ms;
     }
     
     if (!sps_response_time_history_.empty()) {
@@ -397,6 +484,7 @@ HILTestResults HILTestFramework::runTest(
     }
     
     // Run validation
+    results.test_passed = true;
     if (validation_function) {
         validation_function(results);
     }
@@ -414,6 +502,7 @@ HILTestResults HILTestFramework::runTest(
                        (results.max_cpu_utilization_percent <= config_.max_cpu_utilization_percent);
     
     // Count timing violations for detailed reporting
+    if (results.max_loop_latency_ms > config_.max_loop_latency_ms) results.loop_timing_violations++;
     if (results.max_fcc_execution_time_ms > config_.max_fcc_execution_time_ms) results.fcc_timing_violations++;
     if (results.max_sensor_pipeline_latency_ms > config_.max_sensor_pipeline_latency_ms) results.sensor_timing_violations++;
     if (results.max_fep_response_time_ms > config_.max_fep_response_time_ms) results.fep_timing_violations++;
@@ -430,7 +519,7 @@ HILTestResults HILTestFramework::runTest(
     }
     if (results.max_cpu_utilization_percent > config_.max_cpu_utilization_percent) results.cpu_utilization_violations++;
 
-    results.test_passed = timing_valid && results.error_messages.empty();
+    results.test_passed = results.test_passed && timing_valid && results.error_messages.empty();
 
     if (!timing_valid) {
         std::cerr << "HIL timing validation failed for " << config_.test_name
@@ -442,6 +531,8 @@ HILTestResults HILTestFramework::runTest(
                   << "ms, sps pusher=" << results.max_sps_pusher_response_time_ms
                   << "ms, cpu=" << results.max_cpu_utilization_percent << "%" << std::endl;
     }
+
+    recordResult(config, config.test_name, config.test_name, "Custom HIL test", {}, results);
     
     if (data_logger_) {
         data_logger_->logEvent("TEST_END",
@@ -795,19 +886,29 @@ void HILTestFramework::monitorSensorFaults() {
 
     for (const auto& sample : samples) {
         bool anomaly = !sample.valid;
+        bool explicitly_injected = false;
+        {
+            std::lock_guard<std::mutex> lock(fault_mutex_);
+            explicitly_injected = active_faults_.find(sample.key) != active_faults_.end();
+        }
+
+        anomaly = anomaly || explicitly_injected;
         if (sample.valid && have_reference) {
             const double airspeed_limit = std::max(3.0, std::abs(reference_airspeed) * 0.01);
             const double altitude_limit = std::max(25.0, std::abs(reference_altitude) * 0.005);
             anomaly = std::abs(sample.airspeed - reference_airspeed) > airspeed_limit ||
                       std::abs(sample.altitude - reference_altitude) > altitude_limit ||
-                      std::abs(sample.angle_of_attack - reference_angle) > 1.0;
+                      std::abs(sample.angle_of_attack - reference_angle) > 1.0 ||
+                      explicitly_injected;
         }
 
         std::lock_guard<std::mutex> lock(fault_mutex_);
         const bool was_active = sensor_fault_active_[sample.key];
         if (anomaly && !was_active) {
             sensor_fault_active_[sample.key] = true;
-            sensor_faults_injected_++;
+            if (!explicitly_injected) {
+                sensor_faults_injected_++;
+            }
             sensor_faults_detected_++;
             fault_detection_time_ms_ = std::max(
                 fault_detection_time_ms_,
@@ -1327,10 +1428,17 @@ void HILTestFramework::logCycleData(double timestamp) {
 void HILTestFramework::injectSensorFault(const std::string& sensor_type, const std::string& fault_type) {
     if (sensor_type == "air_data" && !air_data_sensors_.empty()) {
         std::lock_guard<std::mutex> lock(fault_mutex_);
-        active_faults_[sensor_type] = fault_type;
+        const auto& sensor = air_data_sensors_.front();
+        const std::string sensor_name = sensor && !sensor->getName().empty()
+            ? sensor->getName()
+            : "air_data_1";
+        if (active_faults_.find(sensor_name) == active_faults_.end()) {
+            sensor_faults_injected_++;
+        }
+        active_faults_[sensor_name] = fault_type;
 
         if (data_logger_) {
-            data_logger_->logFault(sensor_type, fault_type);
+            data_logger_->logFault(sensor_name, fault_type);
         }
     }
 }

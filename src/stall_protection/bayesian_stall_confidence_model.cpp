@@ -485,41 +485,25 @@ void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_se
 
     current_prediction_.margin_to_stall = computeCredibleInterval(margin_samples);
 
-    const double turbulence_standard_deviation = turbulence_noise;
-    double total_particle_weight = 0.0;
-    double warning_probability = 0.0;
-    double protection_probability = 0.0;
+    const double turbulence_variance = turbulence_noise * turbulence_noise;
+    const double margin_variance = std::max(0.0, current_state_.margin_variance) +
+                                   turbulence_variance;
+    const double margin_standard_deviation = std::sqrt(margin_variance);
 
-    for (const auto& particle : particles_) {
-        const double particle_weight = std::max(0.0, particle.weight);
-        const double margin = particle.stall_aoa - particle.aoa;
-        total_particle_weight += particle_weight;
-
-        if (turbulence_standard_deviation > 0.0) {
-            const double warning_z = (5.0 - margin) / turbulence_standard_deviation;
-            const double protection_z = (2.0 - margin) / turbulence_standard_deviation;
-            warning_probability += particle_weight *
-                                   0.5 * (1.0 + std::erf(warning_z / std::sqrt(2.0)));
-            protection_probability += particle_weight *
-                                      0.5 * (1.0 + std::erf(protection_z / std::sqrt(2.0)));
-        } else {
-            if (margin < 5.0) {
-                warning_probability += particle_weight;
-            }
-            if (margin < 2.0) {
-                protection_probability += particle_weight;
-            }
-        }
-    }
-
-    if (total_particle_weight > 0.0) {
-        current_prediction_.warning_activation_probability =
-            std::clamp(warning_probability / total_particle_weight, 0.0, 1.0);
-        current_prediction_.protection_activation_probability =
-            std::clamp(protection_probability / total_particle_weight, 0.0, 1.0);
+    if (margin_standard_deviation > 1.0e-9) {
+        const double warning_z = (5.0 - current_state_.margin_mean) /
+                                 margin_standard_deviation;
+        const double protection_z = (2.0 - current_state_.margin_mean) /
+                                    margin_standard_deviation;
+        current_prediction_.warning_activation_probability = std::clamp(
+            0.5 * (1.0 + std::erf(warning_z / std::sqrt(2.0))), 0.0, 1.0);
+        current_prediction_.protection_activation_probability = std::clamp(
+            0.5 * (1.0 + std::erf(protection_z / std::sqrt(2.0))), 0.0, 1.0);
     } else {
-        current_prediction_.warning_activation_probability = 0.0;
-        current_prediction_.protection_activation_probability = 0.0;
+        current_prediction_.warning_activation_probability =
+            current_state_.margin_mean < 5.0 ? 1.0 : 0.0;
+        current_prediction_.protection_activation_probability =
+            current_state_.margin_mean < 2.0 ? 1.0 : 0.0;
     }
 
     double ess = computeEffectiveSampleSize();

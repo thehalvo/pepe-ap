@@ -33,6 +33,20 @@ include_directories(
     ${EIGEN3_INCLUDE_DIR}
 )
 
+add_executable(test_hil_test_result_reporting
+    hil_test_result_reporting_test.cpp
+    ${CMAKE_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+)
+
+target_link_libraries(test_hil_test_result_reporting
+    PRIVATE
+    autopilot_system
+    GTest::gtest_main
+    pthread
+)
+
+add_test(NAME HILTestResultReportingTests COMMAND test_hil_test_result_reporting)
+
 # Add unit tests
 add_subdirectory(unit_tests)
 
