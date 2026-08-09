@@ -33,6 +33,22 @@ include_directories(
     ${EIGEN3_INCLUDE_DIR}
 )
 
+# Deterministic fault injection evidence execution
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(FAULT_INJECTION_EVIDENCE_DIR "${CMAKE_BINARY_DIR}/coverage_reports/fault_injection")
+add_test(
+    NAME FaultInjectionEvidence
+    COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/hardware_fault_injection_executor.py
+            --dry-run
+            --scenario all
+            --dal-level A
+            --output ${FAULT_INJECTION_EVIDENCE_DIR}
+)
+set_tests_properties(FaultInjectionEvidence PROPERTIES
+    TIMEOUT 60
+    LABELS "fault_injection;vr_fcc_04;vr_sif_01;certification"
+)
+
 add_executable(test_hil_test_result_reporting
     hil_test_result_reporting_test.cpp
     ${CMAKE_SOURCE_DIR}/test/aircraft_dynamics_model.cpp

@@ -22,6 +22,8 @@
 #include <iomanip>
 #include <algorithm>
 #include <numeric>
+#include <cmath>
+#include <cstring>
 
 namespace ap {
 namespace fault_injection {
@@ -70,7 +72,8 @@ bool JTAGDebuggerInterface::isConnected() const {
 
 StatusCode JTAGDebuggerInterface::executeFault(const HardwareFaultCommand& command) {
     if (!pImpl_->connected) {
-        return StatusCode::ERROR;
+        std::cerr << "Fault injection diagnostic: JTAG interface is disconnected" << std::endl;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     switch (command.fault_type) {
@@ -217,7 +220,8 @@ bool SignalGeneratorInterface::isConnected() const {
 
 StatusCode SignalGeneratorInterface::executeFault(const HardwareFaultCommand& command) {
     if (!pImpl_->connected) {
-        return StatusCode::ERROR;
+        std::cerr << "Fault injection diagnostic: signal generator is disconnected" << std::endl;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     uint32_t channel = 1;
@@ -389,7 +393,8 @@ bool BusAnalyzerInterface::isConnected() const {
 
 StatusCode BusAnalyzerInterface::executeFault(const HardwareFaultCommand& command) {
     if (!pImpl_->connected) {
-        return StatusCode::ERROR;
+        std::cerr << "Fault injection diagnostic: bus analyzer is disconnected" << std::endl;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     switch (command.fault_type) {
@@ -540,7 +545,8 @@ bool PowerSupplyInterface::isConnected() const {
 
 StatusCode PowerSupplyInterface::executeFault(const HardwareFaultCommand& command) {
     if (!pImpl_->connected) {
-        return StatusCode::ERROR;
+        std::cerr << "Fault injection diagnostic: power supply is disconnected" << std::endl;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     switch (command.fault_type) {
@@ -695,7 +701,8 @@ bool RelayMatrixInterface::isConnected() const {
 
 StatusCode RelayMatrixInterface::executeFault(const HardwareFaultCommand& command) {
     if (!pImpl_->connected) {
-        return StatusCode::ERROR;
+        std::cerr << "Fault injection diagnostic: relay matrix is disconnected" << std::endl;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     uint32_t relay_id = command.numeric_params.count("relay_id") ?
@@ -1080,8 +1087,6 @@ HardwareFaultTestResult HardwareFaultInjectionTestExecutor::executeFault(
     }
 
     // Execute fault injection
-    auto inject_start = std::chrono::steady_clock::now();
-
     if (command.onset_delay.count() > 0) {
         std::this_thread::sleep_for(command.onset_delay);
     }
@@ -1380,13 +1385,13 @@ HardwareFaultInjectionTestExecutor::generateCertificationReport(const std::strin
     for (const auto& result : pImpl_->results) {
         if (!result.expected_response.requirement_id.empty()) {
             bool verified = result.result == HardwareFaultTestResult::Result::PASSED;
-            auto& current = report.requirement_verification[result.expected_response.requirement_id];
-            // Only mark as verified if ALL tests for this requirement pass
-            if (report.requirement_verification.find(result.expected_response.requirement_id) ==
-                report.requirement_verification.end()) {
-                current = verified;
+            auto verification = report.requirement_verification.find(
+                result.expected_response.requirement_id);
+            if (verification == report.requirement_verification.end()) {
+                report.requirement_verification.emplace(
+                    result.expected_response.requirement_id, verified);
             } else {
-                current = current && verified;
+                verification->second = verification->second && verified;
             }
         }
     }
@@ -1595,6 +1600,25 @@ HardwareTestScenario HardwareFaultInjectionTestExecutor::createChannelDisagreeme
     scenario.description = "Verify cross channel comparison per SR-FCC-02";
     scenario.dal_level = "A";
     scenario.requirement_ids = {"SR-FCC-02", "SR-FCC-03", "IR-FCC-05"};
+
+    HardwareTestScenario::FaultStep step1;
+    step1.command.fault_type = HardwareFaultType::JTAG_REGISTER_MODIFY;
+    step1.command.target = HardwareFaultTarget::PRIMARY_CHANNEL;
+    step1.command.target_id = "FCC_PRIMARY";
+    step1.command.string_params["register"] = "control_law_output";
+    step1.command.numeric_params["value"] = 1.0;
+    step1.command.duration = std::chrono::microseconds(5000000);
+    step1.command.requirement_id = "SR-FCC-03";
+    step1.expected.fault_detection_required = true;
+    step1.expected.max_detection_time = SENSOR_MISMATCH_DETECTION_TIME;
+    step1.expected.fault_isolation_required = true;
+    step1.expected.max_isolation_time = CHANNEL_FAILOVER_TIME;
+    step1.expected.alert_expected = true;
+    step1.expected.max_control_surface_transient_deg = MAX_CHANNEL_FAILOVER_TRANSIENT_DEG;
+    step1.expected.continued_operation_required = true;
+    step1.expected.requirement_id = "SR-FCC-03";
+    scenario.fault_sequence.push_back(step1);
+
     return scenario;
 }
 
@@ -1604,13 +1628,23 @@ HardwareTestScenario HardwareFaultInjectionTestExecutor::createPowerDisturbanceS
     scenario.name = "Power Disturbance Test";
     scenario.description = "Verify system response to power anomalies";
     scenario.dal_level = "A";
+    scenario.requirement_ids = {"CR-PT-04", "SR-FCC-09"};
 
     HardwareTestScenario::FaultStep step1;
     step1.command.fault_type = HardwareFaultType::POWER_BROWNOUT;
     step1.command.target = HardwareFaultTarget::MAIN_POWER;
     step1.command.duration = std::chrono::microseconds(1000000);
     step1.command.numeric_params["target_voltage"] = 22.0;
+    step1.command.requirement_id = "CR-PT-04";
+    step1.expected.fault_detection_required = true;
+    step1.expected.max_detection_time = std::chrono::microseconds(100000);
+    step1.expected.fault_isolation_required = false;
+    step1.expected.recovery_required = true;
+    step1.expected.max_recovery_time = std::chrono::microseconds(500000);
+    step1.expected.alert_expected = true;
+    step1.expected.max_control_surface_transient_deg = MAX_CHANNEL_FAILOVER_TRANSIENT_DEG;
     step1.expected.continued_operation_required = true;
+    step1.expected.requirement_id = "CR-PT-04";
     scenario.fault_sequence.push_back(step1);
 
     return scenario;
@@ -1622,7 +1656,7 @@ HardwareTestScenario HardwareFaultInjectionTestExecutor::createCommunicationFaul
     scenario.name = "Communication Fault Test";
     scenario.description = "Verify response to bus faults per IR-FCC-01";
     scenario.dal_level = "B";
-    scenario.requirement_ids = {"IR-FCC-01", "IR-FCC-05"};
+    scenario.requirement_ids = {"IR-FCC-01", "IR-FCC-05", "SR-FCC-05"};
 
     HardwareTestScenario::FaultStep step1;
     step1.command.fault_type = HardwareFaultType::BUS_PARITY_ERROR;
@@ -1630,8 +1664,15 @@ HardwareTestScenario HardwareFaultInjectionTestExecutor::createCommunicationFaul
     step1.command.duration = std::chrono::microseconds(5000000);
     step1.command.numeric_params["label"] = 0x101;
     step1.command.numeric_params["error_rate"] = 0.01;
+    step1.command.requirement_id = "IR-FCC-01";
     step1.expected.fault_detection_required = true;
     step1.expected.max_detection_time = std::chrono::microseconds(100000);
+    step1.expected.fault_isolation_required = true;
+    step1.expected.max_isolation_time = std::chrono::microseconds(200000);
+    step1.expected.alert_expected = true;
+    step1.expected.max_control_surface_transient_deg = MAX_CHANNEL_FAILOVER_TRANSIENT_DEG;
+    step1.expected.continued_operation_required = true;
+    step1.expected.requirement_id = "IR-FCC-01";
     scenario.fault_sequence.push_back(step1);
 
     return scenario;

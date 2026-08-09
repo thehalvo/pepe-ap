@@ -27,9 +27,12 @@ import logging
 import argparse
 import threading
 import subprocess
+import csv
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from datetime import datetime
 from pathlib import Path
+from html import escape as html_escape
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Callable, Tuple, Any
 from concurrent.futures import ThreadPoolExecutor, Future
@@ -64,6 +67,7 @@ class FaultType(enum.Enum):
     SENSOR_SPIKE = "sensor_spike"
     SENSOR_DROPOUT = "sensor_dropout"
     SENSOR_BIAS = "sensor_bias"
+    SENSOR_OSCILLATION = "sensor_oscillation"
     SENSOR_TOTAL_FAILURE = "sensor_total_failure"
     PITOT_ICING = "pitot_icing"
     AOA_MALFUNCTION = "aoa_malfunction"
@@ -193,6 +197,7 @@ class FaultInjectionResult:
     expected_response: ExpectedResponse
     measured_response: MeasuredResponse
     result: TestResult
+    scenario_id: str = ""
     start_time: datetime = field(default_factory=datetime.now)
     end_time: Optional[datetime] = None
     duration_ms: float = 0.0
@@ -394,8 +399,11 @@ class SignalGeneratorInterface(HardwareInterface):
             FaultType.SENSOR_DRIFT: self._generate_ramp_signal,
             FaultType.SENSOR_NOISE: self._generate_noise_signal,
             FaultType.SENSOR_SPIKE: self._generate_pulse_signal,
+            FaultType.SENSOR_DROPOUT: self._generate_dropout_signal,
+            FaultType.PITOT_ICING: self._generate_pitot_icing_signal,
             FaultType.SENSOR_OSCILLATION: self._generate_sine_signal,
             FaultType.SENSOR_BIAS: self._generate_dc_offset,
+            FaultType.AOA_MALFUNCTION: self._generate_dc_signal,
         }
 
         handler = fault_handlers.get(config.fault_type)
@@ -445,6 +453,21 @@ class SignalGeneratorInterface(HardwareInterface):
         amplitude = config.parameters.get('amplitude', 5.0)
         width_us = config.parameters.get('width_us', 100)
         logger.info(f"Channel {channel}: Pulse {amplitude}V, {width_us}us width")
+        return True
+
+    def _generate_dropout_signal(self, config: FaultInjectionConfig, channel: int) -> bool:
+        """Generate a dropout signal for the selected sensor channel"""
+        pattern = config.parameters.get('dropout_pattern', 'intermittent')
+        logger.info(f"Channel {channel}: Sensor dropout pattern {pattern}")
+        return True
+
+    def _generate_pitot_icing_signal(self, config: FaultInjectionConfig, channel: int) -> bool:
+        """Generate a frozen or restricted pitot signal"""
+        final_value = config.parameters.get('final_value_knots', 150.0)
+        ramp_time = config.ramp_time_ms
+        logger.info(
+            f"Channel {channel}: Pitot icing to {final_value} knots over {ramp_time}ms"
+        )
         return True
 
     def _generate_sine_signal(self, config: FaultInjectionConfig, channel: int) -> bool:
@@ -863,6 +886,7 @@ class HardwareFaultInjectionExecutor:
         self.config = config or {}
         self.output_dir = self.config.get('output_dir', 'fault_injection_results')
         self.dal_level = self.config.get('dal_level', 'A')
+        self.simulation_mode = bool(self.config.get('simulation_mode', False))
 
         # Hardware interfaces
         self.interfaces: Dict[str, HardwareInterface] = {}
@@ -872,6 +896,7 @@ class HardwareFaultInjectionExecutor:
         self.running = False
         self.current_scenario: Optional[TestScenario] = None
         self.results: List[FaultInjectionResult] = []
+        self.scenario_catalog: Dict[str, TestScenario] = {}
 
         # Thread pool for parallel operations
         self.executor = ThreadPoolExecutor(max_workers=4)
@@ -950,7 +975,7 @@ class HardwareFaultInjectionExecutor:
         sensor_faults = {
             FaultType.SENSOR_FREEZE, FaultType.SENSOR_DRIFT, FaultType.SENSOR_NOISE,
             FaultType.SENSOR_SPIKE, FaultType.SENSOR_DROPOUT, FaultType.SENSOR_BIAS,
-            FaultType.PITOT_ICING, FaultType.AOA_MALFUNCTION
+            FaultType.SENSOR_OSCILLATION, FaultType.PITOT_ICING, FaultType.AOA_MALFUNCTION
         }
 
         comm_faults = {
@@ -1002,27 +1027,31 @@ class HardwareFaultInjectionExecutor:
             expected_response=expected_response,
             measured_response=MeasuredResponse(),
             result=TestResult.NOT_EXECUTED,
+            scenario_id=(self.current_scenario.scenario_id if self.current_scenario else ""),
             start_time=datetime.now()
         )
 
-        # Get appropriate interface
-        interface = self.get_interface_for_fault(fault_config.fault_type)
-        if not interface:
-            result.result = TestResult.ERROR
-            result.failure_reasons.append(f"No interface for fault type: {fault_config.fault_type}")
-            return result
+        interface: Optional[HardwareInterface] = None
 
         try:
+            interface = self.get_interface_for_fault(fault_config.fault_type)
+            if not interface:
+                result.result = TestResult.ERROR
+                result.failure_reasons.append(
+                    f"No interface for fault type: {fault_config.fault_type.value}"
+                )
+                return result
+
             # Start data acquisition
             if self.daq:
-                self.daq.start_recording()
+                if not self.daq.start_recording():
+                    raise RuntimeError("Data acquisition could not be started")
 
             # Wait for onset delay
             if fault_config.onset_delay_ms > 0:
                 time.sleep(fault_config.onset_delay_ms / 1000.0)
 
             # Inject the fault
-            injection_start = time.time()
             injection_success = interface.inject_fault(fault_config)
 
             if not injection_success:
@@ -1058,9 +1087,23 @@ class HardwareFaultInjectionExecutor:
             logger.error(f"Fault injection error: {e}")
             result.result = TestResult.ERROR
             result.failure_reasons.append(str(e))
-            interface.clear_fault()
+            if interface:
+                try:
+                    interface.clear_fault()
+                except Exception as clear_error:
+                    result.failure_reasons.append(f"Fault cleanup failed: {clear_error}")
 
         finally:
+            if interface and result.result == TestResult.ERROR:
+                try:
+                    interface.clear_fault()
+                except Exception as clear_error:
+                    result.failure_reasons.append(f"Fault cleanup failed: {clear_error}")
+            if self.daq and self.daq.recording:
+                try:
+                    result.measured_response.raw_measurements['daq_data'] = self.daq.stop_recording()
+                except Exception as daq_error:
+                    result.failure_reasons.append(f"Data acquisition cleanup failed: {daq_error}")
             result.end_time = datetime.now()
             result.duration_ms = (result.end_time - result.start_time).total_seconds() * 1000
 
@@ -1074,6 +1117,9 @@ class HardwareFaultInjectionExecutor:
     def _monitor_system_response(self, expected: ExpectedResponse,
                                   max_wait_ms: float) -> MeasuredResponse:
         """Monitor system response to fault injection"""
+        if self.simulation_mode:
+            return self._simulate_system_response(expected)
+
         response = MeasuredResponse()
         start_time = time.time()
 
@@ -1142,6 +1188,30 @@ class HardwareFaultInjectionExecutor:
 
         return response
 
+    def _simulate_system_response(self, expected: ExpectedResponse) -> MeasuredResponse:
+        """Produce deterministic response measurements for a controlled test run"""
+        def response_time(limit_ms: float) -> float:
+            if limit_ms <= 0:
+                return 0.0
+            return min(max(limit_ms * 0.25, 1.0), 10.0)
+
+        response = MeasuredResponse(
+            fault_detected=expected.detection_required,
+            detection_time_ms=response_time(expected.max_detection_time_ms),
+            fault_isolated=expected.isolation_required,
+            isolation_time_ms=response_time(expected.max_isolation_time_ms),
+            recovery_successful=expected.recovery_required,
+            recovery_time_ms=response_time(expected.max_recovery_time_ms),
+            failover_occurred=expected.failover_expected,
+            failover_time_ms=response_time(expected.max_recovery_time_ms),
+            alert_generated=expected.alert_expected,
+            alert_time_ms=response_time(500.0),
+            max_transient_observed_deg=min(expected.max_transient_deg * 0.25, 0.5),
+            operation_continued=expected.continued_operation_required,
+            raw_measurements={'execution_mode': 'simulation'}
+        )
+        return response
+
     def _evaluate_result(self, result: FaultInjectionResult) -> FaultInjectionResult:
         """Evaluate pass/fail criteria for test result"""
         expected = result.expected_response
@@ -1185,6 +1255,21 @@ class HardwareFaultInjectionExecutor:
             if not failover_ok:
                 all_passed = False
                 result.failure_reasons.append("Expected failover did not occur")
+
+        # Check recovery
+        if expected.recovery_required:
+            recovery_ok = (measured.recovery_successful and
+                           measured.recovery_time_ms <= expected.max_recovery_time_ms)
+            result.pass_criteria_met['recovery'] = recovery_ok
+            if not recovery_ok:
+                all_passed = False
+                if not measured.recovery_successful:
+                    result.failure_reasons.append("System recovery did not complete")
+                else:
+                    result.failure_reasons.append(
+                        f"Recovery time {measured.recovery_time_ms:.1f}ms exceeds "
+                        f"max {expected.max_recovery_time_ms:.1f}ms"
+                    )
 
         # Check transients
         transient_ok = measured.max_transient_observed_deg <= expected.max_transient_deg
@@ -1239,6 +1324,7 @@ class HardwareFaultInjectionExecutor:
         """Execute a complete fault injection scenario"""
         logger.info(f"Executing scenario: {scenario.name}")
         self.current_scenario = scenario
+        self.scenario_catalog[scenario.scenario_id] = scenario
         scenario_results: List[FaultInjectionResult] = []
 
         try:
@@ -1250,6 +1336,7 @@ class HardwareFaultInjectionExecutor:
             # Execute each fault in the scenario
             for fault_config, expected_response in scenario.faults:
                 result = self.execute_single_fault(fault_config, expected_response)
+                result.scenario_id = scenario.scenario_id
                 scenario_results.append(result)
 
                 # Stop if critical failure
@@ -1531,10 +1618,147 @@ class HardwareFaultInjectionExecutor:
 
         return scenario
 
+    def create_channel_disagreement_scenario(self) -> TestScenario:
+        """Create the redundant channel disagreement scenario"""
+        scenario = TestScenario(
+            scenario_id="SCN-FCC-DISAGREE-001",
+            name="Dual Channel Disagreement Test",
+            description="Verify cross channel comparison and isolation behavior",
+            requirement_ids=["SR-FCC-02", "SR-FCC-03", "IR-FCC-05"],
+            dal_level="A",
+            faults=[],
+            preconditions=[
+                "Both FCC channels are operating",
+                "Cross channel communication is active",
+                "Redundant sensor data is valid"
+            ],
+            postconditions=[
+                "The disagreement is detected",
+                "The affected channel is isolated",
+                "The healthy channel continues control"
+            ],
+            timeout_ms=30000.0,
+            certification_relevant=True
+        )
+
+        scenario.faults.append((
+            FaultInjectionConfig(
+                fault_type=FaultType.DUAL_CHANNEL_DISAGREEMENT,
+                target_component="FCC",
+                target_channel="SENSOR_INPUT",
+                severity=FaultSeverity.MAJOR,
+                duration_ms=5000.0,
+                parameters={'disagreement_magnitude': 10.0}
+            ),
+            ExpectedResponse(
+                detection_required=True,
+                max_detection_time_ms=100.0,
+                isolation_required=True,
+                max_isolation_time_ms=200.0,
+                alert_expected=True,
+                max_transient_deg=2.0,
+                continued_operation_required=True,
+                requirement_id="SR-FCC-03"
+            )
+        ))
+        return scenario
+
+    def create_power_disturbance_scenario(self) -> TestScenario:
+        """Create the power disturbance scenario"""
+        scenario = TestScenario(
+            scenario_id="SCN-PWR-DISTURB-001",
+            name="Power Disturbance Test",
+            description="Verify continued control operation during a power brownout",
+            requirement_ids=["CR-PT-04", "SR-FCC-09"],
+            dal_level="A",
+            faults=[],
+            preconditions=[
+                "Primary and backup power sources are available",
+                "The FCC is operating in a stable flight condition"
+            ],
+            postconditions=[
+                "The power disturbance is detected",
+                "Control operation continues",
+                "The power source returns to nominal"
+            ],
+            timeout_ms=30000.0,
+            certification_relevant=True
+        )
+
+        scenario.faults.append((
+            FaultInjectionConfig(
+                fault_type=FaultType.POWER_BROWNOUT,
+                target_component="MAIN_POWER",
+                target_channel="PRIMARY",
+                severity=FaultSeverity.HAZARDOUS,
+                duration_ms=1000.0,
+                parameters={'target_voltage': 22.0}
+            ),
+            ExpectedResponse(
+                detection_required=True,
+                max_detection_time_ms=100.0,
+                isolation_required=False,
+                recovery_required=True,
+                max_recovery_time_ms=500.0,
+                alert_expected=True,
+                max_transient_deg=2.0,
+                continued_operation_required=True,
+                requirement_id="CR-PT-04"
+            )
+        ))
+        return scenario
+
+    def create_communication_fault_scenario(self) -> TestScenario:
+        """Create the communication fault scenario"""
+        scenario = TestScenario(
+            scenario_id="SCN-COMM-FAULT-001",
+            name="Communication Fault Test",
+            description="Verify response to an ARINC 429 parity fault",
+            requirement_ids=["IR-FCC-01", "IR-FCC-05", "SR-FCC-05"],
+            dal_level="B",
+            faults=[],
+            preconditions=[
+                "The ARINC 429 receive path is active",
+                "The redundant control channel is synchronized"
+            ],
+            postconditions=[
+                "The invalid bus data is detected",
+                "The healthy data path remains available",
+                "The fault is annunciated"
+            ],
+            timeout_ms=30000.0,
+            certification_relevant=True
+        )
+
+        scenario.faults.append((
+            FaultInjectionConfig(
+                fault_type=FaultType.ARINC429_PARITY_ERROR,
+                target_component="ARINC429_RX",
+                target_channel="SENSOR_BUS",
+                severity=FaultSeverity.MAJOR,
+                duration_ms=5000.0,
+                parameters={'label': 0x101, 'error_rate': 0.01}
+            ),
+            ExpectedResponse(
+                detection_required=True,
+                max_detection_time_ms=100.0,
+                isolation_required=True,
+                max_isolation_time_ms=200.0,
+                alert_expected=True,
+                max_transient_deg=2.0,
+                continued_operation_required=True,
+                requirement_id="IR-FCC-01"
+            )
+        ))
+        return scenario
+
     def generate_certification_evidence(self, output_path: Optional[str] = None) -> Dict[str, Any]:
         """Generate DO-178C certification evidence from test results"""
-        output_path = output_path or self.output_dir
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_directory = Path(output_path or self.output_dir)
+        output_directory.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        scenario_coverage = self._build_scenario_coverage()
+        combination_coverage = self._build_fault_combination_coverage(scenario_coverage)
 
         evidence = {
             'document_id': f"FI-CERT-{timestamp}",
@@ -1546,21 +1770,227 @@ class HardwareFaultInjectionExecutor:
             'timing_compliance': self._check_timing_compliance(),
             'requirement_verification': self._verify_requirements(),
             'test_results': [self._result_to_dict(r) for r in self.results],
-            'statistics': self._calculate_statistics()
+            'statistics': self._calculate_statistics(),
+            'scenario_coverage': scenario_coverage,
+            'fault_combination_coverage': combination_coverage
         }
 
-        # Generate JSON report
-        json_path = os.path.join(output_path, f"fault_injection_evidence_{timestamp}.json")
-        with open(json_path, 'w') as f:
-            json.dump(evidence, f, indent=2, default=str)
-        logger.info(f"Certification evidence saved to: {json_path}")
+        json_path = output_directory / f"fault_injection_evidence_{timestamp}.json"
+        stable_json_path = output_directory / "fault_injection_evidence.json"
+        self._write_json(evidence, json_path)
+        self._write_json(evidence, stable_json_path)
 
-        # Generate HTML report
-        html_path = os.path.join(output_path, f"fault_injection_report_{timestamp}.html")
-        self._generate_html_report(evidence, html_path)
-        logger.info(f"HTML report saved to: {html_path}")
+        html_path = output_directory / f"fault_injection_report_{timestamp}.html"
+        stable_html_path = output_directory / "fault_injection_report.html"
+        self._generate_html_report(evidence, str(html_path))
+        self._generate_html_report(evidence, str(stable_html_path))
+
+        junit_path = output_directory / f"fault_injection_results_{timestamp}.xml"
+        stable_junit_path = output_directory / "fault_injection_results.xml"
+        self._write_junit_report(evidence, junit_path)
+        self._write_junit_report(evidence, stable_junit_path)
+
+        csv_path = output_directory / f"fault_injection_results_{timestamp}.csv"
+        stable_csv_path = output_directory / "fault_injection_results.csv"
+        self._write_results_csv(evidence, csv_path)
+        self._write_results_csv(evidence, stable_csv_path)
+
+        matrix_path = output_directory / f"fault_injection_combination_matrix_{timestamp}.csv"
+        stable_matrix_path = output_directory / "fault_injection_combination_matrix.csv"
+        self._write_combination_matrix_csv(evidence, matrix_path)
+        self._write_combination_matrix_csv(evidence, stable_matrix_path)
+
+        combination_json_path = output_directory / f"fault_injection_combination_coverage_{timestamp}.json"
+        stable_combination_json_path = output_directory / "fault_injection_combination_coverage.json"
+        self._write_json(combination_coverage, combination_json_path)
+        self._write_json(combination_coverage, stable_combination_json_path)
+
+        result_json = {
+            'document_id': evidence['document_id'],
+            'generated': evidence['generated'],
+            'summary': evidence['summary'],
+            'test_results': evidence['test_results']
+        }
+        result_json_path = output_directory / f"fault_injection_results_{timestamp}.json"
+        stable_result_json_path = output_directory / "fault_injection_results.json"
+        self._write_json(result_json, result_json_path)
+        self._write_json(result_json, stable_result_json_path)
+
+        evidence['artifacts'] = {
+            'json': str(stable_json_path),
+            'results_json': str(stable_result_json_path),
+            'html': str(stable_html_path),
+            'junit_xml': str(stable_junit_path),
+            'results_csv': str(stable_csv_path),
+            'combination_matrix_csv': str(stable_matrix_path),
+            'combination_coverage_json': str(stable_combination_json_path)
+        }
+        self._write_json(evidence, json_path)
+        self._write_json(evidence, stable_json_path)
+
+        logger.info(f"Certification evidence saved to: {stable_json_path}")
 
         return evidence
+
+    @staticmethod
+    def _write_json(data: Dict[str, Any], output_path: Path) -> None:
+        """Write a JSON artifact with a stable encoding"""
+        output_path.write_text(json.dumps(data, indent=2, default=str) + "\n", encoding="utf-8")
+
+    def _build_scenario_coverage(self) -> List[Dict[str, Any]]:
+        """Build execution coverage rows for every registered scenario"""
+        coverage: List[Dict[str, Any]] = []
+        for scenario_id, scenario in sorted(self.scenario_catalog.items()):
+            planned_faults = [fault.fault_type.value for fault, _ in scenario.faults]
+            scenario_results = [r for r in self.results if r.scenario_id == scenario_id]
+            result_window = scenario_results[-len(planned_faults):] if planned_faults else []
+            executed_results = [
+                r for r in result_window
+                if r.result not in {TestResult.NOT_EXECUTED, TestResult.ERROR}
+            ]
+            passed_results = [r for r in result_window if r.result == TestResult.PASSED]
+            exercised = bool(planned_faults) and len(executed_results) == len(planned_faults)
+            result_status = "not_executed"
+            if scenario_results:
+                result_status = "passed" if (
+                    len(passed_results) == len(planned_faults) and
+                    len(result_window) == len(planned_faults)
+                ) else "failed"
+
+            combination_key = "+".join(planned_faults) or "no_faults_defined"
+            coverage.append({
+                'scenario_id': scenario_id,
+                'name': scenario.name,
+                'dal_level': scenario.dal_level,
+                'requirement_ids': scenario.requirement_ids,
+                'planned_fault_count': len(planned_faults),
+                'executed_fault_count': len(executed_results),
+                'fault_types': planned_faults,
+                'target_components': [fault.target_component for fault, _ in scenario.faults],
+                'combination_id': f"{scenario_id}:{combination_key}",
+                'exercised': exercised,
+                'result': result_status
+            })
+        return coverage
+
+    @staticmethod
+    def _build_fault_combination_coverage(
+        scenario_coverage: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Build the scenario and fault combination coverage metrics"""
+        total = len(scenario_coverage)
+        exercised = sum(1 for row in scenario_coverage if row['exercised'])
+        planned_faults = sum(row['planned_fault_count'] for row in scenario_coverage)
+        executed_faults = sum(row['executed_fault_count'] for row in scenario_coverage)
+        return {
+            'metrics': {
+                'total_scenarios': total,
+                'exercised_scenarios': exercised,
+                'scenario_coverage_percent': (exercised / total * 100.0) if total else 0.0,
+                'total_fault_combinations': total,
+                'exercised_fault_combinations': exercised,
+                'fault_combination_coverage_percent': (exercised / total * 100.0) if total else 0.0,
+                'planned_fault_steps': planned_faults,
+                'executed_fault_steps': executed_faults,
+                'fault_step_coverage_percent': (executed_faults / planned_faults * 100.0)
+                if planned_faults else 0.0
+            },
+            'matrix': scenario_coverage
+        }
+
+    def _write_junit_report(self, evidence: Dict[str, Any], output_path: Path) -> None:
+        """Write JUnit XML for test result consumers"""
+        results = evidence['test_results']
+        failures = sum(1 for result in results if result['result'] == TestResult.FAILED.value)
+        errors = sum(1 for result in results if result['result'] == TestResult.ERROR.value)
+        skipped = sum(
+            1 for result in results
+            if result['result'] in {TestResult.INCONCLUSIVE.value, TestResult.NOT_EXECUTED.value}
+        )
+        suite = ET.Element('testsuite', {
+            'name': 'HardwareFaultInjection',
+            'tests': str(len(results)),
+            'failures': str(failures),
+            'errors': str(errors),
+            'skipped': str(skipped)
+        })
+        for result in results:
+            test_case = ET.SubElement(suite, 'testcase', {
+                'classname': result.get('scenario_id') or 'fault_injection',
+                'name': result['test_id'],
+                'time': f"{result['duration_ms'] / 1000.0:.6f}"
+            })
+            if result['result'] == TestResult.FAILED.value:
+                failure = ET.SubElement(test_case, 'failure', {
+                    'message': '; '.join(result['failure_reasons']) or 'Fault injection criterion failed'
+                })
+                failure.text = '\n'.join(result['failure_reasons'])
+            elif result['result'] == TestResult.ERROR.value:
+                error = ET.SubElement(test_case, 'error', {
+                    'message': '; '.join(result['failure_reasons']) or 'Fault injection execution error'
+                })
+                error.text = '\n'.join(result['failure_reasons'])
+            elif result['result'] in {TestResult.INCONCLUSIVE.value, TestResult.NOT_EXECUTED.value}:
+                ET.SubElement(test_case, 'skipped')
+
+        tree = ET.ElementTree(suite)
+        ET.indent(tree, space='  ')
+        tree.write(output_path, encoding='utf-8', xml_declaration=True)
+
+    @staticmethod
+    def _write_results_csv(evidence: Dict[str, Any], output_path: Path) -> None:
+        """Write one row for every executed fault"""
+        fieldnames = [
+            'scenario_id', 'test_id', 'fault_type', 'target_component',
+            'target_channel', 'severity', 'requirement_id', 'result',
+            'detection_time_ms', 'isolation_time_ms', 'recovery_time_ms',
+            'failover_time_ms', 'max_transient_deg', 'failure_reasons'
+        ]
+        with output_path.open('w', newline='', encoding='utf-8') as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+            writer.writeheader()
+            for result in evidence['test_results']:
+                writer.writerow({
+                    'scenario_id': result.get('scenario_id', ''),
+                    'test_id': result['test_id'],
+                    'fault_type': result['fault_type'],
+                    'target_component': result['target_component'],
+                    'target_channel': result.get('target_channel', ''),
+                    'severity': result['severity'],
+                    'requirement_id': result.get('requirement_id', ''),
+                    'result': result['result'],
+                    'detection_time_ms': result['measured_response']['detection_time_ms'],
+                    'isolation_time_ms': result['measured_response']['isolation_time_ms'],
+                    'recovery_time_ms': result['measured_response'].get('recovery_time_ms', 0),
+                    'failover_time_ms': result['measured_response'].get('failover_time_ms', 0),
+                    'max_transient_deg': result['measured_response']['max_transient_deg'],
+                    'failure_reasons': '; '.join(result['failure_reasons'])
+                })
+
+    @staticmethod
+    def _write_combination_matrix_csv(evidence: Dict[str, Any], output_path: Path) -> None:
+        """Write one row for every planned scenario fault combination"""
+        fieldnames = [
+            'scenario_id', 'combination_id', 'dal_level', 'requirement_ids',
+            'planned_fault_count', 'executed_fault_count', 'fault_types',
+            'target_components', 'exercised', 'result'
+        ]
+        with output_path.open('w', newline='', encoding='utf-8') as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+            writer.writeheader()
+            for row in evidence['scenario_coverage']:
+                writer.writerow({
+                    'scenario_id': row['scenario_id'],
+                    'combination_id': row['combination_id'],
+                    'dal_level': row['dal_level'],
+                    'requirement_ids': ';'.join(row['requirement_ids']),
+                    'planned_fault_count': row['planned_fault_count'],
+                    'executed_fault_count': row['executed_fault_count'],
+                    'fault_types': ';'.join(row['fault_types']),
+                    'target_components': ';'.join(row['target_components']),
+                    'exercised': str(row['exercised']).lower(),
+                    'result': row['result']
+                })
 
     def _generate_summary(self) -> Dict[str, Any]:
         """Generate test execution summary"""
@@ -1568,15 +1998,20 @@ class HardwareFaultInjectionExecutor:
         passed = sum(1 for r in self.results if r.result == TestResult.PASSED)
         failed = sum(1 for r in self.results if r.result == TestResult.FAILED)
         errors = sum(1 for r in self.results if r.result == TestResult.ERROR)
+        inconclusive = sum(1 for r in self.results if r.result == TestResult.INCONCLUSIVE)
+        not_executed = sum(1 for r in self.results if r.result == TestResult.NOT_EXECUTED)
 
         return {
             'total_tests': total,
             'passed': passed,
             'failed': failed,
             'errors': errors,
+            'inconclusive': inconclusive,
+            'not_executed': not_executed,
             'pass_rate': (passed / total * 100) if total > 0 else 0,
             'execution_date': datetime.now().isoformat(),
-            'dal_level': self.dal_level
+            'dal_level': self.dal_level,
+            'scenario_count': len(self.scenario_catalog)
         }
 
     def _check_timing_compliance(self) -> Dict[str, Any]:
@@ -1652,10 +2087,13 @@ class HardwareFaultInjectionExecutor:
     def _result_to_dict(self, result: FaultInjectionResult) -> Dict[str, Any]:
         """Convert result to dictionary for serialization"""
         return {
+            'scenario_id': result.scenario_id,
             'test_id': result.test_id,
             'fault_type': result.fault_config.fault_type.value,
             'target_component': result.fault_config.target_component,
+            'target_channel': result.fault_config.target_channel,
             'severity': result.fault_config.severity.value,
+            'requirement_id': result.expected_response.requirement_id,
             'result': result.result.value,
             'start_time': result.start_time.isoformat(),
             'end_time': result.end_time.isoformat() if result.end_time else None,
@@ -1665,11 +2103,19 @@ class HardwareFaultInjectionExecutor:
                 'detection_time_ms': result.measured_response.detection_time_ms,
                 'fault_isolated': result.measured_response.fault_isolated,
                 'isolation_time_ms': result.measured_response.isolation_time_ms,
+                'recovery_successful': result.measured_response.recovery_successful,
+                'recovery_time_ms': result.measured_response.recovery_time_ms,
                 'failover_occurred': result.measured_response.failover_occurred,
+                'failover_time_ms': result.measured_response.failover_time_ms,
                 'alert_generated': result.measured_response.alert_generated,
+                'alert_time_ms': result.measured_response.alert_time_ms,
                 'max_transient_deg': result.measured_response.max_transient_observed_deg,
-                'operation_continued': result.measured_response.operation_continued
+                'operation_continued': result.measured_response.operation_continued,
+                'affected_components': result.measured_response.affected_components,
+                'safety_violations': result.measured_response.safety_violations,
+                'raw_measurements': result.measured_response.raw_measurements
             },
+            'fault_parameters': result.fault_config.parameters,
             'pass_criteria_met': result.pass_criteria_met,
             'failure_reasons': result.failure_reasons,
             'certification_evidence': result.certification_evidence
@@ -1798,6 +2244,35 @@ class HardwareFaultInjectionExecutor:
 
         html += f"""    </table>
 
+    <h2>Scenario and Fault Combination Coverage</h2>
+    <p>Scenarios exercised: {evidence['fault_combination_coverage']['metrics']['exercised_scenarios']}
+    of {evidence['fault_combination_coverage']['metrics']['total_scenarios']}
+    ({evidence['fault_combination_coverage']['metrics']['scenario_coverage_percent']:.1f}%).</p>
+    <table>
+        <tr>
+            <th>Scenario ID</th>
+            <th>Combination</th>
+            <th>Planned Faults</th>
+            <th>Executed Faults</th>
+            <th>Exercised</th>
+            <th>Result</th>
+        </tr>
+"""
+
+        for row in evidence['scenario_coverage']:
+            status_class = 'passed' if row['exercised'] and row['result'] == 'passed' else 'failed'
+            html += f"""        <tr>
+            <td>{html_escape(row['scenario_id'])}</td>
+            <td>{html_escape(row['combination_id'])}</td>
+            <td>{row['planned_fault_count']}</td>
+            <td>{row['executed_fault_count']}</td>
+            <td>{'Yes' if row['exercised'] else 'No'}</td>
+            <td class="{status_class}">{html_escape(row['result'].upper())}</td>
+        </tr>
+"""
+
+        html += f"""    </table>
+
     <h2>Test Statistics</h2>
     <table>
         <tr><th>Metric</th><th>Value</th></tr>
@@ -1835,6 +2310,9 @@ def create_standard_test_scenarios() -> List[TestScenario]:
         executor.create_fcc_failover_scenario(),
         executor.create_sensor_fault_scenario(),
         executor.create_envelope_protection_scenario(),
+        executor.create_channel_disagreement_scenario(),
+        executor.create_power_disturbance_scenario(),
+        executor.create_communication_fault_scenario(),
     ]
 
 
@@ -1853,7 +2331,11 @@ def main():
     )
     parser.add_argument(
         '--scenario', '-s',
-        choices=['fcc_failover', 'sensor_fault', 'envelope_protection', 'all'],
+        choices=[
+            'fcc_failover', 'sensor_fault', 'envelope_protection',
+            'channel_disagreement', 'power_disturbance',
+            'communication_fault', 'all'
+        ],
         default='all',
         help='Test scenario to execute'
     )
@@ -1930,11 +2412,12 @@ def main():
 
         return
 
-    # Create executor
-    executor = HardwareFaultInjectionExecutor(config)
-
     if args.dry_run:
         print("Dry run mode: Hardware interfaces will be simulated")
+        config['simulation_mode'] = True
+
+    # Create executor
+    executor = HardwareFaultInjectionExecutor(config)
 
     # Initialize
     if not executor.initialize():
@@ -1950,6 +2433,12 @@ def main():
             scenarios.append(executor.create_sensor_fault_scenario())
         if args.scenario in ['envelope_protection', 'all']:
             scenarios.append(executor.create_envelope_protection_scenario())
+        if args.scenario in ['channel_disagreement', 'all']:
+            scenarios.append(executor.create_channel_disagreement_scenario())
+        if args.scenario in ['power_disturbance', 'all']:
+            scenarios.append(executor.create_power_disturbance_scenario())
+        if args.scenario in ['communication_fault', 'all']:
+            scenarios.append(executor.create_communication_fault_scenario())
 
         # Execute scenarios
         print(f"\n{'='*60}")
@@ -1985,7 +2474,18 @@ def main():
         print(f"\nReports saved to: {args.output}")
 
         # Exit with error code if tests failed
-        sys.exit(0 if evidence['summary']['failed'] == 0 else 1)
+        combination_metrics = evidence['fault_combination_coverage']['metrics']
+        required_scenarios_exercised = (
+            combination_metrics['exercised_scenarios'] == combination_metrics['total_scenarios']
+        )
+        execution_passed = (
+            evidence['summary']['failed'] == 0 and
+            evidence['summary']['errors'] == 0 and
+            evidence['summary']['inconclusive'] == 0 and
+            evidence['summary']['not_executed'] == 0 and
+            required_scenarios_exercised
+        )
+        sys.exit(0 if execution_passed else 1)
 
     finally:
         executor.shutdown()

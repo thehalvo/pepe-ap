@@ -79,9 +79,6 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     auto update_end = std::chrono::steady_clock::now();
     double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
     
-    // Detailed timing breakdown for certification compliance
-    std::cout << "Data Fusion Pipeline Timing: Total=" << latency << "ms" << std::endl;
-    
     if (latency > 50.0) {
         std::cerr << "CRITICAL: Data fusion pipeline latency violation: " << latency 
                   << "ms exceeds 50ms requirement (DO-178C Section 3.2)" << std::endl;

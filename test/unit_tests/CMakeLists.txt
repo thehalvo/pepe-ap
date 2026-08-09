@@ -154,6 +154,32 @@ target_link_libraries(real_time_fault_constraint_tests
 # Add test to ctest
 add_test(NAME RealTimeFaultConstraintTests COMMAND real_time_fault_constraint_tests)
 
+# Hardware fault injection execution tests for VR FCC 04 and VR SIF 01
+add_executable(hardware_fault_injection_tests
+    hardware_fault_injection_test.cpp
+)
+
+target_include_directories(hardware_fault_injection_tests
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(hardware_fault_injection_tests
+    gtest
+    gtest_main
+    gmock
+    pthread
+    autopilot_system
+)
+
+add_test(NAME HardwareFaultInjectionTests COMMAND hardware_fault_injection_tests)
+
+set_tests_properties(HardwareFaultInjectionTests PROPERTIES
+    TIMEOUT 180
+    LABELS "fault_injection;vr_fcc_04;vr_sif_01;do178c"
+)
+
 # Add hazard analysis mapper tests
 add_executable(test_hazard_analysis_mapper ${PROJECT_SOURCE_DIR}/test/test_hazard_analysis_mapper.cpp)
 target_link_libraries(test_hazard_analysis_mapper autopilot_system gtest_main pthread)

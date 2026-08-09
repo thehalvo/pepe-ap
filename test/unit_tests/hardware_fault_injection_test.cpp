@@ -18,10 +18,12 @@
 #include <chrono>
 #include <thread>
 #include <fstream>
+#include <set>
 
 #include "hardware_fault_injection_test_executor.h"
 
 using namespace ap::fault_injection::hardware;
+using ap::StatusCode;
 using namespace std::chrono_literals;
 
 namespace {
@@ -455,6 +457,7 @@ TEST_F(HardwareFaultInjectionTest, CertificationReportGeneration) {
 
     // Check requirement verification
     EXPECT_FALSE(report.requirement_verification.empty());
+    EXPECT_TRUE(report.requirement_verification.at("SR-FCC-06"));
 }
 
 // Test JSON report export
@@ -498,13 +501,26 @@ TEST_F(HardwareFaultInjectionTest, HTMLReportExport) {
 // Test DO-178C scenarios retrieval
 TEST_F(HardwareFaultInjectionTest, DO178CScenariosRetrieval) {
     auto dal_a_scenarios = HardwareFaultInjectionTestExecutor::getDO178CScenarios("A");
-    EXPECT_GT(dal_a_scenarios.size(), 0u);
+    EXPECT_EQ(dal_a_scenarios.size(), 6u);
+
+    const std::set<std::string> required_scenarios = {
+        "SCN-FCC-FAILOVER-001",
+        "SCN-SIF-FAULT-001",
+        "SCN-FEP-FAULT-001",
+        "SCN-FCC-DISAGREE-001",
+        "SCN-PWR-DISTURB-001",
+        "SCN-COMM-FAULT-001"
+    };
+    std::set<std::string> returned_scenarios;
 
     // All DAL A scenarios should have appropriate requirements
     for (const auto& scenario : dal_a_scenarios) {
         EXPECT_FALSE(scenario.requirement_ids.empty());
         EXPECT_TRUE(scenario.certification_relevant);
+        EXPECT_FALSE(scenario.fault_sequence.empty());
+        returned_scenarios.insert(scenario.scenario_id);
     }
+    EXPECT_EQ(returned_scenarios, required_scenarios);
 
     auto dal_b_scenarios = HardwareFaultInjectionTestExecutor::getDO178CScenarios("B");
     EXPECT_GT(dal_b_scenarios.size(), 0u);

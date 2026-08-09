@@ -248,6 +248,7 @@ add_library(autopilot_system STATIC
     common_mode_analysis.cpp
     component_operational_hours_tracker.cpp
     comprehensive_fault_injection_framework.cpp
+    fault_injection/hardware_fault_injection_test_executor.cpp
     # configuration_management_system.cpp  # Temporarily disabled due to API mismatches
     control_law_wcet_instrumentation.cpp
     coordination_health_monitor.cpp

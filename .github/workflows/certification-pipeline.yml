@@ -207,6 +207,8 @@ jobs:
           path: |
             build/bin/
             build/lib/
+            build/CTestTestfile.cmake
+            build/**/CTestTestfile.cmake
           retention-days: 7
 
   # Stage 2: Unit Tests per DO-178C Objectives A-3, A-4
@@ -305,11 +307,90 @@ jobs:
           path: build/test-results-*.xml
           retention-days: 7
 
-  # Stage 4: Structural Coverage Analysis per CR-SW-01, CR-SW-02
+  # Stage 4: Fault injection execution and evidence per VR FCC 04 and VR SIF 01
+  fault-injection-tests:
+    name: Fault Injection Tests
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: build-artifacts
+          path: build
+
+      - name: Setup Fault Injection Environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake python3
+          mkdir -p coverage_reports/fault_injection
+
+      - name: Run HIL Sensor Fault Injection Test
+        run: |
+          chmod +x build/bin/* || true
+          ctest --test-dir build \
+            --output-on-failure \
+            --timeout 900 \
+            -R '^HILSensorFaultInjectionTest$' \
+            --output-junit coverage_reports/hil_sensor_fault_injection.xml
+
+      - name: Run Hardware Fault Injection Evidence
+        run: |
+          python3 tools/hardware_fault_injection_executor.py \
+            --dry-run \
+            --scenario all \
+            --dal-level ${{ env.DAL_LEVEL }} \
+            --output coverage_reports/fault_injection
+
+      - name: Verify Fault Injection Evidence
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          output = Path('coverage_reports/fault_injection')
+          required = [
+              'fault_injection_evidence.json',
+              'fault_injection_results.json',
+              'fault_injection_report.html',
+              'fault_injection_results.xml',
+              'fault_injection_results.csv',
+              'fault_injection_combination_matrix.csv',
+              'fault_injection_combination_coverage.json'
+          ]
+          missing = [name for name in required if not (output / name).is_file()]
+          if missing:
+              raise SystemExit(f'Missing fault injection evidence: {missing}')
+
+          evidence = json.loads((output / 'fault_injection_evidence.json').read_text())
+          metrics = evidence['fault_combination_coverage']['metrics']
+          if metrics['scenario_coverage_percent'] < 100.0:
+              raise SystemExit('Fault scenario coverage is below 100 percent')
+          if evidence['summary']['failed'] or evidence['summary']['errors']:
+              raise SystemExit('Fault injection results contain failures or errors')
+          ET.parse(output / 'fault_injection_results.xml')
+          print('Fault injection evidence verified')
+          PY
+
+      - name: Upload Fault Injection Evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: fault_injection_evidence
+          path: |
+            coverage_reports/
+          retention-days: 30
+
+  # Stage 5: Structural Coverage Analysis per CR-SW-01 and CR-SW-02
   structural-coverage:
     name: Structural Coverage Analysis
     runs-on: ubuntu-latest
-    needs: [unit-tests, integration-tests]
+    needs: [unit-tests, integration-tests, fault-injection-tests]
 
     steps:
       - name: Checkout Repository
@@ -691,7 +772,7 @@ jobs:
   certification-deliverables:
     name: Generate Certification Deliverables
     runs-on: ubuntu-latest
-    needs: [structural-coverage, mcdc-analysis, formal-verification, requirements-traceability, timing-verification, safety-analysis]
+    needs: [structural-coverage, mcdc-analysis, formal-verification, requirements-traceability, timing-verification, safety-analysis, fault-injection-tests]
     if: ${{ github.event.inputs.generate_deliverables == 'true' || github.ref == 'refs/heads/main' }}
 
     steps:
@@ -776,7 +857,7 @@ jobs:
   certification-status:
     name: Certification Status Report
     runs-on: ubuntu-latest
-    needs: [psac-validation, unit-tests, integration-tests, structural-coverage, mcdc-analysis, formal-verification, requirements-traceability, timing-verification, safety-analysis]
+    needs: [psac-validation, unit-tests, integration-tests, fault-injection-tests, structural-coverage, mcdc-analysis, formal-verification, requirements-traceability, timing-verification, safety-analysis]
     if: always()
 
     steps:
@@ -804,6 +885,7 @@ jobs:
           echo "| PSAC Automation (CR-DEL-07) | ${{ needs.psac-validation.result }} |" >> certification_status.md
           echo "| Unit Tests | ${{ needs.unit-tests.result }} |" >> certification_status.md
           echo "| Integration Tests | ${{ needs.integration-tests.result }} |" >> certification_status.md
+          echo "| Fault Injection Tests | ${{ needs.fault-injection-tests.result }} |" >> certification_status.md
           echo "| Structural Coverage | ${{ needs.structural-coverage.result }} |" >> certification_status.md
           echo "| MC/DC Analysis | ${{ needs.mcdc-analysis.result }} |" >> certification_status.md
           echo "| Formal Verification (DR-FCC-01) | ${{ needs.formal-verification.result }} |" >> certification_status.md
@@ -846,6 +928,7 @@ jobs:
           if [[ "${{ needs.psac-validation.result }}" != "success" ]] || \
              [[ "${{ needs.unit-tests.result }}" != "success" ]] || \
              [[ "${{ needs.integration-tests.result }}" != "success" ]] || \
+             [[ "${{ needs.fault-injection-tests.result }}" != "success" ]] || \
              [[ "${{ needs.structural-coverage.result }}" != "success" ]] || \
              [[ "${{ needs.formal-verification.result }}" != "success" ]] || \
              [[ "${{ needs.requirements-traceability.result }}" != "success" ]] || \

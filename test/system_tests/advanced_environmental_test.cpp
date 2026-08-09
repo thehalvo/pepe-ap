@@ -899,6 +899,28 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
     std::cout << "  Cycle Time - Average: " << avg_cycle
               << " ms, Maximum: " << max_cycle << " ms" << std::endl;
 
+    if (max_cycle > 21.0) {
+        size_t over_budget_samples = 0;
+        size_t first_over_budget_sample = drift_metrics.cycle_times.size();
+        for (size_t sample_index = 0; sample_index < drift_metrics.cycle_times.size(); ++sample_index) {
+            if (drift_metrics.cycle_times[sample_index] > 21.0) {
+                ++over_budget_samples;
+                if (first_over_budget_sample == drift_metrics.cycle_times.size()) {
+                    first_over_budget_sample = sample_index;
+                }
+            }
+        }
+
+        std::cout << "  Timing diagnostic: samples=" << drift_metrics.cycle_times.size()
+                  << ", over budget samples=" << over_budget_samples
+                  << ", first over budget sample=" << first_over_budget_sample
+                  << ", first over budget value="
+                  << (first_over_budget_sample < drift_metrics.cycle_times.size()
+                          ? drift_metrics.cycle_times[first_over_budget_sample]
+                          : 0.0)
+                  << " ms" << std::endl;
+    }
+
     EXPECT_LT(avg_cycle, 20.0) << "Average cycle time too high";
     EXPECT_LE(max_cycle, 21.0) << "Maximum cycle time exceeds requirement";
 

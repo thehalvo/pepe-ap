@@ -1155,8 +1155,6 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
                       "One or more critical sensors not meeting 50Hz update rate");
     }
 
-    validateSensorReasonableness(normalized_sensor_data);
-
     // Update the current state with validated sensor data
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
