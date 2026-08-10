@@ -84,43 +84,43 @@ struct FDRDataSource {
  * @brief Single FDR parameter value
  */
 struct FDRParameterValue {
-    uint16_t parameter_id;
+    uint16_t parameter_id = 0;
     std::string parameter_name;
-    double value;                               // Engineering units
-    uint32_t raw_value;                         // Raw recorded value
-    std::chrono::system_clock::time_point timestamp;
+    double value = 0.0;                         // Engineering units
+    uint32_t raw_value = 0;                     // Raw recorded value
+    std::chrono::system_clock::time_point timestamp{};
 
     // Validity
-    bool is_valid;
+    bool is_valid = false;
     std::string validity_status;
-    uint8_t data_quality_flag;                  // Per ARINC 717
+    uint8_t data_quality_flag = 0;              // Per ARINC 717
 
     // Frame information
-    uint32_t frame_number;
-    uint8_t subframe_number;
-    uint16_t word_number;
+    uint32_t frame_number = 0;
+    uint8_t subframe_number = 0;
+    uint16_t word_number = 0;
 };
 
 /**
  * @brief Complete FDR data frame
  */
 struct FDRDataFrame {
-    uint32_t frame_number;
-    std::chrono::system_clock::time_point timestamp;
-    double elapsed_time_sec;
+    uint32_t frame_number = 0;
+    std::chrono::system_clock::time_point timestamp{};
+    double elapsed_time_sec = 0.0;
 
     // Frame synchronization
-    uint16_t sync_word;
-    bool sync_valid;
-    uint32_t subframe_counter;
+    uint16_t sync_word = 0;
+    bool sync_valid = false;
+    uint32_t subframe_counter = 0;
 
     // All parameter values in this frame
     std::vector<FDRParameterValue> parameters;
 
     // Frame quality
-    bool frame_valid;
-    uint32_t parity_errors;
-    uint32_t sync_errors;
+    bool frame_valid = false;
+    uint32_t parity_errors = 0;
+    uint32_t sync_errors = 0;
     std::vector<std::string> quality_notes;
 };
 

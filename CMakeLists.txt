@@ -63,6 +63,7 @@ endif()
 
 # Define the include directory for the project
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+find_package(OpenSSL REQUIRED)
 
 enable_testing()
 
@@ -75,6 +76,41 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_subdirectory(src)
 add_subdirectory(test)
 add_subdirectory(tools)
+
+add_executable(test_flight_test_data_correlation
+  tests/test_flight_test_data_correlation.cpp
+)
+target_link_libraries(test_flight_test_data_correlation
+  PRIVATE
+  autopilot_system
+  flight_test
+  GTest::gtest_main
+  GTest::gmock
+  pthread
+  OpenSSL::SSL
+  OpenSSL::Crypto
+)
+add_test(NAME FlightTestDataCorrelationTests COMMAND test_flight_test_data_correlation)
+
+add_executable(test_flight_test_file_parser
+  tests/test_flight_test_file_parser.cpp
+)
+target_link_libraries(test_flight_test_file_parser
+  PRIVATE
+  autopilot_system
+  flight_test
+  GTest::gtest_main
+  GTest::gmock
+  pthread
+  OpenSSL::SSL
+  OpenSSL::Crypto
+)
+add_test(NAME FlightTestFileParserTests COMMAND test_flight_test_file_parser)
+set_tests_properties(
+  FlightTestDataCorrelationTests
+  FlightTestFileParserTests
+  PROPERTIES TIMEOUT 60 LABELS "unit"
+)
 
 # Certification and ARP4754A compliance
 option(BUILD_CERTIFICATION "Build certification infrastructure" ON)

@@ -82,6 +82,15 @@ struct CSVColumnMapping {
     std::string pilot_roll_column = "pilot_roll_input";
     std::string pilot_yaw_column = "pilot_yaw_input";
 
+    // Reference instrumentation columns
+    std::string reference_airspeed_column = "reference_airspeed_kias";
+    std::string reference_altitude_column = "reference_altitude_ft";
+    std::string reference_aoa_column = "reference_aoa_deg";
+    std::string reference_pitch_column = "reference_pitch_deg";
+    std::string reference_roll_column = "reference_roll_deg";
+    std::string reference_yaw_column = "reference_yaw_deg";
+    std::string reference_valid_column = "reference_instrument_valid";
+
     // Protection system state columns
     std::string fep_active_column = "fep_active";
     std::string sps_active_column = "sps_active";
@@ -132,6 +141,9 @@ struct ParseResult {
 
     // Data quality metrics
     double data_completeness_percent = 0.0;
+    uint64_t reference_rows = 0;
+    uint64_t valid_reference_rows = 0;
+    bool reference_data_complete = false;
     std::vector<std::string> missing_columns;
     std::vector<std::string> parse_warnings;
 
@@ -171,6 +183,9 @@ struct FileParserConfig {
     bool normalize_timestamps = true;  // Start from 0
     double expected_sample_rate_hz = 50.0;
     double max_timestamp_gap_sec = 1.0;
+
+    // Require reference values for sensor fusion acceptance records
+    bool require_reference_instrumentation = false;
 
     // Error handling
     bool skip_invalid_rows = true;
@@ -315,6 +330,9 @@ public:
 
         // Data quality
         double data_completeness_percent = 0.0;
+        uint64_t reference_rows = 0;
+        uint64_t valid_reference_rows = 0;
+        bool reference_data_complete = false;
         int gap_count = 0;
         double max_gap_duration_sec = 0.0;
     };
@@ -327,14 +345,18 @@ public:
      */
     struct FileMetadata {
         std::string filename;
-        FlightDataFileFormat format;
+        FlightDataFileFormat format = FlightDataFileFormat::AUTO_DETECT;
         size_t file_size_bytes = 0;
         std::chrono::system_clock::time_point file_modification_time;
         std::string sha256_hash;
 
         // Parsed header info (if available)
         std::string aircraft_registration;
+        std::string aircraft_type;
         std::string flight_number;
+        std::string test_pilot;
+        std::string recorder_identifier;
+        std::string reference_instrument_identifier;
         std::string test_campaign_id;
         std::chrono::system_clock::time_point recording_date;
         std::vector<std::string> available_columns;
@@ -445,6 +467,8 @@ protected:
     bool parseARINC717Frame(
         const std::vector<uint8_t>& data,
         GenericTestDataPoint& point);
+
+    void applyMetadataLine(TestDataTimeSeries& data, const std::string& line);
 
     /**
      * @brief Interpolate missing values

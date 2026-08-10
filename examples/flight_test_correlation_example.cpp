@@ -10,6 +10,8 @@
 #include "sps_flight_test_environment.h"
 #include <iostream>
 #include <iomanip>
+#include <cstdlib>
+#include <filesystem>
 
 using namespace flight_test_correlation;
 
@@ -31,10 +33,19 @@ void example_basic_correlation() {
     std::cout << "Loading HIL test data from simulation logs...\n";
     engine.importFromHILFramework("hil_logs/fep_test_20240315_001.csv");
 
-    // Step 3: Load flight test data
-    std::cout << "Loading flight test data...\n";
-    // In practice, you would load actual flight test data here
-    // engine.importFromFEPFlightTest(flight_test_data);
+    // Step 3: Load flight test data supplied by the operator
+    const char* flight_data_path = std::getenv("FLIGHT_TEST_DATA_FILE");
+    if (flight_data_path == nullptr || std::string(flight_data_path).empty()) {
+        std::cout << "Set FLIGHT_TEST_DATA_FILE to a recorded flight data file to run correlation.\n";
+        return;
+    }
+    std::cout << "Loading flight test data from " << flight_data_path << "...\n";
+    const auto flight_import = engine.importFlightTestFile(
+        flight_data_path, TestScenarioType::FEP_INTERVENTION);
+    if (!flight_import.success) {
+        std::cout << "Flight data import failed: " << flight_import.error_message << "\n";
+        return;
+    }
 
     // Step 4: Find matching scenarios
     std::cout << "Finding matching test scenarios...\n";
@@ -144,8 +155,7 @@ void example_fep_correlation() {
     std::cout << "Test duration: " << hil_fep.test_duration_sec << " seconds\n";
     std::cout << "Scenario: " << hil_fep.test_objectives << "\n";
 
-    // In production, load matching flight test data and correlate
-    std::cout << "\nReady to correlate with flight test data from aircraft N123AB\n";
+    std::cout << "\nReady to correlate with the imported recorded flight data\n";
 }
 
 // Example 3: SPS Warning Correlation
@@ -237,31 +247,34 @@ void example_batch_processing() {
 
     FlightTestDataCorrelationEngine engine;
 
-    // In production, you would batch import from directories
-    std::cout << "Batch importing HIL tests from directory: hil_logs/\n";
-    // auto hil_tests = batchImportHILTests("hil_logs/");
-    // for (const auto& test : hil_tests) {
-    //     engine.loadHILTestData(test);
-    // }
+    const std::string hil_directory = "hil_logs";
+    const std::string flight_directory = "flight_test_data";
+    if (std::filesystem::is_directory(hil_directory)) {
+        std::cout << "Batch importing HIL tests from directory: "
+                  << hil_directory << "\n";
+        for (const auto& test : batchImportHILTests(hil_directory)) {
+            engine.loadHILTestData(test);
+        }
+    }
+    if (std::filesystem::is_directory(flight_directory)) {
+        std::cout << "Batch importing flight tests from directory: "
+                  << flight_directory << "\n";
+        for (const auto& test : batchImportFlightTests(flight_directory)) {
+            engine.loadFlightTestData(test);
+        }
+    }
 
-    std::cout << "Batch importing flight tests from directory: flight_test_data/\n";
-    // auto flight_tests = batchImportFlightTests("flight_test_data/");
-    // for (const auto& test : flight_tests) {
-    //     engine.loadFlightTestData(test);
-    // }
-
-    // Find all matches across datasets
     std::cout << "Finding all matching scenarios...\n";
-    // auto matches = engine.findMatchingScenarios(0.7);
-    // std::cout << "Found " << matches.size() << " matching test pairs\n";
+    auto matches = engine.findMatchingScenarios(0.7);
+    std::cout << "Found " << matches.size() << " matching test pairs\n";
 
-    // Correlate all matches
     std::cout << "Correlating all matched scenarios...\n";
-    // auto results = engine.correlateAllMatches(0.7);
+    auto results = engine.correlateAllMatches(0.7);
 
-    // Generate comprehensive certification report
-    std::cout << "Generating comprehensive certification package...\n";
-    // auto report = engine.generateCertificationReport();
+    std::cout << "Generating certification package...\n";
+    auto report = engine.generateCertificationReport();
+    engine.exportReportToJSON(report, "correlation_report.json");
+    engine.exportReportToXML(report, "correlation_report.xml");
 
     std::cout << "\nBatch processing complete.\n";
     std::cout << "All correlation results have been analyzed.\n";

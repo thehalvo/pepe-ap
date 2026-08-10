@@ -1,5 +1,6 @@
 #include "flight_test_data_correlation.h"
 #include <gtest/gtest.h>
+#include <gmock/gmock.h>
 #include <cmath>
 #include <random>
 
@@ -103,8 +104,6 @@ protected:
         // Start with HIL data
         auto series = generateSyntheticHILData(test_id, scenario, duration_sec, sample_rate_hz, true);
         series.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
-        series.aircraft_registration = "N123AB";
-        series.test_pilot = "John Smith";
 
         std::default_random_engine generator(43);
         std::normal_distribution<double> drift(0.0, 1.0);
@@ -238,6 +237,9 @@ TEST_F(FlightTestDataCorrelationTest, BatchCorrelation) {
 TEST_F(FlightTestDataCorrelationTest, DiscrepancyDetection) {
     auto hil_data = generateSyntheticHILData("HIL-007", TestScenarioType::SPS_WARNING_ACTIVATION, 30.0, 10.0);
     auto flight_data = generateSyntheticFlightData("FLT-007", TestScenarioType::SPS_WARNING_ACTIVATION, 30.0, 10.0, 0.65);
+    for (auto& point : flight_data.data_points) {
+        point.state.altitude_ft += 1500.0;
+    }
 
     engine_->loadHILTestData(hil_data);
     engine_->loadFlightTestData(flight_data);
@@ -300,7 +302,7 @@ TEST_F(FlightTestDataCorrelationTest, CertificationReportGeneration) {
 TEST_F(FlightTestDataCorrelationTest, QuickCorrelationCheck) {
     std::vector<double> hil_values = {100.0, 101.0, 102.0, 103.0, 104.0};
     std::vector<double> flight_values_good = {100.2, 101.1, 102.0, 103.1, 104.0};
-    std::vector<double> flight_values_bad = {90.0, 95.0, 100.0, 105.0, 110.0};
+    std::vector<double> flight_values_bad = {110.0, 90.0, 105.0, 95.0, 100.0};
 
     auto check_good = quickCheckParameter("airspeed_kias", hil_values, flight_values_good, 0.90, 10.0);
     auto check_bad = quickCheckParameter("airspeed_kias", hil_values, flight_values_bad, 0.90, 10.0);

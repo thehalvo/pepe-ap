@@ -80,7 +80,7 @@ protected:
              << "fep_response_time_ms,sps_response_time_ms\n";
 
         double dt = 0.02;
-        for (int i = 0; i < 200; ++i) {
+        for (int i = 0; i <= 200; ++i) {
             double t = i * dt;
 
             // Simulate approaching stall
@@ -89,7 +89,7 @@ protected:
 
             bool fep_active = aoa > 12.0;
             bool sps_active = aoa > 14.0;
-            bool stick_shaker = aoa > 15.0;
+            bool stick_shaker = aoa >= 15.0;
             bool stick_pusher = aoa > 17.0;
 
             double airspeed = 250.0 - (t / 4.0) * 50.0;  // Decreasing airspeed
@@ -162,9 +162,10 @@ protected:
 
         // Metadata comments
         file << "# Flight Test Data Export\n";
-        file << "# Aircraft: N123AB\n";
+        file << "# Aircraft: TESTREG01\n";
         file << "# Flight: FLT-2024-001\n";
         file << "# Campaign: CERT-FCC-2024\n";
+        file << "# Pilot: Flight Crew A\n";
         file << "# Date: 2024-03-15\n";
         file << "timestamp,airspeed_kias,altitude_ft,aoa_deg,pitch_deg,roll_deg\n";
 
@@ -348,7 +349,7 @@ TEST_F(FlightTestFileParserTest, MetadataExtraction) {
     auto metadata = parser_->extractMetadata(filepath);
 
     EXPECT_EQ(metadata.filename, "metadata_test.csv");
-    EXPECT_EQ(metadata.aircraft_registration, "N123AB");
+    EXPECT_EQ(metadata.aircraft_registration, "TESTREG01");
     EXPECT_EQ(metadata.flight_number, "FLT-2024-001");
     EXPECT_EQ(metadata.test_campaign_id, "CERT-FCC-2024");
     EXPECT_GT(metadata.file_size_bytes, 0);
@@ -519,6 +520,53 @@ TEST_F(FlightTestFileParserTest, CorrelationEngineImport) {
 
     EXPECT_EQ(hil_data.size(), 1);
     EXPECT_EQ(flight_data.size(), 1);
+}
+
+TEST_F(FlightTestFileParserTest, RecordedFlightRequirementVerification) {
+    const std::string filepath = (test_dir_ / "recorded_requirement_data.csv").string();
+    std::ofstream file(filepath);
+    file << "# actual_flight_recording: true\n";
+    file << "# Aircraft: TESTREG02\n";
+    file << "# Flight: CAMPAIGN_FLIGHT_07\n";
+    file << "# Recorder: FDR_UNIT_02\n";
+    file << "# Reference Instrument: REF_INS_02\n";
+    file << "timestamp,airspeed_kias,altitude_ft,aoa_deg,pitch_deg,roll_deg,"
+         << "reference_airspeed_kias,reference_altitude_ft,reference_pitch_deg,"
+         << "reference_roll_deg,reference_instrument_valid,"
+         << "fep_active,sps_active,stick_shaker_active,stick_pusher_active,"
+         << "vmo_kias,stall_aoa_deg,stall_speed_kias,speed_margin_knots\n";
+
+    for (int sample = 0; sample <= 250; ++sample) {
+        const double time = sample * 0.02;
+        const double aoa = 5.0 + 10.0 * time / 5.0;
+        const double airspeed = 180.0 - 40.0 * time / 5.0;
+        const bool warning = time >= 1.0;
+        file << time << "," << airspeed << ",10000.0," << aoa << ",3.0,0.0,"
+             << airspeed + 0.5 << ",10020.0,3.2,0.2,1,"
+             << (warning ? 1 : 0) << "," << (warning ? 1 : 0) << ","
+             << (warning ? 1 : 0) << ",0,350.0,15.0,140.0,40.0\n";
+    }
+    file.close();
+
+    FlightTestDataCorrelationEngine engine;
+    const auto import_result = engine.importFlightTestCSV(
+        filepath, TestScenarioType::SPS_WARNING_ACTIVATION);
+
+    ASSERT_TRUE(import_result.success);
+    EXPECT_EQ(import_result.aircraft_registration, "TESTREG02");
+    EXPECT_EQ(import_result.flight_number, "CAMPAIGN_FLIGHT_07");
+    EXPECT_EQ(import_result.reference_instrument_identifier, "REF_INS_02");
+    EXPECT_TRUE(import_result.actual_flight_recording);
+    EXPECT_TRUE(import_result.provenance_complete);
+    EXPECT_FALSE(import_result.chain_of_custody_hash.empty());
+
+    const auto verification = engine.verifyFlightTestRequirements(
+        import_result.test_id);
+    ASSERT_EQ(verification.size(), 3U);
+    for (const auto& item : verification) {
+        EXPECT_TRUE(item.evaluated) << item.requirement_id;
+        EXPECT_TRUE(item.passed) << item.requirement_id << ": " << item.details;
+    }
 }
 
 // Test 19: Directory batch import
@@ -705,6 +753,25 @@ TEST_F(FlightTestFileParserTest, SampleRateRequirement) {
 
     EXPECT_FALSE(validation.meets_50hz_requirement);
     EXPECT_NEAR(validation.measured_sample_rate_hz, 25.0, 2.0);
+}
+
+TEST_F(FlightTestFileParserTest, RejectsNonIncreasingTimestamps) {
+    TestDataTimeSeries data;
+    for (int index = 0; index < 3; ++index) {
+        GenericTestDataPoint point;
+        point.timestamp_sec = index == 2 ? 0.02 : index * 0.02;
+        point.state.timestamp_sec = point.timestamp_sec;
+        point.state.airspeed_kias = 250.0;
+        point.state.altitude_ft = 10000.0;
+        data.data_points.push_back(point);
+    }
+    data.test_duration_sec = 0.02;
+
+    const auto validation = parser_->validateData(data);
+
+    EXPECT_FALSE(validation.continuity_valid);
+    EXPECT_FALSE(validation.valid);
+    EXPECT_FALSE(validation.timing_valid);
 }
 
 int main(int argc, char **argv) {

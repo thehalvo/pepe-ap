@@ -92,18 +92,16 @@ bool QuickAccessRecorderSimDriver::initialize(const std::map<std::string, std::s
 }
 
 void QuickAccessRecorderSimDriver::shutdown() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    if (!initialized_) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_) {
+            return;
+        }
+        recording_ = false;
+        downloading_ = false;
+        wireless_offload_active_ = false;
     }
 
-    // Stop any active operations
-    recording_ = false;
-    downloading_ = false;
-    wireless_offload_active_ = false;
-
-    // Wait for threads to complete
     if (download_thread_.joinable()) {
         download_thread_.join();
     }
@@ -111,8 +109,11 @@ void QuickAccessRecorderSimDriver::shutdown() {
         offload_thread_.join();
     }
 
-    initialized_ = false;
-    status_ = QARStatus::IDLE;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        initialized_ = false;
+        status_ = QARStatus::IDLE;
+    }
 }
 
 bool QuickAccessRecorderSimDriver::isOperational() const {
@@ -126,7 +127,7 @@ QARStatus QuickAccessRecorderSimDriver::getStatus() const {
 bool QuickAccessRecorderSimDriver::startRecording(const std::string& flight_number) {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    if (!initialized_ || recording_) {
+    if (!initialized_ || recording_ || storage_failed_) {
         return false;
     }
 
@@ -154,6 +155,7 @@ bool QuickAccessRecorderSimDriver::stopRecording() {
     // Generate simulated parameter data
     auto duration = std::chrono::duration_cast<std::chrono::seconds>(
         current_flight_->end_time - current_flight_->start_time).count();
+    duration = std::max<int64_t>(duration, 1);
     
     for (const auto& [param_id, config] : parameters_) {
         size_t sample_count = static_cast<size_t>(duration * config.sample_rate_hz);
@@ -330,7 +332,7 @@ bool QuickAccessRecorderSimDriver::startDownload(const QARQueryParams& params,
                                                 const std::string& destination) {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    if (downloading_) {
+    if (!initialized_ || storage_failed_ || downloading_) {
         return false;
     }
 
@@ -630,12 +632,16 @@ std::vector<std::string> QuickAccessRecorderSimDriver::getActiveAlerts() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
     std::vector<std::string> alerts;
+    uint64_t used_storage = 0;
+    for (const auto& flight : stored_flights_) {
+        used_storage += flight.data_size;
+    }
     
     if (storage_failed_) {
         alerts.push_back("STORAGE_FAILURE");
     }
     
-    if (getUsedStorage() > getTotalStorageCapacity() * 0.9) {
+    if (used_storage > storage_capacity_bytes_ * 0.9) {
         alerts.push_back("STORAGE_NEAR_FULL");
     }
     
@@ -689,7 +695,9 @@ void QuickAccessRecorderSimDriver::downloadThread(const QARQueryParams& params,
 
     // Simulate download
     uint64_t total_size = getEstimatedDataSize(params);
+    total_size = std::max<uint64_t>(total_size, 1);
     float download_speed = simulateDownloadSpeed(protocol);
+    download_speed = std::max(download_speed, 0.001f);
     
     while (downloading_ && session->bytes_transferred < total_size) {
         // Simulate data transfer
@@ -700,7 +708,8 @@ void QuickAccessRecorderSimDriver::downloadThread(const QARQueryParams& params,
             session->bytes_transferred = total_size;
         }
         
-        download_progress_ = static_cast<float>(session->bytes_transferred) / total_size;
+        download_progress_ = 100.0f * static_cast<float>(session->bytes_transferred) /
+                              static_cast<float>(total_size);
         
         std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(100 / sim_speed_)));
     }
@@ -713,10 +722,11 @@ void QuickAccessRecorderSimDriver::downloadThread(const QARQueryParams& params,
         if (download_history_.size() > 100) {
             download_history_.erase(download_history_.begin());
         }
-        current_download_.reset();
+        current_download_ = std::make_unique<QARDownloadSession>(*session);
     }
 
     downloading_ = false;
+    download_progress_ = 100.0f;
     status_ = QARStatus::IDLE;
 }
 

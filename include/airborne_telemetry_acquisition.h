@@ -88,8 +88,8 @@ enum class TimeSyncSource {
  * @brief Time synchronization status
  */
 struct TimeSyncStatus {
-    TimeSyncSource primary_source;
-    TimeSyncSource backup_source;
+    TimeSyncSource primary_source = TimeSyncSource::GPS_PPS;
+    TimeSyncSource backup_source = TimeSyncSource::INTERNAL_CRYSTAL;
     double clock_offset_us = 0.0;               // Offset from reference
     double clock_drift_ppm = 0.0;               // Clock drift rate
     bool synchronized = false;
@@ -184,7 +184,7 @@ struct TelemetryFrame {
         double angle_of_sideslip_deg;
         double vertical_speed_fpm;
         double ground_speed_kts;
-    } flight_data;
+    } flight_data{};
 
     // Attitude and rates
     struct AttitudeData {
@@ -194,7 +194,7 @@ struct TelemetryFrame {
         double pitch_rate_dps;
         double roll_rate_dps;
         double yaw_rate_dps;
-    } attitude;
+    } attitude{};
 
     // Accelerations
     struct AccelerationData {
@@ -202,7 +202,7 @@ struct TelemetryFrame {
         double ay_g;                            // Lateral
         double az_g;                            // Normal
         double load_factor;                     // Normal load factor
-    } accelerations;
+    } accelerations{};
 
     // Position
     struct PositionData {
@@ -211,7 +211,7 @@ struct TelemetryFrame {
         double gps_altitude_ft;
         double terrain_height_ft;
         double height_agl_ft;
-    } position;
+    } position{};
 
     // Control surfaces (actual positions)
     struct ControlSurfaceData {
@@ -223,7 +223,7 @@ struct TelemetryFrame {
         double flap_position_deg;
         double slat_position_deg;
         double speedbrake_deg;
-    } control_surfaces;
+    } control_surfaces{};
 
     // Pilot inputs
     struct PilotInputData {
@@ -234,7 +234,7 @@ struct TelemetryFrame {
         double throttle_2;
         bool autopilot_disconnect_pressed;
         bool stick_shaker_inhibit;
-    } pilot_inputs;
+    } pilot_inputs{};
 
     // Autopilot state
     struct AutopilotData {
@@ -248,7 +248,7 @@ struct TelemetryFrame {
         bool fcc_primary_active;
         bool fcc_secondary_active;
         uint32_t fcc_status_word;
-    } autopilot;
+    } autopilot{};
 
     // FEP and SPS status
     struct ProtectionData {
@@ -263,7 +263,7 @@ struct TelemetryFrame {
         bool stick_pusher_active;
         double aoa_margin_deg;
         uint32_t sps_status_word;
-    } protection;
+    } protection{};
 
     // Timing metrics from actual aircraft
     struct TimingData {
@@ -273,7 +273,7 @@ struct TelemetryFrame {
         double sps_response_time_ms;
         double bus_latency_ms;
         uint32_t timing_violation_count;
-    } timing;
+    } timing{};
 
     // Environmental
     struct EnvironmentalData {
@@ -286,12 +286,12 @@ struct TelemetryFrame {
         double wind_speed_kts;
         double wind_direction_deg;
         double turbulence_index;
-    } environmental;
+    } environmental{};
 
     // Frame quality
     TelemetryQualityIndicators quality;
     TimeSyncStatus time_sync;
-    bool frame_valid;
+    bool frame_valid = false;
     std::vector<std::string> validation_errors;
 
     // All individual samples (for detailed analysis)

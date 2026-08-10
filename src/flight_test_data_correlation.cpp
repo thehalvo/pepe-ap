@@ -10,8 +10,138 @@
 #include <sstream>
 #include <iomanip>
 #include <filesystem>
+#include <optional>
+#include <set>
+#include <cctype>
 
 namespace flight_test_correlation {
+
+namespace {
+
+bool finiteValue(double value) {
+    return std::isfinite(value);
+}
+
+std::string jsonEscape(const std::string& value) {
+    std::ostringstream escaped;
+    for (const unsigned char character : value) {
+        switch (character) {
+            case '"': escaped << "\\\""; break;
+            case '\\': escaped << "\\\\"; break;
+            case '\b': escaped << "\\b"; break;
+            case '\f': escaped << "\\f"; break;
+            case '\n': escaped << "\\n"; break;
+            case '\r': escaped << "\\r"; break;
+            case '\t': escaped << "\\t"; break;
+            default:
+                if (character < 0x20) {
+                    escaped << "\\u" << std::hex << std::setw(4)
+                            << std::setfill('0') << static_cast<int>(character)
+                            << std::dec << std::setfill(' ');
+                } else {
+                    escaped << static_cast<char>(character);
+                }
+                break;
+        }
+    }
+    return escaped.str();
+}
+
+std::string xmlEscape(const std::string& value) {
+    std::ostringstream escaped;
+    for (const char character : value) {
+        switch (character) {
+            case '&': escaped << "&amp;"; break;
+            case '<': escaped << "&lt;"; break;
+            case '>': escaped << "&gt;"; break;
+            case '\"': escaped << "&quot;"; break;
+            case '\'': escaped << "&apos;"; break;
+            default: escaped << character; break;
+        }
+    }
+    return escaped.str();
+}
+
+std::string jsonNumber(double value) {
+    if (!finiteValue(value)) {
+        return "null";
+    }
+    std::ostringstream stream;
+    stream << std::setprecision(17) << value;
+    return stream.str();
+}
+
+std::string xmlNumber(double value) {
+    if (!finiteValue(value)) {
+        return {};
+    }
+    std::ostringstream stream;
+    stream << std::setprecision(17) << value;
+    return stream.str();
+}
+
+void copyAircraftState(const ap::AircraftState& source,
+                       AircraftStateSnapshot& destination) {
+    destination.airspeed_kias = source.airspeed;
+    destination.altitude_ft = source.altitude;
+    destination.aoa_deg = source.angle_of_attack;
+    destination.pitch_deg = source.attitude.pitch;
+    destination.roll_deg = source.attitude.roll;
+    destination.yaw_deg = source.attitude.yaw;
+    destination.pitch_rate_dps = source.pitch_rate;
+    destination.roll_rate_dps = source.roll_rate;
+    destination.yaw_rate_dps = source.yaw_rate;
+    destination.vertical_speed_fpm = source.vertical_speed;
+    destination.load_factor_g = source.load_factor_g;
+    destination.environment.temperature_celsius = source.temperature_c;
+    destination.environment.pressure_altitude_ft = source.altitude;
+    destination.environment.turbulence_level = source.gust_intensity;
+}
+
+void copyControlCommands(const ap::ControlCommands& source,
+                         GenericTestDataPoint& destination,
+                         const std::string& prefix) {
+    if (finiteValue(source.elevator)) {
+        destination.metrics[prefix + "_elevator_command"] = source.elevator;
+    }
+    if (finiteValue(source.aileron)) {
+        destination.metrics[prefix + "_aileron_command"] = source.aileron;
+    }
+    if (finiteValue(source.rudder)) {
+        destination.metrics[prefix + "_rudder_command"] = source.rudder;
+    }
+    if (finiteValue(source.pitch)) {
+        destination.metrics[prefix + "_pitch_command"] = source.pitch;
+    }
+    if (finiteValue(source.roll)) {
+        destination.metrics[prefix + "_roll_command"] = source.roll;
+    }
+    if (finiteValue(source.yaw)) {
+        destination.metrics[prefix + "_yaw_command"] = source.yaw;
+    }
+}
+
+bool controlCommandsDiffer(const ap::ControlCommands& first,
+                           const ap::ControlCommands& second) {
+    const auto differs = [](double lhs, double rhs) {
+        return finiteValue(lhs) && finiteValue(rhs) && std::abs(lhs - rhs) > 1e-9;
+    };
+    return differs(first.elevator, second.elevator) ||
+           differs(first.aileron, second.aileron) ||
+           differs(first.rudder, second.rudder) ||
+           differs(first.pitch, second.pitch) ||
+           differs(first.roll, second.roll) ||
+           differs(first.yaw, second.yaw);
+}
+
+bool isTimingParameter(const std::string& parameter_name) {
+    return parameter_name.find("response_time") != std::string::npos ||
+           parameter_name.find("cycle_time") != std::string::npos ||
+           parameter_name.find("latency") != std::string::npos ||
+           parameter_name.find("timing") != std::string::npos;
+}
+
+}
 
 // Constructor
 FlightTestDataCorrelationEngine::FlightTestDataCorrelationEngine(const CorrelationConfig& config)
@@ -31,6 +161,7 @@ FlightTestDataCorrelationEngine::FlightTestDataCorrelationEngine(const Correlati
         config_.parameter_tolerances["vertical_speed_fpm"] = 100.0; // ±100 fpm
         config_.parameter_tolerances["load_factor_g"] = 0.1;        // ±0.1g
         config_.parameter_tolerances["fep_response_time_ms"] = 20.0; // ±20ms
+        config_.parameter_tolerances["response_time_ms"] = 20.0; // ±20ms
         config_.parameter_tolerances["sps_response_time_ms"] = 20.0; // ±20ms
     }
 }
@@ -52,93 +183,79 @@ void FlightTestDataCorrelationEngine::importFromHILFramework(const std::string& 
 }
 
 void FlightTestDataCorrelationEngine::importFromFEPFlightTest(const ap::flight_test::FlightTestDataPoint& data) {
-    // Convert single FEP flight test point to generic format
-    GenericTestDataPoint generic_point;
-    generic_point.test_id = "FEP_" + std::to_string(data.timestamp);
-    generic_point.scenario_type = TestScenarioType::FEP_INTERVENTION;
-    generic_point.timestamp_sec = data.timestamp;
-    generic_point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
-
-    // Map FEP data to generic state using AircraftState field names
-    generic_point.state.timestamp_sec = data.timestamp;
-    generic_point.state.airspeed_kias = data.state.airspeed;
-    generic_point.state.altitude_ft = data.state.altitude;
-    generic_point.state.aoa_deg = data.state.angle_of_attack;
-    generic_point.state.pitch_deg = data.state.attitude.pitch;
-    generic_point.state.roll_deg = data.state.attitude.roll;
-    generic_point.state.yaw_deg = data.state.attitude.yaw;
-    generic_point.state.load_factor_g = data.state.nz;
-    generic_point.state.fep_active = true;
-
-    // FEP metrics computed from available data
-    generic_point.metrics["fep_intervention_magnitude"] = 0.0;
-    generic_point.metrics["fep_response_time_ms"] = 0.0;
-    generic_point.metrics["limit_margin"] = 0.0;
+    auto series = convertFEPFlightTestToTimeSeries(
+        std::vector<ap::flight_test::FlightTestDataPoint>{data},
+        "FEP_" + std::to_string(data.timestamp));
+    loadFlightTestData(series);
 }
 
 void FlightTestDataCorrelationEngine::importFromSPSFlightTest(const ap::test::SPSTestDataPoint& data) {
-    // Convert single SPS flight test point to generic format
-    GenericTestDataPoint generic_point;
-    generic_point.test_id = "SPS_" + std::to_string(data.time_seconds);
-    generic_point.scenario_type = data.stick_pusher.active ?
-        TestScenarioType::SPS_PUSHER_ACTIVATION : TestScenarioType::SPS_WARNING_ACTIVATION;
-    generic_point.timestamp_sec = data.time_seconds;
-    generic_point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
-
-    // Map SPS data to generic state using AircraftState field names
-    generic_point.state.timestamp_sec = data.time_seconds;
-    generic_point.state.airspeed_kias = data.aircraft_state.airspeed;
-    generic_point.state.altitude_ft = data.aircraft_state.altitude;
-    generic_point.state.aoa_deg = data.aircraft_state.angle_of_attack;
-    generic_point.state.pitch_deg = data.aircraft_state.attitude.pitch;
-    generic_point.state.roll_deg = data.aircraft_state.attitude.roll;
-    generic_point.state.load_factor_g = data.aircraft_state.nz;
-    generic_point.state.sps_active = (data.sps_state != ap::StallProtectionState::NORMAL);
-    generic_point.state.stick_shaker_active = data.stick_shaker.active;
-    generic_point.state.stick_pusher_active = data.stick_pusher.active;
-
-    // Store SPS-specific metrics
-    generic_point.metrics["aoa_margin_deg"] = data.aoa_margin_deg;
-    generic_point.metrics["speed_margin_knots"] = data.speed_margin_kts;
-    generic_point.metrics["response_time_ms"] = data.response_time_ms;
+    auto series = convertSPSFlightTestToTimeSeries(
+        std::vector<ap::test::SPSTestDataPoint>{data},
+        "SPS_" + std::to_string(data.time_seconds));
+    loadFlightTestData(series);
 }
 
 // Scenario matching
 std::vector<FlightTestDataCorrelationEngine::ScenarioMatch>
 FlightTestDataCorrelationEngine::findMatchingScenarios(double min_match_score) {
     std::vector<ScenarioMatch> matches;
+    struct Candidate {
+        size_t hil_index;
+        size_t flight_index;
+        double score;
+    };
+    std::vector<Candidate> candidates;
 
-    for (const auto& hil : hil_test_data_) {
-        for (const auto& flight : flight_test_data_) {
+    for (size_t hil_index = 0; hil_index < hil_test_data_.size(); ++hil_index) {
+        const auto& hil = hil_test_data_[hil_index];
+        for (size_t flight_index = 0; flight_index < flight_test_data_.size(); ++flight_index) {
+            const auto& flight = flight_test_data_[flight_index];
             // Only compare same scenario types
             if (hil.scenario_type != flight.scenario_type) {
                 continue;
             }
 
-            double match_score = computeScenarioMatchScore(hil, flight);
-
+            const double match_score = computeScenarioMatchScore(hil, flight);
             if (match_score >= min_match_score) {
-                ScenarioMatch match;
-                match.hil_test_id = hil.test_id;
-                match.flight_test_id = flight.test_id;
-                match.match_score = match_score;
-
-                // Generate match rationale
-                std::ostringstream rationale;
-                rationale << "Scenario type match, ";
-                rationale << "flight phase: " << (hil.primary_phase == flight.primary_phase ? "same" : "similar") << ", ";
-                rationale << "environmental conditions: match score " << std::fixed << std::setprecision(2) << match_score;
-                match.match_rationale = rationale.str();
-
-                matches.push_back(match);
+                candidates.push_back({hil_index, flight_index, match_score});
             }
         }
     }
 
-    // Sort by match score descending
+    std::sort(candidates.begin(), candidates.end(),
+        [](const Candidate& first, const Candidate& second) {
+            return first.score > second.score;
+        });
+
+    std::vector<bool> hil_matched(hil_test_data_.size(), false);
+    std::vector<bool> flight_matched(flight_test_data_.size(), false);
+    for (const auto& candidate : candidates) {
+        if (hil_matched[candidate.hil_index] ||
+            flight_matched[candidate.flight_index]) {
+            continue;
+        }
+        const auto& hil = hil_test_data_[candidate.hil_index];
+        const auto& flight = flight_test_data_[candidate.flight_index];
+        ScenarioMatch match;
+        match.hil_test_id = hil.test_id;
+        match.flight_test_id = flight.test_id;
+        match.match_score = candidate.score;
+        std::ostringstream rationale;
+        rationale << "Scenario type match, ";
+        rationale << "flight phase: "
+                  << (hil.primary_phase == flight.primary_phase ? "same" : "similar")
+                  << ", environmental conditions: match score "
+                  << std::fixed << std::setprecision(2) << candidate.score;
+        match.match_rationale = rationale.str();
+        matches.push_back(match);
+        hil_matched[candidate.hil_index] = true;
+        flight_matched[candidate.flight_index] = true;
+    }
+
     std::sort(matches.begin(), matches.end(),
-        [](const ScenarioMatch& a, const ScenarioMatch& b) {
-            return a.match_score > b.match_score;
+        [](const ScenarioMatch& first, const ScenarioMatch& second) {
+            return first.match_score > second.match_score;
         });
 
     return matches;
@@ -150,7 +267,6 @@ double FlightTestDataCorrelationEngine::computeScenarioMatchScore(
     const TestDataTimeSeries& flight) {
 
     double score = 0.0;
-    int components = 0;
 
     // Flight phase match (weight: 30%)
     if (hil.primary_phase == flight.primary_phase) {
@@ -158,10 +274,15 @@ double FlightTestDataCorrelationEngine::computeScenarioMatchScore(
     } else {
         score += 0.15; // Partial credit for different but related phases
     }
-    components++;
-
-    // Environmental conditions match (weight: 30%)
-    if (hil.avg_environment.matches(flight.avg_environment, config_.state_matching_tolerance)) {
+    const bool environment_available =
+        std::isfinite(hil.avg_environment.temperature_celsius) &&
+        std::isfinite(flight.avg_environment.temperature_celsius) &&
+        std::isfinite(hil.avg_environment.pressure_altitude_ft) &&
+        std::isfinite(flight.avg_environment.pressure_altitude_ft) &&
+        std::isfinite(hil.avg_environment.turbulence_level) &&
+        std::isfinite(flight.avg_environment.turbulence_level);
+    if (!environment_available ||
+        hil.avg_environment.matches(flight.avg_environment, config_.state_matching_tolerance)) {
         score += 0.30;
     } else {
         // Partial credit based on individual condition matches
@@ -177,29 +298,29 @@ double FlightTestDataCorrelationEngine::computeScenarioMatchScore(
         }
         score += env_score;
     }
-    components++;
-
-    // Initial state match (weight: 20%)
     if (!hil.data_points.empty() && !flight.data_points.empty()) {
         double state_score = computeStateMatchScore(
             hil.data_points.front().state,
             flight.data_points.front().state
         );
         score += 0.20 * state_score;
-        components++;
     }
 
-    // Test duration similarity (weight: 10%)
-    double duration_ratio = std::min(hil.test_duration_sec, flight.test_duration_sec) /
-                           std::max(hil.test_duration_sec, flight.test_duration_sec);
+    double duration_ratio = 1.0;
+    if (hil.test_duration_sec > 0.0 && flight.test_duration_sec > 0.0) {
+        duration_ratio = std::min(hil.test_duration_sec, flight.test_duration_sec) /
+            std::max(hil.test_duration_sec, flight.test_duration_sec);
+    }
     score += 0.10 * duration_ratio;
-    components++;
 
-    // Data point count similarity (weight: 10%)
-    double count_ratio = std::min(hil.data_points.size(), flight.data_points.size()) /
-                        static_cast<double>(std::max(hil.data_points.size(), flight.data_points.size()));
+    double count_ratio = 1.0;
+    if (hil.data_points.empty() || flight.data_points.empty()) {
+        count_ratio = 0.0;
+    } else {
+        count_ratio = std::min(hil.data_points.size(), flight.data_points.size()) /
+            static_cast<double>(std::max(hil.data_points.size(), flight.data_points.size()));
+    }
     score += 0.10 * count_ratio;
-    components++;
 
     return score;
 }
@@ -213,6 +334,10 @@ double FlightTestDataCorrelationEngine::computeStateMatchScore(
     int param_count = 0;
 
     auto check_param = [&](double val1, double val2, double tolerance) {
+        if (!std::isfinite(val1) || !std::isfinite(val2) ||
+            !std::isfinite(tolerance) || tolerance <= 0.0) {
+            return;
+        }
         double error = std::abs(val1 - val2);
         double normalized_error = error / tolerance;
         double param_score = std::max(0.0, 1.0 - normalized_error);
@@ -221,18 +346,22 @@ double FlightTestDataCorrelationEngine::computeStateMatchScore(
     };
 
     // Check critical parameters
+    auto toleranceFor = [&](const std::string& name, double fallback) {
+        const auto it = config_.parameter_tolerances.find(name);
+        return it == config_.parameter_tolerances.end() ? fallback : it->second;
+    };
     check_param(state1.airspeed_kias, state2.airspeed_kias,
-                config_.parameter_tolerances.at("airspeed_kias"));
+                toleranceFor("airspeed_kias", config_.sensor_fusion_airspeed_tolerance_kias));
     check_param(state1.altitude_ft, state2.altitude_ft,
-                config_.parameter_tolerances.at("altitude_ft"));
+                toleranceFor("altitude_ft", config_.sensor_fusion_altitude_tolerance_ft));
     check_param(state1.aoa_deg, state2.aoa_deg,
-                config_.parameter_tolerances.at("aoa_deg"));
+                toleranceFor("aoa_deg", config_.sensor_fusion_attitude_tolerance_deg));
     check_param(state1.pitch_deg, state2.pitch_deg,
-                config_.parameter_tolerances.at("pitch_deg"));
+                toleranceFor("pitch_deg", config_.sensor_fusion_attitude_tolerance_deg));
     check_param(state1.roll_deg, state2.roll_deg,
-                config_.parameter_tolerances.at("roll_deg"));
+                toleranceFor("roll_deg", config_.sensor_fusion_attitude_tolerance_deg));
 
-    return total_score / param_count;
+    return param_count > 0 ? total_score / param_count : 0.0;
 }
 
 // Correlate scenarios
@@ -277,7 +406,7 @@ ScenarioCorrelationResult FlightTestDataCorrelationEngine::correlateScenarios(
     // Extract parameters from both datasets
     std::map<std::string, std::vector<double>> hil_params;
     std::map<std::string, std::vector<double>> flight_params;
-    std::vector<double> timestamps;
+    std::map<std::string, std::vector<double>> parameter_timestamps;
 
     // Find corresponding points
     auto correspondences = findCorrespondingPoints(
@@ -290,32 +419,52 @@ ScenarioCorrelationResult FlightTestDataCorrelationEngine::correlateScenarios(
         const auto& hil_point = alignment.aligned_hil[hil_idx];
         const auto& flight_point = alignment.aligned_flight[flight_idx];
 
-        timestamps.push_back(hil_point.timestamp_sec);
+        auto addStateParameter = [&](const std::string& name,
+                                     double hil_value,
+                                     double flight_value) {
+            if (std::isfinite(hil_value) && std::isfinite(flight_value)) {
+                hil_params[name].push_back(hil_value);
+                flight_params[name].push_back(flight_value);
+                parameter_timestamps[name].push_back(hil_point.timestamp_sec);
+            }
+        };
 
-        // Extract state parameters
-        hil_params["airspeed_kias"].push_back(hil_point.state.airspeed_kias);
-        flight_params["airspeed_kias"].push_back(flight_point.state.airspeed_kias);
+        addStateParameter("airspeed_kias", hil_point.state.airspeed_kias,
+                          flight_point.state.airspeed_kias);
+        addStateParameter("altitude_ft", hil_point.state.altitude_ft,
+                          flight_point.state.altitude_ft);
+        addStateParameter("aoa_deg", hil_point.state.aoa_deg,
+                          flight_point.state.aoa_deg);
+        addStateParameter("pitch_deg", hil_point.state.pitch_deg,
+                          flight_point.state.pitch_deg);
+        addStateParameter("roll_deg", hil_point.state.roll_deg,
+                          flight_point.state.roll_deg);
+        addStateParameter("yaw_deg", hil_point.state.yaw_deg,
+                          flight_point.state.yaw_deg);
+        addStateParameter("pitch_rate_dps", hil_point.state.pitch_rate_dps,
+                          flight_point.state.pitch_rate_dps);
+        addStateParameter("roll_rate_dps", hil_point.state.roll_rate_dps,
+                          flight_point.state.roll_rate_dps);
+        addStateParameter("yaw_rate_dps", hil_point.state.yaw_rate_dps,
+                          flight_point.state.yaw_rate_dps);
+        addStateParameter("vertical_speed_fpm", hil_point.state.vertical_speed_fpm,
+                          flight_point.state.vertical_speed_fpm);
+        addStateParameter("load_factor_g", hil_point.state.load_factor_g,
+                          flight_point.state.load_factor_g);
+        addStateParameter("elevator_deg", hil_point.state.elevator_deg,
+                          flight_point.state.elevator_deg);
+        addStateParameter("aileron_deg", hil_point.state.aileron_deg,
+                          flight_point.state.aileron_deg);
+        addStateParameter("rudder_deg", hil_point.state.rudder_deg,
+                          flight_point.state.rudder_deg);
 
-        hil_params["altitude_ft"].push_back(hil_point.state.altitude_ft);
-        flight_params["altitude_ft"].push_back(flight_point.state.altitude_ft);
-
-        hil_params["aoa_deg"].push_back(hil_point.state.aoa_deg);
-        flight_params["aoa_deg"].push_back(flight_point.state.aoa_deg);
-
-        hil_params["pitch_deg"].push_back(hil_point.state.pitch_deg);
-        flight_params["pitch_deg"].push_back(flight_point.state.pitch_deg);
-
-        hil_params["roll_deg"].push_back(hil_point.state.roll_deg);
-        flight_params["roll_deg"].push_back(flight_point.state.roll_deg);
-
-        hil_params["load_factor_g"].push_back(hil_point.state.load_factor_g);
-        flight_params["load_factor_g"].push_back(flight_point.state.load_factor_g);
-
-        // Extract metrics
         for (const auto& [key, val] : hil_point.metrics) {
-            if (flight_point.metrics.find(key) != flight_point.metrics.end()) {
+            const auto flight_metric = flight_point.metrics.find(key);
+            if (flight_metric != flight_point.metrics.end() &&
+                std::isfinite(val) && std::isfinite(flight_metric->second)) {
                 hil_params[key].push_back(val);
-                flight_params[key].push_back(flight_point.metrics.at(key));
+                flight_params[key].push_back(flight_metric->second);
+                parameter_timestamps[key].push_back(hil_point.timestamp_sec);
             }
         }
     }
@@ -327,7 +476,7 @@ ScenarioCorrelationResult FlightTestDataCorrelationEngine::correlateScenarios(
                 param_name,
                 hil_vals,
                 flight_params[param_name],
-                timestamps
+                parameter_timestamps[param_name]
             );
             result.parameter_correlations[param_name] = corr;
         }
@@ -346,11 +495,24 @@ ScenarioCorrelationResult FlightTestDataCorrelationEngine::correlateScenarios(
         }
     }
 
-    int param_count = result.parameter_correlations.size();
-    result.overall_correlation_score = param_count > 0 ? total_correlation / param_count : 0.0;
+    int param_count = static_cast<int>(result.parameter_correlations.size());
+    double minimum_state_correlation = 1.0;
+    int state_parameter_count = 0;
+    for (const auto& [parameter_name, correlation] : result.parameter_correlations) {
+        if (!isTimingParameter(parameter_name)) {
+            minimum_state_correlation = std::min(
+                minimum_state_correlation, correlation.pearson_correlation);
+            state_parameter_count++;
+        }
+    }
+    result.overall_correlation_score = state_parameter_count > 0 ?
+        minimum_state_correlation :
+        (param_count > 0 ? total_correlation / param_count : 0.0);
     result.overall_rmse_normalized = param_count > 0 ? total_rmse / param_count : 1.0;
     result.parameters_meeting_criteria = meeting_criteria;
     result.total_parameters = param_count;
+
+    result.requirement_verifications = verifyFlightTestRequirements(flight_test_id);
 
     // Validate timing requirements
     validateTimingRequirements(hil_data, flight_data, result);
@@ -362,7 +524,8 @@ ScenarioCorrelationResult FlightTestDataCorrelationEngine::correlateScenarios(
     result.suitable_for_certification_credit =
         (result.overall_correlation_score >= config_.min_correlation_for_cert) &&
         (result.overall_rmse_normalized <= config_.max_normalized_rmse) &&
-        (static_cast<double>(meeting_criteria) / param_count * 100.0 >= config_.min_within_tolerance_pct) &&
+        (param_count > 0 &&
+         static_cast<double>(meeting_criteria) / param_count * 100.0 >= config_.min_within_tolerance_pct) &&
         (result.discrepancies.empty() ||
          std::none_of(result.discrepancies.begin(), result.discrepancies.end(),
                      [](const auto& d) { return d.severity > 0.7; }));
@@ -418,10 +581,22 @@ FlightTestDataCorrelationEngine::AlignmentResult FlightTestDataCorrelationEngine
         flight_times.push_back(point.timestamp_sec);
     }
 
-    // Find optimal time lag
     auto [optimal_lag, cross_corr_peak] = findOptimalTimeLag(
         hil_signal, flight_signal, hil_times, config_.max_time_lag_sec
     );
+
+    const double timestamp_offset = hil_times.front() - flight_times.front();
+    double sample_interval = 0.0;
+    if (hil_times.size() > 1) {
+        sample_interval = (hil_times.back() - hil_times.front()) /
+            static_cast<double>(hil_times.size() - 1);
+    }
+    if (std::isfinite(timestamp_offset) &&
+        std::isfinite(sample_interval) && sample_interval > 0.0 &&
+        std::abs(timestamp_offset) <= config_.max_time_lag_sec &&
+        std::abs(timestamp_offset) > sample_interval * 0.5) {
+        optimal_lag = timestamp_offset;
+    }
 
     result.time_offset_sec = optimal_lag;
     result.alignment_quality = cross_corr_peak;
@@ -444,26 +619,34 @@ std::vector<std::pair<size_t, size_t>> FlightTestDataCorrelationEngine::findCorr
     double time_window_sec) {
 
     std::vector<std::pair<size_t, size_t>> correspondences;
+    std::vector<bool> flight_used(flight_data.size(), false);
 
     for (size_t i = 0; i < hil_data.size(); ++i) {
         double hil_time = hil_data[i].timestamp_sec;
+        if (!std::isfinite(hil_time)) {
+            continue;
+        }
 
         // Find closest flight test point within time window
         size_t best_match = 0;
         double best_distance = std::numeric_limits<double>::max();
 
         for (size_t j = 0; j < flight_data.size(); ++j) {
+            if (flight_used[j] || !std::isfinite(flight_data[j].timestamp_sec)) {
+                continue;
+            }
             double flight_time = flight_data[j].timestamp_sec;
             double time_distance = std::abs(hil_time - flight_time);
 
-            if (time_distance < time_window_sec && time_distance < best_distance) {
+            if (time_distance <= time_window_sec && time_distance < best_distance) {
                 best_distance = time_distance;
                 best_match = j;
             }
         }
 
-        if (best_distance < time_window_sec) {
+        if (best_distance <= time_window_sec) {
             correspondences.push_back({i, best_match});
+            flight_used[best_match] = true;
         }
     }
 
@@ -479,19 +662,40 @@ ParameterCorrelation FlightTestDataCorrelationEngine::correlateParameter(
 
     ParameterCorrelation corr;
     corr.parameter_name = parameter_name;
-    corr.sample_count = std::min(hil_values.size(), flight_values.size());
+    const size_t input_count = std::min(hil_values.size(), flight_values.size());
+    std::vector<double> filtered_hil;
+    std::vector<double> filtered_flight;
+    std::vector<double> filtered_timestamps;
+    filtered_hil.reserve(input_count);
+    filtered_flight.reserve(input_count);
+    filtered_timestamps.reserve(input_count);
+    for (size_t i = 0; i < input_count; ++i) {
+        if (std::isfinite(hil_values[i]) && std::isfinite(flight_values[i])) {
+            filtered_hil.push_back(hil_values[i]);
+            filtered_flight.push_back(flight_values[i]);
+            if (i < timestamps.size() && std::isfinite(timestamps[i])) {
+                filtered_timestamps.push_back(timestamps[i]);
+            } else if (!filtered_timestamps.empty()) {
+                filtered_timestamps.push_back(filtered_timestamps.back() + 1.0);
+            }
+        }
+    }
+    corr.sample_count = static_cast<int>(filtered_hil.size());
 
+    if (hil_values.size() != flight_values.size()) {
+        corr.discrepancy_notes = "Input series lengths differ";
+    }
     if (corr.sample_count == 0) {
         corr.meets_certification_criteria = false;
-        corr.discrepancy_notes = "No data points available";
+        if (corr.discrepancy_notes.empty()) {
+            corr.discrepancy_notes = "No finite data points available";
+        }
         return corr;
     }
 
-    // Compute Pearson correlation
-    corr.pearson_correlation = computePearsonCorrelation(hil_values, flight_values);
+    corr.pearson_correlation = computePearsonCorrelation(filtered_hil, filtered_flight);
 
-    // Compute Spearman correlation (rank-based, robust to outliers)
-    corr.spearman_correlation = computeSpearmanCorrelation(hil_values, flight_values);
+    corr.spearman_correlation = computeSpearmanCorrelation(filtered_hil, filtered_flight);
 
     // Compute error metrics
     double sum_abs_error = 0.0;
@@ -499,8 +703,8 @@ ParameterCorrelation FlightTestDataCorrelationEngine::correlateParameter(
     double sum_bias = 0.0;
     corr.max_absolute_error = 0.0;
 
-    for (size_t i = 0; i < corr.sample_count; ++i) {
-        double error = hil_values[i] - flight_values[i];
+    for (size_t i = 0; i < filtered_hil.size(); ++i) {
+        double error = filtered_hil[i] - filtered_flight[i];
         double abs_error = std::abs(error);
 
         sum_abs_error += abs_error;
@@ -517,38 +721,68 @@ ParameterCorrelation FlightTestDataCorrelationEngine::correlateParameter(
     corr.mean_bias = sum_bias / corr.sample_count;
 
     // Compute normalized RMSE
-    double flight_mean = std::accumulate(flight_values.begin(), flight_values.end(), 0.0) / flight_values.size();
+    double flight_mean = std::accumulate(filtered_flight.begin(), filtered_flight.end(), 0.0) /
+        filtered_flight.size();
     corr.normalized_rmse = flight_mean != 0.0 ? corr.root_mean_square_error / std::abs(flight_mean) : 0.0;
 
-    // Find optimal time lag
-    auto [optimal_lag, cross_corr] = findOptimalTimeLag(hil_values, flight_values, timestamps, config_.max_time_lag_sec);
+    auto [optimal_lag, cross_corr] = findOptimalTimeLag(
+        filtered_hil, filtered_flight, filtered_timestamps, config_.max_time_lag_sec);
     corr.optimal_time_lag_sec = optimal_lag;
     corr.cross_correlation_peak = cross_corr;
 
     // Check tolerance
     double tolerance = config_.parameter_tolerances.count(parameter_name) > 0 ?
                       config_.parameter_tolerances.at(parameter_name) :
-                      flight_mean * 0.05;  // 5% default
+                      std::max(std::abs(flight_mean) * 0.05, 1.0e-6);
+    if (!std::isfinite(tolerance) || tolerance < 0.0) {
+        tolerance = 1.0e-6;
+    }
 
     corr.tolerance_threshold = tolerance;
 
     int within_tolerance = 0;
-    for (size_t i = 0; i < corr.sample_count; ++i) {
-        if (std::abs(hil_values[i] - flight_values[i]) <= tolerance) {
+    for (size_t i = 0; i < filtered_hil.size(); ++i) {
+        if (std::abs(filtered_hil[i] - filtered_flight[i]) <= tolerance) {
             within_tolerance++;
         }
     }
     corr.percent_within_tolerance = 100.0 * within_tolerance / corr.sample_count;
 
+    if (filtered_timestamps.size() == filtered_hil.size() && filtered_hil.size() >= 2) {
+        const double mean_time = std::accumulate(
+            filtered_timestamps.begin(), filtered_timestamps.end(), 0.0) /
+            filtered_timestamps.size();
+        double sum_time_sq = 0.0;
+        double sum_time_bias = 0.0;
+        for (size_t i = 0; i < filtered_hil.size(); ++i) {
+            const double centered_time = filtered_timestamps[i] - mean_time;
+            const double bias = filtered_hil[i] - filtered_flight[i];
+            sum_time_sq += centered_time * centered_time;
+            sum_time_bias += centered_time * (bias - corr.mean_bias);
+        }
+        if (sum_time_sq > 0.0) {
+            corr.bias_trend = sum_time_bias / sum_time_sq;
+        }
+    }
+
     // Determine if meets certification criteria
+    const bool correlation_requirement_met =
+        isTimingParameter(parameter_name) ?
+        true : corr.pearson_correlation >= config_.min_correlation_for_cert;
+    const bool timing_parameter = isTimingParameter(parameter_name);
+    const double required_within_tolerance = timing_parameter ?
+        config_.timing_min_within_tolerance_pct : config_.min_within_tolerance_pct;
+    const bool tolerance_requirement_met =
+        corr.percent_within_tolerance >= required_within_tolerance;
     corr.meets_certification_criteria =
-        (corr.pearson_correlation >= config_.min_correlation_for_cert) &&
+        correlation_requirement_met &&
         (corr.normalized_rmse <= config_.max_normalized_rmse) &&
-        (corr.percent_within_tolerance >= config_.min_within_tolerance_pct);
+        tolerance_requirement_met;
 
     if (!corr.meets_certification_criteria) {
         std::ostringstream notes;
-        if (corr.pearson_correlation < config_.min_correlation_for_cert) {
+        if (!timing_parameter &&
+            corr.pearson_correlation < config_.min_correlation_for_cert) {
             notes << "Low correlation (" << std::fixed << std::setprecision(3)
                   << corr.pearson_correlation << " < " << config_.min_correlation_for_cert << "). ";
         }
@@ -556,9 +790,9 @@ ParameterCorrelation FlightTestDataCorrelationEngine::correlateParameter(
             notes << "High RMSE (" << std::fixed << std::setprecision(1)
                   << corr.normalized_rmse * 100.0 << "% > " << config_.max_normalized_rmse * 100.0 << "%). ";
         }
-        if (corr.percent_within_tolerance < config_.min_within_tolerance_pct) {
+        if (corr.percent_within_tolerance < required_within_tolerance) {
             notes << "Insufficient data within tolerance (" << std::fixed << std::setprecision(1)
-                  << corr.percent_within_tolerance << "% < " << config_.min_within_tolerance_pct << "%). ";
+                  << corr.percent_within_tolerance << "% < " << required_within_tolerance << "%). ";
         }
         corr.discrepancy_notes = notes.str();
     }
@@ -592,7 +826,17 @@ double FlightTestDataCorrelationEngine::computePearsonCorrelation(
     }
 
     double denominator = std::sqrt(sum_sq_x * sum_sq_y);
-    return denominator != 0.0 ? numerator / denominator : 0.0;
+    if (denominator != 0.0) {
+        return numerator / denominator;
+    }
+    bool identical = true;
+    for (size_t i = 0; i < n; ++i) {
+        if (x[i] != y[i]) {
+            identical = false;
+            break;
+        }
+    }
+    return identical ? 1.0 : 0.0;
 }
 
 // Compute Spearman correlation
@@ -604,7 +848,6 @@ double FlightTestDataCorrelationEngine::computeSpearmanCorrelation(
         return 0.0;
     }
 
-    // Convert to ranks
     auto rank = [](const std::vector<double>& data) -> std::vector<double> {
         size_t n = data.size();
         std::vector<std::pair<double, size_t>> sorted;
@@ -614,8 +857,18 @@ double FlightTestDataCorrelationEngine::computeSpearmanCorrelation(
         std::sort(sorted.begin(), sorted.end());
 
         std::vector<double> ranks(n);
-        for (size_t i = 0; i < n; ++i) {
-            ranks[sorted[i].second] = i + 1.0;
+        size_t i = 0;
+        while (i < n) {
+            size_t j = i + 1;
+            while (j < n && sorted[j].first == sorted[i].first) {
+                ++j;
+            }
+            const double average_rank = (static_cast<double>(i + 1) +
+                static_cast<double>(j)) * 0.5;
+            for (size_t k = i; k < j; ++k) {
+                ranks[sorted[k].second] = average_rank;
+            }
+            i = j;
         }
         return ranks;
     };
@@ -637,25 +890,39 @@ std::pair<double, double> FlightTestDataCorrelationEngine::findOptimalTimeLag(
         return {0.0, 0.0};
     }
 
-    double best_lag = 0.0;
-    double best_correlation = computePearsonCorrelation(signal1, signal2);
+    const size_t common_size = std::min(signal1.size(), signal2.size());
+    if (common_size < 2) {
+        return {0.0, 0.0};
+    }
 
-    // Try different time lags
-    double dt = timestamps.size() > 1 ? (timestamps.back() - timestamps.front()) / (timestamps.size() - 1) : 1.0;
+    std::vector<double> initial_signal1(signal1.begin(), signal1.begin() + common_size);
+    std::vector<double> initial_signal2(signal2.begin(), signal2.begin() + common_size);
+    double best_lag = 0.0;
+    double best_correlation = computePearsonCorrelation(initial_signal1, initial_signal2);
+
+    double dt = 1.0;
+    if (timestamps.size() > 1) {
+        dt = (timestamps.back() - timestamps.front()) /
+            static_cast<double>(timestamps.size() - 1);
+    }
+    if (!std::isfinite(dt) || dt <= 0.0) {
+        dt = 1.0;
+    }
     int max_lag_samples = static_cast<int>(max_lag_sec / dt);
+    max_lag_samples = std::max(0, std::min(max_lag_samples, 100000));
 
     for (int lag = -max_lag_samples; lag <= max_lag_samples; ++lag) {
         std::vector<double> sig1_aligned, sig2_aligned;
 
-        for (size_t i = 0; i < signal1.size(); ++i) {
+        for (size_t i = 0; i < common_size; ++i) {
             int j = static_cast<int>(i) + lag;
-            if (j >= 0 && j < static_cast<int>(signal2.size())) {
+            if (j >= 0 && j < static_cast<int>(common_size)) {
                 sig1_aligned.push_back(signal1[i]);
                 sig2_aligned.push_back(signal2[j]);
             }
         }
 
-        if (!sig1_aligned.empty()) {
+        if (sig1_aligned.size() >= 2) {
             double correlation = computePearsonCorrelation(sig1_aligned, sig2_aligned);
             if (correlation > best_correlation) {
                 best_correlation = correlation;
@@ -859,6 +1126,7 @@ FlightTestDataCorrelationEngine::generateCertificationReport() {
 
     // Overall suitability
     report.overall_suitability_for_cert =
+        report.statistics.total_scenarios_analyzed > 0 &&
         (report.statistics.scenarios_meeting_criteria >= report.statistics.total_scenarios_analyzed * 0.9) &&
         (report.statistics.critical_discrepancies == 0);
 
@@ -866,10 +1134,17 @@ FlightTestDataCorrelationEngine::generateCertificationReport() {
     report.do178c_compliance.timing_requirements_validated = true;
     report.do178c_compliance.functional_behavior_validated = true;
     report.do178c_compliance.fault_response_validated = true;
+    report.do178c_compliance.sensor_fusion_validated = false;
     report.do178c_compliance.envelope_protection_validated = false;
     report.do178c_compliance.stall_protection_validated = false;
 
     for (const auto& result : correlation_results_) {
+        for (const auto& verification : result.requirement_verifications) {
+            if (verification.requirement_id == "VR-SIF-03" &&
+                verification.evaluated && verification.passed) {
+                report.do178c_compliance.sensor_fusion_validated = true;
+            }
+        }
         if (result.scenario_type == TestScenarioType::FEP_INTERVENTION ||
             result.scenario_type == TestScenarioType::ENVELOPE_LIMIT_APPROACH) {
             if (result.suitable_for_certification_credit) {
@@ -985,6 +1260,7 @@ void FlightTestDataCorrelationEngine::exportReportToMarkdown(
     file << "- **Timing Requirements:** " << (report.do178c_compliance.timing_requirements_validated ? "PASS" : "FAIL") << "\n";
     file << "- **Functional Behavior:** " << (report.do178c_compliance.functional_behavior_validated ? "PASS" : "FAIL") << "\n";
     file << "- **Fault Response:** " << (report.do178c_compliance.fault_response_validated ? "PASS" : "FAIL") << "\n";
+    file << "- **Sensor Fusion:** " << (report.do178c_compliance.sensor_fusion_validated ? "PASS" : "FAIL") << "\n";
     file << "- **Envelope Protection:** " << (report.do178c_compliance.envelope_protection_validated ? "PASS" : "FAIL") << "\n";
     file << "- **Stall Protection:** " << (report.do178c_compliance.stall_protection_validated ? "PASS" : "FAIL") << "\n\n";
 
@@ -999,6 +1275,24 @@ void FlightTestDataCorrelationEngine::exportReportToMarkdown(
         file << "- **Normalized RMSE:** " << std::fixed << std::setprecision(1) << result.overall_rmse_normalized * 100.0 << "%\n";
         file << "- **Parameters Meeting Criteria:** " << result.parameters_meeting_criteria << " / " << result.total_parameters << "\n";
         file << "- **Suitable for Certification:** " << (result.suitable_for_certification_credit ? "YES" : "NO") << "\n\n";
+
+        if (!result.requirement_verifications.empty()) {
+            file << "#### Flight Test Requirement Verification\n\n";
+            for (const auto& verification : result.requirement_verifications) {
+                file << "- **" << verification.requirement_id << "**: ";
+                if (!verification.evaluated) {
+                    file << "NOT EVALUATED";
+                } else {
+                    file << (verification.passed ? "PASS" : "FAIL");
+                }
+                file << " (samples: " << verification.samples_evaluated
+                     << ", violations: " << verification.violations << ")\n";
+                if (!verification.details.empty()) {
+                    file << "  - " << verification.details << "\n";
+                }
+            }
+            file << "\n";
+        }
 
         if (!result.discrepancies.empty()) {
             file << "#### Discrepancies\n\n";
@@ -1042,20 +1336,186 @@ void FlightTestDataCorrelationEngine::exportReportToJSON(
     }
 
     file << "{\n";
-    file << "  \"report_id\": \"" << report.report_id << "\",\n";
-    file << "  \"overall_suitability\": " << (report.overall_suitability_for_cert ? "true" : "false") << ",\n";
+    file << "  \"report_id\": \"" << jsonEscape(report.report_id) << "\",\n";
+    file << "  \"overall_suitability\": "
+         << (report.overall_suitability_for_cert ? "true" : "false") << ",\n";
     file << "  \"statistics\": {\n";
     file << "    \"total_scenarios\": " << report.statistics.total_scenarios_analyzed << ",\n";
-    file << "    \"scenarios_meeting_criteria\": " << report.statistics.scenarios_meeting_criteria << ",\n";
-    file << "    \"avg_correlation\": " << report.statistics.avg_correlation_score << ",\n";
-    file << "    \"avg_rmse\": " << report.statistics.avg_normalized_rmse << ",\n";
+    file << "    \"scenarios_meeting_criteria\": "
+         << report.statistics.scenarios_meeting_criteria << ",\n";
+    file << "    \"avg_correlation\": " << jsonNumber(report.statistics.avg_correlation_score) << ",\n";
+    file << "    \"avg_rmse\": " << jsonNumber(report.statistics.avg_normalized_rmse) << ",\n";
     file << "    \"critical_discrepancies\": " << report.statistics.critical_discrepancies << ",\n";
     file << "    \"minor_discrepancies\": " << report.statistics.minor_discrepancies << "\n";
     file << "  },\n";
-    file << "  \"certification_statement\": \"" << report.certification_statement << "\"\n";
+    file << "  \"do178c_compliance\": {\n";
+    file << "    \"timing_requirements_validated\": "
+         << (report.do178c_compliance.timing_requirements_validated ? "true" : "false") << ",\n";
+    file << "    \"functional_behavior_validated\": "
+         << (report.do178c_compliance.functional_behavior_validated ? "true" : "false") << ",\n";
+    file << "    \"fault_response_validated\": "
+         << (report.do178c_compliance.fault_response_validated ? "true" : "false") << ",\n";
+    file << "    \"sensor_fusion_validated\": "
+         << (report.do178c_compliance.sensor_fusion_validated ? "true" : "false") << ",\n";
+    file << "    \"envelope_protection_validated\": "
+         << (report.do178c_compliance.envelope_protection_validated ? "true" : "false") << ",\n";
+    file << "    \"stall_protection_validated\": "
+         << (report.do178c_compliance.stall_protection_validated ? "true" : "false") << "\n";
+    file << "  },\n";
+    file << "  \"scenario_results\": [\n";
+    for (size_t scenario_index = 0; scenario_index < report.scenario_results.size();
+         ++scenario_index) {
+        const auto& scenario = report.scenario_results[scenario_index];
+        file << "    {\n";
+        file << "      \"hil_test_id\": \"" << jsonEscape(scenario.hil_test_id) << "\",\n";
+        file << "      \"flight_test_id\": \"" << jsonEscape(scenario.flight_test_id) << "\",\n";
+        file << "      \"scenario_match_score\": " << jsonNumber(scenario.scenario_match_score) << ",\n";
+        file << "      \"overall_correlation_score\": " << jsonNumber(scenario.overall_correlation_score) << ",\n";
+        file << "      \"overall_rmse_normalized\": " << jsonNumber(scenario.overall_rmse_normalized) << ",\n";
+        file << "      \"suitable_for_certification_credit\": "
+             << (scenario.suitable_for_certification_credit ? "true" : "false") << ",\n";
+        file << "      \"requirement_verifications\": [\n";
+        for (size_t verification_index = 0;
+             verification_index < scenario.requirement_verifications.size();
+             ++verification_index) {
+            const auto& verification = scenario.requirement_verifications[verification_index];
+            file << "        {\n";
+            file << "          \"requirement_id\": \""
+                 << jsonEscape(verification.requirement_id) << "\",\n";
+            file << "          \"evaluated\": "
+                 << (verification.evaluated ? "true" : "false") << ",\n";
+            file << "          \"passed\": "
+                 << (verification.passed ? "true" : "false") << ",\n";
+            file << "          \"samples_evaluated\": " << verification.samples_evaluated << ",\n";
+            file << "          \"violations\": " << verification.violations << ",\n";
+            file << "          \"maximum_error\": " << jsonNumber(verification.maximum_error) << ",\n";
+            file << "          \"threshold\": " << jsonNumber(verification.threshold) << ",\n";
+            file << "          \"first_violation_time_sec\": "
+                 << jsonNumber(verification.first_violation_time_sec) << ",\n";
+            file << "          \"details\": \"" << jsonEscape(verification.details) << "\"\n";
+            file << "        }"
+                 << (verification_index + 1 < scenario.requirement_verifications.size() ? "," : "")
+                 << "\n";
+        }
+        file << "      ]\n";
+        file << "    }"
+             << (scenario_index + 1 < report.scenario_results.size() ? "," : "")
+             << "\n";
+    }
+    file << "  ],\n";
+    file << "  \"recommendations\": [\n";
+    for (size_t index = 0; index < report.recommendations.size(); ++index) {
+        file << "    \"" << jsonEscape(report.recommendations[index]) << "\""
+             << (index + 1 < report.recommendations.size() ? "," : "") << "\n";
+    }
+    file << "  ],\n";
+    file << "  \"certification_statement\": \""
+         << jsonEscape(report.certification_statement) << "\"\n";
     file << "}\n";
 
     file.close();
+}
+
+void FlightTestDataCorrelationEngine::exportReportToXML(
+    const CertificationReport& report,
+    const std::string& output_path) {
+
+    std::ofstream file(output_path);
+    if (!file.is_open()) {
+        return;
+    }
+
+    file << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    file << "<flight_test_correlation_report report_id=\""
+         << xmlEscape(report.report_id) << "\">\n";
+    file << "  <overall_suitability>"
+         << (report.overall_suitability_for_cert ? "true" : "false")
+         << "</overall_suitability>\n";
+    file << "  <statistics>\n";
+    file << "    <total_scenarios>" << report.statistics.total_scenarios_analyzed
+         << "</total_scenarios>\n";
+    file << "    <scenarios_meeting_criteria>"
+         << report.statistics.scenarios_meeting_criteria
+         << "</scenarios_meeting_criteria>\n";
+    file << "    <average_correlation>"
+         << xmlNumber(report.statistics.avg_correlation_score)
+         << "</average_correlation>\n";
+    file << "    <average_normalized_rmse>"
+         << xmlNumber(report.statistics.avg_normalized_rmse)
+         << "</average_normalized_rmse>\n";
+    file << "    <critical_discrepancies>"
+         << report.statistics.critical_discrepancies
+         << "</critical_discrepancies>\n";
+    file << "    <minor_discrepancies>" << report.statistics.minor_discrepancies
+         << "</minor_discrepancies>\n";
+    file << "  </statistics>\n";
+    file << "  <do178c_compliance>\n";
+    file << "    <timing_requirements_validated>"
+         << (report.do178c_compliance.timing_requirements_validated ? "true" : "false")
+         << "</timing_requirements_validated>\n";
+    file << "    <functional_behavior_validated>"
+         << (report.do178c_compliance.functional_behavior_validated ? "true" : "false")
+         << "</functional_behavior_validated>\n";
+    file << "    <fault_response_validated>"
+         << (report.do178c_compliance.fault_response_validated ? "true" : "false")
+         << "</fault_response_validated>\n";
+    file << "    <sensor_fusion_validated>"
+         << (report.do178c_compliance.sensor_fusion_validated ? "true" : "false")
+         << "</sensor_fusion_validated>\n";
+    file << "    <envelope_protection_validated>"
+         << (report.do178c_compliance.envelope_protection_validated ? "true" : "false")
+         << "</envelope_protection_validated>\n";
+    file << "    <stall_protection_validated>"
+         << (report.do178c_compliance.stall_protection_validated ? "true" : "false")
+         << "</stall_protection_validated>\n";
+    file << "  </do178c_compliance>\n";
+    file << "  <scenario_results>\n";
+    for (const auto& scenario : report.scenario_results) {
+        file << "    <scenario hil_test_id=\"" << xmlEscape(scenario.hil_test_id)
+             << "\" flight_test_id=\"" << xmlEscape(scenario.flight_test_id)
+             << "\">\n";
+        file << "      <scenario_match_score>"
+             << xmlNumber(scenario.scenario_match_score)
+             << "</scenario_match_score>\n";
+        file << "      <overall_correlation_score>"
+             << xmlNumber(scenario.overall_correlation_score)
+             << "</overall_correlation_score>\n";
+        file << "      <overall_rmse_normalized>"
+             << xmlNumber(scenario.overall_rmse_normalized)
+             << "</overall_rmse_normalized>\n";
+        file << "      <suitable_for_certification_credit>"
+             << (scenario.suitable_for_certification_credit ? "true" : "false")
+             << "</suitable_for_certification_credit>\n";
+        file << "      <requirement_verifications>\n";
+        for (const auto& verification : scenario.requirement_verifications) {
+            file << "        <requirement id=\""
+                 << xmlEscape(verification.requirement_id) << "\" evaluated=\""
+                 << (verification.evaluated ? "true" : "false")
+                 << "\" passed=\"" << (verification.passed ? "true" : "false")
+                 << "\">\n";
+            file << "          <samples_evaluated>" << verification.samples_evaluated
+                 << "</samples_evaluated>\n";
+            file << "          <violations>" << verification.violations
+                 << "</violations>\n";
+            file << "          <maximum_error>" << xmlNumber(verification.maximum_error)
+                 << "</maximum_error>\n";
+            file << "          <threshold>" << xmlNumber(verification.threshold)
+                 << "</threshold>\n";
+            file << "          <first_violation_time_sec>"
+                 << xmlNumber(verification.first_violation_time_sec)
+                 << "</first_violation_time_sec>\n";
+            file << "          <details>" << xmlEscape(verification.details)
+                 << "</details>\n";
+            file << "        </requirement>\n";
+        }
+        file << "      </requirement_verifications>\n";
+        file << "    </scenario>\n";
+    }
+    file << "  </scenario_results>\n";
+    file << "  <certification_statement>"
+         << xmlEscape(report.certification_statement)
+         << "</certification_statement>\n";
+    file << "</flight_test_correlation_report>\n";
 }
 
 // Utility functions
@@ -1064,76 +1524,181 @@ TestDataTimeSeries convertHILLogToTimeSeries(
     const std::string& hil_log_path,
     TestScenarioType scenario_type) {
 
-    TestDataTimeSeries series;
-    series.test_id = std::filesystem::path(hil_log_path).stem().string();
-    series.scenario_type = scenario_type;
+    FileParserConfig config;
+    config.format = FlightDataFileFormat::CSV_STANDARD;
+    config.test_id_prefix = "HIL";
+    config.source_identifier = hil_log_path;
+    config.compute_chain_of_custody_hash = false;
+    config.normalize_timestamps = true;
+    FlightTestFileParser parser(config);
+    ParseResult parse_result = parser.parseCSV(
+        hil_log_path, scenario_type, nullptr);
+
+    TestDataTimeSeries series = parse_result.data;
     series.source = GenericTestDataPoint::DataSource::HIL_SIMULATION;
-
-    // Parse CSV file
-    std::ifstream file(hil_log_path);
-    if (!file.is_open()) {
-        return series;
+    series.source_identifier = hil_log_path;
+    series.actual_flight_recording = false;
+    series.provenance_complete = false;
+    for (auto& point : series.data_points) {
+        point.source = GenericTestDataPoint::DataSource::HIL_SIMULATION;
     }
+    return series;
+}
 
-    std::string line;
-    bool first_line = true;
-    std::vector<std::string> headers;
+TestDataTimeSeries convertFEPFlightTestToTimeSeries(
+    const std::vector<ap::flight_test::FlightTestDataPoint>& fep_data,
+    const std::string& test_id) {
 
-    while (std::getline(file, line)) {
-        if (first_line) {
-            // Parse headers
-            std::istringstream ss(line);
-            std::string header;
-            while (std::getline(ss, header, ',')) {
-                headers.push_back(header);
-            }
-            first_line = false;
-            continue;
-        }
+    TestDataTimeSeries series;
+    series.test_id = test_id;
+    series.scenario_type = TestScenarioType::FEP_INTERVENTION;
+    series.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+    series.source_identifier = test_id;
 
-        std::istringstream ss(line);
-        std::vector<std::string> values;
-        std::string value;
-        while (std::getline(ss, value, ',')) {
-            values.push_back(value);
-        }
-
-        if (values.size() != headers.size()) {
+    for (const auto& source : fep_data) {
+        if (!finiteValue(source.timestamp)) {
             continue;
         }
 
         GenericTestDataPoint point;
-        point.test_id = series.test_id;
-        point.scenario_type = scenario_type;
-        point.source = GenericTestDataPoint::DataSource::HIL_SIMULATION;
+        point.test_id = test_id;
+        point.scenario_type = series.scenario_type;
+        point.timestamp_sec = source.timestamp;
+        point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+        point.state.timestamp_sec = source.timestamp;
+        copyAircraftState(source.state, point.state);
+        point.state.pilot_pitch_input = source.pilot_input.pitch;
+        point.state.pilot_roll_input = source.pilot_input.roll;
+        point.state.pilot_yaw_input = source.pilot_input.yaw;
+        copyControlCommands(source.pilot_input, point, "pilot");
+        copyControlCommands(source.fep_output, point, "fep");
 
-        // Parse values based on headers
-        for (size_t i = 0; i < headers.size(); ++i) {
-            try {
-                double val = std::stod(values[i]);
-
-                if (headers[i] == "timestamp") point.timestamp_sec = val;
-                else if (headers[i] == "airspeed_kias") point.state.airspeed_kias = val;
-                else if (headers[i] == "altitude_ft") point.state.altitude_ft = val;
-                else if (headers[i] == "aoa_deg") point.state.aoa_deg = val;
-                else if (headers[i] == "pitch_deg") point.state.pitch_deg = val;
-                else if (headers[i] == "roll_deg") point.state.roll_deg = val;
-                else if (headers[i] == "yaw_deg") point.state.yaw_deg = val;
-                else {
-                    point.metrics[headers[i]] = val;
-                }
-            } catch (...) {
-                // Skip non-numeric values
+        bool protection_active = false;
+        for (const auto& limit : source.active_limits) {
+            protection_active = protection_active || limit.approaching || limit.exceeding;
+            if (finiteValue(limit.current_value)) {
+                point.metrics["limit_" + limit.name + "_current"] = limit.current_value;
+            }
+            if (finiteValue(limit.soft_limit)) {
+                point.metrics["limit_" + limit.name + "_soft"] = limit.soft_limit;
+            }
+            if (finiteValue(limit.hard_limit)) {
+                point.metrics["limit_" + limit.name + "_hard"] = limit.hard_limit;
+            }
+            switch (limit.type) {
+                case ap::LimitType::MAX_SPEED:
+                    if (finiteValue(limit.hard_limit)) {
+                        point.metrics["vmo_kias"] = limit.hard_limit;
+                    }
+                    break;
+                case ap::LimitType::MAX_AOA:
+                    if (finiteValue(limit.hard_limit)) {
+                        point.metrics["max_aoa_deg"] = limit.hard_limit;
+                    }
+                    break;
+                case ap::LimitType::MAX_BANK_ANGLE:
+                    if (finiteValue(limit.hard_limit)) {
+                        point.metrics["max_bank_angle_deg"] = limit.hard_limit;
+                    }
+                    break;
+                default:
+                    break;
             }
         }
-
+        point.state.fep_active = protection_active ||
+            controlCommandsDiffer(source.pilot_input, source.fep_output);
+        if (finiteValue(source.outside_air_temp)) {
+            point.state.environment.temperature_celsius = source.outside_air_temp;
+        }
+        if (finiteValue(source.pressure_altitude)) {
+            point.state.environment.pressure_altitude_ft = source.pressure_altitude;
+        }
+        if (finiteValue(source.density_altitude)) {
+            point.state.environment.density_altitude_ft = source.density_altitude;
+        }
+        if (finiteValue(source.gps_accuracy)) {
+            point.metrics["gps_accuracy"] = source.gps_accuracy;
+        }
+        if (finiteValue(source.ins_drift)) {
+            point.metrics["ins_drift"] = source.ins_drift;
+        }
+        if (source.sensor_failures >= 0) {
+            point.metrics["sensor_failures"] = source.sensor_failures;
+        }
+        point.state.phase = FlightPhase::CRUISE;
         series.data_points.push_back(point);
     }
 
     if (!series.data_points.empty()) {
-        series.test_duration_sec = series.data_points.back().timestamp_sec - series.data_points.front().timestamp_sec;
+        series.test_duration_sec = series.data_points.back().timestamp_sec -
+            series.data_points.front().timestamp_sec;
+        series.primary_phase = series.data_points.front().state.phase;
+    }
+    return series;
+}
+
+TestDataTimeSeries convertSPSFlightTestToTimeSeries(
+    const std::vector<ap::test::SPSTestDataPoint>& sps_data,
+    const std::string& test_id) {
+
+    TestDataTimeSeries series;
+    series.test_id = test_id;
+    series.scenario_type = TestScenarioType::SPS_WARNING_ACTIVATION;
+    series.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+    series.source_identifier = test_id;
+
+    for (const auto& source : sps_data) {
+        if (!finiteValue(source.time_seconds)) {
+            continue;
+        }
+
+        GenericTestDataPoint point;
+        point.test_id = test_id;
+        point.scenario_type = series.scenario_type;
+        point.timestamp_sec = source.time_seconds;
+        point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+        point.state.timestamp_sec = source.time_seconds;
+        copyAircraftState(source.aircraft_state, point.state);
+        point.state.pilot_pitch_input = source.pilot_commands.pitch;
+        point.state.pilot_roll_input = source.pilot_commands.roll;
+        point.state.pilot_yaw_input = source.pilot_commands.yaw;
+        copyControlCommands(source.pilot_commands, point, "pilot");
+        copyControlCommands(source.protected_commands, point, "protected");
+
+        point.state.sps_active = source.sps_state == ap::StallProtectionState::APPROACHING_STALL ||
+            source.sps_state == ap::StallProtectionState::STALL_WARNING ||
+            source.sps_state == ap::StallProtectionState::STALL_PROTECTION ||
+            source.sps_state == ap::StallProtectionState::STALLED;
+        point.state.stick_shaker_active = source.stick_shaker.active;
+        point.state.stick_pusher_active = source.stick_pusher.active;
+        if (finiteValue(source.aoa_margin_deg)) {
+            point.metrics["aoa_margin_deg"] = source.aoa_margin_deg;
+            if (finiteValue(point.state.aoa_deg)) {
+                point.metrics["stall_aoa_deg"] = point.state.aoa_deg + source.aoa_margin_deg;
+            }
+        }
+        if (finiteValue(source.speed_margin_kts)) {
+            point.metrics["speed_margin_knots"] = source.speed_margin_kts;
+            if (finiteValue(point.state.airspeed_kias)) {
+                point.metrics["stall_speed_kias"] = point.state.airspeed_kias + source.speed_margin_kts;
+            }
+        }
+        if (finiteValue(source.response_time_ms)) {
+            point.metrics["sps_response_time_ms"] = source.response_time_ms;
+        }
+        point.metrics["requirements_met"] = source.requirements_met ? 1.0 : 0.0;
+        if (source.sps_state == ap::StallProtectionState::STALLED) {
+            point.metrics["stall_event"] = 1.0;
+        }
+        point.state.phase = FlightPhase::APPROACH;
+        series.data_points.push_back(point);
     }
 
+    if (!series.data_points.empty()) {
+        series.test_duration_sec = series.data_points.back().timestamp_sec -
+            series.data_points.front().timestamp_sec;
+        series.primary_phase = series.data_points.front().state.phase;
+    }
     return series;
 }
 
@@ -1153,10 +1718,26 @@ QuickCorrelationCheck quickCheckParameter(
         return check;
     }
 
+    std::vector<double> filtered_hil;
+    std::vector<double> filtered_flight;
+    filtered_hil.reserve(hil_values.size());
+    filtered_flight.reserve(flight_values.size());
+    for (size_t i = 0; i < hil_values.size(); ++i) {
+        if (finiteValue(hil_values[i]) && finiteValue(flight_values[i])) {
+            filtered_hil.push_back(hil_values[i]);
+            filtered_flight.push_back(flight_values[i]);
+        }
+    }
+    if (filtered_hil.size() < 2) {
+        check.passes = false;
+        check.status_message = "Insufficient finite data";
+        return check;
+    }
+
     // Compute Pearson correlation
-    size_t n = hil_values.size();
-    double mean_hil = std::accumulate(hil_values.begin(), hil_values.end(), 0.0) / n;
-    double mean_flight = std::accumulate(flight_values.begin(), flight_values.end(), 0.0) / n;
+    size_t n = filtered_hil.size();
+    double mean_hil = std::accumulate(filtered_hil.begin(), filtered_hil.end(), 0.0) / n;
+    double mean_flight = std::accumulate(filtered_flight.begin(), filtered_flight.end(), 0.0) / n;
 
     double numerator = 0.0;
     double sum_sq_hil = 0.0;
@@ -1164,21 +1745,26 @@ QuickCorrelationCheck quickCheckParameter(
     double sum_sq_error = 0.0;
 
     for (size_t i = 0; i < n; ++i) {
-        double d_hil = hil_values[i] - mean_hil;
-        double d_flight = flight_values[i] - mean_flight;
+        double d_hil = filtered_hil[i] - mean_hil;
+        double d_flight = filtered_flight[i] - mean_flight;
         numerator += d_hil * d_flight;
         sum_sq_hil += d_hil * d_hil;
         sum_sq_flight += d_flight * d_flight;
 
-        double error = hil_values[i] - flight_values[i];
+        double error = filtered_hil[i] - filtered_flight[i];
         sum_sq_error += error * error;
     }
 
     double denominator = std::sqrt(sum_sq_hil * sum_sq_flight);
-    check.correlation = denominator != 0.0 ? numerator / denominator : 0.0;
+    if (denominator > 0.0) {
+        check.correlation = numerator / denominator;
+    } else {
+        check.correlation = std::equal(filtered_hil.begin(), filtered_hil.end(),
+            filtered_flight.begin()) ? 1.0 : 0.0;
+    }
 
     double rmse = std::sqrt(sum_sq_error / n);
-    check.rmse = mean_flight != 0.0 ? (rmse / std::abs(mean_flight)) * 100.0 : 0.0;
+    check.rmse = mean_flight != 0.0 ? (rmse / std::abs(mean_flight)) * 100.0 : rmse;
 
     check.passes = (check.correlation >= min_correlation) && (check.rmse <= max_rmse_percent);
 
@@ -1204,33 +1790,7 @@ FlightTestDataCorrelationEngine::importFlightTestCSV(
     const std::string& csv_filepath,
     TestScenarioType scenario_type) {
 
-    FileImportResult result;
-
-    // Create file parser with standard configuration
-    auto parser = std::make_unique<FlightTestFileParser>();
-    FileParserConfig config;
-    config.format = FlightDataFileFormat::AUTO_DETECT;
-    config.test_id_prefix = "FLT";
-    config.compute_chain_of_custody_hash = true;
-    parser->setConfig(config);
-
-    // Parse the file
-    ParseResult parse_result = parser->parseCSV(csv_filepath, scenario_type, nullptr);
-
-    result.success = parse_result.success;
-    result.error_message = parse_result.error_message;
-    result.test_id = parse_result.data.test_id;
-    result.rows_imported = parse_result.valid_rows;
-    result.data_completeness_percent = parse_result.data_completeness_percent;
-    result.chain_of_custody_hash = parse_result.chain_of_custody_hash;
-    result.warnings = parse_result.parse_warnings;
-
-    if (result.success) {
-        // Add to flight test data collection
-        loadFlightTestData(parse_result.data);
-    }
-
-    return result;
+    return importFlightTestFile(csv_filepath, scenario_type);
 }
 
 FlightTestDataCorrelationEngine::FileImportResult
@@ -1238,16 +1798,28 @@ FlightTestDataCorrelationEngine::importFlightTestDAT(
     const std::string& dat_filepath,
     TestScenarioType scenario_type) {
 
+    return importFlightTestFile(dat_filepath, scenario_type);
+}
+
+FlightTestDataCorrelationEngine::FileImportResult
+FlightTestDataCorrelationEngine::importFlightTestFile(
+    const std::string& filepath,
+    TestScenarioType scenario_type) {
+
     FileImportResult result;
 
     auto parser = std::make_unique<FlightTestFileParser>();
     FileParserConfig config;
     config.format = FlightDataFileFormat::AUTO_DETECT;
-    config.test_id_prefix = "FDR";
+    const std::string extension = FlightTestFileUtils::getFileExtension(filepath);
+    config.test_id_prefix = extension == "dat" || extension == "raw" ||
+        extension == "bin" ? "FDR" : "FLT";
     config.compute_chain_of_custody_hash = true;
+    config.require_reference_instrumentation =
+        scenario_type == TestScenarioType::SENSOR_FUSION_VALIDATION;
     parser->setConfig(config);
 
-    ParseResult parse_result = parser->parseDAT(dat_filepath, scenario_type, nullptr);
+    ParseResult parse_result = parser->parseFile(filepath, scenario_type, nullptr);
 
     result.success = parse_result.success;
     result.error_message = parse_result.error_message;
@@ -1255,6 +1827,12 @@ FlightTestDataCorrelationEngine::importFlightTestDAT(
     result.rows_imported = parse_result.valid_rows;
     result.data_completeness_percent = parse_result.data_completeness_percent;
     result.chain_of_custody_hash = parse_result.chain_of_custody_hash;
+    result.aircraft_registration = parse_result.data.aircraft_registration;
+    result.flight_number = parse_result.data.flight_number;
+    result.reference_instrument_identifier =
+        parse_result.data.reference_instrument_identifier;
+    result.actual_flight_recording = parse_result.data.actual_flight_recording;
+    result.provenance_complete = parse_result.data.provenance_complete;
     result.warnings = parse_result.parse_warnings;
 
     if (result.success) {
@@ -1286,11 +1864,21 @@ FlightTestDataCorrelationEngine::importHILTestCSV(
     result.rows_imported = parse_result.valid_rows;
     result.data_completeness_percent = parse_result.data_completeness_percent;
     result.chain_of_custody_hash = parse_result.chain_of_custody_hash;
+    result.aircraft_registration = parse_result.data.aircraft_registration;
+    result.flight_number = parse_result.data.flight_number;
+    result.reference_instrument_identifier =
+        parse_result.data.reference_instrument_identifier;
+    result.actual_flight_recording = parse_result.data.actual_flight_recording;
+    result.provenance_complete = parse_result.data.provenance_complete;
     result.warnings = parse_result.parse_warnings;
 
     if (result.success) {
         // Change source to HIL and add to HIL data collection
         parse_result.data.source = GenericTestDataPoint::DataSource::HIL_SIMULATION;
+        parse_result.data.actual_flight_recording = false;
+        parse_result.data.provenance_complete = false;
+        result.actual_flight_recording = false;
+        result.provenance_complete = false;
         for (auto& point : parse_result.data.data_points) {
             point.source = GenericTestDataPoint::DataSource::HIL_SIMULATION;
         }
@@ -1316,20 +1904,36 @@ FlightTestDataCorrelationEngine::importFlightTestDirectory(
         return results;
     }
 
-    // Iterate over CSV and DAT files in directory
-    for (const auto& entry : std::filesystem::directory_iterator(directory_path)) {
-        if (!entry.is_regular_file()) {
+    std::vector<std::filesystem::path> files;
+    std::error_code iterator_error;
+    for (const auto& entry : std::filesystem::directory_iterator(
+             directory_path, iterator_error)) {
+        std::error_code status_error;
+        if (!entry.is_regular_file(status_error) || status_error) {
             continue;
         }
-
-        std::string extension = entry.path().extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
-
-        if (extension == ".csv") {
-            results.push_back(importFlightTestCSV(entry.path().string(), scenario_type));
-        } else if (extension == ".dat" || extension == ".raw" || extension == ".bin") {
-            results.push_back(importFlightTestDAT(entry.path().string(), scenario_type));
+        const std::string extension = entry.path().extension().string();
+        std::string normalized_extension = extension;
+        std::transform(normalized_extension.begin(), normalized_extension.end(),
+                       normalized_extension.begin(),
+                       [](unsigned char character) {
+                           return static_cast<char>(std::tolower(character));
+                       });
+        if (normalized_extension == ".csv" || normalized_extension == ".dat" ||
+            normalized_extension == ".raw" || normalized_extension == ".bin") {
+            files.push_back(entry.path());
         }
+    }
+    if (iterator_error) {
+        FileImportResult error_result;
+        error_result.success = false;
+        error_result.error_message = "Unable to enumerate directory: " + directory_path;
+        results.push_back(error_result);
+        return results;
+    }
+    std::sort(files.begin(), files.end());
+    for (const auto& path : files) {
+        results.push_back(importFlightTestFile(path.string(), scenario_type));
     }
 
     return results;
@@ -1351,17 +1955,33 @@ FlightTestDataCorrelationEngine::importHILTestDirectory(
         return results;
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(directory_path)) {
-        if (!entry.is_regular_file()) {
+    std::vector<std::filesystem::path> files;
+    std::error_code iterator_error;
+    for (const auto& entry : std::filesystem::directory_iterator(
+             directory_path, iterator_error)) {
+        std::error_code status_error;
+        if (!entry.is_regular_file(status_error) || status_error) {
             continue;
         }
-
         std::string extension = entry.path().extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
-
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char character) {
+                           return static_cast<char>(std::tolower(character));
+                       });
         if (extension == ".csv") {
-            results.push_back(importHILTestCSV(entry.path().string(), scenario_type));
+            files.push_back(entry.path());
         }
+    }
+    if (iterator_error) {
+        FileImportResult error_result;
+        error_result.success = false;
+        error_result.error_message = "Unable to enumerate directory: " + directory_path;
+        results.push_back(error_result);
+        return results;
+    }
+    std::sort(files.begin(), files.end());
+    for (const auto& path : files) {
+        results.push_back(importHILTestCSV(path.string(), scenario_type));
     }
 
     return results;
@@ -1387,6 +2007,12 @@ FlightTestDataCorrelationEngine::importFromFDRAcquisition(
     result.success = !series.data_points.empty();
     result.test_id = test_id;
     result.rows_imported = series.data_points.size();
+    result.aircraft_registration = series.aircraft_registration;
+    result.flight_number = series.flight_number;
+    result.reference_instrument_identifier =
+        series.reference_instrument_identifier;
+    result.actual_flight_recording = series.actual_flight_recording;
+    result.provenance_complete = series.provenance_complete;
 
     if (result.success) {
         // Compute data completeness based on expected vs actual frames
@@ -1397,6 +2023,11 @@ FlightTestDataCorrelationEngine::importFromFDRAcquisition(
             }
         }
         result.data_completeness_percent = 100.0 * valid_frames / frames.size();
+
+        if (!result.provenance_complete) {
+            result.warnings.push_back(
+                "Acquisition frames do not contain complete flight provenance metadata");
+        }
 
         loadFlightTestData(series);
     } else {
@@ -1426,6 +2057,12 @@ FlightTestDataCorrelationEngine::importFromTelemetryAcquisition(
     result.success = !series.data_points.empty();
     result.test_id = test_id;
     result.rows_imported = series.data_points.size();
+    result.aircraft_registration = series.aircraft_registration;
+    result.flight_number = series.flight_number;
+    result.reference_instrument_identifier =
+        series.reference_instrument_identifier;
+    result.actual_flight_recording = series.actual_flight_recording;
+    result.provenance_complete = series.provenance_complete;
 
     if (result.success) {
         int valid_frames = 0;
@@ -1435,6 +2072,11 @@ FlightTestDataCorrelationEngine::importFromTelemetryAcquisition(
             }
         }
         result.data_completeness_percent = 100.0 * valid_frames / frames.size();
+
+        if (!result.provenance_complete) {
+            result.warnings.push_back(
+                "Telemetry frames do not contain complete flight provenance metadata");
+        }
 
         loadFlightTestData(series);
     } else {
@@ -1490,10 +2132,374 @@ FlightTestDataCorrelationEngine::validateImportedData(const std::string& test_id
     validation.measured_sample_rate_hz = parse_validation.measured_sample_rate_hz;
     validation.max_sample_interval_ms = parse_validation.max_sample_interval_ms;
     validation.meets_50hz_requirement = parse_validation.meets_50hz_requirement;
+    validation.reference_rows = parse_validation.reference_rows;
+    validation.valid_reference_rows = parse_validation.valid_reference_rows;
+    validation.reference_data_complete = parse_validation.reference_data_complete;
     validation.validation_errors = parse_validation.validation_errors;
     validation.validation_warnings = parse_validation.validation_warnings;
 
     return validation;
+}
+
+std::vector<ScenarioCorrelationResult::RequirementVerification>
+FlightTestDataCorrelationEngine::verifyFlightTestRequirements(
+    const std::string& flight_test_id) const {
+
+    std::vector<ScenarioCorrelationResult::RequirementVerification> verifications;
+    const auto flight_it = std::find_if(
+        flight_test_data_.begin(), flight_test_data_.end(),
+        [&](const TestDataTimeSeries& series) {
+            return series.test_id == flight_test_id;
+        });
+
+    auto makeVerification = [](const std::string& requirement_id) {
+        ScenarioCorrelationResult::RequirementVerification verification;
+        verification.requirement_id = requirement_id;
+        return verification;
+    };
+
+    auto sensor_verification = makeVerification("VR-SIF-03");
+    auto stall_verification = makeVerification("VR-SP-01");
+    auto envelope_verification = makeVerification("VR-FEP-02");
+
+    if (flight_it == flight_test_data_.end() || flight_it->data_points.empty()) {
+        sensor_verification.details = "Flight test series was not found";
+        stall_verification.details = "Flight test series was not found";
+        envelope_verification.details = "Flight test series was not found";
+        verifications.push_back(sensor_verification);
+        verifications.push_back(stall_verification);
+        verifications.push_back(envelope_verification);
+        return verifications;
+    }
+
+    const auto& points = flight_it->data_points;
+    auto metricValue = [](const GenericTestDataPoint& point,
+                          const std::vector<std::string>& names)
+        -> std::optional<double> {
+        for (const auto& name : names) {
+            const auto it = point.metrics.find(name);
+            if (it != point.metrics.end() && std::isfinite(it->second)) {
+                return it->second;
+            }
+        }
+        return std::nullopt;
+    };
+
+    double maximum_sensor_error = 0.0;
+    int sensor_samples = 0;
+    int sensor_violations = 0;
+    for (const auto& point : points) {
+        if (!point.has_reference_state) {
+            continue;
+        }
+        const auto& measured = point.state;
+        const auto& reference = point.reference_state;
+        if (!std::isfinite(measured.airspeed_kias) ||
+            !std::isfinite(reference.airspeed_kias) ||
+            !std::isfinite(measured.altitude_ft) ||
+            !std::isfinite(reference.altitude_ft) ||
+            !std::isfinite(measured.pitch_deg) ||
+            !std::isfinite(reference.pitch_deg) ||
+            !std::isfinite(measured.roll_deg) ||
+            !std::isfinite(reference.roll_deg)) {
+            continue;
+        }
+        const double airspeed_tolerance =
+            config_.sensor_fusion_airspeed_tolerance_kias > 0.0 ?
+            config_.sensor_fusion_airspeed_tolerance_kias : 3.0;
+        const double altitude_tolerance =
+            config_.sensor_fusion_altitude_tolerance_ft > 0.0 ?
+            config_.sensor_fusion_altitude_tolerance_ft : 50.0;
+        const double attitude_tolerance =
+            config_.sensor_fusion_attitude_tolerance_deg > 0.0 ?
+            config_.sensor_fusion_attitude_tolerance_deg : 0.5;
+        const double airspeed_error = std::abs(
+            measured.airspeed_kias - reference.airspeed_kias) /
+            airspeed_tolerance;
+        const double altitude_error = std::abs(
+            measured.altitude_ft - reference.altitude_ft) /
+            altitude_tolerance;
+        const double pitch_error = std::abs(
+            measured.pitch_deg - reference.pitch_deg) /
+            attitude_tolerance;
+        const double roll_error = std::abs(
+            measured.roll_deg - reference.roll_deg) /
+            attitude_tolerance;
+        const double normalized_error = std::max(
+            std::max(airspeed_error, altitude_error),
+            std::max(pitch_error, roll_error));
+        maximum_sensor_error = std::max(maximum_sensor_error, normalized_error);
+        sensor_samples++;
+        if (normalized_error > 1.0) {
+            sensor_violations++;
+            if (!std::isfinite(sensor_verification.first_violation_time_sec)) {
+                sensor_verification.first_violation_time_sec = point.timestamp_sec;
+            }
+        }
+    }
+    sensor_verification.evaluated = sensor_samples > 0;
+    sensor_verification.passed = sensor_verification.evaluated && sensor_violations == 0;
+    sensor_verification.samples_evaluated = sensor_samples;
+    sensor_verification.violations = sensor_violations;
+    sensor_verification.maximum_error = maximum_sensor_error;
+    sensor_verification.threshold = 1.0;
+    sensor_verification.details = sensor_verification.evaluated ?
+        "Fused airspeed, altitude, pitch, and roll were compared with recorded reference values" :
+        "Reference instrumentation channels are absent or incomplete";
+
+    std::optional<double> stall_aoa_limit;
+    std::optional<double> stall_speed_limit;
+    for (const auto& point : points) {
+        if (!stall_aoa_limit.has_value()) {
+            stall_aoa_limit = metricValue(point, {
+                "actual_stall_aoa_deg", "stall_aoa_deg", "critical_aoa_deg"});
+        }
+        if (!stall_speed_limit.has_value()) {
+            stall_speed_limit = metricValue(point, {
+                "actual_stall_speed_kias", "stall_speed_kias", "stall_speed_knots"});
+        }
+    }
+
+    int warning_index = -1;
+    int critical_index = -1;
+    int pusher_index = -1;
+    bool stall_data_available = stall_aoa_limit.has_value() || stall_speed_limit.has_value();
+    int stall_samples = 0;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const auto& point = points[i];
+        const bool warning_active = point.state.sps_active ||
+            point.state.stick_shaker_active;
+        const bool pusher_active = point.state.stick_pusher_active;
+        if (warning_active && warning_index < 0) {
+            warning_index = static_cast<int>(i);
+        }
+        if (pusher_active && pusher_index < 0) {
+            pusher_index = static_cast<int>(i);
+        }
+        const auto stall_event = metricValue(point, {
+            "stall_event", "actual_stall", "fully_stalled"});
+        bool critical = stall_event.has_value() && stall_event.value() > 0.5;
+        if (stall_aoa_limit.has_value() && std::isfinite(point.state.aoa_deg)) {
+            critical = critical || point.state.aoa_deg >= stall_aoa_limit.value();
+            stall_samples++;
+        }
+        if (stall_speed_limit.has_value() && std::isfinite(point.state.airspeed_kias)) {
+            critical = critical || point.state.airspeed_kias <= stall_speed_limit.value();
+            stall_samples++;
+        }
+        if (critical && critical_index < 0) {
+            critical_index = static_cast<int>(i);
+        }
+    }
+    stall_verification.evaluated = stall_data_available && stall_samples > 0 &&
+        warning_index >= 0 && critical_index >= 0;
+    stall_verification.samples_evaluated = stall_samples;
+    stall_verification.threshold = config_.stall_warning_min_lead_time_sec;
+    if (stall_verification.evaluated) {
+        const double lead_time = points[critical_index].timestamp_sec -
+            points[warning_index].timestamp_sec;
+        double aoa_margin = std::numeric_limits<double>::infinity();
+        if (stall_aoa_limit.has_value() &&
+            std::isfinite(points[warning_index].state.aoa_deg)) {
+            aoa_margin = stall_aoa_limit.value() -
+                points[warning_index].state.aoa_deg;
+        }
+        double speed_margin = std::numeric_limits<double>::infinity();
+        if (stall_speed_limit.has_value() &&
+            std::isfinite(points[warning_index].state.airspeed_kias)) {
+            speed_margin = stall_speed_limit.value() -
+                points[warning_index].state.airspeed_kias;
+        }
+        const auto recorded_speed_margin = metricValue(
+            points[warning_index], {"speed_margin_knots", "speed_margin_kias"});
+        if (recorded_speed_margin.has_value()) {
+            speed_margin = recorded_speed_margin.value();
+        }
+        const bool aoa_margin_ok = std::isfinite(aoa_margin) &&
+            aoa_margin >= config_.stall_warning_aoa_margin_deg;
+        const bool speed_margin_ok = std::isfinite(speed_margin) &&
+            speed_margin >= 5.0;
+        const bool warning_margin_ok = aoa_margin_ok || speed_margin_ok;
+        const bool lead_time_ok = lead_time >= config_.stall_warning_min_lead_time_sec;
+        bool pusher_timing_ok = true;
+        if (flight_it->scenario_type == TestScenarioType::SPS_PUSHER_ACTIVATION) {
+            pusher_timing_ok = pusher_index >= critical_index &&
+                points[pusher_index].timestamp_sec -
+                    points[critical_index].timestamp_sec <= 1.0;
+        }
+        stall_verification.violations = (lead_time_ok ? 0 : 1) +
+            (warning_margin_ok ? 0 : 1) + (pusher_timing_ok ? 0 : 1);
+        stall_verification.passed = stall_verification.violations == 0;
+        stall_verification.maximum_error = lead_time;
+        stall_verification.details = "Warning lead time " + std::to_string(lead_time) +
+            " seconds";
+        if (!lead_time_ok) {
+            stall_verification.first_violation_time_sec =
+                points[warning_index].timestamp_sec;
+        }
+    } else {
+        stall_verification.details =
+            "Stall limit and activation channels are absent or incomplete";
+    }
+
+    int envelope_samples = 0;
+    int envelope_violations = 0;
+    int first_activation_index = -1;
+    int first_breach_index = -1;
+    bool envelope_data_available = false;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const auto& point = points[i];
+        const bool active = point.state.fep_active ||
+            metricValue(point, {"fep_intervening", "fep_override_active"}).value_or(0.0) > 0.5;
+        if (active && first_activation_index < 0) {
+            first_activation_index = static_cast<int>(i);
+        }
+
+        bool sample_has_limit = false;
+        bool sample_breached = false;
+        if (const auto limit = metricValue(point, {
+                "vmo_kias", "max_operating_speed_kias", "actual_vmo_kias"});
+            limit.has_value() && std::isfinite(point.state.airspeed_kias)) {
+            envelope_data_available = true;
+            sample_has_limit = true;
+            sample_breached = point.state.airspeed_kias > limit.value();
+        }
+        if (const auto limit = metricValue(point, {
+                "max_aoa_deg", "aoa_limit_deg", "actual_aoa_limit_deg"});
+            limit.has_value() && std::isfinite(point.state.aoa_deg)) {
+            envelope_data_available = true;
+            sample_has_limit = true;
+            sample_breached = sample_breached || point.state.aoa_deg > limit.value();
+        }
+        if (const auto limit = metricValue(point, {
+                "max_bank_angle_deg", "bank_limit_deg", "actual_bank_limit_deg"});
+            limit.has_value() && std::isfinite(point.state.roll_deg)) {
+            envelope_data_available = true;
+            sample_has_limit = true;
+            sample_breached = sample_breached ||
+                std::abs(point.state.roll_deg) > limit.value();
+        }
+        if (sample_has_limit) {
+            envelope_samples++;
+            if (sample_breached) {
+                envelope_violations++;
+                if (first_breach_index < 0) {
+                    first_breach_index = static_cast<int>(i);
+                    envelope_verification.first_violation_time_sec = point.timestamp_sec;
+                }
+            }
+        }
+    }
+    envelope_verification.evaluated = envelope_data_available && envelope_samples > 0;
+    envelope_verification.samples_evaluated = envelope_samples;
+    envelope_verification.violations = envelope_violations;
+    envelope_verification.threshold = config_.fep_overspeed_activation_margin_kias;
+    envelope_verification.passed = envelope_verification.evaluated &&
+        first_activation_index >= 0 &&
+        (first_breach_index < 0 || first_activation_index <= first_breach_index) &&
+        envelope_violations == 0;
+    envelope_verification.details = envelope_verification.evaluated ?
+        "FEP activation was checked against recorded speed, angle, and bank limits" :
+        "Envelope limit channels are absent or incomplete";
+    if (first_activation_index < 0 && envelope_verification.evaluated) {
+        envelope_verification.violations++;
+    }
+
+    verifications.push_back(sensor_verification);
+    verifications.push_back(stall_verification);
+    verifications.push_back(envelope_verification);
+    return verifications;
+}
+
+std::vector<TestDataTimeSeries> batchImportHILTests(
+    const std::string& directory_path) {
+
+    std::vector<TestDataTimeSeries> series;
+    std::error_code status_error;
+    if (!std::filesystem::is_directory(directory_path, status_error) ||
+        status_error) {
+        return series;
+    }
+
+    std::vector<std::filesystem::path> files;
+    std::error_code iterator_error;
+    for (const auto& entry : std::filesystem::directory_iterator(
+             directory_path, iterator_error)) {
+        std::error_code entry_error;
+        if (!entry.is_regular_file(entry_error) || entry_error) {
+            continue;
+        }
+        std::string extension = entry.path().extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char character) {
+                           return static_cast<char>(std::tolower(character));
+                       });
+        if (extension == ".csv") {
+            files.push_back(entry.path());
+        }
+    }
+    if (iterator_error) {
+        return series;
+    }
+    std::sort(files.begin(), files.end());
+    for (const auto& path : files) {
+        TestDataTimeSeries imported = convertHILLogToTimeSeries(
+            path.string(), TestScenarioType::FCC_LATENCY);
+        if (!imported.data_points.empty()) {
+            series.push_back(std::move(imported));
+        }
+    }
+    return series;
+}
+
+std::vector<TestDataTimeSeries> batchImportFlightTests(
+    const std::string& directory_path) {
+
+    std::vector<TestDataTimeSeries> series;
+    std::error_code status_error;
+    if (!std::filesystem::is_directory(directory_path, status_error) ||
+        status_error) {
+        return series;
+    }
+
+    std::vector<std::filesystem::path> files;
+    std::error_code iterator_error;
+    for (const auto& entry : std::filesystem::directory_iterator(
+             directory_path, iterator_error)) {
+        std::error_code entry_error;
+        if (!entry.is_regular_file(entry_error) || entry_error) {
+            continue;
+        }
+        std::string extension = entry.path().extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char character) {
+                           return static_cast<char>(std::tolower(character));
+                       });
+        if (extension == ".csv" || extension == ".dat" ||
+            extension == ".raw" || extension == ".bin") {
+            files.push_back(entry.path());
+        }
+    }
+    if (iterator_error) {
+        return series;
+    }
+    std::sort(files.begin(), files.end());
+
+    FlightTestFileParser parser;
+    FileParserConfig config;
+    config.format = FlightDataFileFormat::AUTO_DETECT;
+    config.test_id_prefix = "FLT";
+    config.compute_chain_of_custody_hash = true;
+    parser.setConfig(config);
+
+    for (const auto& path : files) {
+        ParseResult parse_result = parser.parseFile(
+            path.string(), TestScenarioType::FCC_LATENCY, nullptr);
+        if (parse_result.success && !parse_result.data.data_points.empty()) {
+            series.push_back(std::move(parse_result.data));
+        }
+    }
+    return series;
 }
 
 } // namespace flight_test_correlation

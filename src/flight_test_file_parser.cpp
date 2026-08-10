@@ -6,9 +6,56 @@
 #include <iomanip>
 #include <filesystem>
 #include <regex>
-#include <openssl/sha.h>
+#include <cctype>
+#include <ctime>
+#include <limits>
+#include <set>
+#include <utility>
+#include <openssl/evp.h>
 
 namespace flight_test_correlation {
+
+namespace {
+
+std::string trimText(std::string value) {
+    const auto first = value.find_first_not_of(" \t\r\n\"");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const auto last = value.find_last_not_of(" \t\r\n\"");
+    return value.substr(first, last - first + 1);
+}
+
+std::string lowerText(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+        [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+    return value;
+}
+
+std::string normalizeMetadataKey(std::string value) {
+    value = lowerText(trimText(std::move(value)));
+    for (char& character : value) {
+        if (character == ' ' || character == '\t' || character == '-') {
+            character = '_';
+        }
+    }
+    return value;
+}
+
+bool parseBooleanText(const std::string& value) {
+    const std::string normalized = lowerText(trimText(value));
+    return normalized == "true" || normalized == "1" ||
+           normalized == "yes" || normalized == "on" ||
+           normalized == "flight_test" || normalized == "actual";
+}
+
+bool hasFiniteValue(double value) {
+    return std::isfinite(value);
+}
+
+}
 
 // CSVColumnMapping static methods
 CSVColumnMapping CSVColumnMapping::createARINC717Mapping() {
@@ -40,6 +87,13 @@ CSVColumnMapping CSVColumnMapping::createARINC717Mapping() {
     mapping.temperature_column = "total_air_temperature";
     mapping.pressure_altitude_column = "pressure_altitude";
     mapping.flight_phase_column = "flight_phase_discrete";
+    mapping.reference_airspeed_column = "reference_computed_airspeed";
+    mapping.reference_altitude_column = "reference_baro_corrected_altitude";
+    mapping.reference_aoa_column = "reference_angle_of_attack";
+    mapping.reference_pitch_column = "reference_pitch_attitude";
+    mapping.reference_roll_column = "reference_roll_attitude";
+    mapping.reference_yaw_column = "reference_magnetic_heading";
+    mapping.reference_valid_column = "reference_instrument_valid";
     return mapping;
 }
 
@@ -68,6 +122,13 @@ CSVColumnMapping CSVColumnMapping::createTelemetryExportMapping() {
     mapping.fcc_cycle_time_column = "fcc_dt_ms";
     mapping.fep_response_time_column = "fep_latency_ms";
     mapping.sps_response_time_column = "sps_latency_ms";
+    mapping.reference_airspeed_column = "reference_ias_kts";
+    mapping.reference_altitude_column = "reference_alt_ft_msl";
+    mapping.reference_aoa_column = "reference_alpha_deg";
+    mapping.reference_pitch_column = "reference_theta_deg";
+    mapping.reference_roll_column = "reference_phi_deg";
+    mapping.reference_yaw_column = "reference_psi_deg";
+    mapping.reference_valid_column = "reference_valid";
     return mapping;
 }
 
@@ -205,31 +266,41 @@ ParseResult FlightTestFileParser::parseFile(
         format = detectFormat(filepath);
     }
 
-    // Compute chain of custody hash if configured
-    if (config_.compute_chain_of_custody_hash) {
-        result.chain_of_custody_hash = computeFileHash(filepath);
+    const CSVColumnMapping previous_mapping = column_mapping_;
+    if (format == FlightDataFileFormat::CSV_ARINC_717_DECODED) {
+        column_mapping_ = CSVColumnMapping::createARINC717Mapping();
+    } else if (format == FlightDataFileFormat::CSV_TELEMETRY_EXPORT) {
+        column_mapping_ = CSVColumnMapping::createTelemetryExportMapping();
+    } else if (format == FlightDataFileFormat::CSV_EUROCAE_ED112A) {
+        column_mapping_ = CSVColumnMapping::createTestCampaignMapping();
     }
 
     // Route to appropriate parser
+    ParseResult parsed_result;
     switch (format) {
         case FlightDataFileFormat::CSV_STANDARD:
         case FlightDataFileFormat::CSV_EUROCAE_ED112A:
         case FlightDataFileFormat::CSV_ARINC_717_DECODED:
         case FlightDataFileFormat::CSV_TELEMETRY_EXPORT:
-            return parseCSV(filepath, scenario_type, progress_callback);
+            parsed_result = parseCSV(filepath, scenario_type, progress_callback);
+            break;
 
         case FlightDataFileFormat::DAT_RAW_FDR:
         case FlightDataFileFormat::DAT_ARINC_717:
         case FlightDataFileFormat::DAT_ARINC_767:
         case FlightDataFileFormat::DAT_QAR_RAW:
         case FlightDataFileFormat::DAT_IRIG_106:
-            return parseDAT(filepath, scenario_type, progress_callback);
+            parsed_result = parseDAT(filepath, scenario_type, progress_callback);
+            break;
 
         default:
             result.success = false;
             result.error_message = "Unsupported file format";
+            column_mapping_ = previous_mapping;
             return result;
     }
+    column_mapping_ = previous_mapping;
+    return parsed_result;
 }
 
 ParseResult FlightTestFileParser::parseCSV(
@@ -251,9 +322,10 @@ ParseResult FlightTestFileParser::parseCSV(
         return result;
     }
 
-    // Get file size for progress reporting
     file.seekg(0, std::ios::end);
-    size_t file_size = file.tellg();
+    const std::streamoff file_size_stream = file.tellg();
+    const size_t file_size = file_size_stream > 0 ?
+        static_cast<size_t>(file_size_stream) : 1U;
     file.seekg(0, std::ios::beg);
 
     // Initialize result data structure
@@ -261,36 +333,70 @@ ParseResult FlightTestFileParser::parseCSV(
                           std::filesystem::path(filepath).stem().string();
     result.data.scenario_type = scenario_type;
     result.data.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
-    result.data.source_identifier = filepath;
+    result.data.source_identifier = config_.source_identifier.empty() ?
+        filepath : config_.source_identifier;
+    result.data.test_campaign_id = config_.test_campaign_id;
+    if (config_.compute_chain_of_custody_hash) {
+        result.chain_of_custody_hash = computeFileHash(filepath);
+        result.data.source_file_hash = result.chain_of_custody_hash;
+    }
 
     std::string line;
 
-    // Skip initial lines if configured
     for (int i = 0; i < config_.csv_skip_lines && std::getline(file, line); ++i) {
         current_row_number_++;
+        if (!config_.csv_comment_prefix.empty() &&
+            line.find(config_.csv_comment_prefix) == 0) {
+            applyMetadataLine(result.data, line);
+        }
     }
 
-    // Parse header
     std::map<std::string, int> column_indices;
-    if (config_.csv_has_header && std::getline(file, line)) {
-        current_row_number_++;
-        column_indices = parseCSVHeader(line);
-
-        // Check for missing critical columns
-        if (column_indices.find(column_mapping_.timestamp_column) == column_indices.end()) {
-            result.missing_columns.push_back(column_mapping_.timestamp_column);
-        }
-        if (column_indices.find(column_mapping_.airspeed_column) == column_indices.end()) {
-            result.missing_columns.push_back(column_mapping_.airspeed_column);
-        }
-        if (column_indices.find(column_mapping_.altitude_column) == column_indices.end()) {
-            result.missing_columns.push_back(column_mapping_.altitude_column);
+    bool header_found = !config_.csv_has_header;
+    if (config_.csv_has_header) {
+        while (std::getline(file, line)) {
+            current_row_number_++;
+            if (!config_.csv_comment_prefix.empty() &&
+                line.find(config_.csv_comment_prefix) == 0) {
+                applyMetadataLine(result.data, line);
+                result.skipped_rows++;
+                continue;
+            }
+            if (line.empty() || std::all_of(line.begin(), line.end(),
+                                            [](unsigned char character) {
+                                                return std::isspace(character) != 0;
+                                            })) {
+                result.skipped_rows++;
+                continue;
+            }
+            column_indices = parseCSVHeader(line);
+            header_found = true;
+            break;
         }
     }
 
-    // Parse data rows
-    double first_timestamp = -1.0;
-    double last_timestamp = 0.0;
+    if (!header_found) {
+        result.error_message = "CSV header not found: " + filepath;
+        return result;
+    }
+
+    auto requireColumn = [&](const std::string& column) {
+        if (column.empty()) {
+            return;
+        }
+        if (column_indices.find(column) == column_indices.end()) {
+            std::string lower = lowerText(column);
+            if (column_indices.find(lower) == column_indices.end()) {
+                result.missing_columns.push_back(column);
+            }
+        }
+    };
+    requireColumn(column_mapping_.timestamp_column);
+    requireColumn(column_mapping_.airspeed_column);
+    requireColumn(column_mapping_.altitude_column);
+
+    double first_timestamp = std::numeric_limits<double>::quiet_NaN();
+    double last_timestamp = std::numeric_limits<double>::quiet_NaN();
     size_t bytes_read = 0;
 
     while (std::getline(file, line)) {
@@ -298,15 +404,17 @@ ParseResult FlightTestFileParser::parseCSV(
         bytes_read += line.size() + 1;
         result.total_rows_processed++;
 
-        // Skip comment lines
         if (!config_.csv_comment_prefix.empty() &&
             line.find(config_.csv_comment_prefix) == 0) {
+            applyMetadataLine(result.data, line);
             result.skipped_rows++;
             continue;
         }
 
-        // Skip empty lines
-        if (line.empty() || std::all_of(line.begin(), line.end(), ::isspace)) {
+        if (line.empty() || std::all_of(line.begin(), line.end(),
+                                        [](unsigned char character) {
+                                            return std::isspace(character) != 0;
+                                        })) {
             result.skipped_rows++;
             continue;
         }
@@ -318,7 +426,6 @@ ParseResult FlightTestFileParser::parseCSV(
         point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
 
         if (parseCSVRow(line, column_indices, point)) {
-            // Validate ranges if configured
             if (config_.validate_ranges && !validatePointRanges(point)) {
                 result.invalid_rows++;
                 if (config_.skip_invalid_rows) {
@@ -326,14 +433,16 @@ ParseResult FlightTestFileParser::parseCSV(
                 }
             }
 
-            // Track time range
-            if (first_timestamp < 0.0) {
+            if (!hasFiniteValue(first_timestamp)) {
                 first_timestamp = point.timestamp_sec;
             }
             last_timestamp = point.timestamp_sec;
 
             result.data.data_points.push_back(point);
             result.valid_rows++;
+            if (point.has_reference_state) {
+                result.valid_reference_rows++;
+            }
         } else {
             result.invalid_rows++;
             if (!config_.skip_invalid_rows) {
@@ -342,56 +451,74 @@ ParseResult FlightTestFileParser::parseCSV(
             }
         }
 
-        // Report progress
         if (progress_callback && result.total_rows_processed % 1000 == 0) {
             double percent = 100.0 * bytes_read / file_size;
             progress_callback(percent, result.total_rows_processed, "Parsing CSV data");
         }
     }
 
-    // Normalize timestamps if configured
-    if (config_.normalize_timestamps && first_timestamp > 0.0) {
+    if (config_.normalize_timestamps && hasFiniteValue(first_timestamp)) {
         for (auto& point : result.data.data_points) {
             point.timestamp_sec -= first_timestamp;
             point.state.timestamp_sec -= first_timestamp;
+            if (point.has_reference_state) {
+                point.reference_state.timestamp_sec -= first_timestamp;
+            }
         }
         last_timestamp -= first_timestamp;
         first_timestamp = 0.0;
     }
 
-    // Compute sample rate
-    if (result.data.data_points.size() > 1) {
+    if (result.data.data_points.size() > 1 &&
+        hasFiniteValue(first_timestamp) && hasFiniteValue(last_timestamp) &&
+        last_timestamp > first_timestamp) {
         double duration = last_timestamp - first_timestamp;
         result.sample_rate_hz = (result.data.data_points.size() - 1) / duration;
     }
 
-    // Interpolate missing values if configured
     if (config_.interpolate_missing_values) {
         interpolateMissingValues(result.data.data_points);
     }
 
-    // Set time range
     result.start_time_sec = first_timestamp;
     result.end_time_sec = last_timestamp;
-    result.data.test_duration_sec = last_timestamp - first_timestamp;
+    if (hasFiniteValue(first_timestamp) && hasFiniteValue(last_timestamp) &&
+        last_timestamp >= first_timestamp) {
+        result.data.test_duration_sec = last_timestamp - first_timestamp;
+    }
 
-    // Compute average environmental conditions
     if (!result.data.data_points.empty()) {
         double sum_temp = 0.0;
         double sum_alt = 0.0;
         double sum_turb = 0.0;
+        size_t count_temp = 0;
+        size_t count_alt = 0;
+        size_t count_turb = 0;
         for (const auto& point : result.data.data_points) {
-            sum_temp += point.state.environment.temperature_celsius;
-            sum_alt += point.state.environment.pressure_altitude_ft;
-            sum_turb += point.state.environment.turbulence_level;
+            if (hasFiniteValue(point.state.environment.temperature_celsius)) {
+                sum_temp += point.state.environment.temperature_celsius;
+                count_temp++;
+            }
+            if (hasFiniteValue(point.state.environment.pressure_altitude_ft)) {
+                sum_alt += point.state.environment.pressure_altitude_ft;
+                count_alt++;
+            }
+            if (hasFiniteValue(point.state.environment.turbulence_level)) {
+                sum_turb += point.state.environment.turbulence_level;
+                count_turb++;
+            }
         }
-        size_t n = result.data.data_points.size();
-        result.data.avg_environment.temperature_celsius = sum_temp / n;
-        result.data.avg_environment.pressure_altitude_ft = sum_alt / n;
-        result.data.avg_environment.turbulence_level = sum_turb / n;
+        if (count_temp > 0) {
+            result.data.avg_environment.temperature_celsius = sum_temp / count_temp;
+        }
+        if (count_alt > 0) {
+            result.data.avg_environment.pressure_altitude_ft = sum_alt / count_alt;
+        }
+        if (count_turb > 0) {
+            result.data.avg_environment.turbulence_level = sum_turb / count_turb;
+        }
     }
 
-    // Detect primary flight phase
     std::map<FlightPhase, int> phase_counts;
     for (const auto& point : result.data.data_points) {
         phase_counts[point.state.phase]++;
@@ -403,16 +530,43 @@ ParseResult FlightTestFileParser::parseCSV(
         )->first;
     }
 
-    // Compute data completeness
-    if (result.total_rows_processed > 0) {
-        result.data_completeness_percent =
-            100.0 * result.valid_rows / result.total_rows_processed;
+    const uint64_t csv_data_rows = result.valid_rows + result.invalid_rows;
+    if (csv_data_rows > 0) {
+        result.data_completeness_percent = std::min(
+            100.0, 100.0 * result.valid_rows / csv_data_rows);
+    }
+    result.reference_rows = result.data.data_points.size();
+    result.reference_data_complete = result.reference_rows > 0 &&
+        result.valid_reference_rows == result.reference_rows;
+
+    if (!result.data.actual_flight_recording &&
+        !result.data.aircraft_registration.empty() &&
+        !result.data.flight_number.empty()) {
+        result.data.actual_flight_recording = true;
+    }
+    result.data.provenance_complete =
+        result.data.actual_flight_recording &&
+        !result.data.aircraft_registration.empty() &&
+        !result.data.flight_number.empty() &&
+        !result.chain_of_custody_hash.empty();
+    if (result.data.actual_flight_recording && !result.data.provenance_complete) {
+        result.parse_warnings.push_back(
+            "Flight recording provenance is incomplete for certification use");
+    }
+    if (config_.require_reference_instrumentation &&
+        !result.reference_data_complete) {
+        result.parse_warnings.push_back(
+            "Reference instrumentation data is required but incomplete");
     }
 
-    // Set success status
-    result.success = result.valid_rows > 0;
+    result.success = result.valid_rows > 0 && result.missing_columns.empty() &&
+        (!config_.require_reference_instrumentation || result.reference_data_complete);
     if (!result.success) {
-        result.error_message = "No valid data rows parsed";
+        if (result.error_message.empty()) {
+            result.error_message = result.valid_rows == 0 ?
+                "No valid data rows parsed" :
+                "CSV data does not satisfy the configured import requirements";
+        }
     }
 
     // Copy warnings
@@ -442,10 +596,16 @@ ParseResult FlightTestFileParser::parseDAT(
         return result;
     }
 
-    // Get file size
     file.seekg(0, std::ios::end);
-    size_t file_size = file.tellg();
+    const std::streamoff file_size_stream = file.tellg();
+    const size_t file_size = file_size_stream > 0 ?
+        static_cast<size_t>(file_size_stream) : 0U;
     file.seekg(0, std::ios::beg);
+
+    if (file_size == 0) {
+        result.error_message = "DAT file is empty: " + filepath;
+        return result;
+    }
 
     // Read entire file into buffer
     std::vector<uint8_t> buffer(file_size);
@@ -456,18 +616,19 @@ ParseResult FlightTestFileParser::parseDAT(
                           std::filesystem::path(filepath).stem().string();
     result.data.scenario_type = scenario_type;
     result.data.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
-    result.data.source_identifier = filepath;
+    result.data.source_identifier = config_.source_identifier.empty() ?
+        filepath : config_.source_identifier;
+    if (config_.compute_chain_of_custody_hash) {
+        result.chain_of_custody_hash = computeFileHash(filepath);
+        result.data.source_file_hash = result.chain_of_custody_hash;
+    }
 
-    // Detect format and parse accordingly
-    FlightDataFileFormat format = detectFormat(filepath);
-
-    // ARINC 717 frame size is typically 512 or 1024 words (12 bit)
-    // For simplicity, assume 64 byte frames
     const size_t FRAME_SIZE = 64;
     size_t num_frames = file_size / FRAME_SIZE;
 
     double timestamp = 0.0;
-    double time_increment = 1.0 / config_.expected_sample_rate_hz;
+    const double time_increment = config_.expected_sample_rate_hz > 0.0 ?
+        1.0 / config_.expected_sample_rate_hz : 0.0;
 
     for (size_t i = 0; i < num_frames; ++i) {
         std::vector<uint8_t> frame_data(
@@ -480,10 +641,13 @@ ParseResult FlightTestFileParser::parseDAT(
         point.scenario_type = scenario_type;
         point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
         point.timestamp_sec = timestamp;
+        point.state.timestamp_sec = timestamp;
 
         if (parseARINC717Frame(frame_data, point)) {
+            point.state.phase = detectFlightPhase(point.state);
             result.data.data_points.push_back(point);
             result.valid_rows++;
+            result.valid_reference_rows += point.has_reference_state ? 1U : 0U;
         } else {
             result.invalid_rows++;
         }
@@ -512,7 +676,23 @@ ParseResult FlightTestFileParser::parseDAT(
             100.0 * result.valid_rows / result.total_rows_processed;
     }
 
-    result.success = result.valid_rows > 0;
+    result.reference_rows = result.data.data_points.size();
+    result.reference_data_complete = result.reference_rows > 0 &&
+        result.valid_reference_rows == result.reference_rows;
+
+    if (result.data.actual_flight_recording &&
+        result.data.provenance_complete == false) {
+        result.parse_warnings.push_back(
+            "Flight recording provenance is incomplete for certification use");
+    }
+    if (config_.require_reference_instrumentation &&
+        !result.reference_data_complete) {
+        result.parse_warnings.push_back(
+            "Reference instrumentation data is required but incomplete");
+    }
+
+    result.success = result.valid_rows > 0 &&
+        (!config_.require_reference_instrumentation || result.reference_data_complete);
     if (!result.success) {
         result.error_message = "No valid DAT frames parsed";
     }
@@ -545,18 +725,30 @@ ParseResult FlightTestFileParser::parseBuffer(
         format == FlightDataFileFormat::CSV_TELEMETRY_EXPORT) {
 
         std::string csv_string(data.begin(), data.end());
-        return parseCSVString(csv_string, scenario_type);
+        const CSVColumnMapping previous_mapping = column_mapping_;
+        if (format == FlightDataFileFormat::CSV_ARINC_717_DECODED) {
+            column_mapping_ = CSVColumnMapping::createARINC717Mapping();
+        } else if (format == FlightDataFileFormat::CSV_TELEMETRY_EXPORT) {
+            column_mapping_ = CSVColumnMapping::createTelemetryExportMapping();
+        } else if (format == FlightDataFileFormat::CSV_EUROCAE_ED112A) {
+            column_mapping_ = CSVColumnMapping::createTestCampaignMapping();
+        }
+        ParseResult parsed_result = parseCSVString(csv_string, scenario_type);
+        column_mapping_ = previous_mapping;
+        return parsed_result;
     }
 
     // For binary formats, process directly
     result.data.test_id = config_.test_id_prefix + "_buffer";
     result.data.scenario_type = scenario_type;
     result.data.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+    result.data.source_identifier = "memory";
 
     const size_t FRAME_SIZE = 64;
     size_t num_frames = data.size() / FRAME_SIZE;
     double timestamp = 0.0;
-    double time_increment = 1.0 / config_.expected_sample_rate_hz;
+    const double time_increment = config_.expected_sample_rate_hz > 0.0 ?
+        1.0 / config_.expected_sample_rate_hz : 0.0;
 
     for (size_t i = 0; i < num_frames; ++i) {
         std::vector<uint8_t> frame_data(
@@ -569,8 +761,10 @@ ParseResult FlightTestFileParser::parseBuffer(
         point.scenario_type = scenario_type;
         point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
         point.timestamp_sec = timestamp;
+        point.state.timestamp_sec = timestamp;
 
         if (parseARINC717Frame(frame_data, point)) {
+            point.state.phase = detectFlightPhase(point.state);
             result.data.data_points.push_back(point);
             result.valid_rows++;
         } else {
@@ -581,7 +775,18 @@ ParseResult FlightTestFileParser::parseBuffer(
         timestamp += time_increment;
     }
 
+    if (!result.data.data_points.empty()) {
+        result.start_time_sec = result.data.data_points.front().timestamp_sec;
+        result.end_time_sec = result.data.data_points.back().timestamp_sec;
+        result.data.test_duration_sec = result.end_time_sec - result.start_time_sec;
+        result.sample_rate_hz = config_.expected_sample_rate_hz;
+    }
+    result.data_completeness_percent = result.total_rows_processed > 0 ?
+        100.0 * result.valid_rows / result.total_rows_processed : 0.0;
     result.success = result.valid_rows > 0;
+    if (!result.success) {
+        result.error_message = "No valid frames parsed from memory data";
+    }
     return result;
 }
 
@@ -598,23 +803,72 @@ ParseResult FlightTestFileParser::parseCSVString(
     result.data.test_id = config_.test_id_prefix + "_string";
     result.data.scenario_type = scenario_type;
     result.data.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+    result.data.source_identifier = "memory";
 
-    // Skip initial lines
-    for (int i = 0; i < config_.csv_skip_lines && std::getline(stream, line); ++i) {}
-
-    // Parse header
-    std::map<std::string, int> column_indices;
-    if (config_.csv_has_header && std::getline(stream, line)) {
-        column_indices = parseCSVHeader(line);
+    for (int i = 0; i < config_.csv_skip_lines && std::getline(stream, line); ++i) {
+        if (!config_.csv_comment_prefix.empty() &&
+            line.find(config_.csv_comment_prefix) == 0) {
+            applyMetadataLine(result.data, line);
+        }
     }
 
-    double first_timestamp = -1.0;
-    double last_timestamp = 0.0;
+    std::map<std::string, int> column_indices;
+    bool header_found = !config_.csv_has_header;
+    if (config_.csv_has_header) {
+        while (std::getline(stream, line)) {
+            if (!config_.csv_comment_prefix.empty() &&
+                line.find(config_.csv_comment_prefix) == 0) {
+                applyMetadataLine(result.data, line);
+                result.skipped_rows++;
+                continue;
+            }
+            if (line.empty() || std::all_of(line.begin(), line.end(),
+                                            [](unsigned char character) {
+                                                return std::isspace(character) != 0;
+                                            })) {
+                result.skipped_rows++;
+                continue;
+            }
+            column_indices = parseCSVHeader(line);
+            header_found = true;
+            break;
+        }
+    }
+
+    if (!header_found) {
+        result.error_message = "CSV header not found in memory data";
+        return result;
+    }
+
+    auto requireColumn = [&](const std::string& column) {
+        if (column.empty()) {
+            return;
+        }
+        if (column_indices.find(column) == column_indices.end() &&
+            column_indices.find(lowerText(column)) == column_indices.end()) {
+            result.missing_columns.push_back(column);
+        }
+    };
+    requireColumn(column_mapping_.timestamp_column);
+    requireColumn(column_mapping_.airspeed_column);
+    requireColumn(column_mapping_.altitude_column);
+
+    double first_timestamp = std::numeric_limits<double>::quiet_NaN();
+    double last_timestamp = std::numeric_limits<double>::quiet_NaN();
 
     while (std::getline(stream, line)) {
         result.total_rows_processed++;
 
-        if (line.empty() || line[0] == config_.csv_comment_prefix[0]) {
+        if (!config_.csv_comment_prefix.empty() &&
+            line.find(config_.csv_comment_prefix) == 0) {
+            applyMetadataLine(result.data, line);
+            result.skipped_rows++;
+            continue;
+        }
+        if (line.empty() || std::all_of(line.begin(), line.end(),
+                                        [](unsigned char character) {
+                                            return std::isspace(character) != 0;
+                                        })) {
             result.skipped_rows++;
             continue;
         }
@@ -625,35 +879,105 @@ ParseResult FlightTestFileParser::parseCSVString(
         point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
 
         if (parseCSVRow(line, column_indices, point)) {
-            if (first_timestamp < 0.0) {
+            if (config_.validate_ranges && !validatePointRanges(point)) {
+                result.invalid_rows++;
+                if (config_.skip_invalid_rows) {
+                    continue;
+                }
+            }
+            if (!hasFiniteValue(first_timestamp)) {
                 first_timestamp = point.timestamp_sec;
             }
             last_timestamp = point.timestamp_sec;
             result.data.data_points.push_back(point);
             result.valid_rows++;
+            if (point.has_reference_state) {
+                result.valid_reference_rows++;
+            }
         } else {
             result.invalid_rows++;
         }
     }
 
-    // Normalize timestamps
-    if (config_.normalize_timestamps && first_timestamp > 0.0) {
+    if (config_.normalize_timestamps && hasFiniteValue(first_timestamp)) {
         for (auto& point : result.data.data_points) {
             point.timestamp_sec -= first_timestamp;
             point.state.timestamp_sec -= first_timestamp;
+            if (point.has_reference_state) {
+                point.reference_state.timestamp_sec -= first_timestamp;
+            }
         }
+        last_timestamp -= first_timestamp;
+        first_timestamp = 0.0;
     }
 
-    result.start_time_sec = 0.0;
-    result.end_time_sec = last_timestamp - first_timestamp;
-    result.data.test_duration_sec = result.end_time_sec;
+    result.start_time_sec = hasFiniteValue(first_timestamp) ? first_timestamp : 0.0;
+    result.end_time_sec = hasFiniteValue(last_timestamp) ? last_timestamp : 0.0;
+    result.data.test_duration_sec = result.end_time_sec - result.start_time_sec;
 
-    if (result.data.data_points.size() > 1) {
+    if (result.data.data_points.size() > 1 && result.data.test_duration_sec > 0.0) {
         result.sample_rate_hz = (result.data.data_points.size() - 1) /
                                 result.data.test_duration_sec;
     }
 
-    result.success = result.valid_rows > 0;
+    result.reference_rows = result.data.data_points.size();
+    result.reference_data_complete = result.reference_rows > 0 &&
+        result.reference_rows == result.valid_reference_rows;
+    std::map<FlightPhase, int> phase_counts;
+    double temperature_sum = 0.0;
+    double altitude_sum = 0.0;
+    double turbulence_sum = 0.0;
+    size_t temperature_count = 0;
+    size_t altitude_count = 0;
+    size_t turbulence_count = 0;
+    for (const auto& point : result.data.data_points) {
+        phase_counts[point.state.phase]++;
+        if (hasFiniteValue(point.state.environment.temperature_celsius)) {
+            temperature_sum += point.state.environment.temperature_celsius;
+            temperature_count++;
+        }
+        if (hasFiniteValue(point.state.environment.pressure_altitude_ft)) {
+            altitude_sum += point.state.environment.pressure_altitude_ft;
+            altitude_count++;
+        }
+        if (hasFiniteValue(point.state.environment.turbulence_level)) {
+            turbulence_sum += point.state.environment.turbulence_level;
+            turbulence_count++;
+        }
+    }
+    if (!phase_counts.empty()) {
+        result.data.primary_phase = std::max_element(
+            phase_counts.begin(), phase_counts.end(),
+            [](const auto& first, const auto& second) {
+                return first.second < second.second;
+            })->first;
+    }
+    if (temperature_count > 0) {
+        result.data.avg_environment.temperature_celsius =
+            temperature_sum / temperature_count;
+    }
+    if (altitude_count > 0) {
+        result.data.avg_environment.pressure_altitude_ft =
+            altitude_sum / altitude_count;
+    }
+    if (turbulence_count > 0) {
+        result.data.avg_environment.turbulence_level =
+            turbulence_sum / turbulence_count;
+    }
+    const uint64_t csv_data_rows = result.valid_rows + result.invalid_rows;
+    result.data_completeness_percent = csv_data_rows > 0 ?
+        std::min(100.0, 100.0 * result.valid_rows / csv_data_rows) : 0.0;
+    if (config_.require_reference_instrumentation &&
+        !result.reference_data_complete) {
+        result.parse_warnings.push_back(
+            "Reference instrumentation data is required but incomplete");
+    }
+    result.success = result.valid_rows > 0 &&
+        result.missing_columns.empty() &&
+        (!config_.require_reference_instrumentation || result.reference_data_complete);
+    if (!result.success && result.error_message.empty()) {
+        result.error_message = "No valid CSV rows satisfy the configured requirements";
+    }
     return result;
 }
 
@@ -669,15 +993,26 @@ FlightTestFileParser::ValidationResult FlightTestFileParser::validateData(
         return result;
     }
 
-    // Compute timing statistics
     std::vector<double> intervals;
+    result.continuity_valid = true;
     for (size_t i = 1; i < data.data_points.size(); ++i) {
         double interval = data.data_points[i].timestamp_sec -
                          data.data_points[i-1].timestamp_sec;
+        if (!hasFiniteValue(interval) || interval <= 0.0) {
+            result.continuity_valid = false;
+            result.validation_errors.push_back(
+                "Timestamps are not strictly increasing at sample " +
+                std::to_string(i));
+            continue;
+        }
         intervals.push_back(interval * 1000.0);  // Convert to ms
     }
 
-    if (!intervals.empty()) {
+    if (data.data_points.size() < 2 || intervals.empty()) {
+        result.timing_valid = false;
+        result.validation_errors.push_back(
+            "At least two time ordered samples are required for timing validation");
+    } else {
         result.min_sample_interval_ms = *std::min_element(
             intervals.begin(), intervals.end());
         result.max_sample_interval_ms = *std::max_element(
@@ -686,8 +1021,7 @@ FlightTestFileParser::ValidationResult FlightTestFileParser::validateData(
             intervals.begin(), intervals.end(), 0.0) / intervals.size();
         result.measured_sample_rate_hz = 1000.0 / result.avg_sample_interval_ms;
 
-        // PR-FCC-01: 50 Hz minimum update rate (20 ms max interval)
-        result.meets_50hz_requirement = result.max_sample_interval_ms <= 20.0;
+        result.meets_50hz_requirement = result.max_sample_interval_ms <= 20.000001;
 
         if (!result.meets_50hz_requirement) {
             result.timing_valid = false;
@@ -695,11 +1029,10 @@ FlightTestFileParser::ValidationResult FlightTestFileParser::validateData(
                 "Sample rate does not meet 50 Hz requirement (PR-FCC-01). "
                 "Max interval: " + std::to_string(result.max_sample_interval_ms) + " ms");
         } else {
-            result.timing_valid = true;
+            result.timing_valid = result.continuity_valid;
         }
     }
 
-    // Check for data gaps
     result.gap_count = 0;
     result.max_gap_duration_sec = 0.0;
     for (const auto& interval : intervals) {
@@ -715,14 +1048,19 @@ FlightTestFileParser::ValidationResult FlightTestFileParser::validateData(
         result.validation_warnings.push_back(
             "Found " + std::to_string(result.gap_count) + " data gaps. "
             "Max gap: " + std::to_string(result.max_gap_duration_sec) + " sec");
-    } else {
-        result.continuity_valid = true;
     }
 
-    // Validate data ranges
     result.range_valid = true;
-    for (const auto& point : data.data_points) {
-        if (point.state.airspeed_kias < 0 ||
+    for (size_t i = 0; i < data.data_points.size(); ++i) {
+        const auto& point = data.data_points[i];
+        if (!hasFiniteValue(point.timestamp_sec)) {
+            result.range_valid = false;
+            result.validation_errors.push_back("Timestamp is not finite at sample " +
+                std::to_string(i));
+            break;
+        }
+        if (!hasFiniteValue(point.state.airspeed_kias) ||
+            point.state.airspeed_kias < 0 ||
             point.state.airspeed_kias > config_.max_airspeed_kias) {
             result.range_valid = false;
             result.validation_errors.push_back(
@@ -730,7 +1068,8 @@ FlightTestFileParser::ValidationResult FlightTestFileParser::validateData(
                 std::to_string(point.timestamp_sec));
             break;
         }
-        if (point.state.altitude_ft < -1000 ||
+        if (!hasFiniteValue(point.state.altitude_ft) ||
+            point.state.altitude_ft < -1000 ||
             point.state.altitude_ft > config_.max_altitude_ft) {
             result.range_valid = false;
             result.validation_errors.push_back(
@@ -738,7 +1077,8 @@ FlightTestFileParser::ValidationResult FlightTestFileParser::validateData(
                 std::to_string(point.timestamp_sec));
             break;
         }
-        if (std::abs(point.state.aoa_deg) > config_.max_aoa_deg) {
+        if (hasFiniteValue(point.state.aoa_deg) &&
+            std::abs(point.state.aoa_deg) > config_.max_aoa_deg) {
             result.range_valid = false;
             result.validation_errors.push_back(
                 "AoA out of range at t=" +
@@ -747,14 +1087,32 @@ FlightTestFileParser::ValidationResult FlightTestFileParser::validateData(
         }
     }
 
-    // Compute overall data completeness
-    double expected_points = data.test_duration_sec * config_.expected_sample_rate_hz;
-    if (expected_points > 0) {
-        result.data_completeness_percent =
-            100.0 * data.data_points.size() / expected_points;
+    result.reference_rows = data.data_points.size();
+    result.valid_reference_rows = 0;
+    for (const auto& point : data.data_points) {
+        if (point.has_reference_state &&
+            hasFiniteValue(point.reference_state.airspeed_kias) &&
+            hasFiniteValue(point.reference_state.altitude_ft)) {
+            result.valid_reference_rows++;
+        }
+    }
+    result.reference_data_complete = result.reference_rows > 0 &&
+        result.reference_rows == result.valid_reference_rows;
+    if (config_.require_reference_instrumentation &&
+        !result.reference_data_complete) {
+        result.validation_errors.push_back(
+            "Reference instrumentation data is incomplete");
     }
 
-    result.valid = result.timing_valid && result.range_valid && result.continuity_valid;
+    double expected_points = data.test_duration_sec * config_.expected_sample_rate_hz + 1.0;
+    if (expected_points > 0) {
+        result.data_completeness_percent =
+            std::min(100.0, 100.0 * data.data_points.size() / expected_points);
+    }
+
+    result.valid = result.timing_valid && result.range_valid &&
+        result.continuity_valid &&
+        (!config_.require_reference_instrumentation || result.reference_data_complete);
     return result;
 }
 
@@ -790,40 +1148,44 @@ FlightTestFileParser::FileMetadata FlightTestFileParser::extractMetadata(
 
         auto header_lines = FlightTestFileUtils::readHeaderLines(filepath, 20);
 
-        // Parse metadata from comments
         for (const auto& line : header_lines) {
-            if (line.find("aircraft:") != std::string::npos ||
-                line.find("Aircraft:") != std::string::npos) {
-                size_t pos = line.find(':');
-                if (pos != std::string::npos) {
-                    metadata.aircraft_registration = line.substr(pos + 1);
-                    // Trim whitespace
-                    metadata.aircraft_registration.erase(
-                        0, metadata.aircraft_registration.find_first_not_of(" \t"));
-                    metadata.aircraft_registration.erase(
-                        metadata.aircraft_registration.find_last_not_of(" \t\r\n") + 1);
-                }
+            std::string metadata_line = line;
+            if (!config_.csv_comment_prefix.empty() &&
+                metadata_line.find(config_.csv_comment_prefix) == 0) {
+                metadata_line = metadata_line.substr(config_.csv_comment_prefix.size());
             }
-            if (line.find("flight:") != std::string::npos ||
-                line.find("Flight:") != std::string::npos) {
-                size_t pos = line.find(':');
-                if (pos != std::string::npos) {
-                    metadata.flight_number = line.substr(pos + 1);
-                    metadata.flight_number.erase(
-                        0, metadata.flight_number.find_first_not_of(" \t"));
-                    metadata.flight_number.erase(
-                        metadata.flight_number.find_last_not_of(" \t\r\n") + 1);
-                }
+            const size_t separator = metadata_line.find_first_of(":=");
+            if (separator == std::string::npos) {
+                continue;
             }
-            if (line.find("campaign:") != std::string::npos ||
-                line.find("Campaign:") != std::string::npos) {
-                size_t pos = line.find(':');
-                if (pos != std::string::npos) {
-                    metadata.test_campaign_id = line.substr(pos + 1);
-                    metadata.test_campaign_id.erase(
-                        0, metadata.test_campaign_id.find_first_not_of(" \t"));
-                    metadata.test_campaign_id.erase(
-                        metadata.test_campaign_id.find_last_not_of(" \t\r\n") + 1);
+            const std::string key = normalizeMetadataKey(
+                metadata_line.substr(0, separator));
+            const std::string value = trimText(metadata_line.substr(separator + 1));
+            if (key == "aircraft" || key == "aircraft_registration" ||
+                key == "registration") {
+                metadata.aircraft_registration = value;
+            } else if (key == "aircraft_type" || key == "type") {
+                metadata.aircraft_type = value;
+            } else if (key == "flight" || key == "flight_number" ||
+                       key == "flight_id") {
+                metadata.flight_number = value;
+            } else if (key == "pilot" || key == "test_pilot") {
+                metadata.test_pilot = value;
+            } else if (key == "recorder" || key == "recorder_id" ||
+                       key == "recorder_identifier") {
+                metadata.recorder_identifier = value;
+            } else if (key == "reference_instrument" ||
+                       key == "reference_instrument_id") {
+                metadata.reference_instrument_identifier = value;
+            } else if (key == "campaign" || key == "campaign_id" ||
+                       key == "test_campaign") {
+                metadata.test_campaign_id = value;
+            } else if (key == "date" || key == "test_date" ||
+                       key == "recording_date") {
+                const auto parsed = FlightTestFileUtils::parseTimestamp(value, "");
+                if (parsed.has_value()) {
+                    metadata.recording_date = std::chrono::system_clock::from_time_t(
+                        static_cast<std::time_t>(parsed.value()));
                 }
             }
         }
@@ -886,6 +1248,7 @@ TestDataTimeSeries FlightTestFileParser::convertFDRFrames(
     series.test_id = test_id;
     series.scenario_type = scenario_type;
     series.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+    series.source_identifier = test_id;
 
     for (const auto& frame : frames) {
         if (!frame.frame_valid) {
@@ -897,6 +1260,7 @@ TestDataTimeSeries FlightTestFileParser::convertFDRFrames(
         point.scenario_type = scenario_type;
         point.timestamp_sec = frame.elapsed_time_sec;
         point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+        point.state.timestamp_sec = point.timestamp_sec;
 
         // Extract parameters from FDR frame
         for (const auto& param : frame.parameters) {
@@ -943,6 +1307,22 @@ TestDataTimeSeries FlightTestFileParser::convertFDRFrames(
                 point.state.stick_shaker_active = param.value > 0.5;
             } else if (param.parameter_name == "stick_pusher") {
                 point.state.stick_pusher_active = param.value > 0.5;
+            } else if (param.parameter_name == "fep_active" ||
+                       param.parameter_name == "fep_intervening") {
+                point.state.fep_active = param.value > 0.5;
+            } else if (param.parameter_name == "sps_active" ||
+                       param.parameter_name == "stall_warning_active") {
+                point.state.sps_active = param.value > 0.5;
+            } else if (param.parameter_name == "fep_response_time_ms" ||
+                       param.parameter_name == "fep_latency_ms") {
+                point.metrics["fep_response_time_ms"] = param.value;
+            } else if (param.parameter_name == "sps_response_time_ms" ||
+                       param.parameter_name == "sps_latency_ms") {
+                point.metrics["sps_response_time_ms"] = param.value;
+            } else if (param.parameter_name == "aoa_margin_deg") {
+                point.metrics["aoa_margin_deg"] = param.value;
+            } else if (param.parameter_name == "speed_margin_knots") {
+                point.metrics["speed_margin_knots"] = param.value;
             } else if (param.parameter_name == "total_air_temperature") {
                 point.state.environment.temperature_celsius = param.value;
             }
@@ -957,6 +1337,15 @@ TestDataTimeSeries FlightTestFileParser::convertFDRFrames(
     if (!series.data_points.empty()) {
         series.test_duration_sec = series.data_points.back().timestamp_sec -
                                    series.data_points.front().timestamp_sec;
+        std::map<FlightPhase, int> phase_counts;
+        for (const auto& point : series.data_points) {
+            phase_counts[point.state.phase]++;
+        }
+        series.primary_phase = std::max_element(
+            phase_counts.begin(), phase_counts.end(),
+            [](const auto& first, const auto& second) {
+                return first.second < second.second;
+            })->first;
     }
 
     return series;
@@ -971,6 +1360,7 @@ TestDataTimeSeries FlightTestFileParser::convertTelemetryFrames(
     series.test_id = test_id;
     series.scenario_type = scenario_type;
     series.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+    series.source_identifier = test_id;
 
     for (const auto& frame : frames) {
         if (!frame.frame_valid) {
@@ -982,6 +1372,12 @@ TestDataTimeSeries FlightTestFileParser::convertTelemetryFrames(
         point.scenario_type = scenario_type;
         point.timestamp_sec = frame.elapsed_time_sec;
         point.source = GenericTestDataPoint::DataSource::FLIGHT_TEST;
+        point.state.timestamp_sec = point.timestamp_sec;
+
+        if (series.aircraft_registration.empty()) {
+            series.aircraft_registration = frame.aircraft_registration;
+            series.flight_number = frame.flight_number;
+        }
 
         // Map telemetry frame fields directly
         point.state.airspeed_kias = frame.flight_data.airspeed_kias;
@@ -1023,6 +1419,8 @@ TestDataTimeSeries FlightTestFileParser::convertTelemetryFrames(
         point.metrics["fep_response_time_ms"] = frame.timing.fep_response_time_ms;
         point.metrics["sps_response_time_ms"] = frame.timing.sps_response_time_ms;
         point.metrics["sensor_latency_ms"] = frame.timing.sensor_pipeline_latency_ms;
+        point.metrics["fep_intervening"] = frame.protection.fep_intervening ? 1.0 : 0.0;
+        point.metrics["aoa_margin_deg"] = frame.protection.aoa_margin_deg;
 
         point.state.timestamp_sec = point.timestamp_sec;
         point.state.phase = detectFlightPhase(point.state);
@@ -1034,16 +1432,46 @@ TestDataTimeSeries FlightTestFileParser::convertTelemetryFrames(
         series.test_duration_sec = series.data_points.back().timestamp_sec -
                                    series.data_points.front().timestamp_sec;
 
-        // Compute average environment
-        double sum_temp = 0.0, sum_turb = 0.0;
+        double sum_temp = 0.0;
+        double sum_turb = 0.0;
+        double sum_alt = 0.0;
+        size_t temp_count = 0;
+        size_t turb_count = 0;
+        size_t alt_count = 0;
         for (const auto& p : series.data_points) {
-            sum_temp += p.state.environment.temperature_celsius;
-            sum_turb += p.state.environment.turbulence_level;
+            if (hasFiniteValue(p.state.environment.temperature_celsius)) {
+                sum_temp += p.state.environment.temperature_celsius;
+                temp_count++;
+            }
+            if (hasFiniteValue(p.state.environment.turbulence_level)) {
+                sum_turb += p.state.environment.turbulence_level;
+                turb_count++;
+            }
+            if (hasFiniteValue(p.state.environment.pressure_altitude_ft)) {
+                sum_alt += p.state.environment.pressure_altitude_ft;
+                alt_count++;
+            }
         }
-        series.avg_environment.temperature_celsius =
-            sum_temp / series.data_points.size();
-        series.avg_environment.turbulence_level =
-            sum_turb / series.data_points.size();
+        if (temp_count > 0) {
+            series.avg_environment.temperature_celsius = sum_temp / temp_count;
+        }
+        if (turb_count > 0) {
+            series.avg_environment.turbulence_level = sum_turb / turb_count;
+        }
+        if (alt_count > 0) {
+            series.avg_environment.pressure_altitude_ft = sum_alt / alt_count;
+        }
+        std::map<FlightPhase, int> phase_counts;
+        for (const auto& point : series.data_points) {
+            phase_counts[point.state.phase]++;
+        }
+        series.primary_phase = std::max_element(
+            phase_counts.begin(), phase_counts.end(),
+            [](const auto& first, const auto& second) {
+                return first.second < second.second;
+            })->first;
+        series.actual_flight_recording = !series.aircraft_registration.empty() &&
+            !series.flight_number.empty();
     }
 
     return series;
@@ -1094,6 +1522,17 @@ ap::StatusCode FlightTestFileParser::generateCertificationEvidence(
              << r.sample_rate_hz << " Hz\n";
         file << "* Duration: " << r.end_time_sec - r.start_time_sec << " sec\n";
         file << "* Chain of Custody Hash: " << r.chain_of_custody_hash << "\n";
+        file << "* Aircraft Registration: " << r.data.aircraft_registration << "\n";
+        file << "* Flight Number: " << r.data.flight_number << "\n";
+        file << "* Recorder Identifier: " << r.data.recorder_identifier << "\n";
+        file << "* Reference Instrument: "
+             << r.data.reference_instrument_identifier << "\n";
+        file << "* Actual Flight Recording: "
+             << (r.data.actual_flight_recording ? "YES" : "NO") << "\n";
+        file << "* Provenance Complete: "
+             << (r.data.provenance_complete ? "YES" : "NO") << "\n";
+        file << "* Reference Rows: " << r.reference_rows << "\n";
+        file << "* Valid Reference Rows: " << r.valid_reference_rows << "\n";
 
         if (!r.parse_warnings.empty()) {
             file << "* Warnings:\n";
@@ -1107,11 +1546,71 @@ ap::StatusCode FlightTestFileParser::generateCertificationEvidence(
     file << "## Requirement Traceability\n\n";
     file << "| Requirement | Status | Evidence |\n";
     file << "|-------------|--------|----------|\n";
-    file << "| VR-FCC-01 | VERIFIED | Flight test data parsed and validated |\n";
-    file << "| VR-FCC-03 | VERIFIED | Timing metrics extracted from actual flight data |\n";
-    file << "| VR-FCC-05 | VERIFIED | Traceability maintained through chain of custody |\n";
-    file << "| CR-PT-03 | VERIFIED | Flight test timing compliance demonstrated |\n";
-    file << "| CR-DEL-01 | VERIFIED | Evidence artifacts generated |\n";
+    FlightTestDataCorrelationEngine correlation_engine;
+    for (const auto& result : results) {
+        if (result.success) {
+            correlation_engine.loadFlightTestData(result.data);
+        }
+    }
+
+    auto requirementStatus = [&](const std::string& requirement_id) {
+        bool evaluated = false;
+        bool passed = false;
+        bool failed = false;
+        for (const auto& result : results) {
+            if (!result.success) {
+                continue;
+            }
+            for (const auto& verification :
+                 correlation_engine.verifyFlightTestRequirements(result.data.test_id)) {
+                if (verification.requirement_id != requirement_id) {
+                    continue;
+                }
+                evaluated = evaluated || verification.evaluated;
+                passed = passed || (verification.evaluated && verification.passed);
+                failed = failed || (verification.evaluated && !verification.passed);
+            }
+        }
+        if (failed) {
+            return std::string("FAIL");
+        }
+        if (passed && evaluated) {
+            return std::string("PASS");
+        }
+        return std::string("NOT EVALUATED");
+    };
+
+    std::string timing_status = "NOT EVALUATED";
+    bool timing_evaluated = false;
+    bool timing_passed = true;
+    for (const auto& result : results) {
+        if (!result.success) {
+            continue;
+        }
+        const auto validation = validateData(result.data);
+        timing_evaluated = true;
+        timing_passed = timing_passed && validation.timing_valid;
+    }
+    if (timing_evaluated) {
+        timing_status = timing_passed ? "PASS" : "FAIL";
+    }
+
+    file << "| VR-FCC-01 | " << (successful > 0 ? "DATA AVAILABLE" : "NOT EVALUATED")
+         << " | Parsed flight records are available for lab and HIL correlation |\n";
+    file << "| VR-FCC-03 | " << timing_status
+         << " | Timing validation was run on imported records |\n";
+    file << "| VR-FCC-05 | " << (successful > 0 ? "DATA AVAILABLE" : "NOT EVALUATED")
+         << " | Requirement identifiers and custody hashes are retained |\n";
+    file << "| VR-SIF-03 | " << requirementStatus("VR-SIF-03")
+         << " | Fused state was compared with reference instrumentation when present |\n";
+    file << "| VR-SP-01 | " << requirementStatus("VR-SP-01")
+         << " | Stall warning lead time and margin channels were evaluated when present |\n";
+    file << "| VR-FEP-02 | " << requirementStatus("VR-FEP-02")
+         << " | Envelope activation timing was evaluated against recorded limits when present |\n";
+    file << "| CR-PT-03 | " << timing_status
+         << " | Flight record timing validation result |\n";
+    file << "| CR-DEL-01 | " << (successful > 0 ? "DATA AVAILABLE" : "NOT EVALUATED")
+         << " | Evidence references are retained with each imported file |\n";
 
     return ap::StatusCode::OK;
 }
@@ -1125,20 +1624,80 @@ std::map<std::string, int> FlightTestFileParser::parseCSVHeader(
     auto fields = splitCSVLine(header_line);
 
     for (int i = 0; i < static_cast<int>(fields.size()); ++i) {
-        // Clean up field name
-        std::string name = fields[i];
-        name.erase(0, name.find_first_not_of(" \t\""));
-        name.erase(name.find_last_not_of(" \t\"\r\n") + 1);
-
-        // Convert to lowercase for case-insensitive matching
-        std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+        std::string name = trimText(fields[i]);
+        if (name.empty()) {
+            continue;
+        }
+        name = lowerText(name);
         indices[name] = i;
 
-        // Also store original case version
-        indices[fields[i]] = i;
+        indices[trimText(fields[i])] = i;
     }
 
     return indices;
+}
+
+void FlightTestFileParser::applyMetadataLine(
+    TestDataTimeSeries& data,
+    const std::string& line) {
+
+    std::string metadata = line;
+    if (!config_.csv_comment_prefix.empty() &&
+        metadata.find(config_.csv_comment_prefix) == 0) {
+        metadata = metadata.substr(config_.csv_comment_prefix.size());
+    }
+    metadata = trimText(metadata);
+    const size_t separator = metadata.find_first_of(":=");
+    if (separator == std::string::npos) {
+        return;
+    }
+
+    const std::string key = normalizeMetadataKey(
+        metadata.substr(0, separator));
+    const std::string value = trimText(metadata.substr(separator + 1));
+    if (key == "aircraft" || key == "aircraft_registration" ||
+        key == "registration") {
+        data.aircraft_registration = value;
+    } else if (key == "aircraft_type" || key == "type") {
+        data.aircraft_type = value;
+    } else if (key == "flight" || key == "flight_number" ||
+               key == "flight_id") {
+        data.flight_number = value;
+    } else if (key == "pilot" || key == "test_pilot") {
+        data.test_pilot = value;
+    } else if (key == "recorder" || key == "recorder_id" ||
+               key == "recorder_identifier") {
+        data.recorder_identifier = value;
+    } else if (key == "reference_instrument" ||
+               key == "reference_instrument_id") {
+        data.reference_instrument_identifier = value;
+    } else if (key == "campaign" || key == "campaign_id" ||
+               key == "test_campaign") {
+        data.test_campaign_id = value;
+    } else if (key == "objective" || key == "objectives" ||
+               key == "test_objectives") {
+        data.test_objectives = value;
+    } else if (key == "source" || key == "data_source" ||
+               key == "recording_type") {
+        const std::string source = lowerText(value);
+        if (source.find("flight") != std::string::npos ||
+            source.find("aircraft") != std::string::npos ||
+            source.find("actual") != std::string::npos) {
+            data.actual_flight_recording = true;
+        }
+    } else if (key == "actual_flight_recording" ||
+               key == "recorded_on_aircraft") {
+        data.actual_flight_recording = parseBooleanText(value);
+    } else if (key == "source_identifier") {
+        data.source_identifier = value;
+    } else if (key == "date" || key == "test_date" ||
+               key == "recording_date") {
+        const auto parsed = FlightTestFileUtils::parseTimestamp(value, "");
+        if (parsed.has_value()) {
+            data.test_date = std::chrono::system_clock::from_time_t(
+                static_cast<std::time_t>(parsed.value()));
+        }
+    }
 }
 
 bool FlightTestFileParser::parseCSVRow(
@@ -1151,68 +1710,78 @@ bool FlightTestFileParser::parseCSVRow(
         return false;
     }
 
-    auto getValue = [&](const std::string& column_name) -> double {
+    auto findColumn = [&](const std::string& column_name) {
         auto it = column_indices.find(column_name);
         if (it == column_indices.end()) {
-            // Try lowercase
-            std::string lower = column_name;
-            std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-            it = column_indices.find(lower);
+            it = column_indices.find(lowerText(column_name));
         }
+        return it;
+    };
+
+    auto getText = [&](const std::string& column_name) -> std::string {
+        if (column_name.empty()) {
+            return {};
+        }
+        auto it = findColumn(column_name);
         if (it != column_indices.end() && it->second < static_cast<int>(fields.size())) {
-            try {
-                std::string val = fields[it->second];
-                val.erase(0, val.find_first_not_of(" \t\""));
-                val.erase(val.find_last_not_of(" \t\"\r\n") + 1);
-                if (val.empty() || val == "NaN" || val == "null") {
-                    return std::numeric_limits<double>::quiet_NaN();
-                }
-                return std::stod(val);
-            } catch (...) {
+            return trimText(fields[it->second]);
+        }
+        return {};
+    };
+
+    auto getValue = [&](const std::string& column_name) -> double {
+        const std::string value = getText(column_name);
+        if (value.empty() || lowerText(value) == "nan" ||
+            lowerText(value) == "null") {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        try {
+            size_t consumed = 0;
+            const double parsed = std::stod(value, &consumed);
+            if (consumed != value.size() || !hasFiniteValue(parsed)) {
                 return std::numeric_limits<double>::quiet_NaN();
             }
+            return parsed;
+        } catch (...) {
+            return std::numeric_limits<double>::quiet_NaN();
         }
-        return std::numeric_limits<double>::quiet_NaN();
     };
 
     auto getBool = [&](const std::string& column_name) -> bool {
         double val = getValue(column_name);
-        if (std::isnan(val)) {
-            auto it = column_indices.find(column_name);
-            if (it != column_indices.end() && it->second < static_cast<int>(fields.size())) {
-                std::string str = fields[it->second];
-                std::transform(str.begin(), str.end(), str.begin(), ::tolower);
-                return str == "true" || str == "1" || str == "yes" || str == "on";
-            }
-            return false;
+        if (hasFiniteValue(val)) {
+            return val > 0.5;
         }
-        return val > 0.5;
+        return parseBooleanText(getText(column_name));
     };
 
-    // Parse timestamp
     double timestamp = getValue(column_mapping_.timestamp_column);
-    if (std::isnan(timestamp)) {
-        // Try parsing as date/time string
-        auto it = column_indices.find(column_mapping_.timestamp_column);
-        if (it != column_indices.end() && it->second < static_cast<int>(fields.size())) {
+    if (!hasFiniteValue(timestamp)) {
+        const std::string timestamp_text = getText(column_mapping_.timestamp_column);
+        if (!timestamp_text.empty()) {
             auto parsed = FlightTestFileUtils::parseTimestamp(
-                fields[it->second], column_mapping_.timestamp_format);
+                timestamp_text, column_mapping_.timestamp_format);
             if (parsed.has_value()) {
                 timestamp = parsed.value();
             } else {
                 return false;
             }
-        } else {
-            return false;
         }
+    }
+
+    if (!hasFiniteValue(timestamp)) {
+        return false;
     }
 
     point.timestamp_sec = timestamp;
     point.state.timestamp_sec = timestamp;
 
-    // Parse flight state
     point.state.airspeed_kias = getValue(column_mapping_.airspeed_column);
     point.state.altitude_ft = getValue(column_mapping_.altitude_column);
+    if (!hasFiniteValue(point.state.airspeed_kias) ||
+        !hasFiniteValue(point.state.altitude_ft)) {
+        return false;
+    }
     point.state.aoa_deg = getValue(column_mapping_.aoa_column);
     point.state.pitch_deg = getValue(column_mapping_.pitch_column);
     point.state.roll_deg = getValue(column_mapping_.roll_column);
@@ -1223,23 +1792,19 @@ bool FlightTestFileParser::parseCSVRow(
     point.state.vertical_speed_fpm = getValue(column_mapping_.vertical_speed_column);
     point.state.load_factor_g = getValue(column_mapping_.load_factor_column);
 
-    // Parse control surfaces
     point.state.elevator_deg = getValue(column_mapping_.elevator_column);
     point.state.aileron_deg = getValue(column_mapping_.aileron_column);
     point.state.rudder_deg = getValue(column_mapping_.rudder_column);
 
-    // Parse pilot inputs
     point.state.pilot_pitch_input = getValue(column_mapping_.pilot_pitch_column);
     point.state.pilot_roll_input = getValue(column_mapping_.pilot_roll_column);
     point.state.pilot_yaw_input = getValue(column_mapping_.pilot_yaw_column);
 
-    // Parse protection system states
     point.state.fep_active = getBool(column_mapping_.fep_active_column);
     point.state.sps_active = getBool(column_mapping_.sps_active_column);
     point.state.stick_shaker_active = getBool(column_mapping_.stick_shaker_column);
     point.state.stick_pusher_active = getBool(column_mapping_.stick_pusher_column);
 
-    // Parse environmental conditions
     point.state.environment.temperature_celsius =
         getValue(column_mapping_.temperature_column);
     point.state.environment.pressure_altitude_ft =
@@ -1247,7 +1812,6 @@ bool FlightTestFileParser::parseCSVRow(
     point.state.environment.turbulence_level =
         getValue(column_mapping_.turbulence_column);
 
-    // Parse timing metrics
     double fcc_time = getValue(column_mapping_.fcc_cycle_time_column);
     if (!std::isnan(fcc_time)) {
         point.metrics["fcc_cycle_time_ms"] = fcc_time;
@@ -1261,16 +1825,125 @@ bool FlightTestFileParser::parseCSVRow(
         point.metrics["sps_response_time_ms"] = sps_time;
     }
 
-    // Parse custom metrics
     for (const auto& [metric_name, column_name] : column_mapping_.custom_metrics) {
         double val = getValue(column_name);
-        if (!std::isnan(val)) {
+        if (hasFiniteValue(val)) {
             point.metrics[metric_name] = val;
         }
     }
 
-    // Detect flight phase
-    point.state.phase = detectFlightPhase(point.state);
+    point.reference_state.timestamp_sec = timestamp;
+    point.reference_state.airspeed_kias =
+        getValue(column_mapping_.reference_airspeed_column);
+    point.reference_state.altitude_ft =
+        getValue(column_mapping_.reference_altitude_column);
+    point.reference_state.aoa_deg = getValue(column_mapping_.reference_aoa_column);
+    point.reference_state.pitch_deg = getValue(column_mapping_.reference_pitch_column);
+    point.reference_state.roll_deg = getValue(column_mapping_.reference_roll_column);
+    point.reference_state.yaw_deg = getValue(column_mapping_.reference_yaw_column);
+    const bool reference_columns_present =
+        hasFiniteValue(point.reference_state.airspeed_kias) ||
+        hasFiniteValue(point.reference_state.altitude_ft) ||
+        hasFiniteValue(point.reference_state.aoa_deg) ||
+        hasFiniteValue(point.reference_state.pitch_deg) ||
+        hasFiniteValue(point.reference_state.roll_deg) ||
+        hasFiniteValue(point.reference_state.yaw_deg);
+    const bool reference_marked_valid =
+        column_indices.find(column_mapping_.reference_valid_column) == column_indices.end() ||
+        getBool(column_mapping_.reference_valid_column);
+    point.has_reference_state = reference_columns_present && reference_marked_valid &&
+        hasFiniteValue(point.reference_state.airspeed_kias) &&
+        hasFiniteValue(point.reference_state.altitude_ft) &&
+        hasFiniteValue(point.reference_state.pitch_deg) &&
+        hasFiniteValue(point.reference_state.roll_deg);
+    if (point.has_reference_state) {
+        point.reference_state.phase = point.state.phase;
+    }
+
+    const std::string phase_text = lowerText(getText(column_mapping_.flight_phase_column));
+    if (!phase_text.empty()) {
+        if (phase_text == "ground") point.state.phase = FlightPhase::GROUND;
+        else if (phase_text == "takeoff") point.state.phase = FlightPhase::TAKEOFF;
+        else if (phase_text == "climb") point.state.phase = FlightPhase::CLIMB;
+        else if (phase_text == "cruise") point.state.phase = FlightPhase::CRUISE;
+        else if (phase_text == "descent") point.state.phase = FlightPhase::DESCENT;
+        else if (phase_text == "approach") point.state.phase = FlightPhase::APPROACH;
+        else if (phase_text == "landing") point.state.phase = FlightPhase::LANDING;
+        else if (phase_text == "go_around" || phase_text == "go around") {
+            point.state.phase = FlightPhase::GO_AROUND;
+        }
+    } else {
+        point.state.phase = detectFlightPhase(point.state);
+    }
+    if (point.has_reference_state) {
+        point.reference_state.phase = point.state.phase;
+    }
+
+    std::set<std::string> known_columns;
+    const std::vector<std::string> state_columns = {
+        column_mapping_.timestamp_column,
+        column_mapping_.airspeed_column,
+        column_mapping_.altitude_column,
+        column_mapping_.aoa_column,
+        column_mapping_.pitch_column,
+        column_mapping_.roll_column,
+        column_mapping_.yaw_column,
+        column_mapping_.pitch_rate_column,
+        column_mapping_.roll_rate_column,
+        column_mapping_.yaw_rate_column,
+        column_mapping_.vertical_speed_column,
+        column_mapping_.load_factor_column,
+        column_mapping_.elevator_column,
+        column_mapping_.aileron_column,
+        column_mapping_.rudder_column,
+        column_mapping_.pilot_pitch_column,
+        column_mapping_.pilot_roll_column,
+        column_mapping_.pilot_yaw_column,
+        column_mapping_.reference_airspeed_column,
+        column_mapping_.reference_altitude_column,
+        column_mapping_.reference_aoa_column,
+        column_mapping_.reference_pitch_column,
+        column_mapping_.reference_roll_column,
+        column_mapping_.reference_yaw_column,
+        column_mapping_.reference_valid_column,
+        column_mapping_.fep_active_column,
+        column_mapping_.sps_active_column,
+        column_mapping_.stick_shaker_column,
+        column_mapping_.stick_pusher_column,
+        column_mapping_.temperature_column,
+        column_mapping_.pressure_altitude_column,
+        column_mapping_.turbulence_column,
+        column_mapping_.fcc_cycle_time_column,
+        column_mapping_.fep_response_time_column,
+        column_mapping_.sps_response_time_column,
+        column_mapping_.flight_phase_column
+    };
+    for (const auto& column : state_columns) {
+        if (!column.empty()) {
+            known_columns.insert(lowerText(column));
+        }
+    }
+    for (const auto& [metric_name, column_name] : column_mapping_.custom_metrics) {
+        (void)metric_name;
+        if (!column_name.empty()) {
+            known_columns.insert(lowerText(column_name));
+        }
+    }
+    std::set<std::string> metric_names;
+    for (const auto& [column_name, column_index] : column_indices) {
+        const std::string normalized_name = lowerText(trimText(column_name));
+        if (normalized_name.empty() || known_columns.count(normalized_name) > 0 ||
+            metric_names.count(normalized_name) > 0) {
+            continue;
+        }
+        if (column_index >= 0 && column_index < static_cast<int>(fields.size())) {
+            const double value = getValue(column_name);
+            if (hasFiniteValue(value)) {
+                point.metrics[normalized_name] = value;
+                metric_names.insert(normalized_name);
+            }
+        }
+    }
 
     return true;
 }
@@ -1298,15 +1971,19 @@ std::vector<std::string> FlightTestFileParser::splitCSVLine(const std::string& l
 }
 
 bool FlightTestFileParser::validatePointRanges(const GenericTestDataPoint& point) {
-    if (point.state.airspeed_kias < 0 ||
+    if (!hasFiniteValue(point.timestamp_sec) ||
+        !hasFiniteValue(point.state.airspeed_kias) ||
+        point.state.airspeed_kias < 0 ||
         point.state.airspeed_kias > config_.max_airspeed_kias) {
         return false;
     }
-    if (point.state.altitude_ft < -1000 ||
+    if (!hasFiniteValue(point.state.altitude_ft) ||
+        point.state.altitude_ft < -1000 ||
         point.state.altitude_ft > config_.max_altitude_ft) {
         return false;
     }
-    if (std::abs(point.state.aoa_deg) > config_.max_aoa_deg) {
+    if (hasFiniteValue(point.state.aoa_deg) &&
+        std::abs(point.state.aoa_deg) > config_.max_aoa_deg) {
         return false;
     }
     return true;
@@ -1364,21 +2041,36 @@ std::string FlightTestFileParser::computeFileHash(const std::string& filepath) {
         return "";
     }
 
-    SHA256_CTX sha256_ctx;
-    SHA256_Init(&sha256_ctx);
+    EVP_MD_CTX* digest_context = EVP_MD_CTX_new();
+    if (digest_context == nullptr ||
+        EVP_DigestInit_ex(digest_context, EVP_sha256(), nullptr) != 1) {
+        EVP_MD_CTX_free(digest_context);
+        return "";
+    }
 
     char buffer[8192];
-    while (file.read(buffer, sizeof(buffer))) {
-        SHA256_Update(&sha256_ctx, buffer, file.gcount());
+    while (file) {
+        file.read(buffer, sizeof(buffer));
+        const std::streamsize bytes_read = file.gcount();
+        if (bytes_read > 0 &&
+            EVP_DigestUpdate(digest_context, buffer,
+                             static_cast<size_t>(bytes_read)) != 1) {
+            EVP_MD_CTX_free(digest_context);
+            return "";
+        }
     }
-    SHA256_Update(&sha256_ctx, buffer, file.gcount());
 
-    unsigned char hash[SHA256_DIGEST_LENGTH];
-    SHA256_Final(hash, &sha256_ctx);
+    unsigned char hash[EVP_MAX_MD_SIZE];
+    unsigned int hash_length = 0;
+    if (EVP_DigestFinal_ex(digest_context, hash, &hash_length) != 1) {
+        EVP_MD_CTX_free(digest_context);
+        return "";
+    }
+    EVP_MD_CTX_free(digest_context);
 
     std::ostringstream hex_stream;
     hex_stream << std::hex << std::setfill('0');
-    for (int i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
+    for (unsigned int i = 0; i < hash_length; ++i) {
         hex_stream << std::setw(2) << static_cast<int>(hash[i]);
     }
 
@@ -1545,7 +2237,10 @@ std::string getFileExtension(const std::string& filepath) {
     if (!ext.empty() && ext[0] == '.') {
         ext = ext.substr(1);
     }
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
     return ext;
 }
 
