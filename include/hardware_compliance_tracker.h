@@ -165,6 +165,11 @@ public:
     
     // Register hardware component
     StatusCode registerHardwareComponent(const HardwareComponentRecord& component);
+
+    // Add a requirement trace to a registered hardware component
+    StatusCode addApplicableRequirement(
+        const std::string& component_id,
+        const std::string& requirement_id);
     
     // Update component compliance status
     StatusCode updateComponentCompliance(
@@ -245,7 +250,7 @@ private:
     std::function<void(const std::string&, HardwareComplianceStatus)> violation_callback_;
     
     // Mutex for thread safety
-    mutable std::mutex mutex_;
+    mutable std::recursive_mutex mutex_;
     
     // Internal methods
     bool validateComponentEvidence(const HardwareComponentRecord& component) const;

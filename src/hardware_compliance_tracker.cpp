@@ -17,7 +17,7 @@ HardwareComplianceTracker::HardwareComplianceTracker()
 HardwareComplianceTracker::~HardwareComplianceTracker() = default;
 
 StatusCode HardwareComplianceTracker::initialize(const DO254ComplianceConfig& config) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     AP_REQUIREMENT_TRACE("SENSORS-3.3", "Initialize DO-254 hardware compliance tracking");
     
@@ -38,7 +38,7 @@ StatusCode HardwareComplianceTracker::initialize(const DO254ComplianceConfig& co
 StatusCode HardwareComplianceTracker::registerHardwareComponent(
     const HardwareComponentRecord& component) {
     
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -80,12 +80,36 @@ StatusCode HardwareComplianceTracker::registerHardwareComponent(
     return StatusCode::OK;
 }
 
+StatusCode HardwareComplianceTracker::addApplicableRequirement(
+    const std::string& component_id,
+    const std::string& requirement_id) {
+
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+
+    auto component_it = components_.find(component_id);
+    if (component_it == components_.end()) {
+        return StatusCode::ERROR_NOT_FOUND;
+    }
+
+    if (requirement_id.empty()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    auto& requirements = component_it->second.applicable_requirements;
+    if (std::find(requirements.begin(), requirements.end(), requirement_id) ==
+        requirements.end()) {
+        requirements.push_back(requirement_id);
+    }
+
+    return validateComponentCompliance(component_id);
+}
+
 StatusCode HardwareComplianceTracker::updateComponentCompliance(
     const std::string& component_id,
     HardwareComplianceStatus status,
     const std::string& reason) {
     
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     auto it = components_.find(component_id);
     if (it == components_.end()) {
@@ -125,7 +149,7 @@ StatusCode HardwareComplianceTracker::addComplianceEvidence(
     const std::string& component_id,
     const HardwareComplianceEvidence& evidence) {
     
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     auto it = components_.find(component_id);
     if (it == components_.end()) {
@@ -147,7 +171,7 @@ StatusCode HardwareComplianceTracker::addComplianceEvidence(
 StatusCode HardwareComplianceTracker::registerHardwareSoftwareInterface(
     const HardwareSoftwareInterface& interface) {
     
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -254,7 +278,7 @@ StatusCode HardwareComplianceTracker::validateComponentCompliance(const std::str
 }
 
 bool HardwareComplianceTracker::isSystemCompliant() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     if (!initialized_ || components_.empty()) {
         return false;
@@ -287,7 +311,7 @@ bool HardwareComplianceTracker::isSystemCompliant() const {
 HardwareComplianceStatus HardwareComplianceTracker::getComponentComplianceStatus(
     const std::string& component_id) const {
     
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     auto it = components_.find(component_id);
     if (it != components_.end()) {
@@ -298,7 +322,7 @@ HardwareComplianceStatus HardwareComplianceTracker::getComponentComplianceStatus
 }
 
 std::unordered_map<std::string, std::string> HardwareComplianceTracker::generateComplianceReport() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     std::unordered_map<std::string, std::string> report;
     
@@ -362,7 +386,7 @@ std::unordered_map<std::string, std::string> HardwareComplianceTracker::generate
 }
 
 std::vector<std::string> HardwareComplianceTracker::getComponentsByDAL(HardwareDAL dal) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     std::vector<std::string> result;
     
@@ -376,7 +400,7 @@ std::vector<std::string> HardwareComplianceTracker::getComponentsByDAL(HardwareD
 }
 
 std::vector<std::string> HardwareComplianceTracker::getNonCompliantComponents() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     std::vector<std::string> result;
     
@@ -390,7 +414,7 @@ std::vector<std::string> HardwareComplianceTracker::getNonCompliantComponents() 
 }
 
 StatusCode HardwareComplianceTracker::exportComplianceData(const std::string& output_path) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     std::ofstream file(output_path);
     if (!file.is_open()) {
@@ -456,12 +480,12 @@ StatusCode HardwareComplianceTracker::exportComplianceData(const std::string& ou
 void HardwareComplianceTracker::setComplianceViolationCallback(
     std::function<void(const std::string&, HardwareComplianceStatus)> callback) {
     
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     violation_callback_ = callback;
 }
 
 std::vector<std::pair<std::string, bool>> HardwareComplianceTracker::getInterfaceValidationStatus() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     std::vector<std::pair<std::string, bool>> result;
     
@@ -473,7 +497,7 @@ std::vector<std::pair<std::string, bool>> HardwareComplianceTracker::getInterfac
 }
 
 HardwareComplianceTracker::SystemComplianceResult HardwareComplianceTracker::performSystemComplianceCheck() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     
     SystemComplianceResult result;
     result.overall_compliant = true;

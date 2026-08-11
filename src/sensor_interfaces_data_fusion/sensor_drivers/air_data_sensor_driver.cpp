@@ -3,6 +3,7 @@
 #include "../../../include/sensors/aoa_voltage_calibration.h"
 #include "../../../include/hal/sensor_hal_interface.h"
 #include "../../../include/hal/aoa_sensor_adc_interface.h"
+#include "sensor_interface_board_do254_compliance.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -302,6 +303,10 @@ private:
     std::chrono::steady_clock::time_point last_update_time_;
     mutable std::mutex data_mutex_;
 
+    std::shared_ptr<ap::HardwareComplianceTracker> hardware_compliance_tracker_;
+    std::unique_ptr<ap::hardware::SensorInterfaceBoardDO254Compliance>
+        hardware_compliance_manager_;
+
     // Constants for fault detection
     static constexpr float BLOCKAGE_RATE_THRESHOLD_PA_S = 5.0f;
     static constexpr float PROBE_AGREEMENT_THRESHOLD_PA = 30.0f;
@@ -313,6 +318,141 @@ private:
     static constexpr float ICING_TEMP_LOWER_C = -40.0f;
     static constexpr float FROZEN_PITOT_VARIANCE_THRESHOLD = 0.5f;
     static constexpr uint32_t MAX_CONSECUTIVE_FAILURES = 5;
+
+    StatusCode initializeHardwareCompliance() {
+        if (hardware_compliance_manager_) {
+            return StatusCode::SUCCESS;
+        }
+
+        const std::string board_id = "SIB-AIR-DATA-001";
+        const std::vector<std::string> requirement_ids = {
+            "HW-SIB-101", "HW-SIB-102", "HW-SIB-103"};
+
+        auto tracker = ap::HardwareComplianceTrackerFactory::createSafetyCriticalTracker();
+        if (!tracker) {
+            return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+        }
+
+        hardware_compliance_tracker_ = std::shared_ptr<ap::HardwareComplianceTracker>(
+            tracker.release());
+        hardware_compliance_manager_ =
+            std::make_unique<ap::hardware::SensorInterfaceBoardDO254Compliance>();
+
+        const auto reset_compliance = [this](StatusCode status) {
+            hardware_compliance_manager_.reset();
+            hardware_compliance_tracker_.reset();
+            return status;
+        };
+
+        auto status = hardware_compliance_manager_->initialize(hardware_compliance_tracker_);
+        if (status != StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        ap::hardware::SensorInterfaceBoardRecord board{};
+        board.board_id = board_id;
+        board.board_name = "Air Data and Angle of Attack Interface Board";
+        board.board_type = ap::hardware::SensorInterfaceBoardType::MULTI_SENSOR_INTERFACE;
+        board.part_number = "SIB-AIR-DATA-001";
+        board.hardware_revision = "1";
+        board.assigned_dal = ap::HardwareDAL::LEVEL_B;
+        board.dal_justification = "Invalid air data can affect flight control and protection decisions";
+        board.failure_condition_category = "hazardous";
+        board.compliance_status = ap::HardwareComplianceStatus::PENDING_VERIFICATION;
+        board.current_phase = ap::hardware::DO254LifecyclePhase::PLANNING;
+        board.compliance_percentage = 0.0;
+        board.requirement_ids = requirement_ids;
+        board.connected_sensor_ids = {"AIR_DATA", "AOA"};
+        board.connected_software_components = {"AirDataSensorDriver"};
+        board.do160g_qualified = false;
+        board.contains_fpga = false;
+        board.contains_asic = false;
+
+        status = hardware_compliance_manager_->registerBoard(board);
+        if (status != StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        const auto add_requirement = [this, &board_id](const std::string& id,
+                                                        const std::string& title,
+                                                        const std::string& description,
+                                                        const std::string& parent,
+                                                        const std::string& acceptance) {
+            ap::hardware::HardwareRequirement requirement{};
+            requirement.requirement_id = id;
+            requirement.title = title;
+            requirement.description = description;
+            requirement.parent_system_requirement_id = parent;
+            requirement.dal_level = ap::HardwareDAL::LEVEL_B;
+            requirement.verification_method = "Test and Analysis";
+            requirement.acceptance_criteria = acceptance;
+            requirement.rationale =
+                "SR-SIF-03, CR-HW-01, CR-HW-02, CR-HW-03";
+            requirement.is_derived = true;
+            requirement.created_date = std::chrono::system_clock::now();
+            requirement.created_by = "AirDataSensorDriver";
+            requirement.is_verified = false;
+
+            auto requirement_status = hardware_compliance_manager_->addRequirement(requirement);
+            if (requirement_status != StatusCode::SUCCESS) {
+                return requirement_status;
+            }
+            return hardware_compliance_manager_->linkRequirementToBoard(board_id, id);
+        };
+
+        status = add_requirement(
+            "HW-SIB-101",
+            "Air data input integrity",
+            "The interface board shall preserve valid pressure, temperature, angle of attack, and sideslip inputs across the approved operating range.",
+            "SR-SIF-03",
+            "All qualified input channels remain within approved signal and accuracy limits.");
+        if (status != StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        status = add_requirement(
+            "HW-SIB-102",
+            "Air data acquisition timing",
+            "The interface board shall acquire and present redundant air data within the required update rate and latency limits.",
+            "PR-SIF-04",
+            "Measured raw input to output latency remains below 50 ms during nominal and fault testing.");
+        if (status != StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        status = add_requirement(
+            "HW-SIB-103",
+            "Air data board built in test",
+            "The interface board shall support power up and periodic detection of pressure, analog angle, heating, and communication faults.",
+            "SR-SIF-04",
+            "All board self test cases detect injected faults and pass nominal checks.");
+        if (status != StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        ap::HardwareSoftwareInterface interface{};
+        interface.interface_id = board_id + "-SOFTWARE";
+        interface.hardware_component_id = board_id;
+        interface.software_component_id = "AirDataSensorDriver";
+        interface.interface_specification_id = "IR-SIF-04";
+        interface.crc_protection = true;
+        interface.redundant_transmission = true;
+        interface.time_stamping = true;
+        interface.sequence_numbering = true;
+        interface.max_latency_ms = 50.0;
+        interface.min_update_rate_hz = 40.0;
+        interface.max_bit_error_rate = 1.0e-9;
+        interface.interface_validated = false;
+        interface.validation_test_ids = {"VR-SIF-01", "VR-SIF-02"};
+
+        status = hardware_compliance_tracker_->registerHardwareSoftwareInterface(interface);
+        if (status != StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        return hardware_compliance_manager_->updateBoardPhase(
+            board_id, ap::hardware::DO254LifecyclePhase::REQUIREMENTS_CAPTURE);
+    }
 
 public:
     /**
@@ -370,6 +510,10 @@ public:
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
+        if (initializeHardwareCompliance() != StatusCode::SUCCESS) {
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+
         // Initialize primary HAL interface
         autopilot::hal::AirDataSensorHAL::AirDataHardwareConfig hal_config;
         hal_config.sensor_id = name_;
@@ -408,6 +552,13 @@ public:
         if (!performPowerOnSelfTest()) {
             valid_ = false;
             return StatusCode::ERROR_SENSOR_FAILURE;
+        }
+
+        if (hardware_compliance_manager_->updateBoardPhase(
+                "SIB-AIR-DATA-001", ap::hardware::DO254LifecyclePhase::VERIFICATION) !=
+            StatusCode::SUCCESS) {
+            valid_ = false;
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         // Load calibration data

@@ -5,6 +5,7 @@
 #include "../../../include/sensors/frozen_pitot_detector.h"
 #include "../../../include/sensors/frozen_pitot_physics_validator.h"
 #include "../../../include/arinc429_air_data_labels.h"
+#include "sensor_interface_board_do254_compliance.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -99,6 +100,10 @@ private:
     // State flags
     bool valid_ = false;
     bool initialized_ = false;
+
+    std::shared_ptr<ap::HardwareComplianceTracker> hardware_compliance_tracker_;
+    std::unique_ptr<ap::hardware::SensorInterfaceBoardDO254Compliance>
+        hardware_compliance_manager_;
     
     // Constants for fault detection
     static constexpr float BLOCKAGE_RATE_THRESHOLD_PA_S = 10.0f;
@@ -107,6 +112,141 @@ private:
     static constexpr float HEATER_CURRENT_MAX_A = 5.0f;
     static constexpr float ICING_TEMP_THRESHOLD_C = 10.0f;
     static constexpr float LEAK_RATE_THRESHOLD_PA_S = 5.0f;
+
+    ap::StatusCode initializeHardwareCompliance() {
+        if (hardware_compliance_manager_) {
+            return ap::StatusCode::SUCCESS;
+        }
+
+        const std::string board_id = "SIB-PITOT-001";
+        const std::vector<std::string> requirement_ids = {
+            "HW-SIB-001", "HW-SIB-002", "HW-SIB-003"};
+
+        auto tracker = ap::HardwareComplianceTrackerFactory::createSafetyCriticalTracker();
+        if (!tracker) {
+            return ap::StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+        }
+
+        hardware_compliance_tracker_ = std::shared_ptr<ap::HardwareComplianceTracker>(
+            tracker.release());
+        hardware_compliance_manager_ =
+            std::make_unique<ap::hardware::SensorInterfaceBoardDO254Compliance>();
+
+        const auto reset_compliance = [this](ap::StatusCode status) {
+            hardware_compliance_manager_.reset();
+            hardware_compliance_tracker_.reset();
+            return status;
+        };
+
+        auto status = hardware_compliance_manager_->initialize(hardware_compliance_tracker_);
+        if (status != ap::StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        ap::hardware::SensorInterfaceBoardRecord board{};
+        board.board_id = board_id;
+        board.board_name = "Pitot Static Sensor Interface Board";
+        board.board_type = ap::hardware::SensorInterfaceBoardType::AIR_DATA_INTERFACE;
+        board.part_number = "SIB-PITOT-001";
+        board.hardware_revision = "1";
+        board.assigned_dal = ap::HardwareDAL::LEVEL_A;
+        board.dal_justification = "Loss of air data can affect flight control decisions";
+        board.failure_condition_category = "catastrophic";
+        board.compliance_status = ap::HardwareComplianceStatus::PENDING_VERIFICATION;
+        board.current_phase = ap::hardware::DO254LifecyclePhase::PLANNING;
+        board.compliance_percentage = 0.0;
+        board.requirement_ids = requirement_ids;
+        board.connected_sensor_ids = {"PITOT_STATIC"};
+        board.connected_software_components = {"PitotStaticDriver"};
+        board.do160g_qualified = false;
+        board.contains_fpga = false;
+        board.contains_asic = false;
+
+        status = hardware_compliance_manager_->registerBoard(board);
+        if (status != ap::StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        const auto add_requirement = [this, &board_id](const std::string& id,
+                                             const std::string& title,
+                                             const std::string& description,
+                                             const std::string& parent,
+                                             const std::string& acceptance) {
+            ap::hardware::HardwareRequirement requirement{};
+            requirement.requirement_id = id;
+            requirement.title = title;
+            requirement.description = description;
+            requirement.parent_system_requirement_id = parent;
+            requirement.dal_level = ap::HardwareDAL::LEVEL_A;
+            requirement.verification_method = "Test and Analysis";
+            requirement.acceptance_criteria = acceptance;
+            requirement.rationale =
+                "SR-SIF-03, CR-HW-01, CR-HW-02, CR-HW-03";
+            requirement.is_derived = true;
+            requirement.created_date = std::chrono::system_clock::now();
+            requirement.created_by = "PitotStaticDriver";
+            requirement.is_verified = false;
+
+            auto requirement_status = hardware_compliance_manager_->addRequirement(requirement);
+            if (requirement_status != ap::StatusCode::SUCCESS) {
+                return requirement_status;
+            }
+            return hardware_compliance_manager_->linkRequirementToBoard(board_id, id);
+        };
+
+        status = add_requirement(
+            "HW-SIB-001",
+            "Pitot and static signal integrity",
+            "The interface board shall preserve valid pitot and static pressure signals across the sensor input range.",
+            "SR-SIF-03",
+            "All qualified input channels remain within the approved signal tolerance.");
+        if (status != ap::StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        status = add_requirement(
+            "HW-SIB-002",
+            "Air data acquisition timing",
+            "The interface board shall acquire redundant pressure data at the required sensor processing rate with bounded latency.",
+            "IR-SIF-01",
+            "Acquisition rate and latency remain within the approved interface limits.");
+        if (status != ap::StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        status = add_requirement(
+            "HW-SIB-003",
+            "Pitot interface built in test",
+            "The interface board shall provide power up and continuous detection of pressure input, heater, and communication faults.",
+            "SR-SIF-04",
+            "All board self test cases detect injected interface faults and pass nominal checks.");
+        if (status != ap::StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        ap::HardwareSoftwareInterface interface{};
+        interface.interface_id = board_id + "-SOFTWARE";
+        interface.hardware_component_id = board_id;
+        interface.software_component_id = "PitotStaticDriver";
+        interface.interface_specification_id = "IR-SIF-01";
+        interface.crc_protection = true;
+        interface.redundant_transmission = true;
+        interface.time_stamping = true;
+        interface.sequence_numbering = true;
+        interface.max_latency_ms = 50.0;
+        interface.min_update_rate_hz = 40.0;
+        interface.max_bit_error_rate = 1.0e-9;
+        interface.interface_validated = false;
+        interface.validation_test_ids = {"VR-SIF-01", "VR-SIF-02"};
+
+        status = hardware_compliance_tracker_->registerHardwareSoftwareInterface(interface);
+        if (status != ap::StatusCode::SUCCESS) {
+            return reset_compliance(status);
+        }
+
+        return hardware_compliance_manager_->updateBoardPhase(
+            board_id, ap::hardware::DO254LifecyclePhase::REQUIREMENTS_CAPTURE);
+    }
     
 public:
     PitotStaticDriver(hal::SensorHALInterface* hal_interface)
@@ -132,6 +272,10 @@ public:
     ap::StatusCode initialize() override {
         if (!hal_interface_) {
             return ap::StatusCode::ERROR_NOT_INITIALIZED;
+        }
+
+        if (initializeHardwareCompliance() != ap::StatusCode::SUCCESS) {
+            return ap::StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         // Initialize each probe interface
@@ -171,6 +315,13 @@ public:
         if (!performSystemTest()) {
             valid_ = false;
             return ap::StatusCode::ERROR_SELF_TEST_FAILURE;
+        }
+
+        if (hardware_compliance_manager_->updateBoardPhase(
+                "SIB-PITOT-001", ap::hardware::DO254LifecyclePhase::VERIFICATION) !=
+            ap::StatusCode::SUCCESS) {
+            valid_ = false;
+            return ap::StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
         valid_ = true;

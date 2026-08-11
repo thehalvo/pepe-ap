@@ -103,7 +103,8 @@ StatusCode SensorInterfaceBoardDO254Compliance::registerBoard(
 
     // Register with global compliance tracker
     if (compliance_tracker_) {
-        HardwareComponentRecord component;
+        HardwareComponentRecord component{};
+        const auto now = std::chrono::system_clock::now();
         component.component_id = record.board_id;
         component.component_name = record.board_name;
         component.part_number = record.part_number;
@@ -112,8 +113,20 @@ StatusCode SensorInterfaceBoardDO254Compliance::registerBoard(
         component.manufacturer = record.manufacturer;
         component.dal_level = record.assigned_dal;
         component.compliance_status = record.compliance_status;
+        component.applicable_requirements = record.requirement_ids;
+        component.connected_software_components = record.connected_software_components;
+        component.requirements_validated = false;
+        component.design_verified = false;
+        component.implementation_verified = false;
+        component.integration_tested = false;
+        component.last_verification_date = now;
+        component.certification_expiry_date = now + days(365);
 
-        compliance_tracker_->registerHardwareComponent(component);
+        const auto tracker_status = compliance_tracker_->registerHardwareComponent(component);
+        if (tracker_status != StatusCode::SUCCESS) {
+            boards_.erase(record.board_id);
+            return tracker_status;
+        }
     }
 
     AP_LOG_INFO(Subsystem::HARDWARE_INTERFACE,
@@ -306,8 +319,25 @@ StatusCode SensorInterfaceBoardDO254Compliance::linkRequirementToBoard(
         return StatusCode::INVALID_PARAMETER;
     }
 
-    board_to_requirements_[board_id].push_back(requirement_id);
-    boards_[board_id].requirement_ids.push_back(requirement_id);
+    if (compliance_tracker_) {
+        const auto tracker_status = compliance_tracker_->addApplicableRequirement(
+            board_id, requirement_id);
+        if (tracker_status != StatusCode::SUCCESS) {
+            return tracker_status;
+        }
+    }
+
+    auto& board_requirements = board_to_requirements_[board_id];
+    if (std::find(board_requirements.begin(), board_requirements.end(), requirement_id) ==
+        board_requirements.end()) {
+        board_requirements.push_back(requirement_id);
+    }
+
+    auto& board_record_requirements = boards_[board_id].requirement_ids;
+    if (std::find(board_record_requirements.begin(), board_record_requirements.end(), requirement_id) ==
+        board_record_requirements.end()) {
+        board_record_requirements.push_back(requirement_id);
+    }
 
     return StatusCode::SUCCESS;
 }
