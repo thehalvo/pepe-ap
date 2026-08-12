@@ -2,6 +2,7 @@
 #define RUNAWAY_MITIGATION_CONTROLLER_H
 
 #include "ap_types.h"
+#include "certification.h"
 #include "runaway_control_analyzer.h"
 #include <chrono>
 #include <functional>
@@ -481,5 +482,10 @@ private:
 };
 
 } // namespace ap
+
+AP_REQUIREMENT_TRACE("DR-FCC-03",
+    "Runaway mitigation provides automatic protective responses");
+AP_REQUIREMENT_TRACE("DR-FCC-03",
+    "Runaway mitigation preserves crew alert and action traceability");
 
 #endif // RUNAWAY_MITIGATION_CONTROLLER_H

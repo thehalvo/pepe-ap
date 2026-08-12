@@ -1,4 +1,5 @@
 #include "runaway_mitigation_controller.h"
+#include "certification.h"
 #include "logger.h"
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,9 @@ RunawayMitigationController::RunawayMitigationController(
     : config_(config),
       last_update_time_(std::chrono::steady_clock::now()) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Configure automatic mitigation for FCC runaway scenarios");
+
     // Initialize axis states
     axis_states_["pitch"] = AxisMitigationState{};
     axis_states_["roll"] = AxisMitigationState{};
@@ -21,6 +25,9 @@ RunawayMitigationController::RunawayMitigationController(
 }
 
 StatusCode RunawayMitigationController::initialize() {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Initialize runaway mitigation state, alerts, and action history");
+
     std::lock_guard<std::mutex> lock(mitigations_mutex_);
 
     // Reset all surface states
@@ -55,6 +62,9 @@ StatusCode RunawayMitigationController::initialize() {
 void RunawayMitigationController::setRunawayAnalyzer(
     std::shared_ptr<RunawayControlAnalyzer> analyzer) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Connect runaway detection events to mitigation processing");
+
     analyzer_ = analyzer;
 
     // Register callback to receive detections
@@ -67,6 +77,9 @@ void RunawayMitigationController::setRunawayAnalyzer(
 }
 
 void RunawayMitigationController::update(double dt) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Process pending mitigation timing and active crew alerts");
+
     if (!initialized_) {
         return;
     }
@@ -120,6 +133,9 @@ void RunawayMitigationController::update(double dt) {
 
 void RunawayMitigationController::processDetection(
     const RunawayDetectionResult& detection) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Convert a runaway detection into protective actions and crew alerts");
 
     if (!initialized_) {
         return;
@@ -211,6 +227,9 @@ void RunawayMitigationController::processDetection(
 std::vector<MitigationActionType> RunawayMitigationController::determineMitigations(
     const RunawayDetectionResult& detection) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Select mitigation actions from runaway severity and configuration");
+
     std::vector<MitigationActionType> mitigations;
 
     // Always alert crew
@@ -277,6 +296,9 @@ std::vector<MitigationActionType> RunawayMitigationController::determineMitigati
 }
 
 void RunawayMitigationController::executePendingMitigations(double dt) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Execute delayed mitigation actions at configured safety deadlines");
+
     const auto now = std::chrono::steady_clock::now();
     const bool valid_dt = std::isfinite(dt) && dt > 0.0;
     const double update_interval_ms = valid_dt ? dt * 1000.0 : 0.0;
@@ -355,6 +377,9 @@ void RunawayMitigationController::executePendingMitigations(double dt) {
 bool RunawayMitigationController::requestTrimCutout(
     ControlSurfaceType trim_surface, bool automatic) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Cut out runaway trim and record the protective action");
+
     auto surface_idx = static_cast<size_t>(trim_surface);
     if (surface_idx >= surface_states_.size()) {
         return false;
@@ -404,6 +429,9 @@ bool RunawayMitigationController::requestTrimCutout(
 
 bool RunawayMitigationController::requestServoDisconnect(
     ControlSurfaceType surface, bool automatic) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Disconnect a failed control surface servo when safety criteria are met");
 
     auto surface_idx = static_cast<size_t>(surface);
     if (surface_idx >= surface_states_.size()) {
@@ -459,6 +487,9 @@ bool RunawayMitigationController::requestServoDisconnect(
 }
 
 bool RunawayMitigationController::requestAutopilotDisconnect(bool automatic) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Disconnect the autopilot to remove runaway control authority");
+
     // Check if already disconnected
     if (autopilot_disconnected_) {
         return true;
@@ -500,6 +531,9 @@ bool RunawayMitigationController::requestAutopilotDisconnect(bool automatic) {
 
 bool RunawayMitigationController::requestControlLawReversion(
     const std::string& axis, const std::string& target_law, bool automatic) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Revert an unstable control axis to a defined fallback law");
 
     auto it = axis_states_.find(axis);
     if (it == axis_states_.end()) {
@@ -549,6 +583,9 @@ bool RunawayMitigationController::requestControlLawReversion(
 bool RunawayMitigationController::requestGainReduction(
     const std::string& axis, double factor, bool automatic) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Reduce control law gain to mitigate oscillatory instability");
+
     auto it = axis_states_.find(axis);
     if (it == axis_states_.end()) {
         return false;
@@ -593,6 +630,9 @@ void RunawayMitigationController::issueCrewAlert(
     const std::string& action,
     SafetyAlertPriority priority) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Issue a crew alert for a detected runaway control hazard");
+
     CrewAlert alert;
     alert.alert_id = generateAlertId();
     alert.message = message;
@@ -629,6 +669,9 @@ void RunawayMitigationController::issueCrewAlert(
 }
 
 void RunawayMitigationController::acknowledgeAlert(const std::string& alert_id) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Record crew acknowledgement of a runaway control alert");
+
     std::lock_guard<std::mutex> lock(alerts_mutex_);
 
     auto it = std::find_if(active_alerts_.begin(), active_alerts_.end(),
@@ -651,6 +694,9 @@ void RunawayMitigationController::acknowledgeAlert(const std::string& alert_id) 
 }
 
 void RunawayMitigationController::resetTrimCutout(ControlSurfaceType trim_surface) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Reset trim cutout only through an explicit mitigation recovery action");
+
     auto surface_idx = static_cast<size_t>(trim_surface);
     if (surface_idx >= surface_states_.size()) {
         return;
@@ -681,6 +727,9 @@ void RunawayMitigationController::resetTrimCutout(ControlSurfaceType trim_surfac
 }
 
 void RunawayMitigationController::resetServo(ControlSurfaceType surface) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Reset servo disconnect only through an explicit mitigation recovery action");
+
     auto surface_idx = static_cast<size_t>(surface);
     if (surface_idx >= surface_states_.size()) {
         return;
@@ -710,6 +759,9 @@ void RunawayMitigationController::resetServo(ControlSurfaceType surface) {
 }
 
 void RunawayMitigationController::resetAllMitigations() {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Reset all runaway mitigations under controlled recovery conditions");
+
     // Reset surface states
     for (auto& state : surface_states_) {
         state.trim_cutout = false;
@@ -903,6 +955,9 @@ std::string RunawayMitigationController::getCurrentTimestamp() {
 }
 
 bool RunawayMitigationController::performBuiltInTest() {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Perform built in tests for runaway mitigation actions and callbacks");
+
     bool passed = true;
 
     // Test 1: Verify configuration is valid
@@ -930,6 +985,9 @@ bool RunawayMitigationController::performBuiltInTest() {
 }
 
 bool RunawayMitigationController::generateMitigationReport(const std::string& filepath) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Generate ARP4754A evidence for runaway mitigation actions and alerts");
+
     std::ofstream report(filepath);
     if (!report.is_open()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Failed to open mitigation report file: " + filepath);

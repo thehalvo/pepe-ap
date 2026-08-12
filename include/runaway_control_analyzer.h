@@ -2,6 +2,7 @@
 #define RUNAWAY_CONTROL_ANALYZER_H
 
 #include "ap_types.h"
+#include "certification.h"
 #include "control_surface_feedback_monitor.h"
 #include <array>
 #include <chrono>
@@ -485,5 +486,10 @@ private:
 };
 
 } // namespace ap
+
+AP_REQUIREMENT_TRACE("DR-FCC-03",
+    "Runaway control analysis covers loss of control hazard scenarios");
+AP_REQUIREMENT_TRACE("DR-FCC-03",
+    "Runaway detection results retain hazard and mitigation traceability");
 
 #endif // RUNAWAY_CONTROL_ANALYZER_H

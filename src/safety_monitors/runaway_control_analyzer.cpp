@@ -1,4 +1,5 @@
 #include "runaway_control_analyzer.h"
+#include "certification.h"
 #include "logger.h"
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,9 @@ RunawayControlAnalyzer::RunawayControlAnalyzer(const RunawayAnalyzerConfig& conf
       last_update_time_(std::chrono::steady_clock::now()),
       initialization_time_(std::chrono::steady_clock::now()) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Configure FCC runaway scenario analysis for loss of control hazards");
+
     // Initialize axis states
     axis_states_["pitch"] = AxisAnalysisState{};
     axis_states_["roll"] = AxisAnalysisState{};
@@ -22,6 +26,9 @@ RunawayControlAnalyzer::RunawayControlAnalyzer(const RunawayAnalyzerConfig& conf
 }
 
 StatusCode RunawayControlAnalyzer::initialize() {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Initialize FCC runaway detection state and analysis history");
+
     std::lock_guard<std::mutex> lock(detections_mutex_);
 
     // Reset all surface states
@@ -69,6 +76,9 @@ void RunawayControlAnalyzer::update(
     const std::vector<ControlSurfacePosition>& feedback,
     const ControlInputs& pilot_inputs,
     double dt) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Continuously analyze control commands, feedback, and pilot inputs");
 
     if (!initialized_) {
         return;
@@ -263,6 +273,9 @@ void RunawayControlAnalyzer::updateSurfaceState(
     bool pilot_active,
     double dt) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Track control surface response for uncommanded movement analysis");
+
     auto surface_idx = static_cast<size_t>(surface);
     if (surface_idx >= surface_states_.size()) return;
 
@@ -343,6 +356,9 @@ void RunawayControlAnalyzer::updateSurfaceState(
 
 void RunawayControlAnalyzer::performFrequencyAnalysis(
     SurfaceAnalysisState& state, double dt) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Analyze surface oscillation frequency, amplitude, and damping");
 
     if (std::isfinite(dt) && dt > 0.0) {
         state.zero_crossing_elapsed_sec += dt;
@@ -472,6 +488,9 @@ double RunawayControlAnalyzer::estimateDampingRatio(const SurfaceAnalysisState& 
 std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkTrimRunaway(
     ControlSurfaceType trim_surface) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Detect uncommanded trim runaway and estimate time to control limit");
+
     auto surface_idx = static_cast<size_t>(trim_surface);
     if (surface_idx >= surface_states_.size()) {
         return std::nullopt;
@@ -568,6 +587,9 @@ std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkTrimRunaway(
 
 std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkHardoverFailure(
     ControlSurfaceType surface) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Detect hardover failure and sustained control surface deflection");
 
     auto surface_idx = static_cast<size_t>(surface);
     if (surface_idx >= surface_states_.size()) {
@@ -684,6 +706,9 @@ std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkHardoverFailu
 
 std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkOscillatoryInstability(
     ControlSurfaceType surface) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Detect oscillatory instability from surface response characteristics");
 
     auto surface_idx = static_cast<size_t>(surface);
     if (surface_idx >= surface_states_.size()) {
@@ -815,6 +840,9 @@ std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkOscillatoryIn
 std::optional<RunawayDetectionResult> RunawayControlAnalyzer::checkControlLawInstability(
     const std::string& axis) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Detect control law divergence, saturation, and integrator windup");
+
     auto it = axis_states_.find(axis);
     if (it == axis_states_.end()) {
         return std::nullopt;
@@ -934,6 +962,9 @@ RunawayDetectionResult RunawayControlAnalyzer::createDetectionResult(
     const std::string& description,
     double confidence) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Create a hazard mapped runaway detection with mitigation guidance");
+
     RunawayDetectionResult result;
     result.scenario = scenario;
     result.severity = severity;
@@ -948,6 +979,9 @@ RunawayDetectionResult RunawayControlAnalyzer::createDetectionResult(
 }
 
 std::string RunawayControlAnalyzer::getHazardIdForScenario(RunawayScenarioType scenario) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Map each runaway scenario to its system safety hazard identifier");
+
     switch (scenario) {
         case RunawayScenarioType::TRIM_RUNAWAY:
             return "RC-HAZ-001";  // Runaway Control Hazard 001
@@ -968,6 +1002,9 @@ std::string RunawayControlAnalyzer::getHazardIdForScenario(RunawayScenarioType s
 
 std::string RunawayControlAnalyzer::getMitigationAction(
     RunawayScenarioType scenario, ControlSurfaceType surface) {
+
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Map each runaway scenario to its required mitigation action");
 
     std::string surface_name;
     switch (surface) {
@@ -1068,6 +1105,9 @@ void RunawayControlAnalyzer::registerDetectionCallback(RunawayDetectionCallback 
 void RunawayControlAnalyzer::clearDetection(
     RunawayScenarioType scenario, ControlSurfaceType surface) {
 
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Clear a mitigated runaway detection while retaining safety history");
+
     std::lock_guard<std::mutex> lock(detections_mutex_);
 
     active_detections_.erase(
@@ -1090,6 +1130,9 @@ void RunawayControlAnalyzer::clearDetection(
 }
 
 void RunawayControlAnalyzer::resetDetections() {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Reset runaway detections and analysis state for a controlled restart");
+
     std::lock_guard<std::mutex> lock(detections_mutex_);
     active_detections_.clear();
 
@@ -1144,6 +1187,9 @@ void RunawayControlAnalyzer::logDetection(const RunawayDetectionResult& result) 
 }
 
 bool RunawayControlAnalyzer::performBuiltInTest() {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Perform built in tests for runaway analysis paths and thresholds");
+
     bool passed = true;
 
     // Test 1: Verify history buffers are properly sized
@@ -1177,6 +1223,9 @@ bool RunawayControlAnalyzer::performBuiltInTest() {
 }
 
 bool RunawayControlAnalyzer::generateComplianceReport(const std::string& filepath) {
+    AP_REQUIREMENT_TRACE("DR-FCC-03",
+        "Generate ARP4754A evidence for runaway hazard analysis and mitigation");
+
     std::ofstream report(filepath);
     if (!report.is_open()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Failed to open compliance report file: " + filepath);

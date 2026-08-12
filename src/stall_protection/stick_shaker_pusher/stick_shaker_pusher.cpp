@@ -90,14 +90,20 @@ double StickShaker::getCumulativeActivationTime() const {
 StatusCode StickShaker::runSelfTest() {
     self_test_status_ = SelfTestStatus::RUNNING;
 
-    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    const bool state_valid =
+        std::isfinite(intensity_) && intensity_ >= 0.0 && intensity_ <= 1.0 &&
+        std::isfinite(vibration_freq_hz_) && vibration_freq_hz_ > 0.0 &&
+        std::isfinite(threshold_margin_knots_) && threshold_margin_knots_ >= 0.0 &&
+        std::isfinite(cumulative_activation_time_) && cumulative_activation_time_ >= 0.0 &&
+        std::isfinite(hardware_feedback_) && activation_count_ >= 0;
 
-    if (dist(random_engine_) < 0.99) {
+    if (state_valid) {
         self_test_status_ = SelfTestStatus::PASSED;
         health_status_ = HealthStatus::HEALTHY;
         return StatusCode::SUCCESS;
     }
 
+    std::cout << "Stick shaker self test failed: invalid internal state" << std::endl;
     self_test_status_ = SelfTestStatus::FAILED_ACTUATOR;
     health_status_ = HealthStatus::FAILED;
     return StatusCode::ERROR_SELF_TEST_FAILURE;
