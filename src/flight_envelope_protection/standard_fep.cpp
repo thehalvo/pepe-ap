@@ -628,6 +628,9 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 }
 
 ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Apply final FEP limits and overrides to autopilot control commands");
+
     std::lock_guard<std::mutex> lock(mutex_);
     
     // Record start time for DO-178C Section 4.2 certification timing (200ms requirement)
@@ -960,6 +963,9 @@ void StandardFEP::updateLimit(EnvelopeLimit& limit, const AircraftState& state) 
 }
 
 void StandardFEP::applyAirspeedProtections(ControlCommands& commands, const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Limit autopilot pitch commands for minimum speed and overspeed protection");
+
     // Find speed limits
     auto min_speed_it = std::find_if(limits_.begin(), limits_.end(),
                                     [](const auto& limit) { return limit.type == LimitType::MIN_SPEED; });
@@ -1015,6 +1021,9 @@ void StandardFEP::applyAirspeedProtections(ControlCommands& commands, const Airc
 }
 
 void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Limit or override autopilot pitch commands for impending stall protection");
+
     // Find AoA limits
     auto max_aoa_it = std::find_if(limits_.begin(), limits_.end(),
                                   [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
@@ -1137,6 +1146,9 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
 }
 
 void StandardFEP::applyBankAngleProtections(ControlCommands& commands, const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Limit autopilot aileron commands for overbank protection");
+
     // Find bank angle limit
     auto max_bank_angle_it = std::find_if(limits_.begin(), limits_.end(),
                                          [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
@@ -1662,6 +1674,9 @@ void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, co
 }
 
 void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Override or limit pitch commands when VMO overspeed protection is active");
+
     // Get configurable VMO parameters
     const double vmo = aircraft_config_.envelope_limits.max_operating_speed;
     const double margin = aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
@@ -2004,6 +2019,9 @@ ControlCommands StandardFEP::blendCommandsForTransition(const ControlCommands& f
 }
 
 void StandardFEP::applyCoordinatedBankProtection(ControlCommands& commands, const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Apply coordinated autopilot aileron limiting for overbank protection");
+
     if (!bank_angle_coordinator_) {
         // Fall back to basic bank protection if coordinator not available
         applyBankAngleProtections(commands, state);

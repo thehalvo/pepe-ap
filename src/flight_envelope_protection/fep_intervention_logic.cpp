@@ -128,6 +128,9 @@ StatusCode FEPInterventionLogic::updateStrategies(const AircraftState& state,
 InterventionCommand FEPInterventionLogic::applyIntervention(const ControlCommands& commands,
                                                           const AircraftState& state,
                                                           const std::vector<EnvelopeLimit>& limits) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Apply graduated and predictive limits to autopilot control commands for stall, overspeed, and overbank protection");
+
     auto start_time = std::chrono::steady_clock::now();
 
     InterventionCommand result;
@@ -318,6 +321,9 @@ void FEPInterventionLogic::applyGraduatedLimiting(ControlCommands& commands,
                                                  const InterventionStrategy& strategy,
                                                  const EnvelopeLimit& limit,
                                                  const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Limit autopilot commands with protection authority for an active envelope limit");
+
     // Calculate intervention authority based on level and transition
     double authority = strategy.intervention_authority;
 

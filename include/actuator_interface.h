@@ -382,6 +382,9 @@ public:
      */
     static std::unique_ptr<StickPusherInterface> createStickPusher(
         const ActuatorConfig& config);
+
+    static std::unique_ptr<StickPusherInterface> createStickPusherProduction(
+        const ActuatorConfig& config);
     
     /**
      * @brief Create a stick shaker interface

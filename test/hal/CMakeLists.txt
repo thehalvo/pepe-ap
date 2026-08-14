@@ -3,6 +3,8 @@ set(HAL_TEST_SOURCES
     test_hal_integration.cpp
     test_canfd_hal_interface.cpp
     test_stick_shaker_motor_hal.cpp
+    test_stick_pusher_motor_hal.cpp
+    ../../src/logger.cpp
 )
 
 # Create HAL test executable

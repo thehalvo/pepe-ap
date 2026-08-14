@@ -174,6 +174,9 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     const ControlCommands& fcc_commands,
     const AircraftState& state) {
 
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Blend FEP protected commands and reduce FCC authority for envelope hazards");
+
     if (!enabled_) {
         return fcc_commands;
     }
@@ -348,6 +351,9 @@ void FCCFEPCoordinationModule::updateAuthorityAllocation(
         double margin_ratio = fep_status.margin_to_limit_percent / 100.0;
 
         if (!current_state_.fep_override_active && margin_ratio <= (1.0 - config_.fep_activation_threshold)) {
+            AP_REQUIREMENT_TRACE("FR-FEP-06",
+                "Activate FEP authority override when the envelope margin reaches its protection threshold");
+
             // Activate FEP override
             current_state_.fep_override_active = true;
             current_state_.override_start_time = std::chrono::steady_clock::now();

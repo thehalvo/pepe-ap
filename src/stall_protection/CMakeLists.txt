@@ -25,6 +25,7 @@ add_library(stall_protection STATIC
     bayesian_stall_confidence_model.cpp
     stick_shaker_hardware_interface.cpp
     stick_shaker_hardware_interface_production.cpp
+    stick_pusher_hardware_interface_production.cpp
     # enhanced_predictive_stall_detector.cpp  # Temporarily disabled due to missing machine_learning.h
 )
 
