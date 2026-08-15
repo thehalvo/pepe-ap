@@ -18,6 +18,13 @@
 
 namespace ap {
 
+namespace {
+
+constexpr int kProductionBayesianParticleCount = 100;
+constexpr int kProductionBayesianMonteCarloSampleCount = 200;
+
+}
+
 StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* warning_system)
     : enabled_(true),
       state_(StallProtectionState::NORMAL),
@@ -123,7 +130,8 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     nuisance_prevention_.turbulence_level = 0.0;
     nuisance_prevention_.activation_confidence = 1.0;
     nuisance_prevention_.last_activation_time = std::chrono::steady_clock::now();
-    nuisance_prevention_.last_turbulence_time = std::chrono::steady_clock::now();
+    nuisance_prevention_.last_turbulence_time =
+        std::chrono::steady_clock::now() - std::chrono::seconds(1);
     nuisance_prevention_.rapid_activation_count = 0;
     nuisance_prevention_.warning_candidate_active = false;
     nuisance_prevention_.in_turbulence = false;
@@ -211,14 +219,24 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     // Initialize AoA voting result
     aoa_voting_result_ = AoASensorVotingResult();
 
-    // Initialize Bayesian stall confidence model state
-    // Model is created but not initialized until explicit call to initializeBayesianModel()
     bayesian_model_initialized_ = false;
 }
 
 StatusCode StandardSPS::initialize() {
     AP_REQUIREMENT_TRACE("STALL-1.1", "Initialize monitoring of AoA, airspeed trends, and pitch rates for stall detection");
     AP_REQUIREMENT_TRACE("STALL-3.1", "Initialize DAL A stall protection logic with DO-178C MC/DC coverage");
+
+    BayesianModelHyperparams bayesian_hyperparams;
+    bayesian_hyperparams.num_particles = kProductionBayesianParticleCount;
+    bayesian_hyperparams.monte_carlo_samples = kProductionBayesianMonteCarloSampleCount;
+
+    const StatusCode bayesian_status = initializeBayesianModel(bayesian_hyperparams);
+    if (bayesian_status != StatusCode::SUCCESS &&
+        bayesian_status != StatusCode::ALREADY_INITIALIZED) {
+        AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
+                        "Bayesian stall confidence model initialization failed");
+        return bayesian_status;
+    }
     
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -242,6 +260,14 @@ StatusCode StandardSPS::initialize() {
     force_gradient_configuration_valid_ = false;
     pitch_rate_contribution_ = 0.0;
     integrated_pitch_effect_ = 0.0;
+    warning_start_time_ = std::chrono::steady_clock::now();
+    warning_duration_tracked_ = false;
+    critical_aoa_start_time_ = std::chrono::steady_clock::now();
+    critical_aoa_tracked_ = false;
+    warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
+    warning_duration_tracker_.accumulated_duration_sec = 0.0;
+    warning_duration_tracker_.active = false;
+    warning_duration_tracker_.warning_level = StallProtectionState::NORMAL;
     
     // Reset predictive stall detection state
     predicted_stall_ = false;
@@ -300,7 +326,8 @@ StatusCode StandardSPS::initialize() {
     nuisance_prevention_.turbulence_level = 0.0;
     nuisance_prevention_.activation_confidence = 1.0;
     nuisance_prevention_.last_activation_time = std::chrono::steady_clock::now();
-    nuisance_prevention_.last_turbulence_time = std::chrono::steady_clock::now();
+    nuisance_prevention_.last_turbulence_time =
+        std::chrono::steady_clock::now() - std::chrono::seconds(1);
     nuisance_prevention_.rapid_activation_count = 0;
     nuisance_prevention_.warning_candidate_active = false;
     nuisance_prevention_.in_turbulence = false;
@@ -2480,20 +2507,25 @@ void StandardSPS::updateNuisancePrevention(const AircraftState& state) {
     double aoa_rate = (state.angle_of_attack - previous_state_.angle_of_attack) / dt;
     double pitch_rate_change = (state.pitch_rate - previous_state_.pitch_rate) / dt;
     
-    const double current_vertical_acceleration =
+    const bool current_vertical_acceleration_valid =
         std::isfinite(state.vertical_acceleration) &&
-        std::abs(state.vertical_acceleration) > std::numeric_limits<double>::epsilon()
-            ? state.vertical_acceleration
-            : state.nz;
-    const double previous_vertical_acceleration =
+        std::abs(state.vertical_acceleration) > std::numeric_limits<double>::epsilon();
+    const bool previous_vertical_acceleration_valid =
         std::isfinite(previous_state_.vertical_acceleration) &&
-        std::abs(previous_state_.vertical_acceleration) > std::numeric_limits<double>::epsilon()
-            ? previous_state_.vertical_acceleration
-            : previous_state_.nz;
+        std::abs(previous_state_.vertical_acceleration) > std::numeric_limits<double>::epsilon();
+    const double current_vertical_acceleration = current_vertical_acceleration_valid
+        ? state.vertical_acceleration
+        : state.nz;
+    const double previous_vertical_acceleration = previous_vertical_acceleration_valid
+        ? previous_state_.vertical_acceleration
+        : previous_state_.nz;
 
     double vertical_accel_change =
         std::abs(current_vertical_acceleration - previous_vertical_acceleration);
-    double vertical_accel_deviation = std::abs(current_vertical_acceleration - 1.0);
+    const double expected_current_load = std::max(0.1, std::abs(state.load_factor_g));
+    const double vertical_accel_deviation = current_vertical_acceleration_valid
+        ? std::abs(current_vertical_acceleration - 1.0)
+        : std::abs(current_vertical_acceleration - expected_current_load);
     
     // Apply exponential filters with time constant
     double filter_alpha = 1.0 - std::exp(-dt / NUISANCE_FILTER_TIME_CONSTANT);

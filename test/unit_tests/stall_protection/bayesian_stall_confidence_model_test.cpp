@@ -547,17 +547,15 @@ protected:
 };
 
 TEST_F(StandardSPSBayesianIntegrationTest, BayesianModelInitializesInSPS) {
-    EXPECT_FALSE(sps_->isBayesianModelInitialized());
+    EXPECT_TRUE(sps_->isBayesianModelInitialized());
 
     StatusCode result = sps_->initializeBayesianModel();
 
-    EXPECT_EQ(result, StatusCode::SUCCESS);
+    EXPECT_EQ(result, StatusCode::ALREADY_INITIALIZED);
     EXPECT_TRUE(sps_->isBayesianModelInitialized());
 }
 
 TEST_F(StandardSPSBayesianIntegrationTest, SPSUpdatesPropagateToB_BayesianModel) {
-    sps_->initializeBayesianModel();
-
     AircraftState state = createTestState();
 
     for (int i = 0; i < 10; ++i) {
@@ -664,6 +662,18 @@ TEST_F(StandardSPSBayesianIntegrationTest, StallEventRecordedForLearning) {
     BayesianModelMetrics after = sps_->getBayesianModelMetrics();
 
     EXPECT_EQ(after.true_positives, before.true_positives + 1);
+}
+
+TEST(ProductionStallProtectionBayesianIntegrationTest,
+     BayesianModelInitializesDuringFactoryStartup) {
+    auto sps = createSPS(createTestAircraftConfig(), nullptr);
+
+    ASSERT_NE(sps, nullptr);
+    ASSERT_EQ(sps->initialize(), StatusCode::OK);
+
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+    EXPECT_TRUE(standard_sps->isBayesianModelInitialized());
 }
 
 } // namespace test
