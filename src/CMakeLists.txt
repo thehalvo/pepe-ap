@@ -33,6 +33,7 @@ add_subdirectory(stubs)
 # Create the main library
 add_library(autopilot_system STATIC
     # Core system files
+    application_sensor_registration.cpp
     error_management.cpp
     logger.cpp
     performance_metrics.cpp

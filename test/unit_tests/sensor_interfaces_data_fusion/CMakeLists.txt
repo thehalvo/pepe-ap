@@ -7,6 +7,14 @@ target_link_libraries(sensor_interface_test PRIVATE
     autopilot_system
 )
 
+add_executable(application_sensor_registration_test application_sensor_registration_test.cpp)
+target_link_libraries(application_sensor_registration_test PRIVATE
+    gtest
+    gtest_main
+    sensor_fusion
+    autopilot_system
+)
+
 # Enhanced Kalman Filter unit tests
 add_executable(enhanced_kalman_filter_test enhanced_kalman_filter_test.cpp)
 target_link_libraries(enhanced_kalman_filter_test PRIVATE
@@ -79,6 +87,7 @@ target_link_libraries(fused_attitude_accuracy_test PRIVATE
 
 # Register the tests
 add_test(NAME sensor_interface_test COMMAND sensor_interface_test)
+add_test(NAME application_sensor_registration_test COMMAND application_sensor_registration_test)
 add_test(NAME enhanced_kalman_filter_test COMMAND enhanced_kalman_filter_test)
 add_test(NAME time_synchronization_test COMMAND time_synchronization_test)
 add_test(NAME dynamic_filter_test COMMAND dynamic_filter_test)

@@ -1,5 +1,6 @@
 #include "flight_control_computer.h"
 #include "autopilot_flight_director.h"
+#include "application_sensor_registration.h"
 #include "sensor_interface.h"
 #include "data_fusion.h"
 #include "flight_envelope_protection.h"
@@ -92,6 +93,12 @@ int main(int argc, char** argv) {
     
     // Create sensor interface
     auto sensor_interface = std::make_unique<SensorInterface>();
+
+    if (registerApplicationSensors(*sensor_interface) != StatusCode::OK) {
+        std::cerr << "Failed to register application sensors" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to register application sensors");
+        return 1;
+    }
     
     // Create data fusion manager
     auto data_fusion = std::make_unique<DataFusionManager>();
@@ -144,6 +151,19 @@ int main(int argc, char** argv) {
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize sensor interface");
         return 1;
     }
+
+    if (!sensor_interface->checkDALARedundancyCompliance()) {
+        std::cerr << "Application sensor redundancy check failed" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Application sensor redundancy check failed");
+        return 1;
+    }
+
+    AP_LOG_INFO(Subsystem::GENERAL,
+                "Registered air data sensors: " +
+                    std::to_string(sensor_interface->getValidAirDataSensorCount()));
+    AP_LOG_INFO(Subsystem::GENERAL,
+                "Registered inertial sensors: " +
+                    std::to_string(sensor_interface->getValidInertialSensorCount()));
     
     if (data_fusion->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize data fusion" << std::endl;
@@ -245,37 +265,6 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 20; ++i) {
         std::cout << "\nUpdate cycle " << (i + 1) << ":" << std::endl;
         
-        // Simulate sensor update (in a real system, this would read from hardware)
-        SensorData sensor_data;
-        sensor_data.airspeed_valid = true;
-        sensor_data.altitude_valid = true;
-        sensor_data.attitude_valid = true;
-        sensor_data.aoa_valid = true;
-        sensor_data.rates_valid = true;
-        
-        // Set some sample values - adjusted based on aircraft type
-        sensor_data.state.airspeed = aircraft_config.envelope_limits.min_speed_knots.soft_limit * 1.5 - i;  // Knots (decreasing)
-        sensor_data.state.altitude = 10000.0;                    // Feet
-        sensor_data.state.attitude.pitch = 5.0;                  // Degrees
-        sensor_data.state.attitude.roll = 0.0;                   // Degrees
-        sensor_data.state.attitude.yaw = 90.0;                   // Degrees
-        
-        // Gradually increase angle of attack to trigger stall warnings
-        if (i < 15) {
-            sensor_data.state.angle_of_attack = 5.0 + i * 0.7;   // Increasing AoA - will eventually reach stall
-        } else {
-            // Start recovery after stall
-            sensor_data.state.angle_of_attack = 14.0 - (i - 15) * 2.0;  // Decreasing AoA - recovery
-        }
-        
-        sensor_data.state.sideslip_angle = 0.0;                  // Degrees
-        sensor_data.state.pitch_rate = 0.0;                      // Degrees/sec
-        sensor_data.state.roll_rate = 0.0;                       // Degrees/sec
-        sensor_data.state.yaw_rate = 0.0;                        // Degrees/sec
-        sensor_data.state.nx = 0.0;                              // g
-        sensor_data.state.ny = 0.0;                              // g
-        sensor_data.state.nz = 1.0;                              // g
-        
         // Print aircraft type specific information
         if (i == 0) {
             std::cout << "\nAircraft Configuration Information:" << std::endl;
@@ -290,10 +279,13 @@ int main(int argc, char** argv) {
         }
         
         // Update sensor interface
-        sensor_interface->update();
-        
-        // In a real system, the sensor_interface would provide real sensor data
-        // For this simulation, we're providing simulated data directly
+        if (sensor_interface->update() != StatusCode::OK) {
+            std::cerr << "Sensor interface update failed" << std::endl;
+            AP_LOG_ERROR(Subsystem::GENERAL, "Sensor interface update failed");
+            break;
+        }
+
+        SensorData sensor_data = sensor_interface->getSensorData();
         
         // Update data fusion
         data_fusion->update(sensor_data);
