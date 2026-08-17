@@ -185,17 +185,17 @@ public:
     virtual ~ARINC429Interface();
     
     // Core interface methods
-    StatusCode initialize();
-    StatusCode shutdown();
+    virtual StatusCode initialize();
+    virtual StatusCode shutdown();
     bool isInitialized() const { return initialized_.load(); }
     
     // Transmit/Receive operations
-    StatusCode transmitWord(const ARINC429Word& word);
-    StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout = WORD_TIMEOUT);
+    virtual StatusCode transmitWord(const ARINC429Word& word);
+    virtual StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout = WORD_TIMEOUT);
     
     // Label-based operations
-    StatusCode registerLabelHandler(ARINC429Label label, const ARINC429LabelHandler& handler);
-    StatusCode unregisterLabelHandler(ARINC429Label label);
+    virtual StatusCode registerLabelHandler(ARINC429Label label, const ARINC429LabelHandler& handler);
+    virtual StatusCode unregisterLabelHandler(ARINC429Label label);
     StatusCode transmitLabel(ARINC429Label label, uint32_t data, ARINC429SSM ssm = ARINC429SSM::NORMAL_OPERATION);
     
     // High-level data transmission
@@ -224,7 +224,7 @@ public:
     // Built-in test (BIT) functions
     StatusCode runBuiltInTest();
     StatusCode runLoopbackTest();
-    bool isHealthy() const;
+    virtual bool isHealthy() const;
     
     // Fault detection and isolation
     StatusCode detectFaults();

@@ -3,6 +3,7 @@
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc_429_interface.h"
 #include "flight_control_computer.h"
+#include "sensor_interface.h"
 #include <thread>
 #include <chrono>
 #include <fstream>
@@ -32,6 +33,7 @@ protected:
         adapter_ = std::make_unique<ARINC429SensorInputAdapter>();
         mock_interface_ = std::make_shared<MockARINC429Interface>();
         fcc_ = std::make_shared<FlightControlComputer>(50.0);
+        sensor_interface_ = std::make_shared<ap::SensorInterface>();
     }
 
     void TearDown() override {
@@ -44,6 +46,7 @@ protected:
     std::unique_ptr<ARINC429SensorInputAdapter> adapter_;
     std::shared_ptr<MockARINC429Interface> mock_interface_;
     std::shared_ptr<FlightControlComputer> fcc_;
+    std::shared_ptr<ap::SensorInterface> sensor_interface_;
 };
 
 TEST_F(ARINC429SensorInputAdapterTest, InitializationSuccess) {
@@ -142,6 +145,70 @@ TEST_F(ARINC429SensorInputAdapterTest, ConnectNullFCCReturnsInvalidParameter) {
     adapter_->initialize();
     StatusCode status = adapter_->connectFCC(nullptr);
     EXPECT_EQ(status, StatusCode::INVALID_PARAMETER);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, ConnectSensorInterfaceSuccess) {
+    adapter_->initialize();
+
+    StatusCode status = adapter_->connectSensorInterface(sensor_interface_);
+
+    EXPECT_EQ(status, StatusCode::OK);
+    EXPECT_TRUE(adapter_->isSensorInterfaceConnected());
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, ConnectNullSensorInterfaceReturnsInvalidParameter) {
+    adapter_->initialize();
+
+    StatusCode status = adapter_->connectSensorInterface(nullptr);
+
+    EXPECT_EQ(status, StatusCode::INVALID_PARAMETER);
+    EXPECT_FALSE(adapter_->isSensorInterfaceConnected());
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, DisconnectSensorInterfaceSuccess) {
+    adapter_->initialize();
+    ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
+
+    StatusCode status = adapter_->disconnectSensorInterface();
+
+    EXPECT_EQ(status, StatusCode::OK);
+    EXPECT_FALSE(adapter_->isSensorInterfaceConnected());
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) {
+    adapter_->initialize();
+    ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
+
+    auto arinc_interface = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(ARINC429Interface::Config{}));
+    ASSERT_NE(arinc_interface, nullptr);
+    ASSERT_EQ(arinc_interface->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("sensor_source", arinc_interface),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    ASSERT_EQ(arinc_interface->transmitAirspeed(215.0), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitAltitude(12000.0), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+
+    bool data_received = false;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        const auto data = sensor_interface_->getSensorData();
+        if (data.airspeed_valid && data.altitude_valid && data.attitude_valid) {
+            data_received = true;
+            EXPECT_NEAR(data.state.airspeed, 215.0, 0.5);
+            EXPECT_NEAR(data.state.altitude, 12000.0, 1.0);
+            EXPECT_NEAR(data.state.attitude.pitch, 2.0, 0.1);
+            EXPECT_NEAR(data.state.attitude.roll, 1.0, 0.1);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_TRUE(data_received);
+    EXPECT_TRUE(adapter_->isReceiving());
+    adapter_->stopReception();
+    arinc_interface->shutdown();
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, StartReceptionWithoutInterfaceReturnsNotConfigured) {

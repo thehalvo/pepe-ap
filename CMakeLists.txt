@@ -64,6 +64,7 @@ endif()
 # Define the include directory for the project
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 find_package(OpenSSL REQUIRED)
+find_package(Eigen3 REQUIRED NO_MODULE)
 
 enable_testing()
 
@@ -109,6 +110,23 @@ add_test(NAME FlightTestFileParserTests COMMAND test_flight_test_file_parser)
 set_tests_properties(
   FlightTestDataCorrelationTests
   FlightTestFileParserTests
+  PROPERTIES TIMEOUT 60 LABELS "unit"
+)
+
+add_executable(test_arinc429_sensor_input_adapter
+  tests/test_arinc429_sensor_input_adapter.cpp
+)
+target_link_libraries(test_arinc429_sensor_input_adapter
+  PRIVATE
+  autopilot_system
+  GTest::gtest_main
+  GTest::gmock
+  Eigen3::Eigen
+  pthread
+)
+add_test(NAME ARINC429SensorInputAdapterTests COMMAND test_arinc429_sensor_input_adapter)
+set_tests_properties(
+  ARINC429SensorInputAdapterTests
   PROPERTIES TIMEOUT 60 LABELS "unit"
 )
 

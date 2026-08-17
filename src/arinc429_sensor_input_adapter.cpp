@@ -1,5 +1,6 @@
 #include "arinc429_sensor_input_adapter.h"
 #include "flight_control_computer.h"
+#include "sensor_interface.h"
 #include <algorithm>
 #include <numeric>
 #include <sstream>
@@ -44,7 +45,7 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
             label_statistics_[label] = LabelStatistics(static_cast<ARINC429Label>(label));
         }
 
-        for (uint8_t label = 320; label <= 339; ++label) {
+        for (uint16_t label = 320; label <= 339; ++label) {
             label_statistics_[label] = LabelStatistics(static_cast<ARINC429Label>(label));
         }
 
@@ -72,7 +73,20 @@ StatusCode ARINC429SensorInputAdapter::shutdown() {
 
     {
         std::lock_guard<std::mutex> lock(interfaces_mutex_);
+        for (const auto& entry : interfaces_) {
+            unregisterLabelHandlers(entry.second.get());
+        }
         interfaces_.clear();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(fcc_mutex_);
+        fcc_.reset();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+        sensor_interface_.reset();
     }
 
     initialized_.store(false);
@@ -91,13 +105,26 @@ StatusCode ARINC429SensorInputAdapter::connectARINC429Interface(
         return StatusCode::INVALID_PARAMETER;
     }
 
-    std::lock_guard<std::mutex> lock(interfaces_mutex_);
-
-    if (interfaces_.size() >= MAX_ARINC429_INTERFACES) {
-        return StatusCode::ERROR_GENERAL;
+    if (name.empty()) {
+        return StatusCode::INVALID_PARAMETER;
     }
 
-    registerLabelHandlers(interface.get(), name);
+    std::lock_guard<std::mutex> lock(interfaces_mutex_);
+
+    if (interfaces_.find(name) != interfaces_.end()) {
+        return StatusCode::ALREADY_EXISTS;
+    }
+
+    if (interfaces_.size() >= MAX_ARINC429_INTERFACES) {
+        return StatusCode::RESOURCE_LIMIT_EXCEEDED;
+    }
+
+    const StatusCode registration_status = registerLabelHandlers(interface.get(), name);
+    if (registration_status != StatusCode::OK) {
+        unregisterLabelHandlers(interface.get());
+        return registration_status;
+    }
+
     interfaces_[name] = interface;
 
     return StatusCode::OK;
@@ -111,15 +138,7 @@ StatusCode ARINC429SensorInputAdapter::disconnectARINC429Interface(const std::st
         return StatusCode::NOT_FOUND;
     }
 
-    for (uint8_t label = 200; label <= 219; ++label) {
-        it->second->unregisterLabelHandler(static_cast<ARINC429Label>(label));
-    }
-    for (uint8_t label = 320; label <= 339; ++label) {
-        it->second->unregisterLabelHandler(static_cast<ARINC429Label>(label));
-    }
-    for (uint8_t label = 100; label <= 119; ++label) {
-        it->second->unregisterLabelHandler(static_cast<ARINC429Label>(label));
-    }
+    unregisterLabelHandlers(it->second.get());
 
     interfaces_.erase(it);
     return StatusCode::OK;
@@ -138,6 +157,33 @@ StatusCode ARINC429SensorInputAdapter::connectFCC(
     return StatusCode::OK;
 }
 
+StatusCode ARINC429SensorInputAdapter::connectSensorInterface(
+    std::shared_ptr<ap::SensorInterface> sensor_interface) {
+
+    if (!sensor_interface) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+    sensor_interface_ = std::move(sensor_interface);
+    return StatusCode::OK;
+}
+
+StatusCode ARINC429SensorInputAdapter::disconnectSensorInterface() {
+    std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+    if (sensor_interface_.expired()) {
+        return StatusCode::NOT_FOUND;
+    }
+
+    sensor_interface_.reset();
+    return StatusCode::OK;
+}
+
+bool ARINC429SensorInputAdapter::isSensorInterfaceConnected() const {
+    std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+    return !sensor_interface_.expired();
+}
+
 StatusCode ARINC429SensorInputAdapter::startReception() {
     if (!initialized_.load()) {
         return StatusCode::NOT_INITIALIZED;
@@ -150,7 +196,7 @@ StatusCode ARINC429SensorInputAdapter::startReception() {
     {
         std::lock_guard<std::mutex> lock(interfaces_mutex_);
         if (interfaces_.empty()) {
-            return StatusCode::NOT_INITIALIZED;
+            return StatusCode::NOT_CONFIGURED;
         }
     }
 
@@ -536,6 +582,8 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     const std::string& interface_name,
     const ARINC429Word& word) {
 
+    (void)interface_name;
+
     if (!isWordValid(word)) {
         return;
     }
@@ -547,7 +595,7 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     updateSensorDataFromWord(word);
 }
 
-void ARINC429SensorInputAdapter::registerLabelHandlers(
+StatusCode ARINC429SensorInputAdapter::registerLabelHandlers(
     ARINC429Interface* interface,
     const std::string& interface_name) {
 
@@ -555,19 +603,53 @@ void ARINC429SensorInputAdapter::registerLabelHandlers(
         processReceivedWord(interface_name, word);
     };
 
-    for (uint8_t label = 200; label <= 219; ++label) {
+    for (uint16_t label = 200; label <= 219; ++label) {
         ARINC429LabelHandler handler(handler_func, std::chrono::milliseconds{50}, true);
-        interface->registerLabelHandler(static_cast<ARINC429Label>(label), handler);
+        const StatusCode status = interface->registerLabelHandler(
+            static_cast<ARINC429Label>(label), handler);
+        if (status != StatusCode::OK) {
+            return status;
+        }
     }
 
     for (uint16_t label = 320; label <= 339; ++label) {
         ARINC429LabelHandler handler(handler_func, std::chrono::milliseconds{50}, true);
-        interface->registerLabelHandler(static_cast<ARINC429Label>(label), handler);
+        const StatusCode status = interface->registerLabelHandler(
+            static_cast<ARINC429Label>(label), handler);
+        if (status != StatusCode::OK) {
+            return status;
+        }
     }
 
-    for (uint8_t label = 100; label <= 119; ++label) {
+    for (uint16_t label = 100; label <= 119; ++label) {
         ARINC429LabelHandler handler(handler_func, std::chrono::milliseconds{100}, false);
-        interface->registerLabelHandler(static_cast<ARINC429Label>(label), handler);
+        const StatusCode status = interface->registerLabelHandler(
+            static_cast<ARINC429Label>(label), handler);
+        if (status != StatusCode::OK) {
+            return status;
+        }
+    }
+
+    return StatusCode::OK;
+}
+
+void ARINC429SensorInputAdapter::unregisterLabelHandlers(
+    ARINC429Interface* interface) {
+
+    if (interface == nullptr) {
+        return;
+    }
+
+    for (uint16_t label = 200; label <= 219; ++label) {
+        interface->unregisterLabelHandler(static_cast<ARINC429Label>(label));
+    }
+
+    for (uint16_t label = 320; label <= 339; ++label) {
+        interface->unregisterLabelHandler(static_cast<ARINC429Label>(label));
+    }
+
+    for (uint16_t label = 100; label <= 119; ++label) {
+        interface->unregisterLabelHandler(static_cast<ARINC429Label>(label));
     }
 }
 
@@ -619,8 +701,8 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
     uint8_t label = word.getLabel();
     auto now = std::chrono::steady_clock::now();
 
-    switch (static_cast<ARINC429Label>(label)) {
-        case ARINC429Label::COMPUTED_AIRSPEED: {
+    switch (label) {
+        case static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED): {
             ap::Knots airspeed = arinc429_utils::decodeAirspeed(word);
             current_sensor_data_.sensor_data.state.airspeed = airspeed;
             current_sensor_data_.sensor_data.airspeed_valid = true;
@@ -628,7 +710,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             break;
         }
 
-        case ARINC429Label::BAROMETRIC_ALTITUDE: {
+        case static_cast<uint8_t>(ARINC429Label::BAROMETRIC_ALTITUDE): {
             ap::Feet altitude = arinc429_utils::decodeAltitude(word);
             current_sensor_data_.sensor_data.state.altitude = altitude;
             current_sensor_data_.sensor_data.altitude_valid = true;
@@ -636,7 +718,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             break;
         }
 
-        case ARINC429Label::PITCH_ANGLE: {
+        case static_cast<uint8_t>(ARINC429Label::PITCH_ANGLE): {
             ap::Degrees pitch = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.pitch = pitch;
             current_sensor_data_.sensor_data.attitude_valid = true;
@@ -644,15 +726,15 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             break;
         }
 
-        case ARINC429Label::ROLL_ANGLE: {
+        case static_cast<uint8_t>(ARINC429Label::ROLL_ANGLE): {
             ap::Degrees roll = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.roll = roll;
             current_sensor_data_.sensor_data.attitude_valid = true;
             break;
         }
 
-        case ARINC429Label::MAGNETIC_HEADING:
-        case ARINC429Label::TRUE_HEADING: {
+        case static_cast<uint8_t>(ARINC429Label::MAGNETIC_HEADING):
+        case static_cast<uint8_t>(ARINC429Label::TRUE_HEADING): {
             ap::Degrees heading = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.yaw = heading;
             current_sensor_data_.sensor_data.state.heading = heading;
@@ -660,7 +742,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             break;
         }
 
-        case ARINC429Label::ANGLE_OF_ATTACK: {
+        case static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK): {
             ap::Degrees aoa = arinc429_utils::decodeAngleOfAttack(word);
             current_sensor_data_.sensor_data.state.angle_of_attack = aoa;
             current_sensor_data_.sensor_data.aoa_valid = true;
@@ -668,14 +750,14 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             break;
         }
 
-        case ARINC429Label::VERTICAL_SPEED: {
+        case static_cast<uint8_t>(ARINC429Label::VERTICAL_SPEED): {
             ap::FeetPerMinute vs = arinc429_utils::decodeVerticalSpeed(word);
             current_sensor_data_.sensor_data.state.vertical_speed = vs;
             current_sensor_data_.vertical_speed_from_arinc = true;
             break;
         }
 
-        case ARINC429Label::PITCH_RATE: {
+        case static_cast<uint8_t>(ARINC429Label::PITCH_RATE): {
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.pitch_rate = rate;
             current_sensor_data_.sensor_data.rates_valid = true;
@@ -683,27 +765,27 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             break;
         }
 
-        case ARINC429Label::ROLL_RATE: {
+        case static_cast<uint8_t>(ARINC429Label::ROLL_RATE): {
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.roll_rate = rate;
             current_sensor_data_.sensor_data.rates_valid = true;
             break;
         }
 
-        case ARINC429Label::YAW_RATE: {
+        case static_cast<uint8_t>(ARINC429Label::YAW_RATE): {
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.yaw_rate = rate;
             current_sensor_data_.sensor_data.rates_valid = true;
             break;
         }
 
-        case ARINC429Label::GROUND_SPEED: {
+        case static_cast<uint8_t>(ARINC429Label::GROUND_SPEED): {
             float gs = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.ground_speed = gs;
             break;
         }
 
-        case ARINC429Label::MACH_NUMBER: {
+        case static_cast<uint8_t>(ARINC429Label::MACH_NUMBER): {
             float mach = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 0.001f);
             current_sensor_data_.sensor_data.state.mach_number = mach;
             break;
@@ -724,16 +806,36 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         fcc = fcc_.lock();
     }
 
-    if (!fcc) {
+    std::shared_ptr<ap::SensorInterface> sensor_interface;
+    {
+        std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+        sensor_interface = sensor_interface_.lock();
+    }
+
+    if (!fcc && !sensor_interface) {
         return;
     }
 
     ap::SensorData sensor_data = assembleSensorData();
 
-    ap::StatusCode result = fcc->updateSensorData(sensor_data);
-    if (result == ap::StatusCode::OK) {
-        total_fcc_updates_.fetch_add(1);
-        last_fcc_update_ = std::chrono::steady_clock::now();
+    if (!sensor_data.airspeed_valid &&
+        !sensor_data.altitude_valid &&
+        !sensor_data.attitude_valid &&
+        !sensor_data.aoa_valid &&
+        !sensor_data.rates_valid) {
+        return;
+    }
+
+    if (sensor_interface) {
+        sensor_interface->update(sensor_data);
+    }
+
+    if (fcc) {
+        ap::StatusCode result = fcc->updateSensorData(sensor_data);
+        if (result == ap::StatusCode::OK) {
+            total_fcc_updates_.fetch_add(1);
+            last_fcc_update_ = std::chrono::steady_clock::now();
+        }
     }
 
     {
@@ -815,7 +917,8 @@ bool ARINC429SensorInputAdapter::isAirDataLabel(uint8_t label) {
 }
 
 bool ARINC429SensorInputAdapter::isAHRSLabel(uint8_t label) {
-    return label >= 320 && label <= 339;
+    return label >= static_cast<uint8_t>(ARINC429Label::PITCH_ANGLE) &&
+           label <= static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL);
 }
 
 bool ARINC429SensorInputAdapter::isNavigationLabel(uint8_t label) {

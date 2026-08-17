@@ -1,6 +1,8 @@
 #include "flight_control_computer.h"
 #include "autopilot_flight_director.h"
 #include "application_sensor_registration.h"
+#include "arinc429_sensor_input_adapter.h"
+#include "arinc_429_interface.h"
 #include "sensor_interface.h"
 #include "data_fusion.h"
 #include "flight_envelope_protection.h"
@@ -92,7 +94,7 @@ int main(int argc, char** argv) {
     dynamic_cast<StandardWarningSystem*>(warning_system.get())->setVisualizationManager(&viz_manager);
     
     // Create sensor interface
-    auto sensor_interface = std::make_unique<SensorInterface>();
+    auto sensor_interface = std::make_shared<SensorInterface>();
 
     if (registerApplicationSensors(*sensor_interface) != StatusCode::OK) {
         std::cerr << "Failed to register application sensors" << std::endl;
@@ -115,7 +117,15 @@ int main(int argc, char** argv) {
     autopilot::arinc653::ActiveHealthMonitor arinc653_health_monitor(nullptr);
 
     // Create flight control computer (50Hz nominal update rate)
-    auto fcc = std::make_unique<FlightControlComputer>(50.0);
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+
+    auto arinc_sensor_adapter =
+        avionics::ARINC429SensorInputAdapterFactory::createDualRedundant();
+    avionics::ARINC429Interface::Config arinc_sensor_config;
+    arinc_sensor_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
+    arinc_sensor_config.port_name = "application_sensor_bus";
+    auto arinc_sensor_interface = std::shared_ptr<avionics::ARINC429Interface>(
+        avionics::createARINC429Interface(arinc_sensor_config));
 
     // Set aircraft configuration on FCC
     fcc->setAircraftConfiguration(aircraft_config);
@@ -195,6 +205,25 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!arinc_sensor_adapter || !arinc_sensor_interface ||
+        arinc_sensor_interface->initialize() != StatusCode::OK ||
+        arinc_sensor_adapter->initialize() != StatusCode::OK) {
+        std::cerr << "Failed to initialize ARINC sensor input path" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize ARINC sensor input path");
+        return 1;
+    }
+
+    if (arinc_sensor_adapter->connectARINC429Interface(
+            "application_sensor_bus", arinc_sensor_interface) != StatusCode::OK ||
+        arinc_sensor_adapter->connectSensorInterface(sensor_interface) != StatusCode::OK ||
+        arinc_sensor_adapter->connectFCC(fcc) != StatusCode::OK) {
+        std::cerr << "Failed to connect ARINC sensor input path" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to connect ARINC sensor input path");
+        return 1;
+    }
+
+    AP_LOG_INFO(Subsystem::GENERAL, "ARINC sensor adapter connected to sensor interface");
+
     // =====================================================================
     // FR-FCC-05: Flight Phase Synchronization between AFD and FCC
     // Register AFD flight phase callback to synchronize FCC state
@@ -253,6 +282,15 @@ int main(int argc, char** argv) {
         arinc653_health_monitor.stop();
         return 1;
     }
+
+    if (arinc_sensor_adapter->startReception() != StatusCode::OK) {
+        std::cerr << "Failed to start ARINC sensor input path" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to start ARINC sensor input path");
+        fcc->stop();
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return 1;
+    }
     
     std::cout << "All components initialized and started successfully." << std::endl;
     std::cout << "Autopilot System is now running..." << std::endl;
@@ -285,6 +323,30 @@ int main(int argc, char** argv) {
             break;
         }
 
+        const SensorData simulation_source_data = sensor_interface->getSensorData();
+
+        const StatusCode airspeed_status = arinc_sensor_interface->transmitAirspeed(
+            simulation_source_data.state.airspeed);
+        const StatusCode altitude_status = arinc_sensor_interface->transmitAltitude(
+            simulation_source_data.state.altitude);
+        const StatusCode attitude_status = arinc_sensor_interface->transmitAttitude(
+            simulation_source_data.state.attitude.pitch,
+            simulation_source_data.state.attitude.roll,
+            simulation_source_data.state.attitude.yaw);
+        const StatusCode aoa_status = arinc_sensor_interface->transmitAngleOfAttack(
+            simulation_source_data.state.angle_of_attack);
+        const StatusCode vertical_speed_status = arinc_sensor_interface->transmitVerticalSpeed(
+            simulation_source_data.state.vertical_speed);
+
+        if (airspeed_status != StatusCode::OK || altitude_status != StatusCode::OK ||
+            attitude_status != StatusCode::OK || aoa_status != StatusCode::OK ||
+            vertical_speed_status != StatusCode::OK) {
+            std::cerr << "ARINC sensor source transmission failed" << std::endl;
+            AP_LOG_ERROR(Subsystem::GENERAL, "ARINC sensor source transmission failed");
+            break;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
         SensorData sensor_data = sensor_interface->getSensorData();
         
         // Update data fusion
@@ -316,9 +378,6 @@ int main(int argc, char** argv) {
         // FR-FCC-06: Pilot Control Input Integration
         // Coordinate AFD and FCC for proper pilot input handling
         // =====================================================================
-
-        // Update FCC with sensor data
-        fcc->updateSensorData(sensor_data);
 
         // Pass pilot inputs to FCC for integration
         fcc->setPilotInputs(pilot_input);
@@ -410,6 +469,8 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
     
+    arinc_sensor_adapter->stopReception();
+
     // Stop the FCC
     fcc->stop();
     fcc->disconnectARINC653HealthMonitor();

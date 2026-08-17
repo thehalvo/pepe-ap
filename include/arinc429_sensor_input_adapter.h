@@ -14,6 +14,7 @@
 
 namespace ap {
 class FlightControlComputer;
+class SensorInterface;
 }
 
 namespace avionics {
@@ -201,6 +202,31 @@ public:
     StatusCode connectFCC(std::shared_ptr<ap::FlightControlComputer> fcc);
 
     /**
+     * Connect the adapter to the sensor interface.
+     *
+     * Validated ARINC data is published to this interface on every adapter
+     * update cycle. The connection is non owning.
+     *
+     * @param sensor_interface Sensor interface that receives the data
+     * @return Status code indicating success or failure
+     */
+    StatusCode connectSensorInterface(std::shared_ptr<ap::SensorInterface> sensor_interface);
+
+    /**
+     * Disconnect the sensor interface from the adapter.
+     *
+     * @return Status code indicating success or failure
+     */
+    StatusCode disconnectSensorInterface();
+
+    /**
+     * Check whether a sensor interface is connected.
+     *
+     * @return True when the connected sensor interface still exists
+     */
+    bool isSensorInterfaceConnected() const;
+
+    /**
      * @brief Start ARINC 429 sensor data reception
      *
      * Begins receiving sensor data from connected ARINC 429 interfaces
@@ -331,6 +357,9 @@ private:
     std::weak_ptr<ap::FlightControlComputer> fcc_;
     mutable std::mutex fcc_mutex_;
 
+    std::weak_ptr<ap::SensorInterface> sensor_interface_;
+    mutable std::mutex sensor_interface_mutex_;
+
     mutable std::mutex sensor_data_mutex_;
     SensorDataMapping current_sensor_data_;
     std::chrono::steady_clock::time_point last_fcc_update_;
@@ -355,7 +384,8 @@ private:
 
     void updateThreadFunction();
     void processReceivedWord(const std::string& interface_name, const ARINC429Word& word);
-    void registerLabelHandlers(ARINC429Interface* interface, const std::string& interface_name);
+    StatusCode registerLabelHandlers(ARINC429Interface* interface, const std::string& interface_name);
+    void unregisterLabelHandlers(ARINC429Interface* interface);
     void updateLabelStatistics(ARINC429Label label, const ARINC429Word& word);
     void updateSensorDataFromWord(const ARINC429Word& word);
     void deliverSensorDataToFCC();

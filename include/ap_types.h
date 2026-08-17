@@ -593,7 +593,9 @@ enum class StatusCode {
     NO_CONNECTION,                // No connection available
     ALREADY_STARTED,              // Already started
     NOT_STARTED,                  // Not started
-    QUEUE_FULL                    // Queue is full
+    QUEUE_FULL,                   // Queue is full
+    NOT_CONFIGURED,               // Required integration is not configured
+    RESOURCE_LIMIT_EXCEEDED       // Configured resource limit was exceeded
 };
 
 } // namespace ap

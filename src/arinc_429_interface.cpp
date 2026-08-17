@@ -769,7 +769,7 @@ ARINC429Word encodeAirspeed(Knots airspeed) {
 ARINC429Word encodeAltitude(Feet altitude) {
     ARINC429Word word;
     word.setLabel(static_cast<uint8_t>(ARINC429Label::BAROMETRIC_ALTITUDE));
-    word.setData(ARINC429Interface::encodeFloatToARINC429(altitude, 32.0f));
+    word.setData(ARINC429Interface::encodeFloatToARINC429(altitude, 4.0f));
     word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
     word.calculateParity();
     return word;
@@ -807,7 +807,7 @@ Knots decodeAirspeed(const ARINC429Word& word) {
 }
 
 Feet decodeAltitude(const ARINC429Word& word) {
-    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), 32.0f);
+    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), 4.0f);
 }
 
 Degrees decodeAttitude(const ARINC429Word& word) {
