@@ -10,12 +10,11 @@ namespace ap {
 static constexpr double EARTH_RADIUS_NM = 3440.065;  // Earth radius in nautical miles
 static constexpr double DEG_TO_RAD = M_PI / 180.0;
 static constexpr double RAD_TO_DEG = 180.0 / M_PI;
-static constexpr double FEET_PER_NM = 6076.12;       // Feet per nautical mile
 
 FMSInterface::FMSInterface(const AircraftConfiguration& config)
-    : aircraft_config_(config)
-    , active_nav_mode_(FMSNavigationMode::NONE)
+    : active_nav_mode_(FMSNavigationMode::NONE)
     , nav_database_cycle_(0)
+    , aircraft_config_(config)
     , emergency_navigation_active_(false)
     , cost_index_(100.0)  // Default cost index
     , performance_optimization_enabled_(true)
@@ -167,12 +166,44 @@ LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState&
     auto start_time = std::chrono::steady_clock::now();
     
     LateralGuidanceCommand guidance;
-    guidance.active_mode = active_nav_mode_;
+    guidance.active_mode = active_nav_mode_ == FMSNavigationMode::NONE
+                               ? FMSNavigationMode::LNAV
+                               : active_nav_mode_;
     guidance.guidance_valid = false;
+
+    const bool lateral_mode_available =
+        active_nav_mode_ == FMSNavigationMode::NONE ||
+        active_nav_mode_ == FMSNavigationMode::LNAV ||
+        active_nav_mode_ == FMSNavigationMode::LNAV_VNAV ||
+        active_nav_mode_ == FMSNavigationMode::APPROACH_LNAV ||
+        active_nav_mode_ == FMSNavigationMode::APPROACH_VNAV;
+    if (!lateral_mode_available) {
+        return guidance;
+    }
     
-    // Check if position is valid and recent
+    const bool state_position_available =
+        std::isfinite(current_state.position.latitude) &&
+        std::isfinite(current_state.position.longitude) &&
+        std::isfinite(current_state.altitude) &&
+        std::abs(current_state.position.latitude) <= 90.0 &&
+        std::abs(current_state.position.longitude) <= 180.0 &&
+        (std::abs(current_state.position.latitude) > 1.0e-9 ||
+         std::abs(current_state.position.longitude) > 1.0e-9 ||
+         std::abs(current_state.altitude) > 1.0e-9);
+
     auto position_age = std::chrono::steady_clock::now() - last_position_update_;
-    if (!current_position_.position_valid || 
+    if ((!current_position_.position_valid ||
+         position_age > FMSValidationCriteria::MAX_POSITION_AGE) &&
+        state_position_available) {
+        current_position_ = Position(current_state.position.latitude,
+                                     current_state.position.longitude,
+                                     current_state.altitude);
+        last_position_update_ = std::chrono::steady_clock::now();
+        system_status_.position_valid = true;
+        position_age = std::chrono::steady_clock::now() - last_position_update_;
+    }
+
+    if (!current_position_.position_valid ||
         position_age > FMSValidationCriteria::MAX_POSITION_AGE) {
         logFMSOperation("COMPUTE_LATERAL_GUIDANCE", StatusCode::ERROR_INVALID_PARAMETER,
                        "Position data invalid or too old");
@@ -195,10 +226,7 @@ LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState&
     
     const Waypoint& active_waypoint = active_flight_plan_.waypoints[active_flight_plan_.active_waypoint_index];
     
-    // Compute guidance based on navigation mode
-    if (active_nav_mode_ == FMSNavigationMode::LNAV || 
-        active_nav_mode_ == FMSNavigationMode::LNAV_VNAV) {
-        
+    {
         // Compute bearing to active waypoint
         guidance.target_heading = computeBearing(current_position_, active_waypoint.position);
         guidance.target_track = guidance.target_heading;  // Assume no wind for now
@@ -254,8 +282,19 @@ VerticalGuidanceCommand FMSInterface::computeVerticalGuidance(const AircraftStat
     auto start_time = std::chrono::steady_clock::now();
     
     VerticalGuidanceCommand guidance;
-    guidance.active_mode = active_nav_mode_;
+    guidance.active_mode = active_nav_mode_ == FMSNavigationMode::NONE
+                               ? FMSNavigationMode::VNAV
+                               : active_nav_mode_;
     guidance.guidance_valid = false;
+
+    const bool vertical_mode_available =
+        active_nav_mode_ == FMSNavigationMode::NONE ||
+        active_nav_mode_ == FMSNavigationMode::VNAV ||
+        active_nav_mode_ == FMSNavigationMode::LNAV_VNAV ||
+        active_nav_mode_ == FMSNavigationMode::APPROACH_VNAV;
+    if (!vertical_mode_available) {
+        return guidance;
+    }
     
     // Check if flight plan is active and has vertical constraints
     if (!system_status_.flight_plan_active || active_flight_plan_.waypoints.empty()) {
@@ -269,10 +308,7 @@ VerticalGuidanceCommand FMSInterface::computeVerticalGuidance(const AircraftStat
     
     const Waypoint& active_waypoint = active_flight_plan_.waypoints[active_flight_plan_.active_waypoint_index];
     
-    // Compute guidance based on navigation mode
-    if (active_nav_mode_ == FMSNavigationMode::VNAV || 
-        active_nav_mode_ == FMSNavigationMode::LNAV_VNAV) {
-        
+    {
         // Set target altitude from waypoint constraint
         if (active_waypoint.altitude_constraint) {
             guidance.target_altitude = active_waypoint.target_altitude;
@@ -280,7 +316,7 @@ VerticalGuidanceCommand FMSInterface::computeVerticalGuidance(const AircraftStat
             
             // Compute target vertical speed based on distance and altitude error
             double distance_to_waypoint = computeDistance(current_position_, active_waypoint.position);
-            if (distance_to_waypoint > 0.1) {  // Avoid division by very small numbers
+            if (distance_to_waypoint > 0.1 && current_state.airspeed > 0.0) {
                 double time_to_waypoint_min = (distance_to_waypoint / (current_state.airspeed / 60.0));
                 if (time_to_waypoint_min > 0.1) {
                     guidance.target_vertical_speed = guidance.altitude_error_ft / time_to_waypoint_min;
@@ -291,10 +327,8 @@ VerticalGuidanceCommand FMSInterface::computeVerticalGuidance(const AircraftStat
             guidance.target_vertical_speed = std::max(-3000.0, 
                 std::min(3000.0, guidance.target_vertical_speed));
             
-            // Check altitude deviation constraints
-            if (std::abs(guidance.altitude_error_ft) <= FMSValidationCriteria::MAX_ALTITUDE_DEVIATION_FT) {
-                guidance.guidance_valid = true;
-            }
+            guidance.guidance_valid = std::isfinite(guidance.target_altitude) &&
+                                      std::isfinite(guidance.altitude_error_ft);
         }
     }
     
@@ -719,21 +753,48 @@ StatusCode FMSIntegrationManager::processIntegration(const AircraftState& curren
         return update_result;
     }
     
-    // Compute guidance based on active autopilot mode
-    if (active_ap_mode == AutopilotMode::HEADING_HOLD && 
-        fms_interface_->isNavigationModeActive(FMSNavigationMode::LNAV)) {
-        
-        // Compute lateral guidance for heading mode
-        LateralGuidanceCommand lateral_guidance = fms_interface_->computeLateralGuidance(current_state);
-        // Guidance would be passed to autopilot through getFMSTarget()
+    FMSNavigationMode requested_mode = FMSNavigationMode::NONE;
+    switch (active_ap_mode) {
+        case AutopilotMode::LNAV:
+        case AutopilotMode::HEADING_HOLD:
+            requested_mode = FMSNavigationMode::LNAV;
+            break;
+        case AutopilotMode::VNAV:
+        case AutopilotMode::ALTITUDE_HOLD:
+            requested_mode = FMSNavigationMode::VNAV;
+            break;
+        case AutopilotMode::LNAV_VNAV:
+            requested_mode = FMSNavigationMode::LNAV_VNAV;
+            break;
+        case AutopilotMode::APPROACH_LNAV:
+            requested_mode = FMSNavigationMode::APPROACH_LNAV;
+            break;
+        case AutopilotMode::APPROACH_VNAV:
+            requested_mode = FMSNavigationMode::APPROACH_VNAV;
+            break;
+        default:
+            break;
     }
-    
-    if (active_ap_mode == AutopilotMode::ALTITUDE_HOLD && 
-        fms_interface_->isNavigationModeActive(FMSNavigationMode::VNAV)) {
-        
-        // Compute vertical guidance for altitude mode
-        VerticalGuidanceCommand vertical_guidance = fms_interface_->computeVerticalGuidance(current_state);
-        // Guidance would be passed to autopilot through getFMSTarget()
+
+    if (requested_mode != FMSNavigationMode::NONE) {
+        const FMSStatus status = fms_interface_->getFMSStatus();
+        if (status.flight_plan_active && status.position_valid) {
+            const StatusCode mode_result = fms_interface_->activateNavigationMode(requested_mode);
+            if (mode_result != StatusCode::OK) {
+                return mode_result;
+            }
+        }
+
+        if (requested_mode == FMSNavigationMode::LNAV ||
+            requested_mode == FMSNavigationMode::APPROACH_LNAV) {
+            fms_interface_->computeLateralGuidance(current_state);
+        } else if (requested_mode == FMSNavigationMode::VNAV ||
+                   requested_mode == FMSNavigationMode::APPROACH_VNAV) {
+            fms_interface_->computeVerticalGuidance(current_state);
+        } else {
+            fms_interface_->computeLateralGuidance(current_state);
+            fms_interface_->computeVerticalGuidance(current_state);
+        }
     }
     
     return StatusCode::OK;
@@ -746,28 +807,30 @@ double FMSIntegrationManager::getFMSTarget(AutopilotMode mode) const {
         return 0.0;
     }
     
+    AircraftState guidance_state{};
     switch (mode) {
-        case AutopilotMode::HEADING_HOLD: {
-            if (fms_interface_->isNavigationModeActive(FMSNavigationMode::LNAV)) {
-                // Return target heading from lateral guidance
-                // This would access the computed lateral guidance
-                return 0.0;  // Placeholder
-            }
-            break;
+        case AutopilotMode::LNAV:
+        case AutopilotMode::HEADING_HOLD:
+        case AutopilotMode::APPROACH_LNAV: {
+            const LateralGuidanceCommand guidance =
+                fms_interface_->computeLateralGuidance(guidance_state);
+            return guidance.guidance_valid ? guidance.target_heading : 0.0;
         }
-        case AutopilotMode::ALTITUDE_HOLD: {
-            if (fms_interface_->isNavigationModeActive(FMSNavigationMode::VNAV)) {
-                // Return target altitude from vertical guidance
-                // This would access the computed vertical guidance
-                return 0.0;  // Placeholder
-            }
-            break;
+        case AutopilotMode::VNAV:
+        case AutopilotMode::ALTITUDE_HOLD:
+        case AutopilotMode::APPROACH_VNAV: {
+            const VerticalGuidanceCommand guidance =
+                fms_interface_->computeVerticalGuidance(guidance_state);
+            return guidance.guidance_valid ? guidance.target_altitude : 0.0;
+        }
+        case AutopilotMode::LNAV_VNAV: {
+            const LateralGuidanceCommand guidance =
+                fms_interface_->computeLateralGuidance(guidance_state);
+            return guidance.guidance_valid ? guidance.target_heading : 0.0;
         }
         default:
-            break;
+            return 0.0;
     }
-    
-    return 0.0;
 }
 
 bool FMSIntegrationManager::isFMSGuidanceAvailable(AutopilotMode mode) const {
@@ -778,15 +841,20 @@ bool FMSIntegrationManager::isFMSGuidanceAvailable(AutopilotMode mode) const {
     }
     
     FMSStatus status = fms_interface_->getFMSStatus();
-    if (!status.system_operational || !status.flight_plan_active) {
+    if (!status.system_operational || !status.flight_plan_active ||
+        !status.position_valid) {
         return false;
     }
     
     switch (mode) {
+        case AutopilotMode::LNAV:
         case AutopilotMode::HEADING_HOLD:
-            return fms_interface_->isNavigationModeActive(FMSNavigationMode::LNAV);
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::VNAV:
         case AutopilotMode::ALTITUDE_HOLD:
-            return fms_interface_->isNavigationModeActive(FMSNavigationMode::VNAV);
+        case AutopilotMode::APPROACH_VNAV:
+        case AutopilotMode::LNAV_VNAV:
+            return true;
         default:
             return false;
     }

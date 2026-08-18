@@ -444,5 +444,6 @@ add_executable(autopilot_app
 # Link against the autopilot system library
 target_link_libraries(autopilot_app
     PRIVATE
+    pilot_interfaces
     autopilot_system
 )

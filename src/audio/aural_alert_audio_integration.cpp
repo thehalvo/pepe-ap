@@ -1,5 +1,7 @@
 #include "aural_alert_system.h"
-#include "audio_hardware_interface.h"
+#include "aural_alert_audio_interface.h"
+#include "audio_device_manager.h"
+#include "voice_synthesis_engine.h"
 #include <iostream>
 #include <memory>
 
@@ -19,19 +21,6 @@
  */
 
 namespace ap {
-
-// Forward declarations for audio subsystem functions
-StatusCode initializeAudioDeviceManager(bool use_redundancy);
-void shutdownAudioDeviceManager();
-
-// External references to voice synthesis
-extern int synthesizeVoiceMessage(const VoiceParameters& params,
-                                 int sample_rate,
-                                 std::vector<int16_t>& output_buffer);
-
-extern int estimateVoiceMessageDuration(const std::string& message,
-                                       double speech_rate,
-                                       const std::string& voice_name);
 
 /**
  * @brief Audio Hardware Integration for Aural Alert System
@@ -54,6 +43,12 @@ public:
             return status;
         }
 
+        status = performAudioDeviceBIT("power_up");
+        if (status != StatusCode::OK) {
+            shutdownAudioDeviceManager();
+            return status;
+        }
+
         // Initialize voice synthesis engine
         status = initializeVoiceSynthesis();
         if (status != StatusCode::OK) {
@@ -72,6 +67,7 @@ public:
     static void shutdownAudioHardware() {
         std::cout << "[AURAL ALERT AUDIO] Shutting down audio hardware..." << std::endl;
 
+        stopPlayback();
         shutdownVoiceSynthesis();
         shutdownAudioDeviceManager();
 
@@ -89,12 +85,12 @@ public:
                                           const std::string& voice_type,
                                           double speech_rate) {
 
-        auto* audio_manager = getAudioDeviceManager();
-        if (!audio_manager) {
+        if (!isAudioDeviceManagerOperational()) {
             std::cerr << "[AURAL ALERT AUDIO] Audio device manager not initialized" << std::endl;
-            // Fall back to console output
             return playAlertSimulated(config, priority, master_volume);
         }
+
+        stopPlayback();
 
         // Convert priority to integer
         int priority_int = static_cast<int>(priority);
@@ -106,24 +102,24 @@ public:
 
         switch (config.type) {
             case AuralAlertType::TONE:
-                result = playTone(audio_manager, config, priority_int, master_volume);
+                result = playTone(config, priority_int, master_volume);
                 break;
 
             case AuralAlertType::CHIME:
-                result = playChime(audio_manager, config, priority_int, master_volume);
+                result = playChime(config, priority_int, master_volume);
                 break;
 
             case AuralAlertType::VOICE:
-                result = playVoice(audio_manager, config, priority_int, master_volume,
+                result = playVoice(config, priority_int, master_volume,
                                  voice_type, speech_rate);
                 break;
 
             case AuralAlertType::CONTINUOUS:
-                result = playContinuous(audio_manager, config, priority_int, master_volume);
+                result = playContinuous(config, priority_int, master_volume);
                 break;
 
             case AuralAlertType::PATTERN:
-                result = playPattern(audio_manager, config, priority_int, master_volume);
+                result = playPattern(config, priority_int, master_volume);
                 break;
 
             default:
@@ -145,8 +141,7 @@ private:
     /**
      * @brief Play simple tone
      */
-    static StatusCode playTone(AudioDeviceManager* manager,
-                              const AuralAlertConfig& config,
+    static StatusCode playTone(const AuralAlertConfig& config,
                               int priority,
                               double master_volume) {
 
@@ -159,14 +154,14 @@ private:
         spec.fade_out_ms = 10;
         spec.continuous = (config.duration_ms == 0);
 
-        auto handle = manager->playTone(spec, priority);
+        auto handle = playAudioTone(spec, priority);
 
         if (!handle) {
             std::cerr << "[AURAL ALERT AUDIO] Failed to play tone" << std::endl;
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
-        std::cout << "[AURAL ALERT AUDIO] Tone playing: " << config.frequency_hz << "Hz" << std::endl;
+        active_playback_ = std::move(handle);
 
         return StatusCode::OK;
     }
@@ -174,8 +169,7 @@ private:
     /**
      * @brief Play chime (musical tone pattern)
      */
-    static StatusCode playChime(AudioDeviceManager* manager,
-                               const AuralAlertConfig& config,
+    static StatusCode playChime(const AuralAlertConfig& config,
                                int priority,
                                double master_volume) {
 
@@ -204,14 +198,14 @@ private:
         pattern.repeat_count = config.repeatable ? 0 : 1; // 0 = infinite
         pattern.repeat_interval_ms = config.repeat_interval_ms;
 
-        auto handle = manager->playPattern(pattern, priority);
+        auto handle = playAudioPattern(pattern, priority);
 
         if (!handle) {
             std::cerr << "[AURAL ALERT AUDIO] Failed to play chime" << std::endl;
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
-        std::cout << "[AURAL ALERT AUDIO] Chime playing: " << config.pattern_count << " tones" << std::endl;
+        active_playback_ = std::move(handle);
 
         return StatusCode::OK;
     }
@@ -219,8 +213,7 @@ private:
     /**
      * @brief Play voice message
      */
-    static StatusCode playVoice(AudioDeviceManager* manager,
-                               const AuralAlertConfig& config,
+    static StatusCode playVoice(const AuralAlertConfig& config,
                                int priority,
                                double master_volume,
                                const std::string& voice_type,
@@ -235,14 +228,14 @@ private:
         params.language = "en-US";
         params.add_emphasis = (priority <= 1); // Add emphasis for critical/warning
 
-        auto handle = manager->playVoice(params, priority);
+        auto handle = playAudioVoice(params, priority);
 
         if (!handle) {
             std::cerr << "[AURAL ALERT AUDIO] Failed to play voice message" << std::endl;
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
-        std::cout << "[AURAL ALERT AUDIO] Voice playing: \"" << config.voice_message << "\"" << std::endl;
+        active_playback_ = std::move(handle);
 
         return StatusCode::OK;
     }
@@ -250,8 +243,7 @@ private:
     /**
      * @brief Play continuous warning tone
      */
-    static StatusCode playContinuous(AudioDeviceManager* manager,
-                                    const AuralAlertConfig& config,
+    static StatusCode playContinuous(const AuralAlertConfig& config,
                                     int priority,
                                     double master_volume) {
 
@@ -265,14 +257,14 @@ private:
         spec.fade_out_ms = 20;
         spec.continuous = true;
 
-        auto handle = manager->playTone(spec, priority);
+        auto handle = playAudioTone(spec, priority);
 
         if (!handle) {
             std::cerr << "[AURAL ALERT AUDIO] Failed to play continuous tone" << std::endl;
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
-        std::cout << "[AURAL ALERT AUDIO] Continuous tone playing: " << config.frequency_hz << "Hz" << std::endl;
+        active_playback_ = std::move(handle);
 
         return StatusCode::OK;
     }
@@ -280,8 +272,7 @@ private:
     /**
      * @brief Play tone pattern
      */
-    static StatusCode playPattern(AudioDeviceManager* manager,
-                                 const AuralAlertConfig& config,
+    static StatusCode playPattern(const AuralAlertConfig& config,
                                  int priority,
                                  double master_volume) {
 
@@ -309,14 +300,14 @@ private:
         pattern.repeat_count = config.repeatable ? 0 : 1;
         pattern.repeat_interval_ms = config.repeat_interval_ms;
 
-        auto handle = manager->playPattern(pattern, priority);
+        auto handle = playAudioPattern(pattern, priority);
 
         if (!handle) {
             std::cerr << "[AURAL ALERT AUDIO] Failed to play pattern" << std::endl;
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
-        std::cout << "[AURAL ALERT AUDIO] Pattern playing: " << config.pattern_count << " beeps" << std::endl;
+        active_playback_ = std::move(handle);
 
         return StatusCode::OK;
     }
@@ -361,6 +352,15 @@ private:
 
         return StatusCode::OK;
     }
+
+public:
+    static StatusCode stopPlayback() {
+        const StatusCode status = stopAudioOutput();
+        active_playback_.reset();
+        return status;
+    }
+
+    inline static std::unique_ptr<AudioPlaybackHandle> active_playback_;
 };
 
 /**
@@ -375,6 +375,10 @@ StatusCode initializeAuralAlertAudio() {
  */
 void shutdownAuralAlertAudio() {
     AuralAlertAudioIntegration::shutdownAudioHardware();
+}
+
+StatusCode stopAuralAlertAudio() {
+    return AuralAlertAudioIntegration::stopPlayback();
 }
 
 /**

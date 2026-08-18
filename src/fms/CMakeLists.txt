@@ -2,6 +2,7 @@
 
 add_library(fms_interface
     fms_interface.cpp
+    fms_interface_operations.cpp
 )
 
 target_include_directories(fms_interface PUBLIC

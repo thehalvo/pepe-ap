@@ -36,6 +36,16 @@ void CockpitDisplayCoordinator::initialize(
         auto& annunciator = afd->getAnnunciationManager();
         mcp_->initialize(afd, &annunciator);
 
+        const ap::StatusCode fault_handler_result = mcp_->initializeFaultHandler();
+        if (fault_handler_result == ap::StatusCode::SUCCESS) {
+            const ap::StatusCode post_result = mcp_->executePowerOnSelfTest();
+            if (post_result != ap::StatusCode::SUCCESS) {
+                std::cerr << "MCP power on self test failed" << std::endl;
+            }
+        } else {
+            std::cerr << "MCP fault handler initialization failed" << std::endl;
+        }
+
         // Initialize MCP lamp driver for button illumination
         // Requirement: IR-AFDM-01, SR-AFDM-05, PR-AFDM-03
         ap::StatusCode lamp_result = mcp_->initializeLampDriver();
@@ -85,6 +95,11 @@ void CockpitDisplayCoordinator::update(double dt) {
     coordinateModeChanges();
     coordinateWarnings();
     coordinateAuralAlerts();
+    if (aural_system_) {
+        aural_system_->update(dt);
+    } else {
+        std::cerr << "Cockpit audio interface is not connected" << std::endl;
+    }
 
     // Update alert display
     updateAlertDisplay();

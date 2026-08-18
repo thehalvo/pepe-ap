@@ -14,7 +14,6 @@ add_library(autopilot_flight_director STATIC
     mode_reversion_manager.cpp
     certification_test_mode_manager.cpp
     fms_autopilot_integration.cpp
-    fms_interface_impl.cpp
     fms_waypoint_sequencing.cpp
     tcas_resolution_advisory_integration.cpp
     discrete_mode_command_generator.cpp
@@ -35,6 +34,10 @@ add_library(autopilot_flight_director STATIC
     automatic_go_around_trigger.cpp
     mode_wcet_bounds.cpp
     flight_phase_state_machine.cpp
+    ../audio/audio_device_manager.cpp
+    ../audio/audio_tone_generator.cpp
+    ../audio/voice_synthesis_engine.cpp
+    ../audio/aural_alert_audio_integration.cpp
 )
 
 # Create the Enhanced AFD with FEP Integration library

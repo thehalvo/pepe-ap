@@ -32,6 +32,17 @@ namespace ap {
  * - Message queuing and prioritization
  */
 class VoiceSynthesisEngine {
+    struct VoiceProfile {
+        std::string name;
+        std::string gender;
+        std::string quality;
+        double base_frequency_hz;
+        double ms_per_syllable;
+        bool supports_emphasis;
+        bool supports_prosody;
+        std::string language;
+    };
+
 public:
     VoiceSynthesisEngine()
         : initialized_(false),
@@ -208,20 +219,6 @@ public:
 
 private:
     /**
-     * @brief Voice profile characteristics
-     */
-    struct VoiceProfile {
-        std::string name;
-        std::string gender;          // "male", "female", "neutral"
-        std::string quality;         // "natural", "robotic", "synthesized"
-        double base_frequency_hz;    // Base pitch frequency
-        double ms_per_syllable;      // Average duration per syllable
-        bool supports_emphasis;      // Can add emphasis
-        bool supports_prosody;       // Advanced prosody control
-        std::string language;        // "en-US", "en-GB", etc.
-    };
-
-    /**
      * @brief Load available voice profiles
      */
     void loadAvailableVoices() {
@@ -392,11 +389,16 @@ static std::unique_ptr<VoiceSynthesisEngine> g_voice_engine;
  * @brief Initialize global voice synthesis engine
  */
 StatusCode initializeVoiceSynthesis() {
+    std::cout << "[VOICE] Initializing voice synthesis" << std::endl;
     if (!g_voice_engine) {
         g_voice_engine = std::make_unique<VoiceSynthesisEngine>();
     }
 
-    return g_voice_engine->initialize();
+    const StatusCode status = g_voice_engine->initialize();
+    if (status != StatusCode::OK) {
+        std::cerr << "[VOICE] Voice synthesis initialization failed" << std::endl;
+    }
+    return status;
 }
 
 /**

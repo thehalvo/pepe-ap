@@ -1072,6 +1072,8 @@ public:
     AuralAlertSystem* getAuralAlertSystem() const {
         return aural_alert_system_.get();
     }
+
+    StatusCode setWarningSystem(std::shared_ptr<WarningSystem> warning_system);
     
     /**
      * @brief Process pilot override of autopilot with advanced detection and graceful transitions

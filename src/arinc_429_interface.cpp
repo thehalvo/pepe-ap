@@ -5,6 +5,7 @@
 #include <sstream>
 #include <iomanip>
 #include <fstream>
+#include <condition_variable>
 
 using namespace autopilot;
 
@@ -78,35 +79,47 @@ class MockARINC429Hardware : public ARINC429Hardware {
 private:
     std::queue<ARINC429Word> mock_rx_buffer_;
     std::mutex mock_mutex_;
+    std::condition_variable mock_cv_;
     bool initialized_{false};
 
 public:
     StatusCode initialize(const ARINC429Interface::Config& config) override {
+        (void)config;
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = true;
         return StatusCode::SUCCESS;
     }
 
     StatusCode shutdown() override {
-        std::lock_guard<std::mutex> lock(mock_mutex_);
-        initialized_ = false;
+        {
+            std::lock_guard<std::mutex> lock(mock_mutex_);
+            initialized_ = false;
+        }
+        mock_cv_.notify_all();
         return StatusCode::SUCCESS;
     }
 
     StatusCode transmitWord(const ARINC429Word& word) override {
-        if (!initialized_) return StatusCode::NOT_INITIALIZED;
-
-        std::lock_guard<std::mutex> lock(mock_mutex_);
-        mock_rx_buffer_.push(word);
+        {
+            std::lock_guard<std::mutex> lock(mock_mutex_);
+            if (!initialized_) return StatusCode::NOT_INITIALIZED;
+            mock_rx_buffer_.push(word);
+        }
+        mock_cv_.notify_one();
         return StatusCode::SUCCESS;
     }
 
     StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) override {
+        std::unique_lock<std::mutex> lock(mock_mutex_);
         if (!initialized_) return StatusCode::NOT_INITIALIZED;
 
-        std::lock_guard<std::mutex> lock(mock_mutex_);
         if (mock_rx_buffer_.empty()) {
-            return StatusCode::ERROR_TIMEOUT;
+            const bool received = mock_cv_.wait_for(
+                lock, timeout, [this] {
+                    return !mock_rx_buffer_.empty() || !initialized_;
+                });
+            if (!received) return StatusCode::ERROR_TIMEOUT;
+            if (!initialized_) return StatusCode::NOT_INITIALIZED;
         }
 
         word = mock_rx_buffer_.front();

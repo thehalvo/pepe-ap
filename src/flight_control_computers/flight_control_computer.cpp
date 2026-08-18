@@ -625,7 +625,7 @@ void FlightControlComputer::controlLoop() {
     scheduled_execution_time_ = next_execution_time;
 
     const auto wait_until_deadline = [](const steady_clock::time_point& deadline) {
-        const auto spin_threshold = microseconds(5000);
+        const auto spin_threshold = microseconds(1000);
         for (;;) {
             const auto now = steady_clock::now();
             if (now >= deadline) {
@@ -721,6 +721,22 @@ void FlightControlComputer::controlLoop() {
         auto validation_end = steady_clock::now();
         timing_breakdown.dataValidationTime = 
             duration_cast<duration<double, std::milli>>(validation_end - validation_start).count();
+
+        if (sensor_data_available && fms_nav_interface_) {
+            const auto navigation_start = steady_clock::now();
+            const StatusCode navigation_status =
+                fms_nav_interface_->processNavigationData(sensor_data.state);
+            const auto navigation_end = steady_clock::now();
+            timing_breakdown.dataValidationTime +=
+                duration_cast<duration<double, std::milli>>(
+                    navigation_end - navigation_start).count();
+
+            if (navigation_status != StatusCode::OK &&
+                fms_nav_interface_->getDataStatus() != FCCFMSDataStatus::NO_DATA) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                               "FCC FMS navigation data processing failed");
+            }
+        }
         
         // Check health status with performance tracking
         auto health_start = steady_clock::now();
@@ -1146,9 +1162,9 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
     }
 
     // Validate specific sensor timing (FCC requires all critical sensors at 50Hz)
-    bool airspeed_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("airspeed_primary");
-    bool altitude_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("altitude_primary");
-    bool attitude_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("attitude_primary");
+    bool airspeed_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("AIR_DATA_PRIMARY");
+    bool altitude_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("AIR_DATA_PRIMARY");
+    bool attitude_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("INERTIAL_PRIMARY");
 
     if (!airspeed_timing_ok || !altitude_timing_ok || !attitude_timing_ok) {
         AP_FCC_WARNING(FCCErrors::SENSOR_UPDATE_RATE_VIOLATION,

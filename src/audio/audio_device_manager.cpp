@@ -1,4 +1,5 @@
 #include "audio_hardware_interface.h"
+#include "audio_device_manager.h"
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -113,6 +114,11 @@ public:
         std::cout << "[AUDIO DEV MGR] Initialization complete" << std::endl;
 
         return StatusCode::OK;
+    }
+
+    bool isOperational() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return initialized_ && active_device_ && active_device_->isOperational();
     }
 
     /**
@@ -632,11 +638,16 @@ static std::unique_ptr<AudioDeviceManager> g_audio_manager;
  * @brief Initialize global audio device manager
  */
 StatusCode initializeAudioDeviceManager(bool use_redundancy) {
+    std::cout << "[AUDIO] Initializing device manager" << std::endl;
     if (!g_audio_manager) {
         g_audio_manager = std::make_unique<AudioDeviceManager>();
     }
 
-    return g_audio_manager->initialize(use_redundancy);
+    const StatusCode status = g_audio_manager->initialize(use_redundancy);
+    if (status != StatusCode::OK) {
+        std::cerr << "[AUDIO] Device manager initialization failed" << std::endl;
+    }
+    return status;
 }
 
 /**
@@ -654,6 +665,51 @@ void shutdownAudioDeviceManager() {
  */
 AudioDeviceManager* getAudioDeviceManager() {
     return g_audio_manager.get();
+}
+
+bool isAudioDeviceManagerOperational() {
+    return g_audio_manager != nullptr && g_audio_manager->isOperational();
+}
+
+StatusCode performAudioDeviceBIT(const std::string& test_type) {
+    if (!g_audio_manager) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    return g_audio_manager->performBIT(test_type);
+}
+
+StatusCode stopAudioOutput() {
+    if (!g_audio_manager) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    return g_audio_manager->stopAll();
+}
+
+std::unique_ptr<AudioPlaybackHandle> playAudioTone(
+    const ToneSpecification& specification,
+    int priority) {
+    if (!g_audio_manager) {
+        return nullptr;
+    }
+    return g_audio_manager->playTone(specification, priority);
+}
+
+std::unique_ptr<AudioPlaybackHandle> playAudioPattern(
+    const PatternSpecification& specification,
+    int priority) {
+    if (!g_audio_manager) {
+        return nullptr;
+    }
+    return g_audio_manager->playPattern(specification, priority);
+}
+
+std::unique_ptr<AudioPlaybackHandle> playAudioVoice(
+    const VoiceParameters& parameters,
+    int priority) {
+    if (!g_audio_manager) {
+        return nullptr;
+    }
+    return g_audio_manager->playVoice(parameters, priority);
 }
 
 } // namespace ap

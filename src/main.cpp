@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "fcc_fms_navigation_interface.h"
 #include "autopilot_flight_director.h"
 #include "application_sensor_registration.h"
 #include "arinc429_sensor_input_adapter.h"
@@ -9,14 +10,21 @@
 #include "stall_protection.h"
 #include "advanced_fault_handling/arinc653_health_monitor.h"
 #include "aircraft_configuration.h"
+#include "fms_interface.h"
+#include "navigation_database.h"
+#include "pilot_interfaces/cockpit_display_coordinator.h"
 #include "warning_system.h"
 #include "visualization.h"
 #include "error_management.h"
 #include "logger.h"
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <memory>
 #include <thread>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 using namespace ap;
 
@@ -88,10 +96,17 @@ int main(int argc, char** argv) {
     auto& viz_manager = VisualizationManager::getInstance();
     
     // Create warning system
-    auto warning_system = createWarningSystem();
+    std::shared_ptr<WarningSystem> warning_system = createWarningSystem();
     
     // Set visualization manager for the warning system
-    dynamic_cast<StandardWarningSystem*>(warning_system.get())->setVisualizationManager(&viz_manager);
+    auto* standard_warning_system =
+        dynamic_cast<StandardWarningSystem*>(warning_system.get());
+    if (!standard_warning_system) {
+        std::cerr << "Failed to create standard warning system" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to create standard warning system");
+        return 1;
+    }
+    standard_warning_system->setVisualizationManager(&viz_manager);
     
     // Create sensor interface
     auto sensor_interface = std::make_shared<SensorInterface>();
@@ -106,13 +121,25 @@ int main(int argc, char** argv) {
     auto data_fusion = std::make_unique<DataFusionManager>();
     
     // Create flight envelope protection
-    auto fep = createFEP(aircraft_config);
+    auto fep = std::make_unique<StandardFEP>(aircraft_config, warning_system.get());
     
     // Create stall protection system with warning system
     auto sps = createSPS(aircraft_config, warning_system.get());
     
     // Create autopilot flight director
     auto afdm = std::make_unique<AutopilotFlightDirector>(aircraft_config);
+    auto fms = std::make_shared<FMSInterface>(aircraft_config);
+    auto navigation_database =
+        std::make_shared<NavigationDatabaseManager>(aircraft_config);
+    auto fcc_fms_navigation = std::make_shared<FCCFMSNavigationInterface>();
+
+    if (afdm->setWarningSystem(warning_system) != StatusCode::OK ||
+        afdm->initializeFMSIntegration(fms, navigation_database) != StatusCode::OK) {
+        std::cerr << "Failed to connect flight director support systems" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to connect flight director support systems");
+        return 1;
+    }
 
     autopilot::arinc653::ActiveHealthMonitor arinc653_health_monitor(nullptr);
 
@@ -127,8 +154,42 @@ int main(int argc, char** argv) {
     auto arinc_sensor_interface = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(arinc_sensor_config));
 
+    const auto transmitSimulationSensorData = [&arinc_sensor_interface]() -> StatusCode {
+        const StatusCode airspeed_status = arinc_sensor_interface->transmitAirspeed(250.0);
+        const StatusCode altitude_status = arinc_sensor_interface->transmitAltitude(10000.0);
+        const StatusCode attitude_status = arinc_sensor_interface->transmitAttitude(2.0, 0.0, 180.0);
+        const StatusCode aoa_status = arinc_sensor_interface->transmitAngleOfAttack(3.0);
+        const StatusCode vertical_speed_status = arinc_sensor_interface->transmitVerticalSpeed(0.0);
+        const StatusCode pitch_rate_status = arinc_sensor_interface->transmitLabel(
+            avionics::ARINC429Label::PITCH_RATE,
+            avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
+        const StatusCode roll_rate_status = arinc_sensor_interface->transmitLabel(
+            avionics::ARINC429Label::ROLL_RATE,
+            avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
+        const StatusCode yaw_rate_status = arinc_sensor_interface->transmitLabel(
+            avionics::ARINC429Label::YAW_RATE,
+            avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
+        const StatusCode latitude_status = arinc_sensor_interface->transmitLabel(
+            avionics::ARINC429Label::PRESENT_POSITION_LATITUDE,
+            avionics::ARINC429Interface::encodeFloatToARINC429(40.0F, 1000.0F));
+        const StatusCode longitude_status = arinc_sensor_interface->transmitLabel(
+            avionics::ARINC429Label::PRESENT_POSITION_LONGITUDE,
+            avionics::ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F));
+
+        if (airspeed_status != StatusCode::OK || altitude_status != StatusCode::OK ||
+            attitude_status != StatusCode::OK || aoa_status != StatusCode::OK ||
+            vertical_speed_status != StatusCode::OK || pitch_rate_status != StatusCode::OK ||
+            roll_rate_status != StatusCode::OK || yaw_rate_status != StatusCode::OK ||
+            latitude_status != StatusCode::OK || longitude_status != StatusCode::OK) {
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+
+        return StatusCode::OK;
+    };
+
     // Set aircraft configuration on FCC
     fcc->setAircraftConfiguration(aircraft_config);
+    fcc->setFMSNavigationInterface(fcc_fms_navigation);
     
     // Initialize components
     std::cout << "Initializing components..." << std::endl;
@@ -198,6 +259,14 @@ int main(int argc, char** argv) {
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize autopilot flight director");
         return 1;
     }
+
+    if (fcc_fms_navigation->initialize() != StatusCode::OK ||
+        fcc_fms_navigation->connectFMSInterface(fms) != StatusCode::OK) {
+        std::cerr << "Failed to initialize FCC FMS navigation interface" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize FCC FMS navigation interface");
+        return 1;
+    }
     
     if (fcc->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize flight control computer" << std::endl;
@@ -223,6 +292,22 @@ int main(int argc, char** argv) {
     }
 
     AP_LOG_INFO(Subsystem::GENERAL, "ARINC sensor adapter connected to sensor interface");
+
+    pilot_interfaces::CockpitDisplayCoordinator cockpit_display;
+    cockpit_display.initialize(
+        afdm.get(),
+        sensor_interface.get(),
+        fep.get(),
+        fms.get(),
+        navigation_database.get(),
+        nullptr,
+        nullptr,
+        warning_system.get());
+    auto nd_configuration = cockpit_display.getND()->getConfiguration();
+    nd_configuration.show_weather = false;
+    cockpit_display.getND()->setConfiguration(nd_configuration);
+    AP_LOG_INFO(Subsystem::GENERAL,
+                "MCP PFD ND and audio interfaces connected to active runtime");
 
     // =====================================================================
     // FR-FCC-05: Flight Phase Synchronization between AFD and FCC
@@ -275,9 +360,9 @@ int main(int argc, char** argv) {
         // Continue anyway, not critical
     }
     
-    // Start the FCC
-    if (fcc->start() != StatusCode::OK) {
-        std::cerr << "Failed to start flight control computer" << std::endl;
+    if (transmitSimulationSensorData() != StatusCode::OK) {
+        std::cerr << "Failed to transmit initial sensor data" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to transmit initial sensor data");
         fcc->disconnectARINC653HealthMonitor();
         arinc653_health_monitor.stop();
         return 1;
@@ -286,11 +371,41 @@ int main(int argc, char** argv) {
     if (arinc_sensor_adapter->startReception() != StatusCode::OK) {
         std::cerr << "Failed to start ARINC sensor input path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to start ARINC sensor input path");
-        fcc->stop();
         fcc->disconnectARINC653HealthMonitor();
         arinc653_health_monitor.stop();
         return 1;
     }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    if (fcc->start() != StatusCode::OK) {
+        std::cerr << "Failed to start flight control computer" << std::endl;
+        arinc_sensor_adapter->stopReception();
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return 1;
+    }
+
+    std::atomic<bool> simulation_source_running{true};
+    std::thread simulation_source_thread([&]() {
+#if defined(__APPLE__)
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+        auto next_transmission = std::chrono::steady_clock::now();
+        constexpr auto source_period = std::chrono::milliseconds(20);
+
+        while (simulation_source_running.load()) {
+            if (transmitSimulationSensorData() != StatusCode::OK) {
+                std::cerr << "ARINC sensor source transmission failed" << std::endl;
+                AP_LOG_ERROR(Subsystem::GENERAL, "ARINC sensor source transmission failed");
+                simulation_source_running.store(false);
+                break;
+            }
+
+            next_transmission += source_period;
+            std::this_thread::sleep_until(next_transmission);
+        }
+    });
     
     std::cout << "All components initialized and started successfully." << std::endl;
     std::cout << "Autopilot System is now running..." << std::endl;
@@ -299,7 +414,7 @@ int main(int argc, char** argv) {
     // sensor data, control commands, etc. For this example, we'll just
     // simulate a few updates and then exit.
     
-    // Simulate main loop
+    constexpr double loop_period_seconds = 0.02;
     for (int i = 0; i < 20; ++i) {
         std::cout << "\nUpdate cycle " << (i + 1) << ":" << std::endl;
         
@@ -316,37 +431,6 @@ int main(int argc, char** argv) {
             std::cout << "  Max Bank Angle: " << aircraft_config.envelope_limits.max_bank_angle_deg.soft_limit << " degrees" << std::endl;
         }
         
-        // Update sensor interface
-        if (sensor_interface->update() != StatusCode::OK) {
-            std::cerr << "Sensor interface update failed" << std::endl;
-            AP_LOG_ERROR(Subsystem::GENERAL, "Sensor interface update failed");
-            break;
-        }
-
-        const SensorData simulation_source_data = sensor_interface->getSensorData();
-
-        const StatusCode airspeed_status = arinc_sensor_interface->transmitAirspeed(
-            simulation_source_data.state.airspeed);
-        const StatusCode altitude_status = arinc_sensor_interface->transmitAltitude(
-            simulation_source_data.state.altitude);
-        const StatusCode attitude_status = arinc_sensor_interface->transmitAttitude(
-            simulation_source_data.state.attitude.pitch,
-            simulation_source_data.state.attitude.roll,
-            simulation_source_data.state.attitude.yaw);
-        const StatusCode aoa_status = arinc_sensor_interface->transmitAngleOfAttack(
-            simulation_source_data.state.angle_of_attack);
-        const StatusCode vertical_speed_status = arinc_sensor_interface->transmitVerticalSpeed(
-            simulation_source_data.state.vertical_speed);
-
-        if (airspeed_status != StatusCode::OK || altitude_status != StatusCode::OK ||
-            attitude_status != StatusCode::OK || aoa_status != StatusCode::OK ||
-            vertical_speed_status != StatusCode::OK) {
-            std::cerr << "ARINC sensor source transmission failed" << std::endl;
-            AP_LOG_ERROR(Subsystem::GENERAL, "ARINC sensor source transmission failed");
-            break;
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
         SensorData sensor_data = sensor_interface->getSensorData();
         
         // Update data fusion
@@ -373,6 +457,11 @@ int main(int argc, char** argv) {
 
         // Process pilot override detection via AFD (FR-AFDM-06)
         afdm->processAdvancedPilotOverride(pilot_input, fused_state);
+
+        if (fms->getFMSStatus().flight_plan_active &&
+            afdm->updateFMSGuidance(fused_state) != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::GENERAL, "FMS guidance update failed");
+        }
 
         // =====================================================================
         // FR-FCC-06: Pilot Control Input Integration
@@ -403,72 +492,70 @@ int main(int argc, char** argv) {
         commands = sps->protectCommands(commands);
         
         // Update warning system
-        warning_system->update(0.1);  // 100ms update rate
+        warning_system->update(loop_period_seconds);
+
+        cockpit_display.update(loop_period_seconds);
         
         // Update visualization with current state
         viz_manager.update(fused_state, commands, fcc.get(), fep.get(), sensor_interface.get());
         
-        // Display current status
-        std::cout << "Airspeed: " << fused_state.airspeed << " knots" << std::endl;
-        std::cout << "Altitude: " << fused_state.altitude << " feet" << std::endl;
-        std::cout << "AoA: " << fused_state.angle_of_attack << " degrees" << std::endl;
-        std::cout << "AoA Margin: " << sps->getAoAMargin() << " degrees" << std::endl;
+        if (i % 5 == 0) {
+            std::cout << "Airspeed: " << fused_state.airspeed << " knots" << std::endl;
+            std::cout << "Altitude: " << fused_state.altitude << " feet" << std::endl;
+            std::cout << "AoA: " << fused_state.angle_of_attack << " degrees" << std::endl;
+            std::cout << "AoA Margin: " << sps->getAoAMargin() << " degrees" << std::endl;
         
-        std::cout << "Stall Protection State: ";
-        switch (sps->getState()) {
-            case StallProtectionState::NORMAL:
-                std::cout << "NORMAL" << std::endl;
-                break;
-            case StallProtectionState::APPROACHING_STALL:
-                std::cout << "APPROACHING STALL" << std::endl;
-                break;
-            case StallProtectionState::STALL_WARNING:
-                std::cout << "STALL WARNING" << std::endl;
-                break;
-            case StallProtectionState::STALL_PROTECTION:
-                std::cout << "STALL PROTECTION" << std::endl;
-                break;
-            case StallProtectionState::STALLED:
-                std::cout << "STALLED" << std::endl;
-                break;
-        }
-        
-        // Display stick shaker/pusher status
-        StickShakerStatus shaker_status = sps->getStickShakerStatus();
-        StickPusherStatus pusher_status = sps->getStickPusherStatus();
-        
-        std::cout << "Stick Shaker: " << (shaker_status.active ? "ACTIVE" : "Inactive")
-                 << " (Intensity: " << shaker_status.intensity << ")" << std::endl;
-        std::cout << "Stick Pusher: " << (pusher_status.active ? "ACTIVE" : "Inactive")
-                 << " (Force: " << pusher_status.force << ")" << std::endl;
-        
-        // Display active warnings
-        std::vector<ActiveWarning> active_warnings = warning_system->getActiveWarnings();
-        if (!active_warnings.empty()) {
-            std::cout << "Active Warnings:" << std::endl;
-            for (const auto& warning : active_warnings) {
-                std::cout << "  - [" << warningPriorityToString(warning.config.priority) << "] "
-                         << warning.config.message << std::endl;
+            std::cout << "Stall Protection State: ";
+            switch (sps->getState()) {
+                case StallProtectionState::NORMAL:
+                    std::cout << "NORMAL" << std::endl;
+                    break;
+                case StallProtectionState::APPROACHING_STALL:
+                    std::cout << "APPROACHING STALL" << std::endl;
+                    break;
+                case StallProtectionState::STALL_WARNING:
+                    std::cout << "STALL WARNING" << std::endl;
+                    break;
+                case StallProtectionState::STALL_PROTECTION:
+                    std::cout << "STALL PROTECTION" << std::endl;
+                    break;
+                case StallProtectionState::STALLED:
+                    std::cout << "STALLED" << std::endl;
+                    break;
             }
+        
+            StickShakerStatus shaker_status = sps->getStickShakerStatus();
+            StickPusherStatus pusher_status = sps->getStickPusherStatus();
+        
+            std::cout << "Stick Shaker: " << (shaker_status.active ? "ACTIVE" : "Inactive")
+                     << " (Intensity: " << shaker_status.intensity << ")" << std::endl;
+            std::cout << "Stick Pusher: " << (pusher_status.active ? "ACTIVE" : "Inactive")
+                     << " (Force: " << pusher_status.force << ")" << std::endl;
+        
+            std::vector<ActiveWarning> active_warnings = warning_system->getActiveWarnings();
+            if (!active_warnings.empty()) {
+                std::cout << "Active Warnings:" << std::endl;
+                for (const auto& warning : active_warnings) {
+                    std::cout << "  [" << warningPriorityToString(warning.config.priority) << "] "
+                             << warning.config.message << std::endl;
+                }
+            }
+        
+            std::cout << "Control Commands:" << std::endl;
+            std::cout << "  Elevator: " << commands.elevator << std::endl;
+            std::cout << "  Aileron: " << commands.aileron << std::endl;
+            std::cout << "  Rudder: " << commands.rudder << std::endl;
+            std::cout << "  Throttle: " << commands.throttle << std::endl;
         }
         
-        std::cout << "Control Commands:" << std::endl;
-        std::cout << "  Elevator: " << commands.elevator << std::endl;
-        std::cout << "  Aileron: " << commands.aileron << std::endl;
-        std::cout << "  Rudder: " << commands.rudder << std::endl;
-        std::cout << "  Throttle: " << commands.throttle << std::endl;
-        
-        // In a real system, commands would be sent to actuators
-        
-        // Generate visualization output
-        if (i % 5 == 0) {  // Every 5 cycles
-            viz_manager.generateOutputs("./viz_output");
-        }
-        
-        // Short delay to simulate update rate
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    
+
+    simulation_source_running.store(false);
+    if (simulation_source_thread.joinable()) {
+        simulation_source_thread.join();
+    }
+
     arinc_sensor_adapter->stopReception();
 
     // Stop the FCC

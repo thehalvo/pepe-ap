@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <iostream>
 
 namespace pilot_interfaces {
 
@@ -372,41 +373,14 @@ void NavigationDisplay::updateTrafficData() {
 
 void NavigationDisplay::updateWeatherData() {
     if (!weather_radar_ || !config_.show_weather) {
+        if (!weather_radar_ && config_.show_weather) {
+            std::cerr << "Navigation display weather interface is not connected" << std::endl;
+        }
         display_data_.status.weather_valid = false;
         return;
     }
     
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    
-    // Get weather radar data
-    std::vector<ap::EnhancedWeatherCell> radar_returns = weather_radar_->getWeatherThreats();
-    
-    // Convert to display format
-    display_data_.weather_cells.clear();
-    for (const auto& radar_return : radar_returns) {
-        if (display_data_.weather_cells.size() >= MAX_WEATHER_CELLS) break;
-        
-        WeatherCell cell;
-        projectRelativePosition(display_data_.aircraft.latitude,
-                                display_data_.aircraft.longitude,
-                                radar_return.base_cell.range_nm,
-                                radar_return.base_cell.azimuth_deg,
-                                cell.latitude, cell.longitude);
-        cell.intensity = static_cast<float>(radar_return.base_cell.intensity_level) / 7.0f;
-        cell.top_altitude = static_cast<float>(radar_return.base_cell.cell_top_altitude_ft);
-        cell.level = radar_return.threat_level;
-        
-        // Only add cells within display range
-        float range = calculateDistance(display_data_.aircraft.latitude,
-                                      display_data_.aircraft.longitude,
-                                      cell.latitude,
-                                      cell.longitude);
-        if (range <= getRangeInNM(config_.range)) {
-            display_data_.weather_cells.push_back(cell);
-        }
-    }
-    
-    display_data_.status.weather_valid = true;
+    display_data_.status.weather_valid = false;
 }
 
 void NavigationDisplay::updateFlightPlanData() {

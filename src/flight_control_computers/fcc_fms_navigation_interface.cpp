@@ -188,6 +188,21 @@ StatusCode FCCFMSNavigationInterface::processNavigationData(
 
     // Update from FMS interface if available
     if (fms_interface_) {
+        Position current_position(
+            current_state.position.latitude,
+            current_state.position.longitude,
+            current_state.position.altitude);
+        const StatusCode position_status =
+            fms_interface_->updateCurrentPosition(current_position);
+        if (position_status != StatusCode::OK) {
+            overall_status = position_status;
+        }
+
+        const StatusCode update_status = fms_interface_->processUpdates(current_state);
+        if (update_status != StatusCode::OK && overall_status == StatusCode::OK) {
+            overall_status = update_status;
+        }
+
         // Update lateral guidance
         StatusCode lat_status = updateLateralGuidanceFromFMS(current_state);
         if (lat_status != StatusCode::OK) {

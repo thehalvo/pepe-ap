@@ -127,6 +127,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode initialize(std::shared_ptr<WarningSystem> warning_system);
+
+    StatusCode setWarningSystem(std::shared_ptr<WarningSystem> warning_system);
     
     /**
      * @brief Register aural alert configuration for autopilot mode
@@ -338,6 +340,7 @@ private:
     
     // System state
     bool initialized_;
+    bool audio_initialized_{false};
     bool system_active_;
     double master_volume_;
     bool test_mode_;
@@ -348,6 +351,10 @@ private:
     
     // Warning system integration
     std::shared_ptr<WarningSystem> warning_system_;
+    int warning_callback_id_{-1};
+
+    void registerWarningSystemCallback();
+    void unregisterWarningSystemCallback();
     
     // Timing metrics for DO-178C
     mutable std::map<std::string, double> timing_metrics_;

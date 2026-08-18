@@ -313,15 +313,17 @@ public:
                  << ", Sample Rate: " << sample_rate << " Hz"
                  << ", Format: " << static_cast<int>(format) << std::endl;
 
+        initialized_ = true;
+        is_operational_ = true;
+
         // Perform power-up BIT
         auto bit_result = performBIT("power_up");
         if (bit_result != StatusCode::OK) {
             std::cerr << "[AUDIO HW INIT] BIT failed!" << std::endl;
+            initialized_ = false;
+            is_operational_ = false;
             return bit_result;
         }
-
-        initialized_ = true;
-        is_operational_ = true;
 
         return StatusCode::OK;
     }
@@ -577,6 +579,11 @@ public:
             std::cerr << "[AUDIO BIT] FAIL - Tone generation failed" << std::endl;
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
+        const auto handle_pointer = handle.get();
+        handle->stop();
+        active_handles_.erase(
+            std::remove(active_handles_.begin(), active_handles_.end(), handle_pointer),
+            active_handles_.end());
 
         // Test 4: Volume control test
         setVolume(0.5);

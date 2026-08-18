@@ -283,6 +283,17 @@ AutopilotFlightDirector::~AutopilotFlightDirector() {
     // Nothing to do in destructor
 }
 
+StatusCode AutopilotFlightDirector::setWarningSystem(
+    std::shared_ptr<WarningSystem> warning_system) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    warning_system_ = warning_system;
+    if (!aural_alert_system_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    return aural_alert_system_->setWarningSystem(std::move(warning_system));
+}
+
 StatusCode AutopilotFlightDirector::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 

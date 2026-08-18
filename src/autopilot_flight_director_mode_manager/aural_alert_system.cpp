@@ -1,4 +1,5 @@
 #include "aural_alert_system.h"
+#include "aural_alert_audio_interface.h"
 #include <algorithm>
 #include <sstream>
 #include <iomanip>
@@ -28,55 +29,104 @@ AuralAlertSystem::AuralAlertSystem()
 AuralAlertSystem::~AuralAlertSystem() {
     // Cleanup any active alerts
     reset();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        unregisterWarningSystemCallback();
+        warning_system_.reset();
+    }
+    if (audio_initialized_) {
+        shutdownAuralAlertAudio();
+        audio_initialized_ = false;
+    }
 }
 
 StatusCode AuralAlertSystem::initialize(std::shared_ptr<WarningSystem> warning_system) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (initialized_) {
+        if (warning_system_ != warning_system) {
+            unregisterWarningSystemCallback();
+            warning_system_ = std::move(warning_system);
+            registerWarningSystemCallback();
+        }
         return StatusCode::OK;
     }
+
+    StatusCode audio_status = initializeAuralAlertAudio();
+    if (audio_status != StatusCode::OK) {
+        return audio_status;
+    }
+    audio_initialized_ = true;
     
-    warning_system_ = warning_system;
+    warning_system_ = std::move(warning_system);
     
     // Initialize default alert configurations
     initializeDefaultAlerts();
     
-    // Register with warning system for aural alerts
-    if (warning_system_) {
-        // Register callback for high-priority warnings
-        warning_system_->registerWarningCallback(
-            [this](const ActiveWarning& warning) {
-                if (warning.config.type == WarningType::AURAL || 
-                    warning.config.type == WarningType::COMBINED) {
-                    
-                    // Map warning priority to aural alert priority
-                    AuralAlertPriority priority;
-                    switch (warning.config.priority) {
-                        case WarningPriority::EMERGENCY:
-                            priority = AuralAlertPriority::CRITICAL;
-                            break;
-                        case WarningPriority::HIGH:
-                            priority = AuralAlertPriority::WARNING;
-                            break;
-                        case WarningPriority::MEDIUM:
-                            priority = AuralAlertPriority::CAUTION;
-                            break;
-                        default:
-                            priority = AuralAlertPriority::ADVISORY;
-                            break;
-                    }
-                    
-                    // Trigger aural alert
-                    triggerCustomAlert(warning.config.id, priority, warning.config.message);
-                }
-            },
-            WarningPriority::MEDIUM
-        );
-    }
+    registerWarningSystemCallback();
     
     initialized_ = true;
     return StatusCode::OK;
+}
+
+StatusCode AuralAlertSystem::setWarningSystem(
+    std::shared_ptr<WarningSystem> warning_system) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (warning_system_ == warning_system) {
+        if (initialized_) {
+            registerWarningSystemCallback();
+        }
+        return StatusCode::OK;
+    }
+
+    unregisterWarningSystemCallback();
+    warning_system_ = std::move(warning_system);
+    if (initialized_) {
+        registerWarningSystemCallback();
+    }
+    return StatusCode::OK;
+}
+
+void AuralAlertSystem::registerWarningSystemCallback() {
+    if (!warning_system_ || warning_callback_id_ >= 0) {
+        return;
+    }
+
+    warning_callback_id_ = warning_system_->registerWarningCallback(
+        [this](const ActiveWarning& warning) {
+            if (warning.config.type != WarningType::AURAL &&
+                warning.config.type != WarningType::COMBINED) {
+                return;
+            }
+
+            AuralAlertPriority priority = AuralAlertPriority::ADVISORY;
+            switch (warning.config.priority) {
+                case WarningPriority::EMERGENCY:
+                    priority = AuralAlertPriority::CRITICAL;
+                    break;
+                case WarningPriority::HIGH:
+                    priority = AuralAlertPriority::WARNING;
+                    break;
+                case WarningPriority::MEDIUM:
+                    priority = AuralAlertPriority::CAUTION;
+                    break;
+                default:
+                    break;
+            }
+
+            triggerCustomAlert(warning.config.id, priority, warning.config.message);
+        },
+        WarningPriority::MEDIUM);
+}
+
+void AuralAlertSystem::unregisterWarningSystemCallback() {
+    if (!warning_system_ || warning_callback_id_ < 0) {
+        return;
+    }
+
+    warning_system_->unregisterWarningCallback(warning_callback_id_);
+    warning_callback_id_ = -1;
 }
 
 StatusCode AuralAlertSystem::registerModeAlert(const AuralAlertConfig& config) {
@@ -633,43 +683,18 @@ bool AuralAlertSystem::processNextAlert() {
 
 StatusCode AuralAlertSystem::playAlert(ActiveAuralAlert& alert) {
     // Note: No lock here as this is called from methods that already hold the lock
-    
-    // In a real implementation, this would interface with the audio hardware
-    // For now, we simulate playing the alert
-    
-    std::cout << "[AURAL ALERT] ";
-    
-    switch (alert.config.type) {
-        case AuralAlertType::TONE:
-            std::cout << "TONE: " << alert.config.frequency_hz << "Hz for " 
-                     << alert.config.duration_ms << "ms";
-            break;
-            
-        case AuralAlertType::CHIME:
-            std::cout << "CHIME: " << alert.config.pattern_count << " beeps at " 
-                     << alert.config.frequency_hz << "Hz";
-            break;
-            
-        case AuralAlertType::VOICE:
-            std::cout << "VOICE: \"" << alert.config.voice_message << "\"";
-            synthesizeVoice(alert.config.voice_message, {{"rate", speech_rate_}});
-            break;
-            
-        case AuralAlertType::CONTINUOUS:
-            std::cout << "CONTINUOUS: " << alert.config.frequency_hz << "Hz";
-            break;
-            
-        case AuralAlertType::PATTERN:
-            std::cout << "PATTERN: " << alert.config.pattern_count << " tones at " 
-                     << alert.config.frequency_hz << "Hz";
-            break;
+
+    const StatusCode result = playAuralAlertWithHardware(
+        alert.config,
+        alert.config.priority,
+        master_volume_,
+        voice_type_,
+        speech_rate_);
+    if (result != StatusCode::OK) {
+        alert.is_playing = false;
+        current_alert_id_.clear();
     }
-    
-    std::cout << " (Priority: " << static_cast<int>(alert.config.priority) 
-             << ", Volume: " << (alert.config.volume_level * master_volume_)
-             << ", Latency: " << alert.actual_latency.count() << "ms)" << std::endl;
-    
-    return StatusCode::OK;
+    return result;
 }
 
 StatusCode AuralAlertSystem::stopCurrentAlert() {
@@ -679,7 +704,7 @@ StatusCode AuralAlertSystem::stopCurrentAlert() {
         return StatusCode::OK;
     }
     
-    std::cout << "[AURAL ALERT] Stopped: " << current_alert_id_ << std::endl;
+    stopAuralAlertAudio();
     
     // Notify callbacks
     notifyCallbacks(current_alert_id_, "stopped");
@@ -692,31 +717,44 @@ StatusCode AuralAlertSystem::stopCurrentAlert() {
 StatusCode AuralAlertSystem::synthesizeVoice(const std::string& message, 
                                             const std::map<std::string, double>& voice_params) {
     // Note: No lock here as this is called from methods that already hold the lock
-    
-    // In a real implementation, this would use a text-to-speech engine
-    // For simulation, we just log the parameters
-    
-    std::cout << "[VOICE SYNTHESIS] \"" << message << "\" (Voice: " << voice_type_ 
-             << ", Rate: " << voice_params.at("rate") << ")" << std::endl;
-    
-    return StatusCode::OK;
+
+    AuralAlertConfig config;
+    config.mode = AutopilotMode::NONE;
+    config.type = AuralAlertType::VOICE;
+    config.priority = AuralAlertPriority::STATUS;
+    config.voice_message = message;
+    config.volume_level = master_volume_;
+    config.max_latency = std::chrono::milliseconds(500);
+    const auto rate_it = voice_params.find("rate");
+    const double rate = rate_it == voice_params.end() ? speech_rate_ : rate_it->second;
+    return playAuralAlertWithHardware(
+        config,
+        config.priority,
+        master_volume_,
+        voice_type_,
+        rate);
 }
 
 StatusCode AuralAlertSystem::playTonePattern(int frequency, 
                                             const std::vector<int>& pattern) {
     // Note: No lock here as this is called from methods that already hold the lock
-    
-    // In a real implementation, this would generate the tone pattern
-    // For simulation, we just log the pattern
-    
-    std::cout << "[TONE PATTERN] " << frequency << "Hz: ";
-    for (size_t i = 0; i < pattern.size(); ++i) {
-        std::cout << pattern[i] << "ms";
-        if (i < pattern.size() - 1) std::cout << "-";
-    }
-    std::cout << std::endl;
-    
-    return StatusCode::OK;
+
+    AuralAlertConfig config;
+    config.mode = AutopilotMode::NONE;
+    config.type = AuralAlertType::PATTERN;
+    config.priority = AuralAlertPriority::STATUS;
+    config.frequency_hz = frequency;
+    config.duration_ms = pattern.empty() ? 0 : pattern.front();
+    config.pattern_count = static_cast<int>((pattern.size() + 1) / 2);
+    config.pattern_interval_ms = pattern.size() > 1 ? pattern[1] : 0;
+    config.volume_level = master_volume_;
+    config.max_latency = std::chrono::milliseconds(500);
+    return playAuralAlertWithHardware(
+        config,
+        config.priority,
+        master_volume_,
+        voice_type_,
+        speech_rate_);
 }
 
 bool AuralAlertSystem::checkLatencyCompliance(ActiveAuralAlert& alert) {

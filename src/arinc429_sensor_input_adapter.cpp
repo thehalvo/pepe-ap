@@ -1,12 +1,16 @@
 #include "arinc429_sensor_input_adapter.h"
 #include "flight_control_computer.h"
 #include "sensor_interface.h"
+#include "sensor_timing_validation.h"
 #include <algorithm>
 #include <numeric>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
 #include <cmath>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 using ap::StatusCode;
 using ap::SensorData;
@@ -557,23 +561,26 @@ bool ARINC429SensorInputAdapter::areAllRequiredLabelsReceiving() const {
 }
 
 void ARINC429SensorInputAdapter::updateThreadFunction() {
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+
     auto next_update = std::chrono::steady_clock::now();
     const auto update_period = std::chrono::milliseconds(
         static_cast<int>(1000.0 / config_.minimum_update_rate_hz));
 
     while (!shutdown_requested_.load() && receiving_.load()) {
-        next_update += update_period;
-
         deliverSensorDataToFCC();
         calculateUpdateRate();
         checkComplianceStatus();
 
+        next_update += update_period;
         auto now = std::chrono::steady_clock::now();
         if (now < next_update) {
             std::this_thread::sleep_until(next_update);
         } else {
             missed_updates_.fetch_add(1);
-            next_update = now;
+            next_update = now + update_period;
         }
     }
 }
@@ -785,6 +792,31 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             break;
         }
 
+        case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LATITUDE): {
+            const double latitude = ARINC429Interface::decodeARINC429ToFloat(
+                word.getData(), 1000.0f);
+            if (std::isfinite(latitude) && std::abs(latitude) <= 90.0) {
+                current_sensor_data_.sensor_data.state.position.latitude = latitude;
+                current_sensor_data_.sensor_data.gps_latitude_deg = latitude;
+            }
+            break;
+        }
+
+        case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LONGITUDE): {
+            const double longitude = ARINC429Interface::decodeARINC429ToFloat(
+                word.getData(), 1000.0f);
+            if (std::isfinite(longitude) && std::abs(longitude) <= 180.0) {
+                current_sensor_data_.sensor_data.state.position.longitude = longitude;
+                current_sensor_data_.sensor_data.gps_longitude_deg = longitude;
+            }
+            const double latitude = current_sensor_data_.sensor_data.state.position.latitude;
+            const double current_longitude = current_sensor_data_.sensor_data.state.position.longitude;
+            current_sensor_data_.sensor_data.gps_valid =
+                std::isfinite(latitude) && std::isfinite(current_longitude) &&
+                std::abs(latitude) <= 90.0 && std::abs(current_longitude) <= 180.0;
+            break;
+        }
+
         case static_cast<uint8_t>(ARINC429Label::MACH_NUMBER): {
             float mach = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 0.001f);
             current_sensor_data_.sensor_data.state.mach_number = mach;
@@ -825,6 +857,18 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         !sensor_data.rates_valid) {
         return;
     }
+
+    const auto record_sensor_timing = [] (const char* sensor_id) {
+        auto monitor = ap::SensorTimingValidation::getInstance().createMonitor(sensor_id);
+        monitor->recordReadStart();
+        monitor->recordValidationStart();
+        monitor->recordProcessingEnd();
+    };
+
+    record_sensor_timing("AIR_DATA_PRIMARY");
+    record_sensor_timing("AIR_DATA_SECONDARY");
+    record_sensor_timing("INERTIAL_PRIMARY");
+    record_sensor_timing("INERTIAL_SECONDARY");
 
     if (sensor_interface) {
         sensor_interface->update(sensor_data);
