@@ -1265,6 +1265,10 @@ private:
      */
     StatusCode processSensorData(const SensorData& sensor_data);
 
+    StatusCode updateProtectionSystems(const AircraftState& state);
+
+    ControlCommands applyProtectionCommands(const ControlCommands& commands);
+
     static SensorData normalizeSensorData(const SensorData& sensor_data);
 
     void validateSensorReasonableness(const SensorData& sensor_data);

@@ -121,10 +121,12 @@ int main(int argc, char** argv) {
     auto data_fusion = std::make_unique<DataFusionManager>();
     
     // Create flight envelope protection
-    auto fep = std::make_unique<StandardFEP>(aircraft_config, warning_system.get());
-    
+    std::shared_ptr<FlightEnvelopeProtection> fep =
+        std::make_shared<StandardFEP>(aircraft_config, warning_system.get());
+
     // Create stall protection system with warning system
-    auto sps = createSPS(aircraft_config, warning_system.get());
+    std::shared_ptr<StallProtectionSystem> sps =
+        createSPS(aircraft_config, warning_system.get());
     
     // Create autopilot flight director
     auto afdm = std::make_unique<AutopilotFlightDirector>(aircraft_config);
@@ -189,6 +191,8 @@ int main(int argc, char** argv) {
 
     // Set aircraft configuration on FCC
     fcc->setAircraftConfiguration(aircraft_config);
+    fcc->setFEP(fep);
+    fcc->setSPS(sps);
     fcc->setFMSNavigationInterface(fcc_fms_navigation);
     
     // Initialize components
@@ -439,12 +443,6 @@ int main(int argc, char** argv) {
         // Get fused aircraft state
         AircraftState fused_state = data_fusion->getFusedState();
         
-        // Update flight envelope protection
-        fep->update(fused_state);
-        
-        // Update stall protection system
-        sps->update(fused_state);
-        
         // Create simulated pilot input
         ControlCommands pilot_input;
         pilot_input.elevator = -0.1;  // Slight pull back
@@ -482,14 +480,8 @@ int main(int argc, char** argv) {
             afdm->isPilotOverrideActive() ? 1.0 : (afdm->isGracefulTransitionInProgress() ? 0.5 : 0.0)
         );
 
-        // Integrate control inputs per FR-FCC-06
-        ControlCommands commands = fcc->integrateControlInputs(fused_state);
-        
-        // Apply flight envelope protection
-        commands = fep->protectCommands(commands);
-        
-        // Apply stall protection
-        commands = sps->protectCommands(commands);
+        // Read the protected command snapshot produced by the FCC control cycle
+        ControlCommands commands = fcc->getControlCommands();
         
         // Update warning system
         warning_system->update(loop_period_seconds);

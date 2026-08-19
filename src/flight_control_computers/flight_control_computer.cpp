@@ -713,10 +713,11 @@ void FlightControlComputer::controlLoop() {
         
         // Process sensor data with performance tracking
         auto validation_start = steady_clock::now();
+        StatusCode sensor_processing_status = StatusCode::OK;
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "processSensorData", "FlightControlComputer");
-            StatusCode status = processSensorData(sensor_data);
+            sensor_processing_status = processSensorData(sensor_data);
         }
         auto validation_end = steady_clock::now();
         timing_breakdown.dataValidationTime = 
@@ -787,6 +788,34 @@ void FlightControlComputer::controlLoop() {
                 attemptAutomaticSafeStateRecovery();
             }
         }
+
+        if (sensor_data_available && sensor_processing_status == StatusCode::OK && healthy_) {
+            if (certification_manager_) {
+                certification_manager_->getLoopDelayValidator()->recordTimestamp(
+                    cycle_id, DelayMeasurementPoint::PROTECTION_SYSTEM_START);
+            }
+
+            AircraftState protection_state;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                protection_state = current_state_;
+            }
+
+            const StatusCode protection_update_status =
+                updateProtectionSystems(protection_state);
+
+            if (certification_manager_) {
+                certification_manager_->getLoopDelayValidator()->recordTimestamp(
+                    cycle_id, DelayMeasurementPoint::PROTECTION_SYSTEM_END);
+            }
+
+            if (protection_update_status != StatusCode::OK) {
+                healthy_ = false;
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                             "Protection system state update failed");
+            }
+        }
+
         // Generate control commands if healthy via redundancy manager
         ControlCommands commands;
         auto control_start = steady_clock::now();
@@ -861,6 +890,10 @@ void FlightControlComputer::controlLoop() {
             } else {
                 // If not healthy, generate safe commands (neutral controls)
                 commands = ControlCommands{};
+            }
+
+            if (healthy_) {
+                commands = applyProtectionCommands(commands);
             }
         }
         auto control_end = steady_clock::now();
@@ -1235,6 +1268,62 @@ SensorData FlightControlComputer::normalizeSensorData(const SensorData& sensor_d
     }
 
     return normalized_sensor_data;
+}
+
+StatusCode FlightControlComputer::updateProtectionSystems(const AircraftState& state) {
+    std::shared_ptr<FlightEnvelopeProtection> fep;
+    std::shared_ptr<StallProtectionSystem> sps;
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        fep = fep_;
+        sps = sps_;
+    }
+
+    StatusCode result = StatusCode::OK;
+
+    if (fep) {
+        const StatusCode fep_status = fep->update(state);
+        if (fep_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "Flight envelope protection state update failed");
+            result = StatusCode::ERROR_GENERAL;
+        }
+    }
+
+    if (sps) {
+        const StatusCode sps_status = sps->update(state);
+        if (sps_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "Stall protection state update failed");
+            result = StatusCode::ERROR_GENERAL;
+        }
+    }
+
+    return result;
+}
+
+ControlCommands FlightControlComputer::applyProtectionCommands(const ControlCommands& commands) {
+    std::shared_ptr<FlightEnvelopeProtection> fep;
+    std::shared_ptr<StallProtectionSystem> sps;
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        fep = fep_;
+        sps = sps_;
+    }
+
+    ControlCommands protected_commands = commands;
+
+    if (fep) {
+        protected_commands = fep->protectCommands(protected_commands);
+    }
+
+    if (sps) {
+        protected_commands = sps->protectCommands(protected_commands);
+    }
+
+    return protected_commands;
 }
 
 // Generate control commands based on current mode and state
@@ -2442,13 +2531,21 @@ void FlightControlComputer::setAircraftConfiguration(const AircraftConfiguration
 
 // Set flight envelope protection system
 void FlightControlComputer::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
     fep_ = std::move(fep);
+    if (control_law_) {
+        control_law_->setFEP(fep_);
+    }
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Flight envelope protection system configured");
 }
 
 // Set stall protection system
 void FlightControlComputer::setSPS(std::shared_ptr<StallProtectionSystem> sps) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
     sps_ = std::move(sps);
+    if (control_law_) {
+        control_law_->setSPS(sps_);
+    }
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Stall protection system configured");
 }
 

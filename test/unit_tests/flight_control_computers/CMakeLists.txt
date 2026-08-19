@@ -136,6 +136,16 @@ target_link_libraries(control_surface_deflection_test PRIVATE
     autopilot_system
 )
 
+add_executable(fcc_protection_actuator_path_test
+    fcc_protection_actuator_path_test.cpp
+)
+target_link_libraries(fcc_protection_actuator_path_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+    autopilot_system
+)
+
 # FCC pilot input integration tests [FR-FCC-06]
 add_executable(fcc_pilot_input_integration_test
     fcc_pilot_input_integration_test.cpp
@@ -255,6 +265,7 @@ add_test(NAME fcc_safe_state_test COMMAND fcc_safe_state_test)
 add_test(NAME arinc653_fcc_safe_state_test COMMAND arinc653_fcc_safe_state_test)
 add_test(NAME actuator_command_resolution_test COMMAND actuator_command_resolution_test)
 add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection_test)
+add_test(NAME fcc_protection_actuator_path_test COMMAND fcc_protection_actuator_path_test)
 add_test(NAME fcc_pilot_input_integration_test COMMAND fcc_pilot_input_integration_test)
 add_test(NAME fcc_sensor_reasonableness_test COMMAND fcc_sensor_reasonableness_test)
 add_test(NAME fcc_wcet_analysis_test COMMAND fcc_wcet_analysis_test)
