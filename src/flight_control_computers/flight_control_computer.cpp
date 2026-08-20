@@ -22,6 +22,7 @@
 #include "sensor_reasonableness_bounds.h"
 #include "arinc653_health_monitor.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -81,7 +82,14 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
 
     // Create control surface deflection components
     control_surface_mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(aircraft_config_);
-    control_surface_actuator_manager_ = std::make_unique<ControlSurfaceActuatorManager>();
+    control_surface_actuator_manager_ =
+        ControlSurfaceActuatorManagerFactory::createRedundantConfiguration(
+            "FCC_PRIMARY_CONTROL_SURFACE_BUS",
+            "FCC_SECONDARY_CONTROL_SURFACE_BUS");
+    if (!control_surface_actuator_manager_) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "Failed to configure redundant control surface actuator paths");
+    }
 
     // Create certification manager
     certification_manager_ = std::make_shared<FCCCertificationManager>();
@@ -184,15 +192,37 @@ StatusCode FlightControlComputer::initialize() {
     }
 
     // Initialize control surface actuator manager
-    if (control_surface_actuator_manager_) {
-        status = control_surface_actuator_manager_->initialize();
-        if (status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                        "Failed to initialize control surface actuator manager");
-            return status;
-        }
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control surface actuator manager initialized");
+    const std::array<ControlSurfaceType, 5> active_surface_types = {
+        ControlSurfaceType::ELEVATOR_LEFT,
+        ControlSurfaceType::ELEVATOR_RIGHT,
+        ControlSurfaceType::AILERON_LEFT,
+        ControlSurfaceType::AILERON_RIGHT,
+        ControlSurfaceType::RUDDER_UPPER
+    };
+
+    const bool actuator_configuration_valid =
+        control_surface_actuator_manager_ &&
+        control_surface_actuator_manager_->getConfiguredActuatorCount() >=
+            active_surface_types.size() * 2 &&
+        std::all_of(
+            active_surface_types.begin(), active_surface_types.end(),
+            [this](ControlSurfaceType surface_type) {
+                return control_surface_actuator_manager_->hasRedundantPath(surface_type);
+            });
+
+    if (!actuator_configuration_valid) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "Control surface actuator configuration is incomplete");
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
+
+    status = control_surface_actuator_manager_->initialize();
+    if (status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Failed to initialize control surface actuator manager");
+        return status;
+    }
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control surface actuator manager initialized");
 
     // Initialize BIT scheduler
     auto& bit_scheduler = BITScheduler::getInstance();
@@ -553,10 +583,16 @@ ControlCommands FlightControlComputer::getControlCommands() const {
 
 // Get the FCC health status with integrated BIT results
 bool FlightControlComputer::isHealthy() const {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    
+    bool base_healthy = false;
+    AutopilotMode mode = AutopilotMode::NONE;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        base_healthy = healthy_;
+        mode = current_mode_;
+    }
+
     // Check base health status
-    if (!healthy_) {
+    if (!base_healthy) {
         return false;
     }
     
@@ -573,7 +609,7 @@ bool FlightControlComputer::isHealthy() const {
     }
     
     // Check tracking accuracy requirements when in active control mode
-    if (current_mode_ != AutopilotMode::NONE) {
+    if (mode != AutopilotMode::NONE) {
         if (!validateAltitudeAccuracy()) {
             AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
                          "FCC health check warning: Altitude tracking error exceeds ±50ft requirement");
@@ -1621,7 +1657,7 @@ bool FlightControlComputer::validateAltitudeAccuracy() const {
 bool FlightControlComputer::validateHeadingAccuracy() const {
     AP_REQUIREMENT_TRACE("FCC-1.2.2", "Validate heading hold accuracy ±2°");
     
-    Degrees error = std::abs(filtered_heading_error_.load());
+    Degrees error = std::abs(getHeadingTrackingError());
     bool valid = error <= HEADING_ACCURACY_REQUIREMENT;
     
     if (!valid) {

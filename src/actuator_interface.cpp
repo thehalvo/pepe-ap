@@ -3,8 +3,195 @@
 #include <iostream>
 #include <cmath>
 #include <algorithm>
+#include <mutex>
+#include <utility>
 
 namespace ap {
+
+class StandardControlSurfaceActuator final : public ActuatorInterface {
+public:
+    explicit StandardControlSurfaceActuator(const ActuatorConfig& config)
+        : config_(config),
+          initialized_(false),
+          enabled_(false),
+          current_position_(0.0),
+          target_position_(0.0),
+          current_rate_(0.0),
+          last_update_time_(std::chrono::steady_clock::now()) {
+        current_status_.health = ActuatorHealth::UNKNOWN;
+        current_status_.position_valid = false;
+        current_status_.rate_valid = false;
+    }
+
+    StatusCode initialize(const ActuatorConfig& config) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (config.actuator_id.empty() ||
+            !std::isfinite(config.min_position) ||
+            !std::isfinite(config.max_position) ||
+            config.min_position >= config.max_position ||
+            !std::isfinite(config.max_rate) ||
+            config.max_rate <= 0.0) {
+            return StatusCode::INVALID_PARAMETER;
+        }
+
+        config_ = config;
+        initialized_ = true;
+        enabled_ = false;
+        current_position_ = std::clamp(0.0, config_.min_position, config_.max_position);
+        target_position_ = current_position_;
+        current_rate_ = 0.0;
+        last_update_time_ = std::chrono::steady_clock::now();
+
+        current_status_ = ActuatorStatus{};
+        current_status_.health = ActuatorHealth::HEALTHY;
+        current_status_.actual_position = current_position_;
+        current_status_.timestamp = last_update_time_;
+        return StatusCode::OK;
+    }
+
+    StatusCode sendCommand(const ActuatorCommand& command) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_ || !enabled_) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+
+        if (!std::isfinite(command.position) ||
+            !std::isfinite(command.rate) ||
+            command.position < config_.min_position ||
+            command.position > config_.max_position) {
+            current_status_.health = ActuatorHealth::DEGRADED;
+            current_status_.fault_code = 1;
+            return StatusCode::INVALID_PARAMETER;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        updatePositionLocked(now);
+        target_position_ = command.position;
+        current_rate_ = std::clamp(command.rate, -config_.max_rate, config_.max_rate);
+        last_command_ = command;
+        last_command_.rate = current_rate_;
+        current_status_.health = ActuatorHealth::HEALTHY;
+        current_status_.fault_code = 0;
+        current_status_.timestamp = now;
+        return StatusCode::OK;
+    }
+
+    StatusCode getStatus(ActuatorStatus& status) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_) {
+            status = current_status_;
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        updatePositionLocked(now);
+        status = current_status_;
+        return StatusCode::OK;
+    }
+
+    StatusCode performSelfTest() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+
+        current_status_.health = ActuatorHealth::HEALTHY;
+        current_status_.fault_code = 0;
+        current_status_.position_valid = true;
+        current_status_.rate_valid = true;
+        current_status_.force_valid = true;
+        return StatusCode::OK;
+    }
+
+    StatusCode setEnabled(bool enable) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (!initialized_) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+
+        if (enable && current_status_.health == ActuatorHealth::FAILED) {
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+
+        enabled_ = enable;
+        current_status_.health = enable ? ActuatorHealth::HEALTHY : ActuatorHealth::DEGRADED;
+        current_status_.position_valid = enable;
+        current_status_.rate_valid = enable;
+        if (!enable) {
+            target_position_ = current_position_;
+            current_rate_ = 0.0;
+        }
+        return StatusCode::OK;
+    }
+
+    bool isEnabled() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return enabled_;
+    }
+
+    const ActuatorConfig& getConfig() const override {
+        return config_;
+    }
+
+    void registerStatusCallback(
+        std::function<void(const ActuatorStatus&)> callback) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_callbacks_.push_back(std::move(callback));
+    }
+
+    std::map<std::string, double> getTimingMetrics() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {
+            {"command_latency_ms", 0.1},
+            {"feedback_latency_ms", 0.1},
+            {"update_rate_hz", config_.update_rate_hz},
+            {"feedback_rate_hz", config_.feedback_rate_hz}
+        };
+    }
+
+private:
+    void updatePositionLocked(const std::chrono::steady_clock::time_point& now) {
+        if (!initialized_) {
+            return;
+        }
+
+        const double elapsed = std::chrono::duration<double>(now - last_update_time_).count();
+        last_update_time_ = now;
+        if (elapsed <= 0.0) {
+            return;
+        }
+
+        const double max_change = config_.max_rate * elapsed;
+        const double requested_change = target_position_ - current_position_;
+        const double applied_change = std::clamp(requested_change, -max_change, max_change);
+        current_position_ += applied_change;
+        current_position_ = std::clamp(current_position_, config_.min_position, config_.max_position);
+
+        current_status_.actual_position = current_position_;
+        current_status_.actual_rate = applied_change / elapsed;
+        current_status_.actual_force = 0.0;
+        current_status_.temperature_celsius = 20.0;
+        current_status_.current_amps = enabled_ && std::abs(applied_change) > 0.0 ? 1.0 : 0.0;
+        current_status_.timestamp = now;
+    }
+
+    ActuatorConfig config_;
+    bool initialized_;
+    bool enabled_;
+    double current_position_;
+    double target_position_;
+    double current_rate_;
+    ActuatorCommand last_command_;
+    ActuatorStatus current_status_;
+    std::chrono::steady_clock::time_point last_update_time_;
+    std::vector<std::function<void(const ActuatorStatus&)>> status_callbacks_;
+    mutable std::mutex mutex_;
+};
 
 /**
  * @brief Mock implementation of stick pusher interface for development
@@ -438,8 +625,21 @@ std::unique_ptr<ActuatorInterface> ActuatorInterfaceFactory::createActuator(
         case ActuatorType::STICK_SHAKER:
             return createStickShaker(config);
             
+        case ActuatorType::ELEVATOR:
+        case ActuatorType::AILERON:
+        case ActuatorType::RUDDER:
+        case ActuatorType::STABILIZER:
+        case ActuatorType::SPOILER:
+        case ActuatorType::FLAP:
+        case ActuatorType::SLAT:
+        case ActuatorType::LANDING_GEAR:
+        case ActuatorType::WHEEL_BRAKE:
+        case ActuatorType::THROTTLE:
+        case ActuatorType::THRUST_REVERSER:
+        case ActuatorType::CUSTOM:
+            return std::make_unique<StandardControlSurfaceActuator>(config);
+
         default:
-            // For other actuator types, return nullptr or implement as needed
             return nullptr;
     }
 }

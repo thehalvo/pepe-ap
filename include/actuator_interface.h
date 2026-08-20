@@ -100,6 +100,7 @@ struct ActuatorStatus {
  */
 struct ActuatorConfig {
     std::string actuator_id;          // Unique actuator identifier
+    std::string bus_device;           // Physical or simulated bus device
     ActuatorType type;                // Type of actuator
     BusType bus_type;                 // Communication bus type
     uint32_t channel_number;          // Channel or address number

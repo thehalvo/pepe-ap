@@ -6,8 +6,172 @@
 #include <sstream>
 #include <iomanip>
 #include <cmath>
+#include <utility>
 
 namespace ap {
+
+namespace {
+
+constexpr auto kActuatorHealthCheckPeriod = std::chrono::milliseconds(50);
+
+std::string surfaceIdentifier(ControlSurfaceType type) {
+    switch (type) {
+        case ControlSurfaceType::ELEVATOR_LEFT: return "ELEVATOR_LEFT";
+        case ControlSurfaceType::ELEVATOR_RIGHT: return "ELEVATOR_RIGHT";
+        case ControlSurfaceType::HORIZONTAL_STABILIZER: return "HORIZONTAL_STABILIZER";
+        case ControlSurfaceType::AILERON_LEFT: return "AILERON_LEFT";
+        case ControlSurfaceType::AILERON_RIGHT: return "AILERON_RIGHT";
+        case ControlSurfaceType::RUDDER_UPPER: return "RUDDER_UPPER";
+        case ControlSurfaceType::RUDDER_LOWER: return "RUDDER_LOWER";
+        case ControlSurfaceType::SPOILER_LEFT: return "SPOILER_LEFT";
+        case ControlSurfaceType::SPOILER_RIGHT: return "SPOILER_RIGHT";
+        case ControlSurfaceType::ELEVON_LEFT: return "ELEVON_LEFT";
+        case ControlSurfaceType::ELEVON_RIGHT: return "ELEVON_RIGHT";
+        case ControlSurfaceType::FLAPERON_LEFT: return "FLAPERON_LEFT";
+        case ControlSurfaceType::FLAPERON_RIGHT: return "FLAPERON_RIGHT";
+        case ControlSurfaceType::CUSTOM: return "CUSTOM";
+        default: return "UNKNOWN";
+    }
+}
+
+ActuatorConfig createSurfaceActuatorConfig(ControlSurfaceType type) {
+    ActuatorConfig config;
+
+    switch (type) {
+        case ControlSurfaceType::ELEVATOR_LEFT:
+        case ControlSurfaceType::ELEVATOR_RIGHT:
+        case ControlSurfaceType::ELEVON_LEFT:
+        case ControlSurfaceType::ELEVON_RIGHT:
+            config.type = ActuatorType::ELEVATOR;
+            config.min_position = -25.0;
+            config.max_position = 25.0;
+            config.max_rate = 15.0;
+            break;
+
+        case ControlSurfaceType::AILERON_LEFT:
+        case ControlSurfaceType::AILERON_RIGHT:
+        case ControlSurfaceType::FLAPERON_LEFT:
+        case ControlSurfaceType::FLAPERON_RIGHT:
+            config.type = ActuatorType::AILERON;
+            config.min_position = -20.0;
+            config.max_position = 20.0;
+            config.max_rate = 20.0;
+            break;
+
+        case ControlSurfaceType::RUDDER_UPPER:
+        case ControlSurfaceType::RUDDER_LOWER:
+            config.type = ActuatorType::RUDDER;
+            config.min_position = -25.0;
+            config.max_position = 25.0;
+            config.max_rate = 15.0;
+            break;
+
+        case ControlSurfaceType::HORIZONTAL_STABILIZER:
+            config.type = ActuatorType::STABILIZER;
+            config.min_position = -10.0;
+            config.max_position = 10.0;
+            config.max_rate = 5.0;
+            break;
+
+        case ControlSurfaceType::SPOILER_LEFT:
+        case ControlSurfaceType::SPOILER_RIGHT:
+            config.type = ActuatorType::SPOILER;
+            config.min_position = 0.0;
+            config.max_position = 60.0;
+            config.max_rate = 30.0;
+            break;
+
+        default:
+            config.type = ActuatorType::CUSTOM;
+            config.min_position = -30.0;
+            config.max_position = 30.0;
+            config.max_rate = 15.0;
+            break;
+    }
+
+    config.bus_type = BusType::CAN_AEROSPACE;
+    config.update_rate_hz = 50.0;
+    config.feedback_rate_hz = 50.0;
+    config.deadband = 0.1;
+    config.position_tolerance = 0.5;
+    config.rate_tolerance = 1.0;
+    config.max_temperature_celsius = 85.0;
+    config.max_current_amps = 10.0;
+    return config;
+}
+
+const std::vector<ControlSurfaceType>& conventionalSurfaceTypes() {
+    static const std::vector<ControlSurfaceType> surfaces = {
+        ControlSurfaceType::ELEVATOR_LEFT,
+        ControlSurfaceType::ELEVATOR_RIGHT,
+        ControlSurfaceType::AILERON_LEFT,
+        ControlSurfaceType::AILERON_RIGHT,
+        ControlSurfaceType::RUDDER_UPPER
+    };
+    return surfaces;
+}
+
+std::shared_ptr<ActuatorInterface> makeSharedActuator(const ActuatorConfig& config) {
+    std::unique_ptr<ActuatorInterface> actuator =
+        ActuatorInterfaceFactory::createActuator(config);
+    if (!actuator) {
+        return nullptr;
+    }
+    return std::shared_ptr<ActuatorInterface>(std::move(actuator));
+}
+
+std::unique_ptr<ControlSurfaceActuatorManager> createPathConfiguration(
+    const std::string& primary_device,
+    const std::string& secondary_device,
+    bool redundant,
+    bool simulated) {
+    if (primary_device.empty() || (redundant && secondary_device.empty())) {
+        return nullptr;
+    }
+
+    auto manager = std::make_unique<ControlSurfaceActuatorManager>();
+    const auto& surfaces = conventionalSurfaceTypes();
+
+    for (size_t index = 0; index < surfaces.size(); ++index) {
+        const ControlSurfaceType surface = surfaces[index];
+        const uint32_t primary_channel = static_cast<uint32_t>(100 + index);
+
+        ActuatorConfig primary_config = createSurfaceActuatorConfig(surface);
+        primary_config.actuator_id =
+            (simulated ? "SIM_" : "FCC_") + surfaceIdentifier(surface) + "_PRIMARY";
+        primary_config.bus_device = primary_device;
+        primary_config.channel_number = primary_channel;
+        primary_config.redundant_channel = redundant;
+        primary_config.redundant_channel_num =
+            redundant ? static_cast<uint32_t>(200 + index) : 0;
+
+        auto primary = makeSharedActuator(primary_config);
+        if (!primary ||
+            manager->addActuator(surface, primary, redundant) != StatusCode::OK) {
+            return nullptr;
+        }
+
+        if (redundant) {
+            ActuatorConfig secondary_config = createSurfaceActuatorConfig(surface);
+            secondary_config.actuator_id =
+                "FCC_" + surfaceIdentifier(surface) + "_SECONDARY";
+            secondary_config.bus_device = secondary_device;
+            secondary_config.channel_number = static_cast<uint32_t>(200 + index);
+            secondary_config.redundant_channel = true;
+            secondary_config.redundant_channel_num = primary_channel;
+
+            auto secondary = makeSharedActuator(secondary_config);
+            if (!secondary ||
+                manager->addActuator(surface, secondary, true) != StatusCode::OK) {
+                return nullptr;
+            }
+        }
+    }
+
+    return manager;
+}
+
+} // namespace
 
 // Constructor
 ControlSurfaceActuatorManager::ControlSurfaceActuatorManager()
@@ -25,31 +189,65 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Initializing Control Surface Actuator Manager");
 
+    if (initialized_) {
+        return StatusCode::OK;
+    }
+
+    actuator_health_.clear();
+    last_health_check_times_.clear();
+    last_commanded_positions_.clear();
+    bool initialization_failed = false;
+    std::map<std::string, bool> configured_ids;
+
     // Initialize all configured actuators
     for (auto& [surface_type, actuators] : actuator_map_) {
-        for (auto& actuator : actuators) {
+        for (size_t actuator_index = 0; actuator_index < actuators.size(); ++actuator_index) {
+            auto& actuator = actuators[actuator_index];
             if (!actuator) {
                 AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                            "Null actuator found for surface: " + surfaceTypeToString(surface_type));
-                return StatusCode::ERROR_GENERAL;
+                initialization_failed = true;
+                continue;
             }
 
-            // Get actuator configuration
             ActuatorConfig config = getDefaultActuatorConfig(surface_type);
+            const ActuatorConfig configured_config = actuator->getConfig();
+            if (!configured_config.actuator_id.empty()) {
+                config = configured_config;
+            } else {
+                config.actuator_id = surfaceIdentifier(surface_type) + "_" +
+                                     std::to_string(actuator_index + 1);
+            }
+
+            const auto redundancy_it = actuator_redundancy_flags_.find(actuator.get());
+            if (redundancy_it != actuator_redundancy_flags_.end()) {
+                config.redundant_channel = config.redundant_channel || redundancy_it->second;
+            }
+
+            if (configured_ids.find(config.actuator_id) != configured_ids.end()) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                             "Duplicate actuator identifier: " + config.actuator_id);
+                initialization_failed = true;
+                continue;
+            }
+            configured_ids[config.actuator_id] = true;
 
             // Initialize the actuator
             StatusCode status = actuator->initialize(config);
             if (status != StatusCode::OK) {
                 AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                            "Failed to initialize actuator for surface: " + surfaceTypeToString(surface_type));
-                return status;
+                initialization_failed = true;
+                continue;
             }
 
             // Enable the actuator
             status = actuator->setEnabled(true);
             if (status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                              "Failed to enable actuator for surface: " + surfaceTypeToString(surface_type));
+                initialization_failed = true;
+                continue;
             }
 
             // Initialize health status
@@ -59,6 +257,20 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
 
         // Initialize last commanded position to neutral
         last_commanded_positions_[surface_type] = 0.0;
+    }
+
+    if (initialization_failed) {
+        for (auto& [surface_type, actuators] : actuator_map_) {
+            for (auto& actuator : actuators) {
+                if (actuator) {
+                    actuator->setEnabled(false);
+                }
+            }
+        }
+        actuator_health_.clear();
+        last_health_check_times_.clear();
+        last_commanded_positions_.clear();
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     // Reset metrics
@@ -85,7 +297,26 @@ StatusCode ControlSurfaceActuatorManager::addActuator(
         return StatusCode::INVALID_PARAMETER;
     }
 
+    if (initialized_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    for (const auto& [existing_surface, actuators] : actuator_map_) {
+        for (const auto& existing_actuator : actuators) {
+            if (existing_actuator.get() == actuator.get()) {
+                return StatusCode::ALREADY_EXISTS;
+            }
+
+            const std::string& existing_id = existing_actuator->getConfig().actuator_id;
+            const std::string& new_id = actuator->getConfig().actuator_id;
+            if (!existing_id.empty() && existing_id == new_id) {
+                return StatusCode::ALREADY_EXISTS;
+            }
+        }
+    }
+
     actuator_map_[surface_type].push_back(actuator);
+    actuator_redundancy_flags_[actuator.get()] = redundant;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Added actuator for surface: " + surfaceTypeToString(surface_type) +
@@ -114,12 +345,43 @@ StatusCode ControlSurfaceActuatorManager::removeActuator(
         return StatusCode::NOT_FOUND;
     }
 
+    for (auto erased_it = actuator_it; erased_it != actuators.end(); ++erased_it) {
+        actuator_redundancy_flags_.erase(erased_it->get());
+    }
     actuators.erase(actuator_it, actuators.end());
 
     // Remove from health map
     actuator_health_.erase(actuator_id);
+    last_health_check_times_.erase(actuator_id);
 
     return StatusCode::OK;
+}
+
+size_t ControlSurfaceActuatorManager::getConfiguredActuatorCount() const {
+    size_t count = 0;
+    for (const auto& [surface_type, actuators] : actuator_map_) {
+        (void)surface_type;
+        count += actuators.size();
+    }
+    return count;
+}
+
+std::vector<ControlSurfaceType>
+ControlSurfaceActuatorManager::getConfiguredSurfaces() const {
+    std::vector<ControlSurfaceType> surfaces;
+    surfaces.reserve(actuator_map_.size());
+    for (const auto& [surface_type, actuators] : actuator_map_) {
+        if (!actuators.empty()) {
+            surfaces.push_back(surface_type);
+        }
+    }
+    return surfaces;
+}
+
+bool ControlSurfaceActuatorManager::hasRedundantPath(
+    ControlSurfaceType surface_type) const {
+    const auto it = actuator_map_.find(surface_type);
+    return it != actuator_map_.end() && it->second.size() >= 2;
 }
 
 // Send commands to all actuators
@@ -156,10 +418,22 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
         {ControlSurfaceType::FLAPERON_RIGHT, deflections.flaperon_right}
     };
 
-    // Convert every surface command, including surfaces without hardware bindings.
-    // This preserves the command record and resolution metrics while clearly marking
-    // commands that could not be delivered to a physical actuator.
-    for (const auto& [surface_type, deflection] : deflection_map) {
+    std::vector<ControlSurfaceType> command_surfaces;
+    if (actuator_map_.empty()) {
+        for (const auto& [surface_type, deflection] : deflection_map) {
+            (void)deflection;
+            command_surfaces.push_back(surface_type);
+        }
+    } else {
+        command_surfaces = getConfiguredSurfaces();
+    }
+
+    size_t degraded_surface_count = 0;
+    for (const ControlSurfaceType surface_type : command_surfaces) {
+        const auto deflection_it = deflection_map.find(surface_type);
+        const Degrees deflection = deflection_it == deflection_map.end()
+            ? 0.0
+            : deflection_it->second;
         ActuatorCommand command = createActuatorCommand(surface_type, deflection);
         auto actuator_it = actuator_map_.find(surface_type);
 
@@ -172,30 +446,63 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
             ext_cmd.actuator_healthy = false;
             ext_cmd.fault_description = "No actuator configured";
             current_commands_.push_back(ext_cmd);
-            total_commands_sent_++;
             last_commanded_positions_[surface_type] = command.position;
+            if (!actuator_map_.empty()) {
+                any_command_failed = true;
+            }
             continue;
         }
 
+        bool delivered = false;
+        size_t failed_paths = 0;
         for (auto& actuator : actuator_it->second) {
-            StatusCode status = sendCommandToActuator(actuator, command, surface_type);
-
             ExtendedActuatorCommand ext_cmd;
             ext_cmd.command = command;
             ext_cmd.surface_type = surface_type;
-            ext_cmd.actuator_id = actuator->getConfig().actuator_id;
-            ext_cmd.command_valid = (status == StatusCode::OK);
-            ext_cmd.actuator_healthy = actuator->isEnabled() &&
-                                      (actuator_health_[ext_cmd.actuator_id] == ActuatorHealth::HEALTHY);
 
-            if (status != StatusCode::OK) {
-                ext_cmd.fault_description = "Command send failed";
-                any_command_failed = true;
-                failed_commands_++;
+            StatusCode status = StatusCode::ERROR_GENERAL;
+            if (actuator) {
+                const ActuatorConfig& config = actuator->getConfig();
+                ext_cmd.actuator_id = config.actuator_id;
+                ext_cmd.bus_device = config.bus_device;
+                ext_cmd.channel_number = config.channel_number;
+                ext_cmd.redundant_path = config.redundant_channel;
+                status = sendCommandToActuator(actuator, command, surface_type);
+            } else {
+                ext_cmd.actuator_id = "null_" + surfaceTypeToString(surface_type);
+                ext_cmd.fault_description = "Null actuator interface";
+            }
+
+            const auto health_it = actuator_health_.find(ext_cmd.actuator_id);
+            const bool healthy = health_it != actuator_health_.end() &&
+                                 health_it->second == ActuatorHealth::HEALTHY;
+            ext_cmd.command_valid = status == StatusCode::OK;
+            ext_cmd.actuator_healthy = status == StatusCode::OK &&
+                                      actuator && actuator->isEnabled() && healthy;
+
+            if (status == StatusCode::OK) {
+                delivered = true;
+            } else {
+                ext_cmd.command_valid = false;
+                if (ext_cmd.fault_description.empty()) {
+                    ext_cmd.fault_description = "Command send failed";
+                }
+                ++failed_paths;
+                ++failed_commands_;
+                if (health_it != actuator_health_.end() &&
+                    health_it->second == ActuatorHealth::HEALTHY) {
+                    actuator_health_[ext_cmd.actuator_id] = ActuatorHealth::DEGRADED;
+                }
             }
 
             current_commands_.push_back(ext_cmd);
-            total_commands_sent_++;
+            ++total_commands_sent_;
+        }
+
+        if (!delivered) {
+            any_command_failed = true;
+        } else if (failed_paths > 0) {
+            ++degraded_surface_count;
         }
 
         last_commanded_positions_[surface_type] = command.position;
@@ -207,6 +514,7 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
     timing_metrics_["last_command_time_ms"] = command_time_ms;
     timing_metrics_["total_commands_sent"] = static_cast<double>(total_commands_sent_);
     timing_metrics_["failed_commands"] = static_cast<double>(failed_commands_);
+    timing_metrics_["degraded_surface_count"] = static_cast<double>(degraded_surface_count);
 
     last_command_time_ = command_end;
 
@@ -266,9 +574,6 @@ ActuatorCommand ControlSurfaceActuatorManager::createActuatorCommand(
 
     ActuatorCommand command;
     command.timestamp = std::chrono::steady_clock::now();
-
-    // Get actuator config to determine position mapping
-    ActuatorConfig config = getDefaultActuatorConfig(surface_type);
 
     // PR-FCC-07: Quantize deflection angle to 0.1 degree resolution
     // This ensures all actuator commands maintain the minimum required resolution
@@ -383,18 +688,19 @@ AggregatedActuatorFeedback ControlSurfaceActuatorManager::consolidateFeedback(
     bool any_failed = false;
 
     for (const auto& actuator : actuators) {
+        if (!actuator) {
+            any_failed = true;
+            continue;
+        }
+
         ActuatorStatus status;
         StatusCode result = actuator->getStatus(status);
 
-        if (result == StatusCode::OK && status.position_valid) {
+        if (result == StatusCode::OK && status.position_valid &&
+            status.health == ActuatorHealth::HEALTHY) {
             positions.push_back(status.actual_position);
             rates.push_back(status.actual_rate);
-
-            if (status.health == ActuatorHealth::HEALTHY) {
-                feedback.num_healthy_actuators++;
-            } else {
-                any_failed = true;
-            }
+            feedback.num_healthy_actuators++;
         } else {
             any_failed = true;
         }
@@ -454,6 +760,12 @@ StatusCode ControlSurfaceActuatorManager::performSelfTest() {
 
     for (auto& [surface_type, actuators] : actuator_map_) {
         for (auto& actuator : actuators) {
+            if (!actuator) {
+                all_passed = false;
+                ++actuator_failures_;
+                continue;
+            }
+
             StatusCode status = actuator->performSelfTest();
 
             if (status != StatusCode::OK) {
@@ -477,15 +789,27 @@ bool ControlSurfaceActuatorManager::checkActuatorHealth(std::shared_ptr<Actuator
         return false;
     }
 
+    const std::string actuator_id = actuator->getConfig().actuator_id;
+    const auto now = std::chrono::steady_clock::now();
+    const auto last_check_it = last_health_check_times_.find(actuator_id);
+    const auto health_it = actuator_health_.find(actuator_id);
+    if (last_check_it != last_health_check_times_.end() &&
+        health_it != actuator_health_.end() &&
+        health_it->second == ActuatorHealth::HEALTHY &&
+        now - last_check_it->second < kActuatorHealthCheckPeriod) {
+        return true;
+    }
+
     ActuatorStatus status;
     StatusCode result = actuator->getStatus(status);
+    last_health_check_times_[actuator_id] = now;
 
     if (result != StatusCode::OK) {
+        actuator_health_[actuator_id] = ActuatorHealth::FAILED;
         return false;
     }
 
     // Update health status
-    const std::string& actuator_id = actuator->getConfig().actuator_id;
     actuator_health_[actuator_id] = status.health;
 
     return (status.health == ActuatorHealth::HEALTHY);
@@ -499,8 +823,15 @@ StatusCode ControlSurfaceActuatorManager::setActuatorEnabled(
     // Find the actuator
     for (auto& [surface_type, actuators] : actuator_map_) {
         for (auto& actuator : actuators) {
-            if (actuator->getConfig().actuator_id == actuator_id) {
-                return actuator->setEnabled(enable);
+            if (actuator && actuator->getConfig().actuator_id == actuator_id) {
+                const StatusCode status = actuator->setEnabled(enable);
+                if (status == StatusCode::OK) {
+                    actuator_health_[actuator_id] = enable
+                        ? ActuatorHealth::HEALTHY
+                        : ActuatorHealth::DEGRADED;
+                    last_health_check_times_.erase(actuator_id);
+                }
+                return status;
             }
         }
     }
@@ -630,9 +961,16 @@ StatusCode ControlSurfaceActuatorManager::emergencyShutdown() {
 
     for (auto& [surface_type, actuators] : actuator_map_) {
         for (auto& actuator : actuators) {
+            if (!actuator) {
+                all_disabled = false;
+                continue;
+            }
+
             StatusCode status = actuator->setEnabled(false);
             if (status != StatusCode::OK) {
                 all_disabled = false;
+            } else {
+                actuator_health_[actuator->getConfig().actuator_id] = ActuatorHealth::DEGRADED;
             }
         }
     }
@@ -663,82 +1001,20 @@ std::string ControlSurfaceActuatorManager::surfaceTypeToString(ControlSurfaceTyp
 
 // Get default actuator config
 ActuatorConfig ControlSurfaceActuatorManager::getDefaultActuatorConfig(ControlSurfaceType type) const {
-    ActuatorConfig config;
-
-    // Set type based on surface
-    switch (type) {
-        case ControlSurfaceType::ELEVATOR_LEFT:
-        case ControlSurfaceType::ELEVATOR_RIGHT:
-        case ControlSurfaceType::ELEVON_LEFT:
-        case ControlSurfaceType::ELEVON_RIGHT:
-            config.type = ActuatorType::ELEVATOR;
-            config.min_position = -25.0;
-            config.max_position = 25.0;
-            config.max_rate = 15.0;
-            break;
-
-        case ControlSurfaceType::AILERON_LEFT:
-        case ControlSurfaceType::AILERON_RIGHT:
-        case ControlSurfaceType::FLAPERON_LEFT:
-        case ControlSurfaceType::FLAPERON_RIGHT:
-            config.type = ActuatorType::AILERON;
-            config.min_position = -20.0;
-            config.max_position = 20.0;
-            config.max_rate = 20.0;
-            break;
-
-        case ControlSurfaceType::RUDDER_UPPER:
-        case ControlSurfaceType::RUDDER_LOWER:
-            config.type = ActuatorType::RUDDER;
-            config.min_position = -25.0;
-            config.max_position = 25.0;
-            config.max_rate = 15.0;
-            break;
-
-        case ControlSurfaceType::HORIZONTAL_STABILIZER:
-            config.type = ActuatorType::STABILIZER;
-            config.min_position = -10.0;
-            config.max_position = 10.0;
-            config.max_rate = 5.0;
-            break;
-
-        case ControlSurfaceType::SPOILER_LEFT:
-        case ControlSurfaceType::SPOILER_RIGHT:
-            config.type = ActuatorType::SPOILER;
-            config.min_position = 0.0;
-            config.max_position = 60.0;
-            config.max_rate = 30.0;
-            break;
-
-        default:
-            config.type = ActuatorType::CUSTOM;
-            config.min_position = -30.0;
-            config.max_position = 30.0;
-            config.max_rate = 15.0;
-            break;
-    }
-
-    // Common settings
-    config.bus_type = BusType::CAN_AEROSPACE;
-    config.update_rate_hz = 50.0;
-    config.feedback_rate_hz = 50.0;
-    config.deadband = 0.1;
-    config.position_tolerance = 0.5;
-    config.rate_tolerance = 1.0;
-    config.max_temperature_celsius = 85.0;
-    config.max_current_amps = 10.0;
-
-    return config;
+    return createSurfaceActuatorConfig(type);
 }
 
 // Factory method - simulated configuration
 std::unique_ptr<ControlSurfaceActuatorManager>
 ControlSurfaceActuatorManagerFactory::createSimulatedConfiguration() {
 
-    auto manager = std::make_unique<ControlSurfaceActuatorManager>();
-
-    // Note: In a real implementation, we would create simulated actuator instances here
-    // For now, this is a placeholder that would be implemented with actual SimulatedActuator classes
+    auto manager = createPathConfiguration(
+        "SIMULATED_CONTROL_SURFACE_BUS", "", false, true);
+    if (!manager) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to create simulated control surface actuator configuration");
+        return nullptr;
+    }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Created simulated actuator manager configuration");
@@ -751,13 +1027,15 @@ std::unique_ptr<ControlSurfaceActuatorManager>
 ControlSurfaceActuatorManagerFactory::createCANFDConfiguration(
     const std::string& can_device) {
 
-    auto manager = std::make_unique<ControlSurfaceActuatorManager>();
-
-    // Note: In a real implementation, we would create CAN-FD actuator instances here
-    // connected to the specified CAN device
+    auto manager = createPathConfiguration(can_device, "", false, false);
+    if (!manager) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to create CAN actuator manager configuration");
+        return nullptr;
+    }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                "Created CAN-FD actuator manager configuration on device: " + can_device);
+                "Created CAN actuator manager configuration on device: " + can_device);
 
     return manager;
 }
@@ -768,14 +1046,17 @@ ControlSurfaceActuatorManagerFactory::createRedundantConfiguration(
     const std::string& primary_device,
     const std::string& redundant_device) {
 
-    auto manager = std::make_unique<ControlSurfaceActuatorManager>();
-
-    // Note: In a real implementation, we would create redundant actuator pairs here
-    // with one on each device for each control surface
+    auto manager = createPathConfiguration(
+        primary_device, redundant_device, true, false);
+    if (!manager) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to create redundant control surface actuator configuration");
+        return nullptr;
+    }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                "Created redundant actuator manager configuration - Primary: " + primary_device +
-                ", Redundant: " + redundant_device);
+                "Created redundant actuator manager configuration. Primary: " + primary_device +
+                ", Secondary: " + redundant_device);
 
     return manager;
 }

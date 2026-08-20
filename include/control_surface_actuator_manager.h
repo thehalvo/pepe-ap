@@ -27,6 +27,9 @@ struct ExtendedActuatorCommand {
     ActuatorCommand command;
     ControlSurfaceType surface_type;
     std::string actuator_id;
+    std::string bus_device;
+    uint32_t channel_number = 0;
+    bool redundant_path = false;
     bool command_valid = true;
     bool actuator_healthy = true;
     std::string fault_description;
@@ -130,6 +133,25 @@ public:
      */
     StatusCode removeActuator(ControlSurfaceType surface_type,
                              const std::string& actuator_id);
+
+    /**
+     * @brief Get the number of configured actuator paths
+     * @return Number of actuator interfaces registered with the manager
+     */
+    size_t getConfiguredActuatorCount() const;
+
+    /**
+     * @brief Get the configured control surfaces
+     * @return Surface types with at least one actuator path
+     */
+    std::vector<ControlSurfaceType> getConfiguredSurfaces() const;
+
+    /**
+     * @brief Check whether a surface has independent actuator paths
+     * @param surface_type Control surface type
+     * @return true when at least two actuator paths are configured
+     */
+    bool hasRedundantPath(ControlSurfaceType surface_type) const;
 
     /**
      * @brief Send deflection commands to all actuators
@@ -306,6 +328,12 @@ private:
 
     // Actuator health tracking
     std::map<std::string, ActuatorHealth> actuator_health_;
+
+    // Last health poll for each actuator path
+    std::map<std::string, TimePoint> last_health_check_times_;
+
+    // Registration metadata used to preserve path redundancy during initialization
+    std::map<const ActuatorInterface*, bool> actuator_redundancy_flags_;
 
     // Timing metrics
     mutable std::map<std::string, double> timing_metrics_;

@@ -125,6 +125,16 @@ target_link_libraries(actuator_command_resolution_test PRIVATE
     autopilot_system
 )
 
+add_executable(active_actuator_configuration_test
+    active_actuator_configuration_test.cpp
+)
+target_link_libraries(active_actuator_configuration_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+    autopilot_system
+)
+
 # Control surface deflection tests
 add_executable(control_surface_deflection_test
     control_surface_deflection_test.cpp
@@ -264,6 +274,7 @@ add_test(NAME fcc_watchdog_monitor_test COMMAND fcc_watchdog_monitor_test)
 add_test(NAME fcc_safe_state_test COMMAND fcc_safe_state_test)
 add_test(NAME arinc653_fcc_safe_state_test COMMAND arinc653_fcc_safe_state_test)
 add_test(NAME actuator_command_resolution_test COMMAND actuator_command_resolution_test)
+add_test(NAME active_actuator_configuration_test COMMAND active_actuator_configuration_test)
 add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection_test)
 add_test(NAME fcc_protection_actuator_path_test COMMAND fcc_protection_actuator_path_test)
 add_test(NAME fcc_pilot_input_integration_test COMMAND fcc_pilot_input_integration_test)
