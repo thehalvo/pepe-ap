@@ -418,7 +418,14 @@ int main(int argc, char** argv) {
     // sensor data, control commands, etc. For this example, we'll just
     // simulate a few updates and then exit.
     
-    constexpr double loop_period_seconds = 0.02;
+    constexpr double application_integration_rate_hz = 3.3;
+    const auto application_integration_period =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(1.0 / application_integration_rate_hz));
+    const double loop_period_seconds =
+        std::chrono::duration<double>(application_integration_period).count();
+    auto next_integration_time = std::chrono::steady_clock::now();
+
     for (int i = 0; i < 20; ++i) {
         std::cout << "\nUpdate cycle " << (i + 1) << ":" << std::endl;
         
@@ -540,7 +547,12 @@ int main(int argc, char** argv) {
             std::cout << "  Throttle: " << commands.throttle << std::endl;
         }
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        next_integration_time += application_integration_period;
+        const auto now = std::chrono::steady_clock::now();
+        if (next_integration_time <= now) {
+            next_integration_time = now + application_integration_period;
+        }
+        std::this_thread::sleep_until(next_integration_time);
     }
 
     simulation_source_running.store(false);

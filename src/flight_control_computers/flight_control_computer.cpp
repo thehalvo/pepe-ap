@@ -55,6 +55,7 @@ static constexpr Degrees HEADING_ACCURACY_REQUIREMENT = 2.0;  // ±2°
 static constexpr Milliseconds LOOP_DELAY_REQUIREMENT = 40.0;  // 40ms max
 static constexpr double CPU_UTILIZATION_THRESHOLD = 70.0;    // 70% max
 static constexpr double HEADING_ERROR_FILTER_ALPHA = 0.5;
+static constexpr Milliseconds APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS = 500.0;
 
 // Constructor
 FlightControlComputer::FlightControlComputer(Hertz update_rate)
@@ -910,8 +911,11 @@ void FlightControlComputer::controlLoop() {
                     auto pilot_input_age = duration_cast<milliseconds>(
                         now - pilot_input_state_.last_input_time).count();
 
+                    const auto input_age_limit_ms = static_cast<long>(std::max(
+                        cycle_time_ms_ * 2.0,
+                        APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS));
                     use_pilot_inputs = pilot_input_state_.inputs_valid &&
-                        pilot_input_age < static_cast<long>(cycle_time_ms_ * 2);
+                        pilot_input_age < input_age_limit_ms;
 
                     if (use_pilot_inputs) {
                         // Integrate pilot inputs with autopilot commands (lock already held)
@@ -3103,7 +3107,9 @@ bool FlightControlComputer::validatePilotInputTiming() const {
     auto input_age = std::chrono::duration<double, std::milli>(
         now - pilot_input_state_.last_input_time).count();
 
-    const double MAX_INPUT_AGE_MS = cycle_time_ms_ * 2.0;  // Allow 2 cycles
+    const double MAX_INPUT_AGE_MS = std::max(
+        cycle_time_ms_ * 2.0,
+        APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS);
 
     return input_age <= MAX_INPUT_AGE_MS && pilot_input_state_.timing_compliant;
 }

@@ -23,6 +23,7 @@
 #include "aircraft_configuration.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
+#include <atomic>
 #include <memory>
 #include <chrono>
 #include <thread>
@@ -140,6 +141,50 @@ TEST_F(FCCPilotInputIntegrationTest, SetAutopilotCommands_BasicFunctionality) {
     EXPECT_EQ(status, StatusCode::OK);
 
     EXPECT_EQ(fcc_->getMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop) {
+    const SensorData sensor_data = createValidSensorData();
+    ASSERT_EQ(fcc_->updateSensorData(sensor_data), StatusCode::OK);
+
+    const ControlCommands pilot_inputs = createPilotInputs(-0.25, 0.12, 0.04, 0.72);
+    ASSERT_EQ(fcc_->setPilotInputs(pilot_inputs), StatusCode::OK);
+    ASSERT_EQ(fcc_->setAutopilotCommands(
+                  createAutopilotCommands(0.0, 0.0, 0.0, 0.0),
+                  AutopilotMode::NONE),
+              StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::PILOT_ONLY),
+              StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+
+    std::atomic<bool> sensor_feed_active{true};
+    std::atomic<bool> sensor_feed_failed{false};
+    std::thread sensor_feed([this, sensor_data, &sensor_feed_active, &sensor_feed_failed]() {
+        while (sensor_feed_active.load(std::memory_order_acquire)) {
+            SensorData current_sensor_data = sensor_data;
+            current_sensor_data.timestamp = TimePoint();
+            if (fcc_->updateSensorData(current_sensor_data) != StatusCode::OK) {
+                sensor_feed_failed.store(true, std::memory_order_release);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const ControlCommands first_output = fcc_->getControlCommands();
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    const ControlCommands held_output = fcc_->getControlCommands();
+
+    EXPECT_NEAR(first_output.elevator, pilot_inputs.elevator, 1e-6);
+    EXPECT_NEAR(first_output.aileron, pilot_inputs.aileron, 1e-6);
+    EXPECT_NEAR(held_output.elevator, pilot_inputs.elevator, 1e-6);
+    EXPECT_NEAR(held_output.aileron, pilot_inputs.aileron, 1e-6);
+
+    sensor_feed_active.store(false, std::memory_order_release);
+    sensor_feed.join();
+    EXPECT_FALSE(sensor_feed_failed.load(std::memory_order_acquire));
 }
 
 // =============================================================================
