@@ -740,6 +740,7 @@ private:
      * @return Arbitrated control commands for output
      */
     ControlCommands arbitrateCommands(
+        const ControlCommands& base_commands,
         const std::vector<CoordinationRequest>& requests,
         const AircraftState& state);
 

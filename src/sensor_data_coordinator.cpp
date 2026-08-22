@@ -9,7 +9,7 @@
 namespace ap {
 
 // SensorDataCoordinator Implementation
-SensorDataCoordinator::SensorDataCoordinator(std::shared_ptr<SensorFusionManager> fusion_mgr)
+SensorDataCoordinator::SensorDataCoordinator(std::shared_ptr<DataFusionManager> fusion_mgr)
     : fusion_mgr_(fusion_mgr) {}
 
 CoordinationResult SensorDataCoordinator::processCoordinationRequest(const CoordinationRequest& request) {
@@ -32,10 +32,10 @@ std::map<std::string, double> SensorDataCoordinator::getCoordinationState() cons
     std::map<std::string, double> state;
 
     if (fusion_mgr_) {
-        auto fusion_state = fusion_mgr_->getFusionState();
-        state["sensor_sources_active"] = static_cast<double>(fusion_state.active_sources);
-        state["fusion_confidence"] = fusion_state.overall_confidence;
-        state["sensor_failures"] = static_cast<double>(fusion_state.failed_sensors);
+        state["sensor_sources_active"] =
+            static_cast<double>(fusion_mgr_->getValidFilterCount());
+        state["fusion_confidence"] = fusion_mgr_->isValid() ? 1.0 : 0.0;
+        state["sensor_failures"] = fusion_mgr_->isValid() ? 0.0 : 1.0;
     }
 
     return state;
@@ -45,7 +45,14 @@ std::map<std::string, double> SensorDataCoordinator::getCoordinationState() cons
 SensorDataCoordinationModule::SensorDataCoordinationModule(
     std::shared_ptr<CrossSystemCoordinationFramework> framework,
     const Configuration& config)
+    : SensorDataCoordinationModule(framework, nullptr, config) {}
+
+SensorDataCoordinationModule::SensorDataCoordinationModule(
+    std::shared_ptr<CrossSystemCoordinationFramework> framework,
+    std::shared_ptr<DataFusionManager> fusion_mgr,
+    const Configuration& config)
     : framework_(framework)
+    , fusion_mgr_(std::move(fusion_mgr))
     , config_(config) {
 
     metrics_ = {};
@@ -61,7 +68,11 @@ StatusCode SensorDataCoordinationModule::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Create and register sensor coordinator
-    sensor_coordinator_ = std::make_unique<SensorDataCoordinator>(nullptr);
+    if (!framework_) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+
+    sensor_coordinator_ = std::make_shared<SensorDataCoordinator>(fusion_mgr_);
 
     auto status = framework_->registerSystem(sensor_coordinator_);
     if (status != StatusCode::SUCCESS) {
@@ -725,6 +736,15 @@ std::unique_ptr<SensorDataCoordinationModule> createSensorCoordinator(
     const SensorDataCoordinationModule::Configuration& config) {
 
     return std::make_unique<SensorDataCoordinationModule>(framework, config);
+}
+
+std::unique_ptr<SensorDataCoordinationModule> createSensorCoordinator(
+    std::shared_ptr<CrossSystemCoordinationFramework> framework,
+    std::shared_ptr<DataFusionManager> fusion_mgr,
+    const SensorDataCoordinationModule::Configuration& config) {
+
+    return std::make_unique<SensorDataCoordinationModule>(
+        framework, std::move(fusion_mgr), config);
 }
 
 SensorDataCoordinationModule::Configuration createDefaultSensorConfiguration() {

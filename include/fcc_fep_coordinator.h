@@ -124,7 +124,12 @@ public:
         std::shared_ptr<FlightControlComputer> fcc,
         std::shared_ptr<FlightEnvelopeProtection> fep,
         std::shared_ptr<CrossSystemCoordinationFramework> framework,
-        const Configuration& config = Configuration{});
+        const Configuration& config);
+
+    FCCFEPCoordinationModule(
+        std::shared_ptr<FlightControlComputer> fcc,
+        std::shared_ptr<FlightEnvelopeProtection> fep,
+        std::shared_ptr<CrossSystemCoordinationFramework> framework);
 
     /**
      * @brief Initialize the coordination module
@@ -196,9 +201,7 @@ private:
      * @param state Current aircraft state
      * @param fep_status FEP protection status
      */
-    void updateAuthorityAllocation(
-        const AircraftState& state,
-        const ProtectionStatus& fep_status);
+    void updateAuthorityAllocation(const ProtectionStatus& fep_status);
 
     /**
      * @brief Apply smooth transitions
@@ -229,8 +232,8 @@ private:
     std::shared_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<CrossSystemCoordinationFramework> framework_;
-    std::unique_ptr<FCCCoordinator> fcc_coordinator_;
-    std::unique_ptr<FEPCoordinator> fep_coordinator_;
+    std::shared_ptr<FCCCoordinator> fcc_coordinator_;
+    std::shared_ptr<FEPCoordinator> fep_coordinator_;
 
     // Configuration
     Configuration config_;
@@ -262,8 +265,12 @@ std::unique_ptr<FCCFEPCoordinationModule> createFCCFEPCoordinator(
     std::shared_ptr<FlightControlComputer> fcc,
     std::shared_ptr<FlightEnvelopeProtection> fep,
     std::shared_ptr<CrossSystemCoordinationFramework> framework,
-    const FCCFEPCoordinationModule::Configuration& config =
-        FCCFEPCoordinationModule::Configuration{});
+    const FCCFEPCoordinationModule::Configuration& config);
+
+std::unique_ptr<FCCFEPCoordinationModule> createFCCFEPCoordinator(
+    std::shared_ptr<FlightControlComputer> fcc,
+    std::shared_ptr<FlightEnvelopeProtection> fep,
+    std::shared_ptr<CrossSystemCoordinationFramework> framework);
 
 } // namespace ap
 

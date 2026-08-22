@@ -6,7 +6,7 @@
 namespace ap {
 
 // AFDCoordinator Implementation
-AFDCoordinator::AFDCoordinator(std::shared_ptr<AutopilotFlightDirectorModeManager> afd)
+AFDCoordinator::AFDCoordinator(std::shared_ptr<AutopilotFlightDirector> afd)
     : afd_(afd) {}
 
 CoordinationPriority AFDCoordinator::getCurrentPriority() const {
@@ -50,9 +50,9 @@ std::map<std::string, double> AFDCoordinator::getCoordinationState() const {
     std::map<std::string, double> state;
 
     // Get AFD state
-    state["afd_engaged"] = afd_->isAutopilotEngaged() ? 1.0 : 0.0;
+    state["afd_engaged"] = afd_->getCurrentState().engaged ? 1.0 : 0.0;
     state["afd_mode"] = static_cast<double>(afd_->getCurrentMode());
-    state["afd_transitioning"] = afd_->isModeTransitionInProgress() ? 1.0 : 0.0;
+    state["afd_transitioning"] = afd_->isGracefulTransitionInProgress() ? 1.0 : 0.0;
 
     return state;
 }
@@ -73,12 +73,13 @@ SPSCoordinator::SPSCoordinator(std::shared_ptr<StallProtectionSystem> sps)
 CoordinationPriority SPSCoordinator::getCurrentPriority() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
 
-    auto sps_state = sps_->getCurrentState();
+    auto sps_state = sps_->getState();
 
     switch (sps_state) {
-        case StallProtectionState::STICK_PUSHER_ACTIVE:
+        case StallProtectionState::STALL_PROTECTION:
+        case StallProtectionState::STALLED:
             return CoordinationPriority::CRITICAL_SAFETY;
-        case StallProtectionState::STICK_SHAKER_ACTIVE:
+        case StallProtectionState::STALL_WARNING:
         case StallProtectionState::APPROACHING_STALL:
             return CoordinationPriority::STALL_PROTECTION;
         default:
@@ -106,27 +107,27 @@ std::map<std::string, double> SPSCoordinator::getCoordinationState() const {
 
     std::map<std::string, double> state;
 
-    auto sps_state = sps_->getCurrentState();
+    auto sps_state = sps_->getState();
     state["sps_state"] = static_cast<double>(sps_state);
     state["sps_active"] = (sps_state != StallProtectionState::NORMAL) ? 1.0 : 0.0;
 
-    auto metrics = sps_->getStallMargin();
-    state["stall_margin_knots"] = metrics.speed_margin_knots;
-    state["stall_margin_aoa"] = metrics.aoa_margin_deg;
+    state["stall_margin_knots"] = sps_->getAoAMargin();
+    state["stall_margin_aoa"] = sps_->getAoAMargin();
 
     return state;
 }
 
 bool SPSCoordinator::canYieldAuthority(const std::string& to_system, double percentage) const {
-    auto sps_state = sps_->getCurrentState();
+    auto sps_state = sps_->getState();
 
     // Never yield during stick pusher
-    if (sps_state == StallProtectionState::STICK_PUSHER_ACTIVE) {
+    if (sps_state == StallProtectionState::STALL_PROTECTION ||
+        sps_state == StallProtectionState::STALLED) {
         return false;
     }
 
     // Limited yield during shaker
-    if (sps_state == StallProtectionState::STICK_SHAKER_ACTIVE) {
+    if (sps_state == StallProtectionState::STALL_WARNING) {
         return to_system == "FEP" && percentage <= 0.2;
     }
 
@@ -136,7 +137,7 @@ bool SPSCoordinator::canYieldAuthority(const std::string& to_system, double perc
 
 // AFDSPSCoordinationModule Implementation
 AFDSPSCoordinationModule::AFDSPSCoordinationModule(
-    std::shared_ptr<AutopilotFlightDirectorModeManager> afd,
+    std::shared_ptr<AutopilotFlightDirector> afd,
     std::shared_ptr<StallProtectionSystem> sps,
     std::shared_ptr<CrossSystemCoordinationFramework> framework,
     const Configuration& config)
@@ -154,12 +155,22 @@ AFDSPSCoordinationModule::AFDSPSCoordinationModule(
     degradation_strategies_ = createDefaultDegradationStrategies();
 }
 
+AFDSPSCoordinationModule::AFDSPSCoordinationModule(
+    std::shared_ptr<AutopilotFlightDirector> afd,
+    std::shared_ptr<StallProtectionSystem> sps,
+    std::shared_ptr<CrossSystemCoordinationFramework> framework)
+    : AFDSPSCoordinationModule(afd, sps, framework, Configuration{}) {}
+
 StatusCode AFDSPSCoordinationModule::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (!afd_ || !sps_ || !framework_) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+
     // Create and register coordinators
-    afd_coordinator_ = std::make_unique<AFDCoordinator>(afd_);
-    sps_coordinator_ = std::make_unique<SPSCoordinator>(sps_);
+    afd_coordinator_ = std::make_shared<AFDCoordinator>(afd_);
+    sps_coordinator_ = std::make_shared<SPSCoordinator>(sps_);
 
     auto status = framework_->registerSystem(afd_coordinator_);
     if (status != StatusCode::SUCCESS) {
@@ -185,11 +196,15 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
         return StatusCode::SUCCESS;
     }
 
+    if (!afd_ || !sps_ || !framework_) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+
     auto start_time = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Get current states
-    auto sps_state = sps_->getCurrentState();
+    auto sps_state = sps_->getState();
     auto current_mode = afd_->getCurrentMode();
 
     // Update coordination state
@@ -204,7 +219,8 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
 
     // Handle stick pusher activation
     if (config_.enable_pusher_disengagement &&
-        sps_state == StallProtectionState::STICK_PUSHER_ACTIVE) {
+        (sps_state == StallProtectionState::STALL_PROTECTION ||
+         sps_state == StallProtectionState::STALLED)) {
 
         auto status = handleStickPusherActivation(state);
         if (status != StatusCode::SUCCESS) {
@@ -232,11 +248,12 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
     // Update authority allocation
     if (current_state_.stall_protection_active) {
         switch (sps_state) {
-            case StallProtectionState::STICK_PUSHER_ACTIVE:
+            case StallProtectionState::STALL_PROTECTION:
+            case StallProtectionState::STALLED:
                 current_state_.sps_command_authority = 0.9;
                 current_state_.afd_command_authority = 0.1;
                 break;
-            case StallProtectionState::STICK_SHAKER_ACTIVE:
+            case StallProtectionState::STALL_WARNING:
                 current_state_.sps_command_authority = 0.7;
                 current_state_.afd_command_authority = 0.3;
                 break;
@@ -251,8 +268,8 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
     } else {
         // Check for recovery
         if (current_state_.mode_degradation_active) {
-            auto margin = sps_->getStallMargin();
-            if (margin.speed_margin_knots > config_.recovery_margin) {
+            const double margin = sps_->getAoAMargin();
+            if (margin > config_.recovery_margin) {
                 // Can recover from degradation
                 current_state_.mode_degradation_active = false;
                 current_state_.coordination_actions.push_back("Mode recovery allowed");
@@ -262,14 +279,6 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
         current_state_.sps_command_authority = 0.0;
         current_state_.afd_command_authority = 1.0;
     }
-
-    // Notify framework of coordination state
-    CoordinationRequest coord_request;
-    coord_request.requesting_system = "AFD-SPS";
-    coord_request.event_type = current_state_.stall_protection_active ?
-        CoordinationEventType::PROTECTION_ACTIVATION :
-        CoordinationEventType::COMMAND_ARBITRATION;
-    coord_request.priority = sps_coordinator_->getCurrentPriority();
 
     // Update metrics
     updateMetrics(current_state_);
@@ -295,7 +304,7 @@ bool AFDSPSCoordinationModule::isModeDegradationActive() const {
 AutopilotMode AFDSPSCoordinationModule::getRecommendedMode(const AircraftState& state) const {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    auto sps_state = sps_->getCurrentState();
+    auto sps_state = sps_->getState();
     auto current_mode = afd_->getCurrentMode();
 
     // If stall protection active, recommend safer modes
@@ -393,19 +402,18 @@ bool AFDSPSCoordinationModule::shouldDegradeMode(
         return false;
     }
 
-    // Check stall margin
-    auto margin = sps_->getStallMargin();
+    const double margin = sps_->getAoAMargin();
 
     // Immediate degradation for active protection
-    if (sps_state == StallProtectionState::STICK_SHAKER_ACTIVE ||
-        sps_state == StallProtectionState::STICK_PUSHER_ACTIVE) {
+    if (sps_state == StallProtectionState::STALL_WARNING ||
+        sps_state == StallProtectionState::STALL_PROTECTION ||
+        sps_state == StallProtectionState::STALLED) {
         return true;
     }
 
     // Predictive degradation based on margin
     if (config_.enable_predictive_degradation) {
-        if (margin.speed_margin_knots < config_.stall_margin_for_degradation &&
-            margin.trend == StallTrend::WORSENING) {
+        if (margin < config_.stall_margin_for_degradation) {
             return true;
         }
     }
@@ -464,7 +472,7 @@ StatusCode AFDSPSCoordinationModule::handleStickPusherActivation(const AircraftS
         // Notify framework
         framework_->notifyModeTransition(
             current_state_.current_mode,
-            AutopilotMode::MANUAL,
+            AutopilotMode::NONE,
             "SPS");
     }
 
@@ -477,9 +485,9 @@ bool AFDSPSCoordinationModule::validateModeTransition(
     const AircraftState& state) {
 
     // Don't allow complex modes near stall
-    auto margin = sps_->getStallMargin();
+    const double margin = sps_->getAoAMargin();
 
-    if (margin.speed_margin_knots < 10.0) {
+    if (margin < 10.0) {
         // Near stall - only allow simple modes
         if (to_mode == AutopilotMode::VNAV ||
             to_mode == AutopilotMode::APPROACH ||
@@ -504,7 +512,15 @@ bool AFDSPSCoordinationModule::detectPilotOverride(const AircraftState& state) {
     // In real implementation would check control forces
 
     static bool was_engaged = false;
-    bool is_engaged = afd_->isAutopilotEngaged();
+    const bool is_engaged = afd_->getCurrentState().engaged;
+
+    if (afd_->isPilotOverrideActive()) {
+        if (was_engaged) {
+            metrics_.pilot_overrides++;
+        }
+        was_engaged = is_engaged;
+        return true;
+    }
 
     if (was_engaged && !is_engaged && current_state_.stall_protection_active) {
         // Autopilot disengaged during stall protection
@@ -551,7 +567,10 @@ const ModeDegradationStrategy* AFDSPSCoordinationModule::getDegradationStrategy(
     StallProtectionState sps_state) const {
 
     for (const auto& strategy : degradation_strategies_) {
-        if (strategy.from_mode == current_mode &&
+        if ((strategy.from_mode == current_mode ||
+             (strategy.to_mode == AutopilotMode::NONE &&
+              (sps_state == StallProtectionState::STALL_PROTECTION ||
+               sps_state == StallProtectionState::STALLED))) &&
             (strategy.trigger_state == sps_state ||
              strategy.trigger_state == StallProtectionState::NORMAL)) { // Wildcard
             return &strategy;
@@ -563,12 +582,19 @@ const ModeDegradationStrategy* AFDSPSCoordinationModule::getDegradationStrategy(
 
 // Factory function
 std::unique_ptr<AFDSPSCoordinationModule> createAFDSPSCoordinator(
-    std::shared_ptr<AutopilotFlightDirectorModeManager> afd,
+    std::shared_ptr<AutopilotFlightDirector> afd,
     std::shared_ptr<StallProtectionSystem> sps,
     std::shared_ptr<CrossSystemCoordinationFramework> framework,
     const AFDSPSCoordinationModule::Configuration& config) {
 
     return std::make_unique<AFDSPSCoordinationModule>(afd, sps, framework, config);
+}
+
+std::unique_ptr<AFDSPSCoordinationModule> createAFDSPSCoordinator(
+    std::shared_ptr<AutopilotFlightDirector> afd,
+    std::shared_ptr<StallProtectionSystem> sps,
+    std::shared_ptr<CrossSystemCoordinationFramework> framework) {
+    return std::make_unique<AFDSPSCoordinationModule>(afd, sps, framework);
 }
 
 // Create default degradation strategies
@@ -589,7 +615,7 @@ std::vector<ModeDegradationStrategy> createDefaultDegradationStrategies() {
     strategies.push_back({
         AutopilotMode::APPROACH,
         AutopilotMode::VERTICAL_SPEED,
-        StallProtectionState::STICK_SHAKER_ACTIVE,
+        StallProtectionState::STALL_WARNING,
         "Approach mode unsafe during stall warning",
         true,
         std::chrono::milliseconds(1000)
@@ -608,8 +634,8 @@ std::vector<ModeDegradationStrategy> createDefaultDegradationStrategies() {
     // Any mode to manual during pusher
     strategies.push_back({
         AutopilotMode::ALTITUDE_HOLD, // Will match any mode in implementation
-        AutopilotMode::MANUAL,
-        StallProtectionState::STICK_PUSHER_ACTIVE,
+        AutopilotMode::NONE,
+        StallProtectionState::STALL_PROTECTION,
         "Stick pusher requires manual control",
         true,
         std::chrono::milliseconds(100)

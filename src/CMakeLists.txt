@@ -241,8 +241,8 @@ add_library(autopilot_system STATIC
     # ARINC 429 Air Data Label Definitions (IR-SIF-01: Pitot Static via ARINC 429)
     arinc429_air_data_labels.cpp
     # Additional source files for complete build
-    # afd_sps_coordinator.cpp  # Temporarily disabled due to API mismatches
-    # aircraft_system_integration.cpp  # Temporarily disabled due to API mismatches
+    afd_sps_coordinator.cpp
+    aircraft_system_integration.cpp
     arp4754a_ssa_integration.cpp
     bit_scheduler.cpp
     certification_evidence_database.cpp
@@ -261,7 +261,7 @@ add_library(autopilot_system STATIC
     # efb_interface.cpp  # Temporarily disabled due to namespace issues
     # efb_protocol.cpp  # Temporarily disabled due to namespace issues
     # efb_safety_monitor.cpp  # Temporarily disabled due to namespace issues
-    # fcc_fep_coordinator.cpp  # Temporarily disabled due to API mismatches
+    fcc_fep_coordinator.cpp
     fha_artifact_generator.cpp
     fleet_reliability_database.cpp
     flight_test_compliance_documentation.cpp
@@ -286,8 +286,8 @@ add_library(autopilot_system STATIC
     model_based_development_artifacts.cpp
     monte_carlo_timing_analysis.cpp
     # reliability_compliance_validator.cpp  # Temporarily disabled due to API mismatches
-    # sensor_data_coordinator.cpp  # Temporarily disabled due to API mismatches
-    # system_integration_coordinator.cpp  # Temporarily disabled due to API mismatches
+    sensor_data_coordinator.cpp
+    system_integration_coordinator.cpp
     # wcet_visualization.cpp  # Temporarily disabled due to coding errors
     # weather_radar_fcc_integration.cpp  # Temporarily disabled due to Logger API mismatches
     # weather_radar_interface.cpp  # Temporarily disabled due to dependencies

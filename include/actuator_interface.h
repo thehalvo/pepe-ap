@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "certification.h"
+#include "actuator_type.h"
 #include <chrono>
 #include <memory>
 #include <string>
@@ -11,26 +12,6 @@
 #include <vector>
 
 namespace ap {
-
-/**
- * @brief Actuator types for avionics systems
- */
-enum class ActuatorType {
-    ELEVATOR,
-    AILERON,
-    RUDDER,
-    STABILIZER,
-    SPOILER,
-    FLAP,
-    SLAT,
-    LANDING_GEAR,
-    WHEEL_BRAKE,
-    STICK_SHAKER,
-    STICK_PUSHER,
-    THROTTLE,
-    THRUST_REVERSER,
-    CUSTOM
-};
 
 /**
  * @brief Bus types for actuator communication

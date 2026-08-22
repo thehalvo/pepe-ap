@@ -287,6 +287,7 @@ public:
         DESCENT,
         APPROACH,
         LANDING,
+        AUTOLAND,
         GO_AROUND,
         EMERGENCY
     };

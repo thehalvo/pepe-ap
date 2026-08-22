@@ -64,6 +64,7 @@ CoordinationResult CrossSystemCoordinationFramework::coordinateCommands(
             request.event_type = CoordinationEventType::COMMAND_ARBITRATION;
             request.priority = coordinator->getCurrentPriority();
             request.max_response_time = coordinator->getTimingConstraints();
+            request.requested_commands = base_commands;
 
             // Get system state
             auto coord_state = coordinator->getCoordinationState();
@@ -80,7 +81,7 @@ CoordinationResult CrossSystemCoordinationFramework::coordinateCommands(
         auto authority = calculateAuthorityDistribution(priorities, conflicts);
 
         // Arbitrate commands based on priority and authority
-        result.coordinated_commands = arbitrateCommands(requests, state);
+        result.coordinated_commands = arbitrateCommands(base_commands, requests, state);
         result.authority_allocation = authority;
 
         // Apply predictive coordination if enabled
@@ -317,15 +318,11 @@ void CrossSystemCoordinationFramework::registerCoordinationCallback(
 }
 
 ControlCommands CrossSystemCoordinationFramework::arbitrateCommands(
+    const ControlCommands& base_commands,
     const std::vector<CoordinationRequest>& requests,
     const AircraftState& state) {
 
-    // Start with base commands
-    ControlCommands result;
-    result.elevator = 0.0;
-    result.aileron = 0.0;
-    result.rudder = 0.0;
-    result.throttle = 0.0;
+    ControlCommands result = base_commands;
 
     // Group requests by priority
     std::map<CoordinationPriority, std::vector<CoordinationRequest>> priority_groups;

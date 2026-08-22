@@ -6,6 +6,11 @@
 #include "arinc_429_interface.h"
 #include "sensor_interface.h"
 #include "data_fusion.h"
+#include "cross_system_coordination_framework.h"
+#include "fcc_fep_coordinator.h"
+#include "afd_sps_coordinator.h"
+#include "sensor_data_coordinator.h"
+#include "system_integration_coordinator.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "advanced_fault_handling/arinc653_health_monitor.h"
@@ -118,7 +123,7 @@ int main(int argc, char** argv) {
     }
     
     // Create data fusion manager
-    auto data_fusion = std::make_unique<DataFusionManager>();
+    auto data_fusion = std::make_shared<DataFusionManager>();
     
     // Create flight envelope protection
     std::shared_ptr<FlightEnvelopeProtection> fep =
@@ -129,7 +134,7 @@ int main(int argc, char** argv) {
         createSPS(aircraft_config, warning_system.get());
     
     // Create autopilot flight director
-    auto afdm = std::make_unique<AutopilotFlightDirector>(aircraft_config);
+    auto afdm = std::make_shared<AutopilotFlightDirector>(aircraft_config);
     auto fms = std::make_shared<FMSInterface>(aircraft_config);
     auto navigation_database =
         std::make_shared<NavigationDatabaseManager>(aircraft_config);
@@ -147,6 +152,30 @@ int main(int argc, char** argv) {
 
     // Create flight control computer (50Hz nominal update rate)
     auto fcc = std::make_shared<FlightControlComputer>(50.0);
+
+    auto coordination_framework =
+        std::make_shared<CrossSystemCoordinationFramework>();
+    auto fcc_fep_coordinator = createFCCFEPCoordinator(
+        fcc, fep, coordination_framework);
+    auto afd_sps_coordinator = createAFDSPSCoordinator(
+        afdm, sps, coordination_framework);
+    auto sensor_data_coordinator = createSensorCoordinator(
+        coordination_framework, data_fusion);
+
+    if (!fcc_fep_coordinator || !afd_sps_coordinator || !sensor_data_coordinator ||
+        fcc_fep_coordinator->initialize() != StatusCode::OK ||
+        afd_sps_coordinator->initialize() != StatusCode::OK ||
+        sensor_data_coordinator->initialize() != StatusCode::OK) {
+        std::cerr << "Failed to initialize cross system coordination" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize cross system coordination");
+        return 1;
+    }
+
+    fcc->setFCCFEPCoordinationModule(std::shared_ptr<FCCFEPCoordinationModule>(
+        std::move(fcc_fep_coordinator)));
+    fcc->setAFDSPSCoordinationModule(std::shared_ptr<AFDSPSCoordinationModule>(
+        std::move(afd_sps_coordinator)));
 
     auto arinc_sensor_adapter =
         avionics::ARINC429SensorInputAdapterFactory::createDualRedundant();
@@ -194,6 +223,16 @@ int main(int argc, char** argv) {
     fcc->setFEP(fep);
     fcc->setSPS(sps);
     fcc->setFMSNavigationInterface(fcc_fms_navigation);
+
+    auto system_integration = createSystemIntegrationCoordinator();
+    if (!system_integration ||
+        !system_integration->registerAutopilotSystem(fcc, afdm) ||
+        !system_integration->initialize()) {
+        std::cerr << "Failed to initialize system integration coordinator" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize system integration coordinator");
+        return 1;
+    }
     
     // Initialize components
     std::cout << "Initializing components..." << std::endl;

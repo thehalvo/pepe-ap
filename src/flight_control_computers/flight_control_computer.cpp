@@ -18,6 +18,8 @@
 #include "fcc_fms_navigation_interface.h"
 #include "stall_protection.h"
 #include "flight_envelope_protection.h"
+#include "fcc_fep_coordinator.h"
+#include "afd_sps_coordinator.h"
 #include "fcc_memory_protection_controller.h"
 #include "sensor_reasonableness_bounds.h"
 #include "arinc653_health_monitor.h"
@@ -624,6 +626,16 @@ bool FlightControlComputer::isHealthy() const {
     return true;
 }
 
+bool FlightControlComputer::runBuiltInTest() {
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Running FCC built in test from system integration");
+    const BITResult result = executeBuiltInTests();
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "FCC built in test result: " +
+                std::to_string(result == BITResult::PASS));
+    return result == BITResult::PASS;
+}
+
 // Get the current CPU utilization
 double FlightControlComputer::getCpuUtilization() const {
     return cpu_utilization_;
@@ -841,6 +853,22 @@ void FlightControlComputer::controlLoop() {
             const StatusCode protection_update_status =
                 updateProtectionSystems(protection_state);
 
+            std::shared_ptr<AFDSPSCoordinationModule> afd_sps_coordinator;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                afd_sps_coordinator = afd_sps_coordinator_;
+            }
+
+            if (protection_update_status == StatusCode::OK && afd_sps_coordinator) {
+                const StatusCode coordination_status =
+                    afd_sps_coordinator->coordinate(protection_state);
+                if (coordination_status != StatusCode::OK) {
+                    healthy_ = false;
+                    AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                                 "Autopilot and stall protection coordination failed");
+                }
+            }
+
             if (certification_manager_) {
                 certification_manager_->getLoopDelayValidator()->recordTimestamp(
                     cycle_id, DelayMeasurementPoint::PROTECTION_SYSTEM_END);
@@ -933,7 +961,7 @@ void FlightControlComputer::controlLoop() {
             }
 
             if (healthy_) {
-                commands = applyProtectionCommands(commands);
+                commands = applyProtectionCommands(commands, sensor_data.state);
             }
         }
         auto control_end = steady_clock::now();
@@ -1343,14 +1371,18 @@ StatusCode FlightControlComputer::updateProtectionSystems(const AircraftState& s
     return result;
 }
 
-ControlCommands FlightControlComputer::applyProtectionCommands(const ControlCommands& commands) {
+ControlCommands FlightControlComputer::applyProtectionCommands(
+    const ControlCommands& commands,
+    const AircraftState& state) {
     std::shared_ptr<FlightEnvelopeProtection> fep;
     std::shared_ptr<StallProtectionSystem> sps;
+    std::shared_ptr<FCCFEPCoordinationModule> fcc_fep_coordinator;
 
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         fep = fep_;
         sps = sps_;
+        fcc_fep_coordinator = fcc_fep_coordinator_;
     }
 
     ControlCommands protected_commands = commands;
@@ -1361,6 +1393,11 @@ ControlCommands FlightControlComputer::applyProtectionCommands(const ControlComm
 
     if (sps) {
         protected_commands = sps->protectCommands(protected_commands);
+    }
+
+    if (fcc_fep_coordinator) {
+        protected_commands = fcc_fep_coordinator->coordinate(
+            protected_commands, state);
     }
 
     return protected_commands;
@@ -2587,6 +2624,18 @@ void FlightControlComputer::setSPS(std::shared_ptr<StallProtectionSystem> sps) {
         control_law_->setSPS(sps_);
     }
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Stall protection system configured");
+}
+
+void FlightControlComputer::setFCCFEPCoordinationModule(
+    std::shared_ptr<FCCFEPCoordinationModule> coordinator) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    fcc_fep_coordinator_ = std::move(coordinator);
+}
+
+void FlightControlComputer::setAFDSPSCoordinationModule(
+    std::shared_ptr<AFDSPSCoordinationModule> coordinator) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    afd_sps_coordinator_ = std::move(coordinator);
 }
 
 // Get current flight phase

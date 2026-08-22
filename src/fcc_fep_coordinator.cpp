@@ -1,10 +1,67 @@
 #include "fcc_fep_coordinator.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <sstream>
 #include <iomanip>
 
 namespace ap {
+
+namespace {
+
+constexpr std::array<LimitType, 9> kEnvelopeLimitTypes = {
+    LimitType::MIN_SPEED,
+    LimitType::MAX_SPEED,
+    LimitType::MAX_AOA,
+    LimitType::MIN_AOA,
+    LimitType::MAX_BANK_ANGLE,
+    LimitType::MAX_PITCH_UP,
+    LimitType::MAX_PITCH_DOWN,
+    LimitType::MAX_LOAD_FACTOR,
+    LimitType::MIN_LOAD_FACTOR
+};
+
+ProtectionStatus getMostSevereProtection(
+    const std::shared_ptr<FlightEnvelopeProtection>& fep) {
+    ProtectionStatus selected;
+    if (!fep) {
+        return selected;
+    }
+
+    for (const auto limit_type : kEnvelopeLimitTypes) {
+        const auto status = fep->getProtectionStatus(limit_type);
+        if (status.active &&
+            (!selected.active ||
+             static_cast<int>(status.priority) > static_cast<int>(selected.priority))) {
+            selected = status;
+        }
+    }
+
+    return selected;
+}
+
+double getMinimumEnvelopeMarginPercent(
+    const std::shared_ptr<FlightEnvelopeProtection>& fep) {
+    if (!fep) {
+        return 100.0;
+    }
+
+    double minimum_margin = 100.0;
+    for (const auto& limit : fep->getLimits()) {
+        const double span = std::abs(limit.hard_limit - limit.soft_limit);
+        double margin = 100.0;
+        if (limit.exceeding) {
+            margin = 0.0;
+        } else if (limit.approaching && span > 1e-9) {
+            margin = std::abs(limit.hard_limit - limit.current_value) / span * 100.0;
+        }
+        minimum_margin = std::min(minimum_margin, std::clamp(margin, 0.0, 100.0));
+    }
+
+    return minimum_margin;
+}
+
+}
 
 // FCCCoordinator Implementation
 FCCCoordinator::FCCCoordinator(std::shared_ptr<FlightControlComputer> fcc)
@@ -13,9 +70,11 @@ FCCCoordinator::FCCCoordinator(std::shared_ptr<FlightControlComputer> fcc)
 CoordinationPriority FCCCoordinator::getCurrentPriority() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
 
-    // FCC has mode management priority normally
-    // but yields to safety systems when needed
-    if (fcc_->isInDegradedMode()) {
+    if (!fcc_ || fcc_->isInSafeState() || fcc_->isInFailsafeMode()) {
+        return CoordinationPriority::CRITICAL_SAFETY;
+    }
+
+    if (!fcc_->isHealthy()) {
         return CoordinationPriority::OPTIMIZATION;
     }
 
@@ -46,11 +105,18 @@ std::map<std::string, double> FCCCoordinator::getCoordinationState() const {
 
     std::map<std::string, double> state;
 
-    // Get FCC state indicators
-    auto fcc_state = fcc_->getSystemState();
-    state["fcc_healthy"] = fcc_state.channels_operational > 0 ? 1.0 : 0.0;
-    state["fcc_degraded"] = fcc_->isInDegradedMode() ? 1.0 : 0.0;
-    state["fcc_cpu_usage"] = static_cast<double>(fcc_state.cpu_usage_percent);
+    if (!fcc_) {
+        state["fcc_healthy"] = 0.0;
+        state["fcc_degraded"] = 1.0;
+        state["fcc_cpu_usage"] = 100.0;
+        state["fcc_cycle_ms"] = 0.0;
+        return state;
+    }
+
+    state["fcc_healthy"] = fcc_->isHealthy() ? 1.0 : 0.0;
+    state["fcc_degraded"] = (fcc_->isInSafeState() || fcc_->isInFailsafeMode()) ? 1.0 : 0.0;
+    state["fcc_cpu_usage"] = fcc_->getCpuUtilization();
+    state["fcc_cycle_ms"] = fcc_->getLastExecutionDuration();
 
     return state;
 }
@@ -71,12 +137,11 @@ FEPCoordinator::FEPCoordinator(std::shared_ptr<FlightEnvelopeProtection> fep)
 CoordinationPriority FEPCoordinator::getCurrentPriority() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
 
-    // Check if any protection is active
-    auto status = fep_->getProtectionStatus();
+    const auto status = getMostSevereProtection(fep_);
 
-    if (status.protection_active && status.priority == ProtectionPriority::CRITICAL) {
+    if (status.active && status.priority == ProtectionPriority::EMERGENCY) {
         return CoordinationPriority::CRITICAL_SAFETY;
-    } else if (status.protection_active) {
+    } else if (status.active) {
         return CoordinationPriority::ENVELOPE_PROTECTION;
     }
 
@@ -103,19 +168,18 @@ std::map<std::string, double> FEPCoordinator::getCoordinationState() const {
 
     std::map<std::string, double> state;
 
-    auto status = fep_->getProtectionStatus();
-    state["fep_active"] = status.protection_active ? 1.0 : 0.0;
-    state["fep_margin_percent"] = status.margin_to_limit_percent;
+    const auto status = getMostSevereProtection(fep_);
+    state["fep_active"] = status.active ? 1.0 : 0.0;
+    state["fep_margin_percent"] = getMinimumEnvelopeMarginPercent(fep_);
     state["fep_priority"] = static_cast<double>(status.priority);
 
     return state;
 }
 
 bool FEPCoordinator::canYieldAuthority(const std::string& to_system, double percentage) const {
-    auto status = fep_->getProtectionStatus();
+    const auto status = getMostSevereProtection(fep_);
 
-    // FEP never yields when protection is critical
-    if (status.protection_active && status.priority == ProtectionPriority::CRITICAL) {
+    if (status.active && status.priority == ProtectionPriority::EMERGENCY) {
         return false;
     }
 
@@ -125,7 +189,7 @@ bool FEPCoordinator::canYieldAuthority(const std::string& to_system, double perc
     }
 
     // Otherwise only yield when not active
-    return !status.protection_active && percentage <= 0.5;
+    return !status.active && percentage <= 0.5;
 }
 
 // FCCFEPCoordinationModule Implementation
@@ -145,12 +209,22 @@ FCCFEPCoordinationModule::FCCFEPCoordinationModule(
     last_update_time_ = std::chrono::steady_clock::now();
 }
 
+FCCFEPCoordinationModule::FCCFEPCoordinationModule(
+    std::shared_ptr<FlightControlComputer> fcc,
+    std::shared_ptr<FlightEnvelopeProtection> fep,
+    std::shared_ptr<CrossSystemCoordinationFramework> framework)
+    : FCCFEPCoordinationModule(fcc, fep, framework, Configuration{}) {}
+
 StatusCode FCCFEPCoordinationModule::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Create and register coordinators
-    fcc_coordinator_ = std::make_unique<FCCCoordinator>(fcc_);
-    fep_coordinator_ = std::make_unique<FEPCoordinator>(fep_);
+    if (!fcc_ || !fep_ || !framework_) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+
+    fcc_coordinator_ = std::make_shared<FCCCoordinator>(fcc_);
+    fep_coordinator_ = std::make_shared<FEPCoordinator>(fep_);
 
     auto status = framework_->registerSystem(fcc_coordinator_);
     if (status != StatusCode::SUCCESS) {
@@ -184,9 +258,12 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     auto start_time = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // Get FEP status and commands
-    auto fep_status = fep_->getProtectionStatus();
-    auto fep_commands = fep_->protectCommands(fcc_commands, state);
+    if (!fcc_ || !fep_ || !framework_) {
+        return fcc_commands;
+    }
+
+    const auto fep_status = getMostSevereProtection(fep_);
+    const auto fep_commands = fep_->protectCommands(fcc_commands);
 
     // Store commanded values
     current_state_.fcc_commanded = fcc_commands;
@@ -194,15 +271,14 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     current_state_.active_protection = fep_status;
 
     // Update authority allocation based on FEP status
-    updateAuthorityAllocation(state, fep_status);
+    updateAuthorityAllocation(fep_status);
 
     // Calculate time step
     auto now = std::chrono::steady_clock::now();
     auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update_time_).count();
     last_update_time_ = now;
 
-    // Apply smooth transitions if enabled
-    if (config_.enable_smooth_transitions) {
+    if (config_.enable_smooth_transitions && !fep_status.active) {
         double target_fep_auth = current_state_.fep_override_active ?
             (1.0 - config_.min_fcc_authority) : 0.0;
 
@@ -211,6 +287,10 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
             current_state_.fep_command_authority,
             dt_ms / 1000.0);
 
+        current_state_.fcc_command_authority = 1.0 - current_state_.fep_command_authority;
+    } else if (fep_status.active) {
+        current_state_.fep_command_authority =
+            std::clamp(1.0 - config_.min_fcc_authority, 0.0, 1.0);
         current_state_.fcc_command_authority = 1.0 - current_state_.fep_command_authority;
     }
 
@@ -221,14 +301,6 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
         current_state_.fep_command_authority);
 
     // Use framework for final coordination
-    CoordinationRequest coord_request;
-    coord_request.requesting_system = "FCC-FEP";
-    coord_request.event_type = CoordinationEventType::COMMAND_ARBITRATION;
-    coord_request.requested_commands = current_state_.blended_output;
-    coord_request.priority = fep_status.protection_active ?
-        CoordinationPriority::ENVELOPE_PROTECTION :
-        CoordinationPriority::MODE_MANAGEMENT;
-
     auto coord_result = framework_->coordinateCommands(current_state_.blended_output, state);
 
     // Update metrics
@@ -241,7 +313,7 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
 
     metrics_.total_coordinations++;
 
-    return coord_result.coordinated_commands;
+    return coord_result.success ? coord_result.coordinated_commands : current_state_.blended_output;
 }
 
 FCCFEPCoordinationState FCCFEPCoordinationModule::getCurrentState() const {
@@ -327,30 +399,46 @@ ControlCommands FCCFEPCoordinationModule::blendCommands(
     const ControlCommands& fep_cmds,
     double blend_factor) {
 
-    ControlCommands blended;
+    ControlCommands blended = fcc_cmds;
 
-    // Linear blending with blend_factor
-    // 0 = pure FCC, 1 = pure FEP
-    blended.elevator = fcc_cmds.elevator * (1.0 - blend_factor) + fep_cmds.elevator * blend_factor;
-    blended.aileron = fcc_cmds.aileron * (1.0 - blend_factor) + fep_cmds.aileron * blend_factor;
-    blended.rudder = fcc_cmds.rudder * (1.0 - blend_factor) + fep_cmds.rudder * blend_factor;
-    blended.throttle = fcc_cmds.throttle * (1.0 - blend_factor) + fep_cmds.throttle * blend_factor;
+    const double factor = std::clamp(blend_factor, 0.0, 1.0);
+    const auto blend = [factor](double base, double protection) {
+        return base * (1.0 - factor) + protection * factor;
+    };
+    blended.elevator = blend(fcc_cmds.elevator, fep_cmds.elevator);
+    blended.aileron = blend(fcc_cmds.aileron, fep_cmds.aileron);
+    blended.rudder = blend(fcc_cmds.rudder, fep_cmds.rudder);
+    blended.throttle = blend(fcc_cmds.throttle, fep_cmds.throttle);
+    blended.pitch = blend(fcc_cmds.pitch, fep_cmds.pitch);
+    blended.roll = blend(fcc_cmds.roll, fep_cmds.roll);
+    blended.yaw = blend(fcc_cmds.yaw, fep_cmds.yaw);
+    blended.pitch_trim = blend(fcc_cmds.pitch_trim, fep_cmds.pitch_trim);
+    blended.yaw_trim = blend(fcc_cmds.yaw_trim, fep_cmds.yaw_trim);
+    blended.elevator_trim = blend(fcc_cmds.elevator_trim, fep_cmds.elevator_trim);
+    blended.aileron_trim = blend(fcc_cmds.aileron_trim, fep_cmds.aileron_trim);
+    blended.rudder_trim = blend(fcc_cmds.rudder_trim, fep_cmds.rudder_trim);
+    blended.flaps = blend(fcc_cmds.flaps, fep_cmds.flaps);
+    blended.gear = blend(fcc_cmds.gear, fep_cmds.gear);
+    blended.speedbrake = blend(fcc_cmds.speedbrake, fep_cmds.speedbrake);
+    blended.spoilers = blend(fcc_cmds.spoilers, fep_cmds.spoilers);
+    blended.pitch_rate_command = blend(fcc_cmds.pitch_rate_command, fep_cmds.pitch_rate_command);
+    blended.roll_rate_command = blend(fcc_cmds.roll_rate_command, fep_cmds.roll_rate_command);
+    blended.yaw_rate_command = blend(fcc_cmds.yaw_rate_command, fep_cmds.yaw_rate_command);
+    blended.speed_change_command = blend(fcc_cmds.speed_change_command, fep_cmds.speed_change_command);
+    blended.pitch_angle_command = blend(fcc_cmds.pitch_angle_command, fep_cmds.pitch_angle_command);
+    blended.bank_angle_command = blend(fcc_cmds.bank_angle_command, fep_cmds.bank_angle_command);
+    blended.valid = fcc_cmds.valid || fep_cmds.valid;
 
     return blended;
 }
 
 void FCCFEPCoordinationModule::updateAuthorityAllocation(
-    const AircraftState& state,
     const ProtectionStatus& fep_status) {
 
     bool was_override_active = current_state_.fep_override_active;
 
-    // Check if FEP should be active based on protection status
-    if (fep_status.protection_active) {
-        // Check if we've crossed activation threshold
-        double margin_ratio = fep_status.margin_to_limit_percent / 100.0;
-
-        if (!current_state_.fep_override_active && margin_ratio <= (1.0 - config_.fep_activation_threshold)) {
+    if (fep_status.active) {
+        if (!current_state_.fep_override_active) {
             AP_REQUIREMENT_TRACE("FR-FEP-06",
                 "Activate FEP authority override when the envelope margin reaches its protection threshold");
 
@@ -359,11 +447,11 @@ void FCCFEPCoordinationModule::updateAuthorityAllocation(
             current_state_.override_start_time = std::chrono::steady_clock::now();
             metrics_.fep_overrides++;
         }
-    } else {
-        // Check deactivation with hysteresis
-        double margin_ratio = fep_status.margin_to_limit_percent / 100.0;
-
-        if (current_state_.fep_override_active && margin_ratio >= (1.0 - config_.fep_deactivation_threshold)) {
+    } else if (current_state_.fep_override_active) {
+        const double margin_percent = getMinimumEnvelopeMarginPercent(fep_);
+        const double deactivation_margin_percent =
+            (1.0 - config_.fep_deactivation_threshold) * 100.0;
+        if (margin_percent >= deactivation_margin_percent || !fep_->isProtectionActive()) {
             // Deactivate FEP override
             current_state_.fep_override_active = false;
             auto now = std::chrono::steady_clock::now();
@@ -372,8 +460,11 @@ void FCCFEPCoordinationModule::updateAuthorityAllocation(
 
             // Update average override duration
             double old_avg = metrics_.average_override_duration_ms;
-            metrics_.average_override_duration_ms =
-                (old_avg * (metrics_.fep_overrides - 1) + current_state_.override_duration.count()) / metrics_.fep_overrides;
+            if (metrics_.fep_overrides > 0) {
+                metrics_.average_override_duration_ms =
+                    (old_avg * (metrics_.fep_overrides - 1) + current_state_.override_duration.count()) /
+                    metrics_.fep_overrides;
+            }
         }
     }
 
@@ -391,11 +482,13 @@ void FCCFEPCoordinationModule::updateAuthorityAllocation(
         last_transition_time = now;
     }
 
-    // Update violated limits
     current_state_.violated_limits.clear();
-    if (fep_status.protection_active) {
-        // In real implementation, would get specific violated limits from FEP
-        current_state_.violated_limits.push_back(fep_status.limiting_parameter);
+    if (fep_) {
+        for (const auto& limit : fep_->getLimits()) {
+            if (limit.approaching || limit.exceeding) {
+                current_state_.violated_limits.push_back(limit.type);
+            }
+        }
     }
 }
 
@@ -448,6 +541,13 @@ std::unique_ptr<FCCFEPCoordinationModule> createFCCFEPCoordinator(
     const FCCFEPCoordinationModule::Configuration& config) {
 
     return std::make_unique<FCCFEPCoordinationModule>(fcc, fep, framework, config);
+}
+
+std::unique_ptr<FCCFEPCoordinationModule> createFCCFEPCoordinator(
+    std::shared_ptr<FlightControlComputer> fcc,
+    std::shared_ptr<FlightEnvelopeProtection> fep,
+    std::shared_ptr<CrossSystemCoordinationFramework> framework) {
+    return std::make_unique<FCCFEPCoordinationModule>(fcc, fep, framework);
 }
 
 } // namespace ap

@@ -3,31 +3,12 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "control_surface_type.h"
 #include <memory>
 #include <map>
 #include <chrono>
 
 namespace ap {
-
-/**
- * @brief Control surface types for mixer configuration
- */
-enum class ControlSurfaceType {
-    ELEVATOR_LEFT,
-    ELEVATOR_RIGHT,
-    HORIZONTAL_STABILIZER,
-    AILERON_LEFT,
-    AILERON_RIGHT,
-    SPOILER_LEFT,
-    SPOILER_RIGHT,
-    RUDDER_UPPER,
-    RUDDER_LOWER,
-    ELEVON_LEFT,
-    ELEVON_RIGHT,
-    FLAPERON_LEFT,
-    FLAPERON_RIGHT,
-    CUSTOM
-};
 
 /**
  * @brief Physical limits for a control surface

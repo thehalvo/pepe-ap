@@ -2,6 +2,7 @@
 #define SENSOR_DATA_COORDINATOR_H
 
 #include "cross_system_coordination_framework.h"
+#include "data_fusion.h"
 #include "sps_sensor_fusion_interface.h"
 #include <memory>
 #include <map>
@@ -148,6 +149,11 @@ public:
      */
     SensorDataCoordinationModule(
         std::shared_ptr<CrossSystemCoordinationFramework> framework,
+        const Configuration& config = Configuration());
+
+    SensorDataCoordinationModule(
+        std::shared_ptr<CrossSystemCoordinationFramework> framework,
+        std::shared_ptr<DataFusionManager> fusion_mgr,
         const Configuration& config = Configuration());
 
     /**
@@ -306,7 +312,8 @@ private:
 
     // Framework and configuration
     std::shared_ptr<CrossSystemCoordinationFramework> framework_;
-    std::unique_ptr<SensorDataCoordinator> sensor_coordinator_;
+    std::shared_ptr<SensorDataCoordinator> sensor_coordinator_;
+    std::shared_ptr<DataFusionManager> fusion_mgr_;
     Configuration config_;
 
     // Sensor sources
@@ -332,7 +339,7 @@ private:
         double average_arbitration_time_us;
         double max_arbitration_time_us;
         std::map<SensorArbitrationMethod, size_t> method_usage;
-    } metrics_;
+    } mutable metrics_;
 
     // Thread safety
     mutable std::mutex mutex_;
@@ -382,6 +389,12 @@ public:
  */
 std::unique_ptr<SensorDataCoordinationModule> createSensorCoordinator(
     std::shared_ptr<CrossSystemCoordinationFramework> framework,
+    const SensorDataCoordinationModule::Configuration& config =
+        SensorDataCoordinationModule::Configuration{});
+
+std::unique_ptr<SensorDataCoordinationModule> createSensorCoordinator(
+    std::shared_ptr<CrossSystemCoordinationFramework> framework,
+    std::shared_ptr<DataFusionManager> fusion_mgr,
     const SensorDataCoordinationModule::Configuration& config =
         SensorDataCoordinationModule::Configuration{});
 

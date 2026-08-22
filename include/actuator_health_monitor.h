@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "hal/hal_types.h"
 #include "control_surface_feedback_monitor.h"
+#include "actuator_type.h"
 #include <array>
 #include <chrono>
 #include <memory>
@@ -11,24 +12,6 @@
 #include <deque>
 
 namespace ap {
-
-/**
- * @brief Actuator types for health monitoring
- */
-enum class ActuatorType {
-    ELEVATOR_PRIMARY,
-    ELEVATOR_BACKUP,
-    AILERON_LEFT_PRIMARY,
-    AILERON_LEFT_BACKUP,
-    AILERON_RIGHT_PRIMARY,
-    AILERON_RIGHT_BACKUP,
-    RUDDER_PRIMARY,
-    RUDDER_BACKUP,
-    TRIM_ELEVATOR,
-    TRIM_RUDDER,
-    SPOILER_LEFT,
-    SPOILER_RIGHT
-};
 
 /**
  * @brief Actuator health metrics

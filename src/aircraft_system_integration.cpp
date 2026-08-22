@@ -100,13 +100,11 @@ IntegratedSystemStatus SystemIntegrationMonitor::getIntegratedStatus() const {
     
     // Check engine system
     if (engine_system_) {
-        bool all_engines_running = true;
-        for (int i = 1; i <= 2; i++) {
-            auto engine_data = engine_system_->getEngineData(i);
-            if (!engine_data.is_running) {
-                all_engines_running = false;
-                status.degraded_functions.push_back("Engine " + std::to_string(i));
-            }
+        const auto engine_data = engine_system_->getEngineParameters();
+        const auto fadec_status = engine_system_->getFADECStatus();
+        if (!engine_data.engine_running || !engine_data.data_valid ||
+            !fadec_status.fadec_operative) {
+            status.degraded_functions.push_back("Engine system");
         }
     }
     
@@ -523,16 +521,11 @@ bool SystemIntegrationMonitor::checkHydraulicHealth() const {
 
 bool SystemIntegrationMonitor::checkEngineHealth() const {
     if (!engine_system_) return false;
-    
-    // Check if at least one engine is running
-    for (int i = 1; i <= 2; i++) {
-        auto engine_data = engine_system_->getEngineData(i);
-        if (engine_data.is_running && engine_data.health_status == EngineHealthStatus::NORMAL) {
-            return true;
-        }
-    }
-    
-    return false;
+
+    const auto engine_data = engine_system_->getEngineParameters();
+    const auto fadec_status = engine_system_->getFADECStatus();
+    return engine_system_->isHealthy() && engine_data.data_valid &&
+           fadec_status.fadec_operative && fadec_status.fault_code == 0;
 }
 
 void SystemIntegrationMonitor::notifySystemFailure(const std::string& system, const std::string& failure) {
@@ -628,20 +621,20 @@ bool AutopilotInterfaceCoordinator::validateSensorData(const AircraftState& stat
     // Validate sensor data ranges and consistency
     
     // Altitude checks
-    if (state.altitude_ft < -1000 || state.altitude_ft > 60000) {
-        Logger::warning("Invalid altitude: " + std::to_string(state.altitude_ft));
+    if (state.altitude < -1000 || state.altitude > 60000) {
+        Logger::warning("Invalid altitude: " + std::to_string(state.altitude));
         return false;
     }
     
     // Airspeed checks
-    if (state.indicated_airspeed_knots < 0 || state.indicated_airspeed_knots > 600) {
-        Logger::warning("Invalid airspeed: " + std::to_string(state.indicated_airspeed_knots));
+    if (state.airspeed < 0 || state.airspeed > 600) {
+        Logger::warning("Invalid airspeed: " + std::to_string(state.airspeed));
         return false;
     }
     
     // Attitude checks
-    if (std::abs(state.roll_angle_deg) > 180 || 
-        std::abs(state.pitch_angle_deg) > 90) {
+    if (std::abs(state.attitude.roll) > 180 ||
+        std::abs(state.attitude.pitch) > 90) {
         Logger::warning("Invalid attitude angles");
         return false;
     }
@@ -649,7 +642,7 @@ bool AutopilotInterfaceCoordinator::validateSensorData(const AircraftState& stat
     // Cross-check consistency
     // Example: Ground speed should be reasonable given airspeed
     double max_wind = 200;  // knots
-    if (std::abs(state.ground_speed_knots - state.true_airspeed_knots) > max_wind) {
+    if (std::abs(state.ground_speed - state.airspeed) > max_wind) {
         Logger::warning("Inconsistent speed data");
         return false;
     }
@@ -657,37 +650,43 @@ bool AutopilotInterfaceCoordinator::validateSensorData(const AircraftState& stat
     return true;
 }
 
-bool AutopilotInterfaceCoordinator::validateActuatorCommands(const ActuatorCommands& commands) const {
+bool AutopilotInterfaceCoordinator::validateActuatorCommands(
+    const ControlCommands& commands) const {
     // Validate actuator command ranges
     
     // Elevator limits
-    if (std::abs(commands.elevator_deflection_deg) > 30) {
+    if (std::abs(commands.elevator) > 1.0) {
         Logger::warning("Elevator command exceeds limits: " + 
-                       std::to_string(commands.elevator_deflection_deg));
+                       std::to_string(commands.elevator));
         return false;
     }
     
     // Aileron limits
-    if (std::abs(commands.aileron_deflection_deg) > 25) {
+    if (std::abs(commands.aileron) > 1.0) {
         Logger::warning("Aileron command exceeds limits: " + 
-                       std::to_string(commands.aileron_deflection_deg));
+                       std::to_string(commands.aileron));
         return false;
     }
     
     // Rudder limits
-    if (std::abs(commands.rudder_deflection_deg) > 30) {
+    if (std::abs(commands.rudder) > 1.0) {
         Logger::warning("Rudder command exceeds limits: " + 
-                       std::to_string(commands.rudder_deflection_deg));
+                       std::to_string(commands.rudder));
         return false;
     }
     
     // Rate limits (simplified)
     // In real implementation would check against previous commands
-    double max_rate = 60.0;  // deg/s
-    if (std::abs(commands.elevator_rate_deg_per_s) > max_rate ||
-        std::abs(commands.aileron_rate_deg_per_s) > max_rate ||
-        std::abs(commands.rudder_rate_deg_per_s) > max_rate) {
+    const double max_rate = 60.0;
+    if (std::abs(commands.pitch_rate_command) > max_rate ||
+        std::abs(commands.roll_rate_command) > max_rate ||
+        std::abs(commands.yaw_rate_command) > max_rate) {
         Logger::warning("Actuator rate exceeds limits");
+        return false;
+    }
+
+    if (commands.throttle < 0.0 || commands.throttle > 1.0) {
+        Logger::warning("Throttle command exceeds limits");
         return false;
     }
     

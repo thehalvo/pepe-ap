@@ -112,7 +112,7 @@ public:
     // System registration
     virtual bool registerAutopilotSystem(
         std::shared_ptr<FlightControlComputer> fcc,
-        std::shared_ptr<AutopilotFlightDirectorModeManager> afdm) = 0;
+        std::shared_ptr<AutopilotFlightDirector> afdm) = 0;
         
     virtual bool registerFADECSystem(
         std::shared_ptr<avionics::systems::FADECSystemManager> fadec_manager) = 0;
@@ -300,6 +300,8 @@ public:
     virtual std::vector<std::string> getPerformanceIssues() const = 0;
     virtual void reset() = 0;
 };
+
+std::unique_ptr<SystemIntegrationCoordinator> createSystemIntegrationCoordinator();
 
 } // namespace ap
 

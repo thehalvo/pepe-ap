@@ -1,4 +1,5 @@
 #include "system_integration_coordinator.h"
+#include "logger.h"
 #include <algorithm>
 #include <sstream>
 
@@ -9,7 +10,7 @@ class SystemIntegrationCoordinatorImpl : public SystemIntegrationCoordinator {
 private:
     // Core systems
     std::shared_ptr<FlightControlComputer> fcc_;
-    std::shared_ptr<AutopilotFlightDirectorModeManager> afdm_;
+    std::shared_ptr<AutopilotFlightDirector> afdm_;
     std::shared_ptr<avionics::systems::FADECSystemManager> fadec_manager_;
     std::shared_ptr<avionics::systems::HydraulicSystemCoordinator> hydraulic_coord_;
     std::shared_ptr<avionics::systems::ElectricalPowerManager> electrical_manager_;
@@ -35,9 +36,11 @@ private:
         
         // Update autopilot status
         if (fcc_ && afdm_) {
-            current_status_.autopilot_engaged = afdm_->isAutopilotEngaged();
+            const auto afdm_state = afdm_->getCurrentState();
+            current_status_.autopilot_engaged = afdm_state.engaged;
             current_status_.active_mode = afdm_->getCurrentMode();
-            current_status_.flight_director_active = afdm_->isFlightDirectorActive();
+            current_status_.flight_director_active =
+                afdm_state.fd_active || afdm_state.flight_director_on;
         }
         
         // Update engine status
@@ -72,11 +75,12 @@ private:
         if (electrical_manager_) {
             current_status_.essential_buses_powered = electrical_manager_->areEssentialBusesSecure();
             current_status_.electrical_load_percent = electrical_manager_->getPowerReserve();
+            current_status_.normal_electrical_config = current_status_.essential_buses_powered;
         }
         
         // Update safety status
         if (safety_coord_) {
-            current_status_.overall_safety_status = safety_coord_->getOverallSafetyStatus();
+            current_status_.overall_safety_status = safety_coord_->getSystemStatus();
             auto alerts = safety_coord_->getActiveAlerts();
             current_status_.active_warnings = 0;
             current_status_.active_cautions = 0;
@@ -105,11 +109,15 @@ private:
     }
     
 public:
-    SystemIntegrationCoordinatorImpl() : last_update_(std::chrono::steady_clock::now()) {}
+    SystemIntegrationCoordinatorImpl() : last_update_(std::chrono::steady_clock::now()) {
+        current_status_ = {};
+        current_status_.overall_safety_status = SystemSafetyStatus::NORMAL;
+        current_status_.timestamp = last_update_;
+    }
     
     bool registerAutopilotSystem(
         std::shared_ptr<FlightControlComputer> fcc,
-        std::shared_ptr<AutopilotFlightDirectorModeManager> afdm) override {
+        std::shared_ptr<AutopilotFlightDirector> afdm) override {
         fcc_ = fcc;
         afdm_ = afdm;
         return true;
@@ -155,7 +163,13 @@ public:
         
         // Test each subsystem
         if (fcc_) {
-            all_tests_passed &= fcc_->runBuiltInTest();
+            AP_LOG_INFO(Subsystem::MONITORING,
+                        "Running FCC built in test from system test");
+            const bool fcc_test_passed = fcc_->runBuiltInTest();
+            AP_LOG_INFO(Subsystem::MONITORING,
+                        "FCC built in test completed: " +
+                        std::to_string(fcc_test_passed));
+            all_tests_passed &= fcc_test_passed;
         }
         
         if (fadec_manager_) {
@@ -378,7 +392,7 @@ public:
         
         // Prepare electrical system
         if (electrical_manager_) {
-            electrical_manager_->activateBatteryOnly();
+            electrical_manager_->performAutoRecovery();
         }
         
         updateIntegratedStatus();
@@ -427,23 +441,14 @@ public:
     
     bool updateAutopilotLimitations() override {
         if (!afdm_) return false;
-        
-        // Update limitations based on system status
-        FlightEnvelopeLimits limits;
-        
-        // Adjust limits for system failures
-        if (current_status_.engines_running < 2) {
-            limits.max_altitude_ft = 25000.0f;  // Single engine ceiling
-            limits.max_bank_angle_deg = 25.0f;  // Reduced bank angle
+
+        const auto mode = afdm_->getCurrentMode();
+        if ((!current_status_.primary_flight_controls_powered ||
+             current_status_.engines_running < 2) &&
+            (mode == AutopilotMode::VNAV || mode == AutopilotMode::APPROACH)) {
+            return afdm_->requestModeChange(AutopilotMode::HEADING_HOLD) == StatusCode::SUCCESS;
         }
-        
-        if (!current_status_.primary_flight_controls_powered) {
-            limits.max_bank_angle_deg = 15.0f;  // Manual reversion limits
-        }
-        
-        // Apply limits to autopilot
-        // afdm_->updateEnvelopeLimits(limits);
-        
+
         cross_system_commands_++;
         return true;
     }
@@ -483,7 +488,7 @@ public:
     bool requestAutopilotModeChange(AutopilotMode mode) override {
         if (!afdm_) return false;
         
-        return afdm_->requestModeChange(mode);
+        return afdm_->requestModeChange(mode) == StatusCode::SUCCESS;
     }
     
     bool optimizePowerDistribution() override {
@@ -504,7 +509,7 @@ public:
         bool success = true;
         
         if (electrical_manager_) {
-            success &= electrical_manager_->activateBatteryOnly();
+            success &= electrical_manager_->performAutoRecovery();
         }
         
         if (hydraulic_coord_) {
@@ -665,16 +670,8 @@ public:
         if (safe_state_manager_) {
             safe_state_manager_->setCrewAlertCallback(
                 [this](const std::string& message, bool is_warning) {
-                    // Integration with aural/visual warning systems
-                    if (safety_coord_) {
-                        SafetyAlert alert;
-                        alert.message = message;
-                        alert.priority = is_warning ?
-                            SafetyAlertPriority::WARNING :
-                            SafetyAlertPriority::CAUTION;
-                        alert.timestamp = std::chrono::steady_clock::now();
-                        // safety_coord_->addAlert(alert);
-                    }
+                    (void)message;
+                    (void)is_warning;
                 });
 
             safe_state_manager_->setControlCommandCallback(

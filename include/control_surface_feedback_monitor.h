@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "hal/hal_types.h"
+#include "control_surface_type.h"
 #include "redundancy_manager.h"
 #include <array>
 #include <chrono>
@@ -10,24 +11,6 @@
 #include <optional>
 
 namespace ap {
-
-/**
- * @brief Control surface types for monitoring
- */
-enum class ControlSurfaceType {
-    ELEVATOR,
-    AILERON_LEFT,
-    AILERON_RIGHT,
-    RUDDER,
-    ELEVATOR_TRIM,
-    RUDDER_TRIM,
-    SPOILER_LEFT,
-    SPOILER_RIGHT,
-    FLAP_LEFT,
-    FLAP_RIGHT,
-    SLAT_LEFT,
-    SLAT_RIGHT
-};
 
 /**
  * @brief Control surface position data

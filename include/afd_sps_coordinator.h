@@ -30,7 +30,7 @@ struct AFDSPSCoordinationState {
  */
 class AFDCoordinator : public ISystemCoordinator {
 public:
-    explicit AFDCoordinator(std::shared_ptr<AutopilotFlightDirectorModeManager> afd);
+    explicit AFDCoordinator(std::shared_ptr<AutopilotFlightDirector> afd);
 
     std::string getSystemId() const override { return "AFD"; }
 
@@ -47,7 +47,7 @@ public:
     }
 
 private:
-    std::shared_ptr<AutopilotFlightDirectorModeManager> afd_;
+    std::shared_ptr<AutopilotFlightDirector> afd_;
     mutable std::mutex state_mutex_;
 };
 
@@ -127,10 +127,15 @@ public:
      * @param config Configuration
      */
     AFDSPSCoordinationModule(
-        std::shared_ptr<AutopilotFlightDirectorModeManager> afd,
+        std::shared_ptr<AutopilotFlightDirector> afd,
         std::shared_ptr<StallProtectionSystem> sps,
         std::shared_ptr<CrossSystemCoordinationFramework> framework,
-        const Configuration& config = Configuration{});
+        const Configuration& config);
+
+    AFDSPSCoordinationModule(
+        std::shared_ptr<AutopilotFlightDirector> afd,
+        std::shared_ptr<StallProtectionSystem> sps,
+        std::shared_ptr<CrossSystemCoordinationFramework> framework);
 
     /**
      * @brief Initialize the coordination module
@@ -252,11 +257,11 @@ private:
         StallProtectionState sps_state) const;
 
     // Components
-    std::shared_ptr<AutopilotFlightDirectorModeManager> afd_;
+    std::shared_ptr<AutopilotFlightDirector> afd_;
     std::shared_ptr<StallProtectionSystem> sps_;
     std::shared_ptr<CrossSystemCoordinationFramework> framework_;
-    std::unique_ptr<AFDCoordinator> afd_coordinator_;
-    std::unique_ptr<SPSCoordinator> sps_coordinator_;
+    std::shared_ptr<AFDCoordinator> afd_coordinator_;
+    std::shared_ptr<SPSCoordinator> sps_coordinator_;
 
     // Configuration
     Configuration config_;
@@ -288,11 +293,15 @@ private:
  * @brief Factory function to create AFD-SPS coordinator
  */
 std::unique_ptr<AFDSPSCoordinationModule> createAFDSPSCoordinator(
-    std::shared_ptr<AutopilotFlightDirectorModeManager> afd,
+    std::shared_ptr<AutopilotFlightDirector> afd,
     std::shared_ptr<StallProtectionSystem> sps,
     std::shared_ptr<CrossSystemCoordinationFramework> framework,
-    const AFDSPSCoordinationModule::Configuration& config =
-        AFDSPSCoordinationModule::Configuration{});
+    const AFDSPSCoordinationModule::Configuration& config);
+
+std::unique_ptr<AFDSPSCoordinationModule> createAFDSPSCoordinator(
+    std::shared_ptr<AutopilotFlightDirector> afd,
+    std::shared_ptr<StallProtectionSystem> sps,
+    std::shared_ptr<CrossSystemCoordinationFramework> framework);
 
 /**
  * @brief Create default mode degradation strategies

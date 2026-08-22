@@ -39,6 +39,8 @@ class RedundancyManager;
 class FaultDetector;
 class FlightEnvelopeProtection;
 class StallProtectionSystem;
+class FCCFEPCoordinationModule;
+class AFDSPSCoordinationModule;
 class ControlSurfaceMixer;
 class ControlSurfaceActuatorManager;
 class FCCFMSNavigationInterface;
@@ -296,6 +298,8 @@ public:
      */
     virtual bool isHealthy() const;
 
+    bool runBuiltInTest();
+
     /**
      * @brief Enter failsafe mode for fault injection testing
      * @requirement [VR-FCC-04] Fault injection test support
@@ -551,6 +555,12 @@ public:
      * @param sps Stall protection system
      */
     void setSPS(std::shared_ptr<StallProtectionSystem> sps);
+
+    void setFCCFEPCoordinationModule(
+        std::shared_ptr<FCCFEPCoordinationModule> coordinator);
+
+    void setAFDSPSCoordinationModule(
+        std::shared_ptr<AFDSPSCoordinationModule> coordinator);
 
     /**
      * @brief Set watchdog monitor for control loop monitoring
@@ -1267,7 +1277,9 @@ private:
 
     StatusCode updateProtectionSystems(const AircraftState& state);
 
-    ControlCommands applyProtectionCommands(const ControlCommands& commands);
+    ControlCommands applyProtectionCommands(
+        const ControlCommands& commands,
+        const AircraftState& state);
 
     static SensorData normalizeSensorData(const SensorData& sensor_data);
 
@@ -1422,6 +1434,8 @@ private:
     std::unique_ptr<FaultDetector> fault_detector_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<StallProtectionSystem> sps_;
+    std::shared_ptr<FCCFEPCoordinationModule> fcc_fep_coordinator_;
+    std::shared_ptr<AFDSPSCoordinationModule> afd_sps_coordinator_;
 
     // Control surface deflection components
     std::unique_ptr<ControlSurfaceMixer> control_surface_mixer_;
