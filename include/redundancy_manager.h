@@ -200,7 +200,11 @@ public:
      * @param channel_id Unique identifier for this channel
      */
     FCCChannel(int channel_id);
+    FCCChannel(int channel_id, const AircraftConfiguration& config);
     ~FCCChannel() = default;
+
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
     
     /**
      * @brief Initialize the channel
@@ -315,6 +319,7 @@ private:
     // Channel identification
     int channel_id_;
     ChannelStatus status_;
+    AircraftConfiguration aircraft_config_;
     
     // Channel health and performance metrics
     double health_percentage_ = 100.0;
@@ -344,7 +349,11 @@ private:
 class RedundancyManager {
 public:
     RedundancyManager();
+    explicit RedundancyManager(const AircraftConfiguration& config);
     ~RedundancyManager() = default;
+
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
     
     /**
      * @brief Initialize the redundancy manager
@@ -750,6 +759,7 @@ private:
                                const std::vector<ControlCommands>& commands);
 
     // Managed redundant channels
+    AircraftConfiguration aircraft_config_;
     std::vector<std::unique_ptr<FCCChannel>> channels_;
     int num_channels_;
     

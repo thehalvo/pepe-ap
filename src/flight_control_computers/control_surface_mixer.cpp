@@ -49,6 +49,16 @@ StatusCode ControlSurfaceMixer::initialize() {
     return StatusCode::OK;
 }
 
+void ControlSurfaceMixer::setAircraftConfiguration(const AircraftConfiguration& config) {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
+    aircraft_config_ = config;
+}
+
+AircraftConfiguration ControlSurfaceMixer::getAircraftConfiguration() const {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
+    return aircraft_config_;
+}
+
 // Main mixing function - converts normalized commands to deflection angles
 ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& commands,
                                                      const AircraftState& state,

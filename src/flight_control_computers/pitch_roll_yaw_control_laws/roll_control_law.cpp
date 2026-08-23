@@ -32,6 +32,23 @@ RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
     limits_.max_integral = 10.0;
 }
 
+void RollControlLaw::setAircraftConfiguration(const AircraftConfiguration& config) {
+    aircraft_config_ = config;
+
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
+            ? aircraft_config_.control_law_params.phase_gains[index].roll_attitude
+            : aircraft_config_.control_law_params.roll_attitude;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
+
+    reset();
+}
+
+AircraftConfiguration RollControlLaw::getAircraftConfiguration() const {
+    return aircraft_config_;
+}
+
 ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode,
                                         ControlLawFlightPhase phase, double dt) {
     ControlCommands commands;

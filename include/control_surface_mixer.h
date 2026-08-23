@@ -7,6 +7,7 @@
 #include <memory>
 #include <map>
 #include <chrono>
+#include <mutex>
 
 namespace ap {
 
@@ -128,6 +129,9 @@ public:
      * @return Status code
      */
     StatusCode initialize();
+
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
 
     /**
      * @brief Convert control commands to actual surface deflections
@@ -295,6 +299,7 @@ private:
 
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
+    mutable std::mutex configuration_mutex_;
 
     // Control surface configurations
     std::map<ControlSurfaceType, ControlSurfaceConfig> surface_configs_;

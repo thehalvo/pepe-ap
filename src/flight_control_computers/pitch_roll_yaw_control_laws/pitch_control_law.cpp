@@ -33,6 +33,23 @@ PitchControlLaw::PitchControlLaw(const AircraftConfiguration& config)
     limits_.max_integral = 10.0;
 }
 
+void PitchControlLaw::setAircraftConfiguration(const AircraftConfiguration& config) {
+    aircraft_config_ = config;
+
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
+            ? aircraft_config_.control_law_params.phase_gains[index].pitch_attitude
+            : aircraft_config_.control_law_params.pitch_attitude;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
+
+    reset();
+}
+
+AircraftConfiguration PitchControlLaw::getAircraftConfiguration() const {
+    return aircraft_config_;
+}
+
 ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMode mode,
                                          ControlLawFlightPhase phase, double dt) {
     ControlCommands commands;

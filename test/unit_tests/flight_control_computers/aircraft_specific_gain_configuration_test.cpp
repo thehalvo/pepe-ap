@@ -2,6 +2,9 @@
 
 #include "aircraft_configuration.h"
 #include "control_laws.h"
+#include "control_surface_mixer.h"
+#include "flight_control_computer.h"
+#include "redundancy_manager.h"
 
 #include <chrono>
 #include <cstdio>
@@ -122,6 +125,86 @@ TEST_F(AircraftSpecificGainConfigurationTest, UsesConfiguredOuterLoopGains) {
         state, AutopilotMode::ALTITUDE_HOLD, ControlLawFlightPhase::CRUISE, 0.1);
 
     EXPECT_LT(high_command.elevator, low_command.elevator);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, ControlLawManagerUpdatesAllAxisConfigurations) {
+    AircraftConfiguration initial(AircraftType::GENERIC_NARROW_BODY);
+    ControlLawManager manager(initial);
+
+    AircraftConfiguration updated(AircraftType::GENERIC_WIDE_BODY);
+    updated.control_law_params.pitch_attitude = {0.31, 0.0, 0.0};
+    updated.control_law_params.roll_attitude = {0.42, 0.0, 0.0};
+    updated.control_law_params.yaw_damper = {0.53, 0.0, 0.0};
+
+    manager.setAircraftConfiguration(updated);
+
+    EXPECT_EQ(manager.getAircraftConfiguration().type, AircraftType::GENERIC_WIDE_BODY);
+    EXPECT_DOUBLE_EQ(
+        manager.getPitchControlLaw().getAircraftConfiguration().control_law_params.pitch_attitude.p_gain,
+        0.31);
+    EXPECT_DOUBLE_EQ(
+        manager.getRollControlLaw().getAircraftConfiguration().control_law_params.roll_attitude.p_gain,
+        0.42);
+    EXPECT_DOUBLE_EQ(
+        manager.getYawControlLaw().getAircraftConfiguration().control_law_params.yaw_damper.p_gain,
+        0.53);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, RedundantChannelUsesItsAircraftConfiguration) {
+    AircraftConfiguration low_config(AircraftType::GENERIC_NARROW_BODY);
+    low_config.control_law_params.altitude_hold = {0.1, 0.0, 0.0};
+
+    AircraftConfiguration high_config(AircraftType::GENERIC_WIDE_BODY);
+    high_config.control_law_params.altitude_hold = {0.8, 0.0, 0.0};
+
+    FCCChannel low_channel(0, low_config);
+    FCCChannel high_channel(1, high_config);
+    ASSERT_EQ(low_channel.initialize(), StatusCode::OK);
+    ASSERT_EQ(high_channel.initialize(), StatusCode::OK);
+
+    low_channel.setTargets(10100.0, 0.0, 0.0);
+    high_channel.setTargets(10100.0, 0.0, 0.0);
+
+    SensorData sensor_data;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.rates_valid = true;
+    sensor_data.aoa_valid = true;
+    sensor_data.state.airspeed = 200.0;
+    sensor_data.state.altitude = 10000.0;
+
+    const ControlCommands low_commands =
+        low_channel.process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
+    const ControlCommands high_commands =
+        high_channel.process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
+
+    EXPECT_EQ(low_channel.getAircraftConfiguration().type, AircraftType::GENERIC_NARROW_BODY);
+    EXPECT_EQ(high_channel.getAircraftConfiguration().type, AircraftType::GENERIC_WIDE_BODY);
+    EXPECT_GT(std::abs(high_commands.elevator), std::abs(low_commands.elevator));
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, FccPropagatesConfigurationToControlPaths) {
+    FlightControlComputer fcc(50.0);
+    AircraftConfiguration config(AircraftType::GENERIC_REGIONAL);
+    config.control_law_params.pitch_attitude = {0.37, 0.0, 0.0};
+
+    fcc.setAircraftConfiguration(config);
+
+    ASSERT_NE(fcc.getControlLawManager(), nullptr);
+    ASSERT_NE(fcc.getRedundancyManager(), nullptr);
+    ASSERT_NE(fcc.getControlSurfaceMixer(), nullptr);
+    EXPECT_EQ(fcc.getAircraftConfiguration().type, AircraftType::GENERIC_REGIONAL);
+    EXPECT_EQ(fcc.getControlLawManager()->getAircraftConfiguration().type,
+              AircraftType::GENERIC_REGIONAL);
+    EXPECT_EQ(fcc.getRedundancyManager()->getAircraftConfiguration().type,
+              AircraftType::GENERIC_REGIONAL);
+    EXPECT_EQ(fcc.getControlSurfaceMixer()->getAircraftConfiguration().type,
+              AircraftType::GENERIC_REGIONAL);
+
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    EXPECT_EQ(fcc.getRedundancyManager()->getAircraftConfiguration().type,
+              AircraftType::GENERIC_REGIONAL);
 }
 
 TEST_F(AircraftSpecificGainConfigurationTest, LoadsSpecificAircraftGainProfileFromJson) {

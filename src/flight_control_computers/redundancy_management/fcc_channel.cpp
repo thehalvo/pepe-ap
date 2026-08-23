@@ -8,8 +8,13 @@
 namespace ap {
 
 FCCChannel::FCCChannel(int channel_id)
+    : FCCChannel(channel_id, AircraftConfiguration{}) {
+}
+
+FCCChannel::FCCChannel(int channel_id, const AircraftConfiguration& config)
     : channel_id_(channel_id),
-      status_(ChannelStatus::STANDBY) {
+      status_(ChannelStatus::STANDBY),
+      aircraft_config_(config) {
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                "FCC Channel " + std::to_string(channel_id_) + " created");
@@ -20,9 +25,7 @@ StatusCode FCCChannel::initialize() {
                "Initializing FCC Channel " + std::to_string(channel_id_));
     
     try {
-        // Create control law manager with default aircraft configuration
-        AircraftConfiguration default_config;
-        control_law_manager_ = std::make_unique<ControlLawManager>(default_config);
+        control_law_manager_ = std::make_unique<ControlLawManager>(aircraft_config_);
         
         // Reset all control laws
         control_law_manager_->resetAll();
@@ -45,6 +48,19 @@ StatusCode FCCChannel::initialize() {
         setStatus(ChannelStatus::FAILED);
         return StatusCode::ERROR_GENERAL;
     }
+}
+
+void FCCChannel::setAircraftConfiguration(const AircraftConfiguration& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    aircraft_config_ = config;
+    if (control_law_manager_) {
+        control_law_manager_->setAircraftConfiguration(config);
+    }
+}
+
+AircraftConfiguration FCCChannel::getAircraftConfiguration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return aircraft_config_;
 }
 
 ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode mode) {

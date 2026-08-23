@@ -228,6 +228,8 @@ public:
      * @param update_rate Control loop update rate in Hertz (nominally 50Hz)
      */
     explicit FlightControlComputer(Hertz update_rate = 50.0);
+    explicit FlightControlComputer(const AircraftConfiguration& config,
+                                   Hertz update_rate = 50.0);
     
     /**
      * @brief Destructor
@@ -449,6 +451,7 @@ public:
      * @param config Aircraft configuration
      */
     void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
     
     /**
      * @brief Set target values for control laws
@@ -731,6 +734,10 @@ public:
      * @return Pointer to control surface mixer
      */
     ControlSurfaceMixer* getControlSurfaceMixer() const;
+
+    ControlLawManager* getControlLawManager() const;
+
+    RedundancyManager* getRedundancyManager() const;
 
     /**
      * @brief Get control surface actuator manager

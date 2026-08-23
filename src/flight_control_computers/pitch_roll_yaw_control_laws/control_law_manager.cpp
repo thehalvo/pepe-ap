@@ -14,6 +14,18 @@ ControlLawManager::ControlLawManager(const AircraftConfiguration& config)
     , last_execution_time_(std::chrono::steady_clock::now()) {
 }
 
+void ControlLawManager::setAircraftConfiguration(const AircraftConfiguration& config) {
+    aircraft_config_ = config;
+    pitch_control_law_->setAircraftConfiguration(config);
+    roll_control_law_->setAircraftConfiguration(config);
+    yaw_control_law_->setAircraftConfiguration(config);
+    previous_commands_ = ControlCommands{};
+}
+
+AircraftConfiguration ControlLawManager::getAircraftConfiguration() const {
+    return aircraft_config_;
+}
+
 ControlCommands ControlLawManager::executeAll(const AircraftState& state, AutopilotMode mode,
                                                ControlLawFlightPhase phase, double dt) {
     current_phase_ = phase;

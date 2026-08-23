@@ -28,6 +28,7 @@ struct DualRedundantConfig {
     double sensor_mismatch_threshold = 0.05;     // 5% sensor mismatch threshold
     Milliseconds max_failover_time_ms = 100.0;  // Maximum failover time
     Milliseconds transient_suppression_ms = 50.0;  // Transient suppression duration
+    AircraftConfiguration aircraft_config;
 };
 
 /**
@@ -108,6 +109,9 @@ public:
     explicit DualRedundantFCCArchitecture(const DualRedundantConfig& config);
 
     ~DualRedundantFCCArchitecture();
+
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
 
     /**
      * @brief Initialize the dual-redundant architecture
@@ -272,6 +276,7 @@ private:
 
     // Configuration
     DualRedundantConfig config_;
+    mutable std::mutex aircraft_configuration_mutex_;
 
     // Core components
     std::unique_ptr<RedundancyManager> redundancy_manager_;

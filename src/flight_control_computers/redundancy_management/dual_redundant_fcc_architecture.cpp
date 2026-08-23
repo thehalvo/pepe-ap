@@ -32,6 +32,23 @@ DualRedundantFCCArchitecture::~DualRedundantFCCArchitecture() {
     }
 }
 
+void DualRedundantFCCArchitecture::setAircraftConfiguration(
+    const AircraftConfiguration& config) {
+    {
+        std::lock_guard<std::mutex> lock(aircraft_configuration_mutex_);
+        config_.aircraft_config = config;
+    }
+
+    if (redundancy_manager_) {
+        redundancy_manager_->setAircraftConfiguration(config);
+    }
+}
+
+AircraftConfiguration DualRedundantFCCArchitecture::getAircraftConfiguration() const {
+    std::lock_guard<std::mutex> lock(aircraft_configuration_mutex_);
+    return config_.aircraft_config;
+}
+
 StatusCode DualRedundantFCCArchitecture::initialize() {
     if (initialized_) {
         return StatusCode::ALREADY_INITIALIZED;
@@ -40,8 +57,14 @@ StatusCode DualRedundantFCCArchitecture::initialize() {
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Initializing dual-redundant FCC architecture");
 
+    AircraftConfiguration aircraft_config;
+    {
+        std::lock_guard<std::mutex> lock(aircraft_configuration_mutex_);
+        aircraft_config = config_.aircraft_config;
+    }
+
     // Create redundancy manager with 2 channels
-    redundancy_manager_ = std::make_unique<RedundancyManager>();
+    redundancy_manager_ = std::make_unique<RedundancyManager>(aircraft_config);
     StatusCode status = redundancy_manager_->initialize(2);
     if (status != StatusCode::OK) {
         AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_INITIALIZATION_FAILED,

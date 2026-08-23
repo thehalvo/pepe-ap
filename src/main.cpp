@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
     autopilot::arinc653::ActiveHealthMonitor arinc653_health_monitor(nullptr);
 
     // Create flight control computer (50Hz nominal update rate)
-    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    auto fcc = std::make_shared<FlightControlComputer>(aircraft_config, 50.0);
 
     auto coordination_framework =
         std::make_shared<CrossSystemCoordinationFramework>();
@@ -218,8 +218,6 @@ int main(int argc, char** argv) {
         return StatusCode::OK;
     };
 
-    // Set aircraft configuration on FCC
-    fcc->setAircraftConfiguration(aircraft_config);
     fcc->setFEP(fep);
     fcc->setSPS(sps);
     fcc->setFMSNavigationInterface(fcc_fms_navigation);

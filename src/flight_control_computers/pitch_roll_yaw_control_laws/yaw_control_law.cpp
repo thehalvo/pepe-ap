@@ -33,6 +33,23 @@ YawControlLaw::YawControlLaw(const AircraftConfiguration& config)
     limits_.max_integral = 10.0;
 }
 
+void YawControlLaw::setAircraftConfiguration(const AircraftConfiguration& config) {
+    aircraft_config_ = config;
+
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
+            ? aircraft_config_.control_law_params.phase_gains[index].yaw_damper
+            : aircraft_config_.control_law_params.yaw_damper;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
+
+    reset();
+}
+
+AircraftConfiguration YawControlLaw::getAircraftConfiguration() const {
+    return aircraft_config_;
+}
+
 ControlCommands YawControlLaw::execute(const AircraftState& state, AutopilotMode mode,
                                        ControlLawFlightPhase phase, double dt) {
     ControlCommands commands;

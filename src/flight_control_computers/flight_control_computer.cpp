@@ -61,6 +61,11 @@ static constexpr Milliseconds APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS = 500.0;
 
 // Constructor
 FlightControlComputer::FlightControlComputer(Hertz update_rate)
+    : FlightControlComputer(AircraftConfiguration{}, update_rate) {
+}
+
+FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config,
+                                             Hertz update_rate)
     : update_rate_(update_rate),
       cycle_time_ms_(1000.0 / update_rate),
       current_mode_(AutopilotMode::NONE),
@@ -71,6 +76,7 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
       current_heading_error_(0.0),
       filtered_heading_error_(0.0),
       current_input_output_latency_(0.0),
+      aircraft_config_(config),
       healthy_(true),
       running_(false),
       cpu_utilization_(0.0),
@@ -80,7 +86,7 @@ FlightControlComputer::FlightControlComputer(Hertz update_rate)
       max_observed_jitter_ns_(0.0) {
     // Create subcomponents
     control_law_ = std::make_unique<ControlLawManager>(aircraft_config_);
-    redundancy_manager_ = std::make_unique<RedundancyManager>();
+    redundancy_manager_ = std::make_unique<RedundancyManager>(aircraft_config_);
     fault_detector_ = std::make_unique<FaultDetector>();
 
     // Create control surface deflection components
@@ -2359,6 +2365,14 @@ ControlSurfaceMixer* FlightControlComputer::getControlSurfaceMixer() const {
     return control_surface_mixer_.get();
 }
 
+ControlLawManager* FlightControlComputer::getControlLawManager() const {
+    return control_law_.get();
+}
+
+RedundancyManager* FlightControlComputer::getRedundancyManager() const {
+    return redundancy_manager_.get();
+}
+
 // Get control surface actuator manager
 ControlSurfaceActuatorManager* FlightControlComputer::getControlSurfaceActuatorManager() const {
     return control_surface_actuator_manager_.get();
@@ -2599,11 +2613,29 @@ void FlightControlComputer::setAircraftConfiguration(const AircraftConfiguration
     std::lock_guard<std::mutex> lock(data_mutex_);
     aircraft_config_ = config;
 
-    // Control law manager and control surface mixer configuration update
-    // is handled through their respective initialization methods
+    if (control_law_) {
+        control_law_->setAircraftConfiguration(config);
+    }
+
+    if (redundancy_manager_) {
+        redundancy_manager_->setAircraftConfiguration(config);
+    }
+
+    if (control_surface_mixer_) {
+        control_surface_mixer_->setAircraftConfiguration(config);
+    }
+
+    if (control_law_bit_) {
+        control_law_bit_->setAircraftConfiguration(config);
+    }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Aircraft configuration updated");
+}
+
+AircraftConfiguration FlightControlComputer::getAircraftConfiguration() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return aircraft_config_;
 }
 
 // Set flight envelope protection system

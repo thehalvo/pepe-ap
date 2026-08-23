@@ -234,8 +234,7 @@ add_executable(aircraft_specific_gain_configuration_test
 target_link_libraries(aircraft_specific_gain_configuration_test PRIVATE
     gtest
     gtest_main
-    fcc
-    aircraft_configuration
+    autopilot_system
 )
 
 # FCC mode transition tracking tests [DR-AFDM-02, PR-AFDM-01]

@@ -132,6 +132,9 @@ public:
      */
     explicit PitchControlLaw(const AircraftConfiguration& config);
     ~PitchControlLaw() override = default;
+
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
     
     /**
      * @brief Execute the pitch control law
@@ -304,6 +307,9 @@ public:
      */
     explicit RollControlLaw(const AircraftConfiguration& config);
     ~RollControlLaw() override = default;
+
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
     
     /**
      * @brief Execute the roll control law
@@ -453,6 +459,9 @@ public:
      */
     explicit YawControlLaw(const AircraftConfiguration& config);
     ~YawControlLaw() override = default;
+
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
     
     /**
      * @brief Execute the yaw control law
@@ -616,6 +625,9 @@ public:
      */
     explicit ControlLawManager(const AircraftConfiguration& config);
     ~ControlLawManager() = default;
+
+    void setAircraftConfiguration(const AircraftConfiguration& config);
+    AircraftConfiguration getAircraftConfiguration() const;
     
     /**
      * @brief Execute all control laws

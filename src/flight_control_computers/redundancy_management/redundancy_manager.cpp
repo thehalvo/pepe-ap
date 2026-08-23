@@ -10,10 +10,15 @@
 namespace ap {
 
 RedundancyManager::RedundancyManager()
-    : active_channel_id_(0),
-      last_switch_time_(std::chrono::steady_clock::now()),
+    : RedundancyManager(AircraftConfiguration{}) {
+}
+
+RedundancyManager::RedundancyManager(const AircraftConfiguration& config)
+    : aircraft_config_(config),
       num_channels_(0),
       normal_operation_(true),
+      active_channel_id_(0),
+      last_switch_time_(std::chrono::steady_clock::now()),
       rtos_timer_interface_(nullptr),
       common_cause_detector_(CommonCauseDetectorFactory::createForDualRedundantFCC()->getConfig()) {
 
@@ -33,6 +38,19 @@ RedundancyManager::RedundancyManager()
     disruption_metrics_.avg_disruption_magnitude = 0.0;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Redundancy Manager created with failover capabilities");
+}
+
+void RedundancyManager::setAircraftConfiguration(const AircraftConfiguration& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    aircraft_config_ = config;
+    for (auto& channel : channels_) {
+        channel->setAircraftConfiguration(config);
+    }
+}
+
+AircraftConfiguration RedundancyManager::getAircraftConfiguration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return aircraft_config_;
 }
 
 StatusCode RedundancyManager::initialize(int num_channels) {
@@ -56,7 +74,7 @@ StatusCode RedundancyManager::initialize(int num_channels) {
     // Create the channels
     for (int i = 0; i < num_channels; i++) {
         try {
-            auto channel = std::make_unique<FCCChannel>(i);
+            auto channel = std::make_unique<FCCChannel>(i, aircraft_config_);
             StatusCode status = channel->initialize();
             
             if (status != StatusCode::OK) {
