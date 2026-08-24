@@ -14,6 +14,7 @@
 #include <cmath>
 #include <vector>
 #include <numeric>
+#include <limits>
 
 using namespace ap;
 using namespace testing;
@@ -104,6 +105,25 @@ protected:
     void TearDown() override {
         if (fcc_) fcc_->stop();
     }
+
+    void allowIndependentScenarioTransitions() {
+        ASSERT_NE(fcc_->getSensorReasonablenessBounds(), nullptr);
+
+        for (const char* parameter : {
+                 "airspeed", "altitude", "pitch", "roll", "heading",
+                 "angle_of_attack", "pitch_rate", "roll_rate", "yaw_rate"}) {
+            auto bounds = fcc_->getSensorReasonablenessBounds()->getParameterBounds(
+                parameter, SensorReasonablenessBounds::FlightPhase::CRUISE);
+            ASSERT_TRUE(bounds.has_value());
+
+            bounds->max_rate_of_change = std::numeric_limits<double>::max();
+            fcc_->getSensorReasonablenessBounds()->setParameterBounds(
+                parameter, bounds.value());
+            fcc_->getSensorReasonablenessBounds()->setPhaseSpecificBounds(
+                parameter, SensorReasonablenessBounds::FlightPhase::CRUISE,
+                bounds.value());
+        }
+    }
     
     // Helper function to simulate turbulence
     SensorData addTurbulence(const SensorData& base, TurbulenceLevel level) {
@@ -155,9 +175,9 @@ protected:
         turbulent.state.pitch_rate += rate_dist(random_gen_);
         turbulent.state.roll_rate += rate_dist(random_gen_);
         turbulent.state.yaw_rate += rate_dist(random_gen_) * 0.5; // Less yaw turbulence
-        turbulent.state.pitch_rate = std::clamp(turbulent.state.pitch_rate, -29.0, 29.0);
-        turbulent.state.roll_rate = std::clamp(turbulent.state.roll_rate, -29.0, 29.0);
-        turbulent.state.yaw_rate = std::clamp(turbulent.state.yaw_rate, -29.0, 29.0);
+        turbulent.state.pitch_rate = std::clamp(turbulent.state.pitch_rate, -9.5, 9.5);
+        turbulent.state.roll_rate = std::clamp(turbulent.state.roll_rate, -19.5, 19.5);
+        turbulent.state.yaw_rate = std::clamp(turbulent.state.yaw_rate, -29.5, 29.5);
         turbulent.state.airspeed += airspeed_dist(random_gen_);
         const double altitude_limit = level == TurbulenceLevel::MODERATE
             ? 45.0
@@ -301,6 +321,7 @@ protected:
 TEST_F(AdvancedEnvironmentalTest, ModerateTurbulenceAccuracy) {
     // Start systems
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    allowIndependentScenarioTransitions();
 
     // Set altitude and heading hold modes via engageMode and setModeTarget
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
@@ -374,6 +395,7 @@ TEST_F(AdvancedEnvironmentalTest, ModerateTurbulenceAccuracy) {
 TEST_F(AdvancedEnvironmentalTest, CrosswindControlPerformance) {
     // Start systems
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    allowIndependentScenarioTransitions();
 
     // Test various crosswind conditions
     struct CrosswindScenario {
@@ -620,6 +642,7 @@ TEST_F(AdvancedEnvironmentalTest, MultiFaultScenarios) {
 TEST_F(AdvancedEnvironmentalTest, FlightEnvelopeBoundaryTesting) {
     // Start systems
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    allowIndependentScenarioTransitions();
 
     // Define edge case scenarios at flight envelope boundaries
     struct EnvelopeEdgeCase {
@@ -757,6 +780,7 @@ TEST_F(AdvancedEnvironmentalTest, FlightEnvelopeBoundaryTesting) {
 TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
     // Start systems
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    allowIndependentScenarioTransitions();
 
     // Configure for long duration cruise
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
@@ -790,6 +814,7 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
     ControlCommands pilot_input;
     const AircraftState nominal_cruise_state = cruise_data.state;
     const double simulated_seconds_per_cycle = 0.2;
+    const auto first_sensor_timestamp = steady_clock::now();
 
     for (int i = 0; i < total_cycles; ++i) {
         // Add very light turbulence and sensor noise
@@ -800,7 +825,7 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
         cruise_data.state.attitude.pitch += noise_dist(random_gen_) * 0.1;
         cruise_data.state.attitude.roll += noise_dist(random_gen_) * 0.1;
         cruise_data.state.attitude.yaw += noise_dist(random_gen_) * 0.05;
-        cruise_data.timestamp = steady_clock::now();
+        cruise_data.timestamp = first_sensor_timestamp + milliseconds(i * 20);
 
         // Update systems
         ASSERT_EQ(sensor_fusion_->update(cruise_data), StatusCode::OK);

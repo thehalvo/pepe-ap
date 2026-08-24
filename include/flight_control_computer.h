@@ -1290,7 +1290,9 @@ private:
 
     static SensorData normalizeSensorData(const SensorData& sensor_data);
 
-    void validateSensorReasonableness(const SensorData& sensor_data);
+    bool validateSensorReasonableness(const SensorData& sensor_data);
+
+    bool isSensorDataStructurallyValid(const SensorData& sensor_data) const;
     
     /**
      * @brief Generate control commands based on current mode and state
@@ -1408,6 +1410,8 @@ private:
     // Control commands and sensor data
     ControlCommands control_commands_;
     SensorData current_sensor_data_;
+    mutable std::mutex sensor_update_mutex_;
+    bool sensor_input_rejected_{false};
 
     // FR-FCC-06: Pilot control input integration
     PilotInputState pilot_input_state_;
@@ -1650,8 +1654,6 @@ private:
     SensorData previous_sensor_data_;
     std::chrono::steady_clock::time_point previous_sensor_data_time_;
     bool has_previous_sensor_data_{false};
-    TimePoint last_reasonableness_validation_timestamp_{};
-    bool has_last_reasonableness_validation_timestamp_{false};
     TimePoint last_reasonableness_log_time_{};
     bool has_last_reasonableness_log_time_{false};
     mutable std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>
@@ -1660,6 +1662,7 @@ private:
     mutable std::atomic<uint64_t> failed_reasonableness_checks_{0};
     mutable std::atomic<uint64_t> out_of_bounds_value_count_{0};
     mutable std::atomic<uint64_t> excessive_rate_count_{0};
+    mutable std::atomic<uint64_t> rejected_sensor_samples_{0};
 
     // DR-FCC-06: Deep BIT systems for control law and actuator verification
     std::unique_ptr<FCCControlLawBIT> control_law_bit_;

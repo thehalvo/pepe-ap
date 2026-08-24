@@ -315,8 +315,24 @@ StatusCode FlightControlComputer::initialize() {
     last_execution_duration_ms_ = 0.0;
     max_observed_jitter_ns_ = 0.0;
     jitter_requirement_violation_logged_ = false;
-    last_reasonableness_log_time_ = TimePoint();
-    has_last_reasonableness_log_time_ = false;
+    {
+        std::lock_guard<std::mutex> lock(reasonableness_mutex_);
+        previous_sensor_data_ = SensorData{};
+        previous_sensor_data_time_ = std::chrono::steady_clock::now();
+        has_previous_sensor_data_ = false;
+        last_reasonableness_log_time_ = TimePoint();
+        has_last_reasonableness_log_time_ = false;
+        last_reasonableness_results_.clear();
+    }
+    total_reasonableness_checks_ = 0;
+    failed_reasonableness_checks_ = 0;
+    out_of_bounds_value_count_ = 0;
+    excessive_rate_count_ = 0;
+    rejected_sensor_samples_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        sensor_input_rejected_ = false;
+    }
     
     // Track this initialization operation
     {
@@ -472,6 +488,8 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
     // Start performance tracking
     auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
         "updateSensorData", "FlightControlComputer");
+
+    std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
     
     SensorData data_copy = data;
     if (data_copy.timestamp == TimePoint()) {
@@ -479,30 +497,39 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
     }
 
     const SensorData normalized_data = normalizeSensorData(data_copy);
+    const bool sensor_data_valid = validateSensorReasonableness(normalized_data);
+
+    if (!sensor_data_valid) {
+        rejected_sensor_samples_++;
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            sensor_input_rejected_ = true;
+        }
+
+        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
+                     "Rejected sensor sample at FCC input; safe fallback remains active");
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
+                         "FlightControlComputer", "rejectedSensorSample");
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
 
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         current_sensor_data_ = normalized_data;
+        sensor_input_rejected_ = false;
     }
 
-    validateSensorReasonableness(normalized_data);
     return StatusCode::OK;
 }
 
-void FlightControlComputer::validateSensorReasonableness(const SensorData& sensor_data) {
+bool FlightControlComputer::validateSensorReasonableness(const SensorData& sensor_data) {
     AP_REQUIREMENT_TRACE("SR-SIF-05", "Validate sensor data at FCC input");
 
     if (!reasonableness_bounds_) {
-        return;
+        return false;
     }
 
     std::lock_guard<std::mutex> lock(reasonableness_mutex_);
-
-    if (sensor_data.timestamp != TimePoint() &&
-        has_last_reasonableness_validation_timestamp_ &&
-        last_reasonableness_validation_timestamp_ == sensor_data.timestamp) {
-        return;
-    }
 
     const auto current_time = sensor_data.timestamp != TimePoint()
         ? sensor_data.timestamp
@@ -516,14 +543,42 @@ void FlightControlComputer::validateSensorReasonableness(const SensorData& senso
     const auto reasonableness_results = reasonableness_bounds_->checkAllSensorData(
         sensor_data, previous_sensor_data_, dt, flight_phase);
 
+    const auto make_state_view = [](const SensorData& source) {
+        SensorData state_view = source;
+        state_view.airspeed_knots = source.state.airspeed;
+        state_view.altitude_ft = source.state.altitude;
+        state_view.attitude = source.state.attitude;
+        state_view.aoa_deg = source.state.angle_of_attack;
+        return state_view;
+    };
+    const SensorData state_view = make_state_view(sensor_data);
+    const SensorData previous_state_view = make_state_view(previous_sensor_data_);
+    const auto state_reasonableness_results = reasonableness_bounds_->checkAllSensorData(
+        state_view, previous_state_view, dt, flight_phase);
+
     total_reasonableness_checks_++;
-    bool any_failure = false;
+    bool any_failure = !isSensorDataStructurallyValid(sensor_data);
+    auto results_to_store = reasonableness_results;
+    for (const auto& [param, result] : state_reasonableness_results) {
+        if (!result.overall_reasonable) {
+            results_to_store["state." + param] = result;
+        }
+    }
+    if (any_failure && results_to_store.empty()) {
+        SensorReasonablenessBounds::ReasonablenessCheckResult input_result{};
+        input_result.value_in_bounds = false;
+        input_result.rate_in_bounds = false;
+        input_result.acceleration_in_bounds = false;
+        input_result.overall_reasonable = false;
+        input_result.failure_reason = "Required sensor input is invalid";
+        results_to_store["sensor_input"] = input_result;
+    }
     const auto log_time = std::chrono::steady_clock::now();
     const bool periodic_failure_log_due =
         !has_last_reasonableness_log_time_ ||
         log_time - last_reasonableness_log_time_ >= std::chrono::seconds(1);
 
-    for (const auto& [param, result] : reasonableness_results) {
+    for (const auto& [param, result] : results_to_store) {
         if (result.overall_reasonable) {
             continue;
         }
@@ -562,7 +617,7 @@ void FlightControlComputer::validateSensorReasonableness(const SensorData& senso
         if (periodic_failure_log_due) {
             AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                           "SR-SIF-05: Sensor reasonableness bounds exceeded. "
-                          "FCC continuing with suspect data. "
+                          "FCC rejected the sample and retained the safe fallback. "
                           "Total checks: " + std::to_string(total_reasonableness_checks_.load()) +
                           ", Failures: " + std::to_string(failed_reasonableness_checks_.load()));
             last_reasonableness_log_time_ = log_time;
@@ -573,15 +628,52 @@ void FlightControlComputer::validateSensorReasonableness(const SensorData& senso
                         MetricUnit::BOOLEAN, "FlightControlComputer", "SR_SIF_05_compliant");
     }
 
-    last_reasonableness_results_ = reasonableness_results;
-    previous_sensor_data_ = sensor_data;
-    previous_sensor_data_time_ = current_time;
-    has_previous_sensor_data_ = true;
-
-    if (sensor_data.timestamp != TimePoint()) {
-        last_reasonableness_validation_timestamp_ = sensor_data.timestamp;
-        has_last_reasonableness_validation_timestamp_ = true;
+    last_reasonableness_results_ = results_to_store;
+    if (!any_failure) {
+        previous_sensor_data_ = sensor_data;
+        previous_sensor_data_time_ = current_time;
+        has_previous_sensor_data_ = true;
     }
+
+    return !any_failure;
+}
+
+bool FlightControlComputer::isSensorDataStructurallyValid(const SensorData& sensor_data) const {
+    if (!sensor_data.airspeed_valid ||
+        !sensor_data.altitude_valid ||
+        !sensor_data.attitude_valid ||
+        !sensor_data.aoa_valid ||
+        !sensor_data.rates_valid) {
+        return false;
+    }
+
+    const auto finite = [](double value) {
+        return std::isfinite(value);
+    };
+
+    return finite(sensor_data.state.airspeed) &&
+           finite(sensor_data.airspeed_knots) &&
+           finite(sensor_data.state.altitude) &&
+           finite(sensor_data.altitude_ft) &&
+           finite(sensor_data.state.angle_of_attack) &&
+           finite(sensor_data.aoa_deg) &&
+           finite(sensor_data.state.attitude.pitch) &&
+           finite(sensor_data.state.attitude.roll) &&
+           finite(sensor_data.state.attitude.yaw) &&
+           finite(sensor_data.state.heading) &&
+           finite(sensor_data.attitude.pitch) &&
+           finite(sensor_data.attitude.roll) &&
+           finite(sensor_data.attitude.yaw) &&
+           finite(sensor_data.state.pitch_rate) &&
+           finite(sensor_data.state.roll_rate) &&
+           finite(sensor_data.state.yaw_rate) &&
+           finite(sensor_data.state.nx) &&
+           finite(sensor_data.state.ny) &&
+           finite(sensor_data.state.nz) &&
+           (!sensor_data.sideslip_valid || finite(sensor_data.state.sideslip_angle)) &&
+           (!sensor_data.gps_valid ||
+            (finite(sensor_data.gps_latitude_deg) &&
+             finite(sensor_data.gps_longitude_deg)));
 }
 
 // Get the current control commands
@@ -745,12 +837,14 @@ void FlightControlComputer::controlLoop() {
         // Process sensor data
         SensorData sensor_data;
         AutopilotMode mode;
+        bool sensor_input_rejected = false;
         
         auto sensor_start = steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             sensor_data = current_sensor_data_;
             mode = current_mode_;
+            sensor_input_rejected = sensor_input_rejected_;
             
             // Record sensor data timestamp for latency tracking
             sensor_data_timestamp = sensor_data.timestamp;
@@ -844,7 +938,8 @@ void FlightControlComputer::controlLoop() {
             }
         }
 
-        if (sensor_data_available && sensor_processing_status == StatusCode::OK && healthy_) {
+        if (sensor_data_available && sensor_processing_status == StatusCode::OK &&
+            !sensor_input_rejected && healthy_) {
             if (certification_manager_) {
                 certification_manager_->getLoopDelayValidator()->recordTimestamp(
                     cycle_id, DelayMeasurementPoint::PROTECTION_SYSTEM_START);
@@ -926,7 +1021,9 @@ void FlightControlComputer::controlLoop() {
                         }
                     }
                 }
-            } else if (healthy_ && sensor_data_available) {
+            } else if (healthy_ && sensor_data_available &&
+                       sensor_processing_status == StatusCode::OK &&
+                       !sensor_input_rejected) {
                 // Generate autopilot commands via redundancy manager
                 ControlCommands autopilot_cmds = redundancy_manager_->process(sensor_data, mode);
 
@@ -966,7 +1063,8 @@ void FlightControlComputer::controlLoop() {
                 commands = ControlCommands{};
             }
 
-            if (healthy_) {
+            if (healthy_ && sensor_processing_status == StatusCode::OK &&
+                !sensor_input_rejected) {
                 commands = applyProtectionCommands(commands, sensor_data.state);
             }
         }
@@ -1215,13 +1313,13 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
 
     SensorData normalized_sensor_data = normalizeSensorData(sensor_data);
     
-    // Check for valid sensor data
-    if (!normalized_sensor_data.airspeed_valid || !normalized_sensor_data.altitude_valid ||
-        !normalized_sensor_data.attitude_valid) {
+    if (!isSensorDataStructurallyValid(normalized_sensor_data)) {
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
                      "Invalid sensor data: airspeed=" + std::to_string(sensor_data.airspeed_valid) +
                      ", altitude=" + std::to_string(sensor_data.altitude_valid) +
-                     ", attitude=" + std::to_string(sensor_data.attitude_valid));
+                     ", attitude=" + std::to_string(sensor_data.attitude_valid) +
+                     ", aoa=" + std::to_string(sensor_data.aoa_valid) +
+                     ", rates=" + std::to_string(sensor_data.rates_valid));
 
         // Record error in performance metrics
         AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
@@ -1289,53 +1387,38 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
 
 SensorData FlightControlComputer::normalizeSensorData(const SensorData& sensor_data) {
     SensorData normalized_sensor_data = sensor_data;
-    if (normalized_sensor_data.state.airspeed == 0.0 &&
-        normalized_sensor_data.airspeed_knots != 0.0) {
-        normalized_sensor_data.state.airspeed = normalized_sensor_data.airspeed_knots;
-    } else if (normalized_sensor_data.airspeed_knots == 0.0 &&
-               normalized_sensor_data.state.airspeed != 0.0) {
-        normalized_sensor_data.airspeed_knots = normalized_sensor_data.state.airspeed;
-    }
-    if (normalized_sensor_data.state.altitude == 0.0 &&
-        normalized_sensor_data.altitude_ft != 0.0) {
-        normalized_sensor_data.state.altitude = normalized_sensor_data.altitude_ft;
-    } else if (normalized_sensor_data.altitude_ft == 0.0 &&
-               normalized_sensor_data.state.altitude != 0.0) {
-        normalized_sensor_data.altitude_ft = normalized_sensor_data.state.altitude;
-    }
-    if (normalized_sensor_data.state.angle_of_attack == 0.0 &&
-        normalized_sensor_data.aoa_deg != 0.0) {
-        normalized_sensor_data.state.angle_of_attack = normalized_sensor_data.aoa_deg;
-    } else if (normalized_sensor_data.aoa_deg == 0.0 &&
-               normalized_sensor_data.state.angle_of_attack != 0.0) {
-        normalized_sensor_data.aoa_deg = normalized_sensor_data.state.angle_of_attack;
-    }
-    if (normalized_sensor_data.state.attitude.pitch == 0.0 &&
-        normalized_sensor_data.attitude.pitch != 0.0) {
-        normalized_sensor_data.state.attitude.pitch = normalized_sensor_data.attitude.pitch;
-    } else if (normalized_sensor_data.attitude.pitch == 0.0 &&
-               normalized_sensor_data.state.attitude.pitch != 0.0) {
-        normalized_sensor_data.attitude.pitch = normalized_sensor_data.state.attitude.pitch;
-    }
-    if (normalized_sensor_data.state.attitude.roll == 0.0 &&
-        normalized_sensor_data.attitude.roll != 0.0) {
-        normalized_sensor_data.state.attitude.roll = normalized_sensor_data.attitude.roll;
-    } else if (normalized_sensor_data.attitude.roll == 0.0 &&
-               normalized_sensor_data.state.attitude.roll != 0.0) {
-        normalized_sensor_data.attitude.roll = normalized_sensor_data.state.attitude.roll;
-    }
+
+    const auto fillMissing = [](double& state_value, double& direct_value) {
+        if (state_value == 0.0 && direct_value != 0.0) {
+            state_value = direct_value;
+        } else if (direct_value == 0.0 && state_value != 0.0) {
+            direct_value = state_value;
+        }
+    };
+
+    fillMissing(normalized_sensor_data.state.airspeed,
+                normalized_sensor_data.airspeed_knots);
+    fillMissing(normalized_sensor_data.state.altitude,
+                normalized_sensor_data.altitude_ft);
+    fillMissing(normalized_sensor_data.state.angle_of_attack,
+                normalized_sensor_data.aoa_deg);
+    fillMissing(normalized_sensor_data.state.attitude.pitch,
+                normalized_sensor_data.attitude.pitch);
+    fillMissing(normalized_sensor_data.state.attitude.roll,
+                normalized_sensor_data.attitude.roll);
+
     if (normalized_sensor_data.state.attitude.yaw == 0.0 &&
         normalized_sensor_data.state.heading != 0.0) {
         normalized_sensor_data.state.attitude.yaw = normalized_sensor_data.state.heading;
-    }
-    if (normalized_sensor_data.attitude.yaw == 0.0 &&
-        normalized_sensor_data.state.attitude.yaw != 0.0) {
-        normalized_sensor_data.attitude.yaw = normalized_sensor_data.state.attitude.yaw;
     } else if (normalized_sensor_data.state.attitude.yaw == 0.0 &&
                normalized_sensor_data.attitude.yaw != 0.0) {
         normalized_sensor_data.state.attitude.yaw = normalized_sensor_data.attitude.yaw;
     }
 
+    if (normalized_sensor_data.attitude.yaw == 0.0 &&
+        normalized_sensor_data.state.attitude.yaw != 0.0) {
+        normalized_sensor_data.attitude.yaw = normalized_sensor_data.state.attitude.yaw;
+    }
     if (normalized_sensor_data.state.heading == 0.0 &&
         normalized_sensor_data.state.attitude.yaw != 0.0) {
         normalized_sensor_data.state.heading = normalized_sensor_data.state.attitude.yaw;
@@ -3367,6 +3450,7 @@ std::map<std::string, double> FlightControlComputer::getSensorReasonablenessStat
     stats["failed_checks"] = static_cast<double>(failed_reasonableness_checks_.load());
     stats["out_of_bounds_value_count"] = static_cast<double>(out_of_bounds_value_count_.load());
     stats["excessive_rate_count"] = static_cast<double>(excessive_rate_count_.load());
+    stats["rejected_sensor_samples"] = static_cast<double>(rejected_sensor_samples_.load());
 
     // Calculate compliance percentage
     uint64_t total = total_reasonableness_checks_.load();
@@ -3417,6 +3501,7 @@ std::string FlightControlComputer::generateSensorReasonablenessReport() const {
     report << "  Failed Reasonableness Checks:    " << static_cast<uint64_t>(stats["failed_checks"]) << "\n";
     report << "  Out of Bounds Value Count:       " << static_cast<uint64_t>(stats["out_of_bounds_value_count"]) << "\n";
     report << "  Excessive Rate of Change Count:  " << static_cast<uint64_t>(stats["excessive_rate_count"]) << "\n";
+    report << "  Rejected Sensor Samples:         " << static_cast<uint64_t>(stats["rejected_sensor_samples"]) << "\n";
     report << "  Compliance Percentage:           " << std::fixed << std::setprecision(2) << stats["compliance_percentage"] << "%\n\n";
 
     // Get last results for detailed breakdown

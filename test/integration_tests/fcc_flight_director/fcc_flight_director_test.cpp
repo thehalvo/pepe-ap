@@ -6,6 +6,7 @@
 #include <memory>
 #include <thread>
 #include <chrono>
+#include <limits>
 
 namespace ap {
 namespace test {
@@ -13,6 +14,23 @@ namespace test {
 class FCCFlightDirectorIntegrationTest : public FCCFlightDirectorFixture {
 protected:
     SensorData valid_data;
+
+    void allowAccuracyScenarioTransitions() {
+        ASSERT_NE(fcc->getSensorReasonablenessBounds(), nullptr);
+
+        for (const char* parameter : {"heading", "altitude", "roll"}) {
+            auto bounds = fcc->getSensorReasonablenessBounds()->getParameterBounds(
+                parameter, SensorReasonablenessBounds::FlightPhase::CRUISE);
+            ASSERT_TRUE(bounds.has_value());
+
+            bounds->max_rate_of_change = std::numeric_limits<double>::max();
+            fcc->getSensorReasonablenessBounds()->setParameterBounds(
+                parameter, bounds.value());
+            fcc->getSensorReasonablenessBounds()->setPhaseSpecificBounds(
+                parameter, SensorReasonablenessBounds::FlightPhase::CRUISE,
+                bounds.value());
+        }
+    }
 
     void feedSensorData(const SensorData& data, int duration_ms) {
         const auto deadline = std::chrono::steady_clock::now() +
@@ -289,6 +307,8 @@ TEST_F(FCCFlightDirectorIntegrationTest, FCCLatencyRequirements) {
  * within the specified accuracy (±50 ft).
  */
 TEST_F(FCCFlightDirectorIntegrationTest, AltitudeHoldAccuracy) {
+    allowAccuracyScenarioTransitions();
+
     // Set target altitude (different from current)
     double target_altitude = 10050.0;  // 50 ft higher
     
@@ -336,6 +356,8 @@ TEST_F(FCCFlightDirectorIntegrationTest, AltitudeHoldAccuracy) {
  * within the specified accuracy (±2°).
  */
 TEST_F(FCCFlightDirectorIntegrationTest, HeadingHoldAccuracy) {
+    allowAccuracyScenarioTransitions();
+
     // Set target heading (different from current)
     double target_heading = 90.0;  // 45° right turn from current 45°
     

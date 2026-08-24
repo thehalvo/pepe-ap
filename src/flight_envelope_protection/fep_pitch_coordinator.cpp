@@ -197,9 +197,9 @@ PitchCoordinationResult FEPPitchCoordinator::coordinatePitchProtection(
         (std::abs(coordinated_command - requested_pitch_command) > 0.01);
 
     auto end_time = std::chrono::steady_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
+    const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
         end_time - start_time);
-    result.response_time_ms = duration.count() / 1000.0;
+    result.response_time_ms = static_cast<double>(duration.count()) / 1000000.0;
 
     total_response_time_ms_ += result.response_time_ms;
     if (result.response_time_ms > max_response_time_ms_) {

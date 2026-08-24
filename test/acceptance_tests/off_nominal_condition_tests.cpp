@@ -52,7 +52,7 @@ TEST_F(OffNominalConditionTest, SensorFailureDuringCriticalPhases) {
     SensorData failed = nominalData();
     failed.airspeed_valid = false;
     failed.state.airspeed = std::numeric_limits<double>::quiet_NaN();
-    ASSERT_EQ(fcc_->updateSensorData(failed), StatusCode::OK);
+    ASSERT_EQ(fcc_->updateSensorData(failed), StatusCode::ERROR_SENSOR_FAILURE);
     EXPECT_TRUE(std::isfinite(fcc_->getControlCommands().elevator));
 }
 
@@ -110,9 +110,8 @@ TEST_F(OffNominalConditionTest, ConcurrentFaultScenarios) {
     std::atomic<int> failures{0};
     std::vector<std::thread> workers;
     for (int worker = 0; worker < 4; ++worker) {
-        workers.emplace_back([this, worker, &failures]() {
+        workers.emplace_back([this, &failures]() {
             SensorData data = nominalData();
-            data.state.airspeed += worker;
             for (int iteration = 0; iteration < 100; ++iteration) {
                 if (fcc_->updateSensorData(data) != StatusCode::OK) {
                     ++failures;
@@ -139,7 +138,7 @@ TEST_F(OffNominalConditionTest, PilotOverrideDuringFailures) {
 TEST_F(OffNominalConditionTest, TransientFaultRecovery) {
     SensorData data = nominalData();
     data.attitude_valid = false;
-    ASSERT_EQ(fcc_->updateSensorData(data), StatusCode::OK);
+    ASSERT_EQ(fcc_->updateSensorData(data), StatusCode::ERROR_SENSOR_FAILURE);
     data = nominalData();
     ASSERT_EQ(fcc_->updateSensorData(data), StatusCode::OK);
     EXPECT_TRUE(std::isfinite(fcc_->getControlCommands().elevator));

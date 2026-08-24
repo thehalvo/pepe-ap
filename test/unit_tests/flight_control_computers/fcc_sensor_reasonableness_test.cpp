@@ -474,10 +474,10 @@ TEST_F(FCCSensorReasonablenessTest, FlightPhaseDetection) {
 // =====================================================================
 
 /**
- * @test Verify FCC continues processing despite reasonableness failures
+ * @test Verify FCC rejects reasonableness failures and uses safe fallback
  * @requirement SR-SIF-05 Sensor reasonableness bounds checking at FCC input
  */
-TEST_F(FCCSensorReasonablenessTest, FCCContinuesDespiteFailures) {
+TEST_F(FCCSensorReasonablenessTest, FCCRejectsFailuresAndUsesSafeFallback) {
     // Valid baseline
     SensorData baseline = createNominalSensorData();
     StatusCode status1 = fcc_->updateSensorData(baseline);
@@ -488,17 +488,21 @@ TEST_F(FCCSensorReasonablenessTest, FCCContinuesDespiteFailures) {
     // Invalid data
     SensorData invalid = createNominalSensorData();
     invalid.airspeed_knots = 600.0;
+    invalid.timestamp = baseline.timestamp;
 
-    // FCC should still return OK and continue processing
-    // It should log warnings but not fail completely
     StatusCode status2 = fcc_->updateSensorData(invalid);
-    EXPECT_EQ(status2, StatusCode::OK)
-        << "SR-SIF-05: FCC should continue processing despite reasonableness failures";
+    EXPECT_EQ(status2, StatusCode::ERROR_SENSOR_FAILURE)
+        << "SR-SIF-05: FCC should reject reasonableness failures";
 
     // Verify failure was tracked
     auto stats = fcc_->getSensorReasonablenessStatistics();
     EXPECT_GE(stats["failed_checks"], 1.0)
         << "SR-SIF-05: Failure should be tracked in statistics";
+    EXPECT_GE(stats["rejected_sensor_samples"], 1.0)
+        << "SR-SIF-05: Rejected samples should be tracked in statistics";
+
+    SensorData recovered = createNominalSensorData();
+    EXPECT_EQ(fcc_->updateSensorData(recovered), StatusCode::OK);
 }
 
 /**

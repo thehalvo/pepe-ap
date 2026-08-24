@@ -5,6 +5,7 @@
 #include <memory>
 #include <thread>
 #include <chrono>
+#include <limits>
 
 namespace ap {
 namespace test {
@@ -45,6 +46,22 @@ protected:
         data.state.angle_of_attack = 2.0;
         
         return data;
+    }
+
+    void allowAccuracyScenarioTransitions() {
+        auto* bounds = fcc->getSensorReasonablenessBounds();
+        ASSERT_NE(bounds, nullptr);
+
+        for (const char* parameter : {"heading", "altitude"}) {
+            auto parameter_bounds = bounds->getParameterBounds(
+                parameter, SensorReasonablenessBounds::FlightPhase::CRUISE);
+            ASSERT_TRUE(parameter_bounds.has_value());
+            parameter_bounds->max_rate_of_change = std::numeric_limits<double>::max();
+            bounds->setParameterBounds(parameter, parameter_bounds.value());
+            bounds->setPhaseSpecificBounds(
+                parameter, SensorReasonablenessBounds::FlightPhase::CRUISE,
+                parameter_bounds.value());
+        }
     }
 
     std::unique_ptr<FlightControlComputer> fcc;
@@ -416,6 +433,8 @@ TEST_F(FlightControlComputerTest, AltitudeHoldAccuracyVerification) {
 
 // Test heading hold accuracy verification (±2° requirement)
 TEST_F(FlightControlComputerTest, HeadingHoldAccuracyVerification) {
+    allowAccuracyScenarioTransitions();
+
     // Set heading hold mode and target heading
     EXPECT_EQ(fcc->setMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
     fcc->setTargets(0.0, 90.0, 0.0); // Target 90° heading
@@ -519,6 +538,8 @@ TEST_F(FlightControlComputerTest, CpuUtilizationThresholdEnforcement) {
 
 // Test performance requirements validation in different modes
 TEST_F(FlightControlComputerTest, PerformanceValidationDifferentModes) {
+    allowAccuracyScenarioTransitions();
+
     // Start the FCC
     EXPECT_EQ(fcc->start(), StatusCode::OK);
     
@@ -559,6 +580,8 @@ TEST_F(FlightControlComputerTest, PerformanceValidationDifferentModes) {
 
 // Test comprehensive performance monitoring
 TEST_F(FlightControlComputerTest, ComprehensivePerformanceMonitoring) {
+    allowAccuracyScenarioTransitions();
+
     // Start the FCC in altitude and heading hold mode
     EXPECT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     fcc->setTargets(15000.0, 180.0, 0.0);
