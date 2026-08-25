@@ -187,6 +187,36 @@ TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop
     EXPECT_FALSE(sensor_feed_failed.load(std::memory_order_acquire));
 }
 
+TEST_F(FCCPilotInputIntegrationTest, PilotInputRateLimiting_IsApplied) {
+    ASSERT_EQ(fcc_->setPilotInputs(createPilotInputs(0.0, 0.0, 0.0, 0.0)),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    ASSERT_EQ(fcc_->setPilotInputs(createPilotInputs(1.0, -1.0, 1.0, 1.0)),
+              StatusCode::OK);
+
+    const PilotInputState state = fcc_->getPilotInputState();
+    EXPECT_TRUE(state.inputs_valid);
+    EXPECT_TRUE(fcc_->getPilotInputIntegrationMetrics()["rate_limited_applied"] > 0.5);
+    EXPECT_GT(state.processed_inputs.elevator, 0.0);
+    EXPECT_LT(state.processed_inputs.elevator, 1.0);
+    EXPECT_LT(state.processed_inputs.aileron, 0.0);
+    EXPECT_GT(state.processed_inputs.aileron, -1.0);
+    EXPECT_GT(state.processed_inputs.rudder, 0.0);
+    EXPECT_LT(state.processed_inputs.rudder, 1.0);
+    EXPECT_GT(state.processed_inputs.throttle, 0.0);
+    EXPECT_LT(state.processed_inputs.throttle, 1.0);
+
+    ASSERT_EQ(fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::PILOT_ONLY),
+              StatusCode::OK);
+    const ControlCommands result = fcc_->integrateControlInputs(AircraftState{});
+    const IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
+    EXPECT_TRUE(output.rate_limited_applied);
+    EXPECT_EQ(result.elevator, state.processed_inputs.elevator);
+    EXPECT_EQ(result.aileron, state.processed_inputs.aileron);
+    EXPECT_EQ(result.rudder, state.processed_inputs.rudder);
+}
+
 // =============================================================================
 // FR-FCC-06: Integration Mode Tests
 // =============================================================================

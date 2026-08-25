@@ -58,6 +58,8 @@ static constexpr Milliseconds LOOP_DELAY_REQUIREMENT = 40.0;  // 40ms max
 static constexpr double CPU_UTILIZATION_THRESHOLD = 70.0;    // 70% max
 static constexpr double HEADING_ERROR_FILTER_ALPHA = 0.5;
 static constexpr Milliseconds APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS = 500.0;
+static constexpr double PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE = 0.1;
+static constexpr double PILOT_INPUT_NOMINAL_CYCLE_SECONDS = 0.02;
 
 // Constructor
 FlightControlComputer::FlightControlComputer(Hertz update_rate)
@@ -2857,33 +2859,50 @@ StatusCode FlightControlComputer::setPilotInputs(const ControlCommands& pilot_in
     // Store raw pilot inputs
     pilot_input_state_.raw_inputs = pilot_inputs;
 
-    // Apply input filtering/processing per control laws
-    // Basic rate limiting to prevent excessive control surface movement
-    const double MAX_RATE_PER_CYCLE = 0.1;  // Max change per cycle
+    // Apply input filtering and rate limiting per control laws.
+    const bool have_previous_input = pilot_input_state_.inputs_valid &&
+        last_pilot_input_time_.time_since_epoch().count() > 0;
+    bool rate_limited = false;
+    double input_interval_seconds = 0.0;
+    double maximum_change = 0.0;
 
-    pilot_input_state_.processed_inputs.elevator = pilot_inputs.elevator;
-    pilot_input_state_.processed_inputs.aileron = pilot_inputs.aileron;
-    pilot_input_state_.processed_inputs.rudder = pilot_inputs.rudder;
-    pilot_input_state_.processed_inputs.throttle = pilot_inputs.throttle;
+    ControlCommands processed_inputs = pilot_input_state_.processed_inputs;
+    processed_inputs.elevator = pilot_inputs.elevator;
+    processed_inputs.aileron = pilot_inputs.aileron;
+    processed_inputs.rudder = pilot_inputs.rudder;
+    processed_inputs.throttle = pilot_inputs.throttle;
 
-    // Apply rate limiting if previous inputs exist
-    if (last_pilot_input_time_.time_since_epoch().count() > 0) {
-        auto dt = std::chrono::duration<double>(now - last_pilot_input_time_).count();
-        if (dt > 0.0 && dt < 1.0) {
-            double max_change = MAX_RATE_PER_CYCLE * (dt / 0.02);  // Scale to 50Hz base
+    if (have_previous_input) {
+        input_interval_seconds = std::chrono::duration<double>(
+            now - last_pilot_input_time_).count();
 
-            auto rate_limit = [max_change](double current, double previous) {
-                double delta = current - previous;
-                if (std::abs(delta) > max_change) {
-                    return previous + std::copysign(max_change, delta);
+        if (std::isfinite(input_interval_seconds) && input_interval_seconds > 0.0) {
+            maximum_change = PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE *
+                (input_interval_seconds / PILOT_INPUT_NOMINAL_CYCLE_SECONDS);
+
+            auto rate_limit = [&rate_limited, maximum_change](double requested,
+                                                               double previous) {
+                const double limited = previous + std::clamp(
+                    requested - previous, -maximum_change, maximum_change);
+                if (limited != requested) {
+                    rate_limited = true;
                 }
-                return current;
+                return limited;
             };
 
-            // Note: For initial implementation, we pass through without rate limiting
-            // Full rate limiting would require storing previous processed inputs
+            processed_inputs.elevator = rate_limit(
+                pilot_inputs.elevator, pilot_input_state_.processed_inputs.elevator);
+            processed_inputs.aileron = rate_limit(
+                pilot_inputs.aileron, pilot_input_state_.processed_inputs.aileron);
+            processed_inputs.rudder = rate_limit(
+                pilot_inputs.rudder, pilot_input_state_.processed_inputs.rudder);
+            processed_inputs.throttle = rate_limit(
+                pilot_inputs.throttle, pilot_input_state_.processed_inputs.throttle);
         }
     }
+
+    pilot_input_state_.processed_inputs = processed_inputs;
+    pilot_input_rate_limited_ = rate_limited;
 
     pilot_input_state_.inputs_valid = true;
     last_pilot_input_time_ = now;
@@ -2893,6 +2912,12 @@ StatusCode FlightControlComputer::setPilotInputs(const ControlCommands& pilot_in
     pilot_input_metrics_["last_elevator_input"] = pilot_inputs.elevator;
     pilot_input_metrics_["last_aileron_input"] = pilot_inputs.aileron;
     pilot_input_metrics_["last_rudder_input"] = pilot_inputs.rudder;
+    pilot_input_metrics_["rate_limited_applied"] = rate_limited ? 1.0 : 0.0;
+    pilot_input_metrics_["last_input_interval_ms"] = input_interval_seconds * 1000.0;
+    pilot_input_metrics_["maximum_input_change"] = maximum_change;
+    if (rate_limited) {
+        pilot_input_metrics_["rate_limit_events"]++;
+    }
 
     AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
                 "Pilot inputs received - Elevator: " + std::to_string(pilot_inputs.elevator) +
@@ -3123,7 +3148,7 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(const Airc
     integrated_output_.pilot_contribution = pilot_weight;
     integrated_output_.autopilot_contribution = autopilot_weight;
     integrated_output_.within_envelope_limits = !limits_applied;
-    integrated_output_.rate_limited_applied = false;  // Not implemented in this version
+    integrated_output_.rate_limited_applied = pilot_input_rate_limited_;
     integrated_output_.authority_limited_applied = limits_applied;
     integrated_output_.mode_used = pilot_input_state_.integration_mode;
     integrated_output_.timestamp = integration_start;

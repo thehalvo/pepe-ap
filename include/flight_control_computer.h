@@ -1420,6 +1420,7 @@ private:
     std::function<void(bool, double)> pilot_override_callback_;
     mutable std::map<std::string, double> pilot_input_metrics_;
     std::chrono::steady_clock::time_point last_pilot_input_time_;
+    bool pilot_input_rate_limited_{false};
 
     // Flight phase synchronization with AFD [FR-FCC-05]
     std::unique_ptr<FlightPhaseChangeEvent> last_flight_phase_event_;
