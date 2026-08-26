@@ -450,6 +450,35 @@ TEST_F(FCCPilotInputIntegrationTest, OverrideState_ProperlyTracked) {
     EXPECT_EQ(state.integration_mode, PilotInputIntegrationMode::BLENDED);
 }
 
+TEST_F(FCCPilotInputIntegrationTest, OverrideTransitionAccounting) {
+    auto metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_EQ(metrics["override_count"], 0.0);
+
+    const auto initial_state = fcc_->getPilotInputState();
+    EXPECT_EQ(initial_state.override_start_time,
+              std::chrono::steady_clock::time_point{});
+
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+
+    auto active_state = fcc_->getPilotInputState();
+    EXPECT_NE(active_state.override_start_time,
+              std::chrono::steady_clock::time_point{});
+    metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_EQ(metrics["override_count"], 1.0);
+
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+    metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_EQ(metrics["override_count"], 1.0);
+
+    ASSERT_EQ(fcc_->setPilotOverrideState(false, false, 0.0), StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotOverrideState(false, true, 0.25), StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, true, 0.5), StatusCode::OK);
+
+    metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_EQ(metrics["override_count"], 2.0);
+    EXPECT_EQ(metrics["transition_progress"], 0.5);
+}
+
 /**
  * @test Verify override callback is invoked on state change
  * @requirement FR-FCC-06
