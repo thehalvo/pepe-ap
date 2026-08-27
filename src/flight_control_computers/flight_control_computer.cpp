@@ -2959,51 +2959,57 @@ StatusCode FlightControlComputer::setPilotOverrideState(bool override_active,
                                                         double transition_progress) {
     AP_REQUIREMENT_TRACE("FR-FCC-06", "Pilot control input integration during override");
 
-    std::unique_lock<std::mutex> lock(data_mutex_);
-
-    const bool was_override_active = pilot_input_state_.override_active;
     const double bounded_transition_progress = std::clamp(transition_progress, 0.0, 1.0);
+    std::function<void(bool, double)> callback;
 
-    // Detect state change for callback
-    const bool state_changed = (was_override_active != override_active) ||
-                               (pilot_input_state_.transition_in_progress != transition_in_progress);
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
 
-    // Update state
-    pilot_input_state_.override_active = override_active;
-    pilot_input_state_.transition_in_progress = transition_in_progress;
-    pilot_input_state_.transition_progress = bounded_transition_progress;
+        const bool was_override_active = pilot_input_state_.override_active;
 
-    // Update integration mode based on override state
-    if (!override_active && !transition_in_progress &&
-        pilot_input_state_.integration_mode != PilotInputIntegrationMode::AUTOPILOT_WITH_CWS &&
-        pilot_input_state_.integration_mode != PilotInputIntegrationMode::BLENDED) {
-        pilot_input_state_.integration_mode = PilotInputIntegrationMode::AUTOPILOT_ONLY;
-    } else if (override_active && !transition_in_progress) {
-        pilot_input_state_.integration_mode = PilotInputIntegrationMode::PILOT_ONLY;
-    } else if (transition_in_progress) {
-        pilot_input_state_.integration_mode = PilotInputIntegrationMode::BLENDED;
+        // Detect state change for callback
+        const bool state_changed = (was_override_active != override_active) ||
+                                   (pilot_input_state_.transition_in_progress != transition_in_progress);
+
+        // Update state
+        pilot_input_state_.override_active = override_active;
+        pilot_input_state_.transition_in_progress = transition_in_progress;
+        pilot_input_state_.transition_progress = bounded_transition_progress;
+
+        // Update integration mode based on override state
+        if (!override_active && !transition_in_progress &&
+            pilot_input_state_.integration_mode != PilotInputIntegrationMode::AUTOPILOT_WITH_CWS &&
+            pilot_input_state_.integration_mode != PilotInputIntegrationMode::BLENDED) {
+            pilot_input_state_.integration_mode = PilotInputIntegrationMode::AUTOPILOT_ONLY;
+        } else if (override_active && !transition_in_progress) {
+            pilot_input_state_.integration_mode = PilotInputIntegrationMode::PILOT_ONLY;
+        } else if (transition_in_progress) {
+            pilot_input_state_.integration_mode = PilotInputIntegrationMode::BLENDED;
+        }
+
+        // Record override start time for metrics
+        if (override_active && !was_override_active) {
+            pilot_input_state_.override_start_time = std::chrono::steady_clock::now();
+            pilot_input_metrics_["override_count"]++;
+        }
+
+        // Update metrics
+        pilot_input_metrics_["override_active"] = override_active ? 1.0 : 0.0;
+        pilot_input_metrics_["transition_in_progress"] = transition_in_progress ? 1.0 : 0.0;
+        pilot_input_metrics_["transition_progress"] = bounded_transition_progress;
+
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                   "Pilot override state updated - Active: " + std::string(override_active ? "YES" : "NO") +
+                   ", Transition: " + std::string(transition_in_progress ? "IN_PROGRESS" : "NONE") +
+                   ", Progress: " + std::to_string(bounded_transition_progress * 100.0) + "%");
+
+        // Copy the callback while protected. It runs after the protected scope.
+        if (state_changed) {
+            callback = pilot_override_callback_;
+        }
     }
 
-    // Record override start time for metrics
-    if (override_active && !was_override_active) {
-        pilot_input_state_.override_start_time = std::chrono::steady_clock::now();
-        pilot_input_metrics_["override_count"]++;
-    }
-
-    // Update metrics
-    pilot_input_metrics_["override_active"] = override_active ? 1.0 : 0.0;
-    pilot_input_metrics_["transition_in_progress"] = transition_in_progress ? 1.0 : 0.0;
-    pilot_input_metrics_["transition_progress"] = bounded_transition_progress;
-
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-               "Pilot override state updated - Active: " + std::string(override_active ? "YES" : "NO") +
-               ", Transition: " + std::string(transition_in_progress ? "IN_PROGRESS" : "NONE") +
-               ", Progress: " + std::to_string(bounded_transition_progress * 100.0) + "%");
-
-    // Invoke callback if registered and state changed
-    if (state_changed && pilot_override_callback_) {
-        auto callback = pilot_override_callback_;
-        lock.unlock();
+    if (callback) {
         callback(override_active, bounded_transition_progress);
     }
 

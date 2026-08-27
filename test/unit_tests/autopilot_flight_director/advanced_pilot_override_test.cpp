@@ -487,5 +487,25 @@ TEST_F(AdvancedPilotOverrideTest, ThreadSafety) {
     EXPECT_GE(metrics["override_count"], 0.0);
 }
 
+TEST_F(AdvancedPilotOverrideTest, OverrideCallbackCanReenterManager) {
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    bool callback_invoked = false;
+    bool callback_state_is_active = false;
+    manager.setOverrideStateCallback([&](const OverrideState& state) {
+        callback_invoked = true;
+        callback_state_is_active = state.is_active && manager.getOverrideState().is_active;
+    });
+
+    pilot_input_.elevator = 0.3;
+    ASSERT_EQ(manager.processInputs(aircraft_state_, pilot_input_,
+                                    FlightPhase::CRUISE,
+                                    AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+
+    EXPECT_TRUE(callback_invoked);
+    EXPECT_TRUE(callback_state_is_active);
+}
+
 } // namespace test
 } // namespace ap

@@ -120,7 +120,11 @@ StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
                                               const ControlCommands& pilot_input,
                                               FlightPhase current_phase,
                                               AutopilotMode active_mode) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::function<void(const OverrideState&)> callback;
+    OverrideState callback_state{};
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
     
     auto processing_start = std::chrono::steady_clock::now();
     detection_start_time_ = processing_start;
@@ -166,8 +170,6 @@ StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
     }
     
     // Process override state changes
-    bool was_override_active = current_state_.is_active;
-    
     if (override_detected && !current_state_.is_active) {
         // New override detected
         if (validateDetectionTiming(processing_start)) {
@@ -182,10 +184,8 @@ StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
                 current_state_.timing_requirements_met = 
                     (detection_time <= detection_config_.detection_timeout);
                 
-                // Notify callback if set
-                if (state_change_callback_) {
-                    state_change_callback_(current_state_);
-                }
+                callback = state_change_callback_;
+                callback_state = current_state_;
             }
         } else {
             // Timing violation
@@ -213,6 +213,12 @@ StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
 
     last_update_time_ = std::chrono::steady_clock::now();
     
+    }
+
+    if (callback) {
+        callback(callback_state);
+    }
+
     return StatusCode::OK;
 }
 

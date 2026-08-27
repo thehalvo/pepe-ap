@@ -492,6 +492,10 @@ TEST_F(FCCPilotInputIntegrationTest, OverrideCallback_InvokedOnStateChange) {
         callback_invoked = true;
         last_override_active = active;
         last_transition_progress = progress;
+
+        const auto state = fcc_->getPilotInputState();
+        EXPECT_EQ(state.override_active, active);
+        EXPECT_NEAR(state.transition_progress, progress, 1e-6);
     });
 
     // Trigger state change
