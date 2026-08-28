@@ -34,6 +34,7 @@ public:
         DesignAssuranceLevel dal;
         std::string description;
         bool enabled;
+        bool warning_only = false;
     };
 
     // Real-time timing measurement
@@ -60,6 +61,7 @@ public:
         DesignAssuranceLevel dal;
         std::string description;
         bool critical;
+        bool warning_only = false;
     };
 
     // Component timing statistics

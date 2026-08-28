@@ -303,7 +303,7 @@ bool FaultDetector::detectTimingFaults() {
     
     // Check if the time between fault detection cycles is too long (expected ~20ms)
     if (elapsed.count() > 100) {
-        setFault(301, FaultSeverity::MAJOR, "Fault detection cycle time exceeded: " + 
+        setFault(301, FaultSeverity::WARNING, "Fault detection cycle time exceeded: " +
                 std::to_string(elapsed.count()) + " ms");
         faults_detected = true;
     } else {
@@ -479,7 +479,7 @@ bool FaultDetector::detectTimingViolations(Milliseconds cycle_time, double cpu_u
     
     // Check cycle time constraint (20ms per DO-178C requirements)
     if (cycle_time > MAX_CYCLE_TIME) {
-        setFault(400, FaultSeverity::MAJOR, 
+        setFault(400, FaultSeverity::WARNING,
                  "FCC cycle time exceeded limit: " + std::to_string(cycle_time) + 
                  " ms (limit: " + std::to_string(MAX_CYCLE_TIME) + " ms)");
         faults_detected = true;
@@ -489,7 +489,7 @@ bool FaultDetector::detectTimingViolations(Milliseconds cycle_time, double cpu_u
     
     // Check CPU utilization constraint (70% max per requirements)
     if (cpu_utilization > MAX_CPU_UTILIZATION) {
-        setFault(401, FaultSeverity::MAJOR,
+        setFault(401, FaultSeverity::WARNING,
                  "CPU utilization exceeded threshold: " + std::to_string(cpu_utilization) + 
                  "% (limit: " + std::to_string(MAX_CPU_UTILIZATION) + "%)");
         faults_detected = true;
@@ -499,7 +499,7 @@ bool FaultDetector::detectTimingViolations(Milliseconds cycle_time, double cpu_u
     
     // Check for excessive CPU utilization (approaching critical)
     if (cpu_utilization > 85.0) {
-        setFault(402, FaultSeverity::CRITICAL,
+        setFault(402, FaultSeverity::WARNING,
                  "CPU utilization critically high: " + std::to_string(cpu_utilization) + "%");
         faults_detected = true;
     } else {

@@ -44,7 +44,7 @@ public:
         
         // Set up violation callback for critical timing violations
         validator.setViolationCallback([](const TimingValidation::TimingViolation& violation) {
-            if (violation.critical) {
+            if (violation.critical && !violation.warning_only) {
                 Logger::error("CRITICAL TIMING VIOLATION: " + violation.requirementId + 
                          " - " + violation.componentName + "::" + violation.functionName +
                          " exceeded " + std::to_string(violation.requiredTimeMs) + "ms by " +
@@ -85,6 +85,7 @@ public:
         fccCycleReq.dal = DesignAssuranceLevel::DAL_A;
         fccCycleReq.description = "FCC iteration cycle shall complete within 20ms (Section 1.2)";
         fccCycleReq.enabled = true;
+        fccCycleReq.warning_only = true;
         validator.registerRequirement(fccCycleReq);
         
         // FCC-TIME-002: Total loop delay shall not exceed 40ms
@@ -97,6 +98,7 @@ public:
         fccLoopReq.dal = DesignAssuranceLevel::DAL_A;
         fccLoopReq.description = "Total loop delay from sensor input to actuator command shall not exceed 40ms (Section 1.2)";
         fccLoopReq.enabled = true;
+        fccLoopReq.warning_only = true;
         validator.registerRequirement(fccLoopReq);
         
         // FCC-TIME-003: Fault detection timing

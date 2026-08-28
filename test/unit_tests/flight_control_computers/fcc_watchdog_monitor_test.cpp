@@ -5,6 +5,7 @@
 #include <memory>
 #include <thread>
 #include <chrono>
+#include <cmath>
 
 namespace ap {
 namespace test {
@@ -74,6 +75,20 @@ protected:
 
     std::unique_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<SoftwareWatchdogMonitor> watchdog_;
+};
+
+class DelayedWatchdogMonitor final : public SoftwareWatchdogMonitor {
+public:
+    explicit DelayedWatchdogMonitor(std::chrono::milliseconds delay)
+        : delay_(delay) {}
+
+    WatchdogResult kick() override {
+        std::this_thread::sleep_for(delay_);
+        return SoftwareWatchdogMonitor::kick();
+    }
+
+private:
+    std::chrono::milliseconds delay_;
 };
 
 // ============================================================================
@@ -341,6 +356,34 @@ TEST_F(FCCWatchdogIntegrationTest, FCCOperatesWithoutWatchdog) {
     EXPECT_TRUE(fcc_no_wd->isHealthy());
 
     fcc_no_wd->stop();
+}
+
+TEST_F(FCCWatchdogIntegrationTest, TimingOverrunKeepsControlOutputActive) {
+    auto delayed_watchdog = std::make_shared<DelayedWatchdogMonitor>(
+        std::chrono::milliseconds(25));
+    fcc_->setWatchdogMonitor(delayed_watchdog);
+
+    ASSERT_EQ(fcc_->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc_->setTargets(11000.0, 45.0, 0.0);
+    ASSERT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::seconds(2);
+    while (fcc_->getLastExecutionDuration() <= 20.0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        EXPECT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    ASSERT_GT(fcc_->getLastExecutionDuration(), 20.0);
+    EXPECT_TRUE(fcc_->isHealthy());
+    EXPECT_FALSE(fcc_->isInSafeState());
+
+    const ControlCommands commands = fcc_->getControlCommands();
+    EXPECT_GT(std::abs(commands.elevator) +
+              std::abs(commands.aileron) +
+              std::abs(commands.rudder), 1.0e-6);
 }
 
 /**

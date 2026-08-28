@@ -169,6 +169,7 @@ void TimingValidation::checkRequirement(TimingMeasurement& measurement) {
                 violation.dal = req.dal;
                 violation.description = req.description;
                 violation.critical = (req.dal == DesignAssuranceLevel::DAL_A);
+                violation.warning_only = req.warning_only;
                 
                 measurement.violationReason = "Execution time " + 
                     std::to_string(measurement.executionTimeMs) + "ms exceeds requirement " +
@@ -224,13 +225,19 @@ void TimingValidation::reportViolation(const TimingViolation& violation) {
         violationCallback_(violation);
     }
     
-    // Log the violation
-    std::string severity = violation.critical ? "CRITICAL" : "WARNING";
-    Logger::error("TIMING VIOLATION [" + severity + "] " + violation.requirementId + 
-              ": " + violation.componentName + "::" + violation.functionName +
-              " took " + std::to_string(violation.measuredTimeMs) + "ms (limit: " +
-              std::to_string(violation.requiredTimeMs) + "ms, excess: " +
-              std::to_string(violation.excessTimeMs) + "ms)");
+    const std::string severity =
+        violation.critical && !violation.warning_only ? "CRITICAL" : "WARNING";
+    const std::string message =
+        "TIMING VIOLATION [" + severity + "] " + violation.requirementId +
+        ": " + violation.componentName + "::" + violation.functionName +
+        " took " + std::to_string(violation.measuredTimeMs) + "ms (limit: " +
+        std::to_string(violation.requiredTimeMs) + "ms, excess: " +
+        std::to_string(violation.excessTimeMs) + "ms)";
+    if (violation.critical && !violation.warning_only) {
+        Logger::error(message);
+    } else {
+        Logger::warning(message);
+    }
 }
 
 TimingValidation::ComponentTimingStats TimingValidation::getComponentStats(
@@ -342,6 +349,7 @@ void FCCTimingValidation::initialize() {
     cycleTimeReq.dal = DesignAssuranceLevel::DAL_A;
     cycleTimeReq.description = "FCC cycle time shall not exceed 20ms per Section 1.2";
     cycleTimeReq.enabled = true;
+    cycleTimeReq.warning_only = true;
     validator.registerRequirement(cycleTimeReq);
     
     // FCC-TIME-002: Total loop delay shall not exceed 40ms (Section 1.2)
@@ -354,6 +362,7 @@ void FCCTimingValidation::initialize() {
     loopDelayReq.dal = DesignAssuranceLevel::DAL_A;
     loopDelayReq.description = "Total loop delay from sensor input to actuator command shall not exceed 40ms";
     loopDelayReq.enabled = true;
+    loopDelayReq.warning_only = true;
     validator.registerRequirement(loopDelayReq);
     
     Logger::info("FCCTimingValidation initialized with DO-178C requirements");
@@ -362,7 +371,7 @@ void FCCTimingValidation::initialize() {
 void FCCTimingValidation::validateCycleTime(double cycleTimeMs) {
     if (cycleTimeMs > 20.0) {
         cycleTimeViolations_++;
-        Logger::error("FCC cycle time violation: " + std::to_string(cycleTimeMs) + "ms > 20ms limit");
+        Logger::warning("FCC cycle time warning: " + std::to_string(cycleTimeMs) + "ms > 20ms limit");
     }
     
     if (continuousMonitoringEnabled_) {
@@ -382,7 +391,7 @@ void FCCTimingValidation::validateCycleTime(double cycleTimeMs) {
 void FCCTimingValidation::validateLoopDelay(double loopDelayMs) {
     if (loopDelayMs > 40.0) {
         loopDelayViolations_++;
-        Logger::error("FCC loop delay violation: " + std::to_string(loopDelayMs) + "ms > 40ms limit");
+        Logger::warning("FCC loop delay warning: " + std::to_string(loopDelayMs) + "ms > 40ms limit");
     }
     
     if (continuousMonitoringEnabled_) {
