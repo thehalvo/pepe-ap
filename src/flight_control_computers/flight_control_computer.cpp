@@ -313,6 +313,8 @@ StatusCode FlightControlComputer::initialize() {
     
     // Reset metrics
     cpu_utilization_ = 0.0;
+    cpu_utilization_measurement_valid_ = false;
+    processor_utilization_meter_.reset();
     last_cycle_time_ = 0.0;
     last_execution_duration_ms_ = 0.0;
     max_observed_jitter_ns_ = 0.0;
@@ -394,6 +396,8 @@ StatusCode FlightControlComputer::start() {
     }
 
     running_ = true;
+    cpu_utilization_measurement_valid_ = false;
+    processor_utilization_meter_.reset();
     control_thread_ = std::make_unique<std::thread>(&FlightControlComputer::controlLoop, this);
 
     return StatusCode::OK;
@@ -759,6 +763,9 @@ void FlightControlComputer::controlLoop() {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
+
+    processor_utilization_meter_.reset();
+    cpu_utilization_measurement_valid_ = false;
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                 "Starting FCC control loop with cycle time: " + 
@@ -799,8 +806,6 @@ void FlightControlComputer::controlLoop() {
     TimePoint sensor_data_timestamp;
     TimePoint last_latency_sensor_timestamp;
     TimePoint previous_cycle_start_time;
-    double average_cpu_utilization = 0.0;
-    uint64_t cpu_sample_count = 0;
     
     // Main control loop
     while (running_) {
@@ -1165,12 +1170,11 @@ void FlightControlComputer::controlLoop() {
                            " actuator=" + std::to_string(timing_breakdown.actuatorCommandTime));
         }
         
-        // Calculate CPU utilization
-        ++cpu_sample_count;
-        average_cpu_utilization +=
-            (execution_time_ms - average_cpu_utilization) /
-            static_cast<double>(cpu_sample_count);
-        cpu_utilization_ = std::min(100.0, average_cpu_utilization);
+        const auto processor_sample = processor_utilization_meter_.sample();
+        if (processor_sample.has_value()) {
+            cpu_utilization_ = processor_sample->utilization_percent;
+            cpu_utilization_measurement_valid_ = true;
+        }
 
         // DR-FCC-04, CR-PT-05: Record WCET sample for control loop
         // Convert execution time to nanoseconds for WCET analysis
@@ -1208,8 +1212,9 @@ void FlightControlComputer::controlLoop() {
         VALIDATE_FCC_LOOP_DELAY(timing_breakdown.totalLoopDelay);
         
         // Record performance metrics
-        // Record CPU utilization
-        AP_RECORD_CPU_UTILIZATION(cpu_utilization_, "FlightControlComputer");
+        if (cpu_utilization_measurement_valid_) {
+            AP_RECORD_CPU_UTILIZATION(cpu_utilization_, "FlightControlComputer");
+        }
         
         // Record input-to-output latency
         if (sensor_data_timestamp != TimePoint()) {
@@ -1522,8 +1527,7 @@ void FlightControlComputer::performHealthCheck() {
     // 5. Monitor subcomponent health
     bool subcomponent_health = checkSubcomponentHealth();
     
-    // Check CPU utilization (requirement: ≤ 70%)
-    bool cpu_healthy = (cpu_utilization_ <= 70.0);
+    bool cpu_healthy = validateCpuUtilization();
     
     // Check redundancy manager health
     bool redundancy_healthy = redundancy_manager_->isNormal();
@@ -1815,9 +1819,16 @@ bool FlightControlComputer::validateLatencyRequirement() const {
 // Validate CPU utilization meets 70% threshold requirement
 bool FlightControlComputer::validateCpuUtilization() const {
     AP_REQUIREMENT_TRACE("FCC-1.2.3", "Validate CPU utilization ≤ 70%");
+
+    if (running_.load() && !cpu_utilization_measurement_valid_.load()) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "CPU utilization measurement is not available");
+        return false;
+    }
     
     double utilization = cpu_utilization_.load();
-    bool valid = utilization <= CPU_UTILIZATION_THRESHOLD;
+    bool valid = std::isfinite(utilization) && utilization >= 0.0 &&
+                 utilization <= CPU_UTILIZATION_THRESHOLD;
     
     if (!valid) {
         AP_LOG_WARNING_FMT(Subsystem::FLIGHT_CONTROL,

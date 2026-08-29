@@ -5,12 +5,10 @@
 #include <iomanip>
 #include <algorithm>
 #include <numeric>
+
+#if defined(__unix__) || defined(__APPLE__)
 #include <sys/resource.h>
-#include <sys/types.h>
-#include <unistd.h>
-#include <mach/mach.h>
-#include <mach/processor_info.h>
-#include <mach/mach_host.h>
+#endif
 
 namespace ap {
 
@@ -47,6 +45,8 @@ StatusCode FCCCpuUtilizationMonitor::initialize() {
     total_violations_ = 0;
     stats_valid_ = false;
     worst_case_utilization_ = 0.0;
+    processor_utilization_meter_.reset();
+    current_utilization_ = 0.0;
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "FCC CPU Utilization Monitor initialized with " +
@@ -171,42 +171,21 @@ StatusCode FCCCpuUtilizationMonitor::recordSample(
 }
 
 double FCCCpuUtilizationMonitor::calculateCpuUtilization() {
-    // Platform-specific CPU utilization calculation
-    // This is a simplified implementation for macOS
-    
-    host_cpu_load_info_data_t cpuinfo;
-    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    
-    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, 
-                       (host_info_t)&cpuinfo, &count) != KERN_SUCCESS) {
-        return 0.0;
-    }
-    
-    unsigned int total_ticks = 0;
-    for (int i = 0; i < CPU_STATE_MAX; i++) {
-        total_ticks += cpuinfo.cpu_ticks[i];
-    }
-    
-    double idle_percent = (double)cpuinfo.cpu_ticks[CPU_STATE_IDLE] / total_ticks * 100.0;
-    double utilization = 100.0 - idle_percent;
-    
-    return utilization;
+    const auto sample = processor_utilization_meter_.sample();
+    return sample.has_value() ? sample->utilization_percent : current_utilization_.load();
 }
 
 size_t FCCCpuUtilizationMonitor::getCoreUtilizations(double* core_utils, size_t num_cores) {
-    // Simplified implementation - would need platform-specific code for real per-core data
-    double total_util = current_utilization_;
-    size_t active_cores = std::min(num_cores, (size_t)4);  // Assume 4 cores for now
-    
-    // Distribute utilization across cores
-    for (size_t i = 0; i < active_cores; i++) {
-        core_utils[i] = total_util / active_cores;
+    if (core_utils == nullptr || num_cores == 0) {
+        return 0;
     }
-    
-    return active_cores;
+
+    std::fill(core_utils, core_utils + num_cores, 0.0);
+    return 0;
 }
 
 double FCCCpuUtilizationMonitor::getMemoryUsage() {
+#if defined(__unix__) || defined(__APPLE__)
     // Get memory usage for current process
     struct rusage usage;
     if (getrusage(RUSAGE_SELF, &usage) == 0) {
@@ -215,6 +194,7 @@ double FCCCpuUtilizationMonitor::getMemoryUsage() {
         double total_memory_mb = 16384.0;  // Assume 16GB for now
         return (memory_mb / total_memory_mb) * 100.0;
     }
+#endif
     return 0.0;
 }
 

@@ -15,6 +15,7 @@
 #include "sensor_reasonableness_bounds.h"
 #include "watchdog_monitor.h"
 #include "wcet_analysis_tools.h"
+#include "processor_utilization_meter.h"
 #include "hal/platform/platform_hal.h"
 #include <atomic>
 #include <chrono>
@@ -430,7 +431,7 @@ public:
 
     /**
      * @brief Get the current CPU utilization
-     * @return CPU utilization as a percentage (0-100)
+     * @return Measured process CPU time as a percentage of available processor capacity
      */
     double getCpuUtilization() const;
     
@@ -1433,6 +1434,8 @@ private:
     std::atomic<bool> running_;
     std::atomic<bool> failsafe_mode_{false};  // VR-FCC-04: fault injection test support
     std::atomic<double> cpu_utilization_;
+    std::atomic<bool> cpu_utilization_measurement_valid_{false};
+    ProcessorUtilizationMeter processor_utilization_meter_;
     std::atomic<Milliseconds> last_cycle_time_;
     std::atomic<Milliseconds> last_execution_duration_ms_{0.0};
     

@@ -38,6 +38,8 @@ StatusCode FCCHILTestFrameworkIntegration::initialize(const FCCHILTestConfig& co
         return StatusCode::ERROR_GENERAL;
     }
 
+    processor_utilization_meter_.reset();
+
     // Initialize performance monitor
     performance_monitor_ = std::make_shared<FCCPerformanceRequirementsMonitor>();
 
@@ -576,29 +578,8 @@ void FCCHILTestFrameworkIntegration::updatePerformanceMetrics() {
 }
 
 double FCCHILTestFrameworkIntegration::calculateCPUUtilization() const {
-    // Platform-specific CPU utilization calculation
-    // This is a simplified version
-    static auto last_time = std::chrono::high_resolution_clock::now();
-    static double last_usage = 0.0;
-
-    auto now = std::chrono::high_resolution_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - last_time);
-
-    // Measure busy time
-    auto start = std::chrono::high_resolution_clock::now();
-    double dummy = 0.0;
-    for (int i = 0; i < 1000; ++i) {
-        dummy += std::sqrt(i);
-    }
-    auto busy_time = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::high_resolution_clock::now() - start);
-
-    double utilization = (busy_time.count() / static_cast<double>(elapsed.count())) * 100.0;
-
-    last_time = now;
-    last_usage = utilization;
-
-    return utilization;
+    const auto sample = processor_utilization_meter_.sample();
+    return sample.has_value() ? sample->utilization_percent : 0.0;
 }
 
 double FCCHILTestFrameworkIntegration::calculateMemoryUsage() const {

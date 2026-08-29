@@ -16,6 +16,7 @@
 #include "aircraft_dynamics_model.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
+#include "processor_utilization_meter.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "sensor_interface.h"
@@ -321,6 +322,7 @@ private:
     std::vector<double> sps_pusher_response_time_history_;
     std::vector<double> mode_transition_time_history_;
     std::vector<double> cpu_utilization_history_;
+    ProcessorUtilizationMeter processor_utilization_meter_;
     std::chrono::high_resolution_clock::time_point last_cycle_start_;
     std::chrono::high_resolution_clock::time_point sensor_update_start_;
     std::chrono::high_resolution_clock::time_point previous_air_data_sample_time_;

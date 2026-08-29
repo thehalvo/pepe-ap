@@ -82,6 +82,8 @@ StatusCode FlightControlComputer::initialize() {
     
     // Reset metrics
     cpu_utilization_ = 0.0;
+    cpu_utilization_measurement_valid_ = false;
+    processor_utilization_meter_.reset();
     last_cycle_time_ = 0.0;
     
     // Track this initialization operation
@@ -101,6 +103,8 @@ StatusCode FlightControlComputer::start() {
     }
     
     running_ = true;
+    cpu_utilization_measurement_valid_ = false;
+    processor_utilization_meter_.reset();
     control_thread_ = std::make_unique<std::thread>(&FlightControlComputer::controlLoop, this);
     
     return StatusCode::OK;
@@ -319,14 +323,18 @@ void FlightControlComputer::controlLoop() {
         auto execution_time = duration_cast<milliseconds>(end_time - start_time);
         last_cycle_time_ = static_cast<double>(execution_time.count());
         
-        // Calculate CPU utilization
-        cpu_utilization_ = (static_cast<double>(execution_time.count()) / cycle_time_ms_) * 100.0;
+        const auto processor_sample = processor_utilization_meter_.sample();
+        if (processor_sample.has_value()) {
+            cpu_utilization_ = processor_sample->utilization_percent;
+            cpu_utilization_measurement_valid_ = true;
+        }
         
         // Record performance metrics
         PerformanceMonitor& monitor = PerformanceMetricsManager::getInstance().getMonitor();
         
-        // Record CPU utilization
-        AP_RECORD_CPU_UTILIZATION(cpu_utilization_, "FlightControlComputer");
+        if (cpu_utilization_measurement_valid_) {
+            AP_RECORD_CPU_UTILIZATION(cpu_utilization_, "FlightControlComputer");
+        }
         
         // Record input-to-output latency
         if (sensor_data_timestamp != TimePoint()) {

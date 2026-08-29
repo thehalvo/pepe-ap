@@ -12,6 +12,7 @@
 
 #include "ap_types.h"
 #include "flight_control_computer.h"
+#include "processor_utilization_meter.h"
 #include "hil_test_framework.h"
 #include "hil_hardware_interfaces.h"
 #include "structural_coverage_analyzer.h"
@@ -307,6 +308,7 @@ private:
     // Test metrics
     std::vector<FCCHILTestResults> test_history_;
     RealTimePerformanceMetrics current_performance_;
+    mutable ProcessorUtilizationMeter processor_utilization_meter_;
 
     // Worst-case load generation
     void generateCPULoad(double target_utilization_percent);

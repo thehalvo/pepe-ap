@@ -11,6 +11,16 @@ target_link_libraries(fcc_test PRIVATE
     autopilot_system
 )
 
+add_executable(processor_utilization_meter_test
+    processor_utilization_meter_test.cpp
+)
+target_link_libraries(processor_utilization_meter_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+)
+add_test(NAME processor_utilization_meter_test COMMAND processor_utilization_meter_test)
+
 # Advanced sensor fault detection tests
 add_executable(advanced_sensor_fault_detection_test 
     advanced_sensor_fault_detection_test.cpp

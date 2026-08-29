@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "certification.h"
 #include "automated_certification_report_builder.h"
+#include "processor_utilization_meter.h"
 #include <chrono>
 #include <deque>
 #include <mutex>
@@ -220,6 +221,7 @@ private:
     std::atomic<double> current_utilization_;
     std::atomic<double> current_temperature_;
     std::atomic<double> current_memory_usage_;
+    ProcessorUtilizationMeter processor_utilization_meter_;
 
     // Worst case tracking
     CpuUtilizationSample worst_case_sample_;

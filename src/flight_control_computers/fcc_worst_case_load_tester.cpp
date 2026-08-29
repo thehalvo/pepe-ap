@@ -60,6 +60,7 @@ bool FCCWorstCaseLoadTester::startLoadTest() {
     test_running_ = true;
     stop_requested_ = false;
     test_start_time_ = std::chrono::steady_clock::now();
+    processor_utilization_meter_.reset();
 
     // Reset metrics
     current_metrics_ = LoadTestMetrics();
@@ -428,22 +429,8 @@ void FCCWorstCaseLoadTester::updateMetrics() {
 }
 
 double FCCWorstCaseLoadTester::measureCPUUtilization() {
-    // Simplified CPU utilization measurement
-    static auto last_time = std::chrono::high_resolution_clock::now();
-    static std::clock_t last_cpu_time = std::clock();
-
-    auto now = std::chrono::high_resolution_clock::now();
-    std::clock_t current_cpu_time = std::clock();
-
-    auto wall_time_elapsed = std::chrono::duration<double>(now - last_time).count();
-    double cpu_time_elapsed = double(current_cpu_time - last_cpu_time) / CLOCKS_PER_SEC;
-
-    double utilization = (cpu_time_elapsed / wall_time_elapsed) * 100.0;
-
-    last_time = now;
-    last_cpu_time = current_cpu_time;
-
-    return std::min(100.0, std::max(0.0, utilization));
+    const auto sample = processor_utilization_meter_.sample();
+    return sample.has_value() ? sample->utilization_percent : 0.0;
 }
 
 size_t FCCWorstCaseLoadTester::measureMemoryUsage() {

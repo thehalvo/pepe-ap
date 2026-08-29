@@ -14,6 +14,7 @@
 
 #include "ap_types.h"
 #include "flight_control_computer.h"
+#include "processor_utilization_meter.h"
 #include "fcc_performance_requirements_monitor.h"
 #include "sensor_interface.h"
 #include "control_laws.h"
@@ -295,6 +296,7 @@ private:
     // Metrics tracking
     LoadTestMetrics current_metrics_;
     mutable std::mutex metrics_mutex_;
+    ProcessorUtilizationMeter processor_utilization_meter_;
 
     // Memory allocation tracking
     std::vector<std::unique_ptr<uint8_t[]>> memory_allocations_;

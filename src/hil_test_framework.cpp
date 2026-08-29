@@ -204,6 +204,7 @@ bool HILTestFramework::initialize(const HILTestConfig& config) {
     sps_pusher_response_time_history_.clear();
     mode_transition_time_history_.clear();
     cpu_utilization_history_.clear();
+    processor_utilization_meter_.reset();
     
     // Reset timing validation state
     fep_envelope_detected_ = false;
@@ -1372,41 +1373,23 @@ void HILTestFramework::injectRandomFaults() {
 }
 
 void HILTestFramework::monitorCPUUtilization() {
-    if (!loop_latency_history_.empty()) {
-        double target_cycle_time = 1000.0 / config_.update_frequency_hz; // ms
-        double busy_time_ms = 0.0;
-        if (!afd_execution_time_history_.empty()) {
-            busy_time_ms += afd_execution_time_history_.back();
-        }
-        if (!fcc_execution_time_history_.empty()) {
-            busy_time_ms += fcc_execution_time_history_.back();
-        }
-        if (!sensor_pipeline_latency_history_.empty()) {
-            busy_time_ms += sensor_pipeline_latency_history_.back();
-        }
-        if (!fep_execution_time_history_.empty()) {
-            busy_time_ms += fep_execution_time_history_.back();
-        }
-        if (!sps_execution_time_history_.empty()) {
-            busy_time_ms += sps_execution_time_history_.back();
-        }
+    const auto sample = processor_utilization_meter_.sample();
+    if (!sample.has_value()) {
+        return;
+    }
 
-        double estimated_cpu_percent = (busy_time_ms / target_cycle_time) * 100.0;
-        estimated_cpu_percent = std::min(100.0, estimated_cpu_percent); // Cap at 100%
-        
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            cpu_utilization_history_.push_back(estimated_cpu_percent);
-        }
-        
-        if (data_logger_) {
-            data_logger_->logCPUUtilization(estimated_cpu_percent);
-            
-            // Check for CPU utilization violation (70% requirement)
-            if (estimated_cpu_percent > config_.max_cpu_utilization_percent) {
-                data_logger_->logTimingViolation("CPU", "Utilization", 
-                                                estimated_cpu_percent, config_.max_cpu_utilization_percent);
-            }
+    const double cpu_percent = sample->utilization_percent;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        cpu_utilization_history_.push_back(cpu_percent);
+    }
+
+    if (data_logger_) {
+        data_logger_->logCPUUtilization(cpu_percent);
+
+        if (cpu_percent > config_.max_cpu_utilization_percent) {
+            data_logger_->logTimingViolation("CPU", "Utilization",
+                                            cpu_percent, config_.max_cpu_utilization_percent);
         }
     }
 }
