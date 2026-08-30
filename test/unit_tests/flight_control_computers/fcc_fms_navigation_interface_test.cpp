@@ -18,6 +18,7 @@
 #include <memory>
 #include <chrono>
 #include <thread>
+#include <cmath>
 
 namespace ap {
 namespace test {
@@ -452,7 +453,7 @@ TEST_F(FCCFMSNavigationInterfaceTest, ComplianceReportGeneration) {
 TEST_F(FCCFMSNavigationInterfaceTest, ProcessNavigationDataWithoutInit) {
     // Don't initialize - test should fail gracefully
     StatusCode status = fcc_fms_interface_->processNavigationData(aircraft_state_);
-    EXPECT_EQ(status, StatusCode::INVALID_STATE);
+    EXPECT_EQ(status, StatusCode::ERROR_INVALID_STATE);
 }
 
 /**
@@ -483,6 +484,100 @@ TEST_F(FCCFMSNavigationInterfaceTest, FCCIntegration) {
     EXPECT_DOUBLE_EQ(fcc.getFMSVerticalDeviation(), 0.0);
 
     fcc.stop();
+}
+
+TEST_F(FCCFMSNavigationInterfaceTest, ActiveLoopConsumesFMSGuidance) {
+    AircraftConfiguration aircraft_config;
+    auto fms = std::make_shared<FMSInterface>(aircraft_config);
+    ASSERT_EQ(fms->initialize(), StatusCode::OK);
+
+    FlightPlan plan;
+    plan.flight_plan_id = "FCCFMS01";
+    plan.departure_airport = "KAAA";
+    plan.arrival_airport = "KBBB";
+    plan.is_active = true;
+    plan.is_valid = true;
+
+    Waypoint active_waypoint;
+    active_waypoint.identifier = "FMS01";
+    active_waypoint.position = Position(40.0, -73.0, 12000.0);
+    active_waypoint.type = WaypointType::INTERSECTION;
+    active_waypoint.leg_type = LegType::DIRECT_TO_FIX;
+    active_waypoint.target_altitude = 12000.0;
+    active_waypoint.altitude_constraint = true;
+    plan.waypoints.push_back(active_waypoint);
+
+    Waypoint next_waypoint;
+    next_waypoint.identifier = "FMS02";
+    next_waypoint.position = Position(40.0, -72.0, 14000.0);
+    next_waypoint.type = WaypointType::INTERSECTION;
+    next_waypoint.leg_type = LegType::TRACK_TO_FIX;
+    next_waypoint.target_altitude = 14000.0;
+    next_waypoint.altitude_constraint = true;
+    plan.waypoints.push_back(next_waypoint);
+
+    ASSERT_EQ(fms->loadFlightPlan(plan), StatusCode::OK);
+
+    auto fms_nav = std::make_shared<FCCFMSNavigationInterface>(config_);
+    ASSERT_EQ(fms_nav->initialize(), StatusCode::OK);
+    ASSERT_EQ(fms_nav->connectFMSInterface(fms), StatusCode::OK);
+
+    FlightControlComputer fcc(50.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setFMSNavigationInterface(fms_nav);
+    fcc.setTargets(10000.0, 60.0, 0.0);
+    ASSERT_EQ(fcc.setMode(AutopilotMode::LNAV_VNAV), StatusCode::OK);
+
+    SensorData sensor_data;
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
+    sensor_data.rates_valid = true;
+    sensor_data.gps_valid = true;
+    sensor_data.airspeed_knots = 250.0;
+    sensor_data.altitude_ft = 10000.0;
+    sensor_data.aoa_deg = 4.0;
+    sensor_data.attitude = {0.0, 0.0, 60.0};
+    sensor_data.gps_latitude_deg = 40.0;
+    sensor_data.gps_longitude_deg = -74.0;
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 10000.0;
+    sensor_data.state.angle_of_attack = 4.0;
+    sensor_data.state.attitude = sensor_data.attitude;
+    sensor_data.state.heading = 60.0;
+    sensor_data.state.track = 60.0;
+    sensor_data.state.ground_speed = 250.0;
+    sensor_data.state.vertical_speed = 0.0;
+    sensor_data.state.position = {40.0, -74.0, 10000.0};
+
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    ASSERT_EQ(fcc.updateSensorData(sensor_data), StatusCode::OK);
+
+    bool guidance_consumed = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const auto lateral_guidance = fms_nav->getLateralGuidance();
+        const auto vertical_guidance = fms_nav->getVerticalGuidance();
+        const auto commands = fcc.getControlCommands();
+
+        if (lateral_guidance && vertical_guidance &&
+            std::abs(commands.aileron) > 1.0e-9 &&
+            std::abs(commands.elevator) > 1.0e-9) {
+            guidance_consumed = true;
+            break;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_TRUE(guidance_consumed);
+    EXPECT_TRUE(fms_nav->isLateralGuidanceValid());
+    EXPECT_TRUE(fms_nav->isVerticalGuidanceValid());
+    EXPECT_GT(std::abs(fcc.getControlCommands().aileron), 1.0e-9);
+    EXPECT_GT(std::abs(fcc.getControlCommands().elevator), 1.0e-9);
+
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    EXPECT_EQ(fms_nav->shutdown(), StatusCode::OK);
 }
 
 /**

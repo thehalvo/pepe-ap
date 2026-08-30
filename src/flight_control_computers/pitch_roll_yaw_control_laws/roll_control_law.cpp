@@ -11,6 +11,9 @@ RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
     , target_bank_angle_(0.0)
     , target_track_(0.0)
     , localizer_deviation_(0.0)
+    , fms_guidance_active_(false)
+    , fms_roll_steering_command_(0.0)
+    , fms_track_angle_error_(0.0)
     , previous_error_(0.0)
     , error_integral_(0.0)
     , previous_command_(0.0)
@@ -67,11 +70,13 @@ ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMod
         case AutopilotMode::HEADING_HOLD:
         case AutopilotMode::NAVIGATION:
         case AutopilotMode::LNAV:
+        case AutopilotMode::LNAV_VNAV:
             roll_command = calculateHeadingHoldCommand(state, phase, dt);
             break;
 
         case AutopilotMode::APPROACH:
         case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
         case AutopilotMode::AUTOLAND:
             roll_command = calculateLocalizerCommand(state, phase, dt);
             break;
@@ -98,6 +103,9 @@ void RollControlLaw::reset() {
     last_execution_time_ = std::chrono::steady_clock::now();
     filtered_heading_error_ = 0.0;
     filtered_bank_angle_ = 0.0;
+    fms_guidance_active_ = false;
+    fms_roll_steering_command_ = 0.0;
+    fms_track_angle_error_ = 0.0;
 }
 
 bool RollControlLaw::isValid(const AircraftState& state) const {
@@ -134,6 +142,25 @@ void RollControlLaw::setTargetTrack(Degrees track) {
 
 void RollControlLaw::setLocalizerDeviation(Degrees deviation) {
     localizer_deviation_ = deviation;
+}
+
+void RollControlLaw::setFMSGuidance(Degrees roll_steering_command,
+                                    Degrees track_angle_error) {
+    if (!std::isfinite(roll_steering_command) ||
+        !std::isfinite(track_angle_error)) {
+        clearFMSGuidance();
+        return;
+    }
+
+    fms_guidance_active_ = true;
+    fms_roll_steering_command_ = std::clamp(roll_steering_command, -30.0, 30.0);
+    fms_track_angle_error_ = std::clamp(track_angle_error, -180.0, 180.0);
+}
+
+void RollControlLaw::clearFMSGuidance() {
+    fms_guidance_active_ = false;
+    fms_roll_steering_command_ = 0.0;
+    fms_track_angle_error_ = 0.0;
 }
 
 ControlGains RollControlLaw::getGainsForPhase(ControlLawFlightPhase phase) const {
@@ -177,7 +204,15 @@ double RollControlLaw::calculateHeadingHoldCommand(const AircraftState& state,
     constexpr double FILTER_ALPHA = 0.3;
     filtered_heading_error_ = FILTER_ALPHA * heading_error + (1.0 - FILTER_ALPHA) * filtered_heading_error_;
 
-    double target_bank = std::clamp(filtered_heading_error_ * 1.5, -30.0, 30.0);
+    const double heading_target_bank =
+        std::clamp(filtered_heading_error_ * 1.5, -30.0, 30.0);
+    double target_bank = heading_target_bank;
+    if (fms_guidance_active_) {
+        target_bank = std::clamp(
+            heading_target_bank * 0.6 + fms_roll_steering_command_ * 0.4,
+            -30.0,
+            30.0);
+    }
 
     double bank_error = target_bank - state.attitude.roll;
 
@@ -219,7 +254,15 @@ double RollControlLaw::calculateLocalizerCommand(const AircraftState& state,
                                                  ControlLawFlightPhase phase, double dt) {
     ControlGains gains = getHeadingHoldGainsForPhase(phase);
 
-    double target_bank = std::clamp(localizer_deviation_ * -10.0, -15.0, 15.0);
+    double target_bank = 0.0;
+    if (fms_guidance_active_) {
+        target_bank = std::clamp(
+            fms_roll_steering_command_ * 0.5 + fms_track_angle_error_ * 0.5,
+            -15.0,
+            15.0);
+    } else {
+        target_bank = std::clamp(localizer_deviation_ * -10.0, -15.0, 15.0);
+    }
 
     double bank_error = target_bank - state.attitude.roll;
 

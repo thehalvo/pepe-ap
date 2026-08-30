@@ -219,6 +219,9 @@ public:
      * @return Generated control commands
      */
     ControlCommands process(const SensorData& sensor_data, AutopilotMode mode);
+    ControlCommands process(const SensorData& sensor_data,
+                            AutopilotMode mode,
+                            const FMSGuidanceTargets& guidance);
 
     void setTargets(Feet altitude, Degrees heading, double vertical_speed);
     
@@ -369,6 +372,9 @@ public:
      * @return Selected control commands based on voting algorithm
      */
     ControlCommands process(const SensorData& sensor_data, AutopilotMode mode);
+    ControlCommands process(const SensorData& sensor_data,
+                            AutopilotMode mode,
+                            const FMSGuidanceTargets& guidance);
 
     void setTargets(Feet altitude, Degrees heading, double vertical_speed);
     

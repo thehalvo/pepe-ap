@@ -64,6 +64,12 @@ AircraftConfiguration FCCChannel::getAircraftConfiguration() const {
 }
 
 ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode mode) {
+    return process(sensor_data, mode, FMSGuidanceTargets{});
+}
+
+ControlCommands FCCChannel::process(const SensorData& sensor_data,
+                                     AutopilotMode mode,
+                                     const FMSGuidanceTargets& guidance) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     // Check channel status
@@ -87,6 +93,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
 
     // Execute control laws
     try {
+        control_law_manager_->setFMSGuidance(guidance);
         ControlLawFlightPhase phase = control_law_manager_->determineFlightPhase(sensor_data.state, mode);
         double dt = 0.02;
         ControlCommands commands = control_law_manager_->executeAll(sensor_data.state, mode, phase, dt);

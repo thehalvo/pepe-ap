@@ -11,6 +11,18 @@ target_link_libraries(fcc_test PRIVATE
     autopilot_system
 )
 
+add_executable(fcc_fms_navigation_interface_test
+    fcc_fms_navigation_interface_test.cpp
+)
+target_link_libraries(fcc_fms_navigation_interface_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+    autopilot_system
+)
+add_test(NAME fcc_fms_navigation_interface_test
+         COMMAND fcc_fms_navigation_interface_test)
+
 add_executable(processor_utilization_meter_test
     processor_utilization_meter_test.cpp
 )

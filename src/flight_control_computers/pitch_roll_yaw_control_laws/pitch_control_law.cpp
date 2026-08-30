@@ -11,6 +11,9 @@ PitchControlLaw::PitchControlLaw(const AircraftConfiguration& config)
     , target_vertical_speed_(0.0)
     , target_pitch_(0.0)
     , glide_slope_(-3.0)
+    , fms_guidance_active_(false)
+    , fms_flight_path_angle_(0.0)
+    , fms_pitch_steering_command_(0.0)
     , previous_error_(0.0)
     , error_integral_(0.0)
     , previous_command_(0.0)
@@ -72,6 +75,8 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
         case AutopilotMode::CLIMB:
         case AutopilotMode::DESCENT:
         case AutopilotMode::VERTICAL_SPEED:
+        case AutopilotMode::VNAV:
+        case AutopilotMode::LNAV_VNAV:
             pitch_command = calculateVerticalSpeedCommand(state, phase, dt);
             break;
 
@@ -79,7 +84,14 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
         case AutopilotMode::APPROACH_LNAV:
         case AutopilotMode::APPROACH_VNAV:
         case AutopilotMode::AUTOLAND:
-            target_pitch_ = glide_slope_;
+            if (fms_guidance_active_) {
+                target_pitch_ = std::clamp(
+                    fms_flight_path_angle_ + fms_pitch_steering_command_,
+                    -15.0,
+                    15.0);
+            } else {
+                target_pitch_ = glide_slope_;
+            }
             pitch_command = calculatePitchAttitudeCommand(state, phase, dt);
             break;
 
@@ -112,6 +124,9 @@ void PitchControlLaw::reset() {
     filtered_altitude_error_ = 0.0;
     filtered_vertical_speed_ = 0.0;
     vertical_speed_estimator_initialized_ = false;
+    fms_guidance_active_ = false;
+    fms_flight_path_angle_ = 0.0;
+    fms_pitch_steering_command_ = 0.0;
 }
 
 bool PitchControlLaw::isValid(const AircraftState& state) const {
@@ -148,6 +163,25 @@ void PitchControlLaw::setTargetPitch(Degrees pitch) {
 
 void PitchControlLaw::setGlideSlope(Degrees glide_slope) {
     glide_slope_ = glide_slope;
+}
+
+void PitchControlLaw::setFMSGuidance(Degrees flight_path_angle,
+                                     Degrees pitch_steering_command) {
+    if (!std::isfinite(flight_path_angle) ||
+        !std::isfinite(pitch_steering_command)) {
+        clearFMSGuidance();
+        return;
+    }
+
+    fms_guidance_active_ = true;
+    fms_flight_path_angle_ = std::clamp(flight_path_angle, -15.0, 15.0);
+    fms_pitch_steering_command_ = std::clamp(pitch_steering_command, -15.0, 15.0);
+}
+
+void PitchControlLaw::clearFMSGuidance() {
+    fms_guidance_active_ = false;
+    fms_flight_path_angle_ = 0.0;
+    fms_pitch_steering_command_ = 0.0;
 }
 
 double PitchControlLaw::getEstimatedVerticalSpeed() const {

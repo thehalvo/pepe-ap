@@ -61,6 +61,30 @@ static constexpr Milliseconds APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS = 500.0;
 static constexpr double PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE = 0.1;
 static constexpr double PILOT_INPUT_NOMINAL_CYCLE_SECONDS = 0.02;
 
+static bool usesFMSLateralGuidance(AutopilotMode mode) noexcept {
+    switch (mode) {
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool usesFMSVerticalGuidance(AutopilotMode mode) noexcept {
+    switch (mode) {
+        case AutopilotMode::VNAV:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Constructor
 FlightControlComputer::FlightControlComputer(Hertz update_rate)
     : FlightControlComputer(AircraftConfiguration{}, update_rate) {
@@ -843,6 +867,7 @@ void FlightControlComputer::controlLoop() {
         SensorData sensor_data;
         AutopilotMode mode;
         bool sensor_input_rejected = false;
+        std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface;
         
         auto sensor_start = steady_clock::now();
         {
@@ -850,6 +875,7 @@ void FlightControlComputer::controlLoop() {
             sensor_data = current_sensor_data_;
             mode = current_mode_;
             sensor_input_rejected = sensor_input_rejected_;
+            fms_nav_interface = fms_nav_interface_;
             
             // Record sensor data timestamp for latency tracking
             sensor_data_timestamp = sensor_data.timestamp;
@@ -877,19 +903,70 @@ void FlightControlComputer::controlLoop() {
         timing_breakdown.dataValidationTime = 
             duration_cast<duration<double, std::milli>>(validation_end - validation_start).count();
 
-        if (sensor_data_available && fms_nav_interface_) {
+        FMSGuidanceTargets fms_guidance;
+
+        if (sensor_data_available && fms_nav_interface) {
             const auto navigation_start = steady_clock::now();
             const StatusCode navigation_status =
-                fms_nav_interface_->processNavigationData(sensor_data.state);
+                fms_nav_interface->processNavigationData(sensor_data.state);
             const auto navigation_end = steady_clock::now();
             timing_breakdown.dataValidationTime +=
                 duration_cast<duration<double, std::milli>>(
                     navigation_end - navigation_start).count();
 
             if (navigation_status != StatusCode::OK &&
-                fms_nav_interface_->getDataStatus() != FCCFMSDataStatus::NO_DATA) {
+                fms_nav_interface->getDataStatus() != FCCFMSDataStatus::NO_DATA) {
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                                "FCC FMS navigation data processing failed");
+            }
+
+            if (usesFMSLateralGuidance(mode)) {
+                const auto lateral_guidance = fms_nav_interface->getLateralGuidance();
+                if (lateral_guidance &&
+                    fms_nav_interface->validateGuidance(
+                        *lateral_guidance,
+                        FCCVerticalGuidance{},
+                        sensor_data.state) == StatusCode::OK &&
+                    std::isfinite(lateral_guidance->target_heading) &&
+                    std::isfinite(lateral_guidance->desired_track) &&
+                    std::isfinite(lateral_guidance->cross_track_error_nm) &&
+                    std::isfinite(lateral_guidance->track_angle_error_deg) &&
+                    std::isfinite(lateral_guidance->roll_steering_command_deg)) {
+                    fms_guidance.lateral_valid = true;
+                    fms_guidance.target_heading_deg = lateral_guidance->target_heading;
+                    fms_guidance.desired_track_deg = lateral_guidance->desired_track;
+                    fms_guidance.cross_track_error_nm =
+                        lateral_guidance->cross_track_error_nm;
+                    fms_guidance.track_angle_error_deg =
+                        lateral_guidance->track_angle_error_deg;
+                    fms_guidance.roll_steering_command_deg =
+                        lateral_guidance->roll_steering_command_deg;
+                }
+            }
+
+            if (usesFMSVerticalGuidance(mode)) {
+                const auto vertical_guidance = fms_nav_interface->getVerticalGuidance();
+                if (vertical_guidance &&
+                    fms_nav_interface->validateGuidance(
+                        FCCLateralGuidance{},
+                        *vertical_guidance,
+                        sensor_data.state) == StatusCode::OK &&
+                    std::isfinite(vertical_guidance->target_altitude) &&
+                    std::isfinite(vertical_guidance->target_vertical_speed_fpm) &&
+                    std::isfinite(vertical_guidance->vertical_deviation_ft) &&
+                    std::isfinite(vertical_guidance->flight_path_angle_deg) &&
+                    std::isfinite(vertical_guidance->pitch_steering_command_deg)) {
+                    fms_guidance.vertical_valid = true;
+                    fms_guidance.target_altitude_ft = vertical_guidance->target_altitude;
+                    fms_guidance.target_vertical_speed_fpm =
+                        vertical_guidance->target_vertical_speed_fpm;
+                    fms_guidance.vertical_deviation_ft =
+                        vertical_guidance->vertical_deviation_ft;
+                    fms_guidance.flight_path_angle_deg =
+                        vertical_guidance->flight_path_angle_deg;
+                    fms_guidance.pitch_steering_command_deg =
+                        vertical_guidance->pitch_steering_command_deg;
+                }
             }
         }
         
@@ -1029,8 +1106,47 @@ void FlightControlComputer::controlLoop() {
             } else if (healthy_ && sensor_data_available &&
                        sensor_processing_status == StatusCode::OK &&
                        !sensor_input_rejected) {
+                Feet active_target_altitude;
+                Degrees active_target_heading;
+                double active_target_vertical_speed;
+                {
+                    std::lock_guard<std::mutex> lock(data_mutex_);
+                    active_target_altitude = target_altitude_;
+                    active_target_heading = target_heading_;
+                    active_target_vertical_speed = target_vertical_speed_;
+
+                    if (fms_guidance.lateral_valid) {
+                        active_target_heading = fms_guidance.target_heading_deg;
+                    }
+                    if (fms_guidance.vertical_valid) {
+                        active_target_altitude = fms_guidance.target_altitude_ft;
+                        active_target_vertical_speed =
+                            fms_guidance.target_vertical_speed_fpm;
+                    }
+
+                    if (control_law_) {
+                        control_law_->getPitchControlLaw().setTargetAltitude(
+                            active_target_altitude);
+                        control_law_->getPitchControlLaw().setTargetVerticalSpeed(
+                            active_target_vertical_speed);
+                        control_law_->getRollControlLaw().setTargetHeading(
+                            active_target_heading);
+                        control_law_->setFMSGuidance(fms_guidance);
+                    }
+
+                    if (redundancy_manager_) {
+                        redundancy_manager_->setTargets(
+                            active_target_altitude,
+                            active_target_heading,
+                            active_target_vertical_speed);
+                    }
+                }
+
                 // Generate autopilot commands via redundancy manager
-                ControlCommands autopilot_cmds = redundancy_manager_->process(sensor_data, mode);
+                ControlCommands autopilot_cmds = redundancy_manager_->process(
+                    sensor_data,
+                    mode,
+                    fms_guidance);
 
                 // Store autopilot commands for integration
                 {
@@ -2486,9 +2602,12 @@ void FlightControlComputer::setFMSNavigationInterface(
     AP_REQUIREMENT_TRACE("IR-FCC-06",
         "Interface with FMS to receive flight plan and navigation data");
 
-    fms_nav_interface_ = std::move(fms_nav_interface);
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        fms_nav_interface_ = std::move(fms_nav_interface);
+    }
 
-    if (fms_nav_interface_) {
+    if (getFMSNavigationInterface()) {
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                     "FMS navigation interface configured for direct FCC communication");
     }
@@ -2496,35 +2615,39 @@ void FlightControlComputer::setFMSNavigationInterface(
 
 // Get FMS navigation interface
 std::shared_ptr<FCCFMSNavigationInterface> FlightControlComputer::getFMSNavigationInterface() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
     return fms_nav_interface_;
 }
 
 // Check if FMS navigation data is available and valid
 bool FlightControlComputer::isFMSNavigationValid() const {
-    if (!fms_nav_interface_) {
+    const auto fms_nav_interface = getFMSNavigationInterface();
+    if (!fms_nav_interface) {
         return false;
     }
 
-    return fms_nav_interface_->isLateralGuidanceValid() ||
-           fms_nav_interface_->isVerticalGuidanceValid();
+    return fms_nav_interface->isLateralGuidanceValid() ||
+           fms_nav_interface->isVerticalGuidanceValid();
 }
 
 // Get cross-track error from FMS navigation
 double FlightControlComputer::getFMSCrossTrackError() const {
-    if (!fms_nav_interface_) {
+    const auto fms_nav_interface = getFMSNavigationInterface();
+    if (!fms_nav_interface) {
         return 0.0;
     }
 
-    return fms_nav_interface_->getCrossTrackError();
+    return fms_nav_interface->getCrossTrackError();
 }
 
 // Get vertical deviation from FMS navigation
 double FlightControlComputer::getFMSVerticalDeviation() const {
-    if (!fms_nav_interface_) {
+    const auto fms_nav_interface = getFMSNavigationInterface();
+    if (!fms_nav_interface) {
         return 0.0;
     }
 
-    return fms_nav_interface_->getVerticalDeviation();
+    return fms_nav_interface->getVerticalDeviation();
 }
 
 // Set cockpit display status interface for 10 Hz status transmission [IR-FCC-04]

@@ -26,6 +26,46 @@ AircraftConfiguration ControlLawManager::getAircraftConfiguration() const {
     return aircraft_config_;
 }
 
+void ControlLawManager::setFMSGuidance(const FMSGuidanceTargets& guidance) {
+    const auto finite = [](double value) {
+        return std::isfinite(value);
+    };
+
+    const bool lateral_valid = guidance.lateral_valid &&
+        finite(guidance.target_heading_deg) &&
+        finite(guidance.desired_track_deg) &&
+        finite(guidance.cross_track_error_nm) &&
+        finite(guidance.track_angle_error_deg) &&
+        finite(guidance.roll_steering_command_deg);
+
+    if (lateral_valid) {
+        roll_control_law_->setTargetHeading(guidance.target_heading_deg);
+        roll_control_law_->setTargetTrack(guidance.desired_track_deg);
+        roll_control_law_->setFMSGuidance(
+            guidance.roll_steering_command_deg,
+            guidance.track_angle_error_deg);
+    } else {
+        roll_control_law_->clearFMSGuidance();
+    }
+
+    const bool vertical_valid = guidance.vertical_valid &&
+        finite(guidance.target_altitude_ft) &&
+        finite(guidance.target_vertical_speed_fpm) &&
+        finite(guidance.vertical_deviation_ft) &&
+        finite(guidance.flight_path_angle_deg) &&
+        finite(guidance.pitch_steering_command_deg);
+
+    if (vertical_valid) {
+        pitch_control_law_->setTargetAltitude(guidance.target_altitude_ft);
+        pitch_control_law_->setTargetVerticalSpeed(guidance.target_vertical_speed_fpm);
+        pitch_control_law_->setFMSGuidance(
+            guidance.flight_path_angle_deg,
+            guidance.pitch_steering_command_deg);
+    } else {
+        pitch_control_law_->clearFMSGuidance();
+    }
+}
+
 ControlCommands ControlLawManager::executeAll(const AircraftState& state, AutopilotMode mode,
                                                ControlLawFlightPhase phase, double dt) {
     current_phase_ = phase;

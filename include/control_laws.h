@@ -72,6 +72,22 @@ struct ControlLimits {
     double max_integral = 5.0;     // Anti-windup limit for integral term
 };
 
+struct FMSGuidanceTargets {
+    bool lateral_valid = false;
+    Degrees target_heading_deg = 0.0;
+    Degrees desired_track_deg = 0.0;
+    double cross_track_error_nm = 0.0;
+    Degrees track_angle_error_deg = 0.0;
+    Degrees roll_steering_command_deg = 0.0;
+
+    bool vertical_valid = false;
+    Feet target_altitude_ft = 0.0;
+    double target_vertical_speed_fpm = 0.0;
+    double vertical_deviation_ft = 0.0;
+    Degrees flight_path_angle_deg = 0.0;
+    Degrees pitch_steering_command_deg = 0.0;
+};
+
 /**
  * @brief Interface for a generic control law
  * 
@@ -195,6 +211,9 @@ public:
      */
     void setGlideSlope(Degrees glide_slope);
 
+    void setFMSGuidance(Degrees flight_path_angle, Degrees pitch_steering_command);
+    void clearFMSGuidance();
+
     /**
      * @brief Get the current estimated vertical speed
      * @return Estimated vertical speed in feet per minute
@@ -276,6 +295,9 @@ private:
     double target_vertical_speed_;    // feet per minute
     Degrees target_pitch_;
     Degrees glide_slope_;
+    bool fms_guidance_active_;
+    Degrees fms_flight_path_angle_;
+    Degrees fms_pitch_steering_command_;
     
     // Previous values for derivative and rate limiting
     double previous_error_;
@@ -370,6 +392,9 @@ public:
      */
     void setLocalizerDeviation(Degrees deviation);
 
+    void setFMSGuidance(Degrees roll_steering_command, Degrees track_angle_error);
+    void clearFMSGuidance();
+
 private:
     /**
      * @brief Get control gains for current flight phase
@@ -431,6 +456,9 @@ private:
     Degrees target_bank_angle_;
     Degrees target_track_;
     Degrees localizer_deviation_;
+    bool fms_guidance_active_;
+    Degrees fms_roll_steering_command_;
+    Degrees fms_track_angle_error_;
     
     // Previous values for derivative and rate limiting
     double previous_error_;
@@ -628,6 +656,8 @@ public:
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
     AircraftConfiguration getAircraftConfiguration() const;
+
+    void setFMSGuidance(const FMSGuidanceTargets& guidance);
     
     /**
      * @brief Execute all control laws

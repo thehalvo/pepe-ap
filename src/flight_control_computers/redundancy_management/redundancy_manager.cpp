@@ -208,6 +208,12 @@ StatusCode RedundancyManager::initialize(int num_channels) {
 }
 
 ControlCommands RedundancyManager::process(const SensorData& sensor_data, AutopilotMode mode) {
+    return process(sensor_data, mode, FMSGuidanceTargets{});
+}
+
+ControlCommands RedundancyManager::process(const SensorData& sensor_data,
+                                            AutopilotMode mode,
+                                            const FMSGuidanceTargets& guidance) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL, 
@@ -237,7 +243,7 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data, Autopi
             channel->getStatus() == ChannelStatus::DEGRADED) {
             
             // Process the sensor data
-            ControlCommands commands = channel->process(sensor_data, mode);
+            ControlCommands commands = channel->process(sensor_data, mode, guidance);
             channel_commands.push_back(commands);
             active_channels.push_back(i);
 
