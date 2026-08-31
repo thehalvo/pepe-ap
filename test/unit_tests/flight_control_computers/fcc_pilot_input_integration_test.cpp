@@ -143,6 +143,36 @@ TEST_F(FCCPilotInputIntegrationTest, SetAutopilotCommands_BasicFunctionality) {
     EXPECT_EQ(fcc_->getMode(), AutopilotMode::ALTITUDE_HOLD);
 }
 
+TEST_F(FCCPilotInputIntegrationTest, DirectAFDMCommandIsPublishedImmediately) {
+    const ControlCommands afdm_commands = createAutopilotCommands(0.25, -0.15, 0.05, 0.7);
+
+    ASSERT_EQ(fcc_->setAutopilotCommands(afdm_commands, AutopilotMode::HEADING_HOLD),
+              StatusCode::OK);
+
+    const ControlCommands output = fcc_->getControlCommands();
+    EXPECT_DOUBLE_EQ(output.elevator, afdm_commands.elevator);
+    EXPECT_DOUBLE_EQ(output.aileron, afdm_commands.aileron);
+    EXPECT_DOUBLE_EQ(output.rudder, afdm_commands.rudder);
+    EXPECT_DOUBLE_EQ(output.throttle, afdm_commands.throttle);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, FCCGeneratedCommandReplacesDirectAFDMCommand) {
+    ASSERT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
+
+    const ControlCommands afdm_commands = createAutopilotCommands(0.75, 0.4, 0.2, 0.8);
+    ASSERT_EQ(fcc_->setAutopilotCommands(afdm_commands, AutopilotMode::NONE),
+              StatusCode::OK);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    const ControlCommands output = fcc_->getControlCommands();
+    EXPECT_NE(output.elevator, afdm_commands.elevator);
+    EXPECT_NE(output.aileron, afdm_commands.aileron);
+    EXPECT_NE(output.rudder, afdm_commands.rudder);
+    EXPECT_NE(output.throttle, afdm_commands.throttle);
+}
+
 TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop) {
     const SensorData sensor_data = createValidSensorData();
     ASSERT_EQ(fcc_->updateSensorData(sensor_data), StatusCode::OK);

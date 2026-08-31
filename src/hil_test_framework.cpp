@@ -948,7 +948,29 @@ void HILTestFramework::processAutopilotLogic() {
         state.yaw_rate = static_cast<DegreesPerSecond>(current_inertial_data_.yaw_rate_dps);
 
         afd_->processInputs(state, ControlCommands{});
-        afd_->generateControlCommands(state, ControlCommands{});
+        const ControlCommands afd_commands =
+            afd_->generateControlCommands(state, ControlCommands{});
+        const AutopilotMode active_mode = afd_->getActiveMode();
+        const AutopilotState afd_state = afd_->getCurrentState();
+
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            current_autopilot_commands_.roll_command = afd_commands.aileron;
+            current_autopilot_commands_.pitch_command = afd_commands.elevator;
+            current_autopilot_commands_.yaw_command = afd_commands.rudder;
+            current_autopilot_commands_.throttle_command = afd_commands.throttle;
+            current_autopilot_commands_.selected_altitude = afd_state.selected_altitude;
+            current_autopilot_commands_.selected_heading = afd_state.selected_heading;
+            current_autopilot_commands_.selected_airspeed = afd_state.selected_speed;
+            current_autopilot_commands_.autopilot_mode =
+                static_cast<uint32_t>(active_mode);
+            current_autopilot_commands_.autopilot_engaged = afd_state.engaged;
+            current_autopilot_commands_.timestamp = std::chrono::steady_clock::now();
+        }
+
+        if (fcc_) {
+            fcc_->setAutopilotCommands(afd_commands, active_mode);
+        }
     });
 
     {

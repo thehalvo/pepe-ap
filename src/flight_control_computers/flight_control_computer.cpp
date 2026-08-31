@@ -3065,8 +3065,14 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
     autopilot_commands_ = autopilot_commands;
     current_mode_ = active_mode;
 
+    // Publish the direct AFD command until the next FCC control cycle produces
+    // a voted control law result. The control loop writes its generated result
+    // later in the cycle, which gives the FCC command precedence.
+    control_commands_ = autopilot_commands;
+
     // Update metrics
     pilot_input_metrics_["autopilot_command_updates"]++;
+    pilot_input_metrics_["direct_afdm_command_updates"]++;
     pilot_input_metrics_["last_ap_elevator_cmd"] = autopilot_commands.elevator;
     pilot_input_metrics_["last_ap_aileron_cmd"] = autopilot_commands.aileron;
     pilot_input_metrics_["last_ap_rudder_cmd"] = autopilot_commands.rudder;
