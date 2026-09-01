@@ -283,6 +283,7 @@ private:
     // System components
     std::shared_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<AutopilotFlightDirector> afd_;
+    std::shared_ptr<AFDMFCCCommandInterface> afdm_fcc_command_interface_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<StallProtectionSystem> sps_;
     std::shared_ptr<DataFusionManager> data_fusion_manager_;

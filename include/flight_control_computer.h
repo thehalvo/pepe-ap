@@ -48,6 +48,7 @@ class FCCFMSNavigationInterface;
 class CockpitDisplayStatusInterface;
 class PilotOverrideManager;
 class AutopilotFlightDirector;
+class AFDMFCCCommandInterface;
 class FCCMemoryProtectionController;
 struct FlightPhaseChangeEvent;
 struct FCCVerticalCommand;  // Forward declaration for TCAS RA integration
@@ -851,6 +852,15 @@ public:
     StatusCode setAutopilotCommands(const ControlCommands& autopilot_commands,
                                    AutopilotMode active_mode);
 
+    void setAFDMCommandInterface(
+        std::shared_ptr<AFDMFCCCommandInterface> command_interface);
+
+    std::shared_ptr<AFDMFCCCommandInterface> getAFDMCommandInterface() const;
+
+    bool isAFDMCommandInterfaceConnected() const;
+
+    StatusCode processAFDMCommandInterface();
+
     /**
      * @brief Set pilot override state from Autopilot Flight Director
      *
@@ -1417,6 +1427,8 @@ private:
     // FR-FCC-06: Pilot control input integration
     PilotInputState pilot_input_state_;
     ControlCommands autopilot_commands_;
+    std::shared_ptr<AFDMFCCCommandInterface> afdm_command_interface_;
+    bool afdm_command_available_{false};
     IntegratedControlOutput integrated_output_;
     std::function<void(bool, double)> pilot_override_callback_;
     mutable std::map<std::string, double> pilot_input_metrics_;

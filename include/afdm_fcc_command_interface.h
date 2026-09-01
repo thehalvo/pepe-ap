@@ -1,0 +1,151 @@
+#ifndef AFDM_FCC_COMMAND_INTERFACE_H
+#define AFDM_FCC_COMMAND_INTERFACE_H
+
+#include "ap_types.h"
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+
+namespace ap {
+
+struct AFDMFCCCommandContext {
+    TimePoint timestamp{};
+    Feet target_altitude_ft = 0.0;
+    Degrees target_heading_deg = 0.0;
+    double target_vertical_speed_fpm = 0.0;
+    Knots target_airspeed_kts = 0.0;
+    bool autopilot_engaged = false;
+    bool flight_director_active = false;
+    uint32_t flags = 0U;
+};
+
+struct AFDMFCCCommandMessage {
+    uint32_t protocol_version = 1U;
+    uint32_t message_type = 1U;
+    uint32_t source_id = 0x4146444DU;
+    uint32_t destination_id = 0x46434300U;
+    uint64_t sequence_number = 0U;
+    uint64_t timestamp_us = 0U;
+    uint32_t active_mode = static_cast<uint32_t>(AutopilotMode::NONE);
+    uint32_t flags = 0U;
+    double target_altitude_ft = 0.0;
+    double target_heading_deg = 0.0;
+    double target_vertical_speed_fpm = 0.0;
+    double target_airspeed_kts = 0.0;
+    ControlCommands control_commands{};
+    uint32_t checksum = 0U;
+};
+
+class AFDMFCCCommandInterface final {
+public:
+    static constexpr uint32_t PROTOCOL_VERSION = 1U;
+    static constexpr uint32_t MESSAGE_TYPE_CONTROL = 1U;
+    static constexpr uint32_t SOURCE_AFDM = 0x4146444DU;
+    static constexpr uint32_t DESTINATION_FCC = 0x46434300U;
+
+    static constexpr uint32_t FLAG_AUTOPILOT_ENGAGED = 1U << 0U;
+    static constexpr uint32_t FLAG_FLIGHT_DIRECTOR_ACTIVE = 1U << 1U;
+    static constexpr uint32_t FLAG_TARGET_ALTITUDE_VALID = 1U << 2U;
+    static constexpr uint32_t FLAG_TARGET_HEADING_VALID = 1U << 3U;
+    static constexpr uint32_t FLAG_TARGET_VERTICAL_SPEED_VALID = 1U << 4U;
+    static constexpr uint32_t FLAG_TARGET_AIRSPEED_VALID = 1U << 5U;
+
+    struct Config {
+        std::size_t queue_capacity = 8U;
+        std::chrono::milliseconds max_command_age{1000};
+        std::chrono::milliseconds max_future_skew{50};
+    };
+
+    struct Statistics {
+        bool active = false;
+        std::size_t queue_depth = 0U;
+        uint64_t published_messages = 0U;
+        uint64_t received_messages = 0U;
+        uint64_t discarded_messages = 0U;
+        uint64_t rejected_messages = 0U;
+        uint64_t queue_full_events = 0U;
+        uint64_t checksum_failures = 0U;
+        uint64_t sequence_gap_events = 0U;
+        uint64_t sequence_duplicate_events = 0U;
+        uint64_t stale_messages = 0U;
+        uint64_t invalid_messages = 0U;
+        uint64_t last_published_sequence = 0U;
+        uint64_t last_received_sequence = 0U;
+    };
+
+    AFDMFCCCommandInterface();
+    explicit AFDMFCCCommandInterface(const Config& config);
+    ~AFDMFCCCommandInterface();
+
+    StatusCode initialize();
+    StatusCode shutdown();
+    bool isActive() const;
+
+    StatusCode publish(const ControlCommands& commands,
+                       AutopilotMode active_mode,
+                       const AFDMFCCCommandContext& context = {});
+
+    StatusCode publishFrame(const AFDMFCCCommandMessage& message);
+
+    StatusCode receive(AFDMFCCCommandMessage& message,
+                       std::chrono::milliseconds timeout = {});
+
+    StatusCode receiveLatest(AFDMFCCCommandMessage& message,
+                             std::chrono::milliseconds timeout = {});
+
+    StatusCode peek(AFDMFCCCommandMessage& message) const;
+
+    StatusCode sendCommand(const ControlCommands& commands,
+                           AutopilotMode active_mode,
+                           const AFDMFCCCommandContext& context = {}) {
+        return publish(commands, active_mode, context);
+    }
+
+    StatusCode receiveCommand(AFDMFCCCommandMessage& message,
+                              std::chrono::milliseconds timeout = {}) {
+        return receive(message, timeout);
+    }
+
+    Statistics getStatistics() const;
+
+    static AFDMFCCCommandMessage createMessage(
+        const ControlCommands& commands,
+        AutopilotMode active_mode,
+        const AFDMFCCCommandContext& context,
+        uint64_t sequence_number);
+
+    static uint64_t timePointToMicroseconds(const TimePoint& timestamp);
+    static uint32_t calculateChecksum(const AFDMFCCCommandMessage& message);
+    static bool isModeValid(uint32_t mode);
+
+private:
+    StatusCode validateMessage(const AFDMFCCCommandMessage& message,
+                               uint64_t now_us,
+                               bool enforce_age) const;
+    void recordValidationFailure(StatusCode status);
+    StatusCode receiveOne(AFDMFCCCommandMessage& message,
+                          std::chrono::milliseconds timeout,
+                          bool use_latest);
+    StatusCode acceptSequence(const AFDMFCCCommandMessage& message,
+                              bool allow_gap);
+
+    Config config_;
+    mutable std::mutex mutex_;
+    std::condition_variable condition_;
+    std::array<AFDMFCCCommandMessage, 64U> messages_{};
+    std::size_t queue_head_ = 0U;
+    std::size_t queue_size_ = 0U;
+    bool initialized_ = false;
+    uint64_t next_sequence_number_ = 1U;
+    uint64_t last_published_sequence_ = 0U;
+    uint64_t last_received_sequence_ = 0U;
+    Statistics statistics_;
+};
+
+} // namespace ap
+
+#endif

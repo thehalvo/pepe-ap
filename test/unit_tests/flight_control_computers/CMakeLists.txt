@@ -189,6 +189,18 @@ target_link_libraries(fcc_pilot_input_integration_test PRIVATE
     autopilot_system
 )
 
+add_executable(afdm_fcc_command_interface_test
+    afdm_fcc_command_interface_test.cpp
+)
+target_link_libraries(afdm_fcc_command_interface_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+    autopilot_system
+)
+add_test(NAME afdm_fcc_command_interface_test
+         COMMAND afdm_fcc_command_interface_test)
+
 # FCC sensor reasonableness bounds tests [SR-SIF-05]
 add_executable(fcc_sensor_reasonableness_test
     fcc_sensor_reasonableness_test.cpp

@@ -1,4 +1,5 @@
 #include "autopilot_flight_director.h"
+#include "afdm_fcc_command_interface.h"
 #include "afd_arinc653_partition_adapter.h"
 #include "timing_validation.h"
 #include "mode_transition_handler.h"
@@ -13,6 +14,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <utility>
 
 namespace ap {
 
@@ -2268,6 +2270,65 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
         // Pure autopilot control
         return autopilot_commands;
     }
+}
+
+void AutopilotFlightDirector::setFCCCommandInterface(
+    std::shared_ptr<AFDMFCCCommandInterface> command_interface) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    fcc_command_interface_ = std::move(command_interface);
+}
+
+std::shared_ptr<AFDMFCCCommandInterface>
+AutopilotFlightDirector::getFCCCommandInterface() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fcc_command_interface_;
+}
+
+bool AutopilotFlightDirector::isFCCCommandInterfaceConnected() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fcc_command_interface_ != nullptr;
+}
+
+StatusCode AutopilotFlightDirector::publishCommandToFCC(
+    const ControlCommands& commands,
+    AutopilotMode active_mode) {
+    return publishCommandToFCC(commands, active_mode, getCurrentState());
+}
+
+StatusCode AutopilotFlightDirector::publishCommandToFCC(
+    const ControlCommands& commands,
+    AutopilotMode active_mode,
+    const AutopilotState& state) {
+    std::shared_ptr<AFDMFCCCommandInterface> command_interface;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        command_interface = fcc_command_interface_;
+    }
+
+    if (!command_interface) {
+        return StatusCode::NOT_CONFIGURED;
+    }
+
+    const auto selectTarget = [](double target, double selected) {
+        if (std::isfinite(target) && target != 0.0) {
+            return target;
+        }
+        return std::isfinite(selected) ? selected : 0.0;
+    };
+
+    AFDMFCCCommandContext context;
+    context.target_altitude_ft = selectTarget(
+        state.target_altitude, state.selected_altitude);
+    context.target_heading_deg = selectTarget(
+        state.target_heading, state.selected_heading);
+    context.target_vertical_speed_fpm = selectTarget(
+        state.target_vertical_speed, state.selected_vertical_speed);
+    context.target_airspeed_kts = selectTarget(
+        state.target_airspeed != 0.0 ? state.target_airspeed : state.target_speed,
+        state.selected_speed);
+    context.autopilot_engaged = state.engaged || active_mode != AutopilotMode::NONE;
+    context.flight_director_active = state.fd_active || state.flight_director_on;
+    return command_interface->publish(commands, active_mode, context);
 }
 
 StatusCode AutopilotFlightDirector::configureOverrideHandling(

@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "afdm_fcc_command_interface.h"
 #include "fcc_fms_navigation_interface.h"
 #include "autopilot_flight_director.h"
 #include "application_sensor_registration.h"
@@ -152,6 +153,17 @@ int main(int argc, char** argv) {
 
     // Create flight control computer (50Hz nominal update rate)
     auto fcc = std::make_shared<FlightControlComputer>(aircraft_config, 50.0);
+
+    auto afdm_fcc_command_interface =
+        std::make_shared<AFDMFCCCommandInterface>();
+    if (afdm_fcc_command_interface->initialize() != StatusCode::OK) {
+        std::cerr << "Failed to initialize AFDM FCC command interface" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize AFDM FCC command interface");
+        return 1;
+    }
+    afdm->setFCCCommandInterface(afdm_fcc_command_interface);
+    fcc->setAFDMCommandInterface(afdm_fcc_command_interface);
 
     auto coordination_framework =
         std::make_shared<CrossSystemCoordinationFramework>();
@@ -513,9 +525,15 @@ int main(int argc, char** argv) {
         // Pass pilot inputs to FCC for integration
         fcc->setPilotInputs(pilot_input);
 
-        // Get autopilot commands from AFD and pass to FCC
+        // Get autopilot commands from AFD and publish them to FCC
         ControlCommands autopilot_commands = afdm->generateControlCommands(fused_state, pilot_input);
-        fcc->setAutopilotCommands(autopilot_commands, afdm->getActiveMode());
+        const AutopilotMode active_mode = afdm->getActiveMode();
+        const StatusCode command_status = afdm->publishCommandToFCC(
+            autopilot_commands, active_mode, afdm->getCurrentState());
+        if (command_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::GENERAL,
+                         "AFDM FCC command publication failed");
+        }
 
         // Pass override state from AFD to FCC for proper command blending
         fcc->setPilotOverrideState(
@@ -601,6 +619,7 @@ int main(int argc, char** argv) {
 
     // Stop the FCC
     fcc->stop();
+    afdm_fcc_command_interface->shutdown();
     fcc->disconnectARINC653HealthMonitor();
     arinc653_health_monitor.stop();
     

@@ -47,6 +47,7 @@ add_library(enhanced_afd_with_fep_integration STATIC
 
 # Link autopilot flight director with dependencies
 target_link_libraries(autopilot_flight_director
+    afdm_fcc_command_interface
     fms_interface
     navigation_database
     tcas_interface

@@ -33,6 +33,7 @@ class ModeTransitionHandler;
 class ModeAnnunciationManager;
 class AuralAlertSystem;
 class FlightControlComputer;
+class AFDMFCCCommandInterface;
 class AuralAlertTimingValidator;
 class WarningSystem;
 class VNAVPathFollowing;
@@ -1151,6 +1152,20 @@ public:
      */
     ControlCommands generateControlCommands(const AircraftState& state,
                                           const ControlCommands& pilot_input);
+
+    void setFCCCommandInterface(
+        std::shared_ptr<AFDMFCCCommandInterface> command_interface);
+
+    std::shared_ptr<AFDMFCCCommandInterface> getFCCCommandInterface() const;
+
+    bool isFCCCommandInterfaceConnected() const;
+
+    StatusCode publishCommandToFCC(const ControlCommands& commands,
+                                   AutopilotMode active_mode);
+
+    StatusCode publishCommandToFCC(const ControlCommands& commands,
+                                   AutopilotMode active_mode,
+                                   const AutopilotState& state);
     
     /**
      * @brief Configure advanced pilot override detection and transition behavior
@@ -2270,6 +2285,8 @@ private:
 
     // Flight phase change callback for FCC synchronization [FR-FCC-05]
     std::function<void(const FlightPhaseChangeEvent&)> flight_phase_change_callback_;
+
+    std::shared_ptr<AFDMFCCCommandInterface> fcc_command_interface_;
 
     // Flight phase transition history for certification [DR-AFDM-02]
     std::vector<FlightPhaseChangeEvent> flight_phase_history_;

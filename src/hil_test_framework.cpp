@@ -1,4 +1,5 @@
 #include "hil_test_framework.h"
+#include "afdm_fcc_command_interface.h"
 #include "hil_test_result_reporting.h"
 #include <iostream>
 #include <iomanip>
@@ -174,6 +175,7 @@ void HILDataLogger::finalize() {
 // HILTestFramework Implementation
 HILTestFramework::HILTestFramework() 
     : running_(false), test_active_(false), fault_injection_rng_(std::random_device{}()) {
+    afdm_fcc_command_interface_ = std::make_shared<AFDMFCCCommandInterface>();
 }
 
 HILTestFramework::~HILTestFramework() {
@@ -182,6 +184,22 @@ HILTestFramework::~HILTestFramework() {
 
 bool HILTestFramework::initialize(const HILTestConfig& config) {
     config_ = config;
+
+    if (!afdm_fcc_command_interface_) {
+        afdm_fcc_command_interface_ = std::make_shared<AFDMFCCCommandInterface>();
+    }
+    const StatusCode interface_status = afdm_fcc_command_interface_->initialize();
+    if (interface_status != StatusCode::OK &&
+        interface_status != StatusCode::ERROR_ALREADY_EXISTS) {
+        std::cerr << "Failed to initialize AFDM FCC command interface" << std::endl;
+        return false;
+    }
+    if (fcc_) {
+        fcc_->setAFDMCommandInterface(afdm_fcc_command_interface_);
+    }
+    if (afd_) {
+        afd_->setFCCCommandInterface(afdm_fcc_command_interface_);
+    }
     
     // Initialize data logger if enabled
     if (config_.enable_logging) {
@@ -242,10 +260,16 @@ bool HILTestFramework::initialize(const HILTestConfig& config) {
 
 void HILTestFramework::addFlightControlComputer(std::shared_ptr<FlightControlComputer> fcc) {
     fcc_ = fcc;
+    if (fcc_) {
+        fcc_->setAFDMCommandInterface(afdm_fcc_command_interface_);
+    }
 }
 
 void HILTestFramework::addAutopilotFlightDirector(std::shared_ptr<AutopilotFlightDirector> afd) {
     afd_ = afd;
+    if (afd_) {
+        afd_->setFCCCommandInterface(afdm_fcc_command_interface_);
+    }
 }
 
 void HILTestFramework::addFlightEnvelopeProtection(std::shared_ptr<FlightEnvelopeProtection> fep) {
@@ -968,8 +992,14 @@ void HILTestFramework::processAutopilotLogic() {
             current_autopilot_commands_.timestamp = std::chrono::steady_clock::now();
         }
 
-        if (fcc_) {
-            fcc_->setAutopilotCommands(afd_commands, active_mode);
+        if (afdm_fcc_command_interface_) {
+            const StatusCode command_status = afd_->publishCommandToFCC(
+                afd_commands, active_mode, afd_state);
+            if (command_status != StatusCode::OK && data_logger_) {
+                data_logger_->logEvent(
+                    "AFDM_FCC_COMMAND_ERROR",
+                    "AFDM command publication failed");
+            }
         }
     });
 
@@ -1000,6 +1030,16 @@ void HILTestFramework::processFlightControlComputer() {
         sensor_data.aoa_valid = true;
         sensor_data.rates_valid = true;
         fcc_->updateSensorData(sensor_data);
+        const StatusCode command_status = fcc_->processAFDMCommandInterface();
+        if (command_status != StatusCode::OK &&
+            command_status != StatusCode::ERROR_TIMEOUT &&
+            command_status != StatusCode::ERROR_NOT_INITIALIZED &&
+            command_status != StatusCode::NOT_CONFIGURED &&
+            data_logger_) {
+            data_logger_->logEvent(
+                "AFDM_FCC_COMMAND_ERROR",
+                "FCC command reception failed");
+        }
         current_control_commands_ = fcc_->getControlCommands();
     });
 
@@ -1543,6 +1583,10 @@ void HILTestFramework::shutdown() {
     
     if (data_logger_) {
         data_logger_->finalize();
+    }
+
+    if (afdm_fcc_command_interface_) {
+        afdm_fcc_command_interface_->shutdown();
     }
 }
 

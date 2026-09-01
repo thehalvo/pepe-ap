@@ -9,6 +9,19 @@ include_directories(${JSONCPP_INCLUDE_DIRS})
 # Find Eigen for matrix operations (needed by stubs and other subdirectories)
 find_package(Eigen3 REQUIRED NO_MODULE)
 
+add_library(afdm_fcc_command_interface STATIC
+    afdm_fcc_command_interface.cpp
+)
+
+target_include_directories(afdm_fcc_command_interface PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+)
+
+set_target_properties(afdm_fcc_command_interface PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
 # Add subdirectories for each major component
 add_subdirectory(configuration)
 add_subdirectory(flight_control_computers)

@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "afdm_fcc_command_interface.h"
 #include "autopilot_flight_director.h"  // For FlightPhaseChangeEvent [FR-FCC-05]
 #include "tcas_resolution_advisory_integration.h"  // For FCCVerticalCommand
 #include "control_laws.h"
@@ -32,6 +33,7 @@
 #include <numeric>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -862,6 +864,24 @@ void FlightControlComputer::controlLoop() {
         if (certification_manager_) {
             certification_manager_->getLoopDelayValidator()->startMeasurement(cycle_id);
         }
+
+        const StatusCode afdm_command_status = processAFDMCommandInterface();
+        if (afdm_command_status != StatusCode::OK &&
+            afdm_command_status != StatusCode::ERROR_TIMEOUT &&
+            afdm_command_status != StatusCode::ERROR_NOT_INITIALIZED &&
+            afdm_command_status != StatusCode::NOT_CONFIGURED) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                           "AFDM command interface rejected a command");
+        }
+
+        ControlCommands afdm_autopilot_commands;
+        bool afdm_command_available = false;
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            afdm_autopilot_commands = autopilot_commands_;
+            afdm_command_available = afdm_command_available_;
+            afdm_command_available_ = false;
+        }
         
         // Process sensor data
         SensorData sensor_data;
@@ -1142,11 +1162,15 @@ void FlightControlComputer::controlLoop() {
                     }
                 }
 
-                // Generate autopilot commands via redundancy manager
-                ControlCommands autopilot_cmds = redundancy_manager_->process(
-                    sensor_data,
-                    mode,
-                    fms_guidance);
+                ControlCommands autopilot_cmds;
+                if (afdm_command_available) {
+                    autopilot_cmds = afdm_autopilot_commands;
+                } else {
+                    autopilot_cmds = redundancy_manager_->process(
+                        sensor_data,
+                        mode,
+                        fms_guidance);
+                }
 
                 // Store autopilot commands for integration
                 {
@@ -3063,6 +3087,7 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
 
     // Store autopilot commands
     autopilot_commands_ = autopilot_commands;
+    afdm_command_available_ = false;
     current_mode_ = active_mode;
 
     // Publish the direct AFD command until the next FCC control cycle produces
@@ -3081,6 +3106,76 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
                 "Autopilot commands received for mode " + std::to_string(static_cast<int>(active_mode)) +
                 " - Elevator: " + std::to_string(autopilot_commands.elevator) +
                 ", Aileron: " + std::to_string(autopilot_commands.aileron));
+
+    return StatusCode::OK;
+}
+
+void FlightControlComputer::setAFDMCommandInterface(
+    std::shared_ptr<AFDMFCCCommandInterface> command_interface) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    afdm_command_interface_ = std::move(command_interface);
+}
+
+std::shared_ptr<AFDMFCCCommandInterface>
+FlightControlComputer::getAFDMCommandInterface() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return afdm_command_interface_;
+}
+
+bool FlightControlComputer::isAFDMCommandInterfaceConnected() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return afdm_command_interface_ != nullptr;
+}
+
+StatusCode FlightControlComputer::processAFDMCommandInterface() {
+    std::shared_ptr<AFDMFCCCommandInterface> command_interface;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        command_interface = afdm_command_interface_;
+    }
+
+    if (!command_interface) {
+        return StatusCode::NOT_CONFIGURED;
+    }
+
+    AFDMFCCCommandMessage message;
+    const StatusCode receive_status = command_interface->receiveLatest(
+        message, std::chrono::milliseconds(0));
+    if (receive_status != StatusCode::OK) {
+        if (receive_status != StatusCode::ERROR_TIMEOUT &&
+            receive_status != StatusCode::ERROR_NOT_INITIALIZED) {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
+            pilot_input_metrics_["last_afdm_command_interface_status"] =
+                static_cast<double>(static_cast<int>(receive_status));
+        }
+        return receive_status;
+    }
+
+    const AutopilotMode active_mode =
+        static_cast<AutopilotMode>(message.active_mode);
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        autopilot_commands_ = message.control_commands;
+        current_mode_ = active_mode;
+        control_commands_ = message.control_commands;
+        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) != 0U &&
+            std::isfinite(message.target_altitude_ft)) {
+            target_altitude_ = message.target_altitude_ft;
+        }
+        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID) != 0U &&
+            std::isfinite(message.target_heading_deg)) {
+            target_heading_ = message.target_heading_deg;
+        }
+        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID) != 0U &&
+            std::isfinite(message.target_vertical_speed_fpm)) {
+            target_vertical_speed_ = message.target_vertical_speed_fpm;
+        }
+        afdm_command_available_ = true;
+        pilot_input_metrics_["afdm_command_interface_receives"] += 1.0;
+        pilot_input_metrics_["last_afdm_command_sequence"] =
+            static_cast<double>(message.sequence_number);
+    }
 
     return StatusCode::OK;
 }
