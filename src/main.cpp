@@ -18,6 +18,7 @@
 #include "aircraft_configuration.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
+#include "cockpit_display_status_interface.h"
 #include "pilot_interfaces/cockpit_display_coordinator.h"
 #include "warning_system.h"
 #include "visualization.h"
@@ -197,6 +198,19 @@ int main(int argc, char** argv) {
     auto arinc_sensor_interface = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(arinc_sensor_config));
 
+    auto cockpit_display_status_interface =
+        std::make_shared<CockpitDisplayStatusInterface>();
+    DisplayStatusConfig cockpit_display_status_config;
+    cockpit_display_status_config.update_interval = std::chrono::milliseconds(100);
+    cockpit_display_status_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
+    cockpit_display_status_config.enable_redundant_transmission = true;
+
+    avionics::ARINC429Interface::Config cockpit_display_bus_config;
+    cockpit_display_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
+    cockpit_display_bus_config.port_name = "application_display_status_bus";
+    auto cockpit_display_bus = std::shared_ptr<avionics::ARINC429Interface>(
+        avionics::createARINC429Interface(cockpit_display_bus_config));
+
     const auto transmitSimulationSensorData = [&arinc_sensor_interface]() -> StatusCode {
         const StatusCode airspeed_status = arinc_sensor_interface->transmitAirspeed(250.0);
         const StatusCode altitude_status = arinc_sensor_interface->transmitAltitude(10000.0);
@@ -320,7 +334,27 @@ int main(int argc, char** argv) {
                      "Failed to initialize FCC FMS navigation interface");
         return 1;
     }
-    
+
+    if (!cockpit_display_status_interface || !cockpit_display_bus ||
+        cockpit_display_bus->initialize() != StatusCode::OK ||
+        cockpit_display_status_interface->initialize(cockpit_display_status_config) !=
+            StatusCode::OK) {
+        std::cerr << "Failed to initialize cockpit display status path" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize cockpit display status path");
+        return 1;
+    }
+
+    cockpit_display_status_interface->setARINC429Interface(cockpit_display_bus);
+    if (cockpit_display_status_interface->performBuiltInTest() != StatusCode::OK) {
+        std::cerr << "Cockpit display status built in test failed" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Cockpit display status built in test failed");
+        return 1;
+    }
+
+    fcc->setCockpitDisplayStatusInterface(cockpit_display_status_interface);
+
     if (fcc->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize flight control computer" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize flight control computer");
@@ -433,6 +467,17 @@ int main(int argc, char** argv) {
 
     if (fcc->start() != StatusCode::OK) {
         std::cerr << "Failed to start flight control computer" << std::endl;
+        arinc_sensor_adapter->stopReception();
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return 1;
+    }
+
+    if (cockpit_display_status_interface->start() != StatusCode::OK) {
+        std::cerr << "Failed to start cockpit display status path" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to start cockpit display status path");
+        fcc->stop();
         arinc_sensor_adapter->stopReception();
         fcc->disconnectARINC653HealthMonitor();
         arinc653_health_monitor.stop();
@@ -619,6 +664,9 @@ int main(int argc, char** argv) {
 
     // Stop the FCC
     fcc->stop();
+    cockpit_display_status_interface->stop();
+    cockpit_display_status_interface->shutdown();
+    cockpit_display_bus->shutdown();
     afdm_fcc_command_interface->shutdown();
     fcc->disconnectARINC653HealthMonitor();
     arinc653_health_monitor.stop();
