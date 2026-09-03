@@ -2794,36 +2794,60 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         status.heading_error = current_heading_error_.load();
     }
 
+    const bool primary_channel_ok =
+        redundancy_manager_ &&
+        redundancy_manager_->getChannelHealth(0) != ChannelHealth::FAILED;
+    const bool secondary_channel_ok =
+        redundancy_manager_ &&
+        redundancy_manager_->getChannelHealth(1) != ChannelHealth::FAILED;
+    const bool sensor_interface_ok = validateCurrentSensorData();
+    const bool actuator_interface_ok =
+        control_surface_actuator_manager_ &&
+        control_surface_actuator_manager_->getConfiguredActuatorCount() > 0 &&
+        control_surface_actuator_manager_->areAllActuatorsHealthy();
+    const bool control_law_bit_ok =
+        control_law_bit_ && control_law_bit_->isInitialized() &&
+        (last_control_law_bit_report_.overall_status == ControlLawBITStatus::PASS ||
+         last_control_law_bit_report_.overall_status == ControlLawBITStatus::WARNING);
+    const bool control_law_ok = control_law_ && control_law_bit_ok;
+    const bool watchdog_ok =
+        watchdog_monitor_ && watchdog_monitor_->isEnabled() &&
+        !watchdog_monitor_->wasDeadlineMissed();
+    const bool arinc_tx_ok = display_status_interface_->isARINCTxHealthy();
+    const bool arinc_rx_ok = display_status_interface_->isARINCRxHealthy();
+    const bool health_data_valid =
+        redundancy_manager_ != nullptr &&
+        control_surface_actuator_manager_ != nullptr &&
+        control_law_ != nullptr;
+
     // Health status
     status.health_status.status.bits.overall_healthy = healthy_ ? 1 : 0;
     status.health_status.status.bits.primary_channel_ok =
-        (redundancy_manager_ && redundancy_manager_->getActiveChannelCount() >= 1) ? 1 : 0;
+        primary_channel_ok ? 1 : 0;
     status.health_status.status.bits.secondary_channel_ok =
-        (redundancy_manager_ && redundancy_manager_->getActiveChannelCount() >= 2) ? 1 : 0;
+        secondary_channel_ok ? 1 : 0;
     status.health_status.status.bits.sensor_interface_ok =
-        current_sensor_data_.airspeed_valid &&
-        current_sensor_data_.altitude_valid &&
-        current_sensor_data_.attitude_valid ? 1 : 0;
+        sensor_interface_ok ? 1 : 0;
     status.health_status.status.bits.actuator_interface_ok =
-        (control_surface_actuator_manager_ != nullptr) ? 1 : 0;
+        actuator_interface_ok ? 1 : 0;
     status.health_status.status.bits.control_law_ok =
-        (control_law_ != nullptr) ? 1 : 0;
+        control_law_ok ? 1 : 0;
     status.health_status.status.bits.timing_compliant = validateLatencyRequirement() ? 1 : 0;
     status.health_status.status.bits.cpu_utilization_ok = validateCpuUtilization() ? 1 : 0;
     status.health_status.status.bits.memory_ok = (getMemoryUsage() < 85.0) ? 1 : 0;
     status.health_status.status.bits.watchdog_ok =
-        (watchdog_monitor_ && watchdog_monitor_->isEnabled()) ? 1 : 0;
+        watchdog_ok ? 1 : 0;
     status.health_status.status.bits.bit_passed =
         (BITScheduler::getInstance().getBITStatus()) ? 1 : 0;
-    status.health_status.status.bits.arinc_tx_ok = 1;  // Assume functional
-    status.health_status.status.bits.arinc_rx_ok = 1;
+    status.health_status.status.bits.arinc_tx_ok = arinc_tx_ok ? 1 : 0;
+    status.health_status.status.bits.arinc_rx_ok = arinc_rx_ok ? 1 : 0;
     status.health_status.status.bits.fep_active =
         (fep_ && fep_->isEnabled()) ? 1 : 0;
     status.health_status.status.bits.sps_active =
         (sps_ && sps_->isEnabled()) ? 1 : 0;
     status.health_status.status.bits.degraded_mode =
         (redundancy_manager_ && !redundancy_manager_->isNormal()) ? 1 : 0;
-    status.health_status.status.bits.data_valid = 1;
+    status.health_status.status.bits.data_valid = health_data_valid ? 1 : 0;
 
     // Performance metrics
     status.cpu_utilization = cpu_utilization_.load();

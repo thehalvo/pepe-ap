@@ -646,6 +646,9 @@ public:
      */
     bool isHealthy() const;
 
+    bool isARINCTxHealthy() const;
+    bool isARINCRxHealthy() const;
+
     /**
      * @brief Perform built-in test
      * @return Status code indicating test result
@@ -753,6 +756,8 @@ public:
     std::string generateFEPStatusComplianceReport() const;
 
 private:
+    std::shared_ptr<avionics::ARINC429Interface> getARINC429InterfaceSnapshot() const;
+
     /**
      * @brief Transmission thread function
      */
@@ -986,6 +991,7 @@ private:
     std::atomic<uint32_t> sequence_number_{0};
 
     // ARINC 429 interface
+    mutable std::mutex arinc429_mutex_;
     std::shared_ptr<avionics::ARINC429Interface> arinc429_;
 
     // Mode status integrity validator (SR-AFDM-05)

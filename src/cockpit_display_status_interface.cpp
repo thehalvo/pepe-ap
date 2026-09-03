@@ -197,6 +197,28 @@ bool CockpitDisplayStatusInterface::isHealthy() const {
     return true;
 }
 
+bool CockpitDisplayStatusInterface::isARINCTxHealthy() const {
+    const auto arinc429 = getARINC429InterfaceSnapshot();
+    if (!arinc429 || !arinc429->isInitialized() || !arinc429->isHealthy()) {
+        return false;
+    }
+
+    const auto metrics = getMetrics();
+    return metrics.failed_transmissions.load() == 0 &&
+           metrics.fep_status_failures.load() == 0;
+}
+
+bool CockpitDisplayStatusInterface::isARINCRxHealthy() const {
+    const auto arinc429 = getARINC429InterfaceSnapshot();
+    if (!arinc429 || !arinc429->isInitialized() || !arinc429->isHealthy()) {
+        return false;
+    }
+
+    const auto& arinc_metrics = arinc429->getPerformanceMetrics();
+    return arinc_metrics.parity_errors.load() == 0 &&
+           arinc_metrics.timeout_errors.load() == 0;
+}
+
 StatusCode CockpitDisplayStatusInterface::performBuiltInTest() {
     if (!initialized_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -226,8 +248,9 @@ StatusCode CockpitDisplayStatusInterface::performBuiltInTest() {
     }
 
     // Test 4: Verify ARINC 429 interface if present
-    if (arinc429_) {
-        auto bit_result = arinc429_->runBuiltInTest();
+    const auto arinc429 = getARINC429InterfaceSnapshot();
+    if (arinc429) {
+        auto bit_result = arinc429->runBuiltInTest();
         if (bit_result != StatusCode::SUCCESS) {
             return StatusCode::ERROR_SELF_TEST_FAILURE;
         }
@@ -322,7 +345,14 @@ bool CockpitDisplayStatusInterface::unregisterTransmissionCallback(int callback_
 
 void CockpitDisplayStatusInterface::setARINC429Interface(
     std::shared_ptr<avionics::ARINC429Interface> arinc429) {
+    std::lock_guard<std::mutex> lock(arinc429_mutex_);
     arinc429_ = std::move(arinc429);
+}
+
+std::shared_ptr<avionics::ARINC429Interface>
+CockpitDisplayStatusInterface::getARINC429InterfaceSnapshot() const {
+    std::lock_guard<std::mutex> lock(arinc429_mutex_);
+    return arinc429_;
 }
 
 double CockpitDisplayStatusInterface::getActualUpdateRate() const {
@@ -414,9 +444,11 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
         return StatusCode::INVALID_DATA;
     }
 
+    const auto arinc429 = getARINC429InterfaceSnapshot();
+
     // If no ARINC 429 interface, simulate successful transmission
     // This allows testing without hardware
-    if (!arinc429_) {
+    if (!arinc429) {
         metrics_.successful_transmissions++;
         return StatusCode::SUCCESS;
     }
@@ -477,7 +509,7 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
 
     bool all_success = true;
     for (const auto& word : words) {
-        auto result = arinc429_->transmitWord(word);
+        auto result = arinc429->transmitWord(word);
         if (result != StatusCode::SUCCESS) {
             all_success = false;
             overall_result = result;
@@ -869,8 +901,10 @@ StatusCode CockpitDisplayStatusInterface::transmitFEPStatusWords(const FEPDetail
         return StatusCode::INVALID_DATA;
     }
 
+    const auto arinc429 = getARINC429InterfaceSnapshot();
+
     // If no ARINC 429 interface, simulate successful transmission
-    if (!arinc429_) {
+    if (!arinc429) {
         return StatusCode::SUCCESS;
     }
 
@@ -889,7 +923,7 @@ StatusCode CockpitDisplayStatusInterface::transmitFEPStatusWords(const FEPDetail
 
     // Transmit all FEP status words
     for (const auto& word : fep_words) {
-        auto result = arinc429_->transmitWord(word);
+        auto result = arinc429->transmitWord(word);
         if (result != StatusCode::SUCCESS) {
             overall_result = result;
         }
