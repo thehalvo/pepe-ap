@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "flight_control_computer.h"
+#include "redundancy_manager.h"
 #include "cross_channel_data_link.h"
 #include "channel_synchronization.h"
 #include "certification.h"
@@ -64,16 +65,17 @@ private:
  * @brief Hardware configuration for physical FCC instances
  */
 struct FCCHardwareConfig {
-    int instance_id;
+    int instance_id = -1;
     std::string processor_type;
     std::string power_supply_id;
     std::string physical_location;
-    double max_power_watts;
-    double operating_temperature_c;
-    bool independent_power_supply;
-    bool independent_cooling;
+    double max_power_watts = 0.0;
+    double operating_temperature_c = 0.0;
+    bool independent_power_supply = false;
+    bool independent_cooling = false;
     std::string network_interface_id;
     std::string io_board_id;
+    AircraftConfiguration aircraft_configuration;
 };
 
 /**
@@ -182,6 +184,22 @@ public:
      * @return Status code
      */
     StatusCode synchronize(const ChannelSyncData& sync_data);
+
+    StatusCode connectToInstance(int remote_instance_id);
+
+    ControlCommands processSensorData(const SensorData& sensor_data,
+                                      AutopilotMode mode);
+
+    ControlCommands processSensorData(const SensorData& sensor_data,
+                                      AutopilotMode mode,
+                                      uint64_t input_sequence);
+
+    bool getLastSensorData(SensorData& sensor_data,
+                           uint64_t& input_sequence) const;
+
+    CrossChannelData getCrossChannelData() const;
+
+    void reportHardwareFault();
     
     /**
      * @brief Get hardware configuration
@@ -223,6 +241,7 @@ private:
     
     // Embedded FCC software instance
     std::shared_ptr<FlightControlComputer> fcc_;
+    std::unique_ptr<FCCChannel> control_channel_;
     
     // Hardware status
     std::atomic<HardwareStatus> hardware_status_;
@@ -234,6 +253,9 @@ private:
     // Hardware monitoring thread
     std::unique_ptr<std::thread> monitor_thread_;
     std::atomic<bool> monitoring_;
+    std::atomic<bool> initialized_;
+    std::atomic<bool> started_;
+    uint64_t input_sequence_ = 0;
     
     // Cross-channel communication
     std::shared_ptr<CrossChannelDataLink> cross_channel_link_;
@@ -359,13 +381,15 @@ private:
      * @param commands Commands from each instance
      * @return Voted control commands
      */
-    ControlCommands performVoting(const std::vector<ControlCommands>& commands);
+    ControlCommands performVoting(const std::vector<ControlCommands>& commands,
+                                  const std::vector<int>& channel_ids);
     
     /**
      * @brief Detect and isolate faulty instances
      * @param commands Commands from each instance
      */
-    void detectAndIsolateFaults(const std::vector<ControlCommands>& commands);
+    void detectAndIsolateFaults(const std::vector<ControlCommands>& commands,
+                                const std::vector<int>& channel_ids);
     
     /**
      * @brief Check for Byzantine failures
@@ -379,6 +403,12 @@ private:
      * @return true if hardware diversity is adequate
      */
     bool validateHardwareDiversity();
+
+    StatusCode performCrossChannelDataExchangeUnlocked(
+        const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances);
+
+    StatusCode synchronizeAllInstancesUnlocked(
+        const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances);
 
     // FCC hardware instances
     std::vector<std::shared_ptr<FCCHardwareInstance>> fcc_instances_;
@@ -394,6 +424,7 @@ private:
     // System status
     std::atomic<bool> system_healthy_;
     std::atomic<int> healthy_instance_count_;
+    uint64_t input_sequence_ = 0;
     
     // Voting and fault detection
     std::unique_ptr<class ByzantineFaultTolerantVoter> voter_;

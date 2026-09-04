@@ -110,6 +110,11 @@ StatusCode PhysicalChannelSeparation::configureIOBoard(
 bool PhysicalChannelSeparation::validateSeparation() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return validateSeparationUnlocked();
+}
+
+bool PhysicalChannelSeparation::validateSeparationUnlocked() const {
+
     if (validation_cached_) {
         return last_validation_result_;
     }
@@ -134,7 +139,7 @@ bool PhysicalChannelSeparation::validateSeparation() const {
         all_valid = false;
     }
 
-    if (getCommonModeFailureProbability() > requirements_.max_common_mode_failure_prob) {
+    if (getCommonModeFailureProbabilityUnlocked() > requirements_.max_common_mode_failure_prob) {
         validation_issues_.push_back(
             "Common mode failure probability exceeds maximum allowed threshold");
         all_valid = false;
@@ -205,7 +210,7 @@ ChannelIsolationStatus PhysicalChannelSeparation::getIsolationStatus(
         status.isolation_violations.push_back("I/O configuration incomplete");
     }
 
-    double separation = getPhysicalSeparation(channel_a, channel_b);
+    double separation = getPhysicalSeparationUnlocked(channel_a, channel_b);
     status.physically_separated = (separation >= requirements_.min_physical_separation_m);
     if (!status.physically_separated) {
         std::ostringstream oss;
@@ -214,7 +219,7 @@ ChannelIsolationStatus PhysicalChannelSeparation::getIsolationStatus(
         status.isolation_violations.push_back(oss.str());
     }
 
-    status.thermally_isolated = areThermallyIsolated(channel_a, channel_b);
+    status.thermally_isolated = areThermallyIsolatedUnlocked(channel_a, channel_b);
     if (!status.thermally_isolated) {
         status.isolation_violations.push_back("Channels share cooling zone");
     }
@@ -233,6 +238,11 @@ ChannelIsolationStatus PhysicalChannelSeparation::getIsolationStatus(
 bool PhysicalChannelSeparation::hasIndependentPower(int channel_a, int channel_b) const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    return hasIndependentPowerUnlocked(channel_a, channel_b);
+}
+
+bool PhysicalChannelSeparation::hasIndependentPowerUnlocked(int channel_a, int channel_b) const {
+
     auto power_a = power_configs_.find(channel_a);
     auto power_b = power_configs_.find(channel_b);
 
@@ -245,6 +255,11 @@ bool PhysicalChannelSeparation::hasIndependentPower(int channel_a, int channel_b
 
 bool PhysicalChannelSeparation::hasDiverseProcessors(int channel_a, int channel_b) const {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    return hasDiverseProcessorsUnlocked(channel_a, channel_b);
+}
+
+bool PhysicalChannelSeparation::hasDiverseProcessorsUnlocked(int channel_a, int channel_b) const {
 
     auto proc_a = processor_configs_.find(channel_a);
     auto proc_b = processor_configs_.find(channel_b);
@@ -259,6 +274,12 @@ bool PhysicalChannelSeparation::hasDiverseProcessors(int channel_a, int channel_
 }
 
 double PhysicalChannelSeparation::getPhysicalSeparation(int channel_a, int channel_b) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    return getPhysicalSeparationUnlocked(channel_a, channel_b);
+}
+
+double PhysicalChannelSeparation::getPhysicalSeparationUnlocked(int channel_a, int channel_b) const {
     auto loc_a = location_configs_.find(channel_a);
     auto loc_b = location_configs_.find(channel_b);
 
@@ -274,6 +295,12 @@ double PhysicalChannelSeparation::getPhysicalSeparation(int channel_a, int chann
 }
 
 bool PhysicalChannelSeparation::areThermallyIsolated(int channel_a, int channel_b) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    return areThermallyIsolatedUnlocked(channel_a, channel_b);
+}
+
+bool PhysicalChannelSeparation::areThermallyIsolatedUnlocked(int channel_a, int channel_b) const {
     auto loc_a = location_configs_.find(channel_a);
     auto loc_b = location_configs_.find(channel_b);
 
@@ -289,26 +316,32 @@ bool PhysicalChannelSeparation::areThermallyIsolated(int channel_a, int channel_
 }
 
 double PhysicalChannelSeparation::getCommonModeFailureProbability() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    return getCommonModeFailureProbabilityUnlocked();
+}
+
+double PhysicalChannelSeparation::getCommonModeFailureProbabilityUnlocked() const {
     double common_mode_prob = 1.0;
 
-    bool power_diverse = true;
-    bool processor_diverse = true;
-    bool location_diverse = true;
-    bool io_diverse = true;
+    bool power_diverse = power_configs_.size() >= static_cast<size_t>(num_channels_);
+    bool processor_diverse = processor_configs_.size() >= static_cast<size_t>(num_channels_);
+    bool location_diverse = location_configs_.size() >= static_cast<size_t>(num_channels_);
+    bool io_diverse = io_configs_.size() >= static_cast<size_t>(num_channels_);
 
     for (int i = 0; i < num_channels_; ++i) {
         for (int j = i + 1; j < num_channels_; ++j) {
-            if (!hasIndependentPower(i, j)) {
+            if (!hasIndependentPowerUnlocked(i, j)) {
                 power_diverse = false;
             }
-            if (!hasDiverseProcessors(i, j)) {
+            if (!hasDiverseProcessorsUnlocked(i, j)) {
                 processor_diverse = false;
             }
-            double sep = getPhysicalSeparation(i, j);
+            double sep = getPhysicalSeparationUnlocked(i, j);
             if (sep < requirements_.min_physical_separation_m) {
                 location_diverse = false;
             }
-            if (!areThermallyIsolated(i, j)) {
+            if (!areThermallyIsolatedUnlocked(i, j)) {
                 location_diverse = false;
             }
 
@@ -447,7 +480,7 @@ std::string PhysicalChannelSeparation::generateComplianceReport() const {
         for (int j = i + 1; j < num_channels_; ++j) {
             report << "\nChannels " << i << " <-> " << j << ":\n";
 
-            double separation = getPhysicalSeparation(i, j);
+            double separation = getPhysicalSeparationUnlocked(i, j);
             report << "  Physical Separation: " << std::fixed << std::setprecision(2)
                    << separation << " m ";
             if (separation >= requirements_.min_physical_separation_m) {
@@ -457,21 +490,21 @@ std::string PhysicalChannelSeparation::generateComplianceReport() const {
             }
 
             report << "  Power Independence: ";
-            if (hasIndependentPower(i, j)) {
+            if (hasIndependentPowerUnlocked(i, j)) {
                 report << "Yes [PASS]\n";
             } else {
                 report << "No [FAIL: shared power source]\n";
             }
 
             report << "  Processor Diversity: ";
-            if (hasDiverseProcessors(i, j)) {
+            if (hasDiverseProcessorsUnlocked(i, j)) {
                 report << "Yes [PASS]\n";
             } else {
                 report << "No [FAIL: insufficient diversity]\n";
             }
 
             report << "  Thermal Isolation: ";
-            if (areThermallyIsolated(i, j)) {
+            if (areThermallyIsolatedUnlocked(i, j)) {
                 report << "Yes [PASS]\n";
             } else {
                 report << "No [FAIL: shared cooling zone]\n";
@@ -491,7 +524,7 @@ std::string PhysicalChannelSeparation::generateComplianceReport() const {
 
     report << "\nCommon Mode Failure Analysis\n";
     report << "----------------------------\n";
-    double cmf_prob = getCommonModeFailureProbability();
+    double cmf_prob = getCommonModeFailureProbabilityUnlocked();
     report << "Estimated Common Mode Failure Probability: " << std::scientific << cmf_prob << "\n";
     report << "Maximum Allowed: " << requirements_.max_common_mode_failure_prob << "\n";
     report << "Status: " << (cmf_prob <= requirements_.max_common_mode_failure_prob ? "[PASS]" : "[FAIL]") << "\n";
@@ -506,7 +539,7 @@ std::string PhysicalChannelSeparation::generateComplianceReport() const {
 
     report << "\nOverall Validation\n";
     report << "------------------\n";
-    bool valid = validateSeparation();
+    bool valid = validateSeparationUnlocked();
     report << "Status: " << (valid ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
 
     if (!validation_issues_.empty()) {
@@ -559,20 +592,20 @@ bool PhysicalChannelSeparation::monitorSeparationIntegrity() {
 
     for (int i = 0; i < num_channels_; ++i) {
         for (int j = i + 1; j < num_channels_; ++j) {
-            double separation = getPhysicalSeparation(i, j);
+            double separation = getPhysicalSeparationUnlocked(i, j);
             if (separation < requirements_.min_physical_separation_m) {
                 integrity_maintained = false;
             }
 
-            if (requirements_.independent_power_required && !hasIndependentPower(i, j)) {
+            if (requirements_.independent_power_required && !hasIndependentPowerUnlocked(i, j)) {
                 integrity_maintained = false;
             }
 
-            if (requirements_.diverse_processors_required && !hasDiverseProcessors(i, j)) {
+            if (requirements_.diverse_processors_required && !hasDiverseProcessorsUnlocked(i, j)) {
                 integrity_maintained = false;
             }
 
-            if (requirements_.separate_cooling_zones && !areThermallyIsolated(i, j)) {
+            if (requirements_.separate_cooling_zones && !areThermallyIsolatedUnlocked(i, j)) {
                 integrity_maintained = false;
             }
 
@@ -587,7 +620,7 @@ bool PhysicalChannelSeparation::monitorSeparationIntegrity() {
         }
     }
 
-    if (getCommonModeFailureProbability() > requirements_.max_common_mode_failure_prob) {
+    if (getCommonModeFailureProbabilityUnlocked() > requirements_.max_common_mode_failure_prob) {
         integrity_maintained = false;
     }
 
@@ -639,7 +672,7 @@ bool PhysicalChannelSeparation::runValidationTests() {
         }
     }
 
-    if (getCommonModeFailureProbability() > requirements_.max_common_mode_failure_prob) {
+    if (getCommonModeFailureProbabilityUnlocked() > requirements_.max_common_mode_failure_prob) {
         all_tests_pass = false;
     }
 
@@ -728,7 +761,7 @@ bool PhysicalChannelSeparation::validatePhysicalDistances() const {
 
     for (int i = 0; i < num_channels_; ++i) {
         for (int j = i + 1; j < num_channels_; ++j) {
-            double separation = getPhysicalSeparation(i, j);
+            double separation = getPhysicalSeparationUnlocked(i, j);
 
             if (separation < requirements_.min_physical_separation_m) {
                 std::ostringstream oss;
@@ -790,7 +823,7 @@ bool PhysicalChannelSeparation::validateIOIsolation() const {
 }
 
 double PhysicalChannelSeparation::calculateEMICoupling(int channel_a, int channel_b) const {
-    double separation = getPhysicalSeparation(channel_a, channel_b);
+    double separation = getPhysicalSeparationUnlocked(channel_a, channel_b);
 
     if (separation <= 0.0) {
         return 1.0;

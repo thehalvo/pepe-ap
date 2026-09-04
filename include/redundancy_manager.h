@@ -2,6 +2,7 @@
 #define REDUNDANCY_MANAGER_H
 
 #include "ap_types.h"
+#include "physical_channel_separation.h"
 #include "control_laws.h"
 #include "certification.h"
 #include "fault_detection_timing_monitor.h"
@@ -113,25 +114,27 @@ struct CrossChannelData {
     // Control command outputs
     ControlCommands commands;
 
+    uint64_t input_sequence = 0;
+
     // Intermediate computation results
-    double pitch_error;
-    double roll_error;
-    double yaw_error;
-    double altitude_error;
-    double airspeed_error;
+    double pitch_error = 0.0;
+    double roll_error = 0.0;
+    double yaw_error = 0.0;
+    double altitude_error = 0.0;
+    double airspeed_error = 0.0;
 
     // Internal state variables
-    double integrator_pitch;
-    double integrator_roll;
-    double integrator_altitude;
+    double integrator_pitch = 0.0;
+    double integrator_roll = 0.0;
+    double integrator_altitude = 0.0;
 
     // Mode command data for cross-channel mode comparison
     // Requirement: IR-FCC-05 Cross-channel redundancy voting
     ModeCommandData mode_commands;
 
     // Processing metrics
-    Milliseconds computation_time;
-    double cpu_load;
+    Milliseconds computation_time = 0.0;
+    double cpu_load = 0.0;
 
     // Timestamp for comparison timing
     std::chrono::steady_clock::time_point timestamp;
@@ -201,6 +204,9 @@ public:
      */
     FCCChannel(int channel_id);
     FCCChannel(int channel_id, const AircraftConfiguration& config);
+    FCCChannel(int channel_id,
+               const AircraftConfiguration& config,
+               const FCCPhysicalChannelConfiguration& physical_config);
     ~FCCChannel() = default;
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
@@ -222,6 +228,10 @@ public:
     ControlCommands process(const SensorData& sensor_data,
                             AutopilotMode mode,
                             const FMSGuidanceTargets& guidance);
+    ControlCommands process(const SensorData& sensor_data,
+                            AutopilotMode mode,
+                            const FMSGuidanceTargets& guidance,
+                            uint64_t input_sequence);
 
     void setTargets(Feet altitude, Degrees heading, double vertical_speed);
     
@@ -242,6 +252,10 @@ public:
      * @return Channel ID
      */
     int getChannelId() const;
+
+    FCCPhysicalChannelConfiguration getPhysicalConfiguration() const;
+
+    bool getLastSensorData(SensorData& sensor_data, uint64_t& input_sequence) const;
     
     /**
      * @brief Get the channel health percentage
@@ -323,6 +337,7 @@ private:
     int channel_id_;
     ChannelStatus status_;
     AircraftConfiguration aircraft_config_;
+    FCCPhysicalChannelConfiguration physical_config_;
     
     // Channel health and performance metrics
     double health_percentage_ = 100.0;
@@ -330,6 +345,22 @@ private:
     
     // Last valid commands (used as fallback)
     ControlCommands last_commands_;
+
+    SensorData last_sensor_data_;
+    uint64_t last_input_sequence_ = 0;
+    bool has_sensor_snapshot_ = false;
+
+    Feet target_altitude_ = 0.0;
+    Degrees target_heading_ = 0.0;
+    double target_vertical_speed_ = 0.0;
+    double target_airspeed_ = 0.0;
+    bool has_target_altitude_ = false;
+    bool has_target_airspeed_ = false;
+    double pitch_integrator_accum_ = 0.0;
+    double roll_integrator_accum_ = 0.0;
+    double altitude_integrator_accum_ = 0.0;
+    AutopilotMode active_mode_ = AutopilotMode::NONE;
+    AutopilotMode previous_mode_ = AutopilotMode::NONE;
     
     // Cross-channel comparison data
     CrossChannelData cross_channel_data_;
@@ -363,7 +394,9 @@ public:
      * @param num_channels Number of redundant channels to manage (default 3 for triplex)
      * @return Status code indicating success or failure
      */
-    StatusCode initialize(int num_channels = 3);
+    StatusCode initialize(
+        int num_channels = 3,
+        const std::vector<FCCPhysicalChannelConfiguration>& physical_channels = {});
     
     /**
      * @brief Process sensor data on all channels and select the best output
@@ -375,6 +408,19 @@ public:
     ControlCommands process(const SensorData& sensor_data,
                             AutopilotMode mode,
                             const FMSGuidanceTargets& guidance);
+
+    std::shared_ptr<const PhysicalChannelSeparation> getChannelSeparation() const;
+
+    bool hasIndependentPhysicalChannels() const;
+
+    bool getChannelInputSnapshot(int channel_id,
+                                 SensorData& sensor_data,
+                                 uint64_t& input_sequence) const;
+
+    bool getChannelCrossChannelData(int channel_id,
+                                    CrossChannelData& channel_data) const;
+
+    FCCPhysicalChannelConfiguration getPhysicalChannelConfiguration(int channel_id) const;
 
     void setTargets(Feet altitude, Degrees heading, double vertical_speed);
     
@@ -803,6 +849,10 @@ private:
 
     // CR-SYS-05 Common cause failure runtime detection
     CommonCauseFailureRuntimeDetector common_cause_detector_;
+
+    std::shared_ptr<PhysicalChannelSeparation> channel_separation_;
+    std::vector<FCCPhysicalChannelConfiguration> physical_channel_configs_;
+    uint64_t input_sequence_ = 0;
 
     /**
      * @brief Perform emergency channel switchover when deadline is imminent

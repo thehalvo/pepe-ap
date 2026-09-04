@@ -37,6 +37,7 @@ protected:
         test_sensor_data_.airspeed_valid = true;
         test_sensor_data_.altitude_valid = true;
         test_sensor_data_.attitude_valid = true;
+        test_sensor_data_.aoa_valid = true;
         test_sensor_data_.rates_valid = true;
         
         test_sensor_data_.state.airspeed = 250.0;

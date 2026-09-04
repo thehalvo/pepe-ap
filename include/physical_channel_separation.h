@@ -7,6 +7,7 @@
 #include <vector>
 #include <string>
 #include <map>
+#include <mutex>
 
 namespace ap {
 
@@ -16,11 +17,11 @@ namespace ap {
 struct PowerSupplyConfig {
     std::string supply_id;
     std::string supply_type;  // "PRIMARY", "BACKUP", "BATTERY"
-    double voltage_nominal;
-    double current_max_amps;
+    double voltage_nominal = 0.0;
+    double current_max_amps = 0.0;
     std::string power_source;  // "ENGINE_1", "ENGINE_2", "APU", "BATTERY"
-    bool has_ups_backup;
-    double holdover_time_ms;
+    bool has_ups_backup = false;
+    double holdover_time_ms = 0.0;
 };
 
 /**
@@ -31,12 +32,12 @@ struct ProcessorConfig {
     std::string processor_type;
     std::string manufacturer;
     std::string architecture;  // "ARM", "PowerPC", "x86"
-    int core_count;
-    double clock_speed_mhz;
+    int core_count = 0;
+    double clock_speed_mhz = 0.0;
     std::string memory_type;
-    size_t memory_size_mb;
-    bool has_ecc_memory;
-    bool has_watchdog;
+    size_t memory_size_mb = 0;
+    bool has_ecc_memory = false;
+    bool has_watchdog = false;
 };
 
 /**
@@ -45,12 +46,12 @@ struct ProcessorConfig {
 struct PhysicalLocationConfig {
     std::string location_id;
     std::string avionics_bay;  // "FORWARD", "AFT", "CENTER"
-    double x_position_m;
-    double y_position_m;
-    double z_position_m;
-    double min_separation_m;
+    double x_position_m = 0.0;
+    double y_position_m = 0.0;
+    double z_position_m = 0.0;
+    double min_separation_m = 0.0;
     std::string cooling_zone;
-    bool fire_suppression;
+    bool fire_suppression = false;
 };
 
 /**
@@ -60,10 +61,18 @@ struct IOBoardConfig {
     std::string board_id;
     std::string board_type;
     std::vector<std::string> supported_protocols;  // "ARINC429", "AFDX", "CAN", "MIL-STD-1553"
-    int input_channels;
-    int output_channels;
-    bool galvanic_isolation;
-    double isolation_voltage;
+    int input_channels = 0;
+    int output_channels = 0;
+    bool galvanic_isolation = false;
+    double isolation_voltage = 0.0;
+};
+
+struct FCCPhysicalChannelConfiguration {
+    int channel_id = -1;
+    PowerSupplyConfig power_supply;
+    ProcessorConfig processor;
+    PhysicalLocationConfig physical_location;
+    IOBoardConfig io_board;
 };
 
 /**
@@ -229,6 +238,13 @@ public:
     bool runValidationTests();
 
 private:
+    bool validateSeparationUnlocked() const;
+    bool hasIndependentPowerUnlocked(int channel_a, int channel_b) const;
+    bool hasDiverseProcessorsUnlocked(int channel_a, int channel_b) const;
+    double getPhysicalSeparationUnlocked(int channel_a, int channel_b) const;
+    bool areThermallyIsolatedUnlocked(int channel_a, int channel_b) const;
+    double getCommonModeFailureProbabilityUnlocked() const;
+
     /**
      * @brief Validate power independence
      * @return true if power supplies are properly separated

@@ -11,6 +11,17 @@ target_link_libraries(fcc_test PRIVATE
     autopilot_system
 )
 
+add_executable(fcc_physical_channels_test
+    fcc_physical_channels_test.cpp
+)
+target_link_libraries(fcc_physical_channels_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+    autopilot_system
+)
+add_test(NAME fcc_physical_channels_test COMMAND fcc_physical_channels_test)
+
 add_executable(fcc_fms_navigation_interface_test
     fcc_fms_navigation_interface_test.cpp
 )

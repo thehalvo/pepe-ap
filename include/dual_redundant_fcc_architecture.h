@@ -29,6 +29,7 @@ struct DualRedundantConfig {
     Milliseconds max_failover_time_ms = 100.0;  // Maximum failover time
     Milliseconds transient_suppression_ms = 50.0;  // Transient suppression duration
     AircraftConfiguration aircraft_config;
+    std::vector<FCCPhysicalChannelConfiguration> physical_channels;
 };
 
 /**
@@ -112,6 +113,14 @@ public:
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
     AircraftConfiguration getAircraftConfiguration() const;
+
+    std::shared_ptr<const PhysicalChannelSeparation> getChannelSeparation() const;
+
+    bool hasIndependentPhysicalChannels() const;
+
+    bool getChannelInputSnapshot(int channel_id,
+                                 SensorData& sensor_data,
+                                 uint64_t& input_sequence) const;
 
     /**
      * @brief Initialize the dual-redundant architecture

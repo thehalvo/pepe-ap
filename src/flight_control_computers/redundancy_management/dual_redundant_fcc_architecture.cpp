@@ -49,6 +49,27 @@ AircraftConfiguration DualRedundantFCCArchitecture::getAircraftConfiguration() c
     return config_.aircraft_config;
 }
 
+std::shared_ptr<const PhysicalChannelSeparation>
+DualRedundantFCCArchitecture::getChannelSeparation() const {
+    if (!redundancy_manager_) {
+        return nullptr;
+    }
+    return redundancy_manager_->getChannelSeparation();
+}
+
+bool DualRedundantFCCArchitecture::hasIndependentPhysicalChannels() const {
+    return redundancy_manager_ && redundancy_manager_->hasIndependentPhysicalChannels();
+}
+
+bool DualRedundantFCCArchitecture::getChannelInputSnapshot(
+    int channel_id, SensorData& sensor_data, uint64_t& input_sequence) const {
+    if (!redundancy_manager_) {
+        return false;
+    }
+    return redundancy_manager_->getChannelInputSnapshot(
+        channel_id, sensor_data, input_sequence);
+}
+
 StatusCode DualRedundantFCCArchitecture::initialize() {
     if (initialized_) {
         return StatusCode::ALREADY_INITIALIZED;
@@ -65,7 +86,7 @@ StatusCode DualRedundantFCCArchitecture::initialize() {
 
     // Create redundancy manager with 2 channels
     redundancy_manager_ = std::make_unique<RedundancyManager>(aircraft_config);
-    StatusCode status = redundancy_manager_->initialize(2);
+    StatusCode status = redundancy_manager_->initialize(2, config_.physical_channels);
     if (status != StatusCode::OK) {
         AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_INITIALIZATION_FAILED,
                     "Failed to initialize redundancy manager");
@@ -228,15 +249,45 @@ ControlCommands DualRedundantFCCArchitecture::processSensorData(
     // Process through redundancy manager
     ControlCommands voted_commands = redundancy_manager_->process(sensor_data, mode);
 
-    // Get cross-channel data for enhanced monitoring
+    // Get data for monitoring
     std::vector<CrossChannelData> channel_data;
     std::vector<int> active_channels;
 
     for (int i = 0; i < 2; i++) {
         if (redundancy_manager_->getChannelStatus(i) == ChannelStatus::ACTIVE ||
             redundancy_manager_->getChannelStatus(i) == ChannelStatus::DEGRADED) {
-            // This would need access to internal channel data
-            active_channels.push_back(i);
+            CrossChannelData data;
+            if (redundancy_manager_->getChannelCrossChannelData(i, data)) {
+                channel_data.push_back(data);
+                active_channels.push_back(i);
+            }
+        }
+    }
+
+    if (config_.enable_cross_monitoring && channel_data.size() >= 2) {
+        auto comparison = cross_channel_monitor_->compareChannels(
+            channel_data, active_channels);
+        if (!comparison.all_channels_agree) {
+            mismatch_count_++;
+        }
+    }
+
+    SensorData primary_sensor;
+    SensorData secondary_sensor;
+    uint64_t primary_sequence = 0;
+    uint64_t secondary_sequence = 0;
+    if (redundancy_manager_->getChannelInputSnapshot(
+            0, primary_sensor, primary_sequence) &&
+        redundancy_manager_->getChannelInputSnapshot(
+            1, secondary_sensor, secondary_sequence)) {
+        auto input_mismatches = detectInputMismatches(primary_sensor, secondary_sensor);
+        if (primary_sequence != secondary_sequence) {
+            input_mismatches.push_back("Input sequence mismatch");
+            mismatch_count_++;
+        }
+        if (!input_mismatches.empty()) {
+            AP_FCC_WARNING(FCCErrors::INPUT_DATA_VALIDATION_FAILED,
+                          "Redundant channel input mismatch detected");
         }
     }
 
@@ -435,6 +486,12 @@ bool DualRedundantFCCArchitecture::runBuiltInTest() {
         all_tests_passed = false;
     }
 
+    if (!hasIndependentPhysicalChannels()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Physical channel separation validation failed");
+        all_tests_passed = false;
+    }
+
     // Test channel synchronization
     if (!channel_sync_->runSyncTest()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Channel synchronization test failed");
@@ -482,6 +539,8 @@ std::string DualRedundantFCCArchitecture::getHealthReport() const {
     report << "Operating Mode: " << (degraded_mode_ ? "DEGRADED" : "NORMAL") << "\n";
     report << "Primary Channel: " << primary_channel_id_ << "\n";
     report << "Secondary Channel: " << secondary_channel_id_ << "\n\n";
+    report << "Independent Physical Channels: "
+           << (hasIndependentPhysicalChannels() ? "YES" : "NO") << "\n\n";
 
     // Channel state
     auto state = getChannelState();

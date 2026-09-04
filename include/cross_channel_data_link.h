@@ -9,6 +9,10 @@
 #include <queue>
 #include <chrono>
 #include <atomic>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <thread>
 
 namespace ap {
 
@@ -41,15 +45,15 @@ enum class MessagePriority {
  * @brief Cross-channel message header
  */
 struct CrossChannelMessageHeader {
-    uint32_t message_id;
-    uint32_t source_channel;
-    uint32_t destination_channel;
-    CrossChannelMessageType message_type;
-    MessagePriority priority;
-    uint32_t payload_size;
-    uint32_t sequence_number;
+    uint32_t message_id = 0;
+    uint32_t source_channel = 0;
+    uint32_t destination_channel = 0;
+    CrossChannelMessageType message_type = CrossChannelMessageType::TEST_MESSAGE;
+    MessagePriority priority = MessagePriority::LOW;
+    uint32_t payload_size = 0;
+    uint32_t sequence_number = 0;
     std::chrono::steady_clock::time_point timestamp;
-    uint32_t crc32;
+    uint32_t crc32 = 0;
 };
 
 /**
@@ -74,29 +78,29 @@ struct CrossChannelMessage {
  * @brief Link quality metrics
  */
 struct LinkQualityMetrics {
-    double bit_error_rate;
-    double packet_loss_rate;
-    Milliseconds average_latency;
-    Milliseconds max_latency;
-    double throughput_mbps;
-    uint64_t messages_sent;
-    uint64_t messages_received;
-    uint64_t errors_detected;
-    uint64_t errors_corrected;
+    double bit_error_rate = 0.0;
+    double packet_loss_rate = 0.0;
+    Milliseconds average_latency = 0.0;
+    Milliseconds max_latency = 0.0;
+    double throughput_mbps = 0.0;
+    uint64_t messages_sent = 0;
+    uint64_t messages_received = 0;
+    uint64_t errors_detected = 0;
+    uint64_t errors_corrected = 0;
 };
 
 /**
  * @brief Cross-channel data link configuration
  */
 struct CrossChannelLinkConfig {
-    std::string link_type;  // "AFDX", "MIL-STD-1553", "Custom"
-    double bandwidth_mbps;
-    Milliseconds max_latency_ms;
-    double target_ber;  // Target bit error rate
-    bool enable_encryption;
-    bool enable_redundant_paths;
-    int retry_count;
-    Milliseconds timeout_ms;
+    std::string link_type;
+    double bandwidth_mbps = 0.0;
+    Milliseconds max_latency_ms = 0.0;
+    double target_ber = 0.0;
+    bool enable_encryption = false;
+    bool enable_redundant_paths = false;
+    int retry_count = 0;
+    Milliseconds timeout_ms = 0.0;
 };
 
 /**
@@ -235,6 +239,8 @@ public:
     void clearMessageQueue();
 
 private:
+    bool enqueueIncomingMessage(const CrossChannelMessage& message);
+
     /**
      * @brief Process incoming messages
      */

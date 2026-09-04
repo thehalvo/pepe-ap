@@ -12,9 +12,20 @@ FCCChannel::FCCChannel(int channel_id)
 }
 
 FCCChannel::FCCChannel(int channel_id, const AircraftConfiguration& config)
+    : FCCChannel(channel_id, config, FCCPhysicalChannelConfiguration{}) {
+}
+
+FCCChannel::FCCChannel(int channel_id,
+                       const AircraftConfiguration& config,
+                       const FCCPhysicalChannelConfiguration& physical_config)
     : channel_id_(channel_id),
       status_(ChannelStatus::STANDBY),
-      aircraft_config_(config) {
+      aircraft_config_(config),
+      physical_config_(physical_config) {
+
+    if (physical_config_.channel_id < 0) {
+        physical_config_.channel_id = channel_id_;
+    }
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
                "FCC Channel " + std::to_string(channel_id_) + " created");
@@ -36,6 +47,18 @@ StatusCode FCCChannel::initialize() {
         // Initialize channel health metrics
         health_percentage_ = 100.0;
         last_cycle_time_ = 0.0;
+        last_commands_ = ControlCommands{};
+        last_sensor_data_ = SensorData{};
+        last_input_sequence_ = 0;
+        has_sensor_snapshot_ = false;
+        has_target_altitude_ = false;
+        has_target_airspeed_ = false;
+        pitch_integrator_accum_ = 0.0;
+        roll_integrator_accum_ = 0.0;
+        altitude_integrator_accum_ = 0.0;
+        active_mode_ = AutopilotMode::NONE;
+        previous_mode_ = AutopilotMode::NONE;
+        cross_channel_data_ = CrossChannelData{};
 
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                    "FCC Channel " + std::to_string(channel_id_) + " initialized successfully");
@@ -70,6 +93,13 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode
 ControlCommands FCCChannel::process(const SensorData& sensor_data,
                                      AutopilotMode mode,
                                      const FMSGuidanceTargets& guidance) {
+    return process(sensor_data, mode, guidance, 0);
+}
+
+ControlCommands FCCChannel::process(const SensorData& sensor_data,
+                                     AutopilotMode mode,
+                                     const FMSGuidanceTargets& guidance,
+                                     uint64_t input_sequence) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     // Check channel status
@@ -79,12 +109,17 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
                       std::to_string(channel_id_));
         return ControlCommands{};
     }
-    
+
+    SensorData channel_sensor_data = sensor_data;
+    last_sensor_data_ = channel_sensor_data;
+    last_input_sequence_ = input_sequence;
+    has_sensor_snapshot_ = true;
+
     // Record start time
     auto start_time = std::chrono::steady_clock::now();
 
     // Validate sensor data
-    if (!validateSensorData(sensor_data)) {
+    if (!validateSensorData(channel_sensor_data)) {
         AP_FCC_WARNING(FCCErrors::CHANNEL_SENSOR_VALIDATION_FAILED,
                       "Sensor validation failed on channel " + 
                       std::to_string(channel_id_));
@@ -94,9 +129,20 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
     // Execute control laws
     try {
         control_law_manager_->setFMSGuidance(guidance);
-        ControlLawFlightPhase phase = control_law_manager_->determineFlightPhase(sensor_data.state, mode);
+        previous_mode_ = active_mode_;
+        active_mode_ = mode;
+        if (guidance.vertical_valid) {
+            target_altitude_ = guidance.target_altitude_ft;
+            target_vertical_speed_ = guidance.target_vertical_speed_fpm;
+            has_target_altitude_ = true;
+        }
+        if (guidance.lateral_valid) {
+            target_heading_ = guidance.target_heading_deg;
+        }
+
+        ControlLawFlightPhase phase = control_law_manager_->determineFlightPhase(channel_sensor_data.state, mode);
         double dt = 0.02;
-        ControlCommands commands = control_law_manager_->executeAll(sensor_data.state, mode, phase, dt);
+        ControlCommands commands = control_law_manager_->executeAll(channel_sensor_data.state, mode, phase, dt);
         
         // Validate commands
         if (!validateCommands(commands)) {
@@ -116,7 +162,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
             end_time - start_time).count();
         
         // Update cross-channel data for comparison
-        updateCrossChannelData(sensor_data, commands, start_time, end_time);
+        updateCrossChannelData(channel_sensor_data, commands, start_time, end_time);
         
         // Improve health if processing was successful
         improveHealthUnlocked(1.0);
@@ -134,6 +180,11 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
 
 void FCCChannel::setTargets(Feet altitude, Degrees heading, double vertical_speed) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    target_altitude_ = altitude;
+    target_heading_ = heading;
+    target_vertical_speed_ = vertical_speed;
+    has_target_altitude_ = true;
 
     if (!control_law_manager_) {
         return;
@@ -169,6 +220,24 @@ int FCCChannel::getChannelId() const {
     return channel_id_;
 }
 
+FCCPhysicalChannelConfiguration FCCChannel::getPhysicalConfiguration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return physical_config_;
+}
+
+bool FCCChannel::getLastSensorData(SensorData& sensor_data,
+                                   uint64_t& input_sequence) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!has_sensor_snapshot_) {
+        return false;
+    }
+
+    sensor_data = last_sensor_data_;
+    input_sequence = last_input_sequence_;
+    return true;
+}
+
 double FCCChannel::getHealth() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return health_percentage_;
@@ -181,13 +250,25 @@ Milliseconds FCCChannel::getLastCycleTime() const {
 
 bool FCCChannel::validateSensorData(const SensorData& sensor_data) {
     // Check validity flags
-    if (!sensor_data.airspeed_valid || !sensor_data.altitude_valid || 
-        !sensor_data.attitude_valid || !sensor_data.rates_valid) {
+    if (!sensor_data.airspeed_valid || !sensor_data.altitude_valid ||
+        !sensor_data.attitude_valid || !sensor_data.aoa_valid ||
+        !sensor_data.rates_valid) {
         return false;
     }
     
     // Check reasonable ranges for key parameters
     const auto& state = sensor_data.state;
+
+    if (!std::isfinite(state.airspeed) || !std::isfinite(state.altitude) ||
+        !std::isfinite(state.angle_of_attack) ||
+        !std::isfinite(state.attitude.pitch) ||
+        !std::isfinite(state.attitude.roll) ||
+        !std::isfinite(state.attitude.yaw) ||
+        !std::isfinite(state.pitch_rate) ||
+        !std::isfinite(state.roll_rate) ||
+        !std::isfinite(state.yaw_rate)) {
+        return false;
+    }
     
     // Airspeed reasonable range (20-600 knots)
     if (state.airspeed < 20.0 || state.airspeed > 600.0) {
@@ -257,50 +338,61 @@ void FCCChannel::updateCrossChannelData(const SensorData& sensor_data,
     
     // Store control commands
     cross_channel_data_.commands = commands;
+    cross_channel_data_.input_sequence = last_input_sequence_;
     
     // Calculate and store error signals (simplified for demonstration)
     // In real implementation, these would come from the control law manager
     const auto& state = sensor_data.state;
     
-    // Pitch error (simplified example - assumes level flight target)
+    if (!has_target_altitude_) {
+        target_altitude_ = state.altitude;
+        has_target_altitude_ = true;
+    }
+    if (!has_target_airspeed_) {
+        target_airspeed_ = state.airspeed;
+        has_target_airspeed_ = true;
+    }
+
+    auto& mode_data = cross_channel_data_.mode_commands;
+    mode_data.active_mode = active_mode_;
+    mode_data.previous_mode = previous_mode_;
+    mode_data.mode_transition_in_progress = active_mode_ != previous_mode_;
+    mode_data.mode_command_sequence = static_cast<uint32_t>(last_input_sequence_);
+    mode_data.target_heading_deg = target_heading_;
+    mode_data.target_altitude_ft = target_altitude_;
+    mode_data.target_vertical_speed_fpm = target_vertical_speed_;
+    mode_data.target_airspeed_kts = target_airspeed_;
+    mode_data.mode_data_valid = true;
+
+    // Pitch error uses a level flight reference
     cross_channel_data_.pitch_error = 0.0 - state.attitude.pitch;  // Target 0 degrees
     
-    // Roll error (simplified example - assumes wings level target)
-    cross_channel_data_.roll_error = 0.0 - state.attitude.roll;    // Target 0 degrees
+    // Roll error uses the channel target heading
+    cross_channel_data_.roll_error = target_heading_ - state.attitude.yaw;
     
     // Yaw error (simplified example - assumes no yaw target)
     cross_channel_data_.yaw_error = 0.0;
     
-    // Altitude error (simplified example - assumes current altitude target)
-    static double target_altitude = state.altitude;  // Static for demo
-    cross_channel_data_.altitude_error = target_altitude - state.altitude;
+    // Altitude error uses the channel target
+    cross_channel_data_.altitude_error = target_altitude_ - state.altitude;
     
-    // Airspeed error (simplified example - assumes current airspeed target)
-    static double target_airspeed = state.airspeed;  // Static for demo
-    cross_channel_data_.airspeed_error = target_airspeed - state.airspeed;
+    // Airspeed error uses the channel reference captured from its own input
+    cross_channel_data_.airspeed_error = target_airspeed_ - state.airspeed;
     
-    // Store integrator states (simplified - would normally come from control laws)
-    // For demonstration, use accumulated error over time
-    static double pitch_integrator_accum = 0.0;
-    static double roll_integrator_accum = 0.0;
-    static double altitude_integrator_accum = 0.0;
-    
-    // Simple integration (real implementation would be in control laws)
-    double dt = std::chrono::duration_cast<std::chrono::milliseconds>(
-        end_time - start_time).count() / 1000.0;  // Convert to seconds
-    
-    pitch_integrator_accum += cross_channel_data_.pitch_error * dt;
-    roll_integrator_accum += cross_channel_data_.roll_error * dt;
-    altitude_integrator_accum += cross_channel_data_.altitude_error * dt;
+    const double dt = 0.02;
+
+    pitch_integrator_accum_ += cross_channel_data_.pitch_error * dt;
+    roll_integrator_accum_ += cross_channel_data_.roll_error * dt;
+    altitude_integrator_accum_ += cross_channel_data_.altitude_error * dt;
     
     // Apply integrator limits to prevent windup
     const double integrator_limit = 10.0;
-    cross_channel_data_.integrator_pitch = std::max(-integrator_limit, 
-        std::min(integrator_limit, pitch_integrator_accum));
+    cross_channel_data_.integrator_pitch = std::max(-integrator_limit,
+        std::min(integrator_limit, pitch_integrator_accum_));
     cross_channel_data_.integrator_roll = std::max(-integrator_limit,
-        std::min(integrator_limit, roll_integrator_accum));
+        std::min(integrator_limit, roll_integrator_accum_));
     cross_channel_data_.integrator_altitude = std::max(-integrator_limit,
-        std::min(integrator_limit, altitude_integrator_accum));
+        std::min(integrator_limit, altitude_integrator_accum_));
     
     // Store processing metrics
     cross_channel_data_.computation_time = std::chrono::duration_cast<std::chrono::milliseconds>(
