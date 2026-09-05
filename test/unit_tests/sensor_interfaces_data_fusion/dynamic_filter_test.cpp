@@ -318,6 +318,17 @@ TEST_F(DynamicFilterTest, TimingCompliance) {
     EXPECT_LT(perf_metrics.max_update_latency_ms, 50.0);
 }
 
+TEST_F(DynamicFilterTest, StartupDelayDoesNotInvalidateTiming) {
+    filter_->enableDynamicParameterAdjustment(true);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(125));
+
+    EXPECT_EQ(filter_->update(sensor_data_), StatusCode::OK);
+    const auto perf_metrics = filter_->getPerformanceMetrics();
+    EXPECT_TRUE(perf_metrics.timing_compliance);
+    EXPECT_EQ(perf_metrics.total_updates, 1);
+}
+
 /**
  * @brief Test enable/disable functionality
  * 

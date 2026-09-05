@@ -113,6 +113,41 @@ TEST(FCCPhysicalChannelsTest, MultiArchitectureProcessesOnSeparateInstances) {
     architecture.stopAll();
 }
 
+TEST(FCCPhysicalChannelsTest, RedundantInstancesUseTheirAircraftConfiguration) {
+    MultiFCCHardwareArchitecture architecture(2);
+    std::vector<FCCHardwareConfig> configs;
+    for (int instance_id = 0; instance_id < 2; ++instance_id) {
+        configs.push_back(makeHardwareConfig(instance_id));
+    }
+
+    AircraftConfiguration aircraft_configuration(AircraftType::GENERIC_WIDE_BODY);
+    aircraft_configuration.aircraft_id = "REDUNDANT_TEST";
+    aircraft_configuration.control_law_params.pitch_attitude = {0.37, 0.11, 0.19};
+    aircraft_configuration.envelope_limits.max_operating_speed = 320.0;
+    configs[0].aircraft_configuration = aircraft_configuration;
+    configs[1].aircraft_configuration = aircraft_configuration;
+
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+
+    for (int instance_id = 0; instance_id < 2; ++instance_id) {
+        const auto instance = architecture.getInstance(instance_id);
+        ASSERT_NE(instance, nullptr);
+        const auto fcc = instance->getFCC();
+        ASSERT_NE(fcc, nullptr);
+        const auto actual = fcc->getAircraftConfiguration();
+        EXPECT_EQ(actual.type, aircraft_configuration.type);
+        EXPECT_EQ(actual.aircraft_id, aircraft_configuration.aircraft_id);
+        EXPECT_DOUBLE_EQ(
+            actual.control_law_params.pitch_attitude.p_gain,
+            aircraft_configuration.control_law_params.pitch_attitude.p_gain);
+        EXPECT_DOUBLE_EQ(
+            actual.envelope_limits.max_operating_speed,
+            aircraft_configuration.envelope_limits.max_operating_speed);
+    }
+
+    architecture.stopAll();
+}
+
 TEST(FCCPhysicalChannelsTest, CrossChannelLinkTransfersChannelData) {
     MultiFCCHardwareArchitecture architecture(2);
     std::vector<FCCHardwareConfig> configs = {

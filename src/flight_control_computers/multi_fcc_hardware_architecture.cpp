@@ -333,7 +333,8 @@ VotingResult ByzantineFaultTolerantVoter::performPBFT(
 
 FCCHardwareInstance::FCCHardwareInstance(const FCCHardwareConfig& config, Hertz update_rate)
     : config_(config)
-    , fcc_(std::make_shared<FlightControlComputer>(update_rate))
+    , fcc_(std::make_shared<FlightControlComputer>(
+          config.aircraft_configuration, update_rate))
     , control_channel_(std::make_unique<FCCChannel>(
           config.instance_id,
           config.aircraft_configuration,

@@ -219,10 +219,11 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
     // Calculate time delta
     auto current_time = std::chrono::steady_clock::now();
     double dt = std::chrono::duration<double>(current_time - last_update_time_).count();
+    const bool has_previous_update = metrics_.total_updates > 0;
     last_update_time_ = current_time;
     
     // Enforce timing constraints
-    if (dt > MAX_UPDATE_INTERVAL) {
+    if (has_previous_update && dt > MAX_UPDATE_INTERVAL) {
         dt = MAX_UPDATE_INTERVAL;
         metrics_.timing_compliance = false;
     } else if (dt < MIN_UPDATE_INTERVAL) {
