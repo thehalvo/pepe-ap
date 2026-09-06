@@ -4,6 +4,7 @@
 #include "performance_metrics.h"
 #include <algorithm>
 #include <chrono>
+#include <unordered_set>
 
 namespace ap {
 
@@ -65,7 +66,8 @@ ChannelSwitchDecision AutomaticChannelSwitching::evaluateChannelSwitch(
     AP_REQUIREMENT_TRACE("FCC-3.2", "Evaluate need for channel switch within 100ms");
     
     auto eval_start = std::chrono::steady_clock::now();
-    
+    (void)commands;
+
     ChannelSwitchDecision decision;
     decision.timestamp = eval_start;
     decision.switch_required = false;
@@ -74,6 +76,18 @@ ChannelSwitchDecision AutomaticChannelSwitching::evaluateChannelSwitch(
     
     if (!switching_enabled_ || channel_info.empty()) {
         return decision;
+    }
+
+    std::unordered_set<int> channel_ids;
+    for (const auto& info : channel_info) {
+        if (!channel_ids.insert(info.channel_id).second) {
+            decision.reason = "Duplicate channel identity in health data";
+            decision.urgency = SwitchUrgency::IMMEDIATE;
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "Channel switch evaluation rejected duplicate channel identity: " +
+                         std::to_string(info.channel_id));
+            return decision;
+        }
     }
     
     // Update channel health based on latest info
@@ -305,16 +319,15 @@ void AutomaticChannelSwitching::setSwitchingCriteria(const ChannelSwitchCriteria
 bool AutomaticChannelSwitching::evaluateChannelHealth(
     int channel_id,
     const std::vector<ChannelHealthInfo>& channel_info) {
-    
-    if (channel_id < 0 || channel_id >= static_cast<int>(channel_info.size())) {
+
+    const auto* info = findChannelInfo(channel_id, channel_info);
+    if (info == nullptr) {
         return true;  // Invalid channel is unhealthy
     }
-    
-    const auto& info = channel_info[channel_id];
-    
+
     // Check various health criteria
-    bool health_too_low = info.health_percentage < criteria_.min_channel_health;
-    bool status_failed = (info.status == ChannelStatus::FAILED);
+    bool health_too_low = info->health_percentage < criteria_.min_channel_health;
+    bool status_failed = (info->status == ChannelStatus::FAILED);
     bool excessive_faults = false;
     
     // Check fault history
@@ -329,14 +342,15 @@ bool AutomaticChannelSwitching::evaluateChannelHealth(
 void AutomaticChannelSwitching::updateChannelHealth(
     const std::vector<ChannelHealthInfo>& channel_info,
     const CrossChannelComparisonResult& comparison_result) {
-    
+
     // Update health based on latest channel info
-    for (size_t i = 0; i < channel_info.size(); i++) {
-        if (channel_health_.find(i) != channel_health_.end()) {
+    for (const auto& info : channel_info) {
+        const int channel_id = info.channel_id;
+        if (channel_health_.find(channel_id) != channel_health_.end()) {
             // Blend reported health with our tracked health
-            double reported_health = channel_info[i].health_percentage;
-            double tracked_health = channel_health_[i];
-            channel_health_[i] = 0.7 * reported_health + 0.3 * tracked_health;
+            double reported_health = info.health_percentage;
+            double tracked_health = channel_health_[channel_id];
+            channel_health_[channel_id] = 0.7 * reported_health + 0.3 * tracked_health;
         }
     }
     
@@ -345,10 +359,15 @@ void AutomaticChannelSwitching::updateChannelHealth(
         for (const auto& pair_result : comparison_result.pair_results) {
             if (!pair_result.channels_agree) {
                 // Small penalty for disagreement
-                channel_health_[pair_result.channel_a] = 
-                    std::max(0.0, channel_health_[pair_result.channel_a] - 2.0);
-                channel_health_[pair_result.channel_b] = 
-                    std::max(0.0, channel_health_[pair_result.channel_b] - 2.0);
+                const auto channel_a = channel_health_.find(pair_result.channel_a);
+                if (channel_a != channel_health_.end()) {
+                    channel_a->second = std::max(0.0, channel_a->second - 2.0);
+                }
+
+                const auto channel_b = channel_health_.find(pair_result.channel_b);
+                if (channel_b != channel_health_.end()) {
+                    channel_b->second = std::max(0.0, channel_b->second - 2.0);
+                }
             }
         }
     }
@@ -361,16 +380,21 @@ int AutomaticChannelSwitching::findBestHealthyChannel(
     int best_channel = -1;
     double best_health = 0.0;
     
-    for (size_t i = 0; i < channel_info.size(); i++) {
-        if (static_cast<int>(i) == exclude_channel) continue;
+    for (const auto& info : channel_info) {
+        const int channel_id = info.channel_id;
+        if (channel_id == exclude_channel) continue;
         
-        if (channel_info[i].status == ChannelStatus::ACTIVE ||
-            channel_info[i].status == ChannelStatus::DEGRADED) {
+        if (info.status == ChannelStatus::ACTIVE ||
+            info.status == ChannelStatus::DEGRADED) {
             
-            double health = channel_health_[i];
+            const auto health_it = channel_health_.find(channel_id);
+            if (health_it == channel_health_.end()) {
+                continue;
+            }
+            double health = health_it->second;
             if (health > best_health && health >= criteria_.min_channel_health) {
                 best_health = health;
-                best_channel = i;
+                best_channel = channel_id;
             }
         }
     }
@@ -385,16 +409,21 @@ int AutomaticChannelSwitching::findSecondBestChannel(
     int second_best = -1;
     double second_best_health = 0.0;
     
-    for (size_t i = 0; i < channel_info.size(); i++) {
-        if (static_cast<int>(i) == best_channel) continue;
+    for (const auto& info : channel_info) {
+        const int channel_id = info.channel_id;
+        if (channel_id == best_channel) continue;
         
-        if (channel_info[i].status == ChannelStatus::ACTIVE ||
-            channel_info[i].status == ChannelStatus::DEGRADED) {
+        if (info.status == ChannelStatus::ACTIVE ||
+            info.status == ChannelStatus::DEGRADED) {
             
-            double health = channel_health_[i];
+            const auto health_it = channel_health_.find(channel_id);
+            if (health_it == channel_health_.end()) {
+                continue;
+            }
+            double health = health_it->second;
             if (health > second_best_health) {
                 second_best_health = health;
-                second_best = i;
+                second_best = channel_id;
             }
         }
     }
@@ -405,20 +434,19 @@ int AutomaticChannelSwitching::findSecondBestChannel(
 std::string AutomaticChannelSwitching::determineSwitchReason(
     int channel_id,
     const std::vector<ChannelHealthInfo>& channel_info) {
-    
-    if (channel_id < 0 || channel_id >= static_cast<int>(channel_info.size())) {
+
+    const auto* info = findChannelInfo(channel_id, channel_info);
+    if (info == nullptr) {
         return "Invalid channel ID";
     }
-    
-    const auto& info = channel_info[channel_id];
-    
-    if (info.status == ChannelStatus::FAILED) {
+
+    if (info->status == ChannelStatus::FAILED) {
         return "Channel failed";
     }
-    
-    if (info.health_percentage < criteria_.min_channel_health) {
+
+    if (info->health_percentage < criteria_.min_channel_health) {
         return "Channel health below threshold (" + 
-               std::to_string(static_cast<int>(info.health_percentage)) + "%)";
+               std::to_string(static_cast<int>(info->health_percentage)) + "%)";
     }
     
     auto fault_it = channel_fault_history_.find(channel_id);
@@ -435,15 +463,14 @@ std::string AutomaticChannelSwitching::determineSwitchReason(
 SwitchUrgency AutomaticChannelSwitching::determineSwitchUrgency(
     int channel_id,
     const std::vector<ChannelHealthInfo>& channel_info) {
-    
-    if (channel_id < 0 || channel_id >= static_cast<int>(channel_info.size())) {
+
+    const auto* info = findChannelInfo(channel_id, channel_info);
+    if (info == nullptr) {
         return SwitchUrgency::IMMEDIATE;
     }
-    
-    const auto& info = channel_info[channel_id];
-    
+
     // Immediate if channel has failed
-    if (info.status == ChannelStatus::FAILED) {
+    if (info->status == ChannelStatus::FAILED) {
         return SwitchUrgency::IMMEDIATE;
     }
     
@@ -456,7 +483,7 @@ SwitchUrgency AutomaticChannelSwitching::determineSwitchUrgency(
     }
     
     // High if health is very low
-    if (info.health_percentage < 20.0) {
+    if (info->health_percentage < 20.0) {
         return SwitchUrgency::HIGH;
     }
     
@@ -468,11 +495,22 @@ SwitchUrgency AutomaticChannelSwitching::determineSwitchUrgency(
     }
     
     // Medium if health is below threshold
-    if (info.health_percentage < criteria_.min_channel_health) {
+    if (info->health_percentage < criteria_.min_channel_health) {
         return SwitchUrgency::MEDIUM;
     }
     
     return SwitchUrgency::LOW;
+}
+
+const ChannelHealthInfo* AutomaticChannelSwitching::findChannelInfo(
+    int channel_id,
+    const std::vector<ChannelHealthInfo>& channel_info) const {
+    const auto it = std::find_if(
+        channel_info.begin(), channel_info.end(),
+        [channel_id](const ChannelHealthInfo& info) {
+            return info.channel_id == channel_id;
+        });
+    return it == channel_info.end() ? nullptr : &(*it);
 }
 
 } // namespace ap

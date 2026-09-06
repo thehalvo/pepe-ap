@@ -805,10 +805,12 @@ private:
      * @param from_channel Source channel ID
      * @param to_channel Target channel ID
      * @param commands Current control commands from all channels
+     * @param active_channels Channel IDs corresponding to the command entries
      * @return true if failover was successful, false otherwise
      */
     bool performChannelFailover(int from_channel, int to_channel, 
-                               const std::vector<ControlCommands>& commands);
+                               const std::vector<ControlCommands>& commands,
+                               const std::vector<int>& active_channels);
 
     // Managed redundant channels
     AircraftConfiguration aircraft_config_;

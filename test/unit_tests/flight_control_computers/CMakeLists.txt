@@ -11,6 +11,17 @@ target_link_libraries(fcc_test PRIVATE
     autopilot_system
 )
 
+add_executable(fcc_failover_identity_test
+    fcc_failover_identity_test.cpp
+)
+target_link_libraries(fcc_failover_identity_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+    autopilot_system
+)
+add_test(NAME fcc_failover_identity_test COMMAND fcc_failover_identity_test)
+
 add_executable(fcc_physical_channels_test
     fcc_physical_channels_test.cpp
 )

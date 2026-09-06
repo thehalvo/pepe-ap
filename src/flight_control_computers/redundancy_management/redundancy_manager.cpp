@@ -6,6 +6,7 @@
 #include <fstream>
 #include <numeric>
 #include <thread>
+#include <unordered_set>
 
 namespace ap {
 
@@ -422,22 +423,24 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
         // Check if channel is available for processing
         if (channel->getStatus() == ChannelStatus::ACTIVE || 
             channel->getStatus() == ChannelStatus::DEGRADED) {
+
+            const int channel_id = channel->getChannelId();
             
             // Process the sensor data
             ControlCommands commands = channel->process(
                 sensor_data, mode, guidance, input_sequence);
             channel_commands.push_back(commands);
-            active_channels.push_back(i);
+            active_channels.push_back(channel_id);
 
-            if (sensor_input_invalid && i == 0) {
+            if (sensor_input_invalid && channel_id == 0) {
                 channel->degradeHealth(10.0);
             }
             
             AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
-                        "Channel " + std::to_string(i) + " processed data");
+                        "Channel " + std::to_string(channel_id) + " processed data");
         } else {
             AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
-                        "Channel " + std::to_string(i) + " skipped (status: " + 
+                        "Channel " + std::to_string(channel->getChannelId()) + " skipped (status: " +
                         channelStatusToString(channel->getStatus()) + ")");
         }
     }
@@ -465,17 +468,10 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
                                    active_channels, fault_detection_start);
     
     // Detect and handle channel failover scenarios with bumpless transfer
-    bool failover_occurred = detectAndHandleFailover(channel_commands, active_channels);
+    detectAndHandleFailover(channel_commands, active_channels);
     
     // End timing measurement
-    Milliseconds detection_time = timing_monitor_.endTiming(timing_handle);
-    
-    // Log timing report periodically
-    if (timing_monitor_.getMetrics().total_detections % 100 == 0) {
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
-                   "Fault Detection Timing Report:\n" + 
-                   timing_monitor_.generateTimingReport());
-    }
+    timing_monitor_.endTiming(timing_handle);
     
     // Select the best control commands using voting
     ControlCommands selected_commands = voteOnCommands(channel_commands, active_channels);
@@ -1328,7 +1324,8 @@ bool RedundancyManager::forceChannelFailover(int from_channel, int to_channel) {
 
     // Validate channel IDs
     if (from_channel < 0 || from_channel >= num_channels_ ||
-        to_channel < 0 || to_channel >= num_channels_) {
+        to_channel < 0 || to_channel >= num_channels_ ||
+        from_channel == to_channel) {
         AP_FCC_ERROR(FCCErrors::CHANNEL_ID_OUT_OF_RANGE,
                     "Invalid channel IDs for forced failover: from=" +
                     std::to_string(from_channel) + ", to=" + std::to_string(to_channel));
@@ -1428,14 +1425,61 @@ bool RedundancyManager::detectAndHandleFailover(
     }
     
     if (failover_needed && best_channel != -1) {
-        return performChannelFailover(failover_state_.active_channel_id, best_channel, commands);
+        return performChannelFailover(
+            failover_state_.active_channel_id, best_channel, commands, active_channels);
     }
     
     return false;
 }
 
 bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
-                                              const std::vector<ControlCommands>& commands) {
+                                              const std::vector<ControlCommands>& commands,
+                                              const std::vector<int>& active_channels) {
+    if (from_channel < 0 || from_channel >= num_channels_ ||
+        to_channel < 0 || to_channel >= num_channels_ ||
+        from_channel == to_channel) {
+        AP_FCC_ERROR(FCCErrors::CHANNEL_FAILOVER_FAILED,
+                    "Invalid channel identities for failover: from=" +
+                    std::to_string(from_channel) + ", to=" +
+                    std::to_string(to_channel));
+        return false;
+    }
+
+    if (commands.size() != active_channels.size()) {
+        AP_FCC_ERROR(FCCErrors::CHANNEL_FAILOVER_FAILED,
+                    "Channel command identity list does not match command list");
+        return false;
+    }
+
+    ControlCommands from_commands, to_commands;
+    bool found_from = false, found_to = false;
+    std::unordered_set<int> active_channel_ids;
+    for (size_t i = 0; i < active_channels.size(); i++) {
+        const int channel_id = active_channels[i];
+        if (channel_id < 0 || channel_id >= num_channels_ ||
+            !active_channel_ids.insert(channel_id).second) {
+            AP_FCC_ERROR(FCCErrors::CHANNEL_FAILOVER_FAILED,
+                        "Invalid or duplicate active channel identity: " +
+                        std::to_string(channel_id));
+            return false;
+        }
+
+        if (channel_id == from_channel) {
+            from_commands = commands[i];
+            found_from = true;
+        }
+        if (channel_id == to_channel) {
+            to_commands = commands[i];
+            found_to = true;
+        }
+    }
+
+    if (!found_to) {
+        AP_FCC_ERROR(FCCErrors::CHANNEL_FAILOVER_FAILED,
+                    "Could not find commands for target channel " + std::to_string(to_channel));
+        return false;
+    }
+
     auto failover_start = std::chrono::steady_clock::now();
 
     // Determine isolation event type based on channel status
@@ -1466,29 +1510,6 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
     AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                   "Performing automatic channel failover: " +
                   std::to_string(from_channel) + " -> " + std::to_string(to_channel));
-    
-    // Find commands for both channels
-    ControlCommands from_commands, to_commands;
-    bool found_from = false, found_to = false;
-    
-    for (size_t i = 0; i < commands.size(); i++) {
-        if (i < channels_.size()) {
-            if (static_cast<int>(i) == from_channel) {
-                from_commands = commands[i];
-                found_from = true;
-            }
-            if (static_cast<int>(i) == to_channel) {
-                to_commands = commands[i];
-                found_to = true;
-            }
-        }
-    }
-    
-    if (!found_to) {
-        AP_FCC_ERROR(FCCErrors::CHANNEL_FAILOVER_FAILED,
-                    "Could not find commands for target channel " + std::to_string(to_channel));
-        return false;
-    }
     
     // Start transient recording and validation
     if (found_from) {

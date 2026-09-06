@@ -19,11 +19,11 @@ namespace ap {
  * @brief Channel health information for switching decisions
  */
 struct ChannelHealthInfo {
-    int channel_id;
-    ChannelStatus status;
-    double health_percentage;
-    Milliseconds last_cycle_time;
-    int recent_fault_count;
+    int channel_id = -1;
+    ChannelStatus status = ChannelStatus::FAILED;
+    double health_percentage = 0.0;
+    Milliseconds last_cycle_time = 0.0;
+    int recent_fault_count = 0;
 };
 
 /**
@@ -40,15 +40,15 @@ enum class SwitchUrgency {
  * @brief Channel switch decision information
  */
 struct ChannelSwitchDecision {
-    bool switch_required;
-    int current_primary;
-    int current_backup;
-    int recommended_primary;
-    int recommended_backup;
+    bool switch_required = false;
+    int current_primary = -1;
+    int current_backup = -1;
+    int recommended_primary = -1;
+    int recommended_backup = -1;
     std::string reason;
-    SwitchUrgency urgency;
+    SwitchUrgency urgency = SwitchUrgency::LOW;
     std::chrono::steady_clock::time_point timestamp;
-    Milliseconds evaluation_time_ms;
+    Milliseconds evaluation_time_ms = 0.0;
 };
 
 /**
@@ -239,6 +239,10 @@ private:
      */
     bool evaluateChannelHealth(int channel_id, 
                               const std::vector<ChannelHealthInfo>& channel_info);
+
+    const ChannelHealthInfo* findChannelInfo(
+        int channel_id,
+        const std::vector<ChannelHealthInfo>& channel_info) const;
     
     /**
      * @brief Update internal channel health tracking
@@ -287,7 +291,7 @@ private:
     // Configuration
     std::atomic<bool> switching_enabled_;
     ChannelSwitchCriteria criteria_;
-    int num_channels_;
+    int num_channels_ = 0;
     
     // Active channel tracking
     std::atomic<int> active_primary_channel_;
