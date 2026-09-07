@@ -468,13 +468,26 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
                                    active_channels, fault_detection_start);
     
     // Detect and handle channel failover scenarios with bumpless transfer
-    detectAndHandleFailover(channel_commands, active_channels);
+    ControlCommands failover_commands;
+    bool failover_commands_available = false;
+    detectAndHandleFailover(
+        channel_commands,
+        active_channels,
+        failover_commands,
+        failover_commands_available);
     
     // End timing measurement
     timing_monitor_.endTiming(timing_handle);
     
-    // Select the best control commands using voting
-    ControlCommands selected_commands = voteOnCommands(channel_commands, active_channels);
+    // Apply the command produced by failover before normal voting
+    ControlCommands selected_commands;
+    if (failover_commands_available) {
+        selected_commands = failover_commands;
+        AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
+                     "Applied failover command from the selected healthy channel");
+    } else {
+        selected_commands = voteOnCommands(channel_commands, active_channels);
+    }
     
     // Update normal operation flag
     updateNormalOperationStatus();
@@ -1389,7 +1402,11 @@ bool RedundancyManager::forceChannelFailover(int from_channel, int to_channel) {
 
 bool RedundancyManager::detectAndHandleFailover(
     const std::vector<ControlCommands>& commands,
-    const std::vector<int>& active_channels) {
+    const std::vector<int>& active_channels,
+    ControlCommands& failover_commands,
+    bool& failover_commands_available) {
+
+    failover_commands_available = false;
     
     AP_REQUIREMENT_VERIFY("FCC-1.3.3", certification::VerificationStatus::VERIFIED, "Automatic failover with transient disruption prevention");
     
@@ -1426,7 +1443,12 @@ bool RedundancyManager::detectAndHandleFailover(
     
     if (failover_needed && best_channel != -1) {
         return performChannelFailover(
-            failover_state_.active_channel_id, best_channel, commands, active_channels);
+            failover_state_.active_channel_id,
+            best_channel,
+            commands,
+            active_channels,
+            failover_commands,
+            failover_commands_available);
     }
     
     return false;
@@ -1434,7 +1456,11 @@ bool RedundancyManager::detectAndHandleFailover(
 
 bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
                                               const std::vector<ControlCommands>& commands,
-                                              const std::vector<int>& active_channels) {
+                                              const std::vector<int>& active_channels,
+                                              ControlCommands& failover_commands,
+                                              bool& failover_commands_available) {
+
+    failover_commands_available = false;
     if (from_channel < 0 || from_channel >= num_channels_ ||
         to_channel < 0 || to_channel >= num_channels_ ||
         from_channel == to_channel) {
@@ -1631,6 +1657,9 @@ bool RedundancyManager::performChannelFailover(int from_channel, int to_channel,
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - failover_start).count());
     }
+
+    failover_commands = final_commands;
+    failover_commands_available = true;
     
     // End transient recording and analyze
     if (found_from) {

@@ -762,7 +762,9 @@ private:
      */
     bool detectAndHandleFailover(
         const std::vector<ControlCommands>& commands,
-        const std::vector<int>& active_channels);
+        const std::vector<int>& active_channels,
+        ControlCommands& failover_commands,
+        bool& failover_commands_available);
     
     /**
      * @brief Calculate command deviation between channels
@@ -810,7 +812,9 @@ private:
      */
     bool performChannelFailover(int from_channel, int to_channel, 
                                const std::vector<ControlCommands>& commands,
-                               const std::vector<int>& active_channels);
+                               const std::vector<int>& active_channels,
+                               ControlCommands& failover_commands,
+                               bool& failover_commands_available);
 
     // Managed redundant channels
     AircraftConfiguration aircraft_config_;
