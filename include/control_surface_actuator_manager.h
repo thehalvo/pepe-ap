@@ -32,6 +32,9 @@ struct ExtendedActuatorCommand {
     bool redundant_path = false;
     bool command_valid = true;
     bool actuator_healthy = true;
+    bool failover_transient_constrained = false;
+    Degrees requested_position = 0.0;
+    Degrees failover_reference_position = 0.0;
     std::string fault_description;
 };
 
@@ -63,6 +66,8 @@ struct AggregatedActuatorFeedback {
  */
 constexpr double ACTUATOR_COMMAND_RESOLUTION_DEG = 0.1;
 
+constexpr double PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG = 2.0;
+
 /**
  * @brief Resolution enforcement statistics for certification
  */
@@ -77,6 +82,26 @@ struct ActuatorResolutionMetrics {
         commands_modified_by_quantization = 0;
         max_quantization_adjustment_deg = 0.0;
         accumulated_quantization_error_deg = 0.0;
+    }
+};
+
+struct PhysicalFailoverTransientMetrics {
+    size_t failover_events = 0;
+    size_t surfaces_checked = 0;
+    size_t constrained_commands = 0;
+    double max_requested_step_deg = 0.0;
+    double max_applied_step_deg = 0.0;
+    double max_excess_step_deg = 0.0;
+    bool all_steps_within_limit = true;
+
+    void reset() {
+        failover_events = 0;
+        surfaces_checked = 0;
+        constrained_commands = 0;
+        max_requested_step_deg = 0.0;
+        max_applied_step_deg = 0.0;
+        max_excess_step_deg = 0.0;
+        all_steps_within_limit = true;
     }
 };
 
@@ -160,6 +185,8 @@ public:
      */
     StatusCode sendCommands(const ControlSurfaceDeflections& deflections);
 
+    StatusCode sendFailoverCommands(const ControlSurfaceDeflections& deflections);
+
     /**
      * @brief Get actuator feedback for a specific surface
      * @param surface_type Control surface type
@@ -240,6 +267,14 @@ public:
      */
     static constexpr double getCommandResolution() { return ACTUATOR_COMMAND_RESOLUTION_DEG; }
 
+    static constexpr double getFailoverTransientLimit() {
+        return PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG;
+    }
+
+    const PhysicalFailoverTransientMetrics& getFailoverTransientMetrics() const;
+
+    void resetFailoverTransientMetrics();
+
     /**
      * @brief Reset all actuators to neutral position
      * @return Status code
@@ -253,6 +288,14 @@ public:
     StatusCode emergencyShutdown();
 
 private:
+    StatusCode sendCommandsInternal(const ControlSurfaceDeflections& deflections,
+                                    bool failover_command);
+
+    Degrees limitFailoverDeflection(ControlSurfaceType surface_type,
+                                    Degrees requested_deflection,
+                                    Degrees& reference_position,
+                                    bool& constrained);
+
     /**
      * @brief Convert surface deflection angle to actuator command
      * @param surface_type Surface type
@@ -323,6 +366,8 @@ private:
     // Last commanded positions for each surface
     std::map<ControlSurfaceType, Degrees> last_commanded_positions_;
 
+    bool failover_transient_active_ = false;
+
     // Current commands for logging
     mutable std::vector<ExtendedActuatorCommand> current_commands_;
 
@@ -349,6 +394,8 @@ private:
 
     // PR-FCC-07: Resolution enforcement metrics
     mutable ActuatorResolutionMetrics resolution_metrics_;
+
+    mutable PhysicalFailoverTransientMetrics failover_transient_metrics_;
 };
 
 /**

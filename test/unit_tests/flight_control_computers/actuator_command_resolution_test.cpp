@@ -479,6 +479,108 @@ TEST_F(ActuatorCommandResolutionTest, NoCumulativeDrift) {
     }
 }
 
+TEST_F(ActuatorCommandResolutionTest, PhysicalFailoverStepIsLimited) {
+    ControlSurfaceDeflections baseline;
+    baseline.elevator_left = 3.0;
+    baseline.aileron_right = -4.0;
+    baseline.rudder_upper = 1.0;
+    ASSERT_EQ(actuator_manager_->sendCommands(baseline), StatusCode::OK);
+
+    ControlSurfaceDeflections failover;
+    failover.elevator_left = 10.0;
+    failover.aileron_right = -10.0;
+    failover.rudder_upper = 5.0;
+    ASSERT_EQ(actuator_manager_->sendFailoverCommands(failover), StatusCode::OK);
+
+    const auto commands = actuator_manager_->getCurrentCommands();
+    for (const auto& command : commands) {
+        if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
+            EXPECT_DOUBLE_EQ(command.command.position, 5.0);
+            EXPECT_TRUE(command.failover_transient_constrained);
+        } else if (command.surface_type == ControlSurfaceType::AILERON_RIGHT) {
+            EXPECT_DOUBLE_EQ(command.command.position, -6.0);
+            EXPECT_TRUE(command.failover_transient_constrained);
+        } else if (command.surface_type == ControlSurfaceType::RUDDER_UPPER) {
+            EXPECT_DOUBLE_EQ(command.command.position, 3.0);
+            EXPECT_TRUE(command.failover_transient_constrained);
+        }
+
+        if (command.failover_transient_constrained) {
+            EXPECT_LE(
+                std::abs(command.command.position - command.failover_reference_position),
+                ControlSurfaceActuatorManager::getFailoverTransientLimit() + 1e-9);
+        }
+    }
+
+    const auto& metrics = actuator_manager_->getFailoverTransientMetrics();
+    EXPECT_EQ(metrics.failover_events, 1U);
+    EXPECT_GT(metrics.constrained_commands, 0U);
+    EXPECT_LE(
+        metrics.max_applied_step_deg,
+        ControlSurfaceActuatorManager::getFailoverTransientLimit() + 1e-9);
+    EXPECT_TRUE(metrics.all_steps_within_limit);
+}
+
+TEST_F(ActuatorCommandResolutionTest, PhysicalFailoverLimitContinuesUntilTargetIsReached) {
+    ControlSurfaceDeflections baseline;
+    ASSERT_EQ(actuator_manager_->sendCommands(baseline), StatusCode::OK);
+
+    ControlSurfaceDeflections target;
+    target.elevator_left = 10.0;
+
+    ASSERT_EQ(actuator_manager_->sendFailoverCommands(target), StatusCode::OK);
+    auto commands = actuator_manager_->getCurrentCommands();
+    for (const auto& command : commands) {
+        if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
+            EXPECT_DOUBLE_EQ(command.command.position, 2.0);
+        }
+    }
+
+    const std::vector<double> expected_positions = {4.0, 6.0, 8.0, 10.0};
+    for (const double expected_position : expected_positions) {
+        ASSERT_EQ(actuator_manager_->sendCommands(target), StatusCode::OK);
+        commands = actuator_manager_->getCurrentCommands();
+        for (const auto& command : commands) {
+            if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
+                EXPECT_DOUBLE_EQ(command.command.position, expected_position);
+                EXPECT_LE(
+                    std::abs(command.command.position - command.failover_reference_position),
+                    ControlSurfaceActuatorManager::getFailoverTransientLimit() + 1e-9);
+            }
+        }
+    }
+
+    target.elevator_left = 15.0;
+    ASSERT_EQ(actuator_manager_->sendCommands(target), StatusCode::OK);
+    commands = actuator_manager_->getCurrentCommands();
+    for (const auto& command : commands) {
+        if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
+            EXPECT_DOUBLE_EQ(command.command.position, 15.0);
+            EXPECT_FALSE(command.failover_transient_constrained);
+        }
+    }
+
+    EXPECT_EQ(actuator_manager_->getFailoverTransientMetrics().failover_events, 1U);
+}
+
+TEST_F(ActuatorCommandResolutionTest, OrdinaryCommandsAreNotFailoverLimited) {
+    ControlSurfaceDeflections baseline;
+    ASSERT_EQ(actuator_manager_->sendCommands(baseline), StatusCode::OK);
+
+    ControlSurfaceDeflections ordinary;
+    ordinary.elevator_left = 10.0;
+    ASSERT_EQ(actuator_manager_->sendCommands(ordinary), StatusCode::OK);
+
+    const auto commands = actuator_manager_->getCurrentCommands();
+    for (const auto& command : commands) {
+        if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
+            EXPECT_DOUBLE_EQ(command.command.position, 10.0);
+            EXPECT_FALSE(command.failover_transient_constrained);
+        }
+    }
+    EXPECT_EQ(actuator_manager_->getFailoverTransientMetrics().failover_events, 0U);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

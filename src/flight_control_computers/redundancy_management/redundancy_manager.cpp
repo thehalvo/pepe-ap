@@ -1325,6 +1325,11 @@ ChannelFailoverState RedundancyManager::getFailoverState() const {
     return failover_state_;
 }
 
+int RedundancyManager::getFailoverCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return failover_state_.failover_count;
+}
+
 TransientDisruptionMetrics RedundancyManager::getTransientDisruptionMetrics() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return disruption_metrics_;

@@ -711,8 +711,10 @@ TEST_F(AdvancedEnvironmentalTest, FlightEnvelopeBoundaryTesting) {
         for (int i = 0; i < 500; ++i) {
             // Add small variations to simulate dynamic conditions
             std::normal_distribution<> variation(0.0, 1.0);
-            edge_data.state.airspeed += variation(random_gen_) * 0.5;
-            edge_data.state.angle_of_attack += variation(random_gen_) * 0.1;
+            edge_data.state.airspeed = edge_case.airspeed +
+                variation(random_gen_) * 0.5;
+            edge_data.state.angle_of_attack = edge_case.angle_of_attack +
+                variation(random_gen_) * 0.1;
             edge_data.timestamp = steady_clock::now();
 
             // Update systems

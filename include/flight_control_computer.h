@@ -1458,6 +1458,7 @@ private:
     // Subcomponents
     std::unique_ptr<ControlLawManager> control_law_;
     std::unique_ptr<RedundancyManager> redundancy_manager_;
+    int last_physical_failover_count_{0};
     std::unique_ptr<FaultDetector> fault_detector_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<StallProtectionSystem> sps_;

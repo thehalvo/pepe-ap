@@ -208,6 +208,8 @@ StatusCode FlightControlComputer::initialize() {
                     "Failed to initialize redundancy manager");
         return status;
     }
+    last_physical_failover_count_ =
+        redundancy_manager_->getFailoverCount();
     
     // Initialize the fault detector
     status = fault_detector_->initialize();
@@ -1086,6 +1088,7 @@ void FlightControlComputer::controlLoop() {
 
         // Generate control commands if healthy via redundancy manager
         ControlCommands commands;
+        bool failover_transient_output = false;
         auto control_start = steady_clock::now();
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
@@ -1242,7 +1245,17 @@ void FlightControlComputer::controlLoop() {
 
         // Send deflections to actuators
         if (control_surface_actuator_manager_ && healthy_) {
-            StatusCode actuator_status = control_surface_actuator_manager_->sendCommands(surface_deflections);
+            int failover_count = last_physical_failover_count_;
+            if (redundancy_manager_) {
+                failover_count = redundancy_manager_->getFailoverCount();
+                failover_transient_output = failover_count !=
+                    last_physical_failover_count_;
+            }
+
+            StatusCode actuator_status = failover_transient_output
+                ? control_surface_actuator_manager_->sendFailoverCommands(surface_deflections)
+                : control_surface_actuator_manager_->sendCommands(surface_deflections);
+            last_physical_failover_count_ = failover_count;
             if (actuator_status != StatusCode::OK) {
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                              "Failed to send actuator commands");

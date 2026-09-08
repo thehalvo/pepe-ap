@@ -454,6 +454,8 @@ public:
      * @return Current failover state information
      */
     ChannelFailoverState getFailoverState() const;
+
+    int getFailoverCount() const;
     
     /**
      * @brief Get transient disruption metrics

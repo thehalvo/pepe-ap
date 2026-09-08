@@ -196,6 +196,7 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
     actuator_health_.clear();
     last_health_check_times_.clear();
     last_commanded_positions_.clear();
+    failover_transient_active_ = false;
     bool initialization_failed = false;
     std::map<std::string, bool> configured_ids;
 
@@ -270,6 +271,7 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
         actuator_health_.clear();
         last_health_check_times_.clear();
         last_commanded_positions_.clear();
+        failover_transient_active_ = false;
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -280,6 +282,7 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
 
     // PR-FCC-07: Reset resolution metrics
     resolution_metrics_.reset();
+    failover_transient_metrics_.reset();
 
     initialized_ = true;
 
@@ -384,8 +387,19 @@ bool ControlSurfaceActuatorManager::hasRedundantPath(
     return it != actuator_map_.end() && it->second.size() >= 2;
 }
 
-// Send commands to all actuators
-StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDeflections& deflections) {
+StatusCode ControlSurfaceActuatorManager::sendCommands(
+    const ControlSurfaceDeflections& deflections) {
+    return sendCommandsInternal(deflections, false);
+}
+
+StatusCode ControlSurfaceActuatorManager::sendFailoverCommands(
+    const ControlSurfaceDeflections& deflections) {
+    return sendCommandsInternal(deflections, true);
+}
+
+StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
+    const ControlSurfaceDeflections& deflections,
+    bool failover_command) {
     AP_REQUIREMENT_TRACE("FCC-ACT-2.1", "Convert surface deflections to actuator commands");
     AP_REQUIREMENT_TRACE("FCC-ACT-2.2", "Distribute commands to all configured actuators");
 
@@ -397,6 +411,13 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
 
     auto command_start = std::chrono::steady_clock::now();
     current_commands_.clear();
+
+    if (failover_command) {
+        failover_transient_active_ = true;
+        ++failover_transient_metrics_.failover_events;
+    }
+    const bool failover_path_active = failover_command || failover_transient_active_;
+    bool failover_target_reached = failover_path_active;
 
     StatusCode overall_status = StatusCode::OK;
     bool any_command_failed = false;
@@ -434,19 +455,38 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
         const Degrees deflection = deflection_it == deflection_map.end()
             ? 0.0
             : deflection_it->second;
-        ActuatorCommand command = createActuatorCommand(surface_type, deflection);
+        Degrees reference_position = 0.0;
+        bool failover_constrained = false;
+        const Degrees command_deflection = failover_path_active
+            ? limitFailoverDeflection(
+                surface_type,
+                deflection,
+                reference_position,
+                failover_constrained)
+            : deflection;
+        if (failover_path_active && failover_constrained) {
+            failover_target_reached = false;
+        }
+
+        ActuatorCommand command = createActuatorCommand(surface_type, command_deflection);
         auto actuator_it = actuator_map_.find(surface_type);
 
         if (actuator_it == actuator_map_.end() || actuator_it->second.empty()) {
             ExtendedActuatorCommand ext_cmd;
             ext_cmd.command = command;
             ext_cmd.surface_type = surface_type;
+            ext_cmd.failover_transient_constrained = failover_constrained;
+            ext_cmd.requested_position = deflection;
+            ext_cmd.failover_reference_position = reference_position;
             ext_cmd.actuator_id = "unconfigured_" + surfaceTypeToString(surface_type);
             ext_cmd.command_valid = false;
             ext_cmd.actuator_healthy = false;
             ext_cmd.fault_description = "No actuator configured";
             current_commands_.push_back(ext_cmd);
-            last_commanded_positions_[surface_type] = command.position;
+            last_commanded_positions_[surface_type] =
+                failover_path_active && !actuator_map_.empty()
+                    ? reference_position
+                    : command.position;
             if (!actuator_map_.empty()) {
                 any_command_failed = true;
             }
@@ -459,6 +499,9 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
             ExtendedActuatorCommand ext_cmd;
             ext_cmd.command = command;
             ext_cmd.surface_type = surface_type;
+            ext_cmd.failover_transient_constrained = failover_constrained;
+            ext_cmd.requested_position = deflection;
+            ext_cmd.failover_reference_position = reference_position;
 
             StatusCode status = StatusCode::ERROR_GENERAL;
             if (actuator) {
@@ -505,7 +548,10 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
             ++degraded_surface_count;
         }
 
-        last_commanded_positions_[surface_type] = command.position;
+        last_commanded_positions_[surface_type] =
+            failover_path_active && !delivered
+                ? reference_position
+                : command.position;
     }
 
     // Update timing metrics
@@ -515,6 +561,18 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
     timing_metrics_["total_commands_sent"] = static_cast<double>(total_commands_sent_);
     timing_metrics_["failed_commands"] = static_cast<double>(failed_commands_);
     timing_metrics_["degraded_surface_count"] = static_cast<double>(degraded_surface_count);
+    timing_metrics_["failover_transient_events"] =
+        static_cast<double>(failover_transient_metrics_.failover_events);
+    timing_metrics_["failover_transient_surfaces_checked"] =
+        static_cast<double>(failover_transient_metrics_.surfaces_checked);
+    timing_metrics_["failover_transient_commands_constrained"] =
+        static_cast<double>(failover_transient_metrics_.constrained_commands);
+    timing_metrics_["failover_transient_max_applied_step_deg"] =
+        failover_transient_metrics_.max_applied_step_deg;
+
+    if (failover_path_active && failover_target_reached && !any_command_failed) {
+        failover_transient_active_ = false;
+    }
 
     last_command_time_ = command_end;
 
@@ -523,6 +581,65 @@ StatusCode ControlSurfaceActuatorManager::sendCommands(const ControlSurfaceDefle
     }
 
     return overall_status;
+}
+
+Degrees ControlSurfaceActuatorManager::limitFailoverDeflection(
+    ControlSurfaceType surface_type,
+    Degrees requested_deflection,
+    Degrees& reference_position,
+    bool& constrained) {
+    const auto previous_position_it = last_commanded_positions_.find(surface_type);
+    reference_position = previous_position_it == last_commanded_positions_.end()
+        ? 0.0
+        : previous_position_it->second;
+
+    if (!std::isfinite(reference_position)) {
+        reference_position = 0.0;
+    }
+
+    ++failover_transient_metrics_.surfaces_checked;
+    constrained = false;
+
+    if (!std::isfinite(requested_deflection)) {
+        constrained = true;
+        ++failover_transient_metrics_.constrained_commands;
+        return reference_position;
+    }
+
+    const double requested_step = std::abs(requested_deflection - reference_position);
+    failover_transient_metrics_.max_requested_step_deg = std::max(
+        failover_transient_metrics_.max_requested_step_deg,
+        requested_step);
+
+    const Degrees lower_limit = reference_position - PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG;
+    const Degrees upper_limit = reference_position + PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG;
+    const Degrees limited_deflection = std::clamp(
+        requested_deflection,
+        lower_limit,
+        upper_limit);
+    constrained = std::abs(limited_deflection - requested_deflection) > 1e-9;
+
+    if (constrained) {
+        ++failover_transient_metrics_.constrained_commands;
+        failover_transient_metrics_.max_excess_step_deg = std::max(
+            failover_transient_metrics_.max_excess_step_deg,
+            std::max(0.0, requested_step - PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG));
+        AP_LOG_WARNING(
+            Subsystem::FLIGHT_CONTROL,
+            "Physical failover transient limit applied to " +
+            surfaceTypeToString(surface_type) + ": requested step " +
+            std::to_string(requested_step) + " degrees");
+    }
+
+    const double applied_step = std::abs(limited_deflection - reference_position);
+    failover_transient_metrics_.max_applied_step_deg = std::max(
+        failover_transient_metrics_.max_applied_step_deg,
+        applied_step);
+    if (applied_step > PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG + 1e-9) {
+        failover_transient_metrics_.all_steps_within_limit = false;
+    }
+
+    return limited_deflection;
 }
 
 // Quantize deflection angle to command resolution per PR-FCC-07
@@ -865,6 +982,17 @@ void ControlSurfaceActuatorManager::resetResolutionMetrics() {
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Resolution metrics reset for new certification period");
 }
 
+const PhysicalFailoverTransientMetrics&
+ControlSurfaceActuatorManager::getFailoverTransientMetrics() const {
+    return failover_transient_metrics_;
+}
+
+void ControlSurfaceActuatorManager::resetFailoverTransientMetrics() {
+    failover_transient_metrics_.reset();
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Physical failover transient metrics reset for new certification period");
+}
+
 // Get certification report
 std::string ControlSurfaceActuatorManager::getCertificationReport() const {
     std::ostringstream report;
@@ -906,6 +1034,25 @@ std::string ControlSurfaceActuatorManager::getCertificationReport() const {
     bool resolution_compliant = (resolution_metrics_.max_quantization_adjustment_deg <=
                                  ACTUATOR_COMMAND_RESOLUTION_DEG / 2.0 + 1e-9);
     report << "PR-FCC-07 Compliance Status: " << (resolution_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
+
+    report << "Physical Failover Transient Compliance\n";
+    report << "Required Step Limit: " << std::fixed << std::setprecision(1)
+           << PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG << " degrees\n";
+    report << "Failover Events: " << failover_transient_metrics_.failover_events << "\n";
+    report << "Surfaces Checked: " << failover_transient_metrics_.surfaces_checked << "\n";
+    report << "Commands Constrained: " << failover_transient_metrics_.constrained_commands << "\n";
+    report << "Maximum Requested Step: " << std::fixed << std::setprecision(4)
+           << failover_transient_metrics_.max_requested_step_deg << " degrees\n";
+    report << "Maximum Applied Step: " << std::fixed << std::setprecision(4)
+           << failover_transient_metrics_.max_applied_step_deg << " degrees\n";
+    report << "Maximum Excess Step: " << std::fixed << std::setprecision(4)
+           << failover_transient_metrics_.max_excess_step_deg << " degrees\n";
+    const bool physical_failover_compliant =
+        failover_transient_metrics_.all_steps_within_limit &&
+        failover_transient_metrics_.max_applied_step_deg <=
+            PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG + 1e-9;
+    report << "Physical Failover Compliance Status: "
+           << (physical_failover_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
 
     report << "Configured Actuators:\n";
     for (const auto& [surface_type, actuators] : actuator_map_) {
