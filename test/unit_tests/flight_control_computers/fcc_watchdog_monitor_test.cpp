@@ -293,6 +293,22 @@ TEST_F(FCCWatchdogIntegrationTest, FCCStartsWithWatchdogEnabled) {
     EXPECT_EQ(watchdog_->getTimeoutMs(), FCC_WATCHDOG_TIMEOUT_MS);
 }
 
+TEST(ActiveFCCStartupTest, ConfiguresWatchdogByDefault) {
+    FlightControlComputer fcc(100.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+
+    const WatchdogStatus before_start = fcc.getWatchdogStatus();
+    EXPECT_FALSE(before_start.enabled);
+    EXPECT_EQ(before_start.timeout_ms, 0u);
+
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+
+    const WatchdogStatus during_start = fcc.getWatchdogStatus();
+    EXPECT_TRUE(during_start.enabled);
+    EXPECT_EQ(during_start.timeout_ms, FCC_WATCHDOG_TIMEOUT_MS);
+    fcc.stop();
+}
+
 /**
  * @brief Test FCC stops with watchdog disabled
  */

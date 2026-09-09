@@ -116,6 +116,8 @@ FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config
     control_law_ = std::make_unique<ControlLawManager>(aircraft_config_);
     redundancy_manager_ = std::make_unique<RedundancyManager>(aircraft_config_);
     fault_detector_ = std::make_unique<FaultDetector>();
+    watchdog_monitor_ = std::shared_ptr<WatchdogMonitor>(
+        WatchdogMonitorFactory::createSoftwareWatchdog());
 
     // Create control surface deflection components
     control_surface_mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(aircraft_config_);
