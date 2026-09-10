@@ -410,19 +410,25 @@ StatusCode FlightControlComputer::start() {
         }
     }
 
-    // Enable memory protection before starting the control loop [DR-FCC-05]
-    if (memory_protection_controller_) {
-        StatusCode mp_result = memory_protection_controller_->enable();
+    const auto memory_protection_controller = memory_protection_controller_;
+    if (memory_protection_controller &&
+        memory_protection_controller->isInitialized() &&
+        !memory_protection_controller->isProtectionEnabled()) {
+        const StatusCode mp_result = memory_protection_controller->enable();
         if (mp_result != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "DR-FCC-05: Failed to enable memory protection (result: " +
+                          "Optional memory protection could not be enabled (result: " +
                           std::to_string(static_cast<int>(mp_result)) + ")");
-            // Continue without memory protection - log for certification evidence
-            // In production, this might be a critical failure requiring abort
         } else {
             AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                       "DR-FCC-05: Memory protection enabled for FCC control loop");
+                       "Memory protection enabled for FCC control loop");
         }
+    } else if (!memory_protection_controller) {
+        AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                     "Memory protection is not configured; FCC startup continues");
+    } else if (!memory_protection_controller->isInitialized()) {
+        AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                     "Memory protection is not initialized; FCC startup continues");
     }
 
     running_ = true;

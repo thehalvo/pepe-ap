@@ -309,6 +309,31 @@ TEST(ActiveFCCStartupTest, ConfiguresWatchdogByDefault) {
     fcc.stop();
 }
 
+TEST(ActiveFCCStartupTest, DoesNotRequireMemoryProtection) {
+    FlightControlComputer fcc(100.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    EXPECT_EQ(fcc.getMemoryProtectionController(), nullptr);
+
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
+    EXPECT_TRUE(fcc.isHealthy());
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+}
+
+TEST(ActiveFCCStartupTest, ContinuesWhenMemoryProtectionIsNotInitialized) {
+    FlightControlComputer fcc(100.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+
+    auto controller = std::make_shared<FCCMemoryProtectionController>();
+    fcc.setMemoryProtectionController(controller);
+
+    ASSERT_FALSE(controller->isInitialized());
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
+    EXPECT_TRUE(fcc.isHealthy());
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+}
+
 /**
  * @brief Test FCC stops with watchdog disabled
  */

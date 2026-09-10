@@ -322,6 +322,13 @@ public:
     bool isProtectionEnabled() const;
 
     /**
+     * @brief Check whether the optional controller is initialized
+     *
+     * @return true when the controller has an initialized MPU interface
+     */
+    bool isInitialized() const;
+
+    /**
      * @brief Get total violation count
      *
      * @return Number of violations since initialization

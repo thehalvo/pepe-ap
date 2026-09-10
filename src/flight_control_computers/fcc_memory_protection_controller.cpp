@@ -88,6 +88,21 @@ StatusCode FCCMemoryProtectionController::enable() {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (protection_enabled_) {
+        return StatusCode::OK;
+    }
+
+    std::vector<uint32_t> enabled_regions;
+
+    const auto rollback = [this, &enabled_regions]() {
+        for (const uint32_t region_number : enabled_regions) {
+            mpu_->disable_region(region_number);
+        }
+        mpu_->disable_mpu();
+        protection_enabled_ = false;
+        last_validation_passed_ = false;
+    };
+
     // Configure all regions before enabling
     for (const auto& region : regions_) {
         auto hal_config = toHALConfig(region);
@@ -95,6 +110,7 @@ StatusCode FCCMemoryProtectionController::enable() {
         if (result != autopilot::hal::HALResult::SUCCESS) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "DR-FCC-05: Failed to configure region: " + region.name);
+            rollback();
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
@@ -102,8 +118,10 @@ StatusCode FCCMemoryProtectionController::enable() {
         if (result != autopilot::hal::HALResult::SUCCESS) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "DR-FCC-05: Failed to enable region: " + region.name);
+            rollback();
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
+        enabled_regions.push_back(region.region_number);
     }
 
     // Enable the MPU
@@ -111,10 +129,13 @@ StatusCode FCCMemoryProtectionController::enable() {
     if (result != autopilot::hal::HALResult::SUCCESS) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "DR-FCC-05: Failed to enable MPU");
+        rollback();
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     protection_enabled_ = true;
+    last_validation_time_ = std::chrono::steady_clock::now();
+    last_validation_passed_ = true;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "DR-FCC-05: Memory protection enabled with " +
@@ -626,6 +647,10 @@ bool FCCMemoryProtectionController::validateControlLoopProtection() {
 
 bool FCCMemoryProtectionController::isProtectionEnabled() const {
     return protection_enabled_.load();
+}
+
+bool FCCMemoryProtectionController::isInitialized() const {
+    return initialized_.load();
 }
 
 uint32_t FCCMemoryProtectionController::getViolationCount() const {
