@@ -4,6 +4,7 @@
 #include "performance_metrics.h"
 #include "certification.h"
 #include <algorithm>
+#include <exception>
 #include <iostream>
 
 namespace ap {
@@ -54,9 +55,7 @@ BITScheduler::BITScheduler()
 }
 
 BITScheduler::~BITScheduler() {
-    if (running_) {
-        stop();
-    }
+    stop();
 }
 
 StatusCode BITScheduler::initialize() {
@@ -81,6 +80,8 @@ StatusCode BITScheduler::initialize() {
     // Reset timing markers
     last_periodic_test_ = std::chrono::steady_clock::now();
     last_post_execution_ = std::chrono::steady_clock::now();
+    explicit_start_ = false;
+    active_flight_control_computers_.clear();
     
     initialized_ = true;
     
@@ -89,34 +90,137 @@ StatusCode BITScheduler::initialize() {
 }
 
 StatusCode BITScheduler::start() {
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
+
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
-    
+
+    explicit_start_ = true;
     if (running_) {
-        return StatusCode::OK; // Already running
+        return StatusCode::OK;
     }
-    
+
     running_ = true;
-    scheduler_thread_ = std::make_unique<std::thread>(&BITScheduler::schedulerThread, this);
-    
+    try {
+        scheduler_thread_ = std::make_unique<std::thread>(&BITScheduler::schedulerThread, this);
+    } catch (const std::exception& exception) {
+        running_ = false;
+        explicit_start_ = false;
+        AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE,
+                     "Unable to create BIT scheduler thread: " + std::string(exception.what()));
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
+
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "BIT scheduler started");
     return StatusCode::OK;
 }
 
 StatusCode BITScheduler::stop() {
-    if (!running_) {
-        return StatusCode::OK; // Already stopped
+    std::unique_ptr<std::thread> thread_to_join;
+    bool was_running = false;
+    {
+        std::lock_guard<std::mutex> lock(scheduler_mutex_);
+        explicit_start_ = false;
+        active_flight_control_computers_.clear();
+        was_running = running_.load();
+        running_ = false;
+        thread_to_join = std::move(scheduler_thread_);
     }
-    
-    running_ = false;
-    
-    if (scheduler_thread_ && scheduler_thread_->joinable()) {
-        scheduler_thread_->join();
+
+    scheduler_condition_.notify_all();
+
+    if (thread_to_join && thread_to_join->joinable()) {
+        if (thread_to_join->get_id() == std::this_thread::get_id()) {
+            thread_to_join->detach();
+        } else {
+            thread_to_join->join();
+        }
     }
-    
-    AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "BIT scheduler stopped");
+
+    if (was_running) {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "BIT scheduler stopped");
+    }
     return StatusCode::OK;
+}
+
+StatusCode BITScheduler::startForFlightControlComputer(FlightControlComputer* fcc) {
+    if (!fcc) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
+    if (!initialized_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    const auto registered = std::find_if(
+        flight_control_computers_.begin(), flight_control_computers_.end(),
+        [fcc](const auto& candidate) {
+            return candidate.get() == fcc;
+        });
+    if (registered == flight_control_computers_.end()) {
+        return StatusCode::ERROR_NOT_FOUND;
+    }
+
+    active_flight_control_computers_.insert(fcc);
+    if (running_) {
+        return StatusCode::OK;
+    }
+
+    running_ = true;
+    try {
+        scheduler_thread_ = std::make_unique<std::thread>(&BITScheduler::schedulerThread, this);
+    } catch (const std::exception& exception) {
+        active_flight_control_computers_.erase(fcc);
+        running_ = false;
+        AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE,
+                     "Unable to create BIT scheduler thread: " + std::string(exception.what()));
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
+
+    AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
+                "BIT scheduler started for active Flight Control Computer");
+    return StatusCode::OK;
+}
+
+StatusCode BITScheduler::stopForFlightControlComputer(FlightControlComputer* fcc) {
+    if (!fcc) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::unique_ptr<std::thread> thread_to_join;
+    bool was_running = false;
+    {
+        std::lock_guard<std::mutex> lock(scheduler_mutex_);
+        active_flight_control_computers_.erase(fcc);
+
+        if (!explicit_start_ && active_flight_control_computers_.empty() && running_) {
+            was_running = true;
+            running_ = false;
+            thread_to_join = std::move(scheduler_thread_);
+        }
+    }
+
+    scheduler_condition_.notify_all();
+
+    if (thread_to_join && thread_to_join->joinable()) {
+        if (thread_to_join->get_id() == std::this_thread::get_id()) {
+            thread_to_join->detach();
+        } else {
+            thread_to_join->join();
+        }
+    }
+
+    if (was_running) {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
+                    "BIT scheduler stopped because no active Flight Control Computer remains");
+    }
+    return StatusCode::OK;
+}
+
+bool BITScheduler::isRunning() const {
+    return running_.load();
 }
 
 StatusCode BITScheduler::registerSensorInterface(std::shared_ptr<SensorInterface> sensor_interface) {
@@ -156,22 +260,50 @@ StatusCode BITScheduler::unregisterFlightControlComputer(FlightControlComputer* 
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    std::lock_guard<std::mutex> lock(scheduler_mutex_);
-    const auto previous_size = flight_control_computers_.size();
-    flight_control_computers_.erase(
-        std::remove_if(
-            flight_control_computers_.begin(), flight_control_computers_.end(),
-            [fcc](const auto& registered) {
-                return registered.get() == fcc;
-            }),
-        flight_control_computers_.end());
+    std::unique_ptr<std::thread> thread_to_join;
+    bool was_running = false;
+    bool was_registered = false;
+    {
+        std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+        std::lock_guard<std::mutex> lock(scheduler_mutex_);
+        const auto previous_size = flight_control_computers_.size();
+        flight_control_computers_.erase(
+            std::remove_if(
+                flight_control_computers_.begin(), flight_control_computers_.end(),
+                [fcc](const auto& registered) {
+                    return registered.get() == fcc;
+                }),
+            flight_control_computers_.end());
+        was_registered = flight_control_computers_.size() < previous_size;
+        active_flight_control_computers_.erase(fcc);
 
-    return flight_control_computers_.size() < previous_size
-        ? StatusCode::OK
-        : StatusCode::ERROR_NOT_FOUND;
+        if (!explicit_start_ && active_flight_control_computers_.empty() && running_) {
+            was_running = true;
+            running_ = false;
+            thread_to_join = std::move(scheduler_thread_);
+        }
+    }
+
+    scheduler_condition_.notify_all();
+
+    if (thread_to_join && thread_to_join->joinable()) {
+        if (thread_to_join->get_id() == std::this_thread::get_id()) {
+            thread_to_join->detach();
+        } else {
+            thread_to_join->join();
+        }
+    }
+
+    if (was_running) {
+        AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
+                    "BIT scheduler stopped after Flight Control Computer removal");
+    }
+
+    return was_registered ? StatusCode::OK : StatusCode::ERROR_NOT_FOUND;
 }
 
 BITResult BITScheduler::executePowerOnSelfTest() {
+    std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
     AP_REQUIREMENT_TRACE("FCC-3.4", "Execute power-on self-test for sensor data validity and hardware status");
     
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Executing Power-On Self-Test (POST)");
@@ -211,16 +343,15 @@ BITResult BITScheduler::executePowerOnSelfTest() {
     
     recordBITExecution(record);
     
-    // Update statistics
-    auto& stats = bit_statistics_[BITScheduleType::POWER_ON_SELF_TEST];
-    if (all_tests_passed) {
-        stats.first++; // pass_count
-    } else {
-        stats.second++; // fail_count
-    }
-    
+    updateBITStatistics(
+        BITScheduleType::POWER_ON_SELF_TEST,
+        all_tests_passed ? BITResult::PASS : BITResult::FAIL);
+
     // Update last POST execution time
-    last_post_execution_ = record.end_time;
+    {
+        std::lock_guard<std::mutex> lock(scheduler_mutex_);
+        last_post_execution_ = record.end_time;
+    }
     
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, 
                 "POST completed in " + std::to_string(record.execution_duration_ms) + 
@@ -236,6 +367,15 @@ BITResult BITScheduler::executePowerOnSelfTest() {
 }
 
 BITResult BITScheduler::executePeriodicTests() {
+    return executePeriodicTestsInternal(false);
+}
+
+BITResult BITScheduler::executeScheduledPeriodicTests() {
+    return executePeriodicTestsInternal(true);
+}
+
+BITResult BITScheduler::executePeriodicTestsInternal(bool active_only) {
+    std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Executing periodic continuous tests");
     
     auto test_start = std::chrono::steady_clock::now();
@@ -246,7 +386,15 @@ BITResult BITScheduler::executePeriodicTests() {
     {
         std::lock_guard<std::mutex> lock(scheduler_mutex_);
         sensor_interfaces = sensor_interfaces_;
-        flight_control_computers = flight_control_computers_;
+        if (active_only) {
+            for (const auto& fcc : flight_control_computers_) {
+                if (fcc && active_flight_control_computers_.count(fcc.get()) > 0) {
+                    flight_control_computers.push_back(fcc);
+                }
+            }
+        } else {
+            flight_control_computers = flight_control_computers_;
+        }
     }
     for (const auto& sensor_interface : sensor_interfaces) {
         BITResult result = executeSensorBIT(sensor_interface, BITScheduleType::PERIODIC_CONTINUOUS);
@@ -273,16 +421,15 @@ BITResult BITScheduler::executePeriodicTests() {
     
     recordBITExecution(record);
     
-    // Update statistics
-    auto& stats = bit_statistics_[BITScheduleType::PERIODIC_CONTINUOUS];
-    if (all_tests_passed) {
-        stats.first++; // pass_count
-    } else {
-        stats.second++; // fail_count
-    }
-    
+    updateBITStatistics(
+        BITScheduleType::PERIODIC_CONTINUOUS,
+        all_tests_passed ? BITResult::PASS : BITResult::FAIL);
+
     // Update last periodic test time
-    last_periodic_test_ = record.end_time;
+    {
+        std::lock_guard<std::mutex> lock(scheduler_mutex_);
+        last_periodic_test_ = record.end_time;
+    }
     
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, 
                 "Periodic tests completed in " + std::to_string(record.execution_duration_ms) + 
@@ -298,6 +445,7 @@ BITResult BITScheduler::executePeriodicTests() {
 }
 
 BITResult BITScheduler::executeMaintenanceTests(const std::string& component_name) {
+    std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, 
                 "Executing maintenance-initiated tests" + 
                 (component_name.empty() ? "" : " for component: " + component_name));
@@ -341,13 +489,9 @@ BITResult BITScheduler::executeMaintenanceTests(const std::string& component_nam
     
     recordBITExecution(record);
     
-    // Update statistics
-    auto& stats = bit_statistics_[BITScheduleType::INITIATED_MAINTENANCE];
-    if (all_tests_passed) {
-        stats.first++; // pass_count
-    } else {
-        stats.second++; // fail_count
-    }
+    updateBITStatistics(
+        BITScheduleType::INITIATED_MAINTENANCE,
+        all_tests_passed ? BITResult::PASS : BITResult::FAIL);
     
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, 
                 "Maintenance tests completed in " + std::to_string(record.execution_duration_ms) + 
@@ -357,6 +501,7 @@ BITResult BITScheduler::executeMaintenanceTests(const std::string& component_nam
 }
 
 BITResult BITScheduler::executeFaultTriggeredTests(const std::string& fault_component) {
+    std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, 
                 "Executing fault-triggered tests for component: " + fault_component);
     
@@ -399,13 +544,9 @@ BITResult BITScheduler::executeFaultTriggeredTests(const std::string& fault_comp
     
     recordBITExecution(record);
     
-    // Update statistics
-    auto& stats = bit_statistics_[BITScheduleType::FAULT_TRIGGERED];
-    if (all_tests_passed) {
-        stats.first++; // pass_count
-    } else {
-        stats.second++; // fail_count
-    }
+    updateBITStatistics(
+        BITScheduleType::FAULT_TRIGGERED,
+        all_tests_passed ? BITResult::PASS : BITResult::FAIL);
     
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, 
                 "Fault-triggered tests completed in " + std::to_string(record.execution_duration_ms) + 
@@ -415,6 +556,11 @@ BITResult BITScheduler::executeFaultTriggeredTests(const std::string& fault_comp
 }
 
 StatusCode BITScheduler::configureBITSchedule(const BITScheduleConfig& config) {
+    if (config.type == BITScheduleType::PERIODIC_CONTINUOUS &&
+        config.enabled && config.interval.count() <= 0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
     std::lock_guard<std::mutex> lock(scheduler_mutex_);
     
     schedule_configs_[config.type] = config;
@@ -423,7 +569,8 @@ StatusCode BITScheduler::configureBITSchedule(const BITScheduleConfig& config) {
                 "BIT schedule configured for " + bitScheduleTypeToString(config.type) + 
                 ": enabled=" + (config.enabled ? "true" : "false") + 
                 ", interval=" + std::to_string(config.interval.count()) + "ms");
-    
+
+    scheduler_condition_.notify_all();
     return StatusCode::OK;
 }
 
@@ -432,12 +579,18 @@ StatusCode BITScheduler::enableBITTest(BITScheduleType type, bool enabled) {
     
     auto it = schedule_configs_.find(type);
     if (it != schedule_configs_.end()) {
+        if (enabled && type == BITScheduleType::PERIODIC_CONTINUOUS &&
+            it->second.interval.count() <= 0) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+
         it->second.enabled = enabled;
         
         AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, 
                     "BIT test " + bitScheduleTypeToString(type) + 
                     (enabled ? " enabled" : " disabled"));
         
+        scheduler_condition_.notify_all();
         return StatusCode::OK;
     }
     
@@ -488,23 +641,30 @@ void BITScheduler::schedulerThread() {
     
     while (running_) {
         try {
-            // Check if periodic tests should be executed
             if (shouldRunPeriodicTests()) {
-                auto config = getScheduleConfig(BITScheduleType::PERIODIC_CONTINUOUS);
-                if (config.enabled) {
-                    executePeriodicTests();
-                }
+                executeScheduledPeriodicTests();
+                continue;
             }
-            
-            // Sleep for the scheduler cycle time
-            std::this_thread::sleep_for(SCHEDULER_CYCLE_TIME);
+
+            const auto wait_time = getSchedulerWaitTime();
+            std::unique_lock<std::mutex> lock(scheduler_mutex_);
+            scheduler_condition_.wait_for(
+                lock,
+                wait_time,
+                [this]() {
+                    return !running_.load();
+                });
             
         } catch (const std::exception& e) {
             AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE, 
                          "Exception in BIT scheduler thread: " + std::string(e.what()));
-            
-            // Continue running even if there's an exception
-            std::this_thread::sleep_for(SCHEDULER_CYCLE_TIME);
+            std::unique_lock<std::mutex> lock(scheduler_mutex_);
+            scheduler_condition_.wait_for(
+                lock,
+                SCHEDULER_CYCLE_TIME,
+                [this]() {
+                    return !running_.load();
+                });
         }
     }
     
@@ -512,15 +672,38 @@ void BITScheduler::schedulerThread() {
 }
 
 bool BITScheduler::shouldRunPeriodicTests() const {
-    auto config = getScheduleConfig(BITScheduleType::PERIODIC_CONTINUOUS);
-    if (!config.enabled) {
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
+    const auto config_it = schedule_configs_.find(BITScheduleType::PERIODIC_CONTINUOUS);
+    if (config_it == schedule_configs_.end() || !config_it->second.enabled ||
+        config_it->second.interval.count() <= 0) {
         return false;
     }
     
     auto now = std::chrono::steady_clock::now();
     auto time_since_last = now - last_periodic_test_;
     
-    return time_since_last >= config.interval;
+    return time_since_last >= config_it->second.interval;
+}
+
+std::chrono::milliseconds BITScheduler::getSchedulerWaitTime() const {
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
+    const auto config_it = schedule_configs_.find(BITScheduleType::PERIODIC_CONTINUOUS);
+    if (config_it == schedule_configs_.end() || !config_it->second.enabled ||
+        config_it->second.interval.count() <= 0) {
+        return SCHEDULER_CYCLE_TIME;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto next_execution = last_periodic_test_ + config_it->second.interval;
+    if (next_execution <= now) {
+        return std::chrono::milliseconds(0);
+    }
+
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(next_execution - now);
+    if (remaining.count() <= 0) {
+        remaining = std::chrono::milliseconds(1);
+    }
+    return std::min(remaining, SCHEDULER_CYCLE_TIME);
 }
 
 BITResult BITScheduler::executeSensorBIT(std::shared_ptr<SensorInterface> sensor_interface, BITScheduleType test_type) {
@@ -594,7 +777,18 @@ void BITScheduler::recordBITExecution(const BITExecutionRecord& record) {
                      record.component_name + "_" + bitScheduleTypeToString(record.test_type) + "_result");
 }
 
+void BITScheduler::updateBITStatistics(BITScheduleType type, BITResult result) {
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
+    auto& statistics = bit_statistics_[type];
+    if (result == BITResult::PASS) {
+        statistics.first++;
+    } else {
+        statistics.second++;
+    }
+}
+
 BITScheduler::BITScheduleConfig BITScheduler::getScheduleConfig(BITScheduleType type) const {
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
     auto it = schedule_configs_.find(type);
     if (it != schedule_configs_.end()) {
         return it->second;

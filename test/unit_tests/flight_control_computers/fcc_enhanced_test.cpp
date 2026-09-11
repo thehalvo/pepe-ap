@@ -181,6 +181,50 @@ TEST_F(FCCEnhancedTest, BITIntegration) {
     BITScheduler::getInstance().stop();
 }
 
+TEST_F(FCCEnhancedTest, FCCStartsContinuousBITScheduler) {
+    auto& scheduler = BITScheduler::getInstance();
+    const auto continuous_config = BITScheduler::BITScheduleConfig(
+        BITScheduler::BITScheduleType::PERIODIC_CONTINUOUS,
+        milliseconds(20),
+        true,
+        3,
+        "FCC continuous schedule test");
+    const auto default_config = BITScheduler::BITScheduleConfig(
+        BITScheduler::BITScheduleType::PERIODIC_CONTINUOUS,
+        milliseconds(30000),
+        true,
+        3,
+        "Periodic Continuous Test");
+
+    ASSERT_EQ(scheduler.configureBITSchedule(continuous_config), StatusCode::OK);
+    const std::size_t initial_history_size = scheduler.getBITHistory(0).size();
+
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    ASSERT_TRUE(scheduler.isRunning());
+
+    bool periodic_execution_observed = false;
+    const auto deadline = steady_clock::now() + milliseconds(500);
+    while (steady_clock::now() < deadline) {
+        const auto history = scheduler.getBITHistory(0);
+        std::size_t periodic_count = 0;
+        for (const auto& record : history) {
+            if (record.test_type == BITScheduler::BITScheduleType::PERIODIC_CONTINUOUS) {
+                ++periodic_count;
+            }
+        }
+        if (history.size() >= initial_history_size + 2 && periodic_count >= 2) {
+            periodic_execution_observed = true;
+            break;
+        }
+        std::this_thread::sleep_for(milliseconds(5));
+    }
+
+    EXPECT_TRUE(periodic_execution_observed);
+    EXPECT_EQ(fcc_->stop(), StatusCode::OK);
+    EXPECT_FALSE(scheduler.isRunning());
+    EXPECT_EQ(scheduler.configureBITSchedule(default_config), StatusCode::OK);
+}
+
 // Test 4: End-to-End Loop Delay Validation
 TEST_F(FCCEnhancedTest, LoopDelayValidation) {
     // Start FCC

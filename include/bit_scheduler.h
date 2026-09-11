@@ -4,9 +4,12 @@
 #include "ap_types.h"
 #include "sensor_interface.h"
 #include "flight_control_computer.h"
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 #include <map>
@@ -99,6 +102,12 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode stop();
+
+    StatusCode startForFlightControlComputer(FlightControlComputer* fcc);
+
+    StatusCode stopForFlightControlComputer(FlightControlComputer* fcc);
+
+    bool isRunning() const;
     
     /**
      * @brief Register a sensor interface for BIT testing
@@ -181,12 +190,18 @@ private:
      * @brief Main BIT scheduler thread function
      */
     void schedulerThread();
+
+    BITResult executeScheduledPeriodicTests();
+
+    BITResult executePeriodicTestsInternal(bool active_only);
     
     /**
      * @brief Check if it's time to run periodic tests
      * @return True if periodic tests should be executed
      */
     bool shouldRunPeriodicTests() const;
+
+    std::chrono::milliseconds getSchedulerWaitTime() const;
     
     /**
      * @brief Execute BIT test for sensor interface
@@ -209,6 +224,8 @@ private:
      * @param record Execution record to store
      */
     void recordBITExecution(const BITExecutionRecord& record);
+
+    void updateBITStatistics(BITScheduleType type, BITResult result);
     
     /**
      * @brief Get schedule configuration for test type
@@ -239,6 +256,10 @@ private:
     // Thread management
     std::unique_ptr<std::thread> scheduler_thread_;
     mutable std::mutex scheduler_mutex_;
+    std::condition_variable scheduler_condition_;
+    std::recursive_mutex execution_mutex_;
+    bool explicit_start_{false};
+    std::set<FlightControlComputer*> active_flight_control_computers_;
     
     // Configuration constants
     static constexpr std::chrono::milliseconds DEFAULT_PERIODIC_INTERVAL{30000}; // 30 seconds

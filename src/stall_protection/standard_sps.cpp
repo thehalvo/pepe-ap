@@ -2400,9 +2400,11 @@ bool StandardSPS::detectNuisanceConditions(const AircraftState& state) {
     // Check multiple indicators of potential nuisance activation
     bool nuisance_indicators = false;
     bool strong_nuisance = false;
+    const double current_aoa_margin = calculateAoAMargin(state);
     
     // 1. Rapid AoA oscillations
-    if (std::abs(nuisance_prevention_.filtered_aoa_rate) > NUISANCE_AOA_RATE_THRESHOLD) {
+    if (std::abs(nuisance_prevention_.filtered_aoa_rate) > NUISANCE_AOA_RATE_THRESHOLD &&
+        current_aoa_margin > warning_margin_) {
         nuisance_indicators = true;
     }
     
@@ -2418,7 +2420,7 @@ bool StandardSPS::detectNuisanceConditions(const AircraftState& state) {
     double time_since_last = std::chrono::duration<double>(
         current_time - nuisance_prevention_.last_activation_time).count();
 
-    const bool candidate_warning = calculateAoAMargin(state) < warning_margin_;
+    const bool candidate_warning = current_aoa_margin < warning_margin_;
     if (time_since_last >= 5.0) {
         nuisance_prevention_.rapid_activation_count = 0;
     }

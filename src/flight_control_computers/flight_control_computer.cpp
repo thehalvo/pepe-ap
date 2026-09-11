@@ -28,6 +28,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -144,10 +145,7 @@ FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config
 FlightControlComputer::~FlightControlComputer() {
     disconnectARINC653HealthMonitor();
 
-    // Ensure control loop is stopped before destruction
-    if (running_) {
-        stop();
-    }
+    stop();
     BITScheduler::getInstance().unregisterFlightControlComputer(this);
 }
 
@@ -267,9 +265,19 @@ StatusCode FlightControlComputer::initialize() {
 
     // Initialize BIT scheduler
     auto& bit_scheduler = BITScheduler::getInstance();
-    bit_scheduler.initialize();
-    bit_scheduler.registerFlightControlComputer(
+    status = bit_scheduler.initialize();
+    if (status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to initialize BIT scheduler");
+        return status;
+    }
+    status = bit_scheduler.registerFlightControlComputer(
         std::shared_ptr<FlightControlComputer>(this, [](FlightControlComputer*){}));
+    if (status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to register FCC with BIT scheduler");
+        return status;
+    }
     
     // Initialize certification manager
     status = certification_manager_->initialize();
@@ -384,7 +392,13 @@ StatusCode FlightControlComputer::start() {
     AP_REQUIREMENT_TRACE("DR-FCC-05", "Enable runtime memory protection enforcement");
 
     if (running_) {
-        return StatusCode::OK; // Already running
+        const StatusCode scheduler_status =
+            BITScheduler::getInstance().startForFlightControlComputer(this);
+        if (scheduler_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC BIT scheduler could not be started while FCC was running");
+        }
+        return scheduler_status;
     }
 
     const BITResult startup_bit_result = executeBuiltInTests();
@@ -432,9 +446,25 @@ StatusCode FlightControlComputer::start() {
     }
 
     running_ = true;
-    cpu_utilization_measurement_valid_ = false;
-    processor_utilization_meter_.reset();
-    control_thread_ = std::make_unique<std::thread>(&FlightControlComputer::controlLoop, this);
+    try {
+        cpu_utilization_measurement_valid_ = false;
+        processor_utilization_meter_.reset();
+        control_thread_ = std::make_unique<std::thread>(&FlightControlComputer::controlLoop, this);
+    } catch (const std::exception& exception) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Unable to create FCC control thread: " + std::string(exception.what()));
+        stop();
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
+
+    const StatusCode scheduler_status =
+        BITScheduler::getInstance().startForFlightControlComputer(this);
+    if (scheduler_status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC BIT scheduler could not be started");
+        stop();
+        return scheduler_status;
+    }
 
     return StatusCode::OK;
 }
@@ -442,6 +472,7 @@ StatusCode FlightControlComputer::start() {
 // Stop the FCC control loop
 StatusCode FlightControlComputer::stop() {
     if (!running_) {
+        BITScheduler::getInstance().stopForFlightControlComputer(this);
         return StatusCode::OK; // Already stopped
     }
 
@@ -476,7 +507,14 @@ StatusCode FlightControlComputer::stop() {
         }
     }
 
-    return StatusCode::OK;
+    const StatusCode scheduler_status =
+        BITScheduler::getInstance().stopForFlightControlComputer(this);
+    if (scheduler_status != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "FCC BIT scheduler could not be stopped");
+    }
+
+    return scheduler_status;
 }
 
 // Set watchdog monitor for control loop monitoring [SR-FCC-08]
