@@ -28,17 +28,32 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cctype>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <utility>
 
 #if defined(__APPLE__)
+#include <mach/mach.h>
 #include <pthread.h>
 #include <sys/qos.h>
+#include <sys/sysctl.h>
+#endif
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
+#if defined(__linux__)
+#include <sys/sysinfo.h>
 #endif
 
 namespace ap {
@@ -63,6 +78,157 @@ static constexpr double HEADING_ERROR_FILTER_ALPHA = 0.5;
 static constexpr Milliseconds APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS = 500.0;
 static constexpr double PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE = 0.1;
 static constexpr double PILOT_INPUT_NOMINAL_CYCLE_SECONDS = 0.02;
+
+namespace {
+
+std::optional<double> readProcessMemoryUsagePercent() {
+    uint64_t resident_bytes = 0;
+    uint64_t total_bytes = 0;
+
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t task_info_data{};
+    mach_msg_type_number_t task_info_count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(),
+                  MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&task_info_data),
+                  &task_info_count) == KERN_SUCCESS) {
+        resident_bytes = static_cast<uint64_t>(task_info_data.resident_size);
+    }
+
+    size_t total_size = sizeof(total_bytes);
+    if (sysctlbyname("hw.memsize", &total_bytes, &total_size, nullptr, 0) != 0) {
+        total_bytes = 0;
+    }
+#elif defined(__linux__)
+    std::ifstream statm("/proc/self/statm");
+    uint64_t total_pages = 0;
+    uint64_t resident_pages = 0;
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (statm.good() && (statm >> total_pages >> resident_pages) && page_size > 0) {
+        resident_bytes = resident_pages * static_cast<uint64_t>(page_size);
+    }
+
+    struct sysinfo memory_info{};
+    if (sysinfo(&memory_info) == 0) {
+        total_bytes = static_cast<uint64_t>(memory_info.totalram) *
+                      static_cast<uint64_t>(memory_info.mem_unit);
+    }
+#endif
+
+#if defined(__unix__) || defined(__APPLE__)
+    if (resident_bytes == 0) {
+        struct rusage usage{};
+        if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#if defined(__APPLE__)
+            resident_bytes = static_cast<uint64_t>(usage.ru_maxrss);
+#else
+            resident_bytes = static_cast<uint64_t>(usage.ru_maxrss) * 1024ULL;
+#endif
+        }
+    }
+
+    if (total_bytes == 0) {
+        const long page_size = sysconf(_SC_PAGESIZE);
+        const long page_count = sysconf(_SC_PHYS_PAGES);
+        if (page_size > 0 && page_count > 0) {
+            total_bytes = static_cast<uint64_t>(page_size) *
+                          static_cast<uint64_t>(page_count);
+        }
+    }
+#endif
+
+    if (resident_bytes == 0 || total_bytes == 0) {
+        return std::nullopt;
+    }
+
+    const double usage_percent =
+        static_cast<double>(resident_bytes) * 100.0 /
+        static_cast<double>(total_bytes);
+    if (!std::isfinite(usage_percent) || usage_percent < 0.0 || usage_percent > 100.0) {
+        return std::nullopt;
+    }
+
+    return usage_percent;
+}
+
+#if defined(__linux__)
+std::optional<double> readLinuxCpuTemperature() {
+    std::optional<double> first_valid_temperature;
+
+    for (int index = 0; index < 32; ++index) {
+        const std::string zone_path =
+            "/sys/class/thermal/thermal_zone" + std::to_string(index);
+        std::ifstream temperature_file(zone_path + "/temp");
+        double raw_temperature = 0.0;
+        if (!(temperature_file >> raw_temperature)) {
+            continue;
+        }
+
+        const double temperature_c = raw_temperature / 1000.0;
+        if (!std::isfinite(temperature_c) || temperature_c < -80.0 ||
+            temperature_c > 200.0) {
+            continue;
+        }
+
+        if (!first_valid_temperature.has_value()) {
+            first_valid_temperature = temperature_c;
+        }
+
+        std::ifstream type_file(zone_path + "/type");
+        std::string type;
+        std::getline(type_file, type);
+        std::transform(type.begin(), type.end(), type.begin(),
+                       [](unsigned char character) {
+                           return static_cast<char>(std::tolower(character));
+                       });
+
+        if (type.find("cpu") != std::string::npos ||
+            type.find("core") != std::string::npos ||
+            type.find("package") != std::string::npos ||
+            type.find("x86") != std::string::npos) {
+            return temperature_c;
+        }
+    }
+
+    return first_valid_temperature;
+}
+#endif
+
+double nominalPowerRailVoltage(autopilot::hal::PowerSupply::PowerRail rail) {
+    using PowerRail = autopilot::hal::PowerSupply::PowerRail;
+    switch (rail) {
+        case PowerRail::MAIN_3V3:
+        case PowerRail::SENSOR_3V3:
+            return 3.3;
+        case PowerRail::MAIN_5V0:
+        case PowerRail::SENSOR_5V0:
+        case PowerRail::ANALOG_POSITIVE:
+            return 5.0;
+        case PowerRail::MAIN_12V0:
+            return 12.0;
+        case PowerRail::AVIONICS_28V:
+            return 28.0;
+        case PowerRail::ANALOG_NEGATIVE:
+            return -5.0;
+        case PowerRail::BACKUP_BATTERY:
+            return 24.0;
+    }
+
+    return 0.0;
+}
+
+bool powerRailVoltageIsValid(autopilot::hal::PowerSupply::PowerRail rail,
+                             double voltage) {
+    const double nominal = nominalPowerRailVoltage(rail);
+    if (!std::isfinite(nominal) || !std::isfinite(voltage) || nominal == 0.0) {
+        return false;
+    }
+
+    const double tolerance = std::abs(nominal) * 0.10;
+    return std::abs(voltage - nominal) <= tolerance;
+}
+
+} // namespace
 
 static bool usesFMSLateralGuidance(AutopilotMode mode) noexcept {
     switch (mode) {
@@ -198,11 +364,16 @@ StatusCode FlightControlComputer::initialize() {
     FCCTimingValidation::initialize();
     FCCTimingValidation::enableContinuousMonitoring(true);
     
-    // Initialize subcomponents
-    // In a real implementation, we would initialize all subcomponents and check their status
-    
+    // Initialize hardware interfaces before FCC self tests
+    StatusCode status = initializeHardwareInterfaces();
+    if (status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to initialize FCC hardware interfaces");
+        return status;
+    }
+
     // Initialize the redundancy manager with triplex configuration
-    StatusCode status = redundancy_manager_->initialize(3);
+    status = redundancy_manager_->initialize(3);
     if (status != StatusCode::OK) {
         AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_INITIALIZATION_FAILED, 
                     "Failed to initialize redundancy manager");
@@ -2212,44 +2383,233 @@ bool FlightControlComputer::validateCurrentSensorData() {
     return true;
 }
 
+StatusCode FlightControlComputer::initializeHardwareInterfaces() {
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
+    std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        bsp = board_support_package_;
+        platform_hal = platform_hal_;
+        power_supply_.reset();
+        temperature_monitor_.reset();
+        hardware_sensor_connectors_.clear();
+        hardware_health_ = FCCHardwareHealth{};
+        hardware_interfaces_initialized_ = false;
+    }
+
+    const auto mark_failure = [this]() {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        hardware_health_.hardware_status = HardwareStatus::CRITICAL_FAILURE;
+        hardware_interfaces_initialized_ = false;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    };
+
+    if (platform_hal) {
+        const auto platform_state = platform_hal->get_state();
+        if (platform_state == autopilot::hal::HALState::ERROR ||
+            platform_state == autopilot::hal::HALState::FAULT) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC platform HAL reports a fault during initialization");
+            return mark_failure();
+        }
+
+        if (platform_state == autopilot::hal::HALState::UNINITIALIZED ||
+            platform_state == autopilot::hal::HALState::SHUTDOWN) {
+            const auto result = platform_hal->initialize();
+            if (result != autopilot::hal::HALResult::SUCCESS &&
+                result != autopilot::hal::HALResult::ERROR_ALREADY_INITIALIZED) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                             "FCC platform HAL initialization failed");
+                return mark_failure();
+            }
+        }
+
+        if (platform_hal->perform_self_test() != autopilot::hal::HALResult::SUCCESS) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC platform HAL self test failed");
+            return mark_failure();
+        }
+    }
+
+    if (!bsp) {
+        return StatusCode::OK;
+    }
+
+    const auto bsp_result = bsp->initialize();
+    if (bsp_result != autopilot::hal::HALResult::SUCCESS &&
+        bsp_result != autopilot::hal::HALResult::ERROR_ALREADY_INITIALIZED) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC board support package initialization failed");
+        return mark_failure();
+    }
+
+    const auto configuration = bsp->get_configuration();
+    auto power_supply = bsp->get_power_supply();
+    auto temperature_monitor = bsp->get_temperature_monitor();
+    if (power_supply == nullptr || temperature_monitor == nullptr ||
+        configuration.sensor_connectors.empty() ||
+        configuration.available_power_rails.empty() ||
+        configuration.thermal_zones.empty()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC board support package configuration is incomplete");
+        return mark_failure();
+    }
+
+    std::vector<std::shared_ptr<autopilot::hal::SensorConnector>> connectors;
+    connectors.reserve(configuration.sensor_connectors.size());
+    for (const auto& connector_config : configuration.sensor_connectors) {
+        auto connector = bsp->get_sensor_connector(connector_config.channel_id);
+        if (connector == nullptr ||
+            connector->configure(connector_config) !=
+                autopilot::hal::HALResult::SUCCESS ||
+            connector->enable() != autopilot::hal::HALResult::SUCCESS) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC sensor connector initialization failed");
+            return mark_failure();
+        }
+
+        connectors.push_back(std::move(connector));
+
+        if (connector_config.redundant_channel &&
+            bsp->configure_redundancy(connector_config.channel_id,
+                                       connector_config.partner_channel_id) !=
+                autopilot::hal::HALResult::SUCCESS) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC sensor connector redundancy configuration failed");
+            return mark_failure();
+        }
+    }
+
+    for (const auto rail : configuration.available_power_rails) {
+        if (power_supply->enable_rail(rail) !=
+            autopilot::hal::HALResult::SUCCESS) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC power rail initialization failed");
+            return mark_failure();
+        }
+    }
+
+    for (const auto zone : configuration.thermal_zones) {
+        if (temperature_monitor->set_temperature_limits(zone, 80.0f, 85.0f) !=
+                autopilot::hal::HALResult::SUCCESS ||
+            temperature_monitor->enable_zone_monitoring(zone) !=
+                autopilot::hal::HALResult::SUCCESS) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC thermal monitor initialization failed");
+            return mark_failure();
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        power_supply_ = std::move(power_supply);
+        temperature_monitor_ = std::move(temperature_monitor);
+        hardware_sensor_connectors_ = std::move(connectors);
+    }
+
+    if (bsp->perform_power_on_self_test() !=
+        autopilot::hal::HALResult::SUCCESS) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC board power on self test failed");
+        return mark_failure();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        hardware_health_.board_test_passed = true;
+        hardware_interfaces_initialized_ = true;
+    }
+
+    return StatusCode::OK;
+}
+
+FCCHardwareHealth FlightControlComputer::getHardwareHealth() {
+    checkHardwareStatus();
+    std::lock_guard<std::mutex> lock(hardware_mutex_);
+    return hardware_health_;
+}
+
 // Check hardware status
 HardwareStatus FlightControlComputer::checkHardwareStatus() {
-    // Check various hardware components
-    
-    // 1. Check memory usage
-    double memory_usage = getMemoryUsage();
-    const double MAX_MEMORY_USAGE = 85.0; // 85% threshold
-    if (memory_usage > MAX_MEMORY_USAGE) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
-                       "Memory usage high: " + std::to_string(memory_usage) + "%");
-        return HardwareStatus::DEGRADED;
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
+    std::shared_ptr<autopilot::hal::TemperatureMonitor> temperature_monitor;
+    bool interfaces_initialized = false;
+    FCCHardwareHealth snapshot;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        bsp = board_support_package_;
+        temperature_monitor = temperature_monitor_;
+        interfaces_initialized = hardware_interfaces_initialized_;
+        snapshot = hardware_health_;
     }
-    
-    // 2. Check processor temperature (simulated)
-    double cpu_temp = getCpuTemperature();
-    const double MAX_CPU_TEMP = 85.0; // 85°C threshold
-    if (cpu_temp > MAX_CPU_TEMP) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
-                       "CPU temperature high: " + std::to_string(cpu_temp) + "°C");
-        return HardwareStatus::OVERHEATING;
+
+    const double memory_usage = getMemoryUsage();
+    const bool memory_valid = std::isfinite(memory_usage) &&
+        memory_usage >= 0.0 && memory_usage <= 100.0;
+    snapshot.memory_measurement_valid = memory_valid;
+    if (memory_valid) {
+        snapshot.memory_usage_percent = memory_usage;
     }
-    
-    // 3. Check power supply status
-    PowerStatus power_status = getPowerStatus();
-    if (power_status != PowerStatus::NORMAL) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
-                       "Power supply status abnormal: " + powerStatusToString(power_status));
-        return HardwareStatus::POWER_ISSUE;
+
+    bool temperature_valid = false;
+    bool thermal_fault = false;
+    double cpu_temperature = std::numeric_limits<double>::quiet_NaN();
+    if (bsp && temperature_monitor && interfaces_initialized) {
+        const auto thermal_status = temperature_monitor->get_zone_temperature(
+            autopilot::hal::TemperatureMonitor::ThermalZone::CPU_CORE);
+        cpu_temperature = thermal_status.temperature_c;
+        temperature_valid = std::isfinite(cpu_temperature) &&
+            cpu_temperature >= -80.0 && cpu_temperature <= 200.0;
+        thermal_fault = thermal_status.overtemperature_fault;
     }
-    
-    // 4. Check communication interfaces
-    bool comm_healthy = checkCommunicationInterfaces();
-    if (!comm_healthy) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Communication interface issues detected");
-        return HardwareStatus::COMMUNICATION_FAULT;
+    snapshot.temperature_measurement_valid = temperature_valid;
+    if (temperature_valid) {
+        snapshot.cpu_temperature_c = cpu_temperature;
     }
-    
-    return HardwareStatus::NORMAL;
+
+    const PowerStatus power_status = getPowerStatus();
+    const bool power_valid = bsp && interfaces_initialized;
+    snapshot.power_status = power_status;
+    snapshot.power_measurement_valid = power_valid;
+    const bool communication_healthy = checkCommunicationInterfaces();
+    snapshot.communication_measurement_valid = bsp && interfaces_initialized;
+
+    const bool memory_failure = bsp && !memory_valid;
+    const bool memory_high = memory_valid && memory_usage > 85.0;
+    const bool temperature_failure = bsp && !temperature_valid;
+    const bool overheating = temperature_valid &&
+        (thermal_fault || cpu_temperature > 85.0);
+    const bool power_failure = bsp && power_status == PowerStatus::FAILURE;
+    const bool power_issue = bsp && power_status != PowerStatus::NORMAL;
+    const bool communication_failure = bsp && !communication_healthy;
+
+    HardwareStatus status = HardwareStatus::NORMAL;
+    if (memory_failure || temperature_failure) {
+        status = HardwareStatus::CRITICAL_FAILURE;
+    } else if (overheating) {
+        status = HardwareStatus::OVERHEATING;
+    } else if (power_failure) {
+        status = HardwareStatus::CRITICAL_FAILURE;
+    } else if (power_issue) {
+        status = HardwareStatus::POWER_ISSUE;
+    } else if (communication_failure) {
+        status = HardwareStatus::COMMUNICATION_FAULT;
+    } else if (memory_high) {
+        status = HardwareStatus::DEGRADED;
+    }
+
+    if (status != HardwareStatus::NORMAL) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "FCC hardware health status is " +
+                           hardwareStatusToString(status));
+    }
+
+    snapshot.hardware_status = status;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        hardware_health_ = snapshot;
+    }
+    return status;
 }
 
 // Execute built-in tests for FCC components with BIT scheduler integration
@@ -2266,21 +2626,45 @@ BITResult FlightControlComputer::executeBuiltInTests() {
     // Also run local BIT tests
     auto bit_start = std::chrono::steady_clock::now();
     bool all_tests_passed = true;
-    
+
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        bsp = board_support_package_;
+    }
+
+    bool board_test_passed = false;
+    if (bsp) {
+        board_test_passed = bsp->perform_continuous_built_in_test() ==
+            autopilot::hal::HALResult::SUCCESS;
+        if (!board_test_passed) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC board continuous built in test failed");
+            all_tests_passed = false;
+        }
+    }
+
+    bool memory_test_passed = false;
+    bool processor_test_passed = false;
+    bool io_test_passed = false;
+
     // 1. Memory test
-    if (!executeMemoryTest()) {
+    memory_test_passed = executeMemoryTest();
+    if (!memory_test_passed) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Memory BIT failed");
         all_tests_passed = false;
     }
     
     // 2. Processor test
-    if (!executeProcessorTest()) {
+    processor_test_passed = executeProcessorTest();
+    if (!processor_test_passed) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Processor BIT failed");
         all_tests_passed = false;
     }
     
     // 3. I/O interface test
-    if (!executeIOTest()) {
+    io_test_passed = executeIOTest();
+    if (!io_test_passed) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "I/O interface BIT failed");
         all_tests_passed = false;
     }
@@ -2321,6 +2705,20 @@ BITResult FlightControlComputer::executeBuiltInTests() {
     // 7. Redundancy system test
     if (!redundancy_manager_->runBuiltInTest()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Redundancy system BIT failed");
+        all_tests_passed = false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        hardware_health_.memory_test_passed = memory_test_passed;
+        hardware_health_.processor_test_passed = processor_test_passed;
+        hardware_health_.io_test_passed = io_test_passed;
+        hardware_health_.board_test_passed = board_test_passed;
+    }
+
+    if (checkHardwareStatus() != HardwareStatus::NORMAL) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC hardware health check failed during built in test");
         all_tests_passed = false;
     }
 
@@ -2387,46 +2785,191 @@ bool FlightControlComputer::checkSubcomponentHealth() {
 // Helper methods for hardware monitoring
 
 double FlightControlComputer::getMemoryUsage() {
-    // In a real implementation, this would query actual memory usage
-    // For simulation, return a value based on CPU utilization
-    return cpu_utilization_ * 0.8; // Approximate correlation
+    const auto usage = readProcessMemoryUsagePercent();
+    return usage.value_or(std::numeric_limits<double>::quiet_NaN());
 }
 
 double FlightControlComputer::getCpuTemperature() {
-    // In a real implementation, this would read from temperature sensors
-    // For simulation, return a value based on CPU utilization
-    return 50.0 + (cpu_utilization_ * 0.5); // Base temp + utilization factor
+    std::shared_ptr<autopilot::hal::TemperatureMonitor> temperature_monitor;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        temperature_monitor = temperature_monitor_;
+    }
+
+    if (temperature_monitor) {
+        const auto status = temperature_monitor->get_zone_temperature(
+            autopilot::hal::TemperatureMonitor::ThermalZone::CPU_CORE);
+        return std::isfinite(status.temperature_c)
+            ? static_cast<double>(status.temperature_c)
+            : std::numeric_limits<double>::quiet_NaN();
+    }
+
+#if defined(__linux__)
+    const auto temperature = readLinuxCpuTemperature();
+    return temperature.value_or(std::numeric_limits<double>::quiet_NaN());
+#else
+    return std::numeric_limits<double>::quiet_NaN();
+#endif
 }
 
 PowerStatus FlightControlComputer::getPowerStatus() {
-    // In a real implementation, this would check power supply voltages, currents
-    // For simulation, assume normal operation
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
+    std::shared_ptr<autopilot::hal::PowerSupply> power_supply;
+    std::vector<autopilot::hal::PowerSupply::PowerRail> rails;
+    bool interfaces_initialized = false;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        bsp = board_support_package_;
+        power_supply = power_supply_;
+        interfaces_initialized = hardware_interfaces_initialized_;
+        if (bsp) {
+            rails = bsp->get_configuration().available_power_rails;
+        }
+    }
+
+    if (!bsp) {
+        return PowerStatus::NORMAL;
+    }
+    if (!interfaces_initialized || !power_supply || rails.empty()) {
+        return PowerStatus::FAILURE;
+    }
+
+    for (const auto rail : rails) {
+        const auto status = power_supply->get_rail_status(rail);
+        if (!std::isfinite(status.voltage_v) ||
+            !std::isfinite(status.current_a) ||
+            !std::isfinite(status.temperature_c) ||
+            status.current_a < 0.0f || status.temperature_c < -80.0f ||
+            status.temperature_c > 200.0f ||
+            status.overcurrent_fault || status.overvoltage_fault ||
+            status.undervoltage_fault || status.overtemperature_fault) {
+            return PowerStatus::FAILURE;
+        }
+
+        if (!powerRailVoltageIsValid(rail, status.voltage_v)) {
+            const double nominal = nominalPowerRailVoltage(rail);
+            return std::abs(static_cast<double>(status.voltage_v)) <
+                    std::abs(nominal)
+                ? PowerStatus::LOW_VOLTAGE
+                : PowerStatus::HIGH_VOLTAGE;
+        }
+    }
+
     return PowerStatus::NORMAL;
 }
 
 bool FlightControlComputer::checkCommunicationInterfaces() {
-    // In a real implementation, this would test all communication buses
-    // For simulation, assume healthy
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
+    std::vector<std::shared_ptr<autopilot::hal::SensorConnector>> connectors;
+    bool interfaces_initialized = false;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        bsp = board_support_package_;
+        connectors = hardware_sensor_connectors_;
+        interfaces_initialized = hardware_interfaces_initialized_;
+    }
+
+    if (!bsp) {
+        return true;
+    }
+    if (!interfaces_initialized || connectors.empty()) {
+        return false;
+    }
+
+    for (const auto& connector : connectors) {
+        if (!connector || !connector->is_connected()) {
+            return false;
+        }
+
+        const auto integrity = connector->get_signal_integrity();
+        if (!integrity.connection_stable ||
+            !std::isfinite(integrity.signal_quality) ||
+            !std::isfinite(integrity.bit_error_rate) ||
+            integrity.signal_quality < 0.8 ||
+            integrity.bit_error_rate > 1.0e-6 ||
+            integrity.level == autopilot::hal::SensorConnector::SignalIntegrityLevel::POOR ||
+            integrity.level == autopilot::hal::SensorConnector::SignalIntegrityLevel::FAILED) {
+            return false;
+        }
+    }
+
     return true;
 }
 
 bool FlightControlComputer::executeMemoryTest() {
-    // In a real implementation, this would perform memory pattern tests
-    // For simulation, check memory usage
-    double memory_usage = getMemoryUsage();
-    return memory_usage < 90.0; // Pass if under 90%
+    const double memory_usage = getMemoryUsage();
+    if (!std::isfinite(memory_usage) || memory_usage < 0.0 ||
+        memory_usage > 100.0) {
+        return false;
+    }
+
+    std::array<uint32_t, 256> memory_test_buffer{};
+    volatile uint32_t* memory = memory_test_buffer.data();
+    constexpr std::array<uint32_t, 3> patterns = {
+        0x00000000U, 0xFFFFFFFFU, 0xA5A5A5A5U};
+    for (const auto pattern : patterns) {
+        for (size_t index = 0; index < memory_test_buffer.size(); ++index) {
+            memory[index] = pattern;
+        }
+        for (size_t index = 0; index < memory_test_buffer.size(); ++index) {
+            if (memory[index] != pattern) {
+                return false;
+            }
+        }
+    }
+
+    return memory_usage <= 90.0;
 }
 
 bool FlightControlComputer::executeProcessorTest() {
-    // In a real implementation, this would perform processor self-tests
-    // For simulation, check CPU utilization
-    return cpu_utilization_ < 80.0; // Pass if under 80%
+    std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        platform_hal = platform_hal_;
+    }
+
+    if (platform_hal &&
+        platform_hal->perform_self_test() != autopilot::hal::HALResult::SUCCESS) {
+        return false;
+    }
+
+    volatile double accumulator = 0.0;
+    for (uint32_t index = 1; index <= 2048; ++index) {
+        accumulator += std::sqrt(static_cast<double>(index));
+    }
+    if (!std::isfinite(accumulator) || accumulator <= 0.0) {
+        return false;
+    }
+
+    const double utilization = cpu_utilization_.load();
+    return std::isfinite(utilization) && utilization >= 0.0 &&
+           utilization <= CPU_UTILIZATION_THRESHOLD;
 }
 
 bool FlightControlComputer::executeIOTest() {
-    // In a real implementation, this would test I/O interfaces
-    // For simulation, assume pass
-    return true;
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
+    std::vector<std::shared_ptr<autopilot::hal::SensorConnector>> connectors;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        bsp = board_support_package_;
+        connectors = hardware_sensor_connectors_;
+    }
+
+    if (bsp) {
+        if (connectors.empty()) {
+            return false;
+        }
+        for (const auto& connector : connectors) {
+            if (!connector || connector->perform_loopback_test() !=
+                autopilot::hal::HALResult::SUCCESS) {
+                return false;
+            }
+        }
+    }
+
+    return control_surface_actuator_manager_ &&
+           control_surface_actuator_manager_->getConfiguredActuatorCount() > 0 &&
+           control_surface_actuator_manager_->areAllActuatorsHealthy();
 }
 
 bool FlightControlComputer::executeControlLawIntegrityTest() {
@@ -3690,6 +4233,29 @@ void FlightControlComputer::setPlatformHAL(
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                     "DR-FCC-05: Platform HAL configured for FCC");
     }
+}
+
+void FlightControlComputer::setBoardSupportPackage(
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp) {
+    if (running_.load()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC board support package cannot change while running");
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(hardware_mutex_);
+    board_support_package_ = std::move(bsp);
+    power_supply_.reset();
+    temperature_monitor_.reset();
+    hardware_sensor_connectors_.clear();
+    hardware_health_ = FCCHardwareHealth{};
+    hardware_interfaces_initialized_ = false;
+}
+
+std::shared_ptr<autopilot::hal::BoardSupportPackage>
+FlightControlComputer::getBoardSupportPackage() const {
+    std::lock_guard<std::mutex> lock(hardware_mutex_);
+    return board_support_package_;
 }
 
 // Get memory protection controller

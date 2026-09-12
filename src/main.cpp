@@ -24,6 +24,7 @@
 #include "visualization.h"
 #include "error_management.h"
 #include "logger.h"
+#include "hal/board_support_package.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -154,6 +155,16 @@ int main(int argc, char** argv) {
 
     // Create flight control computer (50Hz nominal update rate)
     auto fcc = std::make_shared<FlightControlComputer>(aircraft_config, 50.0);
+    auto fcc_bsp = autopilot::hal::BSPFactory::create_bsp(
+        autopilot::hal::BoardType::SIMULATION_BOARD);
+    if (!fcc_bsp) {
+        std::cerr << "Failed to create FCC board support package" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to create FCC board support package");
+        return 1;
+    }
+    fcc->setBoardSupportPackage(
+        std::shared_ptr<autopilot::hal::BoardSupportPackage>(std::move(fcc_bsp)));
 
     auto afdm_fcc_command_interface =
         std::make_shared<AFDMFCCCommandInterface>();

@@ -76,6 +76,8 @@ struct FCCHardwareConfig {
     std::string network_interface_id;
     std::string io_board_id;
     AircraftConfiguration aircraft_configuration;
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> board_support_package;
+    std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal;
 };
 
 /**

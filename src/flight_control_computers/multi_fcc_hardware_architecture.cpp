@@ -2,12 +2,15 @@
 #include "physical_channel_separation.h"
 #include "timing_certification_evidence.h"
 #include "sensor_redundancy.h"
+#include "logger.h"
 #include <iostream>
 #include <sstream>
 #include <algorithm>
 #include <numeric>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <limits>
 #include <set>
 
 namespace ap {
@@ -361,6 +364,13 @@ FCCHardwareInstance::FCCHardwareInstance(const FCCHardwareConfig& config, Hertz 
             .timeout_ms = 50.0
         }
     );
+
+    if (config_.board_support_package) {
+        fcc_->setBoardSupportPackage(config_.board_support_package);
+    }
+    if (config_.platform_hal) {
+        fcc_->setPlatformHAL(config_.platform_hal);
+    }
 }
 
 FCCHardwareInstance::~FCCHardwareInstance() {
@@ -391,11 +401,21 @@ StatusCode FCCHardwareInstance::initialize() {
         return status;
     }
     
-    // Start hardware monitoring
-    monitoring_ = true;
-    monitor_thread_ = std::make_unique<std::thread>(
-        &FCCHardwareInstance::monitorHardwareHealth, this);
     initialized_ = true;
+    monitoring_ = true;
+    try {
+        monitor_thread_ = std::make_unique<std::thread>(
+            &FCCHardwareInstance::monitorHardwareHealth, this);
+    } catch (const std::exception& exception) {
+        monitoring_ = false;
+        initialized_ = false;
+        std::cerr << "FCC hardware monitoring thread creation failed: "
+                  << exception.what() << std::endl;
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC hardware monitoring thread creation failed: " +
+                         std::string(exception.what()));
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
     
     return StatusCode::SUCCESS;
 }
@@ -460,6 +480,10 @@ BITResult FCCHardwareInstance::executeHardwareBIT() {
     std::lock_guard<std::mutex> lock(mutex_);
     
     bool all_pass = true;
+
+    if (!fcc_ || !fcc_->runBuiltInTest()) {
+        all_pass = false;
+    }
     
     // Check processor
     if (!checkProcessor()) {
@@ -567,55 +591,121 @@ void FCCHardwareInstance::reportHardwareFault() {
 }
 
 void FCCHardwareInstance::monitorHardwareHealth() {
-    while (monitoring_) {
-        // Simulate hardware monitoring
-        power_status_ = checkPowerSupply();
-        const double cycle_time = control_channel_ ?
-            control_channel_->getLastCycleTime() : 0.0;
-        processor_utilization_ = std::min(100.0, (cycle_time / 20.0) * 100.0);
-        
-        // Monitor temperature
-        monitorThermalConditions();
-        
-        // Check overall health
-        hardware_healthy_ = (hardware_status_ != HardwareStatus::CRITICAL_FAILURE) &&
-                          (power_status_ != PowerStatus::FAILURE) &&
-                          (temperature_c_ < config_.operating_temperature_c + 20.0);
+    while (monitoring_.load()) {
+        const auto hardware_health = fcc_ ? fcc_->getHardwareHealth()
+                                          : FCCHardwareHealth{};
+        const bool has_board_support = fcc_ &&
+            fcc_->getBoardSupportPackage() != nullptr;
+        const double utilization = fcc_ ? fcc_->getCpuUtilization()
+                                        : std::numeric_limits<double>::quiet_NaN();
+        const bool processor_healthy = std::isfinite(utilization) &&
+            utilization >= 0.0 && utilization <= 70.0;
+        const PowerStatus power_status = checkPowerSupply();
+        const bool io_healthy = checkIOInterfaces();
+
+        processor_utilization_ = utilization;
+        power_status_ = power_status;
+        if (hardware_health.temperature_measurement_valid) {
+            temperature_c_ = hardware_health.cpu_temperature_c;
+        } else if (has_board_support) {
+            temperature_c_ = std::numeric_limits<double>::quiet_NaN();
+        }
+
+        HardwareStatus status = hardware_health.hardware_status;
+        if (status == HardwareStatus::NORMAL && !processor_healthy) {
+            status = HardwareStatus::DEGRADED;
+        }
+        if (status == HardwareStatus::NORMAL && power_status != PowerStatus::NORMAL) {
+            status = power_status == PowerStatus::FAILURE
+                ? HardwareStatus::CRITICAL_FAILURE
+                : HardwareStatus::POWER_ISSUE;
+        }
+        if (status == HardwareStatus::NORMAL && !io_healthy) {
+            status = HardwareStatus::COMMUNICATION_FAULT;
+        }
+        hardware_status_ = status;
+
+        const bool temperature_healthy = !has_board_support ||
+            (hardware_health.temperature_measurement_valid &&
+             std::isfinite(hardware_health.cpu_temperature_c) &&
+             hardware_health.cpu_temperature_c <= config_.operating_temperature_c);
+        hardware_healthy_ = status != HardwareStatus::CRITICAL_FAILURE &&
+                          power_status != PowerStatus::FAILURE &&
+                          processor_healthy && io_healthy &&
+                          temperature_healthy && control_channel_ &&
+                          control_channel_->getStatus() != ChannelStatus::FAILED;
         
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 
 PowerStatus FCCHardwareInstance::checkPowerSupply() {
-    // Simulate power supply check
-    // In real implementation, this would interface with hardware
-    if (config_.independent_power_supply) {
+    if (!fcc_) {
+        return PowerStatus::FAILURE;
+    }
+
+    const auto health = fcc_->getHardwareHealth();
+    if (fcc_->getBoardSupportPackage() == nullptr) {
         return PowerStatus::NORMAL;
     }
-    return PowerStatus::NORMAL;
+    return health.power_measurement_valid
+        ? health.power_status
+        : PowerStatus::FAILURE;
 }
 
 bool FCCHardwareInstance::checkProcessor() {
-    // Simulate processor check
-    return processor_utilization_ < 90.0;
+    if (!fcc_) {
+        return false;
+    }
+    const double utilization = fcc_->getCpuUtilization();
+    return std::isfinite(utilization) && utilization >= 0.0 &&
+           utilization <= 70.0;
 }
 
 bool FCCHardwareInstance::checkIOInterfaces() {
-    // Simulate I/O interface check
+    if (!fcc_ || !control_channel_ ||
+        control_channel_->getStatus() == ChannelStatus::FAILED) {
+        return false;
+    }
+
+    auto actuator_manager = fcc_->getControlSurfaceActuatorManager();
+    if (!actuator_manager ||
+        actuator_manager->getConfiguredActuatorCount() == 0 ||
+        !actuator_manager->areAllActuatorsHealthy()) {
+        return false;
+    }
+
+    if (cross_channel_link_) {
+        for (const int remote_id : cross_channel_link_->getConnectedChannels()) {
+            if (!cross_channel_link_->isLinkHealthy(remote_id)) {
+                return false;
+            }
+        }
+    }
+
+    if (fcc_->getBoardSupportPackage() != nullptr) {
+        const auto health = fcc_->getHardwareHealth();
+        return health.communication_measurement_valid &&
+               health.hardware_status != HardwareStatus::COMMUNICATION_FAULT;
+    }
+
     return true;
 }
 
 void FCCHardwareInstance::monitorThermalConditions() {
-    // Simulate temperature monitoring
-    // In real implementation, this would read temperature sensors
-    double ambient = 25.0;
-    double load_factor = processor_utilization_ / 100.0;
-    temperature_c_ = ambient + (load_factor * 30.0); // Simple thermal model
-    
-    if (temperature_c_ > config_.operating_temperature_c) {
-        hardware_status_ = HardwareStatus::OVERHEATING;
-    } else {
-        hardware_status_ = HardwareStatus::NORMAL;
+    if (!fcc_) {
+        temperature_c_ = std::numeric_limits<double>::quiet_NaN();
+        hardware_status_ = HardwareStatus::CRITICAL_FAILURE;
+        return;
+    }
+
+    const auto health = fcc_->getHardwareHealth();
+    if (health.temperature_measurement_valid) {
+        temperature_c_ = health.cpu_temperature_c;
+        if (health.cpu_temperature_c > config_.operating_temperature_c ||
+            health.hardware_status == HardwareStatus::OVERHEATING) {
+            hardware_status_ = HardwareStatus::OVERHEATING;
+        }
     }
 }
 

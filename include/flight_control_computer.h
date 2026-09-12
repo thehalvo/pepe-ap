@@ -16,6 +16,7 @@
 #include "watchdog_monitor.h"
 #include "wcet_analysis_tools.h"
 #include "processor_utilization_meter.h"
+#include "hal/board_support_package.h"
 #include "hal/platform/platform_hal.h"
 #include <atomic>
 #include <chrono>
@@ -78,6 +79,24 @@ enum class BITResult {
     FAIL,
     INCONCLUSIVE,
     NOT_EXECUTED
+};
+
+/**
+ * @brief Current FCC hardware measurement and test state
+ */
+struct FCCHardwareHealth {
+    HardwareStatus hardware_status = HardwareStatus::NORMAL;
+    PowerStatus power_status = PowerStatus::NORMAL;
+    double memory_usage_percent = 0.0;
+    double cpu_temperature_c = 0.0;
+    bool memory_measurement_valid = false;
+    bool temperature_measurement_valid = false;
+    bool power_measurement_valid = false;
+    bool communication_measurement_valid = false;
+    bool memory_test_passed = false;
+    bool processor_test_passed = false;
+    bool io_test_passed = false;
+    bool board_test_passed = false;
 };
 
 /**
@@ -991,6 +1010,29 @@ public:
         std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal);
 
     /**
+     * @brief Set the board support package used by FCC hardware checks
+     * @param bsp Board support package for the FCC hardware
+     *
+     * The package must be configured before initialize is called. The FCC
+     * uses it for power, thermal, connector, watchdog, and board self tests.
+     */
+    void setBoardSupportPackage(
+        std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp);
+
+    /**
+     * @brief Get the board support package used by FCC hardware checks
+     * @return Configured board support package, or an empty pointer
+     */
+    std::shared_ptr<autopilot::hal::BoardSupportPackage>
+        getBoardSupportPackage() const;
+
+    /**
+     * @brief Sample and return current FCC hardware health
+     * @return Current measurements and test state
+     */
+    FCCHardwareHealth getHardwareHealth();
+
+    /**
      * @brief Get memory protection controller
      * @return Shared pointer to memory protection controller
      */
@@ -1330,6 +1372,8 @@ private:
      * @return true if sensor data is valid
      */
     bool validateCurrentSensorData();
+
+    StatusCode initializeHardwareInterfaces();
     
     /**
      * @brief Check hardware status of FCC components
@@ -1664,6 +1708,16 @@ private:
 
     // Platform HAL for hardware access (MPU, timers, etc.)
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal_;
+
+    // Board support package interfaces for FCC hardware monitoring
+    std::shared_ptr<autopilot::hal::BoardSupportPackage> board_support_package_;
+    std::shared_ptr<autopilot::hal::PowerSupply> power_supply_;
+    std::shared_ptr<autopilot::hal::TemperatureMonitor> temperature_monitor_;
+    std::vector<std::shared_ptr<autopilot::hal::SensorConnector>>
+        hardware_sensor_connectors_;
+    mutable std::mutex hardware_mutex_;
+    FCCHardwareHealth hardware_health_;
+    bool hardware_interfaces_initialized_{false};
 
     // SR-SIF-05: Sensor reasonableness bounds checking at FCC input
     std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
