@@ -1,6 +1,7 @@
 #include "fcc_safe_state.h"
 #include "subsystem_errors.h"
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -347,6 +348,21 @@ FCCSafeStateManager::FCCSafeStateManager()
 }
 
 StatusCode FCCSafeStateManager::initialize(const SafeStateBehavior& behavior) {
+    const auto& commands = behavior.commands;
+    if (!commands.valid ||
+        !std::isfinite(commands.elevator_deg) ||
+        !std::isfinite(commands.aileron_deg) ||
+        !std::isfinite(commands.rudder_deg) ||
+        !std::isfinite(commands.throttle_pct) ||
+        commands.throttle_pct < 0.0 || commands.throttle_pct > 100.0) {
+        reportFCCError(
+            FCCErrors::INVALID_CONFIGURATION,
+            ErrorSeverity::ERROR,
+            "Invalid safe state command configuration",
+            __FILE__, __LINE__, __func__);
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
 
     behavior_ = behavior;
@@ -722,7 +738,6 @@ void FCCSafeStateManager::transitionToPhase(SafeStatePhase new_phase, const std:
 void FCCSafeStateManager::executeStabilization() {
     // Set control surfaces to safe positions
     current_commands_ = behavior_.commands;
-    current_commands_.valid = true;
 
     // Issue control commands
     if (control_command_callback_) {

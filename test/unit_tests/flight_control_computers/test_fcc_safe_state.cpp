@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "fcc_safe_state.h"
 #include "flight_control_computer.h"
+#include "redundancy_manager.h"
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -239,6 +240,14 @@ TEST_F(FCCSafeStateMonitorTest, Reset_ClearsState) {
 TEST_F(FCCSafeStateManagerTest, Initialize_Success) {
     EXPECT_EQ(manager_->getCurrentPhase(), SafeStatePhase::NORMAL_OPERATION);
     EXPECT_FALSE(manager_->isInSafeState());
+}
+
+TEST_F(FCCSafeStateManagerTest, RejectsInvalidSafeStateCommandConfiguration) {
+    SafeStateBehavior behavior;
+    behavior.commands.throttle_pct = 101.0;
+
+    EXPECT_EQ(manager_->initialize(behavior), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(manager_->getCurrentPhase(), SafeStatePhase::NORMAL_OPERATION);
 }
 
 TEST_F(FCCSafeStateManagerTest, EnterSafeState_MultipleChannelFailure) {
@@ -840,6 +849,27 @@ TEST_F(FCCAutomaticSafeStateRecoveryTest, ChannelFailureDetection) {
     // Check entry conditions
     SafeStateEntryCondition condition = monitor->checkEntryConditions();
     EXPECT_EQ(condition, SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+}
+
+TEST_F(FCCAutomaticSafeStateRecoveryTest, DetectsFailuresByConfiguredChannelIdentity) {
+    auto* redundancy_manager = fcc_->getRedundancyManager();
+    ASSERT_NE(redundancy_manager, nullptr);
+    ASSERT_EQ(redundancy_manager->getChannelCount(), 3);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+
+    redundancy_manager->reportChannelFailure(1, "First channel failure");
+    redundancy_manager->reportChannelFailure(2, "Second channel failure");
+    ASSERT_EQ(redundancy_manager->getActiveChannelCount(), 1);
+
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(250);
+    while (!fcc_->isInSafeState() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_TRUE(fcc_->isInSafeState());
+    EXPECT_EQ(fcc_->getSafeStateEntryCondition(),
+              SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
 }
 
 // Test safe state entry condition strings for certification

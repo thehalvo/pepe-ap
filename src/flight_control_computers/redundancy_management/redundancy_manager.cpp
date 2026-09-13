@@ -534,6 +534,11 @@ int RedundancyManager::getActiveChannelCount() const {
     return count;
 }
 
+int RedundancyManager::getChannelCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<int>(channels_.size());
+}
+
 bool RedundancyManager::crossCheckCommands(
     const std::vector<ControlCommands>& commands,
     const std::vector<int>& active_channels) {

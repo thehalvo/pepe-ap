@@ -3,6 +3,7 @@
 #include "certification.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <iomanip>
 
@@ -57,6 +58,61 @@ void ControlSurfaceMixer::setAircraftConfiguration(const AircraftConfiguration& 
 AircraftConfiguration ControlSurfaceMixer::getAircraftConfiguration() const {
     std::lock_guard<std::mutex> lock(configuration_mutex_);
     return aircraft_config_;
+}
+
+ControlCommands ControlSurfaceMixer::convertSafeStateCommands(
+    const SafeStateControlCommands& commands) const {
+    ControlCommands normalized_commands;
+    if (!commands.valid ||
+        !std::isfinite(commands.elevator_deg) ||
+        !std::isfinite(commands.aileron_deg) ||
+        !std::isfinite(commands.rudder_deg) ||
+        !std::isfinite(commands.throttle_pct) ||
+        commands.throttle_pct < 0.0 || commands.throttle_pct > 100.0) {
+        return normalized_commands;
+    }
+
+    const auto get_axis_authority = [this](double ControlSurfaceConfig::*coefficient) {
+        double authority = 0.0;
+        for (const auto& [surface_type, config] : surface_configs_) {
+            (void)surface_type;
+            const double coefficient_value = config.*coefficient;
+            if (std::isfinite(coefficient_value)) {
+                authority = std::max(authority, std::abs(coefficient_value));
+            }
+        }
+        return authority;
+    };
+
+    const auto normalize_axis = [](Degrees deflection_deg,
+                                   double authority_deg,
+                                   double& normalized_value) {
+        if (std::abs(deflection_deg) <= std::numeric_limits<double>::epsilon()) {
+            normalized_value = 0.0;
+            return true;
+        }
+        if (!std::isfinite(authority_deg) || authority_deg <= 0.0) {
+            return false;
+        }
+        normalized_value = std::clamp(deflection_deg / authority_deg, -1.0, 1.0);
+        return true;
+    };
+
+    if (!normalize_axis(commands.elevator_deg,
+                        get_axis_authority(&ControlSurfaceConfig::pitch_coefficient),
+                        normalized_commands.elevator) ||
+        !normalize_axis(commands.aileron_deg,
+                        get_axis_authority(&ControlSurfaceConfig::roll_coefficient),
+                        normalized_commands.aileron) ||
+        !normalize_axis(commands.rudder_deg,
+                        get_axis_authority(&ControlSurfaceConfig::yaw_coefficient),
+                        normalized_commands.rudder)) {
+        return ControlCommands{};
+    }
+
+    normalized_commands.throttle = commands.throttle_pct / 100.0;
+    normalized_commands.valid = true;
+    return normalized_commands;
 }
 
 // Main mixing function - converts normalized commands to deflection angles

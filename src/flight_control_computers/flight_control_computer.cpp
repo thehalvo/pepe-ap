@@ -490,7 +490,7 @@ StatusCode FlightControlComputer::initialize() {
 
     // SR-FCC-05: Initialize safe state monitoring and recovery system
     safe_state_monitor_ = std::make_unique<FCCSafeStateMonitor>();
-    status = safe_state_monitor_->initialize(3);  // Match triplex redundancy configuration
+    status = safe_state_monitor_->initialize(redundancy_manager_->getChannelCount());
     if (status != StatusCode::OK) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                       "SR-FCC-05: Failed to initialize safe state monitor");
@@ -1320,11 +1320,12 @@ void FlightControlComputer::controlLoop() {
             if (in_safe_state) {
                 // Use safe state commands while allowing pilot manual override
                 SafeStateControlCommands safe_cmds = safe_state_manager_->getCurrentCommands();
-                if (safe_cmds.valid) {
-                    commands.elevator = safe_cmds.elevator_deg;
-                    commands.aileron = safe_cmds.aileron_deg;
-                    commands.rudder = safe_cmds.rudder_deg;
-                    commands.throttle = safe_cmds.throttle_pct;
+                if (safe_cmds.valid && control_surface_mixer_) {
+                    commands = control_surface_mixer_->convertSafeStateCommands(safe_cmds);
+                    if (!commands.valid) {
+                        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                                     "Safe state commands could not be converted to control units");
+                    }
 
                     // Allow pilot override during safe state per safe state behavior
                     if (safe_state_behavior_.allow_manual_override) {
@@ -1333,7 +1334,7 @@ void FlightControlComputer::controlLoop() {
                         auto pilot_input_age = duration_cast<milliseconds>(
                             now - pilot_input_state_.last_input_time).count();
 
-                        if (pilot_input_state_.inputs_valid &&
+                        if (commands.valid && pilot_input_state_.inputs_valid &&
                             pilot_input_age < static_cast<long>(cycle_time_ms_ * 2) &&
                             pilot_input_state_.override_active) {
                             // Pilot is actively overriding, use pilot inputs
@@ -5770,12 +5771,19 @@ std::string FlightControlComputer::generateSafeStateCertificationReport() const 
 }
 
 void FlightControlComputer::configureSafeStateBehavior(const SafeStateBehavior& behavior) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    safe_state_behavior_ = behavior;
-
     if (safe_state_manager_) {
-        safe_state_manager_->initialize(behavior);
+        const StatusCode status = safe_state_manager_->initialize(behavior);
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "Safe state behavior configuration is invalid");
+            return;
+        }
         initializeSafeStateCallbacks();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        safe_state_behavior_ = behavior;
     }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -6037,9 +6045,11 @@ void FlightControlComputer::updateSafeStateMonitorFromChannels() {
     }
 
     // Get channel status from redundancy manager and update safe state monitor
-    int num_channels = redundancy_manager_->getActiveChannelCount();
-    if (num_channels == 0) {
-        num_channels = 3;  // Default triplex configuration
+    const int num_channels = redundancy_manager_->getChannelCount();
+    if (num_channels <= 0) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Safe state monitor has no configured FCC channels");
+        return;
     }
 
     for (int i = 0; i < num_channels; ++i) {

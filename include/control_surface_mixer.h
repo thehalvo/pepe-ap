@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "control_surface_type.h"
+#include "fcc_safe_state.h"
 #include <memory>
 #include <map>
 #include <chrono>
@@ -143,6 +144,9 @@ public:
     ControlSurfaceDeflections mix(const ControlCommands& commands,
                                   const AircraftState& state,
                                   double dt);
+
+    ControlCommands convertSafeStateCommands(
+        const SafeStateControlCommands& commands) const;
 
     /**
      * @brief Add or update a control surface configuration

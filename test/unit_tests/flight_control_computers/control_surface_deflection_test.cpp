@@ -131,6 +131,38 @@ TEST_F(ControlSurfaceDeflectionTest, YawCommandToRudderDeflection) {
     EXPECT_LT(deflections.rudder_upper, 12.0);
 }
 
+TEST_F(ControlSurfaceDeflectionTest, SafeStateCommandsAreConvertedToNormalizedUnits) {
+    SafeStateControlCommands safe_commands;
+    safe_commands.elevator_deg = 5.0;
+    safe_commands.aileron_deg = 4.0;
+    safe_commands.rudder_deg = -5.0;
+    safe_commands.throttle_pct = 50.0;
+
+    const ControlCommands commands = mixer_->convertSafeStateCommands(safe_commands);
+
+    ASSERT_TRUE(commands.valid);
+    EXPECT_NEAR(commands.elevator, 0.2, 1e-9);
+    EXPECT_NEAR(commands.aileron, 0.2, 1e-9);
+    EXPECT_NEAR(commands.rudder, -0.2, 1e-9);
+    EXPECT_NEAR(commands.throttle, 0.5, 1e-9);
+
+    AircraftState state;
+    state.airspeed = 150.0;
+    const ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+    EXPECT_NEAR(deflections.elevator_left, 5.0, 0.1);
+    EXPECT_NEAR(deflections.aileron_left, -4.0, 0.1);
+    EXPECT_NEAR(deflections.rudder_upper, -5.0, 0.1);
+}
+
+TEST_F(ControlSurfaceDeflectionTest, SafeStateCommandsRejectInvalidThrottlePercentage) {
+    SafeStateControlCommands safe_commands;
+    safe_commands.throttle_pct = 101.0;
+
+    const ControlCommands commands = mixer_->convertSafeStateCommands(safe_commands);
+
+    EXPECT_FALSE(commands.valid);
+}
+
 /**
  * @brief Test: Verify rate limiting enforcement
  * Requirement: FCC-SURF-2.2, FCC-SURF-3.1

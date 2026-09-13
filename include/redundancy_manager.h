@@ -442,6 +442,8 @@ public:
      * @return Number of active channels
      */
     int getActiveChannelCount() const;
+
+    int getChannelCount() const;
     
     /**
      * @brief Get cross-channel disagreement statistics
