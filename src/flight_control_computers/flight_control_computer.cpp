@@ -1306,6 +1306,7 @@ void FlightControlComputer::controlLoop() {
         // Generate control commands if healthy via redundancy manager
         ControlCommands commands;
         bool failover_transient_output = false;
+        bool safe_state_active = false;
         auto control_start = steady_clock::now();
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
@@ -1316,6 +1317,7 @@ void FlightControlComputer::controlLoop() {
 
             // SR-FCC-05: Check if in safe state and use safe state commands if so
             bool in_safe_state = safe_state_manager_ && safe_state_manager_->isInSafeState();
+            safe_state_active = in_safe_state;
 
             if (in_safe_state) {
                 // Use safe state commands while allowing pilot manual override
@@ -1462,7 +1464,7 @@ void FlightControlComputer::controlLoop() {
         }
 
         // Send deflections to actuators
-        if (control_surface_actuator_manager_ && healthy_) {
+        if (control_surface_actuator_manager_ && (healthy_ || safe_state_active)) {
             int failover_count = last_physical_failover_count_;
             if (redundancy_manager_) {
                 failover_count = redundancy_manager_->getFailoverCount();

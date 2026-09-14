@@ -1,5 +1,6 @@
 #include "flight_control_computer.h"
 #include "flight_envelope_protection.h"
+#include "redundancy_manager.h"
 #include "stall_protection.h"
 #include "control_surface_actuator_manager.h"
 #include <gtest/gtest.h>
@@ -198,6 +199,45 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     ASSERT_NE(elevator_command, commands.end());
     EXPECT_GT(elevator_command->command.position, 0.0);
     EXPECT_GT(actuator->lastCommand().position, 0.0);
+}
+
+TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {
+    auto fcc = std::make_unique<FlightControlComputer>(50.0);
+    SafeStateBehavior behavior;
+    behavior.commands.elevator_deg = 5.0;
+    behavior.commands.aileron_deg = 4.0;
+    behavior.commands.rudder_deg = 3.0;
+    fcc->configureSafeStateBehavior(behavior);
+
+    auto* actuator_manager = fcc->getControlSurfaceActuatorManager();
+    ASSERT_NE(actuator_manager, nullptr);
+    auto actuator = std::make_shared<RecordingActuator>();
+    ASSERT_EQ(
+        actuator_manager->addActuator(ControlSurfaceType::ELEVATOR_LEFT, actuator),
+        StatusCode::OK);
+
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->updateSensorData(createValidProtectionSensorData()), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    auto* redundancy_manager = fcc->getRedundancyManager();
+    ASSERT_NE(redundancy_manager, nullptr);
+    redundancy_manager->reportChannelFailure(0, "test channel failure");
+    redundancy_manager->reportChannelFailure(1, "test channel failure");
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(500);
+    while ((!fcc->isInSafeState() || actuator->lastCommand().position <= 0.5) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    fcc->stop();
+
+    EXPECT_TRUE(fcc->isInSafeState());
+    EXPECT_FALSE(fcc->isHealthy());
+    EXPECT_GT(actuator->sendCount(), 0);
+    EXPECT_GT(actuator->lastCommand().position, 0.5);
 }
 
 } // namespace test
