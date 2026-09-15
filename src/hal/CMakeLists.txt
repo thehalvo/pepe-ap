@@ -9,10 +9,10 @@ add_library(hal STATIC
     arinc_hal_interface.cpp
     arinc429_hardware_drivers.cpp
     arinc629_hardware_drivers.cpp
+    afdx_hal_interface.cpp
+    afdx_hardware_drivers.cpp
     # Temporarily excluded for build testing (need HALStatusCode fixes):
     # milstd1553_hal_interface.cpp
-    # afdx_hal_interface.cpp
-    # afdx_hardware_drivers.cpp
     # can_hal_interface.cpp
     canfd_hal_interface.cpp
     adc_driver.cpp

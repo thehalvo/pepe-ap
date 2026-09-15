@@ -33,6 +33,32 @@ set_target_properties(mcp_fault_handler_test PROPERTIES
 # Add to CTest
 add_test(NAME MCPFaultHandlerTest COMMAND mcp_fault_handler_test)
 
+add_executable(mcp_mode_input_test
+    mcp_mode_input_test.cpp
+)
+
+target_include_directories(mcp_mode_input_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src/pilot_interfaces
+    ${GTEST_INCLUDE_DIRS}
+)
+
+target_link_libraries(mcp_mode_input_test
+    pilot_interfaces
+    afdm
+    gtest
+    gtest_main
+    Threads::Threads
+)
+
+set_target_properties(mcp_mode_input_test PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+add_test(NAME MCPModeInputTest COMMAND mcp_mode_input_test)
+
 # DO-178C coverage options
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_options(mcp_fault_handler_test PRIVATE

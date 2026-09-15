@@ -7,9 +7,11 @@
 #include <cstdint>
 #include <functional>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -71,6 +73,31 @@ enum class MCPKnob {
     CRS_B       // Course selector B
 };
 
+enum class MCPModeTargetType : uint8_t {
+    LATERAL = 0,
+    VERTICAL = 1,
+    BOTH = 2
+};
+
+enum class MCPModeAction : uint8_t {
+    ENGAGE = 0,
+    DISENGAGE = 1,
+    ARM = 2,
+    DISARM = 3
+};
+
+struct MCPModeRequest {
+    AutopilotMode requested_mode{AutopilotMode::NONE};
+    MCPModeTargetType target_type{MCPModeTargetType::BOTH};
+    MCPModeAction action{MCPModeAction::ENGAGE};
+    std::optional<uint32_t> target_altitude_ft;
+    std::optional<uint16_t> target_heading_deg;
+    std::optional<int16_t> target_vertical_speed_fpm;
+    std::optional<uint16_t> target_speed_kts;
+    uint8_t priority{0};
+    uint32_t timestamp_ms{0};
+};
+
 struct MCPState {
     // Button states
     std::atomic<bool> cmd_a_engaged{false};
@@ -128,6 +155,8 @@ public:
     
     // Process MCP inputs and update autopilot
     void update(double dt);
+
+    bool enqueueModeRequest(const MCPModeRequest& request);
     
     // Register callbacks for state changes
     using StateChangeCallback = std::function<void(const MCPState&)>;
@@ -413,6 +442,10 @@ private:
         float acceleration_factor{1.0f};
     };
     std::map<MCPKnob, KnobState> knob_states_;
+
+    mutable std::mutex mode_request_mutex_;
+    std::deque<MCPModeRequest> pending_mode_requests_;
+    static constexpr size_t MAX_PENDING_MODE_REQUESTS = 16;
     
     // Mode mapping
     AutopilotMode mapButtonToMode(MCPButton button) const;
@@ -426,6 +459,11 @@ private:
     void handleModeSelection(MCPButton button);
     void handleSpeedModeChange();
     void handleTOGA();
+    bool validateModeRequest(const MCPModeRequest& request) const;
+    void processQueuedModeRequest(const MCPModeRequest& request);
+    void applySelectedTarget(AutopilotMode mode);
+    void applyRequestTargets(const MCPModeRequest& request);
+    void processPendingButtonModeRequest();
     
     // Value change handlers
     void handleHeadingChange(int16_t delta);

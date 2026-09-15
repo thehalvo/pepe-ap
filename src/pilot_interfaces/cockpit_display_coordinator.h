@@ -12,6 +12,11 @@
 #include <mutex>
 #include <functional>
 
+namespace ap {
+class ARINC664DisplayDriver;
+struct ModeSelectRequestPayload;
+}
+
 namespace pilot_interfaces {
 
 enum class DisplayPriority {
@@ -41,7 +46,7 @@ struct AuralCommand {
 class CockpitDisplayCoordinator {
 public:
     CockpitDisplayCoordinator();
-    ~CockpitDisplayCoordinator() = default;
+    ~CockpitDisplayCoordinator();
     
     // Initialize all display components
     void initialize(AutopilotFlightDirector* afd,
@@ -52,6 +57,10 @@ public:
                    TCASInterface* tcas,
                    WeatherRadarInterface* weather_radar,
                    WarningSystem* warning_system);
+
+    bool connectMCPInputDriver(
+        std::shared_ptr<ap::ARINC664DisplayDriver> driver);
+    void disconnectMCPInputDriver();
     
     // Get display components
     ModeControlPanel* getMCP() { return mcp_.get(); }
@@ -105,6 +114,8 @@ private:
     std::unique_ptr<ModeControlPanel> mcp_;
     std::unique_ptr<PrimaryFlightDisplay> pfd_;
     std::unique_ptr<NavigationDisplay> nd_;
+    std::shared_ptr<ap::ARINC664DisplayDriver> mcp_input_driver_;
+    int mcp_input_callback_id_{0};
     
     // System references
     AutopilotFlightDirector* afd_{nullptr};
@@ -143,6 +154,7 @@ private:
     
     // MCP callbacks
     void onMCPStateChange(const MCPState& state);
+    void receiveMCPModeSelectRequest(const ap::ModeSelectRequestPayload& request);
     
     // Warning system integration
     void processWarningSystemAlerts();

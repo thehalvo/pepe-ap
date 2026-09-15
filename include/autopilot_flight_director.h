@@ -898,6 +898,8 @@ public:
      */
     StatusCode armMode(AutopilotMode mode);
 
+    StatusCode disarmMode(AutopilotMode mode);
+
     // Mode Conflict Detection Methods (SR-AFDM-03)
 
     /**

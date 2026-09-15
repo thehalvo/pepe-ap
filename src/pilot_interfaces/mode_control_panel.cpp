@@ -29,8 +29,18 @@ void ModeControlPanel::initialize(AutopilotFlightDirector* afd,
 }
 
 void ModeControlPanel::onButtonPress(MCPButton button) {
+    const int button_id = static_cast<int>(button);
+    if (button_id < static_cast<int>(MCPButton::CMD_A) ||
+        button_id > static_cast<int>(MCPButton::FD_B)) {
+        return;
+    }
+
     uint32_t current_time_ms = getCurrentTimeMs();
     ButtonState& btn_state = button_states_[button];
+
+    if (btn_state.pressed) {
+        return;
+    }
 
     // Update fault handler with button state
     if (fault_handler_) {
@@ -81,9 +91,17 @@ void ModeControlPanel::onButtonPress(MCPButton button) {
             handleModeSelection(button);
             break;
     }
+
+    notifyStateChange();
 }
 
 void ModeControlPanel::onButtonRelease(MCPButton button) {
+    const int button_id = static_cast<int>(button);
+    if (button_id < static_cast<int>(MCPButton::CMD_A) ||
+        button_id > static_cast<int>(MCPButton::FD_B)) {
+        return;
+    }
+
     uint32_t current_time_ms = getCurrentTimeMs();
     ButtonState& btn_state = button_states_[button];
 
@@ -98,6 +116,12 @@ void ModeControlPanel::onButtonRelease(MCPButton button) {
 }
 
 void ModeControlPanel::onKnobTurn(MCPKnob knob, int16_t delta) {
+    const int knob_id = static_cast<int>(knob);
+    if (knob_id < static_cast<int>(MCPKnob::HDG) ||
+        knob_id > static_cast<int>(MCPKnob::CRS_B)) {
+        return;
+    }
+
     uint32_t current_time_ms = getCurrentTimeMs();
     KnobState& knob_state = knob_states_[knob];
     
@@ -116,15 +140,31 @@ void ModeControlPanel::onKnobTurn(MCPKnob knob, int16_t delta) {
     switch (knob) {
         case MCPKnob::HDG:
             handleHeadingChange(accelerated_delta);
+            if (afd_) {
+                afd_->setModeTarget(AutopilotMode::HEADING_HOLD,
+                                    state_.selected_heading.load());
+            }
             break;
         case MCPKnob::ALT:
             handleAltitudeChange(accelerated_delta);
+            if (afd_) {
+                afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD,
+                                    state_.selected_altitude.load());
+            }
             break;
         case MCPKnob::V_S:
             handleVerticalSpeedChange(accelerated_delta);
+            if (afd_) {
+                afd_->setModeTarget(AutopilotMode::VERTICAL_SPEED,
+                                    state_.selected_vertical_speed.load());
+            }
             break;
         case MCPKnob::SPD:
             handleSpeedChange(accelerated_delta);
+            if (afd_) {
+                afd_->setModeTarget(AutopilotMode::SPEED,
+                                    state_.selected_speed.load());
+            }
             break;
         case MCPKnob::CRS_A:
             handleCourseChange(accelerated_delta, true);
@@ -140,6 +180,12 @@ void ModeControlPanel::onKnobTurn(MCPKnob knob, int16_t delta) {
 void ModeControlPanel::onKnobPush(MCPKnob knob) {
     // Knob push typically synchronizes selected value with current value
     if (!afd_) return;
+
+    const int knob_id = static_cast<int>(knob);
+    if (knob_id < static_cast<int>(MCPKnob::HDG) ||
+        knob_id > static_cast<int>(MCPKnob::CRS_B)) {
+        return;
+    }
     
     switch (knob) {
         case MCPKnob::HDG:
@@ -150,9 +196,34 @@ void ModeControlPanel::onKnobPush(MCPKnob knob) {
             state_.selected_altitude = static_cast<uint32_t>(
                 afd_->getCurrentState().altitude);
             break;
+        case MCPKnob::V_S:
+            state_.selected_vertical_speed = static_cast<int16_t>(
+                afd_->getCurrentState().vertical_speed);
+            break;
         case MCPKnob::SPD:
             state_.selected_speed = static_cast<uint16_t>(
                 afd_->getCurrentState().speed);
+            break;
+        default:
+            break;
+    }
+
+    switch (knob) {
+        case MCPKnob::HDG:
+            afd_->setModeTarget(AutopilotMode::HEADING_HOLD,
+                                state_.selected_heading.load());
+            break;
+        case MCPKnob::ALT:
+            afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD,
+                                state_.selected_altitude.load());
+            break;
+        case MCPKnob::V_S:
+            afd_->setModeTarget(AutopilotMode::VERTICAL_SPEED,
+                                state_.selected_vertical_speed.load());
+            break;
+        case MCPKnob::SPD:
+            afd_->setModeTarget(AutopilotMode::SPEED,
+                                state_.selected_speed.load());
             break;
         default:
             break;
@@ -166,15 +237,19 @@ void ModeControlPanel::onKnobPull(MCPKnob knob) {
     switch (knob) {
         case MCPKnob::HDG:
             onButtonPress(MCPButton::HDG_SEL);
+            onButtonRelease(MCPButton::HDG_SEL);
             break;
         case MCPKnob::ALT:
             onButtonPress(MCPButton::ALT_SEL);
+            onButtonRelease(MCPButton::ALT_SEL);
             break;
         case MCPKnob::V_S:
             onButtonPress(MCPButton::V_S);
+            onButtonRelease(MCPButton::V_S);
             break;
         case MCPKnob::SPD:
             onButtonPress(MCPButton::SPD);
+            onButtonRelease(MCPButton::SPD);
             break;
         default:
             break;
@@ -183,22 +258,38 @@ void ModeControlPanel::onKnobPull(MCPKnob knob) {
 
 void ModeControlPanel::setSelectedHeading(uint16_t heading) {
     state_.selected_heading = constrainHeading(heading);
+    if (afd_) {
+        afd_->setModeTarget(AutopilotMode::HEADING_HOLD,
+                            state_.selected_heading.load());
+    }
     notifyStateChange();
 }
 
 void ModeControlPanel::setSelectedAltitude(uint32_t altitude) {
     state_.selected_altitude = constrainAltitude(altitude);
+    if (afd_) {
+        afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD,
+                            state_.selected_altitude.load());
+    }
     notifyStateChange();
 }
 
 void ModeControlPanel::setSelectedVerticalSpeed(int16_t vs) {
     state_.selected_vertical_speed = constrainVerticalSpeed(vs);
+    if (afd_) {
+        afd_->setModeTarget(AutopilotMode::VERTICAL_SPEED,
+                            state_.selected_vertical_speed.load());
+    }
     notifyStateChange();
 }
 
 void ModeControlPanel::setSelectedSpeed(uint16_t speed, bool is_mach) {
     state_.selected_speed = constrainSpeed(speed, is_mach);
     state_.speed_is_mach = is_mach;
+    if (afd_) {
+        afd_->setModeTarget(AutopilotMode::SPEED,
+                            state_.selected_speed.load());
+    }
     notifyStateChange();
 }
 
@@ -212,6 +303,20 @@ void ModeControlPanel::setSelectedCourse(uint16_t course, bool is_captain) {
     notifyStateChange();
 }
 
+bool ModeControlPanel::enqueueModeRequest(const MCPModeRequest& request) {
+    if (!afd_ || !isMCPOperational() || !validateModeRequest(request)) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mode_request_mutex_);
+    if (pending_mode_requests_.size() >= MAX_PENDING_MODE_REQUESTS) {
+        return false;
+    }
+
+    pending_mode_requests_.push_back(request);
+    return true;
+}
+
 void ModeControlPanel::update(double dt) {
     uint32_t start_time = getCurrentTimeMs();
 
@@ -223,25 +328,30 @@ void ModeControlPanel::update(double dt) {
         if (!fault_handler_->isMCPOperational()) {
             // MCP has critical fault, do not process inputs
             // Sync state only for display purposes
+            {
+                std::lock_guard<std::mutex> lock(mode_request_mutex_);
+                pending_mode_requests_.clear();
+            }
+            state_.mode_change_requested = false;
             syncWithAutopilot();
             last_update_time_ms_ = getCurrentTimeMs() - start_time;
             return;
         }
     }
 
-    // Process any pending mode changes
-    if (state_.mode_change_requested && afd_) {
-        afd_->selectMode(state_.requested_mode);
-        state_.mode_change_requested = false;
-
-        // Update annunciator
-        if (annunciator_) {
-            const auto& autopilot_state = afd_->getCurrentState();
-            annunciator_->requestModeAnnunciation(
-                state_.requested_mode,
-                autopilot_state.current_mode == state_.requested_mode,
-                false,
-                AnnunciationPriority::STATUS);
+    if (afd_ && state_.mode_change_requested) {
+        processPendingButtonModeRequest();
+    } else if (afd_) {
+        std::optional<MCPModeRequest> request;
+        {
+            std::lock_guard<std::mutex> lock(mode_request_mutex_);
+            if (!pending_mode_requests_.empty()) {
+                request = pending_mode_requests_.front();
+                pending_mode_requests_.pop_front();
+            }
+        }
+        if (request) {
+            processQueuedModeRequest(*request);
         }
     }
 
@@ -255,6 +365,209 @@ void ModeControlPanel::update(double dt) {
 void ModeControlPanel::registerStateChangeCallback(StateChangeCallback callback) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     state_callbacks_.push_back(callback);
+}
+
+bool ModeControlPanel::validateModeRequest(const MCPModeRequest& request) const {
+    const int mode_value = static_cast<int>(request.requested_mode);
+    if (mode_value < static_cast<int>(AutopilotMode::NONE) ||
+        mode_value >= static_cast<int>(AutopilotMode::NUM_MODES)) {
+        return false;
+    }
+
+    const bool valid_target = request.target_type == MCPModeTargetType::LATERAL ||
+                              request.target_type == MCPModeTargetType::VERTICAL ||
+                              request.target_type == MCPModeTargetType::BOTH;
+    const bool valid_action = request.action == MCPModeAction::ENGAGE ||
+                              request.action == MCPModeAction::DISENGAGE ||
+                              request.action == MCPModeAction::ARM ||
+                              request.action == MCPModeAction::DISARM;
+    if (!valid_target || !valid_action) {
+        return false;
+    }
+
+    if (request.requested_mode == AutopilotMode::NONE &&
+        request.action != MCPModeAction::DISENGAGE) {
+        return false;
+    }
+
+    const bool includes_lateral =
+        request.target_type == MCPModeTargetType::LATERAL ||
+        request.target_type == MCPModeTargetType::BOTH;
+    const bool includes_vertical =
+        request.target_type == MCPModeTargetType::VERTICAL ||
+        request.target_type == MCPModeTargetType::BOTH;
+
+    return (!request.target_altitude_ft ||
+            includes_vertical) &&
+           (!request.target_heading_deg ||
+            includes_lateral) &&
+           (!request.target_vertical_speed_fpm ||
+            includes_vertical) &&
+           (!request.target_speed_kts ||
+            includes_vertical) &&
+           (!request.target_altitude_ft ||
+            *request.target_altitude_ft <= MAX_ALTITUDE) &&
+           (!request.target_heading_deg ||
+            *request.target_heading_deg < MAX_HEADING) &&
+           (!request.target_vertical_speed_fpm ||
+            (*request.target_vertical_speed_fpm >= MIN_VERTICAL_SPEED &&
+             *request.target_vertical_speed_fpm <= MAX_VERTICAL_SPEED)) &&
+           (!request.target_speed_kts ||
+            *request.target_speed_kts <= MAX_IAS);
+}
+
+void ModeControlPanel::processQueuedModeRequest(const MCPModeRequest& request) {
+    if (!afd_) {
+        return;
+    }
+
+    if (request.action == MCPModeAction::ENGAGE ||
+        request.action == MCPModeAction::ARM) {
+        applyRequestTargets(request);
+        applySelectedTarget(request.requested_mode);
+    }
+
+    const AutopilotMode previous_mode = afd_->getActiveMode();
+    ap::StatusCode result = ap::StatusCode::ERROR_INVALID_PARAMETER;
+    switch (request.action) {
+        case MCPModeAction::ENGAGE:
+            result = afd_->selectMode(request.requested_mode);
+            break;
+        case MCPModeAction::DISENGAGE:
+            result = afd_->disengage();
+            break;
+        case MCPModeAction::ARM:
+            result = afd_->armMode(request.requested_mode);
+            break;
+        case MCPModeAction::DISARM:
+            result = afd_->disarmMode(request.requested_mode);
+            break;
+    }
+
+    if (result == ap::StatusCode::OK) {
+        if (request.action == MCPModeAction::DISENGAGE) {
+            state_.cmd_a_engaged = false;
+            state_.cmd_b_engaged = false;
+            state_.approach_armed = false;
+            if (annunciator_ && previous_mode != AutopilotMode::NONE) {
+                annunciator_->requestModeAnnunciation(
+                    previous_mode, false, false, AnnunciationPriority::WARNING);
+            }
+        } else if (annunciator_) {
+            const AutopilotMode active_mode = afd_->getActiveMode();
+            annunciator_->requestModeAnnunciation(
+                request.requested_mode,
+                request.action == MCPModeAction::ENGAGE &&
+                    active_mode == request.requested_mode,
+                request.action == MCPModeAction::ARM ||
+                    afd_->isModeArmed(request.requested_mode),
+                AnnunciationPriority::STATUS);
+        }
+        if (request.requested_mode == AutopilotMode::APPROACH) {
+            state_.approach_armed = request.action == MCPModeAction::ARM;
+        }
+    }
+
+    notifyStateChange();
+}
+
+void ModeControlPanel::applySelectedTarget(AutopilotMode mode) {
+    if (!afd_) {
+        return;
+    }
+
+    switch (mode) {
+        case AutopilotMode::HEADING_HOLD:
+            afd_->setModeTarget(mode, state_.selected_heading.load());
+            break;
+        case AutopilotMode::ALTITUDE_HOLD:
+            afd_->setModeTarget(mode, state_.selected_altitude.load());
+            break;
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::APPROACH_VNAV:
+            afd_->setModeTarget(mode, state_.selected_altitude.load());
+            break;
+        case AutopilotMode::VERTICAL_SPEED:
+            afd_->setModeTarget(mode, state_.selected_vertical_speed.load());
+            break;
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
+        case AutopilotMode::SPEED:
+        case AutopilotMode::IAS_MACH_HOLD:
+            afd_->setModeTarget(mode, state_.selected_speed.load());
+            break;
+        default:
+            break;
+    }
+}
+
+void ModeControlPanel::applyRequestTargets(const MCPModeRequest& request) {
+    if (!afd_) {
+        return;
+    }
+
+    const bool includes_lateral =
+        request.target_type == MCPModeTargetType::LATERAL ||
+        request.target_type == MCPModeTargetType::BOTH;
+    const bool includes_vertical =
+        request.target_type == MCPModeTargetType::VERTICAL ||
+        request.target_type == MCPModeTargetType::BOTH;
+
+    if (includes_vertical && request.target_altitude_ft) {
+        state_.selected_altitude = *request.target_altitude_ft;
+        afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD,
+                            state_.selected_altitude.load());
+        if (request.requested_mode == AutopilotMode::APPROACH ||
+            request.requested_mode == AutopilotMode::APPROACH_VNAV) {
+            afd_->setModeTarget(request.requested_mode,
+                                state_.selected_altitude.load());
+        }
+    }
+    if (includes_lateral && request.target_heading_deg) {
+        state_.selected_heading = *request.target_heading_deg;
+        afd_->setModeTarget(AutopilotMode::HEADING_HOLD,
+                            state_.selected_heading.load());
+    }
+    if (includes_vertical && request.target_vertical_speed_fpm) {
+        state_.selected_vertical_speed = *request.target_vertical_speed_fpm;
+        afd_->setModeTarget(AutopilotMode::VERTICAL_SPEED,
+                            state_.selected_vertical_speed.load());
+        if (request.requested_mode == AutopilotMode::CLIMB ||
+            request.requested_mode == AutopilotMode::DESCENT) {
+            afd_->setModeTarget(request.requested_mode,
+                                state_.selected_vertical_speed.load());
+        }
+    }
+    if (includes_vertical && request.target_speed_kts) {
+        state_.selected_speed = *request.target_speed_kts;
+        state_.speed_is_mach = false;
+        afd_->setModeTarget(AutopilotMode::SPEED,
+                            state_.selected_speed.load());
+        if (request.requested_mode == AutopilotMode::SPEED ||
+            request.requested_mode == AutopilotMode::FLIGHT_LEVEL_CHANGE ||
+            request.requested_mode == AutopilotMode::IAS_MACH_HOLD) {
+            afd_->setModeTarget(request.requested_mode,
+                                state_.selected_speed.load());
+        }
+    }
+}
+
+void ModeControlPanel::processPendingButtonModeRequest() {
+    const AutopilotMode requested_mode = state_.requested_mode.load();
+    state_.mode_change_requested = false;
+    if (requested_mode == AutopilotMode::NONE || !afd_) {
+        return;
+    }
+
+    applySelectedTarget(requested_mode);
+    const ap::StatusCode result = afd_->selectMode(requested_mode);
+    if (result == ap::StatusCode::OK && annunciator_) {
+        const AutopilotMode active_mode = afd_->getActiveMode();
+        annunciator_->requestModeAnnunciation(
+            requested_mode, active_mode == requested_mode, false,
+            AnnunciationPriority::STATUS);
+    }
+
+    notifyStateChange();
 }
 
 bool ModeControlPanel::isUpdateTimeCompliant() const {
@@ -467,17 +780,32 @@ void ModeControlPanel::syncWithAutopilot() {
     
     const AutopilotState& ap_state = afd_->getCurrentState();
     
-    // Sync engagement state
-    if (!state_.cmd_a_engaged && !state_.cmd_b_engaged) {
-        // If MCP shows disengaged but autopilot is engaged, sync it
-        if (ap_state.engaged) {
-            state_.cmd_a_engaged = true;
-        }
+    if (!ap_state.engaged) {
+        state_.cmd_a_engaged = false;
+        state_.cmd_b_engaged = false;
+    } else if (!state_.cmd_a_engaged && !state_.cmd_b_engaged) {
+        state_.cmd_a_engaged = true;
     }
     
-    // Sync active modes
-    state_.lateral_mode = ap_state.current_mode;
-    state_.vertical_mode = ap_state.current_mode;
+    state_.lateral_mode = ap_state.lateral_mode;
+    state_.vertical_mode = ap_state.vertical_mode;
+    state_.approach_armed = afd_->isModeArmed(AutopilotMode::APPROACH);
+
+    if (ap_state.selected_heading >= 0.0 && ap_state.selected_heading < MAX_HEADING) {
+        state_.selected_heading = static_cast<uint16_t>(ap_state.selected_heading);
+    }
+    if (ap_state.selected_altitude >= MIN_ALTITUDE &&
+        ap_state.selected_altitude <= MAX_ALTITUDE) {
+        state_.selected_altitude = static_cast<uint32_t>(ap_state.selected_altitude);
+    }
+    if (ap_state.selected_vertical_speed >= MIN_VERTICAL_SPEED &&
+        ap_state.selected_vertical_speed <= MAX_VERTICAL_SPEED) {
+        state_.selected_vertical_speed =
+            static_cast<int16_t>(ap_state.selected_vertical_speed);
+    }
+    if (ap_state.selected_speed >= MIN_IAS && ap_state.selected_speed <= MAX_IAS) {
+        state_.selected_speed = static_cast<uint16_t>(ap_state.selected_speed);
+    }
 }
 
 void ModeControlPanel::notifyStateChange() {

@@ -1461,6 +1461,32 @@ uint8_t ARINC664DisplayDriver::encodeMode(AutopilotMode mode) {
     }
 }
 
+std::optional<AutopilotMode> ARINC664DisplayDriver::decodeModeCode(uint8_t mode_code) {
+    switch (mode_code) {
+        case 0: return AutopilotMode::NONE;
+        case 1: return AutopilotMode::ALTITUDE_HOLD;
+        case 2: return AutopilotMode::HEADING_HOLD;
+        case 3: return AutopilotMode::APPROACH;
+        case 4: return AutopilotMode::GO_AROUND;
+        case 5: return AutopilotMode::CLIMB;
+        case 6: return AutopilotMode::DESCENT;
+        case 7: return AutopilotMode::LNAV;
+        case 8: return AutopilotMode::VNAV;
+        case 9: return AutopilotMode::LNAV_VNAV;
+        case 10: return AutopilotMode::APPROACH_LNAV;
+        case 11: return AutopilotMode::APPROACH_VNAV;
+        case 12: return AutopilotMode::AUTOLAND;
+        case 13: return AutopilotMode::LANDING;
+        case 14: return AutopilotMode::ROLLOUT;
+        case 15: return AutopilotMode::EMERGENCY_DESCENT;
+        case 16: return AutopilotMode::WINDSHEAR_ESCAPE;
+        case 17: return AutopilotMode::VERTICAL_SPEED;
+        case 18: return AutopilotMode::FLIGHT_LEVEL_CHANGE;
+        case 19: return AutopilotMode::NAVIGATION;
+        default: return std::nullopt;
+    }
+}
+
 // ===========================================================================
 // Receive/Deserialization Methods (CR-HW-01 Compliance)
 // ===========================================================================
@@ -1643,7 +1669,9 @@ ReceivedDisplayMessage ARINC664DisplayDriver::deserializeMessage(
             decode_success = decodeModeSelectRequest(payload_ptr, payload_size, result.payload.mode_select);
             if (decode_success) {
                 metrics_.mode_select_requests_received++;
-                processModeSelectRequest(result.payload.mode_select);
+                if (result.sequence_valid) {
+                    processModeSelectRequest(result.payload.mode_select);
+                }
             }
             break;
 

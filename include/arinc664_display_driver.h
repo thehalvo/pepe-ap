@@ -689,6 +689,8 @@ public:
      */
     bool unregisterModeSelectCallback(int callback_id);
 
+    static std::optional<AutopilotMode> decodeModeCode(uint8_t mode_code);
+
     /**
      * @brief Register callback for warning acknowledgments
      * @param callback Function to call when warning ack is received

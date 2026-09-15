@@ -1,7 +1,9 @@
 #include "cockpit_display_coordinator.h"
+#include "arinc664_display_driver.h"
 #include <chrono>
 #include <algorithm>
 #include <iostream>
+#include <utility>
 
 namespace pilot_interfaces {
 
@@ -16,6 +18,10 @@ CockpitDisplayCoordinator::CockpitDisplayCoordinator()
     compliance_metrics_.pfd_timing_compliant = true;
     compliance_metrics_.nd_timing_compliant = true;
     compliance_metrics_.aural_timing_compliant = true;
+}
+
+CockpitDisplayCoordinator::~CockpitDisplayCoordinator() {
+    disconnectMCPInputDriver();
 }
 
 void CockpitDisplayCoordinator::initialize(
@@ -71,6 +77,94 @@ void CockpitDisplayCoordinator::initialize(
         aural_system_ = afd->getAuralAlertSystem();
     }
 
+}
+
+bool CockpitDisplayCoordinator::connectMCPInputDriver(
+    std::shared_ptr<ap::ARINC664DisplayDriver> driver) {
+    if (!mcp_ || !driver || !driver->isInitialized()) {
+        return false;
+    }
+
+    if (driver == mcp_input_driver_ && mcp_input_callback_id_ > 0) {
+        return true;
+    }
+
+    disconnectMCPInputDriver();
+    const int callback_id = driver->registerModeSelectCallback(
+        [this](const ap::ModeSelectRequestPayload& request) {
+            receiveMCPModeSelectRequest(request);
+        });
+    if (callback_id <= 0) {
+        return false;
+    }
+
+    mcp_input_driver_ = std::move(driver);
+    mcp_input_callback_id_ = callback_id;
+    return true;
+}
+
+void CockpitDisplayCoordinator::disconnectMCPInputDriver() {
+    if (mcp_input_driver_ && mcp_input_callback_id_ > 0) {
+        mcp_input_driver_->unregisterModeSelectCallback(mcp_input_callback_id_);
+    }
+    mcp_input_driver_.reset();
+    mcp_input_callback_id_ = 0;
+}
+
+void CockpitDisplayCoordinator::receiveMCPModeSelectRequest(
+    const ap::ModeSelectRequestPayload& request) {
+    const auto mode = ap::ARINC664DisplayDriver::decodeModeCode(request.requested_mode);
+    if (!mode || request.target_type > static_cast<uint8_t>(MCPModeTargetType::BOTH) ||
+        request.action > static_cast<uint8_t>(MCPModeAction::DISARM)) {
+        return;
+    }
+
+    MCPModeRequest queued_request;
+    queued_request.requested_mode = *mode;
+    queued_request.target_type = static_cast<MCPModeTargetType>(request.target_type);
+    queued_request.action = static_cast<MCPModeAction>(request.action);
+    queued_request.priority = request.priority;
+    queued_request.timestamp_ms = request.timestamp_ms;
+
+    const bool includes_lateral =
+        queued_request.target_type == MCPModeTargetType::LATERAL ||
+        queued_request.target_type == MCPModeTargetType::BOTH;
+    const bool includes_vertical =
+        queued_request.target_type == MCPModeTargetType::VERTICAL ||
+        queued_request.target_type == MCPModeTargetType::BOTH;
+
+    if (includes_lateral &&
+        (*mode == AutopilotMode::HEADING_HOLD ||
+         *mode == AutopilotMode::NAVIGATION ||
+         *mode == AutopilotMode::LNAV ||
+         *mode == AutopilotMode::APPROACH ||
+         *mode == AutopilotMode::APPROACH_LNAV ||
+         *mode == AutopilotMode::LNAV_VNAV ||
+         *mode == AutopilotMode::GO_AROUND)) {
+        queued_request.target_heading_deg = request.target_heading_deg;
+    }
+
+    if (includes_vertical) {
+        if (*mode == AutopilotMode::ALTITUDE_HOLD ||
+            *mode == AutopilotMode::APPROACH ||
+            *mode == AutopilotMode::APPROACH_VNAV ||
+            *mode == AutopilotMode::LNAV_VNAV ||
+            *mode == AutopilotMode::GO_AROUND) {
+            queued_request.target_altitude_ft = request.target_altitude_ft;
+        }
+        if (*mode == AutopilotMode::VERTICAL_SPEED) {
+            queued_request.target_vertical_speed_fpm = request.target_vs_fpm;
+        }
+        if (*mode == AutopilotMode::FLIGHT_LEVEL_CHANGE ||
+            *mode == AutopilotMode::IAS_MACH_HOLD ||
+            *mode == AutopilotMode::SPEED) {
+            if (request.target_speed_kts > 0) {
+                queued_request.target_speed_kts = request.target_speed_kts;
+            }
+        }
+    }
+
+    mcp_->enqueueModeRequest(queued_request);
 }
 
 void CockpitDisplayCoordinator::update(double dt) {

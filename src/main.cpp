@@ -20,6 +20,8 @@
 #include "navigation_database.h"
 #include "cockpit_display_status_interface.h"
 #include "pilot_interfaces/cockpit_display_coordinator.h"
+#include "arinc664_display_driver.h"
+#include "hal/afdx_hal_interface.h"
 #include "warning_system.h"
 #include "visualization.h"
 #include "error_management.h"
@@ -27,9 +29,11 @@
 #include "hal/board_support_package.h"
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <thread>
+#include <utility>
 #if defined(__APPLE__)
 #include <pthread.h>
 #endif
@@ -391,6 +395,38 @@ int main(int argc, char** argv) {
 
     AP_LOG_INFO(Subsystem::GENERAL, "ARINC sensor adapter connected to sensor interface");
 
+    const char* mcp_device_path = std::getenv("AP_AFDX_DEVICE");
+    AP_LOG_INFO(Subsystem::GENERAL, "Creating MCP AFDX hardware interface");
+    auto mcp_afdx_hal_unique = autopilot::hal::create_afdx_hal(
+        mcp_device_path ? mcp_device_path : "");
+    AP_LOG_INFO(Subsystem::GENERAL, "MCP AFDX hardware interface created");
+    if (!mcp_afdx_hal_unique ||
+        mcp_afdx_hal_unique->initialize() !=
+            autopilot::hal::HALStatusCode::SUCCESS) {
+        std::cerr << "Failed to initialize MCP network interface" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize MCP network interface");
+        return 1;
+    }
+    AP_LOG_INFO(Subsystem::GENERAL, "MCP AFDX hardware interface initialized");
+    auto mcp_afdx_hal = std::shared_ptr<autopilot::hal::AFDXHAL>(
+        mcp_afdx_hal_unique.release(), [](autopilot::hal::AFDXHAL* interface) {
+            interface->deinitialize();
+            delete interface;
+        });
+    auto cockpit_display_driver = std::shared_ptr<ARINC664DisplayDriver>(
+        createARINC664DisplayDriver());
+    if (!cockpit_display_driver ||
+        cockpit_display_driver->initialize(ARINC664DisplayConfig{}, mcp_afdx_hal) !=
+            StatusCode::SUCCESS) {
+        std::cerr << "Failed to initialize MCP input driver" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize MCP input driver");
+        return 1;
+    }
+    cockpit_display_driver->setCockpitDisplayStatusInterface(
+        cockpit_display_status_interface);
+
     pilot_interfaces::CockpitDisplayCoordinator cockpit_display;
     cockpit_display.initialize(
         afdm.get(),
@@ -401,6 +437,16 @@ int main(int argc, char** argv) {
         nullptr,
         nullptr,
         warning_system.get());
+    if (!cockpit_display.connectMCPInputDriver(cockpit_display_driver) ||
+        cockpit_display_driver->start() != StatusCode::SUCCESS) {
+        std::cerr << "Failed to activate MCP input path" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to activate MCP input path");
+        cockpit_display_driver->stop();
+        cockpit_display.disconnectMCPInputDriver();
+        cockpit_display_driver->shutdown();
+        return 1;
+    }
     auto nd_configuration = cockpit_display.getND()->getConfiguration();
     nd_configuration.show_weather = false;
     cockpit_display.getND()->setConfiguration(nd_configuration);
@@ -573,6 +619,9 @@ int main(int argc, char** argv) {
             AP_LOG_WARNING(Subsystem::GENERAL, "FMS guidance update failed");
         }
 
+        warning_system->update(loop_period_seconds);
+        cockpit_display.update(loop_period_seconds);
+
         // =====================================================================
         // FR-FCC-06: Pilot Control Input Integration
         // Coordinate AFD and FCC for proper pilot input handling
@@ -600,11 +649,6 @@ int main(int argc, char** argv) {
 
         // Read the protected command snapshot produced by the FCC control cycle
         ControlCommands commands = fcc->getControlCommands();
-        
-        // Update warning system
-        warning_system->update(loop_period_seconds);
-
-        cockpit_display.update(loop_period_seconds);
         
         // Update visualization with current state
         viz_manager.update(fused_state, commands, fcc.get(), fep.get(), sensor_interface.get());
@@ -675,9 +719,12 @@ int main(int argc, char** argv) {
 
     // Stop the FCC
     fcc->stop();
+    cockpit_display_driver->stop();
+    cockpit_display.disconnectMCPInputDriver();
     cockpit_display_status_interface->stop();
     cockpit_display_status_interface->shutdown();
     cockpit_display_bus->shutdown();
+    cockpit_display_driver->shutdown();
     afdm_fcc_command_interface->shutdown();
     fcc->disconnectARINC653HealthMonitor();
     arinc653_health_monitor.stop();

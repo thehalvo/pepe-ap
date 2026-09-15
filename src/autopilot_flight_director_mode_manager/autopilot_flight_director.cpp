@@ -919,6 +919,19 @@ StatusCode AutopilotFlightDirector::armMode(AutopilotMode mode) {
     return StatusCode::OK;
 }
 
+StatusCode AutopilotFlightDirector::disarmMode(AutopilotMode mode) {
+    const int mode_value = static_cast<int>(mode);
+    if (mode_value <= static_cast<int>(AutopilotMode::NONE) ||
+        mode_value >= static_cast<int>(AutopilotMode::NUM_MODES)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    armed_modes_[mode] = false;
+    updateModeAnnunciation(mode, active_mode_ == mode, false);
+    return StatusCode::OK;
+}
+
 StatusCode AutopilotFlightDirector::disengageAll() {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -3977,6 +3990,66 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     AutopilotState state;
     state.current_mode = active_mode_;
     state.engaged = (active_mode_ != AutopilotMode::NONE);
+
+    const auto targetFor = [this](AutopilotMode mode, double fallback = 0.0) {
+        const auto target = mode_targets_.find(mode);
+        return target == mode_targets_.end() ? fallback : target->second;
+    };
+
+    state.altitude = previous_aircraft_state_.altitude;
+    state.heading = previous_aircraft_state_.heading;
+    state.vertical_speed = previous_aircraft_state_.vertical_speed;
+    state.airspeed = previous_aircraft_state_.airspeed;
+    state.speed = previous_aircraft_state_.airspeed;
+    state.selected_altitude = targetFor(AutopilotMode::ALTITUDE_HOLD);
+    state.selected_heading = targetFor(AutopilotMode::HEADING_HOLD);
+    state.selected_vertical_speed = targetFor(AutopilotMode::VERTICAL_SPEED);
+    state.selected_speed = targetFor(
+        AutopilotMode::SPEED,
+        targetFor(AutopilotMode::FLIGHT_LEVEL_CHANGE,
+                 targetFor(AutopilotMode::IAS_MACH_HOLD)));
+    state.target_altitude = state.selected_altitude;
+    state.target_heading = state.selected_heading;
+    state.target_vertical_speed = state.selected_vertical_speed;
+    state.target_speed = state.selected_speed;
+    state.target_airspeed = state.selected_speed;
+
+    switch (active_mode_) {
+        case AutopilotMode::HEADING_HOLD:
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::ROLLOUT:
+            state.lateral_mode = active_mode_;
+            break;
+        case AutopilotMode::ALTITUDE_HOLD:
+        case AutopilotMode::CLIMB:
+        case AutopilotMode::DESCENT:
+        case AutopilotMode::VNAV:
+        case AutopilotMode::VERTICAL_SPEED:
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
+        case AutopilotMode::FPA:
+            state.vertical_mode = active_mode_;
+            break;
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::GO_AROUND:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
+        case AutopilotMode::AUTOLAND:
+        case AutopilotMode::WINDSHEAR_ESCAPE:
+            state.lateral_mode = active_mode_;
+            state.vertical_mode = active_mode_;
+            break;
+        default:
+            break;
+    }
+
+    if (active_mode_ == AutopilotMode::CLIMB) {
+        state.target_vertical_speed = targetFor(AutopilotMode::CLIMB);
+    } else if (active_mode_ == AutopilotMode::DESCENT) {
+        state.target_vertical_speed = targetFor(AutopilotMode::DESCENT);
+    }
+
     return state;
 }
 

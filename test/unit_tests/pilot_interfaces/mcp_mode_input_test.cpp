@@ -1,0 +1,204 @@
+#include <gtest/gtest.h>
+#include "arinc664_display_driver.h"
+#include "autopilot_flight_director.h"
+#include "cockpit_display_coordinator.h"
+#include "hal/afdx_hal_interface.h"
+#include "pilot_interfaces/mode_control_panel.h"
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace {
+
+uint16_t calculateMessageCRC(const std::vector<uint8_t>& message) {
+    uint16_t crc = 0xFFFF;
+    const auto add_byte = [&crc](uint8_t value) {
+        crc ^= static_cast<uint16_t>(value) << 8;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x8000) != 0
+                ? static_cast<uint16_t>((crc << 1) ^ 0x1021)
+                : static_cast<uint16_t>(crc << 1);
+        }
+    };
+
+    for (size_t index = 0; index < 14; ++index) {
+        add_byte(message[index]);
+    }
+    for (size_t index = ap::DisplayMessageHeader::HEADER_SIZE;
+         index < message.size(); ++index) {
+        add_byte(message[index]);
+    }
+    return crc;
+}
+
+std::vector<uint8_t> createModeRequestMessage(
+    const ap::ModeSelectRequestPayload& request,
+    uint32_t sequence_number,
+    uint16_t source_id) {
+    std::vector<uint8_t> message(
+        ap::DisplayMessageHeader::HEADER_SIZE + sizeof(request), 0);
+    ap::DisplayMessageHeader header{};
+    header.message_type = static_cast<uint8_t>(ap::DisplayMessageType::MODE_SELECT_REQUEST);
+    header.message_version = 1;
+    header.payload_length = static_cast<uint16_t>(sizeof(request));
+    header.sequence_number = sequence_number;
+    header.timestamp_ms = request.timestamp_ms;
+    header.source_id = source_id;
+    std::memcpy(message.data(), &header, ap::DisplayMessageHeader::HEADER_SIZE);
+    std::memcpy(message.data() + ap::DisplayMessageHeader::HEADER_SIZE,
+                &request, sizeof(request));
+    const uint16_t crc = calculateMessageCRC(message);
+    message[14] = static_cast<uint8_t>(crc & 0xFF);
+    message[15] = static_cast<uint8_t>((crc >> 8) & 0xFF);
+    return message;
+}
+
+std::shared_ptr<ap::AutopilotFlightDirector> createAutopilot() {
+    ap::AircraftConfiguration config;
+    config.max_speed = 350.0;
+    config.max_altitude = 45000.0;
+    config.max_bank_angle = 35.0;
+    config.max_pitch_angle = 20.0;
+    config.min_speed = 60.0;
+    config.stall_params.base_stall_speed_kts = 55.0;
+    config.max_climb_rate = 6000.0;
+    config.max_descent_rate = 6000.0;
+    return std::make_shared<ap::AutopilotFlightDirector>(config);
+}
+
+class MCPModeInputTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        autopilot_ = createAutopilot();
+        ASSERT_EQ(autopilot_->initialize(), ap::StatusCode::OK);
+        panel_ = std::make_unique<pilot_interfaces::ModeControlPanel>();
+        panel_->initialize(autopilot_.get(), &autopilot_->getAnnunciationManager());
+    }
+
+    std::shared_ptr<ap::AutopilotFlightDirector> autopilot_;
+    std::unique_ptr<pilot_interfaces::ModeControlPanel> panel_;
+};
+
+TEST_F(MCPModeInputTest, ButtonSelectionEngagesModeAndUsesSelectedHeading) {
+    panel_->setSelectedHeading(274);
+    panel_->onButtonPress(pilot_interfaces::MCPButton::HDG_SEL);
+    panel_->update(0.02);
+
+    EXPECT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::HEADING_HOLD);
+    EXPECT_DOUBLE_EQ(
+        autopilot_->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 274.0);
+    EXPECT_EQ(panel_->getState().selected_heading.load(), 274);
+    EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::HEADING_HOLD);
+}
+
+TEST_F(MCPModeInputTest, QueuedModeRequestArmsAndDisarmsMode) {
+    pilot_interfaces::MCPModeRequest request;
+    request.requested_mode = ap::AutopilotMode::ALTITUDE_HOLD;
+    request.target_type = pilot_interfaces::MCPModeTargetType::VERTICAL;
+    request.action = pilot_interfaces::MCPModeAction::ARM;
+    request.target_altitude_ft = 12000;
+
+    ASSERT_TRUE(panel_->enqueueModeRequest(request));
+    panel_->update(0.02);
+    EXPECT_TRUE(autopilot_->isModeArmed(ap::AutopilotMode::ALTITUDE_HOLD));
+    EXPECT_DOUBLE_EQ(
+        autopilot_->getModeTarget(ap::AutopilotMode::ALTITUDE_HOLD), 12000.0);
+
+    request.action = pilot_interfaces::MCPModeAction::DISARM;
+    ASSERT_TRUE(panel_->enqueueModeRequest(request));
+    panel_->update(0.02);
+    EXPECT_FALSE(autopilot_->isModeArmed(ap::AutopilotMode::ALTITUDE_HOLD));
+}
+
+TEST_F(MCPModeInputTest, RejectsInvalidSelectedTarget) {
+    pilot_interfaces::MCPModeRequest request;
+    request.requested_mode = ap::AutopilotMode::HEADING_HOLD;
+    request.target_type = pilot_interfaces::MCPModeTargetType::LATERAL;
+    request.target_heading_deg = 360;
+
+    EXPECT_FALSE(panel_->enqueueModeRequest(request));
+    panel_->update(0.02);
+    EXPECT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::NONE);
+}
+
+TEST(MCPModeInputIntegrationTest, ARINC664RequestActivatesMCPModePath) {
+    auto autopilot = createAutopilot();
+    ASSERT_EQ(autopilot->initialize(), ap::StatusCode::OK);
+
+    auto hal_unique = autopilot::hal::create_afdx_hal("");
+    ASSERT_NE(hal_unique, nullptr);
+    ASSERT_EQ(hal_unique->initialize(), autopilot::hal::HALStatusCode::SUCCESS);
+    auto hal = std::shared_ptr<autopilot::hal::AFDXHAL>(
+        hal_unique.release(), [](autopilot::hal::AFDXHAL* interface) {
+            interface->deinitialize();
+            delete interface;
+        });
+
+    auto driver = std::shared_ptr<ap::ARINC664DisplayDriver>(
+        ap::createARINC664DisplayDriver());
+    ASSERT_NE(driver, nullptr);
+    ASSERT_EQ(driver->initialize(ap::ARINC664DisplayConfig{}, hal), ap::StatusCode::SUCCESS);
+
+    pilot_interfaces::CockpitDisplayCoordinator coordinator;
+    coordinator.initialize(autopilot.get(), nullptr, nullptr, nullptr,
+                           nullptr, nullptr, nullptr, nullptr);
+    ASSERT_TRUE(coordinator.connectMCPInputDriver(driver));
+    ASSERT_EQ(driver->start(), ap::StatusCode::SUCCESS);
+
+    ap::ModeSelectRequestPayload request{};
+    request.requested_mode = 1;
+    request.target_type = 1;
+    request.action = 0;
+    request.target_altitude_ft = 18000;
+    request.timestamp_ms = 100;
+
+    const auto first_result = driver->deserializeMessage(
+        createModeRequestMessage(request, 1, 9));
+    ASSERT_TRUE(first_result.crc_valid);
+    ASSERT_TRUE(first_result.sequence_valid);
+    coordinator.getMCP()->update(0.02);
+    EXPECT_EQ(autopilot->getActiveMode(), ap::AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_DOUBLE_EQ(
+        autopilot->getModeTarget(ap::AutopilotMode::ALTITUDE_HOLD), 18000.0);
+
+    request.requested_mode = 2;
+    request.target_type = 0;
+    request.target_heading_deg = 300;
+    const auto duplicate_result = driver->deserializeMessage(
+        createModeRequestMessage(request, 1, 9));
+    ASSERT_TRUE(duplicate_result.crc_valid);
+    EXPECT_FALSE(duplicate_result.sequence_valid);
+    coordinator.getMCP()->update(0.02);
+    EXPECT_EQ(autopilot->getActiveMode(), ap::AutopilotMode::ALTITUDE_HOLD);
+
+    const auto next_result = driver->deserializeMessage(
+        createModeRequestMessage(request, 2, 9));
+    ASSERT_TRUE(next_result.crc_valid);
+    ASSERT_TRUE(next_result.sequence_valid);
+    coordinator.getMCP()->update(0.02);
+    EXPECT_EQ(autopilot->getActiveMode(), ap::AutopilotMode::HEADING_HOLD);
+    EXPECT_DOUBLE_EQ(
+        autopilot->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 300.0);
+    EXPECT_EQ(coordinator.getMCP()->getState().selected_heading.load(), 300);
+
+    ap::ModeSelectRequestPayload approach_request{};
+    approach_request.requested_mode = 3;
+    approach_request.target_type = 2;
+    approach_request.action = 0;
+    approach_request.target_altitude_ft = 8000;
+    approach_request.target_heading_deg = 240;
+    approach_request.timestamp_ms = 200;
+    ASSERT_TRUE(driver->deserializeMessage(
+        createModeRequestMessage(approach_request, 3, 9)).sequence_valid);
+    coordinator.getMCP()->update(0.02);
+    EXPECT_DOUBLE_EQ(
+        autopilot->getModeTarget(ap::AutopilotMode::APPROACH), 8000.0);
+    EXPECT_DOUBLE_EQ(
+        autopilot->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 240.0);
+
+    EXPECT_EQ(driver->stop(), ap::StatusCode::SUCCESS);
+    coordinator.disconnectMCPInputDriver();
+    EXPECT_EQ(driver->shutdown(), ap::StatusCode::SUCCESS);
+}
+
+}
