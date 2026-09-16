@@ -4,9 +4,13 @@
 #include "ap_types.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
+#include <chrono>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <optional>
+#include <string>
 
 namespace ap {
 
@@ -114,6 +118,14 @@ public:
      */
     StatusCode setVNAVEnabled(bool enable);
 
+    std::optional<LateralGuidanceCommand> getCurrentLateralGuidance() const;
+
+    std::optional<VerticalGuidanceCommand> getCurrentVerticalGuidance() const;
+
+    bool isLNAVEnabled() const noexcept;
+
+    bool isVNAVEnabled() const noexcept;
+
     /**
      * @brief Check if waypoint sequencing is required
      * @param state Current aircraft state
@@ -197,6 +209,8 @@ private:
      */
     bool checkFMSDataValidity();
 
+    void clearGuidanceState();
+
     /**
      * @brief Convert FMS heading to autopilot target
      * @param fms_heading FMS commanded heading
@@ -250,7 +264,7 @@ private:
     std::shared_ptr<NavigationDatabaseManager> nav_database_;
     
     // State tracking
-    FMSDataValidity fms_validity_;
+    std::atomic<FMSDataValidity> fms_validity_;
     NavigationPerformanceMetrics nav_metrics_;
     mutable std::mutex metrics_mutex_;
     

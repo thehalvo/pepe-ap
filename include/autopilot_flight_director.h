@@ -1999,6 +1999,8 @@ private:
      * @return Status code indicating success or failure
      */
     StatusCode performTransition(AutopilotMode to_mode);
+
+    StatusCode configureFMSMode(AutopilotMode mode);
     
     /**
      * @brief Notify of mode change
@@ -2341,6 +2343,8 @@ private:
     
     // FMS Integration
     std::shared_ptr<FMSAutopilotIntegration> fms_integration_;
+    std::optional<LateralGuidanceCommand> fms_lateral_guidance_;
+    std::optional<VerticalGuidanceCommand> fms_vertical_guidance_;
     
     // Mode Reversion Manager
     std::unique_ptr<ModeReversionManager> mode_reversion_manager_;

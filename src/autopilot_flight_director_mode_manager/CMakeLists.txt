@@ -18,7 +18,6 @@ add_library(autopilot_flight_director STATIC
     tcas_resolution_advisory_integration.cpp
     discrete_mode_command_generator.cpp
     mode_command_envelope_prelimiter.cpp
-    enhanced_fms_integration.cpp
     mode_transition_validator.cpp
     mode_transition_fdr_logger.cpp
     partition_verification_manager.cpp

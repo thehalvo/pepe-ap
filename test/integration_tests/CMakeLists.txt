@@ -420,6 +420,30 @@ target_link_libraries(mcp_fms_mode_annunciation_integration_test
 
 add_test(NAME MCPFMSModeAnnunciationIntegrationTest COMMAND mcp_fms_mode_annunciation_integration_test)
 
+add_executable(fms_guidance_activation_test
+    fms_guidance_activation_test.cpp
+)
+
+target_include_directories(fms_guidance_activation_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/test
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(fms_guidance_activation_test
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    fms_interface
+    navigation_database
+)
+
+add_test(NAME FMSGuidanceActivationTest COMMAND fms_guidance_activation_test)
+
 # Dual Redundant FCC System Integration Test
 # Tests complete dual-redundant FCC system end-to-end with both channels operating
 # through complete flight scenarios with synchronization, failover, and cross-monitoring

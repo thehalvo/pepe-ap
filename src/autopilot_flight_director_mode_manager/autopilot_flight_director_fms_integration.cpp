@@ -28,6 +28,8 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
     // From NONE to FMS modes
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::LNAV, true,
         "Direct engagement of lateral navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::NAVIGATION, true,
+        "Direct engagement of navigation", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::VNAV, true,
         "Direct engagement of vertical navigation", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::LNAV_VNAV, true,
@@ -42,6 +44,23 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
         "Switch to VNAV", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::LNAV, true,
         "Switch to LNAV", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::HEADING_HOLD, AutopilotMode::NAVIGATION, true,
+        "Switch to navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NAVIGATION, true,
+        "Switch to navigation", FlightPhase::CRUISE});
+
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::LNAV, true,
+        "Add lateral navigation during climb", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::VNAV, true,
+        "Switch to vertical navigation during climb", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::CLIMB, AutopilotMode::LNAV_VNAV, true,
+        "Engage coupled navigation during climb", FlightPhase::CLIMB});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::LNAV, true,
+        "Add lateral navigation during descent", FlightPhase::DESCENT});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::VNAV, true,
+        "Switch to vertical navigation during descent", FlightPhase::DESCENT});
+    valid_transitions_.push_back({AutopilotMode::DESCENT, AutopilotMode::LNAV_VNAV, true,
+        "Engage coupled navigation during descent", FlightPhase::DESCENT});
 
     // Between FMS modes
     valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::LNAV_VNAV, true,
@@ -52,6 +71,107 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
         "Remove VNAV", FlightPhase::CRUISE});
     valid_transitions_.push_back({AutopilotMode::LNAV_VNAV, AutopilotMode::VNAV, true,
         "Remove LNAV", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::VNAV, AutopilotMode::LNAV, true,
+        "Add lateral navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::NAVIGATION, true,
+        "Continue with navigation", FlightPhase::CRUISE});
+    valid_transitions_.push_back({AutopilotMode::NAVIGATION, AutopilotMode::LNAV, true,
+        "Continue with lateral navigation", FlightPhase::CRUISE});
+
+    for (const FlightPhase phase : {
+             FlightPhase::INITIAL_CLIMB,
+             FlightPhase::CLIMB,
+             FlightPhase::DESCENT}) {
+        valid_transitions_.push_back({AutopilotMode::NONE,
+            AutopilotMode::NAVIGATION, true,
+            "Direct engagement of navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::NONE,
+            AutopilotMode::LNAV, true,
+            "Direct engagement of lateral navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::NONE,
+            AutopilotMode::VNAV, true,
+            "Direct engagement of vertical navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::NONE,
+            AutopilotMode::LNAV_VNAV, true,
+            "Direct engagement of coupled navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::HEADING_HOLD,
+            AutopilotMode::NAVIGATION, true,
+            "Switch to navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::HEADING_HOLD,
+            AutopilotMode::LNAV, true,
+            "Switch to lateral navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::HEADING_HOLD,
+            AutopilotMode::VNAV, true,
+            "Add vertical navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD,
+            AutopilotMode::NAVIGATION, true,
+            "Switch to navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD,
+            AutopilotMode::LNAV, true,
+            "Add lateral navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::ALTITUDE_HOLD,
+            AutopilotMode::VNAV, true,
+            "Switch to vertical navigation", phase});
+    }
+
+    for (const FlightPhase phase : {
+             FlightPhase::INITIAL_CLIMB,
+             FlightPhase::CLIMB,
+             FlightPhase::CRUISE,
+             FlightPhase::DESCENT}) {
+        valid_transitions_.push_back({AutopilotMode::LNAV,
+            AutopilotMode::LNAV_VNAV, true,
+            "Add vertical navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::VNAV,
+            AutopilotMode::LNAV_VNAV, true,
+            "Add lateral navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::VNAV,
+            AutopilotMode::LNAV, true,
+            "Add lateral navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::LNAV_VNAV,
+            AutopilotMode::LNAV, true,
+            "Remove vertical navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::LNAV_VNAV,
+            AutopilotMode::VNAV, true,
+            "Remove lateral navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::LNAV,
+            AutopilotMode::NAVIGATION, true,
+            "Continue with navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::NAVIGATION,
+            AutopilotMode::LNAV, true,
+            "Continue with lateral navigation", phase});
+    }
+
+    for (const FlightPhase phase : {
+             FlightPhase::INITIAL_CLIMB,
+             FlightPhase::CLIMB,
+             FlightPhase::CRUISE,
+             FlightPhase::DESCENT}) {
+        valid_transitions_.push_back({AutopilotMode::NAVIGATION,
+            AutopilotMode::HEADING_HOLD, true,
+            "Revert navigation to heading hold", phase});
+        valid_transitions_.push_back({AutopilotMode::LNAV,
+            AutopilotMode::HEADING_HOLD, true,
+            "Revert lateral navigation to heading hold", phase});
+    }
+
+    for (const FlightPhase phase : {
+             FlightPhase::CLIMB,
+             FlightPhase::CRUISE,
+             FlightPhase::DESCENT}) {
+        valid_transitions_.push_back({AutopilotMode::VNAV,
+            AutopilotMode::ALTITUDE_HOLD, true,
+            "Revert vertical navigation to altitude hold", phase});
+        valid_transitions_.push_back({AutopilotMode::LNAV_VNAV,
+            AutopilotMode::ALTITUDE_HOLD, true,
+            "Revert coupled navigation to altitude hold", phase});
+        valid_transitions_.push_back({AutopilotMode::LNAV_VNAV,
+            AutopilotMode::LNAV, true,
+            "Revert coupled navigation to lateral navigation", phase});
+        valid_transitions_.push_back({AutopilotMode::LNAV_VNAV,
+            AutopilotMode::VNAV, true,
+            "Revert coupled navigation to vertical navigation", phase});
+    }
 
     // FMS approach modes
     valid_transitions_.push_back({AutopilotMode::LNAV, AutopilotMode::APPROACH_LNAV, true,
@@ -62,6 +182,11 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
         "Go-around from approach", FlightPhase::EMERGENCY});
     valid_transitions_.push_back({AutopilotMode::APPROACH_VNAV, AutopilotMode::GO_AROUND, true,
         "Go-around from approach", FlightPhase::EMERGENCY});
+    valid_transitions_.push_back({AutopilotMode::LNAV_VNAV, AutopilotMode::APPROACH_VNAV, true,
+        "Transition to coupled approach guidance", FlightPhase::APPROACH});
+    valid_transitions_.push_back({AutopilotMode::APPROACH_LNAV,
+        AutopilotMode::APPROACH_VNAV, true,
+        "Add vertical approach guidance", FlightPhase::APPROACH});
 
     // Initialize armed modes for FMS
     armed_modes_[AutopilotMode::LNAV] = false;
@@ -122,125 +247,183 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
 }
 
 StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state) {
-    // Start timing validation for FMS update per DO-178C requirements
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "updateFMSGuidance");
     auto timingValidator = TimingValidation::getInstance().createValidator(
         "AutopilotFlightDirector", "updateFMSGuidance");
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    const auto start_time = std::chrono::steady_clock::now();
+    timingValidator.recordPhase("fms_update_start");
 
-    if (!fms_integration_) {
+    std::shared_ptr<FMSAutopilotIntegration> fms_integration;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fms_integration = fms_integration_;
+    }
+
+    if (!fms_integration) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    auto start_time = std::chrono::steady_clock::now();
-    timingValidator.recordPhase("fms_update_start");
-
-    // Update FMS guidance
-    StatusCode update_result = fms_integration_->updateGuidance(state, *this);
+    const StatusCode update_result = fms_integration->updateGuidance(state, *this);
     timingValidator.recordPhase("fms_guidance_computed");
 
-    if (update_result != StatusCode::OK) {
-        return update_result;
-    }
+    const auto lateral_guidance = fms_integration->getCurrentLateralGuidance();
+    const auto vertical_guidance = fms_integration->getCurrentVerticalGuidance();
+    const auto nav_metrics = fms_integration->getNavigationPerformance();
+    std::optional<AutopilotMode> reversion_mode;
 
-    // Process FMS mode-specific logic
-    switch (active_mode_) {
-        case AutopilotMode::LNAV: {
-            // Get FMS lateral guidance
-            auto nav_metrics = fms_integration_->getNavigationPerformance();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
 
-            // Check cross-track error for alerting
-            if (std::abs(nav_metrics.cross_track_error_nm) > 0.3) {
-                triggerCustomAutopilotAlert("LNAV cross-track deviation",
-                                          AuralAlertPriority::CAUTION);
-            }
+        fms_lateral_guidance_ = lateral_guidance;
+        fms_vertical_guidance_ = vertical_guidance;
 
-            // Check waypoint approach for alerting
-            if (nav_metrics.distance_to_waypoint_nm < 2.0 &&
-                nav_metrics.distance_to_waypoint_nm > 0) {
-                triggerWaypointAlert("Approaching waypoint");
-            }
+        const bool lateral_available =
+            lateral_guidance.has_value() && lateral_guidance->guidance_valid;
+        const bool vertical_available =
+            vertical_guidance.has_value() && vertical_guidance->guidance_valid;
 
-            timingValidator.recordPhase("lnav_processing_complete");
-            break;
-        }
-
-        case AutopilotMode::VNAV: {
-            // Get FMS vertical guidance
-            auto nav_metrics = fms_integration_->getNavigationPerformance();
-
-            // Check vertical deviation for alerting
-            if (std::abs(nav_metrics.vertical_deviation_ft) > 100.0) {
-                triggerCustomAutopilotAlert("VNAV altitude deviation",
-                                          AuralAlertPriority::CAUTION);
-            }
-
-            // Check for altitude constraints
-            double current_altitude = state.altitude;
-            double target_altitude = mode_targets_[AutopilotMode::VNAV];
-            bool approaching = std::abs(current_altitude - target_altitude) < 1000.0;
-
-            if (approaching) {
-                triggerAltitudeAlert(current_altitude, target_altitude, true);
-            }
-
-            timingValidator.recordPhase("vnav_processing_complete");
-            break;
-        }
-
-        case AutopilotMode::LNAV_VNAV: {
-            // Process both lateral and vertical guidance
-            auto nav_metrics = fms_integration_->getNavigationPerformance();
-
-            // Combined monitoring
-            if (!nav_metrics.rnp_containment_assured) {
-                triggerCustomAutopilotAlert("RNP containment lost",
-                                          AuralAlertPriority::WARNING);
-            }
-
-            timingValidator.recordPhase("lnav_vnav_processing_complete");
-            break;
-        }
-
-        case AutopilotMode::APPROACH_LNAV:
-        case AutopilotMode::APPROACH_VNAV: {
-            // Special handling for approach modes
-            auto nav_metrics = fms_integration_->getNavigationPerformance();
-
-            // Enhanced monitoring during approach
-            if (state.altitude < 500.0) {
-                if (std::abs(nav_metrics.cross_track_error_nm) > 0.1) {
-                    triggerCustomAutopilotAlert("Approach deviation",
-                                              AuralAlertPriority::CRITICAL);
+        switch (active_mode_) {
+            case AutopilotMode::NAVIGATION:
+            case AutopilotMode::LNAV:
+                if (!lateral_available) {
+                    reversion_mode = AutopilotMode::HEADING_HOLD;
                 }
-            }
+                break;
 
-            timingValidator.recordPhase("approach_processing_complete");
-            break;
+            case AutopilotMode::VNAV:
+                if (!vertical_available) {
+                    reversion_mode = AutopilotMode::ALTITUDE_HOLD;
+                }
+                break;
+
+            case AutopilotMode::LNAV_VNAV:
+                if (lateral_available && vertical_available) {
+                    break;
+                }
+                if (lateral_available) {
+                    reversion_mode = AutopilotMode::LNAV;
+                } else if (vertical_available) {
+                    reversion_mode = AutopilotMode::VNAV;
+                } else {
+                    reversion_mode = AutopilotMode::ALTITUDE_HOLD;
+                }
+                break;
+
+            case AutopilotMode::APPROACH_LNAV:
+            case AutopilotMode::APPROACH_VNAV:
+                if (!lateral_available ||
+                    (active_mode_ == AutopilotMode::APPROACH_VNAV &&
+                     !vertical_available)) {
+                    reversion_mode = AutopilotMode::GO_AROUND;
+                }
+                break;
+
+            default:
+                break;
         }
 
-        default:
-            // Non-FMS modes don't need FMS update
-            break;
+        if (reversion_mode.has_value()) {
+            if (*reversion_mode == AutopilotMode::HEADING_HOLD) {
+                const double heading = std::isfinite(state.heading)
+                    ? state.heading : state.attitude.yaw;
+                if (std::isfinite(heading)) {
+                    mode_targets_[AutopilotMode::HEADING_HOLD] = heading;
+                }
+            } else if (*reversion_mode == AutopilotMode::ALTITUDE_HOLD &&
+                       std::isfinite(state.altitude)) {
+                mode_targets_[AutopilotMode::ALTITUDE_HOLD] = state.altitude;
+            }
+        }
+
+        if (update_result == StatusCode::OK) {
+            switch (active_mode_) {
+                case AutopilotMode::NAVIGATION:
+                case AutopilotMode::LNAV: {
+                    if (std::abs(nav_metrics.cross_track_error_nm) > 0.3) {
+                        triggerCustomAutopilotAlert(
+                            "LNAV cross track deviation",
+                            AuralAlertPriority::CAUTION);
+                    }
+
+                    if (nav_metrics.distance_to_waypoint_nm < 2.0 &&
+                        nav_metrics.distance_to_waypoint_nm > 0.0) {
+                        triggerWaypointAlert("Approaching waypoint");
+                    }
+                    timingValidator.recordPhase("lnav_processing_complete");
+                    break;
+                }
+
+                case AutopilotMode::VNAV: {
+                    if (std::abs(nav_metrics.vertical_deviation_ft) > 100.0) {
+                        triggerCustomAutopilotAlert(
+                            "VNAV altitude deviation",
+                            AuralAlertPriority::CAUTION);
+                    }
+
+                    const double target_altitude = fms_vertical_guidance_
+                        ? fms_vertical_guidance_->target_altitude
+                        : mode_targets_[AutopilotMode::VNAV];
+                    if (std::abs(state.altitude - target_altitude) < 1000.0) {
+                        triggerAltitudeAlert(state.altitude, target_altitude, true);
+                    }
+                    timingValidator.recordPhase("vnav_processing_complete");
+                    break;
+                }
+
+                case AutopilotMode::LNAV_VNAV: {
+                    if (!nav_metrics.rnp_containment_assured) {
+                        triggerCustomAutopilotAlert(
+                            "RNP containment lost",
+                            AuralAlertPriority::WARNING);
+                    }
+                    timingValidator.recordPhase("lnav_vnav_processing_complete");
+                    break;
+                }
+
+                case AutopilotMode::APPROACH_LNAV:
+                case AutopilotMode::APPROACH_VNAV: {
+                    if (state.altitude < 500.0 &&
+                        std::abs(nav_metrics.cross_track_error_nm) > 0.1) {
+                        triggerCustomAutopilotAlert(
+                            "Approach deviation",
+                            AuralAlertPriority::CRITICAL);
+                    }
+                    timingValidator.recordPhase("approach_processing_complete");
+                    break;
+                }
+
+                default:
+                    break;
+            }
+        }
     }
 
-    // Update timing metrics
-    auto update_time = std::chrono::steady_clock::now() - start_time;
-    double update_time_ms = std::chrono::duration<double, std::milli>(update_time).count();
-    timing_metrics_["fms_update_time_ms"] = update_time_ms;
+    if (reversion_mode.has_value()) {
+        const StatusCode reversion_status = engageMode(*reversion_mode);
+        if (reversion_status != StatusCode::OK) {
+            return reversion_status;
+        }
+    }
+
+    const auto update_time = std::chrono::steady_clock::now() - start_time;
+    const double update_time_ms =
+        std::chrono::duration<double, std::milli>(update_time).count();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        timing_metrics_["fms_update_time_ms"] = update_time_ms;
+    }
 
     timingValidator.recordMetric("fms_update_time_ms", update_time_ms);
     timingValidator.recordPhase("fms_update_complete");
 
-    // Validate timing compliance
-    const double MAX_FMS_UPDATE_TIME_MS = 50.0; // FMS updates should complete within 50ms
+    const double MAX_FMS_UPDATE_TIME_MS = 50.0;
     if (update_time_ms > MAX_FMS_UPDATE_TIME_MS) {
         std::cerr << "WARNING: FMS update time violation: " << update_time_ms
                   << "ms exceeds " << MAX_FMS_UPDATE_TIME_MS << "ms limit" << std::endl;
     }
 
-    return StatusCode::OK;
+    return update_result;
 }
 
 FMSDataValidity AutopilotFlightDirector::getFMSStatus() const {

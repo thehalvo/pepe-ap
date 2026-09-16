@@ -98,6 +98,8 @@ StatusCode FMSInterface::loadFlightPlan(const FlightPlan& flight_plan) {
     // Load the flight plan
     active_flight_plan_ = flight_plan;
     active_flight_plan_.is_active = true;
+    active_flight_plan_.is_valid = true;
+    active_flight_plan_.validation_errors.clear();
     active_flight_plan_.modification_time = std::chrono::steady_clock::now();
     
     // Compute vertical profile for the flight plan

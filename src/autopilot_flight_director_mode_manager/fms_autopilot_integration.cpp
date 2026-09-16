@@ -3,18 +3,134 @@
 #include <cmath>
 #include <algorithm>
 #include <iostream>
+#include <limits>
 
 namespace ap {
+
+namespace {
+
+bool isValidAircraftPosition(const AircraftState& state) {
+    return std::isfinite(state.position.latitude) &&
+           std::isfinite(state.position.longitude) &&
+           std::isfinite(state.altitude) &&
+           std::abs(state.position.latitude) <= 90.0 &&
+           std::abs(state.position.longitude) <= 180.0;
+}
+
+bool isFMSLateralMode(AutopilotMode mode) noexcept {
+    switch (mode) {
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isFMSVerticalMode(AutopilotMode mode) noexcept {
+    switch (mode) {
+        case AutopilotMode::VNAV:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool fmsModeMatchesEnabledGuidance(
+    AutopilotMode mode,
+    bool lnav_enabled,
+    bool vnav_enabled) noexcept {
+    switch (mode) {
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::APPROACH_LNAV:
+            return lnav_enabled && !vnav_enabled;
+        case AutopilotMode::VNAV:
+            return vnav_enabled && !lnav_enabled;
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            return lnav_enabled && vnav_enabled;
+        default:
+            return false;
+    }
+}
+
+FMSNavigationMode navigationModeFor(
+    AutopilotMode mode,
+    bool lnav_enabled,
+    bool vnav_enabled) noexcept {
+    switch (mode) {
+        case AutopilotMode::APPROACH_LNAV:
+            return FMSNavigationMode::APPROACH_LNAV;
+        case AutopilotMode::APPROACH_VNAV:
+            return FMSNavigationMode::APPROACH_VNAV;
+        case AutopilotMode::LNAV_VNAV:
+            return FMSNavigationMode::LNAV_VNAV;
+        case AutopilotMode::LNAV:
+        case AutopilotMode::NAVIGATION:
+            return FMSNavigationMode::LNAV;
+        case AutopilotMode::VNAV:
+            return FMSNavigationMode::VNAV;
+        default:
+            break;
+    }
+
+    if (lnav_enabled && vnav_enabled) {
+        return FMSNavigationMode::LNAV_VNAV;
+    }
+    if (lnav_enabled) {
+        return FMSNavigationMode::LNAV;
+    }
+    if (vnav_enabled) {
+        return FMSNavigationMode::VNAV;
+    }
+    return FMSNavigationMode::NONE;
+}
+
+bool isFiniteLateralGuidance(const LateralGuidanceCommand& command) {
+    return command.guidance_valid &&
+           std::isfinite(command.target_heading) &&
+           std::isfinite(command.target_track) &&
+           std::isfinite(command.cross_track_error_nm) &&
+           std::isfinite(command.track_angle_error_deg);
+}
+
+bool isFiniteVerticalGuidance(const VerticalGuidanceCommand& command) {
+    return command.guidance_valid &&
+           std::isfinite(command.target_altitude) &&
+           std::isfinite(command.target_vertical_speed) &&
+           std::isfinite(command.altitude_error_ft) &&
+           std::isfinite(command.vertical_deviation_ft);
+}
+
+constexpr double EARTH_RADIUS_NM = 3440.065;
+constexpr double DEG_TO_RAD = M_PI / 180.0;
+constexpr double RAD_TO_DEG = 180.0 / M_PI;
+
+}
 
 FMSAutopilotIntegration::FMSAutopilotIntegration(
     std::shared_ptr<FMSInterface> fms,
     std::shared_ptr<NavigationDatabaseManager> nav_db)
     : fms_interface_(fms)
     , nav_database_(nav_db)
-    , fms_validity_(FMSDataValidity::INITIALIZING) {
+    , fms_validity_(FMSDataValidity::INITIALIZING)
+    , nav_metrics_{} {
 }
 
 FMSAutopilotIntegration::~FMSAutopilotIntegration() {
+}
+
+void FMSAutopilotIntegration::clearGuidanceState() {
+    std::lock_guard<std::mutex> lock(metrics_mutex_);
+    current_lateral_cmd_.reset();
+    current_vertical_cmd_.reset();
+    nav_metrics_ = NavigationPerformanceMetrics{};
 }
 
 StatusCode FMSAutopilotIntegration::initialize() {
@@ -25,19 +141,21 @@ StatusCode FMSAutopilotIntegration::initialize() {
     // Initialize FMS interface
     auto status = fms_interface_->initialize();
     if (status != StatusCode::OK) {
-        fms_validity_ = FMSDataValidity::FAILED;
+        fms_validity_.store(FMSDataValidity::FAILED);
         return status;
     }
     
     // Initialize navigation database
     status = nav_database_->initialize();
     if (status != StatusCode::OK) {
+        fms_validity_.store(FMSDataValidity::FAILED);
+        synchronized_.store(false);
         return status;
     }
-    
-    // Set initial state
-    fms_validity_ = FMSDataValidity::VALID;
-    synchronized_ = true;
+
+    clearGuidanceState();
+    fms_validity_.store(FMSDataValidity::VALID);
+    synchronized_.store(true);
     last_update_time_ = std::chrono::steady_clock::now();
     
     return StatusCode::OK;
@@ -46,88 +164,185 @@ StatusCode FMSAutopilotIntegration::initialize() {
 StatusCode FMSAutopilotIntegration::updateGuidance(
     const AircraftState& state,
     AutopilotFlightDirector& autopilot) {
-    
-    // Check FMS data validity
+
+    if (!fms_interface_ || !nav_database_) {
+        clearGuidanceState();
+        synchronized_.store(false);
+        fms_validity_.store(FMSDataValidity::FAILED);
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
     if (!checkFMSDataValidity()) {
-        fms_validity_ = FMSDataValidity::INVALID;
+        clearGuidanceState();
+        fms_validity_.store(FMSDataValidity::INVALID);
+        synchronized_.store(false);
         return StatusCode::ERROR_INVALID_STATE;
     }
-    
-    // Update navigation metrics
+
+    if (!isValidAircraftPosition(state)) {
+        clearGuidanceState();
+        fms_validity_.store(FMSDataValidity::INVALID);
+        synchronized_.store(false);
+        return StatusCode::INVALID_DATA;
+    }
+
+    const Position current_position(
+        state.position.latitude,
+        state.position.longitude,
+        state.altitude,
+        true);
+    const StatusCode position_status =
+        fms_interface_->updateCurrentPosition(current_position);
+    if (position_status != StatusCode::OK) {
+        clearGuidanceState();
+        fms_validity_.store(FMSDataValidity::INVALID);
+        synchronized_.store(false);
+        return position_status;
+    }
+
+    const StatusCode update_status = fms_interface_->processUpdates(state);
+    if (update_status != StatusCode::OK) {
+        clearGuidanceState();
+        fms_validity_.store(FMSDataValidity::INVALID);
+        synchronized_.store(false);
+        validation_failure_count_++;
+        return update_status;
+    }
+
+    const bool lnav_enabled = lnav_enabled_.load();
+    const bool vnav_enabled = vnav_enabled_.load();
+
+    if (lnav_enabled || vnav_enabled) {
+        AutopilotMode desired_mode = AutopilotMode::NONE;
+        const AutopilotMode active_mode = autopilot.getActiveMode();
+
+        if (fmsModeMatchesEnabledGuidance(
+                active_mode, lnav_enabled, vnav_enabled)) {
+            desired_mode = active_mode;
+        } else if (lnav_enabled && vnav_enabled) {
+            desired_mode = active_mode == AutopilotMode::APPROACH_LNAV
+                ? AutopilotMode::APPROACH_VNAV
+                : AutopilotMode::LNAV_VNAV;
+        } else if (lnav_enabled) {
+            desired_mode = AutopilotMode::LNAV;
+        } else {
+            desired_mode = AutopilotMode::VNAV;
+        }
+
+        StatusCode mode_status = StatusCode::OK;
+        AutopilotMode current_mode = active_mode;
+        if (desired_mode == AutopilotMode::LNAV_VNAV) {
+            if (current_mode != AutopilotMode::LNAV &&
+                current_mode != AutopilotMode::VNAV &&
+                current_mode != AutopilotMode::LNAV_VNAV) {
+                mode_status = autopilot.engageMode(AutopilotMode::LNAV);
+                current_mode = autopilot.getActiveMode();
+            }
+            if (mode_status == StatusCode::OK &&
+                current_mode != AutopilotMode::LNAV_VNAV) {
+                mode_status = autopilot.engageMode(AutopilotMode::LNAV_VNAV);
+            }
+        } else if (desired_mode != AutopilotMode::NONE &&
+                   current_mode != desired_mode) {
+            mode_status = autopilot.engageMode(desired_mode);
+        }
+
+        if (mode_status != StatusCode::OK) {
+            clearGuidanceState();
+            fms_validity_.store(FMSDataValidity::INVALID);
+            synchronized_.store(false);
+            validation_failure_count_++;
+            return mode_status;
+        }
+
+        const FMSNavigationMode navigation_mode = navigationModeFor(
+            autopilot.getActiveMode(), lnav_enabled, vnav_enabled);
+        if (navigation_mode != FMSNavigationMode::NONE) {
+            const StatusCode navigation_status =
+                fms_interface_->activateNavigationMode(navigation_mode);
+            if (navigation_status != StatusCode::OK) {
+                clearGuidanceState();
+                fms_validity_.store(FMSDataValidity::INVALID);
+                synchronized_.store(false);
+                validation_failure_count_++;
+                return navigation_status;
+            }
+        }
+    } else {
+        clearGuidanceState();
+    }
+
+    StatusCode lateral_status = StatusCode::OK;
+    if (lnav_enabled) {
+        lateral_status = processLateralGuidance(state, autopilot);
+    }
+
+    StatusCode vertical_status = StatusCode::OK;
+    if (vnav_enabled) {
+        vertical_status = processVerticalGuidance(state, autopilot);
+    }
+
     updateNavigationMetrics(state);
-    
-    StatusCode status = StatusCode::OK;
-    
-    // Process LNAV guidance if enabled
-    if (lnav_enabled_) {
-        status = processLateralGuidance(state, autopilot);
-        if (status != StatusCode::OK) {
-            validation_failure_count_++;
-        }
+
+    const bool synchronized =
+        (lateral_status == StatusCode::OK || !lnav_enabled) &&
+        (vertical_status == StatusCode::OK || !vnav_enabled);
+    synchronized_.store(synchronized);
+    if (!synchronized) {
+        validation_failure_count_++;
     }
-    
-    // Process VNAV guidance if enabled
-    if (vnav_enabled_) {
-        auto vnav_status = processVerticalGuidance(state, autopilot);
-        if (vnav_status != StatusCode::OK) {
-            validation_failure_count_++;
-            status = vnav_status;
-        }
+
+    if (!lnav_enabled && !vnav_enabled) {
+        fms_validity_.store(FMSDataValidity::VALID);
+    } else if (synchronized) {
+        fms_validity_.store(FMSDataValidity::VALID);
+    } else if ((lnav_enabled && lateral_status == StatusCode::OK) ||
+               (vnav_enabled && vertical_status == StatusCode::OK)) {
+        fms_validity_.store(FMSDataValidity::PARTIAL_VALID);
+    } else {
+        fms_validity_.store(FMSDataValidity::INVALID);
     }
-    
-    // Check for waypoint sequencing
-    if (checkWaypointSequencing(state)) {
-        fms_interface_->proceedToNextWaypoint();
-    }
-    
     guidance_update_count_++;
     last_update_time_ = std::chrono::steady_clock::now();
-    
-    return status;
+
+    if (lateral_status != StatusCode::OK) {
+        return lateral_status;
+    }
+    return vertical_status;
 }
 
 StatusCode FMSAutopilotIntegration::processLateralGuidance(
     const AircraftState& state,
     AutopilotFlightDirector& autopilot) {
 
-    // Get lateral guidance from FMS
     LateralGuidanceCommand lateral_cmd = fms_interface_->computeLateralGuidance(state);
-    if (!lateral_cmd.guidance_valid) {
+    if (!isFiniteLateralGuidance(lateral_cmd)) {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        current_lateral_cmd_.reset();
         return StatusCode::INVALID_DATA;
     }
 
-    current_lateral_cmd_ = lateral_cmd;
-
-    // Validate command
-    FMSCommandValidation validation;
-    validation.lateral_command_valid = true;
-
-    // Check heading rate limits
-    double heading_change_rate = std::abs(lateral_cmd.target_heading - state.attitude.yaw) / 0.02;
-    if (heading_change_rate > 3.0) {
-        validation.lateral_command_valid = false;
-        validation.validation_failure_reason = "Excessive heading rate";
+    if (std::abs(lateral_cmd.cross_track_error_nm) >
+        FMSValidationCriteria::MAX_CROSS_TRACK_ERROR_NM ||
+        std::abs(lateral_cmd.track_angle_error_deg) > 180.0) {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        current_lateral_cmd_.reset();
+        return StatusCode::LIMIT_EXCEEDED;
     }
 
-    // Check track limits
-    if (std::abs(lateral_cmd.target_track) > 30.0) {
-        validation.lateral_command_valid = false;
-        validation.validation_failure_reason = "Track angle exceeds limit";
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        current_lateral_cmd_ = lateral_cmd;
     }
 
-    if (!validation.lateral_command_valid) {
-        return StatusCode::INVALID_PARAMETER;
-    }
-
-    // Convert FMS heading to autopilot target
-    double target_heading = convertFMSHeadingToAutopilot(
+    const double target_heading = convertFMSHeadingToAutopilot(
         lateral_cmd.target_heading,
         state.attitude.yaw);
-
-    // Engage appropriate mode if not already in LNAV
-    if (autopilot.getActiveMode() != AutopilotMode::LNAV &&
-        autopilot.getActiveMode() != AutopilotMode::LNAV_VNAV) {
-        autopilot.engageMode(AutopilotMode::LNAV);
+    const AutopilotMode active_mode = autopilot.getActiveMode();
+    const AutopilotMode target_mode = isFMSLateralMode(active_mode)
+        ? active_mode : AutopilotMode::LNAV;
+    if (lnav_enabled_.load()) {
+        autopilot.setModeTarget(target_mode, target_heading);
     }
 
     return StatusCode::OK;
@@ -137,52 +352,42 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidance(
     const AircraftState& state,
     AutopilotFlightDirector& autopilot) {
 
-    // Get vertical guidance from FMS
     VerticalGuidanceCommand vertical_cmd = fms_interface_->computeVerticalGuidance(state);
-    if (!vertical_cmd.guidance_valid) {
+    if (!isFiniteVerticalGuidance(vertical_cmd)) {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        current_vertical_cmd_.reset();
         return StatusCode::INVALID_DATA;
     }
 
-    current_vertical_cmd_ = vertical_cmd;
-
-    // Validate command
-    FMSCommandValidation validation;
-    validation.vertical_command_valid = true;
-
-    // Check vertical speed limits
-    if (std::abs(vertical_cmd.target_vertical_speed) > 6000.0) {
-        validation.vertical_command_valid = false;
-        validation.validation_failure_reason = "Vertical speed exceeds limit";
+    if (std::abs(vertical_cmd.target_vertical_speed) > 6000.0 ||
+        vertical_cmd.target_altitude < 0.0 ||
+        vertical_cmd.target_altitude > 45000.0) {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        current_vertical_cmd_.reset();
+        return StatusCode::LIMIT_EXCEEDED;
     }
 
-    // Check altitude rate of change
-    double alt_change_rate = std::abs(vertical_cmd.target_altitude - state.altitude) / 0.02;
-    if (alt_change_rate > 100.0) {
-        validation.vertical_command_valid = false;
-        validation.validation_failure_reason = "Altitude change rate too high";
-    }
-
-    // Terrain clearance check
     double terrain_clearance = getTerrainClearance(state);
-    if (terrain_clearance < 500.0 && vertical_cmd.target_altitude < state.altitude) {
-        validation.vertical_command_valid = false;
-        validation.validation_failure_reason = "Insufficient terrain clearance";
+    if (terrain_clearance < 500.0 &&
+        vertical_cmd.target_altitude < state.altitude) {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        current_vertical_cmd_.reset();
+        return StatusCode::LIMIT_EXCEEDED;
     }
 
-    if (!validation.vertical_command_valid) {
-        return StatusCode::INVALID_PARAMETER;
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        current_vertical_cmd_ = vertical_cmd;
     }
 
-    // Convert FMS altitude to autopilot target
-    double target_altitude = convertFMSAltitudeToAutopilot(
+    const double target_altitude = convertFMSAltitudeToAutopilot(
         vertical_cmd.target_altitude,
         state.altitude);
-
-    // Engage appropriate mode
-    if (lnav_enabled_ && autopilot.getActiveMode() != AutopilotMode::LNAV_VNAV) {
-        autopilot.engageMode(AutopilotMode::LNAV_VNAV);
-    } else if (autopilot.getActiveMode() != AutopilotMode::VNAV) {
-        autopilot.engageMode(AutopilotMode::VNAV);
+    const AutopilotMode active_mode = autopilot.getActiveMode();
+    const AutopilotMode target_mode = isFMSVerticalMode(active_mode)
+        ? active_mode : AutopilotMode::VNAV;
+    if (vnav_enabled_.load()) {
+        autopilot.setModeTarget(target_mode, target_altitude);
     }
 
     return StatusCode::OK;
@@ -191,95 +396,78 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidance(
 void FMSAutopilotIntegration::updateNavigationMetrics(const AircraftState& state) {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
 
-    // Get current position
-    Position current_pos;
-    current_pos.latitude_degrees = state.position.latitude;
-    current_pos.longitude_degrees = state.position.longitude;
-    current_pos.altitude_msl = state.altitude;
-    current_pos.position_valid = true;
-
-    // Get active waypoint
     FlightPlan flight_plan = fms_interface_->getActiveFlightPlan();
-    if (!flight_plan.is_valid || flight_plan.waypoints.empty()) {
+    if (!flight_plan.is_valid || !flight_plan.is_active ||
+        flight_plan.waypoints.empty() ||
+        flight_plan.active_waypoint_index >= flight_plan.waypoints.size()) {
         return;
     }
 
-    // Update metrics from current lateral command if available
+    nav_metrics_ = NavigationPerformanceMetrics{};
+
     if (current_lateral_cmd_) {
         nav_metrics_.cross_track_error_nm = current_lateral_cmd_->cross_track_error_nm;
-        nav_metrics_.along_track_error_nm = current_lateral_cmd_->distance_to_waypoint_nm;
+        nav_metrics_.along_track_error_nm =
+            current_lateral_cmd_->distance_to_waypoint_nm;
+        nav_metrics_.distance_to_waypoint_nm =
+            current_lateral_cmd_->distance_to_waypoint_nm;
     }
 
-    // Calculate vertical deviation
     if (current_vertical_cmd_ && current_vertical_cmd_->guidance_valid) {
         nav_metrics_.vertical_deviation_ft =
-            state.altitude - current_vertical_cmd_->target_altitude;
+            current_vertical_cmd_->vertical_deviation_ft;
     }
 
-    // Calculate distance and time to waypoint
-    if (current_waypoint_index_ && *current_waypoint_index_ < flight_plan.waypoints.size()) {
-        const auto& waypoint = flight_plan.waypoints[*current_waypoint_index_];
-
-        // Simple great circle distance calculation
-        double lat1 = state.position.latitude * M_PI / 180.0;
-        double lon1 = state.position.longitude * M_PI / 180.0;
-        double lat2 = waypoint.position.latitude_degrees * M_PI / 180.0;
-        double lon2 = waypoint.position.longitude_degrees * M_PI / 180.0;
-        
-        double dlat = lat2 - lat1;
-        double dlon = lon2 - lon1;
-        
-        double a = sin(dlat/2) * sin(dlat/2) +
-                   cos(lat1) * cos(lat2) * sin(dlon/2) * sin(dlon/2);
-        double c = 2 * atan2(sqrt(a), sqrt(1-a));
-        double distance_nm = 3440.0 * c; // Earth radius in nm
-        
-        nav_metrics_.distance_to_waypoint_nm = distance_nm;
-        nav_metrics_.time_to_waypoint_sec = 
-            (state.ground_speed > 0) ? (distance_nm / state.ground_speed * 3600.0) : 0.0;
+    if (!current_lateral_cmd_) {
+        const auto& waypoint = flight_plan.waypoints[
+            flight_plan.active_waypoint_index];
+        Position current_position(
+            state.position.latitude,
+            state.position.longitude,
+            state.altitude,
+            true);
+        nav_metrics_.distance_to_waypoint_nm =
+            computeDistance(current_position, waypoint.position);
     }
-    
-    // RNP monitoring
-    nav_metrics_.required_navigation_performance = 1.0; // Default RNP-1
-    nav_metrics_.rnp_containment_assured = 
-        (nav_metrics_.cross_track_error_nm < nav_metrics_.required_navigation_performance);
+
+    const double ground_speed = state.ground_speed > 0.0
+        ? state.ground_speed : state.airspeed;
+    nav_metrics_.time_to_waypoint_sec = ground_speed > 0.0
+        ? nav_metrics_.distance_to_waypoint_nm / ground_speed * 3600.0
+        : 0.0;
+    nav_metrics_.required_navigation_performance = 1.0;
+    nav_metrics_.rnp_containment_assured =
+        std::abs(nav_metrics_.cross_track_error_nm) <=
+        nav_metrics_.required_navigation_performance;
 }
 
 bool FMSAutopilotIntegration::checkWaypointSequencing(const AircraftState& /* state */) {
     FlightPlan flight_plan = fms_interface_->getActiveFlightPlan();
-    if (!flight_plan.is_valid || !current_waypoint_index_) {
+    if (!flight_plan.is_valid || !flight_plan.is_active ||
+        flight_plan.waypoints.empty() ||
+        flight_plan.active_waypoint_index >= flight_plan.waypoints.size()) {
         return false;
     }
 
-    if (*current_waypoint_index_ >= flight_plan.waypoints.size()) {
-        return false;
-    }
-
-    // Check if within capture radius of current waypoint
+    std::lock_guard<std::mutex> lock(metrics_mutex_);
     return nav_metrics_.distance_to_waypoint_nm < waypoint_capture_radius_nm_;
 }
 
 bool FMSAutopilotIntegration::checkFMSDataValidity() {
-    // Check data age
-    auto now = std::chrono::steady_clock::now();
-    auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - last_update_time_).count();
-
-    if (age > 1000) {
+    if (!fms_interface_ || !nav_database_) {
         return false;
     }
 
-    // Check if flight plan is valid and active
+    const FMSStatus fms_status = fms_interface_->getFMSStatus();
+    if (!fms_status.system_operational ||
+        !fms_status.navigation_database_valid) {
+        return false;
+    }
+
     FlightPlan flight_plan = fms_interface_->getActiveFlightPlan();
-    if (!flight_plan.is_valid || !flight_plan.is_active) {
-        return false;
-    }
-
-    // Check if current guidance commands are valid
-    if (lnav_enabled_ && current_lateral_cmd_ && !current_lateral_cmd_->guidance_valid) {
-        return false;
-    }
-    if (vnav_enabled_ && current_vertical_cmd_ && !current_vertical_cmd_->guidance_valid) {
+    if (!flight_plan.is_valid || !flight_plan.is_active ||
+        flight_plan.waypoints.empty() ||
+        flight_plan.active_waypoint_index >= flight_plan.waypoints.size()) {
         return false;
     }
 
@@ -307,7 +495,14 @@ double FMSAutopilotIntegration::convertFMSHeadingToAutopilot(
         delta = (delta > 0) ? max_change : -max_change;
     }
     
-    return current_heading + delta;
+    double target_heading = current_heading + delta;
+    while (target_heading < 0.0) {
+        target_heading += 360.0;
+    }
+    while (target_heading >= 360.0) {
+        target_heading -= 360.0;
+    }
+    return target_heading;
 }
 
 double FMSAutopilotIntegration::convertFMSAltitudeToAutopilot(
@@ -327,7 +522,7 @@ double FMSAutopilotIntegration::convertFMSAltitudeToAutopilot(
 }
 
 FMSDataValidity FMSAutopilotIntegration::getFMSDataValidity() const {
-    return fms_validity_;
+    return fms_validity_.load();
 }
 
 NavigationPerformanceMetrics FMSAutopilotIntegration::getNavigationPerformance() const {
@@ -336,31 +531,79 @@ NavigationPerformanceMetrics FMSAutopilotIntegration::getNavigationPerformance()
 }
 
 StatusCode FMSAutopilotIntegration::setLNAVEnabled(bool enable) {
-    if (enable && fms_validity_ != FMSDataValidity::VALID) {
-        return StatusCode::ERROR_INVALID_STATE;
+    if (enable) {
+        if (!checkFMSDataValidity()) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        fms_validity_.store(FMSDataValidity::VALID);
     }
     
-    lnav_enabled_ = enable;
-    
-    if (!enable) {
-        current_lateral_cmd_.reset();
+    lnav_enabled_.store(enable);
+
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        if (!enable) {
+            current_lateral_cmd_.reset();
+        }
     }
-    
+
+    if (!enable && !vnav_enabled_.load() && fms_interface_) {
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::LNAV);
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::VNAV);
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::LNAV_VNAV);
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::APPROACH_LNAV);
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::APPROACH_VNAV);
+    }
+
     return StatusCode::OK;
 }
 
 StatusCode FMSAutopilotIntegration::setVNAVEnabled(bool enable) {
-    if (enable && fms_validity_ != FMSDataValidity::VALID) {
-        return StatusCode::ERROR_INVALID_STATE;
+    if (enable) {
+        if (!checkFMSDataValidity()) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        fms_validity_.store(FMSDataValidity::VALID);
     }
-    
-    vnav_enabled_ = enable;
-    
-    if (!enable) {
-        current_vertical_cmd_.reset();
+
+    vnav_enabled_.store(enable);
+
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        if (!enable) {
+            current_vertical_cmd_.reset();
+        }
     }
-    
+
+    if (!enable && !lnav_enabled_.load() && fms_interface_) {
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::LNAV);
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::VNAV);
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::LNAV_VNAV);
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::APPROACH_LNAV);
+        fms_interface_->deactivateNavigationMode(FMSNavigationMode::APPROACH_VNAV);
+    }
+
     return StatusCode::OK;
+}
+
+std::optional<LateralGuidanceCommand>
+FMSAutopilotIntegration::getCurrentLateralGuidance() const {
+    std::lock_guard<std::mutex> lock(metrics_mutex_);
+    return current_lateral_cmd_;
+}
+
+std::optional<VerticalGuidanceCommand>
+FMSAutopilotIntegration::getCurrentVerticalGuidance() const {
+    std::lock_guard<std::mutex> lock(metrics_mutex_);
+    return current_vertical_cmd_;
+}
+
+bool FMSAutopilotIntegration::isLNAVEnabled() const noexcept {
+    return lnav_enabled_.load();
+}
+
+bool FMSAutopilotIntegration::isVNAVEnabled() const noexcept {
+    return vnav_enabled_.load();
 }
 
 FMSCommandValidation FMSAutopilotIntegration::validateFMSCommands(
@@ -373,19 +616,21 @@ FMSCommandValidation FMSAutopilotIntegration::validateFMSCommands(
     validation.vertical_command_valid = true;
     validation.speed_command_valid = true;
     
-    // Lateral command validation
-    if (std::abs(lateral_cmd.track_angle_error_deg) > 30.0) {
+    if (!isFiniteLateralGuidance(lateral_cmd) ||
+        !std::isfinite(state.attitude.yaw) ||
+        std::abs(lateral_cmd.cross_track_error_nm) >
+            FMSValidationCriteria::MAX_CROSS_TRACK_ERROR_NM ||
+        std::abs(lateral_cmd.track_angle_error_deg) > 180.0) {
         validation.lateral_command_valid = false;
-        validation.validation_failure_reason += "Track angle error exceeds 30 degrees; ";
+        validation.validation_failure_reason += "Lateral guidance is invalid; ";
     }
 
-    // Vertical command validation
-    if (std::abs(vertical_cmd.target_vertical_speed) > 6000.0) {
+    if (!isFiniteVerticalGuidance(vertical_cmd) ||
+        std::abs(vertical_cmd.target_vertical_speed) > 6000.0) {
         validation.vertical_command_valid = false;
-        validation.validation_failure_reason += "Vertical speed exceeds 6000 fpm; ";
+        validation.validation_failure_reason += "Vertical guidance is invalid; ";
     }
 
-    // Altitude validation
     if (vertical_cmd.target_altitude < 0 || vertical_cmd.target_altitude > 45000.0) {
         validation.vertical_command_valid = false;
         validation.validation_failure_reason += "Altitude outside valid range; ";
@@ -400,8 +645,12 @@ FMSCommandValidation FMSAutopilotIntegration::validateFMSCommands(
 }
 
 std::optional<FlightPlan> FMSAutopilotIntegration::getCurrentFlightPlan() const {
+    if (!fms_interface_) {
+        return std::nullopt;
+    }
+
     FlightPlan plan = fms_interface_->getActiveFlightPlan();
-    if (plan.is_valid) {
+    if (plan.is_valid && plan.is_active && !plan.waypoints.empty()) {
         return plan;
     }
     return std::nullopt;
@@ -415,8 +664,15 @@ double FMSAutopilotIntegration::getTerrainClearance(const AircraftState& state) 
     current_pos.altitude_msl = state.altitude;
     current_pos.position_valid = true;
 
+    if (!nav_database_) {
+        return -std::numeric_limits<double>::infinity();
+    }
+
     Feet terrain_elevation = 0.0;
-    nav_database_->getTerrainElevation(current_pos, terrain_elevation);
+    if (nav_database_->getTerrainElevation(current_pos, terrain_elevation) !=
+        StatusCode::OK) {
+        return -std::numeric_limits<double>::infinity();
+    }
 
     // Return clearance in feet
     return state.altitude - terrain_elevation;
@@ -427,26 +683,103 @@ bool FMSAutopilotIntegration::isSynchronized() const {
 }
 
 StatusCode FMSAutopilotIntegration::resynchronize() {
-    // Reset state
-    current_lateral_cmd_.reset();
-    current_vertical_cmd_.reset();
-    current_waypoint_index_.reset();
+    if (!fms_interface_ || !nav_database_) {
+        synchronized_.store(false);
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        current_lateral_cmd_.reset();
+        current_vertical_cmd_.reset();
+        current_waypoint_index_.reset();
+    }
     
     // Re-initialize FMS connection
     auto status = fms_interface_->initialize();
     if (status != StatusCode::OK) {
-        synchronized_ = false;
+        synchronized_.store(false);
+        fms_validity_.store(FMSDataValidity::FAILED);
         return status;
     }
     
     // Get current flight plan
     FlightPlan flight_plan = fms_interface_->getActiveFlightPlan();
-    if (flight_plan.is_valid && !flight_plan.waypoints.empty()) {
-        current_waypoint_index_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        if (flight_plan.is_valid && flight_plan.is_active &&
+            !flight_plan.waypoints.empty()) {
+            current_waypoint_index_ = flight_plan.active_waypoint_index;
+        }
     }
-    
-    synchronized_ = true;
+
+    fms_validity_.store(FMSDataValidity::VALID);
+    synchronized_.store(true);
+    last_update_time_ = std::chrono::steady_clock::now();
     return StatusCode::OK;
+}
+
+double FMSAutopilotIntegration::computeDistance(
+    const Position& pos1,
+    const Position& pos2) const {
+    const double latitude_one = pos1.latitude_degrees * DEG_TO_RAD;
+    const double longitude_one = pos1.longitude_degrees * DEG_TO_RAD;
+    const double latitude_two = pos2.latitude_degrees * DEG_TO_RAD;
+    const double longitude_two = pos2.longitude_degrees * DEG_TO_RAD;
+    const double delta_latitude = latitude_two - latitude_one;
+    const double delta_longitude = longitude_two - longitude_one;
+
+    const double haversine =
+        std::sin(delta_latitude * 0.5) *
+            std::sin(delta_latitude * 0.5) +
+        std::cos(latitude_one) * std::cos(latitude_two) *
+            std::sin(delta_longitude * 0.5) *
+            std::sin(delta_longitude * 0.5);
+    const double central_angle = 2.0 * std::atan2(
+        std::sqrt(std::clamp(haversine, 0.0, 1.0)),
+        std::sqrt(std::clamp(1.0 - haversine, 0.0, 1.0)));
+    return EARTH_RADIUS_NM * central_angle;
+}
+
+double FMSAutopilotIntegration::computeBearing(
+    const Position& from_pos,
+    const Position& to_pos) const {
+    const double latitude_one = from_pos.latitude_degrees * DEG_TO_RAD;
+    const double longitude_one = from_pos.longitude_degrees * DEG_TO_RAD;
+    const double latitude_two = to_pos.latitude_degrees * DEG_TO_RAD;
+    const double longitude_two = to_pos.longitude_degrees * DEG_TO_RAD;
+    const double delta_longitude = longitude_two - longitude_one;
+
+    const double y = std::sin(delta_longitude) * std::cos(latitude_two);
+    const double x = std::cos(latitude_one) * std::sin(latitude_two) -
+        std::sin(latitude_one) * std::cos(latitude_two) *
+            std::cos(delta_longitude);
+    double bearing = std::atan2(y, x) * RAD_TO_DEG;
+    bearing = std::fmod(bearing + 360.0, 360.0);
+    if (bearing < 0.0) {
+        bearing += 360.0;
+    }
+    return bearing;
+}
+
+double FMSAutopilotIntegration::computeCrossTrackError(
+    const Position& aircraft_pos,
+    const Position& leg_start,
+    const Position& leg_end) const {
+    const double leg_distance = computeDistance(leg_start, leg_end);
+    if (leg_distance < 0.01) {
+        return 0.0;
+    }
+
+    const double leg_bearing = computeBearing(leg_start, leg_end);
+    const double aircraft_bearing = computeBearing(leg_start, aircraft_pos);
+    const double bearing_difference =
+        (aircraft_bearing - leg_bearing) * DEG_TO_RAD;
+    const double distance_from_start =
+        computeDistance(leg_start, aircraft_pos);
+    const double sine_term = std::sin(distance_from_start / EARTH_RADIUS_NM) *
+        std::sin(bearing_difference);
+    return std::asin(std::clamp(sine_term, -1.0, 1.0)) * EARTH_RADIUS_NM;
 }
 
 std::map<std::string, double> FMSAutopilotIntegration::getCertificationMetrics() const {
@@ -454,11 +787,13 @@ std::map<std::string, double> FMSAutopilotIntegration::getCertificationMetrics()
     
     metrics["guidance_update_count"] = static_cast<double>(guidance_update_count_.load());
     metrics["validation_failure_count"] = static_cast<double>(validation_failure_count_.load());
-    
-    if (guidance_update_count_ > 0) {
+
+    const uint32_t guidance_update_count = guidance_update_count_.load();
+    const uint32_t validation_failure_count = validation_failure_count_.load();
+    if (guidance_update_count > 0) {
         metrics["validation_failure_rate"] = 
-            static_cast<double>(validation_failure_count_) / 
-            static_cast<double>(guidance_update_count_);
+            static_cast<double>(validation_failure_count) /
+            static_cast<double>(guidance_update_count);
     }
     
     // Navigation performance
@@ -471,8 +806,8 @@ std::map<std::string, double> FMSAutopilotIntegration::getCertificationMetrics()
     }
     
     // Synchronization metrics
-    metrics["synchronized"] = synchronized_ ? 1.0 : 0.0;
-    metrics["fms_validity"] = static_cast<double>(fms_validity_);
+    metrics["synchronized"] = synchronized_.load() ? 1.0 : 0.0;
+    metrics["fms_validity"] = static_cast<double>(fms_validity_.load());
     
     return metrics;
 }

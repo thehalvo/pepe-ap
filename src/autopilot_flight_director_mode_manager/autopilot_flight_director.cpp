@@ -9,6 +9,7 @@
 #include "smooth_control_law_handover_validator.h"
 #include "windshear_escape_guidance.h"
 #include "mode_wcet_bounds.h"
+#include "mode_command_structure.h"
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -17,6 +18,39 @@
 #include <utility>
 
 namespace ap {
+
+namespace {
+
+bool isFMSLateralMode(AutopilotMode mode) noexcept {
+    switch (mode) {
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isFMSVerticalMode(AutopilotMode mode) noexcept {
+    switch (mode) {
+        case AutopilotMode::VNAV:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isUsableFMSCommand(CommandValidationStatus status) noexcept {
+    return status == CommandValidationStatus::VALID ||
+           status == CommandValidationStatus::DEGRADED_ACCURACY;
+}
+
+}
 
 AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& config)
     : active_mode_(AutopilotMode::NONE),
@@ -319,6 +353,8 @@ StatusCode AutopilotFlightDirector::initialize() {
 
     // Reset to initial state
     active_mode_ = AutopilotMode::NONE;
+    fms_lateral_guidance_.reset();
+    fms_vertical_guidance_.reset();
     
     // Reset all armed modes to false
     for (auto& pair : armed_modes_) {
@@ -624,9 +660,15 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
          (active_mode_ == AutopilotMode::DESCENT && mode == AutopilotMode::CLIMB));
     const bool windshear_escape_replacement =
         mode == AutopilotMode::WINDSHEAR_ESCAPE && active_mode_ != AutopilotMode::NONE;
+    const bool fms_mode_replacement =
+        (isFMSLateralMode(active_mode_) || isFMSVerticalMode(active_mode_)) &&
+        (mode == AutopilotMode::HEADING_HOLD ||
+         mode == AutopilotMode::ALTITUDE_HOLD ||
+         mode == AutopilotMode::GO_AROUND);
     const bool safe_mode_replacement =
-        approach_mode_replacement || altitude_mode_replacement || vertical_mode_replacement ||
-        windshear_escape_replacement;
+        approach_mode_replacement || altitude_mode_replacement ||
+        vertical_mode_replacement || windshear_escape_replacement ||
+        fms_mode_replacement;
 
     // =========================================================================
     // SR-AFDM-06: Mode Engagement Interlock Evaluation
@@ -937,7 +979,12 @@ StatusCode AutopilotFlightDirector::disengageAll() {
     
     // Store the previous mode for notification
     AutopilotMode previous_mode = active_mode_;
-    
+
+    const StatusCode fms_status = configureFMSMode(AutopilotMode::NONE);
+    if (fms_status != StatusCode::OK) {
+        return fms_status;
+    }
+
     // Set active mode to NONE
     active_mode_ = AutopilotMode::NONE;
     if (previous_mode != AutopilotMode::NONE) {
@@ -1159,6 +1206,10 @@ StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {
     if (override_active) {
         // Pilot is overriding, disengage the autopilot
         AutopilotMode previous_mode = active_mode_;
+        const StatusCode fms_status = configureFMSMode(AutopilotMode::NONE);
+        if (fms_status != StatusCode::OK) {
+            return fms_status;
+        }
         active_mode_ = AutopilotMode::NONE;
         
         // Update mode annunciations
@@ -1220,10 +1271,10 @@ bool AutopilotFlightDirector::isTransitionValid(AutopilotMode from_mode, Autopil
     // Look up the transition in the valid transitions table
     for (const auto& transition : valid_transitions_) {
         if (transition.from_mode == from_mode && transition.to_mode == to_mode) {
-            // Check if transition is valid and appropriate for current flight phase
-            return transition.is_valid &&
-                   (transition.valid_phase == validation_phase ||
-                    transition.valid_phase == FlightPhase::EMERGENCY);
+            if (transition.valid_phase == validation_phase ||
+                transition.valid_phase == FlightPhase::EMERGENCY) {
+                return transition.is_valid;
+            }
         }
     }
     
@@ -1231,11 +1282,63 @@ bool AutopilotFlightDirector::isTransitionValid(AutopilotMode from_mode, Autopil
     return false;
 }
 
+StatusCode AutopilotFlightDirector::configureFMSMode(AutopilotMode mode) {
+    const bool lateral_required = isFMSLateralMode(mode);
+    const bool vertical_required = isFMSVerticalMode(mode);
+
+    if (!fms_integration_) {
+        return StatusCode::OK;
+    }
+
+    const bool fms_plan_available =
+        fms_integration_->getCurrentFlightPlan().has_value();
+    const bool approach_mode =
+        mode == AutopilotMode::APPROACH_LNAV ||
+        mode == AutopilotMode::APPROACH_VNAV;
+    if (approach_mode &&
+        (lateral_required || vertical_required) &&
+        !fms_plan_available) {
+        const StatusCode lateral_status =
+            fms_integration_->setLNAVEnabled(false);
+        const StatusCode vertical_status =
+            fms_integration_->setVNAVEnabled(false);
+        fms_lateral_guidance_.reset();
+        fms_vertical_guidance_.reset();
+        return lateral_status != StatusCode::OK ? lateral_status : vertical_status;
+    }
+
+    const StatusCode lateral_status =
+        fms_integration_->setLNAVEnabled(lateral_required);
+    if (lateral_status != StatusCode::OK) {
+        return lateral_status;
+    }
+
+    const StatusCode vertical_status =
+        fms_integration_->setVNAVEnabled(vertical_required);
+    if (vertical_status != StatusCode::OK) {
+        return vertical_status;
+    }
+
+    if (!lateral_required) {
+        fms_lateral_guidance_.reset();
+    }
+    if (!vertical_required) {
+        fms_vertical_guidance_.reset();
+    }
+
+    return StatusCode::OK;
+}
+
 StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
     // Note: No mutex lock here as this is called from methods that already have the lock
+
+    const AutopilotMode previous_mode = active_mode_;
+    const StatusCode fms_status = configureFMSMode(to_mode);
+    if (fms_status != StatusCode::OK) {
+        return fms_status;
+    }
     
     // Store the previous mode for notification
-    AutopilotMode previous_mode = active_mode_;
     ScopedModeTransitionWCETMeasurement transition_measurement(
         previous_mode, to_mode, __FUNCTION__);
 
@@ -1783,10 +1886,10 @@ void AutopilotFlightDirector::initializeFlightPhaseTransitions() {
     // Initialize phase-mode matrix (which modes are valid for each phase)
     phase_mode_matrix_[FlightPhase::TAXI] = {};  // No autopilot modes available during taxi
     phase_mode_matrix_[FlightPhase::TAKEOFF_ROLL] = {};  // No autopilot modes during takeoff roll
-    phase_mode_matrix_[FlightPhase::INITIAL_CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD};
-    phase_mode_matrix_[FlightPhase::CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, AutopilotMode::VNAV, AutopilotMode::FLIGHT_LEVEL_CHANGE};
-    phase_mode_matrix_[FlightPhase::CRUISE] = {AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, AutopilotMode::LNAV, AutopilotMode::VNAV, AutopilotMode::LNAV_VNAV, AutopilotMode::VERTICAL_SPEED, AutopilotMode::FLIGHT_LEVEL_CHANGE};
-    phase_mode_matrix_[FlightPhase::DESCENT] = {AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, AutopilotMode::VNAV, AutopilotMode::FLIGHT_LEVEL_CHANGE};
+    phase_mode_matrix_[FlightPhase::INITIAL_CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, AutopilotMode::NAVIGATION, AutopilotMode::LNAV, AutopilotMode::VNAV, AutopilotMode::LNAV_VNAV};
+    phase_mode_matrix_[FlightPhase::CLIMB] = {AutopilotMode::CLIMB, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NAVIGATION, AutopilotMode::LNAV, AutopilotMode::VNAV, AutopilotMode::LNAV_VNAV, AutopilotMode::FLIGHT_LEVEL_CHANGE};
+    phase_mode_matrix_[FlightPhase::CRUISE] = {AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, AutopilotMode::NAVIGATION, AutopilotMode::LNAV, AutopilotMode::VNAV, AutopilotMode::LNAV_VNAV, AutopilotMode::VERTICAL_SPEED, AutopilotMode::FLIGHT_LEVEL_CHANGE};
+    phase_mode_matrix_[FlightPhase::DESCENT] = {AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NAVIGATION, AutopilotMode::LNAV, AutopilotMode::VNAV, AutopilotMode::LNAV_VNAV, AutopilotMode::FLIGHT_LEVEL_CHANGE};
     phase_mode_matrix_[FlightPhase::APPROACH] = {
         AutopilotMode::APPROACH,
         AutopilotMode::APPROACH_LNAV,
@@ -2424,6 +2527,77 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
         const double max_bank_angle = envelope_constraint_status_.max_allowed_bank_angle;
         const double max_pitch_angle = envelope_constraint_status_.max_allowed_pitch_angle;
 
+        const auto apply_lateral_fms_guidance = [&]() {
+            if (!fms_lateral_guidance_ ||
+                !fms_lateral_guidance_->guidance_valid ||
+                !std::isfinite(state.attitude.roll) ||
+                !std::isfinite(state.airspeed)) {
+                return false;
+            }
+
+            const LateralModeCommand lateral_command =
+                DiscreteModeCommandGenerator::generateLNAVCommand(
+                    state, *fms_lateral_guidance_);
+            if (!isUsableFMSCommand(lateral_command.validation_status) ||
+                !std::isfinite(lateral_command.target_bank_angle_deg) ||
+                !std::isfinite(lateral_command.target_heading_deg)) {
+                return false;
+            }
+
+            const double desired_bank = std::clamp(
+                lateral_command.target_bank_angle_deg,
+                -max_bank_angle,
+                max_bank_angle);
+            const double roll_error = desired_bank - state.attitude.roll;
+
+            commands.bank_angle_command = desired_bank;
+            commands.roll = desired_bank;
+            commands.roll_rate_command = std::clamp(
+                roll_error * 1.5,
+                -MAX_ROLL_RATE,
+                MAX_ROLL_RATE);
+            commands.aileron = std::clamp(
+                commands.roll_rate_command * 0.2,
+                -0.5,
+                0.5);
+            return true;
+        };
+
+        const auto apply_vertical_fms_guidance = [&]() {
+            if (!fms_vertical_guidance_ ||
+                !fms_vertical_guidance_->guidance_valid ||
+                !std::isfinite(state.attitude.pitch) ||
+                !std::isfinite(state.airspeed)) {
+                return false;
+            }
+
+            const VerticalModeCommand vertical_command =
+                DiscreteModeCommandGenerator::generateVNAVCommand(
+                    state, *fms_vertical_guidance_);
+            if (!isUsableFMSCommand(vertical_command.validation_status) ||
+                !std::isfinite(vertical_command.target_flight_path_angle_deg)) {
+                return false;
+            }
+
+            const double desired_pitch = std::clamp(
+                vertical_command.target_flight_path_angle_deg,
+                -max_pitch_angle,
+                max_pitch_angle);
+            const double pitch_error = desired_pitch - state.attitude.pitch;
+
+            commands.pitch_angle_command = desired_pitch;
+            commands.pitch = desired_pitch;
+            commands.pitch_rate_command = std::clamp(
+                pitch_error * 1.5,
+                -MAX_PITCH_RATE,
+                MAX_PITCH_RATE);
+            commands.elevator = std::clamp(
+                commands.pitch_rate_command * 0.1,
+                -0.5,
+                0.5);
+            return true;
+        };
+
         // FR-AFDM-07: Generate commands based on active mode
         // Each case generates guidance cues appropriate for that specific mode
         switch (active_mode_) {
@@ -2523,6 +2697,40 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
                 // Speed management during descent
                 double speed_error = (state.airspeed - 200.0); // Target descent speed
                 commands.speed_change_command = std::clamp(-speed_error * 0.1, -MAX_SPEED_CHANGE, MAX_SPEED_CHANGE);
+                commands.valid = true;
+                break;
+            }
+
+            case AutopilotMode::NAVIGATION:
+            case AutopilotMode::LNAV:
+            case AutopilotMode::APPROACH_LNAV: {
+                const bool lateral_valid = apply_lateral_fms_guidance();
+                if (lateral_valid && std::isfinite(state.attitude.pitch)) {
+                    commands.pitch_angle_command = state.attitude.pitch;
+                    commands.pitch = state.attitude.pitch;
+                }
+                commands.valid = lateral_valid;
+                break;
+            }
+
+            case AutopilotMode::VNAV: {
+                const bool vertical_valid = apply_vertical_fms_guidance();
+                if (vertical_valid && std::isfinite(state.attitude.roll)) {
+                    commands.bank_angle_command = state.attitude.roll;
+                    commands.roll = state.attitude.roll;
+                }
+                commands.valid = vertical_valid;
+                break;
+            }
+
+            case AutopilotMode::LNAV_VNAV:
+            case AutopilotMode::APPROACH_VNAV: {
+                const bool lateral_valid = apply_lateral_fms_guidance();
+                const bool vertical_valid = apply_vertical_fms_guidance();
+                if (!lateral_valid || !vertical_valid) {
+                    commands = ControlCommands{};
+                    break;
+                }
                 commands.valid = true;
                 break;
             }
@@ -3990,6 +4198,8 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     AutopilotState state;
     state.current_mode = active_mode_;
     state.engaged = (active_mode_ != AutopilotMode::NONE);
+    state.fd_active = state.engaged;
+    state.flight_director_on = state.engaged;
 
     const auto targetFor = [this](AutopilotMode mode, double fallback = 0.0) {
         const auto target = mode_targets_.find(mode);
@@ -4013,6 +4223,21 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     state.target_vertical_speed = state.selected_vertical_speed;
     state.target_speed = state.selected_speed;
     state.target_airspeed = state.selected_speed;
+
+    if (isFMSLateralMode(active_mode_) && fms_lateral_guidance_ &&
+        fms_lateral_guidance_->guidance_valid) {
+        state.selected_heading = fms_lateral_guidance_->target_heading;
+        state.target_heading = state.selected_heading;
+    }
+
+    if (isFMSVerticalMode(active_mode_) && fms_vertical_guidance_ &&
+        fms_vertical_guidance_->guidance_valid) {
+        state.selected_altitude = fms_vertical_guidance_->target_altitude;
+        state.target_altitude = state.selected_altitude;
+        state.selected_vertical_speed =
+            fms_vertical_guidance_->target_vertical_speed;
+        state.target_vertical_speed = state.selected_vertical_speed;
+    }
 
     switch (active_mode_) {
         case AutopilotMode::HEADING_HOLD:
