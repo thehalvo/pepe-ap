@@ -116,6 +116,36 @@ TEST_F(FlightPhaseStateMachineTest, InitialFlightPhase) {
     EXPECT_FALSE(context.transition_in_progress);
 }
 
+TEST_F(FlightPhaseStateMachineTest, FormalStateMachineActiveAfterInitialization) {
+    ASSERT_TRUE(afd_->isFormalStateMachineEnabled());
+    ASSERT_NE(afd_->getFormalStateMachine(), nullptr);
+    EXPECT_TRUE(afd_->getFormalStateMachine()->isInitialized());
+    EXPECT_EQ(afd_->getFormalStateMachine()->getCurrentState(), FlightPhase::TAXI);
+}
+
+TEST_F(FlightPhaseStateMachineTest, ManualPhaseRequestRecordedByFormalStateMachine) {
+    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+
+    const auto evidence = afd_->getFormalStateMachineEvidence();
+    ASSERT_EQ(evidence.successful_transitions, 1U);
+    ASSERT_EQ(evidence.transition_history.size(), 1U);
+    EXPECT_EQ(evidence.transition_history.front().trigger_event,
+              FlightPhaseEvent::TAKEOFF_INITIATED);
+    EXPECT_FALSE(evidence.transition_history.front().is_automatic);
+    EXPECT_EQ(afd_->getFormalStateMachine()->getCurrentState(), FlightPhase::TAKEOFF_ROLL);
+}
+
+TEST_F(FlightPhaseStateMachineTest, FormalStateMachineCanBeExplicitlyDisabledAndReenabled) {
+    ASSERT_EQ(afd_->enableFormalStateMachine(false), StatusCode::OK);
+    ASSERT_FALSE(afd_->isFormalStateMachineEnabled());
+    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+
+    ASSERT_EQ(afd_->enableFormalStateMachine(true), StatusCode::OK);
+    ASSERT_TRUE(afd_->isFormalStateMachineEnabled());
+    EXPECT_EQ(afd_->getFormalStateMachine()->getCurrentState(), FlightPhase::TAKEOFF_ROLL);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
+}
+
 /**
  * @brief Test automatic flight phase transitions
  * Requirement: System shall automatically transition between phases based on aircraft state

@@ -24,6 +24,16 @@ AircraftStateSnapshot createStateSnapshot(const AircraftState& state) {
     return snapshot;
 }
 
+double effectiveRadarAltitude(const AircraftState& state) {
+    if (std::isfinite(state.radar_altitude) && state.radar_altitude > 0.0) {
+        return state.radar_altitude;
+    }
+    if (std::isfinite(state.radio_altitude) && state.radio_altitude > 0.0) {
+        return state.radio_altitude;
+    }
+    return std::max(0.0, state.altitude);
+}
+
 } // anonymous namespace
 
 FlightPhaseStateMachine::FlightPhaseStateMachine(const StateMachineConfig& config)
@@ -47,11 +57,11 @@ StatusCode FlightPhaseStateMachine::initialize() {
     // Initialize state definitions
     initializeStates();
 
-    // Initialize transition table
-    initializeTransitions();
-
     // Create default guards
     createDefaultGuards();
+
+    // Initialize transition table
+    initializeTransitions();
 
     // Initialize certification evidence
     certification_evidence_.first_transition_time = std::chrono::steady_clock::now();
@@ -112,6 +122,27 @@ TransitionResult FlightPhaseStateMachine::processEvent(const FlightPhaseEventCon
     record.is_automatic = context.is_automatic;
 
     if (!transition) {
+        const FormalTransitionDefinition* matching_transition = nullptr;
+        for (const auto& candidate : transition_table_) {
+            if (candidate.from_state == current_state_ &&
+                candidate.trigger_event == context.event &&
+                (matching_transition == nullptr ||
+                 candidate.priority < matching_transition->priority)) {
+                matching_transition = &candidate;
+            }
+        }
+
+        if (matching_transition != nullptr) {
+            record.result = TransitionResult::GUARD_REJECTED;
+            record.to_state = matching_transition->to_state;
+            record.guard_evaluation = matching_transition->guard_description;
+            record.rejection_reason =
+                "Guard condition returned false: " +
+                matching_transition->guard_description;
+            recordTransition(record);
+            return TransitionResult::GUARD_REJECTED;
+        }
+
         record.result = TransitionResult::INVALID_TRANSITION;
         record.to_state = current_state_;
         record.rejection_reason = "No valid transition found for event in current state";
@@ -383,7 +414,7 @@ std::vector<FormalTransitionDefinition> FlightPhaseStateMachine::getTransitionTa
 StatusCode FlightPhaseStateMachine::reset() {
     std::lock_guard<std::mutex> lock(state_mutex_);
 
-    previous_state_ = current_state_;
+    previous_state_ = config_.initial_state;
     current_state_ = config_.initial_state;
     state_entry_time_ = std::chrono::steady_clock::now();
 
@@ -771,8 +802,11 @@ void FlightPhaseStateMachine::createDefaultGuards() {
 
     // Guard: aircraft is airborne
     named_guards_["airborne"] = [](const FlightPhaseEventContext& ctx) {
-        return ctx.aircraft_state.vertical_speed > 100.0 ||
-               ctx.aircraft_state.radar_altitude > 10.0;
+        const AircraftState& state = ctx.aircraft_state;
+        return !state.on_ground &&
+               (state.vertical_speed > 100.0 ||
+                effectiveRadarAltitude(state) > 10.0 ||
+                (state.altitude > 50.0 && state.airspeed > 60.0));
     };
 
     // Guard: above 1500ft AGL
@@ -800,13 +834,13 @@ void FlightPhaseStateMachine::createDefaultGuards() {
 
     // Guard: below 50ft on final
     named_guards_["below_50ft"] = [](const FlightPhaseEventContext& ctx) {
-        return ctx.aircraft_state.radar_altitude < 50.0;
+        return effectiveRadarAltitude(ctx.aircraft_state) < 50.0;
     };
 
     // Guard: aircraft on ground
     named_guards_["on_ground"] = [](const FlightPhaseEventContext& ctx) {
         return ctx.aircraft_state.on_ground ||
-               ctx.aircraft_state.radar_altitude < 5.0;
+               effectiveRadarAltitude(ctx.aircraft_state) <= 5.0;
     };
 
     // Guard: taxi speed reached
@@ -922,8 +956,12 @@ std::optional<FlightPhaseEvent> determineEventFromStateChange(
 
     // Detect airborne event
     if (current_phase == FlightPhase::TAKEOFF_ROLL) {
-        if (!previous_state.on_ground && current_state.on_ground == false &&
-            current_state.vertical_speed > 100.0) {
+        const bool became_airborne = previous_state.on_ground && !current_state.on_ground;
+        const bool airborne_state = !current_state.on_ground &&
+            (current_state.vertical_speed > 100.0 ||
+             effectiveRadarAltitude(current_state) > 10.0 ||
+             (current_state.altitude > 50.0 && current_state.airspeed > 60.0));
+        if (airborne_state && (became_airborne || !previous_state.on_ground)) {
             return FlightPhaseEvent::AIRBORNE;
         }
     }
@@ -954,14 +992,15 @@ std::optional<FlightPhaseEvent> determineEventFromStateChange(
 
     // Detect landing threshold
     if (current_phase == FlightPhase::APPROACH) {
-        if (current_state.radar_altitude < 50.0) {
+        if (effectiveRadarAltitude(current_state) < 50.0) {
             return FlightPhaseEvent::LANDING_THRESHOLD;
         }
     }
 
     // Detect touchdown
     if (current_phase == FlightPhase::LANDING) {
-        if (current_state.on_ground && !previous_state.on_ground) {
+        if ((current_state.on_ground && !previous_state.on_ground) ||
+            effectiveRadarAltitude(current_state) <= 5.0) {
             return FlightPhaseEvent::TOUCHDOWN;
         }
     }

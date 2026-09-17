@@ -2140,6 +2140,9 @@ private:
      * @brief Initialize flight phase transitions matrix
      */
     void initializeFlightPhaseTransitions();
+
+    StatusCode initializeFormalStateMachineUnlocked();
+    void configureFormalStateMachineCallbackUnlocked();
     
     /**
      * @brief Initialize mode isolation levels for interference prevention
@@ -2277,7 +2280,7 @@ private:
     // providing compile time transition verification, guards, and certification evidence
     // AP_REQUIREMENT_TRACE: DR-AFDM-01, DR-AFDM-02, FR-AFDM-04
     std::unique_ptr<FlightPhaseStateMachine> formal_state_machine_;
-    bool use_formal_state_machine_{false};
+    bool use_formal_state_machine_{true};
     AircraftState previous_aircraft_state_{};  // For event detection
     bool flight_phase_state_received_{false};
     bool flight_phase_context_authoritative_{false};

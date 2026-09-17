@@ -482,7 +482,7 @@ private:
 
     // Configuration
     StateMachineConfig config_{};
-    bool initialized_{false};
+    std::atomic<bool> initialized_{false};
 
     // State and transition definitions
     std::map<FlightPhase, FormalStateDefinition> state_definitions_{};

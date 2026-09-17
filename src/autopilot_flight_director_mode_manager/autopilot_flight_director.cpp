@@ -50,6 +50,149 @@ bool isUsableFMSCommand(CommandValidationStatus status) noexcept {
            status == CommandValidationStatus::DEGRADED_ACCURACY;
 }
 
+std::optional<FlightPhaseEvent> eventForPhaseTransition(
+    FlightPhase from_phase,
+    FlightPhase to_phase) noexcept {
+    switch (to_phase) {
+        case FlightPhase::TAKEOFF_ROLL:
+            return FlightPhaseEvent::TAKEOFF_INITIATED;
+        case FlightPhase::INITIAL_CLIMB:
+            return FlightPhaseEvent::AIRBORNE;
+        case FlightPhase::CLIMB:
+            return from_phase == FlightPhase::EMERGENCY
+                ? FlightPhaseEvent::POSITIVE_CLIMB_RATE
+                : FlightPhaseEvent::CLIMB_ESTABLISHED;
+        case FlightPhase::CRUISE:
+            return FlightPhaseEvent::CRUISE_ALTITUDE_REACHED;
+        case FlightPhase::DESCENT:
+            return FlightPhaseEvent::DESCENT_INITIATED;
+        case FlightPhase::APPROACH:
+            return FlightPhaseEvent::APPROACH_CAPTURED;
+        case FlightPhase::LANDING:
+            return FlightPhaseEvent::LANDING_THRESHOLD;
+        case FlightPhase::ROLLOUT:
+            return FlightPhaseEvent::TOUCHDOWN;
+        case FlightPhase::TAXI:
+            return FlightPhaseEvent::TAXI_SPEED_REACHED;
+        case FlightPhase::EMERGENCY:
+            return (from_phase == FlightPhase::APPROACH ||
+                    from_phase == FlightPhase::LANDING)
+                ? FlightPhaseEvent::GO_AROUND_INITIATED
+                : FlightPhaseEvent::EMERGENCY_DECLARED;
+        default:
+            return std::nullopt;
+    }
+}
+
+AircraftState stateForManualPhaseEvent(FlightPhaseEvent event) {
+    AircraftState state;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.sensor_validity_flags = 0xFFFFU;
+    state.engine_operating = true;
+
+    switch (event) {
+        case FlightPhaseEvent::TAKEOFF_INITIATED:
+            state.altitude = 0.0;
+            state.radar_altitude = 0.0;
+            state.airspeed = 20.0;
+            state.on_ground = true;
+            state.gear_down = true;
+            break;
+        case FlightPhaseEvent::AIRBORNE:
+            state.altitude = 100.0;
+            state.radar_altitude = 100.0;
+            state.airspeed = 120.0;
+            state.vertical_speed = 1500.0;
+            state.on_ground = false;
+            break;
+        case FlightPhaseEvent::CLIMB_ESTABLISHED:
+            state.altitude = 2000.0;
+            state.radar_altitude = 2000.0;
+            state.airspeed = 180.0;
+            state.vertical_speed = 1000.0;
+            state.on_ground = false;
+            break;
+        case FlightPhaseEvent::CRUISE_ALTITUDE_REACHED:
+            state.altitude = 35000.0;
+            state.radar_altitude = 35000.0;
+            state.airspeed = 250.0;
+            state.vertical_speed = 0.0;
+            state.on_ground = false;
+            break;
+        case FlightPhaseEvent::DESCENT_INITIATED:
+            state.altitude = 15000.0;
+            state.radar_altitude = 15000.0;
+            state.airspeed = 250.0;
+            state.vertical_speed = -1000.0;
+            state.on_ground = false;
+            break;
+        case FlightPhaseEvent::APPROACH_CAPTURED:
+            state.altitude = 3000.0;
+            state.radar_altitude = 3000.0;
+            state.airspeed = 140.0;
+            state.vertical_speed = -500.0;
+            state.approach_captured = true;
+            state.on_ground = false;
+            break;
+        case FlightPhaseEvent::LANDING_THRESHOLD:
+            state.altitude = 30.0;
+            state.radar_altitude = 30.0;
+            state.airspeed = 100.0;
+            state.on_ground = false;
+            break;
+        case FlightPhaseEvent::TOUCHDOWN:
+            state.altitude = 0.0;
+            state.radar_altitude = 0.0;
+            state.airspeed = 80.0;
+            state.ground_speed = 80.0;
+            state.on_ground = true;
+            state.gear_down = true;
+            break;
+        case FlightPhaseEvent::TAXI_SPEED_REACHED:
+            state.altitude = 0.0;
+            state.radar_altitude = 0.0;
+            state.airspeed = 10.0;
+            state.ground_speed = 10.0;
+            state.on_ground = true;
+            state.gear_down = true;
+            break;
+        case FlightPhaseEvent::POSITIVE_CLIMB_RATE:
+            state.altitude = 500.0;
+            state.radar_altitude = 500.0;
+            state.airspeed = 160.0;
+            state.vertical_speed = 1000.0;
+            state.on_ground = false;
+            break;
+        case FlightPhaseEvent::EMERGENCY_DECLARED:
+        case FlightPhaseEvent::GO_AROUND_INITIATED:
+        default:
+            state.altitude = 2000.0;
+            state.radar_altitude = 2000.0;
+            state.airspeed = 160.0;
+            state.vertical_speed = 0.0;
+            state.on_ground = false;
+            break;
+    }
+
+    return state;
+}
+
+StatusCode statusForTransitionResult(TransitionResult result) noexcept {
+    switch (result) {
+        case TransitionResult::SUCCESS:
+            return StatusCode::OK;
+        case TransitionResult::ACTION_FAILED:
+            return StatusCode::ERROR_GENERAL;
+        case TransitionResult::TIMEOUT:
+            return StatusCode::ERROR_TIMEOUT;
+        case TransitionResult::GUARD_REJECTED:
+        case TransitionResult::INVALID_TRANSITION:
+        case TransitionResult::BLOCKED:
+        default:
+            return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+}
+
 }
 
 AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& config)
@@ -303,8 +446,6 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     initializeModeIsolationLevels();
 
     // DR-AFDM-01: Initialize formal state machine framework
-    // This creates the state machine but does not enable it by default
-    // to maintain backward compatibility with existing code
     // AP_REQUIREMENT_TRACE: DR-AFDM-01, DR-AFDM-02, FR-AFDM-04
     StateMachineConfig fsm_config;
     fsm_config.initial_state = FlightPhase::TAXI;
@@ -312,7 +453,7 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     fsm_config.generate_certification_evidence = true;
     fsm_config.max_history_size = 1000;
     formal_state_machine_ = std::make_unique<FlightPhaseStateMachine>(fsm_config);
-    use_formal_state_machine_ = false;  // Disabled by default for backward compatibility
+    use_formal_state_machine_ = true;
 }
 
 AutopilotFlightDirector::~AutopilotFlightDirector() {
@@ -355,6 +496,23 @@ StatusCode AutopilotFlightDirector::initialize() {
     active_mode_ = AutopilotMode::NONE;
     fms_lateral_guidance_.reset();
     fms_vertical_guidance_.reset();
+
+    const auto initialization_time = std::chrono::steady_clock::now();
+    flight_phase_context_.current_phase = FlightPhase::TAXI;
+    flight_phase_context_.previous_phase = FlightPhase::TAXI;
+    flight_phase_context_.phase_entry_time = initialization_time;
+    flight_phase_context_.last_transition_time = initialization_time;
+    flight_phase_context_.transition_in_progress = false;
+    flight_phase_context_.transition_reason = "Initial state";
+    flight_phase_context_.phase_duration_seconds = 0.0;
+    previous_aircraft_state_ = AircraftState{};
+    previous_aircraft_state_.on_ground = true;
+    previous_aircraft_state_.gear_down = true;
+    previous_aircraft_state_.sensor_validity_flags = 0xFFFFU;
+
+    if (formal_state_machine_ && formal_state_machine_->isInitialized()) {
+        formal_state_machine_->reset();
+    }
     
     // Reset all armed modes to false
     for (auto& pair : armed_modes_) {
@@ -402,6 +560,16 @@ StatusCode AutopilotFlightDirector::initialize() {
     flight_phase_context_authoritative_ = false;
     pilot_override_source_mode_ = AutopilotMode::NONE;
     sensor_validation_failure_logged_ = false;
+
+    if (use_formal_state_machine_) {
+        const StatusCode formal_state_machine_result =
+            initializeFormalStateMachineUnlocked();
+        if (formal_state_machine_result != StatusCode::OK) {
+            std::cerr << "Failed to initialize formal flight phase state machine: "
+                      << static_cast<int>(formal_state_machine_result) << std::endl;
+            return formal_state_machine_result;
+        }
+    }
 
     // Initialize smooth control law handover validator
     StatusCode handover_init_result = initializeHandoverValidator();
@@ -818,7 +986,34 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
     // Perform the mode transition with timing tracking
     StatusCode result = performTransition(mode);
     timingValidator.recordPhase("mode_transition_complete");
-    
+
+    if (result == StatusCode::OK && mode == AutopilotMode::GO_AROUND &&
+        use_formal_state_machine_ && formal_state_machine_ &&
+        formal_state_machine_->isInitialized()) {
+        const FlightPhase formal_phase = formal_state_machine_->getCurrentState();
+        if (formal_phase == FlightPhase::APPROACH ||
+            formal_phase == FlightPhase::LANDING) {
+            FlightPhaseEventContext context;
+            context.event = FlightPhaseEvent::GO_AROUND_INITIATED;
+            context.aircraft_state = flight_phase_state_received_
+                ? previous_aircraft_state_
+                : stateForManualPhaseEvent(context.event);
+            context.event_time = std::chrono::steady_clock::now();
+            context.event_source = "engageMode";
+            context.is_automatic = false;
+            context.sequence_number = flight_phase_transition_sequence_ + 1U;
+
+            const TransitionResult phase_result =
+                formal_state_machine_->processEvent(context);
+            if (phase_result == TransitionResult::ACTION_FAILED) {
+                return StatusCode::ERROR_GENERAL;
+            }
+            if (phase_result == TransitionResult::TIMEOUT) {
+                return StatusCode::ERROR_TIMEOUT;
+            }
+        }
+    }
+
     // Immediate post-transition attitude validation (within 100ms of transition)
     auto post_transition_check_start = std::chrono::steady_clock::now();
     if (handover_state_.handover_in_progress) {
@@ -1636,6 +1831,13 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const Aircraf
             // Process through formal state machine
             TransitionResult result = formal_state_machine_->processEvent(context);
 
+            if (result == TransitionResult::ACTION_FAILED) {
+                return StatusCode::ERROR_GENERAL;
+            }
+            if (result == TransitionResult::TIMEOUT) {
+                return StatusCode::ERROR_TIMEOUT;
+            }
+
             if (result == TransitionResult::SUCCESS) {
                 // Update legacy context for compatibility
                 flight_phase_context_.current_phase = formal_state_machine_->getCurrentState();
@@ -1645,6 +1847,9 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const Aircraf
                     std::chrono::duration<double>(time_in_state).count();
             }
         }
+
+        flight_phase_context_.current_phase = formal_state_machine_->getCurrentState();
+        flight_phase_context_.previous_phase = formal_state_machine_->getPreviousState();
 
         // Store current state for next comparison
         previous_aircraft_state_ = state;
@@ -1693,6 +1898,26 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const Aircraf
 
 StatusCode AutopilotFlightDirector::requestFlightPhaseTransition(FlightPhase target_phase) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (use_formal_state_machine_ && formal_state_machine_ &&
+        formal_state_machine_->isInitialized()) {
+        const FlightPhase current_phase = formal_state_machine_->getCurrentState();
+        const auto event = eventForPhaseTransition(current_phase, target_phase);
+        if (!event.has_value()) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+
+        FlightPhaseEventContext context;
+        context.event = event.value();
+        context.aircraft_state = stateForManualPhaseEvent(event.value());
+        context.event_time = std::chrono::steady_clock::now();
+        context.event_source = "requestFlightPhaseTransition";
+        context.is_automatic = false;
+        context.sequence_number = flight_phase_transition_sequence_ + 1U;
+
+        const TransitionResult result = formal_state_machine_->processEvent(context);
+        return statusForTransitionResult(result);
+    }
 
     const FlightPhase current_phase = flight_phase_context_.current_phase;
     const auto transition = std::find_if(
@@ -2024,7 +2249,27 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
             StatusCode result = performTransition(AutopilotMode::ALTITUDE_HOLD);
             if (result == StatusCode::OK) {
                 // Update flight phase to CRUISE if currently in CLIMB phase
-                if (flight_phase_context_.current_phase == FlightPhase::CLIMB) {
+                if (use_formal_state_machine_ && formal_state_machine_ &&
+                    formal_state_machine_->isInitialized() &&
+                    formal_state_machine_->getCurrentState() == FlightPhase::CLIMB) {
+                    FlightPhaseEventContext context;
+                    context.event = FlightPhaseEvent::CRUISE_ALTITUDE_REACHED;
+                    context.aircraft_state = state;
+                    context.event_time = std::chrono::steady_clock::now();
+                    context.event_source = "evaluateAutomaticModeTransitions";
+                    context.is_automatic = true;
+                    context.sequence_number = flight_phase_transition_sequence_ + 1U;
+
+                    const TransitionResult phase_result =
+                        formal_state_machine_->processEvent(context);
+                    if (phase_result == TransitionResult::ACTION_FAILED) {
+                        return StatusCode::ERROR_GENERAL;
+                    }
+                    if (phase_result == TransitionResult::TIMEOUT) {
+                        return StatusCode::ERROR_TIMEOUT;
+                    }
+                } else if (!use_formal_state_machine_ &&
+                           flight_phase_context_.current_phase == FlightPhase::CLIMB) {
                     performFlightPhaseTransition(FlightPhase::CRUISE,
                         "Automatic transition to cruise altitude (FR-AFDM-04)");
                 }
@@ -4029,75 +4274,102 @@ void AutopilotFlightDirector::setWindshearEscapeGuidance(
 // DR-AFDM-01: Formal State Machine Framework Implementation
 // =====================================================================
 
-StatusCode AutopilotFlightDirector::enableFormalStateMachine(bool enable) {
-    // AP_REQUIREMENT_TRACE: DR-AFDM-01, DR-AFDM-02, FR-AFDM-04
-    std::lock_guard<std::mutex> lock(mutex_);
+StatusCode AutopilotFlightDirector::initializeFormalStateMachineUnlocked() {
+    const bool state_machine_needs_replacement =
+        formal_state_machine_ && formal_state_machine_->isInitialized() &&
+        !use_formal_state_machine_ &&
+        formal_state_machine_->getCurrentState() != flight_phase_context_.current_phase;
 
-    if (enable && !formal_state_machine_) {
-        // Create the formal state machine if it doesn't exist
+    if (!formal_state_machine_ || !formal_state_machine_->isInitialized() ||
+        state_machine_needs_replacement) {
         StateMachineConfig fsm_config;
         fsm_config.initial_state = flight_phase_context_.current_phase;
         fsm_config.enable_logging = true;
         fsm_config.generate_certification_evidence = true;
         fsm_config.max_history_size = 1000;
-        formal_state_machine_ = std::make_unique<FlightPhaseStateMachine>(fsm_config);
-    }
+        auto state_machine = std::make_unique<FlightPhaseStateMachine>(fsm_config);
 
-    if (enable && formal_state_machine_ && !formal_state_machine_->isInitialized()) {
-        StatusCode init_result = formal_state_machine_->initialize();
+        const StatusCode init_result = state_machine->initialize();
         if (init_result != StatusCode::OK) {
-            std::cerr << "[DR-AFDM-01] Failed to initialize formal state machine: "
-                      << static_cast<int>(init_result) << std::endl;
             return init_result;
         }
 
-        // Connect transition callback to synchronize with legacy system
-        formal_state_machine_->setTransitionCallback([this](const TransitionRecord& record) {
-            // Synchronize legacy flight phase context with formal state machine
-            flight_phase_context_.previous_phase = record.from_state;
-            flight_phase_context_.current_phase = record.to_state;
-            flight_phase_context_.last_transition_time = record.timestamp;
-            flight_phase_context_.transition_reason =
-                FlightPhaseStateMachine::eventToString(record.trigger_event);
-
-            // Create FlightPhaseChangeEvent for callbacks
-            FlightPhaseChangeEvent event;
-            event.previous_phase = record.from_state;
-            event.new_phase = record.to_state;
-            event.transition_time = record.timestamp;
-            event.transition_reason = record.action_executed;
-            event.is_automatic = record.is_automatic;
-            event.phase_duration_seconds = record.previous_state_duration_seconds;
-            event.transition_sequence_number = record.sequence_number;
-
-            // Invoke registered callback
-            if (flight_phase_change_callback_) {
-                flight_phase_change_callback_(event);
-            }
-
-            // Record in history
-            if (flight_phase_history_.size() >= MAX_FLIGHT_PHASE_HISTORY) {
-                flight_phase_history_.erase(flight_phase_history_.begin());
-            }
-            flight_phase_history_.push_back(event);
-            flight_phase_transition_sequence_ = record.sequence_number;
-
-            // Update mode availability for new phase
-            updateModeAvailabilityForPhase(record.to_state);
-        });
-
-        std::cout << "[DR-AFDM-01] Formal state machine enabled and initialized" << std::endl;
+        formal_state_machine_ = std::move(state_machine);
     }
 
-    use_formal_state_machine_ = enable;
+    configureFormalStateMachineCallbackUnlocked();
+    flight_phase_context_.current_phase = formal_state_machine_->getCurrentState();
+    flight_phase_context_.previous_phase = formal_state_machine_->getPreviousState();
+    flight_phase_context_.phase_entry_time = std::chrono::steady_clock::now();
+    flight_phase_context_.last_transition_time = flight_phase_context_.phase_entry_time;
+    flight_phase_context_.transition_in_progress = false;
+    flight_phase_context_.phase_duration_seconds = 0.0;
+    return StatusCode::OK;
+}
 
-    if (enable) {
-        std::cout << "[DR-AFDM-01] Flight phase management now using formal state machine framework"
-                  << std::endl;
-    } else {
-        std::cout << "[DR-AFDM-01] Flight phase management reverted to legacy manual tracking"
-                  << std::endl;
+void AutopilotFlightDirector::configureFormalStateMachineCallbackUnlocked() {
+    if (!formal_state_machine_) {
+        return;
     }
+
+    formal_state_machine_->setTransitionCallback([this](const TransitionRecord& record) {
+        const std::string transition_reason = record.is_automatic
+            ? record.action_executed
+            : "Pilot requested";
+
+        flight_phase_context_.previous_phase = record.from_state;
+        flight_phase_context_.current_phase = record.to_state;
+        flight_phase_context_.phase_entry_time = record.timestamp;
+        flight_phase_context_.last_transition_time = record.timestamp;
+        flight_phase_context_.transition_in_progress = false;
+        flight_phase_context_.transition_reason = transition_reason;
+        flight_phase_context_.phase_duration_seconds = 0.0;
+        flight_phase_context_authoritative_ = true;
+
+        FlightPhaseChangeEvent event;
+        event.previous_phase = record.from_state;
+        event.new_phase = record.to_state;
+        event.transition_time = record.timestamp;
+        event.transition_reason = transition_reason;
+        event.is_automatic = record.is_automatic;
+        event.phase_duration_seconds = record.previous_state_duration_seconds;
+        event.transition_sequence_number = std::max(
+            record.sequence_number, flight_phase_transition_sequence_ + 1U);
+
+        if (flight_phase_change_callback_) {
+            flight_phase_change_callback_(event);
+        }
+
+        if (flight_phase_history_.size() >= MAX_FLIGHT_PHASE_HISTORY) {
+            flight_phase_history_.erase(flight_phase_history_.begin());
+        }
+        flight_phase_history_.push_back(event);
+        flight_phase_transition_sequence_ = event.transition_sequence_number;
+
+        updateModeAvailabilityForPhase(record.to_state);
+    });
+}
+
+StatusCode AutopilotFlightDirector::enableFormalStateMachine(bool enable) {
+    // AP_REQUIREMENT_TRACE: DR-AFDM-01, DR-AFDM-02, FR-AFDM-04
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!enable) {
+        use_formal_state_machine_ = false;
+        std::cout << "[DR-AFDM-01] Formal state machine disabled" << std::endl;
+        return StatusCode::OK;
+    }
+
+    const StatusCode init_result = initializeFormalStateMachineUnlocked();
+    if (init_result != StatusCode::OK) {
+        std::cerr << "[DR-AFDM-01] Failed to initialize formal state machine: "
+                  << static_cast<int>(init_result) << std::endl;
+        return init_result;
+    }
+
+    use_formal_state_machine_ = true;
+
+    std::cout << "[DR-AFDM-01] Formal state machine enabled and initialized" << std::endl;
 
     return StatusCode::OK;
 }
