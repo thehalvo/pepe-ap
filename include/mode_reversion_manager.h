@@ -117,6 +117,9 @@ struct ReversionEvent {
  */
 class ModeReversionManager {
 public:
+    using ReversionActionCallback =
+        std::function<StatusCode(AutopilotMode, AutopilotMode)>;
+
     ModeReversionManager();
     ~ModeReversionManager();
 
@@ -187,6 +190,13 @@ public:
         SystemFailureType failure_type,
         FailureSeverity severity);
 
+    StatusCode executeReversion(
+        AutopilotMode from_mode,
+        AutopilotMode to_mode,
+        SystemFailureType failure_type,
+        FailureSeverity severity,
+        const AircraftState& state);
+
     /**
      * @brief Get reversion history for certification evidence
      * @param max_events Maximum number of events to retrieve
@@ -224,7 +234,16 @@ public:
     void setPilotNotificationCallback(
         std::function<void(const std::string&)> callback);
 
+    void setReversionActionCallback(ReversionActionCallback callback);
+
 private:
+    StatusCode executeReversionInternal(
+        AutopilotMode from_mode,
+        AutopilotMode to_mode,
+        SystemFailureType failure_type,
+        FailureSeverity severity,
+        const AircraftState* state);
+
     /**
      * @brief Load default reversion rules per DO-178C requirements
      */
@@ -306,6 +325,9 @@ private:
 
     // Pilot notification callback
     std::function<void(const std::string&)> pilot_notification_callback_;
+    ReversionActionCallback reversion_action_callback_;
+
+    bool initialized_{false};
 
     // Performance metrics
     std::atomic<uint32_t> total_reversions_{0};

@@ -2001,6 +2001,16 @@ private:
     StatusCode performTransition(AutopilotMode to_mode);
 
     StatusCode configureFMSMode(AutopilotMode mode);
+
+    StatusCode checkModeReversionUnlocked(
+        const AircraftState& state,
+        const std::map<SystemFailureType, FailureSeverity>& active_failures);
+    std::map<SystemFailureType, FailureSeverity>
+    collectAutomaticReversionFailures(const AircraftState& state) const;
+    void prepareReversionTarget(AutopilotMode target_mode,
+                                const AircraftState& state);
+    StatusCode executeModeReversionTransition(AutopilotMode from_mode,
+                                               AutopilotMode to_mode);
     
     /**
      * @brief Notify of mode change
@@ -2351,6 +2361,7 @@ private:
     
     // Mode Reversion Manager
     std::unique_ptr<ModeReversionManager> mode_reversion_manager_;
+    bool mode_reversion_manager_initialized_{false};
 
     // Mode Conflict Detector (SR-AFDM-03)
     std::unique_ptr<AutopilotModeConflictDetector> mode_conflict_detector_;

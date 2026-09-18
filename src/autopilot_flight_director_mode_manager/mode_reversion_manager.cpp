@@ -1,7 +1,9 @@
 #include "mode_reversion_manager.h"
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <sstream>
+#include <utility>
 
 namespace ap {
 
@@ -14,8 +16,13 @@ ModeReversionManager::~ModeReversionManager() {
 }
 
 StatusCode ModeReversionManager::initialize() {
+    if (initialized_) {
+        return StatusCode::OK;
+    }
+
     initializeReversionPriorityMatrix();
     loadDefaultReversionRules();
+    initialized_ = true;
     return StatusCode::OK;
 }
 
@@ -239,7 +246,8 @@ AutopilotMode ModeReversionManager::checkForReversion(
         current_mode,
         analysis.selected_candidate.target_mode,
         analysis.selected_candidate.triggering_failure,
-        analysis.selected_candidate.failure_severity);
+        analysis.selected_candidate.failure_severity,
+        state);
 
     if (status == StatusCode::OK) {
         return analysis.selected_candidate.target_mode;
@@ -405,17 +413,38 @@ StatusCode ModeReversionManager::executeReversion(
     AutopilotMode to_mode,
     SystemFailureType failure_type,
     FailureSeverity severity) {
-    
+    return executeReversionInternal(
+        from_mode, to_mode, failure_type, severity, nullptr);
+}
+
+StatusCode ModeReversionManager::executeReversion(
+    AutopilotMode from_mode,
+    AutopilotMode to_mode,
+    SystemFailureType failure_type,
+    FailureSeverity severity,
+    const AircraftState& state) {
+    return executeReversionInternal(
+        from_mode, to_mode, failure_type, severity, &state);
+}
+
+StatusCode ModeReversionManager::executeReversionInternal(
+    AutopilotMode from_mode,
+    AutopilotMode to_mode,
+    SystemFailureType failure_type,
+    FailureSeverity severity,
+    const AircraftState* state) {
     auto start_time = std::chrono::steady_clock::now();
-    
-    // Create reversion event
-    ReversionEvent event;
+
+    ReversionEvent event{};
     event.timestamp = start_time;
     event.from_mode = from_mode;
     event.to_mode = to_mode;
     event.failure_type = failure_type;
     event.severity = severity;
     event.successful = false;
+    if (state != nullptr) {
+        event.state_at_reversion = *state;
+    }
     
     // Find the matching rule
     std::string reason = "Unknown reversion reason";
@@ -433,27 +462,44 @@ StatusCode ModeReversionManager::executeReversion(
     }
     
     event.reason = reason;
-    
-    // Notify pilot if required
+
+    auto record_failure = [&](StatusCode status) {
+        const auto end_time = std::chrono::steady_clock::now();
+        event.reversion_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            end_time - start_time);
+        total_reversions_++;
+        failed_reversions_++;
+        logReversionEvent(event);
+        return status;
+    };
+
+    if (state != nullptr && !validateReversionSafety(from_mode, to_mode, *state)) {
+        return record_failure(StatusCode::ERROR_INVALID_STATE);
+    }
+
+    if (reversion_action_callback_) {
+        const StatusCode action_status = reversion_action_callback_(from_mode, to_mode);
+        if (action_status != StatusCode::OK) {
+            return record_failure(action_status);
+        }
+    }
+
     if (requires_notification && pilot_notification_callback_) {
         std::stringstream ss;
         ss << "AUTOPILOT MODE REVERSION: " << reason;
         pilot_notification_callback_(ss.str());
     }
-    
-    // Calculate reversion duration
-    auto end_time = std::chrono::steady_clock::now();
+
+    const auto end_time = std::chrono::steady_clock::now();
     event.reversion_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         end_time - start_time);
-    
+
     event.successful = true;
     total_reversions_++;
     successful_reversions_++;
     last_reversion_time_ = end_time;
-    
-    // Log the event
     logReversionEvent(event);
-    
+
     return StatusCode::OK;
 }
 
@@ -577,6 +623,11 @@ bool ModeReversionManager::isReversionAllowed(
 void ModeReversionManager::setPilotNotificationCallback(
     std::function<void(const std::string&)> callback) {
     pilot_notification_callback_ = callback;
+}
+
+void ModeReversionManager::setReversionActionCallback(
+    ReversionActionCallback callback) {
+    reversion_action_callback_ = std::move(callback);
 }
 
 } // namespace ap

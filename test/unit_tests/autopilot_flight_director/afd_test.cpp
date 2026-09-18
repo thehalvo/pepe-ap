@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <chrono>
+#include <map>
 #include <thread>
 
 namespace ap {
@@ -222,6 +223,73 @@ TEST_F(AutopilotFlightDirectorTest, PilotOverride) {
     
     // Mode should still be ALTITUDE_HOLD
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ExplicitModeReversionUpdatesActiveMode) {
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::LNAV), StatusCode::OK);
+
+    const AircraftState state = createValidAircraftState();
+    const std::map<SystemFailureType, FailureSeverity> failures{
+        {SystemFailureType::FMS_FAILURE, FailureSeverity::MAJOR}
+    };
+
+    EXPECT_EQ(flight_director->checkModeReversion(state, failures), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+
+    const auto history = flight_director->getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history[0].from_mode, AutopilotMode::LNAV);
+    EXPECT_EQ(history[0].to_mode, AutopilotMode::HEADING_HOLD);
+    EXPECT_TRUE(history[0].successful);
+    EXPECT_DOUBLE_EQ(history[0].state_at_reversion.airspeed, state.airspeed);
+}
+
+TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    AircraftState state = createValidAircraftState();
+    state.altitude = 500.0;
+    state.radar_altitude = 500.0;
+    state.flight_phase = FlightPhase::APPROACH;
+    state.approach_captured = true;
+    state.sensor_validity_flags = 0U;
+
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
+
+    const auto history = flight_director->getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history[0].failure_type, SystemFailureType::SENSOR_FAILURE);
+    EXPECT_EQ(history[0].to_mode, AutopilotMode::GO_AROUND);
+    EXPECT_TRUE(history[0].successful);
+}
+
+TEST_F(AutopilotFlightDirectorTest, EnvelopeReversionRunsDuringInputProcessing) {
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
+
+    AircraftState state = createValidAircraftState();
+    state.attitude.pitch = 28.0;
+    state.vertical_speed = 1000.0;
+
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ControlSurfaceReversionDisconnectsAutopilot) {
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+
+    const AircraftState state = createValidAircraftState();
+    const std::map<SystemFailureType, FailureSeverity> failures{
+        {SystemFailureType::CONTROL_SURFACE_FAILURE, FailureSeverity::HAZARDOUS}
+    };
+
+    EXPECT_EQ(flight_director->checkModeReversion(state, failures), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+
+    const auto history = flight_director->getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history[0].to_mode, AutopilotMode::NONE);
+    EXPECT_TRUE(history[0].successful);
 }
 
 // Test mode annunciations timing

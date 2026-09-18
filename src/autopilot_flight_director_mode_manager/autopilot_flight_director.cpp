@@ -202,6 +202,16 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
       aircraft_config_(config) {
     // Initialize logical partition manager for DO-178C compliance
     partition_manager_ = std::make_unique<LogicalPartitionManager>();
+    mode_reversion_manager_ = std::make_unique<ModeReversionManager>();
+    mode_reversion_manager_->setReversionActionCallback(
+        [this](AutopilotMode from_mode, AutopilotMode to_mode) {
+            return executeModeReversionTransition(from_mode, to_mode);
+        });
+    mode_reversion_manager_->setPilotNotificationCallback(
+        [this](const std::string& message) {
+            timing_metrics_["mode_reversion_notifications"] += 1.0;
+            std::cerr << message << std::endl;
+        });
     // Initialize advanced pilot override manager
     override_manager_ = std::make_unique<PilotOverrideManager>(config);
     // Initialize mode annunciation manager
@@ -484,6 +494,15 @@ StatusCode AutopilotFlightDirector::initialize() {
         }
     }
 
+    if (!mode_reversion_manager_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    const StatusCode reversion_result = mode_reversion_manager_->initialize();
+    if (reversion_result != StatusCode::OK) {
+        return reversion_result;
+    }
+    mode_reversion_manager_initialized_ = true;
+
     // Initialize partitions for autopilot functions
     StatusCode init_result = initializePartitions();
     if (init_result != StatusCode::OK) {
@@ -635,8 +654,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
 
             // If we have an autopilot mode active, consider mode reversion
             if (active_mode_ != AutopilotMode::NONE) {
-                // Log the condition but continue processing with caution
-                // The mode reversion manager will handle automatic disengagement if needed
+                // The active processing path evaluates configured reversion rules below
                 timing_metrics_["sensor_validation_failures"] += 1.0;
             }
         } else {
@@ -708,6 +726,15 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     if (override_result != StatusCode::OK) {
         return override_result;
     }
+
+    if (mode_reversion_manager_initialized_) {
+        const auto active_failures = collectAutomaticReversionFailures(state);
+        const StatusCode reversion_result =
+            checkModeReversionUnlocked(state, active_failures);
+        if (reversion_result != StatusCode::OK) {
+            return reversion_result;
+        }
+    }
     
     // Update handover validation if in progress
     if (handover_state_.handover_in_progress) {
@@ -753,6 +780,199 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
 
         return StatusCode::OK;
     }
+}
+
+std::map<SystemFailureType, FailureSeverity>
+AutopilotFlightDirector::collectAutomaticReversionFailures(
+    const AircraftState& state) const {
+    std::map<SystemFailureType, FailureSeverity> active_failures;
+
+    const bool all_aoa_invalid =
+        !state.sensor_status.aoa_primary_valid &&
+        !state.sensor_status.aoa_secondary_valid &&
+        !state.sensor_status.aoa_tertiary_valid &&
+        !state.sensor_status.aoa_computed_valid;
+    const bool all_airspeed_invalid =
+        !state.sensor_status.airspeed_primary_valid &&
+        !state.sensor_status.airspeed_secondary_valid &&
+        !state.sensor_status.airspeed_standby_valid;
+
+    if (!last_sensor_validation_.critical_valid ||
+        state.sensor_validity_flags == 0U ||
+        state.sensor_status.all_aoa_invalid ||
+        !state.sensor_status.any_aoa_valid ||
+        !state.sensor_status.any_airspeed_valid ||
+        all_aoa_invalid ||
+        all_airspeed_invalid) {
+        active_failures[SystemFailureType::SENSOR_FAILURE] =
+            FailureSeverity::HAZARDOUS;
+    }
+
+    const bool envelope_condition =
+        state.envelope_protection_active ||
+        (active_mode_ == AutopilotMode::CLIMB &&
+         state.attitude.pitch > 25.0) ||
+        (active_mode_ == AutopilotMode::DESCENT &&
+         state.airspeed > state.vmo - 10.0);
+    if (envelope_condition) {
+        active_failures[SystemFailureType::ENVELOPE_VIOLATION] =
+            FailureSeverity::MAJOR;
+    }
+
+    const bool fms_mode_active =
+        isFMSLateralMode(active_mode_) || isFMSVerticalMode(active_mode_);
+    if (fms_integration_ && fms_mode_active) {
+        const FMSDataValidity validity = fms_integration_->getFMSDataValidity();
+        if (validity == FMSDataValidity::PARTIAL_VALID ||
+            validity == FMSDataValidity::INVALID ||
+            validity == FMSDataValidity::FAILED) {
+            active_failures[SystemFailureType::FMS_FAILURE] =
+                FailureSeverity::MAJOR;
+        }
+    }
+
+    return active_failures;
+}
+
+void AutopilotFlightDirector::prepareReversionTarget(
+    AutopilotMode target_mode,
+    const AircraftState& state) {
+    if (target_mode == AutopilotMode::ALTITUDE_HOLD &&
+        std::isfinite(state.altitude) && state.altitude >= 0.0) {
+        mode_targets_[AutopilotMode::ALTITUDE_HOLD] = state.altitude;
+    }
+
+    if (target_mode == AutopilotMode::HEADING_HOLD) {
+        double target_heading = state.heading;
+        if (!std::isfinite(target_heading)) {
+            target_heading = state.attitude.yaw;
+        }
+        if (std::isfinite(target_heading)) {
+            target_heading = std::fmod(target_heading, 360.0);
+            if (target_heading < 0.0) {
+                target_heading += 360.0;
+            }
+            mode_targets_[AutopilotMode::HEADING_HOLD] = target_heading;
+        }
+    }
+}
+
+StatusCode AutopilotFlightDirector::executeModeReversionTransition(
+    AutopilotMode from_mode,
+    AutopilotMode to_mode) {
+    if (active_mode_ != from_mode || from_mode == to_mode) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    if (to_mode == AutopilotMode::NONE) {
+        const StatusCode fms_status = configureFMSMode(AutopilotMode::NONE);
+        if (fms_status != StatusCode::OK) {
+            return fms_status;
+        }
+
+        if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
+            mode_transition_handler_->abortTransition("A new mode transition was requested");
+        }
+
+        if (handover_state_.handover_in_progress) {
+            if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
+                handover_validator_->abortHandover("A new mode transition was requested");
+            }
+            handover_state_.handover_in_progress = false;
+        }
+
+        active_mode_ = AutopilotMode::NONE;
+        mode_transition_has_occurred_ = true;
+        last_mode_change_time_ = std::chrono::steady_clock::now();
+
+        for (auto& pair : armed_modes_) {
+            pair.second = false;
+        }
+        for (auto& pair : mode_annunciations_) {
+            updateModeAnnunciation(pair.first, false, false);
+        }
+
+        notifyModeChange(from_mode, AutopilotMode::NONE);
+        return StatusCode::OK;
+    }
+
+    return performTransition(to_mode);
+}
+
+StatusCode AutopilotFlightDirector::checkModeReversionUnlocked(
+    const AircraftState& state,
+    const std::map<SystemFailureType, FailureSeverity>& active_failures) {
+    if (!mode_reversion_manager_ || !mode_reversion_manager_initialized_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    if (active_mode_ == AutopilotMode::NONE ||
+        pilot_override_active_ ||
+        active_failures.empty()) {
+        return StatusCode::OK;
+    }
+
+    const AutopilotMode from_mode = active_mode_;
+    const ReversionConflictAnalysis analysis =
+        mode_reversion_manager_->analyzeReversionCandidates(
+            from_mode, state, active_failures);
+    if (analysis.candidate_count == 0 ||
+        analysis.selected_candidate.target_mode == from_mode) {
+        return StatusCode::OK;
+    }
+
+    const ReversionCandidate& candidate = analysis.selected_candidate;
+    if (!mode_reversion_manager_->isReversionAllowed(
+            from_mode, candidate.target_mode, candidate.triggering_failure)) {
+        timing_metrics_["mode_reversion_rejections"] += 1.0;
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    prepareReversionTarget(candidate.target_mode, state);
+    const auto start_time = std::chrono::steady_clock::now();
+    const StatusCode result = mode_reversion_manager_->executeReversion(
+        from_mode,
+        candidate.target_mode,
+        candidate.triggering_failure,
+        candidate.failure_severity,
+        state);
+    const auto elapsed = std::chrono::steady_clock::now() - start_time;
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(elapsed).count();
+    timing_metrics_["last_mode_reversion_time_ms"] = elapsed_ms;
+
+    if (elapsed_ms > static_cast<double>(candidate.max_time.count())) {
+        timing_metrics_["mode_reversion_timing_violations"] += 1.0;
+    }
+
+    if (result != StatusCode::OK) {
+        timing_metrics_["mode_reversion_failures"] += 1.0;
+        return result;
+    }
+
+    if (active_mode_ != candidate.target_mode) {
+        timing_metrics_["mode_reversion_failures"] += 1.0;
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    timing_metrics_["automatic_mode_reversions"] += 1.0;
+    return StatusCode::OK;
+}
+
+StatusCode AutopilotFlightDirector::checkModeReversion(
+    const AircraftState& state,
+    const std::map<SystemFailureType, FailureSeverity>& active_failures) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return checkModeReversionUnlocked(state, active_failures);
+}
+
+std::vector<ReversionEvent> AutopilotFlightDirector::getModeReversionHistory(
+    size_t max_events) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!mode_reversion_manager_) {
+        return {};
+    }
+    return mode_reversion_manager_->getReversionHistory(max_events);
 }
 
 AutopilotMode AutopilotFlightDirector::getActiveMode() const {
