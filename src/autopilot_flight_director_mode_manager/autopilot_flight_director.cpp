@@ -10,6 +10,7 @@
 #include "windshear_escape_guidance.h"
 #include "mode_wcet_bounds.h"
 #include "mode_command_structure.h"
+#include "logger.h"
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -638,23 +639,18 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
 
         // Check timing compliance per SR-FCC-03 (100ms detection requirement)
         if (!last_sensor_validation_.timing_compliant) {
-            std::cerr << "WARNING: Sensor validation timing violation: " << validationTimeMs
-                      << "ms exceeds 100ms requirement (SR-FCC-03)" << std::endl;
+            AP_LOG_WARNING(
+                Subsystem::AUTOPILOT_DIRECTOR,
+                "Sensor validation timing violation while mode processing continues. " +
+                    std::to_string(validationTimeMs) +
+                    " ms exceeds the validation time limit");
         }
 
         // Handle validation failures per SR-FCC-04
-        if (!last_sensor_validation_.critical_valid) {
-            if (!sensor_validation_failure_logged_) {
-                std::cerr << "WARNING: Critical sensor data validation failed:" << std::endl;
-                for (const auto& desc : last_sensor_validation_.failure_descriptions) {
-                    std::cerr << "  - " << desc << std::endl;
-                }
-                sensor_validation_failure_logged_ = true;
-            }
+        if (!last_sensor_validation_.all_valid) {
+            logSensorValidationFailure(last_sensor_validation_, active_mode_);
 
-            // If we have an autopilot mode active, consider mode reversion
             if (active_mode_ != AutopilotMode::NONE) {
-                // The active processing path evaluates configured reversion rules below
                 timing_metrics_["sensor_validation_failures"] += 1.0;
             }
         } else {
@@ -964,6 +960,28 @@ StatusCode AutopilotFlightDirector::checkModeReversion(
     const std::map<SystemFailureType, FailureSeverity>& active_failures) {
     std::lock_guard<std::mutex> lock(mutex_);
     return checkModeReversionUnlocked(state, active_failures);
+}
+
+void AutopilotFlightDirector::logSensorValidationFailure(
+    const AFDMSensorInputValidator::ValidationResult& result,
+    AutopilotMode active_mode) {
+    if (sensor_validation_failure_logged_) {
+        return;
+    }
+
+    std::ostringstream message;
+    message << "Sensor input validation failed while mode processing continues"
+            << ". Active mode " << static_cast<unsigned int>(active_mode)
+            << ". Critical data valid "
+            << (result.critical_valid ? "yes" : "no")
+            << ". Failure count " << result.failure_descriptions.size();
+
+    for (const auto& description : result.failure_descriptions) {
+        message << ". " << description;
+    }
+
+    AP_LOG_WARNING(Subsystem::AUTOPILOT_DIRECTOR, message.str());
+    sensor_validation_failure_logged_ = true;
 }
 
 std::vector<ReversionEvent> AutopilotFlightDirector::getModeReversionHistory(
@@ -4383,10 +4401,17 @@ AutopilotFlightDirector::validateSensorInputs(const AircraftState& state) {
         result.all_valid = false;
         result.critical_valid = false;
         result.failure_descriptions.push_back("Sensor input validator not initialized");
-        return result;
+        last_sensor_validation_ = result;
+        logSensorValidationFailure(last_sensor_validation_, active_mode_);
+        return last_sensor_validation_;
     }
 
     last_sensor_validation_ = sensor_input_validator_->validateAircraftState(state);
+    if (!last_sensor_validation_.all_valid) {
+        logSensorValidationFailure(last_sensor_validation_, active_mode_);
+    } else {
+        sensor_validation_failure_logged_ = false;
+    }
     return last_sensor_validation_;
 }
 

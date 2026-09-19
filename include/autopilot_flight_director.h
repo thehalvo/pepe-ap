@@ -2011,6 +2011,10 @@ private:
                                 const AircraftState& state);
     StatusCode executeModeReversionTransition(AutopilotMode from_mode,
                                                AutopilotMode to_mode);
+
+    void logSensorValidationFailure(
+        const AFDMSensorInputValidator::ValidationResult& result,
+        AutopilotMode active_mode);
     
     /**
      * @brief Notify of mode change

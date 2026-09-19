@@ -1,7 +1,9 @@
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
 #include "ap_types.h"
+#include "logger.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <memory>
 #include <chrono>
 #include <map>
@@ -262,6 +264,31 @@ TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
     EXPECT_EQ(history[0].failure_type, SystemFailureType::SENSOR_FAILURE);
     EXPECT_EQ(history[0].to_mode, AutopilotMode::GO_AROUND);
     EXPECT_TRUE(history[0].successful);
+}
+
+TEST_F(AutopilotFlightDirectorTest, SensorFailureIsLoggedAndModeProcessingContinues) {
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+
+    Logger::getInstance().initialize(LogLevel::DEBUG, LogLevel::DEBUG);
+
+    AircraftState state = createValidAircraftState();
+    state.airspeed = 700.0;
+
+    ASSERT_EQ(
+        flight_director->processInputs(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+
+    const auto logs = Logger::getInstance().getRecentLogs();
+    const auto failure_log = std::find_if(
+        logs.begin(),
+        logs.end(),
+        [](const LogMessage& log) {
+            return log.source == Subsystem::AUTOPILOT_DIRECTOR &&
+                   log.level == LogLevel::WARNING &&
+                   log.message.find("Sensor input validation failed") != std::string::npos;
+    });
+    EXPECT_NE(failure_log, logs.end());
 }
 
 TEST_F(AutopilotFlightDirectorTest, EnvelopeReversionRunsDuringInputProcessing) {
