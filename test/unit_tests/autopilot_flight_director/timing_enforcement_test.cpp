@@ -102,6 +102,19 @@ TEST_F(TimingEnforcementTest, ModeEngagementRequestTiming) {
     std::cout << "Mode engagement request completed in " << total_ms << "ms" << std::endl;
 }
 
+TEST_F(TimingEnforcementTest, PendingModeRequestUsesEngagementInterlock) {
+    ASSERT_EQ(afd_->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
+
+    std::this_thread::sleep_for(60ms);
+    ASSERT_EQ(afd_->requestModeEngagement(AutopilotMode::DESCENT), StatusCode::OK);
+
+    EXPECT_EQ(afd_->processTimingEnforcement(), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::CLIMB);
+
+    const InterlockStatistics statistics = afd_->getInterlockStatistics();
+    EXPECT_GE(statistics.dangerous_combination_blocks, 1U);
+}
+
 /**
  * @brief Test pilot override timing requirement (≤ 100ms)
  * 

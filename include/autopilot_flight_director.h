@@ -2000,6 +2000,10 @@ private:
      */
     StatusCode performTransition(AutopilotMode to_mode);
 
+    StatusCode engageModeUnlocked(AutopilotMode mode);
+
+    StatusCode processTimingEnforcementUnlocked();
+
     StatusCode configureFMSMode(AutopilotMode mode);
 
     StatusCode checkModeReversionUnlocked(

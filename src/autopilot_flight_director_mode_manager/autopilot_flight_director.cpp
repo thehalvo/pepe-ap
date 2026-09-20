@@ -673,7 +673,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     timingValidator.recordPhase("flight_phase_processing_complete");
     
     // Process timing enforcement - this ensures compliance with DO-178C timing requirements
-    StatusCode timing_result = processTimingEnforcement();
+    StatusCode timing_result = processTimingEnforcementUnlocked();
     timingValidator.recordPhase("timing_enforcement_complete");
     
     // Process annunciation timing with mode-specific requirements
@@ -1028,11 +1028,14 @@ StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
 }
 
 StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return engageModeUnlocked(mode);
+}
+
+StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     // Start comprehensive timing validation per DO-178C Section 2.2
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "engageMode");
     auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "engageMode");
-
-    std::lock_guard<std::mutex> lock(mutex_);
 
     // Record engagement start time for metrics
     auto engagement_start_time = std::chrono::steady_clock::now();
@@ -1901,8 +1904,13 @@ void AutopilotFlightDirector::updateModeAnnunciation(AutopilotMode mode, bool ac
 }
 
 StatusCode AutopilotFlightDirector::processTimingEnforcement() {
-    // Note: No mutex lock here as this is called from methods that already have the lock
-    
+    std::lock_guard<std::mutex> lock(mutex_);
+    return processTimingEnforcementUnlocked();
+}
+
+StatusCode AutopilotFlightDirector::processTimingEnforcementUnlocked() {
+    // This method is called while the director mutex is owned by the caller
+
     StatusCode result = StatusCode::OK;
     
     // Process pending mode requests
@@ -1913,7 +1921,7 @@ StatusCode AutopilotFlightDirector::processTimingEnforcement() {
     
     // Process pending annunciations
     StatusCode annunciation_result = processPendingAnnunciations();
-    if (annunciation_result != StatusCode::OK) {
+    if (annunciation_result != StatusCode::OK && result == StatusCode::OK) {
         result = annunciation_result;
     }
     
@@ -1943,7 +1951,7 @@ StatusCode AutopilotFlightDirector::processPendingModeRequests() {
     }
     
     // Attempt to complete the mode engagement
-    StatusCode result = performTransition(pending_mode_request_.requested_mode);
+    StatusCode result = engageModeUnlocked(pending_mode_request_.requested_mode);
     
     if (result == StatusCode::OK) {
         // Record successful timing
