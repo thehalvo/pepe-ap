@@ -101,6 +101,35 @@ TEST_F(AutopilotFlightDirectorTest, ModeEngagement) {
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
 }
 
+TEST_F(AutopilotFlightDirectorTest, DirectEngagementUsesNominalStateBeforeSensorSample) {
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+
+    const auto metrics = flight_director->getTimingMetrics();
+    ASSERT_TRUE(metrics.find("mode_engagement_state_fabricated") != metrics.end());
+    EXPECT_EQ(metrics.at("mode_engagement_state_fabricated"), 1.0);
+}
+
+TEST_F(AutopilotFlightDirectorTest, DeferredEngagementUsesNominalStateBeforeSensorSample) {
+    EXPECT_EQ(flight_director->requestModeEngagement(AutopilotMode::HEADING_HOLD),
+              StatusCode::OK);
+    EXPECT_EQ(flight_director->processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+
+    const auto metrics = flight_director->getTimingMetrics();
+    ASSERT_TRUE(metrics.find("mode_engagement_state_fabricated") != metrics.end());
+    EXPECT_EQ(metrics.at("mode_engagement_state_fabricated"), 1.0);
+}
+
+TEST_F(AutopilotFlightDirectorTest, DisengagementIsAvailableOutsideFlightEnvelope) {
+    AircraftState state = createValidAircraftState();
+    state.attitude.roll = 35.0;
+
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::NONE), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+}
+
 // Test mode arming
 TEST_F(AutopilotFlightDirectorTest, ModeArming) {
     // Arm the altitude hold mode

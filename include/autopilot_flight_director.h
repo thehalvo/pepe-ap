@@ -2002,6 +2002,8 @@ private:
 
     StatusCode engageModeUnlocked(AutopilotMode mode);
 
+    AircraftState buildModeEngagementStateUnlocked(AutopilotMode mode) const;
+
     StatusCode processTimingEnforcementUnlocked();
 
     StatusCode configureFMSMode(AutopilotMode mode);

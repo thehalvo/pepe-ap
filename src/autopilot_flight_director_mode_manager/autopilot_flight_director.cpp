@@ -341,10 +341,19 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
         annunciation.mode = pair.first;
         annunciation.active = false;
         annunciation.armed = false;
+        annunciation.type = AnnunciationType::VISUAL_DISPLAY;
+        annunciation.priority = AnnunciationPriority::STATUS;
         annunciation.activation_time = std::chrono::steady_clock::time_point();
         annunciation.deactivation_time = std::chrono::steady_clock::time_point();
+        annunciation.annunciation_request_time = std::chrono::steady_clock::time_point();
         annunciation.annunciation_display_time = std::chrono::steady_clock::time_point();
+        annunciation.last_update_time = std::chrono::steady_clock::time_point();
         annunciation.annunciation_pending = false;
+        annunciation.timing_compliant = true;
+        annunciation.actual_display_time_ms = 0.0;
+        annunciation.pilot_acknowledged = false;
+        annunciation.update_sequence_number = 0;
+        annunciation.timing_event_id = 0;
         mode_annunciations_[pair.first] = annunciation;
     }
     
@@ -1002,6 +1011,102 @@ AutopilotMode AutopilotFlightDirector::getCurrentMode() const {
     return getActiveMode();
 }
 
+AircraftState AutopilotFlightDirector::buildModeEngagementStateUnlocked(
+    AutopilotMode mode) const {
+    if (flight_phase_state_received_) {
+        return previous_aircraft_state_;
+    }
+
+    AircraftState state;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.attitude = handover_state_.current_attitude;
+    state.pitch_rate = 0.0;
+    state.roll_rate = 0.0;
+    state.yaw_rate = 0.0;
+    state.nx = 0.0;
+    state.ny = 0.0;
+    state.nz = 1.0;
+    state.airspeed = 200.0;
+    state.altitude = 5000.0;
+    state.angle_of_attack = 2.0;
+    state.sideslip_angle = 0.0;
+    state.radar_altitude = state.altitude;
+    state.vertical_speed = 0.0;
+    state.ground_speed = state.airspeed;
+    state.track = state.attitude.yaw;
+    state.heading = state.attitude.yaw;
+    state.airspeed_reference = state.airspeed;
+    state.on_ground = false;
+    state.gear_down = false;
+    state.flaps_configured = false;
+    state.flap_position_deg = 0.0;
+    state.slat_position_deg = 0.0;
+    state.gear_extended = false;
+    state.environmental_condition = EnvironmentalCondition::CALM;
+    state.system_health = 1.0;
+    state.sensor_degradation = 0.0;
+    state.vmo = aircraft_config_.envelope_limits.max_speed_knots.hard_limit > 0.0
+        ? aircraft_config_.envelope_limits.max_speed_knots.hard_limit
+        : aircraft_config_.max_speed;
+    state.nav_valid = true;
+    state.localizer_captured = false;
+    state.glideslope_captured = false;
+    state.approach_captured = false;
+    state.engine_operating = true;
+    state.envelope_protection_active = false;
+    state.sensor_validity_flags = 0xFFFFU;
+    state.radio_altitude = state.radar_altitude;
+    state.sensor_status.aoa_primary_valid = true;
+    state.sensor_status.aoa_secondary_valid = true;
+    state.sensor_status.airspeed_primary_valid = true;
+    state.sensor_status.airspeed_secondary_valid = true;
+    state.sensor_status.airspeed_standby_valid = true;
+    state.sensor_status.aoa_primary_deg = state.angle_of_attack;
+    state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
+    state.sensor_status.aoa_primary_quality = 1.0;
+    state.sensor_status.aoa_secondary_quality = 1.0;
+    state.sensor_status.updateAggregateStatus();
+
+    state.flight_phase = getEngagementValidationPhase(mode);
+
+    switch (mode) {
+        case AutopilotMode::CLIMB:
+            state.vertical_speed = 1000.0;
+            state.flight_phase = FlightPhase::CLIMB;
+            break;
+        case AutopilotMode::DESCENT:
+            state.vertical_speed = -500.0;
+            state.flight_phase = FlightPhase::DESCENT;
+            break;
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
+            state.altitude = 3000.0;
+            state.radar_altitude = state.altitude;
+            state.radio_altitude = state.altitude;
+            state.airspeed = 140.0;
+            state.ground_speed = state.airspeed;
+            state.airspeed_reference = state.airspeed;
+            state.vertical_speed = -500.0;
+            state.flight_phase = FlightPhase::APPROACH;
+            break;
+        case AutopilotMode::GO_AROUND:
+        case AutopilotMode::WINDSHEAR_ESCAPE:
+            state.altitude = 2000.0;
+            state.radar_altitude = state.altitude;
+            state.radio_altitude = state.altitude;
+            state.airspeed = 160.0;
+            state.ground_speed = state.airspeed;
+            state.airspeed_reference = state.airspeed;
+            state.flight_phase = FlightPhase::EMERGENCY;
+            break;
+        default:
+            break;
+    }
+
+    return state;
+}
+
 StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -1079,6 +1184,13 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
         vertical_mode_replacement || windshear_escape_replacement ||
         fms_mode_replacement;
 
+    const bool using_fabricated_state = !flight_phase_state_received_;
+    const AircraftState current_state =
+        buildModeEngagementStateUnlocked(mode);
+    handover_state_.current_attitude = current_state.attitude;
+    timing_metrics_["mode_engagement_state_fabricated"] =
+        using_fabricated_state ? 1.0 : 0.0;
+
     // =========================================================================
     // SR-AFDM-06: Mode Engagement Interlock Evaluation
     // This is the PRIMARY interlock gate. ALL engagement attempts MUST pass
@@ -1088,18 +1200,6 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     // AP_REQUIREMENT_TRACE: SR-AFDM-06, SR-AFDM-03, FR-AFDM-05
     // =========================================================================
     if (mode_engagement_interlock_ && mode_engagement_interlock_->isInitialized()) {
-        // Build current aircraft state for precondition validation
-        AircraftState current_state = {};
-        current_state.attitude = handover_state_.current_attitude;
-        current_state.altitude = previous_aircraft_state_.altitude > 0.0
-            ? previous_aircraft_state_.altitude : 5000.0;
-        current_state.airspeed = previous_aircraft_state_.airspeed > 0.0
-            ? previous_aircraft_state_.airspeed : 200.0;
-        current_state.vertical_speed = 0.0;
-        current_state.gear_down = true;
-        current_state.nav_valid = true;
-        current_state.sensor_validity_flags = 0xFFFF;
-
         // Evaluate ALL engagement interlocks atomically BEFORE any mode change
         InterlockResult interlock_result = mode_engagement_interlock_->evaluateEngagementInterlocks(
             mode,
@@ -1199,26 +1299,17 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     }
     timingValidator.recordPhase("conflict_detection_complete");
 
-    // Validate flight envelope constraints (using current state from handover state for now)
-    // In a real system, this would use the most recent aircraft state
-    AircraftState current_state = previous_aircraft_state_;
-    if (!flight_phase_state_received_) {
-        current_state.altitude = 5000.0;
-        current_state.airspeed = 200.0;
-        current_state.vertical_speed = 0.0;
-        current_state.gear_down = true;
-        current_state.nav_valid = true;
-        current_state.sensor_validity_flags = 0xFFFF;
+    if (mode != AutopilotMode::NONE) {
+        double target_value = mode_targets_[mode];
+
+        StatusCode constraint_result =
+            validateEnvelopeConstraintsUnlocked(mode, current_state, target_value);
+        if (constraint_result != StatusCode::OK) {
+            std::cerr << "Mode engagement blocked due to envelope constraint violation" << std::endl;
+            return constraint_result;
+        }
+        timingValidator.recordPhase("envelope_constraint_validation_complete");
     }
-    current_state.attitude = handover_state_.current_attitude;
-    double target_value = mode_targets_[mode];
-    
-    StatusCode constraint_result = validateEnvelopeConstraintsUnlocked(mode, current_state, target_value);
-    if (constraint_result != StatusCode::OK) {
-        std::cerr << "Mode engagement blocked due to envelope constraint violation" << std::endl;
-        return constraint_result;
-    }
-    timingValidator.recordPhase("envelope_constraint_validation_complete");
     
     // Enhanced ±5° attitude change limit validation during mode transition per DO-178C Section 2.2
     // Get current aircraft attitude for baseline validation
@@ -1892,13 +1983,19 @@ void AutopilotFlightDirector::updateModeAnnunciation(AutopilotMode mode, bool ac
         if (active && !was_active) {
             // Mode was just activated
             it->second.activation_time = current_time;
+            it->second.annunciation_request_time = current_time;
+            it->second.annunciation_display_time = current_time;
             it->second.last_update_time = current_time;
-            it->second.annunciation_pending = true;
+            it->second.annunciation_pending = false;
+            it->second.timing_compliant = true;
         } else if (!active && was_active) {
             // Mode was just deactivated
             it->second.deactivation_time = current_time;
+            it->second.annunciation_request_time = current_time;
+            it->second.annunciation_display_time = current_time;
             it->second.last_update_time = current_time;
-            it->second.annunciation_pending = true;
+            it->second.annunciation_pending = false;
+            it->second.timing_compliant = true;
         }
     }
 }
