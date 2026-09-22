@@ -233,6 +233,50 @@ TEST_F(AutopilotFlightDirectorTest, ModeTargets) {
     EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::NONE, 0.0), StatusCode::ERROR_INVALID_PARAMETER);
 }
 
+TEST_F(AutopilotFlightDirectorTest, ApproachUsesSelectedHeadingAndSpeed) {
+    AircraftState state = createValidAircraftState();
+    state.altitude = 1000.0;
+    state.heading = 90.0;
+    state.attitude.yaw = 90.0;
+    state.airspeed = 130.0;
+    state.airspeed_reference = 145.0;
+
+    ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::APPROACH, 500.0),
+              StatusCode::OK);
+    ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::HEADING_HOLD, 180.0),
+              StatusCode::OK);
+    ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::SPEED, 150.0),
+              StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    const ControlCommands commands =
+        flight_director->generateControlCommands(state, createNeutralPilotInputs());
+
+    EXPECT_TRUE(commands.valid);
+    EXPECT_DOUBLE_EQ(commands.bank_angle_command, 25.0);
+    EXPECT_DOUBLE_EQ(commands.speed_change_command, 1.0);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ApproachUsesAircraftReferenceSpeedAndCurrentHeading) {
+    AircraftState state = createValidAircraftState();
+    state.altitude = 1000.0;
+    state.heading = 210.0;
+    state.attitude.yaw = 210.0;
+    state.airspeed = 150.0;
+    state.airspeed_reference = 145.0;
+
+    ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::APPROACH, 500.0),
+              StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    const ControlCommands commands =
+        flight_director->generateControlCommands(state, createNeutralPilotInputs());
+
+    EXPECT_TRUE(commands.valid);
+    EXPECT_DOUBLE_EQ(commands.bank_angle_command, 0.0);
+    EXPECT_DOUBLE_EQ(commands.speed_change_command, -0.25);
+}
+
 // Test pilot override
 TEST_F(AutopilotFlightDirectorTest, PilotOverride) {
     // Engage a mode

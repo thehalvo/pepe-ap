@@ -2269,6 +2269,9 @@ private:
      * @return Control commands for current autopilot mode
      */
     ControlCommands generateAutopilotCommands(const AircraftState& state);
+
+    double resolveApproachTargetHeading(const AircraftState& state) const;
+    double resolveApproachTargetSpeed(const AircraftState& state) const;
     
     /**
      * @brief Handle override state changes from the override manager

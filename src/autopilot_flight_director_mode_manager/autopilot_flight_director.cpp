@@ -330,6 +330,8 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     mode_targets_[AutopilotMode::APPROACH_VNAV] = 0.0;
     mode_targets_[AutopilotMode::VNAV] = 0.0;
     mode_targets_[AutopilotMode::FLIGHT_LEVEL_CHANGE] = 0.0;
+    mode_targets_[AutopilotMode::SPEED] = 0.0;
+    mode_targets_[AutopilotMode::IAS_MACH_HOLD] = 0.0;
     mode_targets_[AutopilotMode::GO_AROUND] = 0.0;      // Default go-around target
     mode_targets_[AutopilotMode::CLIMB] = 1000.0;       // Default climb rate (feet per minute)
     mode_targets_[AutopilotMode::DESCENT] = -500.0;     // Default descent rate (feet per minute)
@@ -3088,6 +3090,80 @@ std::map<std::string, double> AutopilotFlightDirector::getOverrideMetrics() cons
     return {};  // Return empty map if no override manager
 }
 
+double AutopilotFlightDirector::resolveApproachTargetHeading(
+    const AircraftState& state) const {
+    const auto normalize_heading = [](double heading) {
+        double normalized = std::fmod(heading, 360.0);
+        if (normalized < 0.0) {
+            normalized += 360.0;
+        }
+        return normalized;
+    };
+
+    const auto explicit_heading = explicit_mode_targets_.find(
+        AutopilotMode::HEADING_HOLD);
+    if (explicit_heading != explicit_mode_targets_.end() &&
+        explicit_heading->second) {
+        const auto target = mode_targets_.find(AutopilotMode::HEADING_HOLD);
+        if (target != mode_targets_.end() && std::isfinite(target->second)) {
+            return normalize_heading(target->second);
+        }
+    }
+
+    if (fms_lateral_guidance_ &&
+        fms_lateral_guidance_->guidance_valid &&
+        std::isfinite(fms_lateral_guidance_->target_heading)) {
+        return normalize_heading(fms_lateral_guidance_->target_heading);
+    }
+
+    if (std::isfinite(state.heading)) {
+        return normalize_heading(state.heading);
+    }
+
+    if (std::isfinite(state.attitude.yaw)) {
+        return normalize_heading(state.attitude.yaw);
+    }
+
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
+double AutopilotFlightDirector::resolveApproachTargetSpeed(
+    const AircraftState& state) const {
+    const std::array<AutopilotMode, 3> speed_modes{
+        AutopilotMode::SPEED,
+        AutopilotMode::IAS_MACH_HOLD,
+        AutopilotMode::FLIGHT_LEVEL_CHANGE};
+
+    for (const AutopilotMode mode : speed_modes) {
+        const auto explicit_target = explicit_mode_targets_.find(mode);
+        if (explicit_target == explicit_mode_targets_.end() ||
+            !explicit_target->second) {
+            continue;
+        }
+
+        const auto target = mode_targets_.find(mode);
+        if (target != mode_targets_.end() &&
+            std::isfinite(target->second) && target->second > 0.0) {
+            return target->second;
+        }
+    }
+
+    if (std::isfinite(state.airspeed_reference) &&
+        state.airspeed_reference > 0.0) {
+        return state.airspeed_reference;
+    }
+
+    if (std::isfinite(state.vref_landing) && state.vref_landing > 0.0) {
+        return state.vref_landing;
+    }
+
+    if (std::isfinite(state.airspeed) && state.airspeed > 0.0) {
+        return state.airspeed;
+    }
+
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
 ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const AircraftState& state) {
         // FR-AFDM-07: Generate mode-specific flight director guidance cues.
         // This function implements the core FR-AFDM-07 requirement by generating
@@ -3213,7 +3289,14 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             
             case AutopilotMode::HEADING_HOLD: {
                 double target_heading = mode_targets_[AutopilotMode::HEADING_HOLD];
-                double heading_error = target_heading - state.heading;
+                const double current_heading = std::isfinite(state.heading)
+                    ? state.heading
+                    : state.attitude.yaw;
+                if (!std::isfinite(current_heading)) {
+                    commands.valid = false;
+                    break;
+                }
+                double heading_error = target_heading - current_heading;
                 
                 // Normalize heading error to [-180, 180]
                 while (heading_error > 180.0) heading_error -= 360.0;
@@ -3324,11 +3407,24 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             }
             
             case AutopilotMode::APPROACH: {
-                // Combined altitude and heading control for approach
                 double target_altitude = mode_targets_[AutopilotMode::APPROACH];
                 double altitude_error = target_altitude - state.altitude;
-                double target_heading = 0.0;  // Could be derived from approach path
-                double heading_error = target_heading - state.heading;
+                const double target_heading = resolveApproachTargetHeading(state);
+                const double target_speed = resolveApproachTargetSpeed(state);
+
+                if (!std::isfinite(target_heading) || !std::isfinite(target_speed)) {
+                    commands.valid = false;
+                    break;
+                }
+
+                const double current_heading = std::isfinite(state.heading)
+                    ? state.heading
+                    : state.attitude.yaw;
+                if (!std::isfinite(current_heading)) {
+                    commands.valid = false;
+                    break;
+                }
+                double heading_error = target_heading - current_heading;
                 
                 // Normalize heading error
                 while (heading_error > 180.0) heading_error -= 360.0;
@@ -3358,8 +3454,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
                 
                 // Speed management for approach
                 commands.throttle = 0.4;
-                double approach_speed_error = (state.airspeed - 140.0); // Target approach speed
-                commands.speed_change_command = std::clamp(-approach_speed_error * 0.05, -2.0, 2.0);
+                const double approach_speed_error = target_speed - state.airspeed;
+                commands.speed_change_command = std::clamp(
+                    approach_speed_error * 0.05, -2.0, 2.0);
                 commands.valid = true;
                 break;
             }
@@ -4859,6 +4956,23 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
         state.selected_vertical_speed =
             fms_vertical_guidance_->target_vertical_speed;
         state.target_vertical_speed = state.selected_vertical_speed;
+    }
+
+    if (active_mode_ == AutopilotMode::APPROACH) {
+        const double approach_heading =
+            resolveApproachTargetHeading(previous_aircraft_state_);
+        if (std::isfinite(approach_heading)) {
+            state.selected_heading = approach_heading;
+            state.target_heading = approach_heading;
+        }
+
+        const double approach_speed =
+            resolveApproachTargetSpeed(previous_aircraft_state_);
+        if (std::isfinite(approach_speed)) {
+            state.selected_speed = approach_speed;
+            state.target_speed = approach_speed;
+            state.target_airspeed = approach_speed;
+        }
     }
 
     switch (active_mode_) {
