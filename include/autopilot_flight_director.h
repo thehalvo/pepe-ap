@@ -25,6 +25,7 @@
 #include <queue>
 #include <algorithm>
 #include <optional>
+#include <limits>
 
 namespace ap {
 
@@ -250,6 +251,59 @@ struct AutopilotState {
     bool fd_active = false;
     bool flight_director_on = false;
     bool at_active = false;
+};
+
+enum class ModeTargetSource : uint8_t {
+    UNKNOWN = 0,
+    PILOT_MCP,
+    FMS,
+    AIRCRAFT_STATE,
+    SYSTEM
+};
+
+enum class ModeTargetValidity : uint8_t {
+    INVALID = 0,
+    VALID,
+    OUT_OF_RANGE,
+    INVALID_SOURCE,
+    INVALID_TIMESTAMP,
+    FUTURE_TIMESTAMP,
+    STALE
+};
+
+enum class ModeTargetKind : uint8_t {
+    UNSPECIFIED = 0,
+    ALTITUDE,
+    HEADING,
+    VERTICAL_SPEED,
+    SPEED,
+    ANGLE,
+    PITCH
+};
+
+struct ModeTarget {
+    double value = 0.0;
+    ModeTargetSource source = ModeTargetSource::UNKNOWN;
+    TimePoint timestamp{};
+    uint64_t sequence_number = 0U;
+    bool valid = false;
+    ModeTargetKind kind = ModeTargetKind::UNSPECIFIED;
+};
+
+struct ModeTargetValidation {
+    bool valid = false;
+    ModeTargetValidity status = ModeTargetValidity::INVALID;
+    double minimum_value = 0.0;
+    double maximum_value = 0.0;
+    bool maximum_is_exclusive = false;
+    std::chrono::milliseconds age{0};
+    std::string reason;
+    ModeTargetKind kind = ModeTargetKind::UNSPECIFIED;
+};
+
+struct ModeTargetValidationConfig {
+    std::chrono::milliseconds max_target_age{1000};
+    std::chrono::milliseconds max_future_skew{50};
 };
 
 /**
@@ -1101,6 +1155,13 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode setModeTarget(AutopilotMode mode, double target_value);
+
+    StatusCode setModeTarget(AutopilotMode mode,
+                             double target_value,
+                             ModeTargetSource source,
+                             TimePoint timestamp = TimePoint{});
+
+    StatusCode setModeTarget(AutopilotMode mode, const ModeTarget& target);
     
     /**
      * @brief Get the current target value for a mode
@@ -1108,6 +1169,21 @@ public:
      * @return Target value (returns 0.0 if mode is not active)
      */
     double getModeTarget(AutopilotMode mode) const;
+
+    ModeTarget getModeTargetInfo(AutopilotMode mode) const;
+
+    ModeTargetValidation getModeTargetValidation(AutopilotMode mode) const;
+
+    ModeTargetValidation validateModeTarget(
+        AutopilotMode mode,
+        const ModeTarget& target) const;
+
+    bool isModeTargetValid(AutopilotMode mode) const;
+
+    StatusCode configureModeTargetValidation(
+        const ModeTargetValidationConfig& config);
+
+    ModeTargetValidationConfig getModeTargetValidationConfig() const;
     
     /**
      * @brief Process timing enforcement for mode engagement and annunciations
@@ -2246,6 +2322,44 @@ private:
         AutopilotMode mode,
         const ControlCommands& command,
         const AircraftState& current_state);
+
+    ModeTargetValidation validateModeTargetUnlocked(
+        AutopilotMode mode,
+        const ModeTarget& target,
+        TimePoint now) const;
+
+    ModeTargetKind inferModeTargetKindUnlocked(
+        AutopilotMode mode,
+        double target_value) const;
+
+    StatusCode setModeTargetUnlocked(
+        AutopilotMode mode,
+        double target_value,
+        ModeTargetSource source,
+        TimePoint timestamp,
+        ModeTargetKind kind = ModeTargetKind::UNSPECIFIED);
+
+    bool isModeTargetUsableUnlocked(AutopilotMode mode) const;
+
+    bool isModeTargetRecordUsableUnlocked(
+        AutopilotMode mode,
+        double value,
+        ModeTargetSource source,
+        TimePoint timestamp) const;
+
+    double getModeTargetUnlocked(
+        AutopilotMode mode,
+        double fallback = 0.0) const;
+
+    double getVerticalGuidanceTargetUnlocked(
+        AutopilotMode mode,
+        double fallback = 0.0) const;
+
+    bool hasConfiguredAltitudeCaptureTargetUnlocked() const;
+
+    void initializeEngagementTargetUnlocked(
+        AutopilotMode mode,
+        const AircraftState& state);
     
     /**
      * @brief Update autopilot mode availability based on flight phase
@@ -2286,6 +2400,9 @@ private:
     // Mode targets
     std::map<AutopilotMode, double> mode_targets_;
     std::map<AutopilotMode, bool> explicit_mode_targets_;
+    std::map<AutopilotMode, ModeTarget> mode_target_records_;
+    ModeTargetValidationConfig mode_target_validation_config_;
+    uint64_t mode_target_sequence_number_{0U};
     
     // Mode annunciations
     std::map<AutopilotMode, ModeAnnunciation> mode_annunciations_;
@@ -2371,6 +2488,8 @@ private:
     std::shared_ptr<FMSAutopilotIntegration> fms_integration_;
     std::optional<LateralGuidanceCommand> fms_lateral_guidance_;
     std::optional<VerticalGuidanceCommand> fms_vertical_guidance_;
+    TimePoint fms_lateral_guidance_timestamp_{};
+    TimePoint fms_vertical_guidance_timestamp_{};
     
     // Mode Reversion Manager
     std::unique_ptr<ModeReversionManager> mode_reversion_manager_;

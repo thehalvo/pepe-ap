@@ -342,7 +342,16 @@ StatusCode FMSAutopilotIntegration::processLateralGuidance(
     const AutopilotMode target_mode = isFMSLateralMode(active_mode)
         ? active_mode : AutopilotMode::LNAV;
     if (lnav_enabled_.load()) {
-        autopilot.setModeTarget(target_mode, target_heading);
+        const StatusCode target_status = autopilot.setModeTarget(
+            target_mode,
+            target_heading,
+            ModeTargetSource::FMS,
+            state.timestamp);
+        if (target_status != StatusCode::OK) {
+            std::lock_guard<std::mutex> lock(metrics_mutex_);
+            current_lateral_cmd_.reset();
+            return target_status;
+        }
     }
 
     return StatusCode::OK;
@@ -387,7 +396,16 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidance(
     const AutopilotMode target_mode = isFMSVerticalMode(active_mode)
         ? active_mode : AutopilotMode::VNAV;
     if (vnav_enabled_.load()) {
-        autopilot.setModeTarget(target_mode, target_altitude);
+        const StatusCode target_status = autopilot.setModeTarget(
+            target_mode,
+            target_altitude,
+            ModeTargetSource::FMS,
+            state.timestamp);
+        if (target_status != StatusCode::OK) {
+            std::lock_guard<std::mutex> lock(metrics_mutex_);
+            current_vertical_cmd_.reset();
+            return target_status;
+        }
     }
 
     return StatusCode::OK;

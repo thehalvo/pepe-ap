@@ -1,8 +1,10 @@
 #include "autopilot_flight_director.h"
 #include "mode_transition_handler.h"
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <iomanip>
+#include <limits>
 
 namespace ap {
 
@@ -320,7 +322,13 @@ bool AutopilotFlightDirector::validateModeTransitionWithState(
     // Climb → Cruise (Altitude Hold) transition
     if (from_mode == AutopilotMode::CLIMB && to_mode == AutopilotMode::ALTITUDE_HOLD) {
         // Check if we're within capture range of target altitude
-        double altitude_error = std::abs(mode_targets_[AutopilotMode::ALTITUDE_HOLD] - state.altitude);
+        const double target_altitude = getModeTargetUnlocked(
+            AutopilotMode::ALTITUDE_HOLD,
+            std::numeric_limits<double>::quiet_NaN());
+        if (!std::isfinite(target_altitude)) {
+            return false;
+        }
+        double altitude_error = std::abs(target_altitude - state.altitude);
         if (altitude_error > 100.0) { // More than 100ft from target
             return false;
         }

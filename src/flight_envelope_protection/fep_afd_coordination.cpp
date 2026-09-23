@@ -284,7 +284,11 @@ StatusCode FEPAFDCoordinator::executeModeDegradation(const AFDModeDegradation& d
     
     // Set new mode target if applicable
     if (degradation.fallback_mode != AutopilotMode::NONE) {
-        afd_->setModeTarget(degradation.fallback_mode, degradation.new_mode_target);
+        afd_->setModeTarget(
+            degradation.fallback_mode,
+            degradation.new_mode_target,
+            ModeTargetSource::SYSTEM,
+            TimePoint{});
     }
     
     // Execute mode transition

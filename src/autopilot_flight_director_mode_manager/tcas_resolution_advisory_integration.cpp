@@ -241,7 +241,11 @@ StatusCode TCASResolutionAdvisoryIntegration::handleRAClear(
     }
 
     if (previous_ap_mode_ != AutopilotMode::NONE) {
-        autopilot.setModeTarget(previous_ap_mode_, previous_ap_target_);
+        autopilot.setModeTarget(
+            previous_ap_mode_,
+            previous_ap_target_,
+            ModeTargetSource::SYSTEM,
+            TimePoint{});
         status = autopilot.engageMode(previous_ap_mode_);
         previous_ap_mode_ = AutopilotMode::NONE;
         previous_ap_target_ = 0.0;

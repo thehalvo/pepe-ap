@@ -115,7 +115,11 @@ StatusCode FMSAutopilotIntegration::processLateralGuidance(
 
     // Send command to autopilot if LNAV is enabled
     if (lnav_enabled_) {
-        autopilot.setModeTarget(AutopilotMode::LNAV, discrete_cmd.target_heading_deg);
+        autopilot.setModeTarget(
+            AutopilotMode::LNAV,
+            discrete_cmd.target_heading_deg,
+            ModeTargetSource::FMS,
+            state.timestamp);
     }
 
     // Handle waypoint sequencing
@@ -251,10 +255,18 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidance(
     if (vnav_enabled_) {
         if (std::abs(discrete_cmd.target_vertical_speed_fpm) > 50.0) {
             // Use vertical speed mode for active climbs/descents
-            autopilot.setModeTarget(AutopilotMode::VNAV, discrete_cmd.target_vertical_speed_fpm);
+            autopilot.setModeTarget(
+                AutopilotMode::VNAV,
+                discrete_cmd.target_vertical_speed_fpm,
+                ModeTargetSource::FMS,
+                state.timestamp);
         } else {
             // Use altitude hold for level flight
-            autopilot.setModeTarget(AutopilotMode::VNAV, discrete_cmd.target_altitude_ft);
+            autopilot.setModeTarget(
+                AutopilotMode::VNAV,
+                discrete_cmd.target_altitude_ft,
+                ModeTargetSource::FMS,
+                state.timestamp);
         }
     }
 

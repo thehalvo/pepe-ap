@@ -4,6 +4,7 @@
 #include "mode_command_structure.h"
 #include "timing_validation.h"
 #include <iostream>
+#include <limits>
 
 namespace ap {
 
@@ -278,10 +279,34 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
         fms_lateral_guidance_ = lateral_guidance;
         fms_vertical_guidance_ = vertical_guidance;
 
+        fms_lateral_guidance_timestamp_ =
+            lateral_guidance.has_value() && lateral_guidance->guidance_valid
+                ? state.timestamp
+                : TimePoint{};
+        fms_vertical_guidance_timestamp_ =
+            vertical_guidance.has_value() && vertical_guidance->guidance_valid
+                ? state.timestamp
+                : TimePoint{};
+
         const bool lateral_available =
-            lateral_guidance.has_value() && lateral_guidance->guidance_valid;
+            lateral_guidance.has_value() && lateral_guidance->guidance_valid &&
+            isModeTargetRecordUsableUnlocked(
+                AutopilotMode::HEADING_HOLD,
+                lateral_guidance->target_heading,
+                ModeTargetSource::FMS,
+                fms_lateral_guidance_timestamp_);
         const bool vertical_available =
-            vertical_guidance.has_value() && vertical_guidance->guidance_valid;
+            vertical_guidance.has_value() && vertical_guidance->guidance_valid &&
+            isModeTargetRecordUsableUnlocked(
+                AutopilotMode::ALTITUDE_HOLD,
+                vertical_guidance->target_altitude,
+                ModeTargetSource::FMS,
+                fms_vertical_guidance_timestamp_) &&
+            isModeTargetRecordUsableUnlocked(
+                AutopilotMode::VERTICAL_SPEED,
+                vertical_guidance->target_vertical_speed,
+                ModeTargetSource::FMS,
+                fms_vertical_guidance_timestamp_);
 
         switch (active_mode_) {
             case AutopilotMode::NAVIGATION:
@@ -328,11 +353,19 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
                 const double heading = std::isfinite(state.heading)
                     ? state.heading : state.attitude.yaw;
                 if (std::isfinite(heading)) {
-                    mode_targets_[AutopilotMode::HEADING_HOLD] = heading;
+                    setModeTargetUnlocked(
+                        AutopilotMode::HEADING_HOLD,
+                        heading,
+                        ModeTargetSource::SYSTEM,
+                        TimePoint{});
                 }
             } else if (*reversion_mode == AutopilotMode::ALTITUDE_HOLD &&
                        std::isfinite(state.altitude)) {
-                mode_targets_[AutopilotMode::ALTITUDE_HOLD] = state.altitude;
+                setModeTargetUnlocked(
+                    AutopilotMode::ALTITUDE_HOLD,
+                    state.altitude,
+                    ModeTargetSource::SYSTEM,
+                    TimePoint{});
             }
         }
 
@@ -363,7 +396,9 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
 
                     const double target_altitude = fms_vertical_guidance_
                         ? fms_vertical_guidance_->target_altitude
-                        : mode_targets_[AutopilotMode::VNAV];
+                        : getModeTargetUnlocked(
+                              AutopilotMode::VNAV,
+                              std::numeric_limits<double>::quiet_NaN());
                     if (std::abs(state.altitude - target_altitude) < 1000.0) {
                         triggerAltitudeAlert(state.altitude, target_altitude, true);
                     }

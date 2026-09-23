@@ -145,7 +145,14 @@ StatusCode VNAVAutopilotIntegration::processIntegration(
     
     // Update autopilot targets for display
     if (autopilot.isModeActive(AutopilotMode::VNAV)) {
-        autopilot.setModeTarget(AutopilotMode::VNAV, vnav_guidance.target_altitude);
+        const StatusCode target_status = autopilot.setModeTarget(
+            AutopilotMode::VNAV,
+            vnav_guidance.target_altitude,
+            ModeTargetSource::FMS,
+            state.timestamp);
+        if (target_status != StatusCode::OK) {
+            return disengageVNAV(autopilot, "VNAV target rejected");
+        }
     }
     
     return StatusCode::OK;

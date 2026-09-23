@@ -186,11 +186,23 @@ StatusCode FMSAutopilotIntegration::processLateralGuidanceWithTurnAnticipation(
     
     // Send guidance to autopilot if LNAV is active
     if (lnav_enabled_ && autopilot.isModeActive(AutopilotMode::LNAV)) {
-        autopilot.setModeTarget(AutopilotMode::LNAV, lateral_cmd.target_heading);
+        autopilot.setModeTarget(
+            AutopilotMode::LNAV,
+            lateral_cmd.target_heading,
+            ModeTargetSource::FMS,
+            state.timestamp);
     } else if (lnav_enabled_ && autopilot.isModeActive(AutopilotMode::LNAV_VNAV)) {
-        autopilot.setModeTarget(AutopilotMode::LNAV_VNAV, lateral_cmd.target_heading);
+        autopilot.setModeTarget(
+            AutopilotMode::LNAV_VNAV,
+            lateral_cmd.target_heading,
+            ModeTargetSource::FMS,
+            state.timestamp);
     } else if (lnav_enabled_ && autopilot.isModeActive(AutopilotMode::APPROACH_LNAV)) {
-        autopilot.setModeTarget(AutopilotMode::APPROACH_LNAV, lateral_cmd.target_heading);
+        autopilot.setModeTarget(
+            AutopilotMode::APPROACH_LNAV,
+            lateral_cmd.target_heading,
+            ModeTargetSource::FMS,
+            state.timestamp);
     }
     
     // Log turn anticipation if active
@@ -291,13 +303,25 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidanceWithConstraints(
     
     // Send guidance to autopilot if VNAV is active
     if (vnav_enabled_ && autopilot.isModeActive(AutopilotMode::VNAV)) {
-        autopilot.setModeTarget(AutopilotMode::VNAV, vertical_cmd.target_altitude);
+        autopilot.setModeTarget(
+            AutopilotMode::VNAV,
+            vertical_cmd.target_altitude,
+            ModeTargetSource::FMS,
+            state.timestamp);
     } else if (vnav_enabled_ && autopilot.isModeActive(AutopilotMode::LNAV_VNAV)) {
         // For combined mode, altitude target is encoded separately
         // This is a simplification - real implementation would handle this properly
-        autopilot.setModeTarget(AutopilotMode::LNAV_VNAV, vertical_cmd.target_altitude);
+        autopilot.setModeTarget(
+            AutopilotMode::LNAV_VNAV,
+            vertical_cmd.target_altitude,
+            ModeTargetSource::FMS,
+            state.timestamp);
     } else if (vnav_enabled_ && autopilot.isModeActive(AutopilotMode::APPROACH_VNAV)) {
-        autopilot.setModeTarget(AutopilotMode::APPROACH_VNAV, vertical_cmd.target_altitude);
+        autopilot.setModeTarget(
+            AutopilotMode::APPROACH_VNAV,
+            vertical_cmd.target_altitude,
+            ModeTargetSource::FMS,
+            state.timestamp);
     }
     
     return StatusCode::OK;

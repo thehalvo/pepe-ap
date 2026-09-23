@@ -323,6 +323,11 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     armed_modes_[AutopilotMode::WINDSHEAR_ESCAPE] = false;
     
     // Initialize mode targets with defaults
+    for (uint32_t mode_value = 0U;
+         mode_value < static_cast<uint32_t>(AutopilotMode::NUM_MODES);
+         ++mode_value) {
+        mode_targets_[static_cast<AutopilotMode>(mode_value)] = 0.0;
+    }
     mode_targets_[AutopilotMode::ALTITUDE_HOLD] = 0.0;  // Default altitude (feet)
     mode_targets_[AutopilotMode::HEADING_HOLD] = 0.0;   // Default heading (degrees)
     mode_targets_[AutopilotMode::APPROACH] = 0.0;       // Default approach target (varies by type)
@@ -336,6 +341,8 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     mode_targets_[AutopilotMode::CLIMB] = 1000.0;       // Default climb rate (feet per minute)
     mode_targets_[AutopilotMode::DESCENT] = -500.0;     // Default descent rate (feet per minute)
     mode_targets_[AutopilotMode::WINDSHEAR_ESCAPE] = 20.0; // Target pitch angle for windshear escape (degrees)
+    mode_targets_[AutopilotMode::VERTICAL_SPEED] = 0.0;
+    mode_targets_[AutopilotMode::FPA] = 0.0;
     
     // Initialize mode annunciations
     for (auto& pair : armed_modes_) {
@@ -527,6 +534,19 @@ StatusCode AutopilotFlightDirector::initialize() {
     active_mode_ = AutopilotMode::NONE;
     fms_lateral_guidance_.reset();
     fms_vertical_guidance_.reset();
+    fms_lateral_guidance_timestamp_ = TimePoint{};
+    fms_vertical_guidance_timestamp_ = TimePoint{};
+    mode_target_records_.clear();
+    explicit_mode_targets_.clear();
+    mode_target_sequence_number_ = 0U;
+    for (uint32_t mode_value = 0U;
+         mode_value < static_cast<uint32_t>(AutopilotMode::NUM_MODES);
+         ++mode_value) {
+        mode_targets_[static_cast<AutopilotMode>(mode_value)] = 0.0;
+    }
+    mode_targets_[AutopilotMode::CLIMB] = 1000.0;
+    mode_targets_[AutopilotMode::DESCENT] = -500.0;
+    mode_targets_[AutopilotMode::WINDSHEAR_ESCAPE] = 20.0;
 
     const auto initialization_time = std::chrono::steady_clock::now();
     flight_phase_context_.current_phase = FlightPhase::TAXI;
@@ -759,8 +779,11 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     
     // For example, if in CLIMB mode and we've reached or exceeded the target altitude,
     // we should transition to ALTITUDE_HOLD
-    if (active_mode_ == AutopilotMode::CLIMB) {
-        double target_altitude = mode_targets_[AutopilotMode::ALTITUDE_HOLD];
+    if (active_mode_ == AutopilotMode::CLIMB &&
+        hasConfiguredAltitudeCaptureTargetUnlocked()) {
+        double target_altitude = getModeTargetUnlocked(
+            AutopilotMode::ALTITUDE_HOLD,
+            std::numeric_limits<double>::quiet_NaN());
         if (std::isfinite(target_altitude) && target_altitude > 0.0 &&
             state.altitude >= target_altitude) {
             // We've reached our target altitude, transition to ALTITUDE_HOLD
@@ -769,8 +792,11 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     }
     
     // Similarly for DESCENT mode
-    if (active_mode_ == AutopilotMode::DESCENT) {
-        double target_altitude = mode_targets_[AutopilotMode::ALTITUDE_HOLD];
+    if (active_mode_ == AutopilotMode::DESCENT &&
+        hasConfiguredAltitudeCaptureTargetUnlocked()) {
+        double target_altitude = getModeTargetUnlocked(
+            AutopilotMode::ALTITUDE_HOLD,
+            std::numeric_limits<double>::quiet_NaN());
         if (std::isfinite(target_altitude) && target_altitude > 0.0 &&
             state.altitude <= target_altitude) {
             // We've reached our target altitude, transition to ALTITUDE_HOLD
@@ -846,7 +872,11 @@ void AutopilotFlightDirector::prepareReversionTarget(
     const AircraftState& state) {
     if (target_mode == AutopilotMode::ALTITUDE_HOLD &&
         std::isfinite(state.altitude) && state.altitude >= 0.0) {
-        mode_targets_[AutopilotMode::ALTITUDE_HOLD] = state.altitude;
+        setModeTargetUnlocked(
+            AutopilotMode::ALTITUDE_HOLD,
+            state.altitude,
+            ModeTargetSource::SYSTEM,
+            TimePoint{});
     }
 
     if (target_mode == AutopilotMode::HEADING_HOLD) {
@@ -859,7 +889,11 @@ void AutopilotFlightDirector::prepareReversionTarget(
             if (target_heading < 0.0) {
                 target_heading += 360.0;
             }
-            mode_targets_[AutopilotMode::HEADING_HOLD] = target_heading;
+            setModeTargetUnlocked(
+                AutopilotMode::HEADING_HOLD,
+                target_heading,
+                ModeTargetSource::SYSTEM,
+                TimePoint{});
         }
     }
 }
@@ -1193,6 +1227,21 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     timing_metrics_["mode_engagement_state_fabricated"] =
         using_fabricated_state ? 1.0 : 0.0;
 
+    initializeEngagementTargetUnlocked(mode, current_state);
+
+    if (mode != AutopilotMode::NONE) {
+        const auto configured_target = explicit_mode_targets_.find(mode);
+        const bool has_explicit_target =
+            configured_target != explicit_mode_targets_.end() &&
+            configured_target->second;
+        const bool target_required =
+            !isFMSLateralMode(mode) && !isFMSVerticalMode(mode);
+        if ((target_required || has_explicit_target) &&
+            !isModeTargetUsableUnlocked(mode)) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+    }
+
     // =========================================================================
     // SR-AFDM-06: Mode Engagement Interlock Evaluation
     // This is the PRIMARY interlock gate. ALL engagement attempts MUST pass
@@ -1302,7 +1351,7 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     timingValidator.recordPhase("conflict_detection_complete");
 
     if (mode != AutopilotMode::NONE) {
-        double target_value = mode_targets_[mode];
+        const double target_value = getModeTargetUnlocked(mode, 0.0);
 
         StatusCode constraint_result =
             validateEnvelopeConstraintsUnlocked(mode, current_state, target_value);
@@ -1760,28 +1809,551 @@ StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {
 
 StatusCode AutopilotFlightDirector::setModeTarget(AutopilotMode mode, double target_value) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Cannot set target for NONE mode
-    if (mode == AutopilotMode::NONE) {
+
+    return setModeTargetUnlocked(
+        mode, target_value, ModeTargetSource::PILOT_MCP, TimePoint{});
+}
+
+StatusCode AutopilotFlightDirector::setModeTarget(
+    AutopilotMode mode,
+    double target_value,
+    ModeTargetSource source,
+    TimePoint timestamp) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return setModeTargetUnlocked(mode, target_value, source, timestamp);
+}
+
+StatusCode AutopilotFlightDirector::setModeTarget(
+    AutopilotMode mode,
+    const ModeTarget& target) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return setModeTargetUnlocked(
+        mode, target.value, target.source, target.timestamp, target.kind);
+}
+
+ModeTargetValidation AutopilotFlightDirector::validateModeTarget(
+    AutopilotMode mode,
+    const ModeTarget& target) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return validateModeTargetUnlocked(
+        mode, target, std::chrono::steady_clock::now());
+}
+
+ModeTarget AutopilotFlightDirector::getModeTargetInfo(AutopilotMode mode) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const auto record = mode_target_records_.find(mode);
+    if (record != mode_target_records_.end()) {
+        ModeTarget result = record->second;
+        const ModeTargetValidation validation = validateModeTargetUnlocked(
+            mode, result, std::chrono::steady_clock::now());
+        result.valid = validation.valid;
+        result.kind = validation.kind;
+        return result;
+    }
+
+    return ModeTarget{};
+}
+
+ModeTargetValidation AutopilotFlightDirector::getModeTargetValidation(
+    AutopilotMode mode) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const auto record = mode_target_records_.find(mode);
+    if (record != mode_target_records_.end()) {
+        return validateModeTargetUnlocked(
+            mode, record->second, std::chrono::steady_clock::now());
+    }
+
+    ModeTargetValidation result;
+    result.reason = "Mode target is not configured";
+    return result;
+}
+
+bool AutopilotFlightDirector::isModeTargetValid(AutopilotMode mode) const {
+    return getModeTargetValidation(mode).valid;
+}
+
+StatusCode AutopilotFlightDirector::configureModeTargetValidation(
+    const ModeTargetValidationConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (config.max_target_age.count() <= 0 ||
+        config.max_future_skew.count() < 0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    
-    // Store the target value
+
+    mode_target_validation_config_ = config;
+    return StatusCode::OK;
+}
+
+ModeTargetValidationConfig
+AutopilotFlightDirector::getModeTargetValidationConfig() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return mode_target_validation_config_;
+}
+
+ModeTargetKind AutopilotFlightDirector::inferModeTargetKindUnlocked(
+    AutopilotMode mode,
+    double target_value) const {
+    switch (mode) {
+        case AutopilotMode::ALTITUDE_HOLD:
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::VNAV:
+        case AutopilotMode::APPROACH_VNAV:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::EMERGENCY_DESCENT:
+        case AutopilotMode::AUTOLAND:
+        case AutopilotMode::LANDING:
+        case AutopilotMode::ROLLOUT:
+        case AutopilotMode::GO_AROUND:
+            return ModeTargetKind::ALTITUDE;
+        case AutopilotMode::HEADING_HOLD:
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::APPROACH_LNAV:
+            return ModeTargetKind::HEADING;
+        case AutopilotMode::CLIMB: {
+            const double maximum_climb_rate =
+                std::isfinite(aircraft_config_.max_climb_rate) &&
+                        aircraft_config_.max_climb_rate > 0.0
+                    ? aircraft_config_.max_climb_rate
+                    : 6000.0;
+            return target_value <= maximum_climb_rate
+                ? ModeTargetKind::VERTICAL_SPEED
+                : ModeTargetKind::ALTITUDE;
+        }
+        case AutopilotMode::DESCENT:
+            return target_value <= 0.0
+                ? ModeTargetKind::VERTICAL_SPEED
+                : ModeTargetKind::ALTITUDE;
+        case AutopilotMode::VERTICAL_SPEED:
+            return ModeTargetKind::VERTICAL_SPEED;
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
+        case AutopilotMode::IAS_MACH_HOLD:
+        case AutopilotMode::SPEED:
+            return ModeTargetKind::SPEED;
+        case AutopilotMode::FPA:
+            return ModeTargetKind::ANGLE;
+        case AutopilotMode::WINDSHEAR_ESCAPE:
+            return ModeTargetKind::PITCH;
+        case AutopilotMode::NONE:
+        case AutopilotMode::NUM_MODES:
+            return ModeTargetKind::UNSPECIFIED;
+    }
+
+    return ModeTargetKind::UNSPECIFIED;
+}
+
+ModeTargetValidation AutopilotFlightDirector::validateModeTargetUnlocked(
+    AutopilotMode mode,
+    const ModeTarget& target,
+    TimePoint now) const {
+    ModeTargetValidation result;
+
+    const ModeTargetKind inferred_kind =
+        inferModeTargetKindUnlocked(mode, target.value);
+    const ModeTargetKind target_kind =
+        target.kind == ModeTargetKind::UNSPECIFIED
+            ? inferred_kind
+            : target.kind;
+    result.kind = target_kind;
+
+    const auto set_range = [&result](double minimum,
+                                     double maximum,
+                                     bool maximum_is_exclusive) {
+        result.minimum_value = minimum;
+        result.maximum_value = maximum;
+        result.maximum_is_exclusive = maximum_is_exclusive;
+    };
+
+    const double maximum_altitude =
+        std::isfinite(aircraft_config_.max_altitude) &&
+                aircraft_config_.max_altitude > 0.0
+            ? std::min(50000.0, aircraft_config_.max_altitude)
+            : 50000.0;
+    const double configured_max_speed =
+        std::isfinite(aircraft_config_.max_speed) &&
+                aircraft_config_.max_speed > 0.0
+            ? aircraft_config_.max_speed
+            : 350.0;
+    const double configured_hard_max_speed =
+        std::isfinite(aircraft_config_.envelope_limits.max_speed_knots.hard_limit) &&
+                aircraft_config_.envelope_limits.max_speed_knots.hard_limit > 0.0
+            ? aircraft_config_.envelope_limits.max_speed_knots.hard_limit
+            : configured_max_speed;
+    const double maximum_speed =
+        std::min(configured_max_speed, configured_hard_max_speed);
+    const double configured_min_speed =
+        std::isfinite(aircraft_config_.min_speed) &&
+                aircraft_config_.min_speed >= 0.0
+            ? aircraft_config_.min_speed
+            : 0.0;
+    const double configured_hard_min_speed =
+        std::isfinite(aircraft_config_.envelope_limits.min_speed_knots.hard_limit) &&
+                aircraft_config_.envelope_limits.min_speed_knots.hard_limit > 0.0
+            ? aircraft_config_.envelope_limits.min_speed_knots.hard_limit
+            : configured_min_speed;
+    const double minimum_speed =
+        std::max(configured_min_speed, configured_hard_min_speed);
+    const double maximum_climb_rate =
+        std::isfinite(aircraft_config_.max_climb_rate) &&
+                aircraft_config_.max_climb_rate > 0.0
+            ? aircraft_config_.max_climb_rate
+            : 6000.0;
+    const double maximum_descent_rate =
+        std::isfinite(aircraft_config_.max_descent_rate) &&
+                aircraft_config_.max_descent_rate > 0.0
+            ? aircraft_config_.max_descent_rate
+            : 6000.0;
+
+    const bool mode_is_valid =
+        static_cast<uint32_t>(mode) <
+        static_cast<uint32_t>(AutopilotMode::NUM_MODES);
+    if (!mode_is_valid || mode == AutopilotMode::NONE) {
+        result.status = ModeTargetValidity::INVALID;
+        result.reason = "Mode does not accept a target";
+        return result;
+    }
+
+    switch (mode) {
+        case AutopilotMode::HEADING_HOLD:
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::APPROACH_LNAV:
+            set_range(0.0, 360.0, true);
+            break;
+
+        case AutopilotMode::ALTITUDE_HOLD:
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::VNAV:
+        case AutopilotMode::APPROACH_VNAV:
+        case AutopilotMode::EMERGENCY_DESCENT:
+        case AutopilotMode::AUTOLAND:
+        case AutopilotMode::LANDING:
+        case AutopilotMode::ROLLOUT:
+            set_range(0.0, maximum_altitude, false);
+            break;
+
+        case AutopilotMode::LNAV_VNAV:
+            set_range(0.0, maximum_altitude, false);
+            break;
+
+        case AutopilotMode::CLIMB:
+            if (target_kind == ModeTargetKind::VERTICAL_SPEED) {
+                set_range(0.0, maximum_climb_rate, false);
+            } else if (target_kind == ModeTargetKind::ALTITUDE) {
+                set_range(0.0, maximum_altitude, false);
+            } else {
+                result.status = ModeTargetValidity::INVALID;
+                result.reason = "Target kind is not valid for climb mode";
+                return result;
+            }
+            break;
+
+        case AutopilotMode::DESCENT:
+            if (target_kind == ModeTargetKind::VERTICAL_SPEED) {
+                set_range(-maximum_descent_rate, 0.0, false);
+            } else if (target_kind == ModeTargetKind::ALTITUDE) {
+                set_range(0.0, maximum_altitude, false);
+            } else {
+                result.status = ModeTargetValidity::INVALID;
+                result.reason = "Target kind is not valid for descent mode";
+                return result;
+            }
+            break;
+
+        case AutopilotMode::VERTICAL_SPEED:
+            set_range(-maximum_descent_rate, maximum_climb_rate, false);
+            break;
+
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
+        case AutopilotMode::IAS_MACH_HOLD:
+        case AutopilotMode::SPEED:
+            set_range(minimum_speed, maximum_speed, false);
+            break;
+
+        case AutopilotMode::FPA:
+            set_range(-6.0, 10.0, false);
+            break;
+
+        case AutopilotMode::GO_AROUND:
+            set_range(0.0, maximum_altitude, false);
+            break;
+
+        case AutopilotMode::WINDSHEAR_ESCAPE: {
+            const double configured_max_pitch =
+                std::isfinite(aircraft_config_.max_pitch_angle) &&
+                        aircraft_config_.max_pitch_angle > 0.0
+                    ? aircraft_config_.max_pitch_angle
+                    : 25.0;
+            const double hard_max_pitch =
+                std::isfinite(aircraft_config_.envelope_limits.max_pitch_up_deg.hard_limit) &&
+                        aircraft_config_.envelope_limits.max_pitch_up_deg.hard_limit > 0.0
+                    ? aircraft_config_.envelope_limits.max_pitch_up_deg.hard_limit
+                    : configured_max_pitch;
+            set_range(0.0, std::min(configured_max_pitch, hard_max_pitch), false);
+            break;
+        }
+
+        case AutopilotMode::NONE:
+        case AutopilotMode::NUM_MODES:
+            result.reason = "Mode does not accept a target";
+            return result;
+    }
+
+    if (mode != AutopilotMode::CLIMB &&
+        mode != AutopilotMode::DESCENT &&
+        target.kind != ModeTargetKind::UNSPECIFIED &&
+        target.kind != inferred_kind) {
+        result.status = ModeTargetValidity::INVALID;
+        result.reason = "Target kind does not match the mode";
+        return result;
+    }
+
+    const bool source_allowed =
+        target.source == ModeTargetSource::PILOT_MCP ||
+        target.source == ModeTargetSource::FMS ||
+        target.source == ModeTargetSource::AIRCRAFT_STATE ||
+        target.source == ModeTargetSource::SYSTEM;
+    if (!source_allowed) {
+        result.status = ModeTargetValidity::INVALID_SOURCE;
+        result.reason = "Target source is not permitted for this mode";
+        return result;
+    }
+
+    if (!std::isfinite(target.value)) {
+        result.status = ModeTargetValidity::INVALID;
+        result.reason = "Target value is not finite";
+        return result;
+    }
+
+    if (target.value < result.minimum_value ||
+        (result.maximum_is_exclusive
+             ? target.value >= result.maximum_value
+             : target.value > result.maximum_value)) {
+        result.status = ModeTargetValidity::OUT_OF_RANGE;
+        result.reason = "Target value is outside the configured range";
+        return result;
+    }
+
+    if (target.timestamp == TimePoint{}) {
+        result.status = ModeTargetValidity::INVALID_TIMESTAMP;
+        result.reason = "Target timestamp is not set";
+        return result;
+    }
+
+    const TimePoint latest_acceptable_time = now +
+        mode_target_validation_config_.max_future_skew;
+    if (target.timestamp > latest_acceptable_time) {
+        result.status = ModeTargetValidity::FUTURE_TIMESTAMP;
+        result.reason = "Target timestamp is ahead of the current time";
+        return result;
+    }
+
+    if (now > target.timestamp) {
+        result.age = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - target.timestamp);
+        const bool freshness_required =
+            target.source == ModeTargetSource::FMS ||
+            target.source == ModeTargetSource::AIRCRAFT_STATE;
+        if (freshness_required &&
+            result.age > mode_target_validation_config_.max_target_age) {
+            result.status = ModeTargetValidity::STALE;
+            result.reason = "Target timestamp exceeds the freshness limit";
+            return result;
+        }
+    }
+
+    result.valid = true;
+    result.status = ModeTargetValidity::VALID;
+    result.reason = "Target is valid";
+    return result;
+}
+
+StatusCode AutopilotFlightDirector::setModeTargetUnlocked(
+    AutopilotMode mode,
+    double target_value,
+    ModeTargetSource source,
+    TimePoint timestamp,
+    ModeTargetKind kind) {
+    if ((source == ModeTargetSource::FMS ||
+         source == ModeTargetSource::AIRCRAFT_STATE) &&
+        timestamp == TimePoint{}) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    const TimePoint target_time = timestamp == TimePoint{}
+        ? std::chrono::steady_clock::now()
+        : timestamp;
+
+    ModeTarget candidate;
+    candidate.value = target_value;
+    candidate.source = source;
+    candidate.timestamp = target_time;
+    candidate.kind = kind;
+
+    const ModeTargetValidation validation = validateModeTargetUnlocked(
+        mode, candidate, std::chrono::steady_clock::now());
+    if (!validation.valid) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    candidate.valid = true;
+    candidate.kind = validation.kind;
+    candidate.sequence_number = ++mode_target_sequence_number_;
     mode_targets_[mode] = target_value;
     explicit_mode_targets_[mode] = true;
-    
+    mode_target_records_[mode] = candidate;
     return StatusCode::OK;
+}
+
+bool AutopilotFlightDirector::isModeTargetUsableUnlocked(
+    AutopilotMode mode) const {
+    const auto explicit_target = explicit_mode_targets_.find(mode);
+    if (explicit_target != explicit_mode_targets_.end() &&
+        explicit_target->second) {
+        const auto record = mode_target_records_.find(mode);
+        if (record == mode_target_records_.end()) {
+            return false;
+        }
+        return validateModeTargetUnlocked(
+            mode, record->second, std::chrono::steady_clock::now()).valid;
+    }
+
+    const auto target = mode_targets_.find(mode);
+    if (target == mode_targets_.end()) {
+        return false;
+    }
+
+    ModeTarget default_target;
+    default_target.value = target->second;
+    default_target.source = ModeTargetSource::SYSTEM;
+    default_target.timestamp = std::chrono::steady_clock::now();
+    default_target.valid = true;
+    return validateModeTargetUnlocked(
+        mode, default_target, std::chrono::steady_clock::now()).valid;
+}
+
+bool AutopilotFlightDirector::isModeTargetRecordUsableUnlocked(
+    AutopilotMode mode,
+    double value,
+    ModeTargetSource source,
+    TimePoint timestamp) const {
+    ModeTarget target;
+    target.value = value;
+    target.source = source;
+    target.timestamp = timestamp;
+    return validateModeTargetUnlocked(
+        mode, target, std::chrono::steady_clock::now()).valid;
+}
+
+double AutopilotFlightDirector::getModeTargetUnlocked(
+    AutopilotMode mode,
+    double fallback) const {
+    if (!isModeTargetUsableUnlocked(mode)) {
+        return fallback;
+    }
+
+    const auto record = mode_target_records_.find(mode);
+    if (record != mode_target_records_.end()) {
+        return record->second.value;
+    }
+
+    const auto target = mode_targets_.find(mode);
+    return target == mode_targets_.end() ? fallback : target->second;
+}
+
+double AutopilotFlightDirector::getVerticalGuidanceTargetUnlocked(
+    AutopilotMode mode,
+    double fallback) const {
+    if (mode != AutopilotMode::CLIMB && mode != AutopilotMode::DESCENT) {
+        return getModeTargetUnlocked(mode, fallback);
+    }
+
+    if (!isModeTargetUsableUnlocked(mode)) {
+        return fallback;
+    }
+
+    const auto record = mode_target_records_.find(mode);
+    if (record == mode_target_records_.end()) {
+        const auto target = mode_targets_.find(mode);
+        return target == mode_targets_.end() ? fallback : target->second;
+    }
+
+    const ModeTargetKind kind = record->second.kind == ModeTargetKind::UNSPECIFIED
+        ? inferModeTargetKindUnlocked(mode, record->second.value)
+        : record->second.kind;
+    if (kind == ModeTargetKind::ALTITUDE) {
+        return mode == AutopilotMode::CLIMB ? 1000.0 : -500.0;
+    }
+
+    return record->second.value;
+}
+
+bool AutopilotFlightDirector::hasConfiguredAltitudeCaptureTargetUnlocked() const {
+    const auto record = mode_target_records_.find(
+        AutopilotMode::ALTITUDE_HOLD);
+    if (record == mode_target_records_.end() ||
+        record->second.source == ModeTargetSource::AIRCRAFT_STATE) {
+        return false;
+    }
+
+    return validateModeTargetUnlocked(
+        AutopilotMode::ALTITUDE_HOLD,
+        record->second,
+        std::chrono::steady_clock::now()).valid;
+}
+
+void AutopilotFlightDirector::initializeEngagementTargetUnlocked(
+    AutopilotMode mode,
+    const AircraftState& state) {
+    const auto configured = explicit_mode_targets_.find(mode);
+    if (configured != explicit_mode_targets_.end() && configured->second) {
+        return;
+    }
+
+    double value = std::numeric_limits<double>::quiet_NaN();
+    switch (mode) {
+        case AutopilotMode::ALTITUDE_HOLD:
+        case AutopilotMode::APPROACH:
+            value = state.altitude;
+            break;
+        case AutopilotMode::HEADING_HOLD:
+            value = std::isfinite(state.heading)
+                ? state.heading
+                : state.attitude.yaw;
+            if (std::isfinite(value)) {
+                value = std::fmod(value, 360.0);
+                if (value < 0.0) {
+                    value += 360.0;
+                }
+            }
+            break;
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
+        case AutopilotMode::IAS_MACH_HOLD:
+        case AutopilotMode::SPEED:
+            value = state.airspeed_reference > 0.0
+                ? state.airspeed_reference
+                : state.airspeed;
+            break;
+        default:
+            return;
+    }
+
+    if (std::isfinite(value)) {
+        const TimePoint timestamp = state.timestamp == TimePoint{}
+            ? std::chrono::steady_clock::now()
+            : state.timestamp;
+        setModeTargetUnlocked(
+            mode, value, ModeTargetSource::AIRCRAFT_STATE, timestamp);
+    }
 }
 
 double AutopilotFlightDirector::getModeTarget(AutopilotMode mode) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    auto it = mode_targets_.find(mode);
-    if (it != mode_targets_.end()) {
-        return it->second;
-    }
-    
-    return 0.0; // Default target value
+
+    return getModeTargetUnlocked(mode);
 }
 
 bool AutopilotFlightDirector::isTransitionValid(AutopilotMode from_mode, AutopilotMode to_mode) const {
@@ -1833,6 +2405,8 @@ StatusCode AutopilotFlightDirector::configureFMSMode(AutopilotMode mode) {
             fms_integration_->setVNAVEnabled(false);
         fms_lateral_guidance_.reset();
         fms_vertical_guidance_.reset();
+        fms_lateral_guidance_timestamp_ = TimePoint{};
+        fms_vertical_guidance_timestamp_ = TimePoint{};
         return lateral_status != StatusCode::OK ? lateral_status : vertical_status;
     }
 
@@ -1850,9 +2424,11 @@ StatusCode AutopilotFlightDirector::configureFMSMode(AutopilotMode mode) {
 
     if (!lateral_required) {
         fms_lateral_guidance_.reset();
+        fms_lateral_guidance_timestamp_ = TimePoint{};
     }
     if (!vertical_required) {
         fms_vertical_guidance_.reset();
+        fms_vertical_guidance_timestamp_ = TimePoint{};
     }
 
     return StatusCode::OK;
@@ -2564,14 +3140,21 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
         return StatusCode::OK;
     }
 
-    // Get target altitude from mode targets (ALTITUDE_HOLD target is the cruise altitude)
-    auto target_it = mode_targets_.find(AutopilotMode::ALTITUDE_HOLD);
-    if (target_it == mode_targets_.end() || target_it->second <= 0.0) {
+    if (!hasConfiguredAltitudeCaptureTargetUnlocked()) {
+        altitude_capture_state_.reset();
+        return StatusCode::OK;
+    }
+
+    const double configured_target_altitude = getModeTargetUnlocked(
+        AutopilotMode::ALTITUDE_HOLD,
+        std::numeric_limits<double>::quiet_NaN());
+    if (!std::isfinite(configured_target_altitude) ||
+        configured_target_altitude <= 0.0) {
         // No valid target altitude set
         return StatusCode::OK;
     }
 
-    Feet target_altitude = target_it->second;
+    Feet target_altitude = configured_target_altitude;
     Feet current_altitude = state.altitude;
     double vertical_speed = state.vertical_speed;
 
@@ -2586,9 +3169,6 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
                     << "Target altitude: " << target_altitude << " ft, "
                     << "Vertical speed: " << vertical_speed << " fpm";
             std::cout << log_msg.str() << std::endl;
-
-            // Set the target altitude for altitude hold mode
-            mode_targets_[AutopilotMode::ALTITUDE_HOLD] = target_altitude;
 
             // Perform the mode transition
             StatusCode result = performTransition(AutopilotMode::ALTITUDE_HOLD);
@@ -2652,9 +3232,6 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
                     << "Target altitude: " << target_altitude << " ft, "
                     << "Vertical speed: " << vertical_speed << " fpm";
             std::cout << log_msg.str() << std::endl;
-
-            // Set the target altitude for altitude hold mode
-            mode_targets_[AutopilotMode::ALTITUDE_HOLD] = target_altitude;
 
             // Perform the mode transition
             StatusCode result = performTransition(AutopilotMode::ALTITUDE_HOLD);
@@ -3104,23 +3681,39 @@ double AutopilotFlightDirector::resolveApproachTargetHeading(
         AutopilotMode::HEADING_HOLD);
     if (explicit_heading != explicit_mode_targets_.end() &&
         explicit_heading->second) {
-        const auto target = mode_targets_.find(AutopilotMode::HEADING_HOLD);
-        if (target != mode_targets_.end() && std::isfinite(target->second)) {
-            return normalize_heading(target->second);
+        if (!isModeTargetUsableUnlocked(AutopilotMode::HEADING_HOLD)) {
+            return std::numeric_limits<double>::quiet_NaN();
         }
+        return normalize_heading(getModeTargetUnlocked(
+            AutopilotMode::HEADING_HOLD,
+            std::numeric_limits<double>::quiet_NaN()));
     }
 
     if (fms_lateral_guidance_ &&
         fms_lateral_guidance_->guidance_valid &&
-        std::isfinite(fms_lateral_guidance_->target_heading)) {
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::HEADING_HOLD,
+            fms_lateral_guidance_->target_heading,
+            ModeTargetSource::FMS,
+            fms_lateral_guidance_timestamp_)) {
         return normalize_heading(fms_lateral_guidance_->target_heading);
     }
 
-    if (std::isfinite(state.heading)) {
+    if (std::isfinite(state.heading) &&
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::HEADING_HOLD,
+            state.heading,
+            ModeTargetSource::AIRCRAFT_STATE,
+            state.timestamp)) {
         return normalize_heading(state.heading);
     }
 
-    if (std::isfinite(state.attitude.yaw)) {
+    if (std::isfinite(state.attitude.yaw) &&
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::HEADING_HOLD,
+            state.attitude.yaw,
+            ModeTargetSource::AIRCRAFT_STATE,
+            state.timestamp)) {
         return normalize_heading(state.attitude.yaw);
     }
 
@@ -3141,23 +3734,38 @@ double AutopilotFlightDirector::resolveApproachTargetSpeed(
             continue;
         }
 
-        const auto target = mode_targets_.find(mode);
-        if (target != mode_targets_.end() &&
-            std::isfinite(target->second) && target->second > 0.0) {
-            return target->second;
+        if (!isModeTargetUsableUnlocked(mode)) {
+            return std::numeric_limits<double>::quiet_NaN();
         }
+
+        return getModeTargetUnlocked(
+            mode, std::numeric_limits<double>::quiet_NaN());
     }
 
     if (std::isfinite(state.airspeed_reference) &&
-        state.airspeed_reference > 0.0) {
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::SPEED,
+            state.airspeed_reference,
+            ModeTargetSource::AIRCRAFT_STATE,
+            state.timestamp)) {
         return state.airspeed_reference;
     }
 
-    if (std::isfinite(state.vref_landing) && state.vref_landing > 0.0) {
+    if (std::isfinite(state.vref_landing) &&
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::SPEED,
+            state.vref_landing,
+            ModeTargetSource::AIRCRAFT_STATE,
+            state.timestamp)) {
         return state.vref_landing;
     }
 
-    if (std::isfinite(state.airspeed) && state.airspeed > 0.0) {
+    if (std::isfinite(state.airspeed) &&
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::SPEED,
+            state.airspeed,
+            ModeTargetSource::AIRCRAFT_STATE,
+            state.timestamp)) {
         return state.airspeed;
     }
 
@@ -3195,7 +3803,12 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             if (!fms_lateral_guidance_ ||
                 !fms_lateral_guidance_->guidance_valid ||
                 !std::isfinite(state.attitude.roll) ||
-                !std::isfinite(state.airspeed)) {
+                !std::isfinite(state.airspeed) ||
+                !isModeTargetRecordUsableUnlocked(
+                    AutopilotMode::HEADING_HOLD,
+                    fms_lateral_guidance_->target_heading,
+                    ModeTargetSource::FMS,
+                    fms_lateral_guidance_timestamp_)) {
                 return false;
             }
 
@@ -3231,7 +3844,17 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             if (!fms_vertical_guidance_ ||
                 !fms_vertical_guidance_->guidance_valid ||
                 !std::isfinite(state.attitude.pitch) ||
-                !std::isfinite(state.airspeed)) {
+                !std::isfinite(state.airspeed) ||
+                !isModeTargetRecordUsableUnlocked(
+                    AutopilotMode::ALTITUDE_HOLD,
+                    fms_vertical_guidance_->target_altitude,
+                    ModeTargetSource::FMS,
+                    fms_vertical_guidance_timestamp_) ||
+                !isModeTargetRecordUsableUnlocked(
+                    AutopilotMode::VERTICAL_SPEED,
+                    fms_vertical_guidance_->target_vertical_speed,
+                    ModeTargetSource::FMS,
+                    fms_vertical_guidance_timestamp_)) {
                 return false;
             }
 
@@ -3266,7 +3889,13 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
         // Each case generates guidance cues appropriate for that specific mode
         switch (active_mode_) {
             case AutopilotMode::ALTITUDE_HOLD: {
-                double target_altitude = mode_targets_[AutopilotMode::ALTITUDE_HOLD];
+                const double target_altitude = getModeTargetUnlocked(
+                    AutopilotMode::ALTITUDE_HOLD,
+                    std::numeric_limits<double>::quiet_NaN());
+                if (!std::isfinite(target_altitude)) {
+                    commands.valid = false;
+                    break;
+                }
                 double altitude_error = target_altitude - state.altitude;
                 
                 // Calculate desired pitch angle with limits
@@ -3288,7 +3917,13 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             }
             
             case AutopilotMode::HEADING_HOLD: {
-                double target_heading = mode_targets_[AutopilotMode::HEADING_HOLD];
+                const double target_heading = getModeTargetUnlocked(
+                    AutopilotMode::HEADING_HOLD,
+                    std::numeric_limits<double>::quiet_NaN());
+                if (!std::isfinite(target_heading)) {
+                    commands.valid = false;
+                    break;
+                }
                 const double current_heading = std::isfinite(state.heading)
                     ? state.heading
                     : state.attitude.yaw;
@@ -3321,7 +3956,13 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             }
             
             case AutopilotMode::CLIMB: {
-                double target_vs = mode_targets_[AutopilotMode::CLIMB];
+                const double target_vs = getVerticalGuidanceTargetUnlocked(
+                    AutopilotMode::CLIMB,
+                    std::numeric_limits<double>::quiet_NaN());
+                if (!std::isfinite(target_vs)) {
+                    commands.valid = false;
+                    break;
+                }
                 double vs_error = target_vs - state.vertical_speed;
                 
                 // Calculate desired pitch angle for climb
@@ -3347,7 +3988,13 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             }
             
             case AutopilotMode::DESCENT: {
-                double target_vs = mode_targets_[AutopilotMode::DESCENT];
+                const double target_vs = getVerticalGuidanceTargetUnlocked(
+                    AutopilotMode::DESCENT,
+                    std::numeric_limits<double>::quiet_NaN());
+                if (!std::isfinite(target_vs)) {
+                    commands.valid = false;
+                    break;
+                }
                 double vs_error = target_vs - state.vertical_speed;
                 
                 // Calculate desired pitch angle for descent
@@ -3407,7 +4054,13 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             }
             
             case AutopilotMode::APPROACH: {
-                double target_altitude = mode_targets_[AutopilotMode::APPROACH];
+                const double target_altitude = getModeTargetUnlocked(
+                    AutopilotMode::APPROACH,
+                    std::numeric_limits<double>::quiet_NaN());
+                if (!std::isfinite(target_altitude)) {
+                    commands.valid = false;
+                    break;
+                }
                 double altitude_error = target_altitude - state.altitude;
                 const double target_heading = resolveApproachTargetHeading(state);
                 const double target_speed = resolveApproachTargetSpeed(state);
@@ -3890,6 +4543,13 @@ StatusCode AutopilotFlightDirector::validateEnvelopeConstraintsUnlocked(
         envelope_constraint_status_.constraint_violation_reason += "Angle of attack excessive; ";
     }
     
+    const auto target_record = mode_target_records_.find(mode);
+    const ModeTargetKind target_kind =
+        target_record != mode_target_records_.end() &&
+                target_record->second.kind != ModeTargetKind::UNSPECIFIED
+            ? target_record->second.kind
+            : inferModeTargetKindUnlocked(mode, target_value);
+
     // Mode-specific constraint validation
     switch (mode) {
         case AutopilotMode::ALTITUDE_HOLD:
@@ -3902,18 +4562,46 @@ StatusCode AutopilotFlightDirector::validateEnvelopeConstraintsUnlocked(
             break;
             
         case AutopilotMode::CLIMB:
-            // Validate climb rate is reasonable and altitude target is valid
-            if (target_value > 3000.0) {  // Maximum climb rate (fpm)
-                envelope_constraint_status_.constraint_violation_reason += "Climb rate excessive (>3000 fpm); ";
-                return StatusCode::ERROR_INVALID_PARAMETER;
+            if (target_kind == ModeTargetKind::ALTITUDE) {
+                if (target_value < envelope_constraint_status_.min_allowed_altitude ||
+                    target_value > envelope_constraint_status_.max_allowed_altitude) {
+                    envelope_constraint_status_.altitude_constraint_valid = false;
+                    envelope_constraint_status_.constraint_violation_reason +=
+                        "Target altitude out of operational range; ";
+                }
+            } else {
+                const double maximum_climb_rate =
+                    std::isfinite(aircraft_config_.max_climb_rate) &&
+                            aircraft_config_.max_climb_rate > 0.0
+                        ? aircraft_config_.max_climb_rate
+                        : 6000.0;
+                if (target_value > maximum_climb_rate) {
+                    envelope_constraint_status_.constraint_violation_reason +=
+                        "Climb rate exceeds the configured limit; ";
+                    return StatusCode::ERROR_INVALID_PARAMETER;
+                }
             }
             break;
             
         case AutopilotMode::DESCENT:
-            // Validate descent rate is reasonable
-            if (target_value < -2000.0) {  // Maximum descent rate (fpm)
-                envelope_constraint_status_.constraint_violation_reason += "Descent rate excessive (<-2000 fpm); ";
-                return StatusCode::ERROR_INVALID_PARAMETER;
+            if (target_kind == ModeTargetKind::ALTITUDE) {
+                if (target_value < envelope_constraint_status_.min_allowed_altitude ||
+                    target_value > envelope_constraint_status_.max_allowed_altitude) {
+                    envelope_constraint_status_.altitude_constraint_valid = false;
+                    envelope_constraint_status_.constraint_violation_reason +=
+                        "Target altitude out of operational range; ";
+                }
+            } else {
+                const double maximum_descent_rate =
+                    std::isfinite(aircraft_config_.max_descent_rate) &&
+                            aircraft_config_.max_descent_rate > 0.0
+                        ? aircraft_config_.max_descent_rate
+                        : 6000.0;
+                if (target_value < -maximum_descent_rate) {
+                    envelope_constraint_status_.constraint_violation_reason +=
+                        "Descent rate exceeds the configured limit; ";
+                    return StatusCode::ERROR_INVALID_PARAMETER;
+                }
             }
             break;
             
@@ -4921,8 +5609,7 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     state.flight_director_on = state.engaged;
 
     const auto targetFor = [this](AutopilotMode mode, double fallback = 0.0) {
-        const auto target = mode_targets_.find(mode);
-        return target == mode_targets_.end() ? fallback : target->second;
+        return getModeTargetUnlocked(mode, fallback);
     };
 
     state.altitude = previous_aircraft_state_.altitude;
@@ -4944,13 +5631,28 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     state.target_airspeed = state.selected_speed;
 
     if (isFMSLateralMode(active_mode_) && fms_lateral_guidance_ &&
-        fms_lateral_guidance_->guidance_valid) {
+        fms_lateral_guidance_->guidance_valid &&
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::HEADING_HOLD,
+            fms_lateral_guidance_->target_heading,
+            ModeTargetSource::FMS,
+            fms_lateral_guidance_timestamp_)) {
         state.selected_heading = fms_lateral_guidance_->target_heading;
         state.target_heading = state.selected_heading;
     }
 
     if (isFMSVerticalMode(active_mode_) && fms_vertical_guidance_ &&
-        fms_vertical_guidance_->guidance_valid) {
+        fms_vertical_guidance_->guidance_valid &&
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::ALTITUDE_HOLD,
+            fms_vertical_guidance_->target_altitude,
+            ModeTargetSource::FMS,
+            fms_vertical_guidance_timestamp_) &&
+        isModeTargetRecordUsableUnlocked(
+            AutopilotMode::VERTICAL_SPEED,
+            fms_vertical_guidance_->target_vertical_speed,
+            ModeTargetSource::FMS,
+            fms_vertical_guidance_timestamp_)) {
         state.selected_altitude = fms_vertical_guidance_->target_altitude;
         state.target_altitude = state.selected_altitude;
         state.selected_vertical_speed =
@@ -5006,9 +5708,11 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     }
 
     if (active_mode_ == AutopilotMode::CLIMB) {
-        state.target_vertical_speed = targetFor(AutopilotMode::CLIMB);
+        state.target_vertical_speed = getVerticalGuidanceTargetUnlocked(
+            AutopilotMode::CLIMB);
     } else if (active_mode_ == AutopilotMode::DESCENT) {
-        state.target_vertical_speed = targetFor(AutopilotMode::DESCENT);
+        state.target_vertical_speed = getVerticalGuidanceTargetUnlocked(
+            AutopilotMode::DESCENT);
     }
 
     return state;

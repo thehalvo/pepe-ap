@@ -99,12 +99,18 @@ StatusCode RNPRNAVAutopilotIntegration::processIntegration(const AircraftState& 
                 if (autopilot_->getActiveMode() == AutopilotMode::APPROACH_LNAV ||
                     autopilot_->getActiveMode() == AutopilotMode::APPROACH_VNAV) {
 
-                    autopilot_->setModeTarget(AutopilotMode::HEADING_HOLD,
-                                              new_guidance.heading_command);
+                    autopilot_->setModeTarget(
+                        AutopilotMode::HEADING_HOLD,
+                        new_guidance.heading_command,
+                        ModeTargetSource::FMS,
+                        state.timestamp);
 
                     if (new_guidance.vertical_valid) {
-                        autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD,
-                                                  new_guidance.altitude_command);
+                        autopilot_->setModeTarget(
+                            AutopilotMode::ALTITUDE_HOLD,
+                            new_guidance.altitude_command,
+                            ModeTargetSource::FMS,
+                            state.timestamp);
                     }
                 }
             }

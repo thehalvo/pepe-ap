@@ -233,6 +233,75 @@ TEST_F(AutopilotFlightDirectorTest, ModeTargets) {
     EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::NONE, 0.0), StatusCode::ERROR_INVALID_PARAMETER);
 }
 
+TEST_F(AutopilotFlightDirectorTest, ModeTargetRangeIsValidated) {
+    EXPECT_EQ(
+        flight_director->setModeTarget(AutopilotMode::HEADING_HOLD, 360.0),
+        StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(
+        flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 45001.0),
+        StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(
+        flight_director->setModeTarget(AutopilotMode::CLIMB, 50001.0),
+        StatusCode::ERROR_INVALID_PARAMETER);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ModeTargetSourceAndTimestampAreValidated) {
+    const auto now = std::chrono::steady_clock::now();
+
+    ModeTarget unknown_source;
+    unknown_source.value = 180.0;
+    unknown_source.source = ModeTargetSource::UNKNOWN;
+    unknown_source.timestamp = now;
+    const auto source_result = flight_director->validateModeTarget(
+        AutopilotMode::HEADING_HOLD,
+        unknown_source);
+    EXPECT_FALSE(source_result.valid);
+    EXPECT_EQ(source_result.status, ModeTargetValidity::INVALID_SOURCE);
+
+    ModeTarget stale_target;
+    stale_target.value = 180.0;
+    stale_target.source = ModeTargetSource::FMS;
+    stale_target.timestamp = now - std::chrono::seconds(2);
+    const auto stale_result = flight_director->validateModeTarget(
+        AutopilotMode::HEADING_HOLD,
+        stale_target);
+    EXPECT_FALSE(stale_result.valid);
+    EXPECT_EQ(stale_result.status, ModeTargetValidity::STALE);
+
+    ModeTarget future_target;
+    future_target.value = 180.0;
+    future_target.source = ModeTargetSource::FMS;
+    future_target.timestamp = now + std::chrono::seconds(1);
+    const auto future_result = flight_director->validateModeTarget(
+        AutopilotMode::HEADING_HOLD,
+        future_target);
+    EXPECT_FALSE(future_result.valid);
+    EXPECT_EQ(future_result.status, ModeTargetValidity::FUTURE_TIMESTAMP);
+}
+
+TEST_F(AutopilotFlightDirectorTest, AcceptedModeTargetRetainsValidatedMetadata) {
+    const auto timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(
+        flight_director->setModeTarget(
+            AutopilotMode::HEADING_HOLD,
+            180.0,
+            ModeTargetSource::FMS,
+            timestamp),
+        StatusCode::OK);
+
+    const ModeTarget target = flight_director->getModeTargetInfo(
+        AutopilotMode::HEADING_HOLD);
+    EXPECT_TRUE(target.valid);
+    EXPECT_EQ(target.source, ModeTargetSource::FMS);
+    EXPECT_EQ(target.timestamp, timestamp);
+    EXPECT_GT(target.sequence_number, 0U);
+
+    const ModeTargetValidation validation =
+        flight_director->getModeTargetValidation(AutopilotMode::HEADING_HOLD);
+    EXPECT_TRUE(validation.valid);
+    EXPECT_EQ(validation.status, ModeTargetValidity::VALID);
+}
+
 TEST_F(AutopilotFlightDirectorTest, ApproachUsesSelectedHeadingAndSpeed) {
     AircraftState state = createValidAircraftState();
     state.altitude = 1000.0;

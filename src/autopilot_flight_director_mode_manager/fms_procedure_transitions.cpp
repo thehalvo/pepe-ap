@@ -126,7 +126,11 @@ public:
         // SID-specific mode settings
         if (state.altitude < 1000.0) {
             // Initial climb - wings level, positive pitch
-            autopilot_.setModeTarget(AutopilotMode::CLIMB, 2000.0); // 2000 fpm
+            autopilot_.setModeTarget(
+                AutopilotMode::CLIMB,
+                2000.0,
+                ModeTargetSource::FMS,
+                state.timestamp);
         } else {
             // Enable LNAV for lateral navigation
             autopilot_.requestModeEngagement(AutopilotMode::LNAV);
