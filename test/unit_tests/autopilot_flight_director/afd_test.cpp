@@ -408,6 +408,35 @@ TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
     EXPECT_TRUE(history[0].successful);
 }
 
+TEST_F(AutopilotFlightDirectorTest, HandoverUsesStoredAttitudeWhenInputAttitudeIsInvalid) {
+    AircraftState valid_state = createValidAircraftState();
+    valid_state.sensor_validity_flags = 0xFFFFU;
+    valid_state.attitude = Attitude{2.0, 1.0, 45.0};
+
+    ASSERT_EQ(
+        flight_director->processInputs(valid_state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+
+    const ControlLawHandoverState before_invalid_input =
+        flight_director->getHandoverState();
+
+    AircraftState invalid_state = valid_state;
+    invalid_state.attitude.yaw = 200.0;
+    ASSERT_EQ(
+        flight_director->processInputs(invalid_state, createNeutralPilotInputs()),
+        StatusCode::OK);
+
+    const ControlLawHandoverState after_invalid_input =
+        flight_director->getHandoverState();
+    EXPECT_TRUE(after_invalid_input.handover_in_progress);
+    EXPECT_DOUBLE_EQ(
+        after_invalid_input.current_attitude.yaw,
+        before_invalid_input.current_attitude.yaw);
+    EXPECT_LE(after_invalid_input.max_yaw_deviation, 5.0);
+}
+
 TEST_F(AutopilotFlightDirectorTest, SensorFailureIsLoggedAndModeProcessingContinues) {
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
 

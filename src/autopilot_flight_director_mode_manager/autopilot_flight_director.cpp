@@ -692,6 +692,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         timing_metrics_["sensor_validation_time_ms"] = validationTimeMs;
         timing_metrics_["sensor_data_confidence"] = last_sensor_validation_.overall_confidence;
     }
+    updateStoredHandoverAttitudeUnlocked(state);
     timingValidator.recordPhase("sensor_input_validation_complete");
 
     // Process flight phase state machine first - this determines valid modes for current flight phase
@@ -1223,7 +1224,6 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     const bool using_fabricated_state = !flight_phase_state_received_;
     const AircraftState current_state =
         buildModeEngagementStateUnlocked(mode);
-    handover_state_.current_attitude = current_state.attitude;
     timing_metrics_["mode_engagement_state_fabricated"] =
         using_fabricated_state ? 1.0 : 0.0;
 
@@ -4308,7 +4308,11 @@ StatusCode AutopilotFlightDirector::validateControlLawHandover(AutopilotMode fro
     }
     
     // If no handover in progress, start validation
-    return startHandoverValidation(from_mode, to_mode, current_state.attitude);
+    const Attitude baseline_attitude =
+        isHandoverAttitudeUsableUnlocked(current_state.attitude)
+            ? current_state.attitude
+            : handover_state_.current_attitude;
+    return startHandoverValidation(from_mode, to_mode, baseline_attitude);
 }
 
 StatusCode AutopilotFlightDirector::startHandoverValidation(AutopilotMode from_mode, AutopilotMode to_mode, const Attitude& baseline_attitude) {
@@ -4352,18 +4356,25 @@ StatusCode AutopilotFlightDirector::updateHandoverValidation(const AircraftState
         return StatusCode::ERROR_INVALID_STATE;
     }
 
+    const bool current_attitude_usable =
+        isHandoverAttitudeUsableUnlocked(current_state.attitude);
+    const Attitude observed_attitude = current_attitude_usable
+        ? current_state.attitude
+        : handover_state_.current_attitude;
+
+    if (current_attitude_usable) {
+        handover_state_.current_attitude = observed_attitude;
+    }
+
     StatusCode validator_result = StatusCode::OK;
     if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
-        validator_result = handover_validator_->updateAttitude(current_state.attitude);
+        validator_result = handover_validator_->updateAttitude(observed_attitude);
     }
     
-    // Update current attitude
-    handover_state_.current_attitude = current_state.attitude;
-    
     // Calculate deviations from baseline attitude
-    double pitch_deviation = std::abs(current_state.attitude.pitch - handover_state_.baseline_attitude.pitch);
-    double roll_deviation = std::abs(current_state.attitude.roll - handover_state_.baseline_attitude.roll);
-    double yaw_deviation = std::abs(current_state.attitude.yaw - handover_state_.baseline_attitude.yaw);
+    double pitch_deviation = std::abs(observed_attitude.pitch - handover_state_.baseline_attitude.pitch);
+    double roll_deviation = std::abs(observed_attitude.roll - handover_state_.baseline_attitude.roll);
+    double yaw_deviation = std::abs(observed_attitude.yaw - handover_state_.baseline_attitude.yaw);
     
     // Handle yaw wrap-around (normalize to 0-360 degrees)
     if (yaw_deviation > 180.0) {
@@ -4400,6 +4411,31 @@ StatusCode AutopilotFlightDirector::updateHandoverValidation(const AircraftState
     }
     
     return StatusCode::OK;
+}
+
+bool AutopilotFlightDirector::isHandoverAttitudeUsableUnlocked(
+    const Attitude& attitude) const {
+    if (!std::isfinite(attitude.pitch) ||
+        !std::isfinite(attitude.roll) ||
+        !std::isfinite(attitude.yaw)) {
+        return false;
+    }
+
+    if (!sensor_input_validator_) {
+        return true;
+    }
+
+    const auto& validation_config = sensor_input_validator_->getConfig();
+    return std::abs(attitude.pitch) <= validation_config.max_pitch_deg &&
+           std::abs(attitude.roll) <= validation_config.max_roll_deg &&
+           attitude.yaw >= -180.0 && attitude.yaw <= 180.0;
+}
+
+void AutopilotFlightDirector::updateStoredHandoverAttitudeUnlocked(
+    const AircraftState& state) {
+    if (isHandoverAttitudeUsableUnlocked(state.attitude)) {
+        handover_state_.current_attitude = state.attitude;
+    }
 }
 
 StatusCode AutopilotFlightDirector::completeHandoverValidation() {

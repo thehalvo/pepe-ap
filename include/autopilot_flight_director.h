@@ -2094,6 +2094,9 @@ private:
     StatusCode executeModeReversionTransition(AutopilotMode from_mode,
                                                AutopilotMode to_mode);
 
+    bool isHandoverAttitudeUsableUnlocked(const Attitude& attitude) const;
+    void updateStoredHandoverAttitudeUnlocked(const AircraftState& state);
+
     void logSensorValidationFailure(
         const AFDMSensorInputValidator::ValidationResult& result,
         AutopilotMode active_mode);
