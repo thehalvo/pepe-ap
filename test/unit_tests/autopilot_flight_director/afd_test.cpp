@@ -437,6 +437,98 @@ TEST_F(AutopilotFlightDirectorTest, HandoverUsesStoredAttitudeWhenInputAttitudeI
     EXPECT_LE(after_invalid_input.max_yaw_deviation, 5.0);
 }
 
+TEST_F(AutopilotFlightDirectorTest, FailedHandoverValidationRejectsTransition) {
+    AircraftState state = createValidAircraftState();
+    state.attitude = Attitude{2.0, 1.0, 45.0};
+
+    ASSERT_EQ(
+        flight_director->processInputs(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    ASSERT_EQ(
+        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::OK);
+    ASSERT_EQ(
+        flight_director->engageMode(AutopilotMode::HEADING_HOLD),
+        StatusCode::OK);
+
+    state.attitude.pitch += 6.0;
+    const StatusCode result =
+        flight_director->processInputs(state, createNeutralPilotInputs());
+
+    EXPECT_NE(result, StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+
+    const ControlLawHandoverState handover_state =
+        flight_director->getHandoverState();
+    EXPECT_FALSE(handover_state.handover_in_progress);
+    EXPECT_FALSE(handover_state.validation_passed);
+    EXPECT_GT(handover_state.max_pitch_deviation, 5.0);
+    EXPECT_DOUBLE_EQ(handover_state.current_attitude.pitch, 2.0);
+
+    bool altitude_hold_active = false;
+    bool heading_hold_active = false;
+    for (const auto& annunciation : flight_director->getModeAnnunciations()) {
+        if (annunciation.mode == AutopilotMode::ALTITUDE_HOLD) {
+            altitude_hold_active = annunciation.active;
+        }
+        if (annunciation.mode == AutopilotMode::HEADING_HOLD) {
+            heading_hold_active = annunciation.active;
+        }
+    }
+    EXPECT_TRUE(altitude_hold_active);
+    EXPECT_FALSE(heading_hold_active);
+}
+
+TEST_F(AutopilotFlightDirectorTest, PublicHandoverValidationFailureRejectsTransition) {
+    AircraftState state = createValidAircraftState();
+    state.attitude = Attitude{2.0, 1.0, 45.0};
+
+    ASSERT_EQ(
+        flight_director->processInputs(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    ASSERT_EQ(
+        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::OK);
+    ASSERT_EQ(
+        flight_director->engageMode(AutopilotMode::HEADING_HOLD),
+        StatusCode::OK);
+
+    state.attitude.pitch += 6.0;
+    const StatusCode result = flight_director->validateControlLawHandover(
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::HEADING_HOLD,
+        state);
+
+    EXPECT_NE(result, StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
+}
+
+TEST_F(AutopilotFlightDirectorTest, FailedPendingHandoverValidationRejectsTransition) {
+    AircraftState state = createValidAircraftState();
+    state.attitude = Attitude{2.0, 1.0, 45.0};
+
+    ASSERT_EQ(
+        flight_director->processInputs(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    ASSERT_EQ(
+        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(75));
+    ASSERT_EQ(
+        flight_director->requestModeEngagement(AutopilotMode::HEADING_HOLD),
+        StatusCode::OK);
+
+    state.attitude.pitch += 6.0;
+    const StatusCode result =
+        flight_director->processInputs(state, createNeutralPilotInputs());
+
+    EXPECT_NE(result, StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+}
+
 TEST_F(AutopilotFlightDirectorTest, SensorFailureIsLoggedAndModeProcessingContinues) {
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
 

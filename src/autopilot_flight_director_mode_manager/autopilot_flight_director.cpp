@@ -647,6 +647,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     {
         MODE_WCET_MEASURE(measured_mode);
         std::lock_guard<std::mutex> lock(mutex_);
+        const bool had_sensor_state = flight_phase_state_received_;
 
     // Record processing start time for pilot override detection
     auto processing_start_time = std::chrono::steady_clock::now();
@@ -692,7 +693,9 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         timing_metrics_["sensor_validation_time_ms"] = validationTimeMs;
         timing_metrics_["sensor_data_confidence"] = last_sensor_validation_.overall_confidence;
     }
-    updateStoredHandoverAttitudeUnlocked(state);
+    if (!had_sensor_state) {
+        updateStoredHandoverAttitudeUnlocked(state);
+    }
     timingValidator.recordPhase("sensor_input_validation_complete");
 
     // Process flight phase state machine first - this determines valid modes for current flight phase
@@ -769,9 +772,12 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         StatusCode handover_update_result = updateHandoverValidation(state);
         if (handover_update_result != StatusCode::OK) {
             std::cerr << "WARNING: Handover validation failed during processing" << std::endl;
-            std::cerr << "Handover validation completion requested while input processing holds the director lock" << std::endl;
-            // Complete the handover validation to record results
-            completeHandoverValidationUnlocked();
+            const StatusCode handover_completion_result =
+                completeHandoverValidationUnlocked();
+            if (handover_completion_result != StatusCode::OK) {
+                return handover_completion_result;
+            }
+            return handover_update_result;
         }
     }
     timingValidator.recordPhase("handover_validation_update_complete");
@@ -788,7 +794,11 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         if (std::isfinite(target_altitude) && target_altitude > 0.0 &&
             state.altitude >= target_altitude) {
             // We've reached our target altitude, transition to ALTITUDE_HOLD
-            performTransition(AutopilotMode::ALTITUDE_HOLD);
+            const StatusCode transition_result =
+                performTransition(AutopilotMode::ALTITUDE_HOLD);
+            if (transition_result != StatusCode::OK) {
+                return transition_result;
+            }
         }
     }
     
@@ -801,9 +811,15 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         if (std::isfinite(target_altitude) && target_altitude > 0.0 &&
             state.altitude <= target_altitude) {
             // We've reached our target altitude, transition to ALTITUDE_HOLD
-            performTransition(AutopilotMode::ALTITUDE_HOLD);
+            const StatusCode transition_result =
+                performTransition(AutopilotMode::ALTITUDE_HOLD);
+            if (transition_result != StatusCode::OK) {
+                return transition_result;
+            }
         }
     }
+
+    updateStoredHandoverAttitudeUnlocked(state);
     
     // Additional automatic mode transitions would be implemented here based on
     // specific aircraft and autopilot requirements
@@ -1369,6 +1385,10 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     // Perform the mode transition with timing tracking
     StatusCode result = performTransition(mode);
     timingValidator.recordPhase("mode_transition_complete");
+
+    if (result != StatusCode::OK) {
+        return result;
+    }
 
     if (result == StatusCode::OK && mode == AutopilotMode::GO_AROUND &&
         use_formal_state_machine_ && formal_state_machine_ &&
@@ -2488,6 +2508,15 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
         
         if (handover_result != StatusCode::OK) {
             std::cerr << "WARNING: Failed to start handover validation: " << static_cast<int>(handover_result) << std::endl;
+            if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
+                mode_transition_handler_->abortTransition("Handover validation could not start");
+            }
+            const StatusCode restore_result = configureFMSMode(previous_mode);
+            if (restore_result != StatusCode::OK) {
+                configureFMSMode(AutopilotMode::NONE);
+                active_mode_ = AutopilotMode::NONE;
+            }
+            return handover_result;
         }
     }
     
@@ -4301,10 +4330,18 @@ void AutopilotFlightDirector::registerHandoverCallbacks() {
 
 StatusCode AutopilotFlightDirector::validateControlLawHandover(AutopilotMode from_mode, AutopilotMode to_mode, const AircraftState& current_state) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+
     // Update handover validation with current state
     if (handover_state_.handover_in_progress) {
-        return updateHandoverValidation(current_state);
+        const StatusCode update_result = updateHandoverValidation(current_state);
+        if (update_result == StatusCode::OK) {
+            return StatusCode::OK;
+        }
+
+        const StatusCode completion_result = completeHandoverValidationUnlocked();
+        return completion_result == StatusCode::OK
+            ? update_result
+            : completion_result;
     }
     
     // If no handover in progress, start validation
@@ -4336,7 +4373,7 @@ StatusCode AutopilotFlightDirector::startHandoverValidation(AutopilotMode from_m
     handover_state_.max_pitch_deviation = 0.0;
     handover_state_.max_roll_deviation = 0.0;
     handover_state_.max_yaw_deviation = 0.0;
-    handover_state_.validation_passed = false;
+    handover_state_.validation_passed = true;
     handover_state_.handover_duration = std::chrono::milliseconds(0);
     
     // Log handover start for certification
@@ -4438,6 +4475,53 @@ void AutopilotFlightDirector::updateStoredHandoverAttitudeUnlocked(
     }
 }
 
+StatusCode AutopilotFlightDirector::rejectHandoverTransitionUnlocked(
+    AutopilotMode rejected_mode,
+    AutopilotMode fallback_mode) {
+    if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
+        mode_transition_handler_->abortTransition("Handover validation failed");
+    }
+
+    const StatusCode restore_result = configureFMSMode(fallback_mode);
+    AutopilotMode restored_mode = fallback_mode;
+    if (restore_result != StatusCode::OK) {
+        configureFMSMode(AutopilotMode::NONE);
+        restored_mode = AutopilotMode::NONE;
+    }
+
+    active_mode_ = restored_mode;
+    handover_state_.current_attitude = handover_state_.baseline_attitude;
+    if (rejected_mode != AutopilotMode::NONE) {
+        updateModeAnnunciation(
+            rejected_mode,
+            false,
+            armed_modes_[rejected_mode]);
+        armed_modes_[rejected_mode] = false;
+    }
+
+    if (restored_mode != AutopilotMode::NONE) {
+        armed_modes_[restored_mode] = false;
+        updateModeAnnunciation(restored_mode, true, false);
+        if (aural_alert_system_) {
+            aural_alert_system_->triggerModeAlert(restored_mode);
+        }
+    }
+
+    pending_mode_request_.is_pending = false;
+    pending_mode_request_.has_timed_out = false;
+    last_mode_change_time_ = std::chrono::steady_clock::now();
+    mode_transition_has_occurred_ = true;
+    timing_metrics_["handover_rejections"] += 1.0;
+    timing_metrics_["last_handover_rejected_mode"] =
+        static_cast<double>(static_cast<uint32_t>(rejected_mode));
+
+    if (rejected_mode != restored_mode) {
+        notifyModeChange(rejected_mode, restored_mode);
+    }
+
+    return restore_result;
+}
+
 StatusCode AutopilotFlightDirector::completeHandoverValidation() {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -4449,6 +4533,9 @@ StatusCode AutopilotFlightDirector::completeHandoverValidationUnlocked() {
     if (!handover_state_.handover_in_progress) {
         return StatusCode::ERROR_INVALID_STATE;
     }
+
+    const AutopilotMode rejected_mode = handover_state_.to_mode;
+    const AutopilotMode fallback_mode = handover_state_.from_mode;
 
     StatusCode validator_result = StatusCode::OK;
     if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
@@ -4476,6 +4563,14 @@ StatusCode AutopilotFlightDirector::completeHandoverValidationUnlocked() {
     timing_metrics_["max_roll_deviation_deg"] = handover_state_.max_roll_deviation;
     timing_metrics_["max_yaw_deviation_deg"] = handover_state_.max_yaw_deviation;
     timing_metrics_["handover_validation_passed"] = validation_passed ? 1.0 : 0.0;
+
+    if (!validation_passed) {
+        const StatusCode restore_result =
+            rejectHandoverTransitionUnlocked(rejected_mode, fallback_mode);
+        if (restore_result != StatusCode::OK) {
+            return restore_result;
+        }
+    }
     
     // Log completion for certification
     std::cout << "HANDOVER VALIDATION COMPLETED: " 

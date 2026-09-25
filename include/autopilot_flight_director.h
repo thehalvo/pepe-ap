@@ -2096,6 +2096,8 @@ private:
 
     bool isHandoverAttitudeUsableUnlocked(const Attitude& attitude) const;
     void updateStoredHandoverAttitudeUnlocked(const AircraftState& state);
+    StatusCode rejectHandoverTransitionUnlocked(AutopilotMode rejected_mode,
+                                                AutopilotMode fallback_mode);
 
     void logSensorValidationFailure(
         const AFDMSensorInputValidator::ValidationResult& result,
