@@ -442,12 +442,20 @@ StatusCode AFD_ARINC653_PartitionAdapter::executeModeTransitionPartitioned(
 
     // Broadcast mode status update via sampling port
     if (result == StatusCode::OK) {
-        AFDModeStatusMessage status_msg;
-        status_msg.current_mode = to_mode;
-        status_msg.armed_mode = AutopilotMode::NONE;
-        status_msg.current_phase = afd_.getCurrentFlightPhase();
-        status_msg.autopilot_engaged = afd_.isModeActive(to_mode);
-        status_msg.flight_director_active = true;
+        const AutopilotState state = afd_.getCurrentState();
+        AFDModeStatusMessage status_msg{};
+        status_msg.current_mode = state.current_mode;
+        status_msg.active_lateral_mode = state.lateral_mode;
+        status_msg.active_vertical_mode = state.vertical_mode;
+        status_msg.armed_lateral_mode = state.armed_lateral_mode;
+        status_msg.armed_vertical_mode = state.armed_vertical_mode;
+        status_msg.armed_mode = state.armed_lateral_mode != AutopilotMode::NONE
+            ? state.armed_lateral_mode
+            : state.armed_vertical_mode;
+        status_msg.current_phase = state.current_flight_phase;
+        status_msg.autopilot_engaged = state.engaged;
+        status_msg.flight_director_active = state.fd_active;
+        status_msg.mode_transition_in_progress = state.mode_transition_in_progress;
         status_msg.last_update = std::chrono::steady_clock::now();
         status_msg.sequence_number = message_sequence_counter_++;
         status_msg.checksum = calculateMessageChecksum(&status_msg, sizeof(status_msg) - sizeof(uint32_t));

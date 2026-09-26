@@ -474,7 +474,9 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
                 status.engagement_status.status.bits.ap_engaged,
                 status.engagement_status.status.bits.fd_active,
                 status.current_flight_phase,
-                ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR);
+                ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR,
+                status.engagement_status.status.bits.at_engaged,
+                status.engagement_status.status.bits.mode_transition);
         }
     }
 
@@ -720,7 +722,9 @@ uint16_t CockpitDisplayStatusInterface::calculateModeIntegrityCode(const Display
             status.engagement_status.status.bits.ap_engaged,
             status.engagement_status.status.bits.fd_active,
             status.current_flight_phase,
-            ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR);
+            ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR,
+            status.engagement_status.status.bits.at_engaged,
+            status.engagement_status.status.bits.mode_transition);
 
         return msg.integrity_code;
     }
@@ -740,6 +744,7 @@ uint16_t CockpitDisplayStatusInterface::calculateModeIntegrityCode(const Display
     if (status.engagement_status.status.bits.ap_engaged) engagement_flags |= 0x01;
     if (status.engagement_status.status.bits.fd_active) engagement_flags |= 0x02;
     if (status.engagement_status.status.bits.at_engaged) engagement_flags |= 0x04;
+    if (status.engagement_status.status.bits.mode_transition) engagement_flags |= 0x08;
     buffer.push_back(engagement_flags);
 
     // Include flight phase

@@ -238,7 +238,9 @@ ModeStatusMessage ModeStatusIntegrityValidator::createModeStatusMessage(
     bool ap_engaged,
     bool fd_active,
     FlightPhase flight_phase,
-    ModeStatusSourceSystem source_system) {
+    ModeStatusSourceSystem source_system,
+    bool autothrottle_engaged,
+    bool mode_transition_in_progress) {
 
     ModeStatusMessage message;
 
@@ -254,8 +256,8 @@ ModeStatusMessage ModeStatusIntegrityValidator::createModeStatusMessage(
 
     message.autopilot_engaged = ap_engaged;
     message.flight_director_active = fd_active;
-    message.autothrottle_engaged = false;
-    message.mode_transition_in_progress = false;
+    message.autothrottle_engaged = autothrottle_engaged;
+    message.mode_transition_in_progress = mode_transition_in_progress;
 
     message.current_flight_phase = flight_phase;
 
@@ -320,6 +322,12 @@ StatusCode ModeStatusIntegrityValidator::validateReceivedMessage(ModeStatusMessa
 
         recordViolation(violation);
         return StatusCode::ERROR_INVALID_MODE;
+    }
+
+    const int flight_phase_value = static_cast<int>(message.current_flight_phase);
+    if (flight_phase_value < static_cast<int>(FlightPhase::TAXI) ||
+        flight_phase_value > static_cast<int>(FlightPhase::MANUAL)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     // Validate source system if configured
@@ -560,6 +568,27 @@ StatusCode ModeStatusIntegrityValidator::verifyModeConsistency(
         mismatch_description += "Engagement status mismatch; ";
     }
 
+    if (source_message.flight_director_active != display_message.flight_director_active) {
+        modes_match = false;
+        mismatch_description += "Flight director status mismatch; ";
+    }
+
+    if (source_message.autothrottle_engaged != display_message.autothrottle_engaged) {
+        modes_match = false;
+        mismatch_description += "Autothrottle status mismatch; ";
+    }
+
+    if (source_message.mode_transition_in_progress !=
+        display_message.mode_transition_in_progress) {
+        modes_match = false;
+        mismatch_description += "Mode transition status mismatch; ";
+    }
+
+    if (source_message.current_flight_phase != display_message.current_flight_phase) {
+        modes_match = false;
+        mismatch_description += "Flight phase mismatch; ";
+    }
+
     if (!modes_match) {
         statistics_.total_violations++;
 
@@ -582,9 +611,8 @@ StatusCode ModeStatusIntegrityValidator::verifyModeConsistency(
 
 bool ModeStatusIntegrityValidator::validateModeValue(AutopilotMode mode) const {
     int mode_value = static_cast<int>(mode);
-    // Valid range for AutopilotMode enum
     return mode_value >= static_cast<int>(AutopilotMode::NONE) &&
-           mode_value <= static_cast<int>(AutopilotMode::NAVIGATION);
+           mode_value < static_cast<int>(AutopilotMode::NUM_MODES);
 }
 
 bool ModeStatusIntegrityValidator::validateSourceSystem(uint32_t source_id) const {

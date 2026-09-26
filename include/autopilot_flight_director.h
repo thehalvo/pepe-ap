@@ -233,6 +233,8 @@ struct AutopilotState {
     AutopilotMode current_mode = AutopilotMode::NONE;
     AutopilotMode vertical_mode = AutopilotMode::NONE;
     AutopilotMode lateral_mode = AutopilotMode::NONE;
+    AutopilotMode armed_vertical_mode = AutopilotMode::NONE;
+    AutopilotMode armed_lateral_mode = AutopilotMode::NONE;
     double altitude = 0.0;
     double target_altitude = 0.0;
     double selected_altitude = 0.0;
@@ -251,6 +253,8 @@ struct AutopilotState {
     bool fd_active = false;
     bool flight_director_on = false;
     bool at_active = false;
+    bool mode_transition_in_progress = false;
+    FlightPhase current_flight_phase = FlightPhase::TAXI;
 };
 
 enum class ModeTargetSource : uint8_t {

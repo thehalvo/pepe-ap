@@ -305,12 +305,27 @@ AFDMFCCCommandMessage AFDMFCCCommandInterface::createMessage(
             ? std::chrono::steady_clock::now()
             : context.timestamp);
     message.active_mode = static_cast<uint32_t>(active_mode);
+    message.active_vertical_mode = static_cast<uint32_t>(
+        context.active_vertical_mode);
+    message.active_lateral_mode = static_cast<uint32_t>(
+        context.active_lateral_mode);
+    message.armed_vertical_mode = static_cast<uint32_t>(
+        context.armed_vertical_mode);
+    message.armed_lateral_mode = static_cast<uint32_t>(
+        context.armed_lateral_mode);
+    message.current_flight_phase = static_cast<uint32_t>(
+        context.current_flight_phase);
+    message.autothrottle_engaged = context.autothrottle_engaged;
+    message.mode_transition_in_progress = context.mode_transition_in_progress;
     message.flags = context.flags;
     if (context.autopilot_engaged) {
         message.flags |= FLAG_AUTOPILOT_ENGAGED;
     }
     if (context.flight_director_active) {
         message.flags |= FLAG_FLIGHT_DIRECTOR_ACTIVE;
+    }
+    if (context.mode_status_valid) {
+        message.flags |= FLAG_MODE_STATUS_VALID;
     }
     if (std::isfinite(context.target_altitude_ft) &&
         context.target_altitude_ft != 0.0) {
@@ -357,6 +372,13 @@ uint32_t AFDMFCCCommandInterface::calculateChecksum(
     mixUint64(checksum, message.sequence_number);
     mixUint64(checksum, message.timestamp_us);
     mixUint32(checksum, message.active_mode);
+    mixUint32(checksum, message.active_vertical_mode);
+    mixUint32(checksum, message.active_lateral_mode);
+    mixUint32(checksum, message.armed_vertical_mode);
+    mixUint32(checksum, message.armed_lateral_mode);
+    mixUint32(checksum, message.current_flight_phase);
+    mixByte(checksum, message.autothrottle_engaged ? 1U : 0U);
+    mixByte(checksum, message.mode_transition_in_progress ? 1U : 0U);
     mixUint32(checksum, message.flags);
     mixDouble(checksum, message.target_altitude_ft);
     mixDouble(checksum, message.target_heading_deg);
@@ -391,6 +413,16 @@ StatusCode AFDMFCCCommandInterface::validateMessage(
     }
     if (!isModeValid(message.active_mode)) {
         return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (!isModeValid(message.active_vertical_mode) ||
+        !isModeValid(message.active_lateral_mode) ||
+        !isModeValid(message.armed_vertical_mode) ||
+        !isModeValid(message.armed_lateral_mode)) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (message.current_flight_phase >=
+        static_cast<uint32_t>(FlightPhase::MANUAL) + 1U) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
     if (message.timestamp_us == 0U) {
         return StatusCode::ERROR_TIMESTAMP_INVALID;

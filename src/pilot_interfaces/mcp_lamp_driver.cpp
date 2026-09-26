@@ -954,48 +954,26 @@ ap::StatusCode MCPLampController::updateFromAutopilotState(const AutopilotState&
 
     auto start_time = std::chrono::steady_clock::now();
 
-    // Determine modes from autopilot state
-    AutopilotMode active_lateral = AutopilotMode::NONE;
-    AutopilotMode active_vertical = AutopilotMode::NONE;
-    AutopilotMode armed_lateral = AutopilotMode::NONE;
-    AutopilotMode armed_vertical = AutopilotMode::NONE;
-
-    // Map current_mode to lateral/vertical based on mode characteristics
-    AutopilotMode current = ap_state.current_mode;
-
-    // Lateral modes
-    if (current == AutopilotMode::HEADING_HOLD ||
-        current == AutopilotMode::LNAV ||
-        current == AutopilotMode::APPROACH ||
-        current == AutopilotMode::APPROACH_LNAV) {
-        active_lateral = current;
+    AutopilotMode active_lateral = ap_state.lateral_mode;
+    AutopilotMode active_vertical = ap_state.vertical_mode;
+    const ap::AutopilotModeAxes current_axes =
+        ap::getAutopilotModeAxes(ap_state.current_mode);
+    if (active_lateral == AutopilotMode::NONE && current_axes.lateral) {
+        active_lateral = ap_state.current_mode;
+    }
+    if (active_vertical == AutopilotMode::NONE && current_axes.vertical) {
+        active_vertical = ap_state.current_mode;
     }
 
-    // Vertical modes
-    if (current == AutopilotMode::ALTITUDE_HOLD ||
-        current == AutopilotMode::VNAV ||
-        current == AutopilotMode::CLIMB ||
-        current == AutopilotMode::DESCENT ||
-        current == AutopilotMode::APPROACH_VNAV) {
-        active_vertical = current;
-    }
-
-    // Combined modes
-    if (current == AutopilotMode::LNAV_VNAV) {
-        active_lateral = AutopilotMode::LNAV;
-        active_vertical = AutopilotMode::VNAV;
-    }
-
-    // Check for armed modes from selected targets
-    if (ap_state.target_altitude != ap_state.altitude) {
-        armed_vertical = AutopilotMode::ALTITUDE_HOLD;
-    }
+    const AutopilotMode armed_lateral = ap_state.armed_lateral_mode;
+    const AutopilotMode armed_vertical = ap_state.armed_vertical_mode;
+    const bool fd_active = ap_state.fd_active || ap_state.flight_director_on;
 
     // Update lamp driver
     ap::StatusCode result = lamp_driver_->updateModeIllumination(
         active_lateral, active_vertical,
         armed_lateral, armed_vertical,
-        ap_state.engaged, ap_state.engaged);
+        ap_state.engaged, fd_active);
 
     // Update timing statistics
     auto end_time = std::chrono::steady_clock::now();
@@ -1016,7 +994,7 @@ ap::StatusCode MCPLampController::updateFromAutopilotState(const AutopilotState&
     current_armed_lateral_ = armed_lateral;
     current_armed_vertical_ = armed_vertical;
     current_ap_engaged_ = ap_state.engaged;
-    current_fd_active_ = ap_state.engaged;
+    current_fd_active_ = fd_active;
 
     last_update_time_ = start_time;
 

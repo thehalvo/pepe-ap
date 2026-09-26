@@ -521,6 +521,31 @@ TEST_F(MCPLampControllerTest, UpdateFromAutopilotState) {
     EXPECT_EQ(cmd_state.state, LampState::ON_STEADY);
 }
 
+TEST_F(MCPLampControllerTest, UsesPublishedModeState) {
+    AutopilotState ap_state;
+    ap_state.engaged = true;
+    ap_state.fd_active = false;
+    ap_state.flight_director_on = true;
+    ap_state.current_mode = AutopilotMode::APPROACH_LNAV;
+    ap_state.lateral_mode = AutopilotMode::HEADING_HOLD;
+    ap_state.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    ap_state.armed_lateral_mode = AutopilotMode::LNAV;
+    ap_state.armed_vertical_mode = AutopilotMode::VNAV;
+
+    EXPECT_EQ(lamp_controller_->updateFromAutopilotState(ap_state),
+              ap::StatusCode::SUCCESS);
+    EXPECT_EQ(lamp_driver_->getLampState(MCPButton::HDG_SEL).state,
+              LampState::ON_STEADY);
+    EXPECT_EQ(lamp_driver_->getLampState(MCPButton::ALT_HOLD).state,
+              LampState::ON_STEADY);
+    EXPECT_EQ(lamp_driver_->getLampState(MCPButton::LNAV).state,
+              LampState::ON_ARMED);
+    EXPECT_EQ(lamp_driver_->getLampState(MCPButton::VNAV).state,
+              LampState::ON_ARMED);
+    EXPECT_EQ(lamp_driver_->getLampState(MCPButton::FD_A).state,
+              LampState::ON_STEADY);
+}
+
 TEST_F(MCPLampControllerTest, SetAllLamps) {
     ap::StatusCode result = lamp_controller_->setAllLamps(LampState::ON_STEADY);
     EXPECT_EQ(result, ap::StatusCode::SUCCESS);

@@ -149,6 +149,28 @@ TEST_F(AutopilotFlightDirectorTest, ModeArming) {
     EXPECT_EQ(flight_director->armMode(AutopilotMode::NONE), StatusCode::ERROR_INVALID_PARAMETER);
 }
 
+TEST_F(AutopilotFlightDirectorTest, CurrentStatePublishesAxisAndArmedModes) {
+    EXPECT_EQ(flight_director->armMode(AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    EXPECT_EQ(flight_director->armMode(AutopilotMode::HEADING_HOLD),
+              StatusCode::OK);
+
+    AutopilotState state = flight_director->getCurrentState();
+    EXPECT_EQ(state.current_mode, AutopilotMode::NONE);
+    EXPECT_EQ(state.lateral_mode, AutopilotMode::NONE);
+    EXPECT_EQ(state.vertical_mode, AutopilotMode::NONE);
+    EXPECT_EQ(state.armed_lateral_mode, AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(state.armed_vertical_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(state.mode_transition_in_progress);
+
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH),
+              StatusCode::OK);
+    state = flight_director->getCurrentState();
+    EXPECT_EQ(state.current_mode, AutopilotMode::APPROACH);
+    EXPECT_EQ(state.lateral_mode, AutopilotMode::APPROACH);
+    EXPECT_EQ(state.vertical_mode, AutopilotMode::APPROACH);
+}
+
 // Test mode transitions
 TEST_F(AutopilotFlightDirectorTest, ModeTransitions) {
     // Valid transitions

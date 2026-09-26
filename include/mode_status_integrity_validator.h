@@ -279,7 +279,9 @@ public:
         bool ap_engaged,
         bool fd_active,
         FlightPhase flight_phase,
-        ModeStatusSourceSystem source_system);
+        ModeStatusSourceSystem source_system,
+        bool autothrottle_engaged = false,
+        bool mode_transition_in_progress = false);
 
     // Message reception methods (destination side)
 

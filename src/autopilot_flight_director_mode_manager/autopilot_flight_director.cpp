@@ -46,6 +46,50 @@ bool isFMSVerticalMode(AutopilotMode mode) noexcept {
     }
 }
 
+AutopilotMode selectArmedMode(
+    const std::map<AutopilotMode, bool>& armed_modes,
+    AutopilotMode active_mode,
+    bool lateral) noexcept {
+    const AutopilotMode priority[] = {
+        AutopilotMode::APPROACH,
+        AutopilotMode::APPROACH_VNAV,
+        AutopilotMode::APPROACH_LNAV,
+        AutopilotMode::LNAV_VNAV,
+        AutopilotMode::GO_AROUND,
+        AutopilotMode::AUTOLAND,
+        AutopilotMode::LANDING,
+        AutopilotMode::WINDSHEAR_ESCAPE,
+        AutopilotMode::LNAV,
+        AutopilotMode::NAVIGATION,
+        AutopilotMode::HEADING_HOLD,
+        AutopilotMode::ROLLOUT,
+        AutopilotMode::VNAV,
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::CLIMB,
+        AutopilotMode::DESCENT,
+        AutopilotMode::EMERGENCY_DESCENT,
+        AutopilotMode::VERTICAL_SPEED,
+        AutopilotMode::FLIGHT_LEVEL_CHANGE,
+        AutopilotMode::FPA,
+        AutopilotMode::IAS_MACH_HOLD,
+        AutopilotMode::SPEED
+    };
+
+    for (const AutopilotMode candidate : priority) {
+        const auto armed = armed_modes.find(candidate);
+        if (armed == armed_modes.end() || !armed->second || candidate == active_mode) {
+            continue;
+        }
+
+        const AutopilotModeAxes axes = getAutopilotModeAxes(candidate);
+        if ((lateral && axes.lateral) || (!lateral && axes.vertical)) {
+            return candidate;
+        }
+    }
+
+    return AutopilotMode::NONE;
+}
+
 bool isUsableFMSCommand(CommandValidationStatus status) noexcept {
     return status == CommandValidationStatus::VALID ||
            status == CommandValidationStatus::DEGRADED_ACCURACY;
@@ -3628,6 +3672,10 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         return std::isfinite(selected) ? selected : 0.0;
     };
 
+    const AutopilotMode reported_mode =
+        state.current_mode != AutopilotMode::NONE ? state.current_mode : active_mode;
+    const AutopilotModeAxes reported_axes = getAutopilotModeAxes(reported_mode);
+
     AFDMFCCCommandContext context;
     context.target_altitude_ft = selectTarget(
         state.target_altitude, state.selected_altitude);
@@ -3640,6 +3688,20 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         state.selected_speed);
     context.autopilot_engaged = state.engaged || active_mode != AutopilotMode::NONE;
     context.flight_director_active = state.fd_active || state.flight_director_on;
+    context.active_vertical_mode = state.vertical_mode;
+    context.active_lateral_mode = state.lateral_mode;
+    if (context.active_vertical_mode == AutopilotMode::NONE && reported_axes.vertical) {
+        context.active_vertical_mode = reported_mode;
+    }
+    if (context.active_lateral_mode == AutopilotMode::NONE && reported_axes.lateral) {
+        context.active_lateral_mode = reported_mode;
+    }
+    context.armed_vertical_mode = state.armed_vertical_mode;
+    context.armed_lateral_mode = state.armed_lateral_mode;
+    context.current_flight_phase = state.current_flight_phase;
+    context.autothrottle_engaged = state.at_active;
+    context.mode_transition_in_progress = state.mode_transition_in_progress;
+    context.mode_status_valid = true;
     return command_interface->publish(commands, active_mode, context);
 }
 
@@ -5738,6 +5800,10 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     state.engaged = (active_mode_ != AutopilotMode::NONE);
     state.fd_active = state.engaged;
     state.flight_director_on = state.engaged;
+    state.current_flight_phase = flight_phase_context_.current_phase;
+    state.mode_transition_in_progress =
+        pending_mode_request_.is_pending || handover_state_.handover_in_progress ||
+        (mode_transition_handler_ && mode_transition_handler_->isTransitionActive());
 
     const auto targetFor = [this](AutopilotMode mode, double fallback = 0.0) {
         return getModeTargetUnlocked(mode, fallback);
@@ -5808,35 +5874,17 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
         }
     }
 
-    switch (active_mode_) {
-        case AutopilotMode::HEADING_HOLD:
-        case AutopilotMode::NAVIGATION:
-        case AutopilotMode::LNAV:
-        case AutopilotMode::ROLLOUT:
-            state.lateral_mode = active_mode_;
-            break;
-        case AutopilotMode::ALTITUDE_HOLD:
-        case AutopilotMode::CLIMB:
-        case AutopilotMode::DESCENT:
-        case AutopilotMode::VNAV:
-        case AutopilotMode::VERTICAL_SPEED:
-        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
-        case AutopilotMode::FPA:
-            state.vertical_mode = active_mode_;
-            break;
-        case AutopilotMode::APPROACH:
-        case AutopilotMode::GO_AROUND:
-        case AutopilotMode::LNAV_VNAV:
-        case AutopilotMode::APPROACH_LNAV:
-        case AutopilotMode::APPROACH_VNAV:
-        case AutopilotMode::AUTOLAND:
-        case AutopilotMode::WINDSHEAR_ESCAPE:
-            state.lateral_mode = active_mode_;
-            state.vertical_mode = active_mode_;
-            break;
-        default:
-            break;
+    const AutopilotModeAxes active_axes = getAutopilotModeAxes(active_mode_);
+    if (active_axes.lateral) {
+        state.lateral_mode = active_mode_;
     }
+    if (active_axes.vertical) {
+        state.vertical_mode = active_mode_;
+    }
+    state.armed_lateral_mode = selectArmedMode(
+        armed_modes_, active_mode_, true);
+    state.armed_vertical_mode = selectArmedMode(
+        armed_modes_, active_mode_, false);
 
     if (active_mode_ == AutopilotMode::CLIMB) {
         state.target_vertical_speed = getVerticalGuidanceTargetUnlocked(

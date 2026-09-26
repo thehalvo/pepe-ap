@@ -98,6 +98,46 @@ enum class AutopilotMode {
     NUM_MODES           // Must be last, used for iteration
 };
 
+struct AutopilotModeAxes {
+    bool lateral = false;
+    bool vertical = false;
+};
+
+constexpr AutopilotModeAxes getAutopilotModeAxes(AutopilotMode mode) noexcept {
+    switch (mode) {
+        case AutopilotMode::HEADING_HOLD:
+        case AutopilotMode::NAVIGATION:
+        case AutopilotMode::LNAV:
+        case AutopilotMode::ROLLOUT:
+            return {true, false};
+        case AutopilotMode::ALTITUDE_HOLD:
+        case AutopilotMode::CLIMB:
+        case AutopilotMode::DESCENT:
+        case AutopilotMode::VNAV:
+        case AutopilotMode::EMERGENCY_DESCENT:
+        case AutopilotMode::VERTICAL_SPEED:
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
+        case AutopilotMode::FPA:
+        case AutopilotMode::IAS_MACH_HOLD:
+        case AutopilotMode::SPEED:
+            return {false, true};
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::GO_AROUND:
+        case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH_LNAV:
+        case AutopilotMode::APPROACH_VNAV:
+        case AutopilotMode::AUTOLAND:
+        case AutopilotMode::LANDING:
+        case AutopilotMode::WINDSHEAR_ESCAPE:
+            return {true, true};
+        case AutopilotMode::NONE:
+        case AutopilotMode::NUM_MODES:
+            return {false, false};
+    }
+
+    return {false, false};
+}
+
 /**
  * @brief Enum for development assurance levels as per DO-178C
  */

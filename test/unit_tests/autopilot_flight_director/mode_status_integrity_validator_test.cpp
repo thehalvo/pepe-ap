@@ -78,6 +78,24 @@ TEST_F(ModeStatusIntegrityValidatorTest, CreateMessageGeneratesValidIntegrityCod
     EXPECT_EQ(message.integrity_version, 1);
 }
 
+TEST_F(ModeStatusIntegrityValidatorTest, CreateMessagePreservesLiveStatusFields) {
+    ModeStatusMessage message = validator_->createModeStatusMessage(
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::HEADING_HOLD,
+        AutopilotMode::APPROACH,
+        AutopilotMode::LNAV,
+        true,
+        true,
+        FlightPhase::CRUISE,
+        ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR,
+        true,
+        true);
+
+    EXPECT_TRUE(message.autothrottle_engaged);
+    EXPECT_TRUE(message.mode_transition_in_progress);
+    EXPECT_EQ(validator_->validateReceivedMessage(message), StatusCode::SUCCESS);
+}
+
 TEST_F(ModeStatusIntegrityValidatorTest, PrepareMessageForTransmissionSetsIntegrityCode) {
     ModeStatusMessage message;
     message.active_vertical_mode = AutopilotMode::CLIMB;
@@ -742,4 +760,3 @@ TEST_F(ModeStatusIntegrityValidatorTest, ClearViolationHistoryWorks) {
 
     EXPECT_EQ(0, validator_->getViolationHistory().size());
 }
-

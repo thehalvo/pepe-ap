@@ -1433,6 +1433,16 @@ private:
     
     // Current mode and state
     AutopilotMode current_mode_;
+    AutopilotMode active_lateral_mode_{AutopilotMode::NONE};
+    AutopilotMode active_vertical_mode_{AutopilotMode::NONE};
+    AutopilotMode armed_lateral_mode_{AutopilotMode::NONE};
+    AutopilotMode armed_vertical_mode_{AutopilotMode::NONE};
+    FlightPhase afdm_current_flight_phase_{FlightPhase::TAXI};
+    bool afdm_mode_status_valid_{false};
+    bool afdm_autopilot_engaged_{false};
+    bool afdm_flight_director_active_{false};
+    bool afdm_autothrottle_engaged_{false};
+    bool afdm_mode_transition_in_progress_{false};
     AircraftState current_state_;
 
     // Mode transition tracking for DR-AFDM-02 and engagement status reporting
@@ -1452,6 +1462,7 @@ private:
     Feet target_altitude_;
     Degrees target_heading_;
     double target_vertical_speed_;
+    Knots target_airspeed_{0.0};
     
     // Tracking accuracy metrics
     std::atomic<Feet> current_altitude_error_;

@@ -265,8 +265,10 @@ void PrimaryFlightDisplay::updateSecondaryData() {
     const AutopilotState& ap_state = afd_->getCurrentState();
     display_data_.autopilot.autopilot_engaged = ap_state.engaged;
     display_data_.autopilot.flight_director_on = ap_state.flight_director_on;
-    display_data_.autopilot.lateral_mode = ap_state.current_mode;
+    display_data_.autopilot.lateral_mode = ap_state.lateral_mode;
     display_data_.autopilot.vertical_mode = ap_state.vertical_mode;
+    display_data_.autopilot.armed_lateral_mode = ap_state.armed_lateral_mode;
+    display_data_.autopilot.armed_vertical_mode = ap_state.armed_vertical_mode;
     
     // Update bug values
     display_data_.bugs.selected_speed = ap_state.selected_speed;

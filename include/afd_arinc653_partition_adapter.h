@@ -64,14 +64,19 @@ struct ModeCommandMessage {
  * Used to broadcast current mode status via ARINC 653 sampling ports
  */
 struct AFDModeStatusMessage {
-    AutopilotMode current_mode;
-    AutopilotMode armed_mode;
-    FlightPhase current_phase;
-    bool autopilot_engaged;
-    bool flight_director_active;
-    std::chrono::steady_clock::time_point last_update;
-    uint32_t sequence_number;
-    uint32_t checksum;
+    AutopilotMode current_mode = AutopilotMode::NONE;
+    AutopilotMode armed_mode = AutopilotMode::NONE;
+    AutopilotMode active_lateral_mode = AutopilotMode::NONE;
+    AutopilotMode active_vertical_mode = AutopilotMode::NONE;
+    AutopilotMode armed_lateral_mode = AutopilotMode::NONE;
+    AutopilotMode armed_vertical_mode = AutopilotMode::NONE;
+    FlightPhase current_phase = FlightPhase::TAXI;
+    bool autopilot_engaged = false;
+    bool flight_director_active = false;
+    bool mode_transition_in_progress = false;
+    std::chrono::steady_clock::time_point last_update{};
+    uint32_t sequence_number = 0U;
+    uint32_t checksum = 0U;
 };
 
 /**

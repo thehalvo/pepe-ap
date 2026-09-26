@@ -516,6 +516,17 @@ StatusCode FlightControlComputer::initialize() {
     
     // Set initial mode
     current_mode_ = AutopilotMode::NONE;
+    active_lateral_mode_ = AutopilotMode::NONE;
+    active_vertical_mode_ = AutopilotMode::NONE;
+    armed_lateral_mode_ = AutopilotMode::NONE;
+    armed_vertical_mode_ = AutopilotMode::NONE;
+    afdm_current_flight_phase_ = current_state_.flight_phase;
+    afdm_mode_status_valid_ = false;
+    afdm_autopilot_engaged_ = false;
+    afdm_flight_director_active_ = false;
+    afdm_autothrottle_engaged_ = false;
+    afdm_mode_transition_in_progress_ = false;
+    target_airspeed_ = 0.0;
     
     // Initialize health status
     healthy_ = true;
@@ -711,6 +722,16 @@ StatusCode FlightControlComputer::setMode(AutopilotMode mode) {
     if (mode != current_mode_) {
         AutopilotMode previous_mode = current_mode_;
         current_mode_ = mode;
+        afdm_mode_status_valid_ = false;
+        afdm_autopilot_engaged_ = mode != AutopilotMode::NONE;
+        afdm_flight_director_active_ = mode != AutopilotMode::NONE;
+        afdm_autothrottle_engaged_ = false;
+        afdm_mode_transition_in_progress_ = false;
+        const AutopilotModeAxes axes = getAutopilotModeAxes(mode);
+        active_lateral_mode_ = axes.lateral ? mode : AutopilotMode::NONE;
+        active_vertical_mode_ = axes.vertical ? mode : AutopilotMode::NONE;
+        armed_lateral_mode_ = AutopilotMode::NONE;
+        armed_vertical_mode_ = AutopilotMode::NONE;
 
         // Start transition tracking if changing to a valid mode
         // (transitions from NONE or to NONE are instantaneous, not tracked)
@@ -3343,12 +3364,36 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
 
+        const bool autopilot_engaged = afdm_mode_status_valid_
+            ? afdm_autopilot_engaged_
+            : current_mode_ != AutopilotMode::NONE;
+        const bool flight_director_active = afdm_mode_status_valid_
+            ? afdm_flight_director_active_
+            : current_mode_ != AutopilotMode::NONE;
+        const bool mode_transition_in_progress =
+            afdm_mode_transition_in_progress_ ||
+            mode_transition_state_.transition_active;
+        AutopilotMode display_lateral_mode = active_lateral_mode_;
+        AutopilotMode display_vertical_mode = active_vertical_mode_;
+        AutopilotMode display_armed_lateral_mode = armed_lateral_mode_;
+        AutopilotMode display_armed_vertical_mode = armed_vertical_mode_;
+        if (!afdm_mode_status_valid_) {
+            const AutopilotModeAxes axes = getAutopilotModeAxes(current_mode_);
+            display_lateral_mode = axes.lateral ? current_mode_ : AutopilotMode::NONE;
+            display_vertical_mode = axes.vertical ? current_mode_ : AutopilotMode::NONE;
+            display_armed_lateral_mode = AutopilotMode::NONE;
+            display_armed_vertical_mode = AutopilotMode::NONE;
+        }
+
         // Autopilot engagement status
         status.engagement_status.status.bits.ap_engaged =
-            (current_mode_ != AutopilotMode::NONE) ? 1 : 0;
-        status.engagement_status.status.bits.fd_active = 1;  // FD typically always active
-        status.engagement_status.status.bits.at_armed = 0;   // Autothrottle state
-        status.engagement_status.status.bits.at_engaged = 0;
+            autopilot_engaged ? 1 : 0;
+        status.engagement_status.status.bits.fd_active =
+            flight_director_active ? 1 : 0;
+        status.engagement_status.status.bits.at_armed =
+            afdm_autothrottle_engaged_ ? 1 : 0;
+        status.engagement_status.status.bits.at_engaged =
+            afdm_autothrottle_engaged_ ? 1 : 0;
         status.engagement_status.status.bits.ap_single_channel =
             (redundancy_manager_ && redundancy_manager_->getActiveChannelCount() == 1) ? 1 : 0;
         status.engagement_status.status.bits.ap_dual_channel =
@@ -3359,17 +3404,11 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         status.engagement_status.status.bits.ap_go_around =
             (current_mode_ == AutopilotMode::GO_AROUND) ? 1 : 0;
         status.engagement_status.status.bits.lateral_mode_engaged =
-            (current_mode_ == AutopilotMode::HEADING_HOLD ||
-             current_mode_ == AutopilotMode::LNAV ||
-             current_mode_ == AutopilotMode::LNAV_VNAV) ? 1 : 0;
+            display_lateral_mode != AutopilotMode::NONE ? 1 : 0;
         status.engagement_status.status.bits.vertical_mode_engaged =
-            (current_mode_ == AutopilotMode::ALTITUDE_HOLD ||
-             current_mode_ == AutopilotMode::VNAV ||
-             current_mode_ == AutopilotMode::LNAV_VNAV ||
-             current_mode_ == AutopilotMode::CLIMB ||
-             current_mode_ == AutopilotMode::DESCENT) ? 1 : 0;
+            display_vertical_mode != AutopilotMode::NONE ? 1 : 0;
         status.engagement_status.status.bits.mode_transition =
-            mode_transition_state_.transition_active ? 1 : 0;
+            mode_transition_in_progress ? 1 : 0;
         status.engagement_status.status.bits.fcc_fault = healthy_ ? 0 : 1;
         status.engagement_status.status.bits.channel_mismatch =
             (redundancy_manager_ && !redundancy_manager_->isNormal()) ? 1 : 0;
@@ -3383,15 +3422,20 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         status.engagement_status.status.bits.data_valid = 1;
 
         // Active modes
-        status.active_lateral_mode = current_mode_;
-        status.active_vertical_mode = current_mode_;
-        status.armed_lateral_mode = AutopilotMode::NONE;
-        status.armed_vertical_mode = AutopilotMode::NONE;
+        status.active_lateral_mode = display_lateral_mode;
+        status.active_vertical_mode = display_vertical_mode;
+        status.armed_lateral_mode = display_armed_lateral_mode;
+        status.armed_vertical_mode = display_armed_vertical_mode;
+        status.current_flight_phase = afdm_mode_status_valid_
+            ? afdm_current_flight_phase_
+            : current_state_.flight_phase;
 
         // Target values
         status.target_altitude = target_altitude_;
         status.target_heading = target_heading_;
-        status.target_speed = current_state_.airspeed;  // Use current speed as reference
+        status.target_speed = target_airspeed_ != 0.0
+            ? target_airspeed_
+            : current_state_.airspeed;
         status.target_vertical_speed = target_vertical_speed_;
 
         // Tracking accuracy
@@ -3718,6 +3762,16 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
     autopilot_commands_ = autopilot_commands;
     afdm_command_available_ = false;
     current_mode_ = active_mode;
+    afdm_mode_status_valid_ = false;
+    afdm_autopilot_engaged_ = active_mode != AutopilotMode::NONE;
+    afdm_flight_director_active_ = active_mode != AutopilotMode::NONE;
+    afdm_autothrottle_engaged_ = false;
+    afdm_mode_transition_in_progress_ = false;
+    const AutopilotModeAxes axes = getAutopilotModeAxes(active_mode);
+    active_lateral_mode_ = axes.lateral ? active_mode : AutopilotMode::NONE;
+    active_vertical_mode_ = axes.vertical ? active_mode : AutopilotMode::NONE;
+    armed_lateral_mode_ = AutopilotMode::NONE;
+    armed_vertical_mode_ = AutopilotMode::NONE;
 
     // Publish the direct AFD command until the next FCC control cycle produces
     // a voted control law result. The control loop writes its generated result
@@ -3788,6 +3842,36 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         autopilot_commands_ = message.control_commands;
         current_mode_ = active_mode;
         control_commands_ = message.control_commands;
+        const bool mode_status_valid =
+            (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) != 0U;
+        afdm_mode_status_valid_ = mode_status_valid;
+        afdm_autopilot_engaged_ =
+            (message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U;
+        afdm_flight_director_active_ =
+            (message.flags & AFDMFCCCommandInterface::FLAG_FLIGHT_DIRECTOR_ACTIVE) != 0U;
+        afdm_autothrottle_engaged_ =
+            mode_status_valid && message.autothrottle_engaged;
+        afdm_mode_transition_in_progress_ =
+            mode_status_valid && message.mode_transition_in_progress;
+        if (mode_status_valid) {
+            active_lateral_mode_ = static_cast<AutopilotMode>(
+                message.active_lateral_mode);
+            active_vertical_mode_ = static_cast<AutopilotMode>(
+                message.active_vertical_mode);
+            armed_lateral_mode_ = static_cast<AutopilotMode>(
+                message.armed_lateral_mode);
+            armed_vertical_mode_ = static_cast<AutopilotMode>(
+                message.armed_vertical_mode);
+            afdm_current_flight_phase_ = static_cast<FlightPhase>(
+                message.current_flight_phase);
+        } else {
+            const AutopilotModeAxes axes = getAutopilotModeAxes(active_mode);
+            active_lateral_mode_ = axes.lateral ? active_mode : AutopilotMode::NONE;
+            active_vertical_mode_ = axes.vertical ? active_mode : AutopilotMode::NONE;
+            armed_lateral_mode_ = AutopilotMode::NONE;
+            armed_vertical_mode_ = AutopilotMode::NONE;
+            afdm_current_flight_phase_ = current_state_.flight_phase;
+        }
         if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) != 0U &&
             std::isfinite(message.target_altitude_ft)) {
             target_altitude_ = message.target_altitude_ft;
@@ -3799,6 +3883,10 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID) != 0U &&
             std::isfinite(message.target_vertical_speed_fpm)) {
             target_vertical_speed_ = message.target_vertical_speed_fpm;
+        }
+        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_AIRSPEED_VALID) != 0U &&
+            std::isfinite(message.target_airspeed_kts)) {
+            target_airspeed_ = message.target_airspeed_kts;
         }
         afdm_command_available_ = true;
         pilot_input_metrics_["afdm_command_interface_receives"] += 1.0;

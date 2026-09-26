@@ -186,6 +186,16 @@ TEST_F(AFDMFCCCommandInterfaceTest, AFDMPublishesThroughConnectedInterface) {
     ASSERT_EQ(interface->receive(message), StatusCode::OK);
     EXPECT_EQ(message.active_mode,
               static_cast<uint32_t>(AutopilotMode::HEADING_HOLD));
+    EXPECT_EQ(message.active_lateral_mode,
+              static_cast<uint32_t>(AutopilotMode::HEADING_HOLD));
+    EXPECT_EQ(message.active_vertical_mode,
+              static_cast<uint32_t>(AutopilotMode::NONE));
+    EXPECT_EQ(message.armed_lateral_mode,
+              static_cast<uint32_t>(AutopilotMode::NONE));
+    EXPECT_EQ(message.armed_vertical_mode,
+              static_cast<uint32_t>(AutopilotMode::NONE));
+    EXPECT_NE(message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID,
+              0U);
     EXPECT_DOUBLE_EQ(message.target_altitude_ft, 10000.0);
     EXPECT_DOUBLE_EQ(message.target_heading_deg, 45.0);
     EXPECT_TRUE((message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U);

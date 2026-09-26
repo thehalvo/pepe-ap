@@ -20,6 +20,14 @@ struct AFDMFCCCommandContext {
     Knots target_airspeed_kts = 0.0;
     bool autopilot_engaged = false;
     bool flight_director_active = false;
+    AutopilotMode active_vertical_mode = AutopilotMode::NONE;
+    AutopilotMode active_lateral_mode = AutopilotMode::NONE;
+    AutopilotMode armed_vertical_mode = AutopilotMode::NONE;
+    AutopilotMode armed_lateral_mode = AutopilotMode::NONE;
+    FlightPhase current_flight_phase = FlightPhase::TAXI;
+    bool autothrottle_engaged = false;
+    bool mode_transition_in_progress = false;
+    bool mode_status_valid = false;
     uint32_t flags = 0U;
 };
 
@@ -31,6 +39,13 @@ struct AFDMFCCCommandMessage {
     uint64_t sequence_number = 0U;
     uint64_t timestamp_us = 0U;
     uint32_t active_mode = static_cast<uint32_t>(AutopilotMode::NONE);
+    uint32_t active_vertical_mode = static_cast<uint32_t>(AutopilotMode::NONE);
+    uint32_t active_lateral_mode = static_cast<uint32_t>(AutopilotMode::NONE);
+    uint32_t armed_vertical_mode = static_cast<uint32_t>(AutopilotMode::NONE);
+    uint32_t armed_lateral_mode = static_cast<uint32_t>(AutopilotMode::NONE);
+    uint32_t current_flight_phase = static_cast<uint32_t>(FlightPhase::TAXI);
+    bool autothrottle_engaged = false;
+    bool mode_transition_in_progress = false;
     uint32_t flags = 0U;
     double target_altitude_ft = 0.0;
     double target_heading_deg = 0.0;
@@ -53,6 +68,7 @@ public:
     static constexpr uint32_t FLAG_TARGET_HEADING_VALID = 1U << 3U;
     static constexpr uint32_t FLAG_TARGET_VERTICAL_SPEED_VALID = 1U << 4U;
     static constexpr uint32_t FLAG_TARGET_AIRSPEED_VALID = 1U << 5U;
+    static constexpr uint32_t FLAG_MODE_STATUS_VALID = 1U << 6U;
 
     struct Config {
         std::size_t queue_capacity = 8U;
