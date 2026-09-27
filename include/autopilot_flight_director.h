@@ -11,6 +11,7 @@
 #include "mode_engagement_interlock.h"
 #include "flight_phase_state_machine.h"
 #include "aural_alert_system.h"
+#include "mode_status_integrity_validator.h"
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -1214,6 +1215,16 @@ public:
      */
     AutopilotState getCurrentState() const;
 
+    ModeStatusIntegrityValidator* getModeStatusIntegrityValidator();
+
+    const ModeStatusIntegrityValidator* getModeStatusIntegrityValidator() const;
+
+    bool isModeStatusIntegrityHealthy() const;
+
+    ModeStatusMessage getLastModeStatusMessage() const;
+
+    StatusCode getLastModeStatusIntegrityStatus() const;
+
     /**
      * @brief Generate autopilot control commands with graceful override handling
      *
@@ -2103,6 +2114,18 @@ private:
     StatusCode rejectHandoverTransitionUnlocked(AutopilotMode rejected_mode,
                                                 AutopilotMode fallback_mode);
 
+    StatusCode validateModeStatusIntegrity(
+        AutopilotMode active_vertical_mode,
+        AutopilotMode active_lateral_mode,
+        AutopilotMode armed_vertical_mode,
+        AutopilotMode armed_lateral_mode,
+        bool autopilot_engaged,
+        bool flight_director_active,
+        FlightPhase current_flight_phase,
+        bool autothrottle_engaged,
+        bool mode_transition_in_progress,
+        ModeStatusMessage& message);
+
     void logSensorValidationFailure(
         const AFDMSensorInputValidator::ValidationResult& result,
         AutopilotMode active_mode);
@@ -2520,6 +2543,11 @@ private:
     // Last sensor validation result for quick access
     AFDMSensorInputValidator::ValidationResult last_sensor_validation_;
     bool sensor_validation_failure_logged_{false};
+
+    std::unique_ptr<ModeStatusIntegrityValidator> mode_status_integrity_validator_;
+    ModeStatusMessage last_mode_status_message_;
+    StatusCode last_mode_status_integrity_status_{StatusCode::ERROR_NOT_INITIALIZED};
+    std::atomic<uint64_t> mode_status_integrity_failure_count_{0};
 
     // Certification Test Manager
     std::unique_ptr<CertificationTestModeManager> certification_test_manager_;

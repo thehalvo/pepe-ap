@@ -223,5 +223,44 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
     ASSERT_EQ(interface->shutdown(), StatusCode::OK);
 }
 
+TEST_F(AFDMFCCCommandInterfaceTest, AFDValidatesModeStatusBeforePublication) {
+    auto interface = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(interface->initialize(), StatusCode::OK);
+
+    AutopilotFlightDirector afd(AircraftConfiguration{});
+    afd.setFCCCommandInterface(interface);
+
+    const ModeStatusIntegrityValidator* validator =
+        afd.getModeStatusIntegrityValidator();
+    ASSERT_NE(validator, nullptr);
+    ASSERT_TRUE(validator->isInitialized());
+
+    AutopilotState state;
+    state.engaged = true;
+    state.fd_active = true;
+    state.current_flight_phase = FlightPhase::CRUISE;
+
+    ASSERT_EQ(afd.publishCommandToFCC(
+                  createCommands(), AutopilotMode::ALTITUDE_HOLD, state),
+              StatusCode::OK);
+
+    const auto& statistics = validator->getStatistics();
+    EXPECT_EQ(statistics.messages_transmitted.load(), 1U);
+    EXPECT_EQ(statistics.messages_received.load(), 1U);
+    EXPECT_EQ(statistics.messages_validated.load(), 1U);
+
+    const ModeStatusMessage status = afd.getLastModeStatusMessage();
+    EXPECT_TRUE(status.integrity_valid);
+    EXPECT_EQ(status.active_vertical_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(afd.getLastModeStatusIntegrityStatus(), StatusCode::OK);
+    EXPECT_TRUE(afd.isModeStatusIntegrityHealthy());
+
+    AFDMFCCCommandMessage message;
+    ASSERT_EQ(interface->receive(message), StatusCode::OK);
+    EXPECT_NE(message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID, 0U);
+
+    ASSERT_EQ(interface->shutdown(), StatusCode::OK);
+}
+
 } // namespace test
 } // namespace ap

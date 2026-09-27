@@ -301,6 +301,23 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
         std::cerr << "WARNING: Failed to initialize sensor input validator" << std::endl;
     }
 
+    mode_status_integrity_validator_ = createModeStatusIntegrityValidator();
+    if (!mode_status_integrity_validator_ ||
+        mode_status_integrity_validator_->initialize(
+            mode_status_integrity_utils::getDALBConfiguration()) != StatusCode::OK) {
+        std::cerr << "WARNING: Failed to initialize mode status integrity validator" << std::endl;
+    } else if (mode_status_integrity_validator_->performBuiltInTest() != StatusCode::OK) {
+        std::cerr << "WARNING: Mode status integrity validator self test failed" << std::endl;
+        mode_status_integrity_validator_->shutdown();
+    } else {
+        mode_status_integrity_validator_->resetStatistics();
+        mode_status_integrity_validator_->clearViolationHistory();
+        mode_status_integrity_validator_->registerViolationCallback(
+            [this](const ModeStatusIntegrityViolation&) {
+                mode_status_integrity_failure_count_.fetch_add(1U);
+            });
+    }
+
     // Initialize aural alert system
     aural_alert_system_ = createAuralAlertSystem();
     std::shared_ptr<WarningSystem> warning_system; // Will be set during system initialization
@@ -3645,6 +3662,48 @@ bool AutopilotFlightDirector::isFCCCommandInterfaceConnected() const {
     return fcc_command_interface_ != nullptr;
 }
 
+StatusCode AutopilotFlightDirector::validateModeStatusIntegrity(
+    AutopilotMode active_vertical_mode,
+    AutopilotMode active_lateral_mode,
+    AutopilotMode armed_vertical_mode,
+    AutopilotMode armed_lateral_mode,
+    bool autopilot_engaged,
+    bool flight_director_active,
+    FlightPhase current_flight_phase,
+    bool autothrottle_engaged,
+    bool mode_transition_in_progress,
+    ModeStatusMessage& message) {
+    StatusCode result = StatusCode::ERROR_NOT_INITIALIZED;
+
+    if (mode_status_integrity_validator_ &&
+        mode_status_integrity_validator_->isInitialized()) {
+        message = mode_status_integrity_validator_->createModeStatusMessage(
+            active_vertical_mode,
+            active_lateral_mode,
+            armed_vertical_mode,
+            armed_lateral_mode,
+            autopilot_engaged,
+            flight_director_active,
+            current_flight_phase,
+            ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR,
+            autothrottle_engaged,
+            mode_transition_in_progress);
+        result = mode_status_integrity_validator_->validateReceivedMessage(message);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_mode_status_message_ = message;
+        last_mode_status_integrity_status_ = result;
+        timing_metrics_["mode_status_integrity_validations"] += 1.0;
+        if (result != StatusCode::OK) {
+            timing_metrics_["mode_status_integrity_failures"] += 1.0;
+        }
+    }
+
+    return result;
+}
+
 StatusCode AutopilotFlightDirector::publishCommandToFCC(
     const ControlCommands& commands,
     AutopilotMode active_mode) {
@@ -3701,8 +3760,28 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
     context.current_flight_phase = state.current_flight_phase;
     context.autothrottle_engaged = state.at_active;
     context.mode_transition_in_progress = state.mode_transition_in_progress;
-    context.mode_status_valid = true;
-    return command_interface->publish(commands, active_mode, context);
+
+    ModeStatusMessage mode_status_message;
+    const StatusCode mode_status_result = validateModeStatusIntegrity(
+        context.active_vertical_mode,
+        context.active_lateral_mode,
+        context.armed_vertical_mode,
+        context.armed_lateral_mode,
+        context.autopilot_engaged,
+        context.flight_director_active,
+        context.current_flight_phase,
+        context.autothrottle_engaged,
+        context.mode_transition_in_progress,
+        mode_status_message);
+    context.mode_status_valid = mode_status_result == StatusCode::OK;
+
+    const StatusCode publish_result = command_interface->publish(
+        commands, active_mode, context);
+    if (publish_result != StatusCode::OK) {
+        return publish_result;
+    }
+
+    return mode_status_result;
 }
 
 StatusCode AutopilotFlightDirector::configureOverrideHandling(
@@ -5895,6 +5974,34 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     }
 
     return state;
+}
+
+ModeStatusIntegrityValidator* AutopilotFlightDirector::getModeStatusIntegrityValidator() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return mode_status_integrity_validator_.get();
+}
+
+const ModeStatusIntegrityValidator*
+AutopilotFlightDirector::getModeStatusIntegrityValidator() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return mode_status_integrity_validator_.get();
+}
+
+bool AutopilotFlightDirector::isModeStatusIntegrityHealthy() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return mode_status_integrity_validator_ &&
+           mode_status_integrity_validator_->isIntegrityHealthy() &&
+           last_mode_status_integrity_status_ == StatusCode::OK;
+}
+
+ModeStatusMessage AutopilotFlightDirector::getLastModeStatusMessage() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_mode_status_message_;
+}
+
+StatusCode AutopilotFlightDirector::getLastModeStatusIntegrityStatus() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_mode_status_integrity_status_;
 }
 
 bool AutopilotFlightDirector::isSystemHealthy() const {
