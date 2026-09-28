@@ -4,6 +4,7 @@
 #include <iostream>
 #include <sstream>
 #include <iomanip>
+#include <utility>
 
 namespace ap {
 
@@ -73,6 +74,7 @@ StatusCode ModeAnnunciationManager::initialize() {
         
         ModeAnnunciation annunciation;
         annunciation.mode = mode;
+        annunciation.previous_mode = AutopilotMode::NONE;
         annunciation.active = false;
         annunciation.armed = false;
         annunciation.type = config.type;
@@ -95,6 +97,7 @@ StatusCode ModeAnnunciationManager::initialize() {
     // Clear any previous timing violations
     timing_violations_.clear();
     sequence_counter_ = 0;
+    last_mode_event_ = AutopilotMode::NONE;
     
     return StatusCode::OK;
 }
@@ -124,6 +127,7 @@ StatusCode ModeAnnunciationManager::requestModeAnnunciation(AutopilotMode mode, 
     
     if (state_changed) {
         // Update state
+        annunciation.previous_mode = last_mode_event_;
         annunciation.active = active;
         annunciation.armed = armed;
         annunciation.priority = priority;
@@ -170,9 +174,27 @@ StatusCode ModeAnnunciationManager::requestModeAnnunciation(AutopilotMode mode, 
         
         // Update timing metrics
         timing_metrics_["total_annunciations"] += 1.0;
+        last_mode_event_ = mode;
     }
     
     return StatusCode::OK;
+}
+
+int ModeAnnunciationManager::registerDisplayUpdateCallback(
+    DisplayUpdateCallback callback) {
+    if (!callback) {
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int callback_id = next_display_update_callback_id_++;
+    display_update_callbacks_[callback_id] = std::move(callback);
+    return callback_id;
+}
+
+bool ModeAnnunciationManager::unregisterDisplayUpdateCallback(int callback_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return display_update_callbacks_.erase(callback_id) > 0;
 }
 
 ModeAnnunciation ModeAnnunciationManager::getModeAnnunciation(AutopilotMode mode) const {
@@ -763,6 +785,16 @@ StatusCode ModeAnnunciationManager::updateDisplay(ModeAnnunciation& annunciation
             
         default:
             display_result = StatusCode::ERROR_NOT_SUPPORTED;
+    }
+
+    if (display_result == StatusCode::OK) {
+        for (const auto& callback_entry : display_update_callbacks_) {
+            const StatusCode callback_result = callback_entry.second(
+                annunciation, config);
+            if (callback_result != StatusCode::OK) {
+                display_result = callback_result;
+            }
+        }
     }
 
     // Record display completion in timing validator for explicit 0.5s validation

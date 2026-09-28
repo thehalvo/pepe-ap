@@ -88,7 +88,10 @@ StatusCode CockpitDisplayRenderer::shutdown() {
         active_warnings_.clear();
     }
 
-    display_driver_.reset();
+    {
+        std::lock_guard<std::mutex> lock(display_driver_mutex_);
+        display_driver_.reset();
+    }
     render_callback_.reset();
 
     initialized_ = false;
@@ -121,6 +124,7 @@ StatusCode CockpitDisplayRenderer::stop() {
 
 void CockpitDisplayRenderer::setDisplayDriver(
     std::shared_ptr<ARINC664DisplayDriver> driver) {
+    std::lock_guard<std::mutex> lock(display_driver_mutex_);
     display_driver_ = std::move(driver);
 }
 
@@ -132,6 +136,21 @@ StatusCode CockpitDisplayRenderer::renderPFDFrame(
     }
 
     auto frame_start = std::chrono::steady_clock::now();
+
+    std::shared_ptr<ARINC664DisplayDriver> display_driver;
+    {
+        std::lock_guard<std::mutex> lock(display_driver_mutex_);
+        display_driver = display_driver_;
+    }
+    if (display_driver) {
+        if (!display_driver->isRunning()) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+        const StatusCode transport_result = display_driver->transmitPFDData(pfd_data);
+        if (transport_result != StatusCode::SUCCESS) {
+            return transport_result;
+        }
+    }
 
     // Update flash states for annunciations
     updateFlashStates();
@@ -201,6 +220,21 @@ StatusCode CockpitDisplayRenderer::renderNDFrame(
 
     auto frame_start = std::chrono::steady_clock::now();
 
+    std::shared_ptr<ARINC664DisplayDriver> display_driver;
+    {
+        std::lock_guard<std::mutex> lock(display_driver_mutex_);
+        display_driver = display_driver_;
+    }
+    if (display_driver) {
+        if (!display_driver->isRunning()) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+        const StatusCode transport_result = display_driver->transmitNDData(nd_data);
+        if (transport_result != StatusCode::SUCCESS) {
+            return transport_result;
+        }
+    }
+
     // Notify callback
     if (render_callback_) {
         render_callback_->onDisplayUpdate(DisplayType::NAVIGATION_DISPLAY,
@@ -227,7 +261,8 @@ StatusCode CockpitDisplayRenderer::displayModeAnnunciation(
     AutopilotMode mode,
     AnnunciationRegion region,
     const std::string& text,
-    bool flashing) {
+    bool flashing,
+    bool active) {
 
     if (!running_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -235,11 +270,37 @@ StatusCode CockpitDisplayRenderer::displayModeAnnunciation(
 
     auto request_time = std::chrono::steady_clock::now();
 
+    AutopilotMode previous_mode = AutopilotMode::NONE;
+    {
+        std::lock_guard<std::mutex> lock(annunciation_mutex_);
+        previous_mode = last_annunciated_mode_;
+    }
+
+    std::shared_ptr<ARINC664DisplayDriver> display_driver;
+    {
+        std::lock_guard<std::mutex> lock(display_driver_mutex_);
+        display_driver = display_driver_;
+    }
+    if (display_driver) {
+        if (!display_driver->isRunning()) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+        const StatusCode transport_result = display_driver->transmitModeAnnunciation(
+            mode,
+            previous_mode,
+            active ? 0U : 2U,
+            text,
+            false);
+        if (transport_result != StatusCode::SUCCESS) {
+            return transport_result;
+        }
+    }
+
     ModeAnnunciationDisplay annunciation{};
     annunciation.mode = mode;
     annunciation.region = region;
     annunciation.text = text;
-    annunciation.color = calculateAnnunciationColor(mode, true);
+    annunciation.color = calculateAnnunciationColor(mode, active);
     annunciation.flashing = flashing;
     annunciation.boxed = false;
     annunciation.flash_rate_ms = FLASH_RATE_MS;
@@ -258,6 +319,7 @@ StatusCode CockpitDisplayRenderer::displayModeAnnunciation(
 
         // Add new annunciation
         active_annunciations_.push_back(annunciation);
+        last_annunciated_mode_ = mode;
     }
 
     // Record timing for PR-AFDM-03 compliance
@@ -294,13 +356,45 @@ StatusCode CockpitDisplayRenderer::removeModeAnnunciation(AutopilotMode mode) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(annunciation_mutex_);
+        const auto it = std::find_if(active_annunciations_.begin(),
+                                     active_annunciations_.end(),
+            [mode](const ModeAnnunciationDisplay& a) { return a.mode == mode; });
+        if (it == active_annunciations_.end()) {
+            return StatusCode::NOT_FOUND;
+        }
+    }
+
+    std::shared_ptr<ARINC664DisplayDriver> display_driver;
+    {
+        std::lock_guard<std::mutex> lock(display_driver_mutex_);
+        display_driver = display_driver_;
+    }
+    if (display_driver) {
+        if (!display_driver->isRunning()) {
+            return StatusCode::ERROR_NOT_INITIALIZED;
+        }
+        const StatusCode transport_result = display_driver->transmitModeAnnunciation(
+            mode,
+            mode,
+            1U,
+            "",
+            false);
+        if (transport_result != StatusCode::SUCCESS) {
+            return transport_result;
+        }
+    }
+
     std::lock_guard<std::mutex> lock(annunciation_mutex_);
-
-    auto it = std::find_if(active_annunciations_.begin(), active_annunciations_.end(),
+    const auto it = std::find_if(active_annunciations_.begin(),
+                                 active_annunciations_.end(),
         [mode](const ModeAnnunciationDisplay& a) { return a.mode == mode; });
-
     if (it != active_annunciations_.end()) {
         active_annunciations_.erase(it);
+        if (last_annunciated_mode_ == mode) {
+            last_annunciated_mode_ = AutopilotMode::NONE;
+        }
         return StatusCode::SUCCESS;
     }
 

@@ -437,12 +437,14 @@ int main(int argc, char** argv) {
         nullptr,
         nullptr,
         warning_system.get());
-    if (!cockpit_display.connectMCPInputDriver(cockpit_display_driver) ||
+    if (!cockpit_display.connectDisplayOutput(cockpit_display_driver) ||
+        !cockpit_display.connectMCPInputDriver(cockpit_display_driver) ||
         cockpit_display_driver->start() != StatusCode::SUCCESS) {
         std::cerr << "Failed to activate MCP input path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL,
                      "Failed to activate MCP input path");
         cockpit_display_driver->stop();
+        cockpit_display.disconnectDisplayOutput();
         cockpit_display.disconnectMCPInputDriver();
         cockpit_display_driver->shutdown();
         return 1;
@@ -720,6 +722,7 @@ int main(int argc, char** argv) {
     // Stop the FCC
     fcc->stop();
     cockpit_display_driver->stop();
+    cockpit_display.disconnectDisplayOutput();
     cockpit_display.disconnectMCPInputDriver();
     cockpit_display_status_interface->stop();
     cockpit_display_status_interface->shutdown();

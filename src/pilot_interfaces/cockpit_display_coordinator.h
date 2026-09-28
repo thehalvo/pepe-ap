@@ -14,6 +14,7 @@
 
 namespace ap {
 class ARINC664DisplayDriver;
+class CockpitDisplayRenderer;
 struct ModeSelectRequestPayload;
 }
 
@@ -61,6 +62,13 @@ public:
     bool connectMCPInputDriver(
         std::shared_ptr<ap::ARINC664DisplayDriver> driver);
     void disconnectMCPInputDriver();
+
+    bool connectDisplayOutput(
+        std::shared_ptr<ap::ARINC664DisplayDriver> driver);
+    void disconnectDisplayOutput();
+
+    bool connectDisplayRenderer(ap::CockpitDisplayRenderer* renderer);
+    void disconnectDisplayRenderer();
     
     // Get display components
     ModeControlPanel* getMCP() { return mcp_.get(); }
@@ -116,6 +124,11 @@ private:
     std::unique_ptr<NavigationDisplay> nd_;
     std::shared_ptr<ap::ARINC664DisplayDriver> mcp_input_driver_;
     int mcp_input_callback_id_{0};
+    std::shared_ptr<ap::ARINC664DisplayDriver> display_output_driver_;
+    ap::CockpitDisplayRenderer* display_renderer_{nullptr};
+    int annunciation_callback_id_{0};
+    AutopilotMode last_annunciation_mode_{AutopilotMode::NONE};
+    mutable std::mutex display_output_mutex_;
     
     // System references
     AutopilotFlightDirector* afd_{nullptr};
@@ -147,6 +160,10 @@ private:
     
     // Internal coordination methods
     void coordinateModeChanges();
+    ap::StatusCode onModeAnnunciation(
+        const ap::ModeAnnunciation& annunciation,
+        const ap::ModeAnnunciationConfig& config);
+    void publishDisplayFrames();
     void coordinateWarnings();
     void coordinateAuralAlerts();
     void updateAlertDisplay();

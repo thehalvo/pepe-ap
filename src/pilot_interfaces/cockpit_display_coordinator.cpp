@@ -1,5 +1,6 @@
 #include "cockpit_display_coordinator.h"
 #include "arinc664_display_driver.h"
+#include "cockpit_display_renderer.h"
 #include <chrono>
 #include <algorithm>
 #include <iostream>
@@ -21,7 +22,15 @@ CockpitDisplayCoordinator::CockpitDisplayCoordinator()
 }
 
 CockpitDisplayCoordinator::~CockpitDisplayCoordinator() {
+    if (afd_ && annunciation_callback_id_ > 0) {
+        afd_->getAnnunciationManager().unregisterDisplayUpdateCallback(
+            annunciation_callback_id_);
+        annunciation_callback_id_ = 0;
+    }
+
     disconnectMCPInputDriver();
+    disconnectDisplayRenderer();
+    disconnectDisplayOutput();
 }
 
 void CockpitDisplayCoordinator::initialize(
@@ -34,8 +43,15 @@ void CockpitDisplayCoordinator::initialize(
     WeatherRadarInterface* weather_radar,
     WarningSystem* warning_system) {
 
+    if (afd_ != afd && afd_ && annunciation_callback_id_ > 0) {
+        afd_->getAnnunciationManager().unregisterDisplayUpdateCallback(
+            annunciation_callback_id_);
+        annunciation_callback_id_ = 0;
+    }
+
     afd_ = afd;
     warning_system_ = warning_system;
+    aural_system_ = nullptr;
 
     // Initialize MCP
     if (afd) {
@@ -64,13 +80,22 @@ void CockpitDisplayCoordinator::initialize(
         mcp_->registerStateChangeCallback(
             [this](const MCPState& state) { onMCPStateChange(state); }
         );
+
+        if (annunciation_callback_id_ == 0) {
+            annunciation_callback_id_ =
+                afd->getAnnunciationManager().registerDisplayUpdateCallback(
+                    [this](const ap::ModeAnnunciation& annunciation,
+                           const ap::ModeAnnunciationConfig& config) {
+                        return onModeAnnunciation(annunciation, config);
+                    });
+        }
     }
 
     // Initialize PFD
     pfd_->initialize(afd, sensors, fep, warning_system);
 
     // Initialize ND
-    nd_->initialize(fms, nav_db, tcas, weather_radar);
+    nd_->initialize(fms, nav_db, tcas, weather_radar, afd);
 
     // Get aural system reference
     if (afd) {
@@ -109,6 +134,48 @@ void CockpitDisplayCoordinator::disconnectMCPInputDriver() {
     }
     mcp_input_driver_.reset();
     mcp_input_callback_id_ = 0;
+}
+
+bool CockpitDisplayCoordinator::connectDisplayOutput(
+    std::shared_ptr<ap::ARINC664DisplayDriver> driver) {
+    if (!driver || !driver->isInitialized()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(display_output_mutex_);
+    display_output_driver_ = std::move(driver);
+    if (display_renderer_) {
+        display_renderer_->setDisplayDriver(display_output_driver_);
+    }
+    return true;
+}
+
+void CockpitDisplayCoordinator::disconnectDisplayOutput() {
+    std::lock_guard<std::mutex> lock(display_output_mutex_);
+    display_output_driver_.reset();
+    if (display_renderer_) {
+        display_renderer_->setDisplayDriver(nullptr);
+    }
+}
+
+bool CockpitDisplayCoordinator::connectDisplayRenderer(
+    ap::CockpitDisplayRenderer* renderer) {
+    if (!renderer || !renderer->isInitialized()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(display_output_mutex_);
+    display_renderer_ = renderer;
+    renderer->setDisplayDriver(display_output_driver_);
+    return true;
+}
+
+void CockpitDisplayCoordinator::disconnectDisplayRenderer() {
+    std::lock_guard<std::mutex> lock(display_output_mutex_);
+    if (display_renderer_) {
+        display_renderer_->setDisplayDriver(nullptr);
+    }
+    display_renderer_ = nullptr;
 }
 
 void CockpitDisplayCoordinator::receiveMCPModeSelectRequest(
@@ -203,6 +270,8 @@ void CockpitDisplayCoordinator::update(double dt) {
     processWarningSystemAlerts();
     processFEPAlerts();
     processTCASAlerts();
+
+    publishDisplayFrames();
 
     // Sync displays
     syncMCPWithAutopilot();
@@ -440,6 +509,100 @@ void CockpitDisplayCoordinator::coordinateModeChanges() {
             queueAuralAlert(mode_callout, 0.8f, false);
         }
         last_mode = ap_state.current_mode;
+    }
+}
+
+ap::StatusCode CockpitDisplayCoordinator::onModeAnnunciation(
+    const ap::ModeAnnunciation& annunciation,
+    const ap::ModeAnnunciationConfig& config) {
+    std::shared_ptr<ap::ARINC664DisplayDriver> driver;
+    ap::CockpitDisplayRenderer* renderer = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(display_output_mutex_);
+        driver = display_output_driver_;
+        renderer = display_renderer_;
+    }
+
+    const bool has_running_renderer = renderer && renderer->isRunning();
+    const bool has_running_driver = driver && driver->isRunning();
+    if (!has_running_renderer && !has_running_driver) {
+        return ap::StatusCode::OK;
+    }
+
+    ap::StatusCode result = ap::StatusCode::OK;
+    if (has_running_renderer) {
+        const ap::AnnunciationRegion region = annunciation.active
+            ? ap::AnnunciationRegion::TOP_CENTER
+            : ap::AnnunciationRegion::TOP_LEFT;
+        const bool flashing = static_cast<int>(annunciation.priority) <=
+                              static_cast<int>(ap::AnnunciationPriority::WARNING);
+        if (annunciation.active || annunciation.armed) {
+            result = renderer->displayModeAnnunciation(
+                annunciation.mode, region, config.display_text, flashing,
+                annunciation.active);
+        } else {
+            const ap::StatusCode remove_result =
+                renderer->removeModeAnnunciation(annunciation.mode);
+            if (remove_result != ap::StatusCode::SUCCESS &&
+                remove_result != ap::StatusCode::NOT_FOUND) {
+                result = remove_result;
+            }
+        }
+    } else if (has_running_driver) {
+        uint8_t transition_type = 1;
+        if (annunciation.active) {
+            transition_type = 0;
+        } else if (annunciation.armed) {
+            transition_type = 2;
+        }
+        result = driver->transmitModeAnnunciation(
+            annunciation.mode,
+            annunciation.previous_mode,
+            transition_type,
+            config.display_text,
+            config.requires_pilot_acknowledgment);
+    }
+
+    if (result == ap::StatusCode::SUCCESS || result == ap::StatusCode::OK) {
+        last_annunciation_mode_ = annunciation.active || annunciation.armed
+            ? annunciation.mode
+            : ap::AutopilotMode::NONE;
+    }
+    return result;
+}
+
+void CockpitDisplayCoordinator::publishDisplayFrames() {
+    std::shared_ptr<ap::ARINC664DisplayDriver> driver;
+    ap::CockpitDisplayRenderer* renderer = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(display_output_mutex_);
+        driver = display_output_driver_;
+        renderer = display_renderer_;
+    }
+
+    if (renderer && renderer->isRunning()) {
+        const ap::StatusCode pfd_result = renderer->renderPFDFrame(
+            pfd_->getDisplayData());
+        const ap::StatusCode nd_result = renderer->renderNDFrame(
+            nd_->getDisplayData());
+        if (pfd_result != ap::StatusCode::SUCCESS ||
+            nd_result != ap::StatusCode::SUCCESS) {
+            std::cerr << "Cockpit display renderer update failed" << std::endl;
+        }
+        return;
+    }
+
+    if (!driver || !driver->isRunning()) {
+        return;
+    }
+
+    const ap::StatusCode pfd_result = driver->transmitPFDData(
+        pfd_->getDisplayData());
+    const ap::StatusCode nd_result = driver->transmitNDData(
+        nd_->getDisplayData());
+    if (pfd_result != ap::StatusCode::SUCCESS ||
+        nd_result != ap::StatusCode::SUCCESS) {
+        std::cerr << "Cockpit display data transmission failed" << std::endl;
     }
 }
 

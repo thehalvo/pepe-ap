@@ -257,7 +257,8 @@ public:
     StatusCode displayModeAnnunciation(AutopilotMode mode,
                                        AnnunciationRegion region,
                                        const std::string& text,
-                                       bool flashing);
+                                       bool flashing,
+                                       bool active = true);
 
     /**
      * @brief Remove mode annunciation from display
@@ -468,6 +469,7 @@ private:
     std::atomic<bool> running_{false};
 
     // Display driver
+    mutable std::mutex display_driver_mutex_;
     std::shared_ptr<ARINC664DisplayDriver> display_driver_;
 
     // Render callback
@@ -485,6 +487,7 @@ private:
     std::vector<ModeAnnunciationDisplay> active_annunciations_;
     AutopilotMode current_lateral_mode_ = AutopilotMode::NONE;
     AutopilotMode current_vertical_mode_ = AutopilotMode::NONE;
+    AutopilotMode last_annunciated_mode_ = AutopilotMode::NONE;
 
     // Active warnings
     mutable std::mutex warning_mutex_;

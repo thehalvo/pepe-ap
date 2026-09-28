@@ -1,4 +1,5 @@
 #include "navigation_display.h"
+#include "autopilot_flight_director.h"
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -80,11 +81,19 @@ NavigationDisplay::NavigationDisplay() {
 void NavigationDisplay::initialize(FMSInterface* fms,
                                  NavigationDatabaseManager* nav_db,
                                  TCASInterface* tcas,
-                                 WeatherRadarInterface* weather_radar) {
+                                 WeatherRadarInterface* weather_radar,
+                                 ap::AutopilotFlightDirector* afd) {
     fms_ = fms;
     nav_db_ = nav_db;
     tcas_ = tcas;
     weather_radar_ = weather_radar;
+    afd_ = afd;
+}
+
+void NavigationDisplay::setAutopilotFlightDirector(
+    ap::AutopilotFlightDirector* afd) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    afd_ = afd;
 }
 
 void NavigationDisplay::setConfiguration(const NDConfiguration& config) {
@@ -146,9 +155,51 @@ void NavigationDisplay::update(double dt) {
         updateWeatherData();
         updateRateMonitor(weather_rate_monitor_);
     }
+
+    updateAutopilotData();
     
     // Update timestamp
     display_data_.status.timestamp_ms = getCurrentTimeMs();
+}
+
+std::vector<std::string> NavigationDisplay::getActiveModeAnnunciations() const {
+    std::vector<std::string> annunciations;
+
+    if (display_data_.autopilot.autopilot_engaged) {
+        annunciations.push_back("AP");
+    }
+
+    if (display_data_.autopilot.flight_director_on) {
+        annunciations.push_back("FD");
+    }
+
+    const std::string lateral = formatMode(display_data_.autopilot.lateral_mode);
+    if (!lateral.empty()) {
+        annunciations.push_back(lateral);
+    }
+
+    const std::string vertical = formatMode(display_data_.autopilot.vertical_mode);
+    if (!vertical.empty()) {
+        annunciations.push_back(vertical);
+    }
+
+    return annunciations;
+}
+
+std::vector<std::string> NavigationDisplay::getArmedModeAnnunciations() const {
+    std::vector<std::string> annunciations;
+
+    const std::string lateral = formatMode(display_data_.autopilot.armed_lateral_mode);
+    if (!lateral.empty()) {
+        annunciations.push_back(lateral + " ARM");
+    }
+
+    const std::string vertical = formatMode(display_data_.autopilot.armed_vertical_mode);
+    if (!vertical.empty()) {
+        annunciations.push_back(vertical + " ARM");
+    }
+
+    return annunciations;
 }
 
 void NavigationDisplay::latLonToDisplay(double lat, double lon, float& x, float& y) const {
@@ -284,6 +335,39 @@ bool NavigationDisplay::isUpdateRateCompliant() const {
     return map_rate_monitor_.current_rate_hz >= map_tolerance &&
            traffic_rate_monitor_.current_rate_hz >= traffic_tolerance &&
            weather_rate_monitor_.current_rate_hz >= weather_tolerance;
+}
+
+void NavigationDisplay::updateAutopilotData() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (!afd_) {
+        display_data_.autopilot = {};
+        return;
+    }
+
+    const ap::AutopilotState state = afd_->getCurrentState();
+    display_data_.autopilot.autopilot_engaged = state.engaged;
+    display_data_.autopilot.flight_director_on = state.flight_director_on;
+    display_data_.autopilot.lateral_mode = state.lateral_mode;
+    display_data_.autopilot.vertical_mode = state.vertical_mode;
+    display_data_.autopilot.armed_lateral_mode = state.armed_lateral_mode;
+    display_data_.autopilot.armed_vertical_mode = state.armed_vertical_mode;
+}
+
+std::string NavigationDisplay::formatMode(AutopilotMode mode) const {
+    switch (mode) {
+        case AutopilotMode::ALTITUDE_HOLD: return "ALT";
+        case AutopilotMode::HEADING_HOLD: return "HDG";
+        case AutopilotMode::APPROACH: return "APP";
+        case AutopilotMode::GO_AROUND: return "GA";
+        case AutopilotMode::CLIMB: return "CLB";
+        case AutopilotMode::DESCENT: return "DES";
+        case AutopilotMode::NAVIGATION: return "NAV";
+        case AutopilotMode::VERTICAL_SPEED: return "VS";
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE: return "FLC";
+        case AutopilotMode::VNAV: return "VNAV";
+        case AutopilotMode::LNAV: return "LNAV";
+        default: return "";
+    }
 }
 
 float NavigationDisplay::getRangeInNM(NDRange range) {

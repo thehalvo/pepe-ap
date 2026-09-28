@@ -490,6 +490,7 @@ struct ModeAnnunciationConfig {
  */
 struct ModeAnnunciation {
     AutopilotMode mode;
+    AutopilotMode previous_mode = AutopilotMode::NONE;
     bool active;
     bool armed;
     AnnunciationType type;
@@ -2664,6 +2665,9 @@ private:
  */
 class ModeAnnunciationManager {
 public:
+    using DisplayUpdateCallback = std::function<StatusCode(
+        const ModeAnnunciation&, const ModeAnnunciationConfig&)>;
+
     /**
      * @brief Constructor
      */
@@ -2692,6 +2696,9 @@ public:
      */
     StatusCode requestModeAnnunciation(AutopilotMode mode, bool active, bool armed, 
                                      AnnunciationPriority priority = AnnunciationPriority::STATUS);
+
+    int registerDisplayUpdateCallback(DisplayUpdateCallback callback);
+    bool unregisterDisplayUpdateCallback(int callback_id);
     
     /**
      * @brief Get current annunciation status for a mode
@@ -2827,6 +2834,10 @@ private:
     std::map<std::string, double> timing_metrics_;
     std::vector<std::string> timing_violations_;
     uint32_t sequence_counter_;
+    AutopilotMode last_mode_event_{AutopilotMode::NONE};
+
+    std::map<int, DisplayUpdateCallback> display_update_callbacks_;
+    int next_display_update_callback_id_{1};
 
     // Explicit timing validator for DO-178C Section 2.2 compliance
     std::unique_ptr<class ModeAnnunciationTimingValidator> timing_validator_;

@@ -1,6 +1,7 @@
 #ifndef NAVIGATION_DISPLAY_H
 #define NAVIGATION_DISPLAY_H
 
+#include "ap_types.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
 #include "tcas_interface.h"
@@ -9,11 +10,18 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <map>
+#include <atomic>
 #include <mutex>
+
+namespace ap {
+class AutopilotFlightDirector;
+}
 
 namespace pilot_interfaces {
 
 using ap::FMSInterface;
+using ap::AutopilotMode;
 using ap::NavigationDatabaseManager;
 using ap::TCASInterface;
 using ap::TrafficAdvisoryType;
@@ -195,6 +203,15 @@ struct NDDisplayData {
         bool terrain_caution;
         float highest_terrain;  // feet within display range
     } terrain;
+
+    struct {
+        bool autopilot_engaged;
+        bool flight_director_on;
+        AutopilotMode lateral_mode;
+        AutopilotMode vertical_mode;
+        AutopilotMode armed_lateral_mode;
+        AutopilotMode armed_vertical_mode;
+    } autopilot;
     
     // Display metrics
     struct {
@@ -223,7 +240,10 @@ public:
     void initialize(FMSInterface* fms,
                    NavigationDatabaseManager* nav_db,
                    TCASInterface* tcas,
-                   WeatherRadarInterface* weather_radar);
+                   WeatherRadarInterface* weather_radar,
+                   ap::AutopilotFlightDirector* afd = nullptr);
+
+    void setAutopilotFlightDirector(ap::AutopilotFlightDirector* afd);
     
     // Configuration
     void setConfiguration(const NDConfiguration& config);
@@ -243,6 +263,9 @@ public:
     
     // Get current display data
     const NDDisplayData& getDisplayData() const { return display_data_; }
+
+    std::vector<std::string> getActiveModeAnnunciations() const;
+    std::vector<std::string> getArmedModeAnnunciations() const;
     
     // Coordinate transformations
     void latLonToDisplay(double lat, double lon, float& x, float& y) const;
@@ -278,6 +301,7 @@ private:
     NavigationDatabaseManager* nav_db_{nullptr};
     TCASInterface* tcas_{nullptr};
     WeatherRadarInterface* weather_radar_{nullptr};
+    ap::AutopilotFlightDirector* afd_{nullptr};
     
     // Configuration
     NDConfiguration config_;
@@ -317,11 +341,13 @@ private:
     void updateNavigationAids();
     void updateTerrainData();
     void updateDisplayMetrics();
+    void updateAutopilotData();
     
     // Data processing
     void processWaypoints(std::vector<Waypoint>& waypoints);
     void filterNavigationAids();
     void calculateRelativePositions();
+    std::string formatMode(AutopilotMode mode) const;
     
     // Coordinate calculations
     float calculateBearing(double lat1, double lon1, double lat2, double lon2) const;
