@@ -2,8 +2,12 @@
 #include "aural_alert_audio_interface.h"
 #include "audio_device_manager.h"
 #include "voice_synthesis_engine.h"
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <string>
 
 /**
  * @file aural_alert_audio_integration.cpp
@@ -34,10 +38,14 @@ public:
      * @brief Initialize audio hardware subsystem
      */
     static StatusCode initializeAudioHardware() {
+        std::lock_guard<std::mutex> lock(playback_mutex_);
         std::cout << "[AURAL ALERT AUDIO] Initializing audio hardware..." << std::endl;
 
-        // Initialize audio device manager with redundancy
-        auto status = initializeAudioDeviceManager(true);
+        const char* backend = std::getenv("AP_AUDIO_BACKEND");
+        const bool use_simulator = backend != nullptr &&
+                                    std::string(backend) == "simulator";
+
+        auto status = initializeAudioDeviceManager(true, use_simulator);
         if (status != StatusCode::OK) {
             std::cerr << "[AURAL ALERT AUDIO] Failed to initialize audio device manager" << std::endl;
             return status;
@@ -65,9 +73,10 @@ public:
      * @brief Shutdown audio hardware subsystem
      */
     static void shutdownAudioHardware() {
+        std::lock_guard<std::mutex> lock(playback_mutex_);
         std::cout << "[AURAL ALERT AUDIO] Shutting down audio hardware..." << std::endl;
 
-        stopPlayback();
+        stopPlaybackUnlocked();
         shutdownVoiceSynthesis();
         shutdownAudioDeviceManager();
 
@@ -85,12 +94,14 @@ public:
                                           const std::string& voice_type,
                                           double speech_rate) {
 
+        std::lock_guard<std::mutex> lock(playback_mutex_);
+
         if (!isAudioDeviceManagerOperational()) {
             std::cerr << "[AURAL ALERT AUDIO] Audio device manager not initialized" << std::endl;
-            return playAlertSimulated(config, priority, master_volume);
+            return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
-        stopPlayback();
+        stopPlaybackUnlocked();
 
         // Convert priority to integer
         int priority_int = static_cast<int>(priority);
@@ -129,9 +140,7 @@ public:
         }
 
         if (result != StatusCode::OK) {
-            std::cerr << "[AURAL ALERT AUDIO] Hardware playback failed, using simulation" << std::endl;
-            // Fallback to simulation
-            return playAlertSimulated(config, priority, master_volume);
+            std::cerr << "[AURAL ALERT AUDIO] Hardware playback failed" << std::endl;
         }
 
         return result;
@@ -174,14 +183,16 @@ private:
                                double master_volume) {
 
         PatternSpecification pattern;
+        const int tone_count = std::max(1, config.pattern_count);
+        const int tone_duration = std::max(1, config.duration_ms / tone_count);
 
         // Create chime pattern (typically 2-3 ascending tones)
-        for (int i = 0; i < config.pattern_count; ++i) {
+        for (int i = 0; i < tone_count; ++i) {
             ToneSpecification tone;
             tone.waveform = WaveformType::SINE;
             // Ascending frequencies for pleasant chime
             tone.frequency_hz = config.frequency_hz + (i * 200);
-            tone.duration_ms = config.duration_ms / config.pattern_count;
+            tone.duration_ms = tone_duration;
             tone.volume = config.volume_level * master_volume;
             tone.fade_in_ms = 5;
             tone.fade_out_ms = 10;
@@ -190,7 +201,7 @@ private:
             pattern.tones.push_back(tone);
 
             // Add interval between tones
-            if (i < config.pattern_count - 1) {
+            if (i < tone_count - 1) {
                 pattern.intervals_ms.push_back(config.pattern_interval_ms);
             }
         }
@@ -277,13 +288,17 @@ private:
                                  double master_volume) {
 
         PatternSpecification pattern;
+        const int tone_count = std::max(1, config.pattern_count);
+        const int tone_duration = config.pattern_count > 0
+            ? std::max(1, config.duration_ms / (tone_count * 2))
+            : std::max(1, config.pattern_interval_ms / 2);
 
         // Create repeating pattern
-        for (int i = 0; i < config.pattern_count; ++i) {
+        for (int i = 0; i < tone_count; ++i) {
             ToneSpecification tone;
             tone.waveform = WaveformType::SQUARE; // Attention-getting
             tone.frequency_hz = config.frequency_hz;
-            tone.duration_ms = config.duration_ms / (config.pattern_count * 2); // On time
+            tone.duration_ms = tone_duration; // On time
             tone.volume = config.volume_level * master_volume;
             tone.fade_in_ms = 5;
             tone.fade_out_ms = 5;
@@ -292,13 +307,15 @@ private:
             pattern.tones.push_back(tone);
 
             // Add interval (off time)
-            if (i < config.pattern_count - 1) {
+            if (i < tone_count - 1) {
                 pattern.intervals_ms.push_back(config.pattern_interval_ms);
             }
         }
 
-        pattern.repeat_count = config.repeatable ? 0 : 1;
-        pattern.repeat_interval_ms = config.repeat_interval_ms;
+        pattern.repeat_count = config.repeatable || config.duration_ms == 0 ? 0 : 1;
+        pattern.repeat_interval_ms = config.repeat_interval_ms > 0
+            ? config.repeat_interval_ms
+            : config.pattern_interval_ms;
 
         auto handle = playAudioPattern(pattern, priority);
 
@@ -312,55 +329,35 @@ private:
         return StatusCode::OK;
     }
 
-    /**
-     * @brief Fallback: play alert with simulation (console output)
-     */
-    static StatusCode playAlertSimulated(const AuralAlertConfig& config,
-                                        AuralAlertPriority priority,
-                                        double master_volume) {
-
-        std::cout << "[AURAL ALERT SIMULATION] ";
-
-        switch (config.type) {
-            case AuralAlertType::TONE:
-                std::cout << "TONE: " << config.frequency_hz << "Hz for "
-                         << config.duration_ms << "ms";
-                break;
-
-            case AuralAlertType::CHIME:
-                std::cout << "CHIME: " << config.pattern_count << " beeps at "
-                         << config.frequency_hz << "Hz";
-                break;
-
-            case AuralAlertType::VOICE:
-                std::cout << "VOICE: \"" << config.voice_message << "\"";
-                break;
-
-            case AuralAlertType::CONTINUOUS:
-                std::cout << "CONTINUOUS: " << config.frequency_hz << "Hz";
-                break;
-
-            case AuralAlertType::PATTERN:
-                std::cout << "PATTERN: " << config.pattern_count << " tones at "
-                         << config.frequency_hz << "Hz";
-                break;
-        }
-
-        std::cout << " (Priority: " << static_cast<int>(priority)
-                 << ", Volume: " << (config.volume_level * master_volume)
-                 << ")" << std::endl;
-
-        return StatusCode::OK;
-    }
-
 public:
     static StatusCode stopPlayback() {
+        std::lock_guard<std::mutex> lock(playback_mutex_);
+        return stopPlaybackUnlocked();
+    }
+
+    static bool isPlaybackActive() {
+        std::lock_guard<std::mutex> lock(playback_mutex_);
+        return active_playback_ && active_playback_->isPlaying();
+    }
+
+    static std::chrono::milliseconds getRemainingDuration() {
+        std::lock_guard<std::mutex> lock(playback_mutex_);
+        if (!active_playback_) {
+            return std::chrono::milliseconds(0);
+        }
+        return active_playback_->getRemainingDuration();
+    }
+
+private:
+    static StatusCode stopPlaybackUnlocked() {
         const StatusCode status = stopAudioOutput();
         active_playback_.reset();
         return status;
     }
 
+public:
     inline static std::unique_ptr<AudioPlaybackHandle> active_playback_;
+    inline static std::mutex playback_mutex_;
 };
 
 /**
@@ -379,6 +376,14 @@ void shutdownAuralAlertAudio() {
 
 StatusCode stopAuralAlertAudio() {
     return AuralAlertAudioIntegration::stopPlayback();
+}
+
+bool isAuralAlertAudioPlaying() {
+    return AuralAlertAudioIntegration::isPlaybackActive();
+}
+
+std::chrono::milliseconds getAuralAlertAudioRemainingDuration() {
+    return AuralAlertAudioIntegration::getRemainingDuration();
 }
 
 /**

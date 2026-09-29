@@ -316,6 +316,8 @@ StatusCode AuralAlertSystem::muteAlert(const std::string& alert_id, bool mute) {
 
 StatusCode AuralAlertSystem::update(double dt) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    static_cast<void>(dt);
     
     if (!initialized_ || !system_active_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -330,7 +332,16 @@ StatusCode AuralAlertSystem::update(double dt) {
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                 now - current_alert_start_time_).count();
             
-            if (elapsed >= alert_it->second.config.duration_ms) {
+            const bool duration_complete =
+                alert_it->second.config.duration_ms > 0 &&
+                elapsed >= alert_it->second.config.duration_ms;
+            const bool hardware_complete = !isAuralAlertAudioPlaying();
+
+            if (duration_complete || hardware_complete) {
+                if (duration_complete && !hardware_complete) {
+                    stopAuralAlertAudio();
+                }
+
                 // Alert finished playing
                 alert_it->second.is_playing = false;
                 current_alert_id_.clear();
@@ -637,6 +648,11 @@ bool AuralAlertSystem::processNextAlert() {
     if (alert_queue_.empty()) {
         return false;
     }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (alert_queue_.top().request_time > now) {
+        return false;
+    }
     
     // Get highest priority alert
     AuralAlertQueueEntry entry = alert_queue_.top();
@@ -672,8 +688,11 @@ bool AuralAlertSystem::processNextAlert() {
     // Update timing metrics
     updateTimingMetrics(alert);
     
-    // Actually play the alert
-    playAlert(alert);
+    const StatusCode playback_status = playAlert(alert);
+    if (playback_status != StatusCode::OK) {
+        notifyCallbacks(entry.alert_id, "failed");
+        return false;
+    }
     
     // Notify callbacks
     notifyCallbacks(entry.alert_id, "playing");

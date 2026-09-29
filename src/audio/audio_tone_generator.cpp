@@ -188,6 +188,18 @@ private:
     }
 };
 
+int generateAudioToneSamples(const ToneSpecification& specification,
+                             int sample_rate,
+                             std::vector<int16_t>& output) {
+    return AudioToneGenerator::generateTone(specification, sample_rate, output);
+}
+
+int generateAudioPatternSamples(const PatternSpecification& pattern,
+                                int sample_rate,
+                                std::vector<int16_t>& output) {
+    return AudioToneGenerator::generatePattern(pattern, sample_rate, output);
+}
+
 /**
  * @brief Simulated Audio Playback Handle Implementation
  */
@@ -866,9 +878,11 @@ void SimulatedAudioHardware::setSimulatedLatency(double latency_ms) {
 // Factory function
 
 std::unique_ptr<AudioHardwareInterface> createAudioHardware(bool use_simulator) {
-    // For now, always use simulator
-    // Real implementation would detect hardware and choose appropriately
-    return std::make_unique<SimulatedAudioHardware>();
+    if (use_simulator) {
+        return std::make_unique<SimulatedAudioHardware>();
+    }
+
+    return std::make_unique<SystemAudioHardware>();
 }
 
 } // namespace ap

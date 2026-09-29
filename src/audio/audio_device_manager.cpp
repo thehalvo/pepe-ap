@@ -36,6 +36,7 @@ public:
           primary_device_(nullptr),
           secondary_device_(nullptr),
           active_device_(nullptr),
+          use_simulator_(false),
           health_check_interval_ms_(1000),
           last_health_check_(std::chrono::steady_clock::now()),
           failover_count_(0),
@@ -56,15 +57,17 @@ public:
      * @param use_redundancy Enable primary/secondary redundancy
      * @return Status code
      */
-    StatusCode initialize(bool use_redundancy = true) {
+    StatusCode initialize(bool use_redundancy = true, bool use_simulator = false) {
         if (initialized_) {
             return StatusCode::OK;
         }
 
+        use_simulator_ = use_simulator;
+
         std::cout << "[AUDIO DEV MGR] Initializing..." << std::endl;
 
         // Create primary device
-        primary_device_ = createAudioHardware(true); // Use simulator for now
+        primary_device_ = createAudioHardware(use_simulator_);
         if (!primary_device_) {
             std::cerr << "[AUDIO DEV MGR] Failed to create primary device" << std::endl;
             return StatusCode::ERROR_HARDWARE_FAILURE;
@@ -86,7 +89,7 @@ public:
 
         // Create secondary device if redundancy enabled
         if (use_redundancy) {
-            secondary_device_ = createAudioHardware(true);
+            secondary_device_ = createAudioHardware(use_simulator_);
             if (secondary_device_) {
                 status = secondary_device_->initialize(
                     AudioDeviceType::WARNING_SPEAKER,
@@ -619,6 +622,7 @@ private:
 
     // State
     bool initialized_;
+    bool use_simulator_;
     int health_check_interval_ms_;
     std::chrono::steady_clock::time_point last_health_check_;
     int failover_count_;
@@ -637,13 +641,13 @@ static std::unique_ptr<AudioDeviceManager> g_audio_manager;
 /**
  * @brief Initialize global audio device manager
  */
-StatusCode initializeAudioDeviceManager(bool use_redundancy) {
+StatusCode initializeAudioDeviceManager(bool use_redundancy, bool use_simulator) {
     std::cout << "[AUDIO] Initializing device manager" << std::endl;
     if (!g_audio_manager) {
         g_audio_manager = std::make_unique<AudioDeviceManager>();
     }
 
-    const StatusCode status = g_audio_manager->initialize(use_redundancy);
+    const StatusCode status = g_audio_manager->initialize(use_redundancy, use_simulator);
     if (status != StatusCode::OK) {
         std::cerr << "[AUDIO] Device manager initialization failed" << std::endl;
     }

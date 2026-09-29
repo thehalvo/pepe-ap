@@ -35,9 +35,17 @@ add_library(autopilot_flight_director STATIC
     flight_phase_state_machine.cpp
     ../audio/audio_device_manager.cpp
     ../audio/audio_tone_generator.cpp
+    ../audio/system_audio_hardware.cpp
     ../audio/voice_synthesis_engine.cpp
     ../audio/aural_alert_audio_integration.cpp
 )
+
+pkg_check_modules(SDL3 IMPORTED_TARGET QUIET sdl3)
+message(STATUS "Audio backend SDL3 detected: ${SDL3_FOUND}")
+if(SDL3_FOUND)
+    target_compile_definitions(autopilot_flight_director PRIVATE AP_HAS_SDL3)
+    target_link_libraries(autopilot_flight_director PkgConfig::SDL3)
+endif()
 
 # Create the Enhanced AFD with FEP Integration library
 add_library(enhanced_afd_with_fep_integration STATIC

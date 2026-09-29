@@ -8,6 +8,8 @@ namespace ap {
 StatusCode initializeAuralAlertAudio();
 void shutdownAuralAlertAudio();
 StatusCode stopAuralAlertAudio();
+bool isAuralAlertAudioPlaying();
+std::chrono::milliseconds getAuralAlertAudioRemainingDuration();
 StatusCode playAuralAlertWithHardware(const AuralAlertConfig& config,
                                      AuralAlertPriority priority,
                                      double master_volume,

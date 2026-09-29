@@ -388,6 +388,56 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+class SystemAudioHardware : public AudioHardwareInterface {
+public:
+    SystemAudioHardware();
+    ~SystemAudioHardware() override;
+
+    StatusCode initialize(AudioDeviceType device_type,
+                         int sample_rate = 48000,
+                         AudioFormat format = AudioFormat::PCM_16BIT_MONO) override;
+
+    StatusCode shutdown() override;
+
+    AudioDeviceCapabilities getCapabilities() const override;
+    AudioDeviceStatus getStatus() const override;
+
+    std::unique_ptr<AudioPlaybackHandle> playTone(const ToneSpecification& spec) override;
+    std::unique_ptr<AudioPlaybackHandle> playPattern(const PatternSpecification& pattern) override;
+    std::unique_ptr<AudioPlaybackHandle> playVoice(const VoiceParameters& params) override;
+    std::unique_ptr<AudioPlaybackHandle> playPCM(const int16_t* buffer,
+                                                 int sample_count,
+                                                 int sample_rate) override;
+
+    StatusCode stopAll() override;
+    StatusCode setVolume(double volume) override;
+    StatusCode setMute(bool mute) override;
+
+    StatusCode performBIT(const std::string& test_type) override;
+    bool isOperational() const override;
+    double measureLatency() override;
+    bool isLatencyCompliant(int priority_level) const override;
+
+    int registerFaultCallback(
+        std::function<void(const std::string& fault_description)> callback) override;
+    bool unregisterFaultCallback(int callback_id) override;
+
+    std::map<std::string, double> getTimingMetrics() const override;
+    void setDetailedLogging(bool enable) override;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+int generateAudioToneSamples(const ToneSpecification& specification,
+                             int sample_rate,
+                             std::vector<int16_t>& output);
+
+int generateAudioPatternSamples(const PatternSpecification& pattern,
+                                int sample_rate,
+                                std::vector<int16_t>& output);
+
 /**
  * @brief Factory function to create audio hardware interface
  *
