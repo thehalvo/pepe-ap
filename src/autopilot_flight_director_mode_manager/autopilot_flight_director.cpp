@@ -11,16 +11,23 @@
 #include "mode_wcet_bounds.h"
 #include "mode_command_structure.h"
 #include "logger.h"
+#include "autopilot_rtos_scheduler.h"
 #include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <utility>
 
 namespace ap {
 
 namespace {
+
+constexpr const char* kAutopilotModeManagerTask = "autopilot_mode_manager";
+constexpr const char* kFlightDirectorTask = "flight_director";
+constexpr const char* kPilotInputProcessingTask = "pilot_input_processing";
+constexpr const char* kModeTransitionManagerTask = "mode_transition_manager";
 
 bool isFMSLateralMode(AutopilotMode mode) noexcept {
     switch (mode) {
@@ -547,7 +554,7 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
 }
 
 AutopilotFlightDirector::~AutopilotFlightDirector() {
-    // Nothing to do in destructor
+    unregisterSchedulerTasks();
 }
 
 StatusCode AutopilotFlightDirector::setWarningSystem(
@@ -691,10 +698,243 @@ StatusCode AutopilotFlightDirector::initialize() {
         // Non-fatal - continue with legacy handover validation
     }
 
+    const StatusCode scheduler_result = registerSchedulerTasksUnlocked();
+    if (scheduler_result != StatusCode::OK &&
+        scheduler_result != StatusCode::ERROR_NOT_INITIALIZED) {
+        AP_LOG_ERROR(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "Failed to register AFDM tasks with the active scheduler");
+        return scheduler_result;
+    }
+
     return StatusCode::OK;
 }
 
+StatusCode AutopilotFlightDirector::registerWithScheduler() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return registerSchedulerTasksUnlocked();
+}
+
+bool AutopilotFlightDirector::areSchedulerTasksRegistered() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return scheduler_tasks_registered_;
+}
+
+StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    if (scheduler.getRTOSInterface() == nullptr) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    if (scheduler_tasks_registered_) {
+        const bool all_functions_registered =
+            scheduler.hasTaskFunction(kAutopilotModeManagerTask) &&
+            scheduler.hasTaskFunction(kFlightDirectorTask) &&
+            scheduler.hasTaskFunction(kPilotInputProcessingTask) &&
+            scheduler.hasTaskFunction(kModeTransitionManagerTask);
+        if (all_functions_registered) {
+            return StatusCode::OK;
+        }
+
+        scheduler.unregisterTaskFunction(kAutopilotModeManagerTask);
+        scheduler.unregisterTaskFunction(kFlightDirectorTask);
+        scheduler.unregisterTaskFunction(kPilotInputProcessingTask);
+        scheduler.unregisterTaskFunction(kModeTransitionManagerTask);
+        scheduler_tasks_registered_ = false;
+    }
+
+    struct TaskBinding {
+        const char* name;
+        RTOSPriority priority;
+        RTOSTimingCategory timing_category;
+        uint32_t period_ms;
+        uint32_t wcet_ms;
+        uint32_t stack_size;
+        AutopilotTaskFunction function;
+    };
+
+    const TaskBinding bindings[] = {
+        {
+            kAutopilotModeManagerTask,
+            RTOSPriority::MODE_MANAGER,
+            RTOSTimingCategory::MODE_MANAGEMENT,
+            100U,
+            2U,
+            4096U,
+            [this]() { runScheduledModeManager(); }
+        },
+        {
+            kFlightDirectorTask,
+            RTOSPriority::AUTOPILOT_MODES,
+            RTOSTimingCategory::MODE_MANAGEMENT,
+            100U,
+            2U,
+            4096U,
+            [this]() { runScheduledFlightDirector(); }
+        },
+        {
+            kPilotInputProcessingTask,
+            RTOSPriority::AUTOPILOT_MODES,
+            RTOSTimingCategory::MODE_MANAGEMENT,
+            50U,
+            2U,
+            2048U,
+            [this]() { runScheduledPilotInputProcessing(); }
+        },
+        {
+            kModeTransitionManagerTask,
+            RTOSPriority::MODE_MANAGER,
+            RTOSTimingCategory::MODE_MANAGEMENT,
+            100U,
+            2U,
+            4096U,
+            [this]() { runScheduledModeTransition(); }
+        }
+    };
+
+    std::vector<std::string> registered_names;
+    registered_names.reserve(std::size(bindings));
+
+    for (const TaskBinding& binding : bindings) {
+        TaskRegistrationStatus registration_status;
+        if (scheduler.getTaskConfig(binding.name) != nullptr) {
+            registration_status = scheduler.registerTaskFunction(
+                binding.name, binding.function);
+        } else {
+            registration_status = scheduler.registerTask(
+                binding.name,
+                binding.priority,
+                binding.timing_category,
+                binding.period_ms,
+                binding.wcet_ms,
+                binding.stack_size,
+                binding.function);
+        }
+
+        if (registration_status != TaskRegistrationStatus::SUCCESS) {
+            for (const std::string& registered_name : registered_names) {
+                scheduler.unregisterTaskFunction(registered_name);
+            }
+            AP_LOG_ERROR(
+                Subsystem::AUTOPILOT_DIRECTOR,
+                "AFDM scheduler task registration failed for " +
+                    std::string(binding.name) + " status " +
+                    std::to_string(static_cast<int>(registration_status)));
+            return StatusCode::ERROR_GENERAL;
+        }
+
+        registered_names.emplace_back(binding.name);
+    }
+
+    scheduler_tasks_registered_ = true;
+    AP_LOG_INFO(
+        Subsystem::AUTOPILOT_DIRECTOR,
+        "AFDM tasks registered with the active scheduler");
+    return StatusCode::OK;
+}
+
+void AutopilotFlightDirector::unregisterSchedulerTasks() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!scheduler_tasks_registered_) {
+        return;
+    }
+
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    scheduler.unregisterTaskFunction(kAutopilotModeManagerTask);
+    scheduler.unregisterTaskFunction(kFlightDirectorTask);
+    scheduler.unregisterTaskFunction(kPilotInputProcessingTask);
+    scheduler.unregisterTaskFunction(kModeTransitionManagerTask);
+    scheduler_tasks_registered_ = false;
+}
+
+bool AutopilotFlightDirector::getSchedulerInputSnapshot(
+    AircraftState& state,
+    ControlCommands& pilot_input) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!scheduler_input_valid_) {
+        return false;
+    }
+
+    state = scheduler_aircraft_state_;
+    pilot_input = scheduler_pilot_input_;
+    return true;
+}
+
+void AutopilotFlightDirector::runScheduledModeManager() {
+    const StatusCode result = processTimingEnforcement();
+    if (result != StatusCode::OK) {
+        AP_LOG_WARNING(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "Scheduled AFDM mode manager cycle failed with status " +
+                std::to_string(static_cast<int>(result)));
+    }
+}
+
+void AutopilotFlightDirector::runScheduledFlightDirector() {
+    AircraftState state;
+    ControlCommands pilot_input;
+    if (!getSchedulerInputSnapshot(state, pilot_input) ||
+        !isFCCCommandInterfaceConnected()) {
+        return;
+    }
+
+    const ControlCommands commands = generateControlCommands(state, pilot_input);
+    const StatusCode result = publishCommandToFCC(
+        commands,
+        getActiveMode(),
+        getCurrentState());
+    if (result != StatusCode::OK && result != StatusCode::NOT_CONFIGURED) {
+        AP_LOG_WARNING(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "Scheduled AFDM flight director cycle failed with status " +
+                std::to_string(static_cast<int>(result)));
+    }
+}
+
+void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
+    AircraftState state;
+    ControlCommands pilot_input;
+    if (!getSchedulerInputSnapshot(state, pilot_input)) {
+        return;
+    }
+
+    const StatusCode result = processInputs(state, pilot_input);
+    if (result != StatusCode::OK && result != StatusCode::ERROR_TIMEOUT) {
+        AP_LOG_WARNING(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "Scheduled AFDM pilot input cycle failed with status " +
+                std::to_string(static_cast<int>(result)));
+    }
+}
+
+void AutopilotFlightDirector::runScheduledModeTransition() {
+    AircraftState state;
+    ControlCommands pilot_input;
+    if (!getSchedulerInputSnapshot(state, pilot_input)) {
+        return;
+    }
+
+    StatusCode result;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        result = processFlightPhaseStateMachine(state);
+    }
+
+    if (result != StatusCode::OK) {
+        AP_LOG_WARNING(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "Scheduled AFDM mode transition cycle failed with status " +
+                std::to_string(static_cast<int>(result)));
+    }
+}
+
 StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, const ControlCommands& pilot_input) {
+    const StatusCode scheduler_result = registerWithScheduler();
+    if (scheduler_result != StatusCode::OK &&
+        scheduler_result != StatusCode::ERROR_NOT_INITIALIZED) {
+        return scheduler_result;
+    }
+
     // Start comprehensive timing validation for pilot override detection per DO-178C Section 2.1
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "processInputs");
     auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "processInputs");
@@ -884,6 +1124,10 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     
     // Additional automatic mode transitions would be implemented here based on
     // specific aircraft and autopilot requirements
+
+    scheduler_aircraft_state_ = state;
+    scheduler_pilot_input_ = pilot_input;
+    scheduler_input_valid_ = true;
     
     if (timing_result == StatusCode::ERROR_TIMEOUT) {
         return timing_result;

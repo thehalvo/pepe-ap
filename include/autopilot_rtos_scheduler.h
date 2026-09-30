@@ -56,6 +56,7 @@
 #include <map>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 namespace ap {
 
@@ -247,6 +248,14 @@ public:
         uint32_t stack_size,
         AutopilotTaskFunction task_function);
 
+    TaskRegistrationStatus registerTaskFunction(
+        const std::string& name,
+        AutopilotTaskFunction task_function);
+
+    bool unregisterTaskFunction(const std::string& name);
+
+    bool hasTaskFunction(const std::string& name) const;
+
     /**
      * @brief Unregister a task
      *
@@ -328,6 +337,7 @@ private:
     std::vector<RTOSTaskConfig> task_configs_;
     std::map<std::string, AutopilotTaskFunction> task_functions_;
     std::map<std::string, uint32_t> task_wcets_ms_;
+    mutable std::mutex task_function_mutex_;
     bool initialized_;
     bool tasks_configured_;
 

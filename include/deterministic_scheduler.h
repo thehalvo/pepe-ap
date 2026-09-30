@@ -44,7 +44,7 @@ enum class TimingConstraintType {
  * 
  * Represents a timing constraint for a task
  */
-struct TimingConstraint {
+struct DeterministicTimingConstraint {
     TimingConstraintType type;      // Type of constraint
     double value_ns;                // Value in nanoseconds
     double tolerance_ns;            // Allowed tolerance in nanoseconds
@@ -67,7 +67,7 @@ struct DeterministicTask {
     bool is_periodic;                  // True if task is periodic
     uint32_t max_jitter_ns;            // Maximum allowed jitter in nanoseconds
     bool is_preemptible;               // True if task can be preempted
-    std::map<TimingConstraintType, TimingConstraint> constraints; // Timing constraints
+    std::map<TimingConstraintType, DeterministicTimingConstraint> constraints; // Timing constraints
     DesignAssuranceLevel dal;     // Development assurance level
 };
 

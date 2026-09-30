@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <utility>
 
 namespace ap {
 
@@ -28,7 +29,10 @@ bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
     tasks_configured_ = false;
     task_configs_.clear();
     task_wcets_ms_.clear();
-    task_functions_.clear();
+    {
+        std::lock_guard<std::mutex> lock(task_function_mutex_);
+        task_functions_.clear();
+    }
 
     if (!rtos_interface) {
         AP_LOG_CRITICAL(Subsystem::RTOS,
@@ -198,7 +202,6 @@ bool AutopilotRTOSScheduler::configureTasks() {
 
     task_configs_.clear();
     task_wcets_ms_.clear();
-    task_functions_.clear();
 
     createFCCTasks();
     createSensorTasks();
@@ -206,6 +209,24 @@ bool AutopilotRTOSScheduler::configureTasks() {
     createModeManagementTasks();
     createMonitoringTasks();
     createBackgroundTasks();
+
+    {
+        std::lock_guard<std::mutex> lock(task_function_mutex_);
+        for (auto function_it = task_functions_.begin();
+             function_it != task_functions_.end();) {
+            const auto config_it = std::find_if(
+                task_configs_.begin(),
+                task_configs_.end(),
+                [&function_it](const RTOSTaskConfig& config) {
+                    return config.name == function_it->first;
+                });
+            if (config_it == task_configs_.end()) {
+                function_it = task_functions_.erase(function_it);
+            } else {
+                ++function_it;
+            }
+        }
+    }
 
     SchedulerComplianceStatus compliance = checkComplianceStatus();
     if (!compliance.pr_fcc_05_compliant) {
@@ -573,9 +594,17 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(const RTOSTaskCo
 }
 
 void AutopilotRTOSScheduler::executeTask(const std::string& task_name) {
-    auto it = task_functions_.find(task_name);
-    if (it != task_functions_.end() && it->second) {
-        it->second();
+    AutopilotTaskFunction task_function;
+    {
+        std::lock_guard<std::mutex> lock(task_function_mutex_);
+        const auto it = task_functions_.find(task_name);
+        if (it != task_functions_.end()) {
+            task_function = it->second;
+        }
+    }
+
+    if (task_function) {
+        task_function();
     } else {
         AP_LOG_TRACE(Subsystem::RTOS, "Executing task: " + task_name);
     }
@@ -624,7 +653,10 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTask(
 
     task_configs_.push_back(config);
     task_wcets_ms_[name] = wcet_ms;
-    task_functions_[name] = task_function;
+    {
+        std::lock_guard<std::mutex> lock(task_function_mutex_);
+        task_functions_[name] = task_function;
+    }
 
     AP_LOG_INFO(Subsystem::RTOS,
         "Registered task: " + name + ", Period: " + std::to_string(period_ms) +
@@ -643,11 +675,69 @@ bool AutopilotRTOSScheduler::unregisterTask(const std::string& name) {
 
     task_configs_.erase(it);
     task_wcets_ms_.erase(name);
-    task_functions_.erase(name);
+    {
+        std::lock_guard<std::mutex> lock(task_function_mutex_);
+        task_functions_.erase(name);
+    }
 
     AP_LOG_INFO(Subsystem::RTOS, "Unregistered task: " + name);
 
     return true;
+}
+
+TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunction(
+    const std::string& name,
+    AutopilotTaskFunction task_function) {
+    if (!initialized_) {
+        return TaskRegistrationStatus::RTOS_NOT_INITIALIZED;
+    }
+
+    if (name.empty() || !task_function) {
+        return TaskRegistrationStatus::INVALID_PARAMETERS;
+    }
+
+    const auto task_it = std::find_if(
+        task_configs_.begin(),
+        task_configs_.end(),
+        [&name](const RTOSTaskConfig& config) {
+            return config.name == name;
+        });
+    if (task_it == task_configs_.end()) {
+        return TaskRegistrationStatus::INVALID_PARAMETERS;
+    }
+
+    std::lock_guard<std::mutex> lock(task_function_mutex_);
+    const auto function_it = task_functions_.find(name);
+    if (function_it != task_functions_.end() && function_it->second) {
+        return TaskRegistrationStatus::ALREADY_EXISTS;
+    }
+
+    task_functions_[name] = std::move(task_function);
+
+    AP_LOG_INFO(Subsystem::RTOS,
+        "Registered task function: " + name);
+
+    return TaskRegistrationStatus::SUCCESS;
+}
+
+bool AutopilotRTOSScheduler::unregisterTaskFunction(const std::string& name) {
+    std::lock_guard<std::mutex> lock(task_function_mutex_);
+    const auto function_it = task_functions_.find(name);
+    if (function_it == task_functions_.end() || !function_it->second) {
+        return false;
+    }
+
+    task_functions_.erase(function_it);
+    AP_LOG_INFO(Subsystem::RTOS,
+        "Unregistered task function: " + name);
+    return true;
+}
+
+bool AutopilotRTOSScheduler::hasTaskFunction(const std::string& name) const {
+    std::lock_guard<std::mutex> lock(task_function_mutex_);
+    const auto function_it = task_functions_.find(name);
+    return function_it != task_functions_.end() &&
+           static_cast<bool>(function_it->second);
 }
 
 ScheduleAnalysisResult AutopilotRTOSScheduler::analyzeSchedulability() const {

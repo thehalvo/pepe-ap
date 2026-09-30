@@ -918,6 +918,10 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode initialize();
+
+    StatusCode registerWithScheduler();
+
+    bool areSchedulerTasksRegistered() const;
     
     /**
      * @brief Process pilot inputs and current state to update modes
@@ -2426,6 +2430,16 @@ private:
      */
     void handleOverrideStateChange(const OverrideState& state);
 
+    StatusCode registerSchedulerTasksUnlocked();
+    void unregisterSchedulerTasks();
+    bool getSchedulerInputSnapshot(
+        AircraftState& state,
+        ControlCommands& pilot_input) const;
+    void runScheduledModeManager();
+    void runScheduledFlightDirector();
+    void runScheduledPilotInputProcessing();
+    void runScheduledModeTransition();
+
     // Current mode state
     AutopilotMode active_mode_;
     std::map<AutopilotMode, bool> armed_modes_;
@@ -2478,6 +2492,10 @@ private:
     // Timing
     std::chrono::steady_clock::time_point last_mode_change_time_;
     bool mode_transition_has_occurred_{false};
+    AircraftState scheduler_aircraft_state_{};
+    ControlCommands scheduler_pilot_input_{};
+    bool scheduler_input_valid_{false};
+    bool scheduler_tasks_registered_{false};
     
     // Mode engagement timing enforcement
     ModeEngagementRequest pending_mode_request_;

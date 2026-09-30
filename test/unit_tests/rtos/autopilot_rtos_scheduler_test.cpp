@@ -1,4 +1,5 @@
 #include "autopilot_rtos_scheduler.h"
+#include "autopilot_flight_director.h"
 #include "rtos_integration_specification.h"
 #include "logger.h"
 #include "error_management.h"
@@ -504,6 +505,23 @@ TEST_F(AutopilotRTOSSchedulerTest, TaskRegistrationSchedulabilityCheck) {
 
     EXPECT_EQ(duplicate_result, TaskRegistrationStatus::ALREADY_EXISTS)
         << "Duplicate task registration should fail";
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, AFDMTasksAreRegisteredWithActiveScheduler) {
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+
+    AircraftConfiguration aircraft_config;
+    aircraft_config.name = "Scheduler registration test";
+    AutopilotFlightDirector afdm(aircraft_config);
+
+    ASSERT_EQ(afdm.initialize(), StatusCode::OK);
+    EXPECT_TRUE(afdm.areSchedulerTasksRegistered());
+    EXPECT_TRUE(scheduler.hasTaskFunction("autopilot_mode_manager"));
+    EXPECT_TRUE(scheduler.hasTaskFunction("flight_director"));
+    EXPECT_TRUE(scheduler.hasTaskFunction("pilot_input_processing"));
+    EXPECT_TRUE(scheduler.hasTaskFunction("mode_transition_manager"));
 }
 
 /**
