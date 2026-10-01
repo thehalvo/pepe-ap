@@ -27,6 +27,7 @@
 #include "error_management.h"
 #include "logger.h"
 #include "hal/board_support_package.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -207,11 +208,37 @@ int main(int argc, char** argv) {
 
     auto arinc_sensor_adapter =
         avionics::ARINC429SensorInputAdapterFactory::createDualRedundant();
-    avionics::ARINC429Interface::Config arinc_sensor_config;
-    arinc_sensor_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
-    arinc_sensor_config.port_name = "application_sensor_bus";
-    auto arinc_sensor_interface = std::shared_ptr<avionics::ARINC429Interface>(
-        avionics::createARINC429Interface(arinc_sensor_config));
+    const auto getSensorBusName = [](const char* variable,
+                                     const char* default_name) {
+        const char* value = std::getenv(variable);
+        return std::string(value != nullptr && value[0] != '\0' ? value
+                                                                 : default_name);
+    };
+    const std::string primary_sensor_bus_name = getSensorBusName(
+        "AP_SENSOR_ARINC429_PRIMARY", "application_sensor_bus_primary");
+    const std::string secondary_sensor_bus_name = getSensorBusName(
+        "AP_SENSOR_ARINC429_SECONDARY", "application_sensor_bus_secondary");
+
+    avionics::ARINC429Interface::Config primary_sensor_bus_config;
+    primary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
+    primary_sensor_bus_config.port_name = primary_sensor_bus_name;
+    auto primary_sensor_bus = std::shared_ptr<avionics::ARINC429Interface>(
+        avionics::createARINC429Interface(primary_sensor_bus_config));
+
+    avionics::ARINC429Interface::Config secondary_sensor_bus_config;
+    secondary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
+    secondary_sensor_bus_config.port_name = secondary_sensor_bus_name;
+    auto secondary_sensor_bus = std::shared_ptr<avionics::ARINC429Interface>(
+        avionics::createARINC429Interface(secondary_sensor_bus_config));
+
+    if (registerApplicationBusSensors(
+            *sensor_interface,
+            primary_sensor_bus_name,
+            secondary_sensor_bus_name) != StatusCode::OK) {
+        std::cerr << "Failed to register bus sensor sources" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to register bus sensor sources");
+        return 1;
+    }
 
     auto cockpit_display_status_interface =
         std::make_shared<CockpitDisplayStatusInterface>();
@@ -226,25 +253,25 @@ int main(int argc, char** argv) {
     auto cockpit_display_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(cockpit_display_bus_config));
 
-    const auto transmitSimulationSensorData = [&arinc_sensor_interface]() -> StatusCode {
-        const StatusCode airspeed_status = arinc_sensor_interface->transmitAirspeed(250.0);
-        const StatusCode altitude_status = arinc_sensor_interface->transmitAltitude(10000.0);
-        const StatusCode attitude_status = arinc_sensor_interface->transmitAttitude(2.0, 0.0, 180.0);
-        const StatusCode aoa_status = arinc_sensor_interface->transmitAngleOfAttack(3.0);
-        const StatusCode vertical_speed_status = arinc_sensor_interface->transmitVerticalSpeed(0.0);
-        const StatusCode pitch_rate_status = arinc_sensor_interface->transmitLabel(
+    const auto transmitSensorDataOnBus = [](const std::shared_ptr<avionics::ARINC429Interface>& bus) {
+        const StatusCode airspeed_status = bus->transmitAirspeed(250.0);
+        const StatusCode altitude_status = bus->transmitAltitude(10000.0);
+        const StatusCode attitude_status = bus->transmitAttitude(2.0, 0.0, 180.0);
+        const StatusCode aoa_status = bus->transmitAngleOfAttack(3.0);
+        const StatusCode vertical_speed_status = bus->transmitVerticalSpeed(0.0);
+        const StatusCode pitch_rate_status = bus->transmitLabel(
             avionics::ARINC429Label::PITCH_RATE,
             avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
-        const StatusCode roll_rate_status = arinc_sensor_interface->transmitLabel(
+        const StatusCode roll_rate_status = bus->transmitLabel(
             avionics::ARINC429Label::ROLL_RATE,
             avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
-        const StatusCode yaw_rate_status = arinc_sensor_interface->transmitLabel(
+        const StatusCode yaw_rate_status = bus->transmitLabel(
             avionics::ARINC429Label::YAW_RATE,
             avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
-        const StatusCode latitude_status = arinc_sensor_interface->transmitLabel(
+        const StatusCode latitude_status = bus->transmitLabel(
             avionics::ARINC429Label::PRESENT_POSITION_LATITUDE,
             avionics::ARINC429Interface::encodeFloatToARINC429(40.0F, 1000.0F));
-        const StatusCode longitude_status = arinc_sensor_interface->transmitLabel(
+        const StatusCode longitude_status = bus->transmitLabel(
             avionics::ARINC429Label::PRESENT_POSITION_LONGITUDE,
             avionics::ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F));
 
@@ -258,6 +285,16 @@ int main(int argc, char** argv) {
 
         return StatusCode::OK;
     };
+
+    const auto transmitSimulationSensorData =
+        [&primary_sensor_bus, &secondary_sensor_bus, &transmitSensorDataOnBus]() {
+            for (const auto& bus : {primary_sensor_bus, secondary_sensor_bus}) {
+                if (transmitSensorDataOnBus(bus) != StatusCode::OK) {
+                    return StatusCode::ERROR_HARDWARE_FAILURE;
+                }
+            }
+            return StatusCode::OK;
+        };
 
     fcc->setFEP(fep);
     fcc->setSPS(sps);
@@ -311,12 +348,22 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!sensor_interface->checkBusSensorRedundancyCompliance()) {
+        std::cerr << "Application bus sensor redundancy check failed" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Application bus sensor redundancy check failed");
+        return 1;
+    }
+
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Registered air data sensors: " +
                     std::to_string(sensor_interface->getValidAirDataSensorCount()));
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Registered inertial sensors: " +
                     std::to_string(sensor_interface->getValidInertialSensorCount()));
+    AP_LOG_INFO(Subsystem::GENERAL,
+                "Registered bus sensor sources: " +
+                    std::to_string(sensor_interface->getRegisteredBusSensorSourceCount()));
     
     if (data_fusion->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize data fusion" << std::endl;
@@ -376,8 +423,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!arinc_sensor_adapter || !arinc_sensor_interface ||
-        arinc_sensor_interface->initialize() != StatusCode::OK ||
+    if (!arinc_sensor_adapter || !primary_sensor_bus || !secondary_sensor_bus ||
+        primary_sensor_bus->initialize() != StatusCode::OK ||
+        secondary_sensor_bus->initialize() != StatusCode::OK ||
         arinc_sensor_adapter->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize ARINC sensor input path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize ARINC sensor input path");
@@ -385,7 +433,9 @@ int main(int argc, char** argv) {
     }
 
     if (arinc_sensor_adapter->connectARINC429Interface(
-            "application_sensor_bus", arinc_sensor_interface) != StatusCode::OK ||
+            primary_sensor_bus_name, primary_sensor_bus) != StatusCode::OK ||
+        arinc_sensor_adapter->connectARINC429Interface(
+            secondary_sensor_bus_name, secondary_sensor_bus) != StatusCode::OK ||
         arinc_sensor_adapter->connectSensorInterface(sensor_interface) != StatusCode::OK ||
         arinc_sensor_adapter->connectFCC(fcc) != StatusCode::OK) {
         std::cerr << "Failed to connect ARINC sensor input path" << std::endl;

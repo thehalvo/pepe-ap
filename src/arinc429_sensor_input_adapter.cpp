@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <fstream>
 #include <cmath>
+#include <utility>
 #if defined(__APPLE__)
 #include <pthread.h>
 #endif
@@ -64,6 +65,13 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
         update_history_.reserve(config_.max_rate_history_samples);
     }
 
+    {
+        std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+        source_sensor_data_.clear();
+        current_sensor_data_ = SensorDataMapping{};
+        current_sensor_data_.mapping_timestamp = std::chrono::steady_clock::now();
+    }
+
     initialized_.store(true);
     return StatusCode::OK;
 }
@@ -91,6 +99,12 @@ StatusCode ARINC429SensorInputAdapter::shutdown() {
     {
         std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
         sensor_interface_.reset();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+        source_sensor_data_.clear();
+        current_sensor_data_ = SensorDataMapping{};
     }
 
     initialized_.store(false);
@@ -131,6 +145,11 @@ StatusCode ARINC429SensorInputAdapter::connectARINC429Interface(
 
     interfaces_[name] = interface;
 
+    {
+        std::lock_guard<std::mutex> data_lock(sensor_data_mutex_);
+        source_sensor_data_.try_emplace(name);
+    }
+
     return StatusCode::OK;
 }
 
@@ -145,6 +164,11 @@ StatusCode ARINC429SensorInputAdapter::disconnectARINC429Interface(const std::st
     unregisterLabelHandlers(it->second.get());
 
     interfaces_.erase(it);
+    {
+        std::lock_guard<std::mutex> data_lock(sensor_data_mutex_);
+        source_sensor_data_.erase(name);
+        current_sensor_data_ = fuseSensorMappingsLocked();
+    }
     return StatusCode::OK;
 }
 
@@ -230,7 +254,7 @@ StatusCode ARINC429SensorInputAdapter::stopReception() {
 ARINC429SensorInputAdapter::SensorDataMapping
 ARINC429SensorInputAdapter::getCurrentSensorData() const {
     std::lock_guard<std::mutex> lock(sensor_data_mutex_);
-    return current_sensor_data_;
+    return fuseSensorMappingsLocked();
 }
 
 ARINC429SensorInputAdapter::ComplianceStatus
@@ -250,9 +274,10 @@ ARINC429SensorInputAdapter::getComplianceStatus() const {
 
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
-        status.data_valid = current_sensor_data_.airspeed_from_arinc &&
-                           current_sensor_data_.altitude_from_arinc &&
-                           current_sensor_data_.attitude_from_arinc;
+        const SensorDataMapping fused = fuseSensorMappingsLocked();
+        status.data_valid = fused.airspeed_from_arinc &&
+                            fused.altitude_from_arinc &&
+                            fused.attitude_from_arinc;
     }
 
     status.ir_fcc_01_compliant = status.minimum_rate_met &&
@@ -287,9 +312,10 @@ bool ARINC429SensorInputAdapter::isIRFCC01Compliant() const {
 
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
-        if (!current_sensor_data_.airspeed_from_arinc ||
-            !current_sensor_data_.altitude_from_arinc ||
-            !current_sensor_data_.attitude_from_arinc) {
+        const SensorDataMapping fused = fuseSensorMappingsLocked();
+        if (!fused.airspeed_from_arinc ||
+            !fused.altitude_from_arinc ||
+            !fused.attitude_from_arinc) {
             return false;
         }
     }
@@ -599,7 +625,7 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     total_words_received_.fetch_add(1);
 
     updateLabelStatistics(static_cast<ARINC429Label>(label), word);
-    updateSensorDataFromWord(word);
+    updateSensorDataFromWord(interface_name, word);
 }
 
 StatusCode ARINC429SensorInputAdapter::registerLabelHandlers(
@@ -702,8 +728,17 @@ void ARINC429SensorInputAdapter::updateLabelStatistics(
     }
 }
 
-void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& word) {
+void ARINC429SensorInputAdapter::updateSensorDataFromWord(
+    const std::string& interface_name,
+    const ARINC429Word& word) {
     std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+
+    auto source_it = source_sensor_data_.find(interface_name);
+    if (source_it == source_sensor_data_.end()) {
+        return;
+    }
+
+    SensorDataMapping& current_sensor_data_ = source_it->second;
 
     uint8_t label = word.getLabel();
     auto now = std::chrono::steady_clock::now();
@@ -712,6 +747,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
         case static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED): {
             ap::Knots airspeed = arinc429_utils::decodeAirspeed(word);
             current_sensor_data_.sensor_data.state.airspeed = airspeed;
+            current_sensor_data_.sensor_data.airspeed_knots = airspeed;
             current_sensor_data_.sensor_data.airspeed_valid = true;
             current_sensor_data_.airspeed_from_arinc = true;
             break;
@@ -720,6 +756,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
         case static_cast<uint8_t>(ARINC429Label::BAROMETRIC_ALTITUDE): {
             ap::Feet altitude = arinc429_utils::decodeAltitude(word);
             current_sensor_data_.sensor_data.state.altitude = altitude;
+            current_sensor_data_.sensor_data.altitude_ft = altitude;
             current_sensor_data_.sensor_data.altitude_valid = true;
             current_sensor_data_.altitude_from_arinc = true;
             break;
@@ -728,7 +765,9 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
         case static_cast<uint8_t>(ARINC429Label::PITCH_ANGLE): {
             ap::Degrees pitch = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.pitch = pitch;
+            current_sensor_data_.sensor_data.attitude.pitch = pitch;
             current_sensor_data_.sensor_data.attitude_valid = true;
+            current_sensor_data_.pitch_from_arinc = true;
             current_sensor_data_.attitude_from_arinc = true;
             break;
         }
@@ -736,7 +775,9 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
         case static_cast<uint8_t>(ARINC429Label::ROLL_ANGLE): {
             ap::Degrees roll = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.roll = roll;
+            current_sensor_data_.sensor_data.attitude.roll = roll;
             current_sensor_data_.sensor_data.attitude_valid = true;
+            current_sensor_data_.roll_from_arinc = true;
             break;
         }
 
@@ -745,6 +786,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             ap::Degrees heading = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.yaw = heading;
             current_sensor_data_.sensor_data.state.heading = heading;
+            current_sensor_data_.sensor_data.attitude.yaw = heading;
             current_sensor_data_.heading_from_arinc = true;
             break;
         }
@@ -752,6 +794,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
         case static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK): {
             ap::Degrees aoa = arinc429_utils::decodeAngleOfAttack(word);
             current_sensor_data_.sensor_data.state.angle_of_attack = aoa;
+            current_sensor_data_.sensor_data.aoa_deg = aoa;
             current_sensor_data_.sensor_data.aoa_valid = true;
             current_sensor_data_.aoa_from_arinc = true;
             break;
@@ -776,6 +819,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.roll_rate = rate;
             current_sensor_data_.sensor_data.rates_valid = true;
+            current_sensor_data_.rates_from_arinc = true;
             break;
         }
 
@@ -783,12 +827,14 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.yaw_rate = rate;
             current_sensor_data_.sensor_data.rates_valid = true;
+            current_sensor_data_.rates_from_arinc = true;
             break;
         }
 
         case static_cast<uint8_t>(ARINC429Label::GROUND_SPEED): {
             float gs = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.ground_speed = gs;
+            current_sensor_data_.ground_speed_from_arinc = true;
             break;
         }
 
@@ -798,6 +844,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             if (std::isfinite(latitude) && std::abs(latitude) <= 90.0) {
                 current_sensor_data_.sensor_data.state.position.latitude = latitude;
                 current_sensor_data_.sensor_data.gps_latitude_deg = latitude;
+                current_sensor_data_.latitude_from_arinc = true;
             }
             break;
         }
@@ -808,6 +855,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             if (std::isfinite(longitude) && std::abs(longitude) <= 180.0) {
                 current_sensor_data_.sensor_data.state.position.longitude = longitude;
                 current_sensor_data_.sensor_data.gps_longitude_deg = longitude;
+                current_sensor_data_.longitude_from_arinc = true;
             }
             const double latitude = current_sensor_data_.sensor_data.state.position.latitude;
             const double current_longitude = current_sensor_data_.sensor_data.state.position.longitude;
@@ -820,6 +868,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
         case static_cast<uint8_t>(ARINC429Label::MACH_NUMBER): {
             float mach = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 0.001f);
             current_sensor_data_.sensor_data.state.mach_number = mach;
+            current_sensor_data_.mach_from_arinc = true;
             break;
         }
 
@@ -827,8 +876,367 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(const ARINC429Word& wo
             break;
     }
 
+    current_sensor_data_.attitude_from_arinc =
+        current_sensor_data_.pitch_from_arinc && current_sensor_data_.roll_from_arinc;
+    current_sensor_data_.sensor_data.attitude_valid =
+        current_sensor_data_.attitude_from_arinc;
+    if (current_sensor_data_.latitude_from_arinc ||
+        current_sensor_data_.longitude_from_arinc) {
+        const double latitude = current_sensor_data_.sensor_data.state.position.latitude;
+        const double longitude = current_sensor_data_.sensor_data.state.position.longitude;
+        current_sensor_data_.sensor_data.gps_valid =
+            std::isfinite(latitude) && std::isfinite(longitude) &&
+            std::abs(latitude) <= 90.0 && std::abs(longitude) <= 180.0;
+    }
     current_sensor_data_.mapping_timestamp = now;
     current_sensor_data_.sensor_data.timestamp = now;
+    current_sensor_data_.sensor_data.state.timestamp = now;
+    this->current_sensor_data_ = fuseSensorMappingsLocked();
+}
+
+ARINC429SensorInputAdapter::SensorDataMapping
+ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
+    const auto now = std::chrono::steady_clock::now();
+    const auto zero_time = std::chrono::steady_clock::time_point{};
+    std::vector<const SensorDataMapping*> active_sources;
+    active_sources.reserve(source_sensor_data_.size());
+
+    for (const auto& entry : source_sensor_data_) {
+        const SensorDataMapping& source = entry.second;
+        const bool has_data = source.airspeed_from_arinc ||
+                              source.altitude_from_arinc ||
+                              source.attitude_from_arinc ||
+                              source.pitch_from_arinc ||
+                              source.roll_from_arinc ||
+                              source.aoa_from_arinc ||
+                              source.rates_from_arinc ||
+                              source.vertical_speed_from_arinc ||
+                              source.heading_from_arinc ||
+                              source.ground_speed_from_arinc ||
+                              source.latitude_from_arinc ||
+                              source.longitude_from_arinc ||
+                              source.mach_from_arinc;
+        const bool is_fresh = source.mapping_timestamp != zero_time &&
+                              now - source.mapping_timestamp <= config_.stale_data_timeout;
+        if (has_data && is_fresh) {
+            active_sources.push_back(&source);
+        }
+    }
+
+    SensorDataMapping fused;
+    if (active_sources.empty()) {
+        return fused;
+    }
+
+    struct FusionValue {
+        double value{0.0};
+        bool valid{false};
+        bool discrepancy{false};
+        size_t count{0};
+    };
+
+    const auto fuse_scalar = [&](const auto& is_valid,
+                                 const auto& get_value,
+                                 double tolerance) {
+        FusionValue result;
+        std::vector<double> values;
+        values.reserve(active_sources.size());
+        for (const SensorDataMapping* source : active_sources) {
+            if (!is_valid(*source)) {
+                continue;
+            }
+            const double value = get_value(*source);
+            if (std::isfinite(value)) {
+                values.push_back(value);
+            }
+        }
+        if (values.empty()) {
+            return result;
+        }
+
+        std::sort(values.begin(), values.end());
+        result.count = values.size();
+        result.valid = true;
+        result.value = values[values.size() / 2];
+        if (values.size() % 2 == 0) {
+            result.value = (values[values.size() / 2 - 1] +
+                            values[values.size() / 2]) * 0.5;
+        }
+        result.discrepancy = config_.enable_redundancy_voting &&
+                             values.size() > 1 &&
+                             values.back() - values.front() > tolerance;
+        return result;
+    };
+
+    const auto fuse_heading = [&](const auto& is_valid,
+                                  const auto& get_value,
+                                  double tolerance) {
+        FusionValue result;
+        std::vector<double> values;
+        values.reserve(active_sources.size());
+        for (const SensorDataMapping* source : active_sources) {
+            if (!is_valid(*source)) {
+                continue;
+            }
+            const double value = get_value(*source);
+            if (std::isfinite(value)) {
+                double normalized = std::fmod(value, 360.0);
+                if (normalized < 0.0) {
+                    normalized += 360.0;
+                }
+                values.push_back(normalized);
+            }
+        }
+        if (values.empty()) {
+            return result;
+        }
+
+        const double reference = values.front();
+        for (double& value : values) {
+            while (value - reference > 180.0) {
+                value -= 360.0;
+            }
+            while (value - reference < -180.0) {
+                value += 360.0;
+            }
+        }
+        std::sort(values.begin(), values.end());
+        result.count = values.size();
+        result.valid = true;
+        result.value = values[values.size() / 2];
+        if (values.size() % 2 == 0) {
+            result.value = (values[values.size() / 2 - 1] +
+                            values[values.size() / 2]) * 0.5;
+        }
+        result.discrepancy = config_.enable_redundancy_voting &&
+                             values.size() > 1 &&
+                             values.back() - values.front() > tolerance;
+        result.value = std::fmod(result.value, 360.0);
+        if (result.value < 0.0) {
+            result.value += 360.0;
+        }
+        return result;
+    };
+
+    bool discrepancy_detected = false;
+    bool reduced_redundancy = false;
+    const auto apply_quality = [&](const FusionValue& result) {
+        discrepancy_detected = discrepancy_detected || result.discrepancy;
+        reduced_redundancy = reduced_redundancy ||
+                             (active_sources.size() > 1 && result.count == 1);
+    };
+
+    const FusionValue airspeed = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.airspeed_from_arinc && source.sensor_data.airspeed_valid;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.airspeed;
+        },
+        3.0);
+    apply_quality(airspeed);
+    if (airspeed.valid) {
+        fused.sensor_data.state.airspeed = airspeed.value;
+        fused.sensor_data.airspeed_knots = airspeed.value;
+        fused.sensor_data.airspeed_valid = true;
+        fused.airspeed_from_arinc = true;
+    }
+
+    const FusionValue altitude = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.altitude_from_arinc && source.sensor_data.altitude_valid;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.altitude;
+        },
+        100.0);
+    apply_quality(altitude);
+    if (altitude.valid) {
+        fused.sensor_data.state.altitude = altitude.value;
+        fused.sensor_data.altitude_ft = altitude.value;
+        fused.sensor_data.altitude_valid = true;
+        fused.altitude_from_arinc = true;
+    }
+
+    const FusionValue pitch = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.pitch_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.attitude.pitch;
+        },
+        0.5);
+    apply_quality(pitch);
+    if (pitch.valid) {
+        fused.sensor_data.state.attitude.pitch = pitch.value;
+        fused.sensor_data.attitude.pitch = pitch.value;
+        fused.pitch_from_arinc = true;
+    }
+
+    const FusionValue roll = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.roll_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.attitude.roll;
+        },
+        0.5);
+    apply_quality(roll);
+    if (roll.valid) {
+        fused.sensor_data.state.attitude.roll = roll.value;
+        fused.sensor_data.attitude.roll = roll.value;
+        fused.roll_from_arinc = true;
+    }
+
+    const FusionValue heading = fuse_heading(
+        [](const SensorDataMapping& source) {
+            return source.heading_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.attitude.yaw;
+        },
+        1.0);
+    apply_quality(heading);
+    if (heading.valid) {
+        fused.sensor_data.state.attitude.yaw = heading.value;
+        fused.sensor_data.state.heading = heading.value;
+        fused.sensor_data.attitude.yaw = heading.value;
+        fused.heading_from_arinc = true;
+    }
+
+    fused.attitude_from_arinc = fused.pitch_from_arinc && fused.roll_from_arinc;
+    fused.sensor_data.attitude_valid = fused.attitude_from_arinc;
+
+    const FusionValue aoa = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.aoa_from_arinc && source.sensor_data.aoa_valid;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.angle_of_attack;
+        },
+        1.0);
+    apply_quality(aoa);
+    if (aoa.valid) {
+        fused.sensor_data.state.angle_of_attack = aoa.value;
+        fused.sensor_data.aoa_deg = aoa.value;
+        fused.sensor_data.aoa_valid = true;
+        fused.aoa_from_arinc = true;
+    }
+
+    const FusionValue vertical_speed = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.vertical_speed_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.vertical_speed;
+        },
+        100.0);
+    apply_quality(vertical_speed);
+    if (vertical_speed.valid) {
+        fused.sensor_data.state.vertical_speed = vertical_speed.value;
+        fused.vertical_speed_from_arinc = true;
+    }
+
+    const FusionValue pitch_rate = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.rates_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.pitch_rate;
+        },
+        5.0);
+    const FusionValue roll_rate = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.rates_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.roll_rate;
+        },
+        5.0);
+    const FusionValue yaw_rate = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.rates_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.yaw_rate;
+        },
+        5.0);
+    apply_quality(pitch_rate);
+    apply_quality(roll_rate);
+    apply_quality(yaw_rate);
+    if (pitch_rate.valid && roll_rate.valid && yaw_rate.valid) {
+        fused.sensor_data.state.pitch_rate = pitch_rate.value;
+        fused.sensor_data.state.roll_rate = roll_rate.value;
+        fused.sensor_data.state.yaw_rate = yaw_rate.value;
+        fused.sensor_data.rates_valid = true;
+        fused.rates_from_arinc = true;
+    }
+
+    const FusionValue ground_speed = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.ground_speed_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.ground_speed;
+        },
+        5.0);
+    apply_quality(ground_speed);
+    if (ground_speed.valid) {
+        fused.sensor_data.state.ground_speed = ground_speed.value;
+        fused.ground_speed_from_arinc = true;
+    }
+
+    const FusionValue latitude = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.latitude_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.position.latitude;
+        },
+        0.001);
+    const FusionValue longitude = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.longitude_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.position.longitude;
+        },
+        0.001);
+    apply_quality(latitude);
+    apply_quality(longitude);
+    if (latitude.valid && longitude.valid) {
+        fused.sensor_data.state.position.latitude = latitude.value;
+        fused.sensor_data.state.position.longitude = longitude.value;
+        fused.sensor_data.gps_latitude_deg = latitude.value;
+        fused.sensor_data.gps_longitude_deg = longitude.value;
+        fused.sensor_data.gps_valid = true;
+    }
+
+    const FusionValue mach = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.mach_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.mach_number;
+        },
+        0.02);
+    apply_quality(mach);
+    if (mach.valid) {
+        fused.sensor_data.state.mach_number = mach.value;
+        fused.mach_from_arinc = true;
+    }
+
+    auto latest_timestamp = zero_time;
+    for (const SensorDataMapping* source : active_sources) {
+        latest_timestamp = std::max(latest_timestamp, source->mapping_timestamp);
+    }
+    fused.mapping_timestamp = latest_timestamp;
+    fused.sensor_data.timestamp = latest_timestamp;
+    fused.sensor_data.state.timestamp = latest_timestamp;
+    fused.sensor_data.signalQuality = discrepancy_detected ? 0.5 :
+                                      (reduced_redundancy ? 0.75 : 1.0);
+    fused.sensor_data.state.sensor_degradation = 1.0 - fused.sensor_data.signalQuality;
+    return fused;
 }
 
 void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
@@ -953,7 +1361,7 @@ bool ARINC429SensorInputAdapter::isWordValid(const ARINC429Word& word) const {
 
 ap::SensorData ARINC429SensorInputAdapter::assembleSensorData() const {
     std::lock_guard<std::mutex> lock(sensor_data_mutex_);
-    return current_sensor_data_.sensor_data;
+    return fuseSensorMappingsLocked().sensor_data;
 }
 
 bool ARINC429SensorInputAdapter::isAirDataLabel(uint8_t label) {

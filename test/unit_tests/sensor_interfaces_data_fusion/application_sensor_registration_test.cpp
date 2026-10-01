@@ -26,5 +26,29 @@ TEST(ApplicationSensorRegistrationTest, RegistersRedundantSources) {
     EXPECT_TRUE(sensor_data.rates_valid);
 }
 
+TEST(ApplicationSensorRegistrationTest, RegistersRedundantBusSources) {
+    SensorInterface sensor_interface;
+
+    ASSERT_EQ(registerApplicationBusSensors(
+                  sensor_interface,
+                  "primary_sensor_bus",
+                  "secondary_sensor_bus"),
+              StatusCode::OK);
+    EXPECT_EQ(sensor_interface.getRegisteredBusSensorSourceCount(), 8U);
+    EXPECT_TRUE(sensor_interface.checkBusSensorRedundancyCompliance());
+
+    EXPECT_EQ(registerApplicationBusSensors(
+                  sensor_interface,
+                  "primary_sensor_bus",
+                  "secondary_sensor_bus"),
+              StatusCode::ERROR_ALREADY_EXISTS);
+
+    ASSERT_EQ(sensor_interface.unregisterBusSensorSource(
+                  "ARINC429_PRIMARY_AIR_DATA"),
+              StatusCode::OK);
+    EXPECT_EQ(sensor_interface.getRegisteredBusSensorSourceCount(), 7U);
+    EXPECT_FALSE(sensor_interface.checkBusSensorRedundancyCompliance());
+}
+
 }
 }

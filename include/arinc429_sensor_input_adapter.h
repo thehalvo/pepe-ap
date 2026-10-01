@@ -135,10 +135,16 @@ public:
         bool airspeed_from_arinc{false};
         bool altitude_from_arinc{false};
         bool attitude_from_arinc{false};
+        bool pitch_from_arinc{false};
+        bool roll_from_arinc{false};
         bool aoa_from_arinc{false};
         bool rates_from_arinc{false};
         bool vertical_speed_from_arinc{false};
         bool heading_from_arinc{false};
+        bool ground_speed_from_arinc{false};
+        bool latitude_from_arinc{false};
+        bool longitude_from_arinc{false};
+        bool mach_from_arinc{false};
         std::chrono::steady_clock::time_point mapping_timestamp;
     };
 
@@ -362,6 +368,7 @@ private:
 
     mutable std::mutex sensor_data_mutex_;
     SensorDataMapping current_sensor_data_;
+    std::unordered_map<std::string, SensorDataMapping> source_sensor_data_;
     std::chrono::steady_clock::time_point last_fcc_update_;
 
     mutable std::mutex stats_mutex_;
@@ -387,12 +394,15 @@ private:
     StatusCode registerLabelHandlers(ARINC429Interface* interface, const std::string& interface_name);
     void unregisterLabelHandlers(ARINC429Interface* interface);
     void updateLabelStatistics(ARINC429Label label, const ARINC429Word& word);
-    void updateSensorDataFromWord(const ARINC429Word& word);
+    void updateSensorDataFromWord(
+        const std::string& interface_name,
+        const ARINC429Word& word);
     void deliverSensorDataToFCC();
     void calculateUpdateRate();
     void checkComplianceStatus();
     bool isWordValid(const ARINC429Word& word) const;
     ap::SensorData assembleSensorData() const;
+    SensorDataMapping fuseSensorMappingsLocked() const;
 
     static bool isAirDataLabel(uint8_t label);
     static bool isAHRSLabel(uint8_t label);

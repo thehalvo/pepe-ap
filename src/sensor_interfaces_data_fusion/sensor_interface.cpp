@@ -3,11 +3,32 @@
 #include "sensor_timing_validation.h"
 #include "logger.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <cstdio>
+#include <utility>
 
 namespace ap {
+
+namespace {
+
+void addDirectSourceRegistration(
+    std::vector<SensorInterface::SensorSourceRegistration>& registrations,
+    const Sensor& sensor,
+    SensorInterface::SensorSourceType type) {
+    SensorInterface::SensorSourceRegistration registration;
+    registration.source_id = sensor.getName();
+    registration.interface_name = "sensor_interface";
+    registration.kind = SensorInterface::SensorSourceKind::DIRECT;
+    registration.type = type;
+    registration.nominal_rate_hz = 40.0;
+    registration.redundancy_group = registration.source_id;
+    registration.critical = true;
+    registrations.push_back(std::move(registration));
+}
+
+}
 
 SensorInterface::SensorInterface() 
     : time_sync_manager_(std::make_unique<TimeSynchronizationManager>())
@@ -1045,6 +1066,8 @@ StatusCode SensorInterface::addAirDataSensor(std::unique_ptr<AirDataSensor> sens
     }
     
     std::lock_guard<std::mutex> lock(mutex_);
+    addDirectSourceRegistration(source_registrations_, *sensor,
+                                SensorSourceType::AIR_DATA);
     air_data_sensors_.push_back(std::move(sensor));
     return StatusCode::OK;
 }
@@ -1055,6 +1078,8 @@ StatusCode SensorInterface::addInertialSensor(std::unique_ptr<InertialSensor> se
     }
     
     std::lock_guard<std::mutex> lock(mutex_);
+    addDirectSourceRegistration(source_registrations_, *sensor,
+                                SensorSourceType::INERTIAL);
     inertial_sensors_.push_back(std::move(sensor));
     return StatusCode::OK;
 }
@@ -1065,6 +1090,8 @@ StatusCode SensorInterface::addWeatherRadarSensor(std::unique_ptr<WeatherRadarSe
     }
     
     std::lock_guard<std::mutex> lock(mutex_);
+    addDirectSourceRegistration(source_registrations_, *sensor,
+                                SensorSourceType::AIR_DATA);
     weather_radar_sensors_.push_back(std::move(sensor));
     return StatusCode::OK;
 }
@@ -1075,6 +1102,8 @@ StatusCode SensorInterface::addRadioAltimeterSensor(std::unique_ptr<RadioAltimet
     }
     
     std::lock_guard<std::mutex> lock(mutex_);
+    addDirectSourceRegistration(source_registrations_, *sensor,
+                                SensorSourceType::POSITION);
     radio_altimeter_sensors_.push_back(std::move(sensor));
     return StatusCode::OK;
 }
@@ -1085,8 +1114,103 @@ StatusCode SensorInterface::addWindshearDetectionSensor(std::unique_ptr<Windshea
     }
     
     std::lock_guard<std::mutex> lock(mutex_);
+    addDirectSourceRegistration(source_registrations_, *sensor,
+                                SensorSourceType::INERTIAL);
     windshear_detection_sensors_.push_back(std::move(sensor));
     return StatusCode::OK;
+}
+
+StatusCode SensorInterface::registerBusSensorSource(
+    const std::string& source_id,
+    const std::string& interface_name,
+    SensorSourceType type,
+    double nominal_rate_hz,
+    const std::string& redundancy_group) {
+    if (source_id.empty() || interface_name.empty() ||
+        redundancy_group.empty() || !std::isfinite(nominal_rate_hz) ||
+        nominal_rate_hz <= 0.0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto duplicate = std::find_if(
+        source_registrations_.begin(), source_registrations_.end(),
+        [&source_id](const SensorSourceRegistration& registration) {
+            return registration.source_id == source_id;
+        });
+    if (duplicate != source_registrations_.end()) {
+        return StatusCode::ERROR_ALREADY_EXISTS;
+    }
+
+    SensorSourceRegistration registration;
+    registration.source_id = source_id;
+    registration.interface_name = interface_name;
+    registration.kind = SensorSourceKind::BUS;
+    registration.type = type;
+    registration.nominal_rate_hz = nominal_rate_hz;
+    registration.redundancy_group = redundancy_group;
+    registration.critical = true;
+    source_registrations_.push_back(std::move(registration));
+    return StatusCode::OK;
+}
+
+StatusCode SensorInterface::unregisterBusSensorSource(const std::string& source_id) {
+    if (source_id.empty()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto registration = std::find_if(
+        source_registrations_.begin(), source_registrations_.end(),
+        [&source_id](const SensorSourceRegistration& value) {
+            return value.source_id == source_id &&
+                   value.kind == SensorSourceKind::BUS;
+        });
+    if (registration == source_registrations_.end()) {
+        return StatusCode::ERROR_NOT_FOUND;
+    }
+
+    source_registrations_.erase(registration);
+    return StatusCode::OK;
+}
+
+std::vector<SensorInterface::SensorSourceRegistration>
+SensorInterface::getRegisteredSensorSources() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return source_registrations_;
+}
+
+size_t SensorInterface::getRegisteredBusSensorSourceCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<size_t>(std::count_if(
+        source_registrations_.begin(), source_registrations_.end(),
+        [](const SensorSourceRegistration& registration) {
+            return registration.kind == SensorSourceKind::BUS;
+        }));
+}
+
+bool SensorInterface::checkBusSensorRedundancyCompliance() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    constexpr std::array<SensorSourceType, 4> critical_types = {
+        SensorSourceType::AIR_DATA,
+        SensorSourceType::INERTIAL,
+        SensorSourceType::ANGLE_OF_ATTACK,
+        SensorSourceType::POSITION};
+
+    for (const auto type : critical_types) {
+        const size_t count = static_cast<size_t>(std::count_if(
+            source_registrations_.begin(), source_registrations_.end(),
+            [type](const SensorSourceRegistration& registration) {
+                return registration.kind == SensorSourceKind::BUS &&
+                       registration.critical && registration.type == type;
+            }));
+        if (count < 2) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 int SensorInterface::getValidAirDataSensorCount() const {

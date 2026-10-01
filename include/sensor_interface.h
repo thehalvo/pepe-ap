@@ -328,6 +328,28 @@ public:
  */
 class SensorInterface {
 public:
+    enum class SensorSourceKind {
+        DIRECT,
+        BUS
+    };
+
+    enum class SensorSourceType {
+        AIR_DATA,
+        INERTIAL,
+        ANGLE_OF_ATTACK,
+        POSITION
+    };
+
+    struct SensorSourceRegistration {
+        std::string source_id;
+        std::string interface_name;
+        SensorSourceKind kind{SensorSourceKind::DIRECT};
+        SensorSourceType type{SensorSourceType::AIR_DATA};
+        double nominal_rate_hz{0.0};
+        std::string redundancy_group;
+        bool critical{true};
+    };
+
     static constexpr double MIN_UPDATE_RATE_HZ = 40.0;  // Minimum 40Hz per Section 3.2
     static constexpr double MAX_PIPELINE_LATENCY_MS = 50.0;  // Max 50ms latency per Section 3.2
     static constexpr double MAX_FAULT_DETECTION_TIME_MS = 200.0;  // Max 200ms fault detection per Section 3.1
@@ -401,6 +423,21 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode addWindshearDetectionSensor(std::unique_ptr<WindshearDetectionSensor> sensor);
+
+    StatusCode registerBusSensorSource(
+        const std::string& source_id,
+        const std::string& interface_name,
+        SensorSourceType type,
+        double nominal_rate_hz,
+        const std::string& redundancy_group);
+
+    StatusCode unregisterBusSensorSource(const std::string& source_id);
+
+    std::vector<SensorSourceRegistration> getRegisteredSensorSources() const;
+
+    size_t getRegisteredBusSensorSourceCount() const;
+
+    bool checkBusSensorRedundancyCompliance() const;
     
     /**
      * @brief Get the number of valid air data sensors
@@ -866,6 +903,7 @@ private:
     std::vector<std::unique_ptr<RadioAltimeterSensor>> radio_altimeter_sensors_;
     std::vector<std::unique_ptr<WindshearDetectionSensor>> windshear_detection_sensors_;
     SensorData current_sensor_data_;
+    std::vector<SensorSourceRegistration> source_registrations_;
     
     // Time synchronization
     std::unique_ptr<TimeSynchronizationManager> time_sync_manager_;
