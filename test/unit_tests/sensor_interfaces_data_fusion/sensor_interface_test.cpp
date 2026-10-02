@@ -297,6 +297,29 @@ protected:
         // Clean up
         sensor_interface.reset();
     }
+
+    static SensorData createExternalSensorData() {
+        SensorData data;
+        data.timestamp = std::chrono::steady_clock::now();
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.aoa_valid = true;
+        data.rates_valid = true;
+        data.state.airspeed = 250.0;
+        data.state.altitude = 10000.0;
+        data.state.attitude.pitch = 2.5;
+        data.state.attitude.roll = 0.0;
+        data.state.attitude.yaw = 45.0;
+        data.state.angle_of_attack = 2.0;
+        data.state.pitch_rate = 0.0;
+        data.state.roll_rate = 0.0;
+        data.state.yaw_rate = 0.0;
+        data.state.nx = 0.0;
+        data.state.ny = 0.0;
+        data.state.nz = 1.0;
+        return data;
+    }
     
     std::unique_ptr<SensorInterface> sensor_interface;
     
@@ -402,6 +425,48 @@ TEST_F(SensorInterfaceTest, UpdateWithValidSensors) {
     EXPECT_DOUBLE_EQ(data.state.attitude.roll, 0.0);
     EXPECT_DOUBLE_EQ(data.state.attitude.yaw, 45.0);
     EXPECT_DOUBLE_EQ(data.state.angle_of_attack, 2.0);
+}
+
+TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {
+    SensorData input = createExternalSensorData();
+    input.state.airspeed = 280.0;
+    input.state.altitude = 12000.0;
+    input.state.attitude.pitch = 4.0;
+
+    ASSERT_EQ(sensor_interface->update(input), StatusCode::OK);
+
+    const SensorData output = sensor_interface->getSensorData();
+    EXPECT_DOUBLE_EQ(output.state.airspeed, 280.0);
+    EXPECT_DOUBLE_EQ(output.airspeed_knots, 280.0);
+    EXPECT_DOUBLE_EQ(output.state.altitude, 12000.0);
+    EXPECT_DOUBLE_EQ(output.altitude_ft, 12000.0);
+    EXPECT_DOUBLE_EQ(output.state.attitude.pitch, 4.0);
+    EXPECT_DOUBLE_EQ(output.attitude.pitch, 4.0);
+}
+
+TEST_F(SensorInterfaceTest, ExternalUpdateUsesRecentFallbackForInvalidField) {
+    const SensorData valid_input = createExternalSensorData();
+    ASSERT_EQ(sensor_interface->update(valid_input), StatusCode::OK);
+
+    SensorData invalid_input = valid_input;
+    invalid_input.timestamp = std::chrono::steady_clock::now();
+    invalid_input.state.airspeed = 600.0;
+    invalid_input.state.attitude.pitch = 95.0;
+
+    ASSERT_EQ(sensor_interface->update(invalid_input), StatusCode::OK);
+
+    const SensorData output = sensor_interface->getSensorData();
+    EXPECT_DOUBLE_EQ(output.state.airspeed, valid_input.state.airspeed);
+    EXPECT_DOUBLE_EQ(output.state.attitude.pitch, valid_input.state.attitude.pitch);
+    EXPECT_GE(output.state.sensor_degradation, 0.5);
+}
+
+TEST_F(SensorInterfaceTest, ExternalUpdateRejectsInvalidDataWithoutFallback) {
+    SensorData invalid_input = createExternalSensorData();
+    invalid_input.state.attitude.pitch = 95.0;
+
+    EXPECT_EQ(sensor_interface->update(invalid_input), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(sensor_interface->getSensorData().attitude_valid);
 }
 
 // Test sensor interface with one failed air data sensor

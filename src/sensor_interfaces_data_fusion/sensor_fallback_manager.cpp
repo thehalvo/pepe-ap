@@ -98,6 +98,8 @@ StatusCode SensorFallbackManager::processSensorData(const std::string& sensor_ty
                                                    const std::vector<SensorData>& all_sensor_data,
                                                    SensorData& output_data) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    output_data = primary_data;
     
     // Check if we have fallback configuration for this sensor type
     auto config_it = fallback_configs_.find(sensor_type);
@@ -523,11 +525,25 @@ std::pair<SensorFallbackManager::DataSourceType, std::string> SensorFallbackMana
     
     const FallbackConfig& config = config_it->second;
     
+    bool alternative_data_available = false;
+    for (size_t index = 1; index < all_sensor_data.size(); ++index) {
+        const auto& sensor_data = all_sensor_data[index];
+        if ((sensor_type == "airspeed" && sensor_data.airspeed_valid &&
+             std::isfinite(sensor_data.state.airspeed)) ||
+            (sensor_type == "altitude" && sensor_data.altitude_valid &&
+             std::isfinite(sensor_data.state.altitude))) {
+            alternative_data_available = true;
+            break;
+        }
+    }
+
     // Try secondary sensors first
-    for (const auto& fallback_id : config.fallback_sensor_ids) {
-        auto health = getSensorHealth(fallback_id);
-        if (health.is_valid) {
-            return {DataSourceType::SECONDARY_SENSOR, fallback_id};
+    if (alternative_data_available) {
+        for (const auto& fallback_id : config.fallback_sensor_ids) {
+            const auto health_it = sensor_health_.find(fallback_id);
+            if (health_it == sensor_health_.end() || health_it->second.is_valid) {
+                return {DataSourceType::SECONDARY_SENSOR, fallback_id};
+            }
         }
     }
     
@@ -629,15 +645,18 @@ void SensorFallbackManager::notifyFrozenPitotDetected(const std::string& sensor_
     AP_REQUIREMENT_TRACE("FR-SIF-06", "System shall flag invalid sensor data including frozen pitot");
     AP_REQUIREMENT_TRACE("FR-SIF-07", "System shall trigger fallback data sources when invalid sensor data detected");
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
 
-    FrozenPitotState state;
-    state.frozen_detected = true;
-    state.detection_confidence = confidence;
-    state.detection_time = timestamp;
-    state.last_update = std::chrono::steady_clock::now();
+        FrozenPitotState state;
+        state.frozen_detected = true;
+        state.detection_confidence = confidence;
+        state.detection_time = timestamp;
+        state.last_update = std::chrono::steady_clock::now();
 
-    frozen_pitot_states_[sensor_id] = state;
+        frozen_pitot_states_[sensor_id] = state;
+        statistics_.failures_by_mode[FailureMode::FROZEN_VALUE]++;
+    }
 
     reportSensorFailure(sensor_id, FailureMode::FROZEN_VALUE, timestamp);
 
@@ -645,7 +664,6 @@ void SensorFallbackManager::notifyFrozenPitotDetected(const std::string& sensor_
         "Frozen pitot notification received for sensor: " + sensor_id +
         " (confidence=" + std::to_string(confidence) + ")");
 
-    statistics_.failures_by_mode[FailureMode::FROZEN_VALUE]++;
 }
 
 void SensorFallbackManager::notifyFrozenPitotRecovered(const std::string& sensor_id) {

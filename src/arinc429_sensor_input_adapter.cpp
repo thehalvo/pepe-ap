@@ -1279,10 +1279,21 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     record_sensor_timing("INERTIAL_SECONDARY");
 
     if (sensor_interface) {
-        sensor_interface->update(sensor_data);
+        const ap::StatusCode sensor_status = sensor_interface->update(sensor_data);
+        if (sensor_status != ap::StatusCode::OK) {
+            return;
+        }
+        sensor_data = sensor_interface->getSensorData();
     }
 
     if (fcc) {
+        if (!sensor_data.airspeed_valid ||
+            !sensor_data.altitude_valid ||
+            !sensor_data.attitude_valid ||
+            !sensor_data.aoa_valid ||
+            !sensor_data.rates_valid) {
+            return;
+        }
         ap::StatusCode result = fcc->updateSensorData(sensor_data);
         if (result == ap::StatusCode::OK) {
             total_fcc_updates_.fetch_add(1);

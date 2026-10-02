@@ -897,6 +897,9 @@ private:
      */
     bool verifyPipelineLatency(const PipelineLatencyMonitor::LatencyMeasurement& measurement);
 
+    SensorData normalizeExternalSensorData(const SensorData& sensor_data) const;
+    StatusCode processExternalSensorData(const SensorData& sensor_data);
+
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
     std::vector<std::unique_ptr<WeatherRadarSensor>> weather_radar_sensors_;
@@ -933,6 +936,9 @@ private:
     std::unique_ptr<SensorFallbackManager> fallback_manager_;
     std::unique_ptr<SensorValidationManager> validation_manager_;
     std::unique_ptr<SensorPeriodicBIT> periodic_bit_;
+
+    bool fallback_management_enabled_{true};
+    bool validation_manager_enabled_{false};
     
     // Previous sensor data for rate calculations
     SensorData previous_sensor_data_;
