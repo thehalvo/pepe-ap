@@ -226,6 +226,9 @@ StatusCode ARINC429SensorInputAdapter::startReception() {
         if (interfaces_.empty()) {
             return StatusCode::NOT_CONFIGURED;
         }
+        if (config_.require_redundant_sources && interfaces_.size() < 2) {
+            return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+        }
     }
 
     shutdown_requested_.store(false);
@@ -269,6 +272,12 @@ ARINC429SensorInputAdapter::getComplianceStatus() const {
     status.total_fcc_updates = total_fcc_updates_.load();
     status.missed_updates = missed_updates_.load();
 
+    {
+        std::lock_guard<std::mutex> lock(interfaces_mutex_);
+        status.redundancy_configured =
+            !config_.require_redundant_sources || interfaces_.size() >= 2;
+    }
+
     status.minimum_rate_met = (current_rate >= config_.minimum_update_rate_hz);
     status.all_labels_receiving = areAllRequiredLabelsReceiving();
 
@@ -278,11 +287,19 @@ ARINC429SensorInputAdapter::getComplianceStatus() const {
         status.data_valid = fused.airspeed_from_arinc &&
                             fused.altitude_from_arinc &&
                             fused.attitude_from_arinc;
+        status.redundant_sources_available =
+            hasRedundantSourcesLocked(status.active_source_count);
+        status.degraded_redundancy = config_.require_redundant_sources &&
+                                      status.active_source_count > 0 &&
+                                      !status.redundant_sources_available;
     }
 
     status.ir_fcc_01_compliant = status.minimum_rate_met &&
                                   status.all_labels_receiving &&
-                                  status.data_valid;
+                                  status.data_valid &&
+                                  status.redundancy_configured &&
+                                  (!config_.require_redundant_sources ||
+                                   status.redundant_sources_available);
 
     status.last_compliance_check = std::chrono::steady_clock::now();
 
@@ -292,6 +309,13 @@ ARINC429SensorInputAdapter::getComplianceStatus() const {
     details << " Hz (min required: " << config_.minimum_update_rate_hz << " Hz)\n";
     details << "  All Labels Receiving: " << (status.all_labels_receiving ? "YES" : "NO") << "\n";
     details << "  Data Valid: " << (status.data_valid ? "YES" : "NO") << "\n";
+    details << "  Redundancy Configured: "
+            << (status.redundancy_configured ? "YES" : "NO") << "\n";
+    details << "  Redundant Sources Available: "
+            << (status.redundant_sources_available ? "YES" : "NO") << "\n";
+    details << "  Active Source Count: " << status.active_source_count << "\n";
+    details << "  Degraded Redundancy: "
+            << (status.degraded_redundancy ? "YES" : "NO") << "\n";
     details << "  Total Words Received: " << status.total_words_received << "\n";
     details << "  Total FCC Updates: " << status.total_fcc_updates << "\n";
     details << "  Missed Updates: " << status.missed_updates << "\n";
@@ -317,6 +341,12 @@ bool ARINC429SensorInputAdapter::isIRFCC01Compliant() const {
             !fused.altitude_from_arinc ||
             !fused.attitude_from_arinc) {
             return false;
+        }
+        if (config_.require_redundant_sources) {
+            size_t active_source_count = 0;
+            if (!hasRedundantSourcesLocked(active_source_count)) {
+                return false;
+            }
         }
     }
 
@@ -615,8 +645,6 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     const std::string& interface_name,
     const ARINC429Word& word) {
 
-    (void)interface_name;
-
     if (!isWordValid(word)) {
         return;
     }
@@ -810,24 +838,21 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         case static_cast<uint8_t>(ARINC429Label::PITCH_RATE): {
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.pitch_rate = rate;
-            current_sensor_data_.sensor_data.rates_valid = true;
-            current_sensor_data_.rates_from_arinc = true;
+            current_sensor_data_.pitch_rate_from_arinc = true;
             break;
         }
 
         case static_cast<uint8_t>(ARINC429Label::ROLL_RATE): {
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.roll_rate = rate;
-            current_sensor_data_.sensor_data.rates_valid = true;
-            current_sensor_data_.rates_from_arinc = true;
+            current_sensor_data_.roll_rate_from_arinc = true;
             break;
         }
 
         case static_cast<uint8_t>(ARINC429Label::YAW_RATE): {
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.yaw_rate = rate;
-            current_sensor_data_.sensor_data.rates_valid = true;
-            current_sensor_data_.rates_from_arinc = true;
+            current_sensor_data_.yaw_rate_from_arinc = true;
             break;
         }
 
@@ -880,6 +905,12 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         current_sensor_data_.pitch_from_arinc && current_sensor_data_.roll_from_arinc;
     current_sensor_data_.sensor_data.attitude_valid =
         current_sensor_data_.attitude_from_arinc;
+    current_sensor_data_.rates_from_arinc =
+        current_sensor_data_.pitch_rate_from_arinc &&
+        current_sensor_data_.roll_rate_from_arinc &&
+        current_sensor_data_.yaw_rate_from_arinc;
+    current_sensor_data_.sensor_data.rates_valid =
+        current_sensor_data_.rates_from_arinc;
     if (current_sensor_data_.latitude_from_arinc ||
         current_sensor_data_.longitude_from_arinc) {
         const double latitude = current_sensor_data_.sensor_data.state.position.latitude;
@@ -1023,7 +1054,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     const auto apply_quality = [&](const FusionValue& result) {
         discrepancy_detected = discrepancy_detected || result.discrepancy;
         reduced_redundancy = reduced_redundancy ||
-                             (active_sources.size() > 1 && result.count == 1);
+                             (result.valid && result.count < 2);
     };
 
     const FusionValue airspeed = fuse_scalar(
@@ -1239,6 +1270,82 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     return fused;
 }
 
+bool ARINC429SensorInputAdapter::hasRedundantSourcesLocked(
+    size_t& active_source_count) const {
+    const auto now = std::chrono::steady_clock::now();
+    const auto zero_time = std::chrono::steady_clock::time_point{};
+    std::vector<const SensorDataMapping*> active_sources;
+    active_sources.reserve(source_sensor_data_.size());
+
+    for (const auto& entry : source_sensor_data_) {
+        const SensorDataMapping& source = entry.second;
+        const bool has_data = source.airspeed_from_arinc ||
+                              source.altitude_from_arinc ||
+                              source.attitude_from_arinc ||
+                              source.aoa_from_arinc ||
+                              source.rates_from_arinc ||
+                              source.latitude_from_arinc ||
+                              source.longitude_from_arinc;
+        const bool fresh = source.mapping_timestamp != zero_time &&
+                           now >= source.mapping_timestamp &&
+                           now - source.mapping_timestamp <=
+                               config_.stale_data_timeout;
+        if (has_data && fresh) {
+            active_sources.push_back(&source);
+        }
+    }
+
+    active_source_count = active_sources.size();
+    if (active_sources.size() < 2) {
+        return false;
+    }
+
+    const auto count_sources = [&](const auto& predicate) {
+        return static_cast<size_t>(std::count_if(
+            active_sources.begin(), active_sources.end(), predicate));
+    };
+
+    const size_t airspeed_sources = count_sources(
+        [](const SensorDataMapping* source) {
+            return source->airspeed_from_arinc &&
+                   source->sensor_data.airspeed_valid;
+        });
+    const size_t altitude_sources = count_sources(
+        [](const SensorDataMapping* source) {
+            return source->altitude_from_arinc &&
+                   source->sensor_data.altitude_valid;
+        });
+    const size_t pitch_sources = count_sources(
+        [](const SensorDataMapping* source) {
+            return source->pitch_from_arinc;
+        });
+    const size_t roll_sources = count_sources(
+        [](const SensorDataMapping* source) {
+            return source->roll_from_arinc;
+        });
+    const size_t aoa_sources = count_sources(
+        [](const SensorDataMapping* source) {
+            return source->aoa_from_arinc && source->sensor_data.aoa_valid;
+        });
+    const size_t rates_sources = count_sources(
+        [](const SensorDataMapping* source) {
+            return source->rates_from_arinc && source->sensor_data.rates_valid;
+        });
+    const size_t latitude_sources = count_sources(
+        [](const SensorDataMapping* source) {
+            return source->latitude_from_arinc;
+        });
+    const size_t longitude_sources = count_sources(
+        [](const SensorDataMapping* source) {
+            return source->longitude_from_arinc;
+        });
+
+    return airspeed_sources >= 2 && altitude_sources >= 2 &&
+           pitch_sources >= 2 && roll_sources >= 2 && aoa_sources >= 2 &&
+           rates_sources >= 2 && latitude_sources >= 2 &&
+           longitude_sources >= 2;
+}
+
 void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     std::shared_ptr<ap::FlightControlComputer> fcc;
     {
@@ -1256,13 +1363,39 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         return;
     }
 
-    ap::SensorData sensor_data = assembleSensorData();
+    SensorDataMapping fused_mapping;
+    std::vector<ap::SensorInterface::RedundantSourceSample> source_samples;
+    {
+        std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+        fused_mapping = fuseSensorMappingsLocked();
+        source_samples.reserve(source_sensor_data_.size());
+        for (const auto& entry : source_sensor_data_) {
+            ap::SensorInterface::RedundantSourceSample sample;
+            sample.interface_name = entry.first;
+            sample.sensor_data = entry.second.sensor_data;
+            source_samples.push_back(std::move(sample));
+        }
+    }
+    ap::SensorData sensor_data = fused_mapping.sensor_data;
+
+    if (sensor_interface) {
+        const ap::StatusCode sensor_status =
+            sensor_interface->getRegisteredBusSensorSourceCount() > 0
+                ? sensor_interface->updateFromRedundantSources(
+                      source_samples, sensor_data)
+                : sensor_interface->update(sensor_data);
+        if (sensor_status != ap::StatusCode::OK) {
+            return;
+        }
+        sensor_data = sensor_interface->getSensorData();
+    }
 
     if (!sensor_data.airspeed_valid &&
         !sensor_data.altitude_valid &&
         !sensor_data.attitude_valid &&
         !sensor_data.aoa_valid &&
-        !sensor_data.rates_valid) {
+        !sensor_data.rates_valid &&
+        !sensor_data.gps_valid) {
         return;
     }
 
@@ -1277,14 +1410,6 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     record_sensor_timing("AIR_DATA_SECONDARY");
     record_sensor_timing("INERTIAL_PRIMARY");
     record_sensor_timing("INERTIAL_SECONDARY");
-
-    if (sensor_interface) {
-        const ap::StatusCode sensor_status = sensor_interface->update(sensor_data);
-        if (sensor_status != ap::StatusCode::OK) {
-            return;
-        }
-        sensor_data = sensor_interface->getSensorData();
-    }
 
     if (fcc) {
         if (!sensor_data.airspeed_valid ||
@@ -1413,6 +1538,7 @@ ARINC429SensorInputAdapterFactory::createDualRedundant() {
     config.enable_rate_monitoring = true;
     config.enable_data_validation = true;
     config.enable_redundancy_voting = true;
+    config.require_redundant_sources = true;
     config.stale_data_timeout = std::chrono::milliseconds{50};
     return std::make_unique<ARINC429SensorInputAdapter>(config);
 }
@@ -1430,6 +1556,7 @@ ARINC429SensorInputAdapterFactory::createHighAvailability() {
     config.enable_rate_monitoring = true;
     config.enable_data_validation = true;
     config.enable_redundancy_voting = true;
+    config.require_redundant_sources = true;
     config.stale_data_timeout = std::chrono::milliseconds{25};
     config.max_rate_history_samples = 2000;
     return std::make_unique<ARINC429SensorInputAdapter>(config);

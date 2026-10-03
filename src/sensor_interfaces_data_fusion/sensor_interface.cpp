@@ -1496,6 +1496,209 @@ StatusCode SensorInterface::update(const SensorData& sensor_data) {
     return processExternalSensorData(sensor_data);
 }
 
+bool SensorInterface::sourceSampleCoversType(
+    const SensorData& sensor_data, SensorSourceType type) {
+    const auto finite = [](double value) {
+        return std::isfinite(value);
+    };
+
+    switch (type) {
+        case SensorSourceType::AIR_DATA:
+            return sensor_data.airspeed_valid && sensor_data.altitude_valid &&
+                   finite(sensor_data.state.airspeed) &&
+                   sensor_data.state.airspeed >= 40.0 &&
+                   sensor_data.state.airspeed <= 500.0 &&
+                   finite(sensor_data.state.altitude) &&
+                   sensor_data.state.altitude >= 0.0 &&
+                   sensor_data.state.altitude <= 50000.0;
+        case SensorSourceType::INERTIAL:
+            return sensor_data.attitude_valid && sensor_data.rates_valid &&
+                   finite(sensor_data.state.attitude.pitch) &&
+                   finite(sensor_data.state.attitude.roll) &&
+                   finite(sensor_data.state.attitude.yaw) &&
+                   finite(sensor_data.state.pitch_rate) &&
+                   finite(sensor_data.state.roll_rate) &&
+                   finite(sensor_data.state.yaw_rate) &&
+                   finite(sensor_data.state.nx) &&
+                   finite(sensor_data.state.ny) &&
+                   finite(sensor_data.state.nz) &&
+                   std::abs(sensor_data.state.attitude.pitch) <= 60.0 &&
+                   std::abs(sensor_data.state.attitude.roll) <= 90.0 &&
+                   std::abs(sensor_data.state.pitch_rate) <= 50.0 &&
+                   std::abs(sensor_data.state.roll_rate) <= 50.0 &&
+                   std::abs(sensor_data.state.yaw_rate) <= 50.0 &&
+                   sensor_data.state.nx >= -3.0 && sensor_data.state.nx <= 6.0 &&
+                   sensor_data.state.ny >= -3.0 && sensor_data.state.ny <= 3.0 &&
+                   sensor_data.state.nz >= -3.0 && sensor_data.state.nz <= 6.0;
+        case SensorSourceType::ANGLE_OF_ATTACK:
+            return sensor_data.aoa_valid &&
+                   finite(sensor_data.state.angle_of_attack) &&
+                   sensor_data.state.angle_of_attack >= -20.0 &&
+                   sensor_data.state.angle_of_attack <= 30.0;
+        case SensorSourceType::POSITION:
+            return sensor_data.gps_valid &&
+                   finite(sensor_data.gps_latitude_deg) &&
+                   finite(sensor_data.gps_longitude_deg) &&
+                   std::abs(sensor_data.gps_latitude_deg) <= 90.0 &&
+                   std::abs(sensor_data.gps_longitude_deg) <= 180.0;
+    }
+
+    return false;
+}
+
+StatusCode SensorInterface::updateFromRedundantSources(
+    const std::vector<RedundantSourceSample>& source_samples,
+    const SensorData& fused_sensor_data) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto freshness_limit = std::chrono::milliseconds(200);
+    std::array<size_t, 4> valid_source_counts{};
+    std::array<std::vector<std::string>, 4> valid_source_interfaces;
+    std::vector<std::string> sample_interfaces;
+
+    if (!checkBusSensorRedundancyCompliance()) {
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        for (const auto& sample : source_samples) {
+            if (sample.interface_name.empty() ||
+                std::find(sample_interfaces.begin(), sample_interfaces.end(),
+                          sample.interface_name) != sample_interfaces.end()) {
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
+
+            const auto registration = std::find_if(
+                source_registrations_.begin(), source_registrations_.end(),
+                [&sample](const SensorSourceRegistration& value) {
+                    return value.kind == SensorSourceKind::BUS &&
+                           value.interface_name == sample.interface_name;
+                });
+            if (registration == source_registrations_.end()) {
+                return StatusCode::ERROR_INVALID_SOURCE;
+            }
+            sample_interfaces.push_back(sample.interface_name);
+        }
+
+        for (const auto& registration : source_registrations_) {
+            if (registration.kind != SensorSourceKind::BUS ||
+                !registration.critical) {
+                continue;
+            }
+
+            auto runtime_status = source_runtime_status_.find(
+                registration.source_id);
+            if (runtime_status == source_runtime_status_.end()) {
+                SensorSourceRuntimeStatus initial_status;
+                initial_status.source_id = registration.source_id;
+                initial_status.interface_name = registration.interface_name;
+                initial_status.type = registration.type;
+                initial_status.configured = true;
+                runtime_status = source_runtime_status_.emplace(
+                    registration.source_id, std::move(initial_status)).first;
+            }
+
+            auto sample = std::find_if(
+                source_samples.begin(), source_samples.end(),
+                [&registration](const RedundantSourceSample& value) {
+                    return value.interface_name == registration.interface_name;
+                });
+
+            bool valid = false;
+            bool fresh = false;
+            if (sample != source_samples.end()) {
+                const auto age = now - sample->sensor_data.timestamp;
+                fresh = sample->sensor_data.timestamp != TimePoint() &&
+                        age >= std::chrono::steady_clock::duration::zero() &&
+                        age <= freshness_limit;
+                valid = fresh && sourceSampleCoversType(
+                    sample->sensor_data, registration.type);
+                if (sample->sensor_data.timestamp != TimePoint()) {
+                    runtime_status->second.last_update =
+                        sample->sensor_data.timestamp;
+                }
+            }
+
+            runtime_status->second.configured = true;
+            runtime_status->second.valid = valid;
+            runtime_status->second.fresh = fresh;
+            if (valid) {
+                ++runtime_status->second.accepted_updates;
+                const size_t type_index = static_cast<size_t>(registration.type);
+                auto& interfaces_for_type = valid_source_interfaces[type_index];
+                if (std::find(interfaces_for_type.begin(),
+                              interfaces_for_type.end(),
+                              registration.interface_name) ==
+                    interfaces_for_type.end()) {
+                    interfaces_for_type.push_back(registration.interface_name);
+                    ++valid_source_counts[type_index];
+                }
+            } else {
+                ++runtime_status->second.rejected_updates;
+            }
+        }
+
+        runtime_bus_sensor_redundancy_compliant_ =
+            valid_source_counts[static_cast<size_t>(SensorSourceType::AIR_DATA)] >= 2 &&
+            valid_source_counts[static_cast<size_t>(SensorSourceType::INERTIAL)] >= 2 &&
+            valid_source_counts[static_cast<size_t>(SensorSourceType::ANGLE_OF_ATTACK)] >= 2 &&
+            valid_source_counts[static_cast<size_t>(SensorSourceType::POSITION)] >= 2;
+
+        if (runtime_bus_sensor_redundancy_compliant_) {
+            sensor_fault_status_ &= ~FAULT_REDUNDANCY_LOSS;
+        } else {
+            sensor_fault_status_ |= FAULT_REDUNDANCY_LOSS;
+        }
+    }
+
+    const bool has_fused_data = fused_sensor_data.airspeed_valid ||
+                                 fused_sensor_data.altitude_valid ||
+                                 fused_sensor_data.attitude_valid ||
+                                 fused_sensor_data.aoa_valid ||
+                                 fused_sensor_data.rates_valid ||
+                                 fused_sensor_data.gps_valid;
+    if (!has_fused_data) {
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+    }
+
+    bool runtime_redundancy_compliant = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        runtime_redundancy_compliant = runtime_bus_sensor_redundancy_compliant_;
+    }
+
+    SensorData runtime_data = fused_sensor_data;
+    if (!runtime_redundancy_compliant) {
+        runtime_data.signalQuality = std::min(runtime_data.signalQuality, 0.75);
+        runtime_data.state.sensor_degradation = std::max(
+            runtime_data.state.sensor_degradation, 0.25);
+    }
+
+    return processExternalSensorData(runtime_data);
+}
+
+std::vector<SensorInterface::SensorSourceRuntimeStatus>
+SensorInterface::getSensorSourceRuntimeStatus() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<SensorSourceRuntimeStatus> result;
+    result.reserve(source_runtime_status_.size());
+    for (const auto& entry : source_runtime_status_) {
+        result.push_back(entry.second);
+    }
+    std::sort(result.begin(), result.end(),
+              [](const SensorSourceRuntimeStatus& left,
+                 const SensorSourceRuntimeStatus& right) {
+                  return left.source_id < right.source_id;
+              });
+    return result;
+}
+
+bool SensorInterface::isRuntimeBusSensorRedundancyCompliant() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return runtime_bus_sensor_redundancy_compliant_;
+}
+
 SensorData SensorInterface::getSensorData() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return current_sensor_data_;
@@ -1592,6 +1795,14 @@ StatusCode SensorInterface::registerBusSensorSource(
     registration.redundancy_group = redundancy_group;
     registration.critical = true;
     source_registrations_.push_back(std::move(registration));
+
+    SensorSourceRuntimeStatus runtime_status;
+    runtime_status.source_id = source_id;
+    runtime_status.interface_name = interface_name;
+    runtime_status.type = type;
+    runtime_status.configured = true;
+    source_runtime_status_[source_id] = std::move(runtime_status);
+    runtime_bus_sensor_redundancy_compliant_ = false;
     return StatusCode::OK;
 }
 
@@ -1612,6 +1823,8 @@ StatusCode SensorInterface::unregisterBusSensorSource(const std::string& source_
     }
 
     source_registrations_.erase(registration);
+    source_runtime_status_.erase(source_id);
+    runtime_bus_sensor_redundancy_compliant_ = false;
     return StatusCode::OK;
 }
 
@@ -1640,13 +1853,63 @@ bool SensorInterface::checkBusSensorRedundancyCompliance() const {
         SensorSourceType::POSITION};
 
     for (const auto type : critical_types) {
-        const size_t count = static_cast<size_t>(std::count_if(
-            source_registrations_.begin(), source_registrations_.end(),
-            [type](const SensorSourceRegistration& registration) {
-                return registration.kind == SensorSourceKind::BUS &&
-                       registration.critical && registration.type == type;
-            }));
-        if (count < 2) {
+        std::vector<std::string> interfaces;
+        for (const auto& registration : source_registrations_) {
+            if (registration.kind != SensorSourceKind::BUS ||
+                !registration.critical || registration.type != type) {
+                continue;
+            }
+
+            if (std::find(interfaces.begin(), interfaces.end(),
+                          registration.interface_name) == interfaces.end()) {
+                interfaces.push_back(registration.interface_name);
+            }
+        }
+
+        if (interfaces.size() < 2) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool SensorInterface::checkBusSensorRedundancyCompliance(
+    const std::vector<std::string>& active_interface_names) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (active_interface_names.empty()) {
+        return false;
+    }
+
+    constexpr std::array<SensorSourceType, 4> critical_types = {
+        SensorSourceType::AIR_DATA,
+        SensorSourceType::INERTIAL,
+        SensorSourceType::ANGLE_OF_ATTACK,
+        SensorSourceType::POSITION};
+
+    for (const auto type : critical_types) {
+        std::vector<std::string> active_interfaces;
+        for (const auto& registration : source_registrations_) {
+            if (registration.kind != SensorSourceKind::BUS ||
+                !registration.critical || registration.type != type) {
+                continue;
+            }
+
+            if (std::find(active_interface_names.begin(),
+                          active_interface_names.end(),
+                          registration.interface_name) ==
+                active_interface_names.end()) {
+                continue;
+            }
+
+            if (std::find(active_interfaces.begin(), active_interfaces.end(),
+                          registration.interface_name) == active_interfaces.end()) {
+                active_interfaces.push_back(registration.interface_name);
+            }
+        }
+
+        if (active_interfaces.size() < 2) {
             return false;
         }
     }

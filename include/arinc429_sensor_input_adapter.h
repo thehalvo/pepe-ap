@@ -57,6 +57,7 @@ public:
         bool enable_rate_monitoring{true};
         bool enable_data_validation{true};
         bool enable_redundancy_voting{true};
+        bool require_redundant_sources{false};
         std::chrono::milliseconds stale_data_timeout{STALE_DATA_TIMEOUT};
         std::chrono::milliseconds compliance_report_interval{1000};
         size_t max_rate_history_samples{1000};
@@ -123,6 +124,10 @@ public:
         uint64_t total_words_received{0};
         uint64_t total_fcc_updates{0};
         uint64_t missed_updates{0};
+        bool redundancy_configured{false};
+        bool redundant_sources_available{false};
+        bool degraded_redundancy{false};
+        size_t active_source_count{0};
         std::chrono::steady_clock::time_point last_compliance_check;
         std::string compliance_details;
     };
@@ -139,6 +144,9 @@ public:
         bool roll_from_arinc{false};
         bool aoa_from_arinc{false};
         bool rates_from_arinc{false};
+        bool pitch_rate_from_arinc{false};
+        bool roll_rate_from_arinc{false};
+        bool yaw_rate_from_arinc{false};
         bool vertical_speed_from_arinc{false};
         bool heading_from_arinc{false};
         bool ground_speed_from_arinc{false};
@@ -403,6 +411,7 @@ private:
     bool isWordValid(const ARINC429Word& word) const;
     ap::SensorData assembleSensorData() const;
     SensorDataMapping fuseSensorMappingsLocked() const;
+    bool hasRedundantSourcesLocked(size_t& active_source_count) const;
 
     static bool isAirDataLabel(uint8_t label);
     static bool isAHRSLabel(uint8_t label);

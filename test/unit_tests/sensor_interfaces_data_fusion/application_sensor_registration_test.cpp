@@ -1,9 +1,41 @@
 #include "application_sensor_registration.h"
 #include "sensor_interface.h"
+#include <chrono>
 #include <gtest/gtest.h>
+#include <vector>
 
 namespace ap {
 namespace test {
+
+namespace {
+
+SensorData makeBusSourceData(double airspeed, double latitude) {
+    SensorData data;
+    data.state.airspeed = airspeed;
+    data.state.altitude = 10000.0;
+    data.state.attitude.pitch = 2.0;
+    data.state.attitude.roll = 1.0;
+    data.state.attitude.yaw = 90.0;
+    data.state.angle_of_attack = 3.0;
+    data.state.pitch_rate = 0.1;
+    data.state.roll_rate = 0.2;
+    data.state.yaw_rate = 0.3;
+    data.state.position.latitude = latitude;
+    data.state.position.longitude = -73.0;
+    data.airspeed_valid = true;
+    data.altitude_valid = true;
+    data.attitude_valid = true;
+    data.aoa_valid = true;
+    data.rates_valid = true;
+    data.gps_valid = true;
+    data.gps_latitude_deg = latitude;
+    data.gps_longitude_deg = -73.0;
+    data.timestamp = std::chrono::steady_clock::now();
+    data.state.timestamp = data.timestamp;
+    return data;
+}
+
+}
 
 TEST(ApplicationSensorRegistrationTest, RegistersRedundantSources) {
     SensorInterface sensor_interface;
@@ -48,6 +80,96 @@ TEST(ApplicationSensorRegistrationTest, RegistersRedundantBusSources) {
               StatusCode::OK);
     EXPECT_EQ(sensor_interface.getRegisteredBusSensorSourceCount(), 7U);
     EXPECT_FALSE(sensor_interface.checkBusSensorRedundancyCompliance());
+}
+
+TEST(ApplicationSensorRegistrationTest, PublishesAndTracksRedundantBusSources) {
+    SensorInterface sensor_interface;
+
+    ASSERT_EQ(registerApplicationBusSensors(
+                  sensor_interface,
+                  "primary_sensor_bus",
+                  "secondary_sensor_bus"),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    const SensorData primary = makeBusSourceData(215.0, 40.0);
+    const SensorData secondary = makeBusSourceData(215.5, 40.001);
+    const std::vector<SensorInterface::RedundantSourceSample> samples = {
+        {"primary_sensor_bus", primary},
+        {"secondary_sensor_bus", secondary}};
+
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(samples, secondary),
+              StatusCode::OK);
+    EXPECT_TRUE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_EQ(sensor_interface.getSensorFaultStatus() & 0x40U, 0U);
+
+    const auto runtime_status = sensor_interface.getSensorSourceRuntimeStatus();
+    ASSERT_EQ(runtime_status.size(), 8U);
+    for (const auto& status : runtime_status) {
+        EXPECT_TRUE(status.configured);
+        EXPECT_TRUE(status.valid);
+        EXPECT_TRUE(status.fresh);
+        EXPECT_EQ(status.accepted_updates, 1U);
+        EXPECT_EQ(status.rejected_updates, 0U);
+    }
+}
+
+TEST(ApplicationSensorRegistrationTest, MarksMissingBusPathAsDegraded) {
+    SensorInterface sensor_interface;
+
+    ASSERT_EQ(registerApplicationBusSensors(
+                  sensor_interface,
+                  "primary_sensor_bus",
+                  "secondary_sensor_bus"),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    const SensorData primary = makeBusSourceData(215.0, 40.0);
+    const std::vector<SensorInterface::RedundantSourceSample> samples = {
+        {"primary_sensor_bus", primary}};
+
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(samples, primary),
+              StatusCode::OK);
+    EXPECT_FALSE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_NE(sensor_interface.getSensorFaultStatus() & 0x40U, 0U);
+    EXPECT_LE(sensor_interface.getSensorData().signalQuality, 0.75);
+
+    const auto runtime_status = sensor_interface.getSensorSourceRuntimeStatus();
+    ASSERT_EQ(runtime_status.size(), 8U);
+    size_t accepted_sources = 0;
+    size_t rejected_sources = 0;
+    for (const auto& status : runtime_status) {
+        accepted_sources += status.accepted_updates > 0 ? 1U : 0U;
+        rejected_sources += status.rejected_updates > 0 ? 1U : 0U;
+    }
+    EXPECT_EQ(accepted_sources, 4U);
+    EXPECT_EQ(rejected_sources, 4U);
+}
+
+TEST(ApplicationSensorRegistrationTest, ReportsCompleteBusSourceLoss) {
+    SensorInterface sensor_interface;
+
+    ASSERT_EQ(registerApplicationBusSensors(
+                  sensor_interface,
+                  "primary_sensor_bus",
+                  "secondary_sensor_bus"),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    const SensorData fused_data;
+    EXPECT_EQ(sensor_interface.updateFromRedundantSources({}, fused_data),
+              StatusCode::ERROR_INSUFFICIENT_REDUNDANCY);
+    EXPECT_FALSE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_NE(sensor_interface.getSensorFaultStatus() & 0x40U, 0U);
+
+    const auto runtime_status = sensor_interface.getSensorSourceRuntimeStatus();
+    ASSERT_EQ(runtime_status.size(), 8U);
+    for (const auto& status : runtime_status) {
+        EXPECT_FALSE(status.valid);
+        EXPECT_FALSE(status.fresh);
+        EXPECT_EQ(status.accepted_updates, 0U);
+        EXPECT_EQ(status.rejected_updates, 1U);
+    }
 }
 
 }

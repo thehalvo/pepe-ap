@@ -350,6 +350,23 @@ public:
         bool critical{true};
     };
 
+    struct RedundantSourceSample {
+        std::string interface_name;
+        SensorData sensor_data;
+    };
+
+    struct SensorSourceRuntimeStatus {
+        std::string source_id;
+        std::string interface_name;
+        SensorSourceType type{SensorSourceType::AIR_DATA};
+        bool configured{false};
+        bool valid{false};
+        bool fresh{false};
+        uint64_t accepted_updates{0};
+        uint64_t rejected_updates{0};
+        std::chrono::steady_clock::time_point last_update{};
+    };
+
     static constexpr double MIN_UPDATE_RATE_HZ = 40.0;  // Minimum 40Hz per Section 3.2
     static constexpr double MAX_PIPELINE_LATENCY_MS = 50.0;  // Max 50ms latency per Section 3.2
     static constexpr double MAX_FAULT_DETECTION_TIME_MS = 200.0;  // Max 200ms fault detection per Section 3.1
@@ -438,6 +455,17 @@ public:
     size_t getRegisteredBusSensorSourceCount() const;
 
     bool checkBusSensorRedundancyCompliance() const;
+
+    bool checkBusSensorRedundancyCompliance(
+        const std::vector<std::string>& active_interface_names) const;
+
+    StatusCode updateFromRedundantSources(
+        const std::vector<RedundantSourceSample>& source_samples,
+        const SensorData& fused_sensor_data);
+
+    std::vector<SensorSourceRuntimeStatus> getSensorSourceRuntimeStatus() const;
+
+    bool isRuntimeBusSensorRedundancyCompliant() const;
     
     /**
      * @brief Get the number of valid air data sensors
@@ -899,6 +927,8 @@ private:
 
     SensorData normalizeExternalSensorData(const SensorData& sensor_data) const;
     StatusCode processExternalSensorData(const SensorData& sensor_data);
+    static bool sourceSampleCoversType(
+        const SensorData& sensor_data, SensorSourceType type);
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
@@ -907,6 +937,9 @@ private:
     std::vector<std::unique_ptr<WindshearDetectionSensor>> windshear_detection_sensors_;
     SensorData current_sensor_data_;
     std::vector<SensorSourceRegistration> source_registrations_;
+    std::unordered_map<std::string, SensorSourceRuntimeStatus>
+        source_runtime_status_;
+    bool runtime_bus_sensor_redundancy_compliant_{false};
     
     // Time synchronization
     std::unique_ptr<TimeSynchronizationManager> time_sync_manager_;

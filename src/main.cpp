@@ -443,6 +443,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!sensor_interface->checkBusSensorRedundancyCompliance(
+            {primary_sensor_bus_name, secondary_sensor_bus_name})) {
+        std::cerr << "Connected ARINC sensor paths do not satisfy redundancy requirements"
+                  << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Connected ARINC sensor paths do not satisfy redundancy requirements");
+        return 1;
+    }
+
     AP_LOG_INFO(Subsystem::GENERAL, "ARINC sensor adapter connected to sensor interface");
 
     const char* mcp_device_path = std::getenv("AP_AFDX_DEVICE");
