@@ -8,6 +8,44 @@
 
 namespace ap {
 
+namespace {
+
+constexpr double MIN_COMPUTED_AOA_AIRSPEED_KTS = 20.0;
+constexpr double MIN_VALID_COMPUTED_AOA_DEG = -20.0;
+constexpr double MAX_VALID_COMPUTED_AOA_DEG = 40.0;
+constexpr double KNOTS_TO_METERS_PER_SECOND = 0.514444;
+constexpr double FEET_PER_MINUTE_TO_METERS_PER_SECOND = 0.00508;
+constexpr double RADIANS_TO_DEGREES = 180.0 / M_PI;
+
+bool isValidComputedAoA(double value) {
+    return std::isfinite(value) &&
+           value >= MIN_VALID_COMPUTED_AOA_DEG &&
+           value <= MAX_VALID_COMPUTED_AOA_DEG;
+}
+
+bool deriveAoAFromAircraftState(const AircraftState& state, double& value) {
+    const double airspeed_kts = state.airspeed;
+    const double pitch_deg = state.attitude.pitch;
+    const double vertical_speed_fpm = state.vertical_speed;
+
+    if (!std::isfinite(airspeed_kts) ||
+        airspeed_kts < MIN_COMPUTED_AOA_AIRSPEED_KTS ||
+        !std::isfinite(pitch_deg) ||
+        !std::isfinite(vertical_speed_fpm)) {
+        return false;
+    }
+
+    const double airspeed_mps = airspeed_kts * KNOTS_TO_METERS_PER_SECOND;
+    const double vertical_speed_mps =
+        vertical_speed_fpm * FEET_PER_MINUTE_TO_METERS_PER_SECOND;
+    const double flight_path_angle_deg =
+        std::atan2(vertical_speed_mps, airspeed_mps) * RADIANS_TO_DEGREES;
+    value = pitch_deg - flight_path_angle_deg;
+    return isValidComputedAoA(value);
+}
+
+}
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -288,17 +326,35 @@ void FEPDegradedModeController::updateAOASensorHealth(const AircraftState& state
         tertiary.consecutive_failures++;
     }
 
-    // Computed AOA (synthetic from airspeed/altitude if enabled)
+    // Computed AOA from a validated interface value or aircraft state
     auto& computed = sensor_health_[FEPSensorType::AOA_COMPUTED];
-    if (degraded_config_.enable_computed_aoa && sensor_status.aoa_computed_valid) {
+    double computed_aoa = 0.0;
+    bool computed_valid = false;
+    double computed_confidence = 0.0;
+
+    if (degraded_config_.enable_computed_aoa &&
+        sensor_status.aoa_computed_valid &&
+        isValidComputedAoA(sensor_status.aoa_computed_deg)) {
+        computed_aoa = sensor_status.aoa_computed_deg;
+        computed_valid = true;
+        computed_confidence = 0.8;
+    } else if (degraded_config_.enable_computed_aoa &&
+               deriveAoAFromAircraftState(state, computed_aoa)) {
+        computed_valid = true;
+        computed_confidence = 0.8;
+    }
+
+    if (computed_valid) {
         computed.is_valid = true;
-        computed.current_value = state.angle_of_attack;  // Would be computed value
-        computed.last_valid_value = state.angle_of_attack;
+        computed.current_value = computed_aoa;
+        computed.last_valid_value = computed_aoa;
         computed.last_valid_time = now;
-        computed.confidence = 0.7;  // Lower confidence for computed
+        computed.confidence = computed_confidence;
         computed.consecutive_failures = 0;
     } else {
         computed.is_valid = false;
+        computed.confidence = 0.0;
+        computed.consecutive_failures++;
     }
 }
 

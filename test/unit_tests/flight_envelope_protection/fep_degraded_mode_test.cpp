@@ -413,6 +413,46 @@ TEST_F(FEPDegradedModeTest, AOAFailoverChain) {
         << "SR-FEP-06: Protection should continue with computed AOA";
 }
 
+TEST_F(FEPDegradedModeTest, PublishesValidatedComputedAoAValue) {
+    controller_->initialize();
+
+    AircraftState state = createNominalState();
+    state.sensor_status.aoa_primary_valid = false;
+    state.sensor_status.aoa_secondary_valid = false;
+    state.sensor_status.aoa_tertiary_valid = false;
+    state.sensor_status.aoa_computed_valid = true;
+    state.sensor_status.aoa_computed_deg = 7.5;
+    state.sensor_status.updateAggregateStatus();
+
+    controller_->updateSensorStatus(state);
+
+    const auto fused = controller_->getFusedSensorValues();
+    EXPECT_EQ(fused.aoa_source, FEPSensorType::AOA_COMPUTED);
+    EXPECT_TRUE(fused.aoa_valid);
+    EXPECT_NEAR(fused.aoa_deg, 7.5, 0.001);
+    EXPECT_GT(fused.aoa_confidence, 0.0);
+}
+
+TEST_F(FEPDegradedModeTest, DerivesValidatedComputedAoAValue) {
+    controller_->initialize();
+
+    AircraftState state = createNominalState();
+    state.attitude.pitch = 8.0;
+    state.vertical_speed = 0.0;
+    state.sensor_status.aoa_primary_valid = false;
+    state.sensor_status.aoa_secondary_valid = false;
+    state.sensor_status.aoa_tertiary_valid = false;
+    state.sensor_status.aoa_computed_valid = false;
+    state.sensor_status.updateAggregateStatus();
+
+    controller_->updateSensorStatus(state);
+
+    const auto fused = controller_->getFusedSensorValues();
+    EXPECT_EQ(fused.aoa_source, FEPSensorType::AOA_COMPUTED);
+    EXPECT_TRUE(fused.aoa_valid);
+    EXPECT_NEAR(fused.aoa_deg, 8.0, 0.001);
+}
+
 // ============================================================================
 // Callback Notification Tests
 // ============================================================================

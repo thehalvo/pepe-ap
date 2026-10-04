@@ -1,11 +1,75 @@
 #include "sps_sensor_fusion_interface.h"
 #include "data_fusion.h"
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <numeric>
 
 namespace ap {
+
+namespace {
+
+constexpr double MIN_VALID_AOA_DEG = -20.0;
+constexpr double MAX_VALID_AOA_DEG = 40.0;
+constexpr double MIN_AOA_FALLBACK_AIRSPEED_KTS = 20.0;
+constexpr double KNOTS_TO_METERS_PER_SECOND = 0.514444;
+constexpr double FEET_PER_MINUTE_TO_METERS_PER_SECOND = 0.00508;
+constexpr double RADIANS_TO_DEGREES = 180.0 / M_PI;
+
+bool isValidAoAValue(double value) {
+    return std::isfinite(value) &&
+           value >= MIN_VALID_AOA_DEG &&
+           value <= MAX_VALID_AOA_DEG;
+}
+
+double clampQuality(double quality) {
+    if (!std::isfinite(quality)) {
+        return 0.0;
+    }
+    return std::max(0.0, std::min(1.0, quality));
+}
+
+bool isPhysicalAoASource(SPSSensorSource source) {
+    return source == SPSSensorSource::PRIMARY ||
+           source == SPSSensorSource::SECONDARY ||
+           source == SPSSensorSource::TERTIARY;
+}
+
+bool isAoAFallbackSource(SPSSensorSource source) {
+    return source == SPSSensorSource::BACKUP_COMPUTED ||
+           source == SPSSensorSource::ANALYTICAL_MODEL ||
+           source == SPSSensorSource::KALMAN_FILTERED;
+}
+
+bool isUsableAoAChannel(const SPSSensorChannelData& channel) {
+    return channel.is_valid &&
+           channel.health != SensorHealth::FAILED &&
+           std::isfinite(channel.filtered_value) &&
+           isValidAoAValue(channel.filtered_value) &&
+           channel.quality_factor > 0.0;
+}
+
+bool isUsableChannel(const SPSSensorChannelData& channel) {
+    return channel.is_valid &&
+           channel.health != SensorHealth::FAILED &&
+           std::isfinite(channel.filtered_value) &&
+           channel.quality_factor > 0.0;
+}
+
+const SPSSensorChannelData* findAoAChannel(
+    const std::vector<SPSSensorChannelData>& channels,
+    SPSSensorSource source) {
+    for (const auto& channel : channels) {
+        if (channel.source_type == source && isUsableAoAChannel(channel)) {
+            return &channel;
+        }
+    }
+    return nullptr;
+}
+
+}
 
 SPSSensorFusionProvider::SPSSensorFusionProvider()
     : initialized_(false),
@@ -35,6 +99,7 @@ SPSSensorFusionProvider::SPSSensorFusionProvider()
     performance_metrics_["contract_violations"] = 0;
     performance_metrics_["degraded_mode_entries"] = 0;
     performance_metrics_["backup_activations"] = 0;
+    performance_metrics_["aoa_fallback_activations"] = 0;
 
     last_update_time_ = std::chrono::steady_clock::now();
 }
@@ -79,7 +144,7 @@ StatusCode SPSSensorFusionProvider::initialize(const SPSSensorFusionContract& co
     }
 
     // Reserve space for sensor channels
-    aoa_channels_.reserve(4);      // Up to 4 AoA sources (3 sensors + computed)
+    aoa_channels_.reserve(6);      // Up to 6 AoA sources
     airspeed_channels_.reserve(3); // Up to 3 airspeed sources
     pitch_rate_channels_.reserve(2); // Up to 2 pitch rate sources
 
@@ -223,12 +288,23 @@ SPSFusedSensorData SPSSensorFusionProvider::getFusedData() const {
 }
 
 StatusCode SPSSensorFusionProvider::update(const SensorData& sensor_data) {
-    SensorStatus default_status;
+    SensorStatus default_status = sensor_data.state.sensor_status;
     default_status.aoa_primary_valid = true;
     default_status.aoa_secondary_valid = true;
     default_status.aoa_tertiary_valid = false;
+    default_status.aoa_primary_deg = sensor_data.aoa_deg;
+    default_status.aoa_secondary_deg = sensor_data.aoa_deg;
+    if (!std::isfinite(default_status.aoa_primary_deg)) {
+        default_status.aoa_primary_deg = sensor_data.state.angle_of_attack;
+        default_status.aoa_secondary_deg = sensor_data.state.angle_of_attack;
+    }
     default_status.airspeed_primary_valid = true;
     default_status.airspeed_secondary_valid = true;
+    if (!std::isfinite(sensor_data.airspeed_knots) || sensor_data.airspeed_knots <= 0.0) {
+        default_status.airspeed_primary_valid = std::isfinite(sensor_data.state.airspeed) &&
+                                                sensor_data.state.airspeed > 0.0;
+        default_status.airspeed_secondary_valid = default_status.airspeed_primary_valid;
+    }
     default_status.updateAggregateStatus();
 
     return updateWithStatus(sensor_data, default_status);
@@ -243,6 +319,7 @@ StatusCode SPSSensorFusionProvider::updateWithStatus(const SensorData& sensor_da
     }
 
     auto update_start = std::chrono::steady_clock::now();
+    const SPSSensorSource previous_aoa_source = fused_data_.aoa_source;
 
     // Update individual sensor channels
     updateAoAChannels(sensor_data, sensor_status);
@@ -301,6 +378,11 @@ StatusCode SPSSensorFusionProvider::updateWithStatus(const SensorData& sensor_da
         fused_data_.degradation_reason = "All primary sensors failed, using backup";
     }
 
+    if (isAoAFallbackSource(fused_data_.aoa_source) &&
+        fused_data_.aoa_source != previous_aoa_source) {
+        performance_metrics_["aoa_fallback_activations"]++;
+    }
+
     // Add to history
     addToHistory();
 
@@ -317,78 +399,112 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
     aoa_channels_.clear();
     auto now = std::chrono::steady_clock::now();
 
+    const auto addPhysicalChannel = [this, now](
+        const std::string& sensor_id,
+        SPSSensorSource source_type,
+        double value,
+        bool declared_valid,
+        double quality_factor) {
+        SPSSensorChannelData channel;
+        channel.sensor_id = sensor_id;
+        channel.source_type = source_type;
+        channel.raw_value = value;
+        channel.filtered_value = value;
+        channel.uncertainty = 0.5;
+        channel.quality_factor = clampQuality(quality_factor);
+        channel.is_valid = declared_valid &&
+                           isValidAoAValue(value) &&
+                           channel.quality_factor > 0.0;
+        channel.health = channel.is_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+        channel.contributed_to_fusion = false;
+        channel.timestamp = now;
+        channel.latency_ms = 0.0;
+        aoa_channels_.push_back(channel);
+    };
+
     // Primary AoA sensor
-    SPSSensorChannelData primary;
-    primary.sensor_id = "AOA_PRIMARY";
-    primary.source_type = SPSSensorSource::PRIMARY;
-    primary.raw_value = sensor_status.aoa_primary_deg;
-    primary.filtered_value = sensor_status.aoa_primary_deg;
-    primary.uncertainty = 0.5;  // Default uncertainty in degrees
-    primary.health = sensor_status.aoa_primary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
-    primary.quality_factor = sensor_status.aoa_primary_quality;
-    primary.is_valid = sensor_status.aoa_primary_valid;
-    primary.contributed_to_fusion = false;  // Will be set during selection
-    primary.timestamp = now;
-    primary.latency_ms = 0.0;
-    aoa_channels_.push_back(primary);
+    addPhysicalChannel("AOA_PRIMARY", SPSSensorSource::PRIMARY,
+                       sensor_status.aoa_primary_deg,
+                       sensor_status.aoa_primary_valid,
+                       sensor_status.aoa_primary_quality);
 
     // Secondary AoA sensor
-    SPSSensorChannelData secondary;
-    secondary.sensor_id = "AOA_SECONDARY";
-    secondary.source_type = SPSSensorSource::SECONDARY;
-    secondary.raw_value = sensor_status.aoa_secondary_deg;
-    secondary.filtered_value = sensor_status.aoa_secondary_deg;
-    secondary.uncertainty = 0.5;
-    secondary.health = sensor_status.aoa_secondary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
-    secondary.quality_factor = sensor_status.aoa_secondary_quality;
-    secondary.is_valid = sensor_status.aoa_secondary_valid;
-    secondary.contributed_to_fusion = false;
-    secondary.timestamp = now;
-    secondary.latency_ms = 0.0;
-    aoa_channels_.push_back(secondary);
+    addPhysicalChannel("AOA_SECONDARY", SPSSensorSource::SECONDARY,
+                       sensor_status.aoa_secondary_deg,
+                       sensor_status.aoa_secondary_valid,
+                       sensor_status.aoa_secondary_quality);
 
     // Tertiary AoA sensor (if available)
     if (sensor_status.aoa_tertiary_valid || sensor_status.aoa_tertiary_quality > 0.0) {
-        SPSSensorChannelData tertiary;
-        tertiary.sensor_id = "AOA_TERTIARY";
-        tertiary.source_type = SPSSensorSource::TERTIARY;
-        tertiary.raw_value = sensor_status.aoa_tertiary_deg;
-        tertiary.filtered_value = sensor_status.aoa_tertiary_deg;
-        tertiary.uncertainty = 0.5;
-        tertiary.health = sensor_status.aoa_tertiary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
-        tertiary.quality_factor = sensor_status.aoa_tertiary_quality;
-        tertiary.is_valid = sensor_status.aoa_tertiary_valid;
-        tertiary.contributed_to_fusion = false;
-        tertiary.timestamp = now;
-        tertiary.latency_ms = 0.0;
-        aoa_channels_.push_back(tertiary);
+        addPhysicalChannel("AOA_TERTIARY", SPSSensorSource::TERTIARY,
+                           sensor_status.aoa_tertiary_deg,
+                           sensor_status.aoa_tertiary_valid,
+                           sensor_status.aoa_tertiary_quality);
     }
 
-    // Computed/synthetic AoA (backup)
+    // Computed AoA supplied by the sensor interface
     if (sensor_status.aoa_computed_valid) {
         SPSSensorChannelData computed;
         computed.sensor_id = "AOA_COMPUTED";
         computed.source_type = SPSSensorSource::BACKUP_COMPUTED;
         computed.raw_value = sensor_status.aoa_computed_deg;
         computed.filtered_value = sensor_status.aoa_computed_deg;
-        computed.uncertainty = 1.0;  // Higher uncertainty for computed value
-        computed.health = SensorHealth::DEGRADED;  // Computed is inherently degraded
-        computed.quality_factor = 0.7;  // Lower quality factor
-        computed.is_valid = true;
+        computed.uncertainty = 1.0;
+        computed.quality_factor = 0.8;
+        computed.is_valid = isValidAoAValue(computed.filtered_value);
+        computed.health = computed.is_valid ? SensorHealth::DEGRADED : SensorHealth::FAILED;
         computed.contributed_to_fusion = false;
         computed.timestamp = now;
         computed.latency_ms = 0.0;
         aoa_channels_.push_back(computed);
     }
 
-    // Also use the AircraftState angle_of_attack as a Kalman filtered source if available
-    if (kalman_filter_ != nullptr) {
+    // Derive an independent AoA estimate from attitude, vertical speed, and airspeed
+    const double airspeed_kts =
+        std::isfinite(sensor_data.airspeed_knots) && sensor_data.airspeed_knots > 0.0
+            ? sensor_data.airspeed_knots
+            : sensor_data.state.airspeed;
+    const double pitch_deg = sensor_data.state.attitude.pitch;
+    const double vertical_speed_fpm = sensor_data.state.vertical_speed;
+
+    if (std::isfinite(airspeed_kts) &&
+        airspeed_kts >= MIN_AOA_FALLBACK_AIRSPEED_KTS &&
+        std::isfinite(pitch_deg) &&
+        std::isfinite(vertical_speed_fpm)) {
+        const double airspeed_mps = airspeed_kts * KNOTS_TO_METERS_PER_SECOND;
+        const double vertical_speed_mps =
+            vertical_speed_fpm * FEET_PER_MINUTE_TO_METERS_PER_SECOND;
+        const double flight_path_angle_deg =
+            std::atan2(vertical_speed_mps, airspeed_mps) * RADIANS_TO_DEGREES;
+        const double analytical_aoa = pitch_deg - flight_path_angle_deg;
+
+        if (isValidAoAValue(analytical_aoa)) {
+            SPSSensorChannelData analytical;
+            analytical.sensor_id = "AOA_ANALYTICAL";
+            analytical.source_type = SPSSensorSource::ANALYTICAL_MODEL;
+            analytical.raw_value = analytical_aoa;
+            analytical.filtered_value = analytical_aoa;
+            analytical.uncertainty = 1.0;
+            analytical.health = SensorHealth::DEGRADED;
+            analytical.quality_factor =
+                (sensor_data.airspeed_valid && sensor_data.attitude_valid) ? 0.85 : 0.8;
+            analytical.is_valid = true;
+            analytical.contributed_to_fusion = false;
+            analytical.timestamp = now;
+            analytical.latency_ms = 0.0;
+            aoa_channels_.push_back(analytical);
+        }
+    }
+
+    // Use the Kalman filtered value only when the input is explicitly valid
+    if (kalman_filter_ != nullptr && sensor_data.aoa_valid &&
+        isValidAoAValue(sensor_data.aoa_deg)) {
         SPSSensorChannelData kalman;
         kalman.sensor_id = "AOA_KALMAN";
         kalman.source_type = SPSSensorSource::KALMAN_FILTERED;
         kalman.raw_value = sensor_data.aoa_deg;
         kalman.filtered_value = sensor_data.aoa_deg;
-        kalman.uncertainty = 0.3;  // Lower uncertainty from filter
+        kalman.uncertainty = 0.3;
         kalman.health = SensorHealth::HEALTHY;
         kalman.quality_factor = 0.95;
         kalman.is_valid = true;
@@ -473,27 +589,43 @@ void SPSSensorFusionProvider::updatePitchRateChannels(const SensorData& sensor_d
 }
 
 SPSSensorSelectionDecision SPSSensorFusionProvider::performAoASelection() {
-    SPSSensorSelectionDecision decision;
+    SPSSensorSelectionDecision decision{};
     decision.decision_time = std::chrono::steady_clock::now();
     decision.forced_selection = false;
+    decision.selected_source = SPSSensorSource::UNKNOWN;
+    decision.selection_confidence = 0.0;
+
+    aoa_voting_result_ = SensorVotingAlgorithms::VotingResult();
 
     // Check for forced selection
     auto forced_it = forced_selections_.find("aoa");
     if (forced_it != forced_selections_.end()) {
-        decision.selected_source = forced_it->second.first;
-        decision.selection_reason = "Forced: " + forced_it->second.second;
         decision.forced_selection = true;
-        decision.selection_confidence = 0.8;  // Reduced confidence for forced selection
+        const auto* forced_channel = findAoAChannel(aoa_channels_, forced_it->second.first);
+        if (forced_channel != nullptr) {
+            decision.selected_source = forced_it->second.first;
+            decision.selection_reason = "Forced: " + forced_it->second.second;
+            decision.selection_confidence = std::min(0.8, forced_channel->quality_factor);
+            for (auto& channel : aoa_channels_) {
+                channel.contributed_to_fusion =
+                    channel.sensor_id == forced_channel->sensor_id;
+            }
+            return decision;
+        }
+
+        decision.selection_reason = "Forced AoA source is unavailable or invalid";
+        decision.rejected_sources.push_back(forced_it->second.first);
+        decision.rejection_reasons.push_back("Source failed validation");
         return decision;
     }
 
-    // Build measurement vector for voting
+    // Only independent physical probes participate in the physical vote
     std::vector<SensorMeasurement> measurements;
     for (auto& channel : aoa_channels_) {
-        if (channel.is_valid && channel.health != SensorHealth::FAILED) {
+        if (isPhysicalAoASource(channel.source_type) && isUsableAoAChannel(channel)) {
             SensorMeasurement meas;
             meas.sensor_id = channel.sensor_id;
-            meas.value = channel.raw_value;
+            meas.value = channel.filtered_value;
             meas.uncertainty = channel.uncertainty;
             meas.health = channel.health;
             meas.timestamp = channel.timestamp;
@@ -504,17 +636,41 @@ SPSSensorSelectionDecision SPSSensorFusionProvider::performAoASelection() {
     }
 
     if (measurements.empty()) {
-        // No valid sensors, try backup
-        decision.selected_source = SPSSensorSource::UNKNOWN;
-        decision.selection_reason = "No valid AoA sensors available";
-        decision.selection_confidence = 0.0;
+        const std::array<SPSSensorSource, 3> fallback_priority = {
+            SPSSensorSource::BACKUP_COMPUTED,
+            SPSSensorSource::ANALYTICAL_MODEL,
+            SPSSensorSource::KALMAN_FILTERED
+        };
+
+        for (const auto source : fallback_priority) {
+            const auto* fallback_channel = findAoAChannel(aoa_channels_, source);
+            if (fallback_channel == nullptr) {
+                continue;
+            }
+
+            decision.selected_source = source;
+            decision.selection_reason =
+                source == SPSSensorSource::BACKUP_COMPUTED
+                    ? "Validated computed AoA fallback selected"
+                    : source == SPSSensorSource::ANALYTICAL_MODEL
+                        ? "Validated analytical AoA fallback selected"
+                        : "Validated filtered AoA fallback selected";
+            decision.selection_confidence = fallback_channel->quality_factor;
+            for (auto& channel : aoa_channels_) {
+                channel.contributed_to_fusion =
+                    channel.sensor_id == fallback_channel->sensor_id;
+            }
+            return decision;
+        }
+
+        decision.selection_reason = "No validated AoA source available";
         return decision;
     }
 
     if (measurements.size() == 1) {
         // Single sensor mode
         decision.selected_source = SPSSensorSource::DEGRADED_SINGLE;
-        decision.selection_reason = "Single sensor operation";
+        decision.selection_reason = "Single physical AoA sensor operation";
         decision.selection_confidence = 1.0 - contract_.single_sensor_confidence_penalty;
 
         // Mark the single sensor as contributing
@@ -563,9 +719,13 @@ SPSSensorSelectionDecision SPSSensorFusionProvider::performAoASelection() {
 }
 
 SPSSensorSelectionDecision SPSSensorFusionProvider::performAirspeedSelection() {
-    SPSSensorSelectionDecision decision;
+    SPSSensorSelectionDecision decision{};
     decision.decision_time = std::chrono::steady_clock::now();
     decision.forced_selection = false;
+    decision.selected_source = SPSSensorSource::UNKNOWN;
+    decision.selection_confidence = 0.0;
+
+    airspeed_voting_result_ = SensorVotingAlgorithms::VotingResult();
 
     // Check for forced selection
     auto forced_it = forced_selections_.find("airspeed");
@@ -634,45 +794,87 @@ SPSSensorSelectionDecision SPSSensorFusionProvider::performAirspeedSelection() {
 }
 
 void SPSSensorFusionProvider::computeFusedValues() {
-    // Compute AoA fused value
     const auto& aoa_decision = selection_decisions_["aoa"];
+    fused_data_.aoa_selection = aoa_decision;
+    fused_data_.aoa_channels = aoa_channels_;
+    fused_data_.aoa_source = SPSSensorSource::UNKNOWN;
+    fused_data_.aoa_uncertainty_deg = std::numeric_limits<double>::max();
 
-    if (aoa_decision.selection_confidence > 0.0) {
+    bool aoa_published = false;
+
+    if ((aoa_decision.selected_source == SPSSensorSource::VOTED_MEDIAN ||
+         aoa_decision.selected_source == SPSSensorSource::VOTED_AVERAGE ||
+         aoa_decision.selected_source == SPSSensorSource::VOTED_MAJORITY) &&
+        aoa_decision.selection_confidence > 0.0 &&
+        !aoa_voting_result_.valid_sensors.empty() &&
+        std::isfinite(aoa_voting_result_.voted_value)) {
         fused_data_.aoa_deg = aoa_voting_result_.voted_value;
         fused_data_.aoa_uncertainty_deg = aoa_voting_result_.uncertainty;
         fused_data_.aoa_source = aoa_decision.selected_source;
-        fused_data_.aoa_selection = aoa_decision;
-        fused_data_.aoa_channels = aoa_channels_;
-    } else {
-        // Fallback to first available channel
+        aoa_published = true;
+    } else if (aoa_decision.selected_source == SPSSensorSource::DEGRADED_SINGLE) {
         for (const auto& channel : aoa_channels_) {
-            if (channel.is_valid) {
+            if (isPhysicalAoASource(channel.source_type) && isUsableAoAChannel(channel)) {
                 fused_data_.aoa_deg = channel.filtered_value;
                 fused_data_.aoa_uncertainty_deg = channel.uncertainty;
-                fused_data_.aoa_source = channel.source_type;
+                fused_data_.aoa_source = SPSSensorSource::DEGRADED_SINGLE;
+                aoa_published = true;
+                break;
+            }
+        }
+    } else if (isAoAFallbackSource(aoa_decision.selected_source) ||
+               isPhysicalAoASource(aoa_decision.selected_source)) {
+        const auto* selected_channel = findAoAChannel(
+            aoa_channels_, aoa_decision.selected_source);
+        if (selected_channel != nullptr) {
+            fused_data_.aoa_deg = selected_channel->filtered_value;
+            fused_data_.aoa_uncertainty_deg = selected_channel->uncertainty;
+            fused_data_.aoa_source = aoa_decision.selected_source;
+            aoa_published = true;
+        }
+    }
+
+    if (!aoa_published) {
+        fused_data_.aoa_deg = 0.0;
+        fused_data_.aoa_selection.selected_source = SPSSensorSource::UNKNOWN;
+        fused_data_.aoa_selection.selection_confidence = 0.0;
+        fused_data_.aoa_selection.selection_reason = "No validated AoA source published";
+    }
+
+    const auto& airspeed_decision = selection_decisions_["airspeed"];
+    fused_data_.airspeed_selection = airspeed_decision;
+    fused_data_.airspeed_channels = airspeed_channels_;
+    fused_data_.airspeed_source = SPSSensorSource::UNKNOWN;
+    fused_data_.airspeed_uncertainty_kts = std::numeric_limits<double>::max();
+
+    bool airspeed_published = false;
+
+    if ((airspeed_decision.selected_source == SPSSensorSource::VOTED_AVERAGE ||
+         airspeed_decision.selected_source == SPSSensorSource::VOTED_MEDIAN ||
+         airspeed_decision.selected_source == SPSSensorSource::VOTED_MAJORITY) &&
+        airspeed_decision.selection_confidence > 0.0 &&
+        !airspeed_voting_result_.valid_sensors.empty() &&
+        std::isfinite(airspeed_voting_result_.voted_value)) {
+        fused_data_.airspeed_kts = airspeed_voting_result_.voted_value;
+        fused_data_.airspeed_uncertainty_kts = airspeed_voting_result_.uncertainty;
+        fused_data_.airspeed_source = airspeed_decision.selected_source;
+        airspeed_published = true;
+    } else if (airspeed_decision.selected_source == SPSSensorSource::DEGRADED_SINGLE) {
+        for (const auto& channel : airspeed_channels_) {
+            if (isUsableChannel(channel)) {
+                fused_data_.airspeed_kts = channel.filtered_value;
+                fused_data_.airspeed_uncertainty_kts = channel.uncertainty;
+                fused_data_.airspeed_source = SPSSensorSource::DEGRADED_SINGLE;
+                airspeed_published = true;
                 break;
             }
         }
     }
 
-    // Compute airspeed fused value
-    const auto& airspeed_decision = selection_decisions_["airspeed"];
-
-    if (airspeed_decision.selection_confidence > 0.0) {
-        fused_data_.airspeed_kts = airspeed_voting_result_.voted_value;
-        fused_data_.airspeed_uncertainty_kts = airspeed_voting_result_.uncertainty;
-        fused_data_.airspeed_source = airspeed_decision.selected_source;
-        fused_data_.airspeed_selection = airspeed_decision;
-        fused_data_.airspeed_channels = airspeed_channels_;
-    } else {
-        for (const auto& channel : airspeed_channels_) {
-            if (channel.is_valid) {
-                fused_data_.airspeed_kts = channel.filtered_value;
-                fused_data_.airspeed_uncertainty_kts = channel.uncertainty;
-                fused_data_.airspeed_source = channel.source_type;
-                break;
-            }
-        }
+    if (!airspeed_published) {
+        fused_data_.airspeed_kts = 0.0;
+        fused_data_.airspeed_selection.selected_source = SPSSensorSource::UNKNOWN;
+        fused_data_.airspeed_selection.selection_confidence = 0.0;
     }
 
     // Compute pitch rate (simple for now, typically from IMU)
@@ -698,6 +900,12 @@ void SPSSensorFusionProvider::computeFusedValues() {
         }
     }
 
+    fused_data_.degraded_mode =
+        fused_data_.aoa_source == SPSSensorSource::UNKNOWN ||
+        isAoAFallbackSource(fused_data_.aoa_source) ||
+        fused_data_.valid_aoa_sensor_count < contract_.min_aoa_sensors_required ||
+        fused_data_.valid_airspeed_sensor_count < contract_.min_airspeed_sensors_required;
+
     // Compute overall confidence
     fused_data_.overall_confidence = computeOverallConfidence();
 
@@ -705,7 +913,8 @@ void SPSSensorFusionProvider::computeFusedValues() {
     fused_data_.meets_sps_requirements =
         (fused_data_.overall_confidence >= contract_.min_confidence_threshold) &&
         (fused_data_.aoa_uncertainty_deg <= contract_.max_aoa_uncertainty_deg) &&
-        (fused_data_.valid_aoa_sensor_count >= 1);
+        (fused_data_.valid_aoa_sensor_count >= contract_.min_aoa_sensors_required) &&
+        (fused_data_.aoa_source != SPSSensorSource::UNKNOWN);
 
     // Generate quality assessment
     if (fused_data_.overall_confidence >= 0.9) {
@@ -722,18 +931,22 @@ void SPSSensorFusionProvider::computeFusedValues() {
 double SPSSensorFusionProvider::computeOverallConfidence() const {
     double confidence = 1.0;
 
-    // Factor in AoA voting confidence
-    if (aoa_voting_result_.confidence > 0.0) {
-        confidence *= aoa_voting_result_.confidence;
+    const double aoa_confidence = fused_data_.aoa_source == SPSSensorSource::UNKNOWN
+        ? 0.0
+        : fused_data_.aoa_selection.selection_confidence;
+    if (aoa_confidence > 0.0) {
+        confidence *= aoa_confidence;
     } else {
-        confidence *= 0.5;  // Penalty for no voting result
+        confidence = 0.0;
     }
 
-    // Factor in airspeed voting confidence
-    if (airspeed_voting_result_.confidence > 0.0) {
-        confidence *= airspeed_voting_result_.confidence;
+    const double airspeed_confidence = fused_data_.airspeed_source == SPSSensorSource::UNKNOWN
+        ? 0.0
+        : fused_data_.airspeed_selection.selection_confidence;
+    if (airspeed_confidence > 0.0) {
+        confidence *= airspeed_confidence;
     } else {
-        confidence *= 0.7;  // Less penalty since airspeed is secondary
+        confidence *= 0.7;
     }
 
     // Factor in sensor count
@@ -825,8 +1038,8 @@ bool SPSSensorFusionProvider::hasBackupAvailable() const {
 
     // Check for computed AoA backup
     for (const auto& channel : aoa_channels_) {
-        if (channel.source_type == SPSSensorSource::BACKUP_COMPUTED ||
-            channel.source_type == SPSSensorSource::ANALYTICAL_MODEL) {
+        if (isAoAFallbackSource(channel.source_type) &&
+            isUsableAoAChannel(channel)) {
             return true;
         }
     }

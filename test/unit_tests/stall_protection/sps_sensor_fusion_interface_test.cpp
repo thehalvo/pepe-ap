@@ -187,6 +187,107 @@ TEST_F(SPSSensorFusionInterfaceTest, FusedDataContainsProvenance) {
     EXPECT_LE(fused.overall_confidence, 1.0);
 }
 
+TEST_F(SPSSensorFusionInterfaceTest, PublishesValidatedComputedAoAFallback) {
+    SPSSensorFusionContract contract;
+    ASSERT_EQ(provider_->initialize(contract), StatusCode::OK);
+
+    SensorData sensor_data;
+    sensor_data.airspeed_knots = 180.0;
+    sensor_data.state.airspeed = 180.0;
+    sensor_data.state.attitude.pitch = 8.0;
+    sensor_data.state.vertical_speed = 0.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.attitude_valid = true;
+
+    SensorStatus status;
+    status.aoa_primary_valid = false;
+    status.aoa_secondary_valid = false;
+    status.aoa_tertiary_valid = false;
+    status.aoa_computed_valid = true;
+    status.aoa_computed_deg = 7.25;
+    status.airspeed_primary_valid = true;
+    status.airspeed_secondary_valid = true;
+    status.airspeed_standby_valid = false;
+    status.updateAggregateStatus();
+
+    ASSERT_EQ(provider_->updateWithStatus(sensor_data, status), StatusCode::OK);
+
+    const SPSFusedSensorData fused = provider_->getFusedData();
+    EXPECT_EQ(fused.aoa_source, SPSSensorSource::BACKUP_COMPUTED);
+    EXPECT_EQ(fused.aoa_selection.selected_source, SPSSensorSource::BACKUP_COMPUTED);
+    EXPECT_NEAR(fused.aoa_deg, 7.25, 0.001);
+    EXPECT_GT(fused.aoa_selection.selection_confidence, 0.0);
+    EXPECT_TRUE(provider_->hasBackupAvailable());
+
+    bool fallback_contributed = false;
+    for (const auto& channel : fused.aoa_channels) {
+        if (channel.source_type == SPSSensorSource::BACKUP_COMPUTED) {
+            fallback_contributed = channel.contributed_to_fusion;
+            EXPECT_TRUE(channel.is_valid);
+        }
+    }
+    EXPECT_TRUE(fallback_contributed);
+}
+
+TEST_F(SPSSensorFusionInterfaceTest, PublishesValidatedAnalyticalAoAFallback) {
+    SPSSensorFusionContract contract;
+    ASSERT_EQ(provider_->initialize(contract), StatusCode::OK);
+
+    SensorData sensor_data;
+    sensor_data.airspeed_knots = 180.0;
+    sensor_data.state.airspeed = 180.0;
+    sensor_data.state.attitude.pitch = 8.0;
+    sensor_data.state.vertical_speed = 0.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.attitude_valid = true;
+
+    SensorStatus status;
+    status.aoa_primary_valid = false;
+    status.aoa_secondary_valid = false;
+    status.aoa_tertiary_valid = false;
+    status.aoa_computed_valid = false;
+    status.airspeed_primary_valid = true;
+    status.airspeed_secondary_valid = true;
+    status.airspeed_standby_valid = false;
+    status.updateAggregateStatus();
+
+    ASSERT_EQ(provider_->updateWithStatus(sensor_data, status), StatusCode::OK);
+
+    const SPSFusedSensorData fused = provider_->getFusedData();
+    EXPECT_EQ(fused.aoa_source, SPSSensorSource::ANALYTICAL_MODEL);
+    EXPECT_EQ(fused.aoa_selection.selected_source, SPSSensorSource::ANALYTICAL_MODEL);
+    EXPECT_NEAR(fused.aoa_deg, 8.0, 0.001);
+    EXPECT_GT(fused.aoa_selection.selection_confidence, 0.0);
+    EXPECT_TRUE(provider_->hasBackupAvailable());
+}
+
+TEST_F(SPSSensorFusionInterfaceTest, RejectsInvalidComputedAoAFallback) {
+    SPSSensorFusionContract contract;
+    ASSERT_EQ(provider_->initialize(contract), StatusCode::OK);
+
+    SensorData sensor_data;
+    sensor_data.airspeed_knots = 0.0;
+    sensor_data.state.airspeed = 0.0;
+
+    SensorStatus status;
+    status.aoa_primary_valid = false;
+    status.aoa_secondary_valid = false;
+    status.aoa_tertiary_valid = false;
+    status.aoa_computed_valid = true;
+    status.aoa_computed_deg = 100.0;
+    status.airspeed_primary_valid = false;
+    status.airspeed_secondary_valid = false;
+    status.airspeed_standby_valid = false;
+    status.updateAggregateStatus();
+
+    ASSERT_EQ(provider_->updateWithStatus(sensor_data, status), StatusCode::OK);
+
+    const SPSFusedSensorData fused = provider_->getFusedData();
+    EXPECT_EQ(fused.aoa_source, SPSSensorSource::UNKNOWN);
+    EXPECT_EQ(fused.aoa_selection.selected_source, SPSSensorSource::UNKNOWN);
+    EXPECT_FALSE(provider_->hasBackupAvailable());
+}
+
 /**
  * @test Verify sensor selection decision tracking
  * @requirement [SR-SP-05] Redundant AoA sensing for stall detection
