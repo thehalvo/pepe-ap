@@ -114,6 +114,40 @@ TEST(ApplicationSensorRegistrationTest, PublishesAndTracksRedundantBusSources) {
     }
 }
 
+TEST(ApplicationSensorRegistrationTest, RunsAnomalyDetectionOnRedundantBusData) {
+    SensorInterface sensor_interface;
+
+    ASSERT_EQ(registerApplicationBusSensors(
+                  sensor_interface,
+                  "primary_sensor_bus",
+                  "secondary_sensor_bus"),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    SensorInterface::CrossSensorValidationConfig config;
+    config.enableCrossSensorReasonableness = false;
+    config.enableCorrelationAnalysis = false;
+    config.enableHealthPrediction = false;
+    config.enableAnomalyDetection = true;
+    config.anomalyCheckFrequency = 1;
+    ASSERT_EQ(sensor_interface.initializeCrossSensorValidation(config),
+              StatusCode::OK);
+
+    const SensorData primary = makeBusSourceData(215.0, 40.0);
+    const SensorData secondary = makeBusSourceData(215.5, 40.001);
+    const std::vector<SensorInterface::RedundantSourceSample> samples = {
+        {"primary_sensor_bus", primary},
+        {"secondary_sensor_bus", secondary}};
+
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(samples, secondary),
+              StatusCode::OK);
+
+    const auto& latest = sensor_interface.getLatestCrossSensorValidationResult();
+    EXPECT_FALSE(latest.anomalyResults.empty());
+    EXPECT_FALSE(sensor_interface.getSensorAnomalyHistory(
+        "FUSED_AIRSPEED", 1).empty());
+}
+
 TEST(ApplicationSensorRegistrationTest, MarksMissingBusPathAsDegraded) {
     SensorInterface sensor_interface;
 

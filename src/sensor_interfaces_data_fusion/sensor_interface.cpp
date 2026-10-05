@@ -967,61 +967,14 @@ StatusCode SensorInterface::update() {
         
         // Update the current sensor data if all validations pass
         if (dataValid) {
-            bool cross_sensor_validation_enabled = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 previous_sensor_data_ = current_sensor_data_;
                 previous_data_time_ = current_time;
                 current_sensor_data_ = new_sensor_data;
-                cross_sensor_validation_enabled =
-                    cross_sensor_validator_ || correlation_framework_ ||
-                    anomaly_engine_ || health_prediction_system_;
             }
 
-            if (cross_sensor_validation_enabled) {
-                auto reasonableness_phase = SensorReasonablenessBounds::determineFlightPhase(new_sensor_data);
-
-                ap::FlightPhase flight_phase_for_validation = ap::FlightPhase::CRUISE;
-                switch (reasonableness_phase) {
-                    case SensorReasonablenessBounds::FlightPhase::GROUND:
-                        flight_phase_for_validation = ap::FlightPhase::TAXI;
-                        break;
-                    case SensorReasonablenessBounds::FlightPhase::TAKEOFF:
-                        flight_phase_for_validation = ap::FlightPhase::TAKEOFF_ROLL;
-                        break;
-                    case SensorReasonablenessBounds::FlightPhase::CLIMB:
-                        flight_phase_for_validation = ap::FlightPhase::CLIMB;
-                        break;
-                    case SensorReasonablenessBounds::FlightPhase::CRUISE:
-                        flight_phase_for_validation = ap::FlightPhase::CRUISE;
-                        break;
-                    case SensorReasonablenessBounds::FlightPhase::DESCENT:
-                        flight_phase_for_validation = ap::FlightPhase::DESCENT;
-                        break;
-                    case SensorReasonablenessBounds::FlightPhase::APPROACH:
-                        flight_phase_for_validation = ap::FlightPhase::APPROACH;
-                        break;
-                    case SensorReasonablenessBounds::FlightPhase::LANDING:
-                        flight_phase_for_validation = ap::FlightPhase::LANDING;
-                        break;
-                    case SensorReasonablenessBounds::FlightPhase::GO_AROUND:
-                        flight_phase_for_validation = ap::FlightPhase::EMERGENCY;
-                        break;
-                }
-
-                auto crossValidationResult = performCrossSensorValidation(flight_phase_for_validation);
-
-                for (const auto& alert : crossValidationResult.criticalAlerts) {
-                    AP_LOG_CRITICAL_FMT(Subsystem::SENSOR_INTERFACE,
-                                   "Cross-sensor validation alert: %s", alert.c_str());
-                }
-
-                if (!crossValidationResult.allValidationsPassed) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    sensor_fault_status_ |= FAULT_DATA_QUALITY;
-                }
-            }
-
+            runCrossSensorValidation(new_sensor_data);
             return StatusCode::OK;
         } else {
             // Update fault status
@@ -1489,6 +1442,8 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
     if (!rate_compliant || !latency_compliant) {
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
+
+    runCrossSensorValidation(processed_data);
     return StatusCode::OK;
 }
 
@@ -2814,11 +2769,11 @@ public:
         return sensor_->getLastUpdateTime();
     }
 
-    std::string getType() const {
+    std::string getType() const override {
         return type_;
     }
 
-    autopilot::SensorData getSensorData() const {
+    autopilot::SensorData getSensorData() const override {
         autopilot::SensorData data;
         data.timestamp = sensor_->getLastUpdateTime();
         data.valid = sensor_->isValid();
@@ -2856,14 +2811,58 @@ private:
     std::string type_;
 };
 
+class SensorInterface::SensorDataAdapter : public autopilot::Sensor {
+public:
+    SensorDataAdapter(
+        std::string name,
+        std::string type,
+        autopilot::SensorData data)
+        : name_(std::move(name)),
+          type_(std::move(type)),
+          data_(std::move(data)) {}
+
+    StatusCode initialize() override {
+        return StatusCode::OK;
+    }
+
+    StatusCode read() override {
+        return StatusCode::OK;
+    }
+
+    bool isValid() const override {
+        return data_.valid;
+    }
+
+    std::string getName() const override {
+        return name_;
+    }
+
+    std::string getType() const override {
+        return type_;
+    }
+
+    std::chrono::steady_clock::time_point getLastUpdateTime() const override {
+        return data_.timestamp;
+    }
+
+    autopilot::SensorData getSensorData() const override {
+        return data_;
+    }
+
+private:
+    std::string name_;
+    std::string type_;
+    autopilot::SensorData data_;
+};
+
 std::shared_ptr<SensorInterface::SensorAdapter>
 SensorInterface::createSensorAdapter(Sensor* sensor) const {
     // Determine sensor type
     std::string type = "unknown";
     if (dynamic_cast<AirDataSensor*>(sensor)) {
-        type = "airdata";
+        type = "airspeed";
     } else if (dynamic_cast<InertialSensor*>(sensor)) {
-        type = "inertial";
+        type = "pitch";
     } else if (dynamic_cast<WeatherRadarSensor*>(sensor)) {
         type = "weather";
     } else if (dynamic_cast<RadioAltimeterSensor*>(sensor)) {
@@ -2875,6 +2874,113 @@ SensorInterface::createSensorAdapter(Sensor* sensor) const {
     return std::make_shared<SensorAdapter>(sensor, type);
 }
 
+std::vector<std::shared_ptr<autopilot::Sensor>>
+SensorInterface::createCurrentSensorDataAdapters() const {
+    std::vector<std::shared_ptr<autopilot::Sensor>> adapters;
+    const SensorData& source = current_sensor_data_;
+    const double update_rate = performance_metrics_.current_update_rate_hz > 0.0
+        ? performance_metrics_.current_update_rate_hz
+        : 50.0;
+
+    const auto add_adapter = [&](const char* name,
+                                 const char* type,
+                                 bool valid,
+                                 double value) {
+        if (!valid || !std::isfinite(value)) {
+            return;
+        }
+
+        autopilot::SensorData data;
+        data.timestamp = source.timestamp;
+        data.valid = true;
+        data.value = value;
+        data.signalQuality = source.signalQuality;
+        data.noiseLevel = source.noiseLevel;
+        data.updateRate = update_rate;
+        adapters.push_back(std::make_shared<SensorDataAdapter>(
+            name, type, std::move(data)));
+    };
+
+    add_adapter("FUSED_AIRSPEED", "airspeed", source.airspeed_valid,
+                source.state.airspeed);
+    add_adapter("FUSED_ALTITUDE", "altitude", source.altitude_valid,
+                source.state.altitude);
+    add_adapter("FUSED_PITCH", "pitch", source.attitude_valid,
+                source.state.attitude.pitch);
+    add_adapter("FUSED_ROLL", "roll", source.attitude_valid,
+                source.state.attitude.roll);
+    add_adapter("FUSED_YAW", "yaw", source.attitude_valid,
+                source.state.attitude.yaw);
+    add_adapter("FUSED_AOA", "aoa", source.aoa_valid,
+                source.state.angle_of_attack);
+    add_adapter("FUSED_PITCH_RATE", "pitch_rate", source.rates_valid,
+                source.state.pitch_rate);
+    add_adapter("FUSED_ROLL_RATE", "roll_rate", source.rates_valid,
+                source.state.roll_rate);
+    add_adapter("FUSED_YAW_RATE", "yaw_rate", source.rates_valid,
+                source.state.yaw_rate);
+    add_adapter("FUSED_LATITUDE", "latitude", source.gps_valid,
+                source.state.position.latitude);
+    add_adapter("FUSED_LONGITUDE", "longitude", source.gps_valid,
+                source.state.position.longitude);
+
+    return adapters;
+}
+
+void SensorInterface::runCrossSensorValidation(const SensorData& sensor_data) {
+    bool validation_enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        validation_enabled = cross_sensor_validator_ || correlation_framework_ ||
+                             anomaly_engine_ || health_prediction_system_;
+    }
+
+    if (!validation_enabled) {
+        return;
+    }
+
+    const auto reasonableness_phase =
+        SensorReasonablenessBounds::determineFlightPhase(sensor_data);
+    ap::FlightPhase flight_phase = ap::FlightPhase::CRUISE;
+    switch (reasonableness_phase) {
+        case SensorReasonablenessBounds::FlightPhase::GROUND:
+            flight_phase = ap::FlightPhase::TAXI;
+            break;
+        case SensorReasonablenessBounds::FlightPhase::TAKEOFF:
+            flight_phase = ap::FlightPhase::TAKEOFF_ROLL;
+            break;
+        case SensorReasonablenessBounds::FlightPhase::CLIMB:
+            flight_phase = ap::FlightPhase::CLIMB;
+            break;
+        case SensorReasonablenessBounds::FlightPhase::CRUISE:
+            flight_phase = ap::FlightPhase::CRUISE;
+            break;
+        case SensorReasonablenessBounds::FlightPhase::DESCENT:
+            flight_phase = ap::FlightPhase::DESCENT;
+            break;
+        case SensorReasonablenessBounds::FlightPhase::APPROACH:
+            flight_phase = ap::FlightPhase::APPROACH;
+            break;
+        case SensorReasonablenessBounds::FlightPhase::LANDING:
+            flight_phase = ap::FlightPhase::LANDING;
+            break;
+        case SensorReasonablenessBounds::FlightPhase::GO_AROUND:
+            flight_phase = ap::FlightPhase::GO_AROUND;
+            break;
+    }
+
+    const auto result = performCrossSensorValidation(flight_phase);
+    for (const auto& alert : result.criticalAlerts) {
+        AP_LOG_CRITICAL_FMT(Subsystem::SENSOR_INTERFACE,
+                            "Cross sensor validation alert: %s", alert.c_str());
+    }
+
+    if (!result.allValidationsPassed) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sensor_fault_status_ |= FAULT_DATA_QUALITY;
+    }
+}
+
 StatusCode SensorInterface::initializeCrossSensorValidation() {
     return initializeCrossSensorValidation(CrossSensorValidationConfig{});
 }
@@ -2883,8 +2989,27 @@ StatusCode SensorInterface::initializeCrossSensorValidation(const CrossSensorVal
     std::lock_guard<std::mutex> lock(mutex_);
 
     try {
+        if (config.crossValidationFrequency == 0 ||
+            config.correlationUpdateFrequency == 0 ||
+            config.anomalyCheckFrequency == 0 ||
+            config.healthAssessmentFrequency == 0) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+
         // Store configuration
         cross_sensor_config_ = config;
+
+        cross_sensor_validator_.reset();
+        correlation_framework_.reset();
+        anomaly_engine_.reset();
+        health_prediction_system_.reset();
+        crossValidationHistory_.clear();
+        latestCrossSensorValidationResult_ =
+            ComprehensiveCrossSensorValidationResult{};
+        crossValidationUpdateCounter_ = 0;
+        correlationUpdateCounter_ = 0;
+        anomalyUpdateCounter_ = 0;
+        healthUpdateCounter_ = 0;
 
         // Initialize validation components
         if (config.enableCrossSensorReasonableness) {
@@ -2925,6 +3050,10 @@ SensorInterface::performCrossSensorValidation(autopilot::FlightPhase flightPhase
 
     // Convert sensors to shared_ptr format
     auto sharedSensors = getAllSensorsAsSharedPtrs();
+    auto anomalySensors = createCurrentSensorDataAdapters();
+    if (anomalySensors.empty()) {
+        anomalySensors = sharedSensors;
+    }
 
     // Perform cross-sensor reasonableness validation
     if (cross_sensor_validator_ && cross_sensor_config_.enableCrossSensorReasonableness) {
@@ -2965,8 +3094,8 @@ SensorInterface::performCrossSensorValidation(autopilot::FlightPhase flightPhase
     // Detect anomalies
     if (anomaly_engine_ && cross_sensor_config_.enableAnomalyDetection) {
         if (shouldRunValidation(anomalyUpdateCounter_, cross_sensor_config_.anomalyCheckFrequency)) {
-            for (const auto& sensor : sharedSensors) {
-                auto anomalyResult = anomaly_engine_->detectAnomaly(sensor);
+            for (const auto& sensor : anomalySensors) {
+                auto anomalyResult = anomaly_engine_->detectAnomaly(sensor, anomalySensors);
                 result.anomalyResults[sensor->getName()] = anomalyResult;
 
                 if (anomalyResult.isAnomaly && anomalyResult.anomalyScore > cross_sensor_config_.anomalyAlertThreshold) {
@@ -3087,6 +3216,16 @@ void SensorInterface::trainAnomalyModels(
         if (sensor->getName() == sensorName) {
             targetSensor = sensor;
             break;
+        }
+    }
+
+    if (!targetSensor) {
+        const auto currentSensors = createCurrentSensorDataAdapters();
+        for (const auto& sensor : currentSensors) {
+            if (sensor->getName() == sensorName) {
+                targetSensor = sensor;
+                break;
+            }
         }
     }
 

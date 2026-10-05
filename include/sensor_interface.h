@@ -929,6 +929,7 @@ private:
     StatusCode processExternalSensorData(const SensorData& sensor_data);
     static bool sourceSampleCoversType(
         const SensorData& sensor_data, SensorSourceType type);
+    void runCrossSensorValidation(const SensorData& sensor_data);
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
@@ -1015,6 +1016,10 @@ private:
      */
     class SensorAdapter;
     std::shared_ptr<SensorAdapter> createSensorAdapter(Sensor* sensor) const;
+
+    class SensorDataAdapter;
+    std::vector<std::shared_ptr<autopilot::Sensor>>
+    createCurrentSensorDataAdapters() const;
 
     /**
      * @brief Helper to check if validation should run based on frequency

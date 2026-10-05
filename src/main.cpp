@@ -342,6 +342,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    SensorInterface::CrossSensorValidationConfig sensor_validation_config;
+    sensor_validation_config.enableCrossSensorReasonableness = false;
+    sensor_validation_config.enableCorrelationAnalysis = false;
+    sensor_validation_config.enableHealthPrediction = false;
+    sensor_validation_config.enableAnomalyDetection = true;
+    if (sensor_interface->initializeCrossSensorValidation(
+            sensor_validation_config) != StatusCode::OK) {
+        std::cerr << "Failed to initialize sensor anomaly detection" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize sensor anomaly detection");
+        return 1;
+    }
+    AP_LOG_INFO(Subsystem::GENERAL,
+                "Sensor anomaly detection initialized for active path");
+
     if (!sensor_interface->checkDALARedundancyCompliance()) {
         std::cerr << "Application sensor redundancy check failed" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Application sensor redundancy check failed");
