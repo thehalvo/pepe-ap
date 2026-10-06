@@ -15,6 +15,7 @@
 namespace ap {
 class FlightControlComputer;
 class SensorInterface;
+class SensorVotingAlgorithms;
 }
 
 namespace avionics {
@@ -377,6 +378,7 @@ private:
     mutable std::mutex sensor_data_mutex_;
     SensorDataMapping current_sensor_data_;
     std::unordered_map<std::string, SensorDataMapping> source_sensor_data_;
+    std::unique_ptr<ap::SensorVotingAlgorithms> sensor_voting_algorithms_;
     std::chrono::steady_clock::time_point last_fcc_update_;
 
     mutable std::mutex stats_mutex_;

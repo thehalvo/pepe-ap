@@ -427,6 +427,37 @@ TEST_F(SensorInterfaceTest, UpdateWithValidSensors) {
     EXPECT_DOUBLE_EQ(data.state.angle_of_attack, 2.0);
 }
 
+TEST(SensorInterfaceVotingTest, UsesTriplexVoteForDriverAggregation) {
+    SensorInterface sensor_interface;
+
+    auto air_data_sensor1 = std::make_unique<MockAirDataSensor>("Air Data 1", true);
+    auto air_data_sensor2 = std::make_unique<MockAirDataSensor>("Air Data 2", true);
+    auto air_data_sensor3 = std::make_unique<MockAirDataSensor>("Air Data 3", true);
+    air_data_sensor1->setAirspeed(250.0);
+    air_data_sensor2->setAirspeed(251.0);
+    air_data_sensor3->setAirspeed(450.0);
+
+    ASSERT_EQ(sensor_interface.addAirDataSensor(std::move(air_data_sensor1)),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.addAirDataSensor(std::move(air_data_sensor2)),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.addAirDataSensor(std::move(air_data_sensor3)),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.addInertialSensor(
+                  std::make_unique<MockInertialSensor>("Inertial 1", true)),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.addInertialSensor(
+                  std::make_unique<MockInertialSensor>("Inertial 2", true)),
+              StatusCode::OK);
+
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+    ASSERT_EQ(sensor_interface.update(), StatusCode::OK);
+
+    const SensorData data = sensor_interface.getSensorData();
+    EXPECT_TRUE(data.airspeed_valid);
+    EXPECT_NEAR(data.state.airspeed, 250.5, 0.1);
+}
+
 TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {
     SensorData input = createExternalSensorData();
     input.state.airspeed = 280.0;

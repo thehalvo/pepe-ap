@@ -25,6 +25,8 @@
 
 namespace ap {
 
+class SensorVotingAlgorithms;
+
 /**
  * @brief Interface for a generic sensor
  * 
@@ -933,6 +935,7 @@ private:
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
+    std::unique_ptr<SensorVotingAlgorithms> sensor_voting_algorithms_;
     std::vector<std::unique_ptr<WeatherRadarSensor>> weather_radar_sensors_;
     std::vector<std::unique_ptr<RadioAltimeterSensor>> radio_altimeter_sensors_;
     std::vector<std::unique_ptr<WindshearDetectionSensor>> windshear_detection_sensors_;

@@ -1,6 +1,7 @@
 #include "sensor_interface.h"
 #include "timing_validation.h"
 #include "sensor_timing_validation.h"
+#include "sensor_voting_algorithms.h"
 #include "logger.h"
 #include <algorithm>
 #include <array>
@@ -12,6 +13,74 @@
 namespace ap {
 
 namespace {
+
+struct AirDataDriverSample {
+    std::string sensor_id;
+    std::chrono::steady_clock::time_point timestamp{};
+    double airspeed{0.0};
+    double altitude{0.0};
+    double angle_of_attack{0.0};
+    double sideslip{0.0};
+    bool airspeed_valid{false};
+    bool altitude_valid{false};
+    bool angle_of_attack_valid{false};
+    bool sideslip_valid{false};
+};
+
+struct InertialDriverSample {
+    std::string sensor_id;
+    std::chrono::steady_clock::time_point timestamp{};
+    Attitude attitude{};
+    DegreesPerSecond pitch_rate{0.0};
+    DegreesPerSecond roll_rate{0.0};
+    DegreesPerSecond yaw_rate{0.0};
+    double nx{0.0};
+    double ny{0.0};
+    double nz{0.0};
+    bool pitch_valid{false};
+    bool roll_valid{false};
+    bool yaw_valid{false};
+    bool pitch_rate_valid{false};
+    bool roll_rate_valid{false};
+    bool yaw_rate_valid{false};
+    bool nx_valid{false};
+    bool ny_valid{false};
+    bool nz_valid{false};
+};
+
+struct DriverFusionValue {
+    double value{0.0};
+    bool valid{false};
+};
+
+RedundancyLevel getDriverRedundancyLevel(size_t measurement_count) {
+    if (measurement_count >= 4) {
+        return RedundancyLevel::QUADRUPLEX;
+    }
+    if (measurement_count == 3) {
+        return RedundancyLevel::TRIPLEX;
+    }
+    if (measurement_count == 2) {
+        return RedundancyLevel::DUPLEX;
+    }
+    return RedundancyLevel::SIMPLEX;
+}
+
+SensorMeasurement makeDriverMeasurement(
+    const std::string& sensor_id,
+    std::chrono::steady_clock::time_point timestamp,
+    double value,
+    bool valid) {
+    SensorMeasurement measurement;
+    measurement.sensor_id = sensor_id;
+    measurement.value = std::isfinite(value) ? value : 0.0;
+    measurement.uncertainty = 0.0;
+    measurement.health = valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+    measurement.timestamp = timestamp;
+    measurement.quality_factor = valid ? 1.0 : 0.0;
+    measurement.is_valid = valid && std::isfinite(value);
+    return measurement;
+}
 
 void addDirectSourceRegistration(
     std::vector<SensorInterface::SensorSourceRegistration>& registrations,
@@ -31,12 +100,13 @@ void addDirectSourceRegistration(
 }
 
 SensorInterface::SensorInterface() 
-    : time_sync_manager_(std::make_unique<TimeSynchronizationManager>())
+    : sensor_voting_algorithms_(std::make_unique<SensorVotingAlgorithms>())
+    , time_sync_manager_(std::make_unique<TimeSynchronizationManager>())
     , time_sync_enabled_(false)
-    , enhanced_fault_detection_enabled_(false)
-    , sensor_fault_status_(0)
     , last_metrics_update_(std::chrono::steady_clock::now())
     , system_start_time_(std::chrono::steady_clock::now())
+    , enhanced_fault_detection_enabled_(false)
+    , sensor_fault_status_(0)
     , accuracy_validator_(std::make_unique<SensorAccuracyValidation>())
     , reasonableness_bounds_(std::make_shared<SensorReasonablenessBounds>())
     , power_on_self_test_(std::make_unique<SensorPowerOnSelfTest>())
@@ -100,6 +170,21 @@ SensorInterface::~SensorInterface() {
 
 StatusCode SensorInterface::initialize() {
     std::unique_lock<std::mutex> lock(mutex_);
+
+    SensorVotingAlgorithms::VotingConfiguration voting_config;
+    voting_config.threshold_percent = 5.0;
+    voting_config.noise_factor = 2.0;
+    voting_config.enable_adaptive_thresholds = true;
+    voting_config.enable_fault_accommodation = true;
+    voting_config.min_confidence_required = 0.7;
+    voting_config.min_valid_sensors = 1;
+    voting_config.enable_analytical_backup = false;
+    voting_config.time_consistency_window_ms = 50.0;
+    if (!sensor_voting_algorithms_ ||
+        sensor_voting_algorithms_->initialize(voting_config) != StatusCode::OK) {
+        std::cerr << "Failed to initialize sensor voting algorithms" << std::endl;
+        return StatusCode::ERROR_GENERAL;
+    }
 
     // Initialize enhanced sensor timing validation system
     auto& sensor_timing_validator = SensorTimingValidation::getInstance();
@@ -270,8 +355,10 @@ StatusCode SensorInterface::update() {
     
     bool rate_compliant = true;
     bool raw_sensor_data_valid = true;
-    bool air_data_measurements_valid = true;
-    bool inertial_measurements_valid = true;
+    std::vector<AirDataDriverSample> air_data_samples;
+    std::vector<InertialDriverSample> inertial_samples;
+    air_data_samples.reserve(air_data_sensors_.size());
+    inertial_samples.reserve(inertial_sensors_.size());
     
     // Initialize end-to-end pipeline latency measurement
     PipelineLatencyMonitor::LatencyMeasurement current_measurement;
@@ -294,20 +381,35 @@ StatusCode SensorInterface::update() {
         // Read the sensor
         sensor->read();
 
-        if (sensor->isValid()) {
-            const double airspeed = sensor->getAirspeed();
-            const double altitude = sensor->getAltitude();
-            const double angle_of_attack = sensor->getAngleOfAttack();
-            const double sideslip = sensor->getSideslipAngle();
-            if (!std::isfinite(airspeed) || airspeed < 40.0 || airspeed > 500.0 ||
-                !std::isfinite(altitude) || altitude < 0.0 || altitude > 50000.0 ||
-                !std::isfinite(angle_of_attack) || angle_of_attack < -20.0 ||
-                angle_of_attack > 30.0 || !std::isfinite(sideslip) ||
-                sideslip < -30.0 || sideslip > 30.0) {
+        const bool sensor_valid = sensor->isValid();
+        AirDataDriverSample driver_sample;
+        driver_sample.sensor_id = sensor->getName();
+        driver_sample.timestamp = sensor->getLastUpdateTime();
+        if (sensor_valid) {
+            driver_sample.airspeed = sensor->getAirspeed();
+            driver_sample.altitude = sensor->getAltitude();
+            driver_sample.angle_of_attack = sensor->getAngleOfAttack();
+            driver_sample.sideslip = sensor->getSideslipAngle();
+            driver_sample.airspeed_valid =
+                std::isfinite(driver_sample.airspeed) &&
+                driver_sample.airspeed >= 40.0 && driver_sample.airspeed <= 500.0;
+            driver_sample.altitude_valid =
+                std::isfinite(driver_sample.altitude) &&
+                driver_sample.altitude >= 0.0 && driver_sample.altitude <= 50000.0;
+            driver_sample.angle_of_attack_valid =
+                std::isfinite(driver_sample.angle_of_attack) &&
+                driver_sample.angle_of_attack >= -20.0 &&
+                driver_sample.angle_of_attack <= 30.0;
+            driver_sample.sideslip_valid =
+                std::isfinite(driver_sample.sideslip) &&
+                driver_sample.sideslip >= -30.0 &&
+                driver_sample.sideslip <= 30.0;
+            if (!driver_sample.airspeed_valid || !driver_sample.altitude_valid ||
+                !driver_sample.angle_of_attack_valid || !driver_sample.sideslip_valid) {
                 raw_sensor_data_valid = false;
-                air_data_measurements_valid = false;
             }
         }
+        air_data_samples.push_back(std::move(driver_sample));
 
         // Record validation start (minimal processing between read and validation)
         sensor_monitor->recordValidationStart();
@@ -324,13 +426,14 @@ StatusCode SensorInterface::update() {
         // Record processing end for this sensor
         sensor_monitor->recordProcessingEnd();
 
-        if (time_sync_enabled_ && sensor->isValid()) {
+        if (time_sync_enabled_ && sensor_valid) {
             // Create timestamped sensor data for time synchronization
             TimestampedSensorData timestamped_data;
-            timestamped_data.data.state.airspeed = sensor->getAirspeed();
-            timestamped_data.data.state.altitude = sensor->getAltitude();
-            timestamped_data.data.state.angle_of_attack = sensor->getAngleOfAttack();
-            timestamped_data.data.state.sideslip_angle = sensor->getSideslipAngle();
+            const auto& sample = air_data_samples.back();
+            timestamped_data.data.state.airspeed = sample.airspeed;
+            timestamped_data.data.state.altitude = sample.altitude;
+            timestamped_data.data.state.angle_of_attack = sample.angle_of_attack;
+            timestamped_data.data.state.sideslip_angle = sample.sideslip;
             timestamped_data.data.airspeed_valid = true;
             timestamped_data.data.altitude_valid = true;
             timestamped_data.data.aoa_valid = true;
@@ -356,28 +459,52 @@ StatusCode SensorInterface::update() {
         // Read the sensor
         sensor->read();
 
-        if (sensor->isValid()) {
-            const auto attitude = sensor->getAttitude();
-            DegreesPerSecond pitch_rate = 0.0;
-            DegreesPerSecond roll_rate = 0.0;
-            DegreesPerSecond yaw_rate = 0.0;
-            sensor->getAngularRates(pitch_rate, roll_rate, yaw_rate);
-            double nx = 0.0;
-            double ny = 0.0;
-            double nz = 0.0;
-            sensor->getAccelerations(nx, ny, nz);
-            if (!std::isfinite(attitude.pitch) || std::abs(attitude.pitch) > 60.0 ||
-                !std::isfinite(attitude.roll) || std::abs(attitude.roll) > 90.0 ||
-                !std::isfinite(pitch_rate) || std::abs(pitch_rate) > 50.0 ||
-                !std::isfinite(roll_rate) || std::abs(roll_rate) > 50.0 ||
-                !std::isfinite(yaw_rate) || std::abs(yaw_rate) > 50.0 ||
-                !std::isfinite(nx) || nx < -3.0 || nx > 6.0 ||
-                !std::isfinite(ny) || ny < -3.0 || ny > 3.0 ||
-                !std::isfinite(nz) || nz < -3.0 || nz > 6.0) {
+        const bool sensor_valid = sensor->isValid();
+        InertialDriverSample driver_sample;
+        driver_sample.sensor_id = sensor->getName();
+        driver_sample.timestamp = sensor->getLastUpdateTime();
+        if (sensor_valid) {
+            driver_sample.attitude = sensor->getAttitude();
+            sensor->getAngularRates(driver_sample.pitch_rate,
+                                    driver_sample.roll_rate,
+                                    driver_sample.yaw_rate);
+            sensor->getAccelerations(driver_sample.nx,
+                                     driver_sample.ny,
+                                     driver_sample.nz);
+            driver_sample.pitch_valid =
+                std::isfinite(driver_sample.attitude.pitch) &&
+                std::abs(driver_sample.attitude.pitch) <= 60.0;
+            driver_sample.roll_valid =
+                std::isfinite(driver_sample.attitude.roll) &&
+                std::abs(driver_sample.attitude.roll) <= 90.0;
+            driver_sample.yaw_valid = std::isfinite(driver_sample.attitude.yaw);
+            driver_sample.pitch_rate_valid =
+                std::isfinite(driver_sample.pitch_rate) &&
+                std::abs(driver_sample.pitch_rate) <= 50.0;
+            driver_sample.roll_rate_valid =
+                std::isfinite(driver_sample.roll_rate) &&
+                std::abs(driver_sample.roll_rate) <= 50.0;
+            driver_sample.yaw_rate_valid =
+                std::isfinite(driver_sample.yaw_rate) &&
+                std::abs(driver_sample.yaw_rate) <= 50.0;
+            driver_sample.nx_valid = std::isfinite(driver_sample.nx) &&
+                                     driver_sample.nx >= -3.0 &&
+                                     driver_sample.nx <= 6.0;
+            driver_sample.ny_valid = std::isfinite(driver_sample.ny) &&
+                                     driver_sample.ny >= -3.0 &&
+                                     driver_sample.ny <= 3.0;
+            driver_sample.nz_valid = std::isfinite(driver_sample.nz) &&
+                                     driver_sample.nz >= -3.0 &&
+                                     driver_sample.nz <= 6.0;
+            if (!driver_sample.pitch_valid || !driver_sample.roll_valid ||
+                !driver_sample.yaw_valid || !driver_sample.pitch_rate_valid ||
+                !driver_sample.roll_rate_valid || !driver_sample.yaw_rate_valid ||
+                !driver_sample.nx_valid || !driver_sample.ny_valid ||
+                !driver_sample.nz_valid) {
                 raw_sensor_data_valid = false;
-                inertial_measurements_valid = false;
             }
         }
+        inertial_samples.push_back(std::move(driver_sample));
 
         // Record validation start
         sensor_monitor->recordValidationStart();
@@ -394,20 +521,21 @@ StatusCode SensorInterface::update() {
         // Record processing end for this sensor
         sensor_monitor->recordProcessingEnd();
 
-        if (time_sync_enabled_ && sensor->isValid()) {
+        if (time_sync_enabled_ && sensor_valid) {
             // Create timestamped sensor data for time synchronization
             TimestampedSensorData timestamped_data;
-            timestamped_data.data.state.attitude = sensor->getAttitude();
-            sensor->getAngularRates(timestamped_data.data.state.pitch_rate, 
-                                  timestamped_data.data.state.roll_rate, 
-                                  timestamped_data.data.state.yaw_rate);
-            sensor->getAccelerations(timestamped_data.data.state.nx, 
-                                   timestamped_data.data.state.ny, 
-                                   timestamped_data.data.state.nz);
+            const auto& sample = inertial_samples.back();
+            timestamped_data.data.state.attitude = sample.attitude;
+            timestamped_data.data.state.pitch_rate = sample.pitch_rate;
+            timestamped_data.data.state.roll_rate = sample.roll_rate;
+            timestamped_data.data.state.yaw_rate = sample.yaw_rate;
+            timestamped_data.data.state.nx = sample.nx;
+            timestamped_data.data.state.ny = sample.ny;
+            timestamped_data.data.state.nz = sample.nz;
             timestamped_data.data.attitude_valid = true;
             timestamped_data.data.rates_valid = true;
-            timestamped_data.timestamp = sensor->getLastUpdateTime();
-            timestamped_data.sensor_id = sensor->getName();
+            timestamped_data.timestamp = sample.timestamp;
+            timestamped_data.sensor_id = sample.sensor_id;
             timestamped_data.is_valid = true;
             
             time_sync_manager_->addSensorData(timestamped_data);
@@ -518,56 +646,6 @@ StatusCode SensorInterface::update() {
     new_sensor_data.weather_radar_valid = false;
     new_sensor_data.radio_altimeter_valid = false;
     new_sensor_data.windshear_detection_valid = false;
-    
-    // Process air data sensors
-    int valid_air_data_count = 0;
-    double total_airspeed = 0.0;
-    double total_altitude = 0.0;
-    double total_aoa = 0.0;
-    double total_sideslip = 0.0;
-    
-    for (const auto& sensor : air_data_sensors_) {
-        if (sensor->isValid()) {
-            valid_air_data_count++;
-            total_airspeed += sensor->getAirspeed();
-            total_altitude += sensor->getAltitude();
-            total_aoa += sensor->getAngleOfAttack();
-            total_sideslip += sensor->getSideslipAngle();
-        }
-    }
-    
-    // Process inertial sensors
-    int valid_inertial_count = 0;
-    Attitude total_attitude = {0.0, 0.0, 0.0};
-    double total_pitch_rate = 0.0;
-    double total_roll_rate = 0.0;
-    double total_yaw_rate = 0.0;
-    double total_nx = 0.0;
-    double total_ny = 0.0;
-    double total_nz = 0.0;
-    
-    for (const auto& sensor : inertial_sensors_) {
-        if (sensor->isValid()) {
-            valid_inertial_count++;
-            
-            Attitude attitude = sensor->getAttitude();
-            total_attitude.pitch += attitude.pitch;
-            total_attitude.roll += attitude.roll;
-            total_attitude.yaw += attitude.yaw;
-            
-            DegreesPerSecond pitch_rate, roll_rate, yaw_rate;
-            sensor->getAngularRates(pitch_rate, roll_rate, yaw_rate);
-            total_pitch_rate += pitch_rate;
-            total_roll_rate += roll_rate;
-            total_yaw_rate += yaw_rate;
-            
-            double nx, ny, nz;
-            sensor->getAccelerations(nx, ny, nz);
-            total_nx += nx;
-            total_ny += ny;
-            total_nz += nz;
-        }
-    }
     
     // Process weather radar sensors  
     int valid_weather_radar_count = 0;
@@ -699,37 +777,197 @@ StatusCode SensorInterface::update() {
         std::cerr << "WARNING: Sensor read phase exceeded 20ms: " << sensor_read_time << "ms" << std::endl;
     }
     
-    if (valid_air_data_count > 0) {
-        new_sensor_data.state.airspeed = total_airspeed / valid_air_data_count;
-        new_sensor_data.state.altitude = total_altitude / valid_air_data_count;
-        new_sensor_data.state.angle_of_attack = total_aoa / valid_air_data_count;
-        new_sensor_data.state.sideslip_angle = total_sideslip / valid_air_data_count;
-        new_sensor_data.airspeed_knots = new_sensor_data.state.airspeed;
-        new_sensor_data.altitude_ft = new_sensor_data.state.altitude;
-        new_sensor_data.aoa_deg = new_sensor_data.state.angle_of_attack;
-        
-        new_sensor_data.airspeed_valid = air_data_measurements_valid;
-        new_sensor_data.altitude_valid = air_data_measurements_valid;
-        new_sensor_data.aoa_valid = air_data_measurements_valid;
-        new_sensor_data.sideslip_valid = air_data_measurements_valid;
+    const auto fuse_driver_field = [&](const auto& samples,
+                                       const auto& get_value,
+                                       const auto& is_valid) {
+        DriverFusionValue fusion;
+        std::vector<SensorMeasurement> measurements;
+        measurements.reserve(samples.size());
+        for (const auto& sample : samples) {
+            measurements.push_back(makeDriverMeasurement(
+                sample.sensor_id,
+                sample.timestamp,
+                get_value(sample),
+                is_valid(sample)));
+        }
+        if (measurements.empty() || !sensor_voting_algorithms_) {
+            return fusion;
+        }
+
+        const auto voting_result = sensor_voting_algorithms_->adaptiveVoting(
+            measurements, getDriverRedundancyLevel(measurements.size()));
+        if (voting_result.valid_sensors.empty() ||
+            !std::isfinite(voting_result.voted_value)) {
+            return fusion;
+        }
+
+        fusion.value = voting_result.voted_value;
+        fusion.valid = true;
+        return fusion;
+    };
+
+    const auto fuse_driver_heading = [&](const auto& samples,
+                                         const auto& get_value,
+                                         const auto& is_valid) {
+        DriverFusionValue fusion;
+        std::vector<SensorMeasurement> measurements;
+        measurements.reserve(samples.size());
+        for (const auto& sample : samples) {
+            const double value = get_value(sample);
+            const double normalized = std::isfinite(value)
+                ? std::fmod(value + 360.0, 360.0)
+                : 0.0;
+            measurements.push_back(makeDriverMeasurement(
+                sample.sensor_id,
+                sample.timestamp,
+                normalized,
+                is_valid(sample) && std::isfinite(value)));
+        }
+        if (measurements.empty() || !sensor_voting_algorithms_) {
+            return fusion;
+        }
+
+        const double reference = measurements.front().value;
+        for (auto& measurement : measurements) {
+            while (measurement.value - reference > 180.0) {
+                measurement.value -= 360.0;
+            }
+            while (measurement.value - reference < -180.0) {
+                measurement.value += 360.0;
+            }
+        }
+
+        const auto voting_result = sensor_voting_algorithms_->adaptiveVoting(
+            measurements, getDriverRedundancyLevel(measurements.size()));
+        if (voting_result.valid_sensors.empty() ||
+            !std::isfinite(voting_result.voted_value)) {
+            return fusion;
+        }
+
+        fusion.value = std::fmod(voting_result.voted_value + 360.0, 360.0);
+        fusion.valid = true;
+        return fusion;
+    };
+
+    const DriverFusionValue airspeed = fuse_driver_field(
+        air_data_samples,
+        [](const AirDataDriverSample& sample) { return sample.airspeed; },
+        [](const AirDataDriverSample& sample) { return sample.airspeed_valid; });
+    const DriverFusionValue altitude = fuse_driver_field(
+        air_data_samples,
+        [](const AirDataDriverSample& sample) { return sample.altitude; },
+        [](const AirDataDriverSample& sample) { return sample.altitude_valid; });
+    const DriverFusionValue angle_of_attack = fuse_driver_field(
+        air_data_samples,
+        [](const AirDataDriverSample& sample) { return sample.angle_of_attack; },
+        [](const AirDataDriverSample& sample) {
+            return sample.angle_of_attack_valid;
+        });
+    const DriverFusionValue sideslip = fuse_driver_field(
+        air_data_samples,
+        [](const AirDataDriverSample& sample) { return sample.sideslip; },
+        [](const AirDataDriverSample& sample) { return sample.sideslip_valid; });
+
+    if (airspeed.valid) {
+        new_sensor_data.state.airspeed = airspeed.value;
+        new_sensor_data.airspeed_knots = airspeed.value;
+        new_sensor_data.airspeed_valid = true;
     }
-    
-    if (valid_inertial_count > 0) {
-        new_sensor_data.state.attitude.pitch = total_attitude.pitch / valid_inertial_count;
-        new_sensor_data.state.attitude.roll = total_attitude.roll / valid_inertial_count;
-        new_sensor_data.state.attitude.yaw = total_attitude.yaw / valid_inertial_count;
-        new_sensor_data.attitude = new_sensor_data.state.attitude;
-        
-        new_sensor_data.state.pitch_rate = total_pitch_rate / valid_inertial_count;
-        new_sensor_data.state.roll_rate = total_roll_rate / valid_inertial_count;
-        new_sensor_data.state.yaw_rate = total_yaw_rate / valid_inertial_count;
-        
-        new_sensor_data.state.nx = total_nx / valid_inertial_count;
-        new_sensor_data.state.ny = total_ny / valid_inertial_count;
-        new_sensor_data.state.nz = total_nz / valid_inertial_count;
-        
-        new_sensor_data.attitude_valid = inertial_measurements_valid;
-        new_sensor_data.rates_valid = inertial_measurements_valid;
+    if (altitude.valid) {
+        new_sensor_data.state.altitude = altitude.value;
+        new_sensor_data.altitude_ft = altitude.value;
+        new_sensor_data.altitude_valid = true;
+    }
+    if (angle_of_attack.valid) {
+        new_sensor_data.state.angle_of_attack = angle_of_attack.value;
+        new_sensor_data.aoa_deg = angle_of_attack.value;
+        new_sensor_data.aoa_valid = true;
+    }
+    if (sideslip.valid) {
+        new_sensor_data.state.sideslip_angle = sideslip.value;
+        new_sensor_data.sideslip_valid = true;
+    }
+
+    const DriverFusionValue pitch = fuse_driver_field(
+        inertial_samples,
+        [](const InertialDriverSample& sample) {
+            return sample.attitude.pitch;
+        },
+        [](const InertialDriverSample& sample) { return sample.pitch_valid; });
+    const DriverFusionValue roll = fuse_driver_field(
+        inertial_samples,
+        [](const InertialDriverSample& sample) {
+            return sample.attitude.roll;
+        },
+        [](const InertialDriverSample& sample) { return sample.roll_valid; });
+    const DriverFusionValue yaw = fuse_driver_heading(
+        inertial_samples,
+        [](const InertialDriverSample& sample) {
+            return sample.attitude.yaw;
+        },
+        [](const InertialDriverSample& sample) { return sample.yaw_valid; });
+
+    if (pitch.valid) {
+        new_sensor_data.state.attitude.pitch = pitch.value;
+    }
+    if (roll.valid) {
+        new_sensor_data.state.attitude.roll = roll.value;
+    }
+    if (yaw.valid) {
+        new_sensor_data.state.attitude.yaw = yaw.value;
+    }
+    new_sensor_data.attitude = new_sensor_data.state.attitude;
+    new_sensor_data.attitude_valid = pitch.valid && roll.valid && yaw.valid;
+
+    const DriverFusionValue pitch_rate = fuse_driver_field(
+        inertial_samples,
+        [](const InertialDriverSample& sample) { return sample.pitch_rate; },
+        [](const InertialDriverSample& sample) {
+            return sample.pitch_rate_valid;
+        });
+    const DriverFusionValue roll_rate = fuse_driver_field(
+        inertial_samples,
+        [](const InertialDriverSample& sample) { return sample.roll_rate; },
+        [](const InertialDriverSample& sample) {
+            return sample.roll_rate_valid;
+        });
+    const DriverFusionValue yaw_rate = fuse_driver_field(
+        inertial_samples,
+        [](const InertialDriverSample& sample) { return sample.yaw_rate; },
+        [](const InertialDriverSample& sample) {
+            return sample.yaw_rate_valid;
+        });
+    if (pitch_rate.valid) {
+        new_sensor_data.state.pitch_rate = pitch_rate.value;
+    }
+    if (roll_rate.valid) {
+        new_sensor_data.state.roll_rate = roll_rate.value;
+    }
+    if (yaw_rate.valid) {
+        new_sensor_data.state.yaw_rate = yaw_rate.value;
+    }
+    new_sensor_data.rates_valid = pitch_rate.valid && roll_rate.valid && yaw_rate.valid;
+
+    const DriverFusionValue nx = fuse_driver_field(
+        inertial_samples,
+        [](const InertialDriverSample& sample) { return sample.nx; },
+        [](const InertialDriverSample& sample) { return sample.nx_valid; });
+    const DriverFusionValue ny = fuse_driver_field(
+        inertial_samples,
+        [](const InertialDriverSample& sample) { return sample.ny; },
+        [](const InertialDriverSample& sample) { return sample.ny_valid; });
+    const DriverFusionValue nz = fuse_driver_field(
+        inertial_samples,
+        [](const InertialDriverSample& sample) { return sample.nz; },
+        [](const InertialDriverSample& sample) { return sample.nz_valid; });
+    if (nx.valid) {
+        new_sensor_data.state.nx = nx.value;
+    }
+    if (ny.valid) {
+        new_sensor_data.state.ny = ny.value;
+    }
+    if (nz.valid) {
+        new_sensor_data.state.nz = nz.value;
     }
     
     // Process weather radar sensor data (fusion combines all radar data)
