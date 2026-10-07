@@ -393,6 +393,38 @@ protected:
     MockDataFusionFilter* filter2_ptr;
 };
 
+TEST(DataFusionManagerDefaultConfigurationTest, CreatesRedundantKalmanFilters) {
+    DataFusionManager data_fusion_manager;
+    ASSERT_EQ(data_fusion_manager.initialize(), StatusCode::OK);
+
+    SensorData data;
+    data.airspeed_valid = true;
+    data.altitude_valid = true;
+    data.attitude_valid = true;
+    data.aoa_valid = true;
+    data.sideslip_valid = true;
+    data.rates_valid = true;
+    data.gps_valid = true;
+    data.state.airspeed = 250.0;
+    data.state.altitude = 10000.0;
+    data.state.attitude.pitch = 2.5;
+    data.state.attitude.roll = 0.0;
+    data.state.attitude.yaw = 45.0;
+    data.state.angle_of_attack = 2.0;
+    data.state.nx = 0.0;
+    data.state.ny = 0.0;
+    data.state.nz = 1.0;
+
+    ASSERT_EQ(data_fusion_manager.update(data), StatusCode::OK);
+    EXPECT_EQ(data_fusion_manager.getValidFilterCount(),
+              static_cast<int>(DataFusionManager::DEFAULT_FILTER_COUNT));
+
+    const auto metrics = data_fusion_manager.getCrossValidationMetrics();
+    EXPECT_EQ(metrics.num_valid_filters,
+              static_cast<int>(DataFusionManager::DEFAULT_FILTER_COUNT));
+    EXPECT_TRUE(metrics.filters_consistent);
+}
+
 // Test sensor interface initialization
 TEST_F(SensorInterfaceTest, Initialization) {
     // All sensors should be valid

@@ -17,7 +17,12 @@ StatusCode DataFusionManager::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (filters_.empty()) {
-        filters_.push_back(std::make_unique<KalmanFilter>());
+        filters_.reserve(DEFAULT_FILTER_COUNT);
+        for (std::size_t filter_index = 0;
+             filter_index < DEFAULT_FILTER_COUNT;
+             ++filter_index) {
+            filters_.push_back(std::make_unique<KalmanFilter>());
+        }
     }
     
     // Initialize all filters

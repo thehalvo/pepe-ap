@@ -5,6 +5,7 @@
 #include "time_synchronization.h"
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -383,6 +384,8 @@ private:
  */
 class DataFusionManager {
 public:
+    static constexpr std::size_t DEFAULT_FILTER_COUNT = 2;
+
     DataFusionManager();
     ~DataFusionManager();
     
