@@ -51,6 +51,8 @@ public:
      * @return true if the filter is valid, false otherwise
      */
     virtual bool isValid() const = 0;
+
+    virtual double getFusionWeight() const { return 1.0; }
 };
 
 /**
@@ -421,6 +423,10 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode addFilter(std::unique_ptr<DataFusionFilter> filter);
+
+    StatusCode setFilterWeight(std::size_t filter_index, double weight);
+
+    double getFilterWeight(std::size_t filter_index) const;
     
     /**
      * @brief Get the number of valid filters
@@ -454,7 +460,9 @@ private:
      * @param states Vector of aircraft states from different filters
      * @return Combined aircraft state
      */
-    AircraftState combineStates(const std::vector<AircraftState>& states) const;
+    AircraftState combineStates(
+        const std::vector<AircraftState>& states,
+        const std::vector<double>& weights) const;
     
     /**
      * @brief Perform cross-validation between multiple filter outputs
@@ -470,6 +478,7 @@ private:
     void validateAccuracyRequirements(const AircraftState& fused_state, const std::vector<AircraftState>& individual_states);
 
     std::vector<std::unique_ptr<DataFusionFilter>> filters_;
+    std::vector<double> filter_weights_;
     AircraftState fused_state_;
     bool initialized_;
     mutable std::mutex mutex_;

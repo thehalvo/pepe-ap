@@ -1,6 +1,55 @@
 #include "data_fusion.h"
 #include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <limits>
+#include <utility>
+
+namespace {
+
+double clampFusionValue(double value) {
+    if (!std::isfinite(value)) {
+        return 0.0;
+    }
+    return std::max(0.0, std::min(1.0, value));
+}
+
+double stateQuality(const ap::AircraftState& state) {
+    const double health = clampFusionValue(state.system_health);
+    const double degradation = clampFusionValue(state.sensor_degradation);
+    return health * (1.0 - degradation);
+}
+
+double normalizeHeading(double value) {
+    if (!std::isfinite(value)) {
+        return 0.0;
+    }
+    value = std::fmod(value, 360.0);
+    if (value < 0.0) {
+        value += 360.0;
+    }
+    return value;
+}
+
+double normalizeLongitude(double value) {
+    value = normalizeHeading(value + 180.0) - 180.0;
+    if (value == -180.0) {
+        return 180.0;
+    }
+    return value;
+}
+
+double circularDelta(double value, double reference) {
+    double delta = normalizeHeading(value) - normalizeHeading(reference);
+    if (delta > 180.0) {
+        delta -= 360.0;
+    } else if (delta < -180.0) {
+        delta += 360.0;
+    }
+    return delta;
+}
+
+}
 
 namespace ap {
 
@@ -18,11 +67,15 @@ StatusCode DataFusionManager::initialize() {
 
     if (filters_.empty()) {
         filters_.reserve(DEFAULT_FILTER_COUNT);
+        filter_weights_.reserve(DEFAULT_FILTER_COUNT);
         for (std::size_t filter_index = 0;
              filter_index < DEFAULT_FILTER_COUNT;
              ++filter_index) {
             filters_.push_back(std::make_unique<KalmanFilter>());
+            filter_weights_.push_back(1.0);
         }
+    } else if (filter_weights_.size() < filters_.size()) {
+        filter_weights_.resize(filters_.size(), 1.0);
     }
     
     // Initialize all filters
@@ -42,18 +95,35 @@ StatusCode DataFusionManager::initialize() {
 
 StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     auto update_start = std::chrono::steady_clock::now();
+
+    std::vector<double> configured_weights;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        configured_weights = filter_weights_;
+    }
     
     // Update all filters
     std::vector<AircraftState> states;
-    std::vector<StatusCode> filter_results;
+    std::vector<double> weights;
+    states.reserve(filters_.size());
+    weights.reserve(filters_.size());
     StatusCode first_filter_error = StatusCode::ERROR_GENERAL;
-    
-    for (auto& filter : filters_) {
+
+    for (std::size_t filter_index = 0; filter_index < filters_.size(); ++filter_index) {
+        auto& filter = filters_[filter_index];
         StatusCode result = filter->update(sensor_data);
-        filter_results.push_back(result);
-        
+
         if (result == StatusCode::OK && filter->isValid()) {
-            states.push_back(filter->getFilteredState());
+            const AircraftState state = filter->getFilteredState();
+            const double configured_weight = filter_index < configured_weights.size()
+                ? configured_weights[filter_index]
+                : 1.0;
+            const double filter_weight = filter->getFusionWeight();
+            const double weight = configured_weight * filter_weight * stateQuality(state);
+            if (std::isfinite(weight) && weight > 0.0) {
+                states.push_back(state);
+                weights.push_back(weight);
+            }
         } else if (result != StatusCode::OK &&
                    first_filter_error == StatusCode::ERROR_GENERAL) {
             first_filter_error = result;
@@ -64,9 +134,9 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     if (states.empty()) {
         return first_filter_error;
     }
-    
+
     // Combine states from all valid filters
-    AircraftState combined_state = combineStates(states);
+    AircraftState combined_state = combineStates(states, weights);
     
     // Perform cross-validation between filters
     performCrossValidation(states);
@@ -103,6 +173,12 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
 
 StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data) {
     auto update_start = std::chrono::steady_clock::now();
+
+    std::vector<double> configured_weights;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        configured_weights = filter_weights_;
+    }
     
     if (!synchronized_data.sync_quality_acceptable) {
         std::cerr << "WARNING: Received synchronized data with poor quality" << std::endl;
@@ -111,14 +187,25 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     
     // Update all filters with the synchronized sensor data
     std::vector<AircraftState> states;
-    std::vector<StatusCode> filter_results;
-    
-    for (auto& filter : filters_) {
+    std::vector<double> weights;
+    states.reserve(filters_.size());
+    weights.reserve(filters_.size());
+
+    for (std::size_t filter_index = 0; filter_index < filters_.size(); ++filter_index) {
+        auto& filter = filters_[filter_index];
         StatusCode result = filter->update(synchronized_data.fused_data);
-        filter_results.push_back(result);
-        
+
         if (result == StatusCode::OK && filter->isValid()) {
-            states.push_back(filter->getFilteredState());
+            const AircraftState state = filter->getFilteredState();
+            const double configured_weight = filter_index < configured_weights.size()
+                ? configured_weights[filter_index]
+                : 1.0;
+            const double filter_weight = filter->getFusionWeight();
+            const double weight = configured_weight * filter_weight * stateQuality(state);
+            if (std::isfinite(weight) && weight > 0.0) {
+                states.push_back(state);
+                weights.push_back(weight);
+            }
         }
     }
     
@@ -126,9 +213,9 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     if (states.empty()) {
         return StatusCode::ERROR_GENERAL;
     }
-    
+
     // Combine states from all valid filters
-    AircraftState combined_state = combineStates(states);
+    AircraftState combined_state = combineStates(states, weights);
     
     // Perform cross-validation between filters
     performCrossValidation(states);
@@ -188,8 +275,34 @@ StatusCode DataFusionManager::addFilter(std::unique_ptr<DataFusionFilter> filter
         return StatusCode::ERROR_GENERAL;
     }
     filters_.push_back(std::move(filter));
+    filter_weights_.push_back(1.0);
 
     return StatusCode::OK;
+}
+
+StatusCode DataFusionManager::setFilterWeight(std::size_t filter_index, double weight) {
+    if (!std::isfinite(weight) || weight < 0.0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (filter_index >= filters_.size()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    if (filter_weights_.size() < filters_.size()) {
+        filter_weights_.resize(filters_.size(), 1.0);
+    }
+    filter_weights_[filter_index] = weight;
+    return StatusCode::OK;
+}
+
+double DataFusionManager::getFilterWeight(std::size_t filter_index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (filter_index >= filter_weights_.size()) {
+        return 0.0;
+    }
+    return filter_weights_[filter_index];
 }
 
 int DataFusionManager::getValidFilterCount() const {
@@ -207,71 +320,301 @@ bool DataFusionManager::isValid() const {
                                      [](const auto& filter) { return filter->isValid(); });
 }
 
-AircraftState DataFusionManager::combineStates(const std::vector<AircraftState>& states) const {
-    // If only one state, return it directly
+AircraftState DataFusionManager::combineStates(
+    const std::vector<AircraftState>& states,
+    const std::vector<double>& weights) const {
+    if (states.empty()) {
+        return AircraftState{};
+    }
+
     if (states.size() == 1) {
-        return states[0];
+        return states.front();
     }
-    
-    // Otherwise, average the states
-    AircraftState combined;
-    
-    // Initialize sums
-    combined.attitude.pitch = 0.0;
-    combined.attitude.roll = 0.0;
-    combined.attitude.yaw = 0.0;
-    combined.pitch_rate = 0.0;
-    combined.roll_rate = 0.0;
-    combined.yaw_rate = 0.0;
-    combined.nx = 0.0;
-    combined.ny = 0.0;
-    combined.nz = 0.0;
-    combined.airspeed = 0.0;
-    combined.altitude = 0.0;
-    combined.angle_of_attack = 0.0;
-    combined.sideslip_angle = 0.0;
-    
-    // Sum all states
-    for (const auto& state : states) {
-        combined.attitude.pitch += state.attitude.pitch;
-        combined.attitude.roll += state.attitude.roll;
-        combined.attitude.yaw += state.attitude.yaw;
-        combined.pitch_rate += state.pitch_rate;
-        combined.roll_rate += state.roll_rate;
-        combined.yaw_rate += state.yaw_rate;
-        combined.nx += state.nx;
-        combined.ny += state.ny;
-        combined.nz += state.nz;
-        combined.airspeed += state.airspeed;
-        combined.altitude += state.altitude;
-        combined.angle_of_attack += state.angle_of_attack;
-        combined.sideslip_angle += state.sideslip_angle;
+
+    const std::size_t estimate_count = std::min(states.size(), weights.size());
+    if (estimate_count == 0) {
+        return states.front();
     }
-    
-    // Calculate averages
-    int num_states = static_cast<int>(states.size());
-    combined.attitude.pitch /= num_states;
-    combined.attitude.roll /= num_states;
-    combined.attitude.yaw /= num_states;
-    combined.pitch_rate /= num_states;
-    combined.roll_rate /= num_states;
-    combined.yaw_rate /= num_states;
-    combined.nx /= num_states;
-    combined.ny /= num_states;
-    combined.nz /= num_states;
-    combined.airspeed /= num_states;
-    combined.altitude /= num_states;
-    combined.angle_of_attack /= num_states;
-    combined.sideslip_angle /= num_states;
-    
-    // Normalize heading to [0, 360) range
-    while (combined.attitude.yaw >= 360.0) {
-        combined.attitude.yaw -= 360.0;
+
+    std::size_t reference_index = 0;
+    double reference_weight = weights[0];
+    for (std::size_t index = 1; index < estimate_count; ++index) {
+        if (weights[index] > reference_weight) {
+            reference_index = index;
+            reference_weight = weights[index];
+        }
     }
-    while (combined.attitude.yaw < 0.0) {
-        combined.attitude.yaw += 360.0;
+
+    AircraftState combined = states[reference_index];
+
+    const auto weighted_median = [](std::vector<std::pair<double, double>> samples) {
+        std::sort(samples.begin(), samples.end(),
+                  [](const auto& left, const auto& right) {
+                      return left.first < right.first;
+                  });
+        double total_weight = 0.0;
+        for (const auto& sample : samples) {
+            total_weight += sample.second;
+        }
+        if (total_weight <= 0.0) {
+            return 0.0;
+        }
+        double accumulated_weight = 0.0;
+        for (const auto& sample : samples) {
+            accumulated_weight += sample.second;
+            if (accumulated_weight * 2.0 >= total_weight) {
+                return sample.first;
+            }
+        }
+        return samples.back().first;
+    };
+
+    const auto fuse_linear = [&](const auto& value_getter, double scale) {
+        std::vector<std::pair<double, double>> samples;
+        samples.reserve(estimate_count);
+        for (std::size_t index = 0; index < estimate_count; ++index) {
+            const double value = value_getter(states[index]);
+            const double weight = weights[index];
+            if (std::isfinite(value) && std::isfinite(weight) && weight > 0.0) {
+                samples.emplace_back(value, weight);
+            }
+        }
+
+        if (samples.empty()) {
+            const double fallback = value_getter(states[reference_index]);
+            return std::isfinite(fallback) ? fallback : 0.0;
+        }
+
+        const double reference = weighted_median(samples);
+        std::vector<std::pair<double, double>> deviations;
+        deviations.reserve(samples.size());
+        for (const auto& sample : samples) {
+            deviations.emplace_back(std::abs(sample.first - reference), sample.second);
+        }
+        const double median_deviation = weighted_median(deviations);
+        const double valid_scale = std::max(std::abs(scale), 1.0e-9);
+        const double rejection_limit = std::max(
+            valid_scale, 3.0 * 1.4826 * median_deviation);
+
+        double fused_value = 0.0;
+        double fused_weight = 0.0;
+        for (const auto& sample : samples) {
+            const double residual = std::abs(sample.first - reference);
+            if (samples.size() > 2 && residual > rejection_limit) {
+                continue;
+            }
+            const double consistency_weight =
+                1.0 / (1.0 + residual / valid_scale);
+            const double effective_weight = sample.second * consistency_weight;
+            fused_value += sample.first * effective_weight;
+            fused_weight += effective_weight;
+        }
+
+        if (fused_weight <= 0.0) {
+            return reference;
+        }
+        return fused_value / fused_weight;
+    };
+
+    const auto fuse_circular = [&](const auto& value_getter, double scale) {
+        std::size_t anchor_index = reference_index;
+        double anchor = value_getter(states[anchor_index]);
+        if (!std::isfinite(anchor)) {
+            for (std::size_t index = 0; index < estimate_count; ++index) {
+                if (std::isfinite(value_getter(states[index]))) {
+                    anchor_index = index;
+                    anchor = value_getter(states[index]);
+                    break;
+                }
+            }
+        }
+        if (!std::isfinite(anchor)) {
+            return 0.0;
+        }
+
+        const double unwrapped = fuse_linear(
+            [&](const AircraftState& state) {
+                const double value = value_getter(state);
+                if (!std::isfinite(value)) {
+                    return std::numeric_limits<double>::quiet_NaN();
+                }
+                return anchor + circularDelta(value, anchor);
+            },
+            scale);
+        return normalizeHeading(unwrapped);
+    };
+
+    combined.attitude.pitch = fuse_linear(
+        [](const AircraftState& state) { return state.attitude.pitch; }, 2.0);
+    combined.attitude.roll = fuse_linear(
+        [](const AircraftState& state) { return state.attitude.roll; }, 2.0);
+    combined.attitude.yaw = fuse_circular(
+        [](const AircraftState& state) { return state.attitude.yaw; }, 2.0);
+    combined.pitch_rate = fuse_linear(
+        [](const AircraftState& state) { return state.pitch_rate; }, 5.0);
+    combined.roll_rate = fuse_linear(
+        [](const AircraftState& state) { return state.roll_rate; }, 5.0);
+    combined.yaw_rate = fuse_linear(
+        [](const AircraftState& state) { return state.yaw_rate; }, 5.0);
+    combined.nx = fuse_linear(
+        [](const AircraftState& state) { return state.nx; }, 0.5);
+    combined.ny = fuse_linear(
+        [](const AircraftState& state) { return state.ny; }, 0.5);
+    combined.nz = fuse_linear(
+        [](const AircraftState& state) { return state.nz; }, 0.5);
+    combined.airspeed = fuse_linear(
+        [](const AircraftState& state) { return state.airspeed; }, 3.0);
+    combined.altitude = fuse_linear(
+        [](const AircraftState& state) { return state.altitude; }, 50.0);
+    combined.angle_of_attack = fuse_linear(
+        [](const AircraftState& state) { return state.angle_of_attack; }, 1.0);
+    combined.aoa_rate_deg_per_sec = fuse_linear(
+        [](const AircraftState& state) { return state.aoa_rate_deg_per_sec; }, 2.0);
+    combined.sideslip_angle = fuse_linear(
+        [](const AircraftState& state) { return state.sideslip_angle; }, 1.0);
+    combined.position_x = fuse_linear(
+        [](const AircraftState& state) { return state.position_x; }, 10.0);
+    combined.position_y = fuse_linear(
+        [](const AircraftState& state) { return state.position_y; }, 10.0);
+    combined.position_z = fuse_linear(
+        [](const AircraftState& state) { return state.position_z; }, 10.0);
+    combined.velocity_x = fuse_linear(
+        [](const AircraftState& state) { return state.velocity_x; }, 5.0);
+    combined.velocity_y = fuse_linear(
+        [](const AircraftState& state) { return state.velocity_y; }, 5.0);
+    combined.velocity_z = fuse_linear(
+        [](const AircraftState& state) { return state.velocity_z; }, 5.0);
+    combined.radar_altitude = fuse_linear(
+        [](const AircraftState& state) { return state.radar_altitude; }, 25.0);
+    combined.vertical_speed = fuse_linear(
+        [](const AircraftState& state) { return state.vertical_speed; }, 100.0);
+    combined.ground_speed = fuse_linear(
+        [](const AircraftState& state) { return state.ground_speed; }, 3.0);
+    combined.track = fuse_circular(
+        [](const AircraftState& state) { return state.track; }, 2.0);
+    combined.heading = fuse_circular(
+        [](const AircraftState& state) { return state.heading; }, 2.0);
+    combined.airspeed_reference = fuse_linear(
+        [](const AircraftState& state) { return state.airspeed_reference; }, 3.0);
+    combined.flap_position_deg = fuse_linear(
+        [](const AircraftState& state) { return state.flap_position_deg; }, 1.0);
+    combined.slat_position_deg = fuse_linear(
+        [](const AircraftState& state) { return state.slat_position_deg; }, 1.0);
+    combined.weight_kg = fuse_linear(
+        [](const AircraftState& state) { return state.weight_kg; }, 100.0);
+    combined.weight_lbs = fuse_linear(
+        [](const AircraftState& state) { return state.weight_lbs; }, 200.0);
+    combined.center_of_gravity_pct = fuse_linear(
+        [](const AircraftState& state) { return state.center_of_gravity_pct; }, 1.0);
+    combined.cg_mac = fuse_linear(
+        [](const AircraftState& state) { return state.cg_mac; }, 1.0);
+    combined.mach_number = fuse_linear(
+        [](const AircraftState& state) { return state.mach_number; }, 0.02);
+    combined.thrust_setting_pct = fuse_linear(
+        [](const AircraftState& state) { return state.thrust_setting_pct; }, 2.0);
+    combined.temperature_c = fuse_linear(
+        [](const AircraftState& state) { return state.temperature_c; }, 5.0);
+    combined.load_factor_g = fuse_linear(
+        [](const AircraftState& state) { return state.load_factor_g; }, 0.2);
+    combined.vertical_acceleration = fuse_linear(
+        [](const AircraftState& state) { return state.vertical_acceleration; }, 0.2);
+    combined.wind_crosswind_kt = fuse_linear(
+        [](const AircraftState& state) { return state.wind_crosswind_kt; }, 3.0);
+    combined.vref_landing = fuse_linear(
+        [](const AircraftState& state) { return state.vref_landing; }, 3.0);
+    combined.vstall_current = fuse_linear(
+        [](const AircraftState& state) { return state.vstall_current; }, 3.0);
+    combined.vfe_current = fuse_linear(
+        [](const AircraftState& state) { return state.vfe_current; }, 3.0);
+    combined.vle = fuse_linear(
+        [](const AircraftState& state) { return state.vle; }, 3.0);
+    combined.vlo_extend = fuse_linear(
+        [](const AircraftState& state) { return state.vlo_extend; }, 3.0);
+    combined.vlo_retract = fuse_linear(
+        [](const AircraftState& state) { return state.vlo_retract; }, 3.0);
+    combined.vmo = fuse_linear(
+        [](const AircraftState& state) { return state.vmo; }, 3.0);
+    combined.radio_altitude = fuse_linear(
+        [](const AircraftState& state) { return state.radio_altitude; }, 25.0);
+    combined.position.latitude = fuse_linear(
+        [](const AircraftState& state) { return state.position.latitude; }, 0.0001);
+    combined.position.longitude = normalizeLongitude(fuse_circular(
+        [](const AircraftState& state) { return state.position.longitude; }, 0.0001));
+    combined.position.altitude = fuse_linear(
+        [](const AircraftState& state) { return state.position.altitude; }, 10.0);
+    combined.system_health = fuse_linear(
+        [](const AircraftState& state) { return state.system_health; }, 0.1);
+    combined.sensor_degradation = fuse_linear(
+        [](const AircraftState& state) { return state.sensor_degradation; }, 0.1);
+
+    combined.bank_angle = combined.attitude.roll;
+    combined.timestamp = states[reference_index].timestamp;
+    for (std::size_t index = 0; index < estimate_count; ++index) {
+        if (states[index].timestamp > combined.timestamp) {
+            combined.timestamp = states[index].timestamp;
+        }
     }
-    
+
+    combined.flight_phase = states[reference_index].flight_phase;
+    combined.on_ground = states[reference_index].on_ground;
+    combined.gear_down = states[reference_index].gear_down;
+    combined.flaps_configured = states[reference_index].flaps_configured;
+    combined.gear_extended = states[reference_index].gear_extended;
+    combined.flaps_extended = states[reference_index].flaps_extended;
+    combined.flap_position = states[reference_index].flap_position;
+    combined.nav_valid = states[reference_index].nav_valid;
+    combined.localizer_captured = states[reference_index].localizer_captured;
+    combined.glideslope_captured = states[reference_index].glideslope_captured;
+    combined.approach_captured = states[reference_index].approach_captured;
+    combined.engine_operating = states[reference_index].engine_operating;
+    combined.envelope_protection_active = false;
+    combined.icing_detected = false;
+    combined.windshear_detected = false;
+    combined.heavy_rain = false;
+    combined.gust_intensity = fuse_linear(
+        [](const AircraftState& state) { return state.gust_intensity; }, 0.1);
+    combined.num_engines_operating = states[reference_index].num_engines_operating;
+    combined.sensor_validity_flags = states[reference_index].sensor_validity_flags;
+
+    for (std::size_t index = 0; index < estimate_count; ++index) {
+        const AircraftState& state = states[index];
+        combined.envelope_protection_active =
+            combined.envelope_protection_active || state.envelope_protection_active;
+        combined.icing_detected = combined.icing_detected || state.icing_detected;
+        combined.windshear_detected = combined.windshear_detected || state.windshear_detected;
+        combined.heavy_rain = combined.heavy_rain || state.heavy_rain;
+        combined.num_engines_operating = std::min(
+            combined.num_engines_operating, state.num_engines_operating);
+        combined.sensor_validity_flags &= state.sensor_validity_flags;
+    }
+
+    combined.sensor_status = states[reference_index].sensor_status;
+    combined.sensor_status.aoa_primary_valid = true;
+    combined.sensor_status.aoa_secondary_valid = true;
+    combined.sensor_status.aoa_tertiary_valid = false;
+    combined.sensor_status.aoa_computed_valid = false;
+    combined.sensor_status.airspeed_primary_valid = true;
+    combined.sensor_status.airspeed_secondary_valid = true;
+    combined.sensor_status.airspeed_standby_valid = true;
+    for (std::size_t index = 0; index < estimate_count; ++index) {
+        const SensorStatus& status = states[index].sensor_status;
+        combined.sensor_status.aoa_primary_valid =
+            combined.sensor_status.aoa_primary_valid && status.aoa_primary_valid;
+        combined.sensor_status.aoa_secondary_valid =
+            combined.sensor_status.aoa_secondary_valid && status.aoa_secondary_valid;
+        combined.sensor_status.airspeed_primary_valid =
+            combined.sensor_status.airspeed_primary_valid && status.airspeed_primary_valid;
+        combined.sensor_status.airspeed_secondary_valid =
+            combined.sensor_status.airspeed_secondary_valid && status.airspeed_secondary_valid;
+        combined.sensor_status.airspeed_standby_valid =
+            combined.sensor_status.airspeed_standby_valid && status.airspeed_standby_valid;
+        combined.sensor_status.aoa_degraded =
+            combined.sensor_status.aoa_degraded || status.aoa_degraded;
+        combined.sensor_status.airspeed_degraded =
+            combined.sensor_status.airspeed_degraded || status.airspeed_degraded;
+    }
+    combined.sensor_status.updateAggregateStatus();
+
     return combined;
 }
 

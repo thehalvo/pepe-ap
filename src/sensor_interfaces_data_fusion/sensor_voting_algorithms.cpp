@@ -628,7 +628,7 @@ SensorVotingAlgorithms::adaptiveVoting(const std::vector<SensorMeasurement>& mea
     switch (redundancy_level) {
         case RedundancyLevel::SIMPLEX:
             if (valid_count >= 1) {
-                result = simpleAverageVoting(measurements);
+                result = weightedAverageVoting(measurements);
             }
             break;
             
@@ -638,7 +638,7 @@ SensorVotingAlgorithms::adaptiveVoting(const std::vector<SensorMeasurement>& mea
                 if (measurements.size() == 2 && 
                     valuesAgree(measurements[0].value, measurements[1].value, 
                                config_.threshold_percent)) {
-                    result = simpleAverageVoting(measurements);
+                    result = weightedAverageVoting(measurements);
                 } else {
                     result = faultTolerantAverage(measurements);
                 }
@@ -672,9 +672,9 @@ SensorVotingAlgorithms::adaptiveVoting(const std::vector<SensorMeasurement>& mea
     
     // If no algorithm was suitable
     if (result.valid_sensors.empty() && valid_count > 0) {
-        AP_LOG_WARNING(Subsystem::SENSOR_FUSION, 
-                      "Adaptive voting falling back to simple average");
-        result = simpleAverageVoting(measurements);
+        AP_LOG_WARNING(Subsystem::SENSOR_FUSION,
+                      "Adaptive voting falling back to quality weighted fusion");
+        result = weightedAverageVoting(measurements);
     }
     
     return result;
