@@ -1,4 +1,5 @@
 #include "sensors/formal_data_source_switching.h"
+#include "circular_angle_math.h"
 #include <algorithm>
 #include <numeric>
 #include <cmath>
@@ -918,7 +919,9 @@ double MultiSensorVoting::calculateAgreement(const ap::SensorData& data1,
     // Calculate normalized differences for various parameters
     double airspeed_diff = std::abs(data1.airspeed_knots - data2.airspeed_knots) / 500.0;
     double altitude_diff = std::abs(data1.altitude_ft - data2.altitude_ft) / 50000.0;
-    double heading_diff = std::abs(data1.attitude.heading_deg - data2.attitude.heading_deg) / 360.0;
+    double heading_diff = std::abs(
+        ap::circularDifferenceDegrees(data1.attitude.heading_deg,
+                                       data2.attitude.heading_deg)) / 360.0;
 
     // Combine differences (lower is better)
     double total_diff = (airspeed_diff + altitude_diff + heading_diff) / 3.0;

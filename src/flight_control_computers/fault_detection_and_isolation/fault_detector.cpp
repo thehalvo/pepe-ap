@@ -1,4 +1,5 @@
 #include "fault_detector.h"
+#include "circular_angle_math.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include <algorithm>
@@ -552,7 +553,7 @@ bool FaultDetector::detectSensorDiscrepancies(const std::vector<SensorData>& sen
             
             double pitch_diff = std::abs(att0.pitch - att1.pitch);
             double roll_diff = std::abs(att0.roll - att1.roll);
-            double yaw_diff = std::abs(att0.yaw - att1.yaw);
+            double yaw_diff = std::abs(circularDifferenceDegrees(att0.yaw, att1.yaw));
             
             if (pitch_diff > SENSOR_TOLERANCE_ATTITUDE) {
                 setFault(520 + static_cast<int>(i), FaultSeverity::MAJOR,

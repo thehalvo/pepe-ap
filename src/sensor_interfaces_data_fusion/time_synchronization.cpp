@@ -1,4 +1,5 @@
 #include "time_synchronization.h"
+#include "circular_angle_math.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -384,7 +385,7 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     double weighted_altitude = 0.0;
     double weighted_pitch = 0.0;
     double weighted_roll = 0.0;
-    double weighted_yaw = 0.0;
+    CircularAngleMean yaw_mean;
     double weighted_aoa = 0.0;
     double weighted_sideslip = 0.0;
     double weighted_pitch_rate = 0.0;
@@ -427,7 +428,7 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
         if (data.attitude_valid) {
             weighted_pitch += weight * data.state.attitude.pitch;
             weighted_roll += weight * data.state.attitude.roll;
-            weighted_yaw += weight * data.state.attitude.yaw;
+            yaw_mean.add(data.state.attitude.yaw, weight);
             attitude_weight += weight;
             any_attitude_valid = true;
         }
@@ -470,7 +471,7 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
         if (any_attitude_valid) {
             combined_data.state.attitude.pitch = weighted_pitch / attitude_weight;
             combined_data.state.attitude.roll = weighted_roll / attitude_weight;
-            combined_data.state.attitude.yaw = weighted_yaw / attitude_weight;
+            combined_data.state.attitude.yaw = yaw_mean.value();
             combined_data.attitude_valid = true;
         }
         

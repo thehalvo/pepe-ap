@@ -3,6 +3,7 @@
 #include "certification.h"
 #include <chrono>
 #include <thread>
+#include <utility>
 
 namespace ap {
 namespace test {
@@ -82,6 +83,42 @@ TEST_F(SensorRedundancyTest, MedianVotingAlgorithm) {
     EXPECT_EQ(RedundancyLevel::TRIPLEX, fused_data.effective_redundancy);
     EXPECT_GT(fused_data.confidence, 0.9); // High confidence with 3 healthy sensors
     EXPECT_EQ(3, fused_data.contributing_sensors.size());
+}
+
+TEST_F(SensorRedundancyTest, CircularYawVotingAtWrapBoundary) {
+    SensorGroupConfig config;
+    config.group_name = "attitude_yaw";
+    config.sensor_ids = {"yaw_1", "yaw_2", "yaw_3"};
+    config.redundancy_level = RedundancyLevel::TRIPLEX;
+    config.voting_algorithm = VotingAlgorithm::WEIGHTED_AVERAGE;
+    config.fault_detection_threshold = 0.5;
+    config.disagreement_threshold = 2.0;
+    config.max_fault_detection_time = std::chrono::milliseconds(200);
+    config.requires_analytical_redundancy = false;
+
+    ASSERT_EQ(StatusCode::OK, redundancy_manager_->configureSensorGroup(config));
+
+    const auto timestamp = std::chrono::steady_clock::now();
+    for (const auto& sample : std::vector<std::pair<std::string, double>>{
+             {"yaw_1", 359.0}, {"yaw_2", 0.0}, {"yaw_3", 1.0}}) {
+        SensorMeasurement measurement;
+        measurement.sensor_id = sample.first;
+        measurement.value = sample.second;
+        measurement.timestamp = timestamp;
+        measurement.is_valid = true;
+        measurement.health = SensorHealth::HEALTHY;
+        measurement.quality_factor = 1.0;
+        ASSERT_EQ(StatusCode::OK,
+                  redundancy_manager_->addMeasurement("attitude_yaw", measurement));
+    }
+
+    const FusedSensorData fused_data = redundancy_manager_->getFusedData("attitude_yaw");
+    ASSERT_TRUE(fused_data.data.attitude_valid);
+    const double fused_yaw = fused_data.data.state.attitude.yaw;
+    EXPECT_TRUE(fused_yaw <= 2.0 || fused_yaw >= 358.0);
+
+    ASSERT_EQ(StatusCode::OK, redundancy_manager_->performFaultDetection());
+    EXPECT_TRUE(redundancy_manager_->getActiveFaults("attitude_yaw").empty());
 }
 
 TEST_F(SensorRedundancyTest, CrossChannelFaultDetection) {

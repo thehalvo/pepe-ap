@@ -1,4 +1,5 @@
 #include "sensor_interface.h"
+#include "circular_angle_math.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include <algorithm>
@@ -145,6 +146,7 @@ StatusCode SensorInterface::update() {
     // Process inertial sensors
     int valid_inertial_count = 0;
     Attitude total_attitude = {0.0, 0.0, 0.0};
+    CircularAngleMean yaw_mean;
     double total_pitch_rate = 0.0;
     double total_roll_rate = 0.0;
     double total_yaw_rate = 0.0;
@@ -159,7 +161,7 @@ StatusCode SensorInterface::update() {
             Attitude attitude = sensor->getAttitude();
             total_attitude.pitch += attitude.pitch;
             total_attitude.roll += attitude.roll;
-            total_attitude.yaw += attitude.yaw;
+            yaw_mean.add(attitude.yaw);
             
             DegreesPerSecond pitch_rate, roll_rate, yaw_rate;
             sensor->getAngularRates(pitch_rate, roll_rate, yaw_rate);
@@ -211,7 +213,7 @@ StatusCode SensorInterface::update() {
     if (valid_inertial_count > 0) {
         new_sensor_data.state.attitude.pitch = total_attitude.pitch / valid_inertial_count;
         new_sensor_data.state.attitude.roll = total_attitude.roll / valid_inertial_count;
-        new_sensor_data.state.attitude.yaw = total_attitude.yaw / valid_inertial_count;
+        new_sensor_data.state.attitude.yaw = yaw_mean.value();
         
         new_sensor_data.state.pitch_rate = total_pitch_rate / valid_inertial_count;
         new_sensor_data.state.roll_rate = total_roll_rate / valid_inertial_count;

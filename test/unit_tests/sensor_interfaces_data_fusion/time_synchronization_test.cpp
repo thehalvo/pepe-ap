@@ -230,6 +230,26 @@ TEST_F(TimeSynchronizationTest, DataCombinationWeighting) {
     EXPECT_LT(sync_data.fused_data.state.airspeed, 200.0);
 }
 
+TEST_F(TimeSynchronizationTest, CircularYawFusionAtWrapBoundary) {
+    ASSERT_EQ(StatusCode::OK, sync_manager_->registerSensor("sensor_1", 40.0));
+    ASSERT_EQ(StatusCode::OK, sync_manager_->registerSensor("sensor_2", 40.0));
+
+    auto base_time = std::chrono::steady_clock::now();
+    TimestampedSensorData data1 = createTestSensorData("sensor_1", base_time);
+    TimestampedSensorData data2 = createTestSensorData("sensor_2", base_time);
+    data1.data.state.attitude.yaw = 359.0;
+    data2.data.state.attitude.yaw = 1.0;
+
+    ASSERT_EQ(StatusCode::OK, sync_manager_->addSensorData(data1));
+    ASSERT_EQ(StatusCode::OK, sync_manager_->addSensorData(data2));
+
+    SynchronizedSensorData sync_data = sync_manager_->getSynchronizedData(base_time);
+
+    ASSERT_TRUE(sync_data.sync_quality_acceptable);
+    const double fused_yaw = sync_data.fused_data.state.attitude.yaw;
+    EXPECT_TRUE(fused_yaw <= 2.0 || fused_yaw >= 358.0);
+}
+
 // Test memory management and old data cleanup
 TEST_F(TimeSynchronizationTest, MemoryManagementCleanup) {
     ASSERT_EQ(StatusCode::OK, sync_manager_->registerSensor("test_sensor", 40.0));

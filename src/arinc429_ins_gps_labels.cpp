@@ -12,6 +12,7 @@
 // DAL: B (Hazardous failure condition for navigation data)
 
 #include "arinc429_ins_gps_labels.h"
+#include "circular_angle_math.h"
 #include <cmath>
 #include <algorithm>
 #include <sstream>
@@ -667,8 +668,10 @@ public:
 
         if (config_.enable_ins_voting && valid_channels.size() >= 2) {
             double sum_lat = 0.0, sum_lon = 0.0, sum_alt = 0.0;
-            double sum_pitch = 0.0, sum_roll = 0.0, sum_hdg = 0.0;
-            double sum_gs = 0.0, sum_track = 0.0, sum_vs = 0.0;
+            double sum_pitch = 0.0, sum_roll = 0.0;
+            double sum_gs = 0.0, sum_vs = 0.0;
+            CircularAngleMean heading_mean;
+            CircularAngleMean track_mean;
 
             for (const auto* ch : valid_channels) {
                 sum_lat += ch->latitude_deg;
@@ -676,9 +679,9 @@ public:
                 sum_alt += ch->altitude_ft;
                 sum_pitch += ch->pitch_deg;
                 sum_roll += ch->roll_deg;
-                sum_hdg += ch->heading_deg;
+                heading_mean.add(ch->heading_deg);
                 sum_gs += ch->ground_speed_kts;
-                sum_track += ch->track_angle_deg;
+                track_mean.add(ch->track_angle_deg);
                 sum_vs += ch->vertical_speed_fpm;
             }
 
@@ -688,9 +691,9 @@ public:
             result.altitude_ft = sum_alt / n;
             result.pitch_deg = sum_pitch / n;
             result.roll_deg = sum_roll / n;
-            result.heading_deg = sum_hdg / n;
+            result.heading_deg = heading_mean.value(valid_channels.front()->heading_deg);
             result.ground_speed_kts = sum_gs / n;
-            result.track_angle_deg = sum_track / n;
+            result.track_angle_deg = track_mean.value(valid_channels.front()->track_angle_deg);
             result.vertical_speed_fpm = sum_vs / n;
         }
 
@@ -723,7 +726,8 @@ public:
 
         if (config_.enable_gps_voting && valid_channels.size() >= 2) {
             double sum_lat = 0.0, sum_lon = 0.0, sum_alt = 0.0;
-            double sum_gs = 0.0, sum_track = 0.0;
+            double sum_gs = 0.0;
+            CircularAngleMean track_mean;
             double best_hdop = 99.0;
             const GPSChannelData* best_channel = valid_channels[0];
 
@@ -732,7 +736,7 @@ public:
                 sum_lon += ch->longitude_deg;
                 sum_alt += ch->altitude_msl_ft;
                 sum_gs += ch->ground_speed_kts;
-                sum_track += ch->track_angle_deg;
+                track_mean.add(ch->track_angle_deg);
 
                 if (ch->hdop < best_hdop) {
                     best_hdop = ch->hdop;
@@ -745,7 +749,7 @@ public:
             result.longitude_deg = sum_lon / n;
             result.altitude_msl_ft = sum_alt / n;
             result.ground_speed_kts = sum_gs / n;
-            result.track_angle_deg = sum_track / n;
+            result.track_angle_deg = track_mean.value(valid_channels.front()->track_angle_deg);
 
             result.hdop = best_channel->hdop;
             result.vdop = best_channel->vdop;
@@ -1558,10 +1562,7 @@ bool compareINSChannels(const ARINC429INSGPSAdapter::INSChannelData& ch1,
 
     double pitch_diff = std::abs(ch1.pitch_deg - ch2.pitch_deg);
     double roll_diff = std::abs(ch1.roll_deg - ch2.roll_deg);
-    double hdg_diff = std::abs(ch1.heading_deg - ch2.heading_deg);
-    if (hdg_diff > 180.0) {
-        hdg_diff = 360.0 - hdg_diff;
-    }
+    double hdg_diff = std::abs(circularDifferenceDegrees(ch1.heading_deg, ch2.heading_deg));
 
     if (pitch_diff > max_attitude_diff_deg ||
         roll_diff > max_attitude_diff_deg ||

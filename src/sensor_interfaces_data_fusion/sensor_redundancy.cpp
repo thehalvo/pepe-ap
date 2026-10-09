@@ -1,4 +1,5 @@
 #include "sensor_redundancy.h"
+#include "circular_angle_math.h"
 #include "sensor_interface.h"
 #include "logger.h"
 #include "subsystem_errors.h"
@@ -9,6 +10,18 @@
 #include <limits>
 
 namespace ap {
+
+namespace {
+
+bool isCircularAngleGroup(const std::string& group_name) {
+    const bool contains_yaw = group_name.find("yaw") != std::string::npos;
+    const bool contains_rate = group_name.find("rate") != std::string::npos;
+    return group_name.find("heading") != std::string::npos ||
+           group_name.find("track") != std::string::npos ||
+           (contains_yaw && !contains_rate);
+}
+
+}
 
 SensorRedundancyManager::SensorRedundancyManager()
     : analytical_redundancy_enabled_(false),
@@ -536,35 +549,76 @@ SensorMeasurement SensorRedundancyManager::performVoting(const std::string& grou
     
     const auto& config = group_it->second;
     SensorMeasurement result;
+    const bool circular_angle = isCircularAngleGroup(group_name);
+
+    const auto circularMean = [&](const std::vector<SensorMeasurement>& values,
+                                  bool use_quality_weights) {
+        CircularAngleMean mean;
+        for (const auto& measurement : values) {
+            const double weight = use_quality_weights ? measurement.quality_factor : 1.0;
+            mean.add(measurement.value, weight);
+        }
+        return mean.value(values.front().value);
+    };
+
+    const auto circularMedian = [&](const std::vector<SensorMeasurement>& values) {
+        double selected_value = values.front().value;
+        double selected_distance = std::numeric_limits<double>::infinity();
+
+        for (const auto& candidate : values) {
+            double total_distance = 0.0;
+            for (const auto& measurement : values) {
+                total_distance += std::abs(
+                    circularDifferenceDegrees(candidate.value, measurement.value));
+            }
+
+            if (total_distance < selected_distance) {
+                selected_value = candidate.value;
+                selected_distance = total_distance;
+            }
+        }
+
+        return normalizeCircularDegrees(selected_value);
+    };
     
     switch (config.voting_algorithm) {
         case VotingAlgorithm::SIMPLE_AVERAGE: {
-            double sum = 0.0;
-            for (const auto& measurement : measurements) {
-                sum += measurement.value;
+            if (circular_angle) {
+                result.value = circularMean(measurements, false);
+            } else {
+                double sum = 0.0;
+                for (const auto& measurement : measurements) {
+                    sum += measurement.value;
+                }
+                result.value = sum / measurements.size();
             }
-            result.value = sum / measurements.size();
             result.timestamp = measurements[0].timestamp;
             result.is_valid = true;
             break;
         }
         
         case VotingAlgorithm::WEIGHTED_AVERAGE: {
-            double weighted_sum = 0.0;
-            double weight_sum = 0.0;
-            for (const auto& measurement : measurements) {
-                double weight = measurement.quality_factor;
-                weighted_sum += measurement.value * weight;
-                weight_sum += weight;
+            if (circular_angle) {
+                result.value = circularMean(measurements, true);
+            } else {
+                double weighted_sum = 0.0;
+                double weight_sum = 0.0;
+                for (const auto& measurement : measurements) {
+                    double weight = measurement.quality_factor;
+                    weighted_sum += measurement.value * weight;
+                    weight_sum += weight;
+                }
+                result.value = (weight_sum > 0.0) ? weighted_sum / weight_sum : measurements[0].value;
             }
-            result.value = (weight_sum > 0.0) ? weighted_sum / weight_sum : measurements[0].value;
             result.timestamp = measurements[0].timestamp;
             result.is_valid = true;
             break;
         }
         
         case VotingAlgorithm::MEDIAN_SELECT: {
-            if (measurements.size() >= 3) {
+            if (circular_angle) {
+                result.value = circularMedian(measurements);
+            } else if (measurements.size() >= 3) {
                 std::vector<double> values;
                 for (const auto& measurement : measurements) {
                     values.push_back(measurement.value);
@@ -590,31 +644,43 @@ SensorMeasurement SensorRedundancyManager::performVoting(const std::string& grou
                 std::vector<SensorMeasurement> valid_measurements;
                 
                 // Calculate mean and standard deviation
-                double mean = 0.0;
-                for (const auto& measurement : measurements) {
-                    mean += measurement.value;
-                }
-                mean /= measurements.size();
+                const double mean = circular_angle
+                    ? circularMean(measurements, false)
+                    : std::accumulate(
+                        measurements.begin(), measurements.end(), 0.0,
+                        [](double sum, const SensorMeasurement& measurement) {
+                            return sum + measurement.value;
+                        }) / measurements.size();
                 
                 double std_dev = 0.0;
                 for (const auto& measurement : measurements) {
-                    std_dev += (measurement.value - mean) * (measurement.value - mean);
+                    const double difference = circular_angle
+                        ? circularDifferenceDegrees(measurement.value, mean)
+                        : measurement.value - mean;
+                    std_dev += difference * difference;
                 }
                 std_dev = std::sqrt(std_dev / measurements.size());
                 
                 // Include measurements within 2 standard deviations
                 for (const auto& measurement : measurements) {
-                    if (std::abs(measurement.value - mean) <= 2.0 * std_dev) {
+                    const double difference = circular_angle
+                        ? circularDifferenceDegrees(measurement.value, mean)
+                        : measurement.value - mean;
+                    if (std::abs(difference) <= 2.0 * std_dev) {
                         valid_measurements.push_back(measurement);
                     }
                 }
                 
                 if (!valid_measurements.empty()) {
-                    double sum = 0.0;
-                    for (const auto& measurement : valid_measurements) {
-                        sum += measurement.value;
+                    if (circular_angle) {
+                        result.value = circularMean(valid_measurements, false);
+                    } else {
+                        double sum = 0.0;
+                        for (const auto& measurement : valid_measurements) {
+                            sum += measurement.value;
+                        }
+                        result.value = sum / valid_measurements.size();
                     }
-                    result.value = sum / valid_measurements.size();
                 } else {
                     result.value = measurements[0].value;
                 }
@@ -654,16 +720,26 @@ std::vector<SensorFault> SensorRedundancyManager::detectCrossChannelFaults(
         return faults; // Need at least 2 sensors for cross-channel comparison
     }
     
-    // Calculate mean value
+    const bool circular_angle = isCircularAngleGroup(group_name);
     double mean = 0.0;
-    for (const auto& measurement : measurements) {
-        mean += measurement.value;
+    if (circular_angle) {
+        CircularAngleMean circular_mean;
+        for (const auto& measurement : measurements) {
+            circular_mean.add(measurement.value);
+        }
+        mean = circular_mean.value(measurements.front().value);
+    } else {
+        for (const auto& measurement : measurements) {
+            mean += measurement.value;
+        }
+        mean /= measurements.size();
     }
-    mean /= measurements.size();
-    
+
     // Check each sensor against the mean and disagreement threshold
     for (const auto& measurement : measurements) {
-        double deviation = std::abs(measurement.value - mean);
+        const double deviation = circular_angle
+            ? std::abs(circularDifferenceDegrees(measurement.value, mean))
+            : std::abs(measurement.value - mean);
         
         if (deviation > config.disagreement_threshold) {
             SensorFault fault;

@@ -1,4 +1,5 @@
 #include "avionics_bus_manager.h"
+#include "circular_angle_math.h"
 #include "flight_control_computer.h"
 #include "sensor_interface.h"
 #include <algorithm>
@@ -607,15 +608,16 @@ AircraftState AvionicsBusManager::fuseAircraftStates(const std::vector<AircraftS
     fused_state.altitude = altitudes[altitudes.size() / 2];
     
     // Fuse attitude - use average for small angles
-    double total_pitch = 0.0, total_roll = 0.0, total_yaw = 0.0;
+    double total_pitch = 0.0, total_roll = 0.0;
+    ap::CircularAngleMean yaw_mean;
     for (const auto& state : states) {
         total_pitch += state.attitude.pitch;
         total_roll += state.attitude.roll;
-        total_yaw += state.attitude.yaw;
+        yaw_mean.add(state.attitude.yaw);
     }
     fused_state.attitude.pitch = total_pitch / states.size();
     fused_state.attitude.roll = total_roll / states.size();
-    fused_state.attitude.yaw = total_yaw / states.size();
+    fused_state.attitude.yaw = yaw_mean.value(states.front().attitude.yaw);
     
     // Fuse angle of attack - use median
     std::vector<double> aoas;
@@ -641,7 +643,8 @@ AutopilotCommands AvionicsBusManager::fuseAutopilotCommands(const std::vector<Au
     
     // Use average for command values
     double total_roll = 0.0, total_pitch = 0.0, total_yaw = 0.0, total_throttle = 0.0;
-    double total_alt = 0.0, total_hdg = 0.0, total_spd = 0.0;
+    double total_alt = 0.0, total_spd = 0.0;
+    ap::CircularAngleMean selected_heading_mean;
     
     for (const auto& cmd : commands) {
         total_roll += cmd.roll_command;
@@ -649,7 +652,7 @@ AutopilotCommands AvionicsBusManager::fuseAutopilotCommands(const std::vector<Au
         total_yaw += cmd.yaw_command;
         total_throttle += cmd.throttle_command;
         total_alt += cmd.selected_altitude;
-        total_hdg += cmd.selected_heading;
+        selected_heading_mean.add(cmd.selected_heading);
         total_spd += cmd.selected_airspeed;
     }
     
@@ -659,7 +662,7 @@ AutopilotCommands AvionicsBusManager::fuseAutopilotCommands(const std::vector<Au
     fused_commands.yaw_command = total_yaw / count;
     fused_commands.throttle_command = total_throttle / count;
     fused_commands.selected_altitude = total_alt / count;
-    fused_commands.selected_heading = total_hdg / count;
+    fused_commands.selected_heading = selected_heading_mean.value(commands.front().selected_heading);
     fused_commands.selected_airspeed = total_spd / count;
     
     // Use majority vote for mode and engagement
@@ -708,6 +711,10 @@ bool AvionicsBusManager::detectStateFault(const AircraftState& state1, const Air
            !isDataWithinTolerance(state1.altitude, state2.altitude, ValidationThresholds::ALTITUDE_TOLERANCE) ||
            !isDataWithinTolerance(state1.attitude.pitch, state2.attitude.pitch, ValidationThresholds::ATTITUDE_TOLERANCE) ||
            !isDataWithinTolerance(state1.attitude.roll, state2.attitude.roll, ValidationThresholds::ATTITUDE_TOLERANCE) ||
+           !isDataWithinTolerance(
+               ap::circularDifferenceDegrees(state1.attitude.yaw, state2.attitude.yaw),
+               0.0,
+               ValidationThresholds::ATTITUDE_TOLERANCE) ||
            !isDataWithinTolerance(state1.angle_of_attack, state2.angle_of_attack, ValidationThresholds::AOA_TOLERANCE);
 }
 
