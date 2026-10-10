@@ -239,6 +239,8 @@ TEST_F(TimeSynchronizationTest, CircularYawFusionAtWrapBoundary) {
     TimestampedSensorData data2 = createTestSensorData("sensor_2", base_time);
     data1.data.state.attitude.yaw = 359.0;
     data2.data.state.attitude.yaw = 1.0;
+    data1.data.state.heading = 359.0;
+    data2.data.state.heading = 1.0;
 
     ASSERT_EQ(StatusCode::OK, sync_manager_->addSensorData(data1));
     ASSERT_EQ(StatusCode::OK, sync_manager_->addSensorData(data2));
@@ -248,6 +250,8 @@ TEST_F(TimeSynchronizationTest, CircularYawFusionAtWrapBoundary) {
     ASSERT_TRUE(sync_data.sync_quality_acceptable);
     const double fused_yaw = sync_data.fused_data.state.attitude.yaw;
     EXPECT_TRUE(fused_yaw <= 2.0 || fused_yaw >= 358.0);
+    const double fused_heading = sync_data.fused_data.state.heading;
+    EXPECT_TRUE(fused_heading <= 2.0 || fused_heading >= 358.0);
 }
 
 // Test memory management and old data cleanup

@@ -386,6 +386,7 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     double weighted_pitch = 0.0;
     double weighted_roll = 0.0;
     CircularAngleMean yaw_mean;
+    CircularAngleMean heading_mean;
     double weighted_aoa = 0.0;
     double weighted_sideslip = 0.0;
     double weighted_pitch_rate = 0.0;
@@ -429,6 +430,11 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
             weighted_pitch += weight * data.state.attitude.pitch;
             weighted_roll += weight * data.state.attitude.roll;
             yaw_mean.add(data.state.attitude.yaw, weight);
+            const double heading = data.state.heading == 0.0 &&
+                                           data.state.attitude.yaw != 0.0
+                                       ? data.state.attitude.yaw
+                                       : data.state.heading;
+            heading_mean.add(heading, weight);
             attitude_weight += weight;
             any_attitude_valid = true;
         }
@@ -472,6 +478,8 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
             combined_data.state.attitude.pitch = weighted_pitch / attitude_weight;
             combined_data.state.attitude.roll = weighted_roll / attitude_weight;
             combined_data.state.attitude.yaw = yaw_mean.value();
+            combined_data.state.heading = heading_mean.value(
+                combined_data.state.attitude.yaw);
             combined_data.attitude_valid = true;
         }
         

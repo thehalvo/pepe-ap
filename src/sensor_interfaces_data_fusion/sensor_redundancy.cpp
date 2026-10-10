@@ -271,6 +271,7 @@ FusedSensorData SensorRedundancyManager::getFusedData(const std::string& group_n
         fused_data.data.attitude_valid = true;
     } else if (group_name.find("attitude_yaw") != std::string::npos) {
         fused_data.data.state.attitude.yaw = fused_measurement.value;
+        fused_data.data.state.heading = fused_measurement.value;
         fused_data.data.attitude.yaw = fused_measurement.value;
         fused_data.data.attitude_valid = true;
     } else if (group_name.find("angle_of_attack") != std::string::npos) {
@@ -1177,6 +1178,7 @@ FusedSensorData EnhancedSensorInterface::getFusedSensorData() const {
         combined_data.data.state.attitude.pitch = pitch_data.data.state.attitude.pitch;
         combined_data.data.state.attitude.roll = roll_data.data.state.attitude.roll;
         combined_data.data.state.attitude.yaw = yaw_data.data.state.attitude.yaw;
+        combined_data.data.state.heading = yaw_data.data.state.heading;
         combined_data.data.attitude_valid = true;
         
         double attitude_confidence = std::min({pitch_data.confidence, roll_data.confidence, yaw_data.confidence});

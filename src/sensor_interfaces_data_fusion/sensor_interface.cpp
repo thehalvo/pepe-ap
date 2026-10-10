@@ -526,6 +526,7 @@ StatusCode SensorInterface::update() {
             TimestampedSensorData timestamped_data;
             const auto& sample = inertial_samples.back();
             timestamped_data.data.state.attitude = sample.attitude;
+            timestamped_data.data.state.heading = sample.attitude.yaw;
             timestamped_data.data.state.pitch_rate = sample.pitch_rate;
             timestamped_data.data.state.roll_rate = sample.roll_rate;
             timestamped_data.data.state.yaw_rate = sample.yaw_rate;
@@ -915,6 +916,7 @@ StatusCode SensorInterface::update() {
     }
     if (yaw.valid) {
         new_sensor_data.state.attitude.yaw = yaw.value;
+        new_sensor_data.state.heading = yaw.value;
     }
     new_sensor_data.attitude = new_sensor_data.state.attitude;
     new_sensor_data.attitude_valid = pitch.valid && roll.valid && yaw.valid;
@@ -1255,7 +1257,10 @@ SensorData SensorInterface::normalizeExternalSensorData(const SensorData& sensor
     }
     if (normalized.attitude_valid) {
         normalized.attitude = normalized.state.attitude;
-        normalized.state.heading = normalized.state.attitude.yaw;
+        if (normalized.state.heading == 0.0 &&
+            normalized.state.attitude.yaw != 0.0) {
+            normalized.state.heading = normalized.state.attitude.yaw;
+        }
         normalized.state.bank_angle = normalized.state.attitude.roll;
     }
     if (normalized.aoa_valid) {

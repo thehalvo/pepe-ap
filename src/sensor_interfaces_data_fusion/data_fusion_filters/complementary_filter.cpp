@@ -106,6 +106,8 @@ StatusCode ComplementaryFilter::update(const SensorData& sensor_data) {
     while (filtered_state_.attitude.yaw < 0.0) {
         filtered_state_.attitude.yaw += 360.0;
     }
+
+    filtered_state_.heading = sensor_data.state.heading;
     
     // Apply complementary filter to other state variables
     filtered_state_.pitch_rate = alpha_ * filtered_state_.pitch_rate + (1.0 - alpha_) * sensor_data.state.pitch_rate;

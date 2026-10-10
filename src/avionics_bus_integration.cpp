@@ -610,14 +610,17 @@ AircraftState AvionicsBusManager::fuseAircraftStates(const std::vector<AircraftS
     // Fuse attitude - use average for small angles
     double total_pitch = 0.0, total_roll = 0.0;
     ap::CircularAngleMean yaw_mean;
+    ap::CircularAngleMean heading_mean;
     for (const auto& state : states) {
         total_pitch += state.attitude.pitch;
         total_roll += state.attitude.roll;
         yaw_mean.add(state.attitude.yaw);
+        heading_mean.add(state.heading);
     }
     fused_state.attitude.pitch = total_pitch / states.size();
     fused_state.attitude.roll = total_roll / states.size();
     fused_state.attitude.yaw = yaw_mean.value(states.front().attitude.yaw);
+    fused_state.heading = heading_mean.value(states.front().heading);
     
     // Fuse angle of attack - use median
     std::vector<double> aoas;
@@ -713,6 +716,10 @@ bool AvionicsBusManager::detectStateFault(const AircraftState& state1, const Air
            !isDataWithinTolerance(state1.attitude.roll, state2.attitude.roll, ValidationThresholds::ATTITUDE_TOLERANCE) ||
            !isDataWithinTolerance(
                ap::circularDifferenceDegrees(state1.attitude.yaw, state2.attitude.yaw),
+               0.0,
+               ValidationThresholds::ATTITUDE_TOLERANCE) ||
+           !isDataWithinTolerance(
+               ap::circularDifferenceDegrees(state1.heading, state2.heading),
                0.0,
                ValidationThresholds::ATTITUDE_TOLERANCE) ||
            !isDataWithinTolerance(state1.angle_of_attack, state2.angle_of_attack, ValidationThresholds::AOA_TOLERANCE);

@@ -311,6 +311,7 @@ protected:
         data.state.attitude.pitch = 2.5;
         data.state.attitude.roll = 0.0;
         data.state.attitude.yaw = 45.0;
+        data.state.heading = 45.0;
         data.state.angle_of_attack = 2.0;
         data.state.pitch_rate = 0.0;
         data.state.roll_rate = 0.0;
@@ -375,6 +376,7 @@ protected:
         data.state.attitude.pitch = 2.5;
         data.state.attitude.roll = 0.0;
         data.state.attitude.yaw = 45.0;
+        data.state.heading = 45.0;
         data.state.angle_of_attack = 2.0;
         data.state.pitch_rate = 0.0;
         data.state.roll_rate = 0.0;
@@ -410,6 +412,7 @@ TEST(DataFusionManagerDefaultConfigurationTest, CreatesRedundantKalmanFilters) {
     data.state.attitude.pitch = 2.5;
     data.state.attitude.roll = 0.0;
     data.state.attitude.yaw = 45.0;
+    data.state.heading = 45.0;
     data.state.angle_of_attack = 2.0;
     data.state.nx = 0.0;
     data.state.ny = 0.0;
@@ -456,6 +459,7 @@ TEST_F(SensorInterfaceTest, UpdateWithValidSensors) {
     EXPECT_DOUBLE_EQ(data.state.attitude.pitch, 2.5);
     EXPECT_DOUBLE_EQ(data.state.attitude.roll, 0.0);
     EXPECT_DOUBLE_EQ(data.state.attitude.yaw, 45.0);
+    EXPECT_DOUBLE_EQ(data.state.heading, 45.0);
     EXPECT_DOUBLE_EQ(data.state.angle_of_attack, 2.0);
 }
 
@@ -495,6 +499,7 @@ TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {
     input.state.airspeed = 280.0;
     input.state.altitude = 12000.0;
     input.state.attitude.pitch = 4.0;
+    input.state.heading = 123.0;
 
     ASSERT_EQ(sensor_interface->update(input), StatusCode::OK);
 
@@ -505,6 +510,8 @@ TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {
     EXPECT_DOUBLE_EQ(output.altitude_ft, 12000.0);
     EXPECT_DOUBLE_EQ(output.state.attitude.pitch, 4.0);
     EXPECT_DOUBLE_EQ(output.attitude.pitch, 4.0);
+    EXPECT_DOUBLE_EQ(output.state.attitude.yaw, 45.0);
+    EXPECT_DOUBLE_EQ(output.state.heading, 123.0);
 }
 
 TEST_F(SensorInterfaceTest, ExternalUpdateUsesRecentFallbackForInvalidField) {
@@ -750,6 +757,7 @@ TEST_F(DataFusionManagerTest, UpdateWithValidData) {
     EXPECT_DOUBLE_EQ(fused_state.attitude.pitch, data.state.attitude.pitch);
     EXPECT_DOUBLE_EQ(fused_state.attitude.roll, data.state.attitude.roll);
     EXPECT_DOUBLE_EQ(fused_state.attitude.yaw, data.state.attitude.yaw);
+    EXPECT_DOUBLE_EQ(fused_state.heading, data.state.heading);
     EXPECT_DOUBLE_EQ(fused_state.angle_of_attack, data.state.angle_of_attack);
 }
 

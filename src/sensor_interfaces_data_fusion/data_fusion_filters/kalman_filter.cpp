@@ -757,6 +757,7 @@ void KalmanFilter::reconcileStateWithMeasurements(const SensorData& sensor_data)
 
     if (sensor_data.attitude_valid) {
         filtered_state_.attitude = sensor_data.state.attitude;
+        filtered_state_.heading = sensor_data.state.heading;
     }
     if (sensor_data.rates_valid) {
         filtered_state_.pitch_rate = sensor_data.state.pitch_rate;
