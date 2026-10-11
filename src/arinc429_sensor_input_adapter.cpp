@@ -3,6 +3,7 @@
 #include "sensor_interface.h"
 #include "sensor_timing_validation.h"
 #include "sensor_voting_algorithms.h"
+#include "sensor_fusion_metadata.h"
 #include <algorithm>
 #include <numeric>
 #include <sstream>
@@ -994,6 +995,13 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         bool discrepancy{false};
         size_t count{0};
         double confidence{0.0};
+        double quality_factor{0.0};
+        double uncertainty{0.0};
+        bool degraded{false};
+        std::string source_id;
+        std::vector<std::string> contributing_sources;
+        std::vector<std::string> rejected_sources;
+        std::vector<ap::SensorSourceQuality> source_quality;
     };
 
     const auto sensor_quality = [](const SensorData& source) {
@@ -1048,6 +1056,62 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
 
         result.count = valid_values.size();
         result.valid = true;
+        result.quality_factor = 1.0;
+        for (const auto& measurement : measurements) {
+            if (measurement.is_valid &&
+                measurement.health != ap::SensorHealth::FAILED &&
+                std::isfinite(measurement.value)) {
+                result.quality_factor = std::min(
+                    result.quality_factor,
+                    ap::clampSensorQuality(measurement.quality_factor));
+                result.uncertainty = std::max(
+                    result.uncertainty,
+                    std::isfinite(measurement.uncertainty)
+                        ? std::max(0.0, measurement.uncertainty)
+                        : 0.0);
+            }
+        }
+
+        const auto record_source = [&](const std::string& measurement_id,
+                                       bool valid) {
+            const std::string source_id =
+                ap::sourceIdFromMeasurementId(measurement_id);
+            if (source_id.empty()) {
+                return;
+            }
+            const auto measurement = std::find_if(
+                measurements.begin(), measurements.end(),
+                [&measurement_id](const ap::SensorMeasurement& value) {
+                    return value.sensor_id == measurement_id;
+                });
+            const double quality_factor = measurement == measurements.end()
+                ? (valid ? 1.0 : 0.0)
+                : measurement->quality_factor;
+            if (valid) {
+                ap::appendUniqueSensorSource(result.contributing_sources,
+                                              source_id);
+                if (result.source_id.empty()) {
+                    result.source_id = source_id;
+                }
+            }
+            auto existing = std::find_if(
+                result.source_quality.begin(), result.source_quality.end(),
+                [&source_id](const ap::SensorSourceQuality& value) {
+                    return value.source_id == source_id;
+                });
+            if (existing == result.source_quality.end()) {
+                result.source_quality.push_back(ap::SensorSourceQuality{
+                    source_id,
+                    ap::clampSensorQuality(quality_factor),
+                    valid});
+            } else {
+                existing->quality_factor = existing->valid
+                    ? std::min(existing->quality_factor,
+                               ap::clampSensorQuality(quality_factor))
+                    : ap::clampSensorQuality(quality_factor);
+                existing->valid = existing->valid || valid;
+            }
+        };
 
         if (config_.enable_redundancy_voting && sensor_voting_algorithms_) {
             ap::RedundancyLevel redundancy_level = ap::RedundancyLevel::SIMPLEX;
@@ -1070,8 +1134,23 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
             }
 
             result.value = voting_result.voted_value;
-            result.confidence = voting_result.confidence;
+            result.confidence = ap::clampSensorQuality(voting_result.confidence);
+            result.uncertainty = std::max(
+                result.uncertainty,
+                std::isfinite(voting_result.uncertainty)
+                    ? std::max(0.0, voting_result.uncertainty)
+                    : 0.0);
+            result.degraded = voting_result.degraded_mode;
             result.discrepancy = !voting_result.rejected_sensors.empty();
+            for (const auto& sensor_id : voting_result.valid_sensors) {
+                record_source(sensor_id, true);
+            }
+            for (const auto& sensor_id : voting_result.rejected_sensors) {
+                record_source(sensor_id, false);
+                ap::appendUniqueSensorSource(
+                    result.rejected_sources,
+                    ap::sourceIdFromMeasurementId(sensor_id));
+            }
         } else {
             std::sort(valid_values.begin(), valid_values.end());
             const size_t middle = valid_values.size() / 2;
@@ -1080,6 +1159,13 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
                 result.value = (valid_values[middle - 1] + valid_values[middle]) * 0.5;
             }
             result.confidence = valid_values.size() > 1 ? 1.0 : 0.75;
+            for (const auto& measurement : measurements) {
+                if (measurement.is_valid &&
+                    measurement.health != ap::SensorHealth::FAILED &&
+                    std::isfinite(measurement.value)) {
+                    record_source(measurement.sensor_id, true);
+                }
+            }
         }
 
         if (valid_values.size() > 1) {
@@ -1160,6 +1246,45 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         discrepancy_detected = discrepancy_detected || result.discrepancy;
         reduced_redundancy = reduced_redundancy ||
                              (result.valid && result.count < 2);
+        if (!result.valid) {
+            return;
+        }
+
+        auto& metadata = fused.sensor_data.fusion_metadata;
+        const bool metadata_was_valid = metadata.valid;
+        if (!metadata_was_valid) {
+            metadata.quality_factor = ap::clampSensorQuality(
+                result.quality_factor);
+            metadata.confidence = ap::clampSensorQuality(result.confidence);
+            metadata.uncertainty = result.uncertainty;
+        } else {
+            metadata.quality_factor = std::min(
+                ap::clampSensorQuality(metadata.quality_factor),
+                ap::clampSensorQuality(result.quality_factor));
+            metadata.confidence = std::min(
+                ap::clampSensorQuality(metadata.confidence),
+                ap::clampSensorQuality(result.confidence));
+            metadata.uncertainty = std::max(metadata.uncertainty,
+                                            result.uncertainty);
+        }
+        metadata.valid = true;
+        metadata.degraded = metadata.degraded || result.degraded;
+        if (metadata.source_id.empty()) {
+            metadata.source_id = result.source_id;
+        }
+        for (const auto& source_id : result.contributing_sources) {
+            ap::appendUniqueSensorSource(metadata.contributing_sources,
+                                          source_id);
+        }
+        for (const auto& source_id : result.rejected_sources) {
+            ap::addRejectedSensorSource(metadata, source_id);
+        }
+        for (const auto& source_quality : result.source_quality) {
+            ap::addSensorSourceQuality(metadata,
+                                       source_quality.source_id,
+                                       source_quality.quality_factor,
+                                       source_quality.valid);
+        }
     };
 
     const FusionValue airspeed = fuse_scalar(
@@ -1424,8 +1549,21 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     fused.mapping_timestamp = latest_timestamp;
     fused.sensor_data.timestamp = latest_timestamp;
     fused.sensor_data.state.timestamp = latest_timestamp;
-    fused.sensor_data.signalQuality = discrepancy_detected ? 0.5 :
-                                      (reduced_redundancy ? 0.75 : 1.0);
+    const double base_quality = discrepancy_detected ? 0.5 :
+                                (reduced_redundancy ? 0.75 : 1.0);
+    fused.sensor_data.signalQuality = base_quality;
+    if (fused.sensor_data.fusion_metadata.valid) {
+        fused.sensor_data.fusion_metadata.quality_factor = std::min(
+            ap::clampSensorQuality(fused.sensor_data.fusion_metadata.quality_factor),
+            base_quality);
+        fused.sensor_data.fusion_metadata.confidence = ap::clampSensorQuality(
+            fused.sensor_data.fusion_metadata.confidence);
+        fused.sensor_data.fusion_metadata.fusion_time = latest_timestamp;
+        fused.sensor_data.fusion_metadata.degraded =
+            fused.sensor_data.fusion_metadata.degraded || base_quality < 1.0;
+        fused.sensor_data.signalQuality =
+            fused.sensor_data.fusion_metadata.quality_factor;
+    }
     fused.sensor_data.state.sensor_degradation = 1.0 - fused.sensor_data.signalQuality;
     return fused;
 }

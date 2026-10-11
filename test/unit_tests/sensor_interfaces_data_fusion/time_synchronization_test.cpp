@@ -1,6 +1,7 @@
 #include "time_synchronization.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <thread>
 #include <chrono>
 
@@ -228,6 +229,16 @@ TEST_F(TimeSynchronizationTest, DataCombinationWeighting) {
     // Fused airspeed should be between the two values (weighted average)
     EXPECT_GT(sync_data.fused_data.state.airspeed, 100.0);
     EXPECT_LT(sync_data.fused_data.state.airspeed, 200.0);
+    EXPECT_TRUE(sync_data.fused_data.fusion_metadata.valid);
+    EXPECT_GT(sync_data.fused_data.fusion_metadata.quality_factor, 0.0);
+    EXPECT_NE(std::find(sync_data.fused_data.fusion_metadata.contributing_sources.begin(),
+                        sync_data.fused_data.fusion_metadata.contributing_sources.end(),
+                        "sensor_1"),
+              sync_data.fused_data.fusion_metadata.contributing_sources.end());
+    EXPECT_NE(std::find(sync_data.fused_data.fusion_metadata.contributing_sources.begin(),
+                        sync_data.fused_data.fusion_metadata.contributing_sources.end(),
+                        "sensor_2"),
+              sync_data.fused_data.fusion_metadata.contributing_sources.end());
 }
 
 TEST_F(TimeSynchronizationTest, CircularYawFusionAtWrapBoundary) {

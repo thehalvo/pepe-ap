@@ -492,6 +492,26 @@ TEST(SensorInterfaceVotingTest, UsesTriplexVoteForDriverAggregation) {
     const SensorData data = sensor_interface.getSensorData();
     EXPECT_TRUE(data.airspeed_valid);
     EXPECT_NEAR(data.state.airspeed, 250.5, 0.1);
+    EXPECT_TRUE(data.fusion_metadata.valid);
+    EXPECT_FALSE(data.fusion_metadata.source_id.empty());
+    EXPECT_NE(std::find(data.fusion_metadata.contributing_sources.begin(),
+                        data.fusion_metadata.contributing_sources.end(),
+                        "Air Data 1"),
+              data.fusion_metadata.contributing_sources.end());
+    EXPECT_NE(std::find(data.fusion_metadata.contributing_sources.begin(),
+                        data.fusion_metadata.contributing_sources.end(),
+                        "Air Data 2"),
+              data.fusion_metadata.contributing_sources.end());
+    EXPECT_NE(std::find(data.fusion_metadata.rejected_sources.begin(),
+                        data.fusion_metadata.rejected_sources.end(),
+                        "Air Data 3"),
+              data.fusion_metadata.rejected_sources.end());
+    EXPECT_EQ(std::find(data.fusion_metadata.contributing_sources.begin(),
+                        data.fusion_metadata.contributing_sources.end(),
+                        "Air Data 3"),
+              data.fusion_metadata.contributing_sources.end());
+    EXPECT_GT(data.fusion_metadata.quality_factor, 0.0);
+    EXPECT_GT(data.fusion_metadata.confidence, 0.0);
 }
 
 TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {
@@ -529,6 +549,10 @@ TEST_F(SensorInterfaceTest, ExternalUpdateUsesRecentFallbackForInvalidField) {
     EXPECT_DOUBLE_EQ(output.state.airspeed, valid_input.state.airspeed);
     EXPECT_DOUBLE_EQ(output.state.attitude.pitch, valid_input.state.attitude.pitch);
     EXPECT_GE(output.state.sensor_degradation, 0.5);
+    EXPECT_TRUE(output.fusion_metadata.valid);
+    EXPECT_TRUE(output.fusion_metadata.degraded);
+    EXPECT_FALSE(output.fusion_metadata.source_quality.empty());
+    EXPECT_LE(output.fusion_metadata.quality_factor, 0.5);
 }
 
 TEST_F(SensorInterfaceTest, ExternalUpdateRejectsInvalidDataWithoutFallback) {
@@ -759,6 +783,35 @@ TEST_F(DataFusionManagerTest, UpdateWithValidData) {
     EXPECT_DOUBLE_EQ(fused_state.attitude.yaw, data.state.attitude.yaw);
     EXPECT_DOUBLE_EQ(fused_state.heading, data.state.heading);
     EXPECT_DOUBLE_EQ(fused_state.angle_of_attack, data.state.angle_of_attack);
+}
+
+TEST_F(DataFusionManagerTest, PreservesFusionMetadataWithFusedState) {
+    SensorData data = createValidSensorData();
+    data.fusion_metadata.source_id = "AIR_DATA_PRIMARY";
+    data.fusion_metadata.contributing_sources = {
+        "AIR_DATA_PRIMARY", "INERTIAL_PRIMARY"};
+    data.fusion_metadata.source_quality = {
+        SensorSourceQuality{"AIR_DATA_PRIMARY", 0.82, true},
+        SensorSourceQuality{"INERTIAL_PRIMARY", 0.91, true}};
+    data.fusion_metadata.quality_factor = 0.82;
+    data.fusion_metadata.confidence = 0.88;
+    data.fusion_metadata.uncertainty = 0.15;
+    data.fusion_metadata.valid = true;
+    data.fusion_metadata.fusion_time = data.timestamp;
+
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+
+    const FusedStateSnapshot snapshot =
+        data_fusion_manager->getFusedStateSnapshot();
+    EXPECT_EQ(snapshot.metadata.source_id, "AIR_DATA_PRIMARY");
+    EXPECT_EQ(snapshot.metadata.contributing_sources,
+              data.fusion_metadata.contributing_sources);
+    EXPECT_DOUBLE_EQ(snapshot.metadata.quality_factor, 0.82);
+    EXPECT_DOUBLE_EQ(snapshot.metadata.confidence, 0.88);
+    EXPECT_DOUBLE_EQ(snapshot.metadata.uncertainty, 0.15);
+    EXPECT_TRUE(snapshot.metadata.valid);
+    EXPECT_DOUBLE_EQ(data_fusion_manager->getFusedStateMetadata().quality_factor,
+                     0.82);
 }
 
 // Test data fusion with one failed filter

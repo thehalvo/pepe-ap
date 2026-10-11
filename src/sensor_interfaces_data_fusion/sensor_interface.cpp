@@ -2,6 +2,7 @@
 #include "timing_validation.h"
 #include "sensor_timing_validation.h"
 #include "sensor_voting_algorithms.h"
+#include "sensor_fusion_metadata.h"
 #include "logger.h"
 #include <algorithm>
 #include <array>
@@ -51,7 +52,56 @@ struct InertialDriverSample {
 struct DriverFusionValue {
     double value{0.0};
     bool valid{false};
+    double quality_factor{0.0};
+    double confidence{0.0};
+    double uncertainty{0.0};
+    bool degraded{false};
+    std::string source_id;
+    std::vector<std::string> contributing_sources;
+    std::vector<std::string> rejected_sources;
+    std::vector<SensorSourceQuality> source_quality;
 };
+
+void addDriverSourceQuality(DriverFusionValue& fusion,
+                            const std::string& measurement_id,
+                            const std::vector<SensorMeasurement>& measurements,
+                            bool valid) {
+    const std::string source_id = sourceIdFromMeasurementId(measurement_id);
+    if (source_id.empty()) {
+        return;
+    }
+
+    double quality_factor = valid ? 1.0 : 0.0;
+    const auto measurement = std::find_if(
+        measurements.begin(), measurements.end(),
+        [&measurement_id](const SensorMeasurement& value) {
+            return value.sensor_id == measurement_id;
+        });
+    if (measurement != measurements.end()) {
+        quality_factor = measurement->quality_factor;
+    }
+
+    if (valid) {
+        appendUniqueSensorSource(fusion.contributing_sources, source_id);
+        if (fusion.source_id.empty()) {
+            fusion.source_id = source_id;
+        }
+    }
+    auto existing = std::find_if(
+        fusion.source_quality.begin(), fusion.source_quality.end(),
+        [&source_id](const SensorSourceQuality& value) {
+            return value.source_id == source_id;
+        });
+    if (existing == fusion.source_quality.end()) {
+        fusion.source_quality.push_back(
+            SensorSourceQuality{source_id, clampSensorQuality(quality_factor), valid});
+    } else {
+        existing->quality_factor = existing->valid
+            ? std::min(existing->quality_factor, clampSensorQuality(quality_factor))
+            : clampSensorQuality(quality_factor);
+        existing->valid = existing->valid || valid;
+    }
+}
 
 RedundancyLevel getDriverRedundancyLevel(size_t measurement_count) {
     if (measurement_count >= 4) {
@@ -804,6 +854,18 @@ StatusCode SensorInterface::update() {
 
         fusion.value = voting_result.voted_value;
         fusion.valid = true;
+        fusion.quality_factor = clampSensorQuality(voting_result.confidence);
+        fusion.confidence = clampSensorQuality(voting_result.confidence);
+        fusion.uncertainty = std::max(0.0, voting_result.uncertainty);
+        fusion.degraded = voting_result.degraded_mode;
+        for (const auto& sensor_id : voting_result.valid_sensors) {
+            addDriverSourceQuality(fusion, sensor_id, measurements, true);
+        }
+        for (const auto& sensor_id : voting_result.rejected_sensors) {
+            addDriverSourceQuality(fusion, sensor_id, measurements, false);
+            appendUniqueSensorSource(fusion.rejected_sources,
+                                     sourceIdFromMeasurementId(sensor_id));
+        }
         return fusion;
     };
 
@@ -847,6 +909,18 @@ StatusCode SensorInterface::update() {
 
         fusion.value = std::fmod(voting_result.voted_value + 360.0, 360.0);
         fusion.valid = true;
+        fusion.quality_factor = clampSensorQuality(voting_result.confidence);
+        fusion.confidence = clampSensorQuality(voting_result.confidence);
+        fusion.uncertainty = std::max(0.0, voting_result.uncertainty);
+        fusion.degraded = voting_result.degraded_mode;
+        for (const auto& sensor_id : voting_result.valid_sensors) {
+            addDriverSourceQuality(fusion, sensor_id, measurements, true);
+        }
+        for (const auto& sensor_id : voting_result.rejected_sensors) {
+            addDriverSourceQuality(fusion, sensor_id, measurements, false);
+            appendUniqueSensorSource(fusion.rejected_sources,
+                                     sourceIdFromMeasurementId(sensor_id));
+        }
         return fusion;
     };
 
@@ -970,6 +1044,68 @@ StatusCode SensorInterface::update() {
     }
     if (nz.valid) {
         new_sensor_data.state.nz = nz.value;
+    }
+
+    const auto record_driver_fusion = [&](const DriverFusionValue& fusion) {
+        if (!fusion.valid) {
+            return;
+        }
+
+        auto& metadata = new_sensor_data.fusion_metadata;
+        const bool metadata_was_valid = metadata.valid;
+        if (!metadata_was_valid) {
+            metadata.quality_factor = clampSensorQuality(fusion.quality_factor);
+            metadata.confidence = clampSensorQuality(fusion.confidence);
+            metadata.uncertainty = std::max(0.0, fusion.uncertainty);
+        } else {
+            metadata.quality_factor = std::min(
+                clampSensorQuality(metadata.quality_factor),
+                clampSensorQuality(fusion.quality_factor));
+            metadata.confidence = std::min(
+                clampSensorQuality(metadata.confidence),
+                clampSensorQuality(fusion.confidence));
+            metadata.uncertainty = std::max(metadata.uncertainty,
+                                            std::max(0.0, fusion.uncertainty));
+        }
+        metadata.valid = true;
+        metadata.degraded = metadata.degraded || fusion.degraded;
+        if (metadata.source_id.empty()) {
+            metadata.source_id = fusion.source_id;
+        }
+        for (const auto& source_id : fusion.contributing_sources) {
+            appendUniqueSensorSource(metadata.contributing_sources, source_id);
+        }
+        for (const auto& source_id : fusion.rejected_sources) {
+            addRejectedSensorSource(metadata, source_id);
+        }
+        for (const auto& source_quality : fusion.source_quality) {
+            addSensorSourceQuality(metadata, source_quality.source_id,
+                                   source_quality.quality_factor,
+                                   source_quality.valid);
+        }
+    };
+
+    record_driver_fusion(airspeed);
+    record_driver_fusion(altitude);
+    record_driver_fusion(angle_of_attack);
+    record_driver_fusion(sideslip);
+    record_driver_fusion(pitch);
+    record_driver_fusion(roll);
+    record_driver_fusion(yaw);
+    record_driver_fusion(pitch_rate);
+    record_driver_fusion(roll_rate);
+    record_driver_fusion(yaw_rate);
+    record_driver_fusion(nx);
+    record_driver_fusion(ny);
+    record_driver_fusion(nz);
+
+    if (new_sensor_data.fusion_metadata.valid) {
+        new_sensor_data.fusion_metadata.fusion_time = new_sensor_data.timestamp;
+        new_sensor_data.signalQuality =
+            clampSensorQuality(new_sensor_data.fusion_metadata.quality_factor);
+        new_sensor_data.state.sensor_degradation = std::max(
+            new_sensor_data.state.sensor_degradation,
+            1.0 - new_sensor_data.signalQuality);
     }
     
     // Process weather radar sensor data (fusion combines all radar data)
@@ -1271,6 +1407,8 @@ SensorData SensorInterface::normalizeExternalSensorData(const SensorData& sensor
         normalized.gps_longitude_deg = normalized.state.position.longitude;
     }
 
+    prepareSensorFusionMetadata(normalized, "EXTERNAL_SENSOR_DATA");
+
     return normalized;
 }
 
@@ -1417,15 +1555,64 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
     SensorData processed_data = normalized_data;
     bool fallback_used = false;
 
+    const auto merge_source_metadata = [&](const SensorData& source) {
+        SensorData source_with_metadata = source;
+        prepareSensorFusionMetadata(source_with_metadata, "EXTERNAL_SENSOR_DATA");
+        mergeSensorFusionMetadata(processed_data.fusion_metadata,
+                                  source_with_metadata.fusion_metadata);
+        processed_data.signalQuality = std::min(
+            clampSensorQuality(processed_data.signalQuality),
+            clampSensorQuality(source_with_metadata.signalQuality));
+        processed_data.noiseLevel = std::max(
+            processed_data.noiseLevel,
+            std::max(0.0, source_with_metadata.noiseLevel));
+    };
+
+    const auto apply_fallback_metadata = [&](SensorData& source,
+                                             const std::string& sensor_type) {
+        if (!fallback_manager_) {
+            return;
+        }
+
+        const auto fallback_status =
+            fallback_manager_->getFallbackStatus(sensor_type);
+        if (!fallback_status.is_degraded) {
+            return;
+        }
+
+        const std::string source_id = fallback_status.active_sensor_id.empty()
+            ? sensor_type + "_FALLBACK"
+            : fallback_status.active_sensor_id;
+        const double fallback_quality = clampSensorQuality(
+            fallback_status.data_quality_factor);
+        prepareSensorFusionMetadata(source, source_id);
+        addSensorSourceQuality(source.fusion_metadata,
+                               source_id,
+                               fallback_quality,
+                               true);
+        source.fusion_metadata.valid = true;
+        source.fusion_metadata.quality_factor = std::min(
+            clampSensorQuality(source.fusion_metadata.quality_factor),
+            fallback_quality);
+        source.fusion_metadata.confidence = std::min(
+            clampSensorQuality(source.fusion_metadata.confidence),
+            fallback_quality);
+        source.fusion_metadata.degraded = true;
+        source.signalQuality = std::min(
+            clampSensorQuality(source.signalQuality), fallback_quality);
+    };
+
     const auto copy_airspeed = [&](const SensorData& source) {
         processed_data.state.airspeed = source.state.airspeed;
         processed_data.airspeed_knots = source.state.airspeed;
         processed_data.airspeed_valid = source.airspeed_valid;
+        merge_source_metadata(source);
     };
     const auto copy_altitude = [&](const SensorData& source) {
         processed_data.state.altitude = source.state.altitude;
         processed_data.altitude_ft = source.state.altitude;
         processed_data.altitude_valid = source.altitude_valid;
+        merge_source_metadata(source);
     };
     const auto copy_attitude = [&](const SensorData& source) {
         processed_data.state.attitude = source.state.attitude;
@@ -1433,11 +1620,13 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
         processed_data.state.heading = source.state.heading;
         processed_data.state.bank_angle = source.state.bank_angle;
         processed_data.attitude_valid = source.attitude_valid;
+        merge_source_metadata(source);
     };
     const auto copy_aoa = [&](const SensorData& source) {
         processed_data.state.angle_of_attack = source.state.angle_of_attack;
         processed_data.aoa_deg = source.state.angle_of_attack;
         processed_data.aoa_valid = source.aoa_valid;
+        merge_source_metadata(source);
     };
     const auto copy_rates = [&](const SensorData& source) {
         processed_data.state.pitch_rate = source.state.pitch_rate;
@@ -1447,6 +1636,7 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
         processed_data.state.ny = source.state.ny;
         processed_data.state.nz = source.state.nz;
         processed_data.rates_valid = source.rates_valid;
+        merge_source_metadata(source);
     };
 
     if (fallback_enabled && fallback_manager_) {
@@ -1459,6 +1649,7 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
                 "airspeed", airspeed_primary, airspeed_sources, airspeed_output) != StatusCode::OK) {
             return StatusCode::ERROR_SENSOR_FAILURE;
         }
+        apply_fallback_metadata(airspeed_output, "airspeed");
         if (airspeed_output.airspeed_valid && finite(airspeed_output.state.airspeed) &&
             airspeed_output.state.airspeed >= 40.0 && airspeed_output.state.airspeed <= 500.0) {
             fallback_used = fallback_used || !airspeed_primary.airspeed_valid ||
@@ -1486,6 +1677,7 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
                 "altitude", altitude_primary, altitude_sources, altitude_output) != StatusCode::OK) {
             return StatusCode::ERROR_SENSOR_FAILURE;
         }
+        apply_fallback_metadata(altitude_output, "altitude");
         if (altitude_output.altitude_valid && finite(altitude_output.state.altitude) &&
             altitude_output.state.altitude >= 0.0 && altitude_output.state.altitude <= 50000.0) {
             fallback_used = fallback_used || !altitude_primary.altitude_valid ||
@@ -1538,6 +1730,7 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
         if (fallback_enabled && recent_previous(previous_data.sideslip_valid)) {
             processed_data.state.sideslip_angle = previous_data.state.sideslip_angle;
             processed_data.sideslip_valid = true;
+            merge_source_metadata(previous_data);
             fallback_used = true;
         } else {
             processed_data.sideslip_valid = false;
@@ -1555,6 +1748,7 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
             processed_data.gps_longitude_deg = previous_data.gps_longitude_deg;
             processed_data.state.position = previous_data.state.position;
             processed_data.gps_valid = true;
+            merge_source_metadata(previous_data);
             fallback_used = true;
         } else {
             processed_data.gps_valid = false;
@@ -1565,9 +1759,17 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
     processed_data.state.timestamp = normalized_data.timestamp;
     if (fallback_used) {
         processed_data.signalQuality = std::min(processed_data.signalQuality, 0.5);
+        processed_data.fusion_metadata.quality_factor = std::min(
+            clampSensorQuality(processed_data.fusion_metadata.quality_factor), 0.5);
+        processed_data.fusion_metadata.confidence = std::min(
+            clampSensorQuality(processed_data.fusion_metadata.confidence), 0.5);
+        processed_data.fusion_metadata.degraded = true;
         processed_data.state.sensor_degradation =
             std::max(processed_data.state.sensor_degradation, 0.5);
     }
+
+    processed_data.fusion_metadata.fusion_time = processed_data.timestamp;
+    prepareSensorFusionMetadata(processed_data, "EXTERNAL_SENSOR_DATA");
 
     const auto validation_end = std::chrono::steady_clock::now();
     const double validation_latency_ms =
@@ -1752,6 +1954,7 @@ StatusCode SensorInterface::updateFromRedundantSources(
     std::array<size_t, 4> valid_source_counts{};
     std::array<std::vector<std::string>, 4> valid_source_interfaces;
     std::vector<std::string> sample_interfaces;
+    std::vector<std::string> valid_source_ids;
 
     if (!checkBusSensorRedundancyCompliance()) {
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
@@ -1823,6 +2026,7 @@ StatusCode SensorInterface::updateFromRedundantSources(
             runtime_status->second.fresh = fresh;
             if (valid) {
                 ++runtime_status->second.accepted_updates;
+                valid_source_ids.push_back(registration.source_id);
                 const size_t type_index = static_cast<size_t>(registration.type);
                 auto& interfaces_for_type = valid_source_interfaces[type_index];
                 if (std::find(interfaces_for_type.begin(),
@@ -1867,8 +2071,23 @@ StatusCode SensorInterface::updateFromRedundantSources(
     }
 
     SensorData runtime_data = fused_sensor_data;
+    prepareSensorFusionMetadata(runtime_data, "ARINC429_FUSED");
+    for (const auto& source_id : valid_source_ids) {
+        addSensorSourceQuality(runtime_data.fusion_metadata,
+                               source_id,
+                               runtime_data.signalQuality,
+                               true);
+    }
+    runtime_data.fusion_metadata.valid =
+        runtime_data.fusion_metadata.valid || !valid_source_ids.empty();
+    runtime_data.fusion_metadata.fusion_time = runtime_data.timestamp;
     if (!runtime_redundancy_compliant) {
         runtime_data.signalQuality = std::min(runtime_data.signalQuality, 0.75);
+        runtime_data.fusion_metadata.quality_factor = std::min(
+            clampSensorQuality(runtime_data.fusion_metadata.quality_factor), 0.75);
+        runtime_data.fusion_metadata.confidence = std::min(
+            clampSensorQuality(runtime_data.fusion_metadata.confidence), 0.75);
+        runtime_data.fusion_metadata.degraded = true;
         runtime_data.state.sensor_degradation = std::max(
             runtime_data.state.sensor_degradation, 0.25);
     }

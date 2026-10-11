@@ -416,6 +416,10 @@ public:
      * @return Fused aircraft state
      */
     AircraftState getFusedState() const;
+
+    FusedStateSnapshot getFusedStateSnapshot() const;
+
+    SensorFusionMetadata getFusedStateMetadata() const;
     
     /**
      * @brief Add a new data fusion filter
@@ -480,6 +484,7 @@ private:
     std::vector<std::unique_ptr<DataFusionFilter>> filters_;
     std::vector<double> filter_weights_;
     AircraftState fused_state_;
+    SensorFusionMetadata fused_state_metadata_;
     bool initialized_;
     mutable std::mutex mutex_;
     

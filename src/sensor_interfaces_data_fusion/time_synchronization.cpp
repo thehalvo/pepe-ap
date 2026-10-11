@@ -1,9 +1,11 @@
 #include "time_synchronization.h"
 #include "circular_angle_math.h"
+#include "sensor_fusion_metadata.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <numeric>
+#include <utility>
 
 namespace ap {
 
@@ -367,7 +369,20 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     }
     
     if (sensor_data_list.size() == 1) {
-        return sensor_data_list[0].data;
+        SensorData combined_data = sensor_data_list[0].data;
+        combined_data.timestamp = sensor_data_list[0].timestamp;
+        combined_data.state.timestamp = combined_data.timestamp;
+        prepareSensorFusionMetadata(combined_data,
+                                     sensor_data_list[0].sensor_id);
+        addSensorSourceQuality(combined_data.fusion_metadata,
+                               sensor_data_list[0].sensor_id,
+                               combined_data.signalQuality,
+                               sensorDataHasValidFields(combined_data));
+        combined_data.fusion_metadata.valid =
+            combined_data.fusion_metadata.valid ||
+            sensor_data_list[0].is_valid;
+        combined_data.fusion_metadata.fusion_time = combined_data.timestamp;
+        return combined_data;
     }
     
     // Combine multiple sensor readings using weighted averaging
@@ -395,6 +410,11 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     double weighted_nx = 0.0;
     double weighted_ny = 0.0;
     double weighted_nz = 0.0;
+    double weighted_quality = 0.0;
+    double weighted_confidence = 0.0;
+    double weighted_uncertainty = 0.0;
+    SensorFusionMetadata combined_metadata;
+    auto latest_timestamp = std::chrono::steady_clock::time_point{};
     
     // Validity flags
     bool any_airspeed_valid = false;
@@ -405,7 +425,19 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     
     // Combine data with weights based on data quality/age
     for (const auto& timestamped_data : sensor_data_list) {
-        const auto& data = timestamped_data.data;
+        SensorData data = timestamped_data.data;
+        prepareSensorFusionMetadata(data, timestamped_data.sensor_id);
+        const bool data_is_valid = sensorDataHasValidFields(data) ||
+                                   timestamped_data.is_valid;
+        mergeSensorFusionMetadata(combined_metadata, data.fusion_metadata);
+        addSensorSourceQuality(combined_metadata,
+                               timestamped_data.sensor_id,
+                               data.fusion_metadata.quality_factor,
+                               data_is_valid);
+        combined_metadata.valid = combined_metadata.valid || data_is_valid;
+        if (timestamped_data.timestamp > latest_timestamp) {
+            latest_timestamp = timestamped_data.timestamp;
+        }
         
         // Weight based on data freshness (newer data gets higher weight)
         double age_ms = std::chrono::duration<double, std::milli>(
@@ -413,6 +445,21 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
         double weight = std::exp(-age_ms / 1000.0); // Exponential decay with 1 second time constant
         
         total_weight += weight;
+        const double data_quality = clampSensorQuality(
+            data.fusion_metadata.quality_factor > 0.0
+                ? data.fusion_metadata.quality_factor
+                : data.signalQuality);
+        const double data_confidence = clampSensorQuality(
+            data.fusion_metadata.confidence > 0.0
+                ? data.fusion_metadata.confidence
+                : data_quality);
+        weighted_quality += weight * data_quality;
+        weighted_confidence += weight * data_confidence;
+        weighted_uncertainty += weight * std::max(
+            0.0,
+            std::isfinite(data.fusion_metadata.uncertainty)
+                ? data.fusion_metadata.uncertainty
+                : data.noiseLevel);
         
         if (data.airspeed_valid) {
             weighted_airspeed += weight * data.state.airspeed;
@@ -502,6 +549,26 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
             combined_data.state.nz = weighted_nz / rates_weight;
             combined_data.rates_valid = true;
         }
+    }
+
+    combined_data.timestamp = latest_timestamp;
+    combined_data.state.timestamp = latest_timestamp;
+    if (combined_metadata.valid) {
+        combined_metadata.quality_factor = clampSensorQuality(
+            weighted_quality / total_weight);
+        combined_metadata.confidence = clampSensorQuality(
+            weighted_confidence / total_weight);
+        combined_metadata.uncertainty = std::max(
+            combined_metadata.uncertainty,
+            std::max(0.0, weighted_uncertainty / total_weight));
+        combined_metadata.fusion_time = latest_timestamp;
+        combined_metadata.degraded = combined_metadata.degraded ||
+                                     combined_metadata.quality_factor < 1.0;
+        combined_data.fusion_metadata = std::move(combined_metadata);
+        combined_data.signalQuality = combined_data.fusion_metadata.quality_factor;
+        combined_data.state.sensor_degradation = std::max(
+            combined_data.state.sensor_degradation,
+            1.0 - combined_data.signalQuality);
     }
     
     return combined_data;

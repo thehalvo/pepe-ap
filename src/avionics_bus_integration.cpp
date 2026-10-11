@@ -2,6 +2,7 @@
 #include "circular_angle_math.h"
 #include "flight_control_computer.h"
 #include "sensor_interface.h"
+#include "sensor_fusion_metadata.h"
 #include <algorithm>
 #include <numeric>
 #include <cmath>
@@ -685,6 +686,23 @@ SensorData AvionicsBusManager::fuseSensorData(const std::vector<SensorData>& sen
     }
     
     SensorData fused_data;
+    fused_data.signalQuality = 1.0;
+    fused_data.noiseLevel = 0.0;
+
+    for (std::size_t index = 0; index < sensor_data.size(); ++index) {
+        SensorData source_data = sensor_data[index];
+        ap::prepareSensorFusionMetadata(
+            source_data,
+            "AVIONICS_BUS_CHANNEL_" + std::to_string(index));
+        ap::mergeSensorFusionMetadata(fused_data.fusion_metadata,
+                                       source_data.fusion_metadata);
+        fused_data.signalQuality = std::min(
+            fused_data.signalQuality,
+            ap::clampSensorQuality(source_data.signalQuality));
+        fused_data.noiseLevel = std::max(
+            fused_data.noiseLevel,
+            std::max(0.0, source_data.noiseLevel));
+    }
     
     // Fuse aircraft states
     std::vector<AircraftState> states;
@@ -705,6 +723,20 @@ SensorData AvionicsBusManager::fuseSensorData(const std::vector<SensorData>& sen
     }
     
     fused_data.timestamp = std::chrono::steady_clock::now();
+    fused_data.state.timestamp = fused_data.timestamp;
+    if (fused_data.fusion_metadata.valid) {
+        fused_data.fusion_metadata.quality_factor = std::min(
+            ap::clampSensorQuality(fused_data.fusion_metadata.quality_factor),
+            fused_data.signalQuality);
+        fused_data.fusion_metadata.fusion_time = fused_data.timestamp;
+        fused_data.fusion_metadata.degraded =
+            fused_data.fusion_metadata.degraded ||
+            fused_data.fusion_metadata.quality_factor < 1.0;
+        fused_data.signalQuality = fused_data.fusion_metadata.quality_factor;
+        fused_data.state.sensor_degradation = std::max(
+            fused_data.state.sensor_degradation,
+            1.0 - fused_data.signalQuality);
+    }
     
     return fused_data;
 }

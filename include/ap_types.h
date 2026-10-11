@@ -496,6 +496,25 @@ struct WindshearDetectionData {
     std::string escape_guidance = "";    // Escape maneuver guidance
 };
 
+struct SensorSourceQuality {
+    std::string source_id;
+    double quality_factor = 0.0;
+    bool valid = false;
+};
+
+struct SensorFusionMetadata {
+    std::string source_id;
+    std::vector<std::string> contributing_sources;
+    std::vector<std::string> rejected_sources;
+    std::vector<SensorSourceQuality> source_quality;
+    double quality_factor = 0.0;
+    double confidence = 0.0;
+    double uncertainty = 0.0;
+    bool valid = false;
+    bool degraded = false;
+    TimePoint fusion_time{};
+};
+
 /**
  * @brief Sensor data structure including flags for validity
  */
@@ -538,6 +557,13 @@ struct SensorData {
     // Sensor quality metrics for health prediction
     double signalQuality = 1.0;
     double noiseLevel = 0.0;
+
+    SensorFusionMetadata fusion_metadata;
+};
+
+struct FusedStateSnapshot {
+    AircraftState state;
+    SensorFusionMetadata metadata;
 };
 
 /**

@@ -1,4 +1,5 @@
 #include "data_fusion.h"
+#include "sensor_fusion_metadata.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -49,6 +50,44 @@ double circularDelta(double value, double reference) {
     return delta;
 }
 
+ap::SensorFusionMetadata metadataForSensorData(
+    const ap::SensorData& sensor_data,
+    const std::vector<std::string>& additional_sources,
+    ap::TimePoint fusion_time) {
+    ap::SensorData normalized = sensor_data;
+    ap::prepareSensorFusionMetadata(normalized);
+    ap::SensorFusionMetadata metadata = normalized.fusion_metadata;
+
+    for (const auto& source_id : additional_sources) {
+        ap::addSensorSourceQuality(metadata, source_id,
+                                   normalized.signalQuality,
+                                   true);
+    }
+    if (!additional_sources.empty()) {
+        metadata.valid = true;
+    }
+    if (fusion_time != ap::TimePoint()) {
+        metadata.fusion_time = fusion_time;
+    }
+    return metadata;
+}
+
+void applyStateQuality(ap::SensorFusionMetadata& metadata,
+                       const ap::AircraftState& state) {
+    const double quality = stateQuality(state);
+    if (!metadata.valid) {
+        metadata.valid = true;
+        metadata.quality_factor = quality;
+        metadata.confidence = quality;
+    } else {
+        metadata.quality_factor = std::min(
+            ap::clampSensorQuality(metadata.quality_factor), quality);
+        metadata.confidence = std::min(
+            ap::clampSensorQuality(metadata.confidence), quality);
+    }
+    metadata.degraded = metadata.degraded || quality < 1.0;
+}
+
 }
 
 namespace ap {
@@ -89,6 +128,7 @@ StatusCode DataFusionManager::initialize() {
     }
     
     initialized_ = all_initialized;
+    fused_state_metadata_ = SensorFusionMetadata{};
     
     return all_initialized ? StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
@@ -137,6 +177,9 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
 
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states, weights);
+    SensorFusionMetadata fused_metadata = metadataForSensorData(
+        sensor_data, {}, sensor_data.timestamp);
+    applyStateQuality(fused_metadata, combined_state);
     
     // Perform cross-validation between filters
     performCrossValidation(states);
@@ -145,6 +188,7 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         fused_state_ = combined_state;
+        fused_state_metadata_ = fused_metadata;
     }
     
     // Validate accuracy requirements per Section 3.2
@@ -216,6 +260,11 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
 
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states, weights);
+    SensorFusionMetadata fused_metadata = metadataForSensorData(
+        synchronized_data.fused_data,
+        synchronized_data.contributing_sensors,
+        synchronized_data.sync_timestamp);
+    applyStateQuality(fused_metadata, combined_state);
     
     // Perform cross-validation between filters
     performCrossValidation(states);
@@ -224,6 +273,7 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     {
         std::lock_guard<std::mutex> lock(mutex_);
         fused_state_ = combined_state;
+        fused_state_metadata_ = fused_metadata;
     }
     
     // ENHANCED END-TO-END LATENCY VERIFICATION with synchronized data monitoring
@@ -263,6 +313,16 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
 AircraftState DataFusionManager::getFusedState() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return fused_state_;
+}
+
+FusedStateSnapshot DataFusionManager::getFusedStateSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return FusedStateSnapshot{fused_state_, fused_state_metadata_};
+}
+
+SensorFusionMetadata DataFusionManager::getFusedStateMetadata() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fused_state_metadata_;
 }
 
 StatusCode DataFusionManager::addFilter(std::unique_ptr<DataFusionFilter> filter) {
