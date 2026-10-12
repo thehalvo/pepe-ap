@@ -22,6 +22,7 @@
 #include <vector>
 #include <unordered_map>
 #include <deque>
+#include <optional>
 
 namespace ap {
 
@@ -401,6 +402,36 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode update(const SensorData& sensor_data);
+
+    /**
+     * @brief Process an input sample and compare it with reference data
+     * @param sensor_data Input sample to validate and publish
+     * @param reference_data Reference instrumentation sample
+     * @return Status code indicating acceptance or reference mismatch
+     */
+    StatusCode update(const SensorData& sensor_data,
+                      const SensorData& reference_data);
+
+    /**
+     * @brief Configure reference data for subsequent active input updates
+     * @param reference_data Reference instrumentation sample
+     * @param reference_source_id Identifier for the reference source
+     * @return Status code indicating whether the reference was accepted
+     */
+    StatusCode setAccuracyReferenceData(
+        const SensorData& reference_data,
+        const std::string& reference_source_id = "REFERENCE_INSTRUMENT");
+
+    /**
+     * @brief Remove the configured accuracy reference
+     */
+    void clearAccuracyReferenceData();
+
+    /**
+     * @brief Check whether an accuracy reference is configured
+     * @return true when active input updates have reference data
+     */
+    bool hasAccuracyReferenceData() const;
     
     /**
      * @brief Get the current sensor data
@@ -599,6 +630,11 @@ public:
         bool accuracy_measurement_available;
         bool airspeed_accuracy_measurement_available;
         bool position_accuracy_measurement_available;
+        bool reference_accuracy_measurement_available;
+        bool reference_accuracy_compliance;
+        uint64_t reference_accuracy_validation_count;
+        uint64_t reference_accuracy_violation_count;
+        std::string accuracy_reference_source_id;
         std::chrono::steady_clock::time_point last_update_time;
         
         // Enhanced metrics for formal validation
@@ -928,7 +964,9 @@ private:
     bool verifyPipelineLatency(const PipelineLatencyMonitor::LatencyMeasurement& measurement);
 
     SensorData normalizeExternalSensorData(const SensorData& sensor_data) const;
-    StatusCode processExternalSensorData(const SensorData& sensor_data);
+    StatusCode processExternalSensorData(
+        const SensorData& sensor_data,
+        const SensorData* reference_data = nullptr);
     static bool sourceSampleCoversType(
         const SensorData& sensor_data, SensorSourceType type);
     void runCrossSensorValidation(const SensorData& sensor_data);
@@ -980,6 +1018,9 @@ private:
     // Previous sensor data for rate calculations
     SensorData previous_sensor_data_;
     std::chrono::steady_clock::time_point previous_data_time_;
+
+    std::optional<SensorData> accuracy_reference_data_;
+    std::string accuracy_reference_source_id_;
 
     mutable std::mutex mutex_;
 

@@ -193,6 +193,11 @@ SensorInterface::SensorInterface()
     performance_metrics_.accuracy_measurement_available = false;
     performance_metrics_.airspeed_accuracy_measurement_available = false;
     performance_metrics_.position_accuracy_measurement_available = false;
+    performance_metrics_.reference_accuracy_measurement_available = false;
+    performance_metrics_.reference_accuracy_compliance = false;
+    performance_metrics_.reference_accuracy_validation_count = 0;
+    performance_metrics_.reference_accuracy_violation_count = 0;
+    performance_metrics_.accuracy_reference_source_id.clear();
     performance_metrics_.last_update_time = std::chrono::steady_clock::now();
     
     // Initialize enhanced timing monitoring structures
@@ -405,6 +410,14 @@ StatusCode SensorInterface::update() {
     
     bool rate_compliant = true;
     bool raw_sensor_data_valid = true;
+    bool reference_accuracy_failed = false;
+    std::optional<SensorData> active_reference_data;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (accuracy_reference_data_) {
+            active_reference_data = accuracy_reference_data_;
+        }
+    }
     std::vector<AirDataDriverSample> air_data_samples;
     std::vector<InertialDriverSample> inertial_samples;
     air_data_samples.reserve(air_data_sensors_.size());
@@ -1179,11 +1192,9 @@ StatusCode SensorInterface::update() {
     }
 
     // CHECK SENSOR TIMING COMPLIANCE before data validation
-    bool timing_compliant = true;
     for (const auto& sensor : air_data_sensors_) {
         if (!sensor_timing_validator.isSensorCompliant(sensor->getName())) {
             std::cerr << "CRITICAL: Sensor " << sensor->getName() << " timing requirements not met" << std::endl;
-            timing_compliant = false;
 
             // Get timing margins to understand the violation
             auto margins = sensor_timing_validator.getTimingMargins(sensor->getName());
@@ -1198,7 +1209,6 @@ StatusCode SensorInterface::update() {
     for (const auto& sensor : inertial_sensors_) {
         if (!sensor_timing_validator.isSensorCompliant(sensor->getName())) {
             std::cerr << "CRITICAL: Sensor " << sensor->getName() << " timing requirements not met" << std::endl;
-            timing_compliant = false;
         }
     }
 
@@ -1285,10 +1295,13 @@ StatusCode SensorInterface::update() {
     if (dataValid) {
         // Perform additional validation with new components
         
-        // 1. Explicit accuracy validation
-        auto accuracy_status = accuracy_validator_->validateAllAccuracy(new_sensor_data, &previous_sensor_data_);
-        if (!accuracy_status.overall_accurate) {
+        // 1. Reference accuracy validation
+        const bool accuracy_compliant = active_reference_data
+            ? validateSensorAccuracy(new_sensor_data, &*active_reference_data)
+            : validateSensorAccuracy(new_sensor_data, nullptr);
+        if (active_reference_data && !accuracy_compliant) {
             std::cerr << "Sensor accuracy validation failed" << std::endl;
+            reference_accuracy_failed = true;
             dataValid = false;
         }
         
@@ -1355,7 +1368,7 @@ StatusCode SensorInterface::update() {
         } else {
             // Update fault status
             sensor_fault_status_ |= FAULT_DATA_QUALITY;
-            {
+            if (!reference_accuracy_failed) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 previous_sensor_data_ = current_sensor_data_;
                 previous_data_time_ = update_start_time;
@@ -1412,9 +1425,13 @@ SensorData SensorInterface::normalizeExternalSensorData(const SensorData& sensor
     return normalized;
 }
 
-StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_data) {
+StatusCode SensorInterface::processExternalSensorData(
+    const SensorData& sensor_data,
+    const SensorData* reference_data) {
     const auto update_start_time = std::chrono::steady_clock::now();
     SensorData normalized_data = normalizeExternalSensorData(sensor_data);
+    std::optional<SensorData> normalized_reference;
+    std::string reference_source_id;
     SensorData previous_data;
     bool fallback_enabled = false;
     bool validation_enabled = false;
@@ -1424,6 +1441,24 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
         previous_data = current_sensor_data_;
         fallback_enabled = fallback_management_enabled_;
         validation_enabled = validation_manager_enabled_;
+        if (reference_data) {
+            normalized_reference = normalizeExternalSensorData(*reference_data);
+            reference_source_id = reference_data->fusion_metadata.source_id;
+        } else if (accuracy_reference_data_) {
+            normalized_reference = accuracy_reference_data_;
+            reference_source_id = accuracy_reference_source_id_;
+        }
+    }
+
+    if (normalized_reference) {
+        if (reference_source_id.empty()) {
+            reference_source_id = normalized_reference->fusion_metadata.source_id;
+        }
+        if (reference_source_id.empty() || reference_source_id == "EXTERNAL_SENSOR_DATA") {
+            reference_source_id = "REFERENCE_INSTRUMENT";
+        }
+        normalized_reference->fusion_metadata.source_id = reference_source_id;
+        prepareSensorFusionMetadata(*normalized_reference, reference_source_id);
     }
 
     const auto validation_start = std::chrono::steady_clock::now();
@@ -1862,7 +1897,12 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
         (!normalized_data.rates_valid || processed_data.rates_valid) &&
         (!normalized_data.sideslip_valid || processed_data.sideslip_valid) &&
         (!normalized_data.gps_valid || processed_data.gps_valid);
-    const bool data_valid = provided_fields_recovered && validate_external_data(processed_data);
+    const bool reference_accuracy_valid = normalized_reference
+        ? validateSensorAccuracy(processed_data, &*normalized_reference)
+        : validateSensorAccuracy(processed_data, nullptr);
+    const bool data_valid = provided_fields_recovered &&
+        validate_external_data(processed_data) &&
+        (!normalized_reference || reference_accuracy_valid);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!data_valid || !rate_compliant || !latency_compliant) {
@@ -1894,6 +1934,45 @@ StatusCode SensorInterface::processExternalSensorData(const SensorData& sensor_d
 
 StatusCode SensorInterface::update(const SensorData& sensor_data) {
     return processExternalSensorData(sensor_data);
+}
+
+StatusCode SensorInterface::update(const SensorData& sensor_data,
+                                   const SensorData& reference_data) {
+    return processExternalSensorData(sensor_data, &reference_data);
+}
+
+StatusCode SensorInterface::setAccuracyReferenceData(
+    const SensorData& reference_data,
+    const std::string& reference_source_id) {
+    SensorData normalized_reference = normalizeExternalSensorData(reference_data);
+    if (!sensorDataHasValidFields(normalized_reference)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    const std::string source_id = reference_source_id.empty()
+        ? "REFERENCE_INSTRUMENT"
+        : reference_source_id;
+    normalized_reference.fusion_metadata.source_id = source_id;
+    prepareSensorFusionMetadata(normalized_reference, source_id);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    accuracy_reference_data_ = std::move(normalized_reference);
+    accuracy_reference_source_id_ = source_id;
+    return StatusCode::OK;
+}
+
+void SensorInterface::clearAccuracyReferenceData() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    accuracy_reference_data_.reset();
+    accuracy_reference_source_id_.clear();
+    performance_metrics_.reference_accuracy_measurement_available = false;
+    performance_metrics_.reference_accuracy_compliance = false;
+    performance_metrics_.accuracy_reference_source_id.clear();
+}
+
+bool SensorInterface::hasAccuracyReferenceData() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return accuracy_reference_data_.has_value();
 }
 
 bool SensorInterface::sourceSampleCoversType(
@@ -2546,156 +2625,237 @@ SensorInterface::SensorPerformanceMetrics SensorInterface::getPerformanceMetrics
 }
 
 bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, const SensorData* reference_data) const {
+    SensorData measured = normalizeExternalSensorData(sensor_data);
+    std::optional<SensorData> reference;
+    if (reference_data) {
+        reference = normalizeExternalSensorData(*reference_data);
+        reference->fusion_metadata.source_id =
+            reference_data->fusion_metadata.source_id.empty()
+                ? "REFERENCE_INSTRUMENT"
+                : reference_data->fusion_metadata.source_id;
+    }
+
     bool accuracy_ok = true;
+    bool reference_complete = true;
+    bool reference_comparison_performed = false;
     bool airspeed_accuracy_measurement_available = false;
     bool position_accuracy_measurement_available = false;
     double max_airspeed_error_knots = 0.0;
     double max_position_error_m = 0.0;
-    auto fault_detection_start = std::chrono::steady_clock::now();
-    
-    // ENHANCED AIRSPEED ACCURACY VALIDATION per Section 3.2: ±3 knots requirement
-    if (sensor_data.airspeed_valid) {
-        // Cross-sensor validation for airspeed accuracy
+    const auto fault_detection_start = std::chrono::steady_clock::now();
+
+    auto* mutable_interface = const_cast<SensorInterface*>(this);
+    const auto set_fault = [mutable_interface](uint32_t fault) {
+        std::lock_guard<std::mutex> lock(mutable_interface->mutex_);
+        mutable_interface->sensor_fault_status_ |= fault;
+    };
+
+    if (measured.airspeed_valid) {
         if (air_data_sensors_.size() >= 2) {
             std::vector<double> airspeed_readings;
             for (const auto& sensor : air_data_sensors_) {
-                if (sensor->isValid()) {
+                if (sensor->isValid() && std::isfinite(sensor->getAirspeed())) {
                     airspeed_readings.push_back(sensor->getAirspeed());
                 }
             }
-            
+
             if (airspeed_readings.size() >= 2) {
                 airspeed_accuracy_measurement_available = true;
-                // Calculate statistical variance between sensors
-                double mean_airspeed = 0.0;
-                for (double speed : airspeed_readings) {
-                    mean_airspeed += speed;
-                }
-                mean_airspeed /= airspeed_readings.size();
-                
-                // Check each sensor against mean for ±3 knots accuracy
-                bool airspeed_accuracy_violated = false;
-                for (size_t i = 0; i < airspeed_readings.size(); i++) {
-                    double error = std::abs(airspeed_readings[i] - mean_airspeed);
+                const double mean_airspeed = std::accumulate(
+                    airspeed_readings.begin(), airspeed_readings.end(), 0.0) /
+                    static_cast<double>(airspeed_readings.size());
+                for (size_t index = 0; index < airspeed_readings.size(); ++index) {
+                    const double error = std::abs(airspeed_readings[index] - mean_airspeed);
                     max_airspeed_error_knots = std::max(max_airspeed_error_knots, error);
                     if (error > MIN_AIRSPEED_ACCURACY_KNOTS) {
-                        std::cerr << "CRITICAL: Airspeed accuracy violation on sensor " << i 
-                                  << ": " << error << " knots exceeds ±" << MIN_AIRSPEED_ACCURACY_KNOTS 
-                                  << " knots requirement (Section 3.2)" << std::endl;
-                        airspeed_accuracy_violated = true;
+                        std::cerr << "CRITICAL: Airspeed cross sensor accuracy violation on sensor "
+                                  << index << ": " << error << " knots" << std::endl;
                         accuracy_ok = false;
+                        set_fault(FAULT_AIRSPEED_ACCURACY);
                     }
-                }
-                
-                if (airspeed_accuracy_violated) {
-                    const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_AIRSPEED_ACCURACY;
                 }
             }
         }
-        
-        // Validate against reference data if provided
-        if (reference_data && reference_data->airspeed_valid) {
-            airspeed_accuracy_measurement_available = true;
-            double airspeed_error = std::abs(sensor_data.state.airspeed - reference_data->state.airspeed);
-            max_airspeed_error_knots = std::max(max_airspeed_error_knots, airspeed_error);
-            if (airspeed_error > MIN_AIRSPEED_ACCURACY_KNOTS) {
-                std::cerr << "CRITICAL: Airspeed accuracy violation against reference: " << airspeed_error 
-                          << " knots exceeds ±" << MIN_AIRSPEED_ACCURACY_KNOTS << " knots requirement (Section 3.2)" << std::endl;
-                const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_AIRSPEED_ACCURACY;
-                accuracy_ok = false;
+
+        if (reference) {
+            if (!reference->airspeed_valid) {
+                reference_complete = false;
+            } else {
+                reference_comparison_performed = true;
+                airspeed_accuracy_measurement_available = true;
+                const double error = std::abs(
+                    measured.state.airspeed - reference->state.airspeed);
+                max_airspeed_error_knots = std::max(max_airspeed_error_knots, error);
+                const bool valid = accuracy_validator_->validateAirspeedAccuracy(
+                    measured.state.airspeed, reference->state.airspeed);
+                if (!valid) {
+                    std::cerr << "CRITICAL: Airspeed reference accuracy violation: "
+                              << error << " knots" << std::endl;
+                    accuracy_ok = false;
+                    set_fault(FAULT_AIRSPEED_ACCURACY);
+                }
             }
         }
     }
-    
-    // GPS POSITION ACCURACY VALIDATION per Section 3.2: ±10m requirement
-    if (sensor_data.altitude_valid) {
-        // Cross-sensor validation for GPS/altitude accuracy  
+
+    if (measured.altitude_valid) {
         if (air_data_sensors_.size() >= 2) {
             std::vector<double> altitude_readings;
             for (const auto& sensor : air_data_sensors_) {
-                if (sensor->isValid()) {
+                if (sensor->isValid() && std::isfinite(sensor->getAltitude())) {
                     altitude_readings.push_back(sensor->getAltitude());
                 }
             }
-            
+
             if (altitude_readings.size() >= 2) {
-                position_accuracy_measurement_available = true;
-                // Calculate statistical variance between sensors
-                double mean_altitude = 0.0;
-                for (double alt : altitude_readings) {
-                    mean_altitude += alt;
-                }
-                mean_altitude /= altitude_readings.size();
-                
-                // Check each sensor against mean for ±10m accuracy (convert feet to meters)
-                bool gps_accuracy_violated = false;
-                for (size_t i = 0; i < altitude_readings.size(); i++) {
-                    double error_ft = std::abs(altitude_readings[i] - mean_altitude);
-                    double error_m = error_ft * 0.3048; // Convert feet to meters
+                const double mean_altitude = std::accumulate(
+                    altitude_readings.begin(), altitude_readings.end(), 0.0) /
+                    static_cast<double>(altitude_readings.size());
+                for (size_t index = 0; index < altitude_readings.size(); ++index) {
+                    const double error_m = std::abs(
+                        altitude_readings[index] - mean_altitude) * 0.3048;
                     max_position_error_m = std::max(max_position_error_m, error_m);
+                    position_accuracy_measurement_available = true;
                     if (error_m > MIN_GPS_ACCURACY_METERS) {
-                        std::cerr << "CRITICAL: GPS position accuracy violation on sensor " << i 
-                                  << ": " << error_m << " meters exceeds ±" << MIN_GPS_ACCURACY_METERS 
-                                  << " meters requirement (Section 3.2)" << std::endl;
-                        gps_accuracy_violated = true;
+                        std::cerr << "CRITICAL: Altitude cross sensor accuracy violation on sensor "
+                                  << index << ": " << error_m << " meters" << std::endl;
                         accuracy_ok = false;
+                        set_fault(FAULT_GPS_ACCURACY);
                     }
                 }
-                
-                if (gps_accuracy_violated) {
-                    const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_GPS_ACCURACY;
+            }
+        }
+
+        if (reference) {
+            if (!reference->altitude_valid) {
+                reference_complete = false;
+            } else {
+                reference_comparison_performed = true;
+                const bool valid = accuracy_validator_->validateAltitudeAccuracy(
+                    measured.state.altitude, reference->state.altitude);
+                if (!valid) {
+                    std::cerr << "CRITICAL: Altitude reference accuracy violation: "
+                              << std::abs(measured.state.altitude - reference->state.altitude)
+                              << " feet" << std::endl;
+                    accuracy_ok = false;
+                    set_fault(FAULT_ALTITUDE_ACCURACY);
                 }
             }
         }
-        
-        // Validate against reference data if provided
-        if (reference_data && reference_data->altitude_valid) {
-            position_accuracy_measurement_available = true;
-            double altitude_error_m = std::abs(sensor_data.state.altitude - reference_data->state.altitude) * 0.3048; // Convert feet to meters
-            max_position_error_m = std::max(max_position_error_m, altitude_error_m);
-            if (altitude_error_m > MIN_GPS_ACCURACY_METERS) {
-                std::cerr << "CRITICAL: GPS position accuracy violation against reference: " << altitude_error_m 
-                          << " meters exceeds ±" << MIN_GPS_ACCURACY_METERS << " meters requirement (Section 3.2)" << std::endl;
-                const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_GPS_ACCURACY;
-                accuracy_ok = false;
+    }
+
+    if (measured.gps_valid) {
+        if (reference) {
+            if (!reference->gps_valid) {
+                reference_complete = false;
+            } else {
+                SensorAccuracyValidation::GPSPosition measured_position{};
+                measured_position.latitude_deg = measured.gps_latitude_deg;
+                measured_position.longitude_deg = measured.gps_longitude_deg;
+                SensorAccuracyValidation::GPSPosition reference_position{};
+                reference_position.latitude_deg = reference->gps_latitude_deg;
+                reference_position.longitude_deg = reference->gps_longitude_deg;
+                const bool valid = accuracy_validator_->validateGPSPositionAccuracy(
+                    measured_position, reference_position);
+                const auto status = accuracy_validator_->getAccuracyStatus();
+                reference_comparison_performed = true;
+                position_accuracy_measurement_available = true;
+                max_position_error_m = std::max(
+                    max_position_error_m, status.gps_position_error_meters);
+                if (!valid) {
+                    std::cerr << "CRITICAL: GPS reference accuracy violation: "
+                              << status.gps_position_error_meters << " meters" << std::endl;
+                    accuracy_ok = false;
+                    set_fault(FAULT_GPS_ACCURACY);
+                }
             }
         }
     }
-    
-    // ENHANCED FAULT DETECTION TIMING VALIDATION per Section 3.1: ≤200ms requirement
-    auto fault_detection_end = std::chrono::steady_clock::now();
-    auto fault_detection_time = fault_detection_end - fault_detection_start;
-    double fault_detection_ms = std::chrono::duration<double, std::milli>(fault_detection_time).count();
-    
+
+    if (measured.attitude_valid) {
+        if (reference) {
+            if (!reference->attitude_valid) {
+                reference_complete = false;
+            } else {
+                const bool roll_valid = accuracy_validator_->validateRollAccuracy(
+                    measured.state.attitude.roll, reference->state.attitude.roll);
+                const bool pitch_valid = accuracy_validator_->validatePitchAccuracy(
+                    measured.state.attitude.pitch, reference->state.attitude.pitch);
+                const bool heading_valid = accuracy_validator_->validateHeadingAccuracy(
+                    measured.state.attitude.yaw, reference->state.attitude.yaw);
+                reference_comparison_performed = true;
+                if (!roll_valid || !pitch_valid || !heading_valid) {
+                    std::cerr << "CRITICAL: Attitude reference accuracy violation" << std::endl;
+                    accuracy_ok = false;
+                }
+            }
+        }
+    }
+
+    if (measured.aoa_valid) {
+        if (reference) {
+            if (!reference->aoa_valid) {
+                reference_complete = false;
+            } else {
+                reference_comparison_performed = true;
+                const bool valid = accuracy_validator_->validateAoAAccuracy(
+                    measured.state.angle_of_attack, reference->state.angle_of_attack);
+                if (!valid) {
+                    std::cerr << "CRITICAL: Angle of attack reference accuracy violation" << std::endl;
+                    accuracy_ok = false;
+                }
+            }
+        }
+    }
+
+    const auto fault_detection_end = std::chrono::steady_clock::now();
+    const double fault_detection_ms = std::chrono::duration<double, std::milli>(
+        fault_detection_end - fault_detection_start).count();
     if (fault_detection_ms > MAX_FAULT_DETECTION_TIME_MS) {
-        std::cerr << "CRITICAL: Sensor fault detection timing violation: " << fault_detection_ms 
-                  << "ms exceeds " << MAX_FAULT_DETECTION_TIME_MS << "ms requirement (Section 3.1)" << std::endl;
-        const_cast<SensorInterface*>(this)->sensor_fault_status_ |= FAULT_FAULT_DETECTION_TIME;
+        std::cerr << "CRITICAL: Sensor fault detection timing violation: "
+                  << fault_detection_ms << " ms" << std::endl;
+        set_fault(FAULT_FAULT_DETECTION_TIME);
         accuracy_ok = false;
     }
-    
-    // Record fault detection timing for metrics
-    const_cast<SensorInterface*>(this)->performance_metrics_.fault_detection_latency_ms = fault_detection_ms;
-    const_cast<SensorInterface*>(this)->fault_detection_times_.push_back(fault_detection_end);
-    if (airspeed_accuracy_measurement_available || position_accuracy_measurement_available) {
-        auto& metrics = const_cast<SensorInterface*>(this)->performance_metrics_;
+
+    const bool reference_compliant = reference.has_value() &&
+        reference_complete && reference_comparison_performed && accuracy_ok;
+    {
+        std::lock_guard<std::mutex> lock(mutable_interface->mutex_);
+        auto& metrics = mutable_interface->performance_metrics_;
+        metrics.fault_detection_latency_ms = fault_detection_ms;
+        mutable_interface->fault_detection_times_.push_back(fault_detection_end);
         if (airspeed_accuracy_measurement_available) {
-            metrics.max_airspeed_error_knots = std::max(metrics.max_airspeed_error_knots,
-                                                         max_airspeed_error_knots);
+            metrics.max_airspeed_error_knots = std::max(
+                metrics.max_airspeed_error_knots, max_airspeed_error_knots);
             metrics.airspeed_accuracy_measurement_available = true;
         }
         if (position_accuracy_measurement_available) {
-            metrics.max_position_error_m = std::max(metrics.max_position_error_m,
-                                                    max_position_error_m);
+            metrics.max_position_error_m = std::max(
+                metrics.max_position_error_m, max_position_error_m);
             metrics.position_accuracy_measurement_available = true;
         }
-        metrics.accuracy_measurement_available = true;
+        if (airspeed_accuracy_measurement_available ||
+            position_accuracy_measurement_available || reference_comparison_performed) {
+            metrics.accuracy_measurement_available = true;
+        }
+        if (reference_comparison_performed) {
+            metrics.reference_accuracy_measurement_available = true;
+            metrics.reference_accuracy_validation_count++;
+            if (!reference_compliant) {
+                metrics.reference_accuracy_violation_count++;
+            }
+        }
+        metrics.reference_accuracy_compliance = reference_compliant;
+        metrics.accuracy_compliance = reference_compliant;
+        if (reference) {
+            metrics.accuracy_reference_source_id = reference->fusion_metadata.source_id;
+        } else {
+            metrics.accuracy_reference_source_id.clear();
+        }
     }
-    
-    // Update accuracy compliance status
-    const_cast<SensorInterface*>(this)->performance_metrics_.accuracy_compliance = accuracy_ok;
-    
-    return accuracy_ok;
+
+    return reference ? reference_compliant : accuracy_ok;
 }
 
 bool SensorInterface::checkDALARedundancyCompliance() const {

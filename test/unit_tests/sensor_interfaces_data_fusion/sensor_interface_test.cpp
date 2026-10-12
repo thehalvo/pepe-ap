@@ -725,14 +725,114 @@ TEST_F(SensorInterfaceTest, SensorAccuracyValidation) {
     // Test accuracy validation with reference data
     SensorData reference_data = data;
     reference_data.state.airspeed = 250.5; // Reference value
+    reference_data.fusion_metadata.source_id = "DIRECT_REFERENCE";
     
     bool accuracy_ok = sensor_interface->validateSensorAccuracy(data, &reference_data);
     EXPECT_TRUE(accuracy_ok) << "Sensor accuracy validation failed within tolerance";
+    EXPECT_EQ(sensor_interface->getPerformanceMetrics().accuracy_reference_source_id,
+              "DIRECT_REFERENCE");
     
     // Test with out-of-tolerance values
     reference_data.state.airspeed = 255.0; // > 3 knots difference
     accuracy_ok = sensor_interface->validateSensorAccuracy(data, &reference_data);
     EXPECT_FALSE(accuracy_ok) << "Sensor accuracy validation should fail outside tolerance";
+}
+
+TEST_F(SensorInterfaceTest, ExternalInputEstablishesReferenceAccuracyCompliance) {
+    const SensorData input = createExternalSensorData();
+    SensorData reference = input;
+    reference.fusion_metadata.source_id = "REFERENCE_TEST_INSTRUMENT";
+
+    ASSERT_EQ(sensor_interface->update(input, reference), StatusCode::OK);
+
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_TRUE(metrics.reference_accuracy_measurement_available);
+    EXPECT_TRUE(metrics.reference_accuracy_compliance);
+    EXPECT_TRUE(metrics.accuracy_compliance);
+    EXPECT_EQ(metrics.reference_accuracy_validation_count, 1U);
+    EXPECT_EQ(metrics.reference_accuracy_violation_count, 0U);
+    EXPECT_EQ(metrics.accuracy_reference_source_id, "REFERENCE_TEST_INSTRUMENT");
+}
+
+TEST_F(SensorInterfaceTest, ExternalInputRejectsReferenceAccuracyViolation) {
+    const SensorData input = createExternalSensorData();
+    SensorData reference = input;
+    reference.fusion_metadata.source_id = "REFERENCE_TEST_INSTRUMENT";
+    reference.state.airspeed = input.state.airspeed + 4.0;
+
+    EXPECT_EQ(sensor_interface->update(input, reference), StatusCode::ERROR_SENSOR_FAILURE);
+
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_TRUE(metrics.reference_accuracy_measurement_available);
+    EXPECT_FALSE(metrics.reference_accuracy_compliance);
+    EXPECT_FALSE(metrics.accuracy_compliance);
+    EXPECT_EQ(metrics.reference_accuracy_validation_count, 1U);
+    EXPECT_EQ(metrics.reference_accuracy_violation_count, 1U);
+    EXPECT_EQ(metrics.accuracy_reference_source_id, "REFERENCE_TEST_INSTRUMENT");
+}
+
+TEST_F(SensorInterfaceTest, ConfiguredReferenceAppliesToExternalInput) {
+    const SensorData input = createExternalSensorData();
+    SensorData reference = input;
+    reference.fusion_metadata.source_id = "CONFIGURED_REFERENCE";
+
+    ASSERT_EQ(sensor_interface->setAccuracyReferenceData(
+                  reference, "CONFIGURED_REFERENCE"),
+              StatusCode::OK);
+    EXPECT_TRUE(sensor_interface->hasAccuracyReferenceData());
+    ASSERT_EQ(sensor_interface->update(input), StatusCode::OK);
+
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_TRUE(metrics.reference_accuracy_measurement_available);
+    EXPECT_TRUE(metrics.reference_accuracy_compliance);
+    EXPECT_EQ(metrics.accuracy_reference_source_id, "CONFIGURED_REFERENCE");
+
+    sensor_interface->clearAccuracyReferenceData();
+    EXPECT_FALSE(sensor_interface->hasAccuracyReferenceData());
+}
+
+TEST_F(SensorInterfaceTest, ConfiguredReferenceRejectsDirectInputViolation) {
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    const SensorData previous_data = sensor_interface->getSensorData();
+
+    SensorData reference = previous_data;
+    reference.state.airspeed += 4.0;
+    ASSERT_EQ(sensor_interface->setAccuracyReferenceData(
+                  reference, "CONFIGURED_REFERENCE"),
+              StatusCode::OK);
+
+    EXPECT_EQ(sensor_interface->update(), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_DOUBLE_EQ(sensor_interface->getSensorData().state.airspeed,
+                     previous_data.state.airspeed);
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_FALSE(metrics.reference_accuracy_compliance);
+    EXPECT_EQ(metrics.reference_accuracy_violation_count, 1U);
+}
+
+TEST_F(SensorInterfaceTest, AggregateAccuracyUsesAllActiveReferenceFields) {
+    SensorData measured = createExternalSensorData();
+    measured.gps_valid = true;
+    measured.state.position.latitude = 40.0;
+    measured.state.position.longitude = -73.0;
+
+    SensorData reference = measured;
+    SensorAccuracyValidation validator;
+    auto status = validator.validateAllAccuracy(measured, &reference);
+
+    EXPECT_TRUE(status.reference_data_available);
+    EXPECT_TRUE(status.reference_based_compliance);
+    EXPECT_TRUE(status.gps_reference_available);
+    EXPECT_TRUE(status.roll_reference_available);
+    EXPECT_TRUE(status.pitch_reference_available);
+    EXPECT_TRUE(status.heading_reference_available);
+    EXPECT_TRUE(status.aoa_reference_available);
+    EXPECT_TRUE(status.overall_accurate);
+
+    reference.state.angle_of_attack += 1.0;
+    status = validator.validateAllAccuracy(measured, &reference);
+    EXPECT_FALSE(status.reference_based_compliance);
+    EXPECT_FALSE(status.aoa_accurate);
+    EXPECT_FALSE(status.overall_accurate);
 }
 
 // Test DAL A redundancy compliance

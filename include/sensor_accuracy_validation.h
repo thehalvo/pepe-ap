@@ -28,6 +28,7 @@ public:
     static constexpr double GPS_POSITION_ACCURACY_TOLERANCE_METERS = 10.0;
     static constexpr double ALTITUDE_ACCURACY_TOLERANCE_FEET = 50.0;
     static constexpr double HEADING_ACCURACY_TOLERANCE_DEGREES = 1.0;
+    static constexpr double AOA_ACCURACY_TOLERANCE_DEGREES = 0.5;
 
     // PR-SIF-06: Attitude estimation accuracy of +/- 0.5 degrees for roll and pitch
     static constexpr double ATTITUDE_ACCURACY_TOLERANCE_DEGREES = 0.5;
@@ -44,7 +45,18 @@ public:
         bool roll_accurate;          // PR-SIF-06: Roll accuracy within +/- 0.5 degrees
         bool pitch_accurate;         // PR-SIF-06: Pitch accuracy within +/- 0.5 degrees
         bool attitude_accurate;      // PR-SIF-06: Combined roll and pitch accuracy
+        bool aoa_accurate;
         bool overall_accurate;
+
+        bool reference_data_available;
+        bool reference_based_compliance;
+        bool airspeed_reference_available;
+        bool gps_reference_available;
+        bool altitude_reference_available;
+        bool heading_reference_available;
+        bool roll_reference_available;
+        bool pitch_reference_available;
+        bool aoa_reference_available;
 
         double airspeed_error_knots;
         double gps_position_error_meters;
@@ -52,6 +64,7 @@ public:
         double heading_error_degrees;
         double roll_error_degrees;   // PR-SIF-06: Roll error in degrees
         double pitch_error_degrees;  // PR-SIF-06: Pitch error in degrees
+        double aoa_error_degrees;
 
         int consecutive_airspeed_violations;
         int consecutive_gps_violations;
@@ -59,6 +72,7 @@ public:
         int consecutive_heading_violations;
         int consecutive_roll_violations;   // PR-SIF-06
         int consecutive_pitch_violations;  // PR-SIF-06
+        int consecutive_aoa_violations;
 
         std::chrono::steady_clock::time_point last_validation_time;
     };
@@ -130,6 +144,8 @@ public:
      * @return true if within ±0.5 degree tolerance per PR-SIF-06
      */
     bool validatePitchAccuracy(Degrees measured_pitch, Degrees reference_pitch);
+
+    bool validateAoAAccuracy(Degrees measured_aoa, Degrees reference_aoa);
 
     /**
      * @brief Validate combined attitude (roll and pitch) estimation accuracy per PR-SIF-06

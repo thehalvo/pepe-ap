@@ -5,6 +5,43 @@
 
 namespace ap {
 
+namespace {
+
+SensorData normalizeAccuracyInput(const SensorData& input) {
+    SensorData normalized = input;
+
+    if (normalized.airspeed_valid && normalized.airspeed_knots == 0.0 &&
+        normalized.state.airspeed != 0.0) {
+        normalized.airspeed_knots = normalized.state.airspeed;
+    }
+    if (normalized.altitude_valid && normalized.altitude_ft == 0.0 &&
+        normalized.state.altitude != 0.0) {
+        normalized.altitude_ft = normalized.state.altitude;
+    }
+    if (normalized.attitude_valid && normalized.attitude.roll == 0.0 &&
+        normalized.attitude.pitch == 0.0 && normalized.attitude.yaw == 0.0 &&
+        (normalized.state.attitude.roll != 0.0 ||
+         normalized.state.attitude.pitch != 0.0 ||
+         normalized.state.attitude.yaw != 0.0)) {
+        normalized.attitude = normalized.state.attitude;
+    }
+    if (normalized.aoa_valid && normalized.aoa_deg == 0.0 &&
+        normalized.state.angle_of_attack != 0.0) {
+        normalized.aoa_deg = normalized.state.angle_of_attack;
+    }
+    if (normalized.gps_valid && normalized.gps_latitude_deg == 0.0 &&
+        normalized.gps_longitude_deg == 0.0 &&
+        (normalized.state.position.latitude != 0.0 ||
+         normalized.state.position.longitude != 0.0)) {
+        normalized.gps_latitude_deg = normalized.state.position.latitude;
+        normalized.gps_longitude_deg = normalized.state.position.longitude;
+    }
+
+    return normalized;
+}
+
+}
+
 SensorAccuracyValidation::SensorAccuracyValidation() {
     // Initialize accuracy status
     current_status_.airspeed_accurate = true;
@@ -14,7 +51,18 @@ SensorAccuracyValidation::SensorAccuracyValidation() {
     current_status_.roll_accurate = true;
     current_status_.pitch_accurate = true;
     current_status_.attitude_accurate = true;
+    current_status_.aoa_accurate = true;
     current_status_.overall_accurate = true;
+
+    current_status_.reference_data_available = false;
+    current_status_.reference_based_compliance = false;
+    current_status_.airspeed_reference_available = false;
+    current_status_.gps_reference_available = false;
+    current_status_.altitude_reference_available = false;
+    current_status_.heading_reference_available = false;
+    current_status_.roll_reference_available = false;
+    current_status_.pitch_reference_available = false;
+    current_status_.aoa_reference_available = false;
 
     current_status_.airspeed_error_knots = 0.0;
     current_status_.gps_position_error_meters = 0.0;
@@ -22,6 +70,7 @@ SensorAccuracyValidation::SensorAccuracyValidation() {
     current_status_.heading_error_degrees = 0.0;
     current_status_.roll_error_degrees = 0.0;
     current_status_.pitch_error_degrees = 0.0;
+    current_status_.aoa_error_degrees = 0.0;
 
     current_status_.consecutive_airspeed_violations = 0;
     current_status_.consecutive_gps_violations = 0;
@@ -29,6 +78,7 @@ SensorAccuracyValidation::SensorAccuracyValidation() {
     current_status_.consecutive_heading_violations = 0;
     current_status_.consecutive_roll_violations = 0;
     current_status_.consecutive_pitch_violations = 0;
+    current_status_.consecutive_aoa_violations = 0;
 
     current_status_.last_validation_time = std::chrono::steady_clock::now();
 
@@ -39,6 +89,7 @@ SensorAccuracyValidation::SensorAccuracyValidation() {
     error_history_["heading"] = ErrorHistory();
     error_history_["roll"] = ErrorHistory();
     error_history_["pitch"] = ErrorHistory();
+    error_history_["aoa"] = ErrorHistory();
 }
 
 bool SensorAccuracyValidation::validateAirspeedAccuracy(Knots measured_airspeed, Knots reference_airspeed) {
@@ -189,6 +240,24 @@ bool SensorAccuracyValidation::validatePitchAccuracy(Degrees measured_pitch, Deg
     return accurate;
 }
 
+bool SensorAccuracyValidation::validateAoAAccuracy(Degrees measured_aoa, Degrees reference_aoa) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const double error = std::abs(measured_aoa - reference_aoa);
+    current_status_.aoa_error_degrees = error;
+
+    const bool accurate = error <= AOA_ACCURACY_TOLERANCE_DEGREES;
+    if (!accurate) {
+        current_status_.consecutive_aoa_violations++;
+    } else {
+        current_status_.consecutive_aoa_violations = 0;
+    }
+
+    current_status_.aoa_accurate = accurate;
+    updateAccuracyHistory("aoa", error);
+    return accurate;
+}
+
 bool SensorAccuracyValidation::validateAttitudeAccuracy(const Attitude& measured_attitude,
                                                          const Attitude& reference_attitude) {
     // Validate roll and pitch separately per PR-SIF-06
@@ -202,32 +271,151 @@ bool SensorAccuracyValidation::validateAttitudeAccuracy(const Attitude& measured
 SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAccuracy(
     const SensorData& sensor_data, const SensorData* reference_data) {
 
+    const SensorData measured = normalizeAccuracyInput(sensor_data);
+    std::optional<SensorData> normalized_reference;
+    if (reference_data) {
+        normalized_reference = normalizeAccuracyInput(*reference_data);
+    }
+
     {
         std::lock_guard<std::mutex> lock(mutex_);
         current_status_.last_validation_time = std::chrono::steady_clock::now();
+        current_status_.reference_data_available = reference_data != nullptr;
+        current_status_.reference_based_compliance = false;
+        current_status_.airspeed_reference_available = false;
+        current_status_.gps_reference_available = false;
+        current_status_.altitude_reference_available = false;
+        current_status_.heading_reference_available = false;
+        current_status_.roll_reference_available = false;
+        current_status_.pitch_reference_available = false;
+        current_status_.aoa_reference_available = false;
+
+        current_status_.airspeed_accurate = !measured.airspeed_valid;
+        current_status_.gps_position_accurate = !measured.gps_valid;
+        current_status_.altitude_accurate = !measured.altitude_valid;
+        current_status_.heading_accurate = !measured.attitude_valid;
+        current_status_.roll_accurate = !measured.attitude_valid;
+        current_status_.pitch_accurate = !measured.attitude_valid;
+        current_status_.attitude_accurate = !measured.attitude_valid;
+        current_status_.aoa_accurate = !measured.aoa_valid;
     }
-    
-    // If reference data is provided, validate against it
-    if (reference_data) {
-        if (sensor_data.airspeed_valid && reference_data->airspeed_valid) {
-            validateAirspeedAccuracy(sensor_data.airspeed_knots, reference_data->airspeed_knots);
-        }
-        
-        if (sensor_data.altitude_valid && reference_data->altitude_valid) {
-            validateAltitudeAccuracy(sensor_data.altitude_ft, reference_data->altitude_ft);
-        }
-        
-        if (sensor_data.attitude_valid && reference_data->attitude_valid) {
-            validateHeadingAccuracy(sensor_data.attitude.yaw, reference_data->attitude.yaw);
+
+    if (!normalized_reference) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current_status_.overall_accurate = false;
+        return current_status_;
+    }
+
+    bool reference_fields_complete = true;
+    bool overall_accurate = true;
+
+    if (measured.airspeed_valid) {
+        if (normalized_reference->airspeed_valid) {
+            const bool accurate = validateAirspeedAccuracy(
+                measured.airspeed_knots, normalized_reference->airspeed_knots);
+            std::lock_guard<std::mutex> lock(mutex_);
+            current_status_.airspeed_reference_available = true;
+            reference_fields_complete = reference_fields_complete && accurate;
+            overall_accurate = overall_accurate && accurate;
+        } else {
+            reference_fields_complete = false;
+            overall_accurate = false;
         }
     }
-    
+
+    if (measured.gps_valid) {
+        if (normalized_reference->gps_valid) {
+            GPSPosition measured_position;
+            measured_position.latitude_deg = measured.gps_latitude_deg;
+            measured_position.longitude_deg = measured.gps_longitude_deg;
+            measured_position.altitude_meters = 0.0;
+            measured_position.horizontal_accuracy_meters = 0.0;
+            measured_position.vertical_accuracy_meters = 0.0;
+            measured_position.timestamp = std::chrono::steady_clock::now();
+
+            GPSPosition reference_position;
+            reference_position.latitude_deg = normalized_reference->gps_latitude_deg;
+            reference_position.longitude_deg = normalized_reference->gps_longitude_deg;
+            reference_position.altitude_meters = 0.0;
+            reference_position.horizontal_accuracy_meters = 0.0;
+            reference_position.vertical_accuracy_meters = 0.0;
+            reference_position.timestamp = std::chrono::steady_clock::now();
+
+            const bool accurate = validateGPSPositionAccuracy(
+                measured_position, reference_position);
+            std::lock_guard<std::mutex> lock(mutex_);
+            current_status_.gps_reference_available = true;
+            reference_fields_complete = reference_fields_complete && accurate;
+            overall_accurate = overall_accurate && accurate;
+        } else {
+            reference_fields_complete = false;
+            overall_accurate = false;
+        }
+    }
+
+    if (measured.altitude_valid) {
+        if (normalized_reference->altitude_valid) {
+            const bool accurate = validateAltitudeAccuracy(
+                measured.altitude_ft, normalized_reference->altitude_ft);
+            std::lock_guard<std::mutex> lock(mutex_);
+            current_status_.altitude_reference_available = true;
+            reference_fields_complete = reference_fields_complete && accurate;
+            overall_accurate = overall_accurate && accurate;
+        } else {
+            reference_fields_complete = false;
+            overall_accurate = false;
+        }
+    }
+
+    if (measured.attitude_valid) {
+        if (normalized_reference->attitude_valid) {
+            const bool roll_accurate = validateRollAccuracy(
+                measured.attitude.roll, normalized_reference->attitude.roll);
+            const bool pitch_accurate = validatePitchAccuracy(
+                measured.attitude.pitch, normalized_reference->attitude.pitch);
+            const bool heading_accurate = validateHeadingAccuracy(
+                measured.attitude.yaw, normalized_reference->attitude.yaw);
+            std::lock_guard<std::mutex> lock(mutex_);
+            current_status_.roll_reference_available = true;
+            current_status_.pitch_reference_available = true;
+            current_status_.heading_reference_available = true;
+            reference_fields_complete = reference_fields_complete &&
+                                        roll_accurate && pitch_accurate &&
+                                        heading_accurate;
+            overall_accurate = overall_accurate && roll_accurate &&
+                               pitch_accurate && heading_accurate;
+        } else {
+            reference_fields_complete = false;
+            overall_accurate = false;
+        }
+    }
+
+    if (measured.aoa_valid) {
+        if (normalized_reference->aoa_valid) {
+            const bool accurate = validateAoAAccuracy(
+                measured.aoa_deg, normalized_reference->aoa_deg);
+            std::lock_guard<std::mutex> lock(mutex_);
+            current_status_.aoa_reference_available = true;
+            reference_fields_complete = reference_fields_complete && accurate;
+            overall_accurate = overall_accurate && accurate;
+        } else {
+            reference_fields_complete = false;
+            overall_accurate = false;
+        }
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
-    current_status_.overall_accurate = current_status_.airspeed_accurate &&
-                                     current_status_.gps_position_accurate &&
-                                     current_status_.altitude_accurate &&
-                                     current_status_.heading_accurate &&
-                                     current_status_.attitude_accurate;
+    current_status_.overall_accurate = overall_accurate;
+    current_status_.reference_based_compliance =
+        reference_fields_complete &&
+        (current_status_.airspeed_reference_available ||
+         current_status_.gps_reference_available ||
+         current_status_.altitude_reference_available ||
+         current_status_.heading_reference_available ||
+         current_status_.roll_reference_available ||
+         current_status_.pitch_reference_available ||
+         current_status_.aoa_reference_available) &&
+        current_status_.overall_accurate;
 
     return current_status_;
 }
@@ -246,6 +434,7 @@ void SensorAccuracyValidation::resetViolationCounters() {
     current_status_.consecutive_heading_violations = 0;
     current_status_.consecutive_roll_violations = 0;
     current_status_.consecutive_pitch_violations = 0;
+    current_status_.consecutive_aoa_violations = 0;
 }
 
 bool SensorAccuracyValidation::meetsAccuracyRequirements() const {
