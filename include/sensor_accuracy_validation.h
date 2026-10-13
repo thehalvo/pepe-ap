@@ -52,6 +52,8 @@ public:
         bool reference_based_compliance;
         bool airspeed_reference_available;
         bool gps_reference_available;
+        bool gps_accuracy_measurement_available;
+        bool gps_accuracy_input_valid;
         bool altitude_reference_available;
         bool heading_reference_available;
         bool roll_reference_available;

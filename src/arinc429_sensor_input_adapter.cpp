@@ -1,4 +1,5 @@
 #include "arinc429_sensor_input_adapter.h"
+#include "arinc429_ins_gps_labels.h"
 #include "flight_control_computer.h"
 #include "sensor_interface.h"
 #include "sensor_timing_validation.h"
@@ -78,6 +79,10 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
         for (uint8_t label = 100; label <= 119; ++label) {
             label_statistics_[label] = LabelStatistics(static_cast<ARINC429Label>(label));
         }
+
+        label_statistics_[ap::arinc429_gps_labels::GPS_HPL] =
+            LabelStatistics(static_cast<ARINC429Label>(
+                ap::arinc429_gps_labels::GPS_HPL));
     }
 
     {
@@ -712,6 +717,15 @@ StatusCode ARINC429SensorInputAdapter::registerLabelHandlers(
         }
     }
 
+    ARINC429LabelHandler gps_hpl_handler(
+        handler_func, std::chrono::milliseconds{200}, false);
+    const StatusCode gps_hpl_status = interface->registerLabelHandler(
+        static_cast<ARINC429Label>(ap::arinc429_gps_labels::GPS_HPL),
+        gps_hpl_handler);
+    if (gps_hpl_status != StatusCode::OK) {
+        return gps_hpl_status;
+    }
+
     return StatusCode::OK;
 }
 
@@ -733,6 +747,9 @@ void ARINC429SensorInputAdapter::unregisterLabelHandlers(
     for (uint16_t label = 100; label <= 119; ++label) {
         interface->unregisterLabelHandler(static_cast<ARINC429Label>(label));
     }
+
+    interface->unregisterLabelHandler(static_cast<ARINC429Label>(
+        ap::arinc429_gps_labels::GPS_HPL));
 }
 
 void ARINC429SensorInputAdapter::updateLabelStatistics(
@@ -911,6 +928,25 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             break;
         }
 
+        case ap::arinc429_gps_labels::GPS_HPL: {
+            ap::ARINC429GPSWord gps_word;
+            gps_word.raw_word = word.raw_word;
+            gps_word.timestamp = word.timestamp;
+            const double horizontal_protection_level_m =
+                gps_word.getHorizontalProtectionLevelM();
+            const bool normal_operation =
+                word.getSSM() == static_cast<uint8_t>(
+                    ARINC429SSM::NORMAL_OPERATION);
+            const bool valid_accuracy = normal_operation &&
+                std::isfinite(horizontal_protection_level_m) &&
+                horizontal_protection_level_m >= 0.0;
+            current_sensor_data_.sensor_data.gps_horizontal_accuracy_valid =
+                valid_accuracy;
+            current_sensor_data_.sensor_data.gps_horizontal_accuracy_meters =
+                valid_accuracy ? horizontal_protection_level_m : 0.0;
+            break;
+        }
+
         case static_cast<uint8_t>(ARINC429Label::MACH_NUMBER): {
             float mach = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 0.001f);
             current_sensor_data_.sensor_data.state.mach_number = mach;
@@ -969,6 +1005,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
                               source.ground_speed_from_arinc ||
                               source.latitude_from_arinc ||
                               source.longitude_from_arinc ||
+                              source.sensor_data.gps_horizontal_accuracy_valid ||
                               source.mach_from_arinc;
         const bool is_fresh = source.mapping_timestamp != zero_time &&
                               now - source.mapping_timestamp <= config_.stale_data_timeout;
@@ -1522,6 +1559,30 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         fused.sensor_data.gps_latitude_deg = latitude.value;
         fused.sensor_data.gps_longitude_deg = longitude.value;
         fused.sensor_data.gps_valid = true;
+
+        double horizontal_accuracy_m = 0.0;
+        bool horizontal_accuracy_available = false;
+        for (const SensorDataMapping* source : active_sources) {
+            if (!source->latitude_from_arinc ||
+                !source->longitude_from_arinc ||
+                !source->sensor_data.gps_valid ||
+                !source->sensor_data.gps_horizontal_accuracy_valid ||
+                !std::isfinite(
+                    source->sensor_data.gps_horizontal_accuracy_meters) ||
+                source->sensor_data.gps_horizontal_accuracy_meters < 0.0) {
+                continue;
+            }
+
+            horizontal_accuracy_m = horizontal_accuracy_available
+                ? std::max(horizontal_accuracy_m,
+                           source->sensor_data.gps_horizontal_accuracy_meters)
+                : source->sensor_data.gps_horizontal_accuracy_meters;
+            horizontal_accuracy_available = true;
+        }
+
+        fused.sensor_data.gps_horizontal_accuracy_meters = horizontal_accuracy_m;
+        fused.sensor_data.gps_horizontal_accuracy_valid =
+            horizontal_accuracy_available;
     }
 
     const FusionValue mach = fuse_scalar(

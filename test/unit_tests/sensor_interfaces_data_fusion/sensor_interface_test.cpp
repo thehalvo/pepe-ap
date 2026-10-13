@@ -221,6 +221,8 @@ public:
         if (!initialized_) {
             return StatusCode::ERROR_NOT_INITIALIZED;
         }
+
+        last_input_ = sensor_data;
         
         // In a real filter, this would apply filtering logic
         // For the mock, we'll just copy the state
@@ -248,11 +250,16 @@ public:
     void setFilteredState(const AircraftState& state) {
         filtered_state_ = state;
     }
+
+    SensorData getLastInput() const {
+        return last_input_;
+    }
     
 private:
     bool valid_;
     bool initialized_;
     AircraftState filtered_state_;
+    SensorData last_input_;
 };
 
 /**
@@ -883,6 +890,72 @@ TEST_F(DataFusionManagerTest, UpdateWithValidData) {
     EXPECT_DOUBLE_EQ(fused_state.attitude.yaw, data.state.attitude.yaw);
     EXPECT_DOUBLE_EQ(fused_state.heading, data.state.heading);
     EXPECT_DOUBLE_EQ(fused_state.angle_of_attack, data.state.angle_of_attack);
+}
+
+TEST_F(DataFusionManagerTest, RejectsGPSWhenReportedHorizontalAccuracyExceedsTolerance) {
+    SensorData data = createValidSensorData();
+    data.gps_valid = true;
+    data.gps_latitude_deg = 47.6062;
+    data.gps_longitude_deg = -122.3321;
+    data.gps_horizontal_accuracy_valid = true;
+    data.gps_horizontal_accuracy_meters =
+        SensorAccuracyValidation::GPS_POSITION_ACCURACY_TOLERANCE_METERS + 0.1;
+
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+
+    EXPECT_FALSE(filter1_ptr->getLastInput().gps_valid);
+    EXPECT_FALSE(filter2_ptr->getLastInput().gps_valid);
+    const auto accuracy = data_fusion_manager->getGPSAccuracyStatus();
+    EXPECT_TRUE(accuracy.gps_accuracy_measurement_available);
+    EXPECT_TRUE(accuracy.gps_accuracy_input_valid);
+    EXPECT_FALSE(accuracy.gps_position_accurate);
+    EXPECT_DOUBLE_EQ(accuracy.gps_position_error_meters,
+                     data.gps_horizontal_accuracy_meters);
+
+    const auto metadata = data_fusion_manager->getFusedStateMetadata();
+    EXPECT_TRUE(metadata.degraded);
+    EXPECT_NE(std::find(metadata.rejected_sources.begin(),
+                        metadata.rejected_sources.end(),
+                        "GPS_POSITION"),
+              metadata.rejected_sources.end());
+}
+
+TEST_F(DataFusionManagerTest, AcceptsGPSWithinReportedHorizontalAccuracyTolerance) {
+    SensorData data = createValidSensorData();
+    data.gps_valid = true;
+    data.gps_latitude_deg = 47.6062;
+    data.gps_longitude_deg = -122.3321;
+    data.gps_horizontal_accuracy_valid = true;
+    data.gps_horizontal_accuracy_meters =
+        SensorAccuracyValidation::GPS_POSITION_ACCURACY_TOLERANCE_METERS;
+
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+
+    EXPECT_TRUE(filter1_ptr->getLastInput().gps_valid);
+    EXPECT_TRUE(filter2_ptr->getLastInput().gps_valid);
+    const auto accuracy = data_fusion_manager->getGPSAccuracyStatus();
+    EXPECT_TRUE(accuracy.gps_accuracy_measurement_available);
+    EXPECT_TRUE(accuracy.gps_accuracy_input_valid);
+    EXPECT_TRUE(accuracy.gps_position_accurate);
+}
+
+TEST_F(DataFusionManagerTest, RejectsInaccurateGPSFromSynchronizedFusionInput) {
+    SynchronizedSensorData synchronized_data;
+    synchronized_data.sync_quality_acceptable = true;
+    synchronized_data.sync_timestamp = std::chrono::steady_clock::now();
+    synchronized_data.fused_data = createValidSensorData();
+    synchronized_data.fused_data.gps_valid = true;
+    synchronized_data.fused_data.gps_latitude_deg = 47.6062;
+    synchronized_data.fused_data.gps_longitude_deg = -122.3321;
+    synchronized_data.fused_data.gps_horizontal_accuracy_valid = true;
+    synchronized_data.fused_data.gps_horizontal_accuracy_meters = 11.0;
+
+    ASSERT_EQ(data_fusion_manager->updateWithSynchronizedData(synchronized_data),
+              StatusCode::OK);
+
+    EXPECT_FALSE(filter1_ptr->getLastInput().gps_valid);
+    EXPECT_FALSE(filter2_ptr->getLastInput().gps_valid);
+    EXPECT_FALSE(data_fusion_manager->getGPSAccuracyStatus().gps_position_accurate);
 }
 
 TEST_F(DataFusionManagerTest, PreservesFusionMetadataWithFusedState) {

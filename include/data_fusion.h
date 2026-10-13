@@ -2,6 +2,7 @@
 #define DATA_FUSION_H
 
 #include "ap_types.h"
+#include "sensor_accuracy_validation.h"
 #include "time_synchronization.h"
 #include <array>
 #include <chrono>
@@ -420,6 +421,8 @@ public:
     FusedStateSnapshot getFusedStateSnapshot() const;
 
     SensorFusionMetadata getFusedStateMetadata() const;
+
+    SensorAccuracyValidation::AccuracyStatus getGPSAccuracyStatus() const;
     
     /**
      * @brief Add a new data fusion filter
@@ -481,10 +484,14 @@ private:
      */
     void validateAccuracyRequirements(const AircraftState& fused_state, const std::vector<AircraftState>& individual_states);
 
+    bool hasGPSAccuracyViolation(const SensorData& sensor_data);
+    void rejectGPSInput(SensorData& sensor_data);
+
     std::vector<std::unique_ptr<DataFusionFilter>> filters_;
     std::vector<double> filter_weights_;
     AircraftState fused_state_;
     SensorFusionMetadata fused_state_metadata_;
+    SensorAccuracyValidation gps_accuracy_validator_;
     bool initialized_;
     mutable std::mutex mutex_;
     

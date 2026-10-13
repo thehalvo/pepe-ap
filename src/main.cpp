@@ -3,6 +3,7 @@
 #include "fcc_fms_navigation_interface.h"
 #include "autopilot_flight_director.h"
 #include "application_sensor_registration.h"
+#include "arinc429_ins_gps_labels.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc_429_interface.h"
 #include "sensor_interface.h"
@@ -274,12 +275,20 @@ int main(int argc, char** argv) {
         const StatusCode longitude_status = bus->transmitLabel(
             avionics::ARINC429Label::PRESENT_POSITION_LONGITUDE,
             avionics::ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F));
+        ARINC429GPSWord gps_hpl_word;
+        gps_hpl_word.setLabel(arinc429_gps_labels::GPS_HPL);
+        gps_hpl_word.setProtectionLevels(5.0, 0.0);
+        gps_hpl_word.setSSM(static_cast<uint8_t>(
+            avionics::ARINC429SSM::NORMAL_OPERATION));
+        gps_hpl_word.calculateParity();
+        const StatusCode gps_hpl_status = bus->transmitWord(gps_hpl_word);
 
         if (airspeed_status != StatusCode::OK || altitude_status != StatusCode::OK ||
             attitude_status != StatusCode::OK || aoa_status != StatusCode::OK ||
             vertical_speed_status != StatusCode::OK || pitch_rate_status != StatusCode::OK ||
             roll_rate_status != StatusCode::OK || yaw_rate_status != StatusCode::OK ||
-            latitude_status != StatusCode::OK || longitude_status != StatusCode::OK) {
+            latitude_status != StatusCode::OK || longitude_status != StatusCode::OK ||
+            gps_hpl_status != StatusCode::OK) {
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 

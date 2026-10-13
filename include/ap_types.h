@@ -559,6 +559,8 @@ struct SensorData {
     double noiseLevel = 0.0;
 
     SensorFusionMetadata fusion_metadata;
+    double gps_horizontal_accuracy_meters = 0.0;
+    bool gps_horizontal_accuracy_valid = false;
 };
 
 struct FusedStateSnapshot {

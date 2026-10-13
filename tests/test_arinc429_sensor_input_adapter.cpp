@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include "arinc429_sensor_input_adapter.h"
+#include "arinc429_ins_gps_labels.h"
 #include "arinc_429_interface.h"
+#include "data_fusion.h"
 #include "flight_control_computer.h"
 #include "sensor_interface.h"
 #include <thread>
@@ -190,22 +192,73 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
     ASSERT_EQ(arinc_interface->transmitAirspeed(215.0), StatusCode::OK);
     ASSERT_EQ(arinc_interface->transmitAltitude(12000.0), StatusCode::OK);
     ASSERT_EQ(arinc_interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitLabel(
+                  ARINC429Label::PRESENT_POSITION_LATITUDE,
+                  ARINC429Interface::encodeFloatToARINC429(40.0F, 1000.0F)),
+              StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitLabel(
+                  ARINC429Label::PRESENT_POSITION_LONGITUDE,
+                  ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F)),
+              StatusCode::OK);
+    ap::ARINC429GPSWord gps_hpl_word;
+    gps_hpl_word.setLabel(ap::arinc429_gps_labels::GPS_HPL);
+    gps_hpl_word.setProtectionLevels(5.0, 0.0);
+    gps_hpl_word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    gps_hpl_word.calculateParity();
+    ASSERT_EQ(arinc_interface->transmitWord(gps_hpl_word), StatusCode::OK);
 
     bool data_received = false;
     for (int attempt = 0; attempt < 50; ++attempt) {
+        if (attempt % 2 == 0) {
+            ASSERT_EQ(arinc_interface->transmitLabel(
+                          ARINC429Label::PRESENT_POSITION_LATITUDE,
+                          ARINC429Interface::encodeFloatToARINC429(
+                              40.0F, 1000.0F)),
+                      StatusCode::OK);
+            ASSERT_EQ(arinc_interface->transmitLabel(
+                          ARINC429Label::PRESENT_POSITION_LONGITUDE,
+                          ARINC429Interface::encodeFloatToARINC429(
+                              -74.0F, 1000.0F)),
+                      StatusCode::OK);
+            ASSERT_EQ(arinc_interface->transmitWord(gps_hpl_word),
+                      StatusCode::OK);
+        }
+
         const auto data = sensor_interface_->getSensorData();
-        if (data.airspeed_valid && data.altitude_valid && data.attitude_valid) {
+        if (data.airspeed_valid && data.altitude_valid && data.attitude_valid &&
+            data.gps_valid && data.gps_horizontal_accuracy_valid) {
             data_received = true;
             EXPECT_NEAR(data.state.airspeed, 215.0, 0.5);
             EXPECT_NEAR(data.state.altitude, 12000.0, 1.0);
             EXPECT_NEAR(data.state.attitude.pitch, 2.0, 0.1);
             EXPECT_NEAR(data.state.attitude.roll, 1.0, 0.1);
+            EXPECT_NEAR(data.gps_latitude_deg, 40.0, 0.001);
+            EXPECT_NEAR(data.gps_longitude_deg, -74.0, 0.001);
+            EXPECT_NEAR(data.gps_horizontal_accuracy_meters, 5.0, 0.01);
+
+            ap::DataFusionManager fusion_manager;
+            ASSERT_EQ(fusion_manager.initialize(), ap::StatusCode::OK);
+            fusion_manager.update(data);
+            const auto accuracy_status = fusion_manager.getGPSAccuracyStatus();
+            EXPECT_TRUE(accuracy_status.gps_accuracy_measurement_available);
+            EXPECT_TRUE(accuracy_status.gps_accuracy_input_valid);
+            EXPECT_TRUE(accuracy_status.gps_position_accurate);
+            EXPECT_NEAR(accuracy_status.gps_position_error_meters, 5.0, 0.01);
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-    EXPECT_TRUE(data_received);
+    const auto last_mapping = adapter_->getCurrentSensorData();
+    const auto hpl_statistics = adapter_->getLabelStatistics(
+        static_cast<ARINC429Label>(ap::arinc429_gps_labels::GPS_HPL));
+    EXPECT_TRUE(data_received)
+        << "gps_valid=" << last_mapping.sensor_data.gps_valid
+        << " gps_accuracy_valid="
+        << last_mapping.sensor_data.gps_horizontal_accuracy_valid
+        << " latitude_seen=" << last_mapping.latitude_from_arinc
+        << " longitude_seen=" << last_mapping.longitude_from_arinc
+        << " hpl_words=" << hpl_statistics.words_received.load();
     EXPECT_TRUE(adapter_->isReceiving());
     adapter_->stopReception();
     arinc_interface->shutdown();

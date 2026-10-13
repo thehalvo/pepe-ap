@@ -1,11 +1,18 @@
 #include "sensor_accuracy_validation.h"
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <numeric>
 
 namespace ap {
 
 namespace {
+
+bool validGPSCoordinates(double latitude_deg, double longitude_deg) {
+    return std::isfinite(latitude_deg) && std::isfinite(longitude_deg) &&
+           std::abs(latitude_deg) <= 90.0 &&
+           std::abs(longitude_deg) <= 180.0;
+}
 
 SensorData normalizeAccuracyInput(const SensorData& input) {
     SensorData normalized = input;
@@ -58,6 +65,8 @@ SensorAccuracyValidation::SensorAccuracyValidation() {
     current_status_.reference_based_compliance = false;
     current_status_.airspeed_reference_available = false;
     current_status_.gps_reference_available = false;
+    current_status_.gps_accuracy_measurement_available = false;
+    current_status_.gps_accuracy_input_valid = false;
     current_status_.altitude_reference_available = false;
     current_status_.heading_reference_available = false;
     current_status_.roll_reference_available = false;
@@ -114,11 +123,21 @@ bool SensorAccuracyValidation::validateAirspeedAccuracy(Knots measured_airspeed,
 
 bool SensorAccuracyValidation::validateGPSPositionAccuracy(const GPSPosition& gps_position) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Use reported GPS accuracy if available
-    bool accurate = gps_position.horizontal_accuracy_meters <= GPS_POSITION_ACCURACY_TOLERANCE_METERS;
-    
-    current_status_.gps_position_error_meters = gps_position.horizontal_accuracy_meters;
+
+    const bool input_valid =
+        validGPSCoordinates(gps_position.latitude_deg,
+                            gps_position.longitude_deg) &&
+        std::isfinite(gps_position.horizontal_accuracy_meters) &&
+        gps_position.horizontal_accuracy_meters >= 0.0;
+    const double error = input_valid
+        ? gps_position.horizontal_accuracy_meters
+        : std::numeric_limits<double>::infinity();
+    const bool accurate = input_valid &&
+        error <= GPS_POSITION_ACCURACY_TOLERANCE_METERS;
+
+    current_status_.gps_accuracy_measurement_available = true;
+    current_status_.gps_accuracy_input_valid = input_valid;
+    current_status_.gps_position_error_meters = error;
     
     if (!accurate) {
         current_status_.consecutive_gps_violations++;
@@ -127,7 +146,8 @@ bool SensorAccuracyValidation::validateGPSPositionAccuracy(const GPSPosition& gp
     }
     
     current_status_.gps_position_accurate = accurate;
-    updateAccuracyHistory("gps", gps_position.horizontal_accuracy_meters);
+    updateAccuracyHistory(
+        "gps", input_valid ? error : GPS_POSITION_ACCURACY_TOLERANCE_METERS + 1.0);
     
     return accurate;
 }
@@ -135,11 +155,22 @@ bool SensorAccuracyValidation::validateGPSPositionAccuracy(const GPSPosition& gp
 bool SensorAccuracyValidation::validateGPSPositionAccuracy(const GPSPosition& measured_position, 
                                                           const GPSPosition& reference_position) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    double distance = calculateGPSDistance(measured_position, reference_position);
+
+    const bool input_valid =
+        validGPSCoordinates(measured_position.latitude_deg,
+                            measured_position.longitude_deg) &&
+        validGPSCoordinates(reference_position.latitude_deg,
+                            reference_position.longitude_deg);
+    const double distance = input_valid
+        ? calculateGPSDistance(measured_position, reference_position)
+        : std::numeric_limits<double>::infinity();
     current_status_.gps_position_error_meters = distance;
-    
-    bool accurate = distance <= GPS_POSITION_ACCURACY_TOLERANCE_METERS;
+    current_status_.gps_accuracy_measurement_available = true;
+    current_status_.gps_accuracy_input_valid = input_valid;
+
+    const bool accurate = input_valid &&
+        std::isfinite(distance) &&
+        distance <= GPS_POSITION_ACCURACY_TOLERANCE_METERS;
     
     if (!accurate) {
         current_status_.consecutive_gps_violations++;
@@ -148,7 +179,10 @@ bool SensorAccuracyValidation::validateGPSPositionAccuracy(const GPSPosition& me
     }
     
     current_status_.gps_position_accurate = accurate;
-    updateAccuracyHistory("gps", distance);
+    updateAccuracyHistory(
+        "gps", std::isfinite(distance)
+            ? distance
+            : GPS_POSITION_ACCURACY_TOLERANCE_METERS + 1.0);
     
     return accurate;
 }
@@ -284,6 +318,8 @@ SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAc
         current_status_.reference_based_compliance = false;
         current_status_.airspeed_reference_available = false;
         current_status_.gps_reference_available = false;
+        current_status_.gps_accuracy_measurement_available = false;
+        current_status_.gps_accuracy_input_valid = false;
         current_status_.altitude_reference_available = false;
         current_status_.heading_reference_available = false;
         current_status_.roll_reference_available = false;
@@ -465,6 +501,11 @@ SensorAccuracyValidation::AccuracyTrend SensorAccuracyValidation::getAccuracyTre
 }
 
 double SensorAccuracyValidation::calculateGPSDistance(const GPSPosition& pos1, const GPSPosition& pos2) const {
+    if (!validGPSCoordinates(pos1.latitude_deg, pos1.longitude_deg) ||
+        !validGPSCoordinates(pos2.latitude_deg, pos2.longitude_deg)) {
+        return std::numeric_limits<double>::infinity();
+    }
+
     // Haversine formula for great circle distance
     const double R = 6371000.0; // Earth radius in meters
     

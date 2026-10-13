@@ -135,6 +135,13 @@ StatusCode DataFusionManager::initialize() {
 
 StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     auto update_start = std::chrono::steady_clock::now();
+    SensorData rejected_sensor_data;
+    const SensorData* fusion_input = &sensor_data;
+    if (hasGPSAccuracyViolation(sensor_data)) {
+        rejected_sensor_data = sensor_data;
+        rejectGPSInput(rejected_sensor_data);
+        fusion_input = &rejected_sensor_data;
+    }
 
     std::vector<double> configured_weights;
     {
@@ -151,7 +158,7 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
 
     for (std::size_t filter_index = 0; filter_index < filters_.size(); ++filter_index) {
         auto& filter = filters_[filter_index];
-        StatusCode result = filter->update(sensor_data);
+        StatusCode result = filter->update(*fusion_input);
 
         if (result == StatusCode::OK && filter->isValid()) {
             const AircraftState state = filter->getFilteredState();
@@ -178,7 +185,7 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states, weights);
     SensorFusionMetadata fused_metadata = metadataForSensorData(
-        sensor_data, {}, sensor_data.timestamp);
+        *fusion_input, {}, fusion_input->timestamp);
     applyStateQuality(fused_metadata, combined_state);
     
     // Perform cross-validation between filters
@@ -217,6 +224,13 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
 
 StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data) {
     auto update_start = std::chrono::steady_clock::now();
+    SensorData rejected_sensor_data;
+    const SensorData* fusion_input = &synchronized_data.fused_data;
+    if (hasGPSAccuracyViolation(synchronized_data.fused_data)) {
+        rejected_sensor_data = synchronized_data.fused_data;
+        rejectGPSInput(rejected_sensor_data);
+        fusion_input = &rejected_sensor_data;
+    }
 
     std::vector<double> configured_weights;
     {
@@ -237,7 +251,7 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
 
     for (std::size_t filter_index = 0; filter_index < filters_.size(); ++filter_index) {
         auto& filter = filters_[filter_index];
-        StatusCode result = filter->update(synchronized_data.fused_data);
+        StatusCode result = filter->update(*fusion_input);
 
         if (result == StatusCode::OK && filter->isValid()) {
             const AircraftState state = filter->getFilteredState();
@@ -261,7 +275,7 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states, weights);
     SensorFusionMetadata fused_metadata = metadataForSensorData(
-        synchronized_data.fused_data,
+        *fusion_input,
         synchronized_data.contributing_sensors,
         synchronized_data.sync_timestamp);
     applyStateQuality(fused_metadata, combined_state);
@@ -323,6 +337,55 @@ FusedStateSnapshot DataFusionManager::getFusedStateSnapshot() const {
 SensorFusionMetadata DataFusionManager::getFusedStateMetadata() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return fused_state_metadata_;
+}
+
+SensorAccuracyValidation::AccuracyStatus
+DataFusionManager::getGPSAccuracyStatus() const {
+    return gps_accuracy_validator_.getAccuracyStatus();
+}
+
+bool DataFusionManager::hasGPSAccuracyViolation(const SensorData& sensor_data) {
+    if (!sensor_data.gps_valid || !sensor_data.gps_horizontal_accuracy_valid) {
+        return false;
+    }
+
+    SensorAccuracyValidation::GPSPosition gps_position{};
+    gps_position.latitude_deg = sensor_data.gps_latitude_deg;
+    gps_position.longitude_deg = sensor_data.gps_longitude_deg;
+    if (gps_position.latitude_deg == 0.0 &&
+        gps_position.longitude_deg == 0.0 &&
+        (sensor_data.state.position.latitude != 0.0 ||
+         sensor_data.state.position.longitude != 0.0)) {
+        gps_position.latitude_deg = sensor_data.state.position.latitude;
+        gps_position.longitude_deg = sensor_data.state.position.longitude;
+    }
+    gps_position.horizontal_accuracy_meters =
+        sensor_data.gps_horizontal_accuracy_meters;
+    gps_position.timestamp = sensor_data.timestamp;
+
+    return !gps_accuracy_validator_.validateGPSPositionAccuracy(gps_position);
+}
+
+void DataFusionManager::rejectGPSInput(SensorData& sensor_data) {
+    sensor_data.gps_valid = false;
+    sensor_data.signalQuality = std::min(
+        clampSensorQuality(sensor_data.signalQuality), 0.75);
+    sensor_data.state.sensor_degradation = std::max(
+        sensor_data.state.sensor_degradation, 0.25);
+    addRejectedSensorSource(sensor_data.fusion_metadata, "GPS_POSITION");
+    addSensorSourceQuality(sensor_data.fusion_metadata,
+                           "GPS_POSITION",
+                           0.0,
+                           false);
+    sensor_data.fusion_metadata.degraded = true;
+    if (sensor_data.fusion_metadata.valid) {
+        sensor_data.fusion_metadata.quality_factor = std::min(
+            clampSensorQuality(sensor_data.fusion_metadata.quality_factor),
+            sensor_data.signalQuality);
+        sensor_data.fusion_metadata.confidence = std::min(
+            clampSensorQuality(sensor_data.fusion_metadata.confidence),
+            sensor_data.signalQuality);
+    }
 }
 
 StatusCode DataFusionManager::addFilter(std::unique_ptr<DataFusionFilter> filter) {
