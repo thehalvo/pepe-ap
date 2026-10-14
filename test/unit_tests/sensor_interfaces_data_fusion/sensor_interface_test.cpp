@@ -445,6 +445,31 @@ TEST_F(SensorInterfaceTest, Initialization) {
     EXPECT_TRUE(sensor_interface->runBuiltInTests());
 }
 
+TEST_F(SensorInterfaceTest, PeriodicBITStartsAndRunsAfterInitialization) {
+    auto& periodic_bit = sensor_interface->getPeriodicBIT();
+    ASSERT_TRUE(periodic_bit.isPeriodicTestingActive());
+
+    SensorPeriodicBIT::TestSchedule schedule;
+    schedule.test_type = SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK;
+    schedule.interval = std::chrono::milliseconds(100);
+    schedule.enabled = true;
+    schedule.priority = 10;
+    schedule.run_in_flight = true;
+    schedule.run_on_ground = true;
+    schedule.last_run = std::chrono::steady_clock::now();
+    schedule.next_scheduled = schedule.last_run;
+    ASSERT_EQ(StatusCode::OK, periodic_bit.configureTestSchedule(schedule));
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(500);
+    while (periodic_bit.getPerformanceMetrics().total_tests_executed == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    EXPECT_GT(periodic_bit.getPerformanceMetrics().total_tests_executed, 0);
+}
+
 // Test sensor interface update with all sensors valid
 TEST_F(SensorInterfaceTest, UpdateWithValidSensors) {
     // Update sensor interface

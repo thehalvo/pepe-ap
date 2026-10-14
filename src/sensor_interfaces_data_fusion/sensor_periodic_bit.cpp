@@ -133,6 +133,7 @@ StatusCode SensorPeriodicBIT::initialize(std::shared_ptr<SensorInterface> sensor
 }
 
 StatusCode SensorPeriodicBIT::startPeriodicTesting() {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (testing_active_) {
@@ -148,14 +149,28 @@ StatusCode SensorPeriodicBIT::startPeriodicTesting() {
     stop_requested_ = false;
     testing_active_ = true;
     
-    // Start test execution thread
-    test_thread_ = std::make_unique<std::thread>(&SensorPeriodicBIT::testExecutionThread, this);
+    try {
+        test_thread_ = std::make_unique<std::thread>(
+            &SensorPeriodicBIT::testExecutionThread, this);
+    } catch (const std::exception& exception) {
+        testing_active_ = false;
+        stop_requested_ = true;
+        AP_LOG_ERROR(Subsystem::SENSOR_FUSION,
+                     "Unable to start periodic BIT thread: " +
+                         std::string(exception.what()));
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
     
     AP_LOG_INFO(Subsystem::SENSOR_FUSION, "Periodic BIT testing started");
     return StatusCode::OK;
 }
 
+bool SensorPeriodicBIT::isPeriodicTestingActive() const noexcept {
+    return testing_active_.load();
+}
+
 void SensorPeriodicBIT::stopPeriodicTesting() {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_requested_ = true;
@@ -165,7 +180,11 @@ void SensorPeriodicBIT::stopPeriodicTesting() {
         test_thread_->join();
     }
     
-    testing_active_ = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        testing_active_ = false;
+        test_thread_.reset();
+    }
     AP_LOG_INFO(Subsystem::SENSOR_FUSION, "Periodic BIT testing stopped");
 }
 

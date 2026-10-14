@@ -116,6 +116,12 @@ public:
      * @return Status code
      */
     StatusCode startPeriodicTesting();
+
+    /**
+     * @brief Check whether periodic testing is active
+     * @return true while the periodic test worker is running
+     */
+    bool isPeriodicTestingActive() const noexcept;
     
     /**
      * @brief Stop periodic testing
@@ -292,6 +298,7 @@ private:
     std::unique_ptr<std::thread> test_thread_;
     std::atomic<bool> testing_active_;
     std::atomic<bool> stop_requested_;
+    std::mutex lifecycle_mutex_;
     
     // Historical data for drift/noise analysis
     struct SensorHistoricalData {

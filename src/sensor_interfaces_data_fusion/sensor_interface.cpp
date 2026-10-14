@@ -215,6 +215,8 @@ SensorInterface::SensorInterface()
 }
 
 SensorInterface::~SensorInterface() {
+    stopPeriodicBIT();
+
     // Clean up resources
     air_data_sensors_.clear();
     inertial_sensors_.clear();
@@ -393,6 +395,13 @@ StatusCode SensorInterface::initialize() {
         }
         
         std::cout << "Power-On Self-Test completed successfully" << std::endl;
+
+        const StatusCode periodic_bit_status = startPeriodicBIT();
+        if (periodic_bit_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE,
+                         "Failed to start periodic sensor built in tests");
+            return periodic_bit_status;
+        }
     }
     
     return all_initialized ? StatusCode::OK : StatusCode::ERROR_HARDWARE_FAILURE;
@@ -3236,8 +3245,6 @@ void SensorInterface::enable200msValidation(bool enable) {
 }
 
 StatusCode SensorInterface::startPeriodicBIT() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
     if (!periodic_bit_) {
         AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE, "Periodic BIT not initialized");
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -3248,8 +3255,6 @@ StatusCode SensorInterface::startPeriodicBIT() {
 }
 
 void SensorInterface::stopPeriodicBIT() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     if (periodic_bit_) {
         AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Stopping periodic built-in tests");
         periodic_bit_->stopPeriodicTesting();
