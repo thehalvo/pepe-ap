@@ -589,7 +589,8 @@ StatusCode ARINC664DisplayDriver::transmitModeAnnunciation(
 StatusCode ARINC664DisplayDriver::transmitWarningAlert(
     uint8_t alert_type,
     uint8_t severity,
-    const std::string& message) {
+    const std::string& message,
+    bool active) {
 
     if (!running_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -608,8 +609,9 @@ StatusCode ARINC664DisplayDriver::transmitWarningAlert(
 
     warning.alert_type = alert_type;
     warning.severity = severity;
-    warning.active = 1;
-    warning.requires_acknowledgment = (severity <= 2) ? 1 : 0;  // Critical/warning require ack
+    warning.active = active ? 1 : 0;
+    warning.requires_acknowledgment =
+        active && severity <= 2 ? 1 : 0;
     warning.timestamp_ms = getCurrentTimeMs();
 
     size_t msg_len = std::min(message.length(), size_t(31));

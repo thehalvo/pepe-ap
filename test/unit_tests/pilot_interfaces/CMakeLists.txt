@@ -187,6 +187,33 @@ set_target_properties(fep_display_status_integration_test PROPERTIES
 # Add to CTest
 add_test(NAME FEPDisplayStatusIntegrationTest COMMAND fep_display_status_integration_test)
 
+add_executable(cockpit_sensor_failure_annunciation_test
+    cockpit_sensor_failure_annunciation_test.cpp
+)
+
+target_include_directories(cockpit_sensor_failure_annunciation_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src/pilot_interfaces
+    ${GTEST_INCLUDE_DIRS}
+)
+
+target_link_libraries(cockpit_sensor_failure_annunciation_test
+    autopilot_system
+    pilot_interfaces
+    gtest
+    gtest_main
+    Threads::Threads
+)
+
+set_target_properties(cockpit_sensor_failure_annunciation_test PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+add_test(NAME CockpitSensorFailureAnnunciationTest
+    COMMAND cockpit_sensor_failure_annunciation_test)
+
 # DO-178C coverage options
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_options(fep_display_status_integration_test PRIVATE

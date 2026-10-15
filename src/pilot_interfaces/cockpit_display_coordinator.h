@@ -7,10 +7,12 @@
 #include "aural_alert_system.h"
 #include "warning_system.h"
 #include "external_warning_interface.h"
+#include <chrono>
 #include <memory>
 #include <vector>
 #include <mutex>
 #include <functional>
+#include <unordered_map>
 
 namespace ap {
 class ARINC664DisplayDriver;
@@ -132,6 +134,7 @@ private:
     
     // System references
     AutopilotFlightDirector* afd_{nullptr};
+    ap::SensorInterface* sensor_interface_{nullptr};
     ap::AuralAlertSystem* aural_system_{nullptr};
     ap::WarningSystem* warning_system_{nullptr};
     
@@ -177,6 +180,20 @@ private:
     void processWarningSystemAlerts();
     void processFEPAlerts();
     void processTCASAlerts();
+    void updateSensorFailureAnnunciations();
+    void publishSensorFailureAnnunciation(const std::string& message,
+                                          bool active);
+    void removeAlertByMessage(const std::string& message);
+    void replayActiveSensorFailureAnnunciations();
+
+    struct SensorFailureAnnunciation {
+        std::string message;
+    };
+
+    std::unordered_map<std::string, SensorFailureAnnunciation>
+        active_sensor_failure_annunciations_;
+    mutable std::mutex sensor_failure_mutex_;
+    std::chrono::steady_clock::time_point sensor_failure_monitor_start_{};
     
     // Aural priority management
     struct AuralPriority {
@@ -208,6 +225,9 @@ private:
     static constexpr uint32_t DEFAULT_ALERT_DURATION_MS = 10000;
     static constexpr uint32_t AURAL_MIN_SPACING_MS = 500;
     static constexpr uint32_t MAX_COORDINATION_TIME_MS = 50; // DO-178C requirement
+    static constexpr uint32_t SENSOR_STARTUP_GRACE_MS = 500;
+    static constexpr uint32_t SENSOR_SOURCE_FRESHNESS_MS = 200;
+    static constexpr uint8_t SENSOR_FAILURE_ALERT_TYPE = 4;
 };
 
 } // namespace pilot_interfaces

@@ -3,7 +3,9 @@
 #include "cockpit_display_renderer.h"
 #include <chrono>
 #include <algorithm>
+#include <array>
 #include <iostream>
+#include <unordered_set>
 #include <utility>
 
 namespace pilot_interfaces {
@@ -50,6 +52,8 @@ void CockpitDisplayCoordinator::initialize(
     }
 
     afd_ = afd;
+    sensor_interface_ = sensors;
+    sensor_failure_monitor_start_ = std::chrono::steady_clock::now();
     warning_system_ = warning_system;
     aural_system_ = nullptr;
 
@@ -142,11 +146,14 @@ bool CockpitDisplayCoordinator::connectDisplayOutput(
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(display_output_mutex_);
-    display_output_driver_ = std::move(driver);
-    if (display_renderer_) {
-        display_renderer_->setDisplayDriver(display_output_driver_);
+    {
+        std::lock_guard<std::mutex> lock(display_output_mutex_);
+        display_output_driver_ = std::move(driver);
+        if (display_renderer_) {
+            display_renderer_->setDisplayDriver(display_output_driver_);
+        }
     }
+    replayActiveSensorFailureAnnunciations();
     return true;
 }
 
@@ -164,9 +171,12 @@ bool CockpitDisplayCoordinator::connectDisplayRenderer(
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(display_output_mutex_);
-    display_renderer_ = renderer;
-    renderer->setDisplayDriver(display_output_driver_);
+    {
+        std::lock_guard<std::mutex> lock(display_output_mutex_);
+        display_renderer_ = renderer;
+        renderer->setDisplayDriver(display_output_driver_);
+    }
+    replayActiveSensorFailureAnnunciations();
     return true;
 }
 
@@ -241,6 +251,7 @@ void CockpitDisplayCoordinator::update(double dt) {
     mcp_->update(dt);
     pfd_->update(dt);
     nd_->update(dt);
+    updateSensorFailureAnnunciations();
 
     // Update MCP lamp driver if initialized
     if (mcp_->getLampDriver()) {
@@ -319,6 +330,269 @@ void CockpitDisplayCoordinator::addAlert(const std::string& message,
     // Notify callbacks
     for (const auto& callback : alert_callbacks_) {
         callback(alert);
+    }
+}
+
+void CockpitDisplayCoordinator::updateSensorFailureAnnunciations() {
+    if (!sensor_interface_) {
+        return;
+    }
+
+    using SensorType = ap::SensorInterface::SensorSourceType;
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point now = Clock::now();
+    if (sensor_failure_monitor_start_ == Clock::time_point{}) {
+        sensor_failure_monitor_start_ = now;
+    }
+    const bool startup_grace_elapsed =
+        now - sensor_failure_monitor_start_ >=
+        std::chrono::milliseconds(SENSOR_STARTUP_GRACE_MS);
+
+    const auto registrations = sensor_interface_->getRegisteredSensorSources();
+    const auto runtime_statuses =
+        sensor_interface_->getSensorSourceRuntimeStatus();
+    const auto sensor_data = sensor_interface_->getSensorData();
+
+    std::unordered_map<std::string,
+                       ap::SensorInterface::SensorSourceRuntimeStatus>
+        runtime_by_source;
+    runtime_by_source.reserve(runtime_statuses.size());
+    for (const auto& status : runtime_statuses) {
+        runtime_by_source.emplace(status.source_id, status);
+    }
+
+    std::array<size_t, 4> configured_bus_sources{};
+    std::array<size_t, 4> configured_direct_sources{};
+    std::unordered_set<std::string> failed_source_ids;
+    const auto typeIndex = [](SensorType type) {
+        return static_cast<size_t>(type);
+    };
+
+    for (const auto& registration : registrations) {
+        if (!registration.critical) {
+            continue;
+        }
+        const size_t index = typeIndex(registration.type);
+        if (registration.kind ==
+            ap::SensorInterface::SensorSourceKind::BUS) {
+            ++configured_bus_sources[index];
+
+            const auto status = runtime_by_source.find(registration.source_id);
+            const bool has_update =
+                status != runtime_by_source.end() &&
+                status->second.last_update != Clock::time_point{};
+            bool source_is_healthy = false;
+            if (has_update) {
+                const auto age = now - status->second.last_update;
+                const bool timestamp_is_fresh =
+                    age >= Clock::duration::zero() &&
+                    age <= std::chrono::milliseconds(SENSOR_SOURCE_FRESHNESS_MS);
+                source_is_healthy = status->second.valid &&
+                                    status->second.fresh &&
+                                    timestamp_is_fresh;
+            }
+
+            if (!source_is_healthy && (has_update || startup_grace_elapsed)) {
+                failed_source_ids.insert(registration.source_id);
+            }
+        } else {
+            ++configured_direct_sources[index];
+        }
+    }
+
+    const bool has_any_registered_source = !registrations.empty();
+    const bool has_recent_fused_sample =
+        sensor_data.fusion_metadata.valid &&
+        sensor_data.timestamp != Clock::time_point{} &&
+        sensor_data.timestamp <= now &&
+        now - sensor_data.timestamp <=
+            std::chrono::milliseconds(SENSOR_SOURCE_FRESHNESS_MS);
+
+    const auto aggregateTypeValid = [&sensor_data](SensorType type) {
+        switch (type) {
+            case SensorType::AIR_DATA:
+                return sensor_data.airspeed_valid && sensor_data.altitude_valid;
+            case SensorType::INERTIAL:
+                return sensor_data.attitude_valid && sensor_data.rates_valid;
+            case SensorType::ANGLE_OF_ATTACK:
+                return sensor_data.aoa_valid;
+            case SensorType::POSITION:
+                return sensor_data.gps_valid;
+        }
+        return false;
+    };
+
+    const std::array<SensorType, 4> sensor_types = {
+        SensorType::AIR_DATA,
+        SensorType::INERTIAL,
+        SensorType::ANGLE_OF_ATTACK,
+        SensorType::POSITION};
+    const std::array<const char*, 4> sensor_type_names = {
+        "AIR DATA", "INERTIAL", "AOA", "GPS"};
+
+    for (const SensorType type : sensor_types) {
+        const size_t index = typeIndex(type);
+        if (configured_bus_sources[index] > 0 ||
+            (configured_direct_sources[index] == 0 &&
+             has_any_registered_source)) {
+            continue;
+        }
+
+        const bool valid = aggregateTypeValid(type);
+        const bool failure_detected =
+            (!valid && has_recent_fused_sample) ||
+            (!valid && startup_grace_elapsed) ||
+            (valid && !has_recent_fused_sample);
+        if (failure_detected) {
+            failed_source_ids.insert(
+                std::string("SENSOR_DATA_UNAVAILABLE_") + sensor_type_names[index]);
+        }
+    }
+
+    const auto sourceLabel = [](const std::string& source_id,
+                                SensorType type) {
+        const char* type_name = "SENSOR";
+        switch (type) {
+            case SensorType::AIR_DATA: type_name = "AIR DATA"; break;
+            case SensorType::INERTIAL: type_name = "INERTIAL"; break;
+            case SensorType::ANGLE_OF_ATTACK: type_name = "AOA"; break;
+            case SensorType::POSITION: type_name = "GPS"; break;
+        }
+
+        std::string channel;
+        if (source_id.find("PRIMARY") != std::string::npos) {
+            channel = "PRIMARY";
+        } else if (source_id.find("SECONDARY") != std::string::npos) {
+            channel = "SECONDARY";
+        } else {
+            channel = source_id;
+        }
+        return channel + " " + type_name + " SENSOR FAIL";
+    };
+
+    std::unordered_map<std::string, std::string> expected_annunciations;
+    expected_annunciations.reserve(failed_source_ids.size());
+    for (const auto& source_id : failed_source_ids) {
+        const auto registration = std::find_if(
+            registrations.begin(), registrations.end(),
+            [&source_id](const auto& value) {
+                return value.source_id == source_id;
+            });
+        if (registration != registrations.end()) {
+            expected_annunciations.emplace(
+                source_id, sourceLabel(source_id, registration->type));
+            continue;
+        }
+
+        const size_t separator = source_id.find_last_of('_');
+        const std::string type_name = separator == std::string::npos
+            ? source_id
+            : source_id.substr(separator + 1);
+        expected_annunciations.emplace(
+            source_id, type_name + " SENSOR DATA INVALID");
+    }
+
+    struct Transition {
+        std::string message;
+        bool active;
+    };
+    std::vector<Transition> transitions;
+    {
+        std::lock_guard<std::mutex> lock(sensor_failure_mutex_);
+        for (const auto& expected : expected_annunciations) {
+            const auto current =
+                active_sensor_failure_annunciations_.find(expected.first);
+            if (current == active_sensor_failure_annunciations_.end()) {
+                active_sensor_failure_annunciations_.emplace(
+                    expected.first, SensorFailureAnnunciation{expected.second});
+                transitions.push_back({expected.second, true});
+            } else if (current->second.message != expected.second) {
+                transitions.push_back({current->second.message, false});
+                current->second.message = expected.second;
+                transitions.push_back({expected.second, true});
+            }
+        }
+
+        for (auto current = active_sensor_failure_annunciations_.begin();
+             current != active_sensor_failure_annunciations_.end();) {
+            if (expected_annunciations.find(current->first) ==
+                expected_annunciations.end()) {
+                transitions.push_back({current->second.message, false});
+                current = active_sensor_failure_annunciations_.erase(current);
+            } else {
+                ++current;
+            }
+        }
+    }
+
+    for (const auto& transition : transitions) {
+        if (transition.active) {
+            addAlert(transition.message, DisplayPriority::CAUTION, true);
+        } else {
+            removeAlertByMessage(transition.message);
+        }
+        publishSensorFailureAnnunciation(transition.message,
+                                         transition.active);
+    }
+}
+
+void CockpitDisplayCoordinator::publishSensorFailureAnnunciation(
+    const std::string& message,
+    bool active) {
+    std::shared_ptr<ap::ARINC664DisplayDriver> driver;
+    ap::CockpitDisplayRenderer* renderer = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(display_output_mutex_);
+        driver = display_output_driver_;
+        renderer = display_renderer_;
+    }
+
+    if (renderer && renderer->isRunning()) {
+        if (active) {
+            ap::WarningDisplay warning{};
+            warning.message = message;
+            warning.severity = 2;
+            warning.color = 0xFFFFA500;
+            warning.flashing = false;
+            warning.aural_active = false;
+            warning.activation_time = std::chrono::steady_clock::now();
+            warning.requires_acknowledgment = true;
+            warning.acknowledged = false;
+            renderer->displayWarning(warning);
+        } else {
+            renderer->clearWarning(message);
+        }
+    }
+
+    if (driver && driver->isRunning()) {
+        driver->transmitWarningAlert(
+            SENSOR_FAILURE_ALERT_TYPE, 2, message, active);
+    }
+}
+
+void CockpitDisplayCoordinator::removeAlertByMessage(
+    const std::string& message) {
+    std::lock_guard<std::mutex> lock(alerts_mutex_);
+    active_alerts_.erase(
+        std::remove_if(active_alerts_.begin(), active_alerts_.end(),
+            [&message](const DisplayAlert& alert) {
+                return alert.message == message;
+            }),
+        active_alerts_.end());
+}
+
+void CockpitDisplayCoordinator::replayActiveSensorFailureAnnunciations() {
+    std::vector<std::string> messages;
+    {
+        std::lock_guard<std::mutex> lock(sensor_failure_mutex_);
+        messages.reserve(active_sensor_failure_annunciations_.size());
+        for (const auto& failure : active_sensor_failure_annunciations_) {
+            messages.push_back(failure.second.message);
+        }
+    }
+
+    for (const auto& message : messages) {
+        publishSensorFailureAnnunciation(message, true);
     }
 }
 

@@ -600,7 +600,8 @@ public:
      */
     StatusCode transmitWarningAlert(uint8_t alert_type,
                                     uint8_t severity,
-                                    const std::string& message);
+                                    const std::string& message,
+                                    bool active = true);
 
     /**
      * @brief Send heartbeat to displays
