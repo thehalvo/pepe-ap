@@ -1267,7 +1267,7 @@ StatusCode SensorInterface::update() {
     // Validate total pipeline latency per DO-178C Section 3.2 (≤ 50ms)
     VALIDATE_SENSOR_LATENCY("SensorInterface", totalLatencyMs);
 
-    rate_compliant = validate40HzProcessingRate(totalLatencyMs);
+    rate_compliant = validate40HzProcessingRate(update_start_time);
     if (!rate_compliant) {
         std::cerr << "CRITICAL: 40Hz processing rate requirement violated" << std::endl;
         sensor_fault_status_ |= FAULT_UPDATE_RATE;
@@ -1834,7 +1834,7 @@ StatusCode SensorInterface::processExternalSensorData(
     measurement.meets_requirement = total_latency_ms <= MAX_PIPELINE_LATENCY_MS;
 
     const bool latency_compliant = verifyPipelineLatency(measurement);
-    const bool rate_compliant = validate40HzProcessingRate(total_latency_ms);
+    const bool rate_compliant = validate40HzProcessingRate(update_start_time);
     double current_rate_hz = 0.0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -2586,6 +2586,7 @@ void SensorInterface::updatePerformanceMetrics(double latency_ms, double rate_hz
     performance_metrics_.total_updates++;
     performance_metrics_.current_update_rate_hz = rate_hz;
     performance_metrics_.fault_detection_latency_ms = fault_detection_latency_ms;
+    performance_metrics_.rate_violations = rate_monitor_.rate_violations;
     
     // Update latency metrics
     latency_history_.push_back(latency_ms);
@@ -3035,11 +3036,29 @@ bool SensorInterface::enforce200msFaultDetectionTiming() const {
     return true;
 }
 
-bool SensorInterface::validate40HzProcessingRate(double processing_time_ms) {
+bool SensorInterface::validate40HzProcessingRate(
+    std::chrono::steady_clock::time_point update_time) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    double period_ms = std::max(processing_time_ms, 0.001);
-    double current_rate = 1000.0 / period_ms;
+    if (rate_monitor_.last_update_time == std::chrono::steady_clock::time_point{}) {
+        rate_monitor_.last_update_time = update_time;
+        rate_monitor_.total_updates++;
+        return true;
+    }
+
+    const double period_ms = std::chrono::duration<double, std::milli>(
+        update_time - rate_monitor_.last_update_time).count();
+    if (period_ms <= 0.0) {
+        rate_monitor_.consecutive_violations++;
+        rate_monitor_.rate_violations++;
+        rate_monitor_.rate_compliant =
+            rate_monitor_.consecutive_violations < MAX_CONSECUTIVE_RATE_VIOLATIONS;
+        std::cerr << "40Hz RATE VIOLATION: Nonpositive sensor update interval="
+                  << period_ms << "ms" << std::endl;
+        return false;
+    }
+
+    const double current_rate = 1000.0 / period_ms;
     rate_monitor_.current_rate_hz = current_rate;
     
     // Update period history
@@ -3080,10 +3099,10 @@ bool SensorInterface::validate40HzProcessingRate(double processing_time_ms) {
                   << rate_monitor_.consecutive_violations << " consecutive violations)" << std::endl;
     }
     
-    rate_monitor_.last_update_time = std::chrono::steady_clock::now();
+    rate_monitor_.last_update_time = update_time;
     rate_monitor_.total_updates++;
     
-    return current_compliant;
+    return rate_monitor_.rate_compliant;
 }
 
 bool SensorInterface::verifyPipelineLatency(const PipelineLatencyMonitor::LatencyMeasurement& measurement) {

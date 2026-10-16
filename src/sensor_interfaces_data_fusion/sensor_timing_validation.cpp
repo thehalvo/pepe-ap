@@ -163,30 +163,61 @@ StatusCode SensorTimingValidation::recordMeasurement(const SensorTimingMeasureme
         return StatusCode::ERROR_NOT_FOUND;
     }
 
+    SensorTimingMeasurement recorded_measurement = measurement;
+    if (recorded_measurement.read_start_time !=
+        std::chrono::steady_clock::time_point{}) {
+        const auto previous_update_time = it->second.last_update_time;
+        if (previous_update_time != std::chrono::steady_clock::time_point{}) {
+            recorded_measurement.update_period_ms =
+                std::chrono::duration<double, std::milli>(
+                    recorded_measurement.read_start_time - previous_update_time).count();
+            recorded_measurement.instantaneous_rate_hz =
+                recorded_measurement.update_period_ms > 0.0
+                    ? 1000.0 / recorded_measurement.update_period_ms
+                    : 0.0;
+        } else {
+            // The first sample establishes the cadence baseline, so no interval
+            // is available yet. Use the nominal rate for startup statistics.
+            recorded_measurement.update_period_ms = NOMINAL_PERIOD_MS;
+            recorded_measurement.instantaneous_rate_hz = NOMINAL_SENSOR_UPDATE_RATE_HZ;
+        }
+
+        recorded_measurement.rate_compliant =
+            recorded_measurement.instantaneous_rate_hz >= MIN_SENSOR_UPDATE_RATE_HZ;
+        recorded_measurement.pipeline_latency_compliant =
+            recorded_measurement.total_pipeline_latency_ms <= MAX_PIPELINE_LATENCY_MS;
+        recorded_measurement.loop_delay_compliant =
+            recorded_measurement.loop_delay_ms <= MAX_LOOP_DELAY_MS;
+        recorded_measurement.overall_compliant =
+            recorded_measurement.rate_compliant &&
+            recorded_measurement.pipeline_latency_compliant &&
+            recorded_measurement.loop_delay_compliant;
+    }
+
     // Update statistics
-    updateStatistics(measurement.sensor_id, measurement);
+    updateStatistics(recorded_measurement.sensor_id, recorded_measurement);
 
     // Check for violations
-    checkViolations(measurement.sensor_id, measurement);
+    checkViolations(recorded_measurement.sensor_id, recorded_measurement);
 
     // Record performance metrics
-    AP_RECORD_METRIC(MetricType::THROUGHPUT, measurement.instantaneous_rate_hz,
-                     MetricUnit::HERTZ, "SensorTiming", measurement.sensor_id);
-    AP_RECORD_METRIC(MetricType::LATENCY, measurement.total_pipeline_latency_ms,
-                     MetricUnit::MILLISECONDS, "SensorPipeline", measurement.sensor_id);
-    AP_RECORD_METRIC(MetricType::LATENCY, measurement.loop_delay_ms,
-                     MetricUnit::MILLISECONDS, "SensorLoopDelay", measurement.sensor_id);
+    AP_RECORD_METRIC(MetricType::THROUGHPUT, recorded_measurement.instantaneous_rate_hz,
+                     MetricUnit::HERTZ, "SensorTiming", recorded_measurement.sensor_id);
+    AP_RECORD_METRIC(MetricType::LATENCY, recorded_measurement.total_pipeline_latency_ms,
+                     MetricUnit::MILLISECONDS, "SensorPipeline", recorded_measurement.sensor_id);
+    AP_RECORD_METRIC(MetricType::LATENCY, recorded_measurement.loop_delay_ms,
+                     MetricUnit::MILLISECONDS, "SensorLoopDelay", recorded_measurement.sensor_id);
 
     // Report to main timing validator
     TimingValidation::TimingMeasurement timing_measure{
-        measurement.read_start_time,
-        measurement.processing_end_time,
-        measurement.total_pipeline_latency_ms,
+        recorded_measurement.read_start_time,
+        recorded_measurement.processing_end_time,
+        recorded_measurement.total_pipeline_latency_ms,
         "SensorInterface",
-        measurement.sensor_id,
-        measurement.overall_compliant,
-        measurement.overall_compliant ? "" : "Timing violation",
-        static_cast<size_t>(measurement.sequence_number)
+        recorded_measurement.sensor_id,
+        recorded_measurement.overall_compliant,
+        recorded_measurement.overall_compliant ? "" : "Timing violation",
+        static_cast<size_t>(recorded_measurement.sequence_number)
     };
     main_timing_validator_.recordTiming(timing_measure);
 
@@ -205,28 +236,35 @@ bool SensorTimingValidation::validateUpdateRate(const std::string& sensor_id,
 
     auto& stats = it->second;
 
-    if (stats.last_update_time != std::chrono::steady_clock::time_point{}) {
-        auto period = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
-            current_time - stats.last_update_time).count();
-
-        double rate_hz = 1000.0 / period;
-
-        // Check against minimum rate requirement
-        bool rate_compliant = rate_hz >= MIN_SENSOR_UPDATE_RATE_HZ;
-
-        if (!rate_compliant) {
-            AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
-                          std::string("Sensor ") + sensor_id + " update rate " + std::to_string(rate_hz) + " Hz below minimum " + std::to_string(MIN_SENSOR_UPDATE_RATE_HZ) + " Hz");
-
-            // Validate with main timing validator
-            main_timing_validator_.validateTiming("SensorInterface", sensor_id, period);
-        }
-
-        return rate_compliant;
+    if (stats.last_update_time == std::chrono::steady_clock::time_point{}) {
+        stats.last_update_time = current_time;
+        return true;
     }
 
+    const double period_ms = std::chrono::duration<double, std::milli>(
+        current_time - stats.last_update_time).count();
+    if (period_ms <= 0.0) {
+        AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
+                       std::string("Sensor ") + sensor_id +
+                       " update timestamp is not later than the previous update");
+        return false;
+    }
+
+    // Advance the baseline for every valid sample, including samples that are
+    // too slow, so each check measures one actual update interval.
     stats.last_update_time = current_time;
-    return true;  // First update always passes
+    const double rate_hz = 1000.0 / period_ms;
+    const bool rate_compliant = rate_hz >= MIN_SENSOR_UPDATE_RATE_HZ;
+
+    if (!rate_compliant) {
+        AP_LOG_WARNING(Subsystem::SENSOR_INTERFACE,
+                       std::string("Sensor ") + sensor_id + " update rate " +
+                       std::to_string(rate_hz) + " Hz below minimum " +
+                       std::to_string(MIN_SENSOR_UPDATE_RATE_HZ) + " Hz");
+        main_timing_validator_.validateTiming("SensorInterface", sensor_id, period_ms);
+    }
+
+    return rate_compliant;
 }
 
 // Validate pipeline latency
@@ -713,7 +751,11 @@ void SensorTimingValidation::updateStatistics(const std::string& sensor_id,
     stats.current_rate_hz = measurement.instantaneous_rate_hz;
     stats.current_pipeline_latency_ms = measurement.total_pipeline_latency_ms;
     stats.current_loop_delay_ms = measurement.loop_delay_ms;
-    stats.last_update_time = measurement.loop_end_time;
+    if (measurement.read_start_time != std::chrono::steady_clock::time_point{} &&
+        (stats.last_update_time == std::chrono::steady_clock::time_point{} ||
+         measurement.read_start_time > stats.last_update_time)) {
+        stats.last_update_time = measurement.read_start_time;
+    }
 
     // Update rate statistics
     if (measurement.instantaneous_rate_hz < stats.min_rate_hz) {
@@ -974,31 +1016,10 @@ void SensorTimingValidation::RealTimeSensorMonitor::recordLoopEnd() {
     measurement.loop_delay_ms = duration_cast<duration<double, std::milli>>(
         loop_end_ - read_start_).count();
 
-    // Calculate update rate
-    auto& stats = validator_->sensor_stats_[sensor_id_];
-    if (stats.last_update_time != steady_clock::time_point{}) {
-        measurement.update_period_ms = duration_cast<duration<double, std::milli>>(
-            read_start_ - stats.last_update_time).count();
-        measurement.instantaneous_rate_hz = 1000.0 / measurement.update_period_ms;
-    } else {
-        measurement.update_period_ms = NOMINAL_PERIOD_MS;
-        measurement.instantaneous_rate_hz = NOMINAL_SENSOR_UPDATE_RATE_HZ;
-    }
-
-    // Check compliance
-    measurement.rate_compliant = measurement.instantaneous_rate_hz >=
-                               MIN_SENSOR_UPDATE_RATE_HZ;
-    measurement.pipeline_latency_compliant = measurement.total_pipeline_latency_ms <=
-                                           MAX_PIPELINE_LATENCY_MS;
-    measurement.loop_delay_compliant = measurement.loop_delay_ms <= MAX_LOOP_DELAY_MS;
-    measurement.overall_compliant = measurement.rate_compliant &&
-                                   measurement.pipeline_latency_compliant &&
-                                   measurement.loop_delay_compliant;
-
-    measurement.consecutive_violations = stats.consecutive_violations;
-    if (!measurement.overall_compliant) {
-        measurement.consecutive_violations++;
-    }
+    // The validator derives rate from consecutive read start timestamps.
+    // This scope measures processing duration and pipeline latency only.
+    measurement.update_period_ms = 0.0;
+    measurement.instantaneous_rate_hz = 0.0;
 
     // Record the measurement
     validator_->recordMeasurement(measurement);

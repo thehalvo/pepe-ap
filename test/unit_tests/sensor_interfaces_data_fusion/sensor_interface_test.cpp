@@ -1,4 +1,5 @@
 #include "sensor_interface.h"
+#include "sensor_timing_validation.h"
 #include "data_fusion.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
@@ -661,11 +662,13 @@ TEST_F(SensorInterfaceTest, Formal40HzRateValidation) {
     
     const int num_updates = 50;
     std::vector<double> update_periods;
-    auto previous_time = std::chrono::steady_clock::now();
+    auto next_update_time = std::chrono::steady_clock::now();
+    auto previous_time = next_update_time;
     
     for (int i = 0; i < num_updates; ++i) {
-        // Simulate normal timing between updates
-        std::this_thread::sleep_for(std::chrono::milliseconds(20)); // 50Hz simulation
+        // Schedule update starts at a 50Hz cadence independently of execution time.
+        next_update_time += std::chrono::milliseconds(20);
+        std::this_thread::sleep_until(next_update_time);
         
         auto start_time = std::chrono::steady_clock::now();
         EXPECT_EQ(sensor_interface->update(), StatusCode::OK);
@@ -696,6 +699,83 @@ TEST_F(SensorInterfaceTest, Formal40HzRateValidation) {
     EXPECT_TRUE(report.rate_compliant) << "Formal rate compliance validation failed";
     EXPECT_GE(report.min_achieved_rate_hz, 40.0) << "Minimum achieved rate below requirement";
     EXPECT_EQ(report.total_rate_violations, 0) << "Rate violations detected: " << report.total_rate_violations;
+}
+
+TEST_F(SensorInterfaceTest, RateValidationUsesUpdateCadence) {
+    for (int i = 0; i < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+        const auto update_start = std::chrono::steady_clock::now();
+        sensor_interface->update();
+        const auto processing_time = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - update_start).count();
+        EXPECT_LT(processing_time, 25.0);
+    }
+
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_LT(metrics.current_update_rate_hz, SensorInterface::MIN_UPDATE_RATE_HZ);
+    EXPECT_GE(metrics.rate_monitor.rate_violations, 3);
+    EXPECT_FALSE(metrics.timing_compliance);
+}
+
+TEST_F(SensorInterfaceTest, SingleLateUpdateDoesNotTripCadenceFault) {
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(26));
+
+    EXPECT_EQ(sensor_interface->update(), StatusCode::OK);
+
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_EQ(metrics.rate_monitor.rate_violations, 1);
+    EXPECT_TRUE(metrics.rate_monitor.rate_compliant);
+    EXPECT_TRUE(metrics.timing_compliance);
+}
+
+TEST_F(SensorInterfaceTest, SensorTimingMonitorUsesReadStartCadence) {
+    auto& validator = SensorTimingValidation::getInstance();
+    const std::string sensor_id = "sensor_timing_cadence_test";
+    ASSERT_EQ(validator.registerSensor(sensor_id, "test"), StatusCode::OK);
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto record_sample = [&](std::chrono::steady_clock::time_point read_start) {
+        SensorTimingValidation::SensorTimingMeasurement measurement{};
+        measurement.sensor_id = sensor_id;
+        measurement.read_start_time = read_start;
+        measurement.validation_start_time = read_start + std::chrono::microseconds(200);
+        measurement.processing_end_time = read_start + std::chrono::milliseconds(1);
+        measurement.loop_end_time = read_start + std::chrono::milliseconds(2);
+        measurement.sensor_read_time_ms = 0.2;
+        measurement.validation_time_ms = 0.8;
+        measurement.processing_time_ms = 1.0;
+        measurement.total_pipeline_latency_ms = 1.0;
+        measurement.loop_delay_ms = 2.0;
+        return validator.recordMeasurement(measurement);
+    };
+
+    ASSERT_EQ(record_sample(start), StatusCode::OK);
+    ASSERT_EQ(record_sample(start + std::chrono::milliseconds(30)), StatusCode::OK);
+
+    const auto stats = validator.getSensorStatistics(sensor_id);
+    ASSERT_FALSE(stats.recent_measurements.empty());
+    EXPECT_LT(stats.recent_measurements.back().processing_time_ms, 25.0);
+    EXPECT_NEAR(stats.recent_measurements.back().update_period_ms, 30.0, 0.001);
+    EXPECT_LT(stats.current_rate_hz, SensorTimingValidation::MIN_SENSOR_UPDATE_RATE_HZ);
+    EXPECT_EQ(stats.rate_violations, 1);
+}
+
+TEST_F(SensorInterfaceTest, DirectRateValidationAdvancesItsTimestamp) {
+    auto& validator = SensorTimingValidation::getInstance();
+    const std::string sensor_id = "sensor_direct_cadence_test";
+    ASSERT_EQ(validator.registerSensor(sensor_id, "test"), StatusCode::OK);
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(validator.validateUpdateRate(sensor_id, start));
+    EXPECT_FALSE(validator.validateUpdateRate(
+        sensor_id, start + std::chrono::milliseconds(30)));
+    EXPECT_TRUE(validator.validateUpdateRate(
+        sensor_id, start + std::chrono::milliseconds(50)));
+    EXPECT_FALSE(validator.validateUpdateRate(
+        sensor_id, start + std::chrono::milliseconds(50)));
+    EXPECT_TRUE(validator.validateUpdateRate(
+        sensor_id, start + std::chrono::milliseconds(70)));
 }
 
 // Test end-to-end pipeline latency verification per DO-178C Section 3.2  

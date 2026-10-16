@@ -573,8 +573,8 @@ public:
         ProcessingRateMonitor() : current_rate_hz(0.0), min_rate_hz(std::numeric_limits<double>::max()),
                                  avg_rate_hz(0.0), consecutive_violations(0), rate_compliant(true),
                                  total_updates(0), rate_violations(0) {
-            last_update_time = std::chrono::steady_clock::now();
-            monitoring_start_time = last_update_time;
+            last_update_time = std::chrono::steady_clock::time_point{};
+            monitoring_start_time = std::chrono::steady_clock::now();
             recent_periods_ms.reserve(100); // Reserve space for recent periods
         }
     };
@@ -950,11 +950,11 @@ private:
     void updatePerformanceMetrics(double latency_ms, double rate_hz, double fault_detection_latency_ms);
     
     /**
-     * @brief Validate 40Hz minimum processing rate with real-time monitoring
-     * @param current_time Current timestamp for rate calculation
-     * @return true if rate requirement is met
+     * @brief Validate the observed interval between sensor interface updates
+     * @param update_time Timestamp captured when the current update began
+     * @return true unless the observed cadence has three consecutive violations
      */
-    bool validate40HzProcessingRate(double processing_time_ms);
+    bool validate40HzProcessingRate(std::chrono::steady_clock::time_point update_time);
     
     /**
      * @brief Perform end-to-end pipeline latency verification

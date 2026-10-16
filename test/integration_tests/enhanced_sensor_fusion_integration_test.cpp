@@ -35,6 +35,16 @@ namespace test {
 
 class EnhancedSensorFusionIntegrationTest : public ::testing::Test {
 protected:
+    void waitForNextUpdate() {
+        constexpr auto update_period = std::chrono::milliseconds(20);
+        if (next_update_time_ == std::chrono::steady_clock::time_point{}) {
+            next_update_time_ = std::chrono::steady_clock::now();
+        } else {
+            next_update_time_ += update_period;
+        }
+        std::this_thread::sleep_until(next_update_time_);
+    }
+
     void SetUp() override {
         // Create sensor interface
         sensor_interface_ = std::make_unique<SensorInterface>();
@@ -126,6 +136,7 @@ protected:
     std::unique_ptr<DataFusionManager> fusion_manager_;
     KalmanFilter* dynamic_filter_;  // Reference to filter with dynamic adjustment enabled
     std::default_random_engine random_engine_;
+    std::chrono::steady_clock::time_point next_update_time_{};
 };
 
 /**
@@ -154,6 +165,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RealisticFlightScenario) {
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
         // Measure update timing
+        waitForNextUpdate();
         auto start_time = std::chrono::steady_clock::now();
         
         // Update sensor interface
@@ -179,8 +191,6 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RealisticFlightScenario) {
             fused_states.push_back(fusion_manager_->getFusedState());
         }
         
-        // Simulate real-time operation
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     // Analyze timing performance
@@ -244,13 +254,13 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
         double time_sec = i * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
+        waitForNextUpdate();
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         SensorData processed_data = sensor_interface_->getSensorData();
         
         StatusCode result = fusion_manager_->update(processed_data);
         ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     // Verify normal operation
@@ -267,6 +277,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
         sensor_data.state.airspeed = 600.0; // Out of range
         sensor_data.state.attitude.pitch = 95.0; // Out of range
         
+        waitForNextUpdate();
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         SensorData processed_data = sensor_interface_->getSensorData();
         
@@ -274,7 +285,6 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
         StatusCode result = fusion_manager_->update(processed_data);
         // May fail during fault injection, but should not crash
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     // Phase 3: Recovery
@@ -282,13 +292,13 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
         double time_sec = (NUM_NORMAL_UPDATES + NUM_FAULT_UPDATES + i) * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
+        waitForNextUpdate();
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         SensorData processed_data = sensor_interface_->getSensorData();
         
         StatusCode result = fusion_manager_->update(processed_data);
         ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     // Verify recovery
@@ -316,6 +326,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RedundancyCrossValidation) {
         double time_sec = i * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
+        waitForNextUpdate();
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         SensorData processed_data = sensor_interface_->getSensorData();
         
@@ -332,7 +343,6 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RedundancyCrossValidation) {
             EXPECT_LT(cross_val.max_velocity_disagreement, 20.0);
         }
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     // Verify final state
@@ -366,11 +376,11 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
         double time_sec = i * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
+        waitForNextUpdate();
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
         ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     // Test phase - steady flight conditions
@@ -391,6 +401,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
         sensor_data.state.airspeed += small_noise(random_engine_);
         sensor_data.state.altitude += small_noise(random_engine_);
         
+        waitForNextUpdate();
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
         ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
@@ -411,7 +422,6 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
             attitude_errors.push_back(attitude_error);
         }
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     // Analyze accuracy
@@ -463,6 +473,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         sensor_data.state.ny += 0.03 * cos(i * 0.1);
         sensor_data.state.nz = 1.0 + 0.02 * sin(i * 0.2);
         
+        waitForNextUpdate();
         auto start_time = std::chrono::steady_clock::now();
         
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
@@ -476,7 +487,6 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         // Record dynamic adjustment metrics
         adjustment_history.push_back(dynamic_filter_->getDynamicAdjustmentMetrics());
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     auto calm_metrics = dynamic_filter_->getDynamicAdjustmentMetrics();
@@ -493,6 +503,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         sensor_data.state.ny += 0.25 * cos(i * 0.5) + 0.15 * sin(i * 0.6);
         sensor_data.state.nz = 1.0 + 0.3 * sin(i * 0.7);
         
+        waitForNextUpdate();
         auto start_time = std::chrono::steady_clock::now();
         
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
@@ -505,7 +516,6 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         
         adjustment_history.push_back(dynamic_filter_->getDynamicAdjustmentMetrics());
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     auto turbulent_metrics = dynamic_filter_->getDynamicAdjustmentMetrics();
@@ -521,6 +531,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         sensor_data.state.airspeed = 200.0 - (i - 200) * 0.5;    // Slowing
         sensor_data.state.velocity_z = -300.0;                   // Descent rate
         
+        waitForNextUpdate();
         auto start_time = std::chrono::steady_clock::now();
         
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
@@ -533,7 +544,6 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         
         adjustment_history.push_back(dynamic_filter_->getDynamicAdjustmentMetrics());
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     auto approach_metrics = dynamic_filter_->getDynamicAdjustmentMetrics();
