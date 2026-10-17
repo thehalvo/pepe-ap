@@ -1543,7 +1543,11 @@ StatusCode SensorInterface::processExternalSensorData(
         }
 
         const auto result = validation_manager_->validateSensorData(
-            sensor_id, sensor_type, field_data, normalized_data.timestamp);
+            sensor_id,
+            sensor_type,
+            field_data,
+            normalized_data.timestamp,
+            normalized_data.fault_occurrence_time);
         return result.is_valid;
     };
 
@@ -1585,16 +1589,22 @@ StatusCode SensorInterface::processExternalSensorData(
     SensorData aoa_primary = make_aoa_data(normalized_data);
     SensorData rates_primary = make_rates_data(normalized_data);
 
-    airspeed_primary.airspeed_valid = airspeed_in_range &&
+    const bool airspeed_validation_valid = normalized_data.airspeed_valid &&
         validate_external_field("airspeed_primary", "airspeed", airspeed_primary);
-    altitude_primary.altitude_valid = altitude_in_range &&
+    const bool altitude_validation_valid = normalized_data.altitude_valid &&
         validate_external_field("altitude_primary", "altitude", altitude_primary);
-    attitude_primary.attitude_valid = attitude_in_range &&
+    const bool attitude_validation_valid = normalized_data.attitude_valid &&
         validate_external_field("attitude_primary", "attitude", attitude_primary);
-    aoa_primary.aoa_valid = aoa_in_range &&
+    const bool aoa_validation_valid = normalized_data.aoa_valid &&
         validate_external_field("aoa_primary", "aoa", aoa_primary);
-    rates_primary.rates_valid = rates_in_range &&
+    const bool rates_validation_valid = normalized_data.rates_valid &&
         validate_external_field("rates_primary", "rates", rates_primary);
+
+    airspeed_primary.airspeed_valid = airspeed_in_range && airspeed_validation_valid;
+    altitude_primary.altitude_valid = altitude_in_range && altitude_validation_valid;
+    attitude_primary.attitude_valid = attitude_in_range && attitude_validation_valid;
+    aoa_primary.aoa_valid = aoa_in_range && aoa_validation_valid;
+    rates_primary.rates_valid = rates_in_range && rates_validation_valid;
 
     SensorData processed_data = normalized_data;
     bool fallback_used = false;

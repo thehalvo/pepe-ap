@@ -4,11 +4,26 @@
 #include <chrono>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <iostream>
 #include <unordered_set>
 #include <utility>
 
 namespace pilot_interfaces {
+
+namespace {
+
+struct ScopeExit {
+    std::function<void()> action;
+
+    ~ScopeExit() {
+        if (action) {
+            action();
+        }
+    }
+};
+
+}
 
 CockpitDisplayCoordinator::CockpitDisplayCoordinator() 
     : mcp_(std::make_unique<ModeControlPanel>()),
@@ -24,6 +39,11 @@ CockpitDisplayCoordinator::CockpitDisplayCoordinator()
 }
 
 CockpitDisplayCoordinator::~CockpitDisplayCoordinator() {
+    if (sensor_interface_) {
+        sensor_interface_->getValidationManager().setCrewAlertDispatcher({});
+    }
+    stopSensorFaultDispatch();
+
     if (afd_ && annunciation_callback_id_ > 0) {
         afd_->getAnnunciationManager().unregisterDisplayUpdateCallback(
             annunciation_callback_id_);
@@ -51,11 +71,44 @@ void CockpitDisplayCoordinator::initialize(
         annunciation_callback_id_ = 0;
     }
 
+    if (sensor_interface_ && sensor_interface_ != sensors) {
+        sensor_interface_->getValidationManager().setCrewAlertDispatcher({});
+    }
+
     afd_ = afd;
     sensor_interface_ = sensors;
     sensor_failure_monitor_start_ = std::chrono::steady_clock::now();
     warning_system_ = warning_system;
     aural_system_ = nullptr;
+
+    if (sensor_interface_) {
+        sensor_interface_->getValidationManager().setCrewAlertDispatcher(
+            [this](const ap::SensorValidationManager::FaultTimingRecord& fault)
+                -> std::optional<std::chrono::steady_clock::time_point> {
+                if (!beginSensorFaultDispatch()) {
+                    return std::nullopt;
+                }
+                const ScopeExit dispatch_guard{
+                    [this] { endSensorFaultDispatch(); }};
+
+                std::string sensor_label = fault.sensor_id;
+                std::transform(sensor_label.begin(), sensor_label.end(),
+                               sensor_label.begin(), [](unsigned char character) {
+                    if (character == '_') {
+                        return ' ';
+                    }
+                    return static_cast<char>(std::toupper(character));
+                });
+                const std::string message = "SENSOR FAULT: " + sensor_label;
+                addAlert(message, DisplayPriority::CAUTION, true);
+                queueAuralAlert("SENSOR FAULT", 0.8f, false);
+
+                if (!publishSensorFailureAnnunciation(message, true)) {
+                    return std::nullopt;
+                }
+                return std::chrono::steady_clock::now();
+            });
+    }
 
     // Initialize MCP
     if (afd) {
@@ -106,6 +159,33 @@ void CockpitDisplayCoordinator::initialize(
         aural_system_ = afd->getAuralAlertSystem();
     }
 
+}
+
+bool CockpitDisplayCoordinator::beginSensorFaultDispatch() {
+    std::lock_guard<std::mutex> lock(sensor_fault_dispatch_mutex_);
+    if (!sensor_fault_dispatch_active_) {
+        return false;
+    }
+    ++active_sensor_fault_dispatches_;
+    return true;
+}
+
+void CockpitDisplayCoordinator::endSensorFaultDispatch() {
+    std::lock_guard<std::mutex> lock(sensor_fault_dispatch_mutex_);
+    if (active_sensor_fault_dispatches_ > 0) {
+        --active_sensor_fault_dispatches_;
+    }
+    if (active_sensor_fault_dispatches_ == 0) {
+        sensor_fault_dispatch_cv_.notify_all();
+    }
+}
+
+void CockpitDisplayCoordinator::stopSensorFaultDispatch() {
+    std::unique_lock<std::mutex> lock(sensor_fault_dispatch_mutex_);
+    sensor_fault_dispatch_active_ = false;
+    sensor_fault_dispatch_cv_.wait(lock, [this] {
+        return active_sensor_fault_dispatches_ == 0;
+    });
 }
 
 bool CockpitDisplayCoordinator::connectMCPInputDriver(
@@ -536,7 +616,7 @@ void CockpitDisplayCoordinator::updateSensorFailureAnnunciations() {
     }
 }
 
-void CockpitDisplayCoordinator::publishSensorFailureAnnunciation(
+bool CockpitDisplayCoordinator::publishSensorFailureAnnunciation(
     const std::string& message,
     bool active) {
     std::shared_ptr<ap::ARINC664DisplayDriver> driver;
@@ -547,6 +627,7 @@ void CockpitDisplayCoordinator::publishSensorFailureAnnunciation(
         renderer = display_renderer_;
     }
 
+    bool delivered = false;
     if (renderer && renderer->isRunning()) {
         if (active) {
             ap::WarningDisplay warning{};
@@ -558,16 +639,21 @@ void CockpitDisplayCoordinator::publishSensorFailureAnnunciation(
             warning.activation_time = std::chrono::steady_clock::now();
             warning.requires_acknowledgment = true;
             warning.acknowledged = false;
-            renderer->displayWarning(warning);
+            const ap::StatusCode result = renderer->displayWarning(warning);
+            delivered = result == ap::StatusCode::SUCCESS ||
+                        result == ap::StatusCode::OK;
         } else {
             renderer->clearWarning(message);
         }
     }
 
     if (driver && driver->isRunning()) {
-        driver->transmitWarningAlert(
+        const ap::StatusCode result = driver->transmitWarningAlert(
             SENSOR_FAILURE_ALERT_TYPE, 2, message, active);
+        delivered = delivered || result == ap::StatusCode::SUCCESS ||
+                    result == ap::StatusCode::OK;
     }
+    return delivered;
 }
 
 void CockpitDisplayCoordinator::removeAlertByMessage(

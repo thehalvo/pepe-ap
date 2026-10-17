@@ -8,6 +8,8 @@
 #include "warning_system.h"
 #include "external_warning_interface.h"
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <memory>
 #include <vector>
 #include <mutex>
@@ -181,10 +183,13 @@ private:
     void processFEPAlerts();
     void processTCASAlerts();
     void updateSensorFailureAnnunciations();
-    void publishSensorFailureAnnunciation(const std::string& message,
-                                          bool active);
+    bool publishSensorFailureAnnunciation(const std::string& message,
+                                           bool active);
     void removeAlertByMessage(const std::string& message);
     void replayActiveSensorFailureAnnunciations();
+    bool beginSensorFaultDispatch();
+    void endSensorFaultDispatch();
+    void stopSensorFaultDispatch();
 
     struct SensorFailureAnnunciation {
         std::string message;
@@ -194,6 +199,10 @@ private:
         active_sensor_failure_annunciations_;
     mutable std::mutex sensor_failure_mutex_;
     std::chrono::steady_clock::time_point sensor_failure_monitor_start_{};
+    std::mutex sensor_fault_dispatch_mutex_;
+    std::condition_variable sensor_fault_dispatch_cv_;
+    std::size_t active_sensor_fault_dispatches_{0};
+    bool sensor_fault_dispatch_active_{true};
     
     // Aural priority management
     struct AuralPriority {

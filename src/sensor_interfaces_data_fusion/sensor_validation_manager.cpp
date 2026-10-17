@@ -25,12 +25,13 @@ SensorValidationManager::SensorValidationManager()
     compliance_stats_.compliance_percentage = 100.0;
     compliance_stats_.max_detection_time_ms = 0.0;
     compliance_stats_.avg_detection_time_ms = 0.0;
+    compliance_stats_.violations_by_sensor.clear();
 }
 
 StatusCode SensorValidationManager::initialize(std::shared_ptr<SensorReasonablenessBounds> reasonableness_bounds) {
     AP_REQUIREMENT_TRACE("SENSORS-3.1", "200ms sensor flagging requirement for invalid/spurious data");
     
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     
     if (!reasonableness_bounds) {
         AP_LOG_ERROR(Subsystem::SENSOR_FUSION, "Invalid reasonableness bounds provided");
@@ -44,6 +45,8 @@ StatusCode SensorValidationManager::initialize(std::shared_ptr<SensorReasonablen
     validation_states_.clear();
     previous_readings_.clear();
     sensor_statistics_.clear();
+    fault_timing_history_.clear();
+    next_fault_event_id_ = 1;
     
     // Reset metrics
     real_time_metrics_.active_validations = 0;
@@ -51,13 +54,19 @@ StatusCode SensorValidationManager::initialize(std::shared_ptr<SensorReasonablen
     real_time_metrics_.current_latency_ms = 0.0;
     real_time_metrics_.max_latency_ms = 0.0;
     real_time_metrics_.is_200ms_compliant = true;
+    compliance_stats_.total_detections = 0;
+    compliance_stats_.detections_within_200ms = 0;
+    compliance_stats_.compliance_percentage = 100.0;
+    compliance_stats_.max_detection_time_ms = 0.0;
+    compliance_stats_.avg_detection_time_ms = 0.0;
+    compliance_stats_.violations_by_sensor.clear();
     
     AP_LOG_INFO(Subsystem::SENSOR_FUSION, "Sensor validation manager initialized with 200ms detection guarantee");
     return StatusCode::OK;
 }
 
 StatusCode SensorValidationManager::configureValidation(const ValidationConfig& config) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     
     if (config.sensor_type.empty()) {
         return StatusCode::ERROR_INVALID_PARAMETER;
@@ -75,10 +84,11 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     const std::string& sensor_id,
     const std::string& sensor_type,
     const SensorData& current_data,
-    std::chrono::steady_clock::time_point timestamp) {
+    std::chrono::steady_clock::time_point timestamp,
+    std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time) {
     
     auto validation_start = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     
     real_time_metrics_.active_validations++;
     
@@ -102,12 +112,6 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
         state.max_detection_time_ms = 0.0;
         state.avg_detection_time_ms = 0.0;
         state.average_confidence = 1.0;
-    }
-    
-    // Track if this is start of a new potential failure
-    auto detection_start = state.failure_detection_start;
-    if (state.is_currently_valid) {
-        detection_start = timestamp;
     }
     
     // Get validation configuration
@@ -195,14 +199,27 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
         }
         result.is_valid = false;
     }
+
+    // Preserve the input sample timestamp when a validation check replaces
+    // the default result with a failure result.
+    result.validation_time = timestamp;
     
-    // Calculate validation latency
+    // Update validation state with timing enforcement
+    const bool was_valid_before_update = state.is_currently_valid;
+    updateValidationState(sensor_id, result, fault_occurrence_time);
+
+    std::optional<FaultTimingRecord> detected_fault;
+    CrewAlertDispatcher alert_dispatcher;
+    if (was_valid_before_update && !state.is_currently_valid && !fault_timing_history_.empty()) {
+        detected_fault = fault_timing_history_.back();
+        alert_dispatcher = crew_alert_dispatcher_;
+    }
+
+    // Include validation state transitions and timing bookkeeping in the
+    // measured processing latency.
     auto validation_end = std::chrono::steady_clock::now();
     auto validation_duration = validation_end - validation_start;
     result.validation_latency_ms = std::chrono::duration<double, std::milli>(validation_duration).count();
-    
-    // Update validation state with timing enforcement
-    updateValidationState(sensor_id, result, detection_start);
     
     // Store current reading for next validation
     previous_readings_[sensor_id] = {current_data, timestamp};
@@ -214,6 +231,30 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
         result.validation_latency_ms
     );
     real_time_metrics_.active_validations--;
+
+    lock.unlock();
+
+    if (detected_fault && alert_dispatcher) {
+        try {
+            const auto presentation_time = alert_dispatcher(*detected_fault);
+            if (presentation_time) {
+                const auto alert_status = recordCrewAlert(detected_fault->event_id, *presentation_time);
+                if (alert_status != StatusCode::OK) {
+                    AP_LOG_WARNING(Subsystem::SENSOR_FUSION,
+                        "Crew alert delivery time was rejected for sensor fault event " +
+                        std::to_string(detected_fault->event_id));
+                }
+            }
+        } catch (const std::exception& error) {
+            AP_LOG_ERROR(Subsystem::SENSOR_FUSION,
+                "Crew alert dispatcher failed for sensor fault event " +
+                std::to_string(detected_fault->event_id) + ": " + error.what());
+        } catch (...) {
+            AP_LOG_ERROR(Subsystem::SENSOR_FUSION,
+                "Crew alert dispatcher failed for sensor fault event " +
+                std::to_string(detected_fault->event_id));
+        }
+    }
     
     return result;
 }
@@ -299,6 +340,12 @@ void SensorValidationManager::clearFault(const std::string& sensor_id) {
         it->second.current_failure = ValidationFailureType::NO_FAILURE;
         it->second.consecutive_failures = 0;
         it->second.last_valid_time = std::chrono::steady_clock::now();
+        it->second.failure_detection_start = {};
+        it->second.failure_flagged_time = {};
+        it->second.crew_alert_time = {};
+        it->second.time_to_flag_ms = 0.0;
+        it->second.occurrence_time_is_estimated = true;
+        it->second.crew_alert_recorded = false;
         
         AP_LOG_INFO(Subsystem::SENSOR_FUSION, "Cleared fault for sensor: " + sensor_id);
     }
@@ -307,6 +354,122 @@ void SensorValidationManager::clearFault(const std::string& sensor_id) {
 SensorValidationManager::ComplianceStatistics SensorValidationManager::get200msComplianceStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return compliance_stats_;
+}
+
+StatusCode SensorValidationManager::recordCrewAlert(
+    uint64_t event_id,
+    std::chrono::steady_clock::time_point alert_time) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto event = std::find_if(
+        fault_timing_history_.begin(),
+        fault_timing_history_.end(),
+        [event_id](const FaultTimingRecord& record) {
+            return record.event_id == event_id;
+        });
+
+    if (event == fault_timing_history_.end()) {
+        return StatusCode::ERROR_NOT_FOUND;
+    }
+
+    if (event->crew_alert_recorded) {
+        return StatusCode::ERROR_ALREADY_EXISTS;
+    }
+
+    if (alert_time > std::chrono::steady_clock::now() ||
+        alert_time < event->detection_time ||
+        alert_time < event->fault_occurrence_time) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    event->crew_alert_time = alert_time;
+    event->fault_to_crew_alert_ms = std::chrono::duration<double, std::milli>(
+        alert_time - event->fault_occurrence_time).count();
+    event->detection_to_crew_alert_ms = std::chrono::duration<double, std::milli>(
+        alert_time - event->detection_time).count();
+    event->crew_alert_recorded = true;
+    event->crew_alert_within_500ms = event->fault_to_crew_alert_ms <= MAX_CREW_ALERT_TIME_MS;
+
+    auto state = std::find_if(
+        validation_states_.begin(),
+        validation_states_.end(),
+        [event_id](const auto& item) {
+            return item.second.fault_event_id == event_id;
+        });
+    if (state != validation_states_.end()) {
+        state->second.crew_alert_time = alert_time;
+        state->second.crew_alert_recorded = true;
+    }
+
+    return StatusCode::OK;
+}
+
+std::vector<SensorValidationManager::FaultTimingRecord>
+SensorValidationManager::getFaultTimingHistory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::vector<FaultTimingRecord>(fault_timing_history_.begin(), fault_timing_history_.end());
+}
+
+SensorValidationManager::FaultTimingStatistics
+SensorValidationManager::getFaultTimingStatistics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    FaultTimingStatistics statistics;
+    double detection_time_sum = 0.0;
+    double alert_time_sum = 0.0;
+    double detection_to_alert_sum = 0.0;
+
+    for (const auto& event : fault_timing_history_) {
+        statistics.detected_faults++;
+        detection_time_sum += event.fault_to_detection_ms;
+        statistics.maximum_fault_to_detection_ms = std::max(
+            statistics.maximum_fault_to_detection_ms,
+            event.fault_to_detection_ms);
+
+        if (event.occurrence_time_is_estimated) {
+            statistics.estimated_occurrence_times++;
+        }
+        if (event.detection_within_200ms) {
+            statistics.detections_within_200ms++;
+        } else {
+            statistics.detection_timing_violations++;
+        }
+
+        if (!event.crew_alert_recorded) {
+            statistics.faults_without_crew_alert++;
+            continue;
+        }
+
+        statistics.crew_alerts_recorded++;
+        alert_time_sum += event.fault_to_crew_alert_ms;
+        detection_to_alert_sum += event.detection_to_crew_alert_ms;
+        if (event.crew_alert_within_500ms) {
+            statistics.crew_alerts_within_500ms++;
+        } else {
+            statistics.crew_alert_timing_violations++;
+        }
+    }
+
+    if (statistics.detected_faults > 0) {
+        statistics.detection_compliance_percentage =
+            100.0 * statistics.detections_within_200ms / statistics.detected_faults;
+        statistics.average_fault_to_detection_ms = detection_time_sum / statistics.detected_faults;
+        statistics.crew_alert_compliance_percentage =
+            100.0 * statistics.crew_alerts_within_500ms / statistics.detected_faults;
+    }
+    if (statistics.crew_alerts_recorded > 0) {
+        statistics.average_fault_to_crew_alert_ms = alert_time_sum / statistics.crew_alerts_recorded;
+        statistics.average_detection_to_crew_alert_ms =
+            detection_to_alert_sum / statistics.crew_alerts_recorded;
+    }
+
+    return statistics;
+}
+
+void SensorValidationManager::setCrewAlertDispatcher(CrewAlertDispatcher dispatcher) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    crew_alert_dispatcher_ = std::move(dispatcher);
 }
 
 void SensorValidationManager::enableRangeChecking(const std::string& sensor_type, bool enable) {
@@ -576,7 +739,7 @@ SensorValidationManager::ValidationResult SensorValidationManager::detectFrozenV
 
 void SensorValidationManager::updateValidationState(const std::string& sensor_id,
                                                    const ValidationResult& result,
-                                                   std::chrono::steady_clock::time_point detection_start) {
+                                                   std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time) {
     auto& state = validation_states_[sensor_id];
     
     state.total_validations++;
@@ -601,11 +764,30 @@ void SensorValidationManager::updateValidationState(const std::string& sensor_id
         state.current_failure = ValidationFailureType::NO_FAILURE;
         state.consecutive_failures = 0;
         state.last_valid_time = result.validation_time;
+        state.failure_detection_start = {};
+        state.failure_flagged_time = {};
+        state.crew_alert_time = {};
+        state.time_to_flag_ms = 0.0;
+        state.occurrence_time_is_estimated = true;
+        state.crew_alert_recorded = false;
         
         AP_LOG_INFO(Subsystem::SENSOR_FUSION, 
                    "Sensor " + sensor_id + " returned to valid state");
         
     } else if (!result.is_valid) {
+        if (state.is_currently_valid && state.consecutive_failures == 0) {
+            const auto detection_time = std::chrono::steady_clock::now();
+            const auto sample_time = result.validation_time <= detection_time
+                ? result.validation_time
+                : detection_time;
+            const auto supplied_occurrence = fault_occurrence_time.value_or(sample_time);
+            const bool supplied_time_is_valid = fault_occurrence_time.has_value() &&
+                supplied_occurrence <= detection_time;
+
+            state.failure_detection_start = supplied_time_is_valid ? supplied_occurrence : sample_time;
+            state.occurrence_time_is_estimated = !supplied_time_is_valid;
+        }
+
         state.consecutive_failures++;
         
         // Get configuration for consecutive failures allowed
@@ -619,16 +801,34 @@ void SensorValidationManager::updateValidationState(const std::string& sensor_id
             // Transition from valid to invalid
             state.is_currently_valid = false;
             state.current_failure = result.failure_type;
-            state.failure_detection_start = detection_start;
-            state.failure_flagged_time = result.validation_time;
+            state.failure_flagged_time = std::chrono::steady_clock::now();
             
             // Calculate time to flag
             auto flag_duration = state.failure_flagged_time - state.failure_detection_start;
             state.time_to_flag_ms = std::chrono::duration<double, std::milli>(flag_duration).count();
+
+            FaultTimingRecord timing_record;
+            timing_record.event_id = next_fault_event_id_++;
+            timing_record.sensor_id = sensor_id;
+            timing_record.failure_type = result.failure_type;
+            timing_record.fault_occurrence_time = state.failure_detection_start;
+            timing_record.detection_time = state.failure_flagged_time;
+            timing_record.fault_to_detection_ms = state.time_to_flag_ms;
+            timing_record.occurrence_time_is_estimated = state.occurrence_time_is_estimated;
+            timing_record.detection_within_200ms =
+                timing_record.fault_to_detection_ms <= MAX_FAULT_DETECTION_TIME_MS;
+            state.fault_event_id = timing_record.event_id;
+            state.crew_alert_recorded = false;
+            state.crew_alert_time = {};
+
+            fault_timing_history_.push_back(timing_record);
+            if (fault_timing_history_.size() > FAULT_TIMING_HISTORY_SIZE) {
+                fault_timing_history_.pop_front();
+            }
             
             // Update 200ms compliance statistics
             compliance_stats_.total_detections++;
-            if (state.time_to_flag_ms <= MAX_FAULT_DETECTION_TIME_MS) {
+            if (timing_record.detection_within_200ms) {
                 compliance_stats_.detections_within_200ms++;
             } else {
                 state.violations_200ms++;
@@ -666,6 +866,10 @@ void SensorValidationManager::updateValidationState(const std::string& sensor_id
         // Reset consecutive failures on valid reading
         state.consecutive_failures = 0;
         state.last_valid_time = result.validation_time;
+        if (state.is_currently_valid) {
+            state.failure_detection_start = {};
+            state.occurrence_time_is_estimated = true;
+        }
     }
     
     // Update state metrics

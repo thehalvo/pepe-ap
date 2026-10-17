@@ -1,4 +1,14 @@
 # Sensor Interfaces & Data Fusion unit tests
+add_executable(sensor_fault_timing_test sensor_fault_timing_test.cpp)
+target_link_libraries(sensor_fault_timing_test PRIVATE
+    gtest
+    gtest_main
+    sensor_fusion
+    autopilot_system
+)
+add_test(NAME sensor_fault_timing_test COMMAND sensor_fault_timing_test)
+set_tests_properties(sensor_fault_timing_test PROPERTIES TIMEOUT 60 LABELS "sensor;fault-timing;sif")
+
 add_executable(sensor_interface_test sensor_interface_test.cpp)
 target_link_libraries(sensor_interface_test PRIVATE
     gtest

@@ -350,6 +350,7 @@ int main(int argc, char** argv) {
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize sensor interface");
         return 1;
     }
+    sensor_interface->enable200msValidation(true);
 
     SensorInterface::CrossSensorValidationConfig sensor_validation_config;
     sensor_validation_config.enableCrossSensorReasonableness = false;

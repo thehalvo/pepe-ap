@@ -11,6 +11,9 @@
 #include <vector>
 #include <deque>
 #include <atomic>
+#include <optional>
+#include <cstdint>
+#include <functional>
 
 namespace ap {
 
@@ -26,6 +29,8 @@ class SensorValidationManager {
 public:
     // Maximum time to flag invalid data per requirement
     static constexpr double MAX_FAULT_DETECTION_TIME_MS = 200.0;
+    static constexpr double MAX_CREW_ALERT_TIME_MS = 500.0;
+    static constexpr size_t FAULT_TIMING_HISTORY_SIZE = 50000;
     
     /**
      * @brief Types of sensor validation failures
@@ -48,34 +53,85 @@ public:
      * @brief Sensor validation result
      */
     struct ValidationResult {
-        bool is_valid;
-        ValidationFailureType failure_type;
-        double confidence_factor;     // 0.0 to 1.0
+        bool is_valid{true};
+        ValidationFailureType failure_type{ValidationFailureType::NO_FAILURE};
+        double confidence_factor{1.0};
         std::string failure_details;
         std::chrono::steady_clock::time_point validation_time;
-        double validation_latency_ms;
+        double validation_latency_ms{0.0};
     };
+
+    /**
+     * @brief Timing evidence for one detected sensor fault
+     *
+     * The occurrence time is the injected fault time when supplied by the
+     * source. Otherwise it is the first invalid sample time and is marked as
+     * estimated. A crew alert is recorded only after the alert publisher
+     * confirms that the alert reached its crew facing output.
+     */
+    struct FaultTimingRecord {
+        uint64_t event_id{0};
+        std::string sensor_id;
+        ValidationFailureType failure_type{ValidationFailureType::NO_FAILURE};
+        std::chrono::steady_clock::time_point fault_occurrence_time{};
+        std::chrono::steady_clock::time_point detection_time{};
+        std::chrono::steady_clock::time_point crew_alert_time{};
+        double fault_to_detection_ms{0.0};
+        double fault_to_crew_alert_ms{0.0};
+        double detection_to_crew_alert_ms{0.0};
+        bool occurrence_time_is_estimated{true};
+        bool detection_within_200ms{false};
+        bool crew_alert_recorded{false};
+        bool crew_alert_within_500ms{false};
+    };
+
+    /**
+     * @brief Summary of occurrence, detection, and crew alert timing evidence
+     */
+    struct FaultTimingStatistics {
+        size_t detected_faults{0};
+        size_t detections_within_200ms{0};
+        size_t detection_timing_violations{0};
+        size_t crew_alerts_recorded{0};
+        size_t crew_alerts_within_500ms{0};
+        size_t crew_alert_timing_violations{0};
+        size_t faults_without_crew_alert{0};
+        size_t estimated_occurrence_times{0};
+        double detection_compliance_percentage{0.0};
+        double crew_alert_compliance_percentage{0.0};
+        double average_fault_to_detection_ms{0.0};
+        double maximum_fault_to_detection_ms{0.0};
+        double average_fault_to_crew_alert_ms{0.0};
+        double average_detection_to_crew_alert_ms{0.0};
+    };
+
+    using CrewAlertDispatcher = std::function<std::optional<std::chrono::steady_clock::time_point>(
+        const FaultTimingRecord&)>;
     
     /**
      * @brief Real-time sensor validation state
      */
     struct SensorValidationState {
         std::string sensor_id;
-        bool is_currently_valid;
-        ValidationFailureType current_failure;
-        std::chrono::steady_clock::time_point last_valid_time;
-        std::chrono::steady_clock::time_point failure_detection_start;
-        std::chrono::steady_clock::time_point failure_flagged_time;
-        double time_to_flag_ms;
-        int consecutive_failures;
+        bool is_currently_valid{true};
+        ValidationFailureType current_failure{ValidationFailureType::NO_FAILURE};
+        std::chrono::steady_clock::time_point last_valid_time{};
+        std::chrono::steady_clock::time_point failure_detection_start{};
+        std::chrono::steady_clock::time_point failure_flagged_time{};
+        std::chrono::steady_clock::time_point crew_alert_time{};
+        double time_to_flag_ms{0.0};
+        int consecutive_failures{0};
         std::deque<ValidationResult> recent_validations;
-        double average_confidence;
+        double average_confidence{1.0};
+        uint64_t fault_event_id{0};
+        bool occurrence_time_is_estimated{true};
+        bool crew_alert_recorded{false};
         
         // Statistics for 200ms compliance monitoring
-        int total_validations;
-        int violations_200ms;
-        double max_detection_time_ms;
-        double avg_detection_time_ms;
+        int total_validations{0};
+        int violations_200ms{0};
+        double max_detection_time_ms{0.0};
+        double avg_detection_time_ms{0.0};
     };
     
     /**
@@ -129,7 +185,8 @@ public:
     ValidationResult validateSensorData(const std::string& sensor_id,
                                        const std::string& sensor_type,
                                        const SensorData& current_data,
-                                       std::chrono::steady_clock::time_point timestamp = std::chrono::steady_clock::now());
+                                       std::chrono::steady_clock::time_point timestamp = std::chrono::steady_clock::now(),
+                                       std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time = std::nullopt);
     
     /**
      * @brief Batch validate multiple sensors
@@ -179,6 +236,35 @@ public:
     };
     
     ComplianceStatistics get200msComplianceStats() const;
+
+    /**
+     * @brief Record confirmation that a detected fault was presented to the crew
+     * @param event_id Fault event identifier from SensorValidationState
+     * @param alert_time Time the crew facing alert was presented
+     * @return Status code
+     */
+    StatusCode recordCrewAlert(
+        uint64_t event_id,
+        std::chrono::steady_clock::time_point alert_time = std::chrono::steady_clock::now());
+
+    /**
+     * @brief Get retained fault timing records
+     */
+    std::vector<FaultTimingRecord> getFaultTimingHistory() const;
+
+    /**
+     * @brief Get timing evidence for detection and crew alert delivery
+     */
+    FaultTimingStatistics getFaultTimingStatistics() const;
+
+    /**
+     * @brief Set the crew alert output used when a sensor fault is detected
+     *
+     * The dispatcher must return promptly. Return a presentation timestamp
+     * when delivery is confirmed, or no value when delivery will be reported
+     * later with recordCrewAlert.
+     */
+    void setCrewAlertDispatcher(CrewAlertDispatcher dispatcher);
     
     /**
      * @brief Enable/disable specific validation checks
@@ -281,7 +367,7 @@ private:
      */
     void updateValidationState(const std::string& sensor_id,
                               const ValidationResult& result,
-                              std::chrono::steady_clock::time_point detection_start);
+                              std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time);
     
     /**
      * @brief Calculate moving statistics for noise detection
@@ -318,6 +404,11 @@ private:
     
     // Compliance statistics
     mutable ComplianceStatistics compliance_stats_;
+
+    // Retained timing evidence for detected sensor faults
+    std::deque<FaultTimingRecord> fault_timing_history_;
+    uint64_t next_fault_event_id_{1};
+    CrewAlertDispatcher crew_alert_dispatcher_;
     
     // Thread safety
     mutable std::mutex mutex_;

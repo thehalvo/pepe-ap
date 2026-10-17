@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -561,6 +562,9 @@ struct SensorData {
     SensorFusionMetadata fusion_metadata;
     double gps_horizontal_accuracy_meters = 0.0;
     bool gps_horizontal_accuracy_valid = false;
+
+    // Optional common clock onset supplied by hardware diagnostics or fault injection
+    std::optional<TimePoint> fault_occurrence_time;
 };
 
 struct FusedStateSnapshot {
