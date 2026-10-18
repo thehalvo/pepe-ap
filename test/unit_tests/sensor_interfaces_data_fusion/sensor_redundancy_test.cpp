@@ -80,6 +80,8 @@ TEST_F(SensorRedundancyTest, MedianVotingAlgorithm) {
     
     EXPECT_TRUE(fused_data.data.airspeed_valid);
     EXPECT_NEAR(150.0, fused_data.data.state.airspeed, 0.1);
+    EXPECT_EQ(SensorDataOrigin::FUSED_STATE_ESTIMATE, fused_data.data.origin);
+    EXPECT_EQ(SensorDataOrigin::FUSED_STATE_ESTIMATE, fused_data.data.state.origin);
     EXPECT_EQ(RedundancyLevel::TRIPLEX, fused_data.effective_redundancy);
     EXPECT_GT(fused_data.confidence, 0.9); // High confidence with 3 healthy sensors
     EXPECT_EQ(3, fused_data.contributing_sensors.size());
@@ -406,6 +408,8 @@ TEST_F(EnhancedSensorInterfaceTest, LegacyCompatibility) {
     EXPECT_FALSE(legacy_data.airspeed_valid); // No sensors connected in test
     EXPECT_FALSE(legacy_data.altitude_valid);
     EXPECT_FALSE(legacy_data.attitude_valid);
+    EXPECT_EQ(SensorDataOrigin::FUSED_STATE_ESTIMATE, legacy_data.origin);
+    EXPECT_EQ(SensorDataOrigin::FUSED_STATE_ESTIMATE, legacy_data.state.origin);
 }
 
 TEST_F(EnhancedSensorInterfaceTest, FaultReporting) {

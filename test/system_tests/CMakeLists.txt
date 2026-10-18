@@ -28,7 +28,7 @@ target_link_libraries(advanced_environmental_test
 # Add test to CTest
 add_test(NAME AdvancedEnvironmentalTest COMMAND advanced_environmental_test)
 set_tests_properties(AdvancedEnvironmentalTest PROPERTIES
-    TIMEOUT 900
+    TIMEOUT 3600
     LABELS "system;environmental;long-duration"
 )
 

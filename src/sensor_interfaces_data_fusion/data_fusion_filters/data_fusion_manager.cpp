@@ -184,9 +184,11 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
 
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states, weights);
+    combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     SensorFusionMetadata fused_metadata = metadataForSensorData(
         *fusion_input, {}, fusion_input->timestamp);
     applyStateQuality(fused_metadata, combined_state);
+    fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     
     // Perform cross-validation between filters
     performCrossValidation(states);
@@ -274,11 +276,13 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
 
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states, weights);
+    combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     SensorFusionMetadata fused_metadata = metadataForSensorData(
         *fusion_input,
         synchronized_data.contributing_sensors,
         synchronized_data.sync_timestamp);
     applyStateQuality(fused_metadata, combined_state);
+    fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     
     // Perform cross-validation between filters
     performCrossValidation(states);

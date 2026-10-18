@@ -816,6 +816,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             current_sensor_data_.sensor_data.airspeed_knots = airspeed;
             current_sensor_data_.sensor_data.airspeed_valid = true;
             current_sensor_data_.airspeed_from_arinc = true;
+            current_sensor_data_.airspeed_timestamp = now;
             break;
         }
 
@@ -825,6 +826,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             current_sensor_data_.sensor_data.altitude_ft = altitude;
             current_sensor_data_.sensor_data.altitude_valid = true;
             current_sensor_data_.altitude_from_arinc = true;
+            current_sensor_data_.altitude_timestamp = now;
             break;
         }
 
@@ -835,6 +837,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             current_sensor_data_.sensor_data.attitude_valid = true;
             current_sensor_data_.pitch_from_arinc = true;
             current_sensor_data_.attitude_from_arinc = true;
+            current_sensor_data_.pitch_timestamp = now;
             break;
         }
 
@@ -844,6 +847,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             current_sensor_data_.sensor_data.attitude.roll = roll;
             current_sensor_data_.sensor_data.attitude_valid = true;
             current_sensor_data_.roll_from_arinc = true;
+            current_sensor_data_.roll_timestamp = now;
             break;
         }
 
@@ -854,6 +858,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             current_sensor_data_.sensor_data.state.heading = heading;
             current_sensor_data_.sensor_data.attitude.yaw = heading;
             current_sensor_data_.heading_from_arinc = true;
+            current_sensor_data_.heading_timestamp = now;
             break;
         }
 
@@ -863,6 +868,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             current_sensor_data_.sensor_data.aoa_deg = aoa;
             current_sensor_data_.sensor_data.aoa_valid = true;
             current_sensor_data_.aoa_from_arinc = true;
+            current_sensor_data_.aoa_timestamp = now;
             break;
         }
 
@@ -870,6 +876,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             ap::FeetPerMinute vs = arinc429_utils::decodeVerticalSpeed(word);
             current_sensor_data_.sensor_data.state.vertical_speed = vs;
             current_sensor_data_.vertical_speed_from_arinc = true;
+            current_sensor_data_.vertical_speed_timestamp = now;
             break;
         }
 
@@ -877,6 +884,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.pitch_rate = rate;
             current_sensor_data_.pitch_rate_from_arinc = true;
+            current_sensor_data_.pitch_rate_timestamp = now;
             break;
         }
 
@@ -884,6 +892,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.roll_rate = rate;
             current_sensor_data_.roll_rate_from_arinc = true;
+            current_sensor_data_.roll_rate_timestamp = now;
             break;
         }
 
@@ -891,6 +900,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.yaw_rate = rate;
             current_sensor_data_.yaw_rate_from_arinc = true;
+            current_sensor_data_.yaw_rate_timestamp = now;
             break;
         }
 
@@ -898,6 +908,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             float gs = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.ground_speed = gs;
             current_sensor_data_.ground_speed_from_arinc = true;
+            current_sensor_data_.ground_speed_timestamp = now;
             break;
         }
 
@@ -908,6 +919,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
                 current_sensor_data_.sensor_data.state.position.latitude = latitude;
                 current_sensor_data_.sensor_data.gps_latitude_deg = latitude;
                 current_sensor_data_.latitude_from_arinc = true;
+                current_sensor_data_.latitude_timestamp = now;
             }
             break;
         }
@@ -919,6 +931,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
                 current_sensor_data_.sensor_data.state.position.longitude = longitude;
                 current_sensor_data_.sensor_data.gps_longitude_deg = longitude;
                 current_sensor_data_.longitude_from_arinc = true;
+                current_sensor_data_.longitude_timestamp = now;
             }
             const double latitude = current_sensor_data_.sensor_data.state.position.latitude;
             const double current_longitude = current_sensor_data_.sensor_data.state.position.longitude;
@@ -951,6 +964,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             float mach = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 0.001f);
             current_sensor_data_.sensor_data.state.mach_number = mach;
             current_sensor_data_.mach_from_arinc = true;
+            current_sensor_data_.mach_timestamp = now;
             break;
         }
 
@@ -980,6 +994,331 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
     current_sensor_data_.sensor_data.timestamp = now;
     current_sensor_data_.sensor_data.state.timestamp = now;
     this->current_sensor_data_ = fuseSensorMappingsLocked();
+}
+
+ARINC429SensorInputAdapter::SensorDataMapping
+ARINC429SensorInputAdapter::selectAuthoritativeSensorMappingLocked(
+    const std::vector<std::string>& rejected_sources) const {
+    const auto now = std::chrono::steady_clock::now();
+    const auto zero_time = std::chrono::steady_clock::time_point{};
+    const auto is_fresh_sample = [now, zero_time, this](
+                                     std::chrono::steady_clock::time_point timestamp) {
+        return timestamp != zero_time && now >= timestamp &&
+               now - timestamp <= config_.stale_data_timeout;
+    };
+    std::vector<std::pair<std::string, const SensorDataMapping*>> sources;
+    sources.reserve(source_sensor_data_.size());
+
+    for (const auto& entry : source_sensor_data_) {
+        const SensorDataMapping& source = entry.second;
+        if (source.mapping_timestamp == zero_time ||
+            now < source.mapping_timestamp ||
+            now - source.mapping_timestamp > config_.stale_data_timeout ||
+            std::find(rejected_sources.begin(), rejected_sources.end(), entry.first) !=
+                rejected_sources.end()) {
+            continue;
+        }
+        sources.emplace_back(entry.first, &source);
+    }
+    std::sort(sources.begin(), sources.end(),
+              [this](const auto& first, const auto& second) {
+                  const auto rank = [this](const std::string& source_id) {
+                      const auto priority = std::find(
+                          config_.authoritative_source_priority.begin(),
+                          config_.authoritative_source_priority.end(),
+                          source_id);
+                      return priority == config_.authoritative_source_priority.end()
+                          ? config_.authoritative_source_priority.size()
+                          : static_cast<size_t>(std::distance(
+                                config_.authoritative_source_priority.begin(), priority));
+                  };
+                  const size_t first_rank = rank(first.first);
+                  const size_t second_rank = rank(second.first);
+                  if (first_rank != second_rank) {
+                      return first_rank < second_rank;
+                  }
+                  const double first_quality = ap::clampSensorQuality(
+                      first.second->sensor_data.signalQuality);
+                  const double second_quality = ap::clampSensorQuality(
+                      second.second->sensor_data.signalQuality);
+                  if (first_quality != second_quality) {
+                      return first_quality > second_quality;
+                  }
+                  if (first.second->mapping_timestamp != second.second->mapping_timestamp) {
+                      return first.second->mapping_timestamp > second.second->mapping_timestamp;
+                  }
+                  return first.first < second.first;
+              });
+
+    SensorDataMapping selected;
+    SensorData& data = selected.sensor_data;
+    data.timestamp = zero_time;
+    data.state.timestamp = zero_time;
+    data.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    data.state.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    data.fusion_metadata.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    data.signalQuality = 1.0;
+
+    const auto record_source = [&](const auto& source,
+                                   std::chrono::steady_clock::time_point timestamp) {
+        const auto& source_id = source.first;
+        const SensorData& source_data = source.second->sensor_data;
+        ap::addSensorSourceQuality(data.fusion_metadata, source_id,
+                                   source_data.signalQuality, true);
+        data.signalQuality = std::min(
+            data.signalQuality,
+            ap::clampSensorQuality(source_data.signalQuality));
+        data.noiseLevel = std::max(
+            data.noiseLevel,
+            std::isfinite(source_data.noiseLevel)
+                ? std::max(0.0, source_data.noiseLevel)
+                : 0.0);
+        if (data.timestamp == zero_time || timestamp < data.timestamp) {
+            data.timestamp = timestamp;
+        }
+    };
+
+    const auto choose_value = [&](const auto& is_available,
+                                  const auto& read_value,
+                                  const auto& write_value,
+                                  double minimum,
+                                  double maximum,
+                                  const auto& read_timestamp) {
+        for (const auto& source : sources) {
+            const auto timestamp = read_timestamp(*source.second);
+            if (!is_available(*source.second) || !is_fresh_sample(timestamp)) {
+                continue;
+            }
+            const double value = read_value(*source.second);
+            if (!std::isfinite(value) || value < minimum || value > maximum ||
+                ap::clampSensorQuality(source.second->sensor_data.signalQuality) <= 0.0) {
+                continue;
+            }
+            write_value(value);
+            record_source(source, timestamp);
+            return true;
+        }
+        return false;
+    };
+
+    data.airspeed_valid = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.airspeed_from_arinc && source.sensor_data.airspeed_valid;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.airspeed;
+        },
+        [&data](double value) {
+            data.state.airspeed = value;
+            data.airspeed_knots = value;
+        },
+        0.0, 1000.0,
+        [](const SensorDataMapping& source) {
+            return source.airspeed_timestamp;
+        });
+    data.altitude_valid = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.altitude_from_arinc && source.sensor_data.altitude_valid;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.altitude;
+        },
+        [&data](double value) {
+            data.state.altitude = value;
+            data.altitude_ft = value;
+        },
+        -2000.0, 70000.0,
+        [](const SensorDataMapping& source) {
+            return source.altitude_timestamp;
+        });
+
+    const bool pitch_valid = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.pitch_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.attitude.pitch;
+        },
+        [&data](double value) {
+            data.state.attitude.pitch = value;
+            data.attitude.pitch = value;
+        },
+        -180.0, 180.0,
+        [](const SensorDataMapping& source) {
+            return source.pitch_timestamp;
+        });
+    const bool roll_valid = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.roll_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.attitude.roll;
+        },
+        [&data](double value) {
+            data.state.attitude.roll = value;
+            data.attitude.roll = value;
+        },
+        -180.0, 180.0,
+        [](const SensorDataMapping& source) {
+            return source.roll_timestamp;
+        });
+    const bool heading_valid = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.heading_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.heading;
+        },
+        [&data](double value) {
+            double heading = std::fmod(value, 360.0);
+            if (heading < 0.0) {
+                heading += 360.0;
+            }
+            data.state.heading = heading;
+            data.state.attitude.yaw = heading;
+            data.attitude.yaw = heading;
+        },
+        -360000.0, 360000.0,
+        [](const SensorDataMapping& source) {
+            return source.heading_timestamp;
+        });
+    data.attitude_valid = pitch_valid && roll_valid;
+    selected.attitude_from_arinc = data.attitude_valid;
+    selected.pitch_from_arinc = pitch_valid;
+    selected.roll_from_arinc = roll_valid;
+    selected.heading_from_arinc = heading_valid;
+
+    data.aoa_valid = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.aoa_from_arinc && source.sensor_data.aoa_valid;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.angle_of_attack;
+        },
+        [&data](double value) {
+            data.state.angle_of_attack = value;
+            data.aoa_deg = value;
+        },
+        -45.0, 60.0,
+        [](const SensorDataMapping& source) {
+            return source.aoa_timestamp;
+        });
+    selected.aoa_from_arinc = data.aoa_valid;
+
+    for (const auto& source : sources) {
+        const SensorDataMapping& candidate = *source.second;
+        const auto rate_timestamp = std::min({
+            candidate.pitch_rate_timestamp,
+            candidate.roll_rate_timestamp,
+            candidate.yaw_rate_timestamp});
+        if (!candidate.rates_from_arinc || !candidate.sensor_data.rates_valid ||
+            !is_fresh_sample(candidate.pitch_rate_timestamp) ||
+            !is_fresh_sample(candidate.roll_rate_timestamp) ||
+            !is_fresh_sample(candidate.yaw_rate_timestamp) ||
+            !std::isfinite(candidate.sensor_data.state.pitch_rate) ||
+            !std::isfinite(candidate.sensor_data.state.roll_rate) ||
+            !std::isfinite(candidate.sensor_data.state.yaw_rate) ||
+            std::abs(candidate.sensor_data.state.pitch_rate) > 1000.0 ||
+            std::abs(candidate.sensor_data.state.roll_rate) > 1000.0 ||
+            std::abs(candidate.sensor_data.state.yaw_rate) > 1000.0 ||
+            ap::clampSensorQuality(candidate.sensor_data.signalQuality) <= 0.0) {
+            continue;
+        }
+        data.state.pitch_rate = candidate.sensor_data.state.pitch_rate;
+        data.state.roll_rate = candidate.sensor_data.state.roll_rate;
+        data.state.yaw_rate = candidate.sensor_data.state.yaw_rate;
+        record_source(source, rate_timestamp);
+        data.rates_valid = true;
+        break;
+    }
+    selected.rates_from_arinc = data.rates_valid;
+    selected.pitch_rate_from_arinc = data.rates_valid;
+    selected.roll_rate_from_arinc = data.rates_valid;
+    selected.yaw_rate_from_arinc = data.rates_valid;
+
+    selected.vertical_speed_from_arinc = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.vertical_speed_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.vertical_speed;
+        },
+        [&data](double value) {
+            data.state.vertical_speed = value;
+        },
+        -10000.0, 10000.0,
+        [](const SensorDataMapping& source) {
+            return source.vertical_speed_timestamp;
+        });
+    selected.ground_speed_from_arinc = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.ground_speed_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.ground_speed;
+        },
+        [&data](double value) {
+            data.state.ground_speed = value;
+        },
+        0.0, 1000.0,
+        [](const SensorDataMapping& source) {
+            return source.ground_speed_timestamp;
+        });
+    selected.latitude_from_arinc = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.latitude_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.position.latitude;
+        },
+        [&data](double value) {
+            data.state.position.latitude = value;
+            data.gps_latitude_deg = value;
+        },
+        -90.0, 90.0,
+        [](const SensorDataMapping& source) {
+            return source.latitude_timestamp;
+        });
+    selected.longitude_from_arinc = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.longitude_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.position.longitude;
+        },
+        [&data](double value) {
+            data.state.position.longitude = value;
+            data.gps_longitude_deg = value;
+        },
+        -180.0, 180.0,
+        [](const SensorDataMapping& source) {
+            return source.longitude_timestamp;
+        });
+    data.gps_valid = selected.latitude_from_arinc && selected.longitude_from_arinc;
+    selected.mach_from_arinc = choose_value(
+        [](const SensorDataMapping& source) {
+            return source.mach_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.mach_number;
+        },
+        [&data](double value) {
+            data.state.mach_number = value;
+        },
+        0.0, 10.0,
+        [](const SensorDataMapping& source) {
+            return source.mach_timestamp;
+        });
+
+    selected.mapping_timestamp = data.timestamp;
+    data.state.timestamp = data.timestamp;
+    data.state.sensor_degradation = 1.0 - data.signalQuality;
+    data.fusion_metadata.valid = !data.fusion_metadata.contributing_sources.empty();
+    data.fusion_metadata.quality_factor = data.signalQuality;
+    data.fusion_metadata.confidence = data.signalQuality;
+    data.fusion_metadata.fusion_time = data.timestamp;
+    data.fusion_metadata.degraded = data.signalQuality < 1.0;
+    return selected;
 }
 
 ARINC429SensorInputAdapter::SensorDataMapping
@@ -1626,6 +1965,10 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
             fused.sensor_data.fusion_metadata.quality_factor;
     }
     fused.sensor_data.state.sensor_degradation = 1.0 - fused.sensor_data.signalQuality;
+    fused.sensor_data.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    fused.sensor_data.state.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    fused.sensor_data.fusion_metadata.origin =
+        ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
     return fused;
 }
 
@@ -1723,10 +2066,13 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     }
 
     SensorDataMapping fused_mapping;
+    SensorDataMapping authoritative_mapping;
     std::vector<ap::SensorInterface::RedundantSourceSample> source_samples;
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
         fused_mapping = fuseSensorMappingsLocked();
+        authoritative_mapping = selectAuthoritativeSensorMappingLocked(
+            fused_mapping.sensor_data.fusion_metadata.rejected_sources);
         source_samples.reserve(source_sensor_data_.size());
         for (const auto& entry : source_sensor_data_) {
             ap::SensorInterface::RedundantSourceSample sample;
@@ -1736,6 +2082,7 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         }
     }
     ap::SensorData sensor_data = fused_mapping.sensor_data;
+    ap::SensorData authoritative_sensor_data = authoritative_mapping.sensor_data;
 
     if (sensor_interface) {
         const ap::StatusCode sensor_status =
@@ -1771,14 +2118,15 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     record_sensor_timing("INERTIAL_SECONDARY");
 
     if (fcc) {
-        if (!sensor_data.airspeed_valid ||
-            !sensor_data.altitude_valid ||
-            !sensor_data.attitude_valid ||
-            !sensor_data.aoa_valid ||
-            !sensor_data.rates_valid) {
+        if (!authoritative_sensor_data.airspeed_valid ||
+            !authoritative_sensor_data.altitude_valid ||
+            !authoritative_sensor_data.attitude_valid ||
+            !authoritative_mapping.heading_from_arinc ||
+            !authoritative_sensor_data.aoa_valid ||
+            !authoritative_sensor_data.rates_valid) {
             return;
         }
-        ap::StatusCode result = fcc->updateSensorData(sensor_data);
+        ap::StatusCode result = fcc->updateSensorData(authoritative_sensor_data);
         if (result == ap::StatusCode::OK) {
             total_fcc_updates_.fetch_add(1);
             last_fcc_update_ = std::chrono::steady_clock::now();

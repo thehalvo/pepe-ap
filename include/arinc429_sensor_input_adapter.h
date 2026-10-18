@@ -59,6 +59,7 @@ public:
         bool enable_data_validation{true};
         bool enable_redundancy_voting{true};
         bool require_redundant_sources{false};
+        std::vector<std::string> authoritative_source_priority;
         std::chrono::milliseconds stale_data_timeout{STALE_DATA_TIMEOUT};
         std::chrono::milliseconds compliance_report_interval{1000};
         size_t max_rate_history_samples{1000};
@@ -155,6 +156,20 @@ public:
         bool longitude_from_arinc{false};
         bool mach_from_arinc{false};
         std::chrono::steady_clock::time_point mapping_timestamp;
+        std::chrono::steady_clock::time_point airspeed_timestamp;
+        std::chrono::steady_clock::time_point altitude_timestamp;
+        std::chrono::steady_clock::time_point pitch_timestamp;
+        std::chrono::steady_clock::time_point roll_timestamp;
+        std::chrono::steady_clock::time_point heading_timestamp;
+        std::chrono::steady_clock::time_point aoa_timestamp;
+        std::chrono::steady_clock::time_point pitch_rate_timestamp;
+        std::chrono::steady_clock::time_point roll_rate_timestamp;
+        std::chrono::steady_clock::time_point yaw_rate_timestamp;
+        std::chrono::steady_clock::time_point vertical_speed_timestamp;
+        std::chrono::steady_clock::time_point ground_speed_timestamp;
+        std::chrono::steady_clock::time_point latitude_timestamp;
+        std::chrono::steady_clock::time_point longitude_timestamp;
+        std::chrono::steady_clock::time_point mach_timestamp;
     };
 
     ARINC429SensorInputAdapter();
@@ -413,6 +428,8 @@ private:
     bool isWordValid(const ARINC429Word& word) const;
     ap::SensorData assembleSensorData() const;
     SensorDataMapping fuseSensorMappingsLocked() const;
+    SensorDataMapping selectAuthoritativeSensorMappingLocked(
+        const std::vector<std::string>& rejected_sources) const;
     bool hasRedundantSourcesLocked(size_t& active_source_count) const;
 
     static bool isAirDataLabel(uint8_t label);

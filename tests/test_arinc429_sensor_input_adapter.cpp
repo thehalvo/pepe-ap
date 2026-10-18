@@ -3,6 +3,7 @@
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc429_ins_gps_labels.h"
 #include "arinc_429_interface.h"
+#include "avionics_bus_manager.h"
 #include "data_fusion.h"
 #include "flight_control_computer.h"
 #include "sensor_interface.h"
@@ -149,6 +150,27 @@ TEST_F(ARINC429SensorInputAdapterTest, ConnectNullFCCReturnsInvalidParameter) {
     EXPECT_EQ(status, StatusCode::INVALID_PARAMETER);
 }
 
+TEST_F(ARINC429SensorInputAdapterTest, FCCRejectsFusedStateEstimateInput) {
+    SensorData estimate;
+    estimate.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+
+    EXPECT_EQ(fcc_->updateSensorData(estimate), StatusCode::ERROR_INVALID_SOURCE);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, FCCRejectsEstimateMarkedOnlyInFusionMetadata) {
+    SensorData estimate;
+    estimate.fusion_metadata.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+
+    EXPECT_EQ(fcc_->updateSensorData(estimate), StatusCode::ERROR_INVALID_SOURCE);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, FCCRejectsEstimateMarkedOnlyInState) {
+    SensorData estimate;
+    estimate.state.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+
+    EXPECT_EQ(fcc_->updateSensorData(estimate), StatusCode::ERROR_INVALID_SOURCE);
+}
+
 TEST_F(ARINC429SensorInputAdapterTest, ConnectSensorInterfaceSuccess) {
     adapter_->initialize();
 
@@ -181,8 +203,10 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
     adapter_->initialize();
     ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
 
+    ARINC429Interface::Config arinc_config;
+    arinc_config.data_rate = ARINC429DataRate::HIGH_SPEED;
     auto arinc_interface = std::shared_ptr<ARINC429Interface>(
-        createARINC429Interface(ARINC429Interface::Config{}));
+        createARINC429Interface(arinc_config));
     ASSERT_NE(arinc_interface, nullptr);
     ASSERT_EQ(arinc_interface->initialize(), StatusCode::OK);
     ASSERT_EQ(adapter_->connectARINC429Interface("sensor_source", arinc_interface),
@@ -235,6 +259,9 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
             EXPECT_NEAR(data.gps_latitude_deg, 40.0, 0.001);
             EXPECT_NEAR(data.gps_longitude_deg, -74.0, 0.001);
             EXPECT_NEAR(data.gps_horizontal_accuracy_meters, 5.0, 0.01);
+            EXPECT_EQ(data.origin, ap::SensorDataOrigin::FUSED_STATE_ESTIMATE);
+            EXPECT_EQ(data.fusion_metadata.origin,
+                      ap::SensorDataOrigin::FUSED_STATE_ESTIMATE);
 
             ap::DataFusionManager fusion_manager;
             ASSERT_EQ(fusion_manager.initialize(), ap::StatusCode::OK);
@@ -262,6 +289,199 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
     EXPECT_TRUE(adapter_->isReceiving());
     adapter_->stopReception();
     arinc_interface->shutdown();
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.authoritative_source_priority = {"fcc_primary", "fcc_secondary"};
+    ARINC429SensorInputAdapter priority_adapter(adapter_config);
+    ASSERT_EQ(priority_adapter.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
+    ASSERT_EQ(priority_adapter.connectFCC(fcc_), StatusCode::OK);
+
+    ARINC429Interface::Config arinc_config;
+    arinc_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary_interface = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(arinc_config));
+    auto secondary_interface = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(arinc_config));
+    ASSERT_NE(primary_interface, nullptr);
+    ASSERT_NE(secondary_interface, nullptr);
+    ASSERT_EQ(primary_interface->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary_interface->initialize(), StatusCode::OK);
+    ASSERT_EQ(priority_adapter.connectARINC429Interface("fcc_primary", primary_interface),
+              StatusCode::OK);
+    ASSERT_EQ(priority_adapter.connectARINC429Interface("fcc_secondary", secondary_interface),
+              StatusCode::OK);
+    ASSERT_EQ(priority_adapter.startReception(), StatusCode::OK);
+
+    const auto transmit_full_sample = [](const auto& interface, double airspeed) {
+        EXPECT_EQ(interface->transmitAirspeed(airspeed), StatusCode::OK);
+        EXPECT_EQ(interface->transmitAltitude(12000.0), StatusCode::OK);
+        EXPECT_EQ(interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+        EXPECT_EQ(interface->transmitAngleOfAttack(5.0), StatusCode::OK);
+        for (const auto label : {ARINC429Label::PITCH_RATE,
+                                 ARINC429Label::ROLL_RATE,
+                                 ARINC429Label::YAW_RATE}) {
+            EXPECT_EQ(interface->transmitLabel(
+                          label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
+                      StatusCode::OK);
+        }
+    };
+
+    bool fcc_received_source_data = false;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        transmit_full_sample(primary_interface, 215.0);
+        transmit_full_sample(secondary_interface, 217.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (priority_adapter.getComplianceStatus().total_fcc_updates > 0) {
+            fcc_received_source_data = true;
+            break;
+        }
+    }
+
+    const auto latest_mapping = priority_adapter.getCurrentSensorData();
+    const auto compliance = priority_adapter.getComplianceStatus();
+    EXPECT_TRUE(fcc_received_source_data)
+        << "FCC did not accept the validated source selection; words="
+        << compliance.total_words_received
+        << " airspeed=" << latest_mapping.airspeed_from_arinc
+        << " altitude=" << latest_mapping.altitude_from_arinc
+        << " attitude=" << latest_mapping.attitude_from_arinc
+        << " aoa=" << latest_mapping.aoa_from_arinc
+        << " rates=" << latest_mapping.rates_from_arinc;
+    EXPECT_EQ(fcc_->getSensorReasonablenessStatistics()["rejected_sensor_samples"], 0.0);
+    const auto reasonableness_results = fcc_->getLastReasonablenessResults();
+    const auto selected_airspeed = reasonableness_results.find("airspeed");
+    ASSERT_NE(selected_airspeed, reasonableness_results.end());
+    EXPECT_NEAR(selected_airspeed->second.actual_value, 215.0, 0.5);
+
+    priority_adapter.stopReception();
+    primary_interface->shutdown();
+    secondary_interface->shutdown();
+    fcc_->stop();
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, StopsSendingStaleSensorFieldsToFCC) {
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.stale_data_timeout = std::chrono::milliseconds(100);
+    ARINC429SensorInputAdapter adapter(adapter_config);
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectFCC(fcc), StatusCode::OK);
+
+    ARINC429Interface::Config arinc_config;
+    arinc_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto arinc_interface = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(arinc_config));
+    ASSERT_NE(arinc_interface, nullptr);
+    ASSERT_EQ(arinc_interface->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("freshness_source", arinc_interface),
+              StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const auto transmit_sample = [&](bool include_airspeed) {
+        if (include_airspeed) {
+            EXPECT_EQ(arinc_interface->transmitAirspeed(215.0), StatusCode::OK);
+        }
+        EXPECT_EQ(arinc_interface->transmitAltitude(12000.0), StatusCode::OK);
+        EXPECT_EQ(arinc_interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+        EXPECT_EQ(arinc_interface->transmitAngleOfAttack(5.0), StatusCode::OK);
+        for (const auto label : {ARINC429Label::PITCH_RATE,
+                                 ARINC429Label::ROLL_RATE,
+                                 ARINC429Label::YAW_RATE}) {
+            EXPECT_EQ(arinc_interface->transmitLabel(
+                          label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
+                      StatusCode::OK);
+        }
+    };
+
+    for (int attempt = 0; attempt < 20 &&
+         adapter.getComplianceStatus().total_fcc_updates == 0; ++attempt) {
+        transmit_sample(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const uint64_t accepted_before_stale =
+        adapter.getComplianceStatus().total_fcc_updates;
+    ASSERT_GT(accepted_before_stale, 0U);
+
+    for (int attempt = 0; attempt < 12; ++attempt) {
+        transmit_sample(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const uint64_t accepted_after_stale =
+        adapter.getComplianceStatus().total_fcc_updates;
+    EXPECT_EQ(accepted_after_stale, accepted_before_stale)
+        << "FCC continued receiving a channel after its airspeed field expired";
+
+    adapter.stopReception();
+    arinc_interface->shutdown();
+    fcc->stop();
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, AvionicsBusKeepsFusedDataOutOfFCC) {
+    avionics::AvionicsBusManager::Config bus_config;
+    bus_config.integrate_with_sensors = false;
+    bus_config.integrate_with_fms = false;
+    bus_config.enable_cross_channel_monitoring = false;
+    bus_config.enable_fault_tolerance = false;
+    bus_config.enable_performance_monitoring = false;
+    auto bus_manager = avionics::createAvionicsBusManager(bus_config);
+    ASSERT_NE(bus_manager, nullptr);
+
+    auto bus_fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_EQ(bus_fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(bus_manager->initialize(), StatusCode::OK);
+    ASSERT_EQ(bus_manager->integrateFCC(bus_fcc), StatusCode::OK);
+
+    ap::AircraftState fused_state;
+    fused_state.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    fused_state.airspeed = 250.0;
+    fused_state.altitude = 10000.0;
+    EXPECT_EQ(bus_manager->distributeFlightData(fused_state), StatusCode::OK);
+
+    SensorData fused_sensor_data;
+    fused_sensor_data.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    fused_sensor_data.airspeed_valid = true;
+    fused_sensor_data.altitude_valid = true;
+    fused_sensor_data.attitude_valid = true;
+    fused_sensor_data.aoa_valid = true;
+    fused_sensor_data.rates_valid = true;
+    EXPECT_EQ(bus_manager->distributeSensorData(fused_sensor_data), StatusCode::OK);
+
+    auto reasonableness = bus_fcc->getSensorReasonablenessStatistics();
+    EXPECT_EQ(reasonableness["total_checks"], 0.0);
+    EXPECT_EQ(reasonableness["rejected_sensor_samples"], 0.0);
+
+    SensorData validated_sensor_data;
+    validated_sensor_data.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    validated_sensor_data.timestamp = std::chrono::steady_clock::now();
+    validated_sensor_data.airspeed_valid = true;
+    validated_sensor_data.altitude_valid = true;
+    validated_sensor_data.attitude_valid = true;
+    validated_sensor_data.aoa_valid = true;
+    validated_sensor_data.rates_valid = true;
+    validated_sensor_data.airspeed_knots = 250.0;
+    validated_sensor_data.altitude_ft = 10000.0;
+    validated_sensor_data.aoa_deg = 5.0;
+    validated_sensor_data.attitude.pitch = 3.0;
+    validated_sensor_data.attitude.roll = 0.0;
+    validated_sensor_data.attitude.yaw = 90.0;
+    validated_sensor_data.state.airspeed = 250.0;
+    validated_sensor_data.state.altitude = 10000.0;
+    validated_sensor_data.state.angle_of_attack = 5.0;
+    validated_sensor_data.state.attitude = validated_sensor_data.attitude;
+    validated_sensor_data.state.position_z = -10000.0;
+    validated_sensor_data.state.velocity_x = 250.0;
+
+    EXPECT_EQ(bus_manager->distributeSensorData(validated_sensor_data), StatusCode::OK);
+    reasonableness = bus_fcc->getSensorReasonablenessStatistics();
+    EXPECT_EQ(reasonableness["total_checks"], 1.0);
+    EXPECT_EQ(reasonableness["rejected_sensor_samples"], 0.0);
+
+    bus_manager->shutdown();
+    bus_fcc->stop();
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, StartReceptionWithoutInterfaceReturnsNotConfigured) {

@@ -8,6 +8,12 @@
 
 namespace ap {
 
+inline bool sensorDataIsFusedEstimate(const SensorData& data) {
+    return data.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+           data.state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+           data.fusion_metadata.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
+}
+
 inline double clampSensorQuality(double value) {
     if (!std::isfinite(value)) {
         return 0.0;

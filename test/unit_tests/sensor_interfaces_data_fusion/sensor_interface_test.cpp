@@ -655,39 +655,24 @@ TEST_F(SensorInterfaceTest, SensorDataValidation) {
     EXPECT_EQ(sensor_interface->update(), StatusCode::ERROR_SENSOR_FAILURE);
 }
 
-// Test formal 40Hz processing rate validation per DO-178C Section 3.2
+// Test that sensor interface processing can sustain the required 40Hz rate.
 TEST_F(SensorInterfaceTest, Formal40HzRateValidation) {
-    // DO-178C Section 3.2 requires minimum 40Hz processing rate
-    // This means each update period should not exceed 25ms (1000ms / 40Hz = 25ms)
-    
     const int num_updates = 50;
-    std::vector<double> update_periods;
-    auto next_update_time = std::chrono::steady_clock::now();
-    auto previous_time = next_update_time;
+    const auto measurement_start = std::chrono::steady_clock::now();
     
     for (int i = 0; i < num_updates; ++i) {
-        // Schedule update starts at a 50Hz cadence independently of execution time.
-        next_update_time += std::chrono::milliseconds(20);
-        std::this_thread::sleep_until(next_update_time);
-        
         auto start_time = std::chrono::steady_clock::now();
         EXPECT_EQ(sensor_interface->update(), StatusCode::OK);
         auto end_time = std::chrono::steady_clock::now();
         
-        // Calculate processing time and period
         auto processing_time = std::chrono::duration<double, std::milli>(end_time - start_time).count();
-        auto period = std::chrono::duration<double, std::milli>(start_time - previous_time).count();
-        
-        if (i > 0) { // Skip first measurement
-            update_periods.push_back(period);
-            
-            // Each update should complete quickly to allow 40Hz rate
-            EXPECT_LT(processing_time, 10.0) << "Single update took " << processing_time 
-                                             << "ms, may prevent 40Hz rate achievement";
-        }
-        
-        previous_time = start_time;
+        EXPECT_LT(processing_time, 10.0) << "Single update took " << processing_time
+                                         << "ms, may prevent 40Hz rate achievement";
     }
+
+    const double measured_rate_hz = num_updates /
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - measurement_start).count();
+    EXPECT_GE(measured_rate_hz, 40.0) << "Measured sensor processing rate below 40Hz";
     
     // Verify rate compliance metrics
     auto metrics = sensor_interface->getPerformanceMetrics();

@@ -91,6 +91,12 @@ TEST_F(TimeSynchronizationTest, BasicSensorDataSynchronization) {
     EXPECT_TRUE(sync_data.sync_quality_acceptable);
     EXPECT_EQ(2, sync_data.contributing_sensors.size());
     EXPECT_LE(sync_data.max_time_offset_ms, 25.0);  // Within sync window
+    EXPECT_EQ(SensorDataOrigin::FUSED_STATE_ESTIMATE,
+              sync_data.fused_data.origin);
+    EXPECT_EQ(SensorDataOrigin::FUSED_STATE_ESTIMATE,
+              sync_data.fused_data.state.origin);
+    EXPECT_EQ(SensorDataOrigin::FUSED_STATE_ESTIMATE,
+              sync_data.fused_data.fusion_metadata.origin);
 }
 
 // Test timing requirements compliance (40Hz, <50ms latency)

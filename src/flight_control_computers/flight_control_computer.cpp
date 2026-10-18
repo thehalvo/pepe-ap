@@ -14,6 +14,7 @@
 #include "timing_validation.h"
 #include "fcc_certification_manager.h"
 #include "sensor_timing_validation.h"
+#include "sensor_fusion_metadata.h"
 #include "control_surface_mixer.h"
 #include "control_surface_actuator_manager.h"
 #include "fcc_fms_navigation_interface.h"
@@ -762,6 +763,20 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
         "updateSensorData", "FlightControlComputer");
 
     std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+
+    if (sensorDataIsFusedEstimate(data)) {
+        rejected_sensor_samples_++;
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            sensor_input_rejected_ = true;
+        }
+
+        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
+                     "Rejected fused state estimate at FCC input");
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
+                         "FlightControlComputer", "rejectedFusedEstimate");
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
     
     SensorData data_copy = data;
     if (data_copy.timestamp == TimePoint()) {

@@ -2169,6 +2169,9 @@ StatusCode SensorInterface::updateFromRedundantSources(
     }
 
     SensorData runtime_data = fused_sensor_data;
+    runtime_data.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    runtime_data.state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    runtime_data.fusion_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     prepareSensorFusionMetadata(runtime_data, "ARINC429_FUSED");
     for (const auto& source_id : valid_source_ids) {
         addSensorSourceQuality(runtime_data.fusion_metadata,

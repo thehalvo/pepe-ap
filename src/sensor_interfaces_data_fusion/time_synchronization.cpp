@@ -387,6 +387,9 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     
     // Combine multiple sensor readings using weighted averaging
     SensorData combined_data;
+    combined_data.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    combined_data.state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    combined_data.fusion_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     
     // Initialize accumulators
     double total_weight = 0.0;
@@ -414,6 +417,7 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     double weighted_confidence = 0.0;
     double weighted_uncertainty = 0.0;
     SensorFusionMetadata combined_metadata;
+    combined_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     auto latest_timestamp = std::chrono::steady_clock::time_point{};
     
     // Validity flags

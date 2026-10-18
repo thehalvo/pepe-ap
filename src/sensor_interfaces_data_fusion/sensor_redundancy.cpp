@@ -198,6 +198,9 @@ FusedSensorData SensorRedundancyManager::getFusedData(const std::string& group_n
     std::lock_guard<std::mutex> lock(mutex_);
     
     FusedSensorData fused_data;
+    fused_data.data.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    fused_data.data.state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    fused_data.data.fusion_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     fused_data.fusion_time = std::chrono::steady_clock::now();
     
     // Check if group exists
@@ -1128,6 +1131,9 @@ FusedSensorData EnhancedSensorInterface::getFusedSensorData() const {
     
     // Get fused data for each sensor type and combine into comprehensive result
     FusedSensorData combined_data;
+    combined_data.data.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    combined_data.data.state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    combined_data.data.fusion_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     combined_data.fusion_time = std::chrono::steady_clock::now();
     combined_data.confidence = 1.0; // Will be reduced based on individual confidences
     combined_data.effective_redundancy = RedundancyLevel::QUADRUPLEX; // Will be reduced to minimum
@@ -1349,9 +1355,12 @@ void EnhancedSensorInterface::initializeDefaultRedundancyConfigs() {
 
 SensorData EnhancedSensorInterface::convertToLegacyFormat(const FusedSensorData& fused_data) const {
     SensorData legacy_data;
+    legacy_data.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     
     // Copy state data
     legacy_data.state = fused_data.data.state;
+    legacy_data.state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    legacy_data.fusion_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     
     // Copy validity flags
     legacy_data.airspeed_valid = fused_data.data.airspeed_valid;

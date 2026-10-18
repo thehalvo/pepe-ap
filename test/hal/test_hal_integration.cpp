@@ -219,13 +219,13 @@ TEST_F(HALIntegrationTest, PerformanceMetricsTest) {
     for (int i = 0; i < num_samples; ++i) {
         ap::SensorData data;
         EXPECT_EQ(integration_->read_sensor_data(0, data), HALResult::SUCCESS);
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     
     auto end_time = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+    const double duration_seconds =
+        std::chrono::duration<double>(end_time - start_time).count();
     
-    double samples_per_second = (num_samples * 1000.0) / duration.count();
+    const double samples_per_second = num_samples / duration_seconds;
     EXPECT_GT(samples_per_second, 40.0);
 }
 

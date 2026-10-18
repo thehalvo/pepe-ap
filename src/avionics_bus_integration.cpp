@@ -181,14 +181,6 @@ StatusCode AvionicsBusManager::distributeFlightData(const AircraftState& state) 
         interface->transmitFlightControlData(state);
     }
     
-    // Integrate with FCC if available
-    if (config_.integrate_with_fcc && fcc_) {
-        SensorData sensor_data;
-        sensor_data.state = state;
-        sensor_data.timestamp = std::chrono::steady_clock::now();
-        fcc_->updateSensorData(sensor_data);
-    }
-    
     system_metrics_.total_messages_processed.fetch_add(1);
     return StatusCode::SUCCESS;
 }
@@ -224,6 +216,10 @@ StatusCode AvionicsBusManager::distributeSensorData(const SensorData& sensor_dat
     for (auto& interface_pair : arinc629_interfaces_) {
         auto& interface = interface_pair.second;
         interface->transmitSensorData(sensor_data);
+    }
+
+    if (config_.integrate_with_fcc && fcc_) {
+        distributeToFCC(sensor_data);
     }
     
     // Integrate with sensor manager if available
@@ -591,6 +587,7 @@ AircraftState AvionicsBusManager::fuseAircraftStates(const std::vector<AircraftS
     }
     
     AircraftState fused_state;
+    fused_state.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
     
     // Fuse airspeed - use median for robustness
     std::vector<double> airspeeds;
@@ -686,6 +683,8 @@ SensorData AvionicsBusManager::fuseSensorData(const std::vector<SensorData>& sen
     }
     
     SensorData fused_data;
+    fused_data.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    fused_data.fusion_metadata.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
     fused_data.signalQuality = 1.0;
     fused_data.noiseLevel = 0.0;
 
@@ -824,11 +823,8 @@ bool AvionicsBusManager::checkSystemRedundancy() const {
     return healthy_429 && healthy_629;
 }
 
-void AvionicsBusManager::distributeToFCC(const AircraftState& state, const AutopilotCommands& commands) {
-    if (fcc_) {
-        SensorData sensor_data;
-        sensor_data.state = state;
-        sensor_data.timestamp = std::chrono::steady_clock::now();
+void AvionicsBusManager::distributeToFCC(const SensorData& sensor_data) {
+    if (fcc_ && !ap::sensorDataIsFusedEstimate(sensor_data)) {
         fcc_->updateSensorData(sensor_data);
     }
 }

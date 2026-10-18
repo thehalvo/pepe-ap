@@ -197,7 +197,7 @@ private:
     bool checkSystemRedundancy() const;
     
     // Integration helpers
-    void distributeToFCC(const AircraftState& state, const AutopilotCommands& commands);
+    void distributeToFCC(const SensorData& sensor_data);
     void distributeToSensorManager(const SensorData& sensor_data);
     void distributeToFMS(const AircraftState& state, const SensorData& sensor_data);
     

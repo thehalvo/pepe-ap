@@ -282,10 +282,17 @@ struct SensorStatus {
     }
 };
 
+enum class SensorDataOrigin : uint8_t {
+    DIRECT_SENSOR_CHANNEL,
+    VALIDATED_SENSOR_SELECTION,
+    FUSED_STATE_ESTIMATE
+};
+
 /**
  * @brief Aircraft state including attitude, angular rates, accelerations, position, and velocity
  */
 struct AircraftState {
+    SensorDataOrigin origin = SensorDataOrigin::DIRECT_SENSOR_CHANNEL;
     TimePoint timestamp = std::chrono::steady_clock::now(); // State sample timestamp
     Attitude attitude;                  // Current aircraft attitude
     DegreesPerSecond pitch_rate = 0.0;  // Pitch rate in degrees per second
@@ -513,6 +520,7 @@ struct SensorFusionMetadata {
     double uncertainty = 0.0;
     bool valid = false;
     bool degraded = false;
+    SensorDataOrigin origin = SensorDataOrigin::DIRECT_SENSOR_CHANNEL;
     TimePoint fusion_time{};
 };
 
@@ -559,6 +567,7 @@ struct SensorData {
     double signalQuality = 1.0;
     double noiseLevel = 0.0;
 
+    SensorDataOrigin origin = SensorDataOrigin::DIRECT_SENSOR_CHANNEL;
     SensorFusionMetadata fusion_metadata;
     double gps_horizontal_accuracy_meters = 0.0;
     bool gps_horizontal_accuracy_valid = false;
