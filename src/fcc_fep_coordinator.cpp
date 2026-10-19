@@ -289,8 +289,7 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
 
         current_state_.fcc_command_authority = 1.0 - current_state_.fep_command_authority;
     } else if (fep_status.active) {
-        current_state_.fep_command_authority =
-            std::clamp(1.0 - config_.min_fcc_authority, 0.0, 1.0);
+        current_state_.fep_command_authority = 1.0;
         current_state_.fcc_command_authority = 1.0 - current_state_.fep_command_authority;
     }
 
@@ -312,6 +311,10 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     }
 
     metrics_.total_coordinations++;
+
+    if (fep_status.active) {
+        return current_state_.fep_commanded;
+    }
 
     return coord_result.success ? coord_result.coordinated_commands : current_state_.blended_output;
 }

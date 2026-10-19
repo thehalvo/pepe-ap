@@ -3,6 +3,7 @@
 #include "redundancy_manager.h"
 #include "stall_protection.h"
 #include "control_surface_actuator_manager.h"
+#include "fcc_fep_coordinator.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
@@ -29,14 +30,30 @@ public:
     }
 
     ControlCommands protectCommands(const ControlCommands& commands) override {
+        received_elevator.store(commands.elevator, std::memory_order_release);
         ControlCommands protected_commands = commands;
         protected_commands.elevator = 0.25;
         protect_count.fetch_add(1, std::memory_order_release);
         return protected_commands;
     }
 
+    ProtectionStatus getProtectionStatus(LimitType type) const override {
+        if (protection_active.load(std::memory_order_acquire) &&
+            type == LimitType::MAX_AOA) {
+            ProtectionStatus status;
+            status.system = ProtectionSystem::PITCH_PROTECTION;
+            status.priority = ProtectionPriority::HIGH;
+            status.active = true;
+            status.reason = "recorded active envelope protection";
+            return status;
+        }
+        return StandardFEP::getProtectionStatus(type);
+    }
+
     std::atomic<int> update_count{0};
     std::atomic<int> protect_count{0};
+    std::atomic<bool> protection_active{false};
+    std::atomic<double> received_elevator{0.0};
     AircraftState last_state{};
 };
 
@@ -153,10 +170,17 @@ SensorData createValidProtectionSensorData() {
 
 TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     AircraftConfiguration config;
-    auto fcc = std::make_unique<FlightControlComputer>(50.0);
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
     auto fep = std::make_shared<RecordingFEP>(config);
     auto sps = std::make_shared<RecordingSPS>(config);
     auto actuator = std::make_shared<RecordingActuator>();
+    auto coordination_framework =
+        std::make_shared<CrossSystemCoordinationFramework>();
+    auto fep_coordinator = createFCCFEPCoordinator(
+        fcc, fep, coordination_framework);
+    ASSERT_NE(fep_coordinator, nullptr);
+    ASSERT_EQ(fep_coordinator->initialize(), StatusCode::SUCCESS);
+    fep->protection_active.store(true, std::memory_order_release);
 
     ASSERT_NE(fcc->getControlSurfaceActuatorManager(), nullptr);
     ASSERT_EQ(
@@ -166,6 +190,8 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
 
     fcc->setFEP(fep);
     fcc->setSPS(sps);
+    fcc->setFCCFEPCoordinationModule(
+        std::shared_ptr<FCCFEPCoordinationModule>(std::move(fep_coordinator)));
     ASSERT_EQ(fcc->initialize(), StatusCode::OK);
     ASSERT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(fcc->start(), StatusCode::OK);
@@ -186,8 +212,13 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     EXPECT_GT(sps->update_count.load(std::memory_order_acquire), 0);
     EXPECT_GT(fep->protect_count.load(std::memory_order_acquire), 0);
     EXPECT_GT(sps->protect_count.load(std::memory_order_acquire), 0);
-    EXPECT_NEAR(sps->received_elevator.load(std::memory_order_acquire), 0.25, 1e-9);
-    EXPECT_NEAR(fcc->getControlCommands().elevator, 0.75, 1e-9);
+    EXPECT_EQ(fep->protect_count.load(std::memory_order_acquire),
+              fep->update_count.load(std::memory_order_acquire));
+    EXPECT_NEAR(
+        fep->received_elevator.load(std::memory_order_acquire) -
+            sps->received_elevator.load(std::memory_order_acquire),
+        0.5, 1e-9);
+    EXPECT_NEAR(fcc->getControlCommands().elevator, 0.25, 1e-9);
     EXPECT_GT(actuator->sendCount(), 0);
 
     const auto commands = fcc->getControlSurfaceActuatorManager()->getCurrentCommands();
@@ -199,6 +230,8 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     ASSERT_NE(elevator_command, commands.end());
     EXPECT_GT(elevator_command->command.position, 0.0);
     EXPECT_GT(actuator->lastCommand().position, 0.0);
+    EXPECT_NEAR(elevator_command->command.position,
+                actuator->lastCommand().position, 1e-9);
 }
 
 TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {

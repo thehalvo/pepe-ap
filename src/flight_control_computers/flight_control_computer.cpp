@@ -1886,10 +1886,6 @@ ControlCommands FlightControlComputer::applyProtectionCommands(
 
     ControlCommands protected_commands = commands;
 
-    if (fep) {
-        protected_commands = fep->protectCommands(protected_commands);
-    }
-
     if (sps) {
         protected_commands = sps->protectCommands(protected_commands);
     }
@@ -1897,6 +1893,8 @@ ControlCommands FlightControlComputer::applyProtectionCommands(
     if (fcc_fep_coordinator) {
         protected_commands = fcc_fep_coordinator->coordinate(
             protected_commands, state);
+    } else if (fep) {
+        protected_commands = fep->protectCommands(protected_commands);
     }
 
     return protected_commands;
