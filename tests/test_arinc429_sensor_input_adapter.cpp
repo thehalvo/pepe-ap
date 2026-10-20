@@ -402,17 +402,22 @@ TEST_F(ARINC429SensorInputAdapterTest, StopsSendingStaleSensorFieldsToFCC) {
         transmit_sample(true);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    const uint64_t accepted_before_stale =
+    const uint64_t accepted_before_expiry =
         adapter.getComplianceStatus().total_fcc_updates;
-    ASSERT_GT(accepted_before_stale, 0U);
+    ASSERT_GT(accepted_before_expiry, 0U);
+
+    std::this_thread::sleep_for(
+        adapter_config.stale_data_timeout + std::chrono::milliseconds(40));
+    const uint64_t accepted_after_expiry =
+        adapter.getComplianceStatus().total_fcc_updates;
 
     for (int attempt = 0; attempt < 12; ++attempt) {
         transmit_sample(false);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    const uint64_t accepted_after_stale =
+    const uint64_t accepted_after_non_airspeed_samples =
         adapter.getComplianceStatus().total_fcc_updates;
-    EXPECT_EQ(accepted_after_stale, accepted_before_stale)
+    EXPECT_EQ(accepted_after_non_airspeed_samples, accepted_after_expiry)
         << "FCC continued receiving a channel after its airspeed field expired";
 
     adapter.stopReception();

@@ -180,7 +180,6 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
         fcc, fep, coordination_framework);
     ASSERT_NE(fep_coordinator, nullptr);
     ASSERT_EQ(fep_coordinator->initialize(), StatusCode::SUCCESS);
-    fep->protection_active.store(true, std::memory_order_release);
 
     ASSERT_NE(fcc->getControlSurfaceActuatorManager(), nullptr);
     ASSERT_EQ(
@@ -212,6 +211,7 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     EXPECT_GT(sps->update_count.load(std::memory_order_acquire), 0);
     EXPECT_GT(fep->protect_count.load(std::memory_order_acquire), 0);
     EXPECT_GT(sps->protect_count.load(std::memory_order_acquire), 0);
+    EXPECT_FALSE(fep->getProtectionStatus(LimitType::MAX_AOA).active);
     EXPECT_EQ(fep->protect_count.load(std::memory_order_acquire),
               fep->update_count.load(std::memory_order_acquire));
     EXPECT_NEAR(

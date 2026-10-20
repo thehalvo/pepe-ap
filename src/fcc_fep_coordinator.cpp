@@ -61,6 +61,13 @@ double getMinimumEnvelopeMarginPercent(
     return minimum_margin;
 }
 
+bool surfaceCommandsChanged(const ControlCommands& fcc_commands,
+                            const ControlCommands& fep_commands) {
+    return fcc_commands.elevator != fep_commands.elevator ||
+           fcc_commands.aileron != fep_commands.aileron ||
+           fcc_commands.rudder != fep_commands.rudder;
+}
+
 }
 
 // FCCCoordinator Implementation
@@ -262,8 +269,23 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
         return fcc_commands;
     }
 
-    const auto fep_status = getMostSevereProtection(fep_);
+    const auto reported_fep_status = getMostSevereProtection(fep_);
     const auto fep_commands = fep_->protectCommands(fcc_commands);
+    ProtectionStatus fep_status = reported_fep_status;
+
+    // Treat a changed control surface command as active protection even if
+    // the separate status report has not caught up with this control cycle.
+    if (surfaceCommandsChanged(fcc_commands, fep_commands)) {
+        fep_status.active = true;
+        if (static_cast<int>(fep_status.priority) <
+            static_cast<int>(ProtectionPriority::MEDIUM)) {
+            fep_status.priority = ProtectionPriority::MEDIUM;
+        }
+        if (fep_status.reason.empty() ||
+            fep_status.reason == "Normal operation") {
+            fep_status.reason = "FEP changed a control surface command";
+        }
+    }
 
     // Store commanded values
     current_state_.fcc_commanded = fcc_commands;
