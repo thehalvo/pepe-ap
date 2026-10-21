@@ -47,6 +47,7 @@ class ControlSurfaceMixer;
 class ControlSurfaceActuatorManager;
 class FCCFMSNavigationInterface;
 class CockpitDisplayStatusInterface;
+class FEPDisplayStatusBuilder;
 class PilotOverrideManager;
 class AutopilotFlightDirector;
 class AFDMFCCCommandInterface;
@@ -1713,6 +1714,7 @@ private:
 
     // Cockpit display status interface for 10 Hz status transmission [IR-FCC-04]
     std::shared_ptr<CockpitDisplayStatusInterface> display_status_interface_;
+    std::shared_ptr<FEPDisplayStatusBuilder> fep_display_status_builder_;
 
     // Memory protection controller for DR-FCC-05 compliance
     std::shared_ptr<FCCMemoryProtectionController> memory_protection_controller_;

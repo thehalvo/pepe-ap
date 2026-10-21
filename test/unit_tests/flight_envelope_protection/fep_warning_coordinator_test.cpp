@@ -4,6 +4,7 @@
 #include "stall_protection.h"
 #include "aircraft_configuration.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <memory>
 #include <thread>
 #include <chrono>
@@ -94,6 +95,24 @@ TEST_F(FEPWarningCoordinatorTest, InitializationSuccess) {
     auto stats = coordinator_->getTimingComplianceStats();
     EXPECT_EQ(stats.first, 0);  // No violations
     EXPECT_EQ(stats.second, 0); // No activations yet
+}
+
+TEST_F(FEPWarningCoordinatorTest, ApproachingEnvelopeWarningUsesAuralAndVisualOutput) {
+    const EnvelopeLimit overspeed_limit = createLimit(
+        LimitType::MAX_SPEED, 250.0, 260.0, 255.0, true, false,
+        "Maximum Operating Speed");
+
+    ASSERT_EQ(coordinator_->updateWarnings({overspeed_limit}, state_), StatusCode::OK);
+
+    const auto active_warnings = warning_system_->getActiveWarnings();
+    const auto approaching_warning = std::find_if(
+        active_warnings.begin(), active_warnings.end(),
+        [](const ActiveWarning& warning) {
+            return warning.config.id == "FEP_OVERSPEED_APPROACHING";
+        });
+
+    ASSERT_NE(approaching_warning, active_warnings.end());
+    EXPECT_EQ(approaching_warning->config.type, WarningType::COMBINED);
 }
 
 // Test 2: Stick shaker activation on stall AoA

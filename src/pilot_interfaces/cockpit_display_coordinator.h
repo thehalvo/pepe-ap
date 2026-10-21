@@ -34,11 +34,13 @@ enum class DisplayPriority {
 
 struct DisplayAlert {
     std::string message;
+    std::string source_id;
     DisplayPriority priority;
     bool requires_acknowledgment;
     uint32_t timestamp_ms;
     uint32_t display_duration_ms;
     bool acknowledged;
+    bool aural_active{false};
 };
 
 struct AuralCommand {
@@ -84,7 +86,9 @@ public:
     
     // Alert management
     void addAlert(const std::string& message, DisplayPriority priority,
-                 bool requires_ack = false, uint32_t duration_ms = 0);
+                 bool requires_ack = false, uint32_t duration_ms = 0,
+                 const std::string& source_id = {},
+                 bool aural_active = false);
     void acknowledgeAlert(size_t alert_index);
     void clearAlert(size_t alert_index);
     std::vector<DisplayAlert> getActiveAlerts() const;
@@ -185,7 +189,10 @@ private:
     void updateSensorFailureAnnunciations();
     bool publishSensorFailureAnnunciation(const std::string& message,
                                            bool active);
+    void publishWarningAnnunciation(const DisplayAlert& alert, bool active);
+    void replayActiveWarningAnnunciations();
     void removeAlertByMessage(const std::string& message);
+    void removeAlertBySourceId(const std::string& source_id);
     void replayActiveSensorFailureAnnunciations();
     bool beginSensorFaultDispatch();
     void endSensorFaultDispatch();
@@ -237,6 +244,7 @@ private:
     static constexpr uint32_t SENSOR_STARTUP_GRACE_MS = 500;
     static constexpr uint32_t SENSOR_SOURCE_FRESHNESS_MS = 200;
     static constexpr uint8_t SENSOR_FAILURE_ALERT_TYPE = 4;
+    static constexpr uint8_t WARNING_SYSTEM_ALERT_TYPE = 5;
 };
 
 } // namespace pilot_interfaces

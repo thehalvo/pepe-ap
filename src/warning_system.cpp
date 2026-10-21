@@ -373,6 +373,10 @@ StatusCode StandardWarningSystem::deactivateWarning(const std::string& warning_i
     if (config.type == WarningType::VISUAL || config.type == WarningType::COMBINED) {
         clearVisualWarning(it->second);
     }
+
+    ActiveWarning deactivated_warning = it->second;
+    deactivated_warning.state = WarningState::INACTIVE;
+    notifyCallbacks(deactivated_warning);
     
     // Log the warning deactivation
     AP_LOG_INFO(config.source, "Warning deactivated: " + config.message);

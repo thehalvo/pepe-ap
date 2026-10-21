@@ -234,6 +234,7 @@ bool CockpitDisplayCoordinator::connectDisplayOutput(
         }
     }
     replayActiveSensorFailureAnnunciations();
+    replayActiveWarningAnnunciations();
     return true;
 }
 
@@ -257,6 +258,7 @@ bool CockpitDisplayCoordinator::connectDisplayRenderer(
         renderer->setDisplayDriver(display_output_driver_);
     }
     replayActiveSensorFailureAnnunciations();
+    replayActiveWarningAnnunciations();
     return true;
 }
 
@@ -376,8 +378,27 @@ void CockpitDisplayCoordinator::update(double dt) {
 void CockpitDisplayCoordinator::addAlert(const std::string& message, 
                                         DisplayPriority priority,
                                         bool requires_ack, 
-                                        uint32_t duration_ms) {
+                                        uint32_t duration_ms,
+                                        const std::string& source_id,
+                                        bool aural_active) {
     std::lock_guard<std::mutex> lock(alerts_mutex_);
+
+    if (!source_id.empty()) {
+        auto existing = std::find_if(active_alerts_.begin(), active_alerts_.end(),
+            [&source_id](const DisplayAlert& alert) {
+                return alert.source_id == source_id;
+            });
+        if (existing != active_alerts_.end()) {
+            existing->message = message;
+            existing->priority = priority;
+            existing->requires_acknowledgment = requires_ack;
+            existing->display_duration_ms = duration_ms > 0
+                ? duration_ms
+                : DEFAULT_ALERT_DURATION_MS;
+            existing->aural_active = aural_active;
+            return;
+        }
+    }
     
     // Limit number of alerts
     if (active_alerts_.size() >= MAX_ALERTS) {
@@ -393,11 +414,13 @@ void CockpitDisplayCoordinator::addAlert(const std::string& message,
     
     DisplayAlert alert;
     alert.message = message;
+    alert.source_id = source_id;
     alert.priority = priority;
     alert.requires_acknowledgment = requires_ack;
     alert.timestamp_ms = getCurrentTimeMs();
     alert.display_duration_ms = duration_ms > 0 ? duration_ms : DEFAULT_ALERT_DURATION_MS;
     alert.acknowledged = false;
+    alert.aural_active = aural_active;
     
     active_alerts_.push_back(alert);
     
@@ -1035,8 +1058,16 @@ void CockpitDisplayCoordinator::processWarningSystemAlerts() {
     
     // Get active warnings
     auto warnings = warning_system_->getActiveWarnings();
+    std::unordered_set<std::string> active_warning_ids;
     
     for (const auto& warning : warnings) {
+        if (warning.state != ap::WarningState::ACTIVE &&
+            warning.state != ap::WarningState::SILENCED) {
+            continue;
+        }
+
+        const std::string source_id = "WARNING:" + warning.config.id;
+        active_warning_ids.insert(source_id);
         DisplayPriority priority = DisplayPriority::ADVISORY;
         
         switch (warning.config.priority) {
@@ -1056,13 +1087,74 @@ void CockpitDisplayCoordinator::processWarningSystemAlerts() {
         
         const bool requires_acknowledgment =
             warning.config.priority != ap::WarningPriority::LOW;
-        addAlert(warning.config.message, priority, requires_acknowledgment);
+        const bool has_aural_output =
+            warning.config.type == ap::WarningType::AURAL ||
+            warning.config.type == ap::WarningType::COMBINED;
+        const bool aural_active =
+            has_aural_output && warning.state == ap::WarningState::ACTIVE;
+        bool was_active = false;
+        bool display_state_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(alerts_mutex_);
+            auto existing = std::find_if(
+                active_alerts_.begin(), active_alerts_.end(),
+                [&source_id](const DisplayAlert& alert) {
+                    return alert.source_id == source_id;
+                });
+            if (existing != active_alerts_.end()) {
+                was_active = true;
+                display_state_changed =
+                    existing->message != warning.config.message ||
+                    existing->priority != priority ||
+                    existing->requires_acknowledgment != requires_acknowledgment ||
+                    existing->aural_active != aural_active;
+            }
+        }
+        addAlert(warning.config.message, priority, requires_acknowledgment,
+                 0, source_id, aural_active);
+
+        if (!was_active || display_state_changed) {
+            auto alerts = getActiveAlerts();
+            auto alert = std::find_if(alerts.begin(), alerts.end(),
+                [&source_id](const DisplayAlert& current) {
+                    return current.source_id == source_id;
+                });
+            if (alert != alerts.end()) {
+                publishWarningAnnunciation(*alert, true);
+            }
+        }
         
-        if (warning.config.type == ap::WarningType::AURAL ||
-            warning.config.type == ap::WarningType::COMBINED) {
+        const bool aural_system_handles_warning =
+            aural_system_ &&
+            warning.config.priority >= ap::WarningPriority::MEDIUM &&
+            has_aural_output;
+        if (!was_active && warning.state == ap::WarningState::ACTIVE &&
+            has_aural_output && !aural_system_handles_warning) {
             queueAuralAlert(warning.config.message, 1.0f,
                            priority == DisplayPriority::CRITICAL);
         }
+    }
+
+    std::vector<DisplayAlert> cleared_alerts;
+    {
+        std::lock_guard<std::mutex> lock(alerts_mutex_);
+        for (const auto& alert : active_alerts_) {
+            if (alert.source_id.compare(0, 8, "WARNING:") == 0 &&
+                active_warning_ids.find(alert.source_id) == active_warning_ids.end()) {
+                cleared_alerts.push_back(alert);
+            }
+        }
+        active_alerts_.erase(
+            std::remove_if(active_alerts_.begin(), active_alerts_.end(),
+                [&active_warning_ids](const DisplayAlert& alert) {
+                    return alert.source_id.compare(0, 8, "WARNING:") == 0 &&
+                           active_warning_ids.find(alert.source_id) ==
+                               active_warning_ids.end();
+                }),
+            active_alerts_.end());
+    }
+    for (const auto& alert : cleared_alerts) {
+        publishWarningAnnunciation(alert, false);
     }
 }
 
@@ -1072,7 +1164,134 @@ void CockpitDisplayCoordinator::processFEPAlerts() {
     const PFDData& pfd_data = pfd_->getDisplayData();
     
     if (pfd_data.warnings.envelope_protection_active) {
-        addAlert("ENVELOPE PROT", DisplayPriority::CAUTION, false, 5000);
+        const std::string source_id = "FEP_PROTECTION_ACTIVE";
+        bool was_active = false;
+        {
+            std::lock_guard<std::mutex> lock(alerts_mutex_);
+            was_active = std::any_of(
+                active_alerts_.begin(), active_alerts_.end(),
+                [&source_id](const DisplayAlert& alert) {
+                    return alert.source_id == source_id;
+                });
+        }
+        addAlert("ENVELOPE PROTECTION", DisplayPriority::CAUTION, true, 0,
+                 source_id);
+        if (!was_active) {
+            auto alerts = getActiveAlerts();
+            auto alert = std::find_if(alerts.begin(), alerts.end(),
+                [&source_id](const DisplayAlert& current) {
+                    return current.source_id == source_id;
+                });
+            if (alert != alerts.end()) {
+                publishWarningAnnunciation(*alert, true);
+            }
+        }
+    } else {
+        removeAlertBySourceId("FEP_PROTECTION_ACTIVE");
+    }
+}
+
+void CockpitDisplayCoordinator::publishWarningAnnunciation(
+    const DisplayAlert& alert,
+    bool active) {
+    std::shared_ptr<ap::ARINC664DisplayDriver> driver;
+    ap::CockpitDisplayRenderer* renderer = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(display_output_mutex_);
+        driver = display_output_driver_;
+        renderer = display_renderer_;
+    }
+
+    const uint8_t severity = static_cast<uint8_t>(alert.priority);
+    uint32_t color = 0xFF00FFFF;
+    switch (alert.priority) {
+        case DisplayPriority::CRITICAL:
+            color = 0xFFFF0000;
+            break;
+        case DisplayPriority::WARNING:
+            color = 0xFFFFA500;
+            break;
+        case DisplayPriority::CAUTION:
+            color = 0xFFFFFF00;
+            break;
+        case DisplayPriority::ADVISORY:
+        case DisplayPriority::STATUS:
+            break;
+    }
+
+    bool delivered = false;
+    if (renderer && renderer->isRunning()) {
+        if (active) {
+            ap::WarningDisplay warning{};
+            warning.message = alert.message;
+            warning.severity = severity;
+            warning.color = color;
+            warning.flashing = alert.priority == DisplayPriority::CRITICAL;
+            warning.aural_active = alert.aural_active;
+            warning.activation_time = std::chrono::steady_clock::now();
+            warning.requires_acknowledgment = alert.requires_acknowledgment;
+            warning.acknowledged = alert.acknowledged;
+            const ap::StatusCode result = renderer->displayWarning(warning);
+            delivered = result == ap::StatusCode::SUCCESS ||
+                        result == ap::StatusCode::OK;
+        } else {
+            const ap::StatusCode result = renderer->clearWarning(alert.message);
+            delivered = result == ap::StatusCode::SUCCESS ||
+                        result == ap::StatusCode::OK ||
+                        result == ap::StatusCode::NOT_FOUND;
+        }
+    }
+
+    if (driver && driver->isRunning()) {
+        const ap::StatusCode result = driver->transmitWarningAlert(
+            WARNING_SYSTEM_ALERT_TYPE, severity, alert.message, active);
+        delivered = delivered || result == ap::StatusCode::SUCCESS ||
+                    result == ap::StatusCode::OK;
+    }
+
+    if (!delivered && ((renderer && renderer->isRunning()) ||
+                       (driver && driver->isRunning()))) {
+        std::cerr << "Cockpit warning annunciation delivery failed: "
+                  << alert.message << std::endl;
+    }
+}
+
+void CockpitDisplayCoordinator::replayActiveWarningAnnunciations() {
+    std::vector<DisplayAlert> alerts;
+    {
+        std::lock_guard<std::mutex> lock(alerts_mutex_);
+        for (const auto& alert : active_alerts_) {
+            if (alert.source_id.compare(0, 8, "WARNING:") == 0 ||
+                alert.source_id == "FEP_PROTECTION_ACTIVE") {
+                alerts.push_back(alert);
+            }
+        }
+    }
+
+    for (const auto& alert : alerts) {
+        publishWarningAnnunciation(alert, true);
+    }
+}
+
+void CockpitDisplayCoordinator::removeAlertBySourceId(
+    const std::string& source_id) {
+    std::vector<DisplayAlert> removed_alerts;
+    {
+        std::lock_guard<std::mutex> lock(alerts_mutex_);
+        for (const auto& alert : active_alerts_) {
+            if (alert.source_id == source_id) {
+                removed_alerts.push_back(alert);
+            }
+        }
+        active_alerts_.erase(
+            std::remove_if(active_alerts_.begin(), active_alerts_.end(),
+                [&source_id](const DisplayAlert& alert) {
+                    return alert.source_id == source_id;
+                }),
+            active_alerts_.end());
+    }
+    for (const auto& alert : removed_alerts) {
+        publishWarningAnnunciation(alert, false);
     }
 }
 

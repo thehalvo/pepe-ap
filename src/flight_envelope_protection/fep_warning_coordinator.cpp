@@ -917,7 +917,7 @@ StatusCode FEPWarningCoordinator::registerWarningConfigurations() {
         config.id = getWarningId(type);
         config.message = getWarningMessage(type, EnvelopeLimit{});
         config.priority = priority;
-        config.type = (priority == WarningPriority::HIGH) ? WarningType::COMBINED : WarningType::VISUAL;
+        config.type = WarningType::COMBINED;
         config.repeatable = true;
         config.auto_reset = true;
         config.duration = std::chrono::milliseconds(0);  // Persistent until cleared

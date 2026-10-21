@@ -20,6 +20,7 @@
 #include "fcc_fms_navigation_interface.h"
 #include "stall_protection.h"
 #include "flight_envelope_protection.h"
+#include "fep_display_status_builder.h"
 #include "fcc_fep_coordinator.h"
 #include "afd_sps_coordinator.h"
 #include "fcc_memory_protection_controller.h"
@@ -3372,10 +3373,16 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
 
     // Build status data from current FCC state
     DisplayStatusData status;
+    std::shared_ptr<FlightEnvelopeProtection> fep;
+    std::shared_ptr<FEPDisplayStatusBuilder> fep_status_builder;
+    AircraftState display_aircraft_state;
 
     // Populate engagement status
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
+        fep = fep_;
+        fep_status_builder = fep_display_status_builder_;
+        display_aircraft_state = current_state_;
 
         const bool autopilot_engaged = afdm_mode_status_valid_
             ? afdm_autopilot_engaged_
@@ -3526,7 +3533,28 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     status.data_valid = true;
 
     // Update the interface
-    display_status_interface_->updateStatusData(status);
+    const StatusCode status_update = display_status_interface_->updateStatusData(status);
+    if (status_update != StatusCode::SUCCESS && status_update != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "Failed to update cockpit display status data");
+    }
+
+    if (fep && fep_status_builder) {
+        const FEPDetailedDisplayStatus fep_status =
+            fep_status_builder->build(display_aircraft_state);
+        if (!fep_status.data_valid) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                           "FEP display status is invalid");
+        } else {
+            const StatusCode fep_status_update =
+                display_status_interface_->updateFEPDetailedStatus(fep_status);
+            if (fep_status_update != StatusCode::SUCCESS &&
+                fep_status_update != StatusCode::OK) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                               "Failed to update cockpit FEP display status");
+            }
+        }
+    }
 }
 
 // Set aircraft configuration
@@ -3563,6 +3591,9 @@ AircraftConfiguration FlightControlComputer::getAircraftConfiguration() const {
 void FlightControlComputer::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     fep_ = std::move(fep);
+    fep_display_status_builder_ = fep_
+        ? std::make_shared<FEPDisplayStatusBuilder>(fep_.get())
+        : nullptr;
     if (control_law_) {
         control_law_->setFEP(fep_);
     }

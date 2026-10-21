@@ -28,6 +28,10 @@ add_subdirectory(flight_control_computers)
 add_subdirectory(autopilot_flight_director_mode_manager)
 add_subdirectory(sensor_interfaces_data_fusion)
 add_subdirectory(flight_envelope_protection)
+target_sources(fcc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fep_display_status_builder.cpp)
+target_include_directories(fcc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/flight_envelope_protection
+)
 add_subdirectory(stall_protection)
 add_subdirectory(fms)
 add_subdirectory(navigation_database)
@@ -99,8 +103,6 @@ add_library(autopilot_system STATIC
     ground_support_equipment_interface.cpp
     # Cockpit display status interface (IR-FCC-04, IR-FEP-03)
     cockpit_display_status_interface.cpp
-    # FEP display status builder (IR-FEP-03)
-    fep_display_status_builder.cpp
     # Windshear escape guidance system
     windshear_escape_guidance.cpp
     windshear_escape_integration.cpp

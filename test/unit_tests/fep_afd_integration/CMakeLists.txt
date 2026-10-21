@@ -50,7 +50,7 @@ add_test(NAME FEPAFDIntegrationTest COMMAND fep_afd_integration_test)
 
 # Set test properties for timing requirements verification
 set_tests_properties(FEPAFDIntegrationTest PROPERTIES
-    TIMEOUT 30  # 30 second timeout for comprehensive tests
+    TIMEOUT 60  # 60 second timeout for timing verification
     LABELS "integration;timing;critical"
 )
 

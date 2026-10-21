@@ -100,6 +100,11 @@ void AuralAlertSystem::registerWarningSystemCallback() {
                 return;
             }
 
+            if (warning.state != WarningState::ACTIVE) {
+                cancelAlert(warning.config.id);
+                return;
+            }
+
             AuralAlertPriority priority = AuralAlertPriority::ADVISORY;
             switch (warning.config.priority) {
                 case WarningPriority::EMERGENCY:
@@ -275,6 +280,19 @@ StatusCode AuralAlertSystem::triggerCustomAlert(const std::string& alert_id,
 
 StatusCode AuralAlertSystem::cancelAlert(const std::string& alert_id) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    bool removed_from_queue = false;
+    std::priority_queue<AuralAlertQueueEntry> retained_entries;
+    while (!alert_queue_.empty()) {
+        AuralAlertQueueEntry entry = alert_queue_.top();
+        alert_queue_.pop();
+        if (entry.alert_id == alert_id) {
+            removed_from_queue = true;
+        } else {
+            retained_entries.push(std::move(entry));
+        }
+    }
+    alert_queue_.swap(retained_entries);
     
     // Remove from active alerts
     auto it = active_alerts_.find(alert_id);
@@ -290,7 +308,7 @@ StatusCode AuralAlertSystem::cancelAlert(const std::string& alert_id) {
         return StatusCode::OK;
     }
     
-    return StatusCode::NOT_FOUND;
+    return removed_from_queue ? StatusCode::OK : StatusCode::NOT_FOUND;
 }
 
 StatusCode AuralAlertSystem::muteAlert(const std::string& alert_id, bool mute) {

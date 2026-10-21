@@ -1299,6 +1299,10 @@ ProtectionStatus StandardFEP::getProtectionStatus(LimitType type) const {
     return empty_status;
 }
 
+FEPWarningCoordinator* StandardFEP::getWarningCoordinator() {
+    return fep_warning_coordinator_.get();
+}
+
 StatusCode StandardFEP::registerCoordinationCallback(ProtectionCoordinationCallback callback) {
     std::lock_guard<std::mutex> lock(mutex_);
     

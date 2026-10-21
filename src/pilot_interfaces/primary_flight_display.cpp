@@ -295,13 +295,12 @@ void PrimaryFlightDisplay::updateTextAnnunciations() {
 }
 
 void PrimaryFlightDisplay::updateWarningsAndLimits() {
-    if (!fep_ || !warnings_) return;
+    if (!fep_) return;
     
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     // Get FEP protection status for envelope limits
-    auto fep_status = fep_->getProtectionStatus(ap::LimitType::MAX_BANK_ANGLE);
-    display_data_.warnings.envelope_protection_active = fep_status.active;
+    display_data_.warnings.envelope_protection_active = fep_->isProtectionActive();
     display_data_.warnings.max_bank_angle = 30.0f;
     display_data_.warnings.min_pitch = -15.0f;
     display_data_.warnings.max_pitch = 30.0f;

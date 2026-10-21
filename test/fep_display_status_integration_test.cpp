@@ -243,6 +243,35 @@ TEST_F(FEPDisplayStatusIntegrationTest, FEPDetailedStatusUpdate) {
     EXPECT_NEAR(retrieved.speed_margins.overspeed_margin.margin_to_soft, 30.0, 0.01);
 }
 
+TEST_F(FEPDisplayStatusIntegrationTest, FEPBuilderOutputIsPublishedToDisplayInterface) {
+    AircraftConfiguration config;
+    auto fep = createFEP(config);
+    ASSERT_NE(fep, nullptr);
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+
+    AircraftState state;
+    state.airspeed = 250.0;
+    state.altitude = 10000.0;
+    state.angle_of_attack = 3.0;
+    state.attitude.pitch = 2.0;
+    state.attitude.roll = 0.0;
+    state.nz = 1.0;
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+    FEPDisplayStatusBuilder builder(fep.get());
+    const FEPDetailedDisplayStatus status = builder.build(state);
+    ASSERT_TRUE(status.data_valid);
+    ASSERT_TRUE(status.speed_margins.data_valid);
+    ASSERT_TRUE(status.warning_intensity.data_valid);
+
+    ASSERT_EQ(display_interface_->updateFEPDetailedStatus(status), StatusCode::SUCCESS);
+    const FEPDetailedDisplayStatus published = display_interface_->getFEPDetailedStatus();
+    EXPECT_EQ(published.sequence_number, status.sequence_number);
+    EXPECT_EQ(published.any_limit_approaching, status.any_limit_approaching);
+    EXPECT_NEAR(published.speed_margins.vmo_limit_kts,
+                status.speed_margins.vmo_limit_kts, 0.01);
+}
+
 // Test compliance report generation
 TEST_F(FEPDisplayStatusIntegrationTest, ComplianceReportGeneration) {
     std::string report = display_interface_->generateFEPStatusComplianceReport();

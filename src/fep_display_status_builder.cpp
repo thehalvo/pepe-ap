@@ -32,6 +32,10 @@ FEPDetailedDisplayStatus FEPDisplayStatusBuilder::build(const AircraftState& sta
         return status;
     }
 
+    if (!warning_coordinator_) {
+        warning_coordinator_ = fep_->getWarningCoordinator();
+    }
+
     // Get current envelope limits from FEP
     std::vector<EnvelopeLimit> limits = fep_->getLimits();
 
@@ -302,21 +306,34 @@ FEPWarningIntensity FEPDisplayStatusBuilder::buildWarningIntensity(
     });
 
     // Get stick shaker intensity from warning coordinator if available
+    std::vector<FEPWarningState> active_warnings;
     if (warning_coordinator_) {
+        active_warnings = warning_coordinator_->getActiveWarnings();
         auto shaker_state = warning_coordinator_->getStickShakerState();
         intensity.stick_shaker_intensity = shaker_state.intensity;
-        intensity.aural_warning_active = shaker_state.active;
+        intensity.aural_warning_active = shaker_state.active || !active_warnings.empty();
     } else {
         intensity.stick_shaker_intensity = intensity.stall_intensity;
         intensity.aural_warning_active = intensity.stall_intensity > 0.8;
     }
 
+    const bool critical_warning_active = std::any_of(
+        active_warnings.begin(), active_warnings.end(),
+        [](const FEPWarningState& warning) {
+            return warning.type == FEPWarningType::OVERSPEED_CRITICAL ||
+                   warning.type == FEPWarningType::STALL_CRITICAL ||
+                   warning.type == FEPWarningType::BANK_ANGLE_CRITICAL ||
+                   warning.type == FEPWarningType::LOAD_FACTOR_CRITICAL ||
+                   warning.type == FEPWarningType::ENVELOPE_MULTIPLE_LIMITS;
+        });
+    const bool caution_warning_active = !active_warnings.empty();
+
     // Determine recommended display color
-    if (intensity.overall_intensity >= 0.8) {
+    if (critical_warning_active || intensity.overall_intensity >= 0.8) {
         intensity.recommended_display_color = 2;  // Red warning
         intensity.visual_warning_active = true;
         intensity.visual_caution_active = false;
-    } else if (intensity.overall_intensity >= 0.5) {
+    } else if (caution_warning_active || intensity.overall_intensity >= 0.5) {
         intensity.recommended_display_color = 1;  // Amber caution
         intensity.visual_warning_active = false;
         intensity.visual_caution_active = true;

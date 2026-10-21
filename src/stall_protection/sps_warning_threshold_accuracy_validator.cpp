@@ -301,9 +301,12 @@ double SPSWarningThresholdAccuracyValidator::detectWarningActivationAoA(
     double aoa_end = expected_warning_aoa + 5.0;  // Sweep past expected threshold
     double aoa_step = test_config.aoa_sweep_rate_deg_sec * (1.0 / test_config.sample_rate_hz);
 
-    double current_aoa = aoa_start;
+    if (!std::isfinite(aoa_start) || !std::isfinite(aoa_end) ||
+        !std::isfinite(aoa_step) || aoa_step <= 0.0) {
+        return -1.0;
+    }
 
-    while (current_aoa < aoa_end) {
+    for (double current_aoa = aoa_start; current_aoa < aoa_end; current_aoa += aoa_step) {
         // Create state at current AoA
         AircraftState state = createStateFromConfig(flight_config, condition, current_aoa);
 
@@ -326,7 +329,6 @@ double SPSWarningThresholdAccuracyValidator::detectWarningActivationAoA(
             return current_aoa;
         }
 
-        current_aoa += aoa_step;
     }
 
     // Warning did not activate
@@ -346,9 +348,12 @@ double SPSWarningThresholdAccuracyValidator::detectActualStallAoA(
     double aoa_end = expected_stall_aoa + 3.0;
     double aoa_step = test_config.aoa_sweep_rate_deg_sec * (1.0 / test_config.sample_rate_hz);
 
-    double current_aoa = aoa_start;
+    if (!std::isfinite(aoa_start) || !std::isfinite(aoa_end) ||
+        !std::isfinite(aoa_step) || aoa_step <= 0.0) {
+        return expected_stall_aoa;
+    }
 
-    while (current_aoa < aoa_end) {
+    for (double current_aoa = aoa_start; current_aoa < aoa_end; current_aoa += aoa_step) {
         AircraftState state = createStateFromConfig(flight_config, condition, current_aoa);
 
         StatusCode status = sps->update(state);
@@ -368,7 +373,6 @@ double SPSWarningThresholdAccuracyValidator::detectActualStallAoA(
             return current_aoa;
         }
 
-        current_aoa += aoa_step;
     }
 
     // Return expected stall AoA if actual detection fails

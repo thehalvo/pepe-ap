@@ -1,12 +1,16 @@
 #include "pilot_interfaces/cockpit_display_coordinator.h"
+#include "aural_alert_system.h"
 #include "cockpit_display_renderer.h"
 #include "sensor_interface.h"
 #include "sensor_reasonableness_bounds.h"
+#include "warning_system.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <memory>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -14,6 +18,23 @@ using ap::SensorData;
 using ap::SensorInterface;
 using ap::StatusCode;
 using SensorSourceType = SensorInterface::SensorSourceType;
+
+class RecordingDisplayCallback final : public ap::DisplayRenderCallback {
+public:
+    void onModeAnnunciation(const ap::ModeAnnunciationDisplay&) override {}
+
+    void onWarningDisplay(const ap::WarningDisplay& warning) override {
+        warnings.push_back(warning);
+    }
+
+    void onDisplayUpdate(ap::DisplayType, bool) override {}
+
+    void onHardwareStatusChange(
+        ap::DisplayType,
+        ap::DisplayHardwareStatus) override {}
+
+    std::vector<ap::WarningDisplay> warnings;
+};
 
 class CockpitSensorFailureAnnunciationTest : public ::testing::Test {
 protected:
@@ -169,6 +190,87 @@ TEST_F(CockpitSensorFailureAnnunciationTest,
     EXPECT_TRUE(history.front().crew_alert_recorded);
     EXPECT_TRUE(history.front().crew_alert_within_500ms);
     EXPECT_TRUE(hasAlert("SENSOR FAULT: AIRSPEED PRIMARY"));
+
+    cockpit_.disconnectDisplayRenderer();
+    EXPECT_EQ(renderer.stop(), StatusCode::SUCCESS);
+    EXPECT_EQ(renderer.shutdown(), StatusCode::SUCCESS);
+}
+
+TEST_F(CockpitSensorFailureAnnunciationTest,
+       FEPWarningReachesCockpitDisplayAndAuralSystem) {
+    std::shared_ptr<ap::WarningSystem> warning_system(
+        ap::createWarningSystem().release());
+    ASSERT_NE(warning_system, nullptr);
+    ASSERT_EQ(warning_system->initialize(), StatusCode::OK);
+
+    ap::WarningConfig warning_config;
+    warning_config.id = "FEP_OVERSPEED_APPROACHING";
+    warning_config.message = "APPROACHING MAXIMUM SPEED";
+    warning_config.priority = ap::WarningPriority::MEDIUM;
+    warning_config.type = ap::WarningType::COMBINED;
+    warning_config.repeatable = true;
+    warning_config.auto_reset = true;
+    warning_config.source = ap::Subsystem::ENVELOPE_PROTECTION;
+    ASSERT_EQ(warning_system->registerWarning(warning_config), StatusCode::OK);
+
+    auto aural_system = ap::createAuralAlertSystem();
+    ASSERT_NE(aural_system, nullptr);
+    ASSERT_EQ(aural_system->initialize(warning_system), StatusCode::OK);
+
+    ap::CockpitDisplayRenderer renderer;
+    ap::DisplayHardwareConfig pfd_config{};
+    pfd_config.display_type = ap::DisplayType::PRIMARY_FLIGHT_DISPLAY;
+    pfd_config.width_pixels = 1024;
+    pfd_config.height_pixels = 768;
+    pfd_config.color_depth_bits = 32;
+    pfd_config.refresh_rate_hz = 60.0;
+    pfd_config.double_buffered = true;
+    pfd_config.hardware_id = "PFD_FEP_TEST";
+    pfd_config.display_id = 0;
+
+    ap::DisplayHardwareConfig nd_config = pfd_config;
+    nd_config.display_type = ap::DisplayType::NAVIGATION_DISPLAY;
+    nd_config.hardware_id = "ND_FEP_TEST";
+    nd_config.display_id = 1;
+
+    ASSERT_EQ(renderer.initialize(pfd_config, nd_config), StatusCode::SUCCESS);
+    auto display_callback = std::make_shared<RecordingDisplayCallback>();
+    renderer.registerRenderCallback(display_callback);
+    ASSERT_EQ(renderer.start(), StatusCode::SUCCESS);
+
+    cockpit_.initialize(nullptr, &sensor_interface_, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, warning_system.get());
+    ASSERT_TRUE(cockpit_.connectDisplayRenderer(&renderer));
+
+    ASSERT_EQ(warning_system->activateWarning(warning_config.id), StatusCode::OK);
+    cockpit_.update(0.02);
+
+    const auto alerts = cockpit_.getActiveAlerts();
+    auto display_alert = std::find_if(alerts.begin(), alerts.end(),
+        [&warning_config](const pilot_interfaces::DisplayAlert& alert) {
+            return alert.source_id == "WARNING:" + warning_config.id;
+        });
+    ASSERT_NE(display_alert, alerts.end());
+    EXPECT_EQ(display_alert->message, warning_config.message);
+    ASSERT_FALSE(display_callback->warnings.empty());
+    EXPECT_EQ(display_callback->warnings.back().message, warning_config.message);
+    EXPECT_EQ(display_callback->warnings.back().severity, 2);
+    EXPECT_TRUE(display_callback->warnings.back().aural_active);
+
+    const auto aural_alerts = aural_system->getActiveAlerts();
+    EXPECT_NE(aural_alerts.find(warning_config.id), aural_alerts.end());
+
+    ASSERT_EQ(warning_system->deactivateWarning(warning_config.id), StatusCode::OK);
+    cockpit_.update(0.02);
+    const size_t warnings_after_clear = display_callback->warnings.size();
+    EXPECT_EQ(renderer.renderPFDFrame(pilot_interfaces::PFDData{}),
+              StatusCode::SUCCESS);
+    EXPECT_EQ(display_callback->warnings.size(), warnings_after_clear);
+    EXPECT_TRUE(cockpit_.getActiveAlerts().empty());
+    EXPECT_EQ(aural_system->getPlaybackStatus().queue_size, 0);
+    const auto aural_alerts_after_clear = aural_system->getActiveAlerts();
+    EXPECT_EQ(aural_alerts_after_clear.find(warning_config.id),
+              aural_alerts_after_clear.end());
 
     cockpit_.disconnectDisplayRenderer();
     EXPECT_EQ(renderer.stop(), StatusCode::SUCCESS);

@@ -217,6 +217,8 @@ public:
      * @return Protection status information
      */
     virtual ProtectionStatus getProtectionStatus(LimitType type) const = 0;
+
+    virtual FEPWarningCoordinator* getWarningCoordinator() { return nullptr; }
     
     /**
      * @brief Register a callback for protection coordination
@@ -347,6 +349,7 @@ public:
      * @return Protection status information
      */
     ProtectionStatus getProtectionStatus(LimitType type) const override;
+    FEPWarningCoordinator* getWarningCoordinator() override;
     
     /**
      * @brief Register a callback for protection coordination
