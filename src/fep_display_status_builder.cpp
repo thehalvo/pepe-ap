@@ -322,6 +322,7 @@ FEPWarningIntensity FEPDisplayStatusBuilder::buildWarningIntensity(
         [](const FEPWarningState& warning) {
             return warning.type == FEPWarningType::OVERSPEED_CRITICAL ||
                    warning.type == FEPWarningType::STALL_CRITICAL ||
+                   warning.type == FEPWarningType::STICK_SHAKER_ACTIVE ||
                    warning.type == FEPWarningType::BANK_ANGLE_CRITICAL ||
                    warning.type == FEPWarningType::LOAD_FACTOR_CRITICAL ||
                    warning.type == FEPWarningType::ENVELOPE_MULTIPLE_LIMITS;

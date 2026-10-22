@@ -33,7 +33,8 @@ enum class FEPWarningType {
     PITCH_DOWN_EXCESSIVE,      // Excessive pitch down (amber caution)
     LOAD_FACTOR_HIGH,          // High load factor (amber caution)
     LOAD_FACTOR_CRITICAL,      // Critical load factor (red warning)
-    ENVELOPE_MULTIPLE_LIMITS   // Multiple limits active (red warning)
+    ENVELOPE_MULTIPLE_LIMITS,  // Multiple limits active (red warning)
+    STICK_SHAKER_ACTIVE
 };
 
 /**

@@ -135,6 +135,45 @@ TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnStallAoA) {
     EXPECT_LE(shaker_state.response_time.count(), 200);  // DO-178C requirement
 }
 
+TEST_F(FEPWarningCoordinatorTest, StickShakerUsesCockpitWarningPathAndClearsOnRecovery) {
+    state_.angle_of_attack = 14.0;
+    const EnvelopeLimit approaching_stall = createLimit(
+        LimitType::MAX_AOA, 13.0, 15.0, 14.0, true, false,
+        "Maximum Angle of Attack");
+
+    ASSERT_EQ(coordinator_->updateWarnings({approaching_stall}, state_), StatusCode::OK);
+    ASSERT_TRUE(warning_system_->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+
+    const auto active_warnings = warning_system_->getActiveWarnings();
+    const auto shaker_warning = std::find_if(
+        active_warnings.begin(), active_warnings.end(),
+        [](const ActiveWarning& warning) {
+            return warning.config.id == "FEP_STICK_SHAKER_ACTIVE";
+        });
+    ASSERT_NE(shaker_warning, active_warnings.end());
+    EXPECT_EQ(shaker_warning->config.message, "STICK SHAKER ACTIVE");
+    EXPECT_EQ(shaker_warning->config.priority, WarningPriority::HIGH);
+    EXPECT_EQ(shaker_warning->config.type, WarningType::COMBINED);
+
+    const auto coordinator_warnings = coordinator_->getActiveWarnings();
+    const auto coordinated_shaker_warning = std::find_if(
+        coordinator_warnings.begin(), coordinator_warnings.end(),
+        [](const FEPWarningState& warning) {
+            return warning.type == FEPWarningType::STICK_SHAKER_ACTIVE;
+        });
+    ASSERT_NE(coordinated_shaker_warning, coordinator_warnings.end());
+    EXPECT_TRUE(coordinated_shaker_warning->stick_shaker_active);
+
+    state_.angle_of_attack = 10.0;
+    const EnvelopeLimit recovered = createLimit(
+        LimitType::MAX_AOA, 13.0, 15.0, 10.0, false, false,
+        "Maximum Angle of Attack");
+    ASSERT_EQ(coordinator_->updateWarnings({recovered}, state_), StatusCode::OK);
+
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STALL_APPROACHING"));
+}
+
 // Test 3: Stick shaker activation on overspeed with stall risk
 TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnOverspeedStallRisk) {
     std::vector<EnvelopeLimit> limits;

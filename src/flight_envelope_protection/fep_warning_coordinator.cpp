@@ -4,6 +4,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cmath>
+#include <unordered_set>
 
 namespace ap {
 
@@ -67,7 +68,7 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
         return StatusCode::NOT_INITIALIZED;
     }
 
-    // Update warnings for each envelope limit
+    std::unordered_set<FEPWarningType> desired_warnings;
     for (const auto& limit : limits) {
         FEPWarningType warning_type = determineWarningType(limit);
 
@@ -75,26 +76,32 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
             continue;
         }
 
-        // Check if warning should be active
-        bool should_be_active = limit.approaching || limit.exceeding;
+        desired_warnings.insert(warning_type);
         auto it = warning_states_.find(warning_type);
         bool currently_active = (it != warning_states_.end() && it->second.active);
 
-        if (should_be_active && !currently_active) {
-            // Activate warning
+        if (!currently_active) {
             StatusCode status = activateAuralWarning(warning_type, limit);
             if (status != StatusCode::OK) {
                 AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                              "Failed to activate FEP warning: " + getWarningId(warning_type));
             }
+        }
+    }
 
-        } else if (!should_be_active && currently_active) {
-            // Deactivate warning
-            StatusCode status = deactivateAuralWarning(warning_type);
-            if (status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                             "Failed to deactivate FEP warning: " + getWarningId(warning_type));
-            }
+    std::vector<FEPWarningType> warnings_to_deactivate;
+    for (const auto& warning_state : warning_states_) {
+        if (warning_state.second.active &&
+            warning_state.first != FEPWarningType::STICK_SHAKER_ACTIVE &&
+            desired_warnings.find(warning_state.first) == desired_warnings.end()) {
+            warnings_to_deactivate.push_back(warning_state.first);
+        }
+    }
+    for (FEPWarningType warning_type : warnings_to_deactivate) {
+        StatusCode status = deactivateAuralWarning(warning_type);
+        if (status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                         "Failed to deactivate FEP warning: " + getWarningId(warning_type));
         }
     }
 
@@ -139,11 +146,15 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
     bool should_activate = false;
     StickShakerReason primary_reason = StickShakerReason::NONE;
     std::vector<StickShakerReason> contributing_reasons;
+    const EnvelopeLimit* shaker_trigger_limit = nullptr;
 
     // Check each limit for stick shaker activation conditions
     for (const auto& limit : limits) {
         if (shouldActivateStickShaker(limit, state)) {
             should_activate = true;
+            if (shaker_trigger_limit == nullptr || limit.exceeding) {
+                shaker_trigger_limit = &limit;
+            }
 
             StickShakerReason reason = StickShakerReason::NONE;
 
@@ -323,6 +334,38 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
         }
     }
 
+    const auto shaker_warning = warning_states_.find(FEPWarningType::STICK_SHAKER_ACTIVE);
+    const bool shaker_warning_active =
+        shaker_warning != warning_states_.end() && shaker_warning->second.active;
+    if (should_activate && !shaker_warning_active) {
+        EnvelopeLimit fallback_limit{
+            LimitType::MAX_AOA,
+            state.angle_of_attack,
+            state.angle_of_attack,
+            state.angle_of_attack,
+            false,
+            false,
+            "Multiple envelope limits"};
+        const EnvelopeLimit& warning_limit = shaker_trigger_limit != nullptr
+            ? *shaker_trigger_limit
+            : fallback_limit;
+        StatusCode warning_status = activateAuralWarning(
+            FEPWarningType::STICK_SHAKER_ACTIVE, warning_limit);
+        if (warning_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                        "Failed to publish stick shaker warning to warning system");
+            return warning_status;
+        }
+    } else if (!should_activate && shaker_warning_active) {
+        StatusCode warning_status = deactivateAuralWarning(
+            FEPWarningType::STICK_SHAKER_ACTIVE);
+        if (warning_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                        "Failed to clear stick shaker warning from warning system");
+            return warning_status;
+        }
+    }
+
     return StatusCode::OK;
 }
 
@@ -491,7 +534,7 @@ StatusCode FEPWarningCoordinator::activateAuralWarning(FEPWarningType type,
     warning_state.active = true;
     warning_state.activation_time = activation_time;
     warning_state.timing_compliant = true;
-    warning_state.stick_shaker_active = false;
+    warning_state.stick_shaker_active = (type == FEPWarningType::STICK_SHAKER_ACTIVE);
     warning_state.caution_light_active = false;
     warning_state.limit_name = limit.name;
     warning_state.current_value = limit.current_value;
@@ -848,6 +891,7 @@ bool FEPWarningCoordinator::validateWarningTiming(FEPWarningState& warning_state
     // Check aural timing (200ms for critical warnings)
     bool is_critical = (warning_state.type == FEPWarningType::OVERSPEED_CRITICAL ||
                        warning_state.type == FEPWarningType::STALL_CRITICAL ||
+                       warning_state.type == FEPWarningType::STICK_SHAKER_ACTIVE ||
                        warning_state.type == FEPWarningType::BANK_ANGLE_CRITICAL ||
                        warning_state.type == FEPWarningType::LOAD_FACTOR_CRITICAL);
 
@@ -909,7 +953,8 @@ StatusCode FEPWarningCoordinator::registerWarningConfigurations() {
         {FEPWarningType::PITCH_DOWN_EXCESSIVE, WarningPriority::MEDIUM},
         {FEPWarningType::LOAD_FACTOR_HIGH, WarningPriority::MEDIUM},
         {FEPWarningType::LOAD_FACTOR_CRITICAL, WarningPriority::HIGH},
-        {FEPWarningType::ENVELOPE_MULTIPLE_LIMITS, WarningPriority::HIGH}
+        {FEPWarningType::ENVELOPE_MULTIPLE_LIMITS, WarningPriority::HIGH},
+        {FEPWarningType::STICK_SHAKER_ACTIVE, WarningPriority::HIGH}
     };
 
     for (const auto& [type, priority] : warnings) {
@@ -918,8 +963,8 @@ StatusCode FEPWarningCoordinator::registerWarningConfigurations() {
         config.message = getWarningMessage(type, EnvelopeLimit{});
         config.priority = priority;
         config.type = WarningType::COMBINED;
-        config.repeatable = true;
-        config.auto_reset = true;
+        config.repeatable = (type != FEPWarningType::STICK_SHAKER_ACTIVE);
+        config.auto_reset = (type != FEPWarningType::STICK_SHAKER_ACTIVE);
         config.duration = std::chrono::milliseconds(0);  // Persistent until cleared
         config.display_delay = std::chrono::milliseconds(MAX_VISUAL_DISPLAY_TIME_MS);
         config.aural_delay = std::chrono::milliseconds(MAX_AURAL_ALERT_TIME_MS);
@@ -986,6 +1031,8 @@ std::string FEPWarningCoordinator::getWarningId(FEPWarningType type) const {
             return "FEP_LOAD_FACTOR_CRITICAL";
         case FEPWarningType::ENVELOPE_MULTIPLE_LIMITS:
             return "FEP_ENVELOPE_MULTIPLE_LIMITS";
+        case FEPWarningType::STICK_SHAKER_ACTIVE:
+            return "FEP_STICK_SHAKER_ACTIVE";
         default:
             return "FEP_UNKNOWN";
     }
@@ -1016,6 +1063,8 @@ std::string FEPWarningCoordinator::getWarningMessage(FEPWarningType type,
             return "CRITICAL LOAD FACTOR - REDUCE LOAD";
         case FEPWarningType::ENVELOPE_MULTIPLE_LIMITS:
             return "MULTIPLE ENVELOPE LIMITS EXCEEDED";
+        case FEPWarningType::STICK_SHAKER_ACTIVE:
+            return "STICK SHAKER ACTIVE";
         default:
             return "ENVELOPE PROTECTION WARNING";
     }
@@ -1028,6 +1077,7 @@ WarningPriority FEPWarningCoordinator::getWarningPriority(FEPWarningType type) c
         case FEPWarningType::BANK_ANGLE_CRITICAL:
         case FEPWarningType::LOAD_FACTOR_CRITICAL:
         case FEPWarningType::ENVELOPE_MULTIPLE_LIMITS:
+        case FEPWarningType::STICK_SHAKER_ACTIVE:
             return WarningPriority::HIGH;
 
         case FEPWarningType::OVERSPEED_APPROACHING:
