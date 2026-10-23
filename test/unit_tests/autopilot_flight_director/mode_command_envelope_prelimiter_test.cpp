@@ -7,6 +7,19 @@
 namespace ap {
 namespace test {
 
+void configureValidatedApproachMargins(AircraftConfiguration& config) {
+    ApproachEnvelopeMargins& margins = config.approach_envelope_margins;
+    margins.pitch_margin_percent = 3.0;
+    margins.bank_margin_percent = 8.0;
+    margins.roll_rate_margin_dps = 5.0;
+    margins.speed_margin_kts = 8.0;
+    margins.configured = true;
+    margins.aircraft_data_validated = true;
+    margins.aircraft_data_reference = "test aircraft envelope data";
+    margins.validation_report_reference = "test approach margin validation";
+    margins.configuration_revision = "test revision 1";
+}
+
 class ModeCommandEnvelopePrelimiterTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -23,6 +36,7 @@ protected:
         config_.envelope_limits.max_pitch_down_deg.soft_limit = 12.0;
         config_.envelope_limits.max_pitch_down_deg.hard_limit = 15.0;
         config_.stall_params.base_stall_speed_kts = 120.0;
+        configureValidatedApproachMargins(config_);
 
         prelimiter_ = std::make_unique<ModeCommandEnvelopePrelimiter>(config_);
         ASSERT_EQ(prelimiter_->initialize(), StatusCode::SUCCESS);
@@ -215,22 +229,57 @@ TEST_F(ModeCommandEnvelopePrelimiterTest, ApproachCommandProcessed) {
     EXPECT_EQ(result.validation_status, CommandValidationStatus::VALID);
 }
 
+TEST_F(ModeCommandEnvelopePrelimiterTest, ApproachCommandsRequireValidatedAircraftMargins) {
+    AircraftConfiguration unvalidated_config = config_;
+    unvalidated_config.approach_envelope_margins = {};
+    ModeCommandEnvelopePrelimiter unvalidated_prelimiter(unvalidated_config);
+    ASSERT_EQ(unvalidated_prelimiter.initialize(), StatusCode::SUCCESS);
+
+    AircraftState approach_state = state_;
+    approach_state.flight_phase = FlightPhase::APPROACH;
+    EXPECT_EQ(unvalidated_prelimiter.update(approach_state),
+              StatusCode::INVALID_CONFIGURATION);
+
+    ApproachModeCommand approach_command;
+    approach_command.source_mode = AutopilotMode::APPROACH;
+    approach_command.command_type = ModeCommandType::APPROACH_SEQUENCE;
+    approach_command.validation_status = CommandValidationStatus::VALID;
+    const ApproachModeCommand result = unvalidated_prelimiter.preLimitApproachCommand(
+        approach_command, approach_state);
+
+    EXPECT_EQ(result.validation_status, CommandValidationStatus::INVALID_CONFIGURATION);
+    EXPECT_FALSE(result.validation_message.empty());
+}
+
 TEST_F(ModeCommandEnvelopePrelimiterTest, FlightPhaseMarginConfiguration) {
     FlightPhaseMargins margins;
     margins.phase = FlightPhase::APPROACH;
-    margins.pitch_margin_deg = 3.0;
-    margins.bank_margin_deg = 10.0;
+    margins.pitch_margin_percent = 3.0;
+    margins.bank_margin_percent = 8.0;
     margins.roll_rate_margin_dps = 5.0;
     margins.speed_margin_kts = 8.0;
     margins.use_reduced_limits = true;
 
-    prelimiter_->setFlightPhaseMargins(margins);
+    ASSERT_TRUE(prelimiter_->setFlightPhaseMargins(margins));
     FlightPhaseMargins retrieved = prelimiter_->getFlightPhaseMargins();
 
     EXPECT_EQ(retrieved.phase, FlightPhase::APPROACH);
-    EXPECT_NEAR(retrieved.pitch_margin_deg, 3.0, 0.01);
-    EXPECT_NEAR(retrieved.bank_margin_deg, 10.0, 0.01);
+    EXPECT_NEAR(retrieved.pitch_margin_percent, 3.0, 0.01);
+    EXPECT_NEAR(retrieved.bank_margin_percent, 8.0, 0.01);
     EXPECT_TRUE(retrieved.use_reduced_limits);
+}
+
+TEST_F(ModeCommandEnvelopePrelimiterTest, RejectsApproachMarginOverride) {
+    FlightPhaseMargins margins;
+    margins.phase = FlightPhase::APPROACH;
+    margins.pitch_margin_percent = 4.0;
+    margins.bank_margin_percent = 8.0;
+    margins.roll_rate_margin_dps = 5.0;
+    margins.speed_margin_kts = 8.0;
+    margins.use_reduced_limits = true;
+
+    EXPECT_FALSE(prelimiter_->setFlightPhaseMargins(margins));
+    EXPECT_EQ(prelimiter_->getFlightPhaseMargins().phase, FlightPhase::CRUISE);
 }
 
 TEST_F(ModeCommandEnvelopePrelimiterTest, CustomPitchLimitConfiguration) {
@@ -366,6 +415,7 @@ protected:
         config_.envelope_limits.max_speed_knots.hard_limit = 350.0;
         config_.envelope_limits.max_bank_angle_deg.hard_limit = 35.0;
         config_.stall_params.base_stall_speed_kts = 120.0;
+        configureValidatedApproachMargins(config_);
     }
 
     AircraftConfiguration config_;
@@ -400,6 +450,15 @@ TEST_F(ModeCommandEnvelopePrelimiterFactoryTest, CreateApproachConfigured) {
     FlightPhaseMargins margins = prelimiter->getFlightPhaseMargins();
     EXPECT_EQ(margins.phase, FlightPhase::APPROACH);
     EXPECT_TRUE(margins.use_reduced_limits);
+}
+
+TEST_F(ModeCommandEnvelopePrelimiterFactoryTest, ApproachConfigurationRequiresValidatedAircraftMargins) {
+    AircraftConfiguration unvalidated_config(AircraftType::GENERIC_NARROW_BODY);
+    auto prelimiter = ModeCommandEnvelopePrelimiterFactory::createApproachConfigured(
+        unvalidated_config);
+
+    ASSERT_NE(prelimiter, nullptr);
+    EXPECT_EQ(prelimiter->initialize(), StatusCode::INVALID_CONFIGURATION);
 }
 
 TEST_F(ModeCommandEnvelopePrelimiterFactoryTest, CreateGoAroundConfigured) {

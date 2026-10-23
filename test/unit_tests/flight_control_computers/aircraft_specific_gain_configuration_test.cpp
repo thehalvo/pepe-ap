@@ -239,6 +239,16 @@ TEST_F(AircraftSpecificGainConfigurationTest, LoadsSpecificAircraftGainProfileFr
             "validation_report_reference": "control_law_validation_report_42",
             "configuration_revision": "cfg_2026_08_04_01",
             "flight_test_validated": true
+        },
+        "approach_envelope_margins": {
+            "pitch_margin_percent": 3.0,
+            "bank_margin_percent": 8.0,
+            "roll_rate_margin_dps": 5.0,
+            "speed_margin_kts": 8.0,
+            "aircraft_data_validated": true,
+            "aircraft_data_reference": "aircraft flight manual revision 17",
+            "validation_report_reference": "approach margin validation report 42",
+            "configuration_revision": "cfg_2026_08_04_01"
         }
     })json";
 
@@ -256,6 +266,49 @@ TEST_F(AircraftSpecificGainConfigurationTest, LoadsSpecificAircraftGainProfileFr
         loaded.control_law_params.phase_gains[2].pitch_attitude.p_gain, 1.041);
     EXPECT_TRUE(loaded.gain_calibration.flight_test_validated);
     EXPECT_EQ(loaded.gain_calibration.flight_test_data_reference, "flight_test_campaign_42");
+    EXPECT_TRUE(loaded.approach_envelope_margins.configured);
+    EXPECT_TRUE(loaded.approach_envelope_margins.aircraft_data_validated);
+    EXPECT_DOUBLE_EQ(loaded.approach_envelope_margins.pitch_margin_percent, 3.0);
+    EXPECT_DOUBLE_EQ(loaded.approach_envelope_margins.bank_margin_percent, 8.0);
+    EXPECT_EQ(loaded.approach_envelope_margins.aircraft_data_reference,
+              "aircraft flight manual revision 17");
+
+    std::error_code remove_error;
+    std::filesystem::remove(path, remove_error);
+    EXPECT_FALSE(remove_error);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, RejectsApproachMarginsWithoutValidationEvidence) {
+    AircraftConfigurationManager& manager = AircraftConfigurationManager::getInstance();
+    const AircraftConfiguration before = manager.getConfiguration();
+    const std::filesystem::path path = makeConfigurationPath();
+    const std::string content = R"json({
+        "aircraft_type": "CUSTOM",
+        "name": "Unvalidated Approach Profile",
+        "aircraft_id": "UNVALIDATED_TEST",
+        "control_law_params": {
+            "pitch_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "roll_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "yaw_damper": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1}
+        },
+        "approach_envelope_margins": {
+            "pitch_margin_percent": 3.0,
+            "bank_margin_percent": 8.0,
+            "roll_rate_margin_dps": 5.0,
+            "speed_margin_kts": 8.0,
+            "aircraft_data_validated": false,
+            "aircraft_data_reference": "aircraft flight manual revision 17",
+            "validation_report_reference": "approach margin validation report 42",
+            "configuration_revision": "cfg_2026_08_04_01"
+        }
+    })json";
+
+    ASSERT_TRUE(writeConfiguration(path, content));
+    EXPECT_FALSE(manager.loadConfigurationFromFile(path.string()));
+    EXPECT_NE(manager.getLastError().find("validated aircraft data references"),
+              std::string::npos);
+    EXPECT_EQ(manager.getConfiguration().name, before.name);
+    EXPECT_EQ(manager.getConfiguration().aircraft_id, before.aircraft_id);
 
     std::error_code remove_error;
     std::filesystem::remove(path, remove_error);

@@ -6,6 +6,21 @@
 
 namespace ap {
 
+namespace {
+
+bool requiresApproachMargins(FlightPhase phase) {
+    return phase == FlightPhase::APPROACH || phase == FlightPhase::LANDING;
+}
+
+template <typename Command>
+void markApproachConfigurationInvalid(Command& command) {
+    command.validation_status = CommandValidationStatus::INVALID_CONFIGURATION;
+    command.validation_message =
+        "Validated aircraft approach envelope margins are unavailable";
+}
+
+}
+
 ModeCommandEnvelopePrelimiter::ModeCommandEnvelopePrelimiter(const AircraftConfiguration& config)
     : aircraft_config_(config)
     , enabled_(true)
@@ -59,14 +74,28 @@ ModeCommandEnvelopePrelimiter::ModeCommandEnvelopePrelimiter(const AircraftConfi
     speed_config_.margin_percent = DEFAULT_SAFETY_MARGIN_PCT;
 
     current_phase_margins_.phase = FlightPhase::CRUISE;
-    current_phase_margins_.pitch_margin_deg = 5.0;
-    current_phase_margins_.bank_margin_deg = 5.0;
+    current_phase_margins_.pitch_margin_percent = 5.0;
+    current_phase_margins_.bank_margin_percent = 5.0;
     current_phase_margins_.roll_rate_margin_dps = 5.0;
     current_phase_margins_.speed_margin_kts = 10.0;
+
+    std::string approach_margin_error;
+    approach_margins_authoritative_ =
+        aircraft_config_.approach_envelope_margins.configured &&
+        validateApproachEnvelopeMargins(
+            aircraft_config_.approach_envelope_margins,
+            aircraft_config_.envelope_limits,
+            aircraft_config_.control_law_params.max_roll_rate_deg_s,
+            &approach_margin_error);
 }
 
 StatusCode ModeCommandEnvelopePrelimiter::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (approach_configuration_required_ && !approach_margins_authoritative_) {
+        phase_margins_available_ = false;
+        return StatusCode::INVALID_CONFIGURATION;
+    }
 
     StatusCode status = envelope_calculator_->initialize();
     if (status != StatusCode::SUCCESS) {
@@ -85,6 +114,7 @@ StatusCode ModeCommandEnvelopePrelimiter::initialize() {
     has_previous_bank_command_ = false;
     has_previous_vs_command_ = false;
     has_previous_speed_command_ = false;
+    phase_margins_available_ = true;
     last_update_time_ = std::chrono::steady_clock::now();
 
     return StatusCode::SUCCESS;
@@ -93,10 +123,13 @@ StatusCode ModeCommandEnvelopePrelimiter::initialize() {
 StatusCode ModeCommandEnvelopePrelimiter::update(const AircraftState& state) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    calculateDynamicLimits(state);
-    updateForFlightPhase(state.flight_phase);
-
     last_update_time_ = std::chrono::steady_clock::now();
+    phase_margins_available_ = updateForFlightPhase(state.flight_phase);
+    if (!phase_margins_available_) {
+        return StatusCode::INVALID_CONFIGURATION;
+    }
+
+    calculateDynamicLimits(state);
 
     return StatusCode::SUCCESS;
 }
@@ -104,7 +137,7 @@ StatusCode ModeCommandEnvelopePrelimiter::update(const AircraftState& state) {
 void ModeCommandEnvelopePrelimiter::calculateDynamicLimits(const AircraftState& state) {
     current_envelope_limits_ = envelope_calculator_->calculateLimits(state);
 
-    double margin_factor = 1.0 - (current_phase_margins_.pitch_margin_deg / 100.0);
+    double margin_factor = 1.0 - (current_phase_margins_.pitch_margin_percent / 100.0);
 
     pitch_config_.hard_limit_positive = std::min(
         DEFAULT_PITCH_HARD_LIMIT_DEG,
@@ -116,7 +149,7 @@ void ModeCommandEnvelopePrelimiter::calculateDynamicLimits(const AircraftState& 
     pitch_config_.soft_limit_positive = pitch_config_.hard_limit_positive * 0.8;
     pitch_config_.soft_limit_negative = pitch_config_.hard_limit_negative * 0.8;
 
-    double bank_margin_factor = 1.0 - (current_phase_margins_.bank_margin_deg / 100.0);
+    double bank_margin_factor = 1.0 - (current_phase_margins_.bank_margin_percent / 100.0);
     bank_config_.hard_limit_positive = std::min(
         DEFAULT_BANK_HARD_LIMIT_DEG,
         static_cast<double>(current_envelope_limits_.max_bank_angle) * bank_margin_factor);
@@ -134,31 +167,36 @@ void ModeCommandEnvelopePrelimiter::calculateDynamicLimits(const AircraftState& 
     speed_config_.soft_limit_negative = speed_config_.hard_limit_negative + 10.0;
 }
 
-void ModeCommandEnvelopePrelimiter::updateForFlightPhase(FlightPhase phase) {
+bool ModeCommandEnvelopePrelimiter::updateForFlightPhase(FlightPhase phase) {
     current_phase_margins_.phase = phase;
+
+    if (requiresApproachMargins(phase)) {
+        if (!approach_margins_authoritative_) {
+            return false;
+        }
+
+        const ApproachEnvelopeMargins& margins = aircraft_config_.approach_envelope_margins;
+        current_phase_margins_.pitch_margin_percent = margins.pitch_margin_percent;
+        current_phase_margins_.bank_margin_percent = margins.bank_margin_percent;
+        current_phase_margins_.roll_rate_margin_dps = margins.roll_rate_margin_dps;
+        current_phase_margins_.speed_margin_kts = margins.speed_margin_kts;
+        current_phase_margins_.use_reduced_limits = true;
+        return true;
+    }
 
     switch (phase) {
         case FlightPhase::TAKEOFF_ROLL:
         case FlightPhase::INITIAL_CLIMB:
-            current_phase_margins_.pitch_margin_deg = 3.0;
-            current_phase_margins_.bank_margin_deg = 8.0;
+            current_phase_margins_.pitch_margin_percent = 3.0;
+            current_phase_margins_.bank_margin_percent = 8.0;
             current_phase_margins_.roll_rate_margin_dps = 8.0;
             current_phase_margins_.speed_margin_kts = 15.0;
             current_phase_margins_.use_reduced_limits = true;
             break;
 
-        case FlightPhase::APPROACH:
-        case FlightPhase::LANDING:
-            current_phase_margins_.pitch_margin_deg = 3.0;
-            current_phase_margins_.bank_margin_deg = 10.0;
-            current_phase_margins_.roll_rate_margin_dps = 5.0;
-            current_phase_margins_.speed_margin_kts = 10.0;
-            current_phase_margins_.use_reduced_limits = true;
-            break;
-
         case FlightPhase::EMERGENCY:
-            current_phase_margins_.pitch_margin_deg = 2.0;
-            current_phase_margins_.bank_margin_deg = 5.0;
+            current_phase_margins_.pitch_margin_percent = 2.0;
+            current_phase_margins_.bank_margin_percent = 5.0;
             current_phase_margins_.roll_rate_margin_dps = 3.0;
             current_phase_margins_.speed_margin_kts = 5.0;
             current_phase_margins_.use_reduced_limits = false;
@@ -168,13 +206,15 @@ void ModeCommandEnvelopePrelimiter::updateForFlightPhase(FlightPhase phase) {
         case FlightPhase::CLIMB:
         case FlightPhase::DESCENT:
         default:
-            current_phase_margins_.pitch_margin_deg = 5.0;
-            current_phase_margins_.bank_margin_deg = 5.0;
+            current_phase_margins_.pitch_margin_percent = 5.0;
+            current_phase_margins_.bank_margin_percent = 5.0;
             current_phase_margins_.roll_rate_margin_dps = 5.0;
             current_phase_margins_.speed_margin_kts = 10.0;
             current_phase_margins_.use_reduced_limits = false;
             break;
     }
+
+    return true;
 }
 
 LateralModeCommand ModeCommandEnvelopePrelimiter::preLimitLateralCommand(
@@ -191,6 +231,16 @@ LateralModeCommand ModeCommandEnvelopePrelimiter::preLimitLateralCommand(
     if (!enabled_) {
         commands_processed_count_++;
         last_results_ = results;
+        return limited_command;
+    }
+
+    if (requiresApproachMargins(state.flight_phase) &&
+        (!approach_margins_authoritative_ || !phase_margins_available_ ||
+         current_phase_margins_.phase != state.flight_phase)) {
+        markApproachConfigurationInvalid(limited_command);
+        commands_processed_count_++;
+        last_results_ = results;
+        notifyCallbacks(results);
         return limited_command;
     }
 
@@ -244,6 +294,16 @@ VerticalModeCommand ModeCommandEnvelopePrelimiter::preLimitVerticalCommand(
     if (!enabled_) {
         commands_processed_count_++;
         last_results_ = results;
+        return limited_command;
+    }
+
+    if (requiresApproachMargins(state.flight_phase) &&
+        (!approach_margins_authoritative_ || !phase_margins_available_ ||
+         current_phase_margins_.phase != state.flight_phase)) {
+        markApproachConfigurationInvalid(limited_command);
+        commands_processed_count_++;
+        last_results_ = results;
+        notifyCallbacks(results);
         return limited_command;
     }
 
@@ -332,6 +392,16 @@ SpeedModeCommand ModeCommandEnvelopePrelimiter::preLimitSpeedCommand(
         return limited_command;
     }
 
+    if (requiresApproachMargins(state.flight_phase) &&
+        (!approach_margins_authoritative_ || !phase_margins_available_ ||
+         current_phase_margins_.phase != state.flight_phase)) {
+        markApproachConfigurationInvalid(limited_command);
+        commands_processed_count_++;
+        last_results_ = results;
+        notifyCallbacks(results);
+        return limited_command;
+    }
+
     auto now = std::chrono::steady_clock::now();
     double dt = std::chrono::duration<double>(now - last_update_time_).count();
     if (dt < 0.001) dt = 0.02;
@@ -339,10 +409,10 @@ SpeedModeCommand ModeCommandEnvelopePrelimiter::preLimitSpeedCommand(
     PreLimitConfiguration speed_config_with_dynamic = speed_config_;
     speed_config_with_dynamic.hard_limit_positive = std::min(
         speed_config_.hard_limit_positive,
-        current_envelope_limits_.max_speed - 5.0);
+        current_envelope_limits_.max_speed);
     speed_config_with_dynamic.hard_limit_negative = std::max(
         speed_config_.hard_limit_negative,
-        current_envelope_limits_.min_speed + 5.0);
+        current_envelope_limits_.min_speed);
 
     const double previous_speed_command = has_previous_speed_command_
         ? previous_speed_command_
@@ -465,9 +535,15 @@ ApproachModeCommand ModeCommandEnvelopePrelimiter::preLimitApproachCommand(
         return limited_command;
     }
 
-    const double approach_bank_limit = 25.0;
-    const double approach_pitch_up_limit = 15.0;
-    const double approach_pitch_down_limit = -10.0;
+    if (!requiresApproachMargins(state.flight_phase) ||
+        !approach_margins_authoritative_ || !phase_margins_available_ ||
+        current_phase_margins_.phase != state.flight_phase) {
+        markApproachConfigurationInvalid(limited_command);
+        commands_processed_count_++;
+        last_results_ = results;
+        notifyCallbacks(results);
+        return limited_command;
+    }
 
     commands_processed_count_++;
     last_results_ = results;
@@ -603,9 +679,38 @@ bool ModeCommandEnvelopePrelimiter::isEnabled() const {
     return enabled_;
 }
 
-void ModeCommandEnvelopePrelimiter::setFlightPhaseMargins(const FlightPhaseMargins& margins) {
+bool ModeCommandEnvelopePrelimiter::setFlightPhaseMargins(const FlightPhaseMargins& margins) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!std::isfinite(margins.pitch_margin_percent) ||
+        !std::isfinite(margins.bank_margin_percent) ||
+        !std::isfinite(margins.roll_rate_margin_dps) ||
+        !std::isfinite(margins.speed_margin_kts) ||
+        margins.pitch_margin_percent < 0.0 || margins.pitch_margin_percent > 50.0 ||
+        margins.bank_margin_percent < 0.0 || margins.bank_margin_percent > 50.0 ||
+        margins.roll_rate_margin_dps < 0.0 || margins.speed_margin_kts < 0.0) {
+        return false;
+    }
+
+    if (requiresApproachMargins(margins.phase)) {
+        if (!approach_margins_authoritative_) {
+            return false;
+        }
+
+        const ApproachEnvelopeMargins& aircraft_margins =
+            aircraft_config_.approach_envelope_margins;
+        if (margins.pitch_margin_percent != aircraft_margins.pitch_margin_percent ||
+            margins.bank_margin_percent != aircraft_margins.bank_margin_percent ||
+            margins.roll_rate_margin_dps != aircraft_margins.roll_rate_margin_dps ||
+            margins.speed_margin_kts != aircraft_margins.speed_margin_kts ||
+            !margins.use_reduced_limits) {
+            return false;
+        }
+    }
+
     current_phase_margins_ = margins;
+    phase_margins_available_ = true;
+    return true;
 }
 
 FlightPhaseMargins ModeCommandEnvelopePrelimiter::getFlightPhaseMargins() const {
@@ -665,6 +770,17 @@ std::string ModeCommandEnvelopePrelimiter::generateComplianceReport() const {
     report << "             and speed constraints.\n\n";
 
     report << "Pre-Limiter Status: " << (enabled_ ? "ENABLED" : "DISABLED") << "\n\n";
+    report << "Approach Margin Data: "
+           << (approach_margins_authoritative_ ? "VALIDATED" : "UNAVAILABLE") << "\n";
+    if (approach_margins_authoritative_) {
+        report << "  Aircraft Data Reference: "
+               << aircraft_config_.approach_envelope_margins.aircraft_data_reference << "\n";
+        report << "  Validation Report Reference: "
+               << aircraft_config_.approach_envelope_margins.validation_report_reference << "\n";
+        report << "  Configuration Revision: "
+               << aircraft_config_.approach_envelope_margins.configuration_revision << "\n";
+    }
+    report << "\n";
 
     report << "Current Configuration:\n";
     report << "  Pitch Limits:\n";
@@ -753,32 +869,15 @@ ModeCommandEnvelopePrelimiterFactory::createApproachConfigured(
     const AircraftConfiguration& config) {
 
     auto prelimiter = std::make_unique<ModeCommandEnvelopePrelimiter>(config);
+    prelimiter->approach_configuration_required_ = true;
 
-    PreLimitConfiguration approach_pitch;
-    approach_pitch.soft_limit_positive = 12.0;
-    approach_pitch.soft_limit_negative = -8.0;
-    approach_pitch.hard_limit_positive = 15.0;
-    approach_pitch.hard_limit_negative = -10.0;
-    approach_pitch.rate_limit_positive = 3.0;
-    approach_pitch.rate_limit_negative = 3.0;
-    approach_pitch.margin_percent = 10.0;
-    prelimiter->configurePitchLimits(approach_pitch);
-
-    PreLimitConfiguration approach_bank;
-    approach_bank.soft_limit_positive = 22.0;
-    approach_bank.soft_limit_negative = -22.0;
-    approach_bank.hard_limit_positive = 25.0;
-    approach_bank.hard_limit_negative = -25.0;
-    approach_bank.rate_limit_positive = 8.0;
-    approach_bank.rate_limit_negative = 8.0;
-    approach_bank.margin_percent = 10.0;
-    prelimiter->configureBankLimits(approach_bank);
-
+    const ApproachEnvelopeMargins& aircraft_margins = config.approach_envelope_margins;
     FlightPhaseMargins approach_margins;
     approach_margins.phase = FlightPhase::APPROACH;
-    approach_margins.pitch_margin_deg = 3.0;
-    approach_margins.bank_margin_deg = 8.0;
-    approach_margins.speed_margin_kts = 8.0;
+    approach_margins.pitch_margin_percent = aircraft_margins.pitch_margin_percent;
+    approach_margins.bank_margin_percent = aircraft_margins.bank_margin_percent;
+    approach_margins.roll_rate_margin_dps = aircraft_margins.roll_rate_margin_dps;
+    approach_margins.speed_margin_kts = aircraft_margins.speed_margin_kts;
     approach_margins.use_reduced_limits = true;
     prelimiter->setFlightPhaseMargins(approach_margins);
 

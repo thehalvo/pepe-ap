@@ -344,6 +344,14 @@ bool validateConfiguration(const AircraftConfiguration& config, std::string& err
         return false;
     }
 
+    if (!validateApproachEnvelopeMargins(
+            config.approach_envelope_margins,
+            config.envelope_limits,
+            config.control_law_params.max_roll_rate_deg_s,
+            &error)) {
+        return false;
+    }
+
     if (config.gain_calibration.flight_test_validated &&
         (config.gain_calibration.aerodynamic_data_reference.empty() ||
          config.gain_calibration.flight_test_data_reference.empty() ||
@@ -356,6 +364,77 @@ bool validateConfiguration(const AircraftConfiguration& config, std::string& err
     return true;
 }
 
+}
+
+bool validateApproachEnvelopeMargins(
+    const ApproachEnvelopeMargins& margins,
+    const EnvelopeLimits& envelope_limits,
+    double max_roll_rate_deg_s,
+    std::string* error) {
+    const auto fail = [error](const std::string& message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+
+    const bool numeric_values_are_finite =
+        std::isfinite(margins.pitch_margin_percent) &&
+        std::isfinite(margins.bank_margin_percent) &&
+        std::isfinite(margins.roll_rate_margin_dps) &&
+        std::isfinite(margins.speed_margin_kts);
+    if (!numeric_values_are_finite) {
+        return fail("approach envelope margins contain a nonfinite value");
+    }
+
+    if (!margins.configured) {
+        if (margins.pitch_margin_percent != 0.0 ||
+            margins.bank_margin_percent != 0.0 ||
+            margins.roll_rate_margin_dps != 0.0 ||
+            margins.speed_margin_kts != 0.0 ||
+            margins.aircraft_data_validated ||
+            !margins.aircraft_data_reference.empty() ||
+            !margins.validation_report_reference.empty() ||
+            !margins.configuration_revision.empty()) {
+            return fail("approach envelope margins are only partially configured");
+        }
+        if (error != nullptr) {
+            error->clear();
+        }
+        return true;
+    }
+
+    if (!margins.aircraft_data_validated ||
+        margins.aircraft_data_reference.empty() ||
+        margins.validation_report_reference.empty() ||
+        margins.configuration_revision.empty()) {
+        return fail("approach envelope margins require validated aircraft data references");
+    }
+
+    if (margins.pitch_margin_percent <= 0.0 ||
+        margins.pitch_margin_percent > 50.0 ||
+        margins.bank_margin_percent <= 0.0 ||
+        margins.bank_margin_percent > 50.0 ||
+        !std::isfinite(max_roll_rate_deg_s) ||
+        max_roll_rate_deg_s <= 0.0 ||
+        margins.roll_rate_margin_dps <= 0.0 ||
+        margins.roll_rate_margin_dps >= max_roll_rate_deg_s) {
+        return fail("approach envelope attitude margins are outside the permitted range");
+    }
+
+    const double minimum_speed = envelope_limits.min_speed_knots.hard_limit;
+    const double maximum_speed = envelope_limits.max_speed_knots.hard_limit;
+    if (!std::isfinite(minimum_speed) || !std::isfinite(maximum_speed) ||
+        minimum_speed <= 0.0 || maximum_speed <= minimum_speed ||
+        margins.speed_margin_kts <= 0.0 ||
+        margins.speed_margin_kts * 2.0 >= maximum_speed - minimum_speed) {
+        return fail("approach envelope speed margin is outside the permitted range");
+    }
+
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
 }
 
 // AircraftConfiguration constructor based on type
@@ -616,6 +695,7 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
         loaded = predefined->second;
     }
     loaded.type = requested_type;
+    loaded.approach_envelope_margins = {};
 
     if (type_value != nullptr && requested_type == AircraftType::CUSTOM &&
         !root.isMember("name") && !root.isMember("aircraft_name")) {
@@ -750,6 +830,62 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
                       "gain_calibration.flight_test_validated", parse_error))) {
         last_error_ = parse_error;
         return false;
+    }
+
+    const Json::Value* approach_margin_values = findMember(
+        root, {"approach_envelope_margins"});
+    if (approach_margin_values != nullptr) {
+        if (!approach_margin_values->isObject()) {
+            last_error_ = "approach_envelope_margins must be an object";
+            return false;
+        }
+
+        ApproachEnvelopeMargins& margins = loaded.approach_envelope_margins;
+        margins.configured = true;
+        const auto readRequiredMarginString = [&](std::initializer_list<const char*> names,
+                                                  std::string& destination,
+                                                  const std::string& path) {
+            if (findMember(*approach_margin_values, names) == nullptr) {
+                parse_error = path + " is required";
+                return false;
+            }
+            return readString(*approach_margin_values, names, destination, path, parse_error);
+        };
+
+        if (!readNumber(*approach_margin_values, {"pitch_margin_percent"},
+                        margins.pitch_margin_percent,
+                        "approach_envelope_margins.pitch_margin_percent", parse_error, true) ||
+            !readNumber(*approach_margin_values, {"bank_margin_percent"},
+                        margins.bank_margin_percent,
+                        "approach_envelope_margins.bank_margin_percent", parse_error, true) ||
+            !readNumber(*approach_margin_values, {"roll_rate_margin_dps"},
+                        margins.roll_rate_margin_dps,
+                        "approach_envelope_margins.roll_rate_margin_dps", parse_error, true) ||
+            !readNumber(*approach_margin_values, {"speed_margin_kts"},
+                        margins.speed_margin_kts,
+                        "approach_envelope_margins.speed_margin_kts", parse_error, true) ||
+            !readRequiredMarginString({"aircraft_data_reference"},
+                                      margins.aircraft_data_reference,
+                                      "approach_envelope_margins.aircraft_data_reference") ||
+            !readRequiredMarginString({"validation_report_reference"},
+                                      margins.validation_report_reference,
+                                      "approach_envelope_margins.validation_report_reference") ||
+            !readRequiredMarginString({"configuration_revision"},
+                                      margins.configuration_revision,
+                                      "approach_envelope_margins.configuration_revision")) {
+            last_error_ = parse_error;
+            return false;
+        }
+
+        if (findMember(*approach_margin_values, {"aircraft_data_validated"}) == nullptr ||
+            !readBoolean(*approach_margin_values, {"aircraft_data_validated"},
+                         margins.aircraft_data_validated,
+                         "approach_envelope_margins.aircraft_data_validated", parse_error)) {
+            last_error_ = parse_error.empty()
+                ? "approach_envelope_margins.aircraft_data_validated is required"
+                : parse_error;
+            return false;
+        }
     }
 
     std::string validation_error;

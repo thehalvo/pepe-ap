@@ -88,6 +88,18 @@ struct EnvelopeLimits {
     double max_operating_speed = 350.0;                       // VMO (Maximum Operating Speed)
 };
 
+struct ApproachEnvelopeMargins {
+    double pitch_margin_percent = 0.0;
+    double bank_margin_percent = 0.0;
+    double roll_rate_margin_dps = 0.0;
+    double speed_margin_kts = 0.0;
+    bool configured = false;
+    bool aircraft_data_validated = false;
+    std::string aircraft_data_reference;
+    std::string validation_report_reference;
+    std::string configuration_revision;
+};
+
 /**
  * @brief Control law parameters structure
  * 
@@ -169,6 +181,7 @@ struct AircraftConfiguration {
     
     // System parameters
     EnvelopeLimits envelope_limits;           // Flight envelope limits
+    ApproachEnvelopeMargins approach_envelope_margins;
     ControlLawParameters control_law_params;  // Control law parameters
     GainCalibrationMetadata gain_calibration; // Gain calibration provenance
     StallProtectionParameters stall_params;   // Stall protection parameters
@@ -199,6 +212,12 @@ struct AircraftConfiguration {
     // Constructor with aircraft type
     explicit AircraftConfiguration(AircraftType aircraft_type = AircraftType::GENERIC_NARROW_BODY);
 };
+
+bool validateApproachEnvelopeMargins(
+    const ApproachEnvelopeMargins& margins,
+    const EnvelopeLimits& envelope_limits,
+    double max_roll_rate_deg_s,
+    std::string* error = nullptr);
 
 /**
  * @brief Aircraft configuration manager

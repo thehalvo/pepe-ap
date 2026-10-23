@@ -77,8 +77,8 @@ struct ModeCommandPreLimitResults {
  */
 struct FlightPhaseMargins {
     FlightPhase phase = FlightPhase::CRUISE;
-    double pitch_margin_deg = 5.0;       // Additional pitch margin for this phase
-    double bank_margin_deg = 5.0;        // Additional bank margin for this phase
+    double pitch_margin_percent = 5.0;
+    double bank_margin_percent = 5.0;
     double roll_rate_margin_dps = 5.0;   // Additional roll rate margin
     double speed_margin_kts = 10.0;      // Additional speed margin
     bool use_reduced_limits = false;     // Use more conservative limits
@@ -202,7 +202,7 @@ public:
      * @brief Set flight phase specific margins
      * @param margins Flight phase margin configuration
      */
-    void setFlightPhaseMargins(const FlightPhaseMargins& margins);
+    bool setFlightPhaseMargins(const FlightPhaseMargins& margins);
 
     /**
      * @brief Get current flight phase margins
@@ -258,6 +258,8 @@ public:
     DynamicEnvelopeLimits getCurrentEnvelopeLimits() const;
 
 private:
+    friend class ModeCommandEnvelopePrelimiterFactory;
+
     /**
      * @brief Pre-limit a single value within configured bounds
      * @param value Value to limit
@@ -307,7 +309,7 @@ private:
      * @brief Update pre-limit configuration based on flight phase
      * @param phase Current flight phase
      */
-    void updateForFlightPhase(FlightPhase phase);
+    bool updateForFlightPhase(FlightPhase phase);
 
     AircraftConfiguration aircraft_config_;
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;
@@ -320,6 +322,9 @@ private:
 
     FlightPhaseMargins current_phase_margins_;
     DynamicEnvelopeLimits current_envelope_limits_;
+    bool approach_configuration_required_ = false;
+    bool approach_margins_authoritative_ = false;
+    bool phase_margins_available_ = true;
 
     ModeCommandPreLimitResults last_results_;
     std::vector<PreLimitCallback> callbacks_;
