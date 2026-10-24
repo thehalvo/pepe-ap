@@ -11,18 +11,29 @@ namespace ap {
 
 FEPVMOMarginVerifier::FEPVMOMarginVerifier(const AircraftConfiguration& config)
     : aircraft_config_(config),
-      vmo_margin_requirement_(5.0),  // DO-178C Section 4.2: 5-knot margin
+      vmo_speed_(config.envelope_limits.max_operating_speed),
+      vmo_margin_requirement_(REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS),
+      current_margin_setting_(config.envelope_limits.vmo_overspeed_margin_knots),
       verification_active_(false),
-      verification_window_size_(500),
-      dal_a_certified_(false) {
-    
-    // Initialize with configured VMO
-    vmo_speed_ = config.envelope_limits.max_operating_speed;
-    current_margin_setting_ = config.envelope_limits.vmo_overspeed_margin_knots;
-}
+      dal_a_certified_(false),
+      margin_configuration_valid_(false),
+      protection_engagement_active_(false),
+      protection_engagement_margin_verified_(false),
+      total_verifications_(0),
+      margin_violations_count_(0),
+      false_positives_(0),
+      false_negatives_(0),
+      verification_window_size_(500) {}
 
 StatusCode FEPVMOMarginVerifier::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    verification_active_ = false;
+    dal_a_certified_ = false;
+    protection_engagement_active_ = false;
+    protection_engagement_margin_verified_ = false;
+    margin_configuration_valid_ = isMarginConfigurationValid(
+        vmo_speed_, current_margin_setting_);
     
     // Clear verification history
     verification_history_.clear();
@@ -34,14 +45,21 @@ StatusCode FEPVMOMarginVerifier::initialize() {
     margin_violations_count_ = 0;
     false_positives_ = 0;
     false_negatives_ = 0;
+
+    if (!margin_configuration_valid_) {
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Invalid VMO protection configuration. The configured margin must be at least " +
+                     std::to_string(vmo_margin_requirement_) +
+                     " knots and below the configured VMO.");
+        return StatusCode::INVALID_CONFIGURATION;
+    }
     
     // Initialize verification state
     verification_active_ = true;
-    dal_a_certified_ = true;
     
     AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                "FEP VMO Margin Verifier initialized with " +
-                std::to_string(vmo_margin_requirement_) + " knot margin requirement, VMO: " +
+                "FEP VMO Margin Verifier initialized with required margin " +
+                std::to_string(vmo_margin_requirement_) + " knots and VMO " +
                 std::to_string(vmo_speed_) + " knots");
     
     return StatusCode::OK;
@@ -58,8 +76,10 @@ VMOVerificationResult FEPVMOMarginVerifier::verifyVMOProtection(
     result.timestamp = std::chrono::steady_clock::now();
     result.current_airspeed = state.airspeed;
     result.vmo = vmo_speed_;
+    result.required_margin = std::max(vmo_margin_requirement_, current_margin_setting_);
     result.configured_margin = current_margin_setting_;
     result.protection_threshold = vmo_speed_ - current_margin_setting_;
+    result.margin_configuration_valid = margin_configuration_valid_;
     
     if (!verification_active_) {
         result.is_valid = false;
@@ -68,41 +88,85 @@ VMOVerificationResult FEPVMOMarginVerifier::verifyVMOProtection(
     }
     
     total_verifications_++;
+
+    if (!margin_configuration_valid_) {
+        result.is_valid = false;
+        result.verification_errors.push_back("VMO margin configuration does not meet the required aircraft margin");
+        result.meets_requirement = false;
+        addToHistory(result);
+        result.effectiveness = analyzeProtectionEffectiveness();
+        dal_a_certified_ = false;
+        return result;
+    }
+
+    if (!std::isfinite(state.airspeed) || state.airspeed < 0.0) {
+        result.is_valid = false;
+        result.verification_errors.push_back("Airspeed is invalid for VMO margin verification");
+        result.meets_requirement = false;
+        addToHistory(result);
+        result.effectiveness = analyzeProtectionEffectiveness();
+        dal_a_certified_ = false;
+        protection_engagement_active_ = false;
+        protection_engagement_margin_verified_ = false;
+        return result;
+    }
+
+    result.actual_margin = vmo_speed_ - state.airspeed;
     
     // Check if we're in the protection zone
     bool in_protection_zone = (state.airspeed >= result.protection_threshold);
     result.protection_active = in_protection_zone;
+    result.meets_requirement = true;
+    result.protection_applied = isProtectionApplied(original_commands, protected_commands);
     
     // Verify margin implementation
     if (in_protection_zone) {
-        // Calculate margin to VMO
-        double margin_to_vmo = vmo_speed_ - state.airspeed;
-        result.actual_margin = margin_to_vmo;
-        
-        // Check if protection was applied
-        bool protection_applied = isProtectionApplied(original_commands, protected_commands);
-        result.protection_applied = protection_applied;
-        
-        // Verify nose-up command was generated
-        if (protection_applied) {
+        // Verify nose up command was generated
+        if (result.protection_applied) {
             result.nose_up_command_magnitude = calculateNoseUpCommand(
-                state, original_commands, protected_commands);
+                original_commands, protected_commands);
         }
-        
-        // Check margin compliance
-        result.meets_requirement = (margin_to_vmo >= 0.0);  // Should never exceed VMO
-        
-        if (!result.meets_requirement) {
+
+        const bool new_engagement = !protection_engagement_active_;
+        const double margin_tolerance = 1e-6;
+        if (new_engagement) {
+            protection_engagement_margin_verified_ = result.protection_applied &&
+                result.actual_margin + margin_tolerance >= current_margin_setting_;
+        }
+        result.trigger_margin_verified = result.protection_applied &&
+            protection_engagement_margin_verified_;
+        result.meets_requirement = result.protection_applied &&
+            result.actual_margin >= 0.0 && result.trigger_margin_verified;
+
+        if (!result.protection_applied) {
+            result.is_valid = false;
+            false_negatives_++;
+            result.verification_errors.push_back(
+                "Protection was not applied at the configured VMO threshold");
+        } else if (!result.trigger_margin_verified) {
+            result.is_valid = false;
+            result.verification_errors.push_back(
+                "Protection began after the configured VMO margin was lost");
+            if (new_engagement) {
+                false_negatives_++;
+            }
+        }
+
+        if (result.actual_margin < 0.0) {
             margin_violations_count_++;
             
             MarginViolation violation;
             violation.timestamp = result.timestamp;
             violation.airspeed = state.airspeed;
             violation.vmo_exceedance = state.airspeed - vmo_speed_;
-            violation.protection_active = protection_applied;
+            violation.required_margin_shortfall = 0.0;
+            violation.protection_active = result.protection_applied;
             violation.state = state;
             violation.commands = protected_commands;
             
+            if (margin_violations_.size() >= verification_window_size_) {
+                margin_violations_.erase(margin_violations_.begin());
+            }
             margin_violations_.push_back(violation);
             
             result.is_valid = false;
@@ -111,33 +175,63 @@ VMOVerificationResult FEPVMOMarginVerifier::verifyVMOProtection(
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                          "VMO margin violation: Airspeed " + std::to_string(state.airspeed) +
                          " exceeds VMO " + std::to_string(vmo_speed_));
+        } else if (!result.protection_applied ||
+                   (new_engagement && !result.trigger_margin_verified)) {
+            margin_violations_count_++;
+
+            MarginViolation violation;
+            violation.timestamp = result.timestamp;
+            violation.airspeed = state.airspeed;
+            violation.vmo_exceedance = 0.0;
+            violation.required_margin_shortfall = std::max(
+                0.0, current_margin_setting_ - result.actual_margin);
+            violation.protection_active = result.protection_applied;
+            violation.state = state;
+            violation.commands = protected_commands;
+            if (margin_violations_.size() >= verification_window_size_) {
+                margin_violations_.erase(margin_violations_.begin());
+            }
+            margin_violations_.push_back(violation);
         }
         
         // Record intervention event
-        if (protection_applied) {
+        if (result.protection_applied) {
             InterventionEvent event;
             event.timestamp = result.timestamp;
             event.trigger_airspeed = state.airspeed;
-            event.margin_at_trigger = margin_to_vmo;
+            event.margin_at_trigger = result.actual_margin;
             event.elevator_command = protected_commands.elevator;
             event.nose_up_magnitude = result.nose_up_command_magnitude;
             event.intervention_success = result.meets_requirement;
             
+            if (intervention_events_.size() >= verification_window_size_) {
+                intervention_events_.erase(intervention_events_.begin());
+            }
             intervention_events_.push_back(event);
+        }
+
+        protection_engagement_active_ = result.protection_applied;
+        if (!result.protection_applied) {
+            protection_engagement_margin_verified_ = false;
         }
     }
     
     // Check for false positives (protection when not needed)
-    if (!in_protection_zone && isProtectionApplied(original_commands, protected_commands)) {
+    if (!in_protection_zone && result.protection_applied) {
         false_positives_++;
+        result.is_valid = false;
         result.verification_errors.push_back("False positive: Protection applied below threshold");
+        result.meets_requirement = false;
+        protection_engagement_active_ = false;
+        protection_engagement_margin_verified_ = false;
+        dal_a_certified_ = false;
+    } else if (!in_protection_zone) {
+        protection_engagement_active_ = false;
+        protection_engagement_margin_verified_ = false;
     }
-    
-    // Check for false negatives (no protection when needed)
-    if (in_protection_zone && !isProtectionApplied(original_commands, protected_commands) &&
-        state.airspeed > result.protection_threshold + 2.0) {  // Allow 2 knot hysteresis
-        false_negatives_++;
-        result.verification_errors.push_back("False negative: No protection above threshold");
+
+    if (!result.meets_requirement) {
+        dal_a_certified_ = false;
     }
     
     // Add to verification history
@@ -153,9 +247,12 @@ bool FEPVMOMarginVerifier::verifyMarginConfiguration(double configured_margin) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     current_margin_setting_ = configured_margin;
+    margin_configuration_valid_ = isMarginConfigurationValid(vmo_speed_, configured_margin);
+    protection_engagement_active_ = false;
+    protection_engagement_margin_verified_ = false;
+    dal_a_certified_ = false;
     
-    // Verify margin meets minimum requirement
-    bool meets_requirement = (configured_margin >= vmo_margin_requirement_);
+    bool meets_requirement = margin_configuration_valid_;
     
     if (!meets_requirement) {
         AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
@@ -167,8 +264,43 @@ bool FEPVMOMarginVerifier::verifyMarginConfiguration(double configured_margin) {
     return meets_requirement;
 }
 
+void FEPVMOMarginVerifier::setVMO(double vmo_knots) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    vmo_speed_ = vmo_knots;
+    aircraft_config_.envelope_limits.max_operating_speed = vmo_knots;
+    margin_configuration_valid_ = isMarginConfigurationValid(vmo_speed_, current_margin_setting_);
+    protection_engagement_active_ = false;
+    protection_engagement_margin_verified_ = false;
+    dal_a_certified_ = false;
+}
+
+void FEPVMOMarginVerifier::setMarginRequirement(double margin_knots) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!std::isfinite(margin_knots) ||
+        margin_knots < REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS) {
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "VMO margin requirement cannot be lower than " +
+                     std::to_string(REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS) + " knots");
+        return;
+    }
+
+    vmo_margin_requirement_ = margin_knots;
+    margin_configuration_valid_ = isMarginConfigurationValid(vmo_speed_, current_margin_setting_);
+    protection_engagement_active_ = false;
+    protection_engagement_margin_verified_ = false;
+    dal_a_certified_ = false;
+}
+
+bool FEPVMOMarginVerifier::isMarginConfigurationValid(
+    double vmo_knots,
+    double margin_knots) const {
+    return std::isfinite(vmo_knots) && std::isfinite(margin_knots) &&
+        std::isfinite(vmo_margin_requirement_) &&
+        vmo_knots > 0.0 && margin_knots >= vmo_margin_requirement_ &&
+        margin_knots < vmo_knots;
+}
+
 double FEPVMOMarginVerifier::calculateNoseUpCommand(
-    const AircraftState& state,
     const ControlCommands& original,
     const ControlCommands& protected_cmds) {
 
@@ -190,13 +322,13 @@ bool FEPVMOMarginVerifier::isProtectionApplied(
 
     const double threshold = 0.01;  // 1% command difference threshold
 
-    // Check for elevator command modification (primary overspeed protection)
-    if (std::abs(original.elevator - protected_cmds.elevator) > threshold) {
+    // A lower elevator command is nose up in this control convention.
+    if (protected_cmds.elevator < original.elevator - threshold) {
         return true;
     }
 
-    // Check for throttle reduction (secondary protection)
-    if (original.throttle - protected_cmds.throttle > threshold) {
+    // A lower throttle command is a valid supporting overspeed action.
+    if (protected_cmds.throttle < original.throttle - threshold) {
         return true;
     }
 
@@ -244,7 +376,7 @@ ProtectionEffectiveness FEPVMOMarginVerifier::analyzeProtectionEffectiveness() c
     // Margin maintenance analysis
     size_t margin_maintained = 0;
     for (const auto& result : verification_history_) {
-        if (result.protection_active && result.actual_margin >= 0.0) {
+        if (result.protection_active && result.meets_requirement) {
             margin_maintained++;
         }
     }
@@ -324,6 +456,7 @@ bool FEPVMOMarginVerifier::generateCertificationReport(const std::string& filepa
             report << "Violation at " << formatTimestamp(violation.timestamp) << ":\n";
             report << "  Airspeed: " << violation.airspeed << " knots\n";
             report << "  VMO Exceedance: " << violation.vmo_exceedance << " knots\n";
+            report << "  Required Margin Shortfall: " << violation.required_margin_shortfall << " knots\n";
             report << "  Protection Active: " << (violation.protection_active ? "Yes" : "No") << "\n\n";
         }
     }
@@ -332,38 +465,49 @@ bool FEPVMOMarginVerifier::generateCertificationReport(const std::string& filepa
     report << "Certification Evidence\n";
     report << "---------------------\n";
     report << "1. VMO margin configuration verified: " 
-           << (current_margin_setting_ >= vmo_margin_requirement_ ? "PASS" : "FAIL") << "\n";
-    report << "2. Protection activation at VMO-" << current_margin_setting_ << " verified\n";
-    report << "3. Nose-up pitch command generation verified\n";
-    report << "4. Margin maintenance during protection verified\n";
-    report << "5. No VMO exceedances with protection active: " 
+           << (margin_configuration_valid_ ? "PASS" : "FAIL") << "\n";
+    const bool trigger_margin_proven = std::any_of(
+        intervention_events_.begin(), intervention_events_.end(),
+        [this](const auto& event) {
+            return event.intervention_success &&
+                   event.margin_at_trigger >= current_margin_setting_;
+        });
+    report << "2. Required margin observed at a successful intervention: "
+           << (trigger_margin_proven ? "PASS" : "FAIL") << "\n";
+    report << "3. Protective command observed: "
+           << (trigger_margin_proven ? "PASS" : "FAIL") << "\n";
+    report << "4. Protection response met the configured threshold: "
+           << (margin_violations_count_ == 0 && false_negatives_ == 0 && false_positives_ == 0 ? "PASS" : "FAIL") << "\n";
+    report << "5. No VMO or configured margin violations recorded: "
            << (margin_violations_count_ == 0 ? "PASS" : "FAIL") << "\n\n";
     
     report << "Certification Conclusion\n";
     report << "-----------------------\n";
-    bool certified = (current_margin_setting_ >= vmo_margin_requirement_) &&
+    bool margin_proven = margin_configuration_valid_ && trigger_margin_proven &&
                     (margin_violations_count_ == 0) &&
                     (effectiveness.intervention_success_rate >= 0.99) &&
-                    (false_negatives_ == 0);
+                    (false_negatives_ == 0) &&
+                    (false_positives_ == 0);
     
-    if (certified) {
-        report << "PASS: System meets DO-178C " << vmo_margin_requirement_ 
-               << "-knot VMO margin requirement\n";
-        report << "Protection effectively prevents overspeed conditions\n";
+    if (margin_proven) {
+        report << "PASS: Runtime evidence confirms the required VMO margin and protection response\n";
     } else {
-        report << "FAIL: System does not meet VMO protection requirements\n";
+        report << "FAIL: Runtime evidence does not prove the required VMO margin and protection response\n";
         report << "Issues identified:\n";
-        if (current_margin_setting_ < vmo_margin_requirement_) {
-            report << "  - Configured margin below requirement\n";
+        if (!margin_configuration_valid_) {
+            report << "  - Configured margin does not meet the aircraft requirement\n";
         }
         if (margin_violations_count_ > 0) {
-            report << "  - VMO exceeded during protection\n";
+            report << "  - Required margin was missed during protection\n";
         }
         if (effectiveness.intervention_success_rate < 0.99) {
-            report << "  - Intervention success rate below 99%\n";
+            report << "  - Intervention success rate below 99 percent\n";
         }
         if (false_negatives_ > 0) {
             report << "  - Protection failed to activate when required\n";
+        }
+        if (!trigger_margin_proven) {
+            report << "  - No successful intervention proved the required trigger margin\n";
         }
     }
     

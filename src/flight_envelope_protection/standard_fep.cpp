@@ -119,6 +119,20 @@ StandardFEP::~StandardFEP() = default;
 
 StatusCode StandardFEP::initialize() {
     std::unique_lock<std::mutex> lock(mutex_);
+
+    const double configured_vmo = aircraft_config_.envelope_limits.max_operating_speed;
+    const double configured_vmo_margin =
+        aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
+    if (!std::isfinite(configured_vmo) || !std::isfinite(configured_vmo_margin) ||
+        configured_vmo <= 0.0 ||
+        configured_vmo_margin < REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS ||
+        configured_vmo_margin >= configured_vmo) {
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Invalid VMO protection configuration. The configured margin must be at least " +
+                     std::to_string(REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS) +
+                     " knots and below VMO.");
+        return StatusCode::INVALID_CONFIGURATION;
+    }
     
     // Reset all limit flags
     for (auto& limit : limits_) {
@@ -1599,15 +1613,21 @@ StatusCode StandardFEP::initializeFEPWarnings() {
     return StatusCode::OK;
 }
 
-void StandardFEP::setVMOOverspeedMargin(double margin_knots) {
+StatusCode StandardFEP::setVMOOverspeedMargin(double margin_knots) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Update the VMO margin in aircraft configuration
-    // This requires modifying a copy since we shouldn't modify the original config
-    // In a real implementation, this would update a local configuration override
+
+    const double vmo = aircraft_config_.envelope_limits.max_operating_speed;
+    if (!std::isfinite(vmo) || !std::isfinite(margin_knots) || vmo <= 0.0 ||
+        margin_knots < REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS || margin_knots >= vmo) {
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Rejected VMO margin. It must be at least " +
+                     std::to_string(REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS) +
+                     " knots and below VMO.");
+        return StatusCode::INVALID_CONFIGURATION;
+    }
+
     aircraft_config_.envelope_limits.vmo_overspeed_margin_knots = margin_knots;
-    
-    std::cout << "VMO overspeed prevention margin set to " << margin_knots << " knots" << std::endl;
+    return StatusCode::OK;
 }
 
 std::pair<size_t, size_t> StandardFEP::getTimingComplianceStats() const {
@@ -1685,20 +1705,19 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
     const double vmo = aircraft_config_.envelope_limits.max_operating_speed;
     const double margin = aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
     const double speed_threshold = vmo - margin;
+    const double PRE_THRESHOLD_ZONE = -2.0;
+    const double THRESHOLD_ZONE = 0.0;
+    const double WARNING_ZONE = 2.0;
+    const double CRITICAL_ZONE = margin;
     const bool protection_was_active = vmo_protection_active_;
 
-    // EXPLICIT NOSE-UP PITCH COMMAND GENERATION AT VMO-5 KNOTS (DO-178C Section 4.2)
-    // Calculate speed relative to VMO threshold
+    // Generate nose up pitch protection at the configured VMO margin
+    // Calculate speed relative to the configured VMO threshold
     double speed_to_threshold = state.airspeed - speed_threshold;
 
-    if (speed_to_threshold >= -2.0) {  // Start monitoring 2 knots before threshold
+    if (speed_to_threshold >= PRE_THRESHOLD_ZONE) {  // Start monitoring 2 knots before threshold
         // Define overspeed protection zones
-        const double PRE_THRESHOLD_ZONE = -2.0;  // 2 knots before VMO-5
-        const double THRESHOLD_ZONE = 0.0;       // Exactly at VMO-5
-        const double WARNING_ZONE = 2.0;         // 2 knots past VMO-5
-        const double CRITICAL_ZONE = margin;     // At VMO
-
-        // Calculate graduated nose-up command based on speed zone
+        // Calculate graduated nose up command based on speed zone
         double nose_up_command = 0.0;
         bool apply_command = false;
 
@@ -1710,7 +1729,7 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
                         + " knots before VMO " + std::to_string(margin) + " threshold");
 
         } else if (speed_to_threshold >= THRESHOLD_ZONE && speed_to_threshold < WARNING_ZONE) {
-            // Threshold zone: Initiate explicit nose-up command
+            // Threshold zone: Initiate explicit nose up command
             double zone_ratio = speed_to_threshold / WARNING_ZONE;
             nose_up_command = -0.1 - (zone_ratio * 0.1);  // -0.1 to -0.2 elevator units
             apply_command = true;
@@ -1721,7 +1740,7 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             }
 
         } else if (speed_to_threshold >= WARNING_ZONE && speed_to_threshold < CRITICAL_ZONE) {
-            // Warning zone: Stronger nose-up command
+            // Warning zone: Stronger nose up command
             double zone_ratio = (speed_to_threshold - WARNING_ZONE) / (CRITICAL_ZONE - WARNING_ZONE);
             nose_up_command = -0.2 - (zone_ratio * 0.2);  // -0.2 to -0.4 elevator units
             apply_command = true;
@@ -1733,7 +1752,7 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             }
 
         } else if (speed_to_threshold >= CRITICAL_ZONE) {
-            // Critical zone: Maximum nose-up command
+            // Critical zone: Maximum nose up command
             double excess_ratio = std::min((speed_to_threshold - CRITICAL_ZONE) / 5.0, 1.0);
             nose_up_command = -0.4 - (excess_ratio * 0.1);  // -0.4 to -0.5 elevator units
             apply_command = true;
@@ -1745,9 +1764,9 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             }
         }
 
-        // Apply the nose-up command if needed
+        // Apply the nose up command if needed
         if (apply_command) {
-            // Check if pilot is commanding nose-down (which would worsen overspeed)
+            // Check if pilot is commanding nose down, which would worsen overspeed
             if (commands.elevator > 0.0) {
                 // Pilot commanding nose-down - override completely
                 commands.elevator = nose_up_command;
@@ -1758,11 +1777,11 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
                 }
 
             } else if (commands.elevator > nose_up_command) {
-                // Pilot command is less nose-up than protection requires
+                // Pilot command is less nose up than protection requires
                 commands.elevator = nose_up_command;
 
             } else {
-                // Pilot already commanding sufficient nose-up - augment if needed
+                // Pilot already commands sufficient nose up, so augment if needed
                 // Use FEP overspeed pitch calculator for optimal command
                 if (fep_overspeed_calculator_) {
                     auto pitch_result = fep_overspeed_calculator_->calculateNoseUpCommand(

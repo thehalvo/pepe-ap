@@ -68,7 +68,9 @@ StatusCode FEPEnhancedIntegration::initialize() {
     // Verify VMO margin configuration
     double vmo_margin = aircraft_config_.envelope_limits.vmo_overspeed_margin_knots;
     if (!vmo_verifier_->verifyMarginConfiguration(vmo_margin)) {
-        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "VMO margin configuration does not meet requirements");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "VMO margin configuration does not meet the required aircraft margin");
+        return StatusCode::INVALID_CONFIGURATION;
     }
 
     // Register FEP coordination callback
@@ -124,7 +126,8 @@ EnhancedProtectionResult FEPEnhancedIntegration::processWithEnhancedProtection(
     // Verify VMO protection
     VMOVerificationResult vmo_result = vmo_verifier_->verifyVMOProtection(
         state, original_commands, result.protected_commands);
-    result.vmo_protection_verified = vmo_result.meets_requirement;
+    result.vmo_protection_verified = vmo_result.meets_requirement &&
+        vmo_result.trigger_margin_verified;
     result.vmo_margin_maintained = vmo_result.actual_margin;
     
     // Check if AoA protection was applied

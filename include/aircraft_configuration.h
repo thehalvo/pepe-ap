@@ -11,6 +11,8 @@
 
 namespace ap {
 
+inline constexpr double REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS = 5.0;
+
 /**
  * @brief Aircraft type identifiers
  * 
@@ -83,7 +85,7 @@ struct EnvelopeLimits {
     LimitRange min_load_factor_g = {-0.5, -1.0};              // Minimum load factor
     
     // DO-178C Section 4.2 specific parameters
-    double vmo_overspeed_margin_knots = 5.0;                  // VMO-5 knots prevention margin
+    double vmo_overspeed_margin_knots = REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS; // Five knot VMO protection margin
     double aoa_control_accuracy_deg = 0.5;                    // ±0.5° AoA control accuracy requirement
     double max_operating_speed = 350.0;                       // VMO (Maximum Operating Speed)
 };

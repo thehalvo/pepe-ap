@@ -186,6 +186,14 @@ target_link_libraries(fep_recovery_timeout_test PRIVATE
     flight_envelope_protection
 )
 
+# VMO margin configuration and runtime verification tests
+add_executable(fep_vmo_margin_verifier_test fep_vmo_margin_verifier_test.cpp)
+target_link_libraries(fep_vmo_margin_verifier_test PRIVATE
+    gtest
+    gtest_main
+    flight_envelope_protection
+)
+
 # Register the tests
 add_test(NAME fep_test COMMAND fep_test)
 add_test(NAME fep_safety_allocation_test COMMAND fep_safety_allocation_test)
@@ -209,3 +217,4 @@ add_test(NAME fep_conflict_resolution_specification_test COMMAND fep_conflict_re
 add_test(NAME fep_warning_coordinator_test COMMAND fep_warning_coordinator_test)
 add_test(NAME fep_configuration_change_interface_test COMMAND fep_configuration_change_interface_test)
 add_test(NAME fep_recovery_timeout_test COMMAND fep_recovery_timeout_test)
+add_test(NAME fep_vmo_margin_verifier_test COMMAND fep_vmo_margin_verifier_test)

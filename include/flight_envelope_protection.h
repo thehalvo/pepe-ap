@@ -425,7 +425,7 @@ public:
      * @brief Set VMO overspeed prevention margin (DO-178C Section 4.2)
      * @param margin_knots Margin in knots below VMO to trigger prevention
      */
-    void setVMOOverspeedMargin(double margin_knots);
+    StatusCode setVMOOverspeedMargin(double margin_knots);
     
     /**
      * @brief Get timing compliance statistics

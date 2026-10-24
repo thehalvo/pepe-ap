@@ -30,9 +30,12 @@ struct VMOVerificationResult {
     bool meets_requirement = false;
     bool protection_active = false;
     bool protection_applied = false;
+    bool margin_configuration_valid = false;
+    bool trigger_margin_verified = false;
     
     double current_airspeed = 0.0;
     double vmo = 0.0;
+    double required_margin = 0.0;
     double configured_margin = 0.0;
     double protection_threshold = 0.0;
     double actual_margin = 0.0;
@@ -133,15 +136,13 @@ public:
      * @brief Set VMO speed
      * @param vmo_knots VMO in knots
      */
-    void setVMO(double vmo_knots) { vmo_speed_ = vmo_knots; }
+    void setVMO(double vmo_knots);
     
     /**
      * @brief Set margin requirement
      * @param margin_knots Required margin in knots
      */
-    void setMarginRequirement(double margin_knots) { 
-        vmo_margin_requirement_ = margin_knots; 
-    }
+    void setMarginRequirement(double margin_knots);
 
 private:
     /**
@@ -151,6 +152,7 @@ private:
         std::chrono::steady_clock::time_point timestamp;
         double airspeed;
         double vmo_exceedance;
+        double required_margin_shortfall;
         bool protection_active;
         AircraftState state;
         ControlCommands commands;
@@ -172,7 +174,6 @@ private:
      * @brief Calculate nose up command magnitude
      */
     double calculateNoseUpCommand(
-        const AircraftState& state,
         const ControlCommands& original,
         const ControlCommands& protected_cmds);
 
@@ -182,6 +183,8 @@ private:
     bool isProtectionApplied(
         const ControlCommands& original,
         const ControlCommands& protected_cmds);
+
+    bool isMarginConfigurationValid(double vmo_knots, double margin_knots) const;
     
     /**
      * @brief Add result to verification history
@@ -209,6 +212,9 @@ private:
     double current_margin_setting_;
     std::atomic<bool> verification_active_;
     std::atomic<bool> dal_a_certified_;
+    bool margin_configuration_valid_;
+    bool protection_engagement_active_;
+    bool protection_engagement_margin_verified_;
     
     // Verification tracking
     std::atomic<size_t> total_verifications_;
